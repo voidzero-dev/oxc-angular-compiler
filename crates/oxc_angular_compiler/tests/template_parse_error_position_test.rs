@@ -1,13 +1,15 @@
-//! A template that fails to parse is reported from `transform_angular_file` with
-//! Angular's message and with a position: a label when the template text is part of the
-//! file being transformed, and `file:line:column` in the help text for inline templates
-//! and `templateUrl` files alike.
+//! A template that fails to parse, or whose blocks are malformed (a `@for` with no
+//! `track`, say), is reported from `transform_angular_file` with Angular's message and
+//! with a position: a label when the template text is part of the file being
+//! transformed, and `file:line:column` in the help text for inline templates and
+//! `templateUrl` files alike.
 
 use std::collections::HashMap;
 
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::{
-    ResolvedResources, TransformOptions, compile_template_to_js, transform_angular_file,
+    ResolvedResources, TransformOptions, compile_template_for_hmr, compile_template_to_js,
+    transform_angular_file,
 };
 use oxc_diagnostics::OxcDiagnostic;
 
@@ -193,6 +195,74 @@ export class Cut {}
     assert_eq!(label.offset() as usize, source.find("<!x").unwrap() + 2);
     assert_eq!(label.len(), 0);
     assert_eq!(diagnostic.help.as_deref(), Some("/x/cut.ts:7:7"));
+}
+
+/// The template from issue #742: the `@for` block on line 3 has no `track`
+/// expression. `ngc` reports `broken.component.html:3:3`.
+#[test]
+fn missing_track_in_a_template_url_file() {
+    let source = "import { Component } from '@angular/core';
+@Component({ selector: 'x-cut', templateUrl: './broken.component.html' })
+export class Cut {}
+";
+    let mut templates = HashMap::new();
+    templates.insert(
+        "./broken.component.html".to_string(),
+        "<section>\n  <h2>Items</h2>\n  @for (item of [1, 2]) {\n    <p>{{ item }}</p>\n  }\n</section>\n"
+            .to_string(),
+    );
+    let resources = ResolvedResources { templates, styles: HashMap::new() };
+    let diagnostics = transform(source, Some(&resources));
+    let [diagnostic] = diagnostics.as_slice() else {
+        panic!("expected one diagnostic, got {diagnostics:?}");
+    };
+    assert_eq!(diagnostic.message, "@for loop must have a \"track\" expression");
+    assert!(labelled(diagnostic, source).is_empty());
+    assert_eq!(diagnostic.help.as_deref(), Some("./broken.component.html:3:3"));
+}
+
+#[test]
+fn missing_track_in_an_inline_template() {
+    let source = "import { Component } from '@angular/core';
+@Component({
+  selector: 'x-cut',
+  template: `
+    @for (item of items) {
+      <p>{{ item }}</p>
+    }
+  `,
+})
+export class Cut { items = [1, 2]; }
+";
+    let diagnostics = transform(source, None);
+    let [diagnostic] = diagnostics.as_slice() else {
+        panic!("expected one diagnostic, got {diagnostics:?}");
+    };
+    assert_eq!(diagnostic.message, "@for loop must have a \"track\" expression");
+    assert_eq!(labelled(diagnostic, source), ["@for (item of items) {"]);
+    assert_eq!(diagnostic.help.as_deref(), Some("/x/cut.ts:5:5"));
+}
+
+/// The HMR entry point gets the template text without its file, so the position is
+/// within the template.
+#[test]
+fn missing_track_through_compile_template_for_hmr() {
+    let template = "<p>a</p>\n@for (item of items) { {{ item }} }";
+    let allocator = Allocator::default();
+    let diagnostics = compile_template_for_hmr(
+        &allocator,
+        template,
+        "Cut",
+        "/x/cut.ts",
+        &TransformOptions::default(),
+    )
+    .err()
+    .expect("the template should not compile");
+    let [diagnostic] = diagnostics.as_slice() else {
+        panic!("expected one diagnostic, got {diagnostics:?}");
+    };
+    assert_eq!(diagnostic.message, "@for loop must have a \"track\" expression");
+    assert_eq!(diagnostic.help.as_deref(), Some("line 2, column 1 of the template"));
 }
 
 #[test]

@@ -6530,14 +6530,20 @@ fn line_and_column(text: &str, offset: u32) -> (usize, usize) {
     (before.matches('\n').count() + 1, before[line_start..].chars().count() + 1)
 }
 
-/// Converts an HTML parse error to a diagnostic that says where it is: as a label when
-/// the template is part of the rendered source, and always as `file:line:column` (or a
-/// line and column within the template) in the help text.
+/// Converts a template error (from the HTML parser or the HTML-to-R3 transform) to a
+/// diagnostic that says where it is: as a label when the template is part of the
+/// rendered source, and always as `file:line:column` (or a line and column within the
+/// template) in the help text.
 fn html_parse_error_diagnostic(
     error: &crate::util::ParseError,
     origin: &TemplateOrigin<'_>,
 ) -> OxcDiagnostic {
     let diagnostic = OxcDiagnostic::error(error.msg.clone());
+    // An expression parser error has no position (an empty default span); its message
+    // gives the column within the expression instead.
+    if error.span.start.file.content.is_empty() {
+        return diagnostic;
+    }
     let (start, end) = (error.span.start.offset, error.span.end.offset);
     let template = &*error.span.start.file.content;
     match origin {
@@ -7083,8 +7089,10 @@ fn compile_component_full<'a>(
     let r3_result = transformer.transform(nodes);
 
     if !r3_result.errors.is_empty() {
+        let template_origin =
+            TemplateOrigin::of_component(metadata, template, file_path, source, resolved_resources);
         for error in &r3_result.errors {
-            diagnostics.push(OxcDiagnostic::error(error.msg.clone()));
+            diagnostics.push(html_parse_error_diagnostic(error, &template_origin));
         }
         return Err(diagnostics);
     }
@@ -8016,8 +8024,9 @@ pub fn compile_component_template<'a>(
     let r3_result = transformer.transform(nodes);
 
     if !r3_result.errors.is_empty() {
+        let template_origin = TemplateOrigin::Unknown;
         for error in &r3_result.errors {
-            diagnostics.push(OxcDiagnostic::error(error.msg.clone()));
+            diagnostics.push(html_parse_error_diagnostic(error, &template_origin));
         }
         return Err(diagnostics);
     }
@@ -8125,8 +8134,10 @@ pub fn compile_template_to_js_with_options<'a>(
     let r3_result = transformer.transform(nodes);
 
     if !r3_result.errors.is_empty() {
+        let template_origin =
+            TemplateOrigin::InSource { path: file_path, source: template, offset: 0 };
         for error in &r3_result.errors {
-            diagnostics.push(OxcDiagnostic::error(error.msg.clone()));
+            diagnostics.push(html_parse_error_diagnostic(error, &template_origin));
         }
         return Err(diagnostics);
     }
@@ -8328,8 +8339,9 @@ pub fn compile_template_for_hmr<'a>(
     let r3_result = transformer.transform(nodes);
 
     if !r3_result.errors.is_empty() {
+        let template_origin = TemplateOrigin::Unknown;
         for error in &r3_result.errors {
-            diagnostics.push(OxcDiagnostic::error(error.msg.clone()));
+            diagnostics.push(html_parse_error_diagnostic(error, &template_origin));
         }
         return Err(diagnostics);
     }
@@ -9020,13 +9032,7 @@ pub fn compile_template_for_linker<'a>(
     if !r3_result.errors.is_empty() {
         let template_origin = TemplateOrigin::Unknown;
         for error in &r3_result.errors {
-            // An expression parser error has no position (an empty default span); its message
-            // quotes the expression instead.
-            diagnostics.push(if error.span.start.file.content.is_empty() {
-                OxcDiagnostic::error(error.msg.clone())
-            } else {
-                html_parse_error_diagnostic(error, &template_origin)
-            });
+            diagnostics.push(html_parse_error_diagnostic(error, &template_origin));
         }
         return Err(diagnostics);
     }
