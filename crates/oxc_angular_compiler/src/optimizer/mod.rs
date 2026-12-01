@@ -521,4 +521,31 @@ mod tests {
         let result = apply_edits(code, edits);
         assert_eq!(result, "hello beautiful world");
     }
+
+    #[test]
+    fn test_sourcemap_maps_tokens_after_a_mid_line_edit() {
+        // The replacement is longer than the text it replaces, and `ɵ` is two UTF-8 bytes but
+        // one UTF-16 code unit, so the code after it sits at a different column in the output
+        // than in the source.
+        let code = "let a = f(x, yy);";
+        let edits = vec![Edit::replace(8, 9, "ɵɵfoo".to_string())];
+        let (output, map) = apply_edits_with_sourcemap(code, edits, "x.js");
+        assert_eq!(output, "let a = ɵɵfoo(x, yy);");
+
+        let json = map.expect("map requested");
+        let map = oxc_sourcemap::SourceMap::from_json_string(&json).unwrap();
+        let table = map.generate_lookup_table();
+        let src_col_at = |out_col: u32| {
+            let token = map.lookup_token(&table, 0, out_col).unwrap();
+            (token.get_dst_col(), token.get_src_col())
+        };
+        // `(`, `x`, `,` and `yy` each map to their own source column.
+        assert_eq!(src_col_at(13), (13, 9));
+        assert_eq!(src_col_at(14), (14, 10));
+        assert_eq!(src_col_at(15), (15, 11));
+        assert_eq!(src_col_at(17), (17, 13));
+        // Inside a word or on whitespace, a position resolves to the token it belongs to.
+        assert_eq!(src_col_at(18), (17, 13));
+        assert_eq!(src_col_at(16), (15, 11));
+    }
 }
