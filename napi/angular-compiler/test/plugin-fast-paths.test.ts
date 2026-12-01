@@ -14,12 +14,14 @@
  *   endpoint the template and stylesheet URLs it read.
  * - One stylesheet edit is preprocessed once per HMR cycle, not once by
  *   `handleHotUpdate`, once by the endpoint, and once by the next transform.
+ * - With Vite's `server.hmr: false` (set by Vitest), `transform` emits no HMR
+ *   initializer.
  */
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import type { HmrContext, ModuleNode, Plugin } from 'vite'
+import type { HmrContext, ModuleNode, Plugin, ServerOptions } from 'vite'
 import { normalizePath, resolveConfig } from 'vite'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -104,12 +106,21 @@ async function callPluginHook(hook: any, ...args: unknown[]) {
 }
 
 /** Run the plugin through `config`/`configResolved`/`configureServer`. */
-async function setupPlugin(plugin: Plugin, command: 'serve' | 'build' = 'serve') {
+async function setupPlugin(
+  plugin: Plugin,
+  command: 'serve' | 'build' = 'serve',
+  serverHmr?: ServerOptions['hmr'],
+) {
   const mockServer = createMockServer()
   await callPluginHook(plugin.config, {}, { command, mode: 'development' })
   // A real resolved config: preprocessCSS needs one to run Sass.
   const resolved = await resolveConfig(
-    { configFile: false, root: tempDir, logLevel: 'silent' },
+    {
+      configFile: false,
+      root: tempDir,
+      logLevel: 'silent',
+      ...(serverHmr !== undefined && { server: { hmr: serverHmr } }),
+    },
     command,
   )
   await callPluginHook(plugin.configResolved, resolved)
@@ -179,6 +190,33 @@ function preprocessCallsFor(path: string): number {
     ([, filename]) => normalizePath(filename as string) === normalizePath(path),
   ).length
 }
+
+describe("Vite's server.hmr setting", () => {
+  it.each([
+    ['unset', 'emits', undefined],
+    ['an object', 'emits', { overlay: false }],
+    ['false (Vitest)', 'omits', false],
+  ] as const)('with server.hmr %s, %s the HMR initializer', async (_, verdict, serverHmr) => {
+    const plugin = getAngularPlugin()
+    await setupPlugin(plugin, 'serve', serverHmr)
+    const { code, errors } = await transform(
+      plugin,
+      `import { Component } from '@angular/core';
+       @Component({ selector: 'app-root', template: 'Hello' })
+       export class AppComponent {}`,
+      join(appDir, 'app.component.ts'),
+    )
+
+    expect(errors).toEqual([])
+    expect(code).toContain('ɵɵdefineComponent')
+    // The initializer's `import(ɵɵgetReplaceMetadataURL(...))` is what fails
+    // under Vitest.
+    for (const marker of ['ɵɵgetReplaceMetadataURL', 'ɵɵreplaceMetadata']) {
+      if (verdict === 'emits') expect(code).toContain(marker)
+      else expect(code).not.toContain(marker)
+    }
+  })
+})
 
 describe('transform skips the resource URL parse when no URL is spelled', () => {
   it('does not call extractComponentUrls for an inline-only component', async () => {
