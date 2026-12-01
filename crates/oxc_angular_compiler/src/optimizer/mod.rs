@@ -433,7 +433,10 @@ impl<'a> LineColCursor<'a> {
 
 /// Add source map mappings for an unchanged segment of source code.
 ///
-/// Adds a mapping at the start of the segment and at the beginning of each new line.
+/// Adds a mapping at the start of the segment, at the beginning of each new line, and at the
+/// start of each token within a line (a run of word characters, or a single punctuation
+/// character). A position inside a line, such as a stack frame's, then maps to its own column
+/// in the source rather than to the start of the line.
 fn add_line_mappings_for_segment(
     builder: &mut oxc_sourcemap::SourceMapBuilder,
     segment: &str,
@@ -444,6 +447,9 @@ fn add_line_mappings_for_segment(
 ) {
     // Add mapping at the start of this segment
     builder.add_token(out_line, out_col, src_line, src_col, Some(0), None);
+    // Whether the current position already has a mapping, so it is not added twice.
+    let mut mapped_here = true;
+    let mut previous_is_word = false;
 
     for ch in segment.chars() {
         if ch == '\n' {
@@ -453,7 +459,20 @@ fn add_line_mappings_for_segment(
             src_col = 0;
             // Add mapping at the start of each new line
             builder.add_token(out_line, out_col, src_line, src_col, Some(0), None);
+            mapped_here = true;
+            continue;
         }
+
+        let is_word = ch.is_alphanumeric() || ch == '_' || ch == '$';
+        if !(mapped_here || ch.is_whitespace() || (is_word && previous_is_word)) {
+            builder.add_token(out_line, out_col, src_line, src_col, Some(0), None);
+        }
+        previous_is_word = is_word;
+        mapped_here = false;
+        // Columns are UTF-16 code units, as `LineColCursor` counts them.
+        let width = ch.len_utf16() as u32;
+        out_col += width;
+        src_col += width;
     }
 }
 
@@ -501,5 +520,32 @@ mod tests {
         let edits = vec![Edit::insert(5, " beautiful".to_string())];
         let result = apply_edits(code, edits);
         assert_eq!(result, "hello beautiful world");
+    }
+
+    #[test]
+    fn test_sourcemap_maps_tokens_after_a_mid_line_edit() {
+        // The replacement is longer than the text it replaces, and `ɵ` is two UTF-8 bytes but
+        // one UTF-16 code unit, so the code after it sits at a different column in the output
+        // than in the source.
+        let code = "let a = f(x, yy);";
+        let edits = vec![Edit::replace(8, 9, "ɵɵfoo".to_string())];
+        let (output, map) = apply_edits_with_sourcemap(code, edits, "x.js");
+        assert_eq!(output, "let a = ɵɵfoo(x, yy);");
+
+        let json = map.expect("map requested");
+        let map = oxc_sourcemap::SourceMap::from_json_string(&json).unwrap();
+        let table = map.generate_lookup_table();
+        let src_col_at = |out_col: u32| {
+            let token = map.lookup_token(&table, 0, out_col).unwrap();
+            (token.get_dst_col(), token.get_src_col())
+        };
+        // `(`, `x`, `,` and `yy` each map to their own source column.
+        assert_eq!(src_col_at(13), (13, 9));
+        assert_eq!(src_col_at(14), (14, 10));
+        assert_eq!(src_col_at(15), (15, 11));
+        assert_eq!(src_col_at(17), (17, 13));
+        // Inside a word or on whitespace, a position resolves to the token it belongs to.
+        assert_eq!(src_col_at(18), (17, 13));
+        assert_eq!(src_col_at(16), (15, 11));
     }
 }
