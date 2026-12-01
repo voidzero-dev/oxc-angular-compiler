@@ -661,7 +661,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       // modules, as those are served via HTTP middleware only. This matches
       // Angular's official behavior where _enableHmr is only set for browser
       // bundles (see @angular/build application-code-bundle.js).
-      // Vitest uses client transforms for DOM tests but disables Vite's HMR server.
+      //
+      // Also disable it when Vite's `server.hmr` is `false`: Vite then never
+      // calls `handleHotUpdate`, so no update can arrive. Vitest sets it for
+      // every run, and in jsdom/happy-dom the initializer's `@ng/component`
+      // import has no middleware to answer it, so it fails the run.
       hmr: pluginOptions.liveReload && watchMode && !isSSR && resolvedConfig?.server?.hmr !== false,
       angularVersion: pluginOptions.angularVersion,
       minifyComponentStyles: getMinifyComponentStyles(context),
