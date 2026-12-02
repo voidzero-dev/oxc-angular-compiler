@@ -2731,65 +2731,16 @@ fn strip_typescript(
 /// (`intermediate` -> original source). The result keeps `inner`'s
 /// sources and sourcesContent. Falls back to `inner` if a map does not parse.
 ///
-/// The two maps count lines in `intermediate` differently: the printer that
-/// made `outer` breaks lines at `\r` and U+2028/U+2029 too, the edit map that
-/// is `inner` only at `\n`. So `outer`'s positions in `intermediate` are first
-/// moved to `inner`'s lines.
-fn compose_sourcemaps(outer: &str, inner: &str, intermediate: &str) -> String {
+/// Both maps count lines in `intermediate` the same way, as a JS engine does,
+/// so their positions line up as they are.
+fn compose_sourcemaps(outer: &str, inner: &str) -> String {
     let (Ok(outer_map), Ok(inner_map)) = (
         oxc_sourcemap::SourceMap::from_json_string(outer),
         oxc_sourcemap::SourceMap::from_json_string(inner),
     ) else {
         return inner.to_string();
     };
-    let outer_map = if intermediate.contains(['\r', '\u{2028}', '\u{2029}']) {
-        let starts = printer_line_starts(intermediate);
-        let mut parts = outer_map.into_parts();
-        for token in &mut parts.tokens {
-            let Some(&(line, col)) = starts.get(token.get_src_line() as usize) else {
-                continue;
-            };
-            *token = oxc_sourcemap::Token::new(
-                token.get_dst_line(),
-                token.get_dst_col(),
-                line,
-                col + token.get_src_col(),
-                token.get_source_id(),
-                token.get_name_id(),
-            );
-        }
-        oxc_sourcemap::SourceMap::from_parts(parts)
-    } else {
-        outer_map
-    };
     outer_map.compose(inner_map).to_json_string()
-}
-
-/// For each line of `text` as the printer counts lines (split at `\n`, `\r`,
-/// `\r\n`, U+2028 and U+2029), the line and UTF-16 column where it starts when
-/// lines are split at `\n` alone. A printer line holds none of these
-/// characters, so its columns run on from that start.
-fn printer_line_starts(text: &str) -> Vec<(u32, u32)> {
-    let mut starts = vec![(0, 0)];
-    let (mut line, mut col) = (0u32, 0u32);
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\n' => {
-                line += 1;
-                col = 0;
-                starts.push((line, col));
-            }
-            // In `\r\n` the `\n` ends the line.
-            '\r' if chars.peek() == Some(&'\n') => col += 1,
-            '\r' | '\u{2028}' | '\u{2029}' => {
-                col += 1;
-                starts.push((line, col));
-            }
-            _ => col += ch.len_utf16() as u32,
-        }
-    }
-    starts
 }
 
 /// Every name bound at the program's top level (imports, declarations,
@@ -3497,7 +3448,7 @@ fn transform_angular_file_jit(
     // around, so chain its map onto the edit map.
     let (code, codegen_map) = strip_typescript(allocator, path, &result.code, options.sourcemap);
     if let (Some(edit_map), Some(codegen_map)) = (&result.map, &codegen_map) {
-        result.map = Some(compose_sourcemaps(codegen_map, edit_map, &result.code));
+        result.map = Some(compose_sourcemaps(codegen_map, edit_map));
     }
     result.code = code;
 

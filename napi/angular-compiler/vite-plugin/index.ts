@@ -1392,21 +1392,22 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               // mounted. Styles never needed it — Vite only force-reloads on
               // `.html`.
               //
-              // With `liveReload: false`, `handleHotUpdate` returns before it
-              // can use the edge, so the edge has no consumer other than
-              // Vite's default propagation — which is exactly what turns a
-              // payload the client would have dropped into an unconditional
+              // With `liveReload: false` and HMR on, `handleHotUpdate` returns
+              // before it can use the edge, so the edge has no consumer other
+              // than Vite's default propagation — which is exactly what turns
+              // a payload the client would have dropped into an unconditional
               // `full-reload` with path `*`.
               if (pluginOptions.liveReload && TEMPLATE_REGEX.test(normalizedDep)) {
                 this.addWatchFile(dep)
               } else if (
                 resolvedConfig?.server?.hmr === false &&
-                directStyleUrls.has(normalizedDep)
+                (directTemplateUrls.has(normalizedDep) || directStyleUrls.has(normalizedDep))
               ) {
                 // With `server.hmr: false` (always under Vitest) nothing
-                // propagates HMR, so styles and their preprocessor deps can
-                // take the edge too. Vitest finds the tests to re-run through
-                // it, and Vite drops this component's cached transform.
+                // propagates HMR, so templates (whatever `liveReload` is),
+                // styles and their preprocessor deps can all take the edge.
+                // Vitest finds the tests to re-run through it, and Vite drops
+                // this component's cached transform.
                 this.addWatchFile(dep)
                 for (const styleDep of styleDepsCache.get(normalizedDep) ?? []) {
                   if (styleDep !== normalizedDep) this.addWatchFile(styleDep)

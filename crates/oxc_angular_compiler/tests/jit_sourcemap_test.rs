@@ -82,17 +82,10 @@ export class TestComponent {
     }
 }
 
-/// Line and UTF-16 column of byte `offset`, splitting lines at `\n` only. This
-/// is how the edit map (and so the AOT map) counts lines in the source.
-fn lf_position(text: &str, offset: usize) -> (u32, u32) {
-    let before = &text[..offset];
-    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
-    (before.matches('\n').count() as u32, before[line_start..].encode_utf16().count() as u32)
-}
-
 /// Line and UTF-16 column of byte `offset`, splitting lines at every
-/// ECMAScript line terminator (`\r\n` counts once). This is how the printer
-/// counts lines in its output, and how a JS engine reports them.
+/// ECMAScript line terminator (`\r\n` counts once). This is how a JS engine
+/// reports positions, and how the map counts lines in the output and in the
+/// source.
 fn js_position(text: &str, offset: usize) -> (u32, u32) {
     let (mut line, mut col) = (0, 0);
     let mut chars = text[..offset].chars().peekable();
@@ -138,7 +131,7 @@ fn assert_jit_maps_needles(source: &str, needles: &[&str]) {
         );
         assert_eq!(
             (token.get_src_line(), token.get_src_col()),
-            lf_position(source, src_offset),
+            js_position(source, src_offset),
             "{needle:?} at output {out_line}:{out_col} maps to the wrong place:\n{}",
             result.code
         );

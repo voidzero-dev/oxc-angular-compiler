@@ -272,7 +272,7 @@ fn generate_sourcemap_from_edits(
 
     if edits.is_empty() {
         // Identity mapping — every line maps 1:1
-        add_line_mappings_for_segment(&mut builder, source, 0, 0, 0, 0, false);
+        add_line_mappings_for_segment(&mut builder, source, (0, 0), (0, 0), None, None, false);
         return builder.into_sourcemap().to_json_string();
     }
 
@@ -390,16 +390,20 @@ fn generate_sourcemap_from_edits(
             src_end,
         );
 
-        let (src_line, src_col) = src_cursor.line_col(*src_start as usize);
-        let (out_line, out_col) = out_cursor.line_col(output_byte_pos);
+        let src_pos = src_cursor.line_col(*src_start as usize);
+        let out_pos = out_cursor.line_col(output_byte_pos);
+        // What follows the segment can differ between the two sides, and decides
+        // whether a `\r` that ends the segment ends a line.
+        let src_after = source[*src_end as usize..].chars().next();
+        let out_after = output[output_byte_pos + segment.len()..].chars().next();
         let map_trailing_line_start = replaced_starts.binary_search(src_end).is_ok();
         add_line_mappings_for_segment(
             &mut builder,
             segment,
-            out_line,
-            out_col,
-            src_line,
-            src_col,
+            out_pos,
+            src_pos,
+            out_after,
+            src_after,
             map_trailing_line_start,
         );
     }
@@ -407,7 +411,20 @@ fn generate_sourcemap_from_edits(
     builder.into_sourcemap().to_json_string()
 }
 
+/// Whether `ch`, followed by `next`, ends a line. Lines end where a JS engine ends
+/// them (ECMAScript `LineTerminatorSequence`): at `\n`, `\r`, U+2028 and U+2029, with
+/// `\r\n` ending one line, at its `\n`.
+fn is_line_break(ch: char, next: Option<char>) -> bool {
+    match ch {
+        '\n' | '\u{2028}' | '\u{2029}' => true,
+        '\r' => next != Some('\n'),
+        _ => false,
+    }
+}
+
 /// Computes line and column (UTF-16 code units) for byte offsets in a string.
+///
+/// Lines end as [`is_line_break`] says.
 ///
 /// Source map columns must be in UTF-16 code units per the spec and `oxc_sourcemap`
 /// convention. For ASCII this equals byte offset; for multi-byte characters
@@ -434,11 +451,12 @@ impl<'a> LineColCursor<'a> {
         if offset < self.offset {
             *self = Self::new(self.text);
         }
-        for ch in self.text[self.offset..].chars() {
+        let mut chars = self.text[self.offset..].chars().peekable();
+        while let Some(ch) = chars.next() {
             if self.offset >= offset {
                 break;
             }
-            if ch == '\n' {
+            if is_line_break(ch, chars.peek().copied()) {
                 self.line += 1;
                 self.col = 0;
             } else {
@@ -457,7 +475,12 @@ impl<'a> LineColCursor<'a> {
 /// punctuation character). A position inside a line, such as a stack frame's, then maps to its
 /// own column in the source rather than to the start of the line.
 ///
-/// A `\n` that ends the segment gets no line-start mapping, because that line starts with
+/// `out_after` and `src_after` are the characters right after the segment in the output and in
+/// the source. They differ when an edit follows the segment, so a `\r` that ends the segment can
+/// end a line on one side only (for example, an insertion between the `\r` and `\n` of `\r\n`).
+/// Each side then moves on to its own next line or column.
+///
+/// A line break that ends the segment gets no line-start mapping, because that line starts with
 /// whatever comes next: inserted text, which stays unmapped, or the next segment, which adds
 /// its own start mapping. The exception is `map_trailing_line_start`, set when the next thing
 /// is replacement text: it then maps to the start of the text it replaced, as it would in the
@@ -465,10 +488,10 @@ impl<'a> LineColCursor<'a> {
 fn add_line_mappings_for_segment(
     builder: &mut oxc_sourcemap::SourceMapBuilder,
     segment: &str,
-    mut out_line: u32,
-    mut out_col: u32,
-    mut src_line: u32,
-    mut src_col: u32,
+    (mut out_line, mut out_col): (u32, u32),
+    (mut src_line, mut src_col): (u32, u32),
+    out_after: Option<char>,
+    src_after: Option<char>,
     map_trailing_line_start: bool,
 ) {
     // Add mapping at the start of this segment
@@ -477,14 +500,31 @@ fn add_line_mappings_for_segment(
     let mut mapped_here = true;
     let mut previous_is_word = false;
 
-    for (i, ch) in segment.char_indices() {
-        if ch == '\n' {
-            out_line += 1;
-            out_col = 0;
-            src_line += 1;
-            src_col = 0;
-            // A `\n` that ends the segment starts a line owned by what comes next (see above).
-            if i + 1 == segment.len() && !map_trailing_line_start {
+    let mut chars = segment.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let next = chars.peek().copied();
+        let is_last = next.is_none();
+        // Columns are UTF-16 code units, as `LineColCursor` counts them.
+        let width = ch.len_utf16() as u32;
+        // Inside the segment both sides hold the same text, so only the last character's
+        // break can differ between them.
+        let out_break = is_line_break(ch, if is_last { out_after } else { next });
+        let src_break = is_line_break(ch, if is_last { src_after } else { next });
+        if out_break || src_break {
+            if out_break {
+                out_line += 1;
+                out_col = 0;
+            } else {
+                out_col += width;
+            }
+            if src_break {
+                src_line += 1;
+                src_col = 0;
+            } else {
+                src_col += width;
+            }
+            // A break that ends the segment starts a line owned by what comes next (see above).
+            if is_last && !map_trailing_line_start {
                 break;
             }
             // Add mapping at the start of each new line
@@ -499,8 +539,6 @@ fn add_line_mappings_for_segment(
         }
         previous_is_word = is_word;
         mapped_here = false;
-        // Columns are UTF-16 code units, as `LineColCursor` counts them.
-        let width = ch.len_utf16() as u32;
         out_col += width;
         src_col += width;
     }
@@ -665,5 +703,189 @@ mod tests {
         let table = map.generate_lookup_table();
         let token = map.lookup_token(&table, 1, 0).unwrap();
         assert_eq!((token.get_src_line(), token.get_src_col()), (2, 0));
+    }
+
+    /// Line and UTF-16 column of byte `offset`, with lines split as a JS engine
+    /// splits them: at `\n`, `\r`, U+2028 and U+2029, with `\r\n` counted once.
+    fn js_position(text: &str, offset: usize) -> (u32, u32) {
+        let (mut line, mut col) = (0, 0);
+        for (i, ch) in text[..offset].char_indices() {
+            match ch {
+                // In `\r\n` the `\n` ends the line, also when it is at `offset`.
+                '\r' if text[i + 1..].starts_with('\n') => col += 1,
+                '\n' | '\r' | '\u{2028}' | '\u{2029}' => {
+                    line += 1;
+                    col = 0;
+                }
+                _ => col += ch.len_utf16() as u32,
+            }
+        }
+        (line, col)
+    }
+
+    /// Applies `edits` to `code` and checks the map: each needle in the output
+    /// has a token of its own (at its JS line and column) that points at the
+    /// needle's JS line and column in `code`. Each `unmapped` needle in the
+    /// output resolves to no source.
+    fn assert_needles_map(code: &str, edits: Vec<Edit>, needles: &[&str], unmapped: &[&str]) {
+        let (output, map) = apply_edits_with_sourcemap(code, edits, "x.js");
+        let json = map.expect("map requested");
+        assert_unique_dst(&decoded_tokens(&json));
+        let map = oxc_sourcemap::SourceMap::from_json_string(&json).unwrap();
+        let table = map.generate_lookup_table();
+        for needle in needles {
+            let src = js_position(code, code.find(needle).expect("needle in source"));
+            let out = js_position(&output, output.find(needle).expect("needle in output"));
+            let token = map
+                .lookup_token(&table, out.0, out.1)
+                .unwrap_or_else(|| panic!("no token for {needle:?} at {out:?} in {output:?}"));
+            assert_eq!(
+                (
+                    (token.get_dst_line(), token.get_dst_col()),
+                    (token.get_src_line(), token.get_src_col())
+                ),
+                (out, src),
+                "{needle:?} in {output:?}"
+            );
+        }
+        for needle in unmapped {
+            let out = js_position(&output, output.find(needle).expect("needle in output"));
+            let src = map
+                .lookup_token(&table, out.0, out.1)
+                .filter(|t| t.get_source_id().is_some())
+                .map(|t| (t.get_src_line(), t.get_src_col()));
+            assert_eq!(src, None, "{needle:?} at {out:?} in {output:?} should be unmapped");
+        }
+    }
+
+    const TERMINATORS: [&str; 5] = ["\n", "\r\n", "\r", "\u{2028}", "\u{2029}"];
+
+    #[test]
+    fn test_sourcemap_lines_split_at_every_js_line_terminator() {
+        // `ɵ` is one UTF-16 code unit, so columns after it are UTF-16 columns.
+        for sep in TERMINATORS {
+            let code = format!("let a = 1;{sep}let ɵb = f(a);{sep}  throw ɵb;{sep}");
+            // No edit: the identity map.
+            assert_needles_map(&code, vec![], &["let ɵb", "f(a)", "a)", "throw", "ɵb;"], &[]);
+            // A longer replacement on the first line.
+            assert_needles_map(
+                &code,
+                vec![Edit::replace(4, 5, "aaaa".to_string())],
+                &["let ɵb", "f(a)", "a)", "throw", "ɵb;"],
+                &[],
+            );
+        }
+    }
+
+    #[test]
+    fn test_sourcemap_cr_only_file() {
+        let code = "import x from 'x';\r\rclass A {\r  f() {\r    throw x;\r  }\r}\r";
+        let edits = vec![
+            Edit::insert(19, "import y from 'y';\r".to_string()),
+            Edit::replace(20, 27, "let A = class".to_string()),
+        ];
+        assert_needles_map(code, edits, &["f()", "throw x", "x;", "}\r}"], &["import y"]);
+    }
+
+    #[test]
+    fn test_sourcemap_inserted_line_after_each_terminator_is_unmapped() {
+        // The segment before the insertion ends with the terminator, so the
+        // inserted `X` starts a line.
+        for sep in TERMINATORS {
+            let code = format!("a;{sep}b;{sep}");
+            let at = (2 + sep.len()) as u32;
+            assert_needles_map(
+                &code,
+                vec![Edit::insert(at, format!("X;{sep}"))],
+                &["a;", "b;"],
+                &["X;"],
+            );
+        }
+    }
+
+    #[test]
+    fn test_sourcemap_replacement_after_each_terminator_maps_to_replaced_text() {
+        for sep in TERMINATORS {
+            let code = format!("a;{sep}foo;{sep}b;");
+            let at = (2 + sep.len()) as u32;
+            let (output, map) = apply_edits_with_sourcemap(
+                &code,
+                vec![Edit::replace(at, at + 4, "bar;".to_string())],
+                "x.js",
+            );
+            let json = map.expect("map requested");
+            let map = oxc_sourcemap::SourceMap::from_json_string(&json).unwrap();
+            let table = map.generate_lookup_table();
+            let token = map.lookup_token(&table, 1, 0).unwrap();
+            assert_eq!(
+                (token.get_dst_line(), token.get_src_line(), token.get_src_col()),
+                (1, 1, 0),
+                "{output:?}"
+            );
+            assert_needles_map(
+                &code,
+                vec![Edit::replace(at, at + 4, "bar;".to_string())],
+                &["a;", "b;"],
+                &[],
+            );
+        }
+    }
+
+    #[test]
+    fn test_sourcemap_crlf_split_by_an_insertion() {
+        // `X` goes between `\r` and `\n`: the output's `\r` is now a lone CR that
+        // ends a line, while in the source it is part of a `\r\n`.
+        let code = "a;\r\nthrow b;";
+        let edits = vec![Edit::insert(3, "X".to_string())];
+        assert_eq!(apply_edits(code, edits.clone()), "a;\rX\nthrow b;");
+        assert_needles_map(code, edits, &["a;", "throw", "b;"], &["X"]);
+    }
+
+    #[test]
+    fn test_sourcemap_crlf_made_by_a_deletion() {
+        // Deleting `Z` joins a lone `\r` and a `\n` into one `\r\n` in the output.
+        let code = "a;\rZ\nthrow b;";
+        let edits = vec![Edit::delete(3, 4)];
+        assert_eq!(apply_edits(code, edits.clone()), "a;\r\nthrow b;");
+        assert_needles_map(code, edits, &["a;", "throw", "b;"], &[]);
+    }
+
+    #[test]
+    fn test_sourcemap_cr_ends_a_line_on_one_side_before_a_replacement() {
+        // (code, edit, output position of the replacement, source position it maps to)
+        let cases = [
+            // The `\n` of `\r\n` is replaced: only the output's `\r` ends a line, and
+            // `X` maps to where the `\n` was, after the `\r`.
+            ("a;\r\n  b;", Edit::replace(3, 4, "X\n".to_string()), (1, 0), (0, 3)),
+            // A lone `\r` is followed by replaced text that starts with `\n`: only the
+            // source's `\r` ends a line.
+            ("a;\rZ  b;", Edit::replace(3, 4, "\n".to_string()), (0, 3), (1, 0)),
+        ];
+        for (code, edit, out, src) in cases {
+            let (output, map) = apply_edits_with_sourcemap(code, vec![edit.clone()], "x.js");
+            let json = map.expect("map requested");
+            assert_unique_dst(&decoded_tokens(&json));
+            let map = oxc_sourcemap::SourceMap::from_json_string(&json).unwrap();
+            let table = map.generate_lookup_table();
+            let token = map.lookup_token(&table, out.0, out.1).unwrap();
+            assert_eq!(
+                (
+                    (token.get_dst_line(), token.get_dst_col()),
+                    (token.get_src_line(), token.get_src_col())
+                ),
+                (out, src),
+                "{output:?}"
+            );
+            assert_needles_map(code, vec![edit], &["a;", "b;"], &[]);
+        }
+    }
+
+    #[test]
+    fn test_sourcemap_crlf_split_by_a_replacement() {
+        // The `\r` of a `\r\n` ends one segment and the `\n` starts the next.
+        let code = "a;\r\n  b;";
+        let edits = vec![Edit::replace(3, 4, "\n//\n".to_string())];
+        assert_eq!(apply_edits(code, edits.clone()), "a;\r\n//\n  b;");
+        assert_needles_map(code, edits, &["a;", "b;"], &["//"]);
     }
 }
