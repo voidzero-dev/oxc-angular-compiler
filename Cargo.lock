@@ -1039,6 +1039,7 @@ dependencies = [
  "oxc_allocator",
  "oxc_angular_compiler",
  "oxc_ast",
+ "oxc_diagnostics",
  "oxc_napi",
  "oxc_parser",
  "oxc_span",

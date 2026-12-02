@@ -26,6 +26,7 @@ doctest = false
 oxc_allocator = { workspace = true }
 oxc_angular_compiler = { workspace = true }
 oxc_ast = { workspace = true }
+oxc_diagnostics = { workspace = true }
 oxc_napi = { workspace = true }
 oxc_parser = { workspace = true }
 oxc_span = { workspace = true }

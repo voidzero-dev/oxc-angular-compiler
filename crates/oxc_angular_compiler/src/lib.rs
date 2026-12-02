@@ -62,6 +62,10 @@ pub use ast::r3::R3Node;
 pub use compilation_mode::CompilationMode;
 pub use transform::{HtmlToR3Transform, html_to_r3::html_ast_to_r3_ast};
 
+// The NAPI binding uses it to print code frame headers in the same line and
+// column units as `helpMessage` and `ngc`.
+pub use util::line_and_column;
+
 // Re-export component module types for convenience
 pub use component::{
     AngularVersion, ChangeDetectionStrategy, CompiledComponent, ComponentHmrFingerprint,
