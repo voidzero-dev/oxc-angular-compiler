@@ -838,9 +838,6 @@ pub fn create_i18n_message_factory(
     I18nMessageFactory::new(retain_empty_tokens, preserve_expression_whitespace)
 }
 
-/// An element's full name with its namespace prefix: explicit (`:xhtml:div`), implicit for the
-/// tag (`:svg:svg`) or inherited from its parent (`:svg:circle`), as Angular's HTML parser
-/// computes it in `_getElementFullName`.
 /// The attributes an element's start tag placeholder is named by.
 fn tag_placeholder_attrs(element: &HtmlElement<'_>) -> IndexMap<String, String> {
     // Convert element attributes to an IndexMap for placeholder registry (ordered for consistent serialization)
@@ -869,6 +866,9 @@ pub(crate) fn start_tag_placeholder_signature(
     )
 }
 
+/// An element's full name with its namespace prefix: explicit (`:xhtml:div`), implicit for the
+/// tag (`:svg:svg`) or inherited from its parent (`:svg:circle`), as Angular's HTML parser
+/// computes it in `_getElementFullName`.
 pub(crate) fn element_full_name<'a>(name: &'a str, parent: Option<&str>) -> Cow<'a, str> {
     use crate::parser::html::{get_html_tag_definition, get_ns_prefix, split_ns_name};
     if name.starts_with(':') {
