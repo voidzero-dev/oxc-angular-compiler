@@ -449,6 +449,25 @@ const EXPRESSION_ERRORS: &[(&str, &[Expected])] = &[
             "1:4",
         )],
     ),
+    // A pipe with no left operand, or a bad pipe name, in a structural directive.
+    (
+        "<p *ngIf=\"| async\"></p>",
+        &[("Unexpected token | at column 1 in [| async]", "5:17", "1:4")],
+    ),
+    (
+        "<p *ngFor=\"let x of items; trackBy: | a\"></p>",
+        &[("Unexpected token | at column 26 in [let x of items; trackBy: | a]", "5:17", "1:4")],
+    ),
+    (
+        "<p *ngIf=\"a | | b\"></p>",
+        &[(
+            "Unexpected token |, expected identifier or keyword at column 5 in [a | | b]",
+            "5:17",
+            "1:4",
+        )],
+    ),
+    // A keyword is a valid pipe name.
+    ("<p *ngIf=\"a | typeof\"></p>", &[]),
     (
         "<ng-template [ngIf]=\"a +\"></ng-template>",
         &[("Unexpected end of expression: a + at the end of the expression [a +]", "5:35", "1:22")],

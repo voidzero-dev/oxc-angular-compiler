@@ -801,54 +801,51 @@ impl<'a> Parser<'a> {
         Some(TemplateBinding::Variable(VariableBinding { source_span, key, value: Some(value) }))
     }
 
-    /// Parses a pipe expression for template bindings.
-    /// This is similar to `parse_pipe` but stops at template binding terminators.
+    /// Parses a pipe expression for template bindings. Like `parse_pipe`, but a pipe
+    /// argument may not be missing before `;`, `,` or `as` either (Angular uses
+    /// one `parsePipe` for both, and `parsePrimary` reports those tokens).
     fn parse_pipe_for_template_binding(&mut self) -> AngularExpression<'a> {
         let start = self.peek().map(|t| t.index).unwrap_or(0);
+        let errors = self.errors.len();
         let mut result = self.parse_conditional();
 
+        // A pipe with no left operand (`*ngIf="| async"`), as in `parse_pipe`.
+        if let Some(token) = self.peek()
+            && token.is_operator("|")
+            && matches!(result, AngularExpression::Empty(_))
+            && self.errors.len() == errors
+        {
+            self.error("Unexpected token |");
+        }
+
         while self.optional_operator("|") {
-            // Check if this is actually a pipe or just end of expression
-            if let Some(token) = self.peek().cloned() {
-                if token.is_identifier() {
-                    let name = token.str_value.clone();
-                    let name_start = token.index;
-                    let name_end = token.end;
-                    self.advance();
+            let (name, name_start, name_end, full_span_end) = self.parse_pipe_name();
 
-                    // Each `:` takes an argument, as in Angular's `parsePipe`: a `:`
-                    // followed by `;`, `,`, `as` or the end is an error.
-                    let mut args = Vec::new_in(&self.allocator);
-                    while self.optional_character(':') {
-                        args.push(self.parse_template_binding_pipe_arg());
-                    }
-
-                    let end = self.current_end_index();
-                    let span = ParseSpan::new(start, end);
-                    let source_span = span.to_absolute(self.absolute_offset);
-                    let name_span = AbsoluteSourceSpan::new(
-                        self.absolute_offset + name_start,
-                        self.absolute_offset + name_end,
-                    );
-
-                    let pipe = BindingPipe {
-                        span,
-                        source_span,
-                        name_span,
-                        exp: result,
-                        name,
-                        args,
-                        pipe_type: BindingPipeType::ReferencedByName,
-                    };
-                    result = AngularExpression::BindingPipe(Box::new_in(pipe, &self.allocator));
-                } else {
-                    self.error("expected identifier or keyword");
-                    break;
-                }
-            } else {
-                self.error("expected identifier or keyword");
-                break;
+            // Each `:` takes an argument, as in Angular's `parsePipe`: a `:`
+            // followed by `;`, `,`, `as` or the end is an error.
+            let mut args = Vec::new_in(&self.allocator);
+            while self.optional_character(':') {
+                args.push(self.parse_template_binding_pipe_arg());
             }
+
+            let end = full_span_end.unwrap_or_else(|| self.current_end_index());
+            let span = ParseSpan::new(start, end);
+            let source_span = span.to_absolute(self.absolute_offset);
+            let name_span = AbsoluteSourceSpan::new(
+                self.absolute_offset + name_start,
+                self.absolute_offset + name_end,
+            );
+
+            let pipe = BindingPipe {
+                span,
+                source_span,
+                name_span,
+                exp: result,
+                name,
+                args,
+                pipe_type: BindingPipeType::ReferencedByName,
+            };
+            result = AngularExpression::BindingPipe(Box::new_in(pipe, &self.allocator));
         }
 
         result
@@ -3014,6 +3011,46 @@ impl<'a> Parser<'a> {
         AngularExpression::SpreadElement(Box::new_in(spread, &self.allocator))
     }
 
+    /// Parses the name after a pipe `|`. A missing name reports an error and gives
+    /// `''`, with `full_span_end` set to where the pipe's span ends.
+    /// Returns `(name, name_start, name_end, full_span_end)`.
+    fn parse_pipe_name(&mut self) -> (Ident<'a>, u32, u32, Option<u32>) {
+        let name_start = self.peek().map(|t| t.index).unwrap_or(self.source.len() as u32);
+        if let Some(token) = self.peek().cloned() {
+            if token.is_identifier() || token.is_keyword() {
+                let name = token.str_value.clone();
+                let name_end = token.end;
+                self.advance();
+                (name, name_start, name_end, None)
+            } else {
+                // No valid identifier was found, so we'll assume an empty pipe name ('')
+                // Report error but continue parsing
+                if token.is_operator("|") {
+                    self.error(&format!(
+                        "Unexpected token {}, expected identifier or keyword",
+                        token.str_value
+                    ));
+                } else {
+                    self.error("expected identifier or keyword");
+                }
+                // The fullSpanEnd tracks whitespace after the pipe character
+                let full_span_end =
+                    self.peek().map(|t| t.index).unwrap_or(self.source.len() as u32);
+                (
+                    Ident::from_in("", &self.allocator),
+                    name_start,
+                    full_span_end,
+                    Some(full_span_end),
+                )
+            }
+        } else {
+            // End of input - create empty pipe name
+            self.error("Unexpected end of input, expected identifier or keyword");
+            let end_pos = self.source.len() as u32;
+            (Ident::from_in("", &self.allocator), name_start, end_pos, Some(end_pos))
+        }
+    }
+
     /// Parses a pipe expression.
     fn parse_pipe(&mut self) -> AngularExpression<'a> {
         let start = self.peek().map(|t| t.index).unwrap_or(0);
@@ -3042,35 +3079,7 @@ impl<'a> Parser<'a> {
         }
 
         loop {
-            let name_start = self.peek().map(|t| t.index).unwrap_or(self.source.len() as u32);
-            let (name, name_end, full_span_end) = if let Some(token) = self.peek().cloned() {
-                if token.is_identifier() || token.is_keyword() {
-                    let name = token.str_value.clone();
-                    let name_end = token.end;
-                    self.advance();
-                    (name, name_end, None)
-                } else {
-                    // No valid identifier was found, so we'll assume an empty pipe name ('')
-                    // Report error but continue parsing
-                    if token.is_operator("|") {
-                        self.error(&format!(
-                            "Unexpected token {}, expected identifier or keyword",
-                            token.str_value
-                        ));
-                    } else {
-                        self.error("expected identifier or keyword");
-                    }
-                    // The fullSpanEnd tracks whitespace after the pipe character
-                    let full_span_end =
-                        self.peek().map(|t| t.index).unwrap_or(self.source.len() as u32);
-                    (Ident::from_in("", &self.allocator), full_span_end, Some(full_span_end))
-                }
-            } else {
-                // End of input - create empty pipe name
-                self.error("Unexpected end of input, expected identifier or keyword");
-                let end_pos = self.source.len() as u32;
-                (Ident::from_in("", &self.allocator), end_pos, Some(end_pos))
-            };
+            let (name, name_start, name_end, full_span_end) = self.parse_pipe_name();
 
             // Parse pipe arguments
             let mut args = Vec::new_in(&self.allocator);
