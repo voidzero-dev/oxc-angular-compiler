@@ -313,7 +313,8 @@ type Expected = (&'static str, &'static str, &'static str);
 ///
 /// Before, expression errors had no position, `a +` was reported twice (and four
 /// times in `*ngIf`, `[(ngModel)]`), and the control flow block expressions (`@if`,
-/// `@for`, `@switch`, `@case`, `@error (when ...)`) were not reported at all.
+/// `@for`, `@switch`, `@case`, `@default never(...)`, `@error (when ...)`) were not
+/// reported at all.
 const EXPRESSION_ERRORS: &[(&str, &[Expected])] = &[
     // Interpolation in text: at the `{{ }}`, also after whitespace is collapsed.
     (
@@ -371,6 +372,40 @@ const EXPRESSION_ERRORS: &[(&str, &[Expected])] = &[
         "<button\n  (click)=\"a +\"></button>",
         &[("Unexpected end of expression: a + at the end of the expression [a +]", "6:12", "2:12")],
     ),
+    // A value that starts with spaces, tabs or line breaks: after them, at the
+    // expression, as Angular's lexer starts the value there.
+    (
+        "<p [x]=\"\n  a +\"></p>",
+        &[(
+            "Unexpected end of expression: \n  a + at the end of the expression [\n  a +]",
+            "6:3",
+            "2:3",
+        )],
+    ),
+    (
+        "<button (click)=\"  a +\"></button>",
+        &[(
+            "Unexpected end of expression:   a + at the end of the expression [  a +]",
+            "5:33",
+            "1:20",
+        )],
+    ),
+    (
+        "<p>\n  {{ }}</p>",
+        &[(
+            "Blank expressions are not allowed in interpolated strings at column 1 in [ {{ }}]",
+            "6:3",
+            "2:3",
+        )],
+    ),
+    (
+        "<p>  x  {{ }}</p>",
+        &[(
+            "Blank expressions are not allowed in interpolated strings at column 3 in [ x {{ }}]",
+            "5:19",
+            "1:6",
+        )],
+    ),
     // A two-way binding is parsed as a property and as an event: Angular reports both.
     (
         "<input [(ngModel)]=\"a +\">",
@@ -425,6 +460,10 @@ const EXPRESSION_ERRORS: &[(&str, &[Expected])] = &[
     (
         "@switch (a) { @case (1 +) { x } }",
         &[("Unexpected end of expression: 1 + at the end of the expression [1 +]", "5:35", "1:22")],
+    ),
+    (
+        "@switch (a) { @case (1) {x} @default never(a +); }",
+        &[("Unexpected end of expression: a + at the end of the expression [a +]", "5:57", "1:44")],
     ),
     (
         "@defer (when a +) { x }",

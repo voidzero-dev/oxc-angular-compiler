@@ -2900,11 +2900,10 @@ impl<'a> HtmlToR3Transform<'a> {
                     None
                 } else {
                     let expr_str = child_block.parameters[0].expression.as_str();
-                    Some(
-                        self.binding_parser
-                            .parse_binding(expr_str, child_block.parameters[0].span)
-                            .ast,
-                    )
+                    let parsed =
+                        self.binding_parser.parse_binding(expr_str, child_block.parameters[0].span);
+                    self.report_expression_errors(parsed.errors, child_block.parameters[0].span);
+                    Some(parsed.ast)
                 };
                 if exhaustive_check.is_some() {
                     self.report_error(
@@ -5408,11 +5407,20 @@ impl<'a> HtmlToR3Transform<'a> {
     /// Reports the expression parser's errors where Angular's binding parser does: at
     /// `span` (the binding's value, the `@let` value, ...), or at the `{{ }}` the parser
     /// put an interpolation's error at (a nonempty range with no file).
+    ///
+    /// Angular's lexer starts a value's span after its leading spaces, tabs and line
+    /// breaks (`LEADING_TRIVIA_CHARS`), so `[x]="\n  a +"` is reported at `a`; `span`
+    /// is moved past them the same way.
     fn report_expression_errors(
         &mut self,
         errors: std::vec::Vec<crate::util::ParseError>,
         span: Span,
     ) {
+        let bytes = self.source_text.as_bytes();
+        let start = (span.start..span.end)
+            .find(|&i| !matches!(bytes.get(i as usize), Some(b' ' | b'\n' | b'\r' | b'\t')))
+            .unwrap_or(span.end);
+        let span = Span::new(start, span.end);
         for error in errors {
             if !error.span.start.file.content.is_empty() {
                 self.errors.push(error);
