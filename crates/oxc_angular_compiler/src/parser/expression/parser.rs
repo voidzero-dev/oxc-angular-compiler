@@ -21,13 +21,22 @@ use crate::ast::expression::{
 use crate::util::ParseError;
 
 use super::lexer::{Lexer, Token};
-use super::{TemplateBindingParseResult, strip_comments};
+use super::{TemplateBindingParseResult, is_comment_only, strip_comments};
 
 /// Angular's error for an interpolation with a blank expression (`{{ }}`), raised by
 /// `splitInterpolation`; `column` is the offset of the `{{` in `input`.
 pub fn blank_interpolation_error(column: usize, input: &str) -> String {
     format!(
         "Blank expressions are not allowed in interpolated strings at column {column} in [{input}]"
+    )
+}
+
+/// Angular's error for an interpolation whose expression is only a comment
+/// (`{{ // c }}`), raised by `parseInterpolation`; `column` is the offset of the `{{`
+/// in `input`.
+pub fn comment_only_interpolation_error(column: usize, input: &str) -> String {
+    format!(
+        "Interpolation expression cannot only contain a comment at column {column} in [{input}]"
     )
 }
 
@@ -117,6 +126,12 @@ pub struct Parser<'a> {
     /// text: Angular's `offset`, which its "Expected identifier for property access"
     /// location adds to a span end. 0 elsewhere.
     interpolation_offset: usize,
+    /// The input that error messages print, when it is not `source`: Angular's
+    /// interpolation parsed without tokens prints the whole text, not the expression.
+    error_input: Option<&'a str>,
+    /// For `parse_interpolation`: parse as Angular does without interpolation tokens,
+    /// so the expressions' errors print the whole input.
+    without_tokens: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -149,6 +164,8 @@ impl<'a> Parser<'a> {
             action_mode: false,
             interpolation_spans: std::vec::Vec::new(),
             interpolation_offset: 0,
+            error_input: None,
+            without_tokens: false,
         }
     }
 
@@ -179,6 +196,8 @@ impl<'a> Parser<'a> {
             action_mode: false,
             interpolation_spans: std::vec::Vec::new(),
             interpolation_offset: 0,
+            error_input: None,
+            without_tokens: false,
         }
     }
 
@@ -189,6 +208,20 @@ impl<'a> Parser<'a> {
     pub fn with_interpolation_spans(mut self, spans: std::vec::Vec<oxc_span::Span>) -> Self {
         self.interpolation_spans = spans;
         self
+    }
+
+    /// Makes `parse_interpolation` work as Angular's `parseInterpolation` with no
+    /// interpolation tokens (ICU placeholders): the expressions' errors print the whole
+    /// input, with columns still counted in the expression.
+    #[must_use]
+    pub fn without_tokens(mut self) -> Self {
+        self.without_tokens = true;
+        self
+    }
+
+    /// The input error messages print.
+    fn error_input(&self) -> &'a str {
+        self.error_input.unwrap_or(self.source)
     }
 
     /// Checks for interpolation syntax (`{{` and `}}`) in the input.
@@ -871,6 +904,9 @@ impl<'a> Parser<'a> {
         let mut expressions = Vec::new_in(&self.allocator);
 
         let mut current_pos = 0;
+        // Angular's `splitInterpolation` finds the blank `{{ }}`s before any expression
+        // is parsed, so their errors come first.
+        let mut blank_errors = std::vec::Vec::new();
 
         while current_pos < self.source.len() {
             // Find next start delimiter
@@ -890,9 +926,21 @@ impl<'a> Parser<'a> {
                     // Angular's `splitInterpolation` reports `{{ }}` and still parses it
                     // (to an empty expression).
                     if expr_text.trim().is_empty() {
-                        self.errors.push(ParseError::new(
+                        blank_errors.push(ParseError::new(
                             Default::default(),
-                            blank_interpolation_error(abs_start, self.source),
+                            blank_interpolation_error(self.utf16_index(abs_start), self.source),
+                        ));
+                    }
+                    // Angular reports an expression that is only a comment at the whole
+                    // input. It skips the expression; ours still parses it (to an empty
+                    // expression), so the later expressions keep their spans.
+                    if is_comment_only(expr_text) {
+                        self.errors.push(ParseError::new(
+                            crate::util::ParseSourceSpan::default(),
+                            comment_only_interpolation_error(
+                                self.utf16_index(abs_start),
+                                self.source,
+                            ),
                         ));
                     }
 
@@ -903,6 +951,9 @@ impl<'a> Parser<'a> {
                         self.absolute_offset + expr_start as u32,
                     );
                     expr_parser.interpolation_offset = self.utf16_index(expr_start);
+                    if self.without_tokens {
+                        expr_parser.error_input = Some(self.source);
+                    }
                     let result = expr_parser.parse_simple_binding();
                     // With the interpolation's span known, its errors are placed
                     // there: only the offsets, as the error has no file to point into.
@@ -944,6 +995,9 @@ impl<'a> Parser<'a> {
         if expressions.is_empty() {
             return None;
         }
+
+        blank_errors.append(&mut self.errors);
+        self.errors = blank_errors;
 
         let span = ParseSpan::new(0, self.source.len() as u32);
         let source_span = span.to_absolute(self.absolute_offset);
@@ -1085,7 +1139,7 @@ impl<'a> Parser<'a> {
     /// skipping. Angular's message: `{message} {location} [{input}]`.
     fn push_error_at_token(&mut self, message: &str, token_index: usize) {
         let location = self.location_text(token_index);
-        let error_msg = format!("{message} {location} [{}]", self.source);
+        let error_msg = format!("{message} {location} [{}]", self.error_input());
         self.errors.push(ParseError::new(Default::default(), error_msg));
     }
 
@@ -2461,7 +2515,7 @@ impl<'a> Parser<'a> {
             let token = Self::token_text(token);
             self.error(&format!("Unexpected token {token}"));
         } else if !self.tokens.is_empty() {
-            self.error(&format!("Unexpected end of expression: {}", self.source));
+            self.error(&format!("Unexpected end of expression: {}", self.error_input()));
         }
 
         // Empty expression - use make_span to handle the case where start > current_end_index

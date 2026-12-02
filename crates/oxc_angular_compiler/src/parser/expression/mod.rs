@@ -84,6 +84,19 @@ pub fn strip_comments(input: &str) -> StripCommentsResult<'_> {
     }
 }
 
+/// Whether an interpolation's expression is only a comment (`{{ // c }}`).
+///
+/// As Angular's `parseInterpolation` checks it: there is a comment, and what is before
+/// it is blank by JavaScript's `trim` and gives the lexer no token.
+pub fn is_comment_only(expression: &str) -> bool {
+    let stripped = strip_comments(expression);
+    stripped.has_comments
+        && stripped
+            .stripped
+            .chars()
+            .all(|c| matches!(c, '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}'))
+}
+
 /// A piece of text with start and end positions.
 #[derive(Debug, Clone)]
 pub struct InterpolationPiece {
@@ -184,6 +197,19 @@ impl<'a> BindingParser<'a> {
         let parser = Parser::for_interpolation(self.allocator, value, span.start)
             .with_interpolation_spans(interpolation_spans);
         parser.parse_interpolation(start_delimiter, end_delimiter)
+    }
+
+    /// Parses an interpolation with default delimiters as Angular does with no
+    /// interpolation tokens (an ICU placeholder's text): every error is left at the
+    /// whole text, and the expressions' errors print the whole text as their input.
+    pub fn parse_interpolation_without_tokens(
+        &self,
+        value: &'a str,
+        span: Span,
+    ) -> Option<ParseResult<'a>> {
+        Parser::for_interpolation(self.allocator, value, span.start)
+            .without_tokens()
+            .parse_interpolation("{{", "}}")
     }
 
     /// Parses an interpolation with default delimiters (`{{` and `}}`).

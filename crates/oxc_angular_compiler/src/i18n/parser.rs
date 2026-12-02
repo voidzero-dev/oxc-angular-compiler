@@ -601,18 +601,7 @@ impl I18nMessageFactory {
         let tag_name: &str = &full_name;
         let is_void = is_void_element(tag_name);
 
-        // Convert element attributes to an IndexMap for placeholder registry (ordered for consistent serialization)
-        let mut attrs: IndexMap<String, String> = element
-            .attrs
-            .iter()
-            .map(|attr| (attr.name.to_string(), attr.value.to_string()))
-            .collect();
-        // Include selectorless directive attrs in the signature (Angular behavior).
-        for directive in &element.directives {
-            for attr in &directive.attrs {
-                attrs.insert(attr.name.to_string(), attr.value.to_string());
-            }
-        }
+        let attrs = tag_placeholder_attrs(element);
 
         // Visit children first: Angular names nested tags before their parent.
         let parent = context.parent_element.replace(full_name.to_string());
@@ -852,6 +841,34 @@ pub fn create_i18n_message_factory(
 /// An element's full name with its namespace prefix: explicit (`:xhtml:div`), implicit for the
 /// tag (`:svg:svg`) or inherited from its parent (`:svg:circle`), as Angular's HTML parser
 /// computes it in `_getElementFullName`.
+/// The attributes an element's start tag placeholder is named by.
+fn tag_placeholder_attrs(element: &HtmlElement<'_>) -> IndexMap<String, String> {
+    // Convert element attributes to an IndexMap for placeholder registry (ordered for consistent serialization)
+    let mut attrs: IndexMap<String, String> =
+        element.attrs.iter().map(|attr| (attr.name.to_string(), attr.value.to_string())).collect();
+    // Include selectorless directive attrs in the signature (Angular behavior).
+    for directive in &element.directives {
+        for attr in &directive.attrs {
+            attrs.insert(attr.name.to_string(), attr.value.to_string());
+        }
+    }
+    attrs
+}
+
+/// The signature Angular's `PlaceholderRegistry` names an element's start tag
+/// placeholder by (`_hashTag`), for the element with full name `full_name`: two start
+/// tags with the same signature share one placeholder.
+pub(crate) fn start_tag_placeholder_signature(
+    element: &HtmlElement<'_>,
+    full_name: &str,
+) -> String {
+    PlaceholderRegistry::hash_tag(
+        full_name,
+        &tag_placeholder_attrs(element),
+        is_void_element(full_name),
+    )
+}
+
 pub(crate) fn element_full_name<'a>(name: &'a str, parent: Option<&str>) -> Cow<'a, str> {
     use crate::parser::html::{get_html_tag_definition, get_ns_prefix, split_ns_name};
     if name.starts_with(':') {

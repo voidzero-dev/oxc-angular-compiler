@@ -2844,3 +2844,130 @@ mod angular_error_text {
         );
     }
 }
+
+// ============================================================================
+// Interpolation checks: a comment-only expression, blank order, no-token mode
+// ============================================================================
+
+mod interpolation_comment_and_no_tokens {
+    use oxc_allocator::Allocator;
+    use oxc_angular_compiler::ast::expression::AngularExpression;
+    use oxc_angular_compiler::parser::expression::{BindingParser, Parser, is_comment_only};
+    use oxc_span::Span;
+
+    fn errors_and_count(text: &str) -> (Vec<String>, usize) {
+        let allocator = Allocator::default();
+        let result = Parser::for_interpolation(&allocator, text, 0)
+            .parse_interpolation("{{", "}}")
+            .expect("an interpolation");
+        let count = match &result.ast {
+            AngularExpression::Interpolation(interpolation) => interpolation.expressions.len(),
+            _ => 0,
+        };
+        (result.errors.into_iter().map(|e| e.msg).collect(), count)
+    }
+
+    /// Angular: `Interpolation expression cannot only contain a comment`, then the
+    /// next expression's error. The comment-only expression stays (empty) in the AST so
+    /// that later expressions keep their `{{ }}` spans.
+    #[test]
+    fn a_comment_only_expression_is_reported_and_kept() {
+        let (errors, count) = errors_and_count("{{ // c }}{{a +}}");
+        assert_eq!(
+            errors,
+            [
+                "Interpolation expression cannot only contain a comment at column 0 in [{{ // c }}{{a +}}]",
+                "Unexpected end of expression: a + at the end of the expression [a +]",
+            ]
+        );
+        assert_eq!(count, 2);
+    }
+
+    /// Columns count UTF-16 units, as in JavaScript.
+    #[test]
+    fn columns_count_utf16_units() {
+        let (errors, _) = errors_and_count("é {{ // c }}");
+        assert_eq!(
+            errors,
+            [
+                "Interpolation expression cannot only contain a comment at column 2 in [é {{ // c }}]"
+            ]
+        );
+        let (errors, _) = errors_and_count("😀 {{ }}");
+        assert_eq!(
+            errors,
+            ["Blank expressions are not allowed in interpolated strings at column 3 in [😀 {{ }}]"]
+        );
+    }
+
+    /// Angular's `splitInterpolation` finds every blank `{{ }}` before an expression is
+    /// parsed.
+    #[test]
+    fn blank_errors_come_first() {
+        let (errors, _) = errors_and_count("{{a +}}{{ }}");
+        assert_eq!(
+            errors,
+            [
+                "Blank expressions are not allowed in interpolated strings at column 7 in [{{a +}}{{ }}]",
+                "Unexpected end of expression: a + at the end of the expression [a +]",
+            ]
+        );
+        let (errors, _) = errors_and_count("{{ // c }}{{ }}");
+        assert_eq!(
+            errors,
+            [
+                "Blank expressions are not allowed in interpolated strings at column 10 in [{{ // c }}{{ }}]",
+                "Interpolation expression cannot only contain a comment at column 0 in [{{ // c }}{{ }}]",
+            ]
+        );
+    }
+
+    /// A trailing comment after an expression, or a `/* */`, is not comment-only.
+    #[test]
+    fn only_a_lone_line_comment_counts() {
+        assert!(is_comment_only(" // c "));
+        assert!(is_comment_only(" \u{a0}\u{b}// c"));
+        assert!(!is_comment_only(" a // c "));
+        assert!(!is_comment_only(" /* c */ "));
+        assert!(!is_comment_only("   "));
+        // JavaScript's `trim` keeps U+0001; the lexer does not skip U+2003.
+        assert!(!is_comment_only(" \u{1}// c"));
+        assert!(!is_comment_only(" \u{2003}// c"));
+    }
+
+    /// With no interpolation tokens (an ICU placeholder), Angular's messages print the
+    /// whole text; the column is still counted in the expression.
+    #[test]
+    fn without_tokens_messages_print_the_whole_text() {
+        let allocator = Allocator::default();
+        let parser = BindingParser::new(&allocator);
+        let errors = |text: &'static str| -> Vec<String> {
+            parser
+                .parse_interpolation_without_tokens(text, Span::new(0, 0))
+                .expect("an interpolation")
+                .errors
+                .into_iter()
+                .map(|e| e.msg)
+                .collect()
+        };
+        assert_eq!(
+            errors("<b title=\"x {{a b}}\">"),
+            ["Unexpected token 'b' at column 3 in [<b title=\"x {{a b}}\">]"]
+        );
+        assert_eq!(
+            errors("{{ a + }}"),
+            ["Unexpected end of expression: {{ a + }} at the end of the expression [{{ a + }}]"]
+        );
+        assert_eq!(
+            errors("{{a; b}}"),
+            ["Binding expression cannot contain chained expression at column 4 in [{{a; b}}]"]
+        );
+        // The comment check prints the whole text in both modes.
+        assert_eq!(
+            errors("<b title=\"{{ // c }}\">"),
+            [
+                "Interpolation expression cannot only contain a comment at column 10 in [<b title=\"{{ // c }}\">]"
+            ]
+        );
+    }
+}

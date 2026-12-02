@@ -77,7 +77,7 @@ impl PlaceholderRegistry {
         attrs: &IndexMap<String, String>,
         is_void: bool,
     ) -> String {
-        let signature = self.hash_tag(tag, attrs, is_void);
+        let signature = Self::hash_tag(tag, attrs, is_void);
         if let Some(name) = self.signature_to_name.get(&signature) {
             return name.clone();
         }
@@ -156,7 +156,8 @@ impl PlaceholderRegistry {
     }
 
     /// Generate a hash for a tag - does not take attribute order into account.
-    fn hash_tag(&self, tag: &str, attrs: &IndexMap<String, String>, is_void: bool) -> String {
+    /// Angular's `_hashTag`: the signature start tags are named by.
+    pub(crate) fn hash_tag(tag: &str, attrs: &IndexMap<String, String>, is_void: bool) -> String {
         let start = format!("<{}", tag);
 
         let mut attr_keys: Vec<_> = attrs.keys().collect();
@@ -172,7 +173,7 @@ impl PlaceholderRegistry {
     }
 
     fn hash_closing_tag(&self, tag: &str) -> String {
-        self.hash_tag(&format!("/{}", tag), &IndexMap::default(), false)
+        Self::hash_tag(&format!("/{}", tag), &IndexMap::default(), false)
     }
 
     fn hash_block(&self, name: &str, parameters: &[String]) -> String {
