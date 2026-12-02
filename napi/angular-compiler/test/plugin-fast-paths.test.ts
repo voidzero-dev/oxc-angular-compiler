@@ -17,7 +17,9 @@
  * - With Vite's `server.hmr: false` (set by Vitest), `transform` emits no HMR
  *   initializer, and `watchChange` (not `handleHotUpdate`) drops the cached
  *   external template and stylesheet of an edited file; in a Vitest
- *   `test.projects` entry, Vitest's root watcher does.
+ *   `test.projects` entry, Vitest's root watcher does. Styles and their Sass
+ *   partials join the module graph, so Vitest re-runs the tests that use
+ *   them; in a `test.projects` entry the root watcher also watches resources.
  */
 import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
@@ -139,6 +141,9 @@ async function transform(plugin: Plugin, source: string, path: string) {
   }
   const errors: string[] = []
   const warnings: string[] = []
+  // Files handed to `addWatchFile`, which become module-graph imports of the
+  // component (normalized).
+  const watched: string[] = []
   const result = (await plugin.transform.handler.call(
     {
       error(message: string) {
@@ -147,13 +152,15 @@ async function transform(plugin: Plugin, source: string, path: string) {
       warn(message: string) {
         warnings.push(message)
       },
-      addWatchFile() {},
+      addWatchFile(file: string) {
+        watched.push(normalizePath(file))
+      },
     } as any,
     source,
     // Vite hands the plugin forward-slash module ids, also on Windows.
     normalizePath(path),
   )) as { code: string } | undefined
-  return { code: result?.code ?? '', errors, warnings }
+  return { code: result?.code ?? '', errors, warnings, watched }
 }
 
 function hotUpdate(plugin: Plugin, file: string, server: any) {
@@ -310,6 +317,75 @@ describe('watcher events with server.hmr false (Vitest watch)', () => {
 
     expect(code).toContain('template v2')
     expect(code).not.toContain('template v1')
+  })
+
+  // A component with an external template, and a stylesheet built on a Sass
+  // partial, all in `dir`.
+  function writeStyledComponent(dir: string, name: string) {
+    mkdirSync(dir, { recursive: true })
+    const paths = {
+      component: join(dir, `${name}.component.ts`),
+      template: join(dir, `${name}.component.html`),
+      style: join(dir, `${name}.component.scss`),
+      partial: join(dir, `_${name}-colors.scss`),
+    }
+    const source = `
+      import { Component } from '@angular/core';
+      @Component({
+        selector: 'app-${name}',
+        templateUrl: './${name}.component.html',
+        styleUrl: './${name}.component.scss',
+      })
+      export class StyledComponent {}
+    `
+    writeFileSync(paths.template, '<h1>Hello</h1>')
+    writeFileSync(paths.partial, '$c: red;')
+    writeFileSync(paths.style, `@use '${name}-colors' as p; h1 { color: p.$c; }`)
+    writeFileSync(paths.component, source)
+    return { paths, source }
+  }
+
+  it.each([
+    ['on', 'keeps', undefined],
+    ['false (Vitest)', 'puts', false],
+  ] as const)(
+    'with server.hmr %s, %s styles and partials in the module graph',
+    async (_, verdict, serverHmr) => {
+      const stylesInGraph = verdict === 'puts'
+      // Vitest finds the tests to re-run, and Vite the cached transforms to
+      // drop, through the module graph. With HMR on, the edge would make
+      // Vite re-execute the component on a style edit.
+      const { paths, source } = writeStyledComponent(appDir, `graph-hmr-${stylesInGraph}`)
+      const plugin = getAngularPlugin()
+      await setupPlugin(plugin, 'serve', serverHmr)
+      const { watched } = await transform(plugin, source, paths.component)
+
+      const styles = [paths.style, paths.partial].map((p) => normalizePath(p))
+      expect(watched).toContain(normalizePath(paths.template))
+      for (const style of styles) {
+        if (stylesInGraph) expect(watched).toContain(style)
+        else expect(watched).not.toContain(style)
+      }
+    },
+  )
+
+  it('watches resources outside the root with the root watcher in a `test.projects` entry', async () => {
+    // The project's own watcher does nothing there, and the root watcher
+    // only watches Vitest's root: without this, edits to a shared template
+    // or stylesheet send no event at all.
+    const { paths, source } = writeStyledComponent(join(tempDir, 'shared'), 'shared')
+    const plugin = getAngularPlugin()
+    await setupPlugin(plugin, 'serve', false)
+    const rootWatcher = Object.assign(new EventEmitter(), { add: vi.fn() })
+    await callPluginHook((plugin as any).configureVitest, {
+      vitest: { vite: { watcher: rootWatcher } },
+    })
+    await transform(plugin, source, paths.component)
+
+    const added = rootWatcher.add.mock.calls.map(([file]) => normalizePath(file))
+    for (const file of [paths.template, paths.style, paths.partial]) {
+      expect(added).toContain(normalizePath(file))
+    }
   })
 })
 
