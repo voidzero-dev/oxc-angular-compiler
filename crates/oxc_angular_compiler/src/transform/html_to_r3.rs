@@ -215,6 +215,29 @@ fn interpolation_error_span(tokens: &[InterpolatedToken<'_>], index: usize, span
     tokens.get(2 * index + 1).map_or(span, |token| token.span)
 }
 
+/// Angular's `getIndexMapForOriginalTemplate(tokens).get(index) ?? index`: maps a
+/// UTF-16 index in the decoded text to the index in the template text, when it is
+/// where a token ends (an entity counts its decoded length in one, its encoded length
+/// in the other). Angular adds 2 to it to get an interpolation's `offset`.
+fn template_index_of(tokens: &[InterpolatedToken<'_>], index: usize) -> usize {
+    let utf16 = |part: Option<&Ident<'_>>| part.map_or(0, |p| p.as_str().encode_utf16().count());
+    let (mut input, mut template, mut found) = (0, 0, None);
+    for token in tokens {
+        if token.token_type == InterpolatedTokenType::EncodedEntity {
+            input += utf16(token.parts.first());
+            template += utf16(token.parts.get(1));
+        } else {
+            let len: usize = token.parts.iter().map(|p| utf16(Some(p))).sum();
+            input += len;
+            template += len;
+        }
+        if input == index {
+            found = Some(template);
+        }
+    }
+    found.unwrap_or(index)
+}
+
 /// Tags that cannot be used as selectorless component tags.
 /// These are special HTML or Angular elements that have reserved semantics.
 const UNSUPPORTED_SELECTORLESS_TAGS: &[&str] =
@@ -376,6 +399,10 @@ struct IcuPlaceholderErrors {
     /// The placeholder's signature (`None` for a `VAR_*`, which is always new), where its
     /// errors are reported, and the errors.
     entries: std::vec::Vec<(Option<String>, Span, std::vec::Vec<ParseError>)>,
+    /// The custom interpolation names (`//i18n(ph="1")`, upper case) seen so far, and for
+    /// each entry whose placeholder name is an array index, the entry and the index.
+    names: FxHashSet<String>,
+    array_indexes: std::vec::Vec<(usize, u32)>,
 }
 
 impl IcuPlaceholderErrors {
@@ -389,6 +416,56 @@ impl IcuPlaceholderErrors {
             self.entries.push((key, span, errors));
         }
     }
+
+    /// `set` for an interpolation named `name` (upper case). Angular names the first
+    /// placeholder of a name `name`, the later ones `name_1`, ...; a name such as `1`
+    /// is an array index, which JavaScript lists before the other object keys.
+    fn set_interpolation(
+        &mut self,
+        key: String,
+        name: &str,
+        span: Span,
+        errors: std::vec::Vec<ParseError>,
+    ) {
+        let is_new = !self.entries.iter().any(|e| e.0.as_ref() == Some(&key));
+        if is_new
+            && self.names.insert(name.to_string())
+            && let Some(index) = js_array_index(name)
+        {
+            self.array_indexes.push((self.entries.len(), index));
+        }
+        self.set(Some(key), span, errors);
+    }
+
+    /// The entries in JavaScript object key order: array indexes first, in numeric
+    /// order, then the other keys in the order they were added.
+    fn into_ordered(self) -> std::vec::Vec<(Span, std::vec::Vec<ParseError>)> {
+        let mut rank: std::vec::Vec<Option<u32>> = vec![None; self.entries.len()];
+        for (entry, index) in self.array_indexes {
+            rank[entry] = Some(index);
+        }
+        let mut entries: std::vec::Vec<_> = self
+            .entries
+            .into_iter()
+            .zip(rank)
+            .map(|((_, span, errors), rank)| (rank, span, errors))
+            .collect();
+        // A stable sort: `None` keys keep their order after the indexes.
+        entries.sort_by_key(|(rank, _, _)| rank.map_or((1, 0), |index| (0, index)));
+        entries.into_iter().map(|(_, span, errors)| (span, errors)).collect()
+    }
+}
+
+/// Whether a JavaScript object key is an array index (`0`, `1`, ... no leading zero,
+/// below 2^32 - 1), which object key order lists first.
+fn js_array_index(key: &str) -> Option<u32> {
+    if key.is_empty() || (key.len() > 1 && key.starts_with('0')) {
+        return None;
+    }
+    if !key.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    key.parse::<u32>().ok().filter(|&index| index != u32::MAX)
 }
 
 /// Placeholder names taken from the message of the ICU being visited.
@@ -1813,7 +1890,9 @@ impl<'a> HtmlToR3Transform<'a> {
 
         // Parse the switch value as a binding expression
         let value_str = self.allocator.alloc_str(switch_value_str);
-        let parse_result = self.binding_parser.parse_binding(value_str, switch_value_span);
+        // Angular's `parseInterpolationExpression`: `{{ }}` in it is not reported.
+        let parse_result =
+            self.binding_parser.parse_interpolation_expression(value_str, switch_value_span);
 
         // Parse placeholders from expansion cases FIRST (before adding the outer VAR).
         // This matches Angular's visitExpansion behavior where nested ICUs are visited first,
@@ -1871,7 +1950,7 @@ impl<'a> HtmlToR3Transform<'a> {
         // (an element's children before its start tag, a nested ICU's cases before its
         // `VAR_*`), the ICU's `VAR_*` last. Inside ngNonBindable Angular drops the ICU.
         if self.non_bindable_depth == 0 {
-            for (_, span, errors) in icu_errors.entries {
+            for (span, errors) in icu_errors.into_ordered() {
                 self.report_expression_errors(errors, span);
             }
         }
@@ -1919,8 +1998,9 @@ impl<'a> HtmlToR3Transform<'a> {
                     let switch_value_str = nested_expansion.switch_value.as_str();
                     let switch_value_span = nested_expansion.switch_value_span;
                     let value_str = self.allocator.alloc_str(switch_value_str);
-                    let parse_result =
-                        self.binding_parser.parse_binding(value_str, switch_value_span);
+                    let parse_result = self
+                        .binding_parser
+                        .parse_interpolation_expression(value_str, switch_value_span);
 
                     // Name the nested ICU's VAR_* placeholder as the ICU's message does
                     // (Angular numbers nested ICUs before their parent).
@@ -2011,10 +2091,8 @@ impl<'a> HtmlToR3Transform<'a> {
             let expression = token.parts.get(1).map_or("", |part| part.as_str());
             // Angular's `getPlaceholderName(name, expression)` signature.
             let name = extract_placeholder_name(expression);
-            let key = format!(
-                "PH: {}={expression}",
-                name.as_deref().unwrap_or("INTERPOLATION").to_uppercase()
-            );
+            let name = name.as_deref().unwrap_or("INTERPOLATION").to_uppercase();
+            let key = format!("PH: {name}={expression}");
             let raw: String = token.parts.iter().map(Ident::as_str).collect();
             let raw = self.allocator.alloc_str(&raw);
             let errors = self
@@ -2022,7 +2100,7 @@ impl<'a> HtmlToR3Transform<'a> {
                 .parse_interpolation_without_tokens(raw, token.span)
                 .map(|result| result.errors)
                 .unwrap_or_default();
-            icu_errors.set(Some(key), token.span, errors);
+            icu_errors.set_interpolation(key, &name, token.span, errors);
         }
     }
 
@@ -5320,7 +5398,11 @@ impl<'a> HtmlToR3Transform<'a> {
                             ));
                         }
                         let expr_str = self.allocator.alloc_str(&decoded_expr);
-                        let parse_result = self.binding_parser.parse_binding(expr_str, expr_span);
+                        let offset = template_index_of(&text.tokens, column)
+                            + start_marker.as_str().encode_utf16().count();
+                        let parse_result = self
+                            .binding_parser
+                            .parse_interpolation_part(expr_str, expr_span, offset);
                         let at =
                             interpolation_error_span(&text.tokens, expressions.len(), text.span);
                         errors.push((parse_result.errors, at));
@@ -5442,7 +5524,11 @@ impl<'a> HtmlToR3Transform<'a> {
                             ));
                         }
                         let expr_str = self.allocator.alloc_str(&decoded_expr);
-                        let parse_result = self.binding_parser.parse_binding(expr_str, expr_span);
+                        let offset = template_index_of(tokens, column)
+                            + start_marker.as_str().encode_utf16().count();
+                        let parse_result = self
+                            .binding_parser
+                            .parse_interpolation_part(expr_str, expr_span, offset);
                         let at = interpolation_error_span(tokens, expressions.len(), value_span);
                         errors.push((parse_result.errors, at));
                         expressions.push(parse_result.ast);

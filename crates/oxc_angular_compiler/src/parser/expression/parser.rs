@@ -301,6 +301,22 @@ impl<'a> Parser<'a> {
         ParseResult { ast, errors: self.errors }
     }
 
+    /// Parses an expression as Angular's `parseInterpolationExpression` (an ICU's switch
+    /// value): a chain, with no check for `{{ }}` in it.
+    pub fn parse_interpolation_expression(mut self) -> ParseResult<'a> {
+        let ast = self.parse_chain();
+        ParseResult { ast, errors: self.errors }
+    }
+
+    /// Sets Angular's `offset` of an interpolation's expression (the UTF-16 index just
+    /// past its `{{` in the template text), which the "Expected identifier for property
+    /// access" location adds to a span end.
+    #[must_use]
+    pub fn with_interpolation_offset(mut self, offset: usize) -> Self {
+        self.interpolation_offset = offset;
+        self
+    }
+
     /// Parses an event handler expression (allows assignment).
     ///
     /// In action mode, assignments like `a = b`, `obj.prop = value`, and `arr[i] = value`

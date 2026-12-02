@@ -678,6 +678,250 @@ const CASES: &[(&str, &[(&str, &str)])] = &[
     ),
 ];
 
+/// An ICU's switch value is parsed as Angular's `parseInterpolationExpression`, which does
+/// not report `{{ }}` in it (outer, nested, and in an i18n element).
+const SWITCH_VALUE_CASES: &[(&str, &[(&str, &str)])] = &[
+    ("{a {{b}}, plural, =0 {x}}", &[("Unexpected token '{' at column 3 in [a {{b}}]", "1:2")]),
+    (
+        "{c, plural, =0 {{d {{e}}, select, x {y}}}}",
+        &[("Unexpected token '{' at column 3 in [d {{e}}]", "1:18")],
+    ),
+    (
+        "<span i18n>{a {{b}}, plural, =0 {x}}</span>",
+        &[("Unexpected token '{' at column 3 in [a {{b}}]", "1:13")],
+    ),
+    ("{a }}, plural, =0 {x}}", &[("Unexpected token '}' at column 3 in [a }}]", "1:2")]),
+];
+
+/// Angular reports an ICU's placeholders in JavaScript object key order: a custom name
+/// that is an array index (`ph="1"`, not `01`, and only the first `1`; later ones are
+/// `1_1`) comes first, in numeric order.
+const ARRAY_INDEX_NAME_CASES: &[(&str, &[(&str, &str)])] = &[
+    (
+        "{c, plural, =0 {{{b +}}{{a + //i18n(ph=\"1\")}}}}",
+        &[
+            (
+                "Unexpected end of expression: {{a + //i18n(ph=\"1\")}} at the end of the expression [{{a + //i18n(ph=\"1\")}}]",
+                "1:24",
+            ),
+            (
+                "Unexpected end of expression: {{b +}} at the end of the expression [{{b +}}]",
+                "1:17",
+            ),
+        ],
+    ),
+    (
+        "{c, plural, =0 {{{b +}}{{a + //i18n(ph=\"01\")}}}}",
+        &[
+            (
+                "Unexpected end of expression: {{b +}} at the end of the expression [{{b +}}]",
+                "1:17",
+            ),
+            (
+                "Unexpected end of expression: {{a + //i18n(ph=\"01\")}} at the end of the expression [{{a + //i18n(ph=\"01\")}}]",
+                "1:24",
+            ),
+        ],
+    ),
+    (
+        "{c, plural, =0 {{{b +}}{{a + //i18n(ph=\"x\")}}{{d + //i18n(ph=\"2\")}}{{e + //i18n(ph=\"1\")}}}}",
+        &[
+            (
+                "Unexpected end of expression: {{e + //i18n(ph=\"1\")}} at the end of the expression [{{e + //i18n(ph=\"1\")}}]",
+                "1:68",
+            ),
+            (
+                "Unexpected end of expression: {{d + //i18n(ph=\"2\")}} at the end of the expression [{{d + //i18n(ph=\"2\")}}]",
+                "1:46",
+            ),
+            (
+                "Unexpected end of expression: {{b +}} at the end of the expression [{{b +}}]",
+                "1:17",
+            ),
+            (
+                "Unexpected end of expression: {{a + //i18n(ph=\"x\")}} at the end of the expression [{{a + //i18n(ph=\"x\")}}]",
+                "1:24",
+            ),
+        ],
+    ),
+    (
+        "{c, plural, =0 {{{b + //i18n(ph=\"1\")}}{{a + //i18n(ph=\"1\")}}}}",
+        &[
+            (
+                "Unexpected end of expression: {{b + //i18n(ph=\"1\")}} at the end of the expression [{{b + //i18n(ph=\"1\")}}]",
+                "1:17",
+            ),
+            (
+                "Unexpected end of expression: {{a + //i18n(ph=\"1\")}} at the end of the expression [{{a + //i18n(ph=\"1\")}}]",
+                "1:39",
+            ),
+        ],
+    ),
+    (
+        "{c, plural, =0 {{{b +}}{{a + //i18n(ph=\"0\")}}{{b +}}}}",
+        &[
+            (
+                "Unexpected end of expression: {{a + //i18n(ph=\"0\")}} at the end of the expression [{{a + //i18n(ph=\"0\")}}]",
+                "1:24",
+            ),
+            (
+                "Unexpected end of expression: {{b +}} at the end of the expression [{{b +}}]",
+                "1:46",
+            ),
+        ],
+    ),
+    (
+        "{c +, plural, =0 {{{b + //i18n(ph=\"1\")}}}}",
+        &[
+            (
+                "Unexpected end of expression: {{b + //i18n(ph=\"1\")}} at the end of the expression [{{b + //i18n(ph=\"1\")}}]",
+                "1:19",
+            ),
+            ("Unexpected end of expression: c + at the end of the expression [c +]", "1:2"),
+        ],
+    ),
+    (
+        "{c, plural, =0 {<b title=\"{{x +}}\">y</b>{{a + //i18n(ph=\"3\")}}}}",
+        &[
+            (
+                "Unexpected end of expression: {{a + //i18n(ph=\"3\")}} at the end of the expression [{{a + //i18n(ph=\"3\")}}]",
+                "1:41",
+            ),
+            (
+                "Unexpected end of expression: <b title=\"{{x +}}\"> at the end of the expression [<b title=\"{{x +}}\">]",
+                "1:17",
+            ),
+        ],
+    ),
+];
+
+/// After an HTML entity, an interpolation's expression gets Angular's `offset` (the
+/// index just past its `{{` in the template text, entities counted encoded), which the
+/// "Expected identifier for property access" location adds to a span end.
+const ENTITY_OFFSET_CASES: &[(&str, &[(&str, &str)])] = &[
+    (
+        "&amp;{{a.}}",
+        &[
+            (
+                "Unexpected end of input, expected identifier or keyword at the end of the expression [a.]",
+                "1:1",
+            ),
+            ("Expected identifier for property access at the end of the expression [a.]", "1:1"),
+        ],
+    ),
+    (
+        "<b title=\"&amp;{{a.}}\"></b>",
+        &[
+            (
+                "Unexpected end of input, expected identifier or keyword at the end of the expression [a.]",
+                "1:11",
+            ),
+            ("Expected identifier for property access at the end of the expression [a.]", "1:11"),
+        ],
+    ),
+    (
+        "&amp;{{a. + b + c + d + e}}",
+        &[
+            (
+                "Unexpected token +, expected identifier or keyword at column 4 in [a. + b + c + d + e]",
+                "1:1",
+            ),
+            ("Expected identifier for property access at column 16 in [a. + b + c + d + e]", "1:1"),
+        ],
+    ),
+    (
+        "&amp;&amp;&amp;{{a. + b + c + d + e + f + g + h + i}}",
+        &[
+            (
+                "Unexpected token +, expected identifier or keyword at column 4 in [a. + b + c + d + e + f + g + h + i]",
+                "1:1",
+            ),
+            (
+                "Expected identifier for property access at the end of the expression [a. + b + c + d + e + f + g + h + i]",
+                "1:1",
+            ),
+        ],
+    ),
+    (
+        "x &amp; y {{a. + b + c + d + e + f + g + h + i}}",
+        &[
+            (
+                "Unexpected token +, expected identifier or keyword at column 4 in [a. + b + c + d + e + f + g + h + i]",
+                "1:3",
+            ),
+            (
+                "Expected identifier for property access at column 26 in [a. + b + c + d + e + f + g + h + i]",
+                "1:3",
+            ),
+        ],
+    ),
+    (
+        "&amp;{{ x }}{{a. + b + c + d + e + f + g}}",
+        &[
+            (
+                "Unexpected token +, expected identifier or keyword at column 4 in [a. + b + c + d + e + f + g]",
+                "1:6",
+            ),
+            (
+                "Expected identifier for property access at the end of the expression [a. + b + c + d + e + f + g]",
+                "1:6",
+            ),
+        ],
+    ),
+    (
+        "<b title=\"&amp;{{a. + b + c + d + e}}\"></b>",
+        &[
+            (
+                "Unexpected token +, expected identifier or keyword at column 4 in [a. + b + c + d + e]",
+                "1:11",
+            ),
+            (
+                "Expected identifier for property access at column 16 in [a. + b + c + d + e]",
+                "1:11",
+            ),
+        ],
+    ),
+    (
+        "&lt;{{ '&amp;' }}{{a. + b + c + d + e + f + g + h}}",
+        &[
+            (
+                "Unexpected token +, expected identifier or keyword at column 4 in [a. + b + c + d + e + f + g + h]",
+                "1:5",
+            ),
+            (
+                "Expected identifier for property access at column 26 in [a. + b + c + d + e + f + g + h]",
+                "1:5",
+            ),
+        ],
+    ),
+    (
+        "é &amp;{{a. + b + c + d}}",
+        &[
+            (
+                "Unexpected token +, expected identifier or keyword at column 4 in [a. + b + c + d]",
+                "1:3",
+            ),
+            (
+                "Expected identifier for property access at the end of the expression [a. + b + c + d]",
+                "1:3",
+            ),
+        ],
+    ),
+    (
+        "   &amp;{{a. + b + c + d + e + f}}",
+        &[
+            (
+                "Unexpected token +, expected identifier or keyword at column 4 in [a. + b + c + d + e + f]",
+                "1:4",
+            ),
+            (
+                "Expected identifier for property access at column 18 in [a. + b + c + d + e + f]",
+                "1:4",
+            ),
+        ],
+    ),
+];
+
 fn errors(template: &str) -> Vec<(String, String)> {
     let source = "import { Component } from '@angular/core';
 @Component({ selector: 'x-cut', templateUrl: './cut.html' })
@@ -704,10 +948,9 @@ export class Cut {}
         .collect()
 }
 
-#[test]
-fn comment_only_interpolations_and_icu_errors_are_angulars() {
+fn check(cases: &[(&str, &[(&str, &str)])]) {
     let mut mismatches = Vec::new();
-    for (template, expected) in CASES {
+    for (template, expected) in cases {
         let expected: Vec<(String, String)> =
             expected.iter().map(|(m, at)| (m.to_string(), at.to_string())).collect();
         let actual = errors(template);
@@ -717,4 +960,24 @@ fn comment_only_interpolations_and_icu_errors_are_angulars() {
         }
     }
     assert!(mismatches.is_empty(), "{} mismatches:\n{}", mismatches.len(), mismatches.join("\n"));
+}
+
+#[test]
+fn comment_only_interpolations_and_icu_errors_are_angulars() {
+    check(CASES);
+}
+
+#[test]
+fn icu_switch_values_do_not_report_interpolation() {
+    check(SWITCH_VALUE_CASES);
+}
+
+#[test]
+fn icu_placeholders_with_array_index_names_come_first() {
+    check(ARRAY_INDEX_NAME_CASES);
+}
+
+#[test]
+fn interpolations_after_an_entity_get_angulars_offset() {
+    check(ENTITY_OFFSET_CASES);
 }

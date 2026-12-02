@@ -154,6 +154,26 @@ impl<'a> BindingParser<'a> {
         parser.parse_simple_binding()
     }
 
+    /// Parses an ICU's switch value as Angular's `parseInterpolationExpression`: unlike
+    /// `parse_binding`, `{{ }}` in it is not reported.
+    pub fn parse_interpolation_expression(&self, value: &'a str, span: Span) -> ParseResult<'a> {
+        Parser::with_offset(self.allocator, value, span.start).parse_interpolation_expression()
+    }
+
+    /// Parses one expression of an interpolation as `parse_binding` does, with Angular's
+    /// `offset` of the expression in the template text (the UTF-16 index just past its
+    /// `{{`), which some error locations use.
+    pub fn parse_interpolation_part(
+        &self,
+        value: &'a str,
+        span: Span,
+        interpolation_offset: usize,
+    ) -> ParseResult<'a> {
+        Parser::with_offset(self.allocator, value, span.start)
+            .with_interpolation_offset(interpolation_offset)
+            .parse_simple_binding()
+    }
+
     /// Parses an event handler expression.
     ///
     /// Used for `(event)="handler($event)"` and `on-event="handler($event)"`.
