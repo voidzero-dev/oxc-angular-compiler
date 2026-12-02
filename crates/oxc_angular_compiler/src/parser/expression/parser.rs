@@ -923,6 +923,8 @@ impl<'a> Parser<'a> {
         // Angular's `splitInterpolation` finds the blank `{{ }}`s before any expression
         // is parsed, so their errors come first.
         let mut blank_errors = std::vec::Vec::new();
+        // `(byte offset, UTF-16 index)` of the last interpolation start counted.
+        let mut utf16_cursor = (0usize, 0usize);
 
         while current_pos < self.source.len() {
             // Find next start delimiter
@@ -966,7 +968,12 @@ impl<'a> Parser<'a> {
                         expr_text,
                         self.absolute_offset + expr_start as u32,
                     );
-                    expr_parser.interpolation_offset = self.utf16_index(expr_start);
+                    // Counted on from the previous interpolation, not from the start
+                    // of the text, so many interpolations stay linear.
+                    utf16_cursor.1 +=
+                        self.source[utf16_cursor.0..expr_start].encode_utf16().count();
+                    utf16_cursor.0 = expr_start;
+                    expr_parser.interpolation_offset = utf16_cursor.1;
                     if self.without_tokens {
                         expr_parser.error_input = Some(self.source);
                     }
@@ -1913,18 +1920,18 @@ impl<'a> Parser<'a> {
     ) -> AngularExpression<'a> {
         // Angular reports a missing name "at" `readReceiver.span.end`, a character
         // offset that it uses as a token index. The receiver ends where the token
-        // before the `.` ends, plus the interpolation offset, in UTF-16 units.
-        let receiver_end = self
-            .index
-            .checked_sub(2)
-            .and_then(|i| self.tokens.get(i))
-            .map_or(0, |t| self.utf16_index(t.end as usize))
-            + self.interpolation_offset;
+        // before the `.` ends, plus the interpolation offset, in UTF-16 units. Only the
+        // byte offset is read here: counting UTF-16 units for every access would make
+        // a long `a.b + a.b + ...` quadratic.
+        let receiver_end_byte =
+            self.index.checked_sub(2).and_then(|i| self.tokens.get(i)).map(|t| t.end as usize);
 
         // Set WRITABLE context so skip() will stop at assignment operators
         self.context |= ParseContextFlags::WRITABLE;
         let name_token = self.expect_identifier_or_keyword();
         if name_token.is_none() {
+            let receiver_end = receiver_end_byte.map_or(0, |end| self.utf16_index(end))
+                + self.interpolation_offset;
             self.error_at_token("Expected identifier for property access", receiver_end);
         }
         self.context ^= ParseContextFlags::WRITABLE;
