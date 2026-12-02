@@ -2653,11 +2653,19 @@ fn remove_parameter_property_fields(
 ///
 /// This runs as a post-pass after JIT text-edits, converting TypeScript → JavaScript.
 /// It handles abstract members, type annotations, parameter properties, etc.
-fn strip_typescript(allocator: &Allocator, path: &str, code: &str) -> String {
+///
+/// With `sourcemap`, also returns the printer's map (JSON) from the output back
+/// to `code`. Returns no map when `code` is returned as is.
+fn strip_typescript(
+    allocator: &Allocator,
+    path: &str,
+    code: &str,
+    sourcemap: bool,
+) -> (String, Option<String>) {
     let source_type = SourceType::from_path(path).unwrap_or_default();
     let parser_ret = Parser::new(allocator, code, source_type).parse();
     if parser_ret.fatal_error {
-        return code.to_string();
+        return (code.to_string(), None);
     }
 
     let mut program = parser_ret.program;
@@ -2707,9 +2715,29 @@ fn strip_typescript(allocator: &Allocator, path: &str, code: &str) -> String {
     // oxc 0.129.0 adds field declarations for parameter properties, but we don't want them in JIT mode.
     remove_parameter_property_fields(&mut program, &param_property_names);
 
-    let codegen_ret = oxc_codegen::Codegen::new().with_source_text(code).build(&program);
+    let codegen_options = oxc_codegen::CodegenOptions {
+        source_map_path: sourcemap.then(|| std::path::PathBuf::from(path)),
+        ..Default::default()
+    };
+    let codegen_ret = oxc_codegen::Codegen::new()
+        .with_options(codegen_options)
+        .with_source_text(code)
+        .build(&program);
 
-    codegen_ret.code
+    (codegen_ret.code, codegen_ret.map.map(|map| map.to_json_string()))
+}
+
+/// Chain `outer` (final code -> intermediate code) onto `inner`
+/// (intermediate code -> original source). The result keeps `inner`'s
+/// sources and sourcesContent. Falls back to `inner` if a map does not parse.
+fn compose_sourcemaps(outer: &str, inner: &str) -> String {
+    let (Ok(outer_map), Ok(inner_map)) = (
+        oxc_sourcemap::SourceMap::from_json_string(outer),
+        oxc_sourcemap::SourceMap::from_json_string(inner),
+    ) else {
+        return inner.to_string();
+    };
+    outer_map.compose(inner_map).to_json_string()
 }
 
 /// Every name bound at the program's top level (imports, declarations,
@@ -3413,11 +3441,18 @@ fn transform_angular_file_jit(
         result.code = apply_edits(source, edits);
     }
 
-    // 5. Strip TypeScript syntax from JIT output
-    result.code = strip_typescript(allocator, path, &result.code);
+    // 5. Strip TypeScript syntax from JIT output. The printer moves code
+    // around, so chain its map onto the edit map.
+    let (code, codegen_map) = strip_typescript(allocator, path, &result.code, options.sourcemap);
+    result.code = code;
+    if let (Some(edit_map), Some(codegen_map)) = (&result.map, &codegen_map) {
+        result.map = Some(compose_sourcemaps(codegen_map, edit_map));
+    }
 
     // The printer above writes the resource specifiers as raw text; the Angular
     // CLI's TypeScript printer escapes text outside ASCII in them.
+    // This rewrites one whole import line the compiler added, keeping the line
+    // count, so the map stays right: nothing on that line maps to the source.
     for (import_name, specifier) in &resource_imports {
         if specifier.is_ascii() {
             continue;
