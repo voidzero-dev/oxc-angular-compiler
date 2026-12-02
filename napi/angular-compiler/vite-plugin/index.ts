@@ -343,6 +343,20 @@ function resolveMinifyComponentStyles(
   return resolvedBuild?.minify !== false
 }
 
+// The part of Vitest's `configureVitest` context the plugin reads, typed
+// here so the plugin does not depend on Vitest's types.
+interface VitestPluginContextLike {
+  vitest: {
+    vite?: {
+      watcher?: { on(event: string, listener: (file: string) => void): unknown }
+    }
+  }
+}
+
+interface VitestPluginHooks {
+  configureVitest?: (context: VitestPluginContextLike) => void
+}
+
 /**
  * Create the Angular Vite plugin.
  */
@@ -828,7 +842,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   /**
    * Main Angular plugin for file transformation.
    */
-  function angularPlugin(): Plugin {
+  function angularPlugin(): Plugin & VitestPluginHooks {
     return {
       name: '@oxc-angular/vite',
       async config(config, { command }) {
@@ -1473,6 +1487,17 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       // reads the old template or stylesheet.
       watchChange(id) {
         invalidateCachedFile(id)
+      },
+      // In a Vitest `test.projects` entry, the project's server does not
+      // watch: only Vitest's root server does, and it does not hold this
+      // plugin, so `watchChange` above never runs. Listen to that watcher.
+      configureVitest({ vitest }: VitestPluginContextLike) {
+        const watcher = vitest.vite?.watcher
+        // Without projects, this plugin is on the root server already.
+        if (!watcher || vitest.vite === viteServer) return
+        for (const event of ['change', 'add', 'unlink']) {
+          watcher.on(event, (file: string) => invalidateCachedFile(file))
+        }
       },
       async handleHotUpdate(ctx) {
         invalidateCachedFile(ctx.file)

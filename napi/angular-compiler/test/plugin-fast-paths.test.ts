@@ -16,8 +16,10 @@
  *   `handleHotUpdate`, once by the endpoint, and once by the next transform.
  * - With Vite's `server.hmr: false` (set by Vitest), `transform` emits no HMR
  *   initializer, and `watchChange` (not `handleHotUpdate`) drops the cached
- *   external template and stylesheet of an edited file.
+ *   external template and stylesheet of an edited file; in a Vitest
+ *   `test.projects` entry, Vitest's root watcher does.
  */
+import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -279,6 +281,35 @@ describe('watcher events with server.hmr false (Vitest watch)', () => {
     writeFileSync(stylePath, `@use 'watch-colors' as p; h1 { color: p.$c; margin: 0; }`)
     await watchChange(plugin, stylePath)
     expect((await transform(plugin, source, componentPath)).code).toContain('margin: 0')
+  })
+
+  it('re-reads an edited template in a Vitest `test.projects` entry', async () => {
+    // A project's server does not watch, so `watchChange` never runs for
+    // its plugins: the edit only reaches Vitest's root server watcher.
+    const templatePath = join(appDir, 'project-tpl.component.html')
+    const componentPath = join(appDir, 'project-tpl.component.ts')
+    const source = `
+      import { Component } from '@angular/core';
+      @Component({ selector: 'app-project-tpl', templateUrl: './project-tpl.component.html' })
+      export class ProjectTplComponent {}
+    `
+    writeFileSync(templatePath, '<p>template v1</p>')
+    writeFileSync(componentPath, source)
+
+    const plugin = getAngularPlugin()
+    await setupPlugin(plugin, 'serve', false)
+    const rootWatcher = new EventEmitter()
+    await callPluginHook((plugin as any).configureVitest, {
+      vitest: { vite: { watcher: rootWatcher } },
+    })
+    expect((await transform(plugin, source, componentPath)).code).toContain('template v1')
+
+    writeFileSync(templatePath, '<p>template v2</p>')
+    rootWatcher.emit('change', templatePath)
+    const { code } = await transform(plugin, source, componentPath)
+
+    expect(code).toContain('template v2')
+    expect(code).not.toContain('template v1')
   })
 })
 
