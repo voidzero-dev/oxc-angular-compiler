@@ -272,7 +272,7 @@ fn generate_sourcemap_from_edits(
 
     if edits.is_empty() {
         // Identity mapping — every line maps 1:1
-        add_line_mappings_for_segment(&mut builder, source, 0, 0, 0, 0);
+        add_line_mappings_for_segment(&mut builder, source, 0, 0, 0, 0, false);
         return builder.into_sourcemap().to_json_string();
     }
 
@@ -347,6 +347,16 @@ fn generate_sourcemap_from_edits(
         .collect();
     edit_shifts.sort_by_key(|(end, _)| *end);
 
+    // Source starts of edits that replace non-empty text with non-empty text. Such text maps
+    // to the start of what it replaced, also when it starts a line.
+    let mut replaced_starts: Vec<u32> = edits
+        .iter()
+        .filter(|e| e.start < e.end && e.end <= code_len && !e.replacement.is_empty())
+        .map(|e| e.start)
+        .collect();
+    replaced_starts.sort_unstable();
+    replaced_starts.dedup();
+
     // `unchanged` is in ascending source order, so the edit-shift prefix sum and
     // both line/column cursors only move forward: linear in the input size
     // instead of rescanning from the start for every segment.
@@ -382,7 +392,16 @@ fn generate_sourcemap_from_edits(
 
         let (src_line, src_col) = src_cursor.line_col(*src_start as usize);
         let (out_line, out_col) = out_cursor.line_col(output_byte_pos);
-        add_line_mappings_for_segment(&mut builder, segment, out_line, out_col, src_line, src_col);
+        let map_trailing_line_start = replaced_starts.binary_search(src_end).is_ok();
+        add_line_mappings_for_segment(
+            &mut builder,
+            segment,
+            out_line,
+            out_col,
+            src_line,
+            src_col,
+            map_trailing_line_start,
+        );
     }
 
     builder.into_sourcemap().to_json_string()
@@ -437,6 +456,12 @@ impl<'a> LineColCursor<'a> {
 /// and at the start of each token within a line (a run of word characters, or a single
 /// punctuation character). A position inside a line, such as a stack frame's, then maps to its
 /// own column in the source rather than to the start of the line.
+///
+/// A `\n` that ends the segment gets no line-start mapping, because that line starts with
+/// whatever comes next: inserted text, which stays unmapped, or the next segment, which adds
+/// its own start mapping. The exception is `map_trailing_line_start`, set when the next thing
+/// is replacement text: it then maps to the start of the text it replaced, as it would in the
+/// middle of a line.
 fn add_line_mappings_for_segment(
     builder: &mut oxc_sourcemap::SourceMapBuilder,
     segment: &str,
@@ -444,6 +469,7 @@ fn add_line_mappings_for_segment(
     mut out_col: u32,
     mut src_line: u32,
     mut src_col: u32,
+    map_trailing_line_start: bool,
 ) {
     // Add mapping at the start of this segment
     builder.add_token(out_line, out_col, src_line, src_col, Some(0), None);
@@ -457,9 +483,8 @@ fn add_line_mappings_for_segment(
             out_col = 0;
             src_line += 1;
             src_col = 0;
-            // A `\n` that ends the segment starts a line owned by what comes next: edit text,
-            // which stays unmapped, or the next segment, which adds its own start token.
-            if i + 1 == segment.len() {
+            // A `\n` that ends the segment starts a line owned by what comes next (see above).
+            if i + 1 == segment.len() && !map_trailing_line_start {
                 break;
             }
             // Add mapping at the start of each new line
@@ -598,6 +623,31 @@ mod tests {
         // The inserted `X` has no source, so it must not map to `b`.
         assert_eq!(src_at(1, 0), None);
         assert_eq!(src_at(2, 0), Some((1, 0)));
+    }
+
+    #[test]
+    fn test_sourcemap_replacement_at_line_start_maps_to_replaced_text() {
+        // `foo;` starts a line and is replaced, so `bar;` maps to where `foo;` was.
+        let (output, map) = apply_edits_with_sourcemap(
+            "a\nfoo;\nb\n",
+            vec![Edit::replace(2, 6, "bar;".to_string())],
+            "x.js",
+        );
+        assert_eq!(output, "a\nbar;\nb\n");
+        let json = map.expect("map requested");
+        let tokens = decoded_tokens(&json);
+        assert_unique_dst(&tokens);
+
+        let map = oxc_sourcemap::SourceMap::from_json_string(&json).unwrap();
+        let table = map.generate_lookup_table();
+        let src_at = |line: u32, col: u32| {
+            map.lookup_token(&table, line, col)
+                .filter(|t| t.get_source_id().is_some())
+                .map(|t| (t.get_src_line(), t.get_src_col()))
+        };
+        assert_eq!(src_at(0, 0), Some((0, 0)));
+        assert_eq!(src_at(1, 0), Some((1, 0)));
+        assert_eq!(src_at(2, 0), Some((2, 0)));
     }
 
     #[test]
