@@ -17,9 +17,10 @@
  * - With Vite's `server.hmr: false` (set by Vitest), `transform` emits no HMR
  *   initializer, and `watchChange` (not `handleHotUpdate`) drops the cached
  *   external template and stylesheet of an edited file; in a Vitest
- *   `test.projects` entry, Vitest's root watcher does. Styles and their Sass
- *   partials join the module graph, so Vitest re-runs the tests that use
- *   them; in a `test.projects` entry the root watcher also watches resources.
+ *   `test.projects` entry, Vitest's root watcher does. Templates (also with
+ *   `liveReload: false`), styles and their Sass partials join the module
+ *   graph, so Vitest re-runs the tests that use them; in a `test.projects`
+ *   entry the root watcher also watches resources.
  */
 import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
@@ -235,28 +236,31 @@ describe('watcher events with server.hmr false (Vitest watch)', () => {
     return callPluginHook(plugin.watchChange, normalizePath(file), { event: 'update' })
   }
 
-  it('re-reads an edited external template', async () => {
-    const templatePath = join(appDir, 'watch-tpl.component.html')
-    const componentPath = join(appDir, 'watch-tpl.component.ts')
-    const source = `
+  it.each([true, false])(
+    're-reads an edited external template (liveReload %s)',
+    async (liveReload) => {
+      const templatePath = join(appDir, `watch-tpl-${liveReload}.component.html`)
+      const componentPath = join(appDir, `watch-tpl-${liveReload}.component.ts`)
+      const source = `
       import { Component } from '@angular/core';
-      @Component({ selector: 'app-watch-tpl', templateUrl: './watch-tpl.component.html' })
+      @Component({ selector: 'app-watch-tpl', templateUrl: './watch-tpl-${liveReload}.component.html' })
       export class WatchTplComponent {}
     `
-    writeFileSync(templatePath, '<p>template v1</p>')
-    writeFileSync(componentPath, source)
+      writeFileSync(templatePath, '<p>template v1</p>')
+      writeFileSync(componentPath, source)
 
-    const plugin = getAngularPlugin()
-    await setupPlugin(plugin, 'serve', false)
-    expect((await transform(plugin, source, componentPath)).code).toContain('template v1')
+      const plugin = getAngularPlugin({ liveReload })
+      await setupPlugin(plugin, 'serve', false)
+      expect((await transform(plugin, source, componentPath)).code).toContain('template v1')
 
-    writeFileSync(templatePath, '<p>template v2</p>')
-    await watchChange(plugin, templatePath)
-    const { code } = await transform(plugin, source, componentPath)
+      writeFileSync(templatePath, '<p>template v2</p>')
+      await watchChange(plugin, templatePath)
+      const { code } = await transform(plugin, source, componentPath)
 
-    expect(code).toContain('template v2')
-    expect(code).not.toContain('template v1')
-  })
+      expect(code).toContain('template v2')
+      expect(code).not.toContain('template v1')
+    },
+  )
 
   it('rebuilds a stylesheet after it or one of its Sass partials changes', async () => {
     const stylePath = join(appDir, 'watch-style.component.scss')
@@ -346,24 +350,31 @@ describe('watcher events with server.hmr false (Vitest watch)', () => {
   }
 
   it.each([
-    ['on', 'keeps', undefined],
-    ['false (Vitest)', 'puts', false],
+    ['on', true, { template: true, styles: false }, undefined],
+    ['false (Vitest)', true, { template: true, styles: true }, false],
+    ['on', false, { template: false, styles: false }, undefined],
+    ['false (Vitest)', false, { template: true, styles: true }, false],
   ] as const)(
-    'with server.hmr %s, %s styles and partials in the module graph',
-    async (_, verdict, serverHmr) => {
-      const stylesInGraph = verdict === 'puts'
+    'with server.hmr %s and liveReload %s, the module graph gets %o',
+    async (_, liveReload, inGraph, serverHmr) => {
       // Vitest finds the tests to re-run, and Vite the cached transforms to
-      // drop, through the module graph. With HMR on, the edge would make
-      // Vite re-execute the component on a style edit.
-      const { paths, source } = writeStyledComponent(appDir, `graph-hmr-${stylesInGraph}`)
-      const plugin = getAngularPlugin()
+      // drop, through the module graph. With HMR on, a style edge would make
+      // Vite re-execute the component on a style edit, and with liveReload
+      // off a template edge would turn a template edit into a full reload.
+      const { paths, source } = writeStyledComponent(
+        appDir,
+        `graph-hmr-${serverHmr ?? 'on'}-lr-${liveReload}`,
+      )
+      const plugin = getAngularPlugin({ liveReload })
       await setupPlugin(plugin, 'serve', serverHmr)
       const { watched } = await transform(plugin, source, paths.component)
 
+      const template = normalizePath(paths.template)
+      if (inGraph.template) expect(watched).toContain(template)
+      else expect(watched).not.toContain(template)
       const styles = [paths.style, paths.partial].map((p) => normalizePath(p))
-      expect(watched).toContain(normalizePath(paths.template))
       for (const style of styles) {
-        if (stylesInGraph) expect(watched).toContain(style)
+        if (inGraph.styles) expect(watched).toContain(style)
         else expect(watched).not.toContain(style)
       }
     },
