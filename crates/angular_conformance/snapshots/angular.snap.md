@@ -7,7 +7,7 @@
 | ast_serializer | 6 | 0 | 0 | 0 | 6 | 100.0% |
 | ast_spans | 55 | 0 | 0 | 0 | 55 | 100.0% |
 | expression_lexer | 154 | 0 | 0 | 0 | 154 | 100.0% |
-| expression_parser | 392 | 10 | 1 | 0 | 403 | 97.3% |
+| expression_parser | 401 | 1 | 1 | 0 | 403 | 99.5% |
 | expression_serializer | 44 | 0 | 0 | 0 | 44 | 100.0% |
 | html_lexer | 291 | 6 | 0 | 0 | 297 | 98.0% |
 | html_parser | 89 | 1 | 0 | 0 | 90 | 98.9% |
@@ -15,7 +15,7 @@
 | r3_transform | 180 | 4 | 0 | 0 | 184 | 97.8% |
 | shadow_css | 185 | 2 | 0 | 0 | 187 | 98.9% |
 | style_parser | 15 | 0 | 0 | 0 | 15 | 100.0% |
-| **Total** | **1432** | **23** | **1** | **0** | **1456** | **98.4%** |
+| **Total** | **1441** | **14** | **1** | **0** | **1456** | **99.0%** |
 
 ## Failed Tests
 
@@ -27,123 +27,6 @@ Path: `parser/parseAction/template literals/should report error if interpolation
 **Error:**
 ```
 Unexpected parse errors: ["Unexpected token } at column 10 in [`hello ${}`]", "Template literal interpolation cannot be empty at column 10 in [`hello ${}`]"]
-```
-
-#### should report an error if an interpolation has unexpected tokens after the expression: ExpectBindingError { input: "`hello ${a b} world`", error_contains: "Missing expected }" }
-Path: `parser/parseAction/template literals/should report an error if an interpolation has unexpected tokens after the expression`
-
-**Expected:**
-```
-Error containing: Missing expected }
-```
-
-**Actual:**
-```
-Errors: ["Unexpected token 'b' at column 12 in [`hello ${a b} world`]"]
-```
-
-#### should report an error if an interpolation has unexpected tokens after the expression: ExpectBindingError { input: "`hello ${a & b} world`", error_contains: "Missing expected }" }
-Path: `parser/parseAction/template literals/should report an error if an interpolation has unexpected tokens after the expression`
-
-**Expected:**
-```
-Error containing: Missing expected }
-```
-
-**Actual:**
-```
-Errors: ["Unexpected token '&' at column 12 in [`hello ${a & b} world`]"]
-```
-
-#### should report an error if an interpolation has unexpected tokens after the expression: ExpectBindingError { input: "`hello ${a, b} world`", error_contains: "Missing expected }" }
-Path: `parser/parseAction/template literals/should report an error if an interpolation has unexpected tokens after the expression`
-
-**Expected:**
-```
-Error containing: Missing expected }
-```
-
-**Actual:**
-```
-Errors: ["Unexpected token ',' at column 11 in [`hello ${a, b} world`]"]
-```
-
-#### should report an error if an interpolation has unexpected tokens after the expression: ExpectBindingError { input: "`hello ${`nested ${a b}`} world`", error_contains: "Missing expected }" }
-Path: `parser/parseAction/template literals/should report an error if an interpolation has unexpected tokens after the expression`
-
-**Expected:**
-```
-Error containing: Missing expected }
-```
-
-**Actual:**
-```
-Errors: ["Unexpected token 'b' at column 22 in [`hello ${`nested ${a b}`} world`]"]
-```
-
-#### should report an error if an interpolation has unexpected tokens after the expression: ExpectBindingError { input: "tag`hello ${a b} world`", error_contains: "Missing expected }" }
-Path: `parser/parseAction/template literals/should report an error if an interpolation has unexpected tokens after the expression`
-
-**Expected:**
-```
-Error containing: Missing expected }
-```
-
-**Actual:**
-```
-Errors: ["Unexpected token 'b' at column 15 in [tag`hello ${a b} world`]"]
-```
-
-#### should report an error if an interpolation has unexpected tokens after the expression: ExpectBindingError { input: "`hello ${a | pipe b} world`", error_contains: "Missing expected }" }
-Path: `parser/parseAction/template literals/should report an error if an interpolation has unexpected tokens after the expression`
-
-**Expected:**
-```
-Error containing: Missing expected }
-```
-
-**Actual:**
-```
-Errors: ["Unexpected token 'b' at column 19 in [`hello ${a | pipe b} world`]"]
-```
-
-#### should report an error if an interpolation has unexpected tokens after the expression: ExpectActionError { input: "`hello ${a; b} world`", error_contains: "Missing expected }" }
-Path: `parser/parseAction/template literals/should report an error if an interpolation has unexpected tokens after the expression`
-
-**Expected:**
-```
-Error containing: Missing expected }
-```
-
-**Actual:**
-```
-Errors: ["Unexpected token '}' at column 14 in [`hello ${a; b} world`]"]
-```
-
-#### should report an error if an interpolation is not closed: ExpectBindingError { input: "`hello ${a", error_contains: "Missing expected } at the end of the expression" }
-Path: `parser/parseAction/template literals/should report an error if an interpolation is not closed`
-
-**Expected:**
-```
-Error containing: Missing expected } at the end of the expression
-```
-
-**Actual:**
-```
-No errors
-```
-
-#### should report an error if an interpolation is not closed: ExpectBindingError { input: "`hello ${a ", error_contains: "Missing expected } at the end of the expression" }
-Path: `parser/parseAction/template literals/should report an error if an interpolation is not closed`
-
-**Expected:**
-```
-Error containing: Missing expected } at the end of the expression
-```
-
-**Actual:**
-```
-No errors
 ```
 
 #### should report an error if a template literal with an interpolation is not closed: ExpectBindingError { input: "`hello ${a}", error_contains: "Unterminated template literal" }

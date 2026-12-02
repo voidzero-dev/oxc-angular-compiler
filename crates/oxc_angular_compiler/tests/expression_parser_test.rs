@@ -1350,6 +1350,53 @@ mod parse_template_bindings {
         assert_eq!(result, vec![("a", Some("1"), false), ("aB", Some("2"), false)]);
     }
 
+    /// Bindings Angular 22.3.0's `parseTemplateBindings` gives (checked with
+    /// `parseTemplate`'s `templateAttrs` and `variables`), with no error: a leading `:`
+    /// before the first value, a string key after `;`, and an `as` key after `;`.
+    #[test]
+    fn should_parse_bindings_like_angular_after_colon_and_separator() {
+        for (attr, expected) in [
+            (r#"*ngIf=": a""#, vec![("ngIf", Some("a"), false)]),
+            (r#"*ngIf=":""#, vec![("ngIf", None, false)]),
+            (
+                r#"*myDir="a; 'b' c""#,
+                vec![("myDir", Some("a"), false), ("myDirB", Some("c"), false)],
+            ),
+            (
+                r#"*ngFor="let x of xs; as""#,
+                vec![
+                    ("ngFor", None, false),
+                    ("x", None, true),
+                    ("ngForOf", Some("xs"), false),
+                    ("ngForAs", None, false),
+                ],
+            ),
+            (
+                r#"*ngIf="a; b: c; as""#,
+                vec![
+                    ("ngIf", Some("a"), false),
+                    ("ngIfB", Some("c"), false),
+                    ("ngIfAs", None, false),
+                ],
+            ),
+        ] {
+            let attr = attr.trim_start_matches('*');
+            let (key, value) = attr.split_once('=').unwrap();
+            let value = value.trim_matches('"');
+            let allocator = Allocator::default();
+            let template_key = TemplateBindingIdentifier {
+                source: oxc_str::Ident::from(key),
+                span: oxc_angular_compiler::ast::expression::AbsoluteSourceSpan::new(
+                    0,
+                    key.len() as u32,
+                ),
+            };
+            let result = Parser::new(&allocator, value).parse_template_bindings(template_key);
+            assert!(result.errors.is_empty(), "{attr}: {:?}", result.errors);
+            assert_eq!(humanize(&result.bindings), expected, "{attr}");
+        }
+    }
+
     #[test]
     fn should_support_common_usage_of_ngfor_simple() {
         // Simple ngFor case

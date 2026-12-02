@@ -457,6 +457,10 @@ impl<'a> Parser<'a> {
         let mut errors = std::vec::Vec::new();
         let warnings = std::vec::Vec::new();
 
+        // Angular sends the template key through `parseDirectiveKeywordBindings`, which
+        // first takes an optional `:` (`*ngIf=": a"` binds `ngIf` to `a`).
+        self.optional_character(':');
+
         // First, check if we start with `let` keyword. Angular's `getDirectiveBoundTarget`
         // gives no value before `let` or `as` (`*ngIf="as x"`).
         if self.peek_keyword_let() || self.peek_keyword_as() {
@@ -490,13 +494,21 @@ impl<'a> Parser<'a> {
         } else {
             // Parse the primary expression (e.g., `condition` in `*ngIf="condition"`)
             let start = self.peek().map(|t| t.index).unwrap_or(0);
-            let value = self.parse_pipe();
+            // As Angular's `getDirectiveBoundTarget`, there is no value at the end, also
+            // after a leading `:` (`*ngIf=":"`).
+            let value = if self.at_end() { None } else { Some(self.parse_pipe()) };
             // Value source is just the expression (up to current_end_index)
             let value_end = self.current_end_index();
             // Source span extends to start of next token (includes trailing whitespace)
             let source_end = self.peek().map(|t| t.index).unwrap_or(self.source.len() as u32);
 
-            let value_source = &self.source[start as usize..value_end as usize];
+            // A value that fails to parse can end before it starts (`*ngIf=": ;"`).
+            let value_source = match value {
+                Some(_) => {
+                    &self.source[start.min(value_end) as usize..start.max(value_end) as usize]
+                }
+                None => "",
+            };
 
             let key = self.make_template_binding_identifier(
                 &template_key.source,
@@ -507,15 +519,14 @@ impl<'a> Parser<'a> {
                 AbsoluteSourceSpan::new(template_key.span.start, self.absolute_offset + source_end);
 
             // Angular expects None for empty values (e.g., `*a=""`)
-            let expr_value = if value_source.is_empty() {
-                None
-            } else {
-                Some(ASTWithSource {
-                    ast: value,
+            let expr_value = match value {
+                Some(ast) if !value_source.is_empty() => Some(ASTWithSource {
+                    ast,
                     source: Some(Ident::from_in(value_source, &self.allocator)),
                     location: Ident::from_in("", &self.allocator),
                     absolute_offset: self.absolute_offset + start,
-                })
+                }),
+                _ => None,
             };
 
             let expr_binding = ExpressionBinding { source_span, key, value: expr_value };
@@ -734,18 +745,24 @@ impl<'a> Parser<'a> {
         // Value source is just the expression (up to current_end_index)
         let value_end = self.current_end_index();
 
+        // As Angular's `parseDirectiveKeywordBindings`, an `as` right after the value is
+        // read first; the `;` or `,` is consumed only when there is none, so a later
+        // `as` key (`of xs; as`) is not taken for an alias.
+        let has_as = self.peek_keyword_as();
+
         // Source span extends to start of next binding (includes trailing separator and whitespace)
         // If the next token is `;` or `,`, consume it and use the start of the following token
-        let source_end =
-            if self.peek().map(|t| t.is_character(';') || t.is_character(',')).unwrap_or(false) {
-                // Consume the separator
-                self.advance();
-                // Source span extends to start of next token (after separator)
-                self.peek().map(|t| t.index).unwrap_or(self.source.len() as u32)
-            } else {
-                // No separator, source span extends to start of next token
-                self.peek().map(|t| t.index).unwrap_or(self.source.len() as u32)
-            };
+        let source_end = if !has_as
+            && self.peek().map(|t| t.is_character(';') || t.is_character(',')).unwrap_or(false)
+        {
+            // Consume the separator
+            self.advance();
+            // Source span extends to start of next token (after separator)
+            self.peek().map(|t| t.index).unwrap_or(self.source.len() as u32)
+        } else {
+            // No separator, source span extends to start of next token
+            self.peek().map(|t| t.index).unwrap_or(self.source.len() as u32)
+        };
 
         // A value that fails to parse ends before it starts: Angular's `substring` swaps the two.
         let value_source =
@@ -765,7 +782,8 @@ impl<'a> Parser<'a> {
         }));
 
         // Check for `as` binding after the expression
-        if self.optional_keyword("as") {
+        if has_as {
+            self.advance();
             // The value_key_span points to the keyword (e.g., "of" in "of items")
             let value_key_span = AbsoluteSourceSpan::new(keyword_start, keyword_end);
             let as_binding = self.parse_as_binding(&full_key, keyword_start, value_key_span);
@@ -2485,6 +2503,15 @@ impl<'a> Parser<'a> {
 
     /// Parses a template literal with substitutions.
     fn parse_template_literal(&mut self, start: u32, head: Token<'a>) -> AngularExpression<'a> {
+        let tpl = self.parse_template_literal_parts(start, head);
+        AngularExpression::TemplateLiteral(Box::new_in(tpl, &self.allocator))
+    }
+
+    /// Parses the parts of a template literal that starts with `head` (a TemplateHead
+    /// token), as Angular's `parseTemplateLiteral`: each `${...}` is parsed with `}` as a
+    /// recovery point and then `}` is expected; tokens up to the next template part are
+    /// skipped.
+    fn parse_template_literal_parts(&mut self, start: u32, head: Token<'a>) -> TemplateLiteral<'a> {
         self.advance(); // Consume the TemplateHead token
 
         let mut elements = Vec::new_in(&self.allocator);
@@ -2500,67 +2527,52 @@ impl<'a> Parser<'a> {
         });
 
         // Parse expressions and template parts
-        loop {
+        'parts: loop {
             // The lexer emits ${ as an operator token - skip it
             self.optional_operator("${");
 
-            // Increment rbraces_expected so that error recovery stops at }
+            // `}` is a recovery point until it is expected
             self.rbraces_expected += 1;
 
             // Parse the expression inside ${...}
             // Use parse_pipe to allow pipes inside template interpolations
             let expr = self.parse_pipe();
 
-            // Check for empty interpolation, while `}` is still a recovery point
             if matches!(expr, AngularExpression::Empty(_)) {
                 self.error("Template literal interpolation cannot be empty");
             }
 
-            self.rbraces_expected -= 1;
-
             expressions.push(expr);
 
-            // The lexer emits } as a character token - skip it
-            self.optional_character('}');
+            self.expect_character('}');
+            self.rbraces_expected -= 1;
 
-            // Check what comes next - look for TemplateMiddle/TemplateTail
-            if let Some(token) = self.peek().cloned() {
-                if token.is_template_middle() {
-                    // More parts to come
+            // Skip ahead to the next template part, as Angular does after an error
+            // (lexer error tokens were reported when the parser was created).
+            while let Some(token) = self.peek().cloned() {
+                if token.is_template_middle() || token.is_template_tail() {
                     self.advance();
-                    let middle_span = ParseSpan::new(token.index, token.end);
-                    let middle_source_span = middle_span.to_absolute(self.absolute_offset);
+                    let part_span = ParseSpan::new(token.index, token.end);
+                    let part_source_span = part_span.to_absolute(self.absolute_offset);
                     elements.push(TemplateLiteralElement {
-                        span: middle_span,
-                        source_span: middle_source_span,
+                        span: part_span,
+                        source_span: part_source_span,
                         text: token.str_value.clone(),
                     });
-                    // Continue to next expression
-                    continue;
-                } else if token.is_template_tail() {
-                    // Last part
-                    self.advance();
-                    let tail_span = ParseSpan::new(token.index, token.end);
-                    let tail_source_span = tail_span.to_absolute(self.absolute_offset);
-                    elements.push(TemplateLiteralElement {
-                        span: tail_span,
-                        source_span: tail_source_span,
-                        text: token.str_value.clone(),
-                    });
-                    // Done
-                    break;
+                    if token.is_template_middle() {
+                        continue 'parts;
+                    }
+                    break 'parts;
                 }
+                self.advance();
             }
-
-            // If we didn't find a template part, exit
             break;
         }
 
         let end = self.current_end_index();
         let span = ParseSpan::new(start, end);
         let source_span = span.to_absolute(self.absolute_offset);
-        let tpl = TemplateLiteral { span, source_span, elements, expressions };
-        AngularExpression::TemplateLiteral(Box::new_in(tpl, &self.allocator))
+        TemplateLiteral { span, source_span, elements, expressions }
     }
 
     /// Parses a tagged template literal with an explicit start position for span calculation.
@@ -2588,71 +2600,8 @@ impl<'a> Parser<'a> {
                 let expressions = Vec::new_in(&self.allocator);
                 TemplateLiteral { span, source_span, elements, expressions }
             } else if token.is_template_head() {
-                // Template with interpolations - reuse the same logic as parse_template_literal
-                // but extract the TemplateLiteral directly
-                self.advance();
-
-                let mut elements = Vec::new_in(&self.allocator);
-                let mut expressions = Vec::new_in(&self.allocator);
-
-                // Add the first element from TemplateHead
-                let head_span = ParseSpan::new(token.index, token.end);
-                let head_source_span = head_span.to_absolute(self.absolute_offset);
-                elements.push(TemplateLiteralElement {
-                    span: head_span,
-                    source_span: head_source_span,
-                    text: token.str_value.clone(),
-                });
-
-                // Parse expressions and template parts
-                loop {
-                    // The lexer emits ${ as an operator token - skip it
-                    self.optional_operator("${");
-
-                    // Parse the expression inside ${...}
-                    // Use parse_pipe to allow pipes inside template interpolations
-                    let expr = self.parse_pipe();
-                    expressions.push(expr);
-
-                    // The lexer emits } as a character token - skip it
-                    self.optional_character('}');
-
-                    // Check what comes next
-                    if let Some(next_token) = self.peek().cloned() {
-                        if next_token.is_template_middle() {
-                            self.advance();
-                            let middle_span = ParseSpan::new(next_token.index, next_token.end);
-                            let middle_source_span = middle_span.to_absolute(self.absolute_offset);
-                            elements.push(TemplateLiteralElement {
-                                span: middle_span,
-                                source_span: middle_source_span,
-                                text: next_token.str_value.clone(),
-                            });
-                            continue;
-                        } else if next_token.is_template_tail() {
-                            self.advance();
-                            let tail_span = ParseSpan::new(next_token.index, next_token.end);
-                            let tail_source_span = tail_span.to_absolute(self.absolute_offset);
-                            elements.push(TemplateLiteralElement {
-                                span: tail_span,
-                                source_span: tail_source_span,
-                                text: next_token.str_value.clone(),
-                            });
-                            break;
-                        }
-                    }
-                    break;
-                }
-
-                let end = self.current_end_index();
-                let template_span = ParseSpan::new(token.index, end);
-                let template_source_span = template_span.to_absolute(self.absolute_offset);
-                TemplateLiteral {
-                    span: template_span,
-                    source_span: template_source_span,
-                    elements,
-                    expressions,
-                }
+                // Template with interpolations, parsed as an untagged one
+                self.parse_template_literal_parts(token.index, token)
             } else {
                 // This shouldn't happen since we checked is_template() in the caller
                 self.error("Expected template literal after tag");

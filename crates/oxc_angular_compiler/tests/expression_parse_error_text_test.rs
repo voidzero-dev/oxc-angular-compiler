@@ -692,6 +692,43 @@ const ANGULAR_ERRORS: &[Case] = &[
             ),
         ],
     ),
+    // An `as` after `;` is a key, not an alias; a leading `:` is optional before the
+    // first value; `}` is expected in a template literal while it is a recovery point.
+    ("<p *ngIf=\"a; b; as\"></p>", &[("Unexpected token ; at column 5 in [a; b; as]", "1:4")]),
+    ("<p *ngIf=\"a; b: c; as\"></p>", &[]),
+    ("<p *ngFor=\"let x of xs; as\"></p>", &[]),
+    (
+        "<p *ngFor=\"let x of xs; index; as\"></p>",
+        &[("Unexpected token ; at column 19 in [let x of xs; index; as]", "1:4")],
+    ),
+    ("<p *ngIf=\"a; b: c, as\"></p>", &[]),
+    ("<p *ngIf=\":\"></p>", &[]),
+    ("<p *ngIf=\": a\"></p>", &[]),
+    ("<p *ngIf=\"::\"></p>", &[("Unexpected token : at column 2 in [::]", "1:4")]),
+    ("<p *ngIf=\": ;\"></p>", &[("Unexpected token ; at column 3 in [: ;]", "1:4")]),
+    ("<p *ngFor=\": let x of xs\"></p>", &[]),
+    ("<p [x]=\"`${a b}`\"></p>", &[("Missing expected } at column 6 in [`${a b}`]", "1:9")]),
+    ("<p (x)=\"`${a b}`\"></p>", &[("Missing expected } at column 6 in [`${a b}`]", "1:9")]),
+    ("<p [x]=\"`${a; b}`\"></p>", &[("Missing expected } at column 5 in [`${a; b}`]", "1:9")]),
+    ("<p (x)=\"`${a; b}`\"></p>", &[("Missing expected } at column 5 in [`${a; b}`]", "1:9")]),
+    (
+        "<p [x]=\"`${a b}x${c d}`\"></p>",
+        &[
+            ("Missing expected } at column 6 in [`${a b}x${c d}`]", "1:9"),
+            ("Missing expected } at column 13 in [`${a b}x${c d}`]", "1:9"),
+        ],
+    ),
+    (
+        "<p [x]=\"tag`${}`\"></p>",
+        &[
+            ("Unexpected token } at column 7 in [tag`${}`]", "1:9"),
+            ("Template literal interpolation cannot be empty at column 7 in [tag`${}`]", "1:9"),
+        ],
+    ),
+    (
+        "<p [x]=\"tag`${a; b}x${c}`\"></p>",
+        &[("Missing expected } at column 8 in [tag`${a; b}x${c}`]", "1:9")],
+    ),
 ];
 
 /// Templates where ours knowingly differs from Angular 22.3.0, with what ours reports.
