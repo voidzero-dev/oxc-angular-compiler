@@ -42,13 +42,21 @@ describe('code frame header position', () => {
   })
 
   it('counts UTF-16 units before an HTML error in an inline template (ngc: cut.ts(3,53))', () => {
-    const [error] = transformAngularFileSync(componentFile('😀😀<div></span>'), '/x/cut.ts', {}).errors
+    const [error] = transformAngularFileSync(
+      componentFile('😀😀<div></span>'),
+      '/x/cut.ts',
+      {},
+    ).errors
     expect(error.helpMessage).toBe('/x/cut.ts:3:53')
     expect(headers(error.codeframe)).toEqual([',-[/x/cut.ts:3:53]'])
   })
 
   it('ends a line at U+2028 before an inline template error (ngc: cut.ts(4,6))', () => {
-    const result = transformAngularFileSync(componentFile('a\u2028b <i>{{ ) }}</i>'), '/x/cut.ts', {})
+    const result = transformAngularFileSync(
+      componentFile('a\u2028b <i>{{ ) }}</i>'),
+      '/x/cut.ts',
+      {},
+    )
     expect(result.errors).toHaveLength(1)
     const [error] = result.errors
     expect(error.helpMessage).toBe('/x/cut.ts:4:6')
@@ -103,12 +111,14 @@ describe('code frame header position', () => {
     expect(headers(error.codeframe)).toEqual([',-[/x/a.ts:1:40]'])
   })
 
-  it('fixes every header of a frame with more than one context (tsc: a.ts(9,1))', () => {
-    const source = "const s = '😀😀'; if (x) { const q = '😀';\n\n\n\n\n\n\nlet y = 1;\n"
+  it('fixes every header of a frame with more than one context (tsc: a.ts(8,16))', () => {
+    // The last line has emoji before the end of the file (no trailing newline),
+    // so the second header is wrong (8:20) unless it is rewritten too.
+    const source = "const s = '😀😀'; if (x) { const q = '😀';\n\n\n\n\n\n\nlet y = '😀😀';"
     const [error] = transformForBrowserSync(source, '/x/a.ts').errors
     expect(error.message).toBe('Expected `}` but found `EOF`')
-    // 1:26 is the `{` ("Opened here"), 9:1 is the end of the file.
-    expect(headers(error.codeframe)).toEqual([',-[/x/a.ts:1:26]', ',-[/x/a.ts:9:1]'])
+    // 1:26 is the `{` ("Opened here"), 8:16 is the end of the file.
+    expect(headers(error.codeframe)).toEqual([',-[/x/a.ts:1:26]', ',-[/x/a.ts:8:16]'])
   })
 
   it('keeps a Windows path with `:` in the header (tsc: a.ts(1,25))', () => {
