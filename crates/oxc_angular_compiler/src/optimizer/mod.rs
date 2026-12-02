@@ -433,10 +433,10 @@ impl<'a> LineColCursor<'a> {
 
 /// Add source map mappings for an unchanged segment of source code.
 ///
-/// Adds a mapping at the start of the segment, at the beginning of each new line, and at the
-/// start of each token within a line (a run of word characters, or a single punctuation
-/// character). A position inside a line, such as a stack frame's, then maps to its own column
-/// in the source rather than to the start of the line.
+/// Adds a mapping at the start of the segment, at the beginning of each new line inside it,
+/// and at the start of each token within a line (a run of word characters, or a single
+/// punctuation character). A position inside a line, such as a stack frame's, then maps to its
+/// own column in the source rather than to the start of the line.
 fn add_line_mappings_for_segment(
     builder: &mut oxc_sourcemap::SourceMapBuilder,
     segment: &str,
@@ -451,12 +451,17 @@ fn add_line_mappings_for_segment(
     let mut mapped_here = true;
     let mut previous_is_word = false;
 
-    for ch in segment.chars() {
+    for (i, ch) in segment.char_indices() {
         if ch == '\n' {
             out_line += 1;
             out_col = 0;
             src_line += 1;
             src_col = 0;
+            // A `\n` that ends the segment starts a line owned by what comes next: edit text,
+            // which stays unmapped, or the next segment, which adds its own start token.
+            if i + 1 == segment.len() {
+                break;
+            }
             // Add mapping at the start of each new line
             builder.add_token(out_line, out_col, src_line, src_col, Some(0), None);
             mapped_here = true;
@@ -547,5 +552,68 @@ mod tests {
         // Inside a word or on whitespace, a position resolves to the token it belongs to.
         assert_eq!(src_col_at(18), (17, 13));
         assert_eq!(src_col_at(16), (15, 11));
+    }
+
+    /// `(dst_line, dst_col, src)`, where `src` is the source `(line, col)` or `None` if unmapped.
+    type DecodedToken = (u32, u32, Option<(u32, u32)>);
+
+    /// Decodes `json` and returns every token.
+    fn decoded_tokens(json: &str) -> Vec<DecodedToken> {
+        let map = oxc_sourcemap::SourceMap::from_json_string(json).unwrap();
+        map.get_tokens()
+            .map(|t| {
+                let src = t.get_source_id().map(|_| (t.get_src_line(), t.get_src_col()));
+                (t.get_dst_line(), t.get_dst_col(), src)
+            })
+            .collect()
+    }
+
+    /// Asserts no two tokens share a generated position.
+    fn assert_unique_dst(tokens: &[DecodedToken]) {
+        let mut dst: Vec<_> = tokens.iter().map(|(l, c, _)| (*l, *c)).collect();
+        dst.sort_unstable();
+        let len = dst.len();
+        dst.dedup();
+        assert_eq!(dst.len(), len, "duplicate generated positions in {tokens:?}");
+    }
+
+    #[test]
+    fn test_sourcemap_inserted_line_is_unmapped() {
+        // The segment before the insertion ends with `\n`, so the inserted `X` starts a line.
+        let (output, map) =
+            apply_edits_with_sourcemap("a\nb\n", vec![Edit::insert(2, "X\n".to_string())], "x.js");
+        assert_eq!(output, "a\nX\nb\n");
+        let json = map.expect("map requested");
+        let tokens = decoded_tokens(&json);
+        assert_unique_dst(&tokens);
+
+        let map = oxc_sourcemap::SourceMap::from_json_string(&json).unwrap();
+        let table = map.generate_lookup_table();
+        let src_at = |line: u32, col: u32| {
+            map.lookup_token(&table, line, col)
+                .filter(|t| t.get_source_id().is_some())
+                .map(|t| (t.get_src_line(), t.get_src_col()))
+        };
+        assert_eq!(src_at(0, 0), Some((0, 0)));
+        // The inserted `X` has no source, so it must not map to `b`.
+        assert_eq!(src_at(1, 0), None);
+        assert_eq!(src_at(2, 0), Some((1, 0)));
+    }
+
+    #[test]
+    fn test_sourcemap_line_after_removed_line_maps_to_its_own_source() {
+        // Removing the decorator line leaves `export` at the start of output line 1.
+        let code = "x;\n@C({})\nexport class A {}\n";
+        let (output, map) =
+            apply_edits_with_sourcemap(code, vec![Edit::replace(3, 10, String::new())], "x.js");
+        assert_eq!(output, "x;\nexport class A {}\n");
+        let json = map.expect("map requested");
+        let tokens = decoded_tokens(&json);
+        assert_unique_dst(&tokens);
+
+        let map = oxc_sourcemap::SourceMap::from_json_string(&json).unwrap();
+        let table = map.generate_lookup_table();
+        let token = map.lookup_token(&table, 1, 0).unwrap();
+        assert_eq!((token.get_src_line(), token.get_src_col()), (2, 0));
     }
 }
