@@ -8,8 +8,8 @@ use std::collections::HashMap;
 
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::{
-    ResolvedResources, TransformOptions, compile_template_for_hmr, compile_template_to_js,
-    transform_angular_file,
+    ResolvedResources, TransformOptions, compile_component_template, compile_template_for_hmr,
+    compile_template_to_js, transform_angular_file,
 };
 use oxc_diagnostics::OxcDiagnostic;
 
@@ -263,6 +263,133 @@ fn missing_track_through_compile_template_for_hmr() {
     };
     assert_eq!(diagnostic.message, "@for loop must have a \"track\" expression");
     assert_eq!(diagnostic.help.as_deref(), Some("line 2, column 1 of the template"));
+}
+
+/// The template-only entry point without a source file reports a position within the
+/// template. `ngc` reports `2:1`.
+#[test]
+fn missing_track_through_compile_component_template() {
+    let template = "<p>a</p>\n@for (item of items) { x }";
+    let allocator = Allocator::default();
+    let diagnostics = compile_component_template(&allocator, template, "Cut", "/x/cut.ts")
+        .expect_err("the template should not compile");
+    let [diagnostic] = diagnostics.as_slice() else {
+        panic!("expected one diagnostic, got {diagnostics:?}");
+    };
+    assert_eq!(diagnostic.message, "@for loop must have a \"track\" expression");
+    assert!(diagnostic.labels.is_empty());
+    assert_eq!(diagnostic.help.as_deref(), Some("line 2, column 1 of the template"));
+}
+
+/// An expression parser error has no position, so none is made up for it.
+#[test]
+fn expression_error_has_no_position() {
+    let source = "import { Component } from '@angular/core';
+@Component({ selector: 'x-cut', template: `<p>
+{{ a + }}</p>` })
+export class Cut {}
+";
+    let diagnostics = transform(source, None);
+    // The error is reported twice for now; each copy has no position.
+    assert_ne!(diagnostics.len(), 0);
+    for diagnostic in &diagnostics {
+        assert!(diagnostic.message.contains("[ a + ]"), "{diagnostic:?}");
+        assert!(diagnostic.labels.is_empty(), "{diagnostic:?}");
+        assert_eq!(diagnostic.help, None, "{diagnostic:?}");
+    }
+}
+
+/// The one error `template` gives through `compile_template_to_js`, which treats the
+/// template as the source.
+fn template_error(template: &str) -> OxcDiagnostic {
+    let allocator = Allocator::default();
+    let diagnostics = compile_template_to_js(&allocator, template, "Cut", "/x/cut.html")
+        .expect_err("the template should not compile");
+    let [diagnostic] = <[OxcDiagnostic; 1]>::try_from(diagnostics)
+        .unwrap_or_else(|d| panic!("expected one diagnostic, got {d:?}"));
+    diagnostic
+}
+
+// The block parameter errors below are reported where Angular reports them: the
+// expected `line:column` and labelled text are what `parseTemplate` from
+// `@angular/compiler` 22.3.0 gives for the same template.
+
+#[test]
+fn for_let_parameter_error_points_at_the_parameter() {
+    let template = "<p>a</p>\n@for (item of items; track item; let i = $foo) { {{ item }} }";
+    let diagnostic = template_error(template);
+    assert!(diagnostic.message.starts_with("Unknown \"let\" parameter variable \"$foo\""));
+    assert_eq!(labelled(&diagnostic, template), ["let i = $foo"]);
+    assert_eq!(diagnostic.help.as_deref(), Some("/x/cut.html:2:34"));
+}
+
+#[test]
+fn for_parameter_error_in_a_multi_line_header() {
+    let template = "<div>\n  @for (item of items;\n        track item;\n        foo bar) {\n    x\n  }\n</div>";
+    let diagnostic = template_error(template);
+    assert_eq!(diagnostic.message, "Unrecognized @for loop parameter \"foo bar\"");
+    assert_eq!(labelled(&diagnostic, template), ["foo bar"]);
+    assert_eq!(diagnostic.help.as_deref(), Some("/x/cut.html:4:9"));
+}
+
+#[test]
+fn if_parameter_error_points_at_the_parameter() {
+    let template = "<p>a</p>\n@if (cond; as a; as b) { x }";
+    let diagnostic = template_error(template);
+    assert_eq!(diagnostic.message, "Conditional can only have one \"as\" expression");
+    assert_eq!(labelled(&diagnostic, template), ["as b"]);
+    assert_eq!(diagnostic.help.as_deref(), Some("/x/cut.html:2:18"));
+}
+
+#[test]
+fn else_if_parameter_error_points_at_the_parameter() {
+    let template = "@if (a) {\n  x\n} @else if (b; as c; as d) {\n  y\n}";
+    let diagnostic = template_error(template);
+    assert_eq!(diagnostic.message, "Conditional can only have one \"as\" expression");
+    assert_eq!(labelled(&diagnostic, template), ["as d"]);
+    assert_eq!(diagnostic.help.as_deref(), Some("/x/cut.html:3:22"));
+}
+
+/// Angular reports a bad `@placeholder` or `@loading` parameter at the block start.
+#[test]
+fn placeholder_parameter_error_points_at_the_block_start() {
+    let template = "@defer {\n  a\n} @placeholder (minimum abc) {\n  b\n}";
+    let diagnostic = template_error(template);
+    assert_eq!(diagnostic.message, "Could not parse time value of parameter \"minimum\"");
+    assert_eq!(labelled(&diagnostic, template), ["@placeholder (minimum abc) {"]);
+    assert_eq!(diagnostic.help.as_deref(), Some("/x/cut.html:3:3"));
+}
+
+#[test]
+fn loading_parameter_error_points_at_the_block_start() {
+    let template = "@defer { a } @loading (foo; after 1s) { b }";
+    let diagnostic = template_error(template);
+    assert_eq!(diagnostic.message, "Unrecognized parameter in @loading block: \"foo\"");
+    assert_eq!(labelled(&diagnostic, template), ["@loading (foo; after 1s) {"]);
+    assert_eq!(diagnostic.help.as_deref(), Some("/x/cut.html:1:14"));
+}
+
+/// The same `@for` header error in a `templateUrl` file: `ngc` reports `cut.html:4:9`.
+#[test]
+fn for_parameter_error_in_a_template_url_file() {
+    let source = "import { Component } from '@angular/core';
+@Component({ selector: 'x-cut', templateUrl: './cut.html' })
+export class Cut { items = [1]; }
+";
+    let mut templates = HashMap::new();
+    templates.insert(
+        "./cut.html".to_string(),
+        "<div>\n  @for (item of items;\n        track item;\n        foo bar) {\n    x\n  }\n</div>"
+            .to_string(),
+    );
+    let resources = ResolvedResources { templates, styles: HashMap::new() };
+    let diagnostics = transform(source, Some(&resources));
+    let [diagnostic] = diagnostics.as_slice() else {
+        panic!("expected one diagnostic, got {diagnostics:?}");
+    };
+    assert_eq!(diagnostic.message, "Unrecognized @for loop parameter \"foo bar\"");
+    assert!(labelled(diagnostic, source).is_empty());
+    assert_eq!(diagnostic.help.as_deref(), Some("./cut.html:4:9"));
 }
 
 #[test]

@@ -6532,8 +6532,9 @@ fn line_and_column(text: &str, offset: u32) -> (usize, usize) {
 
 /// Converts a template error (from the HTML parser or the HTML-to-R3 transform) to a
 /// diagnostic that says where it is: as a label when the template is part of the
-/// rendered source, and always as `file:line:column` (or a line and column within the
-/// template) in the help text.
+/// rendered source, and as `file:line:column` (or a line and column within the
+/// template) in the help text. An error without a position (an expression parser
+/// error) keeps only its message.
 fn html_parse_error_diagnostic(
     error: &crate::util::ParseError,
     origin: &TemplateOrigin<'_>,
