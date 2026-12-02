@@ -42,6 +42,7 @@ describe('SSR + HMR (Issue #109)', () => {
     expect(result.code).toContain('ɵɵreplaceMetadata')
     expect(result.code).toContain('import.meta.hot')
     expect(result.code).toContain('angular:component-update')
+    expect(result.code).toContain('ɵɵgetReplaceMetadataURL')
   })
 
   it('should NOT inject HMR code when hmr is disabled (SSR-side)', async () => {
@@ -54,7 +55,8 @@ describe('SSR + HMR (Issue #109)', () => {
     expect(result.code).not.toContain('ɵɵreplaceMetadata')
     expect(result.code).not.toContain('import.meta.hot')
     expect(result.code).not.toContain('angular:component-update')
-    expect(result.code).not.toContain('@ng/component')
+    // The `@ng/component` URL is built at run time, so check the call that builds it.
+    expect(result.code).not.toContain('ɵɵgetReplaceMetadataURL')
     // But the component should still be compiled correctly
     expect(result.code).toContain('ɵɵdefineComponent')
     expect(result.code).toContain('AppComponent')

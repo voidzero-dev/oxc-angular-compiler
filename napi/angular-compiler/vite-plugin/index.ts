@@ -343,6 +343,25 @@ function resolveMinifyComponentStyles(
   return resolvedBuild?.minify !== false
 }
 
+// The part of Vitest's `configureVitest` context the plugin reads, typed
+// here so the plugin does not depend on Vitest's types.
+interface VitestWatcherLike {
+  on(event: string, listener: (file: string) => void): unknown
+  add?(file: string): unknown
+}
+
+interface VitestPluginContextLike {
+  vitest: {
+    vite?: {
+      watcher?: VitestWatcherLike
+    }
+  }
+}
+
+interface VitestPluginHooks {
+  configureVitest?: (context: VitestPluginContextLike) => void
+}
+
 /**
  * Create the Angular Vite plugin.
  */
@@ -409,9 +428,20 @@ export function angular(options: PluginOptions = {}): Plugin[] {
 
   let resolvedConfig: ResolvedConfig
   let viteServer: ViteDevServer | undefined
+  // Vitest's root server watcher, set only in a `test.projects` entry, where
+  // the project's own server does not watch (see `configureVitest`).
+  let vitestRootWatcher: VitestWatcherLike | undefined
   let watchMode = false
   let inlineBuild: InlineBuildMinifyOptions | undefined
   let outputMinify: unknown
+
+  // Watch a resource or preprocessor dependency, which may lie outside the
+  // root. In a Vitest `test.projects` entry the project's watcher does
+  // nothing, so add it to Vitest's root watcher too.
+  function watchFile(file: string): void {
+    viteServer?.watcher?.add?.(file)
+    vitestRootWatcher?.add?.(file)
+  }
 
   // For each component .ts file, the set of component class names declared
   // inside it. A file can legally have multiple @Component classes — Angular
@@ -517,6 +547,27 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     compiledStyles.clear()
   }
 
+  // Drop what is cached from a changed file. Called by `watchChange` and
+  // `handleHotUpdate`; running twice for one event is harmless.
+  function invalidateCachedFile(file: string): void {
+    // Every file event starts a new HMR cycle for compiled styles, before
+    // anything can preprocess one (see `compiledStyles`).
+    startStyleCycle()
+
+    const normalizedFile = normalizePath(file)
+    // The file's cached contents are stale, whatever its role now. A
+    // template edited while its component fails to compile is not
+    // registered as the component's at that moment (the failed transform
+    // found no templateUrl), so `handleHotUpdate`'s branches would leave its
+    // old contents cached for the component's next transform.
+    resourceCache.delete(normalizedFile)
+    // A preprocessor dependency (a Sass partial) has no entry of its own:
+    // its contents are cached in each style compiled from it.
+    for (const style of styleDepOwners.get(normalizedFile) ?? []) {
+      resourceCache.delete(style)
+    }
+  }
+
   // Preprocess a component stylesheet (SCSS, Less, PostCSS, ...), reusing the
   // output built earlier in this HMR cycle from the same source text. Throws
   // what `preprocessCSS` throws; failures are not cached.
@@ -560,7 +611,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       // dev-server root); register them with the watcher so their edits reach
       // `handleHotUpdate`.
       if (watchMode && viteServer && processed.deps) {
-        for (const dep of processed.deps) viteServer.watcher?.add?.(dep)
+        for (const dep of processed.deps) watchFile(dep)
       }
     } catch (e) {
       console.warn(`Failed to preprocess style: ${stylePath}`, e)
@@ -583,7 +634,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       let owners = styleComponentOwners.get(normalizedStylePath)
       if (!owners) styleComponentOwners.set(normalizedStylePath, (owners = new Set()))
       owners.add(owner)
-      viteServer.watcher?.add?.(stylePath)
+      watchFile(stylePath)
       await refreshStyleDeps(stylePath)
     }
   }
@@ -788,7 +839,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     // of another component.
     for (const dep of styleDepsCache.get(normalizedStylePath) ?? []) {
       if (dep === normalizedStylePath) continue
-      if (watchMode && viteServer) viteServer.watcher?.add?.(dep)
+      if (watchMode && viteServer) watchFile(dep)
     }
 
     styles[styleUrl] = [content]
@@ -807,7 +858,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   /**
    * Main Angular plugin for file transformation.
    */
-  function angularPlugin(): Plugin {
+  function angularPlugin(): Plugin & VitestPluginHooks {
     return {
       name: '@oxc-angular/vite',
       async config(config, { command }) {
@@ -1331,8 +1382,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               }
               // Watch the file so edits reach `handleHotUpdate` even when it
               // lives outside the dev-server root.
-              viteServer.watcher?.add?.(dep)
-              // Templates only, and only while HMR is on.
+              watchFile(dep)
+              // Templates only, unless `server.hmr` is false (below).
               //
               // Styles must stay out of the graph: the import edge makes Vite
               // propagate a style change up to this component `.ts` and
@@ -1348,6 +1399,18 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               // `full-reload` with path `*`.
               if (pluginOptions.liveReload && TEMPLATE_REGEX.test(normalizedDep)) {
                 this.addWatchFile(dep)
+              } else if (
+                resolvedConfig?.server?.hmr === false &&
+                directStyleUrls.has(normalizedDep)
+              ) {
+                // With `server.hmr: false` (always under Vitest) nothing
+                // propagates HMR, so styles and their preprocessor deps can
+                // take the edge too. Vitest finds the tests to re-run through
+                // it, and Vite drops this component's cached transform.
+                this.addWatchFile(dep)
+                for (const styleDep of styleDepsCache.get(normalizedDep) ?? []) {
+                  if (styleDep !== normalizedDep) this.addWatchFile(styleDep)
+                }
               }
             }
           }
@@ -1446,22 +1509,29 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           }
         },
       },
-      async handleHotUpdate(ctx) {
-        // Every file event starts a new HMR cycle for compiled styles, before
-        // anything below can preprocess one (see `compiledStyles`).
-        startStyleCycle()
-
-        // The file's cached contents are stale, whatever its role now. A
-        // template edited while its component fails to compile is not
-        // registered as the component's at that moment (the failed transform
-        // found no templateUrl), so the branches below would leave its old
-        // contents cached for the component's next transform.
-        resourceCache.delete(normalizePath(ctx.file))
-        // A preprocessor dependency (a Sass partial) has no entry of its own:
-        // its contents are cached in each style compiled from it.
-        for (const style of styleDepOwners.get(normalizePath(ctx.file)) ?? []) {
-          resourceCache.delete(style)
+      // Vite calls this for every watcher event, before `handleHotUpdate`.
+      // `handleHotUpdate` is skipped when `server.hmr` is false (always under
+      // Vitest), so the caches must be cleared here too, or a watch re-run
+      // reads the old template or stylesheet.
+      watchChange(id) {
+        invalidateCachedFile(id)
+      },
+      // In a Vitest `test.projects` entry, the project's server does not
+      // watch: only Vitest's root server does, and it does not hold this
+      // plugin, so `watchChange` above never runs. Listen to that watcher,
+      // and watch resources with it (see `watchFile`): it only watches its
+      // own root, and a resource may lie outside it.
+      configureVitest({ vitest }: VitestPluginContextLike) {
+        const watcher = vitest.vite?.watcher
+        // Without projects, this plugin is on the root server already.
+        if (!watcher || vitest.vite === viteServer) return
+        vitestRootWatcher = watcher
+        for (const event of ['change', 'add', 'unlink']) {
+          watcher.on(event, (file: string) => invalidateCachedFile(file))
         }
+      },
+      async handleHotUpdate(ctx) {
+        invalidateCachedFile(ctx.file)
 
         if (!pluginOptions.liveReload) return
 
