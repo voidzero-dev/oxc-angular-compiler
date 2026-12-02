@@ -517,6 +517,27 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     compiledStyles.clear()
   }
 
+  // Drop what is cached from a changed file. Called by `watchChange` and
+  // `handleHotUpdate`; running twice for one event is harmless.
+  function invalidateCachedFile(file: string): void {
+    // Every file event starts a new HMR cycle for compiled styles, before
+    // anything can preprocess one (see `compiledStyles`).
+    startStyleCycle()
+
+    const normalizedFile = normalizePath(file)
+    // The file's cached contents are stale, whatever its role now. A
+    // template edited while its component fails to compile is not
+    // registered as the component's at that moment (the failed transform
+    // found no templateUrl), so `handleHotUpdate`'s branches would leave its
+    // old contents cached for the component's next transform.
+    resourceCache.delete(normalizedFile)
+    // A preprocessor dependency (a Sass partial) has no entry of its own:
+    // its contents are cached in each style compiled from it.
+    for (const style of styleDepOwners.get(normalizedFile) ?? []) {
+      resourceCache.delete(style)
+    }
+  }
+
   // Preprocess a component stylesheet (SCSS, Less, PostCSS, ...), reusing the
   // output built earlier in this HMR cycle from the same source text. Throws
   // what `preprocessCSS` throws; failures are not cached.
@@ -1446,22 +1467,15 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           }
         },
       },
+      // Vite calls this for every watcher event, before `handleHotUpdate`.
+      // `handleHotUpdate` is skipped when `server.hmr` is false (always under
+      // Vitest), so the caches must be cleared here too, or a watch re-run
+      // reads the old template or stylesheet.
+      watchChange(id) {
+        invalidateCachedFile(id)
+      },
       async handleHotUpdate(ctx) {
-        // Every file event starts a new HMR cycle for compiled styles, before
-        // anything below can preprocess one (see `compiledStyles`).
-        startStyleCycle()
-
-        // The file's cached contents are stale, whatever its role now. A
-        // template edited while its component fails to compile is not
-        // registered as the component's at that moment (the failed transform
-        // found no templateUrl), so the branches below would leave its old
-        // contents cached for the component's next transform.
-        resourceCache.delete(normalizePath(ctx.file))
-        // A preprocessor dependency (a Sass partial) has no entry of its own:
-        // its contents are cached in each style compiled from it.
-        for (const style of styleDepOwners.get(normalizePath(ctx.file)) ?? []) {
-          resourceCache.delete(style)
-        }
+        invalidateCachedFile(ctx.file)
 
         if (!pluginOptions.liveReload) return
 

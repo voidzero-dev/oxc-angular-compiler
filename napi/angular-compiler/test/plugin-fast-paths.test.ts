@@ -15,7 +15,8 @@
  * - One stylesheet edit is preprocessed once per HMR cycle, not once by
  *   `handleHotUpdate`, once by the endpoint, and once by the next transform.
  * - With Vite's `server.hmr: false` (set by Vitest), `transform` emits no HMR
- *   initializer.
+ *   initializer, and `watchChange` (not `handleHotUpdate`) drops the cached
+ *   external template and stylesheet of an edited file.
  */
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -215,6 +216,69 @@ describe("Vite's server.hmr setting", () => {
       if (verdict === 'emits') expect(code).toContain(marker)
       else expect(code).not.toContain(marker)
     }
+  })
+})
+
+describe('watcher events with server.hmr false (Vitest watch)', () => {
+  // Vite calls `watchChange` for every file event, but `handleHotUpdate` only
+  // when `server.hmr` is not false.
+  function watchChange(plugin: Plugin, file: string) {
+    return callPluginHook(plugin.watchChange, normalizePath(file), { event: 'update' })
+  }
+
+  it('re-reads an edited external template', async () => {
+    const templatePath = join(appDir, 'watch-tpl.component.html')
+    const componentPath = join(appDir, 'watch-tpl.component.ts')
+    const source = `
+      import { Component } from '@angular/core';
+      @Component({ selector: 'app-watch-tpl', templateUrl: './watch-tpl.component.html' })
+      export class WatchTplComponent {}
+    `
+    writeFileSync(templatePath, '<p>template v1</p>')
+    writeFileSync(componentPath, source)
+
+    const plugin = getAngularPlugin()
+    await setupPlugin(plugin, 'serve', false)
+    expect((await transform(plugin, source, componentPath)).code).toContain('template v1')
+
+    writeFileSync(templatePath, '<p>template v2</p>')
+    await watchChange(plugin, templatePath)
+    const { code } = await transform(plugin, source, componentPath)
+
+    expect(code).toContain('template v2')
+    expect(code).not.toContain('template v1')
+  })
+
+  it('rebuilds a stylesheet after it or one of its Sass partials changes', async () => {
+    const stylePath = join(appDir, 'watch-style.component.scss')
+    const partialPath = join(appDir, '_watch-colors.scss')
+    const componentPath = join(appDir, 'watch-style.component.ts')
+    const source = `
+      import { Component } from '@angular/core';
+      @Component({
+        selector: 'app-watch-style',
+        template: '<h1>Hello</h1>',
+        styleUrl: './watch-style.component.scss',
+      })
+      export class WatchStyleComponent {}
+    `
+    writeFileSync(partialPath, '$c: red;')
+    writeFileSync(stylePath, `@use 'watch-colors' as p; h1 { color: p.$c; }`)
+    writeFileSync(componentPath, source)
+
+    const plugin = getAngularPlugin()
+    await setupPlugin(plugin, 'serve', false)
+    expect((await transform(plugin, source, componentPath)).code).toContain('color: red')
+
+    // The partial: the style's own text is unchanged.
+    writeFileSync(partialPath, '$c: green;')
+    await watchChange(plugin, partialPath)
+    expect((await transform(plugin, source, componentPath)).code).toContain('color: green')
+
+    // The stylesheet itself.
+    writeFileSync(stylePath, `@use 'watch-colors' as p; h1 { color: p.$c; margin: 0; }`)
+    await watchChange(plugin, stylePath)
+    expect((await transform(plugin, source, componentPath)).code).toContain('margin: 0')
   })
 })
 
