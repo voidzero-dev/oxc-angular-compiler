@@ -1712,6 +1712,32 @@ fn test_link_reports_a_template_error() {
     );
 }
 
+/// The position of the template counts columns in UTF-16 code units and ends lines at
+/// CR too, like Babel, which runs Angular's linker: for these files the 22.3.0 linker's
+/// error frame points at `4:151`, `4:152` (`😀` takes two columns) and `4:151`.
+#[test]
+fn test_link_template_error_position_counts_like_babel() {
+    let declaration = |selector: &str, newline: &str| {
+        format!(
+            "import * as i0 from \"@angular/core\";{newline}class Bad {{{newline}}}{newline}Bad.ɵcmp = i0.ɵɵngDeclareComponent({{ minVersion: \"14.0.0\", version: \"20.1.4\", type: Bad, isStandalone: true, selector: \"{selector}\", ngImport: i0, template: '<input [(x)]=\"a?.b.c\">' }});\n"
+        )
+    };
+    for (code, expected) in [
+        (declaration("x-a", "\n"), "lib.mjs:4:151"),
+        (declaration("x-\u{1F600}", "\n"), "lib.mjs:4:152"),
+        (declaration("x-a", "\r"), "lib.mjs:4:151"),
+    ] {
+        let allocator = Allocator::default();
+        let options = LinkOptions {
+            angular_version: Some(AngularVersion::new(20, 1, 4)),
+            ..LinkOptions::default()
+        };
+        let result = link_with_options(&allocator, &code, "lib.mjs", &options);
+        let helps: Vec<_> = result.errors.iter().map(|e| e.help.as_deref()).collect();
+        assert_eq!(helps, [Some(expected)], "{code:?}");
+    }
+}
+
 /// The other declarations of the file still link.
 #[test]
 fn test_link_reports_a_template_error_and_links_the_rest() {

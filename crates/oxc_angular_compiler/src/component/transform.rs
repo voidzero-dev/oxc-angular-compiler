@@ -18,6 +18,7 @@ use oxc_span::{GetSpan, SourceType, Span};
 use oxc_str::Ident;
 
 use crate::r3::CORE;
+use crate::util::line_and_column;
 use crate::util::lone_surrogate::{Piece, js_str_to_str, pieces};
 use rustc_hash::FxHashMap;
 
@@ -6559,13 +6560,6 @@ impl<'s> TemplateOrigin<'s> {
             _ => Self::Unknown,
         }
     }
-}
-
-/// The 1-based line and column of a byte offset in `text`, counting columns in characters.
-fn line_and_column(text: &str, offset: u32) -> (usize, usize) {
-    let before = &text[..(offset as usize).min(text.len())];
-    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
-    (before.matches('\n').count() + 1, before[line_start..].chars().count() + 1)
 }
 
 /// Converts a template error (from the HTML parser or the HTML-to-R3 transform) to a

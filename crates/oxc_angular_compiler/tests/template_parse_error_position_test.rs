@@ -629,3 +629,107 @@ export class Ok { on() { return true; } }
 ";
     assert!(transform(source, None).is_empty());
 }
+
+/// A component of its own file, as the `ngc` runs below compiled it.
+fn component(meta: &str) -> String {
+    format!(
+        "import {{ Component }} from '@angular/core';\n@Component({{ selector: 'x-cut', {meta} }})\nexport class Cut {{ items = [1]; cond = true; }}\n"
+    )
+}
+
+/// The help text of the one error transforming `source` reports, with `cut_html` as
+/// the text of `./cut.html` when given.
+fn error_help(source: &str, cut_html: Option<&str>) -> String {
+    let resources = cut_html.map(|html| ResolvedResources {
+        templates: HashMap::from([("./cut.html".to_string(), html.to_string())]),
+        styles: HashMap::new(),
+    });
+    let diagnostics = transform(source, resources.as_ref());
+    let [diagnostic] = diagnostics.as_slice() else {
+        panic!("expected one diagnostic, got {diagnostics:?}");
+    };
+    diagnostic.help.as_deref().unwrap_or_default().to_string()
+}
+
+// The positions below are what `ngc` from `@angular/compiler-cli` 22.3.0 reports for
+// the same files. They are TypeScript positions: a column counts UTF-16 code units,
+// so a character outside the BMP (`😀`) takes two, and a line ends at LF, CR, CRLF,
+// U+2028 or U+2029.
+
+#[test]
+fn emoji_before_an_error_in_an_inline_template() {
+    for (meta, expected) in [
+        ("template: '<p>\u{1F600}</p>@if (cond) text'", "/x/cut.ts:2:53"),
+        ("template: '<p>\u{1F600}\u{1F600}</p>@if (cond) text'", "/x/cut.ts:2:55"),
+        ("template: '<p>\u{1F600}</p>@for (item of items) { x }'", "/x/cut.ts:2:53"),
+        // A character in the BMP takes one column, as before.
+        ("template: '<p>\u{e9}</p>@if (cond) text'", "/x/cut.ts:2:52"),
+    ] {
+        assert_eq!(error_help(&component(meta), None), expected, "{meta}");
+    }
+}
+
+/// The label is still the byte span of the error in the source.
+#[test]
+fn emoji_before_an_error_keeps_the_label() {
+    let source = component("template: '<p>\u{1F600}</p>@if (cond) text'");
+    let diagnostics = transform(&source, None);
+    let [diagnostic] = diagnostics.as_slice() else {
+        panic!("expected one diagnostic, got {diagnostics:?}");
+    };
+    assert_eq!(labelled(diagnostic, &source), ["@if (cond) "]);
+}
+
+#[test]
+fn emoji_before_an_error_in_a_template_url_file() {
+    let source = component("templateUrl: './cut.html'");
+    for (html, expected) in [
+        ("<p>\u{1F600}\u{1F600}</p>@if (cond) text", "./cut.html:1:12"),
+        ("<p>a</p>\n<p>\u{1F600}</p>@for (item of items) { x }", "./cut.html:2:10"),
+    ] {
+        assert_eq!(error_help(&source, Some(html)), expected, "{html:?}");
+    }
+}
+
+/// An inline template written with an escape has no position in the file, so the
+/// position is within the template: `parseTemplate` puts the error at line 1,
+/// column 6 (both from 0) of `<p>\n😀</p>@if (cond) text`.
+#[test]
+fn emoji_before_an_error_in_an_inline_template_written_with_escapes() {
+    let source = component("template: '<p>\\n\u{1F600}</p>@if (cond) text'");
+    assert_eq!(error_help(&source, None), "line 2, column 7 of the template");
+}
+
+#[test]
+fn line_separators_before_an_error_in_an_inline_template() {
+    for (meta, expected) in [
+        ("template: '<p>a</p>\u{2028}@if (cond) text'", "/x/cut.ts:3:1"),
+        ("template: '<p>a</p>\u{2029}@if (cond) text'", "/x/cut.ts:3:1"),
+    ] {
+        assert_eq!(error_help(&component(meta), None), expected, "{meta:?}");
+    }
+}
+
+#[test]
+fn line_breaks_of_the_component_file() {
+    let source = component("template: '<p>a</p>@if (cond) text'");
+    for (newline, expected) in [("\r", "/x/cut.ts:2:52"), ("\r\n", "/x/cut.ts:2:52")] {
+        let source = source.replace('\n', newline);
+        assert_eq!(error_help(&source, None), expected, "{newline:?}");
+    }
+}
+
+#[test]
+fn line_breaks_before_an_error_in_a_template_url_file() {
+    let source = component("templateUrl: './cut.html'");
+    for (html, expected) in [
+        ("<p>a</p>\r@if (cond) text", "./cut.html:2:1"),
+        ("<p>a</p>\r\n  @if (cond) text", "./cut.html:2:3"),
+        ("<p>a</p>\u{2028}  @if (cond) text", "./cut.html:2:3"),
+        ("<p>a</p>\u{2029}  @if (cond) text", "./cut.html:2:3"),
+        ("<p>a</p>\r  @for (item of items) { x }", "./cut.html:2:3"),
+        ("<p>a</p>\u{2028}  @for (item of items) { x }", "./cut.html:2:3"),
+    ] {
+        assert_eq!(error_help(&source, Some(html)), expected, "{html:?}");
+    }
+}
