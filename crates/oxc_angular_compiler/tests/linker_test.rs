@@ -1737,14 +1737,16 @@ fn test_link_reports_a_template_error_and_links_the_rest() {
         "{:?}",
         result.errors
     );
-    // An expression error has no position in the template, so none is made up for it.
+    // An expression error is reported once, at its `{{ }}` (line 2, column 1 in Angular's
+    // `parseTemplate`).
     let code = code.replace("<div></span>", "<p>\\n{{ a + }}</p>");
     let result = link(&allocator, &code, "lib.mjs");
-    assert!(!result.errors.is_empty(), "{}", result.code);
-    for error in &result.errors {
-        assert!(error.message.contains("[ a + ]"), "{}", error.message);
-        assert!(!error.message.contains("of the template)"), "{}", error.message);
-    }
+    assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+    assert_eq!(
+        result.errors[0].message,
+        "Errors found in the template:\nUnexpected end of expression:  a +  at the end of the \
+         expression [ a + ] (line 2, column 1 of the template)"
+    );
 }
 
 /// Like Angular's `toR3DirectiveMeta`, a partial `host` with errors keeps the

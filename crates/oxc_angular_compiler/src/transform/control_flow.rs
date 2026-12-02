@@ -239,6 +239,7 @@ pub fn parse_conditional_params<'a>(
         expr_str,
         first_param.span,
         0, // No prefix in conditional expression
+        &mut errors,
     ));
 
     // Process additional parameters for "as" alias
@@ -438,6 +439,7 @@ pub fn parse_for_loop_parameters<'a>(
         raw_expression_alloc,
         expression_param.span,
         expression_offset,
+        &mut errors,
     );
 
     // Create default context variables
@@ -469,6 +471,7 @@ pub fn parse_for_loop_parameters<'a>(
                     track_expr_str,
                     param.span,
                     track_offset,
+                    &mut errors,
                 );
 
                 // Calculate keyword span (the "track" part)
@@ -714,17 +717,20 @@ fn create_empty_ast_with_source<'a>(allocator: &'a Allocator, span: Span) -> AST
 /// Parses an expression string to an ASTWithSource.
 /// The `expression_start_offset` is the offset from `span.start` where the expression
 /// actually starts within the parameter (e.g., 6 for "track " prefix).
-/// Reference: r3_control_flow.ts lines 577-604
+/// Its errors are added to `errors` at `span`, the parameter, as Angular reports them.
+/// Reference: r3_control_flow.ts lines 577-604 (`parseBlockParameterToBinding`)
 fn parse_expression_to_ast_with_source<'a>(
     _allocator: &'a Allocator,
     binding_parser: &BindingParser<'a>,
     expr_str: &'a str,
     span: Span,
     expression_start_offset: u32,
+    errors: &mut std::vec::Vec<BlockParamError>,
 ) -> ASTWithSource<'a> {
     // Calculate the actual span for the expression by adding the offset
     let expr_span = Span::new(span.start + expression_start_offset, span.end);
     let result = binding_parser.parse_binding(expr_str, expr_span);
+    errors.extend(result.errors.into_iter().map(|error| BlockParamError::new(span, error.msg)));
 
     ASTWithSource {
         ast: result.ast,
@@ -841,7 +847,6 @@ use crate::ast::r3::{
     R3TimerDeferredTrigger, R3ViewportDeferredTrigger,
 };
 use crate::parser::expression::{Lexer, Token, TokenType};
-use crate::util::ParseError;
 
 /// Result of parsing defer block triggers.
 pub struct DeferTriggerParseResult<'a> {
@@ -857,22 +862,18 @@ pub struct DeferTriggerParseResult<'a> {
     pub errors: std::vec::Vec<DeferTriggerError>,
 }
 
-/// An error produced while parsing `@defer` triggers.
-pub enum DeferTriggerError {
-    /// A trigger error.
-    Trigger {
-        /// Where the error is reported (an absolute template span).
-        span: Span,
-        /// The error message.
-        msg: String,
-    },
-    /// An error from parsing a trigger expression (`when` condition or `viewport` options).
-    Expression(ParseError),
+/// An error produced while parsing `@defer` triggers, a trigger expression's
+/// (`when` condition or `viewport` options) included.
+pub struct DeferTriggerError {
+    /// Where the error is reported (an absolute template span).
+    pub span: Span,
+    /// The error message.
+    pub msg: String,
 }
 
 impl DeferTriggerError {
     fn new(span: Span, msg: impl Into<String>) -> Self {
-        Self::Trigger { span, msg: msg.into() }
+        Self { span, msg: msg.into() }
     }
 }
 
@@ -1136,7 +1137,8 @@ fn parse_when_trigger<'a>(
     let condition = &param.expression[start..];
     let parsed = binding_parser
         .parse_binding(condition, Span::new(param.span.start + start as u32, param.span.end));
-    errors.extend(parsed.errors.into_iter().map(DeferTriggerError::Expression));
+    // Angular reports the condition's errors at the whole parameter (`when cond`).
+    errors.extend(parsed.errors.into_iter().map(|e| DeferTriggerError::new(param.span, e.msg)));
 
     let trigger = R3BoundDeferredTrigger {
         value: parsed.ast,
@@ -1555,7 +1557,10 @@ impl<'a> OnTriggerParser<'_, 'a> {
                     param.expression,
                     Span::new(offset, offset + param.expression.len() as u32),
                 );
-                self.errors.extend(parsed.errors.into_iter().map(DeferTriggerError::Expression));
+                // Angular reports their errors at the trigger.
+                self.errors.extend(
+                    parsed.errors.into_iter().map(|e| DeferTriggerError::new(source_span, e.msg)),
+                );
 
                 let AngularExpression::LiteralMap(map) = parsed.ast else {
                     return Err(

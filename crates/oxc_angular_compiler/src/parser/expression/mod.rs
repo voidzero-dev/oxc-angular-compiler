@@ -166,6 +166,8 @@ impl<'a> BindingParser<'a> {
     /// * `span` - The source span for error reporting
     /// * `start_delimiter` - The interpolation start marker (usually `{{`)
     /// * `end_delimiter` - The interpolation end marker (usually `}}`)
+    /// * `interpolation_spans` - The template spans of the interpolations, if known
+    ///   (from the interpolation tokens), where their expressions' errors are placed
     ///
     /// # Returns
     /// The parsed interpolation expression, or None if no interpolations found.
@@ -175,10 +177,12 @@ impl<'a> BindingParser<'a> {
         span: Span,
         start_delimiter: &str,
         end_delimiter: &str,
+        interpolation_spans: std::vec::Vec<Span>,
     ) -> Option<ParseResult<'a>> {
         // Use for_interpolation to avoid tokenizing the full input including
         // literal text like "/ " before interpolations.
-        let parser = Parser::for_interpolation(self.allocator, value, span.start);
+        let parser = Parser::for_interpolation(self.allocator, value, span.start)
+            .with_interpolation_spans(interpolation_spans);
         parser.parse_interpolation(start_delimiter, end_delimiter)
     }
 
@@ -187,8 +191,9 @@ impl<'a> BindingParser<'a> {
         &self,
         value: &'a str,
         span: Span,
+        interpolation_spans: std::vec::Vec<Span>,
     ) -> Option<ParseResult<'a>> {
-        self.parse_interpolation(value, span, "{{", "}}")
+        self.parse_interpolation(value, span, "{{", "}}", interpolation_spans)
     }
 
     /// Extracts the expression from a parse result.

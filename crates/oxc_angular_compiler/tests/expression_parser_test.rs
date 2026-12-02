@@ -1130,6 +1130,35 @@ mod error_recovery {
         );
         check_action("foo(((bar as HTMLElement) as Something).value)", Some("foo(((bar)).value)"));
     }
+
+    /// A missing operand is reported once, as Angular does: the errors are what
+    /// Angular 22.3.0's `parseTemplate` reports for `[x]="..."` / `(x)="..."`, without
+    /// its `Parser Error: ` prefix and location suffix. Each used to come with a second
+    /// error (`Unexpected end of expression at the end of the expression [a +]`).
+    #[test]
+    fn missing_operand_is_reported_once() {
+        for text in ["a +", "a -"] {
+            let expected = [format!(
+                "Unexpected end of expression: {text} at the end of the expression [{text}]"
+            )];
+            assert_eq!(parse_binding_errors(text), expected, "{text}");
+            assert_eq!(parse_action_errors(text), expected, "{text}");
+        }
+        for (text, token) in [("a + )", ")"), ("a + = 1", "=")] {
+            let expected = [format!("Unexpected token {token} at column 5 in [{text}]")];
+            assert_eq!(parse_binding_errors(text), expected, "{text}");
+        }
+        assert_eq!(parse_action_errors("a + )"), ["Unexpected token ) at column 5 in [a + )]"]);
+        for text in ["a.b =", "a[0] =", "a = ", "a +++"] {
+            assert_eq!(
+                parse_action_errors(text),
+                [format!(
+                    "Unexpected end of expression: {text} at the end of the expression [{text}]"
+                )],
+                "{text}"
+            );
+        }
+    }
 }
 
 // ============================================================================

@@ -110,6 +110,9 @@ pub struct Parser<'a> {
     context: ParseContextFlags,
     /// Whether we're in action mode (event handlers, where assignments are allowed).
     action_mode: bool,
+    /// The template spans of the interpolations (`{{ }}`) `parse_interpolation` finds,
+    /// in order, where Angular reports their expressions' errors.
+    interpolation_spans: std::vec::Vec<oxc_span::Span>,
 }
 
 impl<'a> Parser<'a> {
@@ -140,6 +143,7 @@ impl<'a> Parser<'a> {
             rbraces_expected: 0,
             context: ParseContextFlags::NONE,
             action_mode: false,
+            interpolation_spans: std::vec::Vec::new(),
         }
     }
 
@@ -168,7 +172,17 @@ impl<'a> Parser<'a> {
             rbraces_expected: 0,
             context: ParseContextFlags::NONE,
             action_mode: false,
+            interpolation_spans: std::vec::Vec::new(),
         }
+    }
+
+    /// Sets the template spans of the interpolations in the input (the interpolation
+    /// tokens'), so that `parse_interpolation` reports an expression's errors at its
+    /// `{{ }}`, as Angular does when given the tokens.
+    #[must_use]
+    pub fn with_interpolation_spans(mut self, spans: std::vec::Vec<oxc_span::Span>) -> Self {
+        self.interpolation_spans = spans;
+        self
     }
 
     /// Checks for interpolation syntax (`{{` and `}}`) in the input.
@@ -930,7 +944,17 @@ impl<'a> Parser<'a> {
                         self.absolute_offset + expr_start as u32,
                     );
                     let result = expr_parser.parse_simple_binding();
-                    self.errors.extend(result.errors);
+                    // With the interpolation's span known, its errors are placed
+                    // there: only the offsets, as the error has no file to point into.
+                    let mut errors = result.errors;
+                    if let Some(span) = self.interpolation_spans.get(expressions.len()) {
+                        for error in &mut errors {
+                            error.span.start.offset = span.start;
+                            error.span.full_start.offset = span.start;
+                            error.span.end.offset = span.end;
+                        }
+                    }
+                    self.errors.extend(errors);
                     expressions.push(result.ast);
 
                     current_pos = expr_start + end_idx + end_len;
@@ -1522,13 +1546,13 @@ impl<'a> Parser<'a> {
             };
 
             if let Some(operation) = op {
-                // Check for incomplete expression: 1 +<EOF> or 1 +<unexpected token>
-                if self.peek().is_none() {
-                    self.error("Unexpected end of expression");
-                } else if let Some(token) = self.peek() {
-                    // Check if next token can start an expression
-                    // If it's a closing bracket/paren, assignment, separator, or pipe, it's an incomplete expression
-                    if token.is_character(']')
+                // A missing right operand at the end (`1 +`) is reported by
+                // `parse_primary`. One cut short by a token that cannot start an
+                // expression (`1 + )`) is reported here, and not parsed: `error`
+                // skipped ahead, to the end at worst, which `parse_primary` would
+                // report a second time (Angular reports it once).
+                let unexpected = self.peek().filter(|token| {
+                    token.is_character(']')
                         || token.is_character(')')
                         || token.is_character('}')
                         || token.is_character(',')
@@ -1536,12 +1560,20 @@ impl<'a> Parser<'a> {
                         || token.is_character(';')
                         || token.is_operator("|")
                         || self.is_assignment_operator(token)
-                    {
-                        let token_str = &token.str_value;
-                        self.error(&format!("Unexpected token {token_str}"));
-                    }
-                }
-                let right = self.parse_multiplicative();
+                });
+                let right = if let Some(token) = unexpected.map(|token| token.str_value.to_string())
+                {
+                    self.error(&format!("Unexpected token {token}"));
+                    let end = self.current_end_index();
+                    let span = ParseSpan::new(end, end);
+                    let source_span = span.to_absolute(self.absolute_offset);
+                    AngularExpression::Empty(Box::new_in(
+                        EmptyExpr { span, source_span },
+                        &self.allocator,
+                    ))
+                } else {
+                    self.parse_multiplicative()
+                };
                 let end = self.current_end_index();
                 let span = ParseSpan::new(start, end);
                 let source_span = span.to_absolute(self.absolute_offset);
@@ -1759,10 +1791,7 @@ impl<'a> Parser<'a> {
 
                     self.advance();
 
-                    // Check for empty rvalue
-                    if self.peek().is_none() {
-                        self.error("Unexpected end of expression");
-                    }
+                    // A missing rvalue is reported once, by `parse_primary`, as in Angular.
 
                     // Parse the value expression
                     let right = self.parse_conditional();
@@ -1959,10 +1988,7 @@ impl<'a> Parser<'a> {
                         // Consume the assignment operator
                         self.advance();
 
-                        // Check for empty rvalue
-                        if self.peek().is_none() {
-                            self.error("Unexpected end of expression");
-                        }
+                        // A missing rvalue is reported once, by `parse_primary`, as in Angular.
 
                         // Parse the value expression
                         let right = self.parse_conditional();
@@ -2117,10 +2143,7 @@ impl<'a> Parser<'a> {
                 // Consume the assignment operator
                 self.advance();
 
-                // Check for empty rvalue
-                if self.peek().is_none() {
-                    self.error("Unexpected end of expression");
-                }
+                // A missing rvalue is reported once, by `parse_primary`, as in Angular.
 
                 // Parse the value expression
                 let right = self.parse_conditional();

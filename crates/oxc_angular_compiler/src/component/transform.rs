@@ -6571,15 +6571,14 @@ fn line_and_column(text: &str, offset: u32) -> (usize, usize) {
 /// Converts a template error (from the HTML parser or the HTML-to-R3 transform) to a
 /// diagnostic that says where it is: as a label when the template is part of the
 /// rendered source, and as `file:line:column` (or a line and column within the
-/// template) in the help text. An error without a position (an expression parser
-/// error) keeps only its message.
+/// template) in the help text. An error without a position keeps only its message.
 fn html_parse_error_diagnostic(
     error: &crate::util::ParseError,
     origin: &TemplateOrigin<'_>,
 ) -> OxcDiagnostic {
     let diagnostic = OxcDiagnostic::error(error.msg.clone());
-    // An expression parser error has no position (an empty default span); its message
-    // gives the column within the expression instead.
+    // An error with an empty default span has no position. The transform places
+    // expression parser errors where Angular reports them, so this is a fallback.
     if error.span.start.file.content.is_empty() {
         return diagnostic;
     }

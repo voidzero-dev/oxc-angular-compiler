@@ -281,22 +281,209 @@ fn missing_track_through_compile_component_template() {
     assert_eq!(diagnostic.help.as_deref(), Some("line 2, column 1 of the template"));
 }
 
-/// An expression parser error has no position, so none is made up for it.
+/// An expression error in an interpolation is reported at the interpolation's `{{ }}`,
+/// once, as Angular does (the error used to come twice, with no position).
 #[test]
-fn expression_error_has_no_position() {
+fn expression_error_in_an_interpolation_points_at_the_braces() {
     let source = "import { Component } from '@angular/core';
 @Component({ selector: 'x-cut', template: `<p>
 {{ a + }}</p>` })
 export class Cut {}
 ";
     let diagnostics = transform(source, None);
-    // The error is reported twice for now; each copy has no position.
-    assert_ne!(diagnostics.len(), 0);
-    for diagnostic in &diagnostics {
-        assert!(diagnostic.message.contains("[ a + ]"), "{diagnostic:?}");
-        assert!(diagnostic.labels.is_empty(), "{diagnostic:?}");
-        assert_eq!(diagnostic.help, None, "{diagnostic:?}");
+    let [diagnostic] = diagnostics.as_slice() else {
+        panic!("expected one diagnostic, got {diagnostics:?}");
+    };
+    assert_eq!(
+        diagnostic.message,
+        "Unexpected end of expression:  a +  at the end of the expression [ a + ]"
+    );
+    assert_eq!(labelled(diagnostic, source), ["{{ a + }}"]);
+    assert_eq!(diagnostic.help.as_deref(), Some("/x/cut.ts:3:1"));
+}
+
+/// An expected error: its message, and its `line:column` with the template inline and
+/// in a `templateUrl` file.
+type Expected = (&'static str, &'static str, &'static str);
+
+/// Templates with an expression error, and each error `ngc` (Angular 22.3.0) reports
+/// for them: its message (without the `Parser Error: ` prefix and the ` in
+/// file@line:col` suffix Angular adds), and its `line:column` in the component file
+/// (template inline, see `inline_source`) and in a `templateUrl` file.
+///
+/// Before, expression errors had no position, `a +` was reported twice (and four
+/// times in `*ngIf`, `[(ngModel)]`), and the control flow block expressions (`@if`,
+/// `@for`, `@switch`, `@case`, `@error (when ...)`) were not reported at all.
+const EXPRESSION_ERRORS: &[(&str, &[Expected])] = &[
+    // Interpolation in text: at the `{{ }}`, also after whitespace is collapsed.
+    (
+        "<p>\n  {{ a + }}\n</p>",
+        &[(
+            "Unexpected end of expression:  a +  at the end of the expression [ a + ]",
+            "6:3",
+            "2:3",
+        )],
+    ),
+    (
+        "<p>x {{ a }} y {{ b + }}</p>",
+        &[(
+            "Unexpected end of expression:  b +  at the end of the expression [ b + ]",
+            "5:29",
+            "1:16",
+        )],
+    ),
+    // Angular reports at token `2 * i + 1`, here the entity before the `{{ }}`.
+    (
+        "<p>&amp; {{ a + }}</p>",
+        &[(
+            "Unexpected end of expression:  a +  at the end of the expression [ a + ]",
+            "5:17",
+            "1:4",
+        )],
+    ),
+    // Interpolation in an attribute.
+    (
+        "<p\n  title=\"{{ a + }}\"></p>",
+        &[(
+            "Unexpected end of expression:  a +  at the end of the expression [ a + ]",
+            "6:10",
+            "2:10",
+        )],
+    ),
+    // Bindings: at the value.
+    (
+        "<p\n  [title]=\"a +\"></p>",
+        &[("Unexpected end of expression: a + at the end of the expression [a +]", "6:12", "2:12")],
+    ),
+    (
+        "<p [attr.x]=\"a +\"></p>",
+        &[("Unexpected end of expression: a + at the end of the expression [a +]", "5:27", "1:14")],
+    ),
+    (
+        "<p [class.x]=\"a +\"></p>",
+        &[("Unexpected end of expression: a + at the end of the expression [a +]", "5:28", "1:15")],
+    ),
+    (
+        "<p [style.width]=\"a +\"></p>",
+        &[("Unexpected end of expression: a + at the end of the expression [a +]", "5:32", "1:19")],
+    ),
+    (
+        "<button\n  (click)=\"a +\"></button>",
+        &[("Unexpected end of expression: a + at the end of the expression [a +]", "6:12", "2:12")],
+    ),
+    // A two-way binding is parsed as a property and as an event: Angular reports both.
+    (
+        "<input [(ngModel)]=\"a +\">",
+        &[
+            (
+                "Unexpected end of expression: a + at the end of the expression [a +]",
+                "5:34",
+                "1:21",
+            ),
+            (
+                "Unexpected end of expression: a + at the end of the expression [a +]",
+                "5:34",
+                "1:21",
+            ),
+        ],
+    ),
+    // A structural directive: at the whole attribute.
+    (
+        "<p *ngIf=\"a +\"></p>",
+        &[("Unexpected end of expression: a + at the end of the expression [a +]", "5:17", "1:4")],
+    ),
+    (
+        "<ng-template [ngIf]=\"a +\"></ng-template>",
+        &[("Unexpected end of expression: a + at the end of the expression [a +]", "5:35", "1:22")],
+    ),
+    // `@let`: at the value.
+    (
+        "@let v = a +;\n{{ v }}",
+        &[("Unexpected end of expression: a + at the end of the expression [a +]", "5:23", "1:10")],
+    ),
+    // Blocks: at the parameter.
+    (
+        "<div>\n  @if (a +) { x }\n</div>",
+        &[("Unexpected end of expression: a + at the end of the expression [a +]", "6:8", "2:8")],
+    ),
+    (
+        "@if (a) { x } @else if (b +) { y }",
+        &[("Unexpected end of expression: b + at the end of the expression [b +]", "5:38", "1:25")],
+    ),
+    (
+        "@for (item of a +; track item) { x }",
+        &[("Unexpected end of expression: a + at the end of the expression [a +]", "5:20", "1:7")],
+    ),
+    (
+        "@for (item of items; track a +) { x }",
+        &[("Unexpected end of expression: a + at the end of the expression [a +]", "5:35", "1:22")],
+    ),
+    (
+        "@switch (a +) { @case (1) { x } }",
+        &[("Unexpected end of expression: a + at the end of the expression [a +]", "5:23", "1:10")],
+    ),
+    (
+        "@switch (a) { @case (1 +) { x } }",
+        &[("Unexpected end of expression: 1 + at the end of the expression [1 +]", "5:35", "1:22")],
+    ),
+    (
+        "@defer (when a +) { x }",
+        &[("Unexpected end of expression: a + at the end of the expression [a +]", "5:22", "1:9")],
+    ),
+    (
+        "@boundary { x } @error (when a +) { y }",
+        &[("Unexpected end of expression: a + at the end of the expression [a +]", "5:38", "1:25")],
+    ),
+];
+
+/// A component with `template` inline; its first line is line 5 of the file.
+fn inline_source(template: &str) -> String {
+    format!(
+        "import {{ Component }} from '@angular/core';\n\n@Component({{\n  selector: 'x-cut',\n  \
+         template: `{template}`,\n}})\nexport class Cut {{ a: any; b: any; items: any[] = []; }}\n"
+    )
+}
+
+/// Each diagnostic's message and `line:column` (from `file:line:column`).
+fn messages_and_positions(diagnostics: &[OxcDiagnostic], file: &str) -> Vec<(String, String)> {
+    diagnostics
+        .iter()
+        .map(|diagnostic| {
+            let help = diagnostic.help.as_deref().unwrap_or_default();
+            let position = help.strip_prefix(file).and_then(|rest| rest.strip_prefix(':'));
+            (diagnostic.message.to_string(), position.unwrap_or(help).to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn expression_errors_are_reported_where_angular_reports_them() {
+    let mut mismatches = Vec::new();
+    for (template, expected) in EXPRESSION_ERRORS {
+        let inline = transform(&inline_source(template), None);
+        let expected_inline: Vec<(String, String)> =
+            expected.iter().map(|(m, at, _)| (m.to_string(), at.to_string())).collect();
+        let actual_inline = messages_and_positions(&inline, "/x/cut.ts");
+        if actual_inline != expected_inline {
+            mismatches.push(format!("{template:?} inline: {actual_inline:?}"));
+        }
+
+        let source = "import { Component } from '@angular/core';
+@Component({ selector: 'x-cut', templateUrl: './cut.html' })
+export class Cut { a: any; b: any; items: any[] = []; }
+";
+        let mut templates = HashMap::new();
+        templates.insert("./cut.html".to_string(), (*template).to_string());
+        let resources = ResolvedResources { templates, styles: HashMap::new() };
+        let external = transform(source, Some(&resources));
+        let expected_external: Vec<(String, String)> =
+            expected.iter().map(|(m, _, at)| (m.to_string(), at.to_string())).collect();
+        let actual_external = messages_and_positions(&external, "./cut.html");
+        if actual_external != expected_external {
+            mismatches.push(format!("{template:?} templateUrl: {actual_external:?}"));
+        }
     }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
 /// The one error `template` gives through `compile_template_to_js`, which treats the
