@@ -11,7 +11,6 @@ use crate::ast::expression::AngularExpression;
 use crate::ast::html::HtmlBlockParameter;
 use crate::ast::r3::R3Variable;
 use crate::parser::expression::BindingParser;
-use crate::util::ParseError;
 use crate::util::chars::is_js_whitespace;
 
 /// An error reported while parsing `@error` block parameters.
@@ -30,8 +29,9 @@ pub struct BoundaryErrorParams<'a> {
     pub expression: Option<AngularExpression<'a>>,
     /// Parameter errors.
     pub errors: std::vec::Vec<BoundaryParamError>,
-    /// Errors from parsing the `when` expression.
-    pub expression_errors: std::vec::Vec<ParseError>,
+    /// Errors from parsing the `when` expression, at the parameter as Angular reports
+    /// them.
+    pub expression_errors: std::vec::Vec<BoundaryParamError>,
 }
 
 /// `String.prototype.trim`.
@@ -211,7 +211,12 @@ pub fn parse_boundary_error_params<'a>(
                     text,
                     Span::new(param.span.start + start as u32, param.span.end),
                 );
-                expression_errors.extend(result.errors);
+                expression_errors.extend(
+                    result
+                        .errors
+                        .into_iter()
+                        .map(|error| BoundaryParamError { msg: error.msg, span: param.span }),
+                );
                 expression = Some(result.ast);
             }
             continue;

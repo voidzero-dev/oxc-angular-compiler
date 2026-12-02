@@ -110,6 +110,9 @@ pub struct Parser<'a> {
     context: ParseContextFlags,
     /// Whether we're in action mode (event handlers, where assignments are allowed).
     action_mode: bool,
+    /// The template spans of the interpolations (`{{ }}`) `parse_interpolation` finds,
+    /// in order, where Angular reports their expressions' errors.
+    interpolation_spans: std::vec::Vec<oxc_span::Span>,
 }
 
 impl<'a> Parser<'a> {
@@ -140,6 +143,7 @@ impl<'a> Parser<'a> {
             rbraces_expected: 0,
             context: ParseContextFlags::NONE,
             action_mode: false,
+            interpolation_spans: std::vec::Vec::new(),
         }
     }
 
@@ -168,7 +172,17 @@ impl<'a> Parser<'a> {
             rbraces_expected: 0,
             context: ParseContextFlags::NONE,
             action_mode: false,
+            interpolation_spans: std::vec::Vec::new(),
         }
+    }
+
+    /// Sets the template spans of the interpolations in the input (the interpolation
+    /// tokens'), so that `parse_interpolation` reports an expression's errors at its
+    /// `{{ }}`, as Angular does when given the tokens.
+    #[must_use]
+    pub fn with_interpolation_spans(mut self, spans: std::vec::Vec<oxc_span::Span>) -> Self {
+        self.interpolation_spans = spans;
+        self
     }
 
     /// Checks for interpolation syntax (`{{` and `}}`) in the input.
@@ -787,68 +801,72 @@ impl<'a> Parser<'a> {
         Some(TemplateBinding::Variable(VariableBinding { source_span, key, value: Some(value) }))
     }
 
-    /// Parses a pipe expression for template bindings.
-    /// This is similar to `parse_pipe` but stops at template binding terminators.
+    /// Parses a pipe expression for template bindings. Like `parse_pipe`, but a pipe
+    /// argument may not be missing before `;`, `,` or `as` either (Angular uses
+    /// one `parsePipe` for both, and `parsePrimary` reports those tokens).
     fn parse_pipe_for_template_binding(&mut self) -> AngularExpression<'a> {
         let start = self.peek().map(|t| t.index).unwrap_or(0);
+        let errors = self.errors.len();
         let mut result = self.parse_conditional();
 
+        // A pipe with no left operand (`*ngIf="| async"`), as in `parse_pipe`.
+        if let Some(token) = self.peek()
+            && token.is_operator("|")
+            && matches!(result, AngularExpression::Empty(_))
+            && self.errors.len() == errors
+        {
+            self.error("Unexpected token |");
+        }
+
         while self.optional_operator("|") {
-            // Check if this is actually a pipe or just end of expression
-            if let Some(token) = self.peek().cloned() {
-                if token.is_identifier() {
-                    let name = token.str_value.clone();
-                    let name_start = token.index;
-                    let name_end = token.end;
-                    self.advance();
+            let (name, name_start, name_end, full_span_end) = self.parse_pipe_name();
 
-                    // Parse pipe arguments (stop at `;`, `,`, or `as`)
-                    let mut args = Vec::new_in(&self.allocator);
-                    while self.optional_character(':') {
-                        // Check for terminators
-                        if self
-                            .peek()
-                            .map(|t| {
-                                t.is_character(';')
-                                    || t.is_character(',')
-                                    || t.is_keyword_value("as")
-                            })
-                            .unwrap_or(true)
-                        {
-                            break;
-                        }
-                        args.push(self.parse_conditional());
-                    }
-
-                    let end = self.current_end_index();
-                    let span = ParseSpan::new(start, end);
-                    let source_span = span.to_absolute(self.absolute_offset);
-                    let name_span = AbsoluteSourceSpan::new(
-                        self.absolute_offset + name_start,
-                        self.absolute_offset + name_end,
-                    );
-
-                    let pipe = BindingPipe {
-                        span,
-                        source_span,
-                        name_span,
-                        exp: result,
-                        name,
-                        args,
-                        pipe_type: BindingPipeType::ReferencedByName,
-                    };
-                    result = AngularExpression::BindingPipe(Box::new_in(pipe, &self.allocator));
-                } else {
-                    self.error("expected identifier or keyword");
-                    break;
-                }
-            } else {
-                self.error("expected identifier or keyword");
-                break;
+            // Each `:` takes an argument, as in Angular's `parsePipe`: a `:`
+            // followed by `;`, `,`, `as` or the end is an error.
+            let mut args = Vec::new_in(&self.allocator);
+            while self.optional_character(':') {
+                args.push(self.parse_template_binding_pipe_arg());
             }
+
+            let end = full_span_end.unwrap_or_else(|| self.current_end_index());
+            let span = ParseSpan::new(start, end);
+            let source_span = span.to_absolute(self.absolute_offset);
+            let name_span = AbsoluteSourceSpan::new(
+                self.absolute_offset + name_start,
+                self.absolute_offset + name_end,
+            );
+
+            let pipe = BindingPipe {
+                span,
+                source_span,
+                name_span,
+                exp: result,
+                name,
+                args,
+                pipe_type: BindingPipeType::ReferencedByName,
+            };
+            result = AngularExpression::BindingPipe(Box::new_in(pipe, &self.allocator));
         }
 
         result
+    }
+
+    /// Parses one pipe argument in a microsyntax expression. Like
+    /// `parse_update_operand`, it reports `Unexpected token X` when no expression
+    /// starts at X (`pipe: ;`, `pipe: ,`), which Angular's `parsePrimary` does.
+    fn parse_template_binding_pipe_arg(&mut self) -> AngularExpression<'a> {
+        let index = self.index;
+        let errors = self.errors.len();
+        let arg = self.parse_conditional();
+        if matches!(arg, AngularExpression::Empty(_))
+            && self.index == index
+            && self.errors.len() == errors
+            && let Some(token) = self.peek()
+        {
+            let message = format!("Unexpected token {}", token.str_value);
+            self.error(&message);
+        }
+        arg
     }
 
     /// Finds the end of an interpolation, as Angular's `_getInterpolationEndIndex` does:
@@ -930,7 +948,17 @@ impl<'a> Parser<'a> {
                         self.absolute_offset + expr_start as u32,
                     );
                     let result = expr_parser.parse_simple_binding();
-                    self.errors.extend(result.errors);
+                    // With the interpolation's span known, its errors are placed
+                    // there: only the offsets, as the error has no file to point into.
+                    let mut errors = result.errors;
+                    if let Some(span) = self.interpolation_spans.get(expressions.len()) {
+                        for error in &mut errors {
+                            error.span.start.offset = span.start;
+                            error.span.full_start.offset = span.start;
+                            error.span.end.offset = span.end;
+                        }
+                    }
+                    self.errors.extend(errors);
                     expressions.push(result.ast);
 
                     current_pos = expr_start + end_idx + end_len;
@@ -1522,13 +1550,13 @@ impl<'a> Parser<'a> {
             };
 
             if let Some(operation) = op {
-                // Check for incomplete expression: 1 +<EOF> or 1 +<unexpected token>
-                if self.peek().is_none() {
-                    self.error("Unexpected end of expression");
-                } else if let Some(token) = self.peek() {
-                    // Check if next token can start an expression
-                    // If it's a closing bracket/paren, assignment, separator, or pipe, it's an incomplete expression
-                    if token.is_character(']')
+                // A missing right operand at the end (`1 +`) is reported by
+                // `parse_primary`. One cut short by a token that cannot start an
+                // expression (`1 + )`) is reported here, and not parsed: `error`
+                // skipped ahead, to the end at worst, which `parse_primary` would
+                // report a second time (Angular reports it once).
+                let unexpected = self.peek().filter(|token| {
+                    token.is_character(']')
                         || token.is_character(')')
                         || token.is_character('}')
                         || token.is_character(',')
@@ -1536,12 +1564,20 @@ impl<'a> Parser<'a> {
                         || token.is_character(';')
                         || token.is_operator("|")
                         || self.is_assignment_operator(token)
-                    {
-                        let token_str = &token.str_value;
-                        self.error(&format!("Unexpected token {token_str}"));
-                    }
-                }
-                let right = self.parse_multiplicative();
+                });
+                let right = if let Some(token) = unexpected.map(|token| token.str_value.to_string())
+                {
+                    self.error(&format!("Unexpected token {token}"));
+                    let end = self.current_end_index();
+                    let span = ParseSpan::new(end, end);
+                    let source_span = span.to_absolute(self.absolute_offset);
+                    AngularExpression::Empty(Box::new_in(
+                        EmptyExpr { span, source_span },
+                        &self.allocator,
+                    ))
+                } else {
+                    self.parse_multiplicative()
+                };
                 let end = self.current_end_index();
                 let span = ParseSpan::new(start, end);
                 let source_span = span.to_absolute(self.absolute_offset);
@@ -1759,10 +1795,7 @@ impl<'a> Parser<'a> {
 
                     self.advance();
 
-                    // Check for empty rvalue
-                    if self.peek().is_none() {
-                        self.error("Unexpected end of expression");
-                    }
+                    // A missing rvalue is reported once, by `parse_primary`, as in Angular.
 
                     // Parse the value expression
                     let right = self.parse_conditional();
@@ -1959,10 +1992,7 @@ impl<'a> Parser<'a> {
                         // Consume the assignment operator
                         self.advance();
 
-                        // Check for empty rvalue
-                        if self.peek().is_none() {
-                            self.error("Unexpected end of expression");
-                        }
+                        // A missing rvalue is reported once, by `parse_primary`, as in Angular.
 
                         // Parse the value expression
                         let right = self.parse_conditional();
@@ -2117,10 +2147,7 @@ impl<'a> Parser<'a> {
                 // Consume the assignment operator
                 self.advance();
 
-                // Check for empty rvalue
-                if self.peek().is_none() {
-                    self.error("Unexpected end of expression");
-                }
+                // A missing rvalue is reported once, by `parse_primary`, as in Angular.
 
                 // Parse the value expression
                 let right = self.parse_conditional();
@@ -2984,6 +3011,46 @@ impl<'a> Parser<'a> {
         AngularExpression::SpreadElement(Box::new_in(spread, &self.allocator))
     }
 
+    /// Parses the name after a pipe `|`. A missing name reports an error and gives
+    /// `''`, with `full_span_end` set to where the pipe's span ends.
+    /// Returns `(name, name_start, name_end, full_span_end)`.
+    fn parse_pipe_name(&mut self) -> (Ident<'a>, u32, u32, Option<u32>) {
+        let name_start = self.peek().map(|t| t.index).unwrap_or(self.source.len() as u32);
+        if let Some(token) = self.peek().cloned() {
+            if token.is_identifier() || token.is_keyword() {
+                let name = token.str_value.clone();
+                let name_end = token.end;
+                self.advance();
+                (name, name_start, name_end, None)
+            } else {
+                // No valid identifier was found, so we'll assume an empty pipe name ('')
+                // Report error but continue parsing
+                if token.is_operator("|") {
+                    self.error(&format!(
+                        "Unexpected token {}, expected identifier or keyword",
+                        token.str_value
+                    ));
+                } else {
+                    self.error("expected identifier or keyword");
+                }
+                // The fullSpanEnd tracks whitespace after the pipe character
+                let full_span_end =
+                    self.peek().map(|t| t.index).unwrap_or(self.source.len() as u32);
+                (
+                    Ident::from_in("", &self.allocator),
+                    name_start,
+                    full_span_end,
+                    Some(full_span_end),
+                )
+            }
+        } else {
+            // End of input - create empty pipe name
+            self.error("Unexpected end of input, expected identifier or keyword");
+            let end_pos = self.source.len() as u32;
+            (Ident::from_in("", &self.allocator), name_start, end_pos, Some(end_pos))
+        }
+    }
+
     /// Parses a pipe expression.
     fn parse_pipe(&mut self) -> AngularExpression<'a> {
         let start = self.peek().map(|t| t.index).unwrap_or(0);
@@ -3012,35 +3079,7 @@ impl<'a> Parser<'a> {
         }
 
         loop {
-            let name_start = self.peek().map(|t| t.index).unwrap_or(self.source.len() as u32);
-            let (name, name_end, full_span_end) = if let Some(token) = self.peek().cloned() {
-                if token.is_identifier() || token.is_keyword() {
-                    let name = token.str_value.clone();
-                    let name_end = token.end;
-                    self.advance();
-                    (name, name_end, None)
-                } else {
-                    // No valid identifier was found, so we'll assume an empty pipe name ('')
-                    // Report error but continue parsing
-                    if token.is_operator("|") {
-                        self.error(&format!(
-                            "Unexpected token {}, expected identifier or keyword",
-                            token.str_value
-                        ));
-                    } else {
-                        self.error("expected identifier or keyword");
-                    }
-                    // The fullSpanEnd tracks whitespace after the pipe character
-                    let full_span_end =
-                        self.peek().map(|t| t.index).unwrap_or(self.source.len() as u32);
-                    (Ident::from_in("", &self.allocator), full_span_end, Some(full_span_end))
-                }
-            } else {
-                // End of input - create empty pipe name
-                self.error("Unexpected end of input, expected identifier or keyword");
-                let end_pos = self.source.len() as u32;
-                (Ident::from_in("", &self.allocator), end_pos, Some(end_pos))
-            };
+            let (name, name_start, name_end, full_span_end) = self.parse_pipe_name();
 
             // Parse pipe arguments
             let mut args = Vec::new_in(&self.allocator);

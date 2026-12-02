@@ -16,7 +16,7 @@ use crate::ast::expression::{
 };
 use crate::ast::html::{
     BlockType, HtmlAttribute, HtmlBlock, HtmlComponent, HtmlDirective, HtmlElement, HtmlExpansion,
-    HtmlNode, HtmlText, InterpolatedTokenType,
+    HtmlNode, HtmlText, InterpolatedToken, InterpolatedTokenType,
 };
 use crate::ast::r3::{
     I18nBlockPlaceholder, I18nContainer, I18nIcu, I18nIcuPlaceholder, I18nMessage, I18nMeta,
@@ -199,6 +199,15 @@ fn has_recursive_safe_receiver(ast: &AngularExpression<'_>) -> bool {
 /// Reference: binding_parser.ts lines 660-667 (`parseEvent`)
 fn event_key_span(name: &str, key_span: Span) -> Span {
     if name.starts_with('@') { Span::new(key_span.start + 1, key_span.end) } else { key_span }
+}
+
+/// Where Angular's `parseInterpolation` reports the errors of an interpolation's
+/// `index`th expression: at token `2 * index + 1` of the text or attribute value
+/// (`interpolatedTokens[i * 2 + 1]`), else at `span`, the whole value. That token is
+/// the interpolation's `{{ }}` unless an HTML entity comes before it (`&amp; {{ a + }}`
+/// is reported at the `&amp;`).
+fn interpolation_error_span(tokens: &[InterpolatedToken<'_>], index: usize, span: Span) -> Span {
+    tokens.get(2 * index + 1).map_or(span, |token| token.span)
 }
 
 /// Tags that cannot be used as selectorless component tags.
@@ -1792,7 +1801,7 @@ impl<'a> HtmlToR3Transform<'a> {
             let span =
                 Span::new(placeholder.source_span.start.offset, placeholder.source_span.end.offset);
             let text = self.allocator.alloc_str(&placeholder.text);
-            let value = self.parse_interpolation(text, span).map(|value| {
+            let value = self.parse_interpolation(text, span, &[]).map(|value| {
                 R3IcuPlaceholder::BoundText(R3BoundText { value, source_span: span, i18n: None })
             });
             let value = value.unwrap_or_else(|| {
@@ -1994,7 +2003,7 @@ impl<'a> HtmlToR3Transform<'a> {
                 } else {
                     value_str
                 };
-                self.parse_interpolation(interpolation_text, text.span)
+                self.parse_interpolation(interpolation_text, text.span, &text.tokens)
             };
 
             if let Some(expr) = expr {
@@ -2433,9 +2442,7 @@ impl<'a> HtmlToR3Transform<'a> {
             let result = self.binding_parser.parse_binding(value_str, value_span);
             // Collect any parse errors
             had_parse_errors = !result.errors.is_empty();
-            for error in result.errors {
-                self.errors.push(error);
-            }
+            self.report_expression_errors(result.errors, value_span);
             result.ast
         } else {
             self.create_empty_expression(value_span)
@@ -2853,6 +2860,7 @@ impl<'a> HtmlToR3Transform<'a> {
         let expression = if !block.parameters.is_empty() {
             let expr_str = block.parameters[0].expression.as_str();
             let parsed = self.binding_parser.parse_binding(expr_str, block.parameters[0].span);
+            self.report_expression_errors(parsed.errors, block.parameters[0].span);
             parsed.ast
         } else {
             self.binding_parser.parse_binding("", block.span).ast
@@ -2892,11 +2900,10 @@ impl<'a> HtmlToR3Transform<'a> {
                     None
                 } else {
                     let expr_str = child_block.parameters[0].expression.as_str();
-                    Some(
-                        self.binding_parser
-                            .parse_binding(expr_str, child_block.parameters[0].span)
-                            .ast,
-                    )
+                    let parsed =
+                        self.binding_parser.parse_binding(expr_str, child_block.parameters[0].span);
+                    self.report_expression_errors(parsed.errors, child_block.parameters[0].span);
+                    Some(parsed.ast)
                 };
                 if exhaustive_check.is_some() {
                     self.report_error(
@@ -2992,6 +2999,7 @@ impl<'a> HtmlToR3Transform<'a> {
                 let expr_str = child_block.parameters[0].expression.as_str();
                 let parsed =
                     self.binding_parser.parse_binding(expr_str, child_block.parameters[0].span);
+                self.report_expression_errors(parsed.errors, child_block.parameters[0].span);
                 Some(parsed.ast)
             } else {
                 None
@@ -3109,7 +3117,9 @@ impl<'a> HtmlToR3Transform<'a> {
                 connected.start_span,
             );
             errors.extend(params.errors.into_iter().map(|e| (e.msg, e.span)));
-            self.errors.extend(params.expression_errors);
+            for error in params.expression_errors {
+                self.report_error(&error.msg, error.span);
+            }
 
             let children = self.visit_children(&connected.children);
             let i18n = self.create_block_placeholder(
@@ -3421,10 +3431,8 @@ impl<'a> HtmlToR3Transform<'a> {
 
         // Report trigger parsing errors via diagnostics
         for error in trigger_result.errors {
-            match error {
-                DeferTriggerError::Trigger { span, msg } => self.report_error(&msg, span),
-                DeferTriggerError::Expression(error) => self.errors.push(error),
-            }
+            let DeferTriggerError { span, msg } = error;
+            self.report_error(&msg, span);
         }
 
         // Like Angular's `createDeferredBlock`, the connected blocks and the triggers
@@ -3941,13 +3949,19 @@ impl<'a> HtmlToR3Transform<'a> {
         }
 
         let result = self.binding_parser.parse_binding(value_str, span);
-
-        // Collect any parse errors
-        for error in result.errors {
-            self.errors.push(error);
-        }
-
+        self.report_expression_errors(result.errors, span);
         result.ast
+    }
+
+    /// Parses the value of a structural directive's binding (`*ngIf="cond"`) again,
+    /// for its AST. `parse_template_bindings` reported its errors already: Angular
+    /// parses it once.
+    fn parse_template_binding_value(&self, value: &Ident<'a>, span: Span) -> AngularExpression<'a> {
+        let value_str = value.as_str();
+        if value_str.is_empty() {
+            return self.create_empty_expression(span);
+        }
+        self.binding_parser.parse_binding(value_str, span).ast
     }
 
     /// Creates a bound attribute for legacy animation triggers (`@prop`, `[@prop]`,
@@ -3970,11 +3984,7 @@ impl<'a> HtmlToR3Transform<'a> {
         // This matches TypeScript's behavior: `expression || 'undefined'`
         let value_str = if attr.value.is_empty() { "undefined" } else { attr.value.as_str() };
         let result = self.binding_parser.parse_binding(value_str, value_span);
-
-        // Collect any parse errors
-        for error in result.errors {
-            self.errors.push(error);
-        }
+        self.report_expression_errors(result.errors, value_span);
 
         let name_atom = Ident::from(self.allocator.alloc_str(property_name));
 
@@ -4187,7 +4197,7 @@ impl<'a> HtmlToR3Transform<'a> {
         }
 
         let result = self.binding_parser.parse_event(value_str, span);
-        self.errors.extend(result.errors);
+        self.report_expression_errors(result.errors, span);
         if matches!(result.ast, AngularExpression::Empty(_)) {
             self.report_error(EMPTY_EXPRESSION, span);
         }
@@ -4304,9 +4314,9 @@ impl<'a> HtmlToR3Transform<'a> {
                 value_span,
             );
 
-            // Forward errors from template binding parsing
+            // Angular reports them at the whole attribute.
             for error in result.errors {
-                self.report_error(&error, value_span);
+                self.report_error(&error, template_attr.span);
             }
 
             // Forward warnings from template binding parsing
@@ -4383,7 +4393,7 @@ impl<'a> HtmlToR3Transform<'a> {
                     if let Some(src) = &v.source {
                         let val_span =
                             Span::new(v.absolute_offset, v.absolute_offset + src.len() as u32);
-                        self.parse_binding_expression(src, val_span)
+                        self.parse_template_binding_value(src, val_span)
                     } else {
                         self.create_empty_expression(source_span)
                     }
@@ -4438,7 +4448,7 @@ impl<'a> HtmlToR3Transform<'a> {
                                     v.absolute_offset,
                                     v.absolute_offset + src.len() as u32,
                                 );
-                                self.parse_binding_expression(src, val_span)
+                                self.parse_template_binding_value(src, val_span)
                             } else {
                                 self.create_empty_expression(source_span)
                             }
@@ -4566,8 +4576,9 @@ impl<'a> HtmlToR3Transform<'a> {
                 value_span,
             );
 
+            // Angular reports them at the whole attribute.
             for error in result.errors {
-                self.report_error(&error, value_span);
+                self.report_error(&error, template_attr.span);
             }
 
             for warning in result.warnings {
@@ -4630,7 +4641,7 @@ impl<'a> HtmlToR3Transform<'a> {
                     if let Some(src) = &v.source {
                         let val_span =
                             Span::new(v.absolute_offset, v.absolute_offset + src.len() as u32);
-                        self.parse_binding_expression(src, val_span)
+                        self.parse_template_binding_value(src, val_span)
                     } else {
                         self.create_empty_expression(source_span)
                     }
@@ -4680,7 +4691,7 @@ impl<'a> HtmlToR3Transform<'a> {
                                     v.absolute_offset,
                                     v.absolute_offset + src.len() as u32,
                                 );
-                                self.parse_binding_expression(src, val_span)
+                                self.parse_template_binding_value(src, val_span)
                             } else {
                                 self.create_empty_expression(source_span)
                             }
@@ -5083,13 +5094,21 @@ impl<'a> HtmlToR3Transform<'a> {
         I18nMeta::Node(I18nNode::Container(I18nContainer { children, source_span: span }))
     }
 
-    /// Parses an interpolation expression.
-    fn parse_interpolation(&mut self, text: &'a str, span: Span) -> Option<AngularExpression<'a>> {
-        if let Some(result) = self.binding_parser.parse_default_interpolation(text, span) {
-            // Collect any parse errors
-            for error in result.errors {
-                self.errors.push(error);
-            }
+    /// Parses an interpolation expression. Its errors are reported where Angular's
+    /// `parseInterpolation` puts them: an expression's at the token
+    /// [`interpolation_error_span`] picks, the others at `span`.
+    fn parse_interpolation(
+        &mut self,
+        text: &'a str,
+        span: Span,
+        tokens: &[InterpolatedToken<'a>],
+    ) -> Option<AngularExpression<'a>> {
+        let interpolation_spans =
+            tokens.iter().skip(1).step_by(2).map(|token| token.span).collect();
+        if let Some(result) =
+            self.binding_parser.parse_default_interpolation(text, span, interpolation_spans)
+        {
+            self.report_expression_errors(result.errors, span);
             Some(result.ast)
         } else {
             None
@@ -5167,11 +5186,9 @@ impl<'a> HtmlToR3Transform<'a> {
                         }
                         let expr_str = self.allocator.alloc_str(&decoded_expr);
                         let parse_result = self.binding_parser.parse_binding(expr_str, expr_span);
-
-                        // Collect any parse errors
-                        for error in parse_result.errors {
-                            self.errors.push(error);
-                        }
+                        let at =
+                            interpolation_error_span(&text.tokens, expressions.len(), text.span);
+                        self.report_expression_errors(parse_result.errors, at);
                         expressions.push(parse_result.ast);
                     }
                 }
@@ -5269,11 +5286,8 @@ impl<'a> HtmlToR3Transform<'a> {
                         }
                         let expr_str = self.allocator.alloc_str(&decoded_expr);
                         let parse_result = self.binding_parser.parse_binding(expr_str, expr_span);
-
-                        // Collect any parse errors
-                        for error in parse_result.errors {
-                            self.errors.push(error);
-                        }
+                        let at = interpolation_error_span(tokens, expressions.len(), value_span);
+                        self.report_expression_errors(parse_result.errors, at);
                         expressions.push(parse_result.ast);
                     }
                 }
@@ -5323,7 +5337,8 @@ impl<'a> HtmlToR3Transform<'a> {
             // This matches Angular's behavior where the ml_parser decodes entities in interpolation
             // expressions for backward compatibility.
             // See: Angular's parser.ts _consumeAttr which decodes entities in ATTR_VALUE_INTERPOLATION.
-            self.parse_interpolation(attr.value.as_str(), value_span)
+            let tokens = attr.value_tokens.as_ref().map_or(&[][..], |tokens| tokens.as_slice());
+            self.parse_interpolation(attr.value.as_str(), value_span, tokens)
         }
     }
 
@@ -5387,6 +5402,33 @@ impl<'a> HtmlToR3Transform<'a> {
             },
             &self.allocator,
         ))
+    }
+
+    /// Reports the expression parser's errors where Angular's binding parser does: at
+    /// `span` (the binding's value, the `@let` value, ...), or at the `{{ }}` the parser
+    /// put an interpolation's error at (a nonempty range with no file).
+    ///
+    /// Angular's lexer starts a value's span after its leading spaces, tabs and line
+    /// breaks (`LEADING_TRIVIA_CHARS`), so `[x]="\n  a +"` is reported at `a`; `span`
+    /// is moved past them the same way.
+    fn report_expression_errors(
+        &mut self,
+        errors: std::vec::Vec<crate::util::ParseError>,
+        span: Span,
+    ) {
+        let bytes = self.source_text.as_bytes();
+        let start = (span.start..span.end)
+            .find(|&i| !matches!(bytes.get(i as usize), Some(b' ' | b'\n' | b'\r' | b'\t')))
+            .unwrap_or(span.end);
+        let span = Span::new(start, span.end);
+        for error in errors {
+            if !error.span.start.file.content.is_empty() {
+                self.errors.push(error);
+                continue;
+            }
+            let (start, end) = (error.span.start.offset, error.span.end.offset);
+            self.report_error(&error.msg, if start < end { Span::new(start, end) } else { span });
+        }
     }
 
     /// Reports a parse error at the given span.

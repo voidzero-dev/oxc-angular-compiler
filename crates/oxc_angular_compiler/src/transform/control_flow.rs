@@ -25,7 +25,8 @@ pub const ALLOWED_FOR_LOOP_LET_VARIABLES: &[&str] =
 // =============================================================================
 
 /// Parse "as" alias pattern: `^as\s+(.*)`
-/// Returns the captured value after "as " if matched.
+/// Returns the captured value after "as " if matched. Like the regex's `.`, the
+/// value stops at the first line terminator.
 fn parse_as_alias(s: &str) -> Option<&str> {
     if !s.starts_with("as") {
         return None;
@@ -34,7 +35,9 @@ fn parse_as_alias(s: &str) -> Option<&str> {
     if after_as.is_empty() || !after_as.chars().next()?.is_whitespace() {
         return None;
     }
-    Some(after_as.trim_start())
+    let value = after_as.trim_start();
+    let end = value.find(['\n', '\r', '\u{2028}', '\u{2029}']).unwrap_or(value.len());
+    Some(&value[..end])
 }
 
 /// Check if string matches Angular's `ELSE_IF_PATTERN`: `/^else[^\S\r\n]+if/`.
@@ -239,6 +242,7 @@ pub fn parse_conditional_params<'a>(
         expr_str,
         first_param.span,
         0, // No prefix in conditional expression
+        &mut errors,
     ));
 
     // Process additional parameters for "as" alias
@@ -270,14 +274,6 @@ pub fn parse_conditional_params<'a>(
 
             let name_str = alias_value.trim();
 
-            if name_str.is_empty() {
-                errors.push(BlockParamError::new(
-                    param.span,
-                    "\"as\" expression must have a valid JavaScript identifier",
-                ));
-                continue;
-            }
-
             if is_valid_js_identifier(name_str) {
                 // Create the alias variable
                 // Calculate span for just the variable name (not including "as ")
@@ -297,16 +293,13 @@ pub fn parse_conditional_params<'a>(
             } else {
                 errors.push(BlockParamError::new(
                     param.span,
-                    format!(
-                        "\"as\" expression must be a valid JavaScript identifier, got \"{}\"",
-                        name_str
-                    ),
+                    "\"as\" expression must be a valid JavaScript identifier",
                 ));
             }
         } else {
             errors.push(BlockParamError::new(
                 param.span,
-                format!("Unrecognized conditional block parameter \"{}\"", param_str),
+                format!("Unrecognized conditional parameter \"{}\"", param_str),
             ));
         }
     }
@@ -438,6 +431,7 @@ pub fn parse_for_loop_parameters<'a>(
         raw_expression_alloc,
         expression_param.span,
         expression_offset,
+        &mut errors,
     );
 
     // Create default context variables
@@ -469,6 +463,7 @@ pub fn parse_for_loop_parameters<'a>(
                     track_expr_str,
                     param.span,
                     track_offset,
+                    &mut errors,
                 );
 
                 // Calculate keyword span (the "track" part)
@@ -555,11 +550,9 @@ fn parse_let_parameter<'a>(
             expression[current_offset as usize..].find(part).map_or(0, |pos| pos as u32);
         let part_start = span.start + current_offset + part_start_in_expr;
 
+        // An empty part (as in `let i = $index,`) has no name, so it fails the
+        // pattern check below, like in Angular.
         let trimmed = part.trim();
-        if trimmed.is_empty() {
-            current_offset += part.len() as u32 + 1; // +1 for comma
-            continue;
-        }
 
         // Use full split (not splitn) to detect malformed patterns like "a=b=c"
         // which has 3 segments. Angular checks expressionParts.length === 2.
@@ -585,6 +578,17 @@ fn parse_let_parameter<'a>(
             continue;
         }
 
+        if !is_valid_js_identifier(name) {
+            errors.push(BlockParamError::new(
+                param_span,
+                "\"let\" parameter must be a valid JavaScript identifier",
+            ));
+            current_offset += part.len() as u32 + 1;
+            continue;
+        }
+
+        // Angular reports the errors below but still declares the variable, so a
+        // later assignment to the same name is reported as a duplicate.
         if !ALLOWED_FOR_LOOP_LET_VARIABLES.contains(&variable_name) {
             errors.push(BlockParamError::new(
                 param_span,
@@ -594,11 +598,7 @@ fn parse_let_parameter<'a>(
                     ALLOWED_FOR_LOOP_LET_VARIABLES.join(", ")
                 ),
             ));
-            current_offset += part.len() as u32 + 1;
-            continue;
-        }
-
-        if name == loop_item_name {
+        } else if name == loop_item_name {
             errors.push(BlockParamError::new(
                 param_span,
                 format!(
@@ -606,21 +606,12 @@ fn parse_let_parameter<'a>(
                     loop_item_name
                 ),
             ));
-            current_offset += part.len() as u32 + 1;
-            continue;
-        }
-
-        // Check for duplicate alias name
-        // Angular checks all existing names including implicit context vars (e.g. $index).
-        // Reference: r3_control_flow.ts line 479
-        let already_has_name = context_variables.iter().any(|v| v.name.as_str() == name);
-        if already_has_name {
+        } else if context_variables.iter().any(|v| v.name.as_str() == name) {
+            // Angular checks all existing names including implicit context vars (e.g. $index).
             errors.push(BlockParamError::new(
                 param_span,
                 format!("Duplicate \"let\" parameter variable \"{}\"", variable_name),
             ));
-            current_offset += part.len() as u32 + 1;
-            continue;
         }
 
         // Calculate individual spans for this variable assignment
@@ -714,17 +705,20 @@ fn create_empty_ast_with_source<'a>(allocator: &'a Allocator, span: Span) -> AST
 /// Parses an expression string to an ASTWithSource.
 /// The `expression_start_offset` is the offset from `span.start` where the expression
 /// actually starts within the parameter (e.g., 6 for "track " prefix).
-/// Reference: r3_control_flow.ts lines 577-604
+/// Its errors are added to `errors` at `span`, the parameter, as Angular reports them.
+/// Reference: r3_control_flow.ts lines 577-604 (`parseBlockParameterToBinding`)
 fn parse_expression_to_ast_with_source<'a>(
     _allocator: &'a Allocator,
     binding_parser: &BindingParser<'a>,
     expr_str: &'a str,
     span: Span,
     expression_start_offset: u32,
+    errors: &mut std::vec::Vec<BlockParamError>,
 ) -> ASTWithSource<'a> {
     // Calculate the actual span for the expression by adding the offset
     let expr_span = Span::new(span.start + expression_start_offset, span.end);
     let result = binding_parser.parse_binding(expr_str, expr_span);
+    errors.extend(result.errors.into_iter().map(|error| BlockParamError::new(span, error.msg)));
 
     ASTWithSource {
         ast: result.ast,
@@ -841,7 +835,6 @@ use crate::ast::r3::{
     R3TimerDeferredTrigger, R3ViewportDeferredTrigger,
 };
 use crate::parser::expression::{Lexer, Token, TokenType};
-use crate::util::ParseError;
 
 /// Result of parsing defer block triggers.
 pub struct DeferTriggerParseResult<'a> {
@@ -857,22 +850,18 @@ pub struct DeferTriggerParseResult<'a> {
     pub errors: std::vec::Vec<DeferTriggerError>,
 }
 
-/// An error produced while parsing `@defer` triggers.
-pub enum DeferTriggerError {
-    /// A trigger error.
-    Trigger {
-        /// Where the error is reported (an absolute template span).
-        span: Span,
-        /// The error message.
-        msg: String,
-    },
-    /// An error from parsing a trigger expression (`when` condition or `viewport` options).
-    Expression(ParseError),
+/// An error produced while parsing `@defer` triggers, a trigger expression's
+/// (`when` condition or `viewport` options) included.
+pub struct DeferTriggerError {
+    /// Where the error is reported (an absolute template span).
+    pub span: Span,
+    /// The error message.
+    pub msg: String,
 }
 
 impl DeferTriggerError {
     fn new(span: Span, msg: impl Into<String>) -> Self {
-        Self::Trigger { span, msg: msg.into() }
+        Self { span, msg: msg.into() }
     }
 }
 
@@ -1136,7 +1125,8 @@ fn parse_when_trigger<'a>(
     let condition = &param.expression[start..];
     let parsed = binding_parser
         .parse_binding(condition, Span::new(param.span.start + start as u32, param.span.end));
-    errors.extend(parsed.errors.into_iter().map(DeferTriggerError::Expression));
+    // Angular reports the condition's errors at the whole parameter (`when cond`).
+    errors.extend(parsed.errors.into_iter().map(|e| DeferTriggerError::new(param.span, e.msg)));
 
     let trigger = R3BoundDeferredTrigger {
         value: parsed.ast,
@@ -1555,7 +1545,10 @@ impl<'a> OnTriggerParser<'_, 'a> {
                     param.expression,
                     Span::new(offset, offset + param.expression.len() as u32),
                 );
-                self.errors.extend(parsed.errors.into_iter().map(DeferTriggerError::Expression));
+                // Angular reports their errors at the trigger.
+                self.errors.extend(
+                    parsed.errors.into_iter().map(|e| DeferTriggerError::new(source_span, e.msg)),
+                );
 
                 let AngularExpression::LiteralMap(map) = parsed.ast else {
                     return Err(

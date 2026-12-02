@@ -5,7 +5,8 @@
 //! from `@angular/compiler` (version in the file) reports for each template:
 //! the errors (message and span) and the parsed triggers of each kind. Each
 //! case is summarized the same way on both sides, see `summarize`. Expression
-//! parser errors are compared by kind only, since their text carries
+//! parser errors are compared by span only (`error 8..16 Parser Error`; the
+//! spans are from `@angular/compiler` 22.3.0), since their text carries
 //! positions formatted differently. Cases whose difference lies outside
 //! trigger parsing carry a `skip` reason.
 
@@ -132,12 +133,7 @@ fn summarize(template: &str) -> Vec<String> {
     let transformer = HtmlToR3Transform::new(&allocator, template, TransformOptions::default());
     let r3_result = transformer.transform(&html_result.nodes);
     for e in &r3_result.errors {
-        // Expression parser errors don't carry a span here.
-        if e.span.start.offset == 0 && e.span.end.offset == 0 {
-            lines.push("error Parser Error".to_string());
-        } else {
-            lines.push(format!("error {}..{} {}", e.span.start.offset, e.span.end.offset, e.msg));
-        }
+        lines.push(format!("error {}..{} {}", e.span.start.offset, e.span.end.offset, e.msg));
     }
 
     if let Some(R3Node::DeferredBlock(block)) =
@@ -166,6 +162,20 @@ fn defer_triggers_match_ngtsc() {
             .map(|l| l.as_str().unwrap().to_string())
             .collect();
         let actual = summarize(template);
+        // An expression parser error is expected as `error <span> Parser Error`: its
+        // span is compared, not its text, which formats positions differently.
+        let actual: Vec<String> = actual
+            .into_iter()
+            .enumerate()
+            .map(|(i, line)| match expected.get(i) {
+                Some(e)
+                    if e.strip_suffix("Parser Error").is_some_and(|at| line.starts_with(at)) =>
+                {
+                    e.clone()
+                }
+                _ => line,
+            })
+            .collect();
         if actual != expected {
             failures
                 .push(format!("{template:?}\n  expected: {expected:#?}\n  actual:   {actual:#?}"));

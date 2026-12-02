@@ -153,9 +153,8 @@
     },
     {
       "template": "@defer (when a +) {x}",
-      "skip": "the expression parser reports \"a +\" twice; it does so for any binding (`[a]=\"a +\"`)",
       "summary": [
-        "error Parser Error",
+        "error 8..16 Parser Error",
         "on: when(value=Binary span=8..16)",
         "prefetch: ",
         "hydrate: "
@@ -322,7 +321,7 @@
       "template": "@defer (on viewport({a: })) {x}",
       "skip": "the expression parser accepts `{a: }` without error; it does so for any binding",
       "summary": [
-        "error Parser Error",
+        "error 8..26 Parser Error",
         "error 11..19 Options of the \"viewport\" trigger must be an object literal containing only literal values, but \"EmptyExpr\" was found",
         "on: ",
         "prefetch: ",
@@ -500,8 +499,8 @@
     {
       "template": "@defer (when isVisible#){hello}",
       "summary": [
-        "error Parser Error",
-        "error Parser Error",
+        "error 8..23 Parser Error",
+        "error 8..23 Parser Error",
         "on: when(value=PropertyRead span=8..23)",
         "prefetch: ",
         "hydrate: "

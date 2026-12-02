@@ -2529,10 +2529,7 @@ fn located_error(
 ) -> OxcDiagnostic {
     let error = OxcDiagnostic::error(message);
     let Some(span) = span else { return error };
-    let before = &source[..(span.start as usize).min(source.len())];
-    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
-    let (line, column) =
-        (before.matches('\n').count() + 1, before[line_start..].chars().count() + 1);
+    let (line, column) = crate::util::line_and_column(source, span.start);
     error.with_label(span).with_help(format!("{filename}:{line}:{column}"))
 }
 
