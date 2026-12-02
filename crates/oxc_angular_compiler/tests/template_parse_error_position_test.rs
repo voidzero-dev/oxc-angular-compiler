@@ -427,6 +427,28 @@ const EXPRESSION_ERRORS: &[(&str, &[Expected])] = &[
         "<p *ngIf=\"a +\"></p>",
         &[("Unexpected end of expression: a + at the end of the expression [a +]", "5:17", "1:4")],
     ),
+    // A pipe argument missing in a structural directive. Only the microsyntax parse
+    // reports it, as Angular does.
+    (
+        "<p *ngIf=\"a | json:\"></p>",
+        &[(
+            "Unexpected end of expression: a | json: at the end of the expression [a | json:]",
+            "5:17",
+            "1:4",
+        )],
+    ),
+    (
+        "<p *ngIf=\"a | json: ; let b = c\"></p>",
+        &[("Unexpected token ; at column 11 in [a | json: ; let b = c]", "5:17", "1:4")],
+    ),
+    (
+        "<p *ngFor=\"let x of items | json: , let i = index\"></p>",
+        &[(
+            "Unexpected token , at column 24 in [let x of items | json: , let i = index]",
+            "5:17",
+            "1:4",
+        )],
+    ),
     (
         "<ng-template [ngIf]=\"a +\"></ng-template>",
         &[("Unexpected end of expression: a + at the end of the expression [a +]", "5:35", "1:22")],

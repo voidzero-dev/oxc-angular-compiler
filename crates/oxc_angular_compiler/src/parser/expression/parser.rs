@@ -816,22 +816,11 @@ impl<'a> Parser<'a> {
                     let name_end = token.end;
                     self.advance();
 
-                    // Parse pipe arguments (stop at `;`, `,`, or `as`)
+                    // Each `:` takes an argument, as in Angular's `parsePipe`: a `:`
+                    // followed by `;`, `,`, `as` or the end is an error.
                     let mut args = Vec::new_in(&self.allocator);
                     while self.optional_character(':') {
-                        // Check for terminators
-                        if self
-                            .peek()
-                            .map(|t| {
-                                t.is_character(';')
-                                    || t.is_character(',')
-                                    || t.is_keyword_value("as")
-                            })
-                            .unwrap_or(true)
-                        {
-                            break;
-                        }
-                        args.push(self.parse_conditional());
+                        args.push(self.parse_template_binding_pipe_arg());
                     }
 
                     let end = self.current_end_index();
@@ -863,6 +852,24 @@ impl<'a> Parser<'a> {
         }
 
         result
+    }
+
+    /// Parses one pipe argument in a microsyntax expression. Like
+    /// `parse_update_operand`, it reports `Unexpected token X` when no expression
+    /// starts at X (`pipe: ;`, `pipe: ,`), which Angular's `parsePrimary` does.
+    fn parse_template_binding_pipe_arg(&mut self) -> AngularExpression<'a> {
+        let index = self.index;
+        let errors = self.errors.len();
+        let arg = self.parse_conditional();
+        if matches!(arg, AngularExpression::Empty(_))
+            && self.index == index
+            && self.errors.len() == errors
+            && let Some(token) = self.peek()
+        {
+            let message = format!("Unexpected token {}", token.str_value);
+            self.error(&message);
+        }
+        arg
     }
 
     /// Finds the end of an interpolation, as Angular's `_getInterpolationEndIndex` does:
