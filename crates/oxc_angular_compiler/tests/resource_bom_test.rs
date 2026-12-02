@@ -3,6 +3,8 @@
 //! disk, so the transform drops it too. The expected output is what `ngc` 22.3.0 emits
 //! for the same files.
 
+#![allow(clippy::literal_string_with_formatting_args)]
+
 use std::collections::HashMap;
 
 use oxc_allocator::Allocator;

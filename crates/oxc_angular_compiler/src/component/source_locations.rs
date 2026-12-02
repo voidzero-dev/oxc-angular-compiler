@@ -181,22 +181,28 @@ pub(super) fn template_source<'a>(
         return Some((path, whole(template)));
     };
     let raw = source.get(span.start as usize..span.end as usize)?;
+    // TypeScript drops a leading BOM when it reads the file, so ngtsc counts
+    // offsets and columns without it.
+    let bom: u32 = if source.starts_with('\u{FEFF}') { 3 } else { 0 };
+    let text = &source[bom as usize..];
+    let start = span.start.saturating_sub(bom);
     let raw_offsets = if raw == template {
         None
     } else {
-        let is_template_literal = source.as_bytes().get(span.start as usize - 1) == Some(&b'`');
-        let (cooked, offsets) = cook_literal(raw, span.start, is_template_literal)?;
+        let is_template_literal =
+            source.as_bytes().get((span.start as usize).wrapping_sub(1)) == Some(&b'`');
+        let (cooked, offsets) = cook_literal(raw, start, is_template_literal)?;
         if cooked != template {
             return None;
         }
         Some(&*allocator.alloc_slice_copy(&offsets))
     };
-    let (start_line, start_column) = typescript_line_and_character(source, span.start as usize);
+    let (start_line, start_column) = typescript_line_and_character(text, start as usize);
     Some((
         path,
         TemplateSource {
-            text: allocator.alloc_str(source),
-            start: span.start,
+            text: allocator.alloc_str(text),
+            start,
             start_line,
             start_column,
             raw_offsets,
