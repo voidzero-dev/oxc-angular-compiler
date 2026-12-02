@@ -764,3 +764,30 @@ export class Ok { on() { return true; } }`
     expect(result.code).toContain('ɵɵconditional')
   })
 })
+
+describe('template errors found after parsing', () => {
+  it('reports the position of a @for without track in a templateUrl file', () => {
+    const source = `import { Component } from '@angular/core';
+@Component({ selector: 'x-cut', templateUrl: './broken.component.html' })
+export class Cut {}`
+
+    const result = transformAngularFileSync(
+      source,
+      '/x/cut.ts',
+      {},
+      {
+        templates: {
+          './broken.component.html':
+            '<section>\n  <h2>Items</h2>\n  @for (item of [1, 2]) {\n    <p>{{ item }}</p>\n  }\n</section>\n',
+        },
+        styles: {},
+      },
+    )
+
+    expect(result.errors).toHaveLength(1)
+    const [error] = result.errors
+    expect(error.message).toBe('@for loop must have a "track" expression')
+    expect(error.helpMessage).toBe('./broken.component.html:3:3')
+    expect(error.labels).toHaveLength(0)
+  })
+})

@@ -178,6 +178,20 @@ fn is_valid_time_pattern(s: &str) -> bool {
     }
 }
 
+/// An error in the parameters of an `@if`, `@else if` or `@for` block.
+pub struct BlockParamError {
+    /// Where Angular reports the error (an absolute template span).
+    pub span: Span,
+    /// The error message.
+    pub msg: String,
+}
+
+impl BlockParamError {
+    fn new(span: Span, msg: impl Into<String>) -> Self {
+        Self { span, msg: msg.into() }
+    }
+}
+
 /// Result of parsing @if/@else if conditional parameters.
 pub struct ConditionalParams<'a> {
     /// The condition expression.
@@ -185,7 +199,7 @@ pub struct ConditionalParams<'a> {
     /// The alias variable from "as varName".
     pub expression_alias: Option<R3Variable<'a>>,
     /// Parse errors.
-    pub errors: std::vec::Vec<String>,
+    pub errors: std::vec::Vec<BlockParamError>,
 }
 
 /// Parses the parameters of an @if or @else if block.
@@ -197,13 +211,16 @@ pub fn parse_conditional_params<'a>(
     allocator: &'a Allocator,
     parameters: &[HtmlBlockParameter<'a>],
     binding_parser: &BindingParser<'a>,
-    _block_start_span: Span,
+    block_start_span: Span,
     block_name: &str,
 ) -> ConditionalParams<'a> {
     let mut errors = std::vec::Vec::new();
 
     if parameters.is_empty() {
-        errors.push("Conditional block does not have an expression".to_string());
+        errors.push(BlockParamError::new(
+            block_start_span,
+            "Conditional block does not have an expression",
+        ));
         return ConditionalParams { expression: None, expression_alias: None, errors };
     }
 
@@ -235,23 +252,29 @@ pub fn parse_conditional_params<'a>(
         if let Some(alias_value) = parse_as_alias(param_str) {
             // Validate that "as" is only allowed on @if and @else if blocks
             if block_name != "if" && !is_else_if_pattern(block_name) {
-                errors.push(
-                    "\"as\" expression is only allowed on `@if` and `@else if` blocks".to_string(),
-                );
+                errors.push(BlockParamError::new(
+                    param.span,
+                    "\"as\" expression is only allowed on `@if` and `@else if` blocks",
+                ));
                 continue;
             }
 
             // For now conditionals can only have an `as` parameter.
             if expression_alias.is_some() {
-                errors.push("Conditional can only have one \"as\" expression".to_string());
+                errors.push(BlockParamError::new(
+                    param.span,
+                    "Conditional can only have one \"as\" expression",
+                ));
                 continue;
             }
 
             let name_str = alias_value.trim();
 
             if name_str.is_empty() {
-                errors
-                    .push("\"as\" expression must have a valid JavaScript identifier".to_string());
+                errors.push(BlockParamError::new(
+                    param.span,
+                    "\"as\" expression must have a valid JavaScript identifier",
+                ));
                 continue;
             }
 
@@ -272,13 +295,19 @@ pub fn parse_conditional_params<'a>(
                     value_span: None, // No value span for expression alias
                 });
             } else {
-                errors.push(format!(
-                    "\"as\" expression must be a valid JavaScript identifier, got \"{}\"",
-                    name_str
+                errors.push(BlockParamError::new(
+                    param.span,
+                    format!(
+                        "\"as\" expression must be a valid JavaScript identifier, got \"{}\"",
+                        name_str
+                    ),
                 ));
             }
         } else {
-            errors.push(format!("Unrecognized conditional block parameter \"{}\"", param_str));
+            errors.push(BlockParamError::new(
+                param.span,
+                format!("Unrecognized conditional block parameter \"{}\"", param_str),
+            ));
         }
     }
 
@@ -296,7 +325,7 @@ pub struct ForLoopParams<'a> {
     /// Context variables ($index, $first, etc.).
     pub context_variables: Vec<'a, R3Variable<'a>>,
     /// Parse errors.
-    pub errors: std::vec::Vec<String>,
+    pub errors: std::vec::Vec<BlockParamError>,
     /// Whether the core expression failed to parse (no parameters, unclosed parens, or missing "of").
     /// When true, secondary validations like missing track should be skipped.
     pub expression_parse_failed: bool,
@@ -322,7 +351,8 @@ pub fn parse_for_loop_parameters<'a>(
     let mut errors = std::vec::Vec::new();
 
     if parameters.is_empty() {
-        errors.push("@for loop does not have an expression".to_string());
+        errors
+            .push(BlockParamError::new(block_start_span, "@for loop does not have an expression"));
         return ForLoopParams {
             item: create_empty_variable(allocator, block_start_span),
             expression: create_empty_ast_with_source(allocator, block_start_span),
@@ -338,7 +368,8 @@ pub fn parse_for_loop_parameters<'a>(
 
     // Parse "item of items"
     let expr_str = expression_param.expression.as_str();
-    let Some(stripped) = strip_optional_parentheses(expr_str, &mut errors) else {
+    let Some(stripped) = strip_optional_parentheses(expr_str, expression_param.span, &mut errors)
+    else {
         // Unclosed parentheses error was added in strip_optional_parentheses
         return ForLoopParams {
             item: create_empty_variable(allocator, block_start_span),
@@ -352,9 +383,10 @@ pub fn parse_for_loop_parameters<'a>(
 
     // Pattern: "item of items"
     let Some((item_name_str, raw_expression_str)) = parse_for_of_expression(&stripped) else {
-        errors.push(
-            "Cannot parse expression. @for loop expression must match the pattern \"<identifier> of <expression>\"".to_string()
-        );
+        errors.push(BlockParamError::new(
+            expression_param.span,
+            "Cannot parse expression. @for loop expression must match the pattern \"<identifier> of <expression>\"",
+        ));
         return ForLoopParams {
             item: create_empty_variable(allocator, block_start_span),
             expression: create_empty_ast_with_source(allocator, block_start_span),
@@ -370,9 +402,12 @@ pub fn parse_for_loop_parameters<'a>(
 
     // Validate item name is not a reserved context variable
     if ALLOWED_FOR_LOOP_LET_VARIABLES.contains(&item_name_str) {
-        errors.push(format!(
-            "@for loop item name cannot be one of {}.",
-            ALLOWED_FOR_LOOP_LET_VARIABLES.join(", ")
+        errors.push(BlockParamError::new(
+            expression_param.span,
+            format!(
+                "@for loop item name cannot be one of {}.",
+                ALLOWED_FOR_LOOP_LET_VARIABLES.join(", ")
+            ),
         ));
     }
 
@@ -417,7 +452,10 @@ pub fn parse_for_loop_parameters<'a>(
         // Check for "track expression"
         if let Some(track_expr_str) = parse_track_expression(param_str) {
             if track_by.is_some() {
-                errors.push("@for loop can only have one \"track\" expression".to_string());
+                errors.push(BlockParamError::new(
+                    param.span,
+                    "@for loop can only have one \"track\" expression",
+                ));
             } else {
                 // Calculate offset where the expression starts within the parameter
                 // by finding the position of the expression in the original string
@@ -438,12 +476,18 @@ pub fn parse_for_loop_parameters<'a>(
 
                 // Validate track expression is not empty
                 if matches!(&track_expression.ast, AngularExpression::Empty(_)) {
-                    errors.push("@for loop must have a \"track\" expression".to_string());
+                    errors.push(BlockParamError::new(
+                        block_start_span,
+                        "@for loop must have a \"track\" expression",
+                    ));
                 }
 
                 // Validate no pipes in track expression
                 if contains_pipe(&track_expression.ast) {
-                    errors.push("Cannot use pipes in track expressions".to_string());
+                    errors.push(BlockParamError::new(
+                        keyword_span,
+                        "Cannot use pipes in track expressions",
+                    ));
                 }
 
                 track_by = Some(TrackByInfo { expression: track_expression, keyword_span });
@@ -463,6 +507,7 @@ pub fn parse_for_loop_parameters<'a>(
                 &allocator,
                 let_assignments,
                 assignments_span,
+                param.span,
                 &item_name_owned,
                 &mut context_variables,
                 &mut errors,
@@ -471,7 +516,10 @@ pub fn parse_for_loop_parameters<'a>(
         }
 
         // Unrecognized parameter
-        errors.push(format!("Unrecognized @for loop parameter \"{}\"", param_str));
+        errors.push(BlockParamError::new(
+            param.span,
+            format!("Unrecognized @for loop parameter \"{}\"", param_str),
+        ));
     }
 
     ForLoopParams {
@@ -488,13 +536,15 @@ pub fn parse_for_loop_parameters<'a>(
 ///
 /// Format: "x = $index, y = $odd"
 /// Adds new variables for user aliases (implicit variables are kept unchanged).
+/// Errors are reported at `param_span`, the whole `let` parameter, like Angular.
 fn parse_let_parameter<'a>(
     allocator: &'a Allocator,
     expression: &str,
     span: Span,
+    param_span: Span,
     loop_item_name: &str,
     context_variables: &mut Vec<'a, R3Variable<'a>>,
-    errors: &mut std::vec::Vec<String>,
+    errors: &mut std::vec::Vec<BlockParamError>,
 ) {
     // Track the current position within the expression to calculate individual spans
     let mut current_offset: u32 = 0;
@@ -515,9 +565,10 @@ fn parse_let_parameter<'a>(
         // which has 3 segments. Angular checks expressionParts.length === 2.
         let parts: std::vec::Vec<&str> = trimmed.split('=').collect();
         if parts.len() != 2 {
-            errors.push(
-                "Invalid @for loop \"let\" parameter. Parameter should match the pattern \"<name> = <variable name>\"".to_string()
-            );
+            errors.push(BlockParamError::new(
+                param_span,
+                "Invalid @for loop \"let\" parameter. Parameter should match the pattern \"<name> = <variable name>\"",
+            ));
             current_offset += part.len() as u32 + 1;
             continue;
         }
@@ -526,27 +577,34 @@ fn parse_let_parameter<'a>(
         let variable_name = parts[1].trim();
 
         if name.is_empty() || variable_name.is_empty() {
-            errors.push(
-                "Invalid @for loop \"let\" parameter. Parameter should match the pattern \"<name> = <variable name>\"".to_string()
-            );
+            errors.push(BlockParamError::new(
+                param_span,
+                "Invalid @for loop \"let\" parameter. Parameter should match the pattern \"<name> = <variable name>\"",
+            ));
             current_offset += part.len() as u32 + 1;
             continue;
         }
 
         if !ALLOWED_FOR_LOOP_LET_VARIABLES.contains(&variable_name) {
-            errors.push(format!(
-                "Unknown \"let\" parameter variable \"{}\". The allowed variables are: {}",
-                variable_name,
-                ALLOWED_FOR_LOOP_LET_VARIABLES.join(", ")
+            errors.push(BlockParamError::new(
+                param_span,
+                format!(
+                    "Unknown \"let\" parameter variable \"{}\". The allowed variables are: {}",
+                    variable_name,
+                    ALLOWED_FOR_LOOP_LET_VARIABLES.join(", ")
+                ),
             ));
             current_offset += part.len() as u32 + 1;
             continue;
         }
 
         if name == loop_item_name {
-            errors.push(format!(
-                "Invalid @for loop \"let\" parameter. Variable cannot be called \"{}\"",
-                loop_item_name
+            errors.push(BlockParamError::new(
+                param_span,
+                format!(
+                    "Invalid @for loop \"let\" parameter. Variable cannot be called \"{}\"",
+                    loop_item_name
+                ),
             ));
             current_offset += part.len() as u32 + 1;
             continue;
@@ -557,7 +615,10 @@ fn parse_let_parameter<'a>(
         // Reference: r3_control_flow.ts line 479
         let already_has_name = context_variables.iter().any(|v| v.name.as_str() == name);
         if already_has_name {
-            errors.push(format!("Duplicate \"let\" parameter variable \"{}\"", variable_name));
+            errors.push(BlockParamError::new(
+                param_span,
+                format!("Duplicate \"let\" parameter variable \"{}\"", variable_name),
+            ));
             current_offset += part.len() as u32 + 1;
             continue;
         }
@@ -677,8 +738,12 @@ fn parse_expression_to_ast_with_source<'a>(
 /// E.g., "(item of items)" -> "item of items"
 /// E.g., "((  (item of items)  ))" -> "item of items"
 ///
-/// Returns `None` if there are unclosed parentheses (error added to `errors`).
-fn strip_optional_parentheses(expr: &str, errors: &mut std::vec::Vec<String>) -> Option<String> {
+/// Returns `None` if there are unclosed parentheses (error added to `errors`, at `span`).
+fn strip_optional_parentheses(
+    expr: &str,
+    span: Span,
+    errors: &mut std::vec::Vec<BlockParamError>,
+) -> Option<String> {
     let trimmed = expr.trim();
     let chars: std::vec::Vec<char> = trimmed.chars().collect();
     let mut open_parens = 0;
@@ -714,7 +779,7 @@ fn strip_optional_parentheses(expr: &str, errors: &mut std::vec::Vec<String>) ->
 
     if open_parens != 0 {
         // Unbalanced parens, report error
-        errors.push("Unclosed parentheses in expression".to_string());
+        errors.push(BlockParamError::new(span, "Unclosed parentheses in expression"));
         return None;
     }
 
@@ -1707,24 +1772,27 @@ mod tests {
     fn test_strip_optional_parentheses() {
         let mut errors = std::vec::Vec::new();
         assert_eq!(
-            strip_optional_parentheses("item of items", &mut errors),
+            strip_optional_parentheses("item of items", Span::default(), &mut errors),
             Some("item of items".to_string())
         );
         assert_eq!(
-            strip_optional_parentheses("(item of items)", &mut errors),
+            strip_optional_parentheses("(item of items)", Span::default(), &mut errors),
             Some("item of items".to_string())
         );
         assert_eq!(
-            strip_optional_parentheses("  (  item of items  )  ", &mut errors),
+            strip_optional_parentheses("  (  item of items  )  ", Span::default(), &mut errors),
             Some("item of items".to_string())
         );
         assert!(errors.is_empty());
 
         // Test unclosed parentheses
         let mut errors2 = std::vec::Vec::new();
-        assert_eq!(strip_optional_parentheses("((item of items)", &mut errors2), None);
+        assert_eq!(
+            strip_optional_parentheses("((item of items)", Span::default(), &mut errors2),
+            None
+        );
         assert_eq!(errors2.len(), 1);
-        assert!(errors2[0].contains("Unclosed parentheses"));
+        assert!(errors2[0].msg.contains("Unclosed parentheses"));
     }
 
     #[test]

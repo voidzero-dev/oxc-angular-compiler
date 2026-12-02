@@ -2547,30 +2547,7 @@ impl<'a> HtmlToR3Transform<'a> {
 
         // Report any parse errors
         for error in main_params.errors {
-            self.errors.push(crate::util::ParseError {
-                span: crate::util::ParseSourceSpan::new(
-                    crate::util::ParseLocation::new(
-                        std::sync::Arc::new(crate::util::ParseSourceFile::new(
-                            self.source_text,
-                            "template",
-                        )),
-                        block.span.start,
-                        0,
-                        0,
-                    ),
-                    crate::util::ParseLocation::new(
-                        std::sync::Arc::new(crate::util::ParseSourceFile::new(
-                            self.source_text,
-                            "template",
-                        )),
-                        block.span.end,
-                        0,
-                        0,
-                    ),
-                ),
-                msg: error,
-                level: crate::util::ParseErrorLevel::Error,
-            });
+            self.report_error(&error.msg, error.span);
         }
 
         // Match Angular's createIfBlock: only push the main branch when
@@ -2618,30 +2595,7 @@ impl<'a> HtmlToR3Transform<'a> {
 
                     // Report any parse errors
                     for error in params.errors {
-                        self.errors.push(crate::util::ParseError {
-                            span: crate::util::ParseSourceSpan::new(
-                                crate::util::ParseLocation::new(
-                                    std::sync::Arc::new(crate::util::ParseSourceFile::new(
-                                        self.source_text,
-                                        "template",
-                                    )),
-                                    connected.span.start,
-                                    0,
-                                    0,
-                                ),
-                                crate::util::ParseLocation::new(
-                                    std::sync::Arc::new(crate::util::ParseSourceFile::new(
-                                        self.source_text,
-                                        "template",
-                                    )),
-                                    connected.span.end,
-                                    0,
-                                    0,
-                                ),
-                            ),
-                            msg: error,
-                            level: crate::util::ParseErrorLevel::Error,
-                        });
+                        self.report_error(&error.msg, error.span);
                     }
 
                     // Match Angular: only push the branch when params are non-null
@@ -2772,30 +2726,7 @@ impl<'a> HtmlToR3Transform<'a> {
 
         // Add any parse errors
         for error in params.errors {
-            self.errors.push(crate::util::ParseError {
-                span: crate::util::ParseSourceSpan::new(
-                    crate::util::ParseLocation::new(
-                        std::sync::Arc::new(crate::util::ParseSourceFile::new(
-                            self.source_text,
-                            "template",
-                        )),
-                        block.span.start,
-                        0,
-                        0,
-                    ),
-                    crate::util::ParseLocation::new(
-                        std::sync::Arc::new(crate::util::ParseSourceFile::new(
-                            self.source_text,
-                            "template",
-                        )),
-                        block.span.end,
-                        0,
-                        0,
-                    ),
-                ),
-                msg: error,
-                level: crate::util::ParseErrorLevel::Error,
-            });
+            self.report_error(&error.msg, error.span);
         }
 
         // Process and validate connected @empty block.
@@ -3284,6 +3215,8 @@ impl<'a> HtmlToR3Transform<'a> {
                     } else {
                         // Parse and validate placeholder parameters
                         // Reference: r3_deferred_blocks.ts parsePlaceholderBlock (lines 167-198)
+                        // Angular throws on a bad parameter and parseConnectedBlocks reports
+                        // it at the block start, so these errors use `connected.start_span`.
                         let mut minimum_time = None;
                         let mut has_minimum = false;
                         for param in &connected.parameters {
@@ -3306,7 +3239,7 @@ impl<'a> HtmlToR3Transform<'a> {
                                     if parsed.is_none() {
                                         self.report_error(
                                             "Could not parse time value of parameter \"minimum\"",
-                                            param.span,
+                                            connected.start_span,
                                         );
                                     }
                                     minimum_time = parsed;
@@ -3316,7 +3249,7 @@ impl<'a> HtmlToR3Transform<'a> {
                                     &format!(
                                         "Unrecognized parameter in @placeholder block: \"{expr}\""
                                     ),
-                                    param.span,
+                                    connected.start_span,
                                 );
                             }
                         }
@@ -3351,6 +3284,7 @@ impl<'a> HtmlToR3Transform<'a> {
                     } else {
                         // Parse and validate loading parameters
                         // Reference: r3_deferred_blocks.ts parseLoadingBlock (lines 201-248)
+                        // Errors use `connected.start_span`, as for @placeholder above.
                         let mut after_time = None;
                         let mut has_after = false;
                         let mut minimum_time = None;
@@ -3376,7 +3310,7 @@ impl<'a> HtmlToR3Transform<'a> {
                                     if parsed.is_none() {
                                         self.report_error(
                                             "Could not parse time value of parameter \"after\"",
-                                            param.span,
+                                            connected.start_span,
                                         );
                                     }
                                     after_time = parsed;
@@ -3399,7 +3333,7 @@ impl<'a> HtmlToR3Transform<'a> {
                                     if parsed.is_none() {
                                         self.report_error(
                                             "Could not parse time value of parameter \"minimum\"",
-                                            param.span,
+                                            connected.start_span,
                                         );
                                     }
                                     minimum_time = parsed;
@@ -3409,7 +3343,7 @@ impl<'a> HtmlToR3Transform<'a> {
                                     &format!(
                                         "Unrecognized parameter in @loading block: \"{expr}\""
                                     ),
-                                    param.span,
+                                    connected.start_span,
                                 );
                             }
                         }
