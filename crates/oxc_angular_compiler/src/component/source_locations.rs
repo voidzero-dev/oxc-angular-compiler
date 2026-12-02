@@ -232,7 +232,11 @@ fn typescript_line_and_character(source: &str, offset: usize) -> (u32, u32) {
 ///
 /// `None` for escapes oxc does not map (legacy octal, `\u` surrogates); the
 /// caller then emits no source locations.
-fn cook_literal(raw: &str, base: u32, is_template_literal: bool) -> Option<(String, Vec<u32>)> {
+pub(super) fn cook_literal(
+    raw: &str,
+    base: u32,
+    is_template_literal: bool,
+) -> Option<(String, Vec<u32>)> {
     let mut cooked = String::with_capacity(raw.len());
     let mut offsets = Vec::with_capacity(raw.len());
     let mut push = |c: char, at: usize| {

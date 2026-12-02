@@ -6521,7 +6521,19 @@ fn compile_component_partial<'a>(
 enum TemplateOrigin<'s> {
     /// The text is `source[offset..]`, and `source` is the text the diagnostics are
     /// rendered against.
-    InSource { path: &'s str, source: &'s str, offset: u32 },
+    InSource {
+        path: &'s str,
+        source: &'s str,
+        offset: u32,
+        /// For a template written with escapes or with CR line breaks, the source
+        /// offset of each template byte, then the end of the literal: an escape maps
+        /// to its backslash, as in Angular's `EscapedCharacterCursor`. `None` when
+        /// the template is the source text as written.
+        raw_offsets: Option<Vec<u32>>,
+        /// Whether `source` is a whole file, as TypeScript reads it: a leading BOM
+        /// is not part of the text, so it takes no column.
+        whole_file: bool,
+    },
     /// The text is a separate file, named as the component wrote its `templateUrl`.
     External { url: &'s str },
     /// The text cannot be located in a file.
@@ -6530,8 +6542,9 @@ enum TemplateOrigin<'s> {
 
 impl<'s> TemplateOrigin<'s> {
     /// The origin of a component's template: its `templateUrl` file, or its inline
-    /// template when that appears verbatim in the source. An inline template written
-    /// with escapes or built from several strings has no exact position.
+    /// template when it is one string or template literal of the source (escapes and
+    /// CR line breaks included). An inline template built from several strings, or
+    /// with an escape `cook_literal` does not map, has no exact position.
     fn of_component(
         metadata: &'s ComponentMetadata<'_>,
         template: &str,
@@ -6553,12 +6566,27 @@ impl<'s> TemplateOrigin<'s> {
         if metadata.template.as_ref().is_none_or(|inline| inline.as_str() != template) {
             return Self::Unknown;
         }
-        match metadata.template_span {
-            Some(span) if source.get(span.start as usize..span.end as usize) == Some(template) => {
-                Self::InSource { path, source, offset: span.start }
+        let Some(span) = metadata.template_span else { return Self::Unknown };
+        let Some(raw) = source.get(span.start as usize..span.end as usize) else {
+            return Self::Unknown;
+        };
+        let raw_offsets = if raw == template {
+            None
+        } else {
+            // As `template_source` maps the template for `ɵɵattachSourceLocations`.
+            let is_template_literal = span
+                .start
+                .checked_sub(1)
+                .is_some_and(|quote| source.as_bytes().get(quote as usize) == Some(&b'`'));
+            match super::source_locations::cook_literal(raw, span.start, is_template_literal) {
+                Some((cooked, mut offsets)) if cooked == template => {
+                    offsets.push(span.end);
+                    Some(offsets)
+                }
+                _ => return Self::Unknown,
             }
-            _ => Self::Unknown,
-        }
+        };
+        Self::InSource { path, source, offset: span.start, raw_offsets, whole_file: true }
     }
 }
 
@@ -6579,10 +6607,20 @@ fn html_parse_error_diagnostic(
     let (start, end) = (error.span.start.offset, error.span.end.offset);
     let template = &*error.span.start.file.content;
     match origin {
-        TemplateOrigin::InSource { path, source, offset } => {
-            let (line, column) = line_and_column(source, offset + start);
+        TemplateOrigin::InSource { path, source, offset, raw_offsets, whole_file } => {
+            // A template offset past the end maps to the end of the literal.
+            let map = |at: u32| match raw_offsets {
+                Some(raw) => raw.get(at as usize).or(raw.last()).copied().unwrap_or(*offset),
+                None => offset + at,
+            };
+            let (start, end) = (map(start), map(end.max(start)));
+            let (line, column) = if *whole_file {
+                crate::util::file_line_and_column(source, start)
+            } else {
+                line_and_column(source, start)
+            };
             diagnostic
-                .with_label(Span::new(offset + start, offset + end.max(start)))
+                .with_label(Span::new(start, end))
                 .with_help(format!("{path}:{line}:{column}"))
         }
         TemplateOrigin::External { url } => {
@@ -7285,8 +7323,9 @@ fn compile_component_full<'a>(
     if let Some(resources) = resolved_resources {
         for style_url in &r3_result.style_urls {
             if let Some(style_contents) = resources.styles.get(style_url.as_str()) {
+                // Read like `templateUrl` files: without a leading BOM.
                 for style in style_contents {
-                    metadata.styles.push(Ident::from_in(style.as_str(), &allocator));
+                    metadata.styles.push(Ident::from_in(strip_bom(style), &allocator));
                 }
             } else {
                 missing_link_urls.push(style_url.to_string());
@@ -7943,7 +7982,9 @@ fn resolve_template(
     if let Some(template_url) = &metadata.template_url {
         if let Some(resources) = resources {
             if let Some(template) = resources.templates.get(template_url.as_str()) {
-                return (Some(template.clone()), None);
+                // ngc reads the file with TypeScript's `readFile`, which drops a
+                // leading BOM. One written in an inline `template` string is text.
+                return (Some(strip_bom(template).to_string()), None);
             }
             return (None, Some(template_url.to_string()));
         }
@@ -7954,6 +7995,12 @@ fn resolve_template(
     }
 
     (None, None)
+}
+
+/// A resource file's text as TypeScript's `readFile` gives it to ngc: one leading
+/// U+FEFF (byte order mark) dropped.
+fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{FEFF}').unwrap_or(text)
 }
 
 /// Resolve external styles and merge into component metadata.
@@ -7974,9 +8021,10 @@ fn resolve_styles<'a>(
         // Resolve each styleUrl from the resources
         for style_url in &metadata.style_urls {
             if let Some(style_contents) = resources.styles.get(style_url.as_str()) {
-                // Add all resolved style contents to the metadata styles
+                // Add all resolved style contents to the metadata styles, read like
+                // `templateUrl` files: without a leading BOM.
                 for style in style_contents {
-                    metadata.styles.push(Ident::from_in(style.as_str(), &allocator));
+                    metadata.styles.push(Ident::from_in(strip_bom(style), &allocator));
                 }
             } else {
                 missing.push(style_url.to_string());
@@ -8138,8 +8186,13 @@ pub fn compile_template_to_js_with_options<'a>(
     let html_result = parser.parse();
 
     if !html_result.errors.is_empty() {
-        let template_origin =
-            TemplateOrigin::InSource { path: file_path, source: template, offset: 0 };
+        let template_origin = TemplateOrigin::InSource {
+            path: file_path,
+            source: template,
+            offset: 0,
+            raw_offsets: None,
+            whole_file: false,
+        };
         for error in &html_result.errors {
             diagnostics.push(html_parse_error_diagnostic(error, &template_origin));
         }
@@ -8166,8 +8219,13 @@ pub fn compile_template_to_js_with_options<'a>(
     let r3_result = transformer.transform(nodes);
 
     if !r3_result.errors.is_empty() {
-        let template_origin =
-            TemplateOrigin::InSource { path: file_path, source: template, offset: 0 };
+        let template_origin = TemplateOrigin::InSource {
+            path: file_path,
+            source: template,
+            offset: 0,
+            raw_offsets: None,
+            whole_file: false,
+        };
         for error in &r3_result.errors {
             diagnostics.push(html_parse_error_diagnostic(error, &template_origin));
         }

@@ -81,8 +81,9 @@ export class Cut {}
     assert_eq!(diagnostic.help.as_deref(), Some("/x/cut.ts:2:52"));
 }
 
-/// An escape makes the template text differ from the source text, so offsets in one do
-/// not map to the other: no label, and a position within the template instead.
+/// An escape is one character of the template but several of the source: like Angular's
+/// `EscapedCharacterCursor`, the position is in the source as written (ngc: 2:54, length
+/// 11).
 #[test]
 fn incomplete_block_in_an_inline_template_written_with_escapes() {
     let source = "import { Component } from '@angular/core';
@@ -94,8 +95,8 @@ export class Cut {}
         panic!("expected one diagnostic, got {diagnostics:?}");
     };
     assert_eq!(diagnostic.message, INCOMPLETE_IF);
-    assert!(labelled(diagnostic, source).is_empty());
-    assert_eq!(diagnostic.help.as_deref(), Some("line 2, column 1 of the template"));
+    assert_eq!(labelled(diagnostic, source), ["@if (cond) "]);
+    assert_eq!(diagnostic.help.as_deref(), Some("/x/cut.ts:2:54"));
 }
 
 #[test]
@@ -732,13 +733,11 @@ fn emoji_before_an_error_in_a_template_url_file() {
     }
 }
 
-/// An inline template written with an escape has no position in the file, so the
-/// position is within the template: `parseTemplate` puts the error at line 1,
-/// column 6 (both from 0) of `<p>\n😀</p>@if (cond) text`.
+/// The position is in the source as written, escape and `😀` (two columns) included.
 #[test]
 fn emoji_before_an_error_in_an_inline_template_written_with_escapes() {
     let source = component("template: '<p>\\n\u{1F600}</p>@if (cond) text'");
-    assert_eq!(error_help(&source, None), "line 2, column 7 of the template");
+    assert_eq!(error_help(&source, None), "/x/cut.ts:2:55");
 }
 
 #[test]
@@ -773,4 +772,127 @@ fn line_breaks_before_an_error_in_a_template_url_file() {
     ] {
         assert_eq!(error_help(&source, Some(html)), expected, "{html:?}");
     }
+}
+
+/// A component whose `template` is `literal` (quotes included) on line 4, with the
+/// file's lines ended by `newline`.
+fn literal_source(literal: &str, newline: &str) -> String {
+    format!(
+        "import {{ Component }} from '@angular/core';\n@Component({{\n  selector: 'x-cut',\n  \
+         template: {literal},\n}})\nexport class Cut {{ a = 1; b = 2; value = 1; cond = true }}\n"
+    )
+    .replace('\n', newline)
+}
+
+/// The help text and the labelled text of the one error transforming `source` reports.
+fn help_and_label(source: &str) -> (String, Vec<&str>) {
+    let diagnostics = transform(source, None);
+    let [diagnostic] = diagnostics.as_slice() else {
+        panic!("expected one diagnostic, got {diagnostics:?}");
+    };
+    (diagnostic.help.as_deref().unwrap_or_default().to_string(), labelled(diagnostic, source))
+}
+
+// A template literal reads CRLF and CR as LF, and an escape is one character of the
+// template but several of the file. ngc parses the file text as written, so its
+// positions are in the file, and so are ours. The expected `line:column` and labelled
+// text are what `ngc` 22.3.0 reports for the same files (the label length is its
+// `length`). An unexpected closing tag gets an empty label (ngc's covers the tag), as it
+// does without escapes.
+const LITERAL_ERRORS: &[(&str, &str, &str, Option<&str>)] = &[
+    // Multi-line template literals in CRLF and CR files.
+    ("`<div>\n  <span>{{ value }}</div>\n`", "\r\n", "/x/cut.ts:5:20", Some("")),
+    ("`<div>\n  ok\n  </span>\n</div>`", "\r\n", "/x/cut.ts:6:3", Some("")),
+    ("`<div>\n  <span>{{ value }}</div>\n`", "\r", "/x/cut.ts:5:20", Some("")),
+    ("`<div>\n  {{ a + }}\n</div>`", "\r\n", "/x/cut.ts:5:3", Some("{{ a + }}")),
+    (
+        "`<div>\n  <input [(ngModel)]=\"a + 1\">\n</div>`",
+        "\r\n",
+        "/x/cut.ts:5:10",
+        Some("[(ngModel)]=\"a + 1\""),
+    ),
+    // Non-ASCII text before the error: the map is per byte, columns are UTF-16.
+    ("`<p>\u{e9}\n  \u{fc} {{ a + }}</p>`", "\r\n", "/x/cut.ts:5:5", Some("{{ a + }}")),
+    // A line continuation in a quoted string of a CRLF file adds nothing to the template.
+    ("'<div>\\\n  <span>{{ value }}</div>'", "\r\n", "/x/cut.ts:5:20", Some("")),
+    // Escapes in an LF file.
+    ("'<p>x</p>\\x3c/i>'", "\n", "/x/cut.ts:4:22", Some("")),
+    ("`<div>\\r\\n  <span>{{ value }}</div>`", "\n", "/x/cut.ts:4:42", Some("")),
+    ("`<div>\\n  <span>{{ value }}</div>`", "\n", "/x/cut.ts:4:40", Some("")),
+    ("`<div>\\u{41}\n  <span>{{ value }}</div>`", "\n", "/x/cut.ts:5:20", Some("")),
+    ("`<div>\\`\n  <span>{{ value }}</div>`", "\n", "/x/cut.ts:5:20", Some("")),
+    // `cook_literal` does not map a `\u` surrogate pair or a legacy octal escape, so
+    // these keep a position within the template (ngc: 4:35 and 4:27).
+    ("'<p>\\uD83D\\uDE00</p>\\n</i>'", "\n", "line 2, column 1 of the template", None),
+    ("'<p>\\101</p>\\n</i>'", "\n", "line 2, column 1 of the template", None),
+];
+
+#[test]
+fn errors_in_templates_written_with_escapes_or_cr_line_breaks() {
+    let mut mismatches = Vec::new();
+    for &(literal, newline, help, label) in LITERAL_ERRORS {
+        let source = literal_source(literal, newline);
+        let (actual_help, actual_label) = help_and_label(&source);
+        let expected_label: Vec<&str> = label.into_iter().collect();
+        if (actual_help.as_str(), &actual_label) != (help, &expected_label) {
+            mismatches.push(format!("{literal:?} {newline:?}: {actual_help} {actual_label:?}"));
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// The label starts at an escape's backslash, and one that runs to the end of the
+/// template ends at the closing quote (ngc: 2:52 length 14, 2:53 length 12 and 16).
+#[test]
+fn labels_of_errors_in_templates_written_with_escapes() {
+    for (meta, help, label) in [
+        ("template: '<p>a</p>\\x40if (cond) text'", "/x/cut.ts:2:52", "\\x40if (cond) "),
+        ("template: '<p>\\n</p>@if (on() {x'", "/x/cut.ts:2:53", "@if (on() {x"),
+        ("template: '<p>\\n</p>@if (on() {x\\x41'", "/x/cut.ts:2:53", "@if (on() {x\\x41"),
+    ] {
+        let source = component(meta);
+        assert_eq!(help_and_label(&source), (help.to_string(), vec![label]), "{meta}");
+    }
+}
+
+// TypeScript's `readFile` drops a leading BOM (U+FEFF) from the files ngc reads: the
+// component file and its `templateUrl`. The positions are what `ngc` 22.3.0 reports.
+
+#[test]
+fn bom_of_a_template_url_file() {
+    let source = component("templateUrl: './cut.html'");
+    for (html, expected) in [
+        ("\u{FEFF}<div>{{ a + }}</div>", "./cut.html:1:6"),
+        // Only one is dropped.
+        ("\u{FEFF}\u{FEFF}<div>{{ a + }}</div>", "./cut.html:1:7"),
+    ] {
+        assert_eq!(error_help(&source, Some(html)), expected, "{html:?}");
+    }
+}
+
+/// The label is still the byte span in the file, BOM included.
+#[test]
+fn bom_of_the_component_file() {
+    let line_1 = "\u{FEFF}import { Component } from '@angular/core'; @Component({ selector: \
+                  'x-cut', template: '<div>{{ a + }}</div>' }) export class Cut { a = 1 }\n";
+    let diagnostics = transform(line_1, None);
+    let [diagnostic] = diagnostics.as_slice() else {
+        panic!("expected one diagnostic, got {diagnostics:?}");
+    };
+    assert_eq!(diagnostic.help.as_deref(), Some("/x/cut.ts:1:92"));
+    let label = diagnostic.labels.first().expect("a label");
+    assert_eq!((label.offset(), label.offset() + label.len()), (94, 103));
+    assert_eq!(labelled(diagnostic, line_1), ["{{ a + }}"]);
+
+    // A BOM takes no column on line 1 only.
+    let line_2 = "\u{FEFF}import { Component } from '@angular/core';\n@Component({ selector: \
+                  'x-cut', template: '<div>{{ a + }}</div>' })\nexport class Cut { a = 1 }\n";
+    assert_eq!(help_and_label(line_2), ("/x/cut.ts:2:49".to_string(), vec!["{{ a + }}"]));
+}
+
+/// A BOM written in an inline `template` string is part of the template: ngc counts it.
+#[test]
+fn bom_in_an_inline_template_string() {
+    let source = component("template: '\\ufeff<div>{{ a + }}</div>'");
+    assert_eq!(help_and_label(&source), ("/x/cut.ts:2:55".to_string(), vec!["{{ a + }}"]));
 }

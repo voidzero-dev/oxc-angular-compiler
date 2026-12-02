@@ -2529,7 +2529,7 @@ fn located_error(
 ) -> OxcDiagnostic {
     let error = OxcDiagnostic::error(message);
     let Some(span) = span else { return error };
-    let (line, column) = crate::util::line_and_column(source, span.start);
+    let (line, column) = crate::util::file_line_and_column(source, span.start);
     error.with_label(span).with_help(format!("{filename}:{line}:{column}"))
 }
 
