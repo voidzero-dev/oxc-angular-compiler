@@ -2684,3 +2684,116 @@ mod offsets {
         }
     }
 }
+
+// ============================================================================
+// Error text, count and order, as Angular 22.3.0's `Parser` gives them
+// ============================================================================
+
+/// Each message is checked against `new Parser(new Lexer()).parseBinding/parseAction`
+/// from `@angular/compiler` 22.3.0 (without its `Parser Error: ` prefix and
+/// ` in <location>` suffix).
+mod angular_error_text {
+    use super::*;
+
+    #[track_caller]
+    fn binding(text: &str, expected: &[&str]) {
+        assert_eq!(parse_binding_errors(text), expected, "binding {text:?}");
+    }
+
+    #[track_caller]
+    fn action(text: &str, expected: &[&str]) {
+        assert_eq!(parse_action_errors(text), expected, "action {text:?}");
+    }
+
+    #[test]
+    fn columns_count_utf16_units() {
+        // `é` is 2 bytes and 1 UTF-16 unit; `😀` is 4 bytes and 2 units.
+        binding(
+            "{'é' 1}",
+            &[
+                "Missing expected : at column 6 in [{'é' 1}]",
+                "Unexpected token } at column 7 in [{'é' 1}]",
+            ],
+        );
+        binding(
+            "'😀' . ",
+            &[
+                "Unexpected end of input, expected identifier or keyword at the end of the expression ['😀' . ]",
+                "Expected identifier for property access at the end of the expression ['😀' . ]",
+            ],
+        );
+    }
+
+    #[test]
+    fn conditional_text_with_non_ascii_does_not_split_a_char() {
+        binding(
+            "'é' ? b",
+            &[
+                "Conditional expression 'é' ? b requires all 3 expressions at the end of the expression ['é' ? b]",
+            ],
+        );
+        binding(
+            "a ? 'é'",
+            &[
+                "Conditional expression a ? 'é' requires all 3 expressions at the end of the expression [a ? 'é']",
+            ],
+        );
+    }
+
+    #[test]
+    fn missing_close_paren_leaves_it_for_the_chain() {
+        binding(
+            "a(1 2)",
+            &[
+                "Missing expected ) at column 5 in [a(1 2)]",
+                "Unexpected token ')' at column 6 in [a(1 2)]",
+            ],
+        );
+    }
+
+    #[test]
+    fn binding_chain_is_reported_once_at_the_token_after_the_semicolon() {
+        binding(
+            "a; b; c",
+            &["Binding expression cannot contain chained expression at column 4 in [a; b; c]"],
+        );
+    }
+
+    #[test]
+    fn number_tokens_use_the_javascript_value() {
+        binding(
+            "value | 1.50",
+            &["Unexpected token 1.5, expected identifier or keyword at column 9 in [value | 1.50]"],
+        );
+    }
+
+    #[test]
+    fn action_errors() {
+        action(
+            "a | p",
+            &[
+                "Cannot have a pipe in an action expression at column 5 in [a | p]",
+                "Unexpected end of input, expected identifier or keyword at the end of the expression [a | p]",
+            ],
+        );
+        action(
+            "#a; b",
+            &[
+                "Private identifiers are not supported. Unexpected private identifier: #a at column 1 in [#a; b]",
+            ],
+        );
+        action(
+            "a?.[0] = 1",
+            &["The '?.' operator cannot be used in the assignment at column 10 in [a?.[0] = 1]"],
+        );
+        action(
+            "(a b) => 1",
+            &[
+                "Missing expected , at column 4 in [(a b) => 1]",
+                "Unexpected token ) at column 5 in [(a b) => 1]",
+                "Missing expected operator => at column 5 in [(a b) => 1]",
+                "Unexpected end of expression: (a b) => 1 at the end of the expression [(a b) => 1]",
+            ],
+        );
+    }
+}

@@ -27,17 +27,17 @@ impl ExpressionSerializerRunner {
         }
 
         // If binding fails, try action mode (allows assignments)
-        let allocator = Allocator::default();
-        let parser = Parser::new(&allocator, text);
-        let result = parser.parse_action();
+        let action_allocator = Allocator::default();
+        let parser = Parser::new(&action_allocator, text);
+        let action_result = parser.parse_action();
 
-        if !result.errors.is_empty() {
-            return Err(format!(
-                "Parse errors: {:?}",
-                result.errors.iter().map(|e| e.msg.clone()).collect::<Vec<_>>()
-            ));
+        if action_result.errors.is_empty() {
+            return Ok(serialize_expression(&action_result.ast));
         }
 
+        // Angular's serializer spec serializes the binding's AST without checking its
+        // errors: `foo(bar, )` reports the `)` (`parsePrimary`) and serializes to
+        // `foo(bar, )`.
         Ok(serialize_expression(&result.ast))
     }
 }

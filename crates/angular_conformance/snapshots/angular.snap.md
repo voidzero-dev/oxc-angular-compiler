@@ -26,7 +26,7 @@ Path: `parser/parseAction/template literals/should report error if interpolation
 
 **Error:**
 ```
-Unexpected parse errors: ["Template literal interpolation cannot be empty"]
+Unexpected parse errors: ["Unexpected token } at column 10 in [`hello ${}`]", "Template literal interpolation cannot be empty at column 10 in [`hello ${}`]"]
 ```
 
 #### should report an error if an interpolation has unexpected tokens after the expression: ExpectBindingError { input: "`hello ${a b} world`", error_contains: "Missing expected }" }
