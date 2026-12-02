@@ -27,7 +27,7 @@ use oxc_angular_compiler::{
     build_decorator_metadata_array as core_build_decorator_metadata_array,
     build_prop_decorators_metadata_in as core_build_prop_decorators_metadata,
     compile_template_for_hmr, compile_template_to_js_with_options,
-    encapsulate_style_for_version as rust_encapsulate_style_for_version,
+    encapsulate_style_for_version as rust_encapsulate_style_for_version, file_line_and_column,
     generate_hmr_update_module, generate_hmr_update_module_from_js, generate_style_update_module,
     line_and_column,
 };
@@ -350,6 +350,15 @@ impl From<TransformOptions> for RustTransformOptions {
     }
 }
 
+/// The text a diagnostic's offsets point into.
+#[derive(Clone, Copy)]
+enum Source<'s> {
+    /// A whole file (`.ts`, `.mjs`), which may start with a BOM.
+    File(&'s str),
+    /// A template string given on its own.
+    Template(&'s str),
+}
+
 /// [`OxcError::from_diagnostics`], with each code frame header (`,-[file:L:C]`)
 /// giving the line and column in the units `helpMessage` and `ngc` use.
 ///
@@ -359,11 +368,18 @@ impl From<TransformOptions> for RustTransformOptions {
 /// U+2028 and U+2029. So each header line is read back into the byte offset the
 /// renderer meant and printed again with [`line_and_column`]. The message, the
 /// snippet, the carets and the label offsets (still bytes) are not changed.
+///
+/// `source` is a whole file ([`Source::File`]: a leading BOM takes no column, as
+/// TypeScript drops it) or a template string ([`Source::Template`]: it counts).
 fn js_errors(
     filename: &str,
-    source: &str,
+    source: Source<'_>,
     diagnostics: impl IntoIterator<Item = OxcDiagnostic>,
 ) -> Vec<OxcError> {
+    let (source, whole_file) = match source {
+        Source::File(text) => (text, true),
+        Source::Template(text) => (text, false),
+    };
     let mut errors = OxcError::from_diagnostics(filename, source, diagnostics);
     let mut line_starts = None;
     for error in &mut errors {
@@ -373,7 +389,8 @@ fn js_errors(
         }
         let line_starts = line_starts.get_or_insert_with(|| renderer_line_starts(source));
         let label_starts: Vec<u32> = error.labels.iter().map(|label| label.start).collect();
-        let fixed = fix_codeframe_headers(frame, filename, source, line_starts, &label_starts);
+        let fixed =
+            fix_codeframe_headers(frame, filename, source, whole_file, line_starts, &label_starts);
         error.codeframe = Some(fixed);
     }
     errors
@@ -405,6 +422,7 @@ fn fix_codeframe_headers(
     frame: &str,
     filename: &str,
     source: &str,
+    whole_file: bool,
     line_starts: &[usize],
     label_starts: &[u32],
 ) -> String {
@@ -412,7 +430,11 @@ fn fix_codeframe_headers(
     for line in frame.split_inclusive('\n') {
         let fixed = parse_codeframe_header(line, filename).and_then(|(prefix, l, c)| {
             let offset = renderer_offset(source, line_starts, label_starts, l, c)?;
-            let (new_line, new_column) = line_and_column(source, offset);
+            let (new_line, new_column) = if whole_file {
+                file_line_and_column(source, offset)
+            } else {
+                line_and_column(source, offset)
+            };
             Some(format!("{prefix}{new_line}:{new_column}]\n"))
         });
         out.push_str(fixed.as_deref().unwrap_or(line));
@@ -738,7 +760,7 @@ pub fn compile_template_sync(
         Err(diagnostics) => TemplateCompileResult {
             code: String::new(),
             map: None,
-            errors: js_errors(&file_path, &template, diagnostics),
+            errors: js_errors(&file_path, Source::Template(&template), diagnostics),
         },
     }
 }
@@ -966,7 +988,7 @@ pub fn compile_for_hmr_sync(
                 // Non-fatal pipeline diagnostics (warnings, advice) — the
                 // update module was still generated. Errors come back through
                 // the `Err` arm instead.
-                errors: js_errors(&file_path, &template, output.diagnostics),
+                errors: js_errors(&file_path, Source::Template(&template), output.diagnostics),
             }
         }
         Err(diagnostics) => HmrCompileResult {
@@ -974,7 +996,7 @@ pub fn compile_for_hmr_sync(
             component_id,
             template_js: String::new(),
             template_style_urls: Vec::new(),
-            errors: js_errors(&file_path, &template, diagnostics),
+            errors: js_errors(&file_path, Source::Template(&template), diagnostics),
         },
     }
 }
@@ -1174,7 +1196,7 @@ impl Task for CompileComponentHmrUpdateTask {
             missing_template_url: update.missing_template_url,
             missing_style_urls: update.missing_style_urls,
             fingerprint: update.fingerprint,
-            errors: js_errors(&self.filename, &self.source, update.diagnostics),
+            errors: js_errors(&self.filename, Source::File(&self.source), update.diagnostics),
         })
     }
 
@@ -1712,7 +1734,7 @@ impl Task for TransformAngularFileTask {
         // errors — a warning-severity diagnostic would be promoted, and
         // `warnings` stays empty, so the vite plugin's `result.warnings` arm is
         // unreachable today)
-        let errors = js_errors(&self.filename, &self.source, result.diagnostics);
+        let errors = js_errors(&self.filename, Source::File(&self.source), result.diagnostics);
 
         Ok(TransformResult {
             code: result.code,
@@ -3444,7 +3466,7 @@ pub fn link_angular_package_sync(
     };
     let result = link_with_options(&allocator, &code, &filename, &rust_options);
 
-    let errors = js_errors(&filename, &code, result.errors);
+    let errors = js_errors(&filename, Source::File(&code), result.errors);
     LinkResult { code: result.code, map: result.map, linked: result.linked, errors }
 }
 
@@ -3554,7 +3576,7 @@ pub fn transform_for_browser_sync(
     BrowserTransformResult {
         code: result.code,
         map: result.map,
-        errors: js_errors(&filename, &code, result.errors),
+        errors: js_errors(&filename, Source::File(&code), result.errors),
     }
 }
 

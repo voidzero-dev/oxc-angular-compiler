@@ -121,6 +121,17 @@ describe('code frame header position', () => {
     expect(headers(error.codeframe)).toEqual([',-[/x/a.ts:1:26]', ',-[/x/a.ts:8:16]'])
   })
 
+  it('does not count the BOM of a .ts file, like helpMessage (ngc: x.ts(1,86))', () => {
+    const body =
+      "import { Component } from '@angular/core'; " +
+      "@Component({ selector: 'x', template: '<p>{{ a + }}</p>' }) export class X {}"
+    for (const source of [body, '\uFEFF' + body]) {
+      const [error] = transformAngularFileSync(source, '/x/x.ts', {}).errors
+      expect(error.helpMessage).toBe('/x/x.ts:1:86')
+      expect(headers(error.codeframe)).toEqual([',-[/x/x.ts:1:86]'])
+    }
+  })
+
   it('keeps a Windows path with `:` in the header (tsc: a.ts(1,25))', () => {
     const [error] = transformForBrowserSync("const s = '😀😀'; let = ;\n", 'C:\\x\\a.ts').errors
     expect(headers(error.codeframe)).toEqual([',-[C:\\x\\a.ts:1:25]'])

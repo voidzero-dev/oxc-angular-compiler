@@ -28,7 +28,7 @@ use crate::ast::r3::{
 };
 use crate::i18n::parser::{
     I18nMessageFactory, element_full_name, extract_placeholder_name,
-    start_tag_placeholder_signature,
+    start_block_placeholder_signature, start_tag_placeholder_signature,
 };
 use crate::i18n::placeholder::PlaceholderRegistry;
 use crate::parser::expression::{
@@ -215,27 +215,46 @@ fn interpolation_error_span(tokens: &[InterpolatedToken<'_>], index: usize, span
     tokens.get(2 * index + 1).map_or(span, |token| token.span)
 }
 
-/// Angular's `getIndexMapForOriginalTemplate(tokens).get(index) ?? index`: maps a
-/// UTF-16 index in the decoded text to the index in the template text, when it is
-/// where a token ends (an entity counts its decoded length in one, its encoded length
-/// in the other). Angular adds 2 to it to get an interpolation's `offset`.
-fn template_index_of(tokens: &[InterpolatedToken<'_>], index: usize) -> usize {
-    let utf16 = |part: Option<&Ident<'_>>| part.map_or(0, |p| p.as_str().encode_utf16().count());
-    let (mut input, mut template, mut found) = (0, 0, None);
-    for token in tokens {
-        if token.token_type == InterpolatedTokenType::EncodedEntity {
-            input += utf16(token.parts.first());
-            template += utf16(token.parts.get(1));
-        } else {
-            let len: usize = token.parts.iter().map(|p| utf16(Some(p))).sum();
-            input += len;
-            template += len;
-        }
-        if input == index {
-            found = Some(template);
+/// Angular's `getIndexMapForOriginalTemplate(tokens)`: for each token end, the UTF-16
+/// index in the decoded text and in the template text (an entity counts its decoded
+/// length in one, its encoded length in the other). Built once per text or attribute.
+struct TemplateIndexMap {
+    /// `(decoded index, template index)` at each token end, decoded index ascending.
+    ends: std::vec::Vec<(usize, usize)>,
+}
+
+impl TemplateIndexMap {
+    fn new(tokens: &[InterpolatedToken<'_>]) -> Self {
+        let utf16 =
+            |part: Option<&Ident<'_>>| part.map_or(0, |p| p.as_str().encode_utf16().count());
+        let (mut input, mut template) = (0, 0);
+        let ends = tokens
+            .iter()
+            .map(|token| {
+                if token.token_type == InterpolatedTokenType::EncodedEntity {
+                    input += utf16(token.parts.first());
+                    template += utf16(token.parts.get(1));
+                } else {
+                    let len: usize = token.parts.iter().map(|p| utf16(Some(p))).sum();
+                    input += len;
+                    template += len;
+                }
+                (input, template)
+            })
+            .collect();
+        Self { ends }
+    }
+
+    /// `map.get(index) ?? index`. Angular adds 2 to it to get an interpolation's
+    /// `offset`. When several token ends share `index` (empty tokens), the last wins,
+    /// as in Angular's `Map.set`.
+    fn get(&self, index: usize) -> usize {
+        let after = self.ends.partition_point(|&(input, _)| input <= index);
+        match after.checked_sub(1).map(|i| self.ends[i]) {
+            Some((input, template)) if input == index => template,
+            _ => index,
         }
     }
-    found.unwrap_or(index)
 }
 
 /// Tags that cannot be used as selectorless component tags.
@@ -2070,6 +2089,25 @@ impl<'a> HtmlToR3Transform<'a> {
                         element.start_span,
                         errors,
                     );
+                }
+                HtmlNode::Block(block) => {
+                    // Angular's i18n `visitBlock` names the start of the block
+                    // (`@default never(...);`) as a placeholder and parses its raw source
+                    // like a start tag. `@switch` has no placeholder. A block's children are
+                    // not walked here (as before): that would also name their placeholders
+                    // and nested ICU vars, which changes the output.
+                    if let Some(signature) = start_block_placeholder_signature(block) {
+                        let start = self
+                            .source_text
+                            .get(block.start_span.start as usize..block.start_span.end as usize)
+                            .unwrap_or("");
+                        let errors = self
+                            .binding_parser
+                            .parse_interpolation_without_tokens(start, block.start_span)
+                            .map(|result| result.errors)
+                            .unwrap_or_default();
+                        icu_errors.set(Some(signature), block.start_span, errors);
+                    }
                 }
                 _ => {}
             }
@@ -5332,6 +5370,7 @@ impl<'a> HtmlToR3Transform<'a> {
         let mut current_string = String::new();
         // UTF-16 length of the decoded input before `current_string`, for error columns.
         let mut committed_len = 0;
+        let mut index_map: Option<TemplateIndexMap> = None;
         // Angular's `splitInterpolation` finds the blank `{{ }}`s before any expression is
         // parsed, so their errors come first; the others are reported in order after them.
         let mut blank_errors = std::vec::Vec::new();
@@ -5398,7 +5437,9 @@ impl<'a> HtmlToR3Transform<'a> {
                             ));
                         }
                         let expr_str = self.allocator.alloc_str(&decoded_expr);
-                        let offset = template_index_of(&text.tokens, column)
+                        let offset = index_map
+                            .get_or_insert_with(|| TemplateIndexMap::new(&text.tokens))
+                            .get(column)
                             + start_marker.as_str().encode_utf16().count();
                         let parse_result = self
                             .binding_parser
@@ -5461,6 +5502,7 @@ impl<'a> HtmlToR3Transform<'a> {
         let mut current_string = String::new();
         // UTF-16 length of the decoded input before `current_string`, for error columns.
         let mut committed_len = 0;
+        let mut index_map: Option<TemplateIndexMap> = None;
         // Angular's `splitInterpolation` finds the blank `{{ }}`s before any expression is
         // parsed, so their errors come first; the others are reported in order after them.
         let mut blank_errors = std::vec::Vec::new();
@@ -5524,7 +5566,9 @@ impl<'a> HtmlToR3Transform<'a> {
                             ));
                         }
                         let expr_str = self.allocator.alloc_str(&decoded_expr);
-                        let offset = template_index_of(tokens, column)
+                        let offset = index_map
+                            .get_or_insert_with(|| TemplateIndexMap::new(tokens))
+                            .get(column)
                             + start_marker.as_str().encode_utf16().count();
                         let parse_result = self
                             .binding_parser

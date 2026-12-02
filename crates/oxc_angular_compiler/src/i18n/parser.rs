@@ -866,6 +866,18 @@ pub(crate) fn start_tag_placeholder_signature(
     )
 }
 
+/// The signature Angular's `PlaceholderRegistry` names a block's start placeholder by
+/// (`_hashBlock`). `@switch` has no placeholder.
+pub(crate) fn start_block_placeholder_signature(block: &HtmlBlock<'_>) -> Option<String> {
+    let name = block.name.as_str();
+    if name == "switch" {
+        return None;
+    }
+    let parameters: Vec<String> =
+        block.parameters.iter().map(|p| p.expression.to_string()).collect();
+    Some(PlaceholderRegistry::hash_block(name, &parameters))
+}
+
 /// An element's full name with its namespace prefix: explicit (`:xhtml:div`), implicit for the
 /// tag (`:svg:svg`) or inherited from its parent (`:svg:circle`), as Angular's HTML parser
 /// computes it in `_getElementFullName`.

@@ -16,6 +16,22 @@ use oxc_angular_compiler::{ResolvedResources, TransformOptions, transform_angula
 /// reports for them: its message (without the `Parser Error: ` prefix and the
 /// ` in file@line:col` suffix) and its `line:column` in a `templateUrl` file.
 const CASES: &[(&str, &[(&str, &str)])] = &[
+    // A block start in an ICU case is a placeholder too: its raw source is parsed
+    // with no tokens. A repeated one gives 1 error, at the last.
+    (
+        "{count, plural, other {@default never('{{ b + }}');x}}",
+        &[(
+            "Unexpected end of expression: @default never('{{ b + }}'); at the end of the expression [@default never('{{ b + }}');]",
+            "1:24",
+        )],
+    ),
+    (
+        "{count, plural, =0 {@default never('{{ b + }}');x} other {@default never('{{ b + }}');y}}",
+        &[(
+            "Unexpected end of expression: @default never('{{ b + }}'); at the end of the expression [@default never('{{ b + }}');]",
+            "1:59",
+        )],
+    ),
     (
         "{{ // c }}",
         &[(
