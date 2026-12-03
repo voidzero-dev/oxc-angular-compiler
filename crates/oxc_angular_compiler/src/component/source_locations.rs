@@ -231,73 +231,156 @@ fn typescript_line_and_character(source: &str, offset: usize) -> (u32, u32) {
     (line, character)
 }
 
-/// The value of a string or template literal from its raw text (between the
-/// quotes), with the byte offset in the source of the character each value
-/// byte comes from: an escaped character comes from its backslash, as in
-/// Angular's `EscapedCharacterCursor`.
+/// The template text Angular parses from a string or template literal's raw
+/// text (between the quotes), with the byte offset in the source of the
+/// character each text byte comes from. This is what Angular's
+/// `EscapedCharacterCursor` reads, and ngtsc parses the raw text with it: an
+/// escaped character comes from its backslash. For valid JavaScript the text
+/// is the literal's value, except where the cursor reads an escape another
+/// way:
 ///
-/// `None` for escapes oxc does not map (legacy octal, `\u` surrogates); the
-/// caller then emits no source locations.
+/// - an octal escape takes up to three octal digits (`\400` is U+0100, not
+///   `\40` then `0`);
+/// - a line continuation skips one character only, so `\` CR LF keeps the
+///   LF, and `\` U+2028 or U+2029 keeps that character;
+/// - after a `\` LF or `\` CR line continuation, the next character is read
+///   as written, even a backslash (`\` LF `\n` is a backslash then `n`).
+///
+/// A lone surrogate (`\uD83D`) is stored as `util::lone_surrogate`
+/// describes, like oxc's value of the literal. A template literal's value
+/// reads a CR LF or CR line break as LF, and so does this text.
+///
+/// `None` for text that is not valid JavaScript: an escape with bad hex
+/// digits, or a backslash at the end.
 pub(super) fn cook_literal(
     raw: &str,
     base: u32,
     is_template_literal: bool,
 ) -> Option<(String, Vec<u32>)> {
-    let mut cooked = String::with_capacity(raw.len());
-    let mut offsets = Vec::with_capacity(raw.len());
-    let mut push = |c: char, at: usize| {
-        cooked.push(c);
-        let at = base.saturating_add(u32::try_from(at).unwrap_or(u32::MAX));
-        offsets.extend(std::iter::repeat_n(at, c.len_utf8()));
+    let mut out = Cooked {
+        text: String::with_capacity(raw.len()),
+        offsets: Vec::with_capacity(raw.len()),
+        base,
+        high_surrogate: None,
     };
     let mut chars = raw.char_indices().peekable();
+    // Whether the next character is read as written, after a line continuation.
+    let mut as_written = false;
     while let Some((at, c)) = chars.next() {
-        match c {
-            '\\' => {
-                let (_, escape) = chars.next()?;
-                let value = match escape {
-                    'n' => '\n',
-                    'r' => '\r',
-                    't' => '\t',
-                    'b' => '\u{8}',
-                    'f' => '\u{c}',
-                    'v' => '\u{b}',
-                    '0' if !chars.peek().is_some_and(|(_, c)| c.is_ascii_digit()) => '\0',
-                    '0'..='9' => return None,
-                    'x' => {
-                        let hex: String =
-                            (0..2).filter_map(|_| chars.next().map(|(_, c)| c)).collect();
-                        char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?
-                    }
-                    'u' => {
-                        let hex: String = if chars.peek().is_some_and(|&(_, c)| c == '{') {
-                            chars.next();
-                            chars.by_ref().map(|(_, c)| c).take_while(|&c| c != '}').collect()
-                        } else {
-                            (0..4).filter_map(|_| chars.next().map(|(_, c)| c)).collect()
-                        };
-                        // A surrogate (half of a pair) has no `char`.
-                        char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?
-                    }
-                    // A line continuation adds nothing.
-                    '\r' => {
-                        chars.next_if(|&(_, c)| c == '\n');
-                        continue;
-                    }
-                    '\n' | '\u{2028}' | '\u{2029}' => continue,
-                    other => other,
-                };
-                push(value, at);
-            }
-            // A template literal's value reads `\r\n` and `\r` as `\n`.
-            '\r' if is_template_literal => {
+        if std::mem::take(&mut as_written) || c != '\\' {
+            if c == '\r' && is_template_literal {
                 chars.next_if(|&(_, c)| c == '\n');
-                push('\n', at);
+                out.push('\n', at);
+            } else {
+                out.push(c, at);
             }
-            _ => push(c, at),
+            continue;
+        }
+        let (_, escape) = chars.next()?;
+        match escape {
+            'n' => out.push('\n', at),
+            'r' => out.push('\r', at),
+            't' => out.push('\t', at),
+            'b' => out.push('\u{8}', at),
+            'f' => out.push('\u{c}', at),
+            'v' => out.push('\u{b}', at),
+            'x' => out.push_code_point(hex_digits(&mut chars, 2)?, at)?,
+            'u' => {
+                let code_point = if chars.next_if(|&(_, c)| c == '{').is_some() {
+                    let mut value: u32 = 0;
+                    let mut digits = 0;
+                    loop {
+                        let (_, c) = chars.next()?;
+                        if c == '}' {
+                            break;
+                        }
+                        value = value.checked_mul(16)?.checked_add(c.to_digit(16)?)?;
+                        digits += 1;
+                    }
+                    (digits > 0).then_some(value)?
+                } else {
+                    hex_digits(&mut chars, 4)?
+                };
+                out.push_code_point(code_point, at)?;
+            }
+            '0'..='7' => {
+                let mut value = escape.to_digit(8)?;
+                for _ in 0..2 {
+                    let Some((_, digit)) = chars.next_if(|(_, c)| c.is_digit(8)) else { break };
+                    value = value * 8 + digit.to_digit(8)?;
+                }
+                out.push_code_point(value, at)?;
+            }
+            // The line break is skipped and the next character, the LF of a CR
+            // LF included, is read as written.
+            '\r' | '\n' => as_written = true,
+            other => out.push(other, at),
         }
     }
-    Some((cooked, offsets))
+    out.flush_high_surrogate();
+    Some((out.text, out.offsets))
+}
+
+/// The value of `count` hex digits.
+fn hex_digits(
+    chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+    count: usize,
+) -> Option<u32> {
+    (0..count).try_fold(0, |value, _| Some(value * 16 + chars.next()?.1.to_digit(16)?))
+}
+
+/// The text [`cook_literal`] builds, with the source offset of each byte.
+struct Cooked {
+    text: String,
+    offsets: Vec<u32>,
+    base: u32,
+    /// A high surrogate code unit not yet written, and the raw offset of its
+    /// escape: a low surrogate right after it makes one character with it.
+    high_surrogate: Option<(u32, usize)>,
+}
+
+impl Cooked {
+    fn push(&mut self, c: char, at: usize) {
+        self.flush_high_surrogate();
+        self.push_str(c.encode_utf8(&mut [0; 4]), at);
+    }
+
+    fn push_str(&mut self, s: &str, at: usize) {
+        self.text.push_str(s);
+        let at = self.base.saturating_add(u32::try_from(at).unwrap_or(u32::MAX));
+        self.offsets.extend(std::iter::repeat_n(at, s.len()));
+    }
+
+    /// Writes code point `value`, which may be one half of a surrogate pair.
+    /// `None` past U+10FFFF.
+    fn push_code_point(&mut self, value: u32, at: usize) -> Option<()> {
+        match value {
+            0xD800..=0xDBFF => {
+                self.flush_high_surrogate();
+                self.high_surrogate = Some((value, at));
+            }
+            0xDC00..=0xDFFF => match self.high_surrogate.take() {
+                Some((high, high_at)) => {
+                    let c = char::from_u32(0x10000 + ((high - 0xD800) << 10) + (value - 0xDC00))?;
+                    self.push(c, high_at);
+                }
+                None => self.push_lone_surrogate(value, at),
+            },
+            _ => self.push(char::from_u32(value)?, at),
+        }
+        Some(())
+    }
+
+    fn flush_high_surrogate(&mut self) {
+        if let Some((high, at)) = self.high_surrogate.take() {
+            self.push_lone_surrogate(high, at);
+        }
+    }
+
+    fn push_lone_surrogate(&mut self, unit: u32, at: usize) {
+        let unit = u16::try_from(unit).unwrap_or(0xD800);
+        self.push_str(&crate::util::lone_surrogate::stored(unit), at);
+    }
 }
 
 #[cfg(test)]
@@ -378,8 +461,106 @@ d",
         .unwrap();
         assert_eq!(cooked, "a\nb<cAd");
         assert_eq!(offsets, vec![10, 11, 13, 14, 18, 19, 27]);
-        assert_eq!(cook_literal(r"\uD83D\uDE00", 0, false), None);
         assert_eq!(cook_literal("a\r\nb", 0, true).unwrap().0, "a\nb");
+        // A surrogate pair is one character, at the first backslash; a lone
+        // surrogate is stored in 7 bytes, at its backslash.
+        assert_eq!(
+            cook_literal(r"\uD83D\uDE00b", 5, false).unwrap(),
+            ("😀b".into(), vec![5, 5, 5, 5, 17])
+        );
+        let (lone, offsets) = cook_literal(r"\uD83Db", 0, false).unwrap();
+        assert_eq!(lone.len(), 8);
+        assert_eq!(offsets, vec![0, 0, 0, 0, 0, 0, 0, 6]);
+        // An octal escape takes its digits, `\0` included.
+        assert_eq!(
+            cook_literal(r"\101\0b\08", 0, false).unwrap(),
+            ("A\0b\08".into(), vec![0, 4, 6, 7, 9])
+        );
+        // Not JavaScript.
+        for raw in [r"\x4", r"\xZZ", r"\u{}", r"\u{110000}", r"\u12", "a\\"] {
+            assert_eq!(cook_literal(raw, 0, false), None, "{raw:?}");
+        }
+    }
+
+    /// `literal` as oxc reads its value, in a script (where legacy octal
+    /// escapes are allowed).
+    fn oxc_value(literal: &str) -> String {
+        use oxc_ast::ast::{Expression, Statement};
+        let allocator = Allocator::default();
+        let source = allocator.alloc_str(&format!("({literal});"));
+        let ret = oxc_parser::Parser::new(&allocator, source, oxc_span::SourceType::cjs()).parse();
+        let Some(Statement::ExpressionStatement(statement)) = ret.program.body.first() else {
+            panic!("{literal:?} does not parse");
+        };
+        let Expression::ParenthesizedExpression(paren) = &statement.expression else {
+            panic!("{literal:?} is not parenthesized");
+        };
+        let value = match &paren.expression {
+            Expression::StringLiteral(lit) => lit.value,
+            Expression::TemplateLiteral(lit) => lit.quasis[0].value.cooked.unwrap(),
+            _ => panic!("{literal:?} is not a literal"),
+        };
+        crate::util::lone_surrogate::js_str_to_str(value).into_owned()
+    }
+
+    #[test]
+    fn cooks_the_value_oxc_reads() {
+        // Each raw text, and whether it is valid in a template literal too
+        // (octal escapes, `\8` and `\9` are not).
+        for (raw, in_template_literal) in [
+            ("plain é😀", true),
+            (r#"\n\r\t\b\f\v\'\"\\\`\$\a"#, true),
+            (r"\x41\x3c\u0041\u00e9\u{1F600}\u{41}\u{0000041}", true),
+            (r"\uD83D\uDE00 \uD83D \uDE00 \uDE00\uD83D \uD83D\u{DE00} \uD83D\uD83D", true),
+            (r"\u{D83D}x\u{DE00}", true),
+            (r"\0x\0", true),
+            (r"\101\0\00\000\08\377\3777\47\1234\7", false),
+            (r"\8\9\😀", false),
+            ("\\😀", true),
+            ("a\\\nb\\\rc", true),
+            ("\u{2028}a\u{2029}", true),
+        ] {
+            for quote in ['\'', '`'] {
+                if quote == '`' && !in_template_literal {
+                    continue;
+                }
+                let literal = format!("{quote}{raw}{quote}");
+                let (cooked, offsets) = cook_literal(raw, 0, quote == '`').unwrap();
+                assert_eq!(cooked, oxc_value(&literal), "{literal:?}");
+                assert_eq!(offsets.len(), cooked.len(), "{literal:?}");
+            }
+        }
+        // Template literals read CR LF and CR as LF.
+        assert_eq!(cook_literal("a\r\nb\rc", 0, true).unwrap().0, oxc_value("`a\r\nb\rc`"));
+    }
+
+    /// Where Angular's `EscapedCharacterCursor` reads an escape another way
+    /// than JavaScript, the text is what ngtsc 22.3.0 compiles.
+    #[test]
+    fn cooks_escapes_like_angular_where_javascript_differs() {
+        let cook = |raw| cook_literal(raw, 0, false).unwrap();
+        // Three octal digits, past `\377`.
+        assert_eq!(oxc_value(r"'\400'"), " 0");
+        assert_eq!(cook(r"\400"), ("\u{100}".into(), vec![0, 0]));
+        assert_eq!(cook(r"\777").0, "\u{1FF}");
+        assert_eq!(cook(r"\4000").0, "\u{100}0");
+        // A line continuation skips one character.
+        assert_eq!(cook("a\\\r\nb"), ("a\nb".into(), vec![0, 3, 4]));
+        assert_eq!(cook("a\\\u{2028}b"), ("a\u{2028}b".into(), vec![0, 1, 1, 1, 5]));
+        assert_eq!(cook("a\\\u{2029}b").0, "a\u{2029}b");
+        assert_eq!(cook_literal("a\\\r\nb", 0, true).unwrap().0, "a\nb");
+        // After `\` LF and `\` CR, the next character is read as written.
+        assert_eq!(cook("a\\\n\\nb"), ("a\\nb".into(), vec![0, 3, 4, 5]));
+        assert_eq!(cook("a\\\r\\nb").0, "a\\nb");
+        assert_eq!(cook("a\\\n\\\nb").0, "a\\\nb");
+        // The escape after it is a lone low surrogate.
+        assert_eq!(
+            cook("a\\\n\\uD83D\\uDE00b").0,
+            format!("a\\uD83D{}b", crate::util::lone_surrogate::stored(0xDE00))
+        );
+        // After `\` CR LF the LF is that character, and escapes go on.
+        assert_eq!(cook("a\\\r\n\\nb").0, "a\n\nb");
+        assert_eq!(cook("a\\\u{2028}\\nb").0, "a\u{2028}\nb");
     }
 
     #[test]

@@ -821,10 +821,20 @@ const LITERAL_ERRORS: &[(&str, &str, &str, Option<&str>)] = &[
     ("`<div>\\n  <span>{{ value }}</div>`", "\n", "/x/cut.ts:4:40", Some("")),
     ("`<div>\\u{41}\n  <span>{{ value }}</div>`", "\n", "/x/cut.ts:5:20", Some("")),
     ("`<div>\\`\n  <span>{{ value }}</div>`", "\n", "/x/cut.ts:5:20", Some("")),
-    // `cook_literal` does not map a `\u` surrogate pair or a legacy octal escape, so
-    // these keep a position within the template (ngc: 4:35 and 4:27).
-    ("'<p>\\uD83D\\uDE00</p>\\n</i>'", "\n", "line 2, column 1 of the template", None),
-    ("'<p>\\101</p>\\n</i>'", "\n", "line 2, column 1 of the template", None),
+    // Escapes Angular's `EscapedCharacterCursor` maps like any other: surrogates (a pair,
+    // lone ones), legacy octal (three digits for `\400`), `\8`, and line continuations
+    // (after `\` LF the next character is read as written).
+    ("'<p>\\uD83D\\uDE00</p>\\n</i>'", "\n", "/x/cut.ts:4:35", Some("")),
+    ("'<p>\\101</p>\\n</i>'", "\n", "/x/cut.ts:4:27", Some("")),
+    ("'<p>\\uD83D\\uDE00</p>{{ a + }}'", "\n", "/x/cut.ts:4:33", Some("{{ a + }}")),
+    ("'<p>\\uD83D</p>{{ a + }}'", "\n", "/x/cut.ts:4:27", Some("{{ a + }}")),
+    ("'<p>\\uDE00\\uD83D</p>{{ a + }}'", "\n", "/x/cut.ts:4:33", Some("{{ a + }}")),
+    ("'<p>\\u{D83D}</p>{{ a + }}'", "\n", "/x/cut.ts:4:29", Some("{{ a + }}")),
+    ("'<p>\\101</p>{{ a + }}'", "\n", "/x/cut.ts:4:25", Some("{{ a + }}")),
+    ("'<p>\\400</p>{{ a + }}'", "\n", "/x/cut.ts:4:25", Some("{{ a + }}")),
+    ("'<p>\\8</p>{{ a + }}'", "\n", "/x/cut.ts:4:23", Some("{{ a + }}")),
+    ("'<p>\\\n\\n</p>{{ a + }}'", "\n", "/x/cut.ts:5:7", Some("{{ a + }}")),
+    ("'<p>\\\u{2028}</p>{{ a + }}'", "\n", "/x/cut.ts:5:5", Some("{{ a + }}")),
 ];
 
 #[test]

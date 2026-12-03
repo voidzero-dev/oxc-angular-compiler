@@ -40,6 +40,12 @@ pub(crate) fn js_str_to_str(value: JSStr<'_>) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Lone surrogate code unit `unit` as it is stored in a `&str`.
+pub fn stored(unit: u16) -> String {
+    let offset = u32::from(unit).saturating_sub(0xD800);
+    [MARK, char::from_u32(BASE + offset).unwrap_or(MARK)].into_iter().collect()
+}
+
 /// [`js_str_to_str`] as an [`Ident`].
 pub(crate) fn js_str_to_ident<'a>(value: JSStr<'a>, allocator: &'a Allocator) -> Ident<'a> {
     match js_str_to_str(value) {

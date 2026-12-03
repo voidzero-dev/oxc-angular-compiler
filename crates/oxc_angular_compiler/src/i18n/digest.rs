@@ -229,6 +229,23 @@ impl Visitor for SerializerIgnoreIcuExpVisitor {
     }
 }
 
+/// The bytes `TextEncoder` gives for `str`, as Angular's `sha1` and
+/// `fingerprint` read it: its UTF-8, with a lone surrogate (stored as
+/// `util::lone_surrogate` describes) as U+FFFD.
+fn utf8_encode(str: &str) -> std::borrow::Cow<'_, [u8]> {
+    use crate::util::lone_surrogate::{Piece, has_lone_surrogate, pieces};
+    if !has_lone_surrogate(str) {
+        return std::borrow::Cow::Borrowed(str.as_bytes());
+    }
+    let text: String = pieces(str)
+        .map(|piece| match piece {
+            Piece::Char(c) => c,
+            Piece::Lone(_) => char::REPLACEMENT_CHARACTER,
+        })
+        .collect();
+    std::borrow::Cow::Owned(text.into_bytes())
+}
+
 // ============================================================================
 // SHA1 Implementation
 // ============================================================================
@@ -241,7 +258,7 @@ impl Visitor for SerializerIgnoreIcuExpVisitor {
 /// DO NOT USE IT IN A SECURITY SENSITIVE CONTEXT.
 #[expect(clippy::many_single_char_names, clippy::unreadable_literal)]
 pub fn sha1(str: &str) -> String {
-    let utf8 = str.as_bytes();
+    let utf8 = &*utf8_encode(str);
     let words32 = bytes_to_words32(utf8, Endian::Big);
     let len = utf8.len() * 8;
 
@@ -331,7 +348,7 @@ fn fk(index: usize, b: u32, c: u32, d: u32) -> (u32, u32) {
 /// Based on:
 /// <https://github.com/google/closure-compiler/blob/master/src/com/google/javascript/jscomp/GoogleJsMessageIdGenerator.java>
 pub fn fingerprint(str: &str) -> u64 {
-    let utf8 = str.as_bytes();
+    let utf8 = &*utf8_encode(str);
 
     let mut hi = hash32(utf8, 0);
     #[expect(clippy::unreadable_literal)]
