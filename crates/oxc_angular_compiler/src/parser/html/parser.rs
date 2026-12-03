@@ -575,12 +575,12 @@ impl<'a> HtmlParser<'a> {
         let mut match_stack_idx = None;
         let mut match_elem_idx = None;
         for i in (0..self.container_stack.len()).rev() {
-            if let ContainerIndex::Element(idx) = self.container_stack[i] {
-                if self.elements[idx].name.as_str() == tag_name {
-                    match_stack_idx = Some(i);
-                    match_elem_idx = Some(idx);
-                    break;
-                }
+            if let ContainerIndex::Element(idx) = self.container_stack[i]
+                && self.elements[idx].name.as_str() == tag_name
+            {
+                match_stack_idx = Some(i);
+                match_elem_idx = Some(idx);
+                break;
             }
         }
 
