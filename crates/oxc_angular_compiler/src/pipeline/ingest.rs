@@ -1352,12 +1352,13 @@ fn ingest_element<'a>(
         view.create.push(i18n_attrs_op);
     }
 
-    // Start i18n block if element has i18n Message metadata AND has children.
-    // Skip i18n for elements with no content (e.g., self-closing elements with i18n attr).
+    // Start an i18n block if the element has an i18n message. Angular's I18nMetaVisitor
+    // gives no message to an element whose HTML children make an empty one (no children,
+    // or only comments); the message comes from the HTML children, so an ngNonBindable
+    // element keeps it even though its ICU children are dropped.
     // Ported from Angular's ingest.ts lines 300-307
     let i18n_block_id = if let Some(I18nMeta::Message(ref message)) = element.i18n {
-        // Only create i18n block if there are children to translate
-        if element.children.is_empty() {
+        if message.message_string.is_empty() {
             None
         } else {
             let i18n_xref = job.allocate_xref_id();

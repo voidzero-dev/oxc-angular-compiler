@@ -870,7 +870,7 @@ impl<'a> Parser<'a> {
     /// the first `end_delimiter` outside quotes, or, after an unquoted `//`, the next
     /// `end_delimiter` anywhere. A quote preceded by an odd number of backslashes does not
     /// open or close a string (`_forEachUnquotedChar`). Returns a byte index into `input`.
-    fn find_interpolation_end(input: &str, end_delimiter: &str) -> Option<usize> {
+    pub(crate) fn find_interpolation_end(input: &str, end_delimiter: &str) -> Option<usize> {
         let bytes = input.as_bytes();
         let mut quote: Option<u8> = None;
         let mut escapes = 0usize;
