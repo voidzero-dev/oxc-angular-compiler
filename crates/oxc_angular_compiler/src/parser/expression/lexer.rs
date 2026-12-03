@@ -303,6 +303,26 @@ impl<'a> Token<'a> {
         self.token_type == TokenType::Number
     }
 
+    /// The text Angular's `Token.toString()` gives for the token in a message: a
+    /// number's JavaScript value (`1.50` -> `1.5`), else the token's string value.
+    /// A lone surrogate (`'\uD83D'`) is shown as U+FFFD, as ngc's UTF-8 output
+    /// prints the lone code unit Angular's message holds.
+    pub fn message_text(&self) -> String {
+        if self.is_number() {
+            return crate::output::emitter::format_number_like_js(self.num_value);
+        }
+        let text = self.str_value.as_str();
+        if !crate::util::lone_surrogate::has_lone_surrogate(text) {
+            return text.to_string();
+        }
+        crate::util::lone_surrogate::pieces(text)
+            .map(|piece| match piece {
+                crate::util::lone_surrogate::Piece::Char(c) => c,
+                crate::util::lone_surrogate::Piece::Lone(_) => char::REPLACEMENT_CHARACTER,
+            })
+            .collect()
+    }
+
     /// Returns true if this is an error token.
     pub fn is_error(&self) -> bool {
         self.token_type == TokenType::Error

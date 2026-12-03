@@ -676,6 +676,11 @@ const ANGULAR_ERRORS: &[Case] = &[
             ),
         ],
     ),
+    // A lexer error token is a parameter's first token, so the parameter's text starts
+    // with the space after the bad character, which Angular's `TIME_PATTERN` rejects.
+    ("@defer (on timer(~ 1)) {x}", &[("Could not parse time value of trigger \"timer\"", "1:12")]),
+    ("@defer (on timer(é 1)) {x}", &[("Could not parse time value of trigger \"timer\"", "1:12")]),
+    ("@defer (on idle(~ 1)) {x}", &[("Could not parse time value of trigger \"idle\"", "1:12")]),
 ];
 
 /// Templates where ours knowingly differs from Angular 22.3.0, with what ours reports.
@@ -724,6 +729,35 @@ const KNOWN_DIFFERENCES: &[Case] = &[
             ),
         ],
     ),
+    // A token holding a lone surrogate: Angular's message holds the code unit, which
+    // ngc's UTF-8 output prints as U+FFFD; a Rust string holds U+FFFD, as above.
+    (
+        "@let v = 1'\\uD83D';",
+        &[("Unexpected token '\u{fffd}' at column 2 in [1'\\uD83D']", "1:10")],
+    ),
+    (
+        "@if (?? |'\\uD83D' '\\u12') {x}",
+        &[
+            ("Unexpected token ?? at column 1 in [?? |'\\uD83D' '\\u12']", "1:6"),
+            (
+                "Unexpected token \u{fffd}, expected identifier or keyword at column 5 in [?? |'\\uD83D' '\\u12']",
+                "1:6",
+            ),
+            (
+                "Lexer Error: Invalid unicode escape [\\u12'] at column 15 in expression [?? |'\\uD83D' '\\u12'] at the end of the expression [?? |'\\uD83D' '\\u12']",
+                "1:6",
+            ),
+            (
+                "Lexer Error: Unterminated quote at column 19 in expression [?? |'\\uD83D' '\\u12'] at the end of the expression [?? |'\\uD83D' '\\u12']",
+                "1:6",
+            ),
+        ],
+    ),
+    (
+        "@defer (on b'\\uD83D') {x}",
+        &[("Unexpected token \"\u{fffd}\"", "1:13"), ("Unexpected token \"\u{fffd}\"", "1:13")],
+    ),
+    ("@defer (on '\\uD83D'+) {x}", &[("Unexpected token \"\u{fffd}\"", "1:12")]),
     // Angular's parser does not check that `u` and `v` go together; ours keeps the
     // error it reported before.
     (
@@ -904,6 +938,14 @@ fn literals_compile_like_ngc() {
         (r"'\uD83D\uDE00'", r#""\uD83D\uDE00""#),
         (r"'\uD83D'", r#""\uD83D""#),
         (r"`a\x41${a}\u0041`", "`ax41${ctx.a}A`"),
+        // A lone surrogate in a template literal part: the TypeScript printer writes the
+        // raw text as is, and its UTF-8 output turns the lone code unit into U+FFFD.
+        (r"`\uD83D`", "`\u{fffd}`"),
+        (r"`a\uD83D${a}b`", "`a\u{fffd}${ctx.a}b`"),
+        (r"`${a}\uD83D${a}`", "`${ctx.a}\u{fffd}${ctx.a}`"),
+        (r"`A${a}\uD83D`", "`A${ctx.a}\u{fffd}`"),
+        (r"a`\uD83D`", "ctx.a`\u{fffd}`"),
+        (r"a`a${a}\uD83D`", "ctx.a`a${ctx.a}\u{fffd}`"),
         ("a ? /x/ : 1", "(ctx.a? /x/: 1)"),
     ] {
         let code = compiled(&format!("<p [x]=\"{expression}\"></p>"));

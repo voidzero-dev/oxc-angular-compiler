@@ -144,9 +144,9 @@ fn parse_let_expression(s: &str) -> Option<&str> {
 }
 
 /// Parse time value pattern: `^\d+\.?\d*(ms|s)?$`
-/// Returns true if the string is a valid time value.
+/// Returns true if the string is a valid time value. Like Angular's `TIME_PATTERN`, it
+/// allows no whitespace around the value.
 fn is_valid_time_pattern(s: &str) -> bool {
-    let s = s.trim();
     if s.is_empty() {
         return false;
     }
@@ -1239,10 +1239,7 @@ fn comma_delimited_closer(token: &Token<'_>) -> Option<char> {
 /// text (`1e+21`), else the token's text (a template literal part's too, a string token in
 /// Angular).
 fn token_text(token: &Token<'_>) -> String {
-    match token.token_type {
-        TokenType::Number => crate::output::emitter::format_number_like_js(token.num_value),
-        _ => token.str_value.to_string(),
-    }
+    token.message_text()
 }
 
 impl<'a> OnTriggerParser<'_, 'a> {
@@ -1705,8 +1702,6 @@ fn angular_ast_class_name(expr: &AngularExpression<'_>) -> &'static str {
 /// Parses a time value like "500ms" or "1.5s" to milliseconds.
 /// Returns f64 to preserve fractional precision (matching Angular's parseFloat behavior).
 fn parse_deferred_time(value: &str) -> Option<f64> {
-    let value = value.trim();
-
     if !is_valid_time_pattern(value) {
         return None;
     }
@@ -1804,8 +1799,10 @@ mod tests {
         // No unit defaults to ms
         assert_eq!(parse_deferred_time("500"), Some(500.0));
 
-        // With whitespace
-        assert_eq!(parse_deferred_time(" 500ms "), Some(500.0));
+        // Angular's `TIME_PATTERN` allows no whitespace (a parameter is the text of its
+        // tokens, so it only has some after a lexer error, as in `timer(~ 1)`)
+        assert_eq!(parse_deferred_time(" 500ms "), None);
+        assert_eq!(parse_deferred_time(" 1"), None);
 
         // Invalid
         assert_eq!(parse_deferred_time("abc"), None);

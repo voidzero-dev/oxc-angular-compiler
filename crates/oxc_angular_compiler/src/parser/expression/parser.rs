@@ -1218,14 +1218,9 @@ impl<'a> Parser<'a> {
         self.peek().map_or_else(|| self.current_end_index(), |t| t.index)
     }
 
-    /// The text Angular's `Token.toString()` gives for a token in a message: a
-    /// number's JavaScript value (`1.50` -> `1.5`), else the token's string value.
+    /// The text of a token in a message ([`Token::message_text`]).
     fn token_text(token: &Token<'_>) -> String {
-        if token.is_number() {
-            crate::output::emitter::format_number_like_js(token.num_value)
-        } else {
-            token.str_value.to_string()
-        }
+        token.message_text()
     }
 
     /// The text of the current token for a message (`''` at the end, as Angular's EOF).
