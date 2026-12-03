@@ -90,6 +90,12 @@ pub(crate) fn encode_utf16(s: &str) -> impl Iterator<Item = u16> + '_ {
         .flatten()
 }
 
+/// Adds the lone surrogate `unit` (`0xD800..=0xDFFF`) to `out`, stored as described above.
+pub fn push_lone_surrogate(out: &mut String, unit: u16) {
+    out.push(MARK);
+    out.push(char::from_u32(BASE + u32::from(unit.saturating_sub(0xD800))).unwrap_or(MARK));
+}
+
 /// The lone code unit the second character `c` of a stored one stands for.
 fn stored_unit(c: char) -> Option<u16> {
     // `BASE + 0x7FF` is `U+10FFFF`, the last code point.

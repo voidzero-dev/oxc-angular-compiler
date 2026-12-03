@@ -1235,14 +1235,12 @@ fn comma_delimited_closer(token: &Token<'_>) -> Option<char> {
     }
 }
 
-/// Angular's `Token.toString()`, used in "Unexpected token" errors.
+/// Angular's `Token.toString()`, used in "Unexpected token" errors: a number's JavaScript
+/// text (`1e+21`), else the token's text (a template literal part's too, a string token in
+/// Angular).
 fn token_text(token: &Token<'_>) -> String {
     match token.token_type {
-        TokenType::Number => token.num_value.to_string(),
-        TokenType::NoSubstitutionTemplate
-        | TokenType::TemplateHead
-        | TokenType::TemplateMiddle
-        | TokenType::TemplateTail => "null".to_string(),
+        TokenType::Number => crate::output::emitter::format_number_like_js(token.num_value),
         _ => token.str_value.to_string(),
     }
 }

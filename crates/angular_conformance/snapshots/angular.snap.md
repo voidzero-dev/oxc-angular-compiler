@@ -7,7 +7,7 @@
 | ast_serializer | 6 | 0 | 0 | 0 | 6 | 100.0% |
 | ast_spans | 55 | 0 | 0 | 0 | 55 | 100.0% |
 | expression_lexer | 154 | 0 | 0 | 0 | 154 | 100.0% |
-| expression_parser | 401 | 1 | 1 | 0 | 403 | 99.5% |
+| expression_parser | 402 | 0 | 1 | 0 | 403 | 99.8% |
 | expression_serializer | 44 | 0 | 0 | 0 | 44 | 100.0% |
 | html_lexer | 291 | 6 | 0 | 0 | 297 | 98.0% |
 | html_parser | 89 | 1 | 0 | 0 | 90 | 98.9% |
@@ -15,7 +15,7 @@
 | r3_transform | 180 | 4 | 0 | 0 | 184 | 97.8% |
 | shadow_css | 185 | 2 | 0 | 0 | 187 | 98.9% |
 | style_parser | 15 | 0 | 0 | 0 | 15 | 100.0% |
-| **Total** | **1441** | **14** | **1** | **0** | **1456** | **99.0%** |
+| **Total** | **1442** | **13** | **1** | **0** | **1456** | **99.0%** |
 
 ## Failed Tests
 
@@ -27,19 +27,6 @@ Path: `parser/parseAction/template literals/should report error if interpolation
 **Error:**
 ```
 Unexpected parse errors: ["Unexpected token } at column 10 in [`hello ${}`]", "Template literal interpolation cannot be empty at column 10 in [`hello ${}`]"]
-```
-
-#### should report an error if a template literal with an interpolation is not closed: ExpectBindingError { input: "`hello ${a}", error_contains: "Unterminated template literal" }
-Path: `parser/parseAction/template literals/should report an error if a template literal with an interpolation is not closed`
-
-**Expected:**
-```
-Error containing: Unterminated template literal
-```
-
-**Actual:**
-```
-No errors
 ```
 
 ### html_lexer

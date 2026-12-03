@@ -139,23 +139,16 @@ impl<'a> Parser<'a> {
     pub fn new(allocator: &'a Allocator, source: &'a str) -> Self {
         // Strip comments from the source before tokenizing. The stripped source is a prefix
         // of `source`, so it is borrowed rather than copied.
+        // The lexer's errors are error tokens, reported when the parser reaches them.
         let lexer = Lexer::new(allocator, strip_comments(source).stripped);
         let tokens = lexer.tokenize();
-
-        // Collect error tokens from the lexer
-        let mut errors = std::vec::Vec::new();
-        for token in &tokens {
-            if token.is_error() {
-                errors.push(ParseError::new(Default::default(), token.str_value.to_string()));
-            }
-        }
 
         Self {
             allocator,
             tokens,
             index: 0,
             source,
-            errors,
+            errors: std::vec::Vec::new(),
             absolute_offset: 0,
             rparens_expected: 0,
             rbrackets_expected: 0,
@@ -1170,8 +1163,23 @@ impl<'a> Parser<'a> {
     /// UTF-16 code units as in JavaScript, or the end of the expression.
     fn location_text(&self, token_index: usize) -> String {
         match self.tokens.get(token_index) {
-            Some(token) => format!("at column {} in", self.utf16_index(token.index as usize) + 1),
+            Some(token) => format!("at column {} in", self.token_utf16_index(token) + 1),
             None => "at the end of the expression".to_string(),
+        }
+    }
+
+    /// Angular's `index` of a token: the UTF-16 index where it starts. A lexer error
+    /// token carries its own (Angular's position of the error).
+    fn token_utf16_index(&self, token: &Token<'_>) -> usize {
+        if token.is_error() { token.error_column() } else { self.utf16_index(token.index as usize) }
+    }
+
+    /// Reports the lexer error token at `token_index`, as Angular does when its parser
+    /// reaches one; `location` is the token index Angular takes the location from.
+    fn push_lexer_error(&mut self, token_index: usize, location: usize) {
+        if let Some(token) = self.tokens.get(token_index) {
+            let message = token.str_value.to_string();
+            self.push_error_at_token(&message, location);
         }
     }
 
@@ -1313,6 +1321,13 @@ impl<'a> Parser<'a> {
                 }
             } else {
                 break;
+            }
+
+            // Angular reports a lexer error it skips, located by a quirk at the token
+            // whose index is the error's column.
+            if let Some(token) = self.peek().filter(|token| token.is_error()) {
+                let location = token.error_column();
+                self.push_lexer_error(self.index, location);
             }
 
             self.advance();
@@ -2624,10 +2639,12 @@ impl<'a> Parser<'a> {
             self.expect_character('}');
             self.rbraces_expected -= 1;
 
-            // Skip ahead to the next template part, as Angular does after an error
-            // (lexer error tokens were reported when the parser was created).
+            // Skip ahead to the next template part, as Angular does after an error,
+            // reporting the lexer errors on the way.
             while let Some(token) = self.peek().cloned() {
-                if token.is_template_middle() || token.is_template_tail() {
+                if token.is_error() {
+                    self.push_lexer_error(self.index, self.index);
+                } else if token.is_template_middle() || token.is_template_tail() {
                     self.advance();
                     let part_span = ParseSpan::new(token.index, token.end);
                     let part_source_span = part_span.to_absolute(self.absolute_offset);
@@ -2705,12 +2722,11 @@ impl<'a> Parser<'a> {
         self.advance();
 
         // Check for optional flags token
-        let (flags, end) = match self.peek() {
+        let (flags, end) = match self.peek().cloned() {
             Some(t) if t.is_regexp_flags() => {
-                let flags_str = t.str_value.clone();
-                let flags_end = t.end;
                 self.advance();
-                (Some(flags_str), flags_end)
+                self.check_regex_flags(&t);
+                (Some(t.str_value), t.end)
             }
             _ => (None, token.end),
         };
@@ -2720,6 +2736,38 @@ impl<'a> Parser<'a> {
 
         let regex = RegularExpressionLiteral { span, source_span, body, flags };
         AngularExpression::RegularExpressionLiteral(Box::new_in(regex, &self.allocator))
+    }
+
+    /// Angular's checks of a regular expression's flags (in `parseRegularExpressionLiteral`):
+    /// each error is located, by a quirk, at the token whose index is the flag's column.
+    fn check_regex_flags(&mut self, flags: &Token<'a>) {
+        let start = self.token_utf16_index(flags);
+        let mut seen = std::vec::Vec::new();
+        for (i, flag) in flags.str_value.chars().enumerate() {
+            if !matches!(flag, 'd' | 'g' | 'i' | 'm' | 's' | 'u' | 'v' | 'y') {
+                self.error_at_token(
+                    &format!(
+                        "Unsupported regular expression flag \"{flag}\". The supported flags are: \"d\", \"g\", \"i\", \"m\", \"s\", \"u\", \"v\", \"y\""
+                    ),
+                    start + i,
+                );
+            } else if seen.contains(&flag) {
+                self.error_at_token(
+                    &format!("Duplicate regular expression flag \"{flag}\""),
+                    start + i,
+                );
+            } else {
+                seen.push(flag);
+            }
+        }
+        // Not an error in Angular's parser, so it skips nothing; it is located at the flags
+        // (the token before the current one).
+        if seen.contains(&'u') && seen.contains(&'v') {
+            self.push_error_at_token(
+                "Regular expression flags 'u' and 'v' cannot be used together",
+                self.index.saturating_sub(1),
+            );
+        }
     }
 
     /// Parses an object literal.
