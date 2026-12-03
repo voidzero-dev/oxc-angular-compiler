@@ -774,6 +774,52 @@ const KNOWN_DIFFERENCES: &[Case] = &[
             "1:9",
         )],
     ),
+    // Angular reads a line break inside a regex as part of it, and ngc then emits
+    // invalid JavaScript (`/a\nb/`) with no error. We report the regex as unterminated,
+    // as we did before. The HTML parser turns CRLF into LF first.
+    (
+        "<p [x]=\"/a\nb/\"></p>",
+        &[
+            (
+                "Unexpected token Lexer Error: Unterminated regular expression at column 2 in expression [/a\nb/] at column 3 in [/a\nb/]",
+                "1:9",
+            ),
+            (
+                "Lexer Error: Unterminated regular expression at column 2 in expression [/a\nb/] at column 5 in [/a\nb/]",
+                "1:9",
+            ),
+        ],
+    ),
+    (
+        "<p [x]=\"/a\\\r\nb/\"></p>",
+        &[
+            (
+                "Unexpected token Lexer Error: Unterminated regular expression at column 3 in expression [/a\\\nb/] at column 4 in [/a\\\nb/]",
+                "1:9",
+            ),
+            (
+                "Lexer Error: Unterminated regular expression at column 3 in expression [/a\\\nb/] at the end of the expression [/a\\\nb/]",
+                "1:9",
+            ),
+        ],
+    ),
+    (
+        "<p [x]=\"/[a\u{2028}]/\"></p>",
+        &[
+            (
+                "Unexpected token Lexer Error: Unterminated regular expression at column 3 in expression [/[a\u{2028}]/] at column 4 in [/[a\u{2028}]/]",
+                "1:9",
+            ),
+            (
+                "Lexer Error: Unterminated regular expression at column 3 in expression [/[a\u{2028}]/] at column 6 in [/[a\u{2028}]/]",
+                "1:9",
+            ),
+            (
+                "Lexer Error: Unexpected character [\u{2028}] at column 4 in expression [/[a\u{2028}]/] at the end of the expression [/[a\u{2028}]/]",
+                "1:9",
+            ),
+        ],
+    ),
 ];
 
 /// Each error `template` gives through a `templateUrl`: its message and `line:column`.

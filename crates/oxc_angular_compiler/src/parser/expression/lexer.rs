@@ -1080,7 +1080,10 @@ impl<'a> Lexer<'a> {
         let mut in_character_class = false;
         loop {
             let ch = self.peek();
-            if ch == chars::EOF {
+            // Angular stops only at the end of the input, and then emits a regex with a
+            // line break in it, which is not valid JavaScript. We keep the error we gave
+            // before for a line terminator (also after a backslash or inside `[...]`).
+            if ch == chars::EOF || matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
                 return self.error("Unterminated regular expression", 0);
             }
             if in_escape {
