@@ -14,7 +14,10 @@ static ALLOC: mimalloc_safe::MiMalloc = mimalloc_safe::MiMalloc;
 
 use std::collections::HashMap;
 
-use napi::{Task, bindgen_prelude::AsyncTask};
+use napi::{
+    Task,
+    bindgen_prelude::{AsyncTask, Utf16String},
+};
 use napi_derive::napi;
 
 use oxc_allocator::Allocator;
@@ -2107,8 +2110,11 @@ pub struct ExtractedComponentMetadata {
     pub span_end: u32,
     /// The CSS selector.
     pub selector: Option<String>,
-    /// Inline template string.
-    pub template: Option<String>,
+    /// Inline template string: the text Angular compiles, which for a literal
+    /// written with escapes is what Angular's `EscapedCharacterCursor` reads
+    /// from its raw text (`'\400'` is `"Ā"`, `\` CR LF keeps the LF). A lone
+    /// surrogate (`'\uD83D'`) is kept as that one code unit.
+    pub template: Option<Utf16String>,
     /// URL to an external template file.
     pub template_url: Option<String>,
     /// Inline styles array.
@@ -2408,7 +2414,11 @@ pub fn extract_component_metadata_sync(
                     span_start: metadata.class_span.start,
                     span_end: metadata.class_span.end,
                     selector: metadata.selector.as_ref().map(std::string::ToString::to_string),
-                    template: metadata.template.as_ref().map(std::string::ToString::to_string),
+                    template: metadata.template.as_ref().map(|template| {
+                        Utf16String::from(
+                            oxc_angular_compiler::encode_utf16(template).collect::<Vec<u16>>(),
+                        )
+                    }),
                     template_url: metadata
                         .template_url
                         .as_ref()

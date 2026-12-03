@@ -233,17 +233,10 @@ impl Visitor for SerializerIgnoreIcuExpVisitor {
 /// `fingerprint` read it: its UTF-8, with a lone surrogate (stored as
 /// `util::lone_surrogate` describes) as U+FFFD.
 fn utf8_encode(str: &str) -> std::borrow::Cow<'_, [u8]> {
-    use crate::util::lone_surrogate::{Piece, has_lone_surrogate, pieces};
-    if !has_lone_surrogate(str) {
-        return std::borrow::Cow::Borrowed(str.as_bytes());
+    match crate::util::lone_surrogate::lossy(str) {
+        std::borrow::Cow::Borrowed(text) => std::borrow::Cow::Borrowed(text.as_bytes()),
+        std::borrow::Cow::Owned(text) => std::borrow::Cow::Owned(text.into_bytes()),
     }
-    let text: String = pieces(str)
-        .map(|piece| match piece {
-            Piece::Char(c) => c,
-            Piece::Lone(_) => char::REPLACEMENT_CHARACTER,
-        })
-        .collect();
-    std::borrow::Cow::Owned(text.into_bytes())
 }
 
 // ============================================================================

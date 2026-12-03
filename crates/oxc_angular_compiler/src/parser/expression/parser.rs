@@ -963,8 +963,9 @@ impl<'a> Parser<'a> {
                     );
                     // Counted on from the previous interpolation, not from the start
                     // of the text, so many interpolations stay linear.
-                    utf16_cursor.1 +=
-                        self.source[utf16_cursor.0..expr_start].encode_utf16().count();
+                    utf16_cursor.1 += crate::util::lone_surrogate::utf16_len(
+                        &self.source[utf16_cursor.0..expr_start],
+                    );
                     utf16_cursor.0 = expr_start;
                     expr_parser.interpolation_offset = utf16_cursor.1;
                     if self.without_tokens {
@@ -1184,12 +1185,13 @@ impl<'a> Parser<'a> {
     }
 
     /// The UTF-16 index of the byte offset `byte` in the source, clamped to the source.
+    /// A stored lone surrogate (`util::lone_surrogate`) is the one unit it stands for.
     fn utf16_index(&self, byte: usize) -> usize {
         let mut end = byte.min(self.source.len());
         while !self.source.is_char_boundary(end) {
             end -= 1;
         }
-        self.source[..end].encode_utf16().count()
+        crate::util::lone_surrogate::utf16_len(&self.source[..end])
     }
 
     /// `source[start..end]` with JavaScript `substring` rules (the bounds swap when

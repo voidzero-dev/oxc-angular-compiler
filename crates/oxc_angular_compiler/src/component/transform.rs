@@ -6598,7 +6598,10 @@ fn html_parse_error_diagnostic(
     error: &crate::util::ParseError,
     origin: &TemplateOrigin<'_>,
 ) -> OxcDiagnostic {
-    let diagnostic = OxcDiagnostic::error(error.msg.clone());
+    // A message quoting template text with a lone surrogate (`\uD83D`) shows it
+    // as U+FFFD, as ngc's message reads once it is written out as UTF-8.
+    let diagnostic =
+        OxcDiagnostic::error(crate::util::lone_surrogate::lossy(&error.msg).into_owned());
     // An error with an empty default span has no position. The transform places
     // expression parser errors where Angular reports them, so this is a fallback.
     if error.span.start.file.content.is_empty() {

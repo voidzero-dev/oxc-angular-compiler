@@ -593,13 +593,30 @@ impl<'a> Lexer<'a> {
     /// Moves past the current character. At the end of the input only the UTF-16 index moves
     /// on, as Angular's `index` does.
     fn advance(&mut self) {
-        match self.input.get(self.index as usize..).and_then(|rest| rest.chars().next()) {
+        let mut rest = self.input.get(self.index as usize..).unwrap_or("").chars();
+        match rest.next() {
             Some(ch) => {
+                // A stored lone surrogate (`util::lone_surrogate`, two characters) is the
+                // one UTF-16 unit it stands for.
+                if let Some(second) = rest.next()
+                    && crate::util::lone_surrogate::is_stored(ch, second)
+                {
+                    self.index +=
+                        u32::try_from(ch.len_utf8() + second.len_utf8()).unwrap_or_default();
+                    self.utf16 += 1;
+                    return;
+                }
                 self.index += u32::try_from(ch.len_utf8()).unwrap_or_default();
                 self.utf16 += u32::try_from(ch.len_utf16()).unwrap_or_default();
             }
             None => self.utf16 += 1,
         }
+    }
+
+    /// Whether the next two characters are a stored lone surrogate.
+    fn at_stored_lone_surrogate(&self) -> bool {
+        let mut rest = self.input.get(self.index as usize..).unwrap_or("").chars();
+        matches!((rest.next(), rest.next()), (Some(a), Some(b)) if crate::util::lone_surrogate::is_stored(a, b))
     }
 
     /// Returns true if at end of input.
@@ -676,6 +693,11 @@ impl<'a> Lexer<'a> {
             chars::EQ => self.scan_equals(start),
             chars::AMPERSAND | chars::BAR => {
                 self.scan_complex_operator(start, ch, ch, Some(chars::EQ))
+            }
+            // A stored lone surrogate is one character, which a message shows as U+FFFD.
+            _ if self.at_stored_lone_surrogate() => {
+                self.advance();
+                self.error(&format!("Unexpected character [{}]", char::REPLACEMENT_CHARACTER), 0)
             }
             _ => {
                 self.advance();
