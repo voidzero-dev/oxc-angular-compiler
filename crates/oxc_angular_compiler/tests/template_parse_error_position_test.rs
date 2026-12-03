@@ -189,12 +189,12 @@ export class Cut {}
         panic!("expected one diagnostic, got {diagnostics:?}");
     };
     assert_eq!(diagnostic.message, "Unexpected character \"x\"");
-    // Zero-length label at the `x`.
+    // An empty span widened to the `x`, as ngc widens one.
     let [label] = diagnostic.labels.as_slice() else {
         panic!("expected one label, got {diagnostic:?}");
     };
     assert_eq!(label.offset() as usize, source.find("<!x").unwrap() + 2);
-    assert_eq!(label.len(), 0);
+    assert_eq!(label.len(), 1);
     assert_eq!(diagnostic.help.as_deref(), Some("/x/cut.ts:7:7"));
 }
 
@@ -797,13 +797,12 @@ fn help_and_label(source: &str) -> (String, Vec<&str>) {
 // template but several of the file. ngc parses the file text as written, so its
 // positions are in the file, and so are ours. The expected `line:column` and labelled
 // text are what `ngc` 22.3.0 reports for the same files (the label length is its
-// `length`). An unexpected closing tag gets an empty label (ngc's covers the tag), as it
-// does without escapes.
+// `length`). An unexpected closing tag's label covers the tag, as ngc's does.
 const LITERAL_ERRORS: &[(&str, &str, &str, Option<&str>)] = &[
     // Multi-line template literals in CRLF and CR files.
-    ("`<div>\n  <span>{{ value }}</div>\n`", "\r\n", "/x/cut.ts:5:20", Some("")),
-    ("`<div>\n  ok\n  </span>\n</div>`", "\r\n", "/x/cut.ts:6:3", Some("")),
-    ("`<div>\n  <span>{{ value }}</div>\n`", "\r", "/x/cut.ts:5:20", Some("")),
+    ("`<div>\n  <span>{{ value }}</div>\n`", "\r\n", "/x/cut.ts:5:20", Some("</div>")),
+    ("`<div>\n  ok\n  </span>\n</div>`", "\r\n", "/x/cut.ts:6:3", Some("</span>")),
+    ("`<div>\n  <span>{{ value }}</div>\n`", "\r", "/x/cut.ts:5:20", Some("</div>")),
     ("`<div>\n  {{ a + }}\n</div>`", "\r\n", "/x/cut.ts:5:3", Some("{{ a + }}")),
     (
         "`<div>\n  <input [(ngModel)]=\"a + 1\">\n</div>`",
@@ -814,18 +813,18 @@ const LITERAL_ERRORS: &[(&str, &str, &str, Option<&str>)] = &[
     // Non-ASCII text before the error: the map is per byte, columns are UTF-16.
     ("`<p>\u{e9}\n  \u{fc} {{ a + }}</p>`", "\r\n", "/x/cut.ts:5:5", Some("{{ a + }}")),
     // A line continuation in a quoted string of a CRLF file adds nothing to the template.
-    ("'<div>\\\n  <span>{{ value }}</div>'", "\r\n", "/x/cut.ts:5:20", Some("")),
+    ("'<div>\\\n  <span>{{ value }}</div>'", "\r\n", "/x/cut.ts:5:20", Some("</div>")),
     // Escapes in an LF file.
-    ("'<p>x</p>\\x3c/i>'", "\n", "/x/cut.ts:4:22", Some("")),
-    ("`<div>\\r\\n  <span>{{ value }}</div>`", "\n", "/x/cut.ts:4:42", Some("")),
-    ("`<div>\\n  <span>{{ value }}</div>`", "\n", "/x/cut.ts:4:40", Some("")),
-    ("`<div>\\u{41}\n  <span>{{ value }}</div>`", "\n", "/x/cut.ts:5:20", Some("")),
-    ("`<div>\\`\n  <span>{{ value }}</div>`", "\n", "/x/cut.ts:5:20", Some("")),
+    ("'<p>x</p>\\x3c/i>'", "\n", "/x/cut.ts:4:22", Some("\\x3c/i>")),
+    ("`<div>\\r\\n  <span>{{ value }}</div>`", "\n", "/x/cut.ts:4:42", Some("</div>")),
+    ("`<div>\\n  <span>{{ value }}</div>`", "\n", "/x/cut.ts:4:40", Some("</div>")),
+    ("`<div>\\u{41}\n  <span>{{ value }}</div>`", "\n", "/x/cut.ts:5:20", Some("</div>")),
+    ("`<div>\\`\n  <span>{{ value }}</div>`", "\n", "/x/cut.ts:5:20", Some("</div>")),
     // Escapes Angular's `EscapedCharacterCursor` maps like any other: surrogates (a pair,
     // lone ones), legacy octal (three digits for `\400`), `\8`, and line continuations
     // (after `\` LF the next character is read as written).
-    ("'<p>\\uD83D\\uDE00</p>\\n</i>'", "\n", "/x/cut.ts:4:35", Some("")),
-    ("'<p>\\101</p>\\n</i>'", "\n", "/x/cut.ts:4:27", Some("")),
+    ("'<p>\\uD83D\\uDE00</p>\\n</i>'", "\n", "/x/cut.ts:4:35", Some("</i>")),
+    ("'<p>\\101</p>\\n</i>'", "\n", "/x/cut.ts:4:27", Some("</i>")),
     ("'<p>\\uD83D\\uDE00</p>{{ a + }}'", "\n", "/x/cut.ts:4:33", Some("{{ a + }}")),
     ("'<p>\\uD83D</p>{{ a + }}'", "\n", "/x/cut.ts:4:27", Some("{{ a + }}")),
     ("'<p>\\uDE00\\uD83D</p>{{ a + }}'", "\n", "/x/cut.ts:4:33", Some("{{ a + }}")),

@@ -2531,8 +2531,9 @@ impl<'a> HtmlToR3Transform<'a> {
                 )))
             }
             BlockType::Switch => self.visit_switch_block(block),
-            BlockType::Case | BlockType::Default => {
-                // Standalone @case/@default outside @switch - emit error and create UnknownBlock
+            BlockType::Case | BlockType::Default | BlockType::Unknown => {
+                // Standalone @case/@default outside @switch, or a block with an unknown
+                // name - emit error and create UnknownBlock
                 // Reference: r3_template_transform.ts:518 - falls through to "Unrecognized block"
                 self.report_error(&format!("Unrecognized block @{}.", block.name), block.span);
                 Some(R3Node::UnknownBlock(Box::new_in(

@@ -67,6 +67,8 @@ pub enum HtmlTokenType {
     AttrValueInterpolation,
     /// DOCTYPE
     DocType,
+    /// A processing instruction (`<?xml ...?>`), which the parser skips.
+    ProcessingInstruction,
     /// Expansion form start: `{`
     ExpansionFormStart,
     /// Expansion case value
@@ -545,6 +547,8 @@ pub struct HtmlTokenError {
     /// The byte offset where the error occurred. `position` is a `(line, column)`
     /// pair, which the parser must not read as a source span.
     pub offset: u32,
+    /// The byte offset where the error's span ends (`offset` for an empty span).
+    pub end: u32,
 }
 
 /// HTML template lexer.
@@ -576,6 +580,10 @@ pub struct HtmlLexer<'a> {
     /// Stack to track expansion form/case nesting.
     /// Values are HtmlTokenType::ExpansionFormStart or HtmlTokenType::ExpansionCaseExpStart.
     expansion_case_stack: Vec<HtmlTokenType>,
+    /// Set when a quoted attribute value runs to the end of the input. Angular's
+    /// cursor then throws out of `_consumeTagOpen` without marking the tag as
+    /// incomplete, so the start tag is left as it is.
+    attr_value_unterminated: bool,
     /// Enable escape sequence processing (for inline template strings).
     escaped_string: bool,
     /// Enable block tokenization (default: true).
@@ -614,6 +622,7 @@ impl<'a> HtmlLexer<'a> {
             selectorless_enabled: false,
             tokenize_icu: false,
             expansion_case_stack: Vec::new(),
+            attr_value_unterminated: false,
             escaped_string: false,
             tokenize_blocks: true, // default to true like Angular
             tokenize_let: true,    // default to true like Angular
@@ -729,16 +738,6 @@ impl<'a> HtmlLexer<'a> {
             self.scan_token();
         }
 
-        // If we hit EOF while still in an expansion form, report an unescaped `{` error
-        // (only when ICU tokenization is enabled)
-        if self.tokenize_icu && !self.expansion_case_stack.is_empty() {
-            self.errors.push(HtmlTokenError {
-                msg: "Unexpected character \"EOF\" (Do you have an unescaped \"{\" in your template? Use \"{{ '{' }}\") to escape it.)".to_string(),
-                position: (self.line, self.column),
-                offset: self.index,
-            });
-        }
-
         self.tokens.push(HtmlToken::empty(HtmlTokenType::Eof, self.index, self.index));
 
         // Merge adjacent text tokens (Angular does this to combine empty text tokens with adjacent text)
@@ -796,12 +795,9 @@ impl<'a> HtmlLexer<'a> {
 
             let offsets: Vec<u32> = errors_to_add.iter().map(|&(_, offset)| offset).collect();
             let positions = offsets_to_positions(self.input, &offsets);
-            self.errors.extend(
-                errors_to_add
-                    .into_iter()
-                    .zip(positions)
-                    .map(|((msg, offset), position)| HtmlTokenError { msg, position, offset }),
-            );
+            self.errors.extend(errors_to_add.into_iter().zip(positions).map(
+                |((msg, offset), position)| HtmlTokenError { msg, position, offset, end: offset },
+            ));
         }
 
         HtmlTokenizeResult { tokens, errors: self.errors }
@@ -1041,42 +1037,40 @@ impl<'a> HtmlLexer<'a> {
         self.input[self.index as usize..].starts_with(s)
     }
 
+    /// Angular's `_unexpectedCharacterErrorMsg` for the character at the cursor.
+    fn unexpected_character_message(&self) -> String {
+        if self.index >= self.length || self.peek() == chars::EOF {
+            "Unexpected character \"EOF\"".to_string()
+        } else {
+            format!("Unexpected character \"{}\"", self.peek())
+        }
+    }
+
     /// Reports an error at the current position.
     fn error(&mut self, msg: &str) {
-        self.errors.push(HtmlTokenError {
-            msg: msg.to_string(),
-            position: (self.line, self.column),
-            offset: self.index,
-        });
+        self.push_error(msg.to_string(), (self.line, self.column), self.index, self.index);
+    }
+
+    /// Reports an error. As Angular's `_createError`, an error inside an expansion
+    /// form (between its cases) tells how to escape a `{`.
+    fn push_error(&mut self, mut msg: String, position: (u32, u32), offset: u32, end: u32) {
+        if self.is_in_expansion_form() {
+            msg.push_str(
+                " (Do you have an unescaped \"{\" in your template? Use \"{{ '{' }}\") to escape it.)",
+            );
+        }
+        self.errors.push(HtmlTokenError { msg, position, offset, end });
     }
 
     /// Checks if the current position is the start of a supported block.
     /// A block starts with `@` followed by a supported block keyword.
     fn is_block_start(&self) -> bool {
-        if self.peek() != '@' {
-            return false;
-        }
-        // Check if followed by a supported block keyword
-        for &block_name in SUPPORTED_BLOCKS {
-            let check_str = format!("@{block_name}");
-            if self.starts_with(&check_str) {
-                // Make sure the block name is not followed by an identifier char
-                // (e.g., "@iffy" should not match "@if"). Deliberate divergence
-                // from upstream `_isBlockStart`, which is a pure `_peekStr`
-                // prefix match: there `@ifx`/`@else5` lex as
-                // IncompleteBlockOpen ("Incomplete block \"ifx\"") instead of
-                // staying plain text.
-                let next_char_index = self.index as usize + check_str.len();
-                if next_char_index >= self.input.len() {
-                    return true; // At end of input, it's a match
-                }
-                let next_char = self.input[next_char_index..].chars().next().unwrap_or(chars::EOF);
-                if !chars::is_identifier_part(next_char) || chars::is_whitespace(next_char) {
-                    return true;
-                }
-            }
-        }
-        false
+        // A plain prefix match, as Angular's `_isBlockStart` (`_peekStr`): `@iffy`
+        // starts a block named `iffy`, which the parser reports as incomplete.
+        self.peek() == '@'
+            && SUPPORTED_BLOCKS
+                .iter()
+                .any(|name| name.chars().zip(1..).all(|(ch, i)| self.peek_at(i) == ch))
     }
 
     /// Scans a single token.
@@ -1170,6 +1164,7 @@ impl<'a> HtmlLexer<'a> {
             // An underscore starts a name only for a selectorless component.
             if next == '/'
                 || next == '!'
+                || next == '?'
                 || next.is_ascii_alphabetic()
                 || (next == '_' && self.selectorless_enabled)
             {
@@ -1259,7 +1254,10 @@ impl<'a> HtmlLexer<'a> {
         let mut params_unclosed = false;
         if self.peek() == '(' {
             self.advance(); // consume (
-            self.scan_block_parameters();
+            if !self.scan_block_parameters() {
+                // As Angular, the block start stays a block start without parameters.
+                return;
+            }
             // Skip whitespace after parameters
             self.skip_whitespace();
             // Expect )
@@ -1457,9 +1455,17 @@ impl<'a> HtmlLexer<'a> {
             self.advance();
         }
 
-        // Check for unclosed quotes - report error
+        // An unclosed quote: Angular's cursor throws at the end of the input, which
+        // drops the value and leaves the start token as it is.
         if in_quote.is_some() {
             self.error("Unexpected character \"EOF\"");
+            self.tokens.push(HtmlToken::with_part(
+                HtmlTokenType::LetStart,
+                &var_name,
+                start,
+                name_end,
+            ));
+            return;
         }
 
         let value_end = self.index;
@@ -1502,95 +1508,74 @@ impl<'a> HtmlLexer<'a> {
         }
     }
 
-    /// Scans block parameters inside `(...)`.
-    fn scan_block_parameters(&mut self) {
-        self.skip_whitespace();
+    /// Scans block parameters inside `(...)`, as Angular's `_consumeBlockParameters`.
+    ///
+    /// A parameter runs up to a `;` outside quotes (even inside parentheses) or up to
+    /// an unbalanced `)`, and keeps its text as written, trailing whitespace included.
+    /// Whitespace and `;` between parameters are skipped. Returns `false` when the end
+    /// of the input is reached inside a quote or right after a `\\`: Angular's cursor
+    /// throws there, so the parameter is dropped and the block start is left as it is.
+    fn scan_block_parameters(&mut self) -> bool {
+        self.skip_block_parameter_separators();
 
-        while self.peek() != ')' && self.peek() != chars::EOF {
+        while self.index < self.length && self.peek() != ')' && self.peek() != chars::EOF {
             let param_start = self.index;
-
             let mut in_quote: Option<char> = None;
-            let mut paren_depth = 0;
+            let mut open_parens = 0u32;
 
-            // Consume the parameter until the next semicolon or closing paren.
-            // Note that we skip over semicolons inside of strings and inside
-            // nested parens — upstream's `_consumeBlockParameters` tracks
-            // `openParens` only for `)` and splits on any `;` outside quotes,
-            // so `@for (i of f(a; b))` is one parameter here, two upstream.
-            while self.index < self.length {
-                let ch = self.peek();
-
-                // Handle escape sequences - skip the escaped char
-                if ch == '\\' {
-                    self.advance();
-                    if self.index < self.length {
-                        self.advance();
-                    }
-                    continue;
-                }
-
-                // A NUL ends the parameter, but not inside a quote, as in Angular.
-                if ch == chars::EOF && in_quote.is_none() {
-                    break;
-                }
-
-                // If in a quote, check for quote end
-                if let Some(quote_char) = in_quote {
-                    if ch == quote_char {
-                        in_quote = None;
-                    }
-                    self.advance();
-                    continue;
-                }
-
-                // Not in quote - check for quote start. `chars.isQuote` includes
-                // the backtick, so `)`/`;` inside a template literal don't end
-                // the parameter.
-                if ch == '"' || ch == '\'' || ch == '`' {
-                    in_quote = Some(ch);
-                    self.advance();
-                    continue;
-                }
-
-                // Track parens
-                if ch == '(' {
-                    paren_depth += 1;
-                } else if ch == ')' {
-                    if paren_depth == 0 {
+            loop {
+                if self.index >= self.length {
+                    if in_quote.is_none() {
                         break;
                     }
-                    paren_depth -= 1;
-                } else if ch == ';' && paren_depth == 0 {
+                    self.error("Unexpected character \"EOF\"");
+                    return false;
+                }
+                let ch = self.peek();
+                // A NUL ends the parameter, but not inside a quote, as in Angular.
+                if in_quote.is_none() && (ch == ';' || ch == chars::EOF) {
                     break;
                 }
-
+                if ch == '\\' {
+                    self.advance();
+                    if self.index >= self.length {
+                        self.error("Unexpected character \"EOF\"");
+                        return false;
+                    }
+                } else if Some(ch) == in_quote {
+                    in_quote = None;
+                } else if in_quote.is_none() && (ch == '"' || ch == '\'' || ch == '`') {
+                    // `chars.isQuote` includes the backtick.
+                    in_quote = Some(ch);
+                } else if in_quote.is_none() && ch == '(' {
+                    open_parens += 1;
+                } else if in_quote.is_none() && ch == ')' {
+                    if open_parens == 0 {
+                        break;
+                    }
+                    open_parens -= 1;
+                }
                 self.advance();
             }
 
-            // If we hit EOF while still in a quote, report an error
-            if in_quote.is_some() && self.index >= self.length {
-                self.errors.push(HtmlTokenError {
-                    msg: "Unexpected character \"EOF\"".to_string(),
-                    position: (self.line, self.column),
-                    offset: self.index,
-                });
-            }
+            let param_text = &self.input[param_start as usize..self.index as usize];
+            self.tokens.push(HtmlToken::with_part(
+                HtmlTokenType::BlockParameter,
+                param_text,
+                param_start,
+                self.index,
+            ));
 
-            let param_text = self.input[param_start as usize..self.index as usize].trim();
-            if !param_text.is_empty() {
-                self.tokens.push(HtmlToken::with_part(
-                    HtmlTokenType::BlockParameter,
-                    param_text,
-                    param_start,
-                    self.index,
-                ));
-            }
+            self.skip_block_parameter_separators();
+        }
+        true
+    }
 
-            if self.peek() == ';' {
-                self.advance();
-            }
-
-            self.skip_whitespace();
+    /// Skips whitespace and `;` (Angular's `isBlockParameterChar` stops at anything else).
+    fn skip_block_parameter_separators(&mut self) {
+        while self.index < self.length && (self.peek() == ';' || chars::is_whitespace(self.peek()))
+        {
+            self.advance();
         }
     }
 
@@ -1606,8 +1591,8 @@ impl<'a> HtmlLexer<'a> {
     fn is_tag_start(&self) -> bool {
         if self.peek() == '<' {
             let next = self.peek_at(1);
-            // If the next character is alphabetic, ! or / then it is a tag start
-            next.is_ascii_alphabetic() || next == '/' || next == '!'
+            // If the next character is alphabetic, !, / or ? then it is a tag start
+            next.is_ascii_alphabetic() || next == '/' || next == '!' || next == '?'
         } else {
             false
         }
@@ -1734,6 +1719,13 @@ impl<'a> HtmlLexer<'a> {
             return;
         }
 
+        // Check for a processing instruction
+        if self.peek() == '?' {
+            self.advance();
+            self.scan_processing_instruction(start);
+            return;
+        }
+
         // Check for comment
         if self.starts_with("!--") {
             self.scan_comment(start);
@@ -1775,6 +1767,13 @@ impl<'a> HtmlLexer<'a> {
             } else if self.peek() == chars::EOF {
                 // Just `<!` at EOF
                 self.error("Unexpected character \"EOF\"");
+            } else if !self.input[self.index as usize..self.length as usize].contains('>') {
+                // Angular reads any other `<!` as a DOCTYPE, which runs to the end here.
+                while self.index < self.length {
+                    self.advance();
+                }
+                self.error("Unexpected character \"EOF\"");
+                return;
             } else {
                 // `<!` followed by something unexpected
                 self.error(&format!("Unexpected character \"{}\"", self.peek()));
@@ -1823,6 +1822,9 @@ impl<'a> HtmlLexer<'a> {
 
         // Scan attributes (with directive support if selectorless is enabled)
         self.scan_attributes();
+        if std::mem::take(&mut self.attr_value_unterminated) {
+            return;
+        }
 
         // Check for tag close
         self.skip_whitespace();
@@ -1979,6 +1981,8 @@ impl<'a> HtmlLexer<'a> {
 
             // Raw text reads through a NUL, as Angular's `_consumeRawText` does.
             if self.index >= self.length {
+                // Angular's cursor throws at the end of the input before the end tag.
+                self.error("Unexpected character \"EOF\"");
                 // End of input - emit what we have (if non-empty)
                 if consume_entities {
                     if text_start < self.index {
@@ -2062,6 +2066,9 @@ impl<'a> HtmlLexer<'a> {
 
         // Scan attributes (with directive support)
         self.scan_attributes();
+        if std::mem::take(&mut self.attr_value_unterminated) {
+            return;
+        }
 
         // Check for component close
         self.skip_whitespace();
@@ -2265,11 +2272,12 @@ impl<'a> HtmlLexer<'a> {
 
             // Check for missing >
             if self.peek() != '>' {
-                self.errors.push(HtmlTokenError {
-                    msg: "Unexpected character \"EOF\"".to_string(),
-                    position: (self.line, self.column),
-                    offset: self.index,
-                });
+                self.push_error(
+                    "Unexpected character \"EOF\"".to_string(),
+                    (self.line, self.column),
+                    self.index,
+                    self.index,
+                );
             } else {
                 self.advance();
             }
@@ -2286,29 +2294,17 @@ impl<'a> HtmlLexer<'a> {
         // Scan tag name
         let (prefix, name) = self.scan_tag_name();
 
-        // Check for missing tag name
-        if name.is_empty() && prefix.is_empty() {
-            self.errors.push(HtmlTokenError {
-                msg: "Unexpected character \"EOF\"".to_string(),
-                position: (self.line, self.column),
-                offset: self.index,
-            });
-            return;
-        }
-
+        // An empty name is allowed (`</>`), as in Angular's `_consumeTagClose`.
         // Skip whitespace
         self.skip_whitespace();
 
-        // Check for missing >
+        // A missing `>` is an error at the character found instead, and the end tag
+        // is dropped, as Angular's `_requireCharCode` throws out of `_consumeTagClose`.
         if self.peek() != '>' {
-            self.errors.push(HtmlTokenError {
-                msg: "Unexpected character \"EOF\"".to_string(),
-                position: (self.line, self.column),
-                offset: self.index,
-            });
-        } else {
-            self.advance();
+            self.error(&self.unexpected_character_message());
+            return;
         }
+        self.advance();
 
         self.tokens.push(HtmlToken::with_prefix_name(
             HtmlTokenType::TagClose,
@@ -2468,6 +2464,9 @@ impl<'a> HtmlLexer<'a> {
                 self.advance();
                 self.skip_whitespace();
                 self.scan_attribute_value();
+                if self.attr_value_unterminated {
+                    break;
+                }
             }
         }
     }
@@ -2608,6 +2607,9 @@ impl<'a> HtmlLexer<'a> {
                 self.advance();
                 self.skip_whitespace();
                 self.scan_attribute_value();
+                if self.attr_value_unterminated {
+                    break;
+                }
             }
         }
     }
@@ -2642,11 +2644,8 @@ impl<'a> HtmlLexer<'a> {
                 ));
             } else {
                 // Missing closing quote - report error
-                self.errors.push(HtmlTokenError {
-                    msg: "Unexpected character \"EOF\"".to_string(),
-                    position: (self.line, self.column),
-                    offset: self.index,
-                });
+                self.error("Unexpected character \"EOF\"");
+                self.attr_value_unterminated = true;
             }
         } else {
             // Unquoted value - may contain interpolation
@@ -2935,14 +2934,56 @@ impl<'a> HtmlLexer<'a> {
         }
         let content = &self.input[content_start as usize..self.index as usize];
 
-        if self.peek() == '>' {
-            self.advance();
-        } else {
-            // Report error for unterminated DOCTYPE
-            self.error("Unexpected end of DOCTYPE");
+        if self.peek() != '>' {
+            // As Angular's cursor at the end of the input; the DOCTYPE is dropped.
+            self.error("Unexpected character \"EOF\"");
+            return;
         }
+        self.advance();
 
         self.tokens.push(HtmlToken::with_part(HtmlTokenType::DocType, content, start, self.index));
+    }
+
+    /// Scans a processing instruction after `<?`, as Angular's
+    /// `_consumeProcessingInstruction`: up to a `?` or `>` outside quotes, then `>`.
+    fn scan_processing_instruction(&mut self, start: u32) {
+        let content_start = self.index;
+        while self.index < self.length && self.peek() != '?' && self.peek() != '>' {
+            let ch = self.peek();
+            self.advance();
+            if ch == '"' || ch == '\'' || ch == '`' {
+                while self.index < self.length && self.peek() != ch {
+                    if self.peek() == '\\' {
+                        self.advance();
+                    }
+                    if self.index < self.length {
+                        self.advance();
+                    }
+                }
+                if self.index < self.length {
+                    self.advance(); // closing quote
+                }
+            }
+        }
+        if self.index >= self.length {
+            self.error("Unexpected character \"EOF\"");
+            return;
+        }
+        let content = self.input[content_start as usize..self.index as usize].to_string();
+        let end_char = self.advance();
+        if end_char == '?' {
+            if self.peek() != '>' {
+                self.error(&self.unexpected_character_message());
+                return;
+            }
+            self.advance();
+        }
+        self.tokens.push(HtmlToken::with_part(
+            HtmlTokenType::ProcessingInstruction,
+            &content,
+            start,
+            self.index,
+        ));
     }
 
     /// Scans a CDATA section.
@@ -3055,9 +3096,14 @@ impl<'a> HtmlLexer<'a> {
 
         self.expansion_case_stack.push(HtmlTokenType::ExpansionFormStart);
 
-        // Read the switch value (until comma)
+        // Read the switch value (until comma). As Angular's `_readUntil`, reaching
+        // the end is an error, and the token being read is dropped.
         let value_start = self.index;
         let condition = self.read_until(',');
+        if self.index >= self.length {
+            self.error("Unexpected character \"EOF\"");
+            return;
+        }
         self.tokens.push(HtmlToken::with_part(
             HtmlTokenType::RawText,
             &condition,
@@ -3065,14 +3111,16 @@ impl<'a> HtmlLexer<'a> {
             self.index,
         ));
 
-        if self.peek() == ',' {
-            self.advance();
-        }
+        self.advance(); // consume ','
         self.skip_whitespace();
 
         // Read the type (until comma)
         let type_start = self.index;
         let icu_type = self.read_until(',');
+        if self.index >= self.length {
+            self.error("Unexpected character \"EOF\"");
+            return;
+        }
         self.tokens.push(HtmlToken::with_part(
             HtmlTokenType::RawText,
             &icu_type,
@@ -3080,9 +3128,7 @@ impl<'a> HtmlLexer<'a> {
             self.index,
         ));
 
-        if self.peek() == ',' {
-            self.advance();
-        }
+        self.advance(); // consume ','
         self.skip_whitespace();
     }
 
@@ -3091,6 +3137,11 @@ impl<'a> HtmlLexer<'a> {
         // Read case value (until '{')
         let value_start = self.index;
         let value = self.read_until('{').trim().to_string();
+        if self.index >= self.length {
+            // As Angular's `_readUntil`: the case value token is dropped.
+            self.error("Unexpected character \"EOF\"");
+            return;
+        }
         self.tokens.push(HtmlToken::with_part(
             HtmlTokenType::ExpansionCaseValue,
             &value,
@@ -3204,11 +3255,12 @@ impl<'a> HtmlLexer<'a> {
             // Handle `<` - only stop if it's a valid tag start
             if ch == '<' {
                 let next = self.peek_at(1);
-                // Valid tag start: `/` (close tag), `!` (comment/doctype/cdata), or a letter.
+                // Valid tag start: `/` (close tag), `!` (comment/doctype/cdata), `?`
+                // (processing instruction), or a letter.
                 // Upstream `_isTagStart` has no `_` case, so mid-text `<_C` stays
                 // text even in selectorless mode; a component only tokenizes at a
                 // token boundary (the dispatch check in `scan_next_token`).
-                if next == '/' || next == '!' || next.is_ascii_alphabetic() {
+                if next == '/' || next == '!' || next == '?' || next.is_ascii_alphabetic() {
                     break;
                 }
                 // Otherwise, `<` is just text, continue
@@ -3313,27 +3365,38 @@ impl<'a> HtmlLexer<'a> {
                 num_str.push(self.advance());
             }
 
-            // Check for semicolon and that we have at least one digit
-            if self.peek() == ';' && !num_str.is_empty() {
+            if self.peek() == ';' {
                 let num_str = num_str.as_str();
                 self.advance(); // consume ';'
 
                 // Parse and decode
-                if let Ok(code_point) =
+                let code_point =
                     if is_hex { u32::from_str_radix(num_str, 16) } else { num_str.parse::<u32>() }
-                {
-                    if let Some(ch) = char::from_u32(code_point) {
-                        let decoded = ch.to_string();
-                        let marker = hex_marker.map(String::from).unwrap_or_default();
-                        let original = format!("&#{marker}{num_str};");
-                        self.tokens.push(HtmlToken::new(
-                            HtmlTokenType::EncodedEntity,
-                            vec![decoded, original],
-                            start,
-                            self.index,
-                        ));
-                        return true;
-                    }
+                        .ok();
+                // Angular's `String.fromCodePoint` throws for no digits or a value past
+                // U+10FFFF: an unknown entity, reported after the `;`.
+                if code_point.is_none_or(|code_point| code_point > 0x0010_FFFF) {
+                    let entity_str = &self.input[start as usize..self.index as usize];
+                    let msg = format!(
+                        "Unknown entity \"{entity_str}\" - use the \"&#<decimal>;\" or  \"&#x<hex>;\" syntax"
+                    );
+                    self.push_error(msg, (self.line, self.column), self.index, self.index);
+                    self.index = start;
+                    self.line = start_line;
+                    self.column = start_col;
+                    return false;
+                }
+                if let Some(ch) = code_point.and_then(char::from_u32) {
+                    let decoded = ch.to_string();
+                    let marker = hex_marker.map(String::from).unwrap_or_default();
+                    let original = format!("&#{marker}{num_str};");
+                    self.tokens.push(HtmlToken::new(
+                        HtmlTokenType::EncodedEntity,
+                        vec![decoded, original],
+                        start,
+                        self.index,
+                    ));
+                    return true;
                 }
                 // Invalid code point - revert
                 self.index = start;
@@ -3347,22 +3410,19 @@ impl<'a> HtmlLexer<'a> {
             // (unless we're at the end; a NUL is read like Angular's cursor does)
             if self.index >= self.length {
                 // EOF - report "Unexpected character EOF"
-                self.errors.push(HtmlTokenError {
-                    msg: "Unexpected character \"EOF\"".to_string(),
-                    position: (self.line, self.column),
-                    offset: self.index,
-                });
+                self.push_error(
+                    "Unexpected character \"EOF\"".to_string(),
+                    (self.line, self.column),
+                    self.index,
+                    self.index,
+                );
             } else {
                 self.advance();
                 let entity_str = &self.input[start as usize..self.index as usize];
                 let entity_type = if is_hex { "hexadecimal" } else { "decimal" };
-                self.errors.push(HtmlTokenError {
-                    msg: format!(
+                self.push_error(format!(
                         "Unable to parse entity \"{entity_str}\" - {entity_type} character reference entities must end with \";\""
-                    ),
-                    position: (self.line, self.column),
-                    offset: self.index,
-                });
+                    ), (self.line, self.column), self.index, self.index);
             }
             // Revert and treat as text
             self.index = start;
@@ -3381,8 +3441,8 @@ impl<'a> HtmlLexer<'a> {
             name.push(self.advance());
         }
 
-        // Check for semicolon and that we have at least one char
-        if self.peek() == ';' && !name.is_empty() {
+        // Check for semicolon (an empty name is an unknown entity, as in Angular)
+        if self.peek() == ';' {
             self.advance(); // consume ';'
 
             if get_named_entities().contains_key(name.as_str()) {
@@ -3400,13 +3460,14 @@ impl<'a> HtmlLexer<'a> {
             }
 
             // Named entity with semicolon but unknown name - this is an error
-            self.errors.push(HtmlTokenError {
-                msg: format!(
+            self.push_error(
+                format!(
                     "Unknown entity \"{name}\" - use the \"&#<decimal>;\" or  \"&#x<hex>;\" syntax"
                 ),
-                position: (start_line, start_col),
-                offset: start,
-            });
+                (start_line, start_col),
+                start,
+                self.index,
+            );
             // Revert and treat as text
             self.index = start;
             self.line = start_line;

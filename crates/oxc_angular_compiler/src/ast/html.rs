@@ -266,6 +266,8 @@ pub enum BlockType {
     Boundary,
     /// An @error block (inside @defer or @boundary).
     Error,
+    /// A block with any other name (`@ifx`), which Angular reports as unrecognized.
+    Unknown,
 }
 
 /// A block node (@if, @for, @switch, @defer).

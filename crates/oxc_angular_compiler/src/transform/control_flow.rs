@@ -102,8 +102,9 @@ fn parse_for_of_expression(s: &str) -> Option<(&str, &str)> {
         return None; // No whitespace after "of"
     }
 
+    // As `match[2].trim().length === 0` in Angular's `parseForLoopParameters`.
     let expression = after_of.trim_start();
-    if expression.is_empty() {
+    if expression.trim_end().is_empty() {
         return None;
     }
 
@@ -361,21 +362,11 @@ pub fn parse_for_loop_parameters<'a>(
 
     // Parse "item of items"
     let expr_str = expression_param.expression.as_str();
-    let Some(stripped) = strip_optional_parentheses(expr_str, expression_param.span, &mut errors)
+    let stripped = strip_optional_parentheses(expr_str, expression_param.span, &mut errors);
+    // Pattern: "item of items". Unclosed parentheses (reported above) do not match
+    // either, as in Angular's `parseForLoopParameters`.
+    let Some((item_name_str, raw_expression_str)) = stripped.and_then(parse_for_of_expression)
     else {
-        // Unclosed parentheses error was added in strip_optional_parentheses
-        return ForLoopParams {
-            item: create_empty_variable(allocator, block_start_span),
-            expression: create_empty_ast_with_source(allocator, block_start_span),
-            track_by: None,
-            context_variables: create_default_context_variables(allocator, block_start_span),
-            errors,
-            expression_parse_failed: true,
-        };
-    };
-
-    // Pattern: "item of items"
-    let Some((item_name_str, raw_expression_str)) = parse_for_of_expression(&stripped) else {
         errors.push(BlockParamError::new(
             expression_param.span,
             "Cannot parse expression. @for loop expression must match the pattern \"<identifier> of <expression>\"",
@@ -728,24 +719,22 @@ fn parse_expression_to_ast_with_source<'a>(
     }
 }
 
-/// Strips ALL optional parentheses from a for loop expression.
-/// E.g., "(item of items)" -> "item of items"
-/// E.g., "((  (item of items)  ))" -> "item of items"
+/// Strips ALL optional parentheses from a for loop expression, as Angular's
+/// `stripOptionalParentheses`: "(item of items)" -> "item of items". The text inside
+/// is kept as written, and without leading `(` the expression is returned unchanged.
 ///
 /// Returns `None` if there are unclosed parentheses (error added to `errors`, at `span`).
-fn strip_optional_parentheses(
-    expr: &str,
+fn strip_optional_parentheses<'s>(
+    expr: &'s str,
     span: Span,
     errors: &mut std::vec::Vec<BlockParamError>,
-) -> Option<String> {
-    let trimmed = expr.trim();
-    let chars: std::vec::Vec<char> = trimmed.chars().collect();
+) -> Option<&'s str> {
     let mut open_parens = 0;
     let mut start = 0;
-    let mut end = chars.len();
+    let mut end = expr.len().saturating_sub(1);
 
     // Count leading parens
-    for (i, &c) in chars.iter().enumerate() {
+    for (i, c) in expr.char_indices() {
         if c == '(' {
             open_parens += 1;
             start = i + 1;
@@ -755,18 +744,18 @@ fn strip_optional_parentheses(
     }
 
     if open_parens == 0 {
-        return Some(trimmed.to_string());
+        return Some(expr);
     }
 
     // Find matching closing parens
-    for i in (0..chars.len()).rev() {
-        if chars[i] == ')' {
+    for (i, c) in expr.char_indices().rev() {
+        if c == ')' {
             open_parens -= 1;
             end = i;
             if open_parens == 0 {
                 break;
             }
-        } else if !chars[i].is_whitespace() {
+        } else if !c.is_whitespace() {
             break;
         }
     }
@@ -777,9 +766,7 @@ fn strip_optional_parentheses(
         return None;
     }
 
-    // Collect and trim the inner content
-    let inner: String = chars[start..end].iter().collect();
-    Some(inner.trim().to_string())
+    Some(expr.get(start..end).unwrap_or(""))
 }
 
 /// Checks if an expression contains a pipe (full recursive traversal matching Angular's visitor).
@@ -866,26 +853,22 @@ impl DeferTriggerError {
 }
 
 // Pattern matching functions for Angular's r3_deferred_blocks.ts
-// These handle whitespace/newlines between keywords correctly.
-//
-// The HTML lexer trims block parameters, while Angular matches its patterns
-// against the untrimmed text. `has_trailing_ws` restores the trimmed trailing
-// whitespace, so that e.g. `on ` matches `^on\s` but `on` does not.
+// These handle whitespace/newlines between keywords correctly. Block parameters
+// keep their text as written, so e.g. `on ` matches `^on\s` but `on` does not.
 
 /// Pattern `^keyword\s`.
-fn starts_with_keyword(s: &str, keyword: &str, has_trailing_ws: bool) -> bool {
-    s.strip_prefix(keyword)
-        .is_some_and(|rest| rest.chars().next().map_or(has_trailing_ws, char::is_whitespace))
+fn starts_with_keyword(s: &str, keyword: &str) -> bool {
+    s.strip_prefix(keyword).is_some_and(|rest| rest.starts_with(char::is_whitespace))
 }
 
 /// Pattern `^first\s+second\s`.
-fn starts_with_keyword_pair(s: &str, first: &str, second: &str, has_trailing_ws: bool) -> bool {
+fn starts_with_keyword_pair(s: &str, first: &str, second: &str) -> bool {
     let Some(after_first) = s.strip_prefix(first) else {
         return false;
     };
     let trimmed = after_first.trim_start();
     // Must have at least one whitespace after the first keyword
-    trimmed.len() != after_first.len() && starts_with_keyword(trimmed, second, has_trailing_ws)
+    trimmed.len() != after_first.len() && starts_with_keyword(trimmed, second)
 }
 
 /// Pattern to identify a `hydrate never` trigger: `^hydrate\s+never(\s*)$`.
@@ -946,27 +929,25 @@ pub fn parse_defer_triggers<'a>(
     for param in parameters {
         let expr = param.expression.as_str();
         let span = param.span;
-        // The parameter span still covers the whitespace trimmed off the expression.
-        let has_trailing_ws = span.size() as usize > expr.len();
         let param = TriggerParameter { expression: expr, span };
 
         // Match against patterns in the same order as Angular's TypeScript implementation
         // Reference: r3_deferred_blocks.ts parsePrimaryTriggers
-        if starts_with_keyword(expr, "when", has_trailing_ws) {
+        if starts_with_keyword(expr, "when") {
             parse_when_trigger(&param, binding_parser, &mut triggers, &mut errors);
-        } else if starts_with_keyword(expr, "on", has_trailing_ws) {
+        } else if starts_with_keyword(expr, "on") {
             on_trigger(&param, &mut triggers, &mut errors);
-        } else if starts_with_keyword_pair(expr, "prefetch", "when", has_trailing_ws) {
+        } else if starts_with_keyword_pair(expr, "prefetch", "when") {
             parse_when_trigger(&param, binding_parser, &mut prefetch_triggers, &mut errors);
-        } else if starts_with_keyword_pair(expr, "prefetch", "on", has_trailing_ws) {
+        } else if starts_with_keyword_pair(expr, "prefetch", "on") {
             on_trigger(&param, &mut prefetch_triggers, &mut errors);
-        } else if starts_with_keyword_pair(expr, "hydrate", "when", has_trailing_ws) {
+        } else if starts_with_keyword_pair(expr, "hydrate", "when") {
             parse_when_trigger(&param, binding_parser, &mut hydrate_triggers, &mut errors);
-        } else if starts_with_keyword_pair(expr, "hydrate", "on", has_trailing_ws) {
+        } else if starts_with_keyword_pair(expr, "hydrate", "on") {
             on_trigger(&param, &mut hydrate_triggers, &mut errors);
         } else if is_hydrate_never_pattern(expr) {
             parse_never_trigger(&param, &mut hydrate_triggers, &mut errors);
-        } else if supports_name && starts_with_keyword(expr, "name", has_trailing_ws) {
+        } else if supports_name && starts_with_keyword(expr, "name") {
             // `NAME_PARAMETER_PATTERN` (`/^name\s+/`) in r3_deferred_blocks.ts.
             if defined_name.is_some() {
                 errors
@@ -1023,9 +1004,9 @@ fn has_other_hydrate_triggers(triggers: &R3DeferredBlockTriggers<'_>) -> bool {
 
 /// A `@defer` block parameter holding a trigger.
 struct TriggerParameter<'a> {
-    /// The (trimmed) parameter text.
+    /// The parameter text.
     expression: &'a str,
-    /// The parameter span, including trimmed trailing whitespace.
+    /// The parameter span.
     span: Span,
 }
 
@@ -1759,15 +1740,20 @@ mod tests {
         let mut errors = std::vec::Vec::new();
         assert_eq!(
             strip_optional_parentheses("item of items", Span::default(), &mut errors),
-            Some("item of items".to_string())
+            Some("item of items")
         );
         assert_eq!(
             strip_optional_parentheses("(item of items)", Span::default(), &mut errors),
-            Some("item of items".to_string())
+            Some("item of items")
         );
+        // As Angular's `stripOptionalParentheses`, the text inside is kept as written.
         assert_eq!(
             strip_optional_parentheses("  (  item of items  )  ", Span::default(), &mut errors),
-            Some("item of items".to_string())
+            Some("  item of items  ")
+        );
+        assert_eq!(
+            strip_optional_parentheses("(x of a) ", Span::default(), &mut errors),
+            Some("x of a")
         );
         assert!(errors.is_empty());
 

@@ -6616,7 +6616,16 @@ fn html_parse_error_diagnostic(
                 Some(raw) => raw.get(at as usize).or(raw.last()).copied().unwrap_or(*offset),
                 None => offset + at,
             };
-            let (start, end) = (map(start), map(end.max(start)));
+            let (start, mut end) = (map(start), map(end.max(start)));
+            // ngc's `getTemplateDiagnostics` widens an empty span by one, so the
+            // label covers the character at the error (the closing quote at the end).
+            if end <= start {
+                let width = source
+                    .get(start as usize..)
+                    .and_then(|rest| rest.chars().next())
+                    .map_or(0, char::len_utf8);
+                end = start + u32::try_from(width).unwrap_or(0);
+            }
             let (line, column) = if *whole_file {
                 crate::util::file_line_and_column(source, start)
             } else {

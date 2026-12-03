@@ -23,9 +23,10 @@
 /// assert_eq!(parse_deferred_time("100"), Some(100)); // default to ms
 /// assert_eq!(parse_deferred_time("invalid"), None);
 /// ```
+///
+/// As Angular's `TIME_PATTERN` (`/^\d+\.?\d*(ms|s)?$/`), whitespace around the
+/// value does not match: `@placeholder (minimum 1s )` is an error.
 pub fn parse_deferred_time(value: &str) -> Option<u32> {
-    let value = value.trim();
-
     if value.is_empty() {
         return None;
     }
@@ -114,7 +115,8 @@ mod tests {
 
     #[test]
     fn test_parse_deferred_time_with_whitespace() {
-        assert_eq!(parse_deferred_time("  500ms  "), Some(500));
-        assert_eq!(parse_deferred_time("  1s  "), Some(1000));
+        // Angular's `TIME_PATTERN` is anchored at both ends.
+        assert_eq!(parse_deferred_time("  500ms  "), None);
+        assert_eq!(parse_deferred_time("1s "), None);
     }
 }
