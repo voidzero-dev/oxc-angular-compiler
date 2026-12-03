@@ -518,3 +518,47 @@ fn output_is_ngcs() {
     }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
+
+/// Only an ngNonBindable element starts an i18n block when its R3 children are empty.
+/// An `i18n` element whose only HTML children are dropped from the R3 children
+/// (`<script>`, `<style>`, `<link rel="stylesheet">`) compiles with no errors, as before,
+/// and an `i18n` element with only `@let` children keeps its output.
+/// (Angular's `parseTemplate` gives 0 errors for these; ngc crashes on the first three.)
+#[test]
+fn i18n_element_with_only_dropped_children_compiles() {
+    let source = "import { Component } from '@angular/core';
+@Component({ selector: 'x-cut', templateUrl: './cut.html' })
+export class Cut {}
+";
+    for template in [
+        "<div i18n><script>x</script></div>",
+        "<div i18n><style>a{}</style></div>",
+        "<div i18n><link rel=\"stylesheet\" href=\"a.css\"></div>",
+        "<div i18n>@let x = 1;</div>",
+        "<ng-container i18n>@let y = 2;</ng-container>",
+    ] {
+        let mut templates = HashMap::new();
+        templates.insert("./cut.html".to_string(), template.to_string());
+        let mut styles = HashMap::new();
+        styles.insert("a.css".to_string(), vec!["x{}".to_string()]);
+        let resources = ResolvedResources { templates, styles };
+        let allocator = Allocator::default();
+        let options = TransformOptions::default();
+        let result = transform_angular_file(
+            &allocator,
+            "/x/cut.ts",
+            source,
+            Some(&options),
+            Some(&resources),
+        );
+        let errors: Vec<String> =
+            result.diagnostics.iter().map(|diagnostic| diagnostic.message.to_string()).collect();
+        assert!(errors.is_empty(), "{template:?}: {errors:?}");
+        assert!(result.code.contains("ɵɵdefineComponent("), "{template:?}: {}", result.code);
+        if template.contains("@let") {
+            // Same output as before this change: the i18n block still wraps the @let.
+            assert!(result.code.contains("ɵɵi18nStart("), "{template:?}: {}", result.code);
+            assert!(result.code.contains("ɵɵdeclareLet("), "{template:?}: {}", result.code);
+        }
+    }
+}

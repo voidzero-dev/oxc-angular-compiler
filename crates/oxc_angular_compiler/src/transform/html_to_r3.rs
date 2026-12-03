@@ -4780,8 +4780,6 @@ impl<'a> HtmlToR3Transform<'a> {
         R3Node::Template(Box::new_in(template, &self.allocator))
     }
 
-    /// Wraps a component node in a template for structural directives.
-    /// This is similar to `wrap_in_template` but uses component spans.
     /// Angular's `parseLiteralAttr(key, null, keySpan, ...)` for a microsyntax key with
     /// no value: a literal template attribute whose spans are the key's.
     /// Reference: binding_parser.ts `parseInlineTemplateBinding`, and
@@ -4798,6 +4796,8 @@ impl<'a> HtmlToR3Transform<'a> {
         }
     }
 
+    /// Wraps a component node in a template for structural directives.
+    /// This is similar to `wrap_in_template` but uses component spans.
     fn wrap_component_in_template(
         &mut self,
         node: R3Node<'a>,
