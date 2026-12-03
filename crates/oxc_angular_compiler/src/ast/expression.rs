@@ -120,6 +120,76 @@ pub enum AngularExpression<'a> {
 }
 
 impl<'a> AngularExpression<'a> {
+    /// Whether this tree is more than `limit` nodes deep (a lone node is 1 deep).
+    ///
+    /// Walks the tree with an explicit stack, so a deep tree cannot overflow the
+    /// call stack here.
+    pub fn depth_exceeds(&self, limit: usize) -> bool {
+        let mut stack: std::vec::Vec<(&Self, usize)> = vec![(self, 1)];
+        while let Some((expr, depth)) = stack.pop() {
+            if depth > limit {
+                return true;
+            }
+            let mut push = |child| stack.push((child, depth + 1));
+            match expr {
+                Self::Empty(_)
+                | Self::ImplicitReceiver(_)
+                | Self::ThisReceiver(_)
+                | Self::LiteralPrimitive(_)
+                | Self::RegularExpressionLiteral(_) => {}
+                Self::Chain(e) => e.expressions.iter().for_each(push),
+                Self::Conditional(e) => {
+                    push(&e.condition);
+                    push(&e.true_exp);
+                    push(&e.false_exp);
+                }
+                Self::PropertyRead(e) => push(&e.receiver),
+                Self::SafePropertyRead(e) => push(&e.receiver),
+                Self::KeyedRead(e) => {
+                    push(&e.receiver);
+                    push(&e.key);
+                }
+                Self::SafeKeyedRead(e) => {
+                    push(&e.receiver);
+                    push(&e.key);
+                }
+                Self::BindingPipe(e) => {
+                    push(&e.exp);
+                    e.args.iter().for_each(push);
+                }
+                Self::LiteralArray(e) => e.expressions.iter().for_each(push),
+                Self::LiteralMap(e) => e.values.iter().for_each(push),
+                Self::Interpolation(e) => e.expressions.iter().for_each(push),
+                Self::Binary(e) => {
+                    push(&e.left);
+                    push(&e.right);
+                }
+                Self::Unary(e) => push(&e.expr),
+                Self::PrefixNot(e) => push(&e.expression),
+                Self::TypeofExpression(e) => push(&e.expression),
+                Self::VoidExpression(e) => push(&e.expression),
+                Self::NonNullAssert(e) => push(&e.expression),
+                Self::Call(e) => {
+                    push(&e.receiver);
+                    e.args.iter().for_each(push);
+                }
+                Self::SafeCall(e) => {
+                    push(&e.receiver);
+                    e.args.iter().for_each(push);
+                }
+                Self::TaggedTemplateLiteral(e) => {
+                    push(&e.tag);
+                    e.template.expressions.iter().for_each(push);
+                }
+                Self::TemplateLiteral(e) => e.expressions.iter().for_each(push),
+                Self::ParenthesizedExpression(e) => push(&e.expression),
+                Self::SpreadElement(e) => push(&e.expression),
+                Self::ArrowFunction(e) => push(&e.body),
+            }
+        }
+        false
+    }
+
     /// Returns the span of this expression.
     pub fn span(&self) -> ParseSpan {
         match self {

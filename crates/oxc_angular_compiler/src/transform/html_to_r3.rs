@@ -35,6 +35,7 @@ use crate::parser::expression::{
     BindingParser, blank_interpolation_error, comment_only_interpolation_error, is_comment_only,
 };
 use crate::parser::html::{decode_entities_in_string, get_html_tag_definition, split_ns_name};
+use crate::parser::{MAX_CALL_STACK_ERROR, depth_limit_reached, depth_limits};
 use crate::schema::{
     element_security_context_for, is_known_element, is_trusted_types_sink_at,
     strips_namespaced_svg_script, strips_namespaced_svg_style, uses_namespaced_schema,
@@ -344,6 +345,9 @@ pub struct HtmlToR3Transform<'a> {
     /// Parse errors.
     /// Uses std::vec::Vec since ParseError contains Drop types (Arc, String).
     errors: std::vec::Vec<ParseError>,
+    /// The start of the first `@switch` with more cases than the template depth
+    /// limit: it is left out, and reported if the template has no other errors.
+    too_many_cases: Option<u32>,
     styles: Vec<'a, Ident<'a>>,
     style_urls: Vec<'a, Ident<'a>>,
     ng_content_selectors: Vec<'a, Ident<'a>>,
@@ -508,6 +512,7 @@ impl<'a> HtmlToR3Transform<'a> {
             source_text,
             binding_parser: BindingParser::new(allocator),
             errors: std::vec::Vec::new(),
+            too_many_cases: None,
             styles: Vec::new_in(&allocator),
             style_urls: Vec::new_in(&allocator),
             ng_content_selectors: Vec::new_in(&allocator),
@@ -604,6 +609,14 @@ impl<'a> HtmlToR3Transform<'a> {
     /// Transforms HTML nodes to R3 nodes.
     pub fn transform(mut self, html_nodes: &[HtmlNode<'a>]) -> R3ParseResult<'a> {
         let nodes = self.visit_siblings(html_nodes);
+
+        // ngc's stack overflows on such a `@switch` only when it prints the compiled
+        // output, which it does only for a template without errors.
+        if let Some(start) = self.too_many_cases
+            && self.errors.is_empty()
+        {
+            self.report_error(MAX_CALL_STACK_ERROR, Span::new(start, start));
+        }
 
         R3ParseResult {
             nodes,
@@ -2782,6 +2795,12 @@ impl<'a> HtmlToR3Transform<'a> {
         block: &HtmlBlock<'a>,
         connected_blocks: &[&HtmlBlock<'a>],
     ) -> Option<R3Node<'a>> {
+        // The branches compile to nested conditional expressions.
+        if connected_blocks.len() >= depth_limits().template {
+            depth_limit_reached();
+            self.report_error(MAX_CALL_STACK_ERROR, Span::new(block.span.start, block.span.start));
+            return None;
+        }
         let mut branches = Vec::new_in(&self.allocator);
 
         // Parse the main @if branch parameters (condition and optional "as" alias)
@@ -3091,6 +3110,20 @@ impl<'a> HtmlToR3Transform<'a> {
         use crate::ast::html::{BlockType, HtmlNode};
         use crate::ast::r3::{R3SwitchBlockCase, R3SwitchBlockCaseGroup, R3SwitchExhaustiveCheck};
 
+        // The cases compile to nested conditional expressions.
+        let case_count = block
+            .children
+            .iter()
+            .filter(|node| {
+                matches!(node, HtmlNode::Block(case) if matches!(case.block_type, BlockType::Case | BlockType::Default))
+            })
+            .count();
+        let too_many_cases = case_count > depth_limits().template;
+        if too_many_cases {
+            depth_limit_reached();
+            self.too_many_cases.get_or_insert(block.span.start);
+        }
+
         // Validation: @switch must have exactly one parameter.
         // Match Angular's createSwitchBlock: always parse the first parameter when present
         // (even if there are extra parameters), only use empty when there are no parameters.
@@ -3327,6 +3360,10 @@ impl<'a> HtmlToR3Transform<'a> {
             end_source_span: block.end_span,
             name_span: block.name_span,
         };
+        // Left out, so that nothing compiles it (see `too_many_cases`).
+        if too_many_cases {
+            return None;
+        }
         Some(R3Node::SwitchBlock(Box::new_in(switch_block, &self.allocator)))
     }
 

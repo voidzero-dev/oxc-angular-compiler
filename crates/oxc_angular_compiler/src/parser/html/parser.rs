@@ -17,6 +17,7 @@ use crate::ast::html::{
     InterpolatedToken, InterpolatedTokenType,
 };
 use crate::parser::expression::BindingParser;
+use crate::parser::{MAX_CALL_STACK_ERROR, depth_limit_reached, depth_limits};
 use crate::transform::control_flow::is_else_if_pattern;
 use crate::util::{ParseError, ParseLocation, ParseSourceFile, ParseSourceSpan};
 
@@ -70,6 +71,20 @@ pub struct HtmlParser<'a> {
     /// For each entry of `blocks`, the namespace the open elements around it pass
     /// down (a block passes it on as it is).
     block_ns: std::vec::Vec<Option<&'a str>>,
+    /// How deep the containers set aside by the ICU cases being parsed nest, with
+    /// those ICUs and cases: the depth `container_stack` starts at.
+    outer_depth: usize,
+    /// How deep a template may nest: `MAX_TEMPLATE_DEPTH`, or the lower limit of
+    /// `with_depth_limits`.
+    max_depth: usize,
+    /// The offset of the first node nested deeper than `max_depth`. The parse then
+    /// reports `MAX_CALL_STACK_ERROR` there, unless it has other errors.
+    too_deep: Option<u32>,
+    /// How many ICUs are being parsed: they are parsed recursively.
+    icu_depth: usize,
+    /// When ICUs nest deeper than `max_depth`, the rest of the input is skipped:
+    /// how many errors were found before. The errors of the cut parse are dropped.
+    errors_before_skip: Option<usize>,
 }
 
 impl<'a> HtmlParser<'a> {
@@ -189,6 +204,21 @@ impl<'a> HtmlParser<'a> {
             case_ends: FxHashMap::default(),
             element_ns: std::vec::Vec::new(),
             block_ns: std::vec::Vec::new(),
+            outer_depth: 0,
+            max_depth: depth_limits().template,
+            too_deep: None,
+            icu_depth: 0,
+            errors_before_skip: None,
+        }
+    }
+
+    /// Records a node starting at `offset` that opens in the current container
+    /// nested deeper than `max_depth`. The parse goes on (open elements and blocks
+    /// are kept in a list, not on the call stack), so that the rest of the input is
+    /// checked for errors too.
+    fn check_depth(&mut self, offset: u32) {
+        if self.outer_depth + self.container_stack.len() >= self.max_depth {
+            self.too_deep.get_or_insert(offset);
         }
     }
 
@@ -280,6 +310,23 @@ impl<'a> HtmlParser<'a> {
             }
         }
 
+        if let Some(count) = self.errors_before_skip {
+            self.errors.truncate(count);
+        }
+        // Angular's tree builder keeps its open elements and blocks in a list too, and
+        // its stack overflows on a deep template only in a visitor after the parse,
+        // which runs only if the parse has no errors.
+        if let Some(offset) = self.too_deep {
+            // The result depends on `max_depth` only then: with other errors (all
+            // of them found), nothing compiles the deep template.
+            if self.errors.is_empty() || self.errors_before_skip.is_some() {
+                depth_limit_reached();
+            }
+            if self.errors.is_empty() {
+                self.errors.push(self.make_error(offset, MAX_CALL_STACK_ERROR));
+            }
+        }
+
         // Convert root_nodes to arena-allocated Vec
         let mut nodes = Vec::new_in(&self.allocator);
         for node in self.root_nodes {
@@ -310,16 +357,17 @@ impl<'a> HtmlParser<'a> {
     }
 
     /// Pushes a block onto the container stack.
-    fn push_block_container(&mut self, block: HtmlBlock<'a>) -> usize {
+    fn push_block_container(&mut self, block: HtmlBlock<'a>) {
+        self.check_depth(block.span.start);
         let idx = self.blocks.len();
         self.block_ns.push(self.inherited_prefix(self.container_stack.len()));
         self.blocks.push(block);
         self.container_stack.push(ContainerIndex::Block(idx));
-        idx
     }
 
     /// Pushes an element onto the container stack.
-    fn push_element_container(&mut self, element: HtmlElement<'a>) -> usize {
+    fn push_element_container(&mut self, element: HtmlElement<'a>) {
+        self.check_depth(element.span.start);
         let idx = self.elements.len();
         // The namespace this element passes down: its own prefix or implicit one,
         // or the one it took from its parent, unless it stops inheritance.
@@ -342,7 +390,6 @@ impl<'a> HtmlParser<'a> {
         self.elements.push(element);
         self.element_ns.push(passes_down);
         self.container_stack.push(ContainerIndex::Element(idx));
-        idx
     }
 
     /// Whether a tag without a prefix inside the open elements takes a namespace from them, as
@@ -1576,10 +1623,27 @@ impl<'a> HtmlParser<'a> {
         Some(HtmlNode::LetDeclaration(Box::new_in(let_decl, &self.allocator)))
     }
 
-    /// Parses an ICU expansion form.
+    /// Parses an ICU expansion form. ICUs are parsed recursively, so this bounds
+    /// the recursion: an ICU and each of its cases are a level each, and past
+    /// `max_depth`, the rest of the input is skipped.
     fn parse_expansion(&mut self) -> Option<HtmlNode<'a>> {
+        if self.icu_depth * 2 >= self.max_depth {
+            let start = self.peek()?.start;
+            self.too_deep.get_or_insert(start);
+            self.errors_before_skip.get_or_insert(self.errors.len());
+            self.index = self.tokens.len();
+            return None;
+        }
+        self.icu_depth += 1;
+        let node = self.parse_expansion_form();
+        self.icu_depth -= 1;
+        node
+    }
+
+    fn parse_expansion_form(&mut self) -> Option<HtmlNode<'a>> {
         let start_token = self.advance()?; // consume ExpansionFormStart
         let start = start_token.start;
+        self.check_depth(start);
 
         // Get switch value (RawText)
         let (switch_value, switch_value_span) = if let Some(tok) = self.peek() {
@@ -1695,6 +1759,9 @@ impl<'a> HtmlParser<'a> {
         let saved_element_ns = std::mem::take(&mut self.element_ns);
         let saved_blocks = std::mem::take(&mut self.blocks);
         let saved_block_ns = std::mem::take(&mut self.block_ns);
+        // The case's nodes are inside the set-aside containers, the ICU and the case.
+        let saved_outer_depth = self.outer_depth;
+        self.outer_depth += saved_container_stack.len() + 2;
 
         // Parse content until the case's `}`. Angular runs a full `_TreeBuilder`
         // over the case body, so blocks, @let declarations and comments get real
@@ -1762,6 +1829,7 @@ impl<'a> HtmlParser<'a> {
         self.element_ns = saved_element_ns;
         self.blocks = saved_blocks;
         self.block_ns = saved_block_ns;
+        self.outer_depth = saved_outer_depth;
 
         // Convert to allocator vec
         let mut expansion = Vec::new_in(&self.allocator);

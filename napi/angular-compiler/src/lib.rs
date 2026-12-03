@@ -21,6 +21,7 @@ use napi::{
 use napi_derive::napi;
 
 use oxc_allocator::Allocator;
+use oxc_angular_compiler::parser::{DepthLimits, with_depth_limits};
 use oxc_angular_compiler::{
     AngularVersion as RustAngularVersion, ChangeDetectionStrategy as RustChangeDetectionStrategy,
     HmrTemplateFields, HmrUpdateModuleOptions, HostMetadataInput as RustHostMetadataInput,
@@ -36,6 +37,53 @@ use oxc_angular_compiler::{
 };
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_napi::OxcError;
+
+/// The depth limits a compilation first runs with, on the calling thread. At these
+/// limits it needs at most about 1 MiB of stack more than a flat template (about
+/// 10 KiB per template level and 2 KiB per expression level in an optimized build,
+/// 30 KiB and 120 KiB in an unoptimized one), which any thread that calls the
+/// binding has. Real templates rarely nest deeper.
+const INLINE_DEPTH_LIMITS: DepthLimits = if cfg!(debug_assertions) {
+    DepthLimits { template: 8, expression: 8 }
+} else {
+    DepthLimits { template: 32, expression: 64 }
+};
+
+/// The stack size of the thread a compilation runs on when its input nests deeper
+/// than `INLINE_DEPTH_LIMITS`: enough for one nested as deep as the compiler allows
+/// (`MAX_TEMPLATE_DEPTH`, `MAX_EXPRESSION_DEPTH`; deeper ones are reported, not
+/// compiled). At those limits an optimized build uses up to about 20 MiB, an
+/// unoptimized one up to about 500 MiB. Only the part of the stack used is backed
+/// by memory.
+const COMPILE_STACK_SIZE: usize = if cfg!(debug_assertions) { 1 << 30 } else { 64 << 20 };
+
+/// Runs `compile` (a compilation of Angular templates) so that a deep template or
+/// expression cannot overflow the stack and abort the process.
+///
+/// The compiler recurses over templates and expressions, and the stack of the
+/// thread that calls the binding is not ours to size (Node's main thread, a libuv
+/// worker, another runtime's thread). So `compile` first runs here with low depth
+/// limits (`INLINE_DEPTH_LIMITS`), which costs nothing. Only when its input nests
+/// deeper does it run again, on a new thread with a large stack and the compiler's
+/// own limits. (Handing every compilation to another thread made a compilation up
+/// to almost 3 times as slow on a busy machine.) If that thread cannot start, the
+/// input is reported as too deep.
+fn compile_guarded<T: Send>(compile: impl Fn() -> T + Sync) -> T {
+    let shallow = match with_depth_limits(INLINE_DEPTH_LIMITS, &compile) {
+        Ok(value) => return value,
+        Err(shallow) => shallow,
+    };
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new()
+            .name("oxc-angular-compile".to_string())
+            .stack_size(COMPILE_STACK_SIZE)
+            .spawn_scoped(scope, &compile);
+        match thread {
+            Ok(thread) => thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            Err(_) => shallow,
+        }
+    })
+}
 
 /// Angular version for version-conditional behavior.
 #[derive(Default, Clone)]
@@ -745,16 +793,17 @@ pub fn compile_template_sync(
     file_path: String,
     options: Option<TransformOptions>,
 ) -> TemplateCompileResult {
-    let allocator = Allocator::default();
     let opts: RustTransformOptions = options.unwrap_or_default().into();
 
-    match compile_template_to_js_with_options(
-        &allocator,
-        &template,
-        &component_name,
-        &file_path,
-        &opts,
-    ) {
+    match compile_guarded(|| {
+        compile_template_to_js_with_options(
+            &Allocator::default(),
+            &template,
+            &component_name,
+            &file_path,
+            &opts,
+        )
+    }) {
         Ok(output) => {
             // Convert source map to JSON string if present
             let map = output.map.map(|m| m.to_json_string());
@@ -908,14 +957,21 @@ pub fn compile_for_hmr_sync(
     styles: Option<Vec<String>>,
     options: Option<TransformOptions>,
 ) -> HmrCompileResult {
-    let allocator = Allocator::default();
     let opts: RustTransformOptions = options.unwrap_or_default().into();
 
     // Generate component ID
     let component_id = format!("{file_path}@{component_name}");
 
     // Compile template for HMR (returns template function, declarations, and template styles)
-    match compile_template_for_hmr(&allocator, &template, &component_name, &file_path, &opts) {
+    match compile_guarded(|| {
+        compile_template_for_hmr(
+            &Allocator::default(),
+            &template,
+            &component_name,
+            &file_path,
+            &opts,
+        )
+    }) {
         Ok(output) => {
             let template_js = output.template_js;
             let declarations_js = if output.declarations_js.is_empty() {
@@ -1162,7 +1218,6 @@ impl Task for CompileComponentHmrUpdateTask {
             compile_component_hmr_update,
         };
 
-        let allocator = Allocator::default();
         let rust_options: RustTransformOptions = self.options.take().unwrap_or_default().into();
         let rust_resources = self
             .resolved_resources
@@ -1179,14 +1234,16 @@ impl Task for CompileComponentHmrUpdateTask {
             compiled_class_names: compiled_class_names.as_deref(),
         };
 
-        let update = compile_component_hmr_update(
-            &allocator,
-            &self.filename,
-            &self.source,
-            &input,
-            Some(&rust_options),
-            rust_resources.as_ref(),
-        );
+        let update = compile_guarded(|| {
+            compile_component_hmr_update(
+                &Allocator::default(),
+                &self.filename,
+                &self.source,
+                &input,
+                Some(&rust_options),
+                rust_resources.as_ref(),
+            )
+        });
 
         Ok(ComponentHmrUpdateResult {
             hmr_module: update.module.unwrap_or_default(),
@@ -1716,7 +1773,6 @@ impl Task for TransformAngularFileTask {
             ResolvedResources as RustResolvedResources, transform_angular_file,
         };
 
-        let allocator = Allocator::default();
         let rust_options: RustTransformOptions = self.options.take().unwrap_or_default().into();
 
         // Convert resolved resources to Rust types
@@ -1725,13 +1781,15 @@ impl Task for TransformAngularFileTask {
             .take()
             .map(|r| RustResolvedResources { templates: r.templates, styles: r.styles });
 
-        let result = transform_angular_file(
-            &allocator,
-            &self.filename,
-            &self.source,
-            Some(&rust_options),
-            rust_resources.as_ref(),
-        );
+        let result = compile_guarded(|| {
+            transform_angular_file(
+                &Allocator::default(),
+                &self.filename,
+                &self.source,
+                Some(&rust_options),
+                rust_resources.as_ref(),
+            )
+        });
 
         // Convert diagnostics to errors (for simplicity, all diagnostics become
         // errors — a warning-severity diagnostic would be promoted, and
@@ -3468,13 +3526,14 @@ pub fn link_angular_package_sync(
 ) -> LinkResult {
     use oxc_angular_compiler::linker::{LinkOptions as RustLinkOptions, link_with_options};
 
-    let allocator = Allocator::default();
     let options = options.unwrap_or_default();
     let rust_options = RustLinkOptions {
         angular_version: options.angular_version.map(Into::into),
         sourcemap: options.sourcemap.unwrap_or(false),
     };
-    let result = link_with_options(&allocator, &code, &filename, &rust_options);
+    let result = compile_guarded(|| {
+        link_with_options(&Allocator::default(), &code, &filename, &rust_options)
+    });
 
     let errors = js_errors(&filename, Source::File(&code), result.errors);
     LinkResult { code: result.code, map: result.map, linked: result.linked, errors }

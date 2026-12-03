@@ -22,6 +22,7 @@ use crate::util::ParseError;
 
 use super::lexer::{Lexer, Token};
 use super::{TemplateBindingParseResult, is_comment_only, strip_comments};
+use crate::parser::{MAX_CALL_STACK_ERROR, depth_limit_reached, depth_limits};
 
 /// Angular's error for an interpolation with a blank expression (`{{ }}`), raised by
 /// `splitInterpolation`; `column` is the offset of the `{{` in `input`.
@@ -132,6 +133,14 @@ pub struct Parser<'a> {
     /// For `parse_interpolation`: parse as Angular does without interpolation tokens,
     /// so the expressions' errors print the whole input.
     without_tokens: bool,
+    /// How deep an expression may nest: `MAX_EXPRESSION_DEPTH`, or the lower limit
+    /// of `with_depth_limits`.
+    max_depth: usize,
+    /// How many levels `nested` has entered: the parser's own recursion depth.
+    nesting: usize,
+    /// Set when the expression nests deeper than `max_depth`: the rest of the input
+    /// is skipped and the parse reports only `MAX_CALL_STACK_ERROR`.
+    too_deep: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -159,6 +168,9 @@ impl<'a> Parser<'a> {
             interpolation_offset: 0,
             error_input: None,
             without_tokens: false,
+            max_depth: depth_limits().expression,
+            nesting: 0,
+            too_deep: false,
         }
     }
 
@@ -191,6 +203,9 @@ impl<'a> Parser<'a> {
             interpolation_offset: 0,
             error_input: None,
             without_tokens: false,
+            max_depth: depth_limits().expression,
+            nesting: 0,
+            too_deep: false,
         }
     }
 
@@ -291,14 +306,43 @@ impl<'a> Parser<'a> {
         self.check_no_interpolation();
         // Angular parses a binding as a chain too, and reports each `;`.
         let ast = self.parse_chain();
-        ParseResult { ast, errors: self.errors }
+        self.finish(ast)
     }
 
     /// Parses an expression as Angular's `parseInterpolationExpression` (an ICU's switch
     /// value): a chain, with no check for `{{ }}` in it.
     pub fn parse_interpolation_expression(mut self) -> ParseResult<'a> {
         let ast = self.parse_chain();
+        self.finish(ast)
+    }
+
+    /// The result of a parse: the expression and its errors, or, for an expression
+    /// nested deeper than `max_depth`, the result of Angular's binding
+    /// parser for a parse that overflows the stack: an `'ERROR'` literal and only
+    /// `MAX_CALL_STACK_ERROR`, at the binding.
+    fn finish(self, ast: AngularExpression<'a>) -> ParseResult<'a> {
+        if self.too_deep || self.depth_exceeds_limit(&ast) {
+            return self.too_deep_result();
+        }
         ParseResult { ast, errors: self.errors }
+    }
+
+    /// Whether `ast` nests deeper than `max_depth`. Every node with children
+    /// consumes a token of its own, so an expression of few tokens is not walked.
+    fn depth_exceeds_limit(&self, ast: &AngularExpression<'a>) -> bool {
+        let exceeds =
+            self.tokens.len() * 2 + 2 > self.max_depth && ast.depth_exceeds(self.max_depth);
+        if exceeds {
+            depth_limit_reached();
+        }
+        exceeds
+    }
+
+    /// See `finish`.
+    fn too_deep_result(&self) -> ParseResult<'a> {
+        let ast = self.wrap_literal_primitive(Some("ERROR"), "", self.absolute_offset).ast;
+        let error = ParseError::new(crate::util::ParseSourceSpan::default(), MAX_CALL_STACK_ERROR);
+        ParseResult { ast, errors: vec![error] }
     }
 
     /// Sets Angular's `offset` of an interpolation's expression (the UTF-16 index just
@@ -319,7 +363,7 @@ impl<'a> Parser<'a> {
         self.check_no_interpolation();
         self.action_mode = true;
         let ast = self.parse_chain();
-        ParseResult { ast, errors: self.errors }
+        self.finish(ast)
     }
 
     /// Wraps a literal primitive value in an AST.
@@ -619,6 +663,20 @@ impl<'a> Parser<'a> {
             if self.index == index {
                 break;
             }
+        }
+
+        // Angular's binding parser keeps no binding of a parse that overflows the stack.
+        let too_deep = self.too_deep
+            || bindings.iter().any(|binding| match binding {
+                TemplateBinding::Expression(ExpressionBinding { value: Some(value), .. }) => {
+                    self.depth_exceeds_limit(&value.ast)
+                }
+                _ => false,
+            });
+        if too_deep {
+            bindings.clear();
+            errors.push(MAX_CALL_STACK_ERROR.to_string());
+            return TemplateBindingParseResult { bindings, errors, warnings };
         }
 
         // Collect any parse errors
@@ -972,6 +1030,11 @@ impl<'a> Parser<'a> {
                         expr_parser.error_input = Some(self.source);
                     }
                     let result = expr_parser.parse_simple_binding();
+                    // Angular reports a parse that overflows the stack at the whole
+                    // text, with none of the text's other errors.
+                    if result.errors.len() == 1 && result.errors[0].msg == MAX_CALL_STACK_ERROR {
+                        return Some(self.too_deep_result());
+                    }
                     // With the interpolation's span known, its errors are placed
                     // there: only the offsets, as the error has no file to point into.
                     let mut errors = result.errors;
@@ -1436,9 +1499,10 @@ impl<'a> Parser<'a> {
         let condition = self.parse_logical_or();
 
         if self.optional_character('?') {
-            let true_exp = self.parse_pipe();
+            // The branches nest in the conditional, and a branch can be one itself.
+            let true_exp = self.nested(Self::parse_pipe);
             let false_exp = if self.optional_character(':') {
-                self.parse_pipe()
+                self.nested(Self::parse_pipe)
             } else {
                 // Missing colon - emit error with the expression so far
                 let end = self.input_index();
@@ -1685,7 +1749,7 @@ impl<'a> Parser<'a> {
             }
 
             // Right-associative: recursively parse the right side
-            let right = self.parse_exponentiation();
+            let right = self.nested(Self::parse_exponentiation);
             let end = self.current_end_index();
             let span = ParseSpan::new(start, end);
             let source_span = span.to_absolute(self.absolute_offset);
@@ -1697,8 +1761,36 @@ impl<'a> Parser<'a> {
         result
     }
 
-    /// Parses prefix expressions.
+    /// Parses prefix expressions. Every operand is parsed through here.
     fn parse_prefix(&mut self) -> AngularExpression<'a> {
+        self.nested(Self::parse_prefix_operand)
+    }
+
+    /// Parses with `parse` an expression one level deeper in the tree. Every cycle of
+    /// the parser's recursion goes through here (an operand, a conditional's branch,
+    /// the right side of `**`), so this bounds the recursion: past `max_depth`, the
+    /// rest of the input is skipped. Each level entered is a node of the tree, so an
+    /// expression within `max_depth` is never cut.
+    fn nested(&mut self, parse: fn(&mut Self) -> AngularExpression<'a>) -> AngularExpression<'a> {
+        if self.nesting >= self.max_depth {
+            depth_limit_reached();
+            self.too_deep = true;
+            self.index = self.tokens.len();
+            let end = self.current_end_index();
+            let span = ParseSpan::new(end, end);
+            let source_span = span.to_absolute(self.absolute_offset);
+            return AngularExpression::Empty(Box::new_in(
+                EmptyExpr { span, source_span },
+                &self.allocator,
+            ));
+        }
+        self.nesting += 1;
+        let expr = parse(self);
+        self.nesting -= 1;
+        expr
+    }
+
+    fn parse_prefix_operand(&mut self) -> AngularExpression<'a> {
         let start = self.peek().map(|t| t.index).unwrap_or(0);
 
         if let Some(operator) = self.peek_update_operator() {
