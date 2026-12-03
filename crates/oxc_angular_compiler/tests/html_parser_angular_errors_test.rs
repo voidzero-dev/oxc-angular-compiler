@@ -163,12 +163,149 @@ const CASES: &[(&str, &[(&str, &str)])] = &[
             "}",
         )],
     ),
+    // `@` in an ICU case is text (Angular's `_isTextEnd`); a nested ICU with an error
+    // drops its case only; `@content` is lexed as a block; `a@letter` is an
+    // incomplete `@let`; a tag's namespace is read through the blocks around it.
+    ("<span i18n>{n, plural, =1 {write to me@forum.com} other {x}}</span>", &[]),
+    ("{n, plural, other {see a@iffy}}", &[]),
+    ("<p>{n, select, x {user@elsewhere.org}}</p>", &[]),
+    ("{a, select, x {a<b>b@iffy</b>}}", &[]),
+    ("{a, select, x {a@error.com}}", &[]),
+    ("{a, select, x {a@letter}}", &[]),
+    (
+        "{a, select, x {{b, select, y {</i>}}}}",
+        &[(
+            "Unexpected closing tag \"i\". It may happen when the tag has already been closed by another tag. For more info see https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags",
+            "</i>",
+        )],
+    ),
+    (
+        "<p>{a, select, x {{b, select, y {<br></br>}}}}</p>",
+        &[("Void elements do not have end tags \"br\"", "</br>")],
+    ),
+    (
+        "{a, select, x {{b select}}}",
+        &[
+            (
+                "Unexpected character \"EOF\" (Do you have an unescaped \"{\" in your template? Use \"{{ '{' }}\") to escape it.)",
+                "`",
+            ),
+            ("Invalid ICU message. Missing '}'.", "{"),
+        ],
+    ),
+    (
+        "{a, select, x {</i>} y {</b>}}",
+        &[
+            (
+                "Unexpected closing tag \"i\". It may happen when the tag has already been closed by another tag. For more info see https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags",
+                "</i>",
+            ),
+            (
+                "Unexpected closing tag \"b\". It may happen when the tag has already been closed by another tag. For more info see https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags",
+                "</b>",
+            ),
+        ],
+    ),
+    ("<div title=\"&#12", &[("Unexpected character \"EOF\"", "`")]),
+    ("<div title=&#12", &[("Unexpected character \"EOF\"", "`")]),
+    ("<div title=a&amp;b></div>", &[]),
+    (
+        "<p>@contentChild</p>",
+        &[(
+            "Incomplete block \"contentChild\". If you meant to write the @ character, you should use the \"&#64;\" HTML entity instead.",
+            "@contentChild",
+        )],
+    ),
+    ("@contents {x}", &[("Unrecognized block @contents.", "@contents {x}")]),
+    (
+        "<p>a@letter</p>",
+        &[(
+            "Incomplete @let declaration \"@let\". @let declarations must be written as `@let <name> = <value>;`",
+            "@let",
+        )],
+    ),
+    (
+        "a@let",
+        &[(
+            "Incomplete @let declaration \"@let\". @let declarations must be written as `@let <name> = <value>;`",
+            "@let",
+        )],
+    ),
+    (
+        "<svg>@if (a) {@if (b) {</a>}}</svg>",
+        &[(
+            "Unexpected closing tag \":svg:a\". It may happen when the tag has already been closed by another tag. For more info see https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags",
+            "</a>",
+        )],
+    ),
+    (
+        "<math>@for (x of y; track x) {<mi></b>}</math>",
+        &[
+            (
+                "Unexpected closing tag \":math:b\". It may happen when the tag has already been closed by another tag. For more info see https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags",
+                "</b>",
+            ),
+            (
+                "Unexpected closing block. The block may have been closed earlier. Did you forget to close the <:math:mi> element? If you meant to write the `}` character, you should use the \"&#125;\" HTML entity instead.",
+                "}",
+            ),
+        ],
+    ),
 ];
 
-#[test]
-fn html_errors_are_reported_like_angular() {
+/// An entity error in an attribute value stops the tag, as Angular's
+/// `_consumeTagOpen` does: the "Opening tag not terminated" and "Unexpected closing
+/// tag" errors are what `ngc` reports. The entity error before them is ours only
+/// (Angular swallows it); it is kept.
+const ATTRIBUTE_ENTITY_CASES: &[(&str, &[(&str, &str)])] = &[
+    (
+        "<div title=\"&foo;\"></div>",
+        &[
+            ("Unknown entity \"foo\" - use the \"&#<decimal>;\" or  \"&#x<hex>;\" syntax", "&foo;"),
+            ("Opening tag \"div\" not terminated.", "<div title=\"&foo;"),
+            (
+                "Unexpected closing tag \"div\". It may happen when the tag has already been closed by another tag. For more info see https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags",
+                "</div>",
+            ),
+        ],
+    ),
+    (
+        "<div title=&#12></div>",
+        &[
+            (
+                "Unable to parse entity \"&#12>\" - decimal character reference entities must end with \";\"",
+                "<",
+            ),
+            ("Opening tag \"div\" not terminated.", "<div title=&#12>"),
+            (
+                "Unexpected closing tag \"div\". It may happen when the tag has already been closed by another tag. For more info see https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags",
+                "</div>",
+            ),
+        ],
+    ),
+    (
+        "<svg><g title=\"&foo;\"></g></svg>",
+        &[
+            ("Unknown entity \"foo\" - use the \"&#<decimal>;\" or  \"&#x<hex>;\" syntax", "&foo;"),
+            ("Opening tag \":svg:g\" not terminated.", "<g title=\"&foo;"),
+            (
+                "Unexpected closing tag \":svg:g\". It may happen when the tag has already been closed by another tag. For more info see https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags",
+                "</g>",
+            ),
+        ],
+    ),
+    (
+        "<img src=\"&foo;\">",
+        &[
+            ("Unknown entity \"foo\" - use the \"&#<decimal>;\" or  \"&#x<hex>;\" syntax", "&foo;"),
+            ("Opening tag \"img\" not terminated.", "<img src=\"&foo;"),
+        ],
+    ),
+];
+
+fn check(cases: &[(&str, &[(&str, &str)])]) {
     let mut mismatches = Vec::new();
-    for (template, expected) in CASES {
+    for (template, expected) in cases {
         let expected: Vec<(String, String)> =
             expected.iter().map(|(m, text)| (m.to_string(), text.to_string())).collect();
         let actual = errors(template);
@@ -178,6 +315,28 @@ fn html_errors_are_reported_like_angular() {
         }
     }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[test]
+fn html_errors_are_reported_like_angular() {
+    check(CASES);
+}
+
+#[test]
+fn attribute_entity_errors_stop_the_tag_like_angular() {
+    check(ATTRIBUTE_ENTITY_CASES);
+}
+
+/// Entities in an unquoted attribute value are decoded, as Angular's
+/// `_consumeWithInterpolation` does: `ngc` emits `"title", "a&b"` and `"aAb"`.
+#[test]
+fn unquoted_attribute_values_decode_entities() {
+    let source = inline_source("<div title=a&amp;b></div><p title=a&#65;b></p>");
+    let allocator = Allocator::default();
+    let options = TransformOptions::default();
+    let js = transform_angular_file(&allocator, "/x/cut.ts", &source, Some(&options), None).code;
+    let compact: String = js.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(compact.contains("consts:[[\"title\",\"a&b\"],[\"title\",\"aAb\"]]"), "{js}");
 }
 
 fn compile(template: &str) -> String {

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use oxc_allocator::{Allocator, Box, FromIn, Vec};
 use oxc_span::Span;
 use oxc_str::Ident;
+use rustc_hash::FxHashMap;
 
 use crate::ast::html::{
     BlockType, HtmlAttribute, HtmlBlock, HtmlBlockParameter, HtmlComment, HtmlDirective,
@@ -60,6 +61,15 @@ pub struct HtmlParser<'a> {
     elements: std::vec::Vec<HtmlElement<'a>>,
     /// Stack of containers (Blocks and Elements) for parent-child tracking.
     container_stack: std::vec::Vec<ContainerIndex>,
+    /// For each `ExpansionCaseExpStart` token index checked so far, the index of its
+    /// matching `ExpansionCaseExpEnd` (see [`Self::collect_expansion_case`]).
+    case_ends: FxHashMap<usize, usize>,
+    /// For each entry of `elements`, the namespace it passes down to the tags
+    /// inside it (see [`Self::inherited_prefix`]).
+    element_ns: std::vec::Vec<Option<&'a str>>,
+    /// For each entry of `blocks`, the namespace the open elements around it pass
+    /// down (a block passes it on as it is).
+    block_ns: std::vec::Vec<Option<&'a str>>,
 }
 
 impl<'a> HtmlParser<'a> {
@@ -176,6 +186,9 @@ impl<'a> HtmlParser<'a> {
             blocks: std::vec::Vec::new(),
             elements: std::vec::Vec::new(),
             container_stack: std::vec::Vec::new(),
+            case_ends: FxHashMap::default(),
+            element_ns: std::vec::Vec::new(),
+            block_ns: std::vec::Vec::new(),
         }
     }
 
@@ -299,6 +312,7 @@ impl<'a> HtmlParser<'a> {
     /// Pushes a block onto the container stack.
     fn push_block_container(&mut self, block: HtmlBlock<'a>) -> usize {
         let idx = self.blocks.len();
+        self.block_ns.push(self.inherited_prefix(self.container_stack.len()));
         self.blocks.push(block);
         self.container_stack.push(ContainerIndex::Block(idx));
         idx
@@ -307,7 +321,26 @@ impl<'a> HtmlParser<'a> {
     /// Pushes an element onto the container stack.
     fn push_element_container(&mut self, element: HtmlElement<'a>) -> usize {
         let idx = self.elements.len();
+        // The namespace this element passes down: its own prefix or implicit one,
+        // or the one it took from its parent, unless it stops inheritance.
+        let (prefix, local_name) = if element.is_component {
+            (
+                element.component_prefix.as_ref().map(Ident::as_str),
+                element.component_tag_name.as_ref().map_or("ng-component", Ident::as_str),
+            )
+        } else {
+            split_ns_name(element.name.as_str())
+        };
+        let tag_def = get_html_tag_definition(local_name);
+        let passes_down = if tag_def.prevent_namespace_inheritance {
+            None
+        } else {
+            prefix
+                .or(tag_def.implicit_namespace_prefix)
+                .or_else(|| self.inherited_prefix(self.container_stack.len()))
+        };
         self.elements.push(element);
+        self.element_ns.push(passes_down);
         self.container_stack.push(ContainerIndex::Element(idx));
         idx
     }
@@ -324,30 +357,15 @@ impl<'a> HtmlParser<'a> {
 
     /// The namespace a tag without a prefix takes from the open elements in
     /// `container_stack[..depth]` (see [`Self::inherits_namespace`]).
-    fn inherited_prefix(&self, depth: usize) -> Option<&str> {
-        let elements =
-            self.container_stack[..depth].iter().rev().filter_map(|container| match container {
-                ContainerIndex::Element(idx) => Some(&self.elements[*idx]),
-                ContainerIndex::Block(_) => None,
-            });
-        for element in elements {
-            let (prefix, local_name) = if element.is_component {
-                (
-                    element.component_prefix.as_ref().map(|prefix| prefix.as_str()),
-                    element.component_tag_name.as_ref().map_or("ng-component", |tag| tag.as_str()),
-                )
-            } else {
-                split_ns_name(element.name.as_str())
-            };
-            let tag_def = get_html_tag_definition(local_name);
-            if tag_def.prevent_namespace_inheritance {
-                return None;
-            }
-            if let Some(prefix) = prefix.or(tag_def.implicit_namespace_prefix) {
-                return Some(prefix);
-            }
+    ///
+    /// Each container stores what it passes down when it is pushed, so this reads
+    /// the innermost one only (Angular's `_getClosestElementLikeParent` skips the
+    /// blocks, which pass the namespace on as it is).
+    fn inherited_prefix(&self, depth: usize) -> Option<&'a str> {
+        match depth.checked_sub(1).map(|top| self.container_stack[top])? {
+            ContainerIndex::Element(idx) => self.element_ns[idx],
+            ContainerIndex::Block(idx) => self.block_ns[idx],
         }
-        None
     }
 
     /// The name Angular's `_getElementFullName` gives a tag here (`:svg:svg` for
@@ -846,20 +864,29 @@ impl<'a> HtmlParser<'a> {
         let end = token.end;
         // TagClose has parts [prefix, name]
         // ComponentClose has parts [component_name, prefix, tag_name]
-        let (tag_name, local_name, message_name) =
-            if token.token_type == HtmlTokenType::ComponentClose {
-                let name = token.value().to_string();
-                (name.clone(), name.clone(), name)
-            } else {
-                // For regular tags, include the namespace prefix if present
-                // Angular uses :prefix:name format for namespaced elements
-                let prefix = token.prefix().to_string();
-                let name = token.name().to_string();
-                let full_name =
-                    if prefix.is_empty() { name.clone() } else { format!(":{prefix}:{name}") };
-                let message_name = self.angular_full_name(&prefix, &name);
-                (full_name, name, message_name)
-            };
+        let is_component = token.token_type == HtmlTokenType::ComponentClose;
+        let (tag_name, local_name) = if is_component {
+            let name = token.value().to_string();
+            (name.clone(), name)
+        } else {
+            // For regular tags, include the namespace prefix if present
+            // Angular uses :prefix:name format for namespaced elements
+            let prefix = token.prefix();
+            let name = token.name().to_string();
+            let full_name =
+                if prefix.is_empty() { name.clone() } else { format!(":{prefix}:{name}") };
+            (full_name, name)
+        };
+        // The namespace Angular's `_getElementFullName` gives a tag without a prefix
+        // here, read before the pop changes the open elements. The message itself is
+        // built only for an error.
+        let message_prefix = if is_component || tag_name.starts_with(':') {
+            None
+        } else {
+            get_html_tag_definition(&local_name)
+                .implicit_namespace_prefix
+                .or_else(|| self.inherited_prefix(self.container_stack.len()))
+        };
         let end_span = self.make_span(start, end);
 
         // Void elements don't have end tags. The open elements pass their namespace down, as to
@@ -873,9 +900,15 @@ impl<'a> HtmlParser<'a> {
             self.errors.push(err);
             return;
         }
-        let unexpected_message = format!(
-            "Unexpected closing tag \"{message_name}\". It may happen when the tag has already been closed by another tag. For more info see https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags"
-        );
+        let unexpected_message = || {
+            let name = match message_prefix {
+                Some(prefix) => format!(":{prefix}:{local_name}"),
+                None => tag_name.clone(),
+            };
+            format!(
+                "Unexpected closing tag \"{name}\". It may happen when the tag has already been closed by another tag. For more info see https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags"
+            )
+        };
 
         // Pop the matching element from the stack
         let (node, unexpected_close) = self.pop_element_container(&tag_name, Some(end_span));
@@ -884,13 +917,13 @@ impl<'a> HtmlParser<'a> {
                 // Matching open tag exists, but at least one still-open container above it
                 // had to be implicitly closed. Mirrors Angular's reference parser, which
                 // attaches the diagnostic to the closing tag itself.
-                let err = self.make_span_error(start, end, unexpected_message);
+                let err = self.make_span_error(start, end, unexpected_message());
                 self.errors.push(err);
             }
             self.add_to_parent(node);
         } else {
             // No matching element - report error for stray closing tag
-            let err = self.make_span_error(start, end, unexpected_message);
+            let err = self.make_span_error(start, end, unexpected_message());
             self.errors.push(err);
         }
     }
@@ -1062,6 +1095,22 @@ impl<'a> HtmlParser<'a> {
                                 tokens.push((
                                     InterpolatedTokenType::Interpolation,
                                     tok_parts,
+                                    tok_span,
+                                ));
+                            }
+                            HtmlTokenType::EncodedEntity => {
+                                // Encoded entity parts: [decodedValue, originalEntity]
+                                let decoded = val_tok.parts.first().cloned().unwrap_or_default();
+                                let encoded = val_tok.parts.get(1).cloned().unwrap_or_default();
+                                let tok_start = val_tok.start;
+                                let tok_end = val_tok.end;
+                                value_text.push_str(&decoded);
+                                value_end = tok_end;
+                                self.advance();
+                                let tok_span = self.make_span(tok_start, tok_end);
+                                tokens.push((
+                                    InterpolatedTokenType::EncodedEntity,
+                                    vec![decoded, encoded],
                                     tok_span,
                                 ));
                             }
@@ -1610,9 +1659,7 @@ impl<'a> HtmlParser<'a> {
         // Consume ExpansionCaseExpStart
         let (brace_start, exp_start) = match self.peek() {
             Some(tok) if tok.token_type == HtmlTokenType::ExpansionCaseExpStart => {
-                let span = (tok.start, tok.end);
-                self.advance();
-                span
+                (tok.start, tok.end)
             }
             tok => {
                 let (at, at_end) = tok.map_or((value_end, value_end), |t| (t.start, t.end));
@@ -1621,6 +1668,22 @@ impl<'a> HtmlParser<'a> {
                 return None;
             }
         };
+        // As Angular's `_collectExpansionExpTokens`, find the case's `}` first. A case
+        // without it is reported at its `{` and its tokens are dropped unparsed.
+        let case_end = match self.collect_expansion_case(self.index) {
+            Ok(end) => end,
+            Err(stop) => {
+                self.index = stop;
+                let err = self.make_span_error(
+                    brace_start,
+                    exp_start,
+                    "Invalid ICU message. Missing '}'.",
+                );
+                self.errors.push(err);
+                return None;
+            }
+        };
+        self.advance();
         let errors_before = self.errors.len();
 
         // Parse expansion content in isolation
@@ -1629,17 +1692,17 @@ impl<'a> HtmlParser<'a> {
         let saved_root_nodes = std::mem::take(&mut self.root_nodes);
         let saved_container_stack = std::mem::take(&mut self.container_stack);
         let saved_elements = std::mem::take(&mut self.elements);
+        let saved_element_ns = std::mem::take(&mut self.element_ns);
         let saved_blocks = std::mem::take(&mut self.blocks);
+        let saved_block_ns = std::mem::take(&mut self.block_ns);
 
-        // Parse content until ExpansionCaseExpEnd. Angular runs a full
-        // `_TreeBuilder` over the case body, so blocks, @let declarations and
-        // comments get real nodes — and an `IncompleteBlockOpen` produces its
-        // "Incomplete block" diagnostic instead of being skipped silently.
-        while let Some(tok) = self.peek() {
-            match tok.token_type {
-                HtmlTokenType::ExpansionCaseExpEnd | HtmlTokenType::ExpansionFormEnd => break,
-                _ => self.parse_and_add_node(),
-            }
+        // Parse content until the case's `}`. Angular runs a full `_TreeBuilder`
+        // over the case body, so blocks, @let declarations and comments get real
+        // nodes — and an `IncompleteBlockOpen` produces its "Incomplete block"
+        // diagnostic instead of being skipped silently. The tokens a nested ICU
+        // with an error leaves unread are read here as that builder reads them.
+        while self.index < case_end {
+            self.parse_and_add_node();
         }
 
         // A block left open at the case's `}` is unclosed, same as at EOF in the
@@ -1696,7 +1759,9 @@ impl<'a> HtmlParser<'a> {
         let expansion_nodes = std::mem::replace(&mut self.root_nodes, saved_root_nodes);
         self.container_stack = saved_container_stack;
         self.elements = saved_elements;
+        self.element_ns = saved_element_ns;
         self.blocks = saved_blocks;
+        self.block_ns = saved_block_ns;
 
         // Convert to allocator vec
         let mut expansion = Vec::new_in(&self.allocator);
@@ -1704,25 +1769,10 @@ impl<'a> HtmlParser<'a> {
             expansion.push(node);
         }
 
-        // Consume ExpansionCaseExpEnd. A case without its `}` is reported at its `{`,
-        // as Angular's `_collectExpansionExpTokens`; a case whose content has an
-        // error drops the expansion, as Angular's `_parseExpansionCase`.
-        let exp_end = match self.peek() {
-            Some(tok) if tok.token_type == HtmlTokenType::ExpansionCaseExpEnd => {
-                let e = tok.end;
-                self.advance();
-                e
-            }
-            _ => {
-                let err = self.make_span_error(
-                    brace_start,
-                    exp_start,
-                    "Invalid ICU message. Missing '}'.",
-                );
-                self.errors.push(err);
-                return None;
-            }
-        };
+        // Consume ExpansionCaseExpEnd. A case whose content has an error drops the
+        // expansion, as Angular's `_parseExpansionCase`.
+        self.index = case_end;
+        let exp_end = self.advance().map_or(exp_start, |tok| tok.end);
         if self.errors.len() > errors_before {
             return None;
         }
@@ -1737,6 +1787,47 @@ impl<'a> HtmlParser<'a> {
             value_span,
             expansion_span,
         })
+    }
+
+    /// Angular's `_collectExpansionExpTokens`: the index of the `ExpansionCaseExpEnd`
+    /// that closes the case opened at `start` (an `ExpansionCaseExpStart`), or the
+    /// index where the case breaks off (a `}` closing something else, or EOF).
+    ///
+    /// The ends of the cases nested inside are stored on the way, so a nested case
+    /// (which cannot break off when its parent did not) is not scanned again.
+    fn collect_expansion_case(&mut self, start: usize) -> Result<usize, usize> {
+        if let Some(&end) = self.case_ends.get(&start) {
+            return Ok(end);
+        }
+        let mut stack = vec![(HtmlTokenType::ExpansionCaseExpStart, start)];
+        let mut i = start + 1;
+        loop {
+            let Some(tok) = self.tokens.get(i) else { return Err(i.min(self.tokens.len())) };
+            match tok.token_type {
+                HtmlTokenType::ExpansionFormStart | HtmlTokenType::ExpansionCaseExpStart => {
+                    stack.push((tok.token_type, i));
+                }
+                HtmlTokenType::ExpansionCaseExpEnd => match stack.last() {
+                    Some(&(HtmlTokenType::ExpansionCaseExpStart, open)) => {
+                        stack.pop();
+                        self.case_ends.insert(open, i);
+                        if stack.is_empty() {
+                            return Ok(i);
+                        }
+                    }
+                    _ => return Err(i),
+                },
+                HtmlTokenType::ExpansionFormEnd => match stack.last() {
+                    Some(&(HtmlTokenType::ExpansionFormStart, _)) => {
+                        stack.pop();
+                    }
+                    _ => return Err(i),
+                },
+                HtmlTokenType::Eof => return Err(i),
+                _ => {}
+            }
+            i += 1;
+        }
     }
 
     /// Consumes a block open (@if, @for, etc.) and pushes it onto the container stack.

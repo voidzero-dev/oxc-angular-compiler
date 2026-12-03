@@ -23,7 +23,20 @@ const SUPPORTED_BLOCKS: &[&str] = &[
     "loading",
     "boundary",
     "error",
+    // Lexed as Angular does; the parser has no `@content` block yet, so it is an
+    // unknown block ("Unrecognized block @content.").
+    "content",
 ];
+
+/// An entity error, with the cursor position (index, line, column) Angular's
+/// cursor has after it.
+#[derive(Debug, Clone, Copy)]
+enum EntityError {
+    /// `Unknown entity` / `Unable to parse entity`, a `ParseError`.
+    At(u32, u32, u32),
+    /// The input ended inside the entity, a `CursorError`.
+    Eof(u32, u32, u32),
+}
 
 /// Token types for HTML templates.
 /// Matches Angular's `TokenType` enum from `ml_parser/tokens.ts`.
@@ -582,8 +595,11 @@ pub struct HtmlLexer<'a> {
     expansion_case_stack: Vec<HtmlTokenType>,
     /// Set when a quoted attribute value runs to the end of the input. Angular's
     /// cursor then throws out of `_consumeTagOpen` without marking the tag as
-    /// incomplete, so the start tag is left as it is.
+    /// incomplete, so the start tag is left as it is. Also set (with the tag
+    /// marked incomplete) when an entity in an attribute value has an error.
     attr_value_unterminated: bool,
+    /// The error of the last `scan_entity` call, if any.
+    entity_error: Option<EntityError>,
     /// Enable escape sequence processing (for inline template strings).
     escaped_string: bool,
     /// Enable block tokenization (default: true).
@@ -623,6 +639,7 @@ impl<'a> HtmlLexer<'a> {
             tokenize_icu: false,
             expansion_case_stack: Vec::new(),
             attr_value_unterminated: false,
+            entity_error: None,
             escaped_string: false,
             tokenize_blocks: true, // default to true like Angular
             tokenize_let: true,    // default to true like Angular
@@ -2508,6 +2525,9 @@ impl<'a> HtmlLexer<'a> {
                 && Self::is_selectorless_name_start(self.peek_at(1))
             {
                 self.scan_directive();
+                if self.attr_value_unterminated {
+                    break;
+                }
                 continue;
             }
 
@@ -2631,6 +2651,9 @@ impl<'a> HtmlLexer<'a> {
 
             // Scan value with interpolation support
             self.scan_attribute_value_text(quote);
+            if self.attr_value_unterminated {
+                return;
+            }
 
             // Closing quote
             if self.peek() == quote {
@@ -2710,25 +2733,93 @@ impl<'a> HtmlLexer<'a> {
                     self.index,
                 ));
             } else {
-                // Regular unquoted value
+                // Regular unquoted value. As Angular's `_consumeWithInterpolation`,
+                // entities are decoded here too.
+                let mut text_start = value_start;
                 while !chars::is_whitespace(self.peek())
                     && self.peek() != '>'
                     && self.peek() != '/'
                     && self.peek() != chars::EOF
                 {
-                    self.advance();
+                    if self.peek() != '&' {
+                        self.advance();
+                        continue;
+                    }
+                    let entity_start = self.index;
+                    if self.scan_entity() {
+                        if let Some(entity_token) = self.tokens.pop() {
+                            let text = &self.input[text_start as usize..entity_start as usize];
+                            self.tokens.push(HtmlToken::with_part(
+                                HtmlTokenType::AttrValueText,
+                                text,
+                                text_start,
+                                entity_start,
+                            ));
+                            self.tokens.push(entity_token);
+                            text_start = self.index;
+                            self.tokens.push(HtmlToken::with_part(
+                                HtmlTokenType::AttrValueText,
+                                "",
+                                text_start,
+                                text_start,
+                            ));
+                        }
+                    } else if self.abort_tag_on_entity_error(text_start, entity_start) {
+                        return;
+                    } else {
+                        self.advance();
+                    }
                 }
-                let value = &self.input[value_start as usize..self.index as usize];
+                let value = &self.input[text_start as usize..self.index as usize];
                 if !value.is_empty() {
                     self.tokens.push(HtmlToken::with_part(
                         HtmlTokenType::AttrValueText,
                         value,
-                        value_start,
+                        text_start,
                         self.index,
                     ));
                 }
             }
         }
+    }
+
+    /// After a `scan_entity` in an attribute value: when the entity had an error,
+    /// Angular's `_consumeTagOpen` catches it, marks the tag incomplete and goes on
+    /// after the entity. EOF is not caught there: the tag is left as it is. The
+    /// text before the entity is kept. Returns whether the tag was stopped.
+    fn abort_tag_on_entity_error(&mut self, text_start: u32, entity_start: u32) -> bool {
+        let (index, line, column, mark_incomplete) = match self.entity_error.take() {
+            None => return false,
+            Some(EntityError::At(index, line, column)) => (index, line, column, true),
+            Some(EntityError::Eof(index, line, column)) => (index, line, column, false),
+        };
+        if entity_start > text_start {
+            let text = &self.input[text_start as usize..entity_start as usize];
+            let normalized = normalize_line_endings(text);
+            self.tokens.push(HtmlToken::with_part(
+                HtmlTokenType::AttrValueText,
+                &normalized,
+                text_start,
+                entity_start,
+            ));
+        }
+        self.index = index;
+        self.line = line;
+        self.column = column;
+        if mark_incomplete {
+            for token in self.tokens.iter_mut().rev() {
+                if token.token_type == HtmlTokenType::TagOpenStart {
+                    token.token_type = HtmlTokenType::IncompleteTagOpen;
+                    break;
+                }
+                if token.token_type == HtmlTokenType::ComponentOpenStart {
+                    token.token_type = HtmlTokenType::IncompleteComponentOpen;
+                    break;
+                }
+            }
+        }
+        self.attr_value_unterminated = true;
+        true
     }
 
     /// Scans attribute value text (with interpolation and entity support).
@@ -2863,6 +2954,8 @@ impl<'a> HtmlLexer<'a> {
                             text_start,
                         ));
                     }
+                } else if self.abort_tag_on_entity_error(text_start, entity_start) {
+                    return;
                 } else {
                     // scan_entity reverted, so & is just regular text - advance past it
                     self.advance();
@@ -3235,20 +3328,16 @@ impl<'a> HtmlLexer<'a> {
                 break;
             }
 
-            // Stop at @let declaration
-            if ch == '@' && self.starts_with("@let") {
-                let next_char_index = self.index as usize + 4;
-                if next_char_index < self.input.len() {
-                    let next_char =
-                        self.input[next_char_index..].chars().next().unwrap_or(chars::EOF);
-                    if chars::is_whitespace(next_char) {
-                        break;
-                    }
-                }
-            }
-
-            // Stop at block start (supported block keywords only)
-            if self.is_block_start() {
+            // Stop at `@let` (which `scan_token` reads as a declaration or an
+            // incomplete one, `a@letter` too) or a block start. As Angular's
+            // `_isTextEnd`, only outside expansions: `me@forum.com` in an ICU case
+            // is text.
+            if ch == '@'
+                && self.tokenize_blocks
+                && !self.is_in_expansion_case()
+                && !self.is_in_expansion_form()
+                && ((self.tokenize_let && self.starts_with("@let")) || self.is_block_start())
+            {
                 break;
             }
 
@@ -3340,6 +3429,7 @@ impl<'a> HtmlLexer<'a> {
     /// Returns true if an entity was successfully parsed and a token was emitted.
     /// Returns false if no valid entity was found (caller should treat `&` as regular text).
     fn scan_entity(&mut self) -> bool {
+        self.entity_error = None;
         let start = self.index;
         let start_line = self.line;
         let start_col = self.column;
@@ -3381,6 +3471,7 @@ impl<'a> HtmlLexer<'a> {
                         "Unknown entity \"{entity_str}\" - use the \"&#<decimal>;\" or  \"&#x<hex>;\" syntax"
                     );
                     self.push_error(msg, (self.line, self.column), self.index, self.index);
+                    self.entity_error = Some(EntityError::At(self.index, self.line, self.column));
                     self.index = start;
                     self.line = start_line;
                     self.column = start_col;
@@ -3416,6 +3507,7 @@ impl<'a> HtmlLexer<'a> {
                     self.index,
                     self.index,
                 );
+                self.entity_error = Some(EntityError::Eof(self.index, self.line, self.column));
             } else {
                 self.advance();
                 let entity_str = &self.input[start as usize..self.index as usize];
@@ -3423,6 +3515,7 @@ impl<'a> HtmlLexer<'a> {
                 self.push_error(format!(
                         "Unable to parse entity \"{entity_str}\" - {entity_type} character reference entities must end with \";\""
                     ), (self.line, self.column), self.index, self.index);
+                self.entity_error = Some(EntityError::At(self.index, self.line, self.column));
             }
             // Revert and treat as text
             self.index = start;
@@ -3468,6 +3561,7 @@ impl<'a> HtmlLexer<'a> {
                 start,
                 self.index,
             );
+            self.entity_error = Some(EntityError::At(self.index, self.line, self.column));
             // Revert and treat as text
             self.index = start;
             self.line = start_line;
