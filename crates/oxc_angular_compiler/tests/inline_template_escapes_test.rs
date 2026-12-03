@@ -181,7 +181,9 @@ fn lone_surrogate_in_error_messages() {
         (
             r"'<p>x</q\uD83D>'",
             "Unexpected closing tag \"q\u{FFFD}\". It may happen when the tag has already been \
-             closed by another tag. @/w/cut.ts:4:18",
+             closed by another tag. For more info see \
+             https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags \
+             @/w/cut.ts:4:18",
         ),
     ] {
         let (_, diagnostics) = compile_with(literal, &TransformOptions::default());
