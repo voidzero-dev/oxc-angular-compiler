@@ -27,9 +27,11 @@ use oxc_angular_compiler::{
     build_decorator_metadata_array as core_build_decorator_metadata_array,
     build_prop_decorators_metadata_in as core_build_prop_decorators_metadata,
     compile_template_for_hmr, compile_template_to_js_with_options,
-    encapsulate_style_for_version as rust_encapsulate_style_for_version,
+    encapsulate_style_for_version as rust_encapsulate_style_for_version, file_line_and_column,
     generate_hmr_update_module, generate_hmr_update_module_from_js, generate_style_update_module,
+    line_and_column,
 };
+use oxc_diagnostics::OxcDiagnostic;
 use oxc_napi::OxcError;
 
 /// Angular version for version-conditional behavior.
@@ -348,6 +350,153 @@ impl From<TransformOptions> for RustTransformOptions {
     }
 }
 
+/// The text a diagnostic's offsets point into.
+#[derive(Clone, Copy)]
+enum Source<'s> {
+    /// A whole file (`.ts`, `.mjs`), which may start with a BOM.
+    File(&'s str),
+    /// A template string given on its own.
+    Template(&'s str),
+}
+
+/// [`OxcError::from_diagnostics`], with each code frame header (`,-[file:L:C]`)
+/// giving the line and column in the units `helpMessage` and `ngc` use.
+///
+/// oxc_diagnostics prints the header column in UTF-8 bytes and ends lines only
+/// at `\n`, `\r` and `\r\n`. TypeScript (so `ngc`, and our `helpMessage` through
+/// [`line_and_column`]) counts the column in UTF-16 units and also ends lines at
+/// U+2028 and U+2029. So each header line is read back into the byte offset the
+/// renderer meant and printed again with [`line_and_column`]. The message, the
+/// snippet, the carets and the label offsets (still bytes) are not changed.
+///
+/// `source` is a whole file ([`Source::File`]: a leading BOM takes no column, as
+/// TypeScript drops it) or a template string ([`Source::Template`]: it counts).
+fn js_errors(
+    filename: &str,
+    source: Source<'_>,
+    diagnostics: impl IntoIterator<Item = OxcDiagnostic>,
+) -> Vec<OxcError> {
+    let (source, whole_file) = match source {
+        Source::File(text) => (text, true),
+        Source::Template(text) => (text, false),
+    };
+    let mut errors = OxcError::from_diagnostics(filename, source, diagnostics);
+    let mut line_starts = None;
+    for error in &mut errors {
+        let Some(frame) = error.codeframe.as_deref() else { continue };
+        if !frame.contains(",-[") {
+            continue;
+        }
+        let line_starts = line_starts.get_or_insert_with(|| renderer_line_starts(source));
+        let label_starts: Vec<u32> = error.labels.iter().map(|label| label.start).collect();
+        let fixed =
+            fix_codeframe_headers(frame, filename, source, whole_file, line_starts, &label_starts);
+        error.codeframe = Some(fixed);
+    }
+    errors
+}
+
+/// The byte offset where each line of `source` starts, with lines split the
+/// way oxc_diagnostics splits them: at `\n`, a lone `\r`, or `\r\n`.
+fn renderer_line_starts(source: &str) -> Vec<usize> {
+    let bytes = source.as_bytes();
+    let mut starts = vec![0];
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' if bytes.get(i + 1) == Some(&b'\n') => i += 2,
+            b'\r' | b'\n' => i += 1,
+            _ => {
+                i += 1;
+                continue;
+            }
+        }
+        starts.push(i);
+    }
+    starts
+}
+
+/// Rewrites every header line of `frame` on its own, in one pass, so a header
+/// already fixed is never matched again. Other lines are kept as they are.
+fn fix_codeframe_headers(
+    frame: &str,
+    filename: &str,
+    source: &str,
+    whole_file: bool,
+    line_starts: &[usize],
+    label_starts: &[u32],
+) -> String {
+    let mut out = String::with_capacity(frame.len());
+    for line in frame.split_inclusive('\n') {
+        let fixed = parse_codeframe_header(line, filename).and_then(|(prefix, l, c)| {
+            let offset = renderer_offset(source, line_starts, label_starts, l, c)?;
+            let (new_line, new_column) = if whole_file {
+                file_line_and_column(source, offset)
+            } else {
+                line_and_column(source, offset)
+            };
+            Some(format!("{prefix}{new_line}:{new_column}]\n"))
+        });
+        out.push_str(fixed.as_deref().unwrap_or(line));
+    }
+    out
+}
+
+/// Reads a header line `   ,-[{filename}:{line}:{column}]\n`, returning the
+/// text up to the line number and the renderer's 1-based line and column.
+/// `line:column` is split off from the right, so a name holding `:` (such as
+/// `C:\app\cut.ts`) still works.
+fn parse_codeframe_header<'a>(line: &'a str, filename: &str) -> Option<(&'a str, usize, usize)> {
+    let body = line.strip_suffix("]\n")?;
+    let (head, column) = body.rsplit_once(':')?;
+    let (head, line_number) = head.rsplit_once(':')?;
+    let name_start = head.strip_suffix(filename)?;
+    if name_start.trim_start_matches(' ') != ",-[" {
+        return None;
+    }
+    let number = |text: &str| {
+        if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        text.parse::<usize>().ok()
+    };
+    Some((&line[..=head.len()], number(line_number)?, number(column)?))
+}
+
+/// The byte offset the renderer printed as 1-based `(line, column)`, or `None`
+/// when that position is not in `source`. It is snapped down to a char
+/// boundary, so [`line_and_column`] can never panic on it.
+fn renderer_offset(
+    source: &str,
+    line_starts: &[usize],
+    label_starts: &[u32],
+    line: usize,
+    column: usize,
+) -> Option<u32> {
+    let start = *line_starts.get(line.checked_sub(1)?)?;
+    let mut offset = start.checked_add(column.checked_sub(1)?)?;
+    let line_end = line_starts.get(line).map_or(source.len(), |next| next - 1);
+    if offset > line_end {
+        return None;
+    }
+    while !source.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    // The renderer moves a label that starts on the LF of a CRLF back to the
+    // CR. If a label starts on that LF (and none on the CR), use the LF, which
+    // `line_and_column` counts one column further on, as TypeScript does.
+    let bytes = source.as_bytes();
+    if bytes.get(offset) == Some(&b'\r') && bytes.get(offset + 1) == Some(&b'\n') {
+        let cr = u32::try_from(offset).ok()?;
+        if !label_starts.contains(&cr)
+            && cr.checked_add(1).is_some_and(|lf| label_starts.contains(&lf))
+        {
+            offset += 1;
+        }
+    }
+    u32::try_from(offset).ok()
+}
+
 /// Parse a CompilationMode string. Recognized values: `"full"`, `"partial"`
 /// (case-insensitive). Returns `None` on unrecognized input — callers fall
 /// back to the `Default` (Full).
@@ -611,7 +760,7 @@ pub fn compile_template_sync(
         Err(diagnostics) => TemplateCompileResult {
             code: String::new(),
             map: None,
-            errors: OxcError::from_diagnostics(&file_path, &template, diagnostics),
+            errors: js_errors(&file_path, Source::Template(&template), diagnostics),
         },
     }
 }
@@ -839,7 +988,7 @@ pub fn compile_for_hmr_sync(
                 // Non-fatal pipeline diagnostics (warnings, advice) — the
                 // update module was still generated. Errors come back through
                 // the `Err` arm instead.
-                errors: OxcError::from_diagnostics(&file_path, &template, output.diagnostics),
+                errors: js_errors(&file_path, Source::Template(&template), output.diagnostics),
             }
         }
         Err(diagnostics) => HmrCompileResult {
@@ -847,7 +996,7 @@ pub fn compile_for_hmr_sync(
             component_id,
             template_js: String::new(),
             template_style_urls: Vec::new(),
-            errors: OxcError::from_diagnostics(&file_path, &template, diagnostics),
+            errors: js_errors(&file_path, Source::Template(&template), diagnostics),
         },
     }
 }
@@ -1047,7 +1196,7 @@ impl Task for CompileComponentHmrUpdateTask {
             missing_template_url: update.missing_template_url,
             missing_style_urls: update.missing_style_urls,
             fingerprint: update.fingerprint,
-            errors: OxcError::from_diagnostics(&self.filename, &self.source, update.diagnostics),
+            errors: js_errors(&self.filename, Source::File(&self.source), update.diagnostics),
         })
     }
 
@@ -1585,7 +1734,7 @@ impl Task for TransformAngularFileTask {
         // errors — a warning-severity diagnostic would be promoted, and
         // `warnings` stays empty, so the vite plugin's `result.warnings` arm is
         // unreachable today)
-        let errors = OxcError::from_diagnostics(&self.filename, &self.source, result.diagnostics);
+        let errors = js_errors(&self.filename, Source::File(&self.source), result.diagnostics);
 
         Ok(TransformResult {
             code: result.code,
@@ -3317,7 +3466,7 @@ pub fn link_angular_package_sync(
     };
     let result = link_with_options(&allocator, &code, &filename, &rust_options);
 
-    let errors = OxcError::from_diagnostics(&filename, &code, result.errors);
+    let errors = js_errors(&filename, Source::File(&code), result.errors);
     LinkResult { code: result.code, map: result.map, linked: result.linked, errors }
 }
 
@@ -3427,7 +3576,7 @@ pub fn transform_for_browser_sync(
     BrowserTransformResult {
         code: result.code,
         map: result.map,
-        errors: OxcError::from_diagnostics(&filename, &code, result.errors),
+        errors: js_errors(&filename, Source::File(&code), result.errors),
     }
 }
 

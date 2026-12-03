@@ -28,6 +28,19 @@ pub fn line_and_column(text: &str, offset: u32) -> (usize, usize) {
     (line, column)
 }
 
+/// [`line_and_column`] of a byte offset in the text of a whole file, which may start
+/// with a BOM. TypeScript drops a leading U+FEFF when it reads a file, so it takes no
+/// column. An offset is still a byte offset into `text`, BOM included.
+pub fn file_line_and_column(text: &str, offset: u32) -> (usize, usize) {
+    let mut end = (offset as usize).min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    // An offset inside the BOM (only 0 is a char boundary there) is at line 1, column 1.
+    let skip = if text.starts_with('\u{FEFF}') { 3.min(end) } else { 0 };
+    line_and_column(&text[skip..], u32::try_from(end - skip).unwrap_or(u32::MAX))
+}
+
 /// Whether a property of a decorator's options object is read as metadata.
 /// Like ngtsc's `reflectObjectLiteral`, methods and accessors are not.
 pub fn is_metadata_property(prop: &oxc_ast::ast::ObjectProperty<'_>) -> bool {
@@ -163,4 +176,33 @@ pub fn declared_classes<'p, 'a>(
         }
     }
     classes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{file_line_and_column, line_and_column};
+
+    #[test]
+    fn a_leading_bom_of_a_file_takes_no_column() {
+        assert_eq!(file_line_and_column("\u{FEFF}ab", 4), (1, 2));
+        assert_eq!(file_line_and_column("\u{FEFF}a\nb", 6), (2, 2));
+        // Only one, and only at the start.
+        assert_eq!(file_line_and_column("\u{FEFF}\u{FEFF}a", 6), (1, 2));
+        assert_eq!(file_line_and_column("a\u{FEFF}b", 4), (1, 3));
+        assert_eq!(file_line_and_column("ab", 1), (1, 2));
+        // An offset in or right after the BOM, or past the end, does not panic.
+        for offset in 0..=3 {
+            assert_eq!(file_line_and_column("\u{FEFF}ab", offset), (1, 1), "{offset}");
+        }
+        assert_eq!(file_line_and_column("\u{FEFF}ab", 99), (1, 3));
+        assert_eq!(file_line_and_column("\u{FEFF}", 1), (1, 1));
+        assert_eq!(file_line_and_column("", 0), (1, 1));
+        // A CR right before the offset still counts as part of a CRLF.
+        assert_eq!(file_line_and_column("\u{FEFF}a\r\nb", 5), line_and_column("a\r\nb", 2));
+    }
+
+    #[test]
+    fn line_and_column_still_counts_a_bom() {
+        assert_eq!(line_and_column("\u{FEFF}ab", 4), (1, 3));
+    }
 }

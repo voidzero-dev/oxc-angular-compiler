@@ -165,6 +165,33 @@ fn crlf_source() {
     );
 }
 
+/// TypeScript drops a leading BOM (U+FEFF) when it reads a file, so it takes
+/// no offset and no column: ngtsc 22.3.0 gives the same numbers with or
+/// without it.
+#[test]
+fn a_leading_bom_takes_no_offset() {
+    let line_1 = "import { Component } from '@angular/core'; @Component({ selector: 'x-cut', template: '<b>x</b>' }) export class Cut { a = 1 }\n";
+    let line_2 = "import { Component } from '@angular/core';\n@Component({ selector: 'x-cut', template: '<b>x</b>' })\nexport class Cut { a = 1 }\n";
+    let escaped = "import { Component } from '@angular/core';\n@Component({ selector: 'x-cut', template: '<p>\\n<b>x</b>' })\nexport class Cut { a = 1 }\n";
+    for (source, expected) in [
+        (line_1, r#"attachSourceLocations("cut.ts",[[0,86,0,86]])"#),
+        (line_2, r#"attachSourceLocations("cut.ts",[[0,86,1,43]])"#),
+        (escaped, r#"attachSourceLocations("cut.ts",[[0,86,1,43],[1,91,1,48]])"#),
+    ] {
+        for bom in ["", "\u{FEFF}"] {
+            let code = compile("/w/cut.ts", &format!("{bom}{source}"));
+            assert_eq!(calls(&code)[0], expected, "{bom:?}{source}");
+        }
+    }
+
+    // A `templateUrl` file's BOM is not template text.
+    let source = "import { Component } from '@angular/core';\n@Component({ selector: 'x-cut', templateUrl: './cut.html' })\nexport class Cut {}\n";
+    let mut resources = ResolvedResources::default();
+    resources.templates.insert("./cut.html".to_string(), "\u{FEFF}<b>x</b>\n<i>y</i>".to_string());
+    let code = compile_with("/w/cut.ts", source, &options(), Some(&resources));
+    assert_eq!(calls(&code)[0], r#"attachSourceLocations("cut.html",[[0,0,0,0],[2,9,1,0]])"#);
+}
+
 #[test]
 fn template_url_counts_in_the_html_file() {
     // `\r` moves no column, as in Angular's lexer cursor.

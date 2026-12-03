@@ -84,6 +84,19 @@ pub fn strip_comments(input: &str) -> StripCommentsResult<'_> {
     }
 }
 
+/// Whether an interpolation's expression is only a comment (`{{ // c }}`).
+///
+/// As Angular's `parseInterpolation` checks it: there is a comment, and what is before
+/// it is blank by JavaScript's `trim` and gives the lexer no token.
+pub fn is_comment_only(expression: &str) -> bool {
+    let stripped = strip_comments(expression);
+    stripped.has_comments
+        && stripped
+            .stripped
+            .chars()
+            .all(|c| matches!(c, '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}'))
+}
+
 /// A piece of text with start and end positions.
 #[derive(Debug, Clone)]
 pub struct InterpolationPiece {
@@ -141,6 +154,26 @@ impl<'a> BindingParser<'a> {
         parser.parse_simple_binding()
     }
 
+    /// Parses an ICU's switch value as Angular's `parseInterpolationExpression`: unlike
+    /// `parse_binding`, `{{ }}` in it is not reported.
+    pub fn parse_interpolation_expression(&self, value: &'a str, span: Span) -> ParseResult<'a> {
+        Parser::with_offset(self.allocator, value, span.start).parse_interpolation_expression()
+    }
+
+    /// Parses one expression of an interpolation as `parse_binding` does, with Angular's
+    /// `offset` of the expression in the template text (the UTF-16 index just past its
+    /// `{{`), which some error locations use.
+    pub fn parse_interpolation_part(
+        &self,
+        value: &'a str,
+        span: Span,
+        interpolation_offset: usize,
+    ) -> ParseResult<'a> {
+        Parser::with_offset(self.allocator, value, span.start)
+            .with_interpolation_offset(interpolation_offset)
+            .parse_simple_binding()
+    }
+
     /// Parses an event handler expression.
     ///
     /// Used for `(event)="handler($event)"` and `on-event="handler($event)"`.
@@ -184,6 +217,19 @@ impl<'a> BindingParser<'a> {
         let parser = Parser::for_interpolation(self.allocator, value, span.start)
             .with_interpolation_spans(interpolation_spans);
         parser.parse_interpolation(start_delimiter, end_delimiter)
+    }
+
+    /// Parses an interpolation with default delimiters as Angular does with no
+    /// interpolation tokens (an ICU placeholder's text): every error is left at the
+    /// whole text, and the expressions' errors print the whole text as their input.
+    pub fn parse_interpolation_without_tokens(
+        &self,
+        value: &'a str,
+        span: Span,
+    ) -> Option<ParseResult<'a>> {
+        Parser::for_interpolation(self.allocator, value, span.start)
+            .without_tokens()
+            .parse_interpolation("{{", "}}")
     }
 
     /// Parses an interpolation with default delimiters (`{{` and `}}`).

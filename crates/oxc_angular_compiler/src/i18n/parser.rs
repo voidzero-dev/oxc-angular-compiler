@@ -601,18 +601,7 @@ impl I18nMessageFactory {
         let tag_name: &str = &full_name;
         let is_void = is_void_element(tag_name);
 
-        // Convert element attributes to an IndexMap for placeholder registry (ordered for consistent serialization)
-        let mut attrs: IndexMap<String, String> = element
-            .attrs
-            .iter()
-            .map(|attr| (attr.name.to_string(), attr.value.to_string()))
-            .collect();
-        // Include selectorless directive attrs in the signature (Angular behavior).
-        for directive in &element.directives {
-            for attr in &directive.attrs {
-                attrs.insert(attr.name.to_string(), attr.value.to_string());
-            }
-        }
+        let attrs = tag_placeholder_attrs(element);
 
         // Visit children first: Angular names nested tags before their parent.
         let parent = context.parent_element.replace(full_name.to_string());
@@ -847,6 +836,46 @@ pub fn create_i18n_message_factory(
     preserve_expression_whitespace: bool,
 ) -> I18nMessageFactory {
     I18nMessageFactory::new(retain_empty_tokens, preserve_expression_whitespace)
+}
+
+/// The attributes an element's start tag placeholder is named by.
+fn tag_placeholder_attrs(element: &HtmlElement<'_>) -> IndexMap<String, String> {
+    // Convert element attributes to an IndexMap for placeholder registry (ordered for consistent serialization)
+    let mut attrs: IndexMap<String, String> =
+        element.attrs.iter().map(|attr| (attr.name.to_string(), attr.value.to_string())).collect();
+    // Include selectorless directive attrs in the signature (Angular behavior).
+    for directive in &element.directives {
+        for attr in &directive.attrs {
+            attrs.insert(attr.name.to_string(), attr.value.to_string());
+        }
+    }
+    attrs
+}
+
+/// The signature Angular's `PlaceholderRegistry` names an element's start tag
+/// placeholder by (`_hashTag`), for the element with full name `full_name`: two start
+/// tags with the same signature share one placeholder.
+pub(crate) fn start_tag_placeholder_signature(
+    element: &HtmlElement<'_>,
+    full_name: &str,
+) -> String {
+    PlaceholderRegistry::hash_tag(
+        full_name,
+        &tag_placeholder_attrs(element),
+        is_void_element(full_name),
+    )
+}
+
+/// The signature Angular's `PlaceholderRegistry` names a block's start placeholder by
+/// (`_hashBlock`). `@switch` has no placeholder.
+pub(crate) fn start_block_placeholder_signature(block: &HtmlBlock<'_>) -> Option<String> {
+    let name = block.name.as_str();
+    if name == "switch" {
+        return None;
+    }
+    let parameters: Vec<String> =
+        block.parameters.iter().map(|p| p.expression.to_string()).collect();
+    Some(PlaceholderRegistry::hash_block(name, &parameters))
 }
 
 /// An element's full name with its namespace prefix: explicit (`:xhtml:div`), implicit for the

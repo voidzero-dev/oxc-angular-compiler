@@ -1738,6 +1738,24 @@ fn test_link_template_error_position_counts_like_babel() {
     }
 }
 
+/// A leading BOM takes no column: the Angular CLI decodes the file with `TextDecoder`,
+/// which drops it, before Babel runs the linker. For these one-line files the 22.3.0
+/// linker's error frame points at `1:201` (template) and `1:177` (host), BOM or not.
+#[test]
+fn test_link_error_position_skips_a_leading_bom() {
+    let template = "import * as i0 from \"@angular/core\"; class Bad {} Bad.ɵcmp = i0.ɵɵngDeclareComponent({ minVersion: \"14.0.0\", version: \"22.3.0\", type: Bad, isStandalone: true, selector: \"x-a\", ngImport: i0, template: '<input [(x)]=\"a?.b.c\">' });\n";
+    let host = "import * as i0 from \"@angular/core\"; class X {} X.ɵdir = i0.ɵɵngDeclareDirective({ minVersion: \"14.0.0\", version: \"22.3.0\", type: X, isStandalone: true, selector: \"[x]\", host: { properties: { \"\": \"v\" } }, ngImport: i0 });\n";
+    for (code, expected) in [(template, "lib.mjs:1:201"), (host, "lib.mjs:1:177")] {
+        for bom in ["", "\u{FEFF}"] {
+            let code = format!("{bom}{code}");
+            let allocator = Allocator::default();
+            let result = link(&allocator, &code, "lib.mjs");
+            let helps: Vec<_> = result.errors.iter().map(|e| e.help.as_deref()).collect();
+            assert_eq!(helps, [Some(expected)], "{code:?}");
+        }
+    }
+}
+
 /// The other declarations of the file still link.
 #[test]
 fn test_link_reports_a_template_error_and_links_the_rest() {

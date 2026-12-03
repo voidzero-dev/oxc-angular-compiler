@@ -77,7 +77,7 @@ impl PlaceholderRegistry {
         attrs: &IndexMap<String, String>,
         is_void: bool,
     ) -> String {
-        let signature = self.hash_tag(tag, attrs, is_void);
+        let signature = Self::hash_tag(tag, attrs, is_void);
         if let Some(name) = self.signature_to_name.get(&signature) {
             return name.clone();
         }
@@ -95,7 +95,7 @@ impl PlaceholderRegistry {
 
     /// Get or create a placeholder name for a close tag.
     pub fn get_close_tag_placeholder_name(&mut self, tag: &str) -> String {
-        let signature = self.hash_closing_tag(tag);
+        let signature = Self::hash_closing_tag(tag);
         if let Some(name) = self.signature_to_name.get(&signature) {
             return name.clone();
         }
@@ -131,7 +131,7 @@ impl PlaceholderRegistry {
         name: &str,
         parameters: &[String],
     ) -> String {
-        let signature = self.hash_block(name, parameters);
+        let signature = Self::hash_block(name, parameters);
         if let Some(existing) = self.signature_to_name.get(&signature) {
             return existing.clone();
         }
@@ -144,7 +144,7 @@ impl PlaceholderRegistry {
 
     /// Get or create a placeholder name for a close block.
     pub fn get_close_block_placeholder_name(&mut self, name: &str) -> String {
-        let signature = self.hash_closing_block(name);
+        let signature = Self::hash_closing_block(name);
         if let Some(existing) = self.signature_to_name.get(&signature) {
             return existing.clone();
         }
@@ -156,7 +156,8 @@ impl PlaceholderRegistry {
     }
 
     /// Generate a hash for a tag - does not take attribute order into account.
-    fn hash_tag(&self, tag: &str, attrs: &IndexMap<String, String>, is_void: bool) -> String {
+    /// Angular's `_hashTag`: the signature start tags are named by.
+    pub(crate) fn hash_tag(tag: &str, attrs: &IndexMap<String, String>, is_void: bool) -> String {
         let start = format!("<{}", tag);
 
         let mut attr_keys: Vec<_> = attrs.keys().collect();
@@ -171,11 +172,12 @@ impl PlaceholderRegistry {
         format!("{}{}{}", start, str_attrs, end)
     }
 
-    fn hash_closing_tag(&self, tag: &str) -> String {
-        self.hash_tag(&format!("/{}", tag), &IndexMap::default(), false)
+    fn hash_closing_tag(tag: &str) -> String {
+        Self::hash_tag(&format!("/{}", tag), &IndexMap::default(), false)
     }
 
-    fn hash_block(&self, name: &str, parameters: &[String]) -> String {
+    /// Angular's `_hashBlock`: the signature block start placeholders are named by.
+    pub(crate) fn hash_block(name: &str, parameters: &[String]) -> String {
         let params = if parameters.is_empty() {
             String::new()
         } else {
@@ -186,8 +188,8 @@ impl PlaceholderRegistry {
         format!("@{}{} {{}}", name, params)
     }
 
-    fn hash_closing_block(&self, name: &str) -> String {
-        self.hash_block(&format!("close_{}", name), &[])
+    fn hash_closing_block(name: &str) -> String {
+        Self::hash_block(&format!("close_{}", name), &[])
     }
 
     fn to_snake_case(name: &str) -> String {

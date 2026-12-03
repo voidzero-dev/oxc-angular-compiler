@@ -26,9 +26,14 @@ use crate::ast::r3::{
     R3ParseResult, R3Reference, R3SwitchBlock, R3Template, R3TemplateAttr, R3Text, R3TextAttribute,
     R3Variable, SecurityContext,
 };
-use crate::i18n::parser::I18nMessageFactory;
+use crate::i18n::parser::{
+    I18nMessageFactory, element_full_name, extract_placeholder_name,
+    start_block_placeholder_signature, start_tag_placeholder_signature,
+};
 use crate::i18n::placeholder::PlaceholderRegistry;
-use crate::parser::expression::{BindingParser, blank_interpolation_error};
+use crate::parser::expression::{
+    BindingParser, blank_interpolation_error, comment_only_interpolation_error, is_comment_only,
+};
 use crate::parser::html::{decode_entities_in_string, get_html_tag_definition, split_ns_name};
 use crate::schema::{
     element_security_context_for, is_known_element, is_trusted_types_sink_at,
@@ -210,6 +215,48 @@ fn interpolation_error_span(tokens: &[InterpolatedToken<'_>], index: usize, span
     tokens.get(2 * index + 1).map_or(span, |token| token.span)
 }
 
+/// Angular's `getIndexMapForOriginalTemplate(tokens)`: for each token end, the UTF-16
+/// index in the decoded text and in the template text (an entity counts its decoded
+/// length in one, its encoded length in the other). Built once per text or attribute.
+struct TemplateIndexMap {
+    /// `(decoded index, template index)` at each token end, decoded index ascending.
+    ends: std::vec::Vec<(usize, usize)>,
+}
+
+impl TemplateIndexMap {
+    fn new(tokens: &[InterpolatedToken<'_>]) -> Self {
+        let utf16 =
+            |part: Option<&Ident<'_>>| part.map_or(0, |p| p.as_str().encode_utf16().count());
+        let (mut input, mut template) = (0, 0);
+        let ends = tokens
+            .iter()
+            .map(|token| {
+                if token.token_type == InterpolatedTokenType::EncodedEntity {
+                    input += utf16(token.parts.first());
+                    template += utf16(token.parts.get(1));
+                } else {
+                    let len: usize = token.parts.iter().map(|p| utf16(Some(p))).sum();
+                    input += len;
+                    template += len;
+                }
+                (input, template)
+            })
+            .collect();
+        Self { ends }
+    }
+
+    /// `map.get(index) ?? index`. Angular adds 2 to it to get an interpolation's
+    /// `offset`. When several token ends share `index` (empty tokens), the last wins,
+    /// as in Angular's `Map.set`.
+    fn get(&self, index: usize) -> usize {
+        let after = self.ends.partition_point(|&(input, _)| input <= index);
+        match after.checked_sub(1).map(|i| self.ends[i]) {
+            Some((input, template)) if input == index => template,
+            _ => index,
+        }
+    }
+}
+
 /// Tags that cannot be used as selectorless component tags.
 /// These are special HTML or Angular elements that have reserved semantics.
 const UNSUPPORTED_SELECTORLESS_TAGS: &[&str] =
@@ -361,6 +408,83 @@ struct MessagePlaceholderNames {
     blocks: FxHashMap<u32, (String, String)>,
     /// Tag start and close names, keyed by the element's start offset.
     tags: FxHashMap<u32, (String, String)>,
+}
+
+/// The errors of an ICU's placeholders, kept as Angular's R3 `visitExpansion` reports
+/// them: one entry per message placeholder, in the order the message first names it
+/// (JavaScript object key order), with the last span and errors given under that name.
+#[derive(Default)]
+struct IcuPlaceholderErrors {
+    /// The placeholder's signature (`None` for a `VAR_*`, which is always new), where its
+    /// errors are reported, and the errors.
+    entries: std::vec::Vec<(Option<String>, Span, std::vec::Vec<ParseError>)>,
+    /// The custom interpolation names (`//i18n(ph="1")`, upper case) seen so far, and for
+    /// each entry whose placeholder name is an array index, the entry and the index.
+    names: FxHashSet<String>,
+    array_indexes: std::vec::Vec<(usize, u32)>,
+}
+
+impl IcuPlaceholderErrors {
+    fn set(&mut self, key: Option<String>, span: Span, errors: std::vec::Vec<ParseError>) {
+        if let Some(entry) =
+            key.as_ref().and_then(|key| self.entries.iter_mut().find(|e| e.0.as_ref() == Some(key)))
+        {
+            entry.1 = span;
+            entry.2 = errors;
+        } else {
+            self.entries.push((key, span, errors));
+        }
+    }
+
+    /// `set` for an interpolation named `name` (upper case). Angular names the first
+    /// placeholder of a name `name`, the later ones `name_1`, ...; a name such as `1`
+    /// is an array index, which JavaScript lists before the other object keys.
+    fn set_interpolation(
+        &mut self,
+        key: String,
+        name: &str,
+        span: Span,
+        errors: std::vec::Vec<ParseError>,
+    ) {
+        let is_new = !self.entries.iter().any(|e| e.0.as_ref() == Some(&key));
+        if is_new
+            && self.names.insert(name.to_string())
+            && let Some(index) = js_array_index(name)
+        {
+            self.array_indexes.push((self.entries.len(), index));
+        }
+        self.set(Some(key), span, errors);
+    }
+
+    /// The entries in JavaScript object key order: array indexes first, in numeric
+    /// order, then the other keys in the order they were added.
+    fn into_ordered(self) -> std::vec::Vec<(Span, std::vec::Vec<ParseError>)> {
+        let mut rank: std::vec::Vec<Option<u32>> = vec![None; self.entries.len()];
+        for (entry, index) in self.array_indexes {
+            rank[entry] = Some(index);
+        }
+        let mut entries: std::vec::Vec<_> = self
+            .entries
+            .into_iter()
+            .zip(rank)
+            .map(|((_, span, errors), rank)| (rank, span, errors))
+            .collect();
+        // A stable sort: `None` keys keep their order after the indexes.
+        entries.sort_by_key(|(rank, _, _)| rank.map_or((1, 0), |index| (0, index)));
+        entries.into_iter().map(|(_, span, errors)| (span, errors)).collect()
+    }
+}
+
+/// Whether a JavaScript object key is an array index (`0`, `1`, ... no leading zero,
+/// below 2^32 - 1), which object key order lists first.
+fn js_array_index(key: &str) -> Option<u32> {
+    if key.is_empty() || (key.len() > 1 && key.starts_with('0')) {
+        return None;
+    }
+    if !key.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    key.parse::<u32>().ok().filter(|&index| index != u32::MAX)
 }
 
 /// Placeholder names taken from the message of the ICU being visited.
@@ -1785,25 +1909,41 @@ impl<'a> HtmlToR3Transform<'a> {
 
         // Parse the switch value as a binding expression
         let value_str = self.allocator.alloc_str(switch_value_str);
-        let parse_result = self.binding_parser.parse_binding(value_str, switch_value_span);
+        // Angular's `parseInterpolationExpression`: `{{ }}` in it is not reported.
+        let parse_result =
+            self.binding_parser.parse_interpolation_expression(value_str, switch_value_span);
 
         // Parse placeholders from expansion cases FIRST (before adding the outer VAR).
         // This matches Angular's visitExpansion behavior where nested ICUs are visited first,
         // and their VAR_* placeholders are added before the outer ICU's VAR_*.
         // Ported from Angular's i18n_parser.ts:137-159
         let mut placeholders = Vec::new_in(&self.allocator);
+        let mut icu_errors = IcuPlaceholderErrors::default();
+        let parent = self.element_full_names.last().cloned();
         for case in &expansion.cases {
-            self.extract_placeholders_from_nodes(&case.expansion, &mut placeholders, &mut vars);
+            self.extract_placeholders_from_nodes(
+                &case.expansion,
+                &mut placeholders,
+                &mut vars,
+                &mut icu_errors,
+                parent.as_deref(),
+            );
         }
         for (name, placeholder) in tags {
             // Angular: `_visitTextWithInterpolation(value.text, ...)`, so markup such as
-            // `<span title="{{a}}">` becomes bound text with expression placeholders.
+            // `<span title="{{a}}">` becomes bound text with expression placeholders. Its
+            // errors were taken from the start tags in `extract_placeholders_from_nodes`.
             let span =
                 Span::new(placeholder.source_span.start.offset, placeholder.source_span.end.offset);
             let text = self.allocator.alloc_str(&placeholder.text);
-            let value = self.parse_interpolation(text, span, &[]).map(|value| {
-                R3IcuPlaceholder::BoundText(R3BoundText { value, source_span: span, i18n: None })
-            });
+            let value =
+                self.binding_parser.parse_interpolation_without_tokens(text, span).map(|result| {
+                    R3IcuPlaceholder::BoundText(R3BoundText {
+                        value: result.ast,
+                        source_span: span,
+                        i18n: None,
+                    })
+                });
             let value = value.unwrap_or_else(|| {
                 R3IcuPlaceholder::Text(R3Text { value: Ident::from(text), source_span: span })
             });
@@ -1823,6 +1963,16 @@ impl<'a> HtmlToR3Transform<'a> {
             expression_placeholder,
             R3BoundText { value: parse_result.ast, source_span: switch_value_span, i18n: None },
         );
+        icu_errors.set(None, switch_value_span, parse_result.errors);
+
+        // Angular parses the message's placeholders in its key order: the case content
+        // (an element's children before its start tag, a nested ICU's cases before its
+        // `VAR_*`), the ICU's `VAR_*` last. Inside ngNonBindable Angular drops the ICU.
+        if self.non_bindable_depth == 0 {
+            for (span, errors) in icu_errors.into_ordered() {
+                self.report_expression_errors(errors, span);
+            }
+        }
 
         let icu = R3Icu {
             vars,
@@ -1835,11 +1985,16 @@ impl<'a> HtmlToR3Transform<'a> {
     }
 
     /// Extracts placeholders and nested ICU vars from expansion case nodes.
+    ///
+    /// The placeholders' errors go to `icu_errors`, in the order Angular's i18n visitor
+    /// names the placeholders; `parent` is the full name of the enclosing element.
     fn extract_placeholders_from_nodes(
         &mut self,
         nodes: &[HtmlNode<'a>],
         placeholders: &mut Vec<'a, (Ident<'a>, R3IcuPlaceholder<'a>)>,
         vars: &mut Vec<'a, (Ident<'a>, R3BoundText<'a>)>,
+        icu_errors: &mut IcuPlaceholderErrors,
+        parent: Option<&str>,
     ) {
         for node in nodes {
             match node {
@@ -1850,6 +2005,7 @@ impl<'a> HtmlToR3Transform<'a> {
                         text.span,
                         placeholders,
                     );
+                    self.collect_icu_interpolation_errors(text, icu_errors);
                 }
                 HtmlNode::Expansion(nested_expansion) => {
                     // Process nested ICU: first visit children, then add the VAR.
@@ -1861,8 +2017,9 @@ impl<'a> HtmlToR3Transform<'a> {
                     let switch_value_str = nested_expansion.switch_value.as_str();
                     let switch_value_span = nested_expansion.switch_value_span;
                     let value_str = self.allocator.alloc_str(switch_value_str);
-                    let parse_result =
-                        self.binding_parser.parse_binding(value_str, switch_value_span);
+                    let parse_result = self
+                        .binding_parser
+                        .parse_interpolation_expression(value_str, switch_value_span);
 
                     // Name the nested ICU's VAR_* placeholder as the ICU's message does
                     // (Angular numbers nested ICUs before their parent).
@@ -1875,7 +2032,13 @@ impl<'a> HtmlToR3Transform<'a> {
                     // This ensures placeholders and further nested ICU vars are processed
                     // before adding this ICU's VAR_*.
                     for case in &nested_expansion.cases {
-                        self.extract_placeholders_from_nodes(&case.expansion, placeholders, vars);
+                        self.extract_placeholders_from_nodes(
+                            &case.expansion,
+                            placeholders,
+                            vars,
+                            icu_errors,
+                            parent,
+                        );
                     }
 
                     // Add the nested ICU's var AFTER processing all its children.
@@ -1894,6 +2057,7 @@ impl<'a> HtmlToR3Transform<'a> {
                             i18n: None,
                         },
                     );
+                    icu_errors.set(None, switch_value_span, parse_result.errors);
                 }
                 HtmlNode::Element(element) => {
                     // Recurse into element children to extract interpolations inside HTML
@@ -1901,10 +2065,80 @@ impl<'a> HtmlToR3Transform<'a> {
                     // Angular's i18n_parser.ts visitElement recursively visits children,
                     // so interpolations inside elements are correctly registered as
                     // placeholders. Without this recursion, these interpolations are lost.
-                    self.extract_placeholders_from_nodes(&element.children, placeholders, vars);
+                    let full_name = element_full_name(element.name.as_str(), parent).into_owned();
+                    self.extract_placeholders_from_nodes(
+                        &element.children,
+                        placeholders,
+                        vars,
+                        icu_errors,
+                        Some(&full_name),
+                    );
+                    // Then the start tag, whose raw source Angular parses as an
+                    // interpolation with no tokens.
+                    let start_tag = self
+                        .source_text
+                        .get(element.start_span.start as usize..element.start_span.end as usize)
+                        .unwrap_or("");
+                    let errors = self
+                        .binding_parser
+                        .parse_interpolation_without_tokens(start_tag, element.start_span)
+                        .map(|result| result.errors)
+                        .unwrap_or_default();
+                    icu_errors.set(
+                        Some(start_tag_placeholder_signature(element, &full_name)),
+                        element.start_span,
+                        errors,
+                    );
+                }
+                HtmlNode::Block(block) => {
+                    // Angular's i18n `visitBlock` names the start of the block
+                    // (`@default never(...);`) as a placeholder and parses its raw source
+                    // like a start tag. `@switch` has no placeholder. A block's children are
+                    // not walked here (as before): that would also name their placeholders
+                    // and nested ICU vars, which changes the output.
+                    if let Some(signature) = start_block_placeholder_signature(block) {
+                        let start = self
+                            .source_text
+                            .get(block.start_span.start as usize..block.start_span.end as usize)
+                            .unwrap_or("");
+                        let errors = self
+                            .binding_parser
+                            .parse_interpolation_without_tokens(start, block.start_span)
+                            .map(|result| result.errors)
+                            .unwrap_or_default();
+                        icu_errors.set(Some(signature), block.start_span, errors);
+                    }
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Collects the errors of the interpolations in an ICU case's text. Angular parses each
+    /// interpolation placeholder's raw text (`{{a &amp;&amp; b}}`, entities kept) with no
+    /// tokens and reports its errors at the interpolation token.
+    fn collect_icu_interpolation_errors(
+        &self,
+        text: &HtmlText<'a>,
+        icu_errors: &mut IcuPlaceholderErrors,
+    ) {
+        for token in &text.tokens {
+            if token.token_type != InterpolatedTokenType::Interpolation {
+                continue;
+            }
+            let expression = token.parts.get(1).map_or("", |part| part.as_str());
+            // Angular's `getPlaceholderName(name, expression)` signature.
+            let name = extract_placeholder_name(expression);
+            let name = name.as_deref().unwrap_or("INTERPOLATION").to_uppercase();
+            let key = format!("PH: {name}={expression}");
+            let raw: String = token.parts.iter().map(Ident::as_str).collect();
+            let raw = self.allocator.alloc_str(&raw);
+            let errors = self
+                .binding_parser
+                .parse_interpolation_without_tokens(raw, token.span)
+                .map(|result| result.errors)
+                .unwrap_or_default();
+            icu_errors.set_interpolation(key, &name, token.span, errors);
         }
     }
 
@@ -5134,8 +5368,13 @@ impl<'a> HtmlToR3Transform<'a> {
         // and strings.len() == expressions.len() + 1 after processing interpolation.
         // This ensures the final result has strings.len() == expressions.len() + 1.
         let mut current_string = String::new();
-        // Length of the decoded input before `current_string`, for error columns.
+        // UTF-16 length of the decoded input before `current_string`, for error columns.
         let mut committed_len = 0;
+        let mut index_map: Option<TemplateIndexMap> = None;
+        // Angular's `splitInterpolation` finds the blank `{{ }}`s before any expression is
+        // parsed, so their errors come first; the others are reported in order after them.
+        let mut blank_errors = std::vec::Vec::new();
+        let mut errors = std::vec::Vec::new();
 
         for token in &text.tokens {
             match token.token_type {
@@ -5156,7 +5395,7 @@ impl<'a> HtmlToR3Transform<'a> {
                         let start_marker = &token.parts[0];
                         let expr_content = &token.parts[1];
                         let end_marker = &token.parts[2];
-                        let column = committed_len + current_string.len();
+                        let column = committed_len + current_string.encode_utf16().count();
 
                         // Before adding an expression, commit the current string buffer
                         // (even if empty, we need a string before each expression)
@@ -5175,20 +5414,39 @@ impl<'a> HtmlToR3Transform<'a> {
                         // expressions. This matches Angular's behavior where entities like
                         // &times; inside string literals in interpolations are decoded.
                         let decoded_expr = decode_entities_in_string(expr_content.as_str());
-                        committed_len =
-                            column + start_marker.len() + decoded_expr.len() + end_marker.len();
-                        // Angular's `splitInterpolation` reports `{{ }}` and still parses it.
+                        committed_len = column
+                            + start_marker.encode_utf16().count()
+                            + decoded_expr.encode_utf16().count()
+                            + end_marker.encode_utf16().count();
+                        // Angular's `splitInterpolation` reports `{{ }}` and still parses it;
+                        // `parseInterpolation` reports an expression that is only a comment.
+                        // Both are reported at the whole value.
                         if decoded_expr.trim().is_empty() {
-                            self.report_error(
-                                &blank_interpolation_error(column, input),
-                                token.span,
-                            );
+                            blank_errors.push(ParseError::new(
+                                crate::util::ParseSourceSpan::default(),
+                                blank_interpolation_error(column, input),
+                            ));
+                        }
+                        if is_comment_only(&decoded_expr) {
+                            errors.push((
+                                vec![ParseError::new(
+                                    crate::util::ParseSourceSpan::default(),
+                                    comment_only_interpolation_error(column, input),
+                                )],
+                                text.span,
+                            ));
                         }
                         let expr_str = self.allocator.alloc_str(&decoded_expr);
-                        let parse_result = self.binding_parser.parse_binding(expr_str, expr_span);
+                        let offset = index_map
+                            .get_or_insert_with(|| TemplateIndexMap::new(&text.tokens))
+                            .get(column)
+                            + start_marker.as_str().encode_utf16().count();
+                        let parse_result = self
+                            .binding_parser
+                            .parse_interpolation_part(expr_str, expr_span, offset);
                         let at =
                             interpolation_error_span(&text.tokens, expressions.len(), text.span);
-                        self.report_expression_errors(parse_result.errors, at);
+                        errors.push((parse_result.errors, at));
                         expressions.push(parse_result.ast);
                     }
                 }
@@ -5200,6 +5458,11 @@ impl<'a> HtmlToR3Transform<'a> {
                     }
                 }
             }
+        }
+
+        self.report_expression_errors(blank_errors, text.span);
+        for (errors, at) in errors {
+            self.report_expression_errors(errors, at);
         }
 
         if expressions.is_empty() {
@@ -5237,8 +5500,13 @@ impl<'a> HtmlToR3Transform<'a> {
         // and strings.len() == expressions.len() + 1 after processing interpolation.
         // This ensures the final result has strings.len() == expressions.len() + 1.
         let mut current_string = String::new();
-        // Length of the decoded input before `current_string`, for error columns.
+        // UTF-16 length of the decoded input before `current_string`, for error columns.
         let mut committed_len = 0;
+        let mut index_map: Option<TemplateIndexMap> = None;
+        // Angular's `splitInterpolation` finds the blank `{{ }}`s before any expression is
+        // parsed, so their errors come first; the others are reported in order after them.
+        let mut blank_errors = std::vec::Vec::new();
+        let mut errors = std::vec::Vec::new();
 
         for token in tokens {
             match token.token_type {
@@ -5259,7 +5527,7 @@ impl<'a> HtmlToR3Transform<'a> {
                         let start_marker = &token.parts[0];
                         let expr_content = &token.parts[1];
                         let end_marker = &token.parts[2];
-                        let column = committed_len + current_string.len();
+                        let column = committed_len + current_string.encode_utf16().count();
 
                         // Before adding an expression, commit the current string buffer
                         // (even if empty, we need a string before each expression)
@@ -5275,19 +5543,38 @@ impl<'a> HtmlToR3Transform<'a> {
                         // expressions. This matches Angular's behavior where entities like
                         // &times; inside string literals in interpolations are decoded.
                         let decoded_expr = decode_entities_in_string(expr_content.as_str());
-                        committed_len =
-                            column + start_marker.len() + decoded_expr.len() + end_marker.len();
-                        // Angular's `splitInterpolation` reports `{{ }}` and still parses it.
+                        committed_len = column
+                            + start_marker.encode_utf16().count()
+                            + decoded_expr.encode_utf16().count()
+                            + end_marker.encode_utf16().count();
+                        // Angular's `splitInterpolation` reports `{{ }}` and still parses it;
+                        // `parseInterpolation` reports an expression that is only a comment.
+                        // Both are reported at the whole value.
                         if decoded_expr.trim().is_empty() {
-                            self.report_error(
-                                &blank_interpolation_error(column, input),
-                                token.span,
-                            );
+                            blank_errors.push(ParseError::new(
+                                crate::util::ParseSourceSpan::default(),
+                                blank_interpolation_error(column, input),
+                            ));
+                        }
+                        if is_comment_only(&decoded_expr) {
+                            errors.push((
+                                vec![ParseError::new(
+                                    crate::util::ParseSourceSpan::default(),
+                                    comment_only_interpolation_error(column, input),
+                                )],
+                                value_span,
+                            ));
                         }
                         let expr_str = self.allocator.alloc_str(&decoded_expr);
-                        let parse_result = self.binding_parser.parse_binding(expr_str, expr_span);
+                        let offset = index_map
+                            .get_or_insert_with(|| TemplateIndexMap::new(tokens))
+                            .get(column)
+                            + start_marker.as_str().encode_utf16().count();
+                        let parse_result = self
+                            .binding_parser
+                            .parse_interpolation_part(expr_str, expr_span, offset);
                         let at = interpolation_error_span(tokens, expressions.len(), value_span);
-                        self.report_expression_errors(parse_result.errors, at);
+                        errors.push((parse_result.errors, at));
                         expressions.push(parse_result.ast);
                     }
                 }
@@ -5299,6 +5586,11 @@ impl<'a> HtmlToR3Transform<'a> {
                     }
                 }
             }
+        }
+
+        self.report_expression_errors(blank_errors, value_span);
+        for (errors, at) in errors {
+            self.report_expression_errors(errors, at);
         }
 
         if expressions.is_empty() {

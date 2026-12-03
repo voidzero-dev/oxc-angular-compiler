@@ -1350,6 +1350,53 @@ mod parse_template_bindings {
         assert_eq!(result, vec![("a", Some("1"), false), ("aB", Some("2"), false)]);
     }
 
+    /// Bindings Angular 22.3.0's `parseTemplateBindings` gives (checked with
+    /// `parseTemplate`'s `templateAttrs` and `variables`), with no error: a leading `:`
+    /// before the first value, a string key after `;`, and an `as` key after `;`.
+    #[test]
+    fn should_parse_bindings_like_angular_after_colon_and_separator() {
+        for (attr, expected) in [
+            (r#"*ngIf=": a""#, vec![("ngIf", Some("a"), false)]),
+            (r#"*ngIf=":""#, vec![("ngIf", None, false)]),
+            (
+                r#"*myDir="a; 'b' c""#,
+                vec![("myDir", Some("a"), false), ("myDirB", Some("c"), false)],
+            ),
+            (
+                r#"*ngFor="let x of xs; as""#,
+                vec![
+                    ("ngFor", None, false),
+                    ("x", None, true),
+                    ("ngForOf", Some("xs"), false),
+                    ("ngForAs", None, false),
+                ],
+            ),
+            (
+                r#"*ngIf="a; b: c; as""#,
+                vec![
+                    ("ngIf", Some("a"), false),
+                    ("ngIfB", Some("c"), false),
+                    ("ngIfAs", None, false),
+                ],
+            ),
+        ] {
+            let attr = attr.trim_start_matches('*');
+            let (key, value) = attr.split_once('=').unwrap();
+            let value = value.trim_matches('"');
+            let allocator = Allocator::default();
+            let template_key = TemplateBindingIdentifier {
+                source: oxc_str::Ident::from(key),
+                span: oxc_angular_compiler::ast::expression::AbsoluteSourceSpan::new(
+                    0,
+                    key.len() as u32,
+                ),
+            };
+            let result = Parser::new(&allocator, value).parse_template_bindings(template_key);
+            assert!(result.errors.is_empty(), "{attr}: {:?}", result.errors);
+            assert_eq!(humanize(&result.bindings), expected, "{attr}");
+        }
+    }
+
     #[test]
     fn should_support_common_usage_of_ngfor_simple() {
         // Simple ngFor case
@@ -2682,5 +2729,245 @@ mod offsets {
         } else {
             panic!("Expected Interpolation, got {:?}", result.ast);
         }
+    }
+}
+
+// ============================================================================
+// Error text, count and order, as Angular 22.3.0's `Parser` gives them
+// ============================================================================
+
+/// Each message is checked against `new Parser(new Lexer()).parseBinding/parseAction`
+/// from `@angular/compiler` 22.3.0 (without its `Parser Error: ` prefix and
+/// ` in <location>` suffix).
+mod angular_error_text {
+    use super::*;
+
+    #[track_caller]
+    fn binding(text: &str, expected: &[&str]) {
+        assert_eq!(parse_binding_errors(text), expected, "binding {text:?}");
+    }
+
+    #[track_caller]
+    fn action(text: &str, expected: &[&str]) {
+        assert_eq!(parse_action_errors(text), expected, "action {text:?}");
+    }
+
+    #[test]
+    fn columns_count_utf16_units() {
+        // `é` is 2 bytes and 1 UTF-16 unit; `😀` is 4 bytes and 2 units.
+        binding(
+            "{'é' 1}",
+            &[
+                "Missing expected : at column 6 in [{'é' 1}]",
+                "Unexpected token } at column 7 in [{'é' 1}]",
+            ],
+        );
+        binding(
+            "'😀' . ",
+            &[
+                "Unexpected end of input, expected identifier or keyword at the end of the expression ['😀' . ]",
+                "Expected identifier for property access at the end of the expression ['😀' . ]",
+            ],
+        );
+    }
+
+    #[test]
+    fn conditional_text_with_non_ascii_does_not_split_a_char() {
+        binding(
+            "'é' ? b",
+            &[
+                "Conditional expression 'é' ? b requires all 3 expressions at the end of the expression ['é' ? b]",
+            ],
+        );
+        binding(
+            "a ? 'é'",
+            &[
+                "Conditional expression a ? 'é' requires all 3 expressions at the end of the expression [a ? 'é']",
+            ],
+        );
+    }
+
+    #[test]
+    fn missing_close_paren_leaves_it_for_the_chain() {
+        binding(
+            "a(1 2)",
+            &[
+                "Missing expected ) at column 5 in [a(1 2)]",
+                "Unexpected token ')' at column 6 in [a(1 2)]",
+            ],
+        );
+    }
+
+    #[test]
+    fn binding_chain_is_reported_once_at_the_token_after_the_semicolon() {
+        binding(
+            "a; b; c",
+            &["Binding expression cannot contain chained expression at column 4 in [a; b; c]"],
+        );
+    }
+
+    #[test]
+    fn number_tokens_use_the_javascript_value() {
+        binding(
+            "value | 1.50",
+            &["Unexpected token 1.5, expected identifier or keyword at column 9 in [value | 1.50]"],
+        );
+    }
+
+    #[test]
+    fn action_errors() {
+        action(
+            "a | p",
+            &[
+                "Cannot have a pipe in an action expression at column 5 in [a | p]",
+                "Unexpected end of input, expected identifier or keyword at the end of the expression [a | p]",
+            ],
+        );
+        action(
+            "#a; b",
+            &[
+                "Private identifiers are not supported. Unexpected private identifier: #a at column 1 in [#a; b]",
+            ],
+        );
+        action(
+            "a?.[0] = 1",
+            &["The '?.' operator cannot be used in the assignment at column 10 in [a?.[0] = 1]"],
+        );
+        action(
+            "(a b) => 1",
+            &[
+                "Missing expected , at column 4 in [(a b) => 1]",
+                "Unexpected token ) at column 5 in [(a b) => 1]",
+                "Missing expected operator => at column 5 in [(a b) => 1]",
+                "Unexpected end of expression: (a b) => 1 at the end of the expression [(a b) => 1]",
+            ],
+        );
+    }
+}
+
+// ============================================================================
+// Interpolation checks: a comment-only expression, blank order, no-token mode
+// ============================================================================
+
+mod interpolation_comment_and_no_tokens {
+    use oxc_allocator::Allocator;
+    use oxc_angular_compiler::ast::expression::AngularExpression;
+    use oxc_angular_compiler::parser::expression::{BindingParser, Parser, is_comment_only};
+    use oxc_span::Span;
+
+    fn errors_and_count(text: &str) -> (Vec<String>, usize) {
+        let allocator = Allocator::default();
+        let result = Parser::for_interpolation(&allocator, text, 0)
+            .parse_interpolation("{{", "}}")
+            .expect("an interpolation");
+        let count = match &result.ast {
+            AngularExpression::Interpolation(interpolation) => interpolation.expressions.len(),
+            _ => 0,
+        };
+        (result.errors.into_iter().map(|e| e.msg).collect(), count)
+    }
+
+    /// Angular: `Interpolation expression cannot only contain a comment`, then the
+    /// next expression's error. The comment-only expression stays (empty) in the AST so
+    /// that later expressions keep their `{{ }}` spans.
+    #[test]
+    fn a_comment_only_expression_is_reported_and_kept() {
+        let (errors, count) = errors_and_count("{{ // c }}{{a +}}");
+        assert_eq!(
+            errors,
+            [
+                "Interpolation expression cannot only contain a comment at column 0 in [{{ // c }}{{a +}}]",
+                "Unexpected end of expression: a + at the end of the expression [a +]",
+            ]
+        );
+        assert_eq!(count, 2);
+    }
+
+    /// Columns count UTF-16 units, as in JavaScript.
+    #[test]
+    fn columns_count_utf16_units() {
+        let (errors, _) = errors_and_count("é {{ // c }}");
+        assert_eq!(
+            errors,
+            [
+                "Interpolation expression cannot only contain a comment at column 2 in [é {{ // c }}]"
+            ]
+        );
+        let (errors, _) = errors_and_count("😀 {{ }}");
+        assert_eq!(
+            errors,
+            ["Blank expressions are not allowed in interpolated strings at column 3 in [😀 {{ }}]"]
+        );
+    }
+
+    /// Angular's `splitInterpolation` finds every blank `{{ }}` before an expression is
+    /// parsed.
+    #[test]
+    fn blank_errors_come_first() {
+        let (errors, _) = errors_and_count("{{a +}}{{ }}");
+        assert_eq!(
+            errors,
+            [
+                "Blank expressions are not allowed in interpolated strings at column 7 in [{{a +}}{{ }}]",
+                "Unexpected end of expression: a + at the end of the expression [a +]",
+            ]
+        );
+        let (errors, _) = errors_and_count("{{ // c }}{{ }}");
+        assert_eq!(
+            errors,
+            [
+                "Blank expressions are not allowed in interpolated strings at column 10 in [{{ // c }}{{ }}]",
+                "Interpolation expression cannot only contain a comment at column 0 in [{{ // c }}{{ }}]",
+            ]
+        );
+    }
+
+    /// A trailing comment after an expression, or a `/* */`, is not comment-only.
+    #[test]
+    fn only_a_lone_line_comment_counts() {
+        assert!(is_comment_only(" // c "));
+        assert!(is_comment_only(" \u{a0}\u{b}// c"));
+        assert!(!is_comment_only(" a // c "));
+        assert!(!is_comment_only(" /* c */ "));
+        assert!(!is_comment_only("   "));
+        // JavaScript's `trim` keeps U+0001; the lexer does not skip U+2003.
+        assert!(!is_comment_only(" \u{1}// c"));
+        assert!(!is_comment_only(" \u{2003}// c"));
+    }
+
+    /// With no interpolation tokens (an ICU placeholder), Angular's messages print the
+    /// whole text; the column is still counted in the expression.
+    #[test]
+    fn without_tokens_messages_print_the_whole_text() {
+        let allocator = Allocator::default();
+        let parser = BindingParser::new(&allocator);
+        let errors = |text: &'static str| -> Vec<String> {
+            parser
+                .parse_interpolation_without_tokens(text, Span::new(0, 0))
+                .expect("an interpolation")
+                .errors
+                .into_iter()
+                .map(|e| e.msg)
+                .collect()
+        };
+        assert_eq!(
+            errors("<b title=\"x {{a b}}\">"),
+            ["Unexpected token 'b' at column 3 in [<b title=\"x {{a b}}\">]"]
+        );
+        assert_eq!(
+            errors("{{ a + }}"),
+            ["Unexpected end of expression: {{ a + }} at the end of the expression [{{ a + }}]"]
+        );
+        assert_eq!(
+            errors("{{a; b}}"),
+            ["Binding expression cannot contain chained expression at column 4 in [{{a; b}}]"]
+        );
+        // The comment check prints the whole text in both modes.
+        assert_eq!(
+            errors("<b title=\"{{ // c }}\">"),
+            [
+                "Interpolation expression cannot only contain a comment at column 10 in [<b title=\"{{ // c }}\">]"
+            ]
+        );
     }
 }

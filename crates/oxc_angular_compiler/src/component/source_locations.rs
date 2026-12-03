@@ -181,22 +181,28 @@ pub(super) fn template_source<'a>(
         return Some((path, whole(template)));
     };
     let raw = source.get(span.start as usize..span.end as usize)?;
+    // TypeScript drops a leading BOM when it reads the file, so ngtsc counts
+    // offsets and columns without it.
+    let bom: u32 = if source.starts_with('\u{FEFF}') { 3 } else { 0 };
+    let text = &source[bom as usize..];
+    let start = span.start.saturating_sub(bom);
     let raw_offsets = if raw == template {
         None
     } else {
-        let is_template_literal = source.as_bytes().get(span.start as usize - 1) == Some(&b'`');
-        let (cooked, offsets) = cook_literal(raw, span.start, is_template_literal)?;
+        let is_template_literal =
+            source.as_bytes().get((span.start as usize).wrapping_sub(1)) == Some(&b'`');
+        let (cooked, offsets) = cook_literal(raw, start, is_template_literal)?;
         if cooked != template {
             return None;
         }
         Some(&*allocator.alloc_slice_copy(&offsets))
     };
-    let (start_line, start_column) = typescript_line_and_character(source, span.start as usize);
+    let (start_line, start_column) = typescript_line_and_character(text, start as usize);
     Some((
         path,
         TemplateSource {
-            text: allocator.alloc_str(source),
-            start: span.start,
+            text: allocator.alloc_str(text),
+            start,
             start_line,
             start_column,
             raw_offsets,
@@ -232,7 +238,11 @@ fn typescript_line_and_character(source: &str, offset: usize) -> (u32, u32) {
 ///
 /// `None` for escapes oxc does not map (legacy octal, `\u` surrogates); the
 /// caller then emits no source locations.
-fn cook_literal(raw: &str, base: u32, is_template_literal: bool) -> Option<(String, Vec<u32>)> {
+pub(super) fn cook_literal(
+    raw: &str,
+    base: u32,
+    is_template_literal: bool,
+) -> Option<(String, Vec<u32>)> {
     let mut cooked = String::with_capacity(raw.len());
     let mut offsets = Vec::with_capacity(raw.len());
     let mut push = |c: char, at: usize| {
