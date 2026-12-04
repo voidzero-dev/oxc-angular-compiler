@@ -4405,3 +4405,268 @@ mod raw_text_close {
         );
     }
 }
+
+// ============================================================================
+// Name Ends (Angular's `isNameEnd`)
+// ============================================================================
+
+mod name_ends {
+    use super::*;
+
+    #[test]
+    fn open_tag_names_end_at_a_quote_or_an_equals_sign() {
+        // As Angular's `_consumeTagOpenStart` (`isNameEnd`): `=` ends the name, and the attribute after it has an empty
+        // name; a quote ends it too, and makes the tag incomplete. Expected values are from Angular 22.3.0.
+        use HtmlTokenType::*;
+        assert_eq!(
+            lex(r"<a=b>", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "a"], 0, 2),
+                    token(AttrName, &["", ""], 2, 2),
+                    token(AttrValueText, &["b"], 3, 4),
+                    token(TagOpenEnd, &[], 4, 5),
+                    eof(5)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex(r#"<a"b>c</a>"#, false),
+            (
+                vec![
+                    token(IncompleteTagOpen, &["", "a"], 0, 2),
+                    text("\"b>c", 2, 6),
+                    token(TagClose, &["", "a"], 6, 10),
+                    eof(10)
+                ],
+                vec![]
+            )
+        );
+    }
+
+    #[test]
+    fn an_attribute_name_may_be_empty_before_an_equals_sign() {
+        // As Angular's `_consumeAttributeName`: an `=` where a name starts gives an attribute with an empty name, as in
+        // `href=x?a=b`, whose unquoted value ends at the second `=`. Expected values are from Angular 22.3.0.
+        use HtmlTokenType::*;
+        assert_eq!(
+            lex(r"<a href=x?a=b>l</a>", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "a"], 0, 2),
+                    token(AttrName, &["", "href"], 3, 7),
+                    token(AttrValueText, &["x?a"], 8, 11),
+                    token(AttrName, &["", ""], 11, 11),
+                    token(AttrValueText, &["b"], 12, 13),
+                    token(TagOpenEnd, &[], 13, 14),
+                    text("l", 14, 15),
+                    token(TagClose, &["", "a"], 15, 19),
+                    eof(19)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex(r"<div a=b=c>", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "div"], 0, 4),
+                    token(AttrName, &["", "a"], 5, 6),
+                    token(AttrValueText, &["b"], 7, 8),
+                    token(AttrName, &["", ""], 8, 8),
+                    token(AttrValueText, &["c"], 9, 10),
+                    token(TagOpenEnd, &[], 10, 11),
+                    eof(11)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex(r"<div [x]=y=z>", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "div"], 0, 4),
+                    token(AttrName, &["", "[x]"], 5, 8),
+                    token(AttrValueText, &["y"], 9, 10),
+                    token(AttrName, &["", ""], 10, 10),
+                    token(AttrValueText, &["z"], 11, 12),
+                    token(TagOpenEnd, &[], 12, 13),
+                    eof(13)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex(r#"<div a"b=c>"#, false),
+            (
+                vec![
+                    token(IncompleteTagOpen, &["", "div"], 0, 4),
+                    token(AttrName, &["", "a"], 5, 6),
+                    text("\"b=c>", 6, 11),
+                    eof(11)
+                ],
+                vec![]
+            )
+        );
+    }
+
+    #[test]
+    fn unquoted_values_end_where_angular_ends_them() {
+        // As Angular's `_consumeAttributeValue` (`isNameEnd`): a quote, `<` or `=` ends an unquoted value too; an
+        // interpolation may be anywhere in it, and stops at a name end too. Expected values are from Angular 22.3.0.
+        use HtmlTokenType::*;
+        assert_eq!(
+            lex(r#"<div class=a"b>"#, false),
+            (
+                vec![
+                    token(IncompleteTagOpen, &["", "div"], 0, 4),
+                    token(AttrName, &["", "class"], 5, 10),
+                    token(AttrValueText, &["a"], 11, 12),
+                    text("\"b>", 12, 15),
+                    eof(15)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex(r"<div a=b<c>", false),
+            (
+                vec![
+                    token(IncompleteTagOpen, &["", "div"], 0, 4),
+                    token(AttrName, &["", "a"], 5, 6),
+                    token(AttrValueText, &["b"], 7, 8),
+                    token(TagOpenStart, &["", "c"], 8, 10),
+                    token(TagOpenEnd, &[], 10, 11),
+                    eof(11)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex(r"<div a=x{{b}}c>", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "div"], 0, 4),
+                    token(AttrName, &["", "a"], 5, 6),
+                    token(AttrValueText, &["x"], 7, 8),
+                    token(AttrValueInterpolation, &["{{", "b", "}}"], 8, 13),
+                    token(AttrValueText, &["c"], 13, 14),
+                    token(TagOpenEnd, &[], 14, 15),
+                    eof(15)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex(r"<div a={{b c}}>", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "div"], 0, 4),
+                    token(AttrName, &["", "a"], 5, 6),
+                    token(AttrValueText, &[""], 7, 7),
+                    token(AttrValueInterpolation, &["{{", "b"], 7, 10),
+                    token(AttrValueText, &[""], 10, 10),
+                    token(AttrName, &["", "c}}"], 11, 14),
+                    token(TagOpenEnd, &[], 14, 15),
+                    eof(15)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex(r"<div a={{`}}`}}>", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "div"], 0, 4),
+                    token(AttrName, &["", "a"], 5, 6),
+                    token(AttrValueText, &[""], 7, 7),
+                    token(AttrValueInterpolation, &["{{", "`}}`", "}}"], 7, 15),
+                    token(AttrValueText, &[""], 15, 15),
+                    token(TagOpenEnd, &[], 15, 16),
+                    eof(16)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex(r"<div a={{b\ c}}d>", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "div"], 0, 4),
+                    token(AttrName, &["", "a"], 5, 6),
+                    token(AttrValueText, &[""], 7, 7),
+                    token(AttrValueInterpolation, &["{{", "b\\ c", "}}"], 7, 15),
+                    token(AttrValueText, &["d"], 15, 16),
+                    token(TagOpenEnd, &[], 16, 17),
+                    eof(17)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex(r"<div a=&amp;x=y>", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "div"], 0, 4),
+                    token(AttrName, &["", "a"], 5, 6),
+                    token(AttrValueText, &[""], 7, 7),
+                    token(EncodedEntity, &["&", "&amp;"], 7, 12),
+                    token(AttrValueText, &["x"], 12, 13),
+                    token(AttrName, &["", ""], 13, 13),
+                    token(AttrValueText, &["y"], 14, 15),
+                    token(TagOpenEnd, &[], 15, 16),
+                    eof(16)
+                ],
+                vec![]
+            )
+        );
+    }
+
+    #[test]
+    fn an_empty_unquoted_value_has_its_text_token() {
+        // Angular's `_consumeWithInterpolation` ends its text token even when it is empty. Expected values are from
+        // Angular 22.3.0.
+        use HtmlTokenType::*;
+        assert_eq!(
+            lex(r"<div a= =b>", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "div"], 0, 4),
+                    token(AttrName, &["", "a"], 5, 6),
+                    token(AttrValueText, &[""], 8, 8),
+                    token(AttrName, &["", ""], 8, 8),
+                    token(AttrValueText, &["b"], 9, 10),
+                    token(TagOpenEnd, &[], 10, 11),
+                    eof(11)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex(r"<div a=>", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "div"], 0, 4),
+                    token(AttrName, &["", "a"], 5, 6),
+                    token(AttrValueText, &[""], 7, 7),
+                    token(TagOpenEnd, &[], 7, 8),
+                    eof(8)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex(r"<div a=", false),
+            (
+                vec![
+                    token(IncompleteTagOpen, &["", "div"], 0, 4),
+                    token(AttrName, &["", "a"], 5, 6),
+                    token(AttrValueText, &[""], 7, 7),
+                    eof(7)
+                ],
+                vec![]
+            )
+        );
+    }
+}

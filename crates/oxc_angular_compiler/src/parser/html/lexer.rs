@@ -2543,18 +2543,13 @@ impl<'a> HtmlLexer<'a> {
         chars::is_whitespace(ch) || matches!(ch, '>' | '<' | '/' | '\'' | '"' | '=' | chars::EOF)
     }
 
-    /// Scans the name (with optional namespace prefix) of an open tag. Unlike Angular's `isNameEnd`, a quote or `=`
-    /// does not end it.
+    /// Scans the name (with optional namespace prefix) of an open tag. As Angular's `_consumeTagOpenStart`, it ends
+    /// where `isNameEnd` does: a quote or `=` ends it too.
     fn scan_tag_name(&mut self) -> (String, String) {
         self.skip_whitespace();
 
         let name_start = self.index;
-        while !chars::is_whitespace(self.peek())
-            && self.peek() != '>'
-            && self.peek() != '/'
-            && self.peek() != '<'
-            && self.peek() != chars::EOF
-        {
+        while !Self::is_name_end(self.peek()) {
             self.advance();
         }
 
@@ -2795,7 +2790,9 @@ impl<'a> HtmlLexer<'a> {
             }
 
             let attr_full_name = &self.input[attr_start as usize..self.index as usize];
-            if attr_full_name.is_empty() {
+            // Angular's `_consumeAttributeName` lets a name be empty: before an `=` (the only name end left here), the
+            // attribute has an empty name, as in `<a=b>` or `<div a=b=c>`.
+            if attr_full_name.is_empty() && self.peek() != '=' {
                 break;
             }
 
@@ -2876,118 +2873,104 @@ impl<'a> HtmlLexer<'a> {
                 self.attr_value_unterminated = true;
             }
         } else {
-            // Unquoted value - may contain interpolation
-            let value_start = self.index;
-
-            // Check if it starts with interpolation
-            if self.starts_with(self.interpolation_start) {
-                // Emit empty text before interpolation
-                self.tokens.push(HtmlToken::with_part(
-                    HtmlTokenType::AttrValueText,
-                    "",
-                    value_start,
-                    value_start,
-                ));
-
-                // Parse interpolation
-                let interp_start = self.index;
-                for _ in 0..self.interpolation_start.len() {
-                    self.advance();
-                }
-
-                let expr_start = self.index;
-                while !self.starts_with(self.interpolation_end)
-                    && !chars::is_whitespace(self.peek())
-                    && self.peek() != '>'
-                    && self.peek() != '/'
-                    && self.peek() != chars::EOF
-                {
-                    self.advance();
-                }
-                let expr = &self.input[expr_start as usize..self.index as usize];
-
-                let has_end = self.starts_with(self.interpolation_end);
-                if has_end {
-                    for _ in 0..self.interpolation_end.len() {
-                        self.advance();
-                    }
-                }
-
-                let parts = if has_end {
-                    vec![
-                        self.interpolation_start.to_string(),
-                        expr.to_string(),
-                        self.interpolation_end.to_string(),
-                    ]
-                } else {
-                    vec![self.interpolation_start.to_string(), expr.to_string()]
-                };
-
-                self.tokens.push(HtmlToken::new(
-                    HtmlTokenType::AttrValueInterpolation,
-                    parts,
-                    interp_start,
-                    self.index,
-                ));
-
-                // Emit empty text after interpolation
-                self.tokens.push(HtmlToken::with_part(
-                    HtmlTokenType::AttrValueText,
-                    "",
-                    self.index,
-                    self.index,
-                ));
-            } else {
-                // Regular unquoted value. As Angular's `_consumeWithInterpolation`,
-                // entities are decoded here too.
-                let mut text_start = value_start;
-                while !chars::is_whitespace(self.peek())
-                    && self.peek() != '>'
-                    && self.peek() != '/'
-                    && self.peek() != chars::EOF
-                {
-                    if self.peek() != '&' {
-                        self.advance();
-                        continue;
-                    }
-                    let entity_start = self.index;
-                    if self.scan_entity() {
-                        if let Some(entity_token) = self.tokens.pop() {
-                            let text = &self.input[text_start as usize..entity_start as usize];
-                            self.tokens.push(HtmlToken::with_part(
-                                HtmlTokenType::AttrValueText,
-                                text,
-                                text_start,
-                                entity_start,
-                            ));
-                            self.tokens.push(entity_token);
-                            text_start = self.index;
-                            self.tokens.push(HtmlToken::with_part(
-                                HtmlTokenType::AttrValueText,
-                                "",
-                                text_start,
-                                text_start,
-                            ));
-                        }
-                    } else if self.abort_tag_on_entity_error(text_start, entity_start) {
-                        return;
-                    } else {
-                        self.advance();
-                    }
-                }
-                let value = &self.input[text_start as usize..self.index as usize];
-                // Angular's text token is there even when the value is empty; this keeps the empty one before a NUL,
-                // raw or escaped, where the input ends for Angular's cursor.
-                if !value.is_empty() || self.at_nul() {
+            // Unquoted value. As Angular's `_consumeWithInterpolation` with `isNameEnd` as the end, it ends at
+            // whitespace, `>`, `<`, `/`, a quote, `=` or EOF; an interpolation and an entity may be anywhere in it.
+            let mut text_start = self.index;
+            while !Self::is_name_end(self.peek()) {
+                if self.starts_with(self.interpolation_start) {
+                    let text = &self.input[text_start as usize..self.index as usize];
+                    let normalized = self.normalize_plain_line_endings(text);
                     self.tokens.push(HtmlToken::with_part(
                         HtmlTokenType::AttrValueText,
-                        value,
+                        &normalized,
                         text_start,
                         self.index,
                     ));
+                    self.scan_unquoted_value_interpolation();
+                    text_start = self.index;
+                    continue;
+                }
+                if self.peek() != '&' {
+                    self.advance();
+                    continue;
+                }
+                let entity_start = self.index;
+                if self.scan_entity() {
+                    if let Some(entity_token) = self.tokens.pop() {
+                        let text = &self.input[text_start as usize..entity_start as usize];
+                        let normalized = self.normalize_plain_line_endings(text);
+                        self.tokens.push(HtmlToken::with_part(
+                            HtmlTokenType::AttrValueText,
+                            &normalized,
+                            text_start,
+                            entity_start,
+                        ));
+                        self.tokens.push(entity_token);
+                        text_start = self.index;
+                    }
+                } else if self.abort_tag_on_entity_error(text_start, entity_start) {
+                    return;
+                } else {
+                    self.advance();
                 }
             }
+            // Angular ends the text token it is in, so an empty value has one too.
+            let text = &self.input[text_start as usize..self.index as usize];
+            let normalized = self.normalize_plain_line_endings(text);
+            self.tokens.push(HtmlToken::with_part(
+                HtmlTokenType::AttrValueText,
+                &normalized,
+                text_start,
+                self.index,
+            ));
         }
+    }
+
+    /// Scans an interpolation in an unquoted attribute value, as Angular's `_consumeInterpolation` with `isNameEnd`
+    /// as the premature end: it stops at the interpolation end, or before a character that ends the value. A
+    /// backslash makes it skip the next character, and in a backtick string the interpolation end does not count.
+    fn scan_unquoted_value_interpolation(&mut self) {
+        let interp_start = self.index;
+        for _ in 0..self.interpolation_start.chars().count() {
+            self.advance();
+        }
+        let expr_start = self.index;
+        let mut in_quote = false;
+        let mut has_end = false;
+        let mut expr_end = self.index;
+        while !Self::is_name_end(self.peek()) {
+            if !in_quote && self.starts_with(self.interpolation_end) {
+                expr_end = self.index;
+                for _ in 0..self.interpolation_end.chars().count() {
+                    self.advance();
+                }
+                has_end = true;
+                break;
+            }
+            let ch = self.advance();
+            if ch == '\\' {
+                if self.index < self.length {
+                    self.advance();
+                }
+            } else if ch == '`' {
+                in_quote = !in_quote;
+            }
+        }
+        if !has_end {
+            expr_end = self.index;
+        }
+        let expr = &self.input[expr_start as usize..expr_end as usize];
+        let mut parts =
+            vec![self.interpolation_start.to_string(), self.normalize_plain_line_endings(expr)];
+        if has_end {
+            parts.push(self.interpolation_end.to_string());
+        }
+        self.tokens.push(HtmlToken::new(
+            HtmlTokenType::AttrValueInterpolation,
+            parts,
+            interp_start,
+            self.index,
+        ));
     }
 
     /// After a `scan_entity` in an attribute value: when the entity had an error,

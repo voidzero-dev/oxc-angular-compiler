@@ -303,6 +303,42 @@ const ATTRIBUTE_ENTITY_CASES: &[(&str, &[(&str, &str)])] = &[
     ),
 ];
 
+/// A quote ends a tag name, an attribute name and an unquoted value, as Angular's
+/// `isNameEnd`: the tag is then incomplete, and "not terminated" up to the quote.
+const QUOTE_AFTER_NAME_CASES: &[(&str, &[(&str, &str)])] = &[
+    (
+        "<a\"b>c</a>",
+        &[
+            ("Opening tag \"a\" not terminated.", "<a"),
+            (
+                "Unexpected closing tag \"a\". It may happen when the tag has already been closed by another tag. For more info see https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags",
+                "</a>",
+            ),
+        ],
+    ),
+    (
+        "<div a\"b=c></div>",
+        &[
+            ("Opening tag \"div\" not terminated.", "<div a"),
+            (
+                "Unexpected closing tag \"div\". It may happen when the tag has already been closed by another tag. For more info see https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags",
+                "</div>",
+            ),
+        ],
+    ),
+    (
+        "<div class=a\"b></div>",
+        &[
+            ("Opening tag \"div\" not terminated.", "<div class=a"),
+            (
+                "Unexpected closing tag \"div\". It may happen when the tag has already been closed by another tag. For more info see https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags",
+                "</div>",
+            ),
+        ],
+    ),
+    ("<img class=a\"b>", &[("Opening tag \"img\" not terminated.", "<img class=a")]),
+];
+
 fn check(cases: &[(&str, &[(&str, &str)])]) {
     let mut mismatches = Vec::new();
     for (template, expected) in cases {
@@ -325,6 +361,11 @@ fn html_errors_are_reported_like_angular() {
 #[test]
 fn attribute_entity_errors_stop_the_tag_like_angular() {
     check(ATTRIBUTE_ENTITY_CASES);
+}
+
+#[test]
+fn a_quote_after_a_name_stops_the_tag_like_angular() {
+    check(QUOTE_AFTER_NAME_CASES);
 }
 
 /// Entities in an unquoted attribute value are decoded, as Angular's
