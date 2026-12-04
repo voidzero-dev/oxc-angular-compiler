@@ -4101,6 +4101,29 @@ mod closing_tags {
     }
 
     #[test]
+    fn should_end_a_closing_tag_name_like_angular() {
+        // As Angular's `isNameEnd`, a quote or `=` ends the name too: the missing `>` is an error there, and the rest
+        // is text. Expected values are from Angular 22.3.0.
+        let unexpected = |ch: &str, offset| (format!("Unexpected character \"{ch}\""), offset);
+        assert_eq!(
+            lex("</ab=x", false),
+            (vec![text("=x", 4, 6), eof(6)], vec![unexpected("=", 4)])
+        );
+        assert_eq!(
+            lex("</a'b>", false),
+            (vec![text("'b>", 3, 6), eof(6)], vec![unexpected("'", 3)])
+        );
+        assert_eq!(
+            lex_escaped("</a\\\nb=x"),
+            (vec![text("=x", 6, 8), eof(8)], vec![unexpected("=", 6)])
+        );
+        assert_eq!(
+            lex_escaped("</a\\\nb\"x"),
+            (vec![text("\"x", 6, 8), eof(8)], vec![unexpected("\"", 6)])
+        );
+    }
+
+    #[test]
     fn should_drop_a_closing_tag_at_a_bad_escape_in_it() {
         // Angular's cursor throws when it moves onto a bad escape anywhere in the tag. Expected values are from
         // Angular 22.3.0.

@@ -2478,15 +2478,13 @@ impl<'a> HtmlLexer<'a> {
             return;
         }
 
-        // As Angular's `_consumeTagClose`: whitespace, the name and whitespace. Its cursor throws when it moves onto
-        // a bad escape anywhere in the end tag, which drops it.
+        // As Angular's `_consumeTagClose`: whitespace, the name up to `isNameEnd` (so `=` and quotes end it too) and
+        // whitespace. Its cursor throws when it moves onto a bad escape anywhere in the end tag, which drops it.
         if self.advance_while_no_bad_escape(chars::is_whitespace) {
             return;
         }
         let name_start = self.index;
-        if self.advance_while_no_bad_escape(|ch| {
-            !chars::is_whitespace(ch) && !matches!(ch, '>' | '/' | '<')
-        }) {
+        if self.advance_while_no_bad_escape(|ch| !Self::is_name_end(ch)) {
             return;
         }
         let (prefix, name) = self.split_prefix(name_start, self.index);
@@ -2543,7 +2541,13 @@ impl<'a> HtmlLexer<'a> {
         ("", &self.input[start..end])
     }
 
-    /// Scans a tag name (with optional namespace prefix).
+    /// Whether `ch` ends a tag or attribute name, as Angular's `isNameEnd`.
+    fn is_name_end(ch: char) -> bool {
+        chars::is_whitespace(ch) || matches!(ch, '>' | '<' | '/' | '\'' | '"' | '=' | chars::EOF)
+    }
+
+    /// Scans the name (with optional namespace prefix) of an open tag. Unlike Angular's `isNameEnd`, a quote or `=`
+    /// does not end it.
     fn scan_tag_name(&mut self) -> (String, String) {
         self.skip_whitespace();
 
