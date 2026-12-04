@@ -1937,6 +1937,26 @@ mod let_declarations {
             ]
         );
     }
+
+    #[test]
+    fn should_read_the_character_after_an_escaped_let_through_the_cursor() {
+        // Angular checks the character its cursor reads after `@let`. Expected values are from Angular 22.3.0.
+        use HtmlTokenType::*;
+        let declaration = |start, offset: u32| {
+            vec![
+                token(LetStart, &["x"], start, offset + 9),
+                token(LetValue, &["y"], offset + 12, offset + 13),
+                token(LetEnd, &[], offset + 13, offset + 14),
+                eof(offset + 14),
+            ]
+        };
+        assert_eq!(lex_escaped(r"\x40let x = y;"), (declaration(0, 0), vec![]));
+        assert_eq!(lex_escaped(r"@let\x20x = y;"), (declaration(0, 0), vec![]));
+        // `\\` after a line continuation is read as is: a `\`, then `\@`.
+        let mut tokens = vec![text("\\", 2, 3)];
+        tokens.extend(declaration(3, 1));
+        assert_eq!(lex_escaped("\\\n\\\\@let x = y;"), (tokens, vec![]));
+    }
 }
 
 // ============================================================================

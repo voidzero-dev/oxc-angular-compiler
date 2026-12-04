@@ -1277,13 +1277,9 @@ impl<'a> HtmlLexer<'a> {
         // Check for @let declarations (only if tokenize_let is enabled)
         if self.tokenize_let && self.peek() == '@' && self.starts_with("@let") {
             // Angular requires at least one whitespace after `@let`. Any other
-            // following character (including EOF) produces INCOMPLETE_LET.
-            let next_char = self
-                .input
-                .get(self.index as usize + 4..)
-                .and_then(|s| s.chars().next())
-                .unwrap_or(chars::EOF);
-            if chars::is_whitespace(next_char) {
+            // following character (including EOF) produces INCOMPLETE_LET. It is the one the cursor reads after
+            // `@let`, any of which may be an escape.
+            if chars::is_whitespace(self.peek_at(4)) {
                 self.scan_let_start(start);
             } else {
                 // Consume "@let"
