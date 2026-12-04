@@ -2041,6 +2041,17 @@ mod processing_instructions {
         );
         assert_eq!(lex(r"\u{0}<?x>\u{", true), (vec![(eof(), 0, 0)], vec![]));
     }
+
+    #[test]
+    fn should_report_an_escaped_nul_after_a_question_mark_as_eof() {
+        // Angular's cursor peeks an escaped NUL as EOF, and the loop stops there: the EOF token is at the NUL.
+        for nul in [r"\0", r"\x00", r"\u0000", r"\u{0}"] {
+            let input = format!("<?x?{nul}>z");
+            assert_eq!(lex(&input, true), (vec![(eof(), 4, 4)], vec![eof_error(4)]), "{input}");
+        }
+        assert_eq!(lex("<?x?\0>z", false), (vec![(eof(), 4, 4)], vec![eof_error(4)]));
+        assert_eq!(lex(r"<??\0", true), (vec![(eof(), 3, 3)], vec![eof_error(3)]));
+    }
 }
 
 mod escaped_line_continuations {
@@ -2077,6 +2088,36 @@ mod escaped_line_continuations {
         // Angular's text ends at the NUL, which ends the input: the open tag after it is not read.
         assert_eq!(lex("\\0<a b=\""), (vec![eof(0)], vec![]));
         assert_eq!(lex("\\0\\\n<a b=\""), (vec![eof(0)], vec![]));
+    }
+}
+
+/// An escaped NUL where a character is required, which Angular reports as EOF. Expected values are from
+/// Angular 22.3.0.
+mod escaped_nul_errors {
+    use super::*;
+
+    type Lexed = (Vec<(HtmlTokenType, u32, u32)>, Vec<(String, u32)>);
+
+    /// Token types with their spans, and errors with their offsets.
+    fn lex(input: &str) -> Lexed {
+        let result = HtmlLexer::new(input).with_escaped_string(true).tokenize();
+        let tokens = result.tokens.into_iter().map(|t| (t.token_type, t.start, t.end)).collect();
+        (tokens, result.errors.into_iter().map(|e| (e.msg, e.offset)).collect())
+    }
+
+    fn eof_error(offset: u32) -> (String, u32) {
+        ("Unexpected character \"EOF\"".to_string(), offset)
+    }
+
+    #[test]
+    fn should_report_an_escaped_nul_in_a_closing_tag_as_eof() {
+        assert_eq!(lex(r"</a \0>"), (vec![(HtmlTokenType::Eof, 4, 4)], vec![eof_error(4)]));
+    }
+
+    #[test]
+    fn should_report_an_escaped_nul_after_an_incomplete_comment_or_cdata_start_as_eof() {
+        assert_eq!(lex(r"<!-\0").1, [eof_error(3)]);
+        assert_eq!(lex(r"<![\0").1, [eof_error(3)]);
     }
 }
 

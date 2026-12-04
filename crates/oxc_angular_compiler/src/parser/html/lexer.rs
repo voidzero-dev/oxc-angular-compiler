@@ -779,8 +779,8 @@ impl<'a> HtmlLexer<'a> {
     pub fn tokenize(mut self) -> HtmlTokenizeResult {
         self.find_line_continuations();
         self.skip_line_continuation();
-        // Like Angular's loop, stop at a NUL: its cursor peeks one as `$EOF`.
-        while self.index < self.length && self.peek() != chars::EOF {
+        // Like Angular's loop, stop at a NUL, raw or escaped: its cursor peeks one as `$EOF`.
+        while self.index < self.length && self.peek() != chars::EOF && !self.at_nul() {
             self.scan_token();
         }
 
@@ -1233,9 +1233,10 @@ impl<'a> HtmlLexer<'a> {
         self.input[self.index as usize..].starts_with(s)
     }
 
-    /// Angular's `_unexpectedCharacterErrorMsg` for the character at the cursor.
+    /// Angular's `_unexpectedCharacterErrorMsg` for the character at the cursor. A NUL, raw or escaped, is `EOF`,
+    /// as Angular's cursor peeks it.
     fn unexpected_character_message(&self) -> String {
-        if self.index >= self.length || self.peek() == chars::EOF {
+        if self.index >= self.length || self.peek() == chars::EOF || self.at_nul() {
             "Unexpected character \"EOF\"".to_string()
         } else {
             format!("Unexpected character \"{}\"", self.peek())
@@ -1947,19 +1948,11 @@ impl<'a> HtmlLexer<'a> {
             if self.peek() == '-' {
                 // `<!-` but not `<!--` - report error for the next char
                 self.advance(); // consume -
-                if self.peek() == chars::EOF {
-                    self.error("Unexpected character \"EOF\"");
-                } else {
-                    self.error(&format!("Unexpected character \"{}\"", self.peek()));
-                }
+                self.error(&self.unexpected_character_message());
             } else if self.peek() == '[' {
                 // `<![` but not `<![CDATA[` - report error for the next char
                 self.advance(); // consume [
-                if self.peek() == chars::EOF {
-                    self.error("Unexpected character \"EOF\"");
-                } else {
-                    self.error(&format!("Unexpected character \"{}\"", self.peek()));
-                }
+                self.error(&self.unexpected_character_message());
             } else if self.peek() == chars::EOF {
                 // Just `<!` at EOF
                 self.error("Unexpected character \"EOF\"");
