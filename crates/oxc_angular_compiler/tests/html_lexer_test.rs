@@ -3786,6 +3786,40 @@ mod entities_extended {
             ]
         );
     }
+
+    #[test]
+    fn should_end_the_text_of_a_bad_entity_at_an_interpolation_after_it() {
+        // Angular starts a text after the entity error, which ends at once at the `{{` and is merged into the text
+        // before the entity. Expected values are from Angular 22.3.0.
+        use HtmlTokenType::*;
+        let hex_error = |entity: &str, offset| {
+            (
+                format!(
+                    "Unable to parse entity \"{entity}\" - hexadecimal character reference entities must end with \";\""
+                ),
+                offset,
+            )
+        };
+        let after = |text_token, offset: u32| {
+            vec![
+                text_token,
+                token(Interpolation, &["{{", "c", "}}"], offset, offset + 5),
+                text("", offset + 5, offset + 5),
+                eof(offset + 5),
+            ]
+        };
+        assert_eq!(lex("&#x {{c}}", false), (after(text("", 0, 4), 4), vec![hex_error("&#x ", 4)]));
+        assert_eq!(
+            lex("a&#x {{c}}", false),
+            (after(text("a", 0, 5), 5), vec![hex_error("&#x ", 5)])
+        );
+        let unknown = (
+            "Unknown entity \"&#x;\" - use the \"&#<decimal>;\" or  \"&#x<hex>;\" syntax"
+                .to_string(),
+            4,
+        );
+        assert_eq!(lex_escaped("&#x;{{c}}"), (after(text("", 0, 4), 4), vec![unknown]));
+    }
 }
 
 // ============================================================================

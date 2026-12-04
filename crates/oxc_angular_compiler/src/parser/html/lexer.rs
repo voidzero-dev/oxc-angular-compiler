@@ -1310,17 +1310,13 @@ impl<'a> HtmlLexer<'a> {
 
         // Check for interpolation
         if self.starts_with(self.interpolation_start) {
-            // Emit empty Text token before interpolation if the previous token is NOT Text
+            // Emit empty Text token before interpolation, as Angular's `_consumeWithInterpolation` starts one
             // This ensures interpolations are always surrounded by Text tokens for proper parsing
             // (Angular's lexer behavior - empty tokens get filtered at parser level)
-            let needs_text_before = match self.tokens.last() {
-                Some(t) => {
-                    t.token_type != HtmlTokenType::Text
-                        && t.token_type != HtmlTokenType::RawText
-                        && t.token_type != HtmlTokenType::EscapableRawText
-                }
-                None => true,
-            };
+            // After a text it is merged into it, which then ends here: past a bad entity that ended the text.
+            let needs_text_before = !self.tokens.last().is_some_and(|t| {
+                matches!(t.token_type, HtmlTokenType::RawText | HtmlTokenType::EscapableRawText)
+            });
             if needs_text_before {
                 self.tokens.push(HtmlToken::with_part(HtmlTokenType::Text, "", start, start));
             }
