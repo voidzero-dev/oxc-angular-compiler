@@ -2043,6 +2043,24 @@ mod processing_instructions {
     }
 
     #[test]
+    fn should_count_escape_digits_in_utf16_units_like_angular() {
+        // `\x` takes 2 UTF-16 units and `\u` 4, so an emoji is both digits of `\x`. Offsets are in bytes.
+        let invalid = |offset| ("Invalid hexadecimal escape sequence".to_string(), offset);
+        assert_eq!(
+            lex("<?x?>\\x😀", true),
+            (vec![(text("\\"), 5, 11), (eof(), 11, 11)], vec![invalid(7)])
+        );
+        assert_eq!(
+            lex("<?x?>\\x😀a", true),
+            (vec![(text("\\a"), 5, 12), (eof(), 12, 12)], vec![invalid(7)])
+        );
+        assert_eq!(
+            lex("<?x?>\\ué😀a", true),
+            (vec![(text("\\"), 5, 14), (eof(), 14, 14)], vec![invalid(7)])
+        );
+    }
+
+    #[test]
     fn should_keep_the_instruction_at_an_escape_after_a_line_continuation_like_angular() {
         // After a line continuation, Angular's cursor reads a backslash as is, so a bad escape there drops nothing.
         assert_eq!(

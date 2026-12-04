@@ -48,12 +48,57 @@ enum EscapeError {
     InvalidHex { digits: u32, end: Option<u32> },
 }
 
-/// Whether JavaScript's `parseInt(digits, 16)` is NaN: no hex digit after leading whitespace, a sign and `0x`.
-fn hex_is_nan(digits: &str) -> bool {
-    let digits = digits.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
-    let digits = digits.strip_prefix(['+', '-']).unwrap_or(digits);
-    let digits = digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")).unwrap_or(digits);
-    !digits.starts_with(|c: char| c.is_ascii_hexdigit())
+/// A code-point escape as Angular's `EscapedCharacterCursor` reads it (see `code_point_escape`).
+#[derive(Debug, Clone, Copy)]
+struct CodePointEscape {
+    /// Byte offset of the digits, from the backslash.
+    digits: usize,
+    /// Length in bytes, up to the end of the text when the escape is cut short.
+    len: usize,
+    /// The code point `parseInt` reads from the digits; none when it is NaN or `eof` is set.
+    value: Option<u32>,
+    /// Whether the cursor can move past the escape: false when the text ends inside it.
+    complete: bool,
+    /// Whether the cursor runs into the end of the text before it reads the digits, and throws EOF.
+    eof: bool,
+}
+
+/// The code-point escape at the start of `text` (a backslash), as Angular's `EscapedCharacterCursor` reads it:
+/// `\u{...}` up to the next `}`, `\u` plus 4 UTF-16 units, `\x` plus 2, or up to three octal digits. None for any
+/// other escape.
+///
+/// The cursor moves onto the last digit of `\u` and `\x`, so the text may end one unit short: then the escape still
+/// has a value, but is not complete. The value is not checked: it can be 0, a surrogate, or out of range.
+fn code_point_escape(text: &str) -> Option<CodePointEscape> {
+    let rest = text.strip_prefix('\\')?;
+    let escape = |digits: usize, len: usize, value: Option<u32>, complete: bool, eof: bool| {
+        Some(CodePointEscape { digits, len, value: value.filter(|_| !eof), complete, eof })
+    };
+    if let Some(braced) = rest.strip_prefix("u{") {
+        return match braced.find('}') {
+            Some(end) => escape(3, 4 + end, parse_int_prefix(&braced[..end], 16), true, false),
+            None => escape(3, text.len(), None, false, true),
+        };
+    }
+    if let Some((fixed, width)) =
+        rest.strip_prefix('u').map(|s| (s, 4)).or_else(|| rest.strip_prefix('x').map(|s| (s, 2)))
+    {
+        // The first `width` UTF-16 units, as JavaScript's `slice` takes them (a split character is kept whole).
+        let mut units = 0;
+        let end = fixed
+            .char_indices()
+            .find(|&(_, ch)| {
+                let done = units >= width;
+                units += ch.len_utf16();
+                done
+            })
+            .map_or(fixed.len(), |(i, _)| i);
+        let units = fixed[..end].encode_utf16().count();
+        let value = parse_int_prefix(&fixed[..end], 16);
+        return escape(2, 2 + end, value, units >= width, units + 1 < width);
+    }
+    let octal = rest.bytes().take(3).take_while(|b| (b'0'..=b'7').contains(b)).count();
+    (octal > 0).then(|| escape(1, 1 + octal, parse_int_prefix(&rest[..octal], 8), true, false))?
 }
 
 /// Token types for HTML templates.
@@ -273,9 +318,6 @@ fn offsets_to_positions(input: &str, offsets: &[u32]) -> Vec<(u32, u32)> {
     positions
 }
 
-/// The value JavaScript's `parseInt(digits, radix)` gives, for the non-negative values a character can have:
-/// leading whitespace and a `+` are skipped, a `0x` prefix is allowed in base 16, and the longest run of digits
-/// counts.
 /// Splits an attribute name into its namespace prefix and local name, like
 /// Angular's `_consumePrefixAndName`: the prefix is the run of ASCII letters and
 /// digits at the start, and only counts when a `:` follows it. So `xlink:href`
@@ -290,9 +332,12 @@ fn split_attr_ns_prefix(name: &str) -> (&str, &str) {
     }
 }
 
+/// The value JavaScript's `parseInt(digits, radix)` gives, for the values a character can have: leading whitespace
+/// and a sign are skipped (`-0` is 0, which the cursor reads as NUL too), a `0x` prefix is allowed in base 16, and
+/// the longest run of digits counts. None when it is NaN.
 fn parse_int_prefix(digits: &str, radix: u32) -> Option<u32> {
     let digits = digits.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
-    let digits = digits.strip_prefix('+').unwrap_or(digits);
+    let digits = digits.strip_prefix(['+', '-']).unwrap_or(digits);
     let digits = if radix == 16 {
         digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")).unwrap_or(digits)
     } else {
@@ -1019,34 +1064,14 @@ impl<'a> HtmlLexer<'a> {
         Some((ch.unwrap_or(char::REPLACEMENT_CHARACTER), len))
     }
 
-    /// A code-point escape at byte `pos` (a backslash), with the length Angular's `EscapedCharacterCursor` gives it:
-    /// `\u{...}` up to the next `}`, `\u` plus 4 characters, `\x` plus 2, or up to three octal digits. Returns the
-    /// code point (none when the escape has no digits or is cut short by the end of the input) and the escape's
-    /// length in bytes; none for any other escape.
+    /// A code-point escape at byte `pos` (a backslash), with the length Angular's `EscapedCharacterCursor` gives it
+    /// (see `code_point_escape`). Returns the code point (none when the digits are NaN or the escape is cut short by
+    /// the end of the input) and the escape's length in bytes; none for any other escape.
     ///
-    /// The digits are read like JavaScript's `parseInt`, so `\u{41zz}` is `A`. The code point is not checked: it
-    /// can be 0, a surrogate, or out of range.
+    /// The digits are read like JavaScript's `parseInt`, so `\u{41zz}` is `A`.
     fn code_point_escape_value_at(&self, pos: usize) -> Option<(Option<u32>, usize)> {
-        let rest = self.input.get(pos..)?.strip_prefix('\\')?;
-        let take_chars = |s: &str, n: usize| s.char_indices().nth(n).map_or(s.len(), |(i, _)| i);
-        let (digits, radix, len, complete) = if let Some(braced) = rest.strip_prefix("u{") {
-            let digits = braced.find('}').map_or(braced, |end| &braced[..end]);
-            let closed = digits.len() < braced.len();
-            (digits, 16, 3 + digits.len() + usize::from(closed), closed)
-        } else if let Some(fixed) = rest.strip_prefix('u') {
-            let digits = &fixed[..take_chars(fixed, 4)];
-            (digits, 16, 2 + digits.len(), digits.chars().count() == 4)
-        } else if let Some(fixed) = rest.strip_prefix('x') {
-            let digits = &fixed[..take_chars(fixed, 2)];
-            (digits, 16, 2 + digits.len(), digits.chars().count() == 2)
-        } else {
-            let octal = rest.bytes().take(3).take_while(|b| (b'0'..=b'7').contains(b)).count();
-            if octal == 0 {
-                return None;
-            }
-            (&rest[..octal], 8, 1 + octal, true)
-        };
-        Some((parse_int_prefix(digits, radix).filter(|_| complete), len))
+        let escape = code_point_escape(self.input.get(pos..)?)?;
+        Some((escape.value.filter(|_| escape.complete), escape.len))
     }
 
     /// Whether the cursor is at a raw or escaped NUL, which Angular's cursor peeks as EOF but can move past.
@@ -1064,7 +1089,7 @@ impl<'a> HtmlLexer<'a> {
     }
 
     /// The error Angular's `EscapedCharacterCursor` throws when it moves onto the escape at the cursor, if any. It
-    /// decodes the escape at once: `\u{` with no `}` after it, `\u` with fewer than 3 characters after it and `\x`
+    /// decodes the escape at once: `\u{` with no `}` after it, `\u` with fewer than 3 UTF-16 units after it and `\x`
     /// with none run into the end of the input, and digits `parseInt` reads as NaN are invalid.
     fn cursor_escape_error(&self) -> Option<EscapeError> {
         if !self.escaped_string {
@@ -1075,32 +1100,18 @@ impl<'a> HtmlLexer<'a> {
         if self.reads_raw_at(pos) {
             return None;
         }
-        let rest = self.input.get(pos..)?.strip_prefix('\\')?;
-        let take_chars = |s: &str, n: usize| s.char_indices().nth(n).map_or(s.len(), |(i, _)| i);
-        // The digits, and the escape's end (none when cut short by the end of the input).
-        let (digits_start, digits, end) = if let Some(braced) = rest.strip_prefix("u{") {
-            let Some(close) = braced.find('}') else { return Some(EscapeError::Eof) };
-            (pos + 3, &braced[..close], Some(pos + 4 + close))
-        } else if let Some((fixed, width)) = rest
-            .strip_prefix('u')
-            .map(|s| (s, 4))
-            .or_else(|| rest.strip_prefix('x').map(|s| (s, 2)))
-        {
-            // The cursor moves onto the last digit, so the input may end one character short.
-            let digits = &fixed[..take_chars(fixed, width)];
-            let count = digits.chars().count();
-            if count + 1 < width {
-                return Some(EscapeError::Eof);
-            }
-            (pos + 2, digits, (count == width).then_some(pos + 2 + digits.len()))
-        } else {
-            return None;
-        };
-        if !hex_is_nan(digits) {
+        let escape = code_point_escape(self.input.get(pos..)?)?;
+        if escape.eof {
+            return Some(EscapeError::Eof);
+        }
+        if escape.value.is_some() {
             return None;
         }
-        let digits = u32::try_from(digits_start).ok()?;
-        Some(EscapeError::InvalidHex { digits, end: end.and_then(|end| u32::try_from(end).ok()) })
+        let at = |offset: usize| u32::try_from(pos + offset).ok();
+        Some(EscapeError::InvalidHex {
+            digits: at(escape.digits)?,
+            end: if escape.complete { at(escape.len) } else { None },
+        })
     }
 
     /// Moves the cursor to byte `target`, counting lines and columns over the raw characters.
