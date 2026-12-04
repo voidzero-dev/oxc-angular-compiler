@@ -271,6 +271,44 @@ mod basic_tags {
             tag_open.parts
         );
     }
+
+    #[test]
+    fn should_read_a_tag_prefix_of_letters_and_digits_only() {
+        // As Angular's `_consumePrefixAndName` (`isPrefixEnd`): a `:` after any other character is part of the name.
+        // Expected values are from Angular 22.3.0.
+        use HtmlTokenType::*;
+        assert_eq!(
+            lex("<a-b:c>", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "a-b:c"], 0, 6),
+                    token(TagOpenEnd, &[], 6, 7),
+                    eof(7)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex("</a-b:c>", false),
+            (vec![token(TagClose, &["", "a-b:c"], 0, 8), eof(8)], vec![])
+        );
+        // An escaped `:` too.
+        assert_eq!(
+            lex_escaped(r"<a;\x3ab>"),
+            (
+                vec![
+                    token(TagOpenStart, &["", "a;:b"], 0, 8),
+                    token(TagOpenEnd, &[], 8, 9),
+                    eof(9)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex_escaped(r"</a;\x3ab>"),
+            (vec![token(TagClose, &["", "a;:b"], 0, 10), eof(10)], vec![])
+        );
+    }
 }
 
 // ============================================================================

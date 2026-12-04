@@ -2475,16 +2475,13 @@ impl<'a> HtmlLexer<'a> {
         ));
     }
 
-    /// Splits the name from byte `start` to `end` into its prefix and name, at the first `:` the cursor reads
-    /// after characters that all pass `in_prefix`, as Angular's `_consumePrefixAndName` reads it: an escaped `:`
-    /// counts, a `:` inside an escape (the digits of `\x4:`) does not. Both are slices of the input, the name
-    /// starting where the cursor moves to past the `:`.
-    fn split_prefix(
-        &self,
-        start: u32,
-        end: u32,
-        in_prefix: fn(char) -> bool,
-    ) -> (&'a str, &'a str) {
+    /// Splits the tag or attribute name from byte `start` to `end` into its namespace prefix and name, as Angular's
+    /// `_consumePrefixAndName` (with `isPrefixEnd`) reads it: the prefix is the run of ASCII letters and digits the
+    /// cursor reads at the start, and only counts when a `:` follows it. So `xlink:href` has the prefix `xlink`, while
+    /// `a-b:c`, `(window:click)`, `on-window:click` and `[attr.x:y]` have none. An escaped `:` or letter counts, a `:`
+    /// inside an escape (the digits of `\x4:`) does not. Both are slices of the input, the name starting where the
+    /// cursor moves to past the `:`.
+    fn split_prefix(&self, start: u32, end: u32) -> (&'a str, &'a str) {
         let (start, end) = (start as usize, end as usize);
         let mut pos = start;
         while pos < end {
@@ -2495,20 +2492,12 @@ impl<'a> HtmlLexer<'a> {
                     &self.input[self.next_cursor_pos(pos).min(end)..end],
                 );
             }
-            if !in_prefix(ch) {
+            if !ch.is_ascii_alphanumeric() {
                 break;
             }
             pos = self.next_cursor_pos(pos);
         }
         ("", &self.input[start..end])
-    }
-
-    /// Splits an attribute name into its namespace prefix and local name, like Angular's `_consumePrefixAndName`:
-    /// the prefix is the run of ASCII letters and digits at the start, and only counts when a `:` follows it. So
-    /// `xlink:href` has the prefix `xlink`, while `(window:click)`, `on-window:click` and `[attr.x:y]` have none.
-    /// Reference: lexer.ts (`_consumePrefixAndName`, `isPrefixEnd`)
-    fn split_attr_ns_prefix(&self, start: u32, end: u32) -> (&'a str, &'a str) {
-        self.split_prefix(start, end, |ch| ch.is_ascii_alphanumeric())
     }
 
     /// Scans a tag name (with optional namespace prefix).
@@ -2525,8 +2514,8 @@ impl<'a> HtmlLexer<'a> {
             self.advance();
         }
 
-        // Split on the first `:` the cursor reads for namespace prefix
-        let (prefix, name) = self.split_prefix(name_start, self.index, |_| true);
+        // Split off the namespace prefix
+        let (prefix, name) = self.split_prefix(name_start, self.index);
         (prefix.to_string(), name.to_string())
     }
 
@@ -2636,7 +2625,7 @@ impl<'a> HtmlLexer<'a> {
                 break;
             }
 
-            let (prefix, name) = self.split_attr_ns_prefix(attr_start, self.index);
+            let (prefix, name) = self.split_prefix(attr_start, self.index);
 
             self.tokens.push(HtmlToken::with_prefix_name(
                 HtmlTokenType::AttrName,
@@ -2782,7 +2771,7 @@ impl<'a> HtmlLexer<'a> {
                 }
             }
 
-            let (prefix, name) = self.split_attr_ns_prefix(attr_start, self.index);
+            let (prefix, name) = self.split_prefix(attr_start, self.index);
 
             self.tokens.push(HtmlToken::with_prefix_name(
                 HtmlTokenType::AttrName,
