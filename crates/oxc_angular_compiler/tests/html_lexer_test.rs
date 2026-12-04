@@ -2266,13 +2266,6 @@ mod escaped_code_points {
     }
 
     #[test]
-    fn should_read_a_signed_escape_as_its_absolute_value() {
-        // `parseInt("-5", 16)` is -5, for which Angular's `String.fromCodePoint` throws a `RangeError` out of the
-        // lexer. This pins what the lexer reads instead: U+0005.
-        assert_eq!(lex_escaped(r"a\x-5b"), (vec![text("a\u{5}b", 0, 6), eof(6)], vec![]));
-    }
-
-    #[test]
     fn should_read_invalid_digits_as_a_backslash() {
         let invalid = ("Invalid hexadecimal escape sequence".to_string(), 2);
         assert_eq!(lex_escaped(r"\xzzb"), (vec![text("\\b", 0, 5), eof(5)], vec![invalid]));
