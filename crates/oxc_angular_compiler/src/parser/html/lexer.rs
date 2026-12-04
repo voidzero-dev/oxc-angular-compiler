@@ -749,12 +749,6 @@ impl<'a> HtmlLexer<'a> {
                     if has_null {
                         null_encountered = true;
                         null_token_idx = Some(token_idx);
-                        // Angular's text ends at the NUL, which ends the input: nothing after it is read
-                        if token.token_type == HtmlTokenType::Text
-                            && let Some(nul_end) = self.first_nul_end(token.start, token.end)
-                        {
-                            self.errors.retain(|error| error.offset as usize <= nul_end);
-                        }
                         break;
                     }
                 }
@@ -900,20 +894,6 @@ impl<'a> HtmlLexer<'a> {
         }
     }
 
-    /// The byte after the first character the cursor reads as NUL in `start..end`, if any.
-    fn first_nul_end(&self, start: u32, end: u32) -> Option<usize> {
-        let mut pos = start as usize;
-        while pos < end as usize {
-            let escaped_nul = !self.reads_raw_at(pos)
-                && matches!(self.code_point_escape_value_at(pos), Some((Some(0), _)));
-            if escaped_nul || self.cursor_char_at(pos) == chars::EOF {
-                return Some(self.cursor_char_end(pos));
-            }
-            pos = self.next_cursor_pos(pos);
-        }
-        None
-    }
-
     /// Skips a line continuation at the cursor, as Angular's cursor does when it lands on one.
     fn skip_line_continuation(&mut self) {
         let pos = self.index as usize;
@@ -1024,17 +1004,8 @@ impl<'a> HtmlLexer<'a> {
     /// of a token throws before the token is emitted. Returns whether the cursor is at one, after recovering like
     /// Angular's `tokenize`: it reports the error and, for invalid digits, reads the escape as a `\` of text (the
     /// cursor still peeks the backslash, then moves on from the escape's end); otherwise, the input ends.
-    ///
-    /// Not after an escaped NUL in text: Angular's lexing ends there, and the tokens after it are dropped.
     fn recover_at_bad_escape(&mut self) -> bool {
         let Some(error) = self.cursor_escape_error() else { return false };
-        let past_nul = self.tokens.iter().any(|t| {
-            t.token_type == HtmlTokenType::Text
-                && t.parts.iter().any(|p| process_escape_sequences(p, false, false).2)
-        });
-        if past_nul {
-            return false;
-        }
         let start = self.index;
         if let EscapeError::InvalidHex { digits, end } = error {
             self.move_raw_to(digits);
