@@ -1978,6 +1978,69 @@ mod processing_instructions {
             (vec![(pi("\"a\0b\""), 0, 10), (text("?>z"), 10, 13), (eof(), 13, 13)], vec![])
         );
     }
+
+    #[test]
+    fn should_drop_the_instruction_at_a_bad_escape_after_it_like_angular() {
+        // Angular's cursor decodes an escape as soon as it moves onto it, so moving past the end of the instruction
+        // onto a bad escape throws before the token is emitted.
+        let invalid = |offset| ("Invalid hexadecimal escape sequence".to_string(), offset);
+        // Cut short by the end of the input: the input ends there.
+        assert_eq!(lex(r"<?x\0\u{y", true), (vec![(eof(), 9, 9)], vec![eof_error(9)]));
+        assert_eq!(lex(r"<?x?>\u{<?y?>", true), (vec![(eof(), 13, 13)], vec![eof_error(13)]));
+        // Invalid digits: the cursor still peeks the backslash, read as text, then moves on from the escape's end.
+        assert_eq!(
+            lex(r"<?x\0\xZZ", true),
+            (vec![(text("\\"), 5, 9), (eof(), 9, 9)], vec![invalid(7)])
+        );
+        assert_eq!(
+            lex(r"<?x?>\xZZab<b>", true),
+            (
+                vec![
+                    (text("\\ab"), 5, 11),
+                    ((HtmlTokenType::TagOpenStart, vec![String::new(), "b".to_string()]), 11, 13),
+                    ((HtmlTokenType::TagOpenEnd, vec![]), 13, 14),
+                    (eof(), 14, 14),
+                ],
+                vec![invalid(7)]
+            )
+        );
+        assert_eq!(
+            lex(r"<?x>\u{zz}{{a}}", true),
+            (
+                vec![
+                    (text("\\"), 4, 10),
+                    (
+                        (
+                            HtmlTokenType::Interpolation,
+                            vec!["{{".to_string(), "a".to_string(), "}}".to_string()]
+                        ),
+                        10,
+                        15
+                    ),
+                    (text(""), 15, 15),
+                    (eof(), 15, 15),
+                ],
+                vec![invalid(7)]
+            )
+        );
+        // Moving past the `?` of `?>` too.
+        assert_eq!(
+            lex(r"<?x?\xZZ>", true),
+            (vec![(text("\\>"), 4, 9), (eof(), 9, 9)], vec![invalid(6)])
+        );
+        // Invalid digits that end the input: the cursor then fails to move past them.
+        assert_eq!(
+            lex(r"<?x?>\uZZZ", true),
+            (vec![(eof(), 10, 10)], vec![invalid(7), eof_error(10)])
+        );
+        // A good escape keeps the instruction, and so does a bad one after an escaped NUL in text, which ends the
+        // input.
+        assert_eq!(
+            lex(r"<?x?>\u{41}", true),
+            (vec![(pi("x"), 0, 5), (text("A"), 5, 11), (eof(), 11, 11)], vec![])
+        );
+        assert_eq!(lex(r"\u{0}<?x>\u{", true), (vec![(eof(), 0, 0)], vec![]));
+    }
 }
 
 mod escaped_line_continuations {

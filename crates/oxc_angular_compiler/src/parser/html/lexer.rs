@@ -38,6 +38,24 @@ enum EntityError {
     Eof(u32, u32, u32),
 }
 
+/// What Angular's `EscapedCharacterCursor` throws when it moves onto a bad escape (see `cursor_escape_error`).
+#[derive(Debug, Clone, Copy)]
+enum EscapeError {
+    /// The escape runs into the end of the input: `Unexpected character "EOF"`.
+    Eof,
+    /// `Invalid hexadecimal escape sequence` for the digits at byte `digits`. The escape ends at byte `end`; none
+    /// when the input ends on its last character, which the cursor then fails to move past.
+    InvalidHex { digits: u32, end: Option<u32> },
+}
+
+/// Whether JavaScript's `parseInt(digits, 16)` is NaN: no hex digit after leading whitespace, a sign and `0x`.
+fn hex_is_nan(digits: &str) -> bool {
+    let digits = digits.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let digits = digits.strip_prefix(['+', '-']).unwrap_or(digits);
+    let digits = digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")).unwrap_or(digits);
+    !digits.starts_with(|c: char| c.is_ascii_hexdigit())
+}
+
 /// Token types for HTML templates.
 /// Matches Angular's `TokenType` enum from `ml_parser/tokens.ts`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1020,6 +1038,88 @@ impl<'a> HtmlLexer<'a> {
         } else {
             self.index < self.length && self.peek() == chars::EOF
         }
+    }
+
+    /// The error Angular's `EscapedCharacterCursor` throws when it moves onto the escape at the cursor, if any. It
+    /// decodes the escape at once: `\u{` with no `}` after it, `\u` with fewer than 3 characters after it and `\x`
+    /// with none run into the end of the input, and digits `parseInt` reads as NaN are invalid.
+    fn cursor_escape_error(&self) -> Option<EscapeError> {
+        if !self.escaped_string {
+            return None;
+        }
+        let pos = self.index as usize;
+        let rest = self.input.get(pos..)?.strip_prefix('\\')?;
+        let take_chars = |s: &str, n: usize| s.char_indices().nth(n).map_or(s.len(), |(i, _)| i);
+        // The digits, and the escape's end (none when cut short by the end of the input).
+        let (digits_start, digits, end) = if let Some(braced) = rest.strip_prefix("u{") {
+            let Some(close) = braced.find('}') else { return Some(EscapeError::Eof) };
+            (pos + 3, &braced[..close], Some(pos + 4 + close))
+        } else if let Some((fixed, width)) = rest
+            .strip_prefix('u')
+            .map(|s| (s, 4))
+            .or_else(|| rest.strip_prefix('x').map(|s| (s, 2)))
+        {
+            // The cursor moves onto the last digit, so the input may end one character short.
+            let digits = &fixed[..take_chars(fixed, width)];
+            let count = digits.chars().count();
+            if count + 1 < width {
+                return Some(EscapeError::Eof);
+            }
+            (pos + 2, digits, (count == width).then_some(pos + 2 + digits.len()))
+        } else {
+            return None;
+        };
+        if !hex_is_nan(digits) {
+            return None;
+        }
+        let digits = u32::try_from(digits_start).ok()?;
+        Some(EscapeError::InvalidHex { digits, end: end.and_then(|end| u32::try_from(end).ok()) })
+    }
+
+    /// Moves the cursor to byte `target`, counting lines and columns over the raw characters.
+    fn move_raw_to(&mut self, target: u32) {
+        let start = self.index as usize;
+        let mut chars = self.input[start..].char_indices().peekable();
+        while let Some((_, ch)) = chars.next().filter(|&(i, _)| start + i < target as usize) {
+            if ch == '\n' || (ch == '\r' && chars.peek().is_none_or(|&(_, next)| next != '\n')) {
+                self.line += 1;
+                self.column = 0;
+            } else if ch != '\r' {
+                self.column += 1;
+            }
+        }
+        self.index = target;
+    }
+
+    /// Angular's cursor decodes an escape as soon as it moves onto it, so a bad escape right after the last character
+    /// of a token throws before the token is emitted. Returns whether the cursor is at one, after recovering like
+    /// Angular's `tokenize`: it reports the error and, for invalid digits, reads the escape as a `\` of text (the
+    /// cursor still peeks the backslash, then moves on from the escape's end); otherwise, the input ends.
+    ///
+    /// Not after an escaped NUL in text: Angular's lexing ends there, and the tokens after it are dropped.
+    fn recover_at_bad_escape(&mut self) -> bool {
+        let Some(error) = self.cursor_escape_error() else { return false };
+        let past_nul = self.tokens.iter().any(|t| {
+            t.token_type == HtmlTokenType::Text
+                && t.parts.iter().any(|p| process_escape_sequences(p, false).2)
+        });
+        if past_nul {
+            return false;
+        }
+        let start = self.index;
+        if let EscapeError::InvalidHex { digits, end } = error {
+            self.move_raw_to(digits);
+            self.error("Invalid hexadecimal escape sequence");
+            if let Some(end) = end {
+                self.move_raw_to(end);
+                // An escaped backslash, which the escape pass after tokenizing reads as `\`.
+                self.tokens.push(HtmlToken::with_part(HtmlTokenType::Text, "\\\\", start, end));
+                return true;
+            }
+        }
+        self.move_raw_to(self.length);
+        self.error("Unexpected character \"EOF\"");
+        true
     }
 
     /// Peeks at a character at offset from current position.
@@ -3142,13 +3242,20 @@ impl<'a> HtmlLexer<'a> {
             return;
         }
         let content = self.input[content_start as usize..self.index as usize].to_string();
+        // Angular drops the instruction when the cursor moves past its end onto a bad escape.
         let end_char = self.advance();
+        if self.recover_at_bad_escape() {
+            return;
+        }
         if end_char == '?' {
             if self.peek() != '>' {
                 self.error(&self.unexpected_character_message());
                 return;
             }
             self.advance();
+            if self.recover_at_bad_escape() {
+                return;
+            }
         }
         self.tokens.push(HtmlToken::with_part(
             HtmlTokenType::ProcessingInstruction,
