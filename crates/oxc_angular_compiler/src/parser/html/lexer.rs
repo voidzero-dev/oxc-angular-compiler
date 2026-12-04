@@ -3077,7 +3077,19 @@ impl<'a> HtmlLexer<'a> {
 
         if self.index >= self.length {
             // No closing quote: Angular's cursor throws at the end of the input before it ends the text token it is
-            // in, so that token is lost, with the empty one emitted after an interpolation or entity.
+            // in, so that token is lost, with the empty one emitted after an interpolation or entity. The bad escapes
+            // its cursor read in it are still reported.
+            if self.escaped_string {
+                let text = &self.input[text_start as usize..self.index as usize];
+                let first_raw = self.reads_raw_at(text_start as usize);
+                for (msg, offset) in process_escape_sequences(text, first_raw).1 {
+                    if msg != EOF_ERROR {
+                        let offset = text_start + offset as u32;
+                        let position = offsets_to_positions(self.input, &[offset])[0];
+                        self.push_error(msg, position, offset, offset);
+                    }
+                }
+            }
             if self.tokens.last().is_some_and(|t| {
                 t.token_type == HtmlTokenType::AttrValueText
                     && t.start == text_start

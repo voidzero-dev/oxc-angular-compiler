@@ -580,6 +580,9 @@ mod attributes {
         tokens.push((AttrValueInterpolation, parts(&["{{", ""]), 6, 8));
         tokens.push((Eof, vec![], 15, 15));
         assert_eq!(lex(r#"<a b="{{\x00abc"#, true), (tokens, eof_error(15)));
+        // The bad escapes in it are still reported.
+        let invalid = ("Invalid hexadecimal escape sequence".to_string(), 8);
+        assert_eq!(lex(r#"<a b="\xz"#, true).1, [invalid, eof_error(9)[0].clone()]);
     }
 }
 
