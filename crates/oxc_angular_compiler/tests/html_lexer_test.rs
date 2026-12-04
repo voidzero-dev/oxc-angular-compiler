@@ -41,6 +41,36 @@ fn tokenize_selectorless_and_humanize_parts(input: &str) -> Vec<(HtmlTokenType, 
     result.tokens.into_iter().map(|t| (t.token_type, t.parts)).collect()
 }
 
+/// A token type with its parts and span.
+type Token = (HtmlTokenType, Vec<String>, u32, u32);
+/// Tokens with their spans, and errors with their offsets.
+type Lexed = (Vec<Token>, Vec<(String, u32)>);
+
+/// Tokens with their spans, and errors with their offsets.
+fn lex(input: &str, escaped: bool) -> Lexed {
+    let result = HtmlLexer::new(input).with_escaped_string(escaped).tokenize();
+    let tokens =
+        result.tokens.into_iter().map(|t| (t.token_type, t.parts, t.start, t.end)).collect();
+    (tokens, result.errors.into_iter().map(|e| (e.msg, e.offset)).collect())
+}
+
+/// Tokens with their spans, and errors with their offsets, of an escaped string.
+fn lex_escaped(input: &str) -> Lexed {
+    lex(input, true)
+}
+
+fn text(value: &str, start: u32, end: u32) -> Token {
+    (HtmlTokenType::Text, vec![value.to_string()], start, end)
+}
+
+fn eof(offset: u32) -> Token {
+    (HtmlTokenType::Eof, vec![], offset, offset)
+}
+
+fn eof_error(offset: u32) -> (String, u32) {
+    ("Unexpected character \"EOF\"".to_string(), offset)
+}
+
 // ============================================================================
 // Basic Tag Tests
 // ============================================================================
@@ -1888,16 +1918,16 @@ mod processing_instructions {
         (HtmlTokenType::Eof, vec![])
     }
 
-    fn eof_error(offset: u32) -> (String, u32) {
-        ("Unexpected character \"EOF\"".to_string(), offset)
-    }
-
-    /// Tokens with their spans, and errors with their offsets.
+    /// `super::lex`, with each token type and its parts paired.
     fn lex(input: &str, escaped: bool) -> Lexed {
-        let result = HtmlLexer::new(input).with_escaped_string(escaped).tokenize();
-        let tokens =
-            result.tokens.into_iter().map(|t| ((t.token_type, t.parts), t.start, t.end)).collect();
-        (tokens, result.errors.into_iter().map(|e| (e.msg, e.offset)).collect())
+        let (tokens, errors) = super::lex(input, escaped);
+        (
+            tokens
+                .into_iter()
+                .map(|(token_type, parts, start, end)| ((token_type, parts), start, end))
+                .collect(),
+            errors,
+        )
     }
 
     fn errors(input: &str) -> Vec<(String, u32)> {
@@ -2197,58 +2227,46 @@ mod processing_instructions {
 mod escaped_line_continuations {
     use super::*;
 
-    type Lexed = (Vec<(HtmlTokenType, Vec<String>, u32, u32)>, Vec<(String, u32)>);
-
-    /// Tokens with their spans, and errors with their offsets, of an escaped string.
-    fn lex(input: &str) -> Lexed {
-        let result = HtmlLexer::new(input).with_escaped_string(true).tokenize();
-        let tokens =
-            result.tokens.into_iter().map(|t| (t.token_type, t.parts, t.start, t.end)).collect();
-        (tokens, result.errors.into_iter().map(|e| (e.msg, e.offset)).collect())
-    }
-
-    fn text(value: &str, start: u32, end: u32) -> (HtmlTokenType, Vec<String>, u32, u32) {
-        (HtmlTokenType::Text, vec![value.to_string()], start, end)
-    }
-
-    fn eof(offset: u32) -> (HtmlTokenType, Vec<String>, u32, u32) {
-        (HtmlTokenType::Eof, vec![], offset, offset)
-    }
-
     #[test]
     fn should_read_the_character_after_it_as_is() {
         // A NUL after it ends the text and the input.
-        assert_eq!(lex("a\\\n\0b<c>"), (vec![text("a", 0, 3), eof(3)], vec![]));
+        assert_eq!(lex_escaped("a\\\n\0b<c>"), (vec![text("a", 0, 3), eof(3)], vec![]));
         // A backslash after it is a character, which starts no line continuation.
-        assert_eq!(lex("a\\\n\\\nb"), (vec![text("a\\\nb", 0, 6), eof(6)], vec![]));
+        assert_eq!(lex_escaped("a\\\n\\\nb"), (vec![text("a\\\nb", 0, 6), eof(6)], vec![]));
     }
 
     #[test]
     fn should_read_a_backslash_starting_a_token_after_it_as_is() {
         // The token starts after the line continuation, and its escape is not decoded.
-        assert_eq!(lex("\\\n\\x41"), (vec![text("\\x41", 2, 6), eof(6)], vec![]));
+        assert_eq!(lex_escaped("\\\n\\x41"), (vec![text("\\x41", 2, 6), eof(6)], vec![]));
         let block_close = (HtmlTokenType::BlockClose, vec![], 6, 7);
-        assert_eq!(lex("\\\n\\u{0}"), (vec![text("\\u{0", 2, 6), block_close, eof(7)], vec![]));
+        assert_eq!(
+            lex_escaped("\\\n\\u{0}"),
+            (vec![text("\\u{0", 2, 6), block_close, eof(7)], vec![])
+        );
         let parts = |parts: &[&str]| parts.iter().map(ToString::to_string).collect::<Vec<_>>();
         assert_eq!(
-            lex("<a b=\"\\\n\\x41\">").0[3],
+            lex_escaped("<a b=\"\\\n\\x41\">").0[3],
             (HtmlTokenType::AttrValueText, parts(&["\\x41"]), 8, 12)
         );
         assert_eq!(
-            lex("<!--\\\n\\x41-->").0[1],
+            lex_escaped("<!--\\\n\\x41-->").0[1],
             (HtmlTokenType::RawText, parts(&["\\x41"]), 6, 10)
         );
         // After a start marker too.
         let interpolation = (HtmlTokenType::Interpolation, parts(&["{{", "\\u{", "}}"]), 0, 9);
         assert_eq!(
-            lex("{{\\\n\\u{}}"),
+            lex_escaped("{{\\\n\\u{}}"),
             (vec![text("", 0, 0), interpolation, text("", 9, 9), eof(9)], vec![])
         );
         let pi = (HtmlTokenType::ProcessingInstruction, parts(&["\\x0--"]), 0, 10);
-        assert_eq!(lex("<?\\\n\\x0-->"), (vec![pi, eof(10)], vec![]));
+        assert_eq!(lex_escaped("<?\\\n\\x0-->"), (vec![pi, eof(10)], vec![]));
         // And after a processing instruction that ends in error.
         let unexpected = ("Unexpected character \"\\\"".to_string(), 6);
-        assert_eq!(lex("<?x?\\\n\\xZZ>"), (vec![text("\\xZZ>", 6, 11), eof(11)], vec![unexpected]));
+        assert_eq!(
+            lex_escaped("<?x?\\\n\\xZZ>"),
+            (vec![text("\\xZZ>", 6, 11), eof(11)], vec![unexpected])
+        );
     }
 
     #[test]
@@ -2258,46 +2276,46 @@ mod escaped_line_continuations {
             (ty, vec![prefix.to_string(), name.to_string()], start, end)
         };
         // Where the cursor starts the name: after the `</` of a closing tag and the whitespace after it.
-        assert_eq!(lex("</\\\n\\x41>").0[0], tag(TagClose, "", "\\x41", 0, 9));
-        assert_eq!(lex("</ \\\n\\x41>").0[0], tag(TagClose, "", "\\x41", 0, 10));
+        assert_eq!(lex_escaped("</\\\n\\x41>").0[0], tag(TagClose, "", "\\x41", 0, 9));
+        assert_eq!(lex_escaped("</ \\\n\\x41>").0[0], tag(TagClose, "", "\\x41", 0, 10));
         // Not after a prefix, nor at a tag starting there.
-        assert_eq!(lex("<a \\\nx:\\x41>").0[1], tag(AttrName, "x", "A", 5, 11));
-        assert_eq!(lex("\\\n<\\x41>").0[0], tag(TagOpenStart, "", "A", 2, 7));
-        assert_eq!(lex("\\\n<a:\\x62>").0[0], tag(TagOpenStart, "a", "b", 2, 9));
-        assert_eq!(lex("\\\n</\\x41>").0[0], tag(TagClose, "", "A", 2, 9));
+        assert_eq!(lex_escaped("<a \\\nx:\\x41>").0[1], tag(AttrName, "x", "A", 5, 11));
+        assert_eq!(lex_escaped("\\\n<\\x41>").0[0], tag(TagOpenStart, "", "A", 2, 7));
+        assert_eq!(lex_escaped("\\\n<a:\\x62>").0[0], tag(TagOpenStart, "a", "b", 2, 9));
+        assert_eq!(lex_escaped("\\\n</\\x41>").0[0], tag(TagClose, "", "A", 2, 9));
     }
 
     #[test]
     fn should_skip_only_the_cr_of_a_crlf() {
         // The LF is read as is, and an escape after it is decoded.
-        assert_eq!(lex("a\\\r\nb"), (vec![text("a\nb", 0, 5), eof(5)], vec![]));
-        assert_eq!(lex("a\\\r\n\\x41"), (vec![text("a\nA", 0, 8), eof(8)], vec![]));
+        assert_eq!(lex_escaped("a\\\r\nb"), (vec![text("a\nb", 0, 5), eof(5)], vec![]));
+        assert_eq!(lex_escaped("a\\\r\n\\x41"), (vec![text("a\nA", 0, 8), eof(8)], vec![]));
         // An escaped NUL there ends the input: the bad escape after it is not read.
-        assert_eq!(lex("a\\\r\n\\x00\\xzz").1, []);
+        assert_eq!(lex_escaped("a\\\r\n\\x00\\xzz").1, []);
     }
 
     #[test]
     fn should_normalize_line_endings_after_decoding_escapes() {
         // Angular's `_processCarriageReturns` runs on the characters the cursor reads: a CR before a line
         // continuation and the LF after it are one line ending.
-        assert_eq!(lex("a\r\\\r\nb"), (vec![text("a\nb", 0, 6), eof(6)], vec![]));
-        assert_eq!(lex("a\\\n\\\r\nb"), (vec![text("a\\\nb", 0, 7), eof(7)], vec![]));
+        assert_eq!(lex_escaped("a\r\\\r\nb"), (vec![text("a\nb", 0, 6), eof(6)], vec![]));
+        assert_eq!(lex_escaped("a\\\n\\\r\nb"), (vec![text("a\\\nb", 0, 7), eof(7)], vec![]));
         let parts = |parts: &[&str]| parts.iter().map(ToString::to_string).collect::<Vec<_>>();
         let interpolation = (HtmlTokenType::Interpolation, parts(&["{{", "a"]), 4, 7);
         assert_eq!(
-            lex("\\\r\\\r{{a"),
+            lex_escaped("\\\r\\\r{{a"),
             (vec![text("\\\n", 2, 4), interpolation, text("", 7, 7), eof(7)], vec![])
         );
-        let part = |input: &str, token: usize| lex(input).0[token].1[0].clone();
+        let part = |input: &str, token: usize| lex_escaped(input).0[token].1[0].clone();
         assert_eq!(part("<a b=\"x\r\\\r\ny\">", 3), "x\ny");
         assert_eq!(part("<!--x\r\\\r\ny-->", 1), "x\ny");
         assert_eq!(part("<![CDATA[x\r\\\r\ny]]>", 1), "x\ny");
         assert_eq!(part("<script>x\r\\\r\ny</script>", 2), "x\ny");
         assert_eq!(part("<textarea>x\r\\\r\ny</textarea>", 2), "x\ny");
-        assert_eq!(lex("{{x\r\\\r\ny}}").0[1].1[1], "x\ny");
+        assert_eq!(lex_escaped("{{x\r\\\r\ny}}").0[1].1[1], "x\ny");
         // An escaped CR is a CR too.
-        assert_eq!(lex(r"a\r").0[0].1[0], "a\n");
-        assert_eq!(lex("a\\r\nb"), (vec![text("a\nb", 0, 5), eof(5)], vec![]));
+        assert_eq!(lex_escaped(r"a\r").0[0].1[0], "a\n");
+        assert_eq!(lex_escaped("a\\r\nb"), (vec![text("a\nb", 0, 5), eof(5)], vec![]));
         // A doctype and a processing instruction keep their CRs.
         assert_eq!(part(r"<!DOCTYPE a\rb>", 0), "DOCTYPE a\rb");
         assert_eq!(part("<?x\r\\\r\n?>z", 0), "x\r\n");
@@ -2312,9 +2330,9 @@ mod escaped_line_continuations {
     #[test]
     fn should_report_nothing_after_an_escaped_nul_in_text() {
         // Angular's text ends at the NUL, which ends the input: the open tag after it is not read.
-        assert_eq!(lex("a\\0<a b=\""), (vec![text("a", 0, 1), eof(1)], vec![]));
-        assert_eq!(lex("\\0<a b=\""), (vec![eof(0)], vec![]));
-        assert_eq!(lex("\\0\\\n<a b=\""), (vec![eof(0)], vec![]));
+        assert_eq!(lex_escaped("a\\0<a b=\""), (vec![text("a", 0, 1), eof(1)], vec![]));
+        assert_eq!(lex_escaped("\\0<a b=\""), (vec![eof(0)], vec![]));
+        assert_eq!(lex_escaped("\\0\\\n<a b=\""), (vec![eof(0)], vec![]));
     }
 }
 
@@ -2323,48 +2341,25 @@ mod escaped_line_continuations {
 mod escaped_code_points {
     use super::*;
 
-    type Token = (HtmlTokenType, Vec<String>, u32, u32);
-    type Lexed = (Vec<Token>, Vec<(String, u32)>);
-
-    /// Tokens with their spans, and errors with their offsets, of an escaped string.
-    fn lex(input: &str) -> Lexed {
-        let result = HtmlLexer::new(input).with_escaped_string(true).tokenize();
-        let tokens =
-            result.tokens.into_iter().map(|t| (t.token_type, t.parts, t.start, t.end)).collect();
-        (tokens, result.errors.into_iter().map(|e| (e.msg, e.offset)).collect())
-    }
-
-    fn text(value: &str, start: u32, end: u32) -> Token {
-        (HtmlTokenType::Text, vec![value.to_string()], start, end)
-    }
-
-    fn eof(offset: u32) -> Token {
-        (HtmlTokenType::Eof, vec![], offset, offset)
-    }
-
-    fn eof_error(offset: u32) -> (String, u32) {
-        ("Unexpected character \"EOF\"".to_string(), offset)
-    }
-
     #[test]
     fn should_read_the_digits_like_parse_int() {
         // `parseInt("0\\", 16)` is 0: an escaped NUL, which ends the text.
-        let (tokens, errors) = lex(r"a\x0\b");
+        let (tokens, errors) = lex_escaped(r"a\x0\b");
         assert_eq!((&tokens[0].1, errors), (&vec!["a".to_string()], vec![]));
     }
 
     #[test]
     fn should_read_invalid_digits_as_a_backslash() {
         let invalid = ("Invalid hexadecimal escape sequence".to_string(), 2);
-        assert_eq!(lex(r"\xzzb"), (vec![text("\\b", 0, 5), eof(5)], vec![invalid]));
+        assert_eq!(lex_escaped(r"\xzzb"), (vec![text("\\b", 0, 5), eof(5)], vec![invalid]));
     }
 
     #[test]
     fn should_drop_the_token_at_an_escape_cut_short_by_the_end_of_the_input() {
         // Angular's cursor throws inside the token: it is lost, and the error is the one at the end of the input.
-        assert_eq!(lex(r"a\u{12"), (vec![eof(6)], vec![eof_error(6)]));
-        assert_eq!(lex(r"{{a\u{"), (vec![text("", 0, 0), eof(6)], vec![eof_error(6)]));
-        assert_eq!(lex(r#"<a b="\u{"#).1, [eof_error(9)]);
+        assert_eq!(lex_escaped(r"a\u{12"), (vec![eof(6)], vec![eof_error(6)]));
+        assert_eq!(lex_escaped(r"{{a\u{"), (vec![text("", 0, 0), eof(6)], vec![eof_error(6)]));
+        assert_eq!(lex_escaped(r#"<a b="\u{"#).1, [eof_error(9)]);
     }
 
     #[test]
@@ -2373,16 +2368,19 @@ mod escaped_code_points {
         // token it is in is lost, and the backslash it still peeks starts a text. Here for a processing
         // instruction, an end tag and the text of a comment.
         let invalid = |offset| ("Invalid hexadecimal escape sequence".to_string(), offset);
-        assert_eq!(lex("\\\n<?\\xzz"), (vec![text("\\", 4, 8), eof(8)], vec![invalid(6)]));
+        assert_eq!(lex_escaped("\\\n<?\\xzz"), (vec![text("\\", 4, 8), eof(8)], vec![invalid(6)]));
         assert_eq!(
-            lex(r"<?ab\xzzcd?>e"),
+            lex_escaped(r"<?ab\xzzcd?>e"),
             (vec![text("\\cd?>e", 4, 13), eof(13)], vec![invalid(6)])
         );
-        assert_eq!(lex(r"<?'\xzz'?>e"), (vec![text("\\'?>e", 3, 11), eof(11)], vec![invalid(5)]));
-        assert_eq!(lex(r"x</a>\xzz"), (vec![text("x\\", 0, 9), eof(9)], vec![invalid(7)]));
+        assert_eq!(
+            lex_escaped(r"<?'\xzz'?>e"),
+            (vec![text("\\'?>e", 3, 11), eof(11)], vec![invalid(5)])
+        );
+        assert_eq!(lex_escaped(r"x</a>\xzz"), (vec![text("x\\", 0, 9), eof(9)], vec![invalid(7)]));
         let comment_start = (HtmlTokenType::CommentStart, vec![], 0, 4);
         assert_eq!(
-            lex(r"<!--a\xzzb-->c"),
+            lex_escaped(r"<!--a\xzzb-->c"),
             (vec![comment_start, text("\\b-->c", 5, 14), eof(14)], vec![invalid(7)])
         );
     }
@@ -2393,20 +2391,23 @@ mod escaped_code_points {
         // after it begins at the backslash, and is lost with it. Offsets are in bytes.
         let invalid = ("Invalid hexadecimal escape sequence".to_string(), 6);
         assert_eq!(
-            lex(r"é<?\xzz\u{"),
+            lex_escaped(r"é<?\xzz\u{"),
             (vec![text("é", 0, 2), eof(11)], vec![invalid, eof_error(11)])
         );
         // So is the text after an entity.
         let entity =
             (HtmlTokenType::EncodedEntity, vec!["&".to_string(), "&amp;".to_string()], 0, 5);
-        assert_eq!(lex(r"&amp;x\u{"), (vec![text("", 0, 0), entity, eof(9)], vec![eof_error(9)]));
+        assert_eq!(
+            lex_escaped(r"&amp;x\u{"),
+            (vec![text("", 0, 0), entity, eof(9)], vec![eof_error(9)])
+        );
     }
 
     #[test]
     fn should_report_the_bad_escapes_in_input_order() {
         let invalid = |offset| ("Invalid hexadecimal escape sequence".to_string(), offset);
         assert_eq!(
-            lex(r"\xzz<?x?>\xzz"),
+            lex_escaped(r"\xzz<?x?>\xzz"),
             (vec![text("\\\\", 0, 13), eof(13)], vec![invalid(2), invalid(11)])
         );
     }
@@ -2415,18 +2416,21 @@ mod escaped_code_points {
     fn should_report_eof_after_invalid_digits_that_end_the_input() {
         // The cursor fails to move past them: the token is lost, and the input ends.
         let invalid = |offset| ("Invalid hexadecimal escape sequence".to_string(), offset);
-        assert_eq!(lex(r"\xz"), (vec![eof(3)], vec![invalid(2), eof_error(3)]));
-        assert_eq!(lex(r"a\xz"), (vec![eof(4)], vec![invalid(3), eof_error(4)]));
-        assert_eq!(lex(r"a\uZZZ"), (vec![eof(6)], vec![invalid(3), eof_error(6)]));
-        assert_eq!(lex(r"{{a\xz"), (vec![text("", 0, 0), eof(6)], vec![invalid(5), eof_error(6)]));
+        assert_eq!(lex_escaped(r"\xz"), (vec![eof(3)], vec![invalid(2), eof_error(3)]));
+        assert_eq!(lex_escaped(r"a\xz"), (vec![eof(4)], vec![invalid(3), eof_error(4)]));
+        assert_eq!(lex_escaped(r"a\uZZZ"), (vec![eof(6)], vec![invalid(3), eof_error(6)]));
+        assert_eq!(
+            lex_escaped(r"{{a\xz"),
+            (vec![text("", 0, 0), eof(6)], vec![invalid(5), eof_error(6)])
+        );
     }
 
     #[test]
     fn should_read_nothing_after_an_escape_cut_short_by_the_end_of_the_input() {
         // Angular's cursor throws at the end of the input: the bad escape after it is never read.
-        assert_eq!(lex(r"a\u{\xzz"), (vec![eof(8)], vec![eof_error(8)]));
-        assert_eq!(lex(r"<!--\u{\xzz").1, [eof_error(11)]);
-        assert_eq!(lex(r#"<a b="\u{\xzz"#).1, [eof_error(13)]);
+        assert_eq!(lex_escaped(r"a\u{\xzz"), (vec![eof(8)], vec![eof_error(8)]));
+        assert_eq!(lex_escaped(r"<!--\u{\xzz").1, [eof_error(11)]);
+        assert_eq!(lex_escaped(r#"<a b="\u{\xzz"#).1, [eof_error(13)]);
     }
 
     #[test]
@@ -2437,21 +2441,24 @@ mod escaped_code_points {
             (token_type, vec![prefix.to_string(), name.to_string()], start, end)
         };
         let open_end = |offset| (TagOpenEnd, vec![], offset, offset + 1);
-        assert_eq!(lex(r"</a\x4:b>"), (vec![name(TagClose, "", "a\u{4}b", 0, 9), eof(9)], vec![]));
         assert_eq!(
-            lex(r"<a\x4:b>"),
+            lex_escaped(r"</a\x4:b>"),
+            (vec![name(TagClose, "", "a\u{4}b", 0, 9), eof(9)], vec![])
+        );
+        assert_eq!(
+            lex_escaped(r"<a\x4:b>"),
             (vec![name(TagOpenStart, "", "a\u{4}b", 0, 7), open_end(7), eof(8)], vec![])
         );
         assert_eq!(
-            lex(r"<a\u41:b>"),
+            lex_escaped(r"<a\u41:b>"),
             (vec![name(TagOpenStart, "", "aA", 0, 8), open_end(8), eof(9)], vec![])
         );
         assert_eq!(
-            lex(r"<a\x3ab>"),
+            lex_escaped(r"<a\x3ab>"),
             (vec![name(TagOpenStart, "a", "b", 0, 7), open_end(7), eof(8)], vec![])
         );
         assert_eq!(
-            lex(r"<a b\x3ac>"),
+            lex_escaped(r"<a b\x3ac>"),
             (
                 vec![
                     name(TagOpenStart, "", "a", 0, 2),
@@ -2491,7 +2498,7 @@ mod escaped_code_points {
         // Angular's cursor throws when it moves past the `}` onto a bad escape, so the case or form is not ended.
         // Between the cases, the escape then starts a case value. Expected values are from Angular 22.3.0.
         use HtmlTokenType::*;
-        let lex = |input: &str| {
+        let lex_icu = |input: &str| {
             let result = HtmlLexer::new(input)
                 .with_escaped_string(true)
                 .with_expansion_forms(true)
@@ -2523,18 +2530,18 @@ mod escaped_code_points {
         let mut tokens = start((14, 15));
         tokens.extend([part(Text, "c", 15, 16), token(ExpansionCaseExpEnd, 16, 17), eof(22)]);
         assert_eq!(
-            lex(r"{a, select, b {c}}\xzz"),
+            lex_icu(r"{a, select, b {c}}\xzz"),
             (tokens, vec![invalid(hint, 20), eof_error(22)])
         );
         let mut tokens = start((14, 17));
         tokens.extend([token(ExpansionCaseExpEnd, 17, 18), eof(23)]);
         assert_eq!(
-            lex("{a, select, b {\\\n}}\\xzz"),
+            lex_icu("{a, select, b {\\\n}}\\xzz"),
             (tokens, vec![invalid(hint, 21), eof_error(23)])
         );
         let mut tokens = start((14, 15));
         tokens.extend([part(Text, "c\\", 15, 21), token(ExpansionCaseExpEnd, 21, 22), eof(22)]);
-        assert_eq!(lex(r"{a, select, b {c}\xzz}"), (tokens, vec![invalid("", 19)]));
+        assert_eq!(lex_icu(r"{a, select, b {c}\xzz}"), (tokens, vec![invalid("", 19)]));
         let mut tokens = start((14, 15));
         tokens.extend([
             part(Text, "c", 15, 16),
@@ -2546,7 +2553,7 @@ mod escaped_code_points {
             token(ExpansionFormEnd, 26, 27),
             eof(27),
         ]);
-        assert_eq!(lex(r"{a, select, b {c}}\xzz {d}}"), (tokens, vec![invalid(hint, 20)]));
+        assert_eq!(lex_icu(r"{a, select, b {c}}\xzz {d}}"), (tokens, vec![invalid(hint, 20)]));
     }
 }
 
@@ -2557,15 +2564,16 @@ mod escaped_nul_errors {
 
     type Lexed = (Vec<(HtmlTokenType, u32, u32)>, Vec<(String, u32)>);
 
-    /// Token types with their spans, and errors with their offsets.
+    /// `lex_escaped`, with the token types and spans only.
     fn lex(input: &str) -> Lexed {
-        let result = HtmlLexer::new(input).with_escaped_string(true).tokenize();
-        let tokens = result.tokens.into_iter().map(|t| (t.token_type, t.start, t.end)).collect();
-        (tokens, result.errors.into_iter().map(|e| (e.msg, e.offset)).collect())
-    }
-
-    fn eof_error(offset: u32) -> (String, u32) {
-        ("Unexpected character \"EOF\"".to_string(), offset)
+        let (tokens, errors) = lex_escaped(input);
+        (
+            tokens
+                .into_iter()
+                .map(|(token_type, _, start, end)| (token_type, start, end))
+                .collect(),
+            errors,
+        )
     }
 
     #[test]
@@ -3617,22 +3625,10 @@ mod expansion_forms {
 mod entities_extended {
     use super::*;
 
-    type Lexed = (Vec<(HtmlTokenType, Vec<String>, u32, u32)>, Vec<(String, u32)>);
-
-    fn lex(input: &str, escaped: bool) -> Lexed {
-        let result = HtmlLexer::new(input).with_escaped_string(escaped).tokenize();
-        let tokens =
-            result.tokens.into_iter().map(|t| (t.token_type, t.parts, t.start, t.end)).collect();
-        (tokens, result.errors.into_iter().map(|e| (e.msg, e.offset)).collect())
-    }
-
     #[test]
     fn should_drop_the_characters_of_a_bad_entity_in_text() {
         // Angular's `_consumeEntity` throws out of the text: the characters it read are lost, and lexing goes on
         // where its cursor stopped. Expected values are from Angular 22.3.0.
-        let text =
-            |value: &str, start, end| (HtmlTokenType::Text, vec![value.to_string()], start, end);
-        let eof = |offset| (HtmlTokenType::Eof, vec![], offset, offset);
         let unparsable = |entity: &str, kind: &str, offset| {
             let msg = format!(
                 "Unable to parse entity \"{entity}\" - {kind} character reference entities must end with \";\""
@@ -3674,8 +3670,6 @@ mod entities_extended {
         // Angular's cursor throws out of `_consumeEntity` when it moves onto a bad escape: the entity is lost, and its
         // tokenizer reads the escape as a `\` of text. Expected values are from Angular 22.3.0 (with UTF-8 offsets).
         use HtmlTokenType::*;
-        let text = |value: &str, start, end| (Text, vec![value.to_string()], start, end);
-        let eof = |offset| (Eof, vec![], offset, offset);
         let invalid = |offset| vec![("Invalid hexadecimal escape sequence".to_string(), offset)];
         assert_eq!(lex(r"&#\xz;", true), (vec![text("\\", 0, 6), eof(6)], invalid(4)));
         assert_eq!(lex(r"&#1\xz;", true), (vec![text("\\", 0, 7), eof(7)], invalid(5)));
