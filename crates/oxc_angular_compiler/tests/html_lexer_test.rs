@@ -698,6 +698,23 @@ mod attributes {
             (vec![value("&", 6, 10), eof(10)], vec![eof_error(10)])
         );
     }
+
+    #[test]
+    fn should_keep_an_empty_unquoted_value_before_a_nul() {
+        // Angular's value text ends at the NUL, which its cursor peeks as EOF. Expected values are from Angular 22.3.0.
+        use HtmlTokenType::*;
+        let tokens = |value_at| {
+            vec![
+                token(IncompleteTagOpen, &["", "a"], 0, 2),
+                token(AttrName, &["", "x"], 3, 4),
+                token(AttrValueText, &[""], value_at, value_at),
+                eof(value_at),
+            ]
+        };
+        assert_eq!(lex_escaped(r"<a x=\x00"), (tokens(5), vec![]));
+        assert_eq!(lex_escaped(r"<a x= \0b"), (tokens(6), vec![]));
+        assert_eq!(lex("<a x=\0", false), (tokens(5), vec![]));
+    }
 }
 
 // ============================================================================

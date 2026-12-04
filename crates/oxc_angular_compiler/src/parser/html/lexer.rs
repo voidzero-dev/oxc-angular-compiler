@@ -2947,7 +2947,9 @@ impl<'a> HtmlLexer<'a> {
                     }
                 }
                 let value = &self.input[text_start as usize..self.index as usize];
-                if !value.is_empty() {
+                // Angular's text token is there even when the value is empty; this keeps the empty one before a NUL,
+                // raw or escaped, where the input ends for Angular's cursor.
+                if !value.is_empty() || self.at_nul() {
                     self.tokens.push(HtmlToken::with_part(
                         HtmlTokenType::AttrValueText,
                         value,
