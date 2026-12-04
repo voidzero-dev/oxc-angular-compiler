@@ -2033,13 +2033,11 @@ mod processing_instructions {
             lex(r"<?x?>\uZZZ", true),
             (vec![(eof(), 10, 10)], vec![invalid(7), eof_error(10)])
         );
-        // A good escape keeps the instruction, and so does a bad one after an escaped NUL in text, which ends the
-        // input.
+        // A good escape keeps the instruction.
         assert_eq!(
             lex(r"<?x?>\u{41}", true),
             (vec![(pi("x"), 0, 5), (text("A"), 5, 11), (eof(), 11, 11)], vec![])
         );
-        assert_eq!(lex(r"\u{0}<?x>\u{", true), (vec![(eof(), 0, 0)], vec![]));
     }
 
     #[test]
@@ -2154,6 +2152,7 @@ mod escaped_line_continuations {
     #[test]
     fn should_report_nothing_after_an_escaped_nul_in_text() {
         // Angular's text ends at the NUL, which ends the input: the open tag after it is not read.
+        assert_eq!(lex("a\\0<a b=\""), (vec![text("a", 0, 1), eof(1)], vec![]));
         assert_eq!(lex("\\0<a b=\""), (vec![eof(0)], vec![]));
         assert_eq!(lex("\\0\\\n<a b=\""), (vec![eof(0)], vec![]));
     }
@@ -2236,6 +2235,31 @@ mod escaped_nul_errors {
     fn should_report_an_escaped_nul_after_an_incomplete_comment_or_cdata_start_as_eof() {
         assert_eq!(lex(r"<!-\0").1, [eof_error(3)]);
         assert_eq!(lex(r"<![\0").1, [eof_error(3)]);
+    }
+
+    #[test]
+    fn should_stop_lexing_at_an_escaped_nul_where_angular_does() {
+        use HtmlTokenType::*;
+        // Angular's cursor peeks the NUL as EOF: a token that stops at EOF stops there, and so does the lexer, so
+        // the bad escape after it is not read.
+        assert_eq!(
+            lex(r"{{\0}}<?x?>\xZZ"),
+            (vec![(Text, 0, 0), (Interpolation, 0, 2), (Text, 2, 2), (Eof, 2, 2)], vec![])
+        );
+        assert_eq!(lex(r"{{\0}}<?x?>\u{").1, []);
+        assert_eq!(
+            lex(r"@if (\0) {}<?x?>\xZZ"),
+            (vec![(IncompleteBlockOpen, 0, 4), (Eof, 5, 5)], vec![])
+        );
+        assert_eq!(
+            lex(r"@let a = \0;<?x?>\xZZ"),
+            (vec![(IncompleteLet, 0, 9), (LetValue, 9, 9), (Eof, 9, 9)], vec![])
+        );
+        assert_eq!(lex(r"<a \0><?x?>\xZZ"), (vec![(IncompleteTagOpen, 0, 2), (Eof, 3, 3)], vec![]));
+        assert_eq!(lex(r"<a\0><?x?>\xZZ"), (vec![(IncompleteTagOpen, 0, 2), (Eof, 2, 2)], vec![]));
+        // An attribute value reads the NUL as text and goes on, so the error is reported.
+        let invalid = ("Invalid hexadecimal escape sequence".to_string(), 17);
+        assert_eq!(lex(r#"<a b="\0"><?x?>\xZZ"#).1, [invalid]);
     }
 }
 

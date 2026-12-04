@@ -681,7 +681,7 @@ impl<'a> HtmlLexer<'a> {
         self.find_line_continuations();
         self.skip_line_continuation();
         // Like Angular's loop, stop at a NUL, raw or escaped: its cursor peeks one as `$EOF`.
-        while self.index < self.length && self.peek() != chars::EOF && !self.at_nul() {
+        while self.index < self.length && self.peek() != chars::EOF {
             self.scan_token();
         }
 
@@ -948,12 +948,13 @@ impl<'a> HtmlLexer<'a> {
     /// A code-point escape at byte `pos` (a backslash), read as one character by `code_point_escape_value_at`.
     /// Returns the character and the escape's length in bytes; none for any other escape.
     ///
-    /// An escape with no digits, one cut short by the end of the input, a surrogate, or NUL (the cursor's end of
-    /// input) reads as U+FFFD, which is no structural character: the escape stays inside its token, whose text
-    /// `process_escape_sequences` decodes, reporting the invalid ones and ending the text at NUL.
+    /// NUL reads as `chars::EOF`, as Angular's cursor peeks it, so a scan stops there where Angular's does. An escape
+    /// with no digits, one cut short by the end of the input, or a surrogate reads as U+FFFD, which is no structural
+    /// character: the escape stays inside its token, whose text `process_escape_sequences` decodes, reporting the
+    /// invalid ones.
     fn code_point_escape_at(&self, pos: usize) -> Option<(char, usize)> {
         let (value, len) = self.code_point_escape_value_at(pos)?;
-        let ch = value.and_then(char::from_u32).filter(|&ch| ch != '\0');
+        let ch = value.and_then(char::from_u32);
         Some((ch.unwrap_or(char::REPLACEMENT_CHARACTER), len))
     }
 
@@ -968,17 +969,14 @@ impl<'a> HtmlLexer<'a> {
     }
 
     /// Whether the cursor is at a raw or escaped NUL, which Angular's cursor peeks as EOF but can move past.
-    /// `peek` reads an escaped NUL as U+FFFD. False at the end of the input, and at a backslash that ends an
-    /// escaped string: Angular peeks EOF there too, but moving past it is the end of the input.
+    /// False at the end of the input, and at a backslash that ends an escaped string: Angular peeks EOF there too,
+    /// but moving past it is the end of the input.
     fn at_nul(&self) -> bool {
-        let pos = self.index as usize;
-        if self.escaped_string && self.raw_peek() == '\\' && !self.reads_raw_at(pos) {
-            pos + 1 < self.length as usize
-                && (self.peek() == chars::EOF
-                    || matches!(self.code_point_escape_value_at(pos), Some((Some(0), _))))
-        } else {
-            self.index < self.length && self.peek() == chars::EOF
-        }
+        let trailing_backslash = self.escaped_string
+            && self.index + 1 == self.length
+            && self.raw_peek() == '\\'
+            && !self.reads_raw_at(self.index as usize);
+        self.index < self.length && self.peek() == chars::EOF && !trailing_backslash
     }
 
     /// The error Angular's `EscapedCharacterCursor` throws when it moves onto the escape at the cursor, if any. It
@@ -1167,7 +1165,7 @@ impl<'a> HtmlLexer<'a> {
     /// Angular's `_unexpectedCharacterErrorMsg` for the character at the cursor. A NUL, raw or escaped, is `EOF`,
     /// as Angular's cursor peeks it.
     fn unexpected_character_message(&self) -> String {
-        if self.index >= self.length || self.peek() == chars::EOF || self.at_nul() {
+        if self.index >= self.length || self.peek() == chars::EOF {
             "Unexpected character \"EOF\"".to_string()
         } else {
             format!("Unexpected character \"{}\"", self.peek())
