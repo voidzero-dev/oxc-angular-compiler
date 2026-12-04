@@ -2206,6 +2206,14 @@ mod escaped_code_points {
         assert_eq!(lex(r"{{a\u{"), (vec![text("", 0, 0), eof(6)], vec![eof_error(6)]));
         assert_eq!(lex(r#"<a b="\u{"#).1, [eof_error(9)]);
     }
+
+    #[test]
+    fn should_read_nothing_after_an_escape_cut_short_by_the_end_of_the_input() {
+        // Angular's cursor throws at the end of the input: the bad escape after it is never read.
+        assert_eq!(lex(r"a\u{\xzz"), (vec![eof(8)], vec![eof_error(8)]));
+        assert_eq!(lex(r"<!--\u{\xzz").1, [eof_error(11)]);
+        assert_eq!(lex(r#"<a b="\u{\xzz"#).1, [eof_error(13)]);
+    }
 }
 
 /// An escaped NUL where a character is required, which Angular reports as EOF. Expected values are from

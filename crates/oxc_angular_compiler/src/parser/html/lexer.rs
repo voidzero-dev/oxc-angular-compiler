@@ -397,13 +397,11 @@ fn process_escape_sequences(
                     ));
                     result.push('\\');
                 }
-                // The text ends inside the escape
+                // The text ends inside the escape: Angular's cursor throws there, at the end of the input, and
+                // reads nothing more.
                 _ => {
                     errors.push((EOF_ERROR.to_string(), text.len()));
-                    result.push('\\');
-                    result.push(next);
-                    i += 2;
-                    continue;
+                    return (result, errors, false);
                 }
             }
             i += escape.len;
