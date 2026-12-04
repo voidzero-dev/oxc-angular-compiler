@@ -860,21 +860,25 @@ impl<'a> HtmlLexer<'a> {
         }
     }
 
-    /// A code-point escape at byte `pos` (a backslash), read as one character with the length Angular's
-    /// `EscapedCharacterCursor` gives it: `\u{...}` up to the next `}`, `\u` plus 4 characters, `\x` plus 2, or up
-    /// to three octal digits. Returns the character and the escape's length in bytes; none for any other escape.
+    /// A code-point escape at byte `pos` (a backslash), read as one character by `code_point_escape_value_at`.
+    /// Returns the character and the escape's length in bytes; none for any other escape.
     ///
-    /// The digits are read like JavaScript's `parseInt`, so `\u{41zz}` is `A`. An escape with no digits, one cut
-    /// short by the end of the input, a surrogate, or NUL (the cursor's end of input) reads as U+FFFD, which is no
-    /// structural character: the escape stays inside its token, whose text `process_escape_sequences` decodes,
-    /// reporting the invalid ones and ending the text at NUL.
+    /// An escape with no digits, one cut short by the end of the input, a surrogate, or NUL (the cursor's end of
+    /// input) reads as U+FFFD, which is no structural character: the escape stays inside its token, whose text
+    /// `process_escape_sequences` decodes, reporting the invalid ones and ending the text at NUL.
     fn code_point_escape_at(&self, pos: usize) -> Option<(char, usize)> {
         let (value, len) = self.code_point_escape_value_at(pos)?;
         let ch = value.and_then(char::from_u32).filter(|&ch| ch != '\0');
         Some((ch.unwrap_or(char::REPLACEMENT_CHARACTER), len))
     }
 
-    /// Like `code_point_escape_at`, but returns the raw code point.
+    /// A code-point escape at byte `pos` (a backslash), with the length Angular's `EscapedCharacterCursor` gives it:
+    /// `\u{...}` up to the next `}`, `\u` plus 4 characters, `\x` plus 2, or up to three octal digits. Returns the
+    /// code point (none when the escape has no digits or is cut short by the end of the input) and the escape's
+    /// length in bytes; none for any other escape.
+    ///
+    /// The digits are read like JavaScript's `parseInt`, so `\u{41zz}` is `A`. The code point is not checked: it
+    /// can be 0, a surrogate, or out of range.
     fn code_point_escape_value_at(&self, pos: usize) -> Option<(Option<u32>, usize)> {
         let rest = self.input.get(pos..)?.strip_prefix('\\')?;
         let take_chars = |s: &str, n: usize| s.char_indices().nth(n).map_or(s.len(), |(i, _)| i);
@@ -898,14 +902,18 @@ impl<'a> HtmlLexer<'a> {
         Some((parse_int_prefix(digits, radix).filter(|_| complete), len))
     }
 
-    /// Whether the cursor is at a raw or escaped NUL, which Angular peeks as EOF.
+    /// Whether the cursor is at a raw or escaped NUL, which Angular's cursor peeks as EOF but can move past.
+    /// `peek` reads an escaped NUL as U+FFFD. False at the end of the input, and at a backslash that ends an
+    /// escaped string: Angular peeks EOF there too, but moving past it is the end of the input.
     fn at_nul(&self) -> bool {
-        self.peek() == chars::EOF
-            || (self.escaped_string
-                && matches!(
-                    self.code_point_escape_value_at(self.index as usize),
-                    Some((Some(0), _))
-                ))
+        let pos = self.index as usize;
+        if self.escaped_string && self.raw_peek() == '\\' {
+            pos + 1 < self.length as usize
+                && (self.peek() == chars::EOF
+                    || matches!(self.code_point_escape_value_at(pos), Some((Some(0), _))))
+        } else {
+            self.index < self.length && self.peek() == chars::EOF
+        }
     }
 
     /// Peeks at a character at offset from current position.
@@ -3053,7 +3061,7 @@ impl<'a> HtmlLexer<'a> {
     /// `_consumeProcessingInstruction`: up to a `?` or `>` outside quotes, then `>`.
     fn scan_processing_instruction(&mut self, start: u32) {
         let content_start = self.index;
-        while !matches!(self.peek(), '?' | '>') && !self.at_nul() {
+        while self.index < self.length && !matches!(self.peek(), '?' | '>') && !self.at_nul() {
             let ch = self.peek();
             self.advance();
             if ch == '"' || ch == '\'' || ch == '`' {
