@@ -336,8 +336,9 @@ fn split_attr_ns_prefix(name: &str) -> (&str, &str) {
 }
 
 /// The value JavaScript's `parseInt(digits, radix)` gives, for the values a character can have: leading whitespace
-/// and a sign are skipped (`-0` is 0, which the cursor reads as NUL too), a `0x` prefix is allowed in base 16, and
-/// the longest run of digits counts. None when it is NaN.
+/// is skipped, a `0x` prefix is allowed in base 16, and the longest run of digits counts. None when it is NaN.
+/// A sign is skipped too, so a negative value reads as its absolute value: right for `-0`, which the cursor reads as
+/// NUL too, while for `\x-5` Angular's `String.fromCodePoint` throws a `RangeError` and this reads U+0005.
 fn parse_int_prefix(digits: &str, radix: u32) -> Option<u32> {
     let digits = digits.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
     let digits = digits.strip_prefix(['+', '-']).unwrap_or(digits);
