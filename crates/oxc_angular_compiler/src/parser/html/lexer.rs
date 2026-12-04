@@ -1056,10 +1056,15 @@ impl<'a> HtmlLexer<'a> {
     /// decodes the escape at once: `\u{` with no `}` after it, `\u` with fewer than 3 UTF-16 units after it and `\x`
     /// with none run into the end of the input, and digits `parseInt` reads as NaN are invalid.
     fn cursor_escape_error(&self) -> Option<EscapeError> {
+        self.escape_error_at(self.index as usize)
+    }
+
+    /// The error Angular's `EscapedCharacterCursor` throws when it moves onto the escape at byte `pos`, if any (see
+    /// `cursor_escape_error`).
+    fn escape_error_at(&self, pos: usize) -> Option<EscapeError> {
         if !self.escaped_string {
             return None;
         }
-        let pos = self.index as usize;
         // Right after a line continuation, the cursor reads a backslash as is: no escape starts there.
         if self.reads_raw_at(pos) {
             return None;
@@ -3432,6 +3437,16 @@ impl<'a> HtmlLexer<'a> {
     /// An expansion form starts with `{` but NOT `{{` (interpolation).
     fn is_expansion_form_start(&self) -> bool {
         if self.peek() != '{' {
+            return false;
+        }
+        // Angular's `isExpansionFormStart` tries the interpolation start with `_attemptStr`, which moves the cursor
+        // past the `{`: at a bad escape after it, the cursor throws, as it does when a text moves past a `{` there.
+        // So outside an expansion form, the `{` is read as text, which ends the same way.
+        if self.interpolation_start.len() > 1
+            && self.interpolation_start.starts_with('{')
+            && !self.is_in_expansion_form()
+            && self.escape_error_at(self.next_cursor_pos(self.index as usize)).is_some()
+        {
             return false;
         }
         // Check it's not an interpolation start

@@ -2576,6 +2576,22 @@ mod escaped_code_points {
         let invalid = ("Invalid hexadecimal escape sequence".to_string(), 3);
         assert_eq!(lex_escaped("\\u{\u{85} 41}"), (vec![text("\\", 0, 9), eof(9)], vec![invalid]));
     }
+
+    #[test]
+    fn should_read_a_brace_before_a_bad_escape_as_text_with_expansion_forms() {
+        // Angular's `isExpansionFormStart` tries `{{`, so its cursor moves onto the escape and throws, as in a text.
+        // Expected values are from Angular 22.3.0.
+        let invalid = |offset| ("Invalid hexadecimal escape sequence".to_string(), offset);
+        assert_eq!(lex_icu(r"{\xz"), (vec![eof(4)], vec![invalid(3), eof_error(4)]));
+        assert_eq!(
+            lex_icu(r"\xzz{\xz"),
+            (vec![eof(8)], vec![invalid(2), invalid(7), eof_error(8)])
+        );
+        assert_eq!(
+            lex_icu(r"<?\xzz\{\xz"),
+            (vec![eof(11)], vec![invalid(4), invalid(10), eof_error(11)])
+        );
+    }
 }
 
 /// An escaped NUL where a character is required, which Angular reports as EOF. Expected values are from
