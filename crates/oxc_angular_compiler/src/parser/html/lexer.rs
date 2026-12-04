@@ -852,6 +852,20 @@ impl<'a> HtmlLexer<'a> {
         pos
     }
 
+    /// The characters the cursor reads from byte `start` to `end`, as Angular's `getChars`.
+    fn cursor_text(&self, start: u32, end: u32) -> String {
+        if !self.escaped_string {
+            return self.input[start as usize..end as usize].to_string();
+        }
+        let mut text = String::new();
+        let mut pos = start as usize;
+        while pos < end as usize {
+            text.push(self.cursor_char_at(pos));
+            pos = self.next_cursor_pos(pos);
+        }
+        text
+    }
+
     /// Whether the cursor reads the character at byte `pos` as is: it comes right after a line continuation.
     fn reads_raw_at(&self, pos: usize) -> bool {
         self.continuation_ends.binary_search(&pos).is_ok()
@@ -3512,6 +3526,17 @@ impl<'a> HtmlLexer<'a> {
                         continue;
                     }
                 }
+                if let Some(error) = self.entity_error.take() {
+                    // Angular's `_consumeEntity` throws out of the text: the text before the entity is a token (maybe
+                    // empty), the characters the entity read are lost, and lexing goes on where its cursor stopped.
+                    self.push_text(text_start, entity_start);
+                    let (EntityError::At(index, line, column)
+                    | EntityError::Eof(index, line, column)) = error;
+                    self.index = index;
+                    self.line = line;
+                    self.column = column;
+                    return;
+                }
                 // If entity parsing failed, scan_entity reverted the index
                 // so just advance past the & and treat it as regular text
             }
@@ -3521,19 +3546,23 @@ impl<'a> HtmlLexer<'a> {
 
         // Emit remaining text
         if self.index > text_start {
-            let text = &self.input[text_start as usize..self.index as usize];
-            let normalized = self.normalize_line_endings(text);
-            // Apply leading trivia calculation for source map accuracy
-            let (adjusted_start, full_start) =
-                self.calculate_start_with_trivia(text_start, self.index);
-            self.tokens.push(HtmlToken::new_with_full_start(
-                HtmlTokenType::Text,
-                vec![normalized],
-                adjusted_start,
-                self.index,
-                full_start,
-            ));
+            self.push_text(text_start, self.index);
         }
+    }
+
+    /// Emits the text from byte `start` to `end` as a text token.
+    fn push_text(&mut self, start: u32, end: u32) {
+        let text = &self.input[start as usize..end as usize];
+        let normalized = self.normalize_line_endings(text);
+        // Apply leading trivia calculation for source map accuracy
+        let (adjusted_start, full_start) = self.calculate_start_with_trivia(start, end);
+        self.tokens.push(HtmlToken::new_with_full_start(
+            HtmlTokenType::Text,
+            vec![normalized],
+            adjusted_start,
+            end,
+            full_start,
+        ));
     }
 
     /// Scans an HTML entity (numeric or named).
@@ -3577,7 +3606,7 @@ impl<'a> HtmlLexer<'a> {
                 // Angular's `String.fromCodePoint` throws for no digits or a value past
                 // U+10FFFF: an unknown entity, reported after the `;`.
                 if code_point.is_none_or(|code_point| code_point > 0x0010_FFFF) {
-                    let entity_str = &self.input[start as usize..self.index as usize];
+                    let entity_str = self.cursor_text(start, self.index);
                     let msg = format!(
                         "Unknown entity \"{entity_str}\" - use the \"&#<decimal>;\" or  \"&#x<hex>;\" syntax"
                     );
@@ -3621,7 +3650,7 @@ impl<'a> HtmlLexer<'a> {
                 self.entity_error = Some(EntityError::Eof(self.index, self.line, self.column));
             } else {
                 self.advance();
-                let entity_str = &self.input[start as usize..self.index as usize];
+                let entity_str = self.cursor_text(start, self.index);
                 let entity_type = if is_hex { "hexadecimal" } else { "decimal" };
                 self.push_error(format!(
                         "Unable to parse entity \"{entity_str}\" - {entity_type} character reference entities must end with \";\""

@@ -3382,6 +3382,58 @@ mod expansion_forms {
 mod entities_extended {
     use super::*;
 
+    type Lexed = (Vec<(HtmlTokenType, Vec<String>, u32, u32)>, Vec<(String, u32)>);
+
+    fn lex(input: &str, escaped: bool) -> Lexed {
+        let result = HtmlLexer::new(input).with_escaped_string(escaped).tokenize();
+        let tokens =
+            result.tokens.into_iter().map(|t| (t.token_type, t.parts, t.start, t.end)).collect();
+        (tokens, result.errors.into_iter().map(|e| (e.msg, e.offset)).collect())
+    }
+
+    #[test]
+    fn should_drop_the_characters_of_a_bad_entity_in_text() {
+        // Angular's `_consumeEntity` throws out of the text: the characters it read are lost, and lexing goes on
+        // where its cursor stopped. Expected values are from Angular 22.3.0.
+        let text =
+            |value: &str, start, end| (HtmlTokenType::Text, vec![value.to_string()], start, end);
+        let eof = |offset| (HtmlTokenType::Eof, vec![], offset, offset);
+        let unparsable = |entity: &str, kind: &str, offset| {
+            let msg = format!(
+                "Unable to parse entity \"{entity}\" - {kind} character reference entities must end with \";\""
+            );
+            vec![(msg, offset)]
+        };
+        let unknown = |entity: &str, offset| {
+            let msg = format!(
+                "Unknown entity \"{entity}\" - use the \"&#<decimal>;\" or  \"&#x<hex>;\" syntax"
+            );
+            vec![(msg, offset)]
+        };
+        assert_eq!(
+            lex("&#x4q;z", false),
+            (vec![text(";z", 0, 7), eof(7)], unparsable("&#x4q", "hexadecimal", 5))
+        );
+        assert_eq!(
+            lex("a&#65z", false),
+            (vec![text("a", 0, 1), eof(6)], unparsable("&#65z", "decimal", 6))
+        );
+        assert_eq!(lex("a&#;b", false), (vec![text("ab", 0, 5), eof(5)], unknown("&#;", 4)));
+        assert_eq!(lex("a&foo;b", false), (vec![text("ab", 0, 7), eof(7)], unknown("foo", 1)));
+        let eof_error = vec![("Unexpected character \"EOF\"".to_string(), 5)];
+        assert_eq!(lex("a&#65", false), (vec![text("a", 0, 1), eof(5)], eof_error));
+        // In an escaped string, the cursor moves past a NUL before it throws, and the message has the characters it
+        // read.
+        assert_eq!(
+            lex(r"&#x4\x00;z", true),
+            (vec![text(";z", 0, 10), eof(10)], unparsable("&#x4\0", "hexadecimal", 8))
+        );
+        assert_eq!(
+            lex("&#x4\\\n\\x41;z", true),
+            (vec![text("x41;z", 0, 12), eof(12)], unparsable("&#x4\\", "hexadecimal", 7))
+        );
+    }
+
     #[test]
     fn should_parse_entities_with_more_than_4_hex_digits() {
         // TS: it("should parse entities with more than 4 hex digits", ...)
