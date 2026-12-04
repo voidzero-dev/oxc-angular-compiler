@@ -482,14 +482,12 @@ fn process_escape_sequences(text: &str) -> (String, Vec<(String, usize)>, bool) 
                         i += 2;
                     }
                 }
-                '\n' => {
-                    // Line continuation - skip both backslash and newline
+                '\n' | '\r' => {
+                    // A line continuation: as Angular's cursor, skip the backslash and one CR or LF (so a CRLF
+                    // leaves its LF), and read the character after it as is.
                     i += 2;
-                }
-                '\r' => {
-                    // Line continuation with CR or CRLF
-                    i += 2;
-                    if i < chars.len() && chars[i] == '\n' {
+                    if let Some(&ch) = chars.get(i) {
+                        result.push(ch);
                         i += 1;
                     }
                 }
@@ -614,6 +612,9 @@ pub struct HtmlLexer<'a> {
     range_start_pos: u32,
     /// Range end position.
     range_end_pos: u32,
+    /// In an escaped string, the byte offsets right after each line continuation the cursor skips, in order.
+    /// Angular's cursor reads the character there as is: an escape starting there is not decoded.
+    continuation_ends: Vec<usize>,
     /// Line offset for range mode.
     range_line_offset: u32,
     /// Column offset for range mode.
@@ -646,6 +647,7 @@ impl<'a> HtmlLexer<'a> {
             leading_trivia_chars: None,
             range_start_pos: 0,
             range_end_pos: length,
+            continuation_ends: Vec::new(),
             range_line_offset: 0,
             range_col_offset: 0,
         }
@@ -750,6 +752,8 @@ impl<'a> HtmlLexer<'a> {
 
     /// Tokenizes the input.
     pub fn tokenize(mut self) -> HtmlTokenizeResult {
+        self.find_line_continuations();
+        self.skip_line_continuation();
         // Like Angular's loop, stop at a NUL: its cursor peeks one as `$EOF`.
         while self.index < self.length && self.peek() != chars::EOF {
             self.scan_token();
@@ -758,7 +762,7 @@ impl<'a> HtmlLexer<'a> {
         self.tokens.push(HtmlToken::empty(HtmlTokenType::Eof, self.index, self.index));
 
         // Merge adjacent text tokens (Angular does this to combine empty text tokens with adjacent text)
-        let mut tokens = merge_text_tokens(self.tokens);
+        let mut tokens = merge_text_tokens(std::mem::take(&mut self.tokens));
 
         // Process escape sequences if enabled
         if self.escaped_string {
@@ -783,6 +787,12 @@ impl<'a> HtmlLexer<'a> {
                     if has_null {
                         null_encountered = true;
                         null_token_idx = Some(token_idx);
+                        // Angular's text ends at the NUL, which ends the input: nothing after it is read
+                        if token.token_type == HtmlTokenType::Text
+                            && let Some(nul_end) = self.first_nul_end(token.start, token.end)
+                        {
+                            self.errors.retain(|error| error.offset as usize <= nul_end);
+                        }
                         break;
                     }
                 }
@@ -831,16 +841,102 @@ impl<'a> HtmlLexer<'a> {
 
     /// Peeks at the current character (handles escape sequences when escaped_string is true).
     fn peek(&self) -> char {
-        let ch = self.raw_peek();
-        if self.escaped_string && ch == '\\' {
-            if let Some((ch, _)) = self.code_point_escape_at(self.index as usize) {
-                return ch;
+        self.cursor_char_at(self.index as usize)
+    }
+
+    /// The character the cursor reads at byte `pos`: an escape is decoded, unless it starts right after a line
+    /// continuation.
+    fn cursor_char_at(&self, pos: usize) -> char {
+        let ch = self.input.get(pos..self.length as usize).and_then(|s| s.chars().next());
+        let Some(ch) = ch else { return chars::EOF };
+        if !self.escaped_string || ch != '\\' || self.reads_raw_at(pos) {
+            return ch;
+        }
+        if let Some((ch, _)) = self.code_point_escape_at(pos) {
+            return ch;
+        }
+        // Look ahead to see what character is being escaped
+        let next = self.input[(pos + 1)..].chars().next().unwrap_or(chars::EOF);
+        Self::unescape_char(next)
+    }
+
+    /// Whether a line continuation (a backslash and a CR or LF) starts at byte `pos` of an escaped string.
+    fn is_line_continuation_at(&self, pos: usize) -> bool {
+        self.escaped_string
+            && pos + 1 < self.length as usize
+            && self.input.as_bytes()[pos] == b'\\'
+            && matches!(self.input.as_bytes()[pos + 1], b'\n' | b'\r')
+    }
+
+    /// Whether the cursor reads the character at byte `pos` as is: it comes right after a line continuation.
+    fn reads_raw_at(&self, pos: usize) -> bool {
+        self.continuation_ends.binary_search(&pos).is_ok()
+    }
+
+    /// The byte after the cursor character at `pos`: a whole escape, unless it is read as is.
+    fn cursor_char_end(&self, pos: usize) -> usize {
+        let ch = self.input[pos..].chars().next().unwrap_or(chars::EOF);
+        if !self.escaped_string || ch != '\\' || self.reads_raw_at(pos) {
+            return pos + ch.len_utf8();
+        }
+        if let Some((_, len)) = self.code_point_escape_at(pos) {
+            return pos + len;
+        }
+        let escaped = self.input.get(pos + 1..self.length as usize).and_then(|s| s.chars().next());
+        pos + 1 + escaped.map_or(0, char::len_utf8)
+    }
+
+    /// The byte the cursor moves to from `pos`, past a line continuation it lands on, as Angular's
+    /// `EscapedCharacterCursor` skips one (a backslash and one CR or LF).
+    fn next_cursor_pos(&self, pos: usize) -> usize {
+        let next = self.cursor_char_end(pos);
+        if self.is_line_continuation_at(next) { next + 2 } else { next }
+    }
+
+    /// Records where the line continuations the cursor skips end, walking the input as the cursor does.
+    fn find_line_continuations(&mut self) {
+        if !self.escaped_string {
+            return;
+        }
+        let mut pos = self.index as usize;
+        loop {
+            if self.is_line_continuation_at(pos) {
+                pos += 2;
+                self.continuation_ends.push(pos);
             }
-            // Look ahead to see what character is being escaped
-            let next = self.input[(self.index as usize + 1)..].chars().next().unwrap_or(chars::EOF);
-            Self::unescape_char(next)
-        } else {
-            ch
+            if pos >= self.length as usize {
+                break;
+            }
+            pos = self.cursor_char_end(pos);
+        }
+    }
+
+    /// The byte after the first character the cursor reads as NUL in `start..end`, if any.
+    fn first_nul_end(&self, start: u32, end: u32) -> Option<usize> {
+        let mut pos = start as usize;
+        while pos < end as usize {
+            let escaped_nul = !self.reads_raw_at(pos)
+                && matches!(self.code_point_escape_value_at(pos), Some((Some(0), _)));
+            if escaped_nul || self.cursor_char_at(pos) == chars::EOF {
+                return Some(self.cursor_char_end(pos));
+            }
+            pos = self.next_cursor_pos(pos);
+        }
+        None
+    }
+
+    /// Skips a line continuation at the cursor, as Angular's cursor does when it lands on one.
+    fn skip_line_continuation(&mut self) {
+        let pos = self.index as usize;
+        if self.is_line_continuation_at(pos) {
+            self.index += 2;
+            // As Angular's cursor: the backslash is a column, an LF a new line, a CR neither
+            if self.input.as_bytes()[pos + 1] == b'\n' {
+                self.line += 1;
+                self.column = 0;
+            } else {
+                self.column += 1;
+            }
         }
     }
 
@@ -907,7 +1003,7 @@ impl<'a> HtmlLexer<'a> {
     /// escaped string: Angular peeks EOF there too, but moving past it is the end of the input.
     fn at_nul(&self) -> bool {
         let pos = self.index as usize;
-        if self.escaped_string && self.raw_peek() == '\\' {
+        if self.escaped_string && self.raw_peek() == '\\' && !self.reads_raw_at(pos) {
             pos + 1 < self.length as usize
                 && (self.peek() == chars::EOF
                     || matches!(self.code_point_escape_value_at(pos), Some((Some(0), _))))
@@ -924,38 +1020,14 @@ impl<'a> HtmlLexer<'a> {
             return chars::EOF;
         }
         if self.escaped_string {
-            // Need to iterate through escape sequences properly
             let mut pos = self.index as usize;
-            let mut remaining = offset;
-            while remaining > 0 && pos < self.length as usize {
-                let ch = self.input[pos..].chars().next().unwrap_or(chars::EOF);
-                if let Some((_, len)) = self.code_point_escape_at(pos) {
-                    pos += len;
-                } else if ch == '\\' {
-                    // Skip past escape sequence
-                    pos += 1;
-                    if pos < self.length as usize {
-                        let escaped = self.input[pos..].chars().next().unwrap_or(chars::EOF);
-                        pos += escaped.len_utf8();
-                    }
-                } else {
-                    pos += ch.len_utf8();
+            for _ in 0..offset {
+                if pos >= self.length as usize {
+                    break;
                 }
-                remaining -= 1;
+                pos = self.next_cursor_pos(pos);
             }
-            if pos >= self.length as usize {
-                chars::EOF
-            } else {
-                let ch = self.input[pos..].chars().next().unwrap_or(chars::EOF);
-                if let Some((ch, _)) = self.code_point_escape_at(pos) {
-                    ch
-                } else if ch == '\\' {
-                    let next = self.input[(pos + 1)..].chars().next().unwrap_or(chars::EOF);
-                    Self::unescape_char(next)
-                } else {
-                    ch
-                }
-            }
+            self.cursor_char_at(pos)
         } else {
             self.input[self.index as usize..].chars().nth(offset as usize).unwrap_or(chars::EOF)
         }
@@ -963,14 +1035,21 @@ impl<'a> HtmlLexer<'a> {
 
     /// Advances the index and returns the current character.
     fn advance(&mut self) -> char {
+        let ch = self.advance_char();
+        self.skip_line_continuation();
+        ch
+    }
+
+    /// Moves past the current character, as `advance` but without skipping a line continuation after it.
+    fn advance_char(&mut self) -> char {
         if self.index >= self.length {
             return chars::EOF;
         }
 
         let raw_ch = self.raw_peek();
 
-        // Handle escape sequences when escaped_string is true
-        if self.escaped_string && raw_ch == '\\' {
+        // Handle escape sequences when escaped_string is true (not right after a line continuation)
+        if self.escaped_string && raw_ch == '\\' && !self.reads_raw_at(self.index as usize) {
             let next_pos = self.index as usize + 1;
             if next_pos >= self.length as usize {
                 // Backslash at end of input - just advance past it
@@ -980,36 +1059,6 @@ impl<'a> HtmlLexer<'a> {
             }
 
             let next = self.input[next_pos..].chars().next().unwrap_or(chars::EOF);
-
-            // Check for line continuation (backslash followed by newline)
-            if next == '\n' || next == '\r' {
-                // Skip the backslash
-                self.index += 1;
-                self.column += 1;
-                // Now handle the newline
-                if next == '\r' {
-                    let after_pos = self.index as usize + 1;
-                    let after = if after_pos < self.length as usize {
-                        self.input[after_pos..].chars().next()
-                    } else {
-                        None
-                    };
-                    if after == Some('\n') {
-                        self.index += 2; // Skip CR and LF
-                    } else {
-                        self.index += 1;
-                    }
-                } else {
-                    self.index += 1;
-                }
-                self.line += 1;
-                self.column = 0;
-                // Line continuation - return the next actual character (or EOF if at end)
-                if self.index >= self.length {
-                    return chars::EOF;
-                }
-                return self.advance();
-            }
 
             // A code-point escape is one character, as in Angular's cursor
             if let Some((ch, len)) = self.code_point_escape_at(self.index as usize) {

@@ -1907,6 +1907,77 @@ mod processing_instructions {
         assert_eq!(lex(r"<?x\", true), (vec![(eof(), 4, 4)], vec![eof_error(4)]));
         assert_eq!(lex(r"<?\", true), (vec![(eof(), 3, 3)], vec![eof_error(3)]));
     }
+
+    #[test]
+    fn should_skip_a_line_continuation_like_angular() {
+        // Angular's escaped cursor skips a backslash and one CR or LF (a CRLF leaves its LF), and reads the
+        // character after it as is: a NUL there ends the instruction, an escape there is not decoded.
+        let ended = |content: &str, pi_end, len| {
+            vec![(pi(content), 0, pi_end), (text("y?>z"), pi_end, len), (eof(), len, len)]
+        };
+        assert_eq!(lex("<?x\\\n\0y?>z", true), (ended("x", 6, 10), vec![]));
+        assert_eq!(lex("<?x\\\r\n\0y?>z", true), (ended("x\n", 7, 11), vec![]));
+        assert_eq!(
+            lex("<?x\\\n\\0y?>z", true),
+            (vec![(pi("x\\0y"), 0, 10), (text("z"), 10, 11), (eof(), 11, 11)], vec![])
+        );
+        // A quote after it starts a quoted part.
+        assert_eq!(
+            lex("<?a\\\n'?>'?>z", true),
+            (vec![(pi("a'?>'"), 0, 11), (text("z"), 11, 12), (eof(), 12, 12)], vec![])
+        );
+        assert_eq!(
+            lex("<?\\\n?>z", true),
+            (vec![(pi(""), 0, 6), (text("z"), 6, 7), (eof(), 7, 7)], vec![])
+        );
+        assert_eq!(
+            lex("<?\\\r\n?>z", true),
+            (vec![(pi("\n"), 0, 7), (text("z"), 7, 8), (eof(), 8, 8)], vec![])
+        );
+        // One right after the instruction is part of its span.
+        assert_eq!(
+            lex("<?>\\\n{", true),
+            (vec![(pi(""), 0, 5), (text("{"), 5, 6), (eof(), 6, 6)], vec![])
+        );
+        assert_eq!(lex("<?>\\\n", true), (vec![(pi(""), 0, 5), (eof(), 5, 5)], vec![]));
+    }
+}
+
+mod escaped_line_continuations {
+    use super::*;
+
+    type Lexed = (Vec<(HtmlTokenType, Vec<String>, u32, u32)>, Vec<(String, u32)>);
+
+    /// Tokens with their spans, and errors with their offsets, of an escaped string.
+    fn lex(input: &str) -> Lexed {
+        let result = HtmlLexer::new(input).with_escaped_string(true).tokenize();
+        let tokens =
+            result.tokens.into_iter().map(|t| (t.token_type, t.parts, t.start, t.end)).collect();
+        (tokens, result.errors.into_iter().map(|e| (e.msg, e.offset)).collect())
+    }
+
+    fn text(value: &str, start: u32, end: u32) -> (HtmlTokenType, Vec<String>, u32, u32) {
+        (HtmlTokenType::Text, vec![value.to_string()], start, end)
+    }
+
+    fn eof(offset: u32) -> (HtmlTokenType, Vec<String>, u32, u32) {
+        (HtmlTokenType::Eof, vec![], offset, offset)
+    }
+
+    #[test]
+    fn should_read_the_character_after_it_as_is() {
+        // A NUL after it ends the text and the input.
+        assert_eq!(lex("a\\\n\0b<c>"), (vec![text("a", 0, 3), eof(3)], vec![]));
+        // A backslash after it is a character, which starts no line continuation.
+        assert_eq!(lex("a\\\n\\\nb"), (vec![text("a\\\nb", 0, 6), eof(6)], vec![]));
+    }
+
+    #[test]
+    fn should_report_nothing_after_an_escaped_nul_in_text() {
+        // Angular's text ends at the NUL, which ends the input: the open tag after it is not read.
+        assert_eq!(lex("\\0<a b=\""), (vec![eof(0)], vec![]));
+        assert_eq!(lex("\\0\\\n<a b=\""), (vec![eof(0)], vec![]));
+    }
 }
 
 // ============================================================================
