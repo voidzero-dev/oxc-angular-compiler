@@ -546,7 +546,7 @@ mod attributes {
                 .collect();
             (tokens, result.errors.into_iter().map(|e| (e.msg, e.offset)).collect::<Vec<_>>())
         };
-        let parts = |parts: &[&str]| parts.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        let parts = |parts: &[&str]| parts.iter().map(ToString::to_string).collect::<Vec<_>>();
         let start = || {
             vec![
                 (TagOpenStart, parts(&["", "a"]), 0, 2),
@@ -2171,7 +2171,7 @@ mod escaped_line_continuations {
         assert_eq!(lex("\\\n\\x41"), (vec![text("\\x41", 2, 6), eof(6)], vec![]));
         let block_close = (HtmlTokenType::BlockClose, vec![], 6, 7);
         assert_eq!(lex("\\\n\\u{0}"), (vec![text("\\u{0", 2, 6), block_close, eof(7)], vec![]));
-        let parts = |parts: &[&str]| parts.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        let parts = |parts: &[&str]| parts.iter().map(ToString::to_string).collect::<Vec<_>>();
         assert_eq!(
             lex("<a b=\"\\\n\\x41\">").0[3],
             (HtmlTokenType::AttrValueText, parts(&["\\x41"]), 8, 12)
@@ -2224,7 +2224,7 @@ mod escaped_line_continuations {
         // continuation and the LF after it are one line ending.
         assert_eq!(lex("a\r\\\r\nb"), (vec![text("a\nb", 0, 6), eof(6)], vec![]));
         assert_eq!(lex("a\\\n\\\r\nb"), (vec![text("a\\\nb", 0, 7), eof(7)], vec![]));
-        let parts = |parts: &[&str]| parts.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        let parts = |parts: &[&str]| parts.iter().map(ToString::to_string).collect::<Vec<_>>();
         let interpolation = (HtmlTokenType::Interpolation, parts(&["{{", "a"]), 4, 7);
         assert_eq!(
             lex("\\\r\\\r{{a"),
@@ -2428,6 +2428,7 @@ mod escaped_nul_errors {
 
     #[test]
     fn should_keep_an_escaped_nul_where_angular_moves_past_it() {
+        use HtmlTokenType::*;
         // Scans that do not stop at EOF read the NUL as a character and go on: quoted attribute values, comments,
         // CDATA, raw text, doctypes and ICU raw text.
         let lexed = |input: &str| {
@@ -2448,7 +2449,6 @@ mod escaped_nul_errors {
             let (ty, parts, start, end) = tokens[token].clone();
             (ty, parts[0].clone(), start, end, tokens.last().map(|t| t.0))
         };
-        use HtmlTokenType::*;
         let s = |v: &str| v.to_string();
         assert_eq!(
             nul_text(r#"<a b="x\0y">c</a>"#, 3),

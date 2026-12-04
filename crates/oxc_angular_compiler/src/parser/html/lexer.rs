@@ -775,7 +775,7 @@ impl<'a> HtmlLexer<'a> {
                             cut_short = true;
                             token.end
                         } else {
-                            part_start as u32 + offset as u32
+                            u32::try_from(part_start + offset).unwrap_or(token.end)
                         };
                         if !self.errors.iter().any(|e| e.offset == offset && e.msg == msg) {
                             errors_to_add.push((msg, offset));
@@ -3101,8 +3101,8 @@ impl<'a> HtmlLexer<'a> {
                 let text = &self.input[text_start as usize..self.index as usize];
                 let first_raw = self.reads_raw_at(text_start as usize);
                 for (msg, offset) in process_escape_sequences(text, first_raw).1 {
-                    if msg != EOF_ERROR {
-                        let offset = text_start + offset as u32;
+                    if let (false, Ok(offset)) = (msg == EOF_ERROR, u32::try_from(offset)) {
+                        let offset = text_start + offset;
                         let position = offsets_to_positions(self.input, &[offset])[0];
                         self.push_error(msg, position, offset, offset);
                     }
