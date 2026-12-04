@@ -2289,6 +2289,46 @@ mod escaped_line_continuations {
         assert_eq!(lex_escaped("\\0<a b=\""), (vec![eof(0)], vec![]));
         assert_eq!(lex_escaped("\\0\\\n<a b=\""), (vec![eof(0)], vec![]));
     }
+
+    #[test]
+    fn should_read_the_content_after_an_escaped_start_marker_and_a_line_continuation() {
+        // The content starts where the cursor moves to past the marker, any character of which may be an escape.
+        // Expected values are from Angular 22.3.0.
+        use HtmlTokenType::*;
+        let interpolation = |input: &str| {
+            let tokens = vec![
+                text("", 0, 0),
+                token(Interpolation, &["{{", "\\xzz", "}}"], 0, 13),
+                text("", 13, 13),
+                eof(13),
+            ];
+            assert_eq!(lex_escaped(input), (tokens, vec![]), "{input}");
+        };
+        interpolation("{\\x7b\\\n\\xzz}}");
+        interpolation("\\x7b{\\\n\\xzz}}");
+        interpolation("{\\x7b\\\r\\xzz}}");
+        assert_eq!(
+            lex_escaped("<a b=\"{\\x7b\\\n\\xzz}}\">"),
+            (
+                vec![
+                    token(TagOpenStart, &["", "a"], 0, 2),
+                    token(AttrName, &["", "b"], 3, 4),
+                    token(AttrQuote, &["\""], 5, 6),
+                    token(AttrValueText, &[""], 6, 6),
+                    token(AttrValueInterpolation, &["{{", "\\xzz", "}}"], 6, 19),
+                    token(AttrValueText, &[""], 19, 19),
+                    token(AttrQuote, &["\""], 19, 20),
+                    token(TagOpenEnd, &[], 20, 21),
+                    eof(21),
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex_escaped("\\x3c?\\\n\\xzz?>"),
+            (vec![token(ProcessingInstruction, &["\\xzz"], 0, 13), eof(13)], vec![])
+        );
+    }
 }
 
 /// Code-point escapes (`\x`, `\u`, `\u{...}`) in the text of tokens, read as Angular's cursor reads them. Expected

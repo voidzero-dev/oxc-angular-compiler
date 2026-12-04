@@ -756,19 +756,23 @@ impl<'a> HtmlLexer<'a> {
 
             'tokens: for (token_idx, token) in tokens.iter_mut().enumerate() {
                 // Where each part starts: at the token start, but the content of an interpolation, a processing
-                // instruction or a doctype after its start marker and a line continuation there. Angular's cursor
-                // reads the character after one as is.
+                // instruction or a doctype after its start marker and a line continuation there, where the cursor
+                // moves to past the marker's characters (any of them may be an escape). Angular's cursor reads the
+                // character after a line continuation as is.
                 let start = token.effective_full_start() as usize;
-                let (content_idx, marker_len) = match token.token_type {
+                let (content_idx, marker_chars) = match token.token_type {
                     HtmlTokenType::Interpolation | HtmlTokenType::AttrValueInterpolation => {
                         (1, token.parts.first().map_or(0, String::len))
                     }
                     HtmlTokenType::ProcessingInstruction | HtmlTokenType::DocType => (0, 2),
                     _ => (0, 0),
                 };
-                let marker_end = start + marker_len;
-                let after_continuation = marker_len > 0 && self.is_line_continuation_at(marker_end);
-                let content_start = marker_end + if after_continuation { 2 } else { 0 };
+                let mut content_start = start;
+                for _ in 0..marker_chars {
+                    if content_start < self.length as usize {
+                        content_start = self.next_cursor_pos(content_start);
+                    }
+                }
                 // The prefix of a tag or attribute name starts where the cursor starts the name: at the start of an
                 // attribute name, after the `<` of an open tag, after the `</` of a closing tag and the whitespace
                 // after it. The name starts there too, or where the cursor moves to past the prefix and its `:`.
