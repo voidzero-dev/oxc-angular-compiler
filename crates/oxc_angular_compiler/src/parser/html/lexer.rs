@@ -1048,6 +1048,10 @@ impl<'a> HtmlLexer<'a> {
             return None;
         }
         let pos = self.index as usize;
+        // Right after a line continuation, the cursor reads a backslash as is: no escape starts there.
+        if self.reads_raw_at(pos) {
+            return None;
+        }
         let rest = self.input.get(pos..)?.strip_prefix('\\')?;
         let take_chars = |s: &str, n: usize| s.char_indices().nth(n).map_or(s.len(), |(i, _)| i);
         // The digits, and the escape's end (none when cut short by the end of the input).

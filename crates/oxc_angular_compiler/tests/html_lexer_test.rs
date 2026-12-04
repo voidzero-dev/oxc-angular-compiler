@@ -2043,6 +2043,19 @@ mod processing_instructions {
     }
 
     #[test]
+    fn should_keep_the_instruction_at_an_escape_after_a_line_continuation_like_angular() {
+        // After a line continuation, Angular's cursor reads a backslash as is, so a bad escape there drops nothing.
+        assert_eq!(
+            lex("<?x?>\\\n\\xZZ", true).0,
+            [(pi("x"), 0, 7), (text("\\xZZ"), 7, 11), (eof(), 11, 11)]
+        );
+        assert_eq!(
+            lex("<?x>\\\n\\u{", true).0,
+            [(pi("x"), 0, 6), (text("\\u{"), 6, 9), (eof(), 9, 9)]
+        );
+    }
+
+    #[test]
     fn should_report_an_escaped_nul_after_a_question_mark_as_eof() {
         // Angular's cursor peeks an escaped NUL as EOF, and the loop stops there: the EOF token is at the NUL.
         for nul in [r"\0", r"\x00", r"\u0000", r"\u{0}"] {
