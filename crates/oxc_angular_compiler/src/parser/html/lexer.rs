@@ -1981,7 +1981,7 @@ impl<'a> HtmlLexer<'a> {
         }
 
         // Scan tag name
-        let (prefix, name) = self.scan_tag_name();
+        let Some((prefix, name)) = self.scan_tag_name() else { return };
 
         if name.is_empty() && !prefix.is_empty() {
             // `<a:` with no name: Angular's `_consumePrefixAndName` throws before the open tag token is made, and
@@ -2025,6 +2025,9 @@ impl<'a> HtmlLexer<'a> {
             let close_start = self.index;
             self.advance();
             self.advance();
+            if self.recover_at_bad_escape() {
+                return;
+            }
             self.tokens.push(HtmlToken::empty(
                 HtmlTokenType::TagOpenEndVoid,
                 close_start,
@@ -2033,6 +2036,11 @@ impl<'a> HtmlLexer<'a> {
         } else if self.peek() == '>' {
             let close_start = self.index;
             self.advance();
+            // Moving past the `>` onto a bad escape throws before the end token is made, out of `_consumeTagOpen`:
+            // what follows is read as text, raw text tags too.
+            if self.recover_at_bad_escape() {
+                return;
+            }
             self.tokens.push(HtmlToken::empty(HtmlTokenType::TagOpenEnd, close_start, self.index));
 
             // Check if this tag has raw or escapable raw text content
@@ -2570,18 +2578,19 @@ impl<'a> HtmlLexer<'a> {
     }
 
     /// Scans the name (with optional namespace prefix) of an open tag. As Angular's `_consumeTagOpenStart`, it ends
-    /// where `isNameEnd` does: a quote or `=` ends it too.
-    fn scan_tag_name(&mut self) -> (String, String) {
+    /// where `isNameEnd` does: a quote or `=` ends it too. None when the cursor moved onto a bad escape in it, which
+    /// it throws for out of `_consumeTagOpen`: the tag is lost (see `recover_at_bad_escape`).
+    fn scan_tag_name(&mut self) -> Option<(String, String)> {
         self.skip_whitespace();
 
         let name_start = self.index;
-        while !Self::is_name_end(self.peek()) {
-            self.advance();
+        if self.advance_while_no_bad_escape(|ch| !Self::is_name_end(ch)) {
+            return None;
         }
 
         // Split off the namespace prefix
         let (prefix, name) = self.split_prefix(name_start, self.index);
-        (prefix.to_string(), name.to_string())
+        Some((prefix.to_string(), name.to_string()))
     }
 
     /// Scans a selectorless directive: @DirectiveName or @DirectiveName(attrs)
@@ -2763,6 +2772,11 @@ impl<'a> HtmlLexer<'a> {
             let mut open_brackets: i32 = 0;
 
             while self.index < self.length {
+                // Moving onto a bad escape throws out of `_consumeTagOpen`: the name is lost, the tag left as it is.
+                if self.recover_at_bad_escape() {
+                    self.attr_value_unterminated = true;
+                    return;
+                }
                 let ch = self.peek();
 
                 // Track bracket depth (can go negative for mismatched brackets)
@@ -2885,6 +2899,9 @@ impl<'a> HtmlLexer<'a> {
             let quote = self.peek();
             let quote_start = self.index;
             self.advance();
+            if self.stop_attr_value_at_bad_escape(self.index, self.index) {
+                return;
+            }
 
             // Emit quote token
             self.tokens.push(HtmlToken::with_part(
@@ -2904,6 +2921,9 @@ impl<'a> HtmlLexer<'a> {
             if self.peek() == quote {
                 let close_quote_start = self.index;
                 self.advance();
+                if self.stop_attr_value_at_bad_escape(self.index, self.index) {
+                    return;
+                }
                 self.tokens.push(HtmlToken::with_part(
                     HtmlTokenType::AttrQuote,
                     if quote == '"' { "\"" } else { "'" },
@@ -2919,7 +2939,12 @@ impl<'a> HtmlLexer<'a> {
             // Unquoted value. As Angular's `_consumeWithInterpolation` with `isNameEnd` as the end, it ends at
             // whitespace, `>`, `<`, `/`, a quote, `=` or EOF; an interpolation and an entity may be anywhere in it.
             let mut text_start = self.index;
+            // Where the text Angular has ended a token for stops: after an `&` that starts no entity.
+            let mut kept_end = text_start;
             while !Self::is_name_end(self.peek()) {
+                if self.stop_attr_value_at_bad_escape(text_start, kept_end) {
+                    return;
+                }
                 if self.starts_with(self.interpolation_start) {
                     let text = &self.input[text_start as usize..self.index as usize];
                     let normalized = self.normalize_plain_line_endings(text);
@@ -2929,8 +2954,11 @@ impl<'a> HtmlLexer<'a> {
                         text_start,
                         self.index,
                     ));
-                    self.scan_unquoted_value_interpolation();
+                    if !self.scan_unquoted_value_interpolation() {
+                        return;
+                    }
                     text_start = self.index;
+                    kept_end = text_start;
                     continue;
                 }
                 if self.peek() != '&' {
@@ -2950,11 +2978,13 @@ impl<'a> HtmlLexer<'a> {
                         ));
                         self.tokens.push(entity_token);
                         text_start = self.index;
+                        kept_end = text_start;
                     }
                 } else if self.abort_tag_on_entity_error(text_start, entity_start) {
                     return;
                 } else {
                     self.advance();
+                    kept_end = self.index;
                 }
             }
             // Angular ends the text token it is in, so an empty value has one too.
@@ -2972,7 +3002,8 @@ impl<'a> HtmlLexer<'a> {
     /// Scans an interpolation in an unquoted attribute value, as Angular's `_consumeInterpolation` with `isNameEnd`
     /// as the premature end: it stops at the interpolation end, or before a character that ends the value. A
     /// backslash makes it skip the next character, and in a backtick string the interpolation end does not count.
-    fn scan_unquoted_value_interpolation(&mut self) {
+    /// Returns false when it stopped at a bad escape, with the interpolation lost.
+    fn scan_unquoted_value_interpolation(&mut self) -> bool {
         let interp_start = self.index;
         for _ in 0..self.interpolation_start.chars().count() {
             self.advance();
@@ -2982,10 +3013,17 @@ impl<'a> HtmlLexer<'a> {
         let mut has_end = false;
         let mut expr_end = self.index;
         while !Self::is_name_end(self.peek()) {
+            if self.stop_attr_value_at_bad_escape(expr_start, expr_start) {
+                return false;
+            }
             if !in_quote && self.starts_with(self.interpolation_end) {
                 expr_end = self.index;
                 for _ in 0..self.interpolation_end.chars().count() {
                     self.advance();
+                }
+                // Moving past the end onto a bad escape throws before the interpolation token is made.
+                if self.stop_attr_value_at_bad_escape(self.index, self.index) {
+                    return false;
                 }
                 has_end = true;
                 break;
@@ -3014,6 +3052,36 @@ impl<'a> HtmlLexer<'a> {
             interp_start,
             self.index,
         ));
+        true
+    }
+
+    /// In a tag, Angular's cursor throws a `CursorError` when it moves onto a bad escape, which `_consumeTagOpen`
+    /// does not catch: the token it is reading is lost, the tag is left as it is, and `tokenize` recovers (see
+    /// `recover_at_bad_escape`). Keeps the attribute value text Angular had already ended, from `text_start` to
+    /// `kept_end`. Returns whether the cursor was at one.
+    fn stop_attr_value_at_bad_escape(&mut self, text_start: u32, kept_end: u32) -> bool {
+        if self.cursor_escape_error().is_none() {
+            return false;
+        }
+        if kept_end > text_start {
+            let text = &self.input[text_start as usize..kept_end as usize];
+            self.tokens.push(HtmlToken::with_part(
+                HtmlTokenType::AttrValueText,
+                text,
+                text_start,
+                kept_end,
+            ));
+        } else if self.tokens.last().is_some_and(|t| {
+            t.token_type == HtmlTokenType::AttrValueText
+                && t.start == text_start
+                && t.end == text_start
+        }) {
+            // The empty text a quoted value emits after an interpolation or entity, which Angular had not ended.
+            self.tokens.pop();
+        }
+        self.recover_at_bad_escape();
+        self.attr_value_unterminated = true;
+        true
     }
 
     /// After a `scan_entity` in an attribute value: when the entity had an error,
@@ -3083,6 +3151,9 @@ impl<'a> HtmlLexer<'a> {
 
         // Only the quote ends the value: like Angular, read a NUL as text (an interpolation still stops there).
         while self.peek() != quote && self.index < self.length {
+            if self.stop_attr_value_at_bad_escape(text_start, kept_end) {
+                return;
+            }
             if self.starts_with(self.interpolation_start) {
                 // Emit any accumulated text first (or empty text token if at start of interpolation)
                 let text = &self.input[text_start as usize..self.index as usize];
@@ -3108,6 +3179,9 @@ impl<'a> HtmlLexer<'a> {
                 // - prematureEndPredicate (attribute quote check) is in the while condition
                 // - interpolation end `}}` is only checked when NOT in a quote
                 while self.peek() != chars::EOF && self.peek() != quote {
+                    if self.stop_attr_value_at_bad_escape(expr_start, expr_start) {
+                        return;
+                    }
                     // Check for interpolation end ONLY when not in a quote
                     if in_interp_quote.is_none() && self.starts_with(self.interpolation_end) {
                         break;
@@ -3141,6 +3215,10 @@ impl<'a> HtmlLexer<'a> {
                 if has_end {
                     for _ in 0..self.interpolation_end.len() {
                         self.advance();
+                    }
+                    // Moving past the end onto a bad escape throws before the interpolation token is made.
+                    if self.stop_attr_value_at_bad_escape(self.index, self.index) {
+                        return;
                     }
                 }
 

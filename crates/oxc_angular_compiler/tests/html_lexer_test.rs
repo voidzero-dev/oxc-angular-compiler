@@ -4795,3 +4795,99 @@ mod entity_errors_in_tags {
         );
     }
 }
+
+// ============================================================================
+// Bad Escapes Inside a Tag
+// ============================================================================
+
+mod bad_escapes_in_tags {
+    use super::*;
+
+    #[test]
+    fn a_bad_escape_in_a_tag_stops_it() {
+        // Angular's cursor throws a `CursorError` when it moves onto a bad escape, which `_consumeTagOpen` does not catch:
+        // the token it is reading is lost, the tag is left as it is, and the lexer goes on as text. Expected values are
+        // from Angular 22.3.0.
+        use HtmlTokenType::*;
+        assert_eq!(
+            lex_escaped(r#"<a b="x\xzy">t"#),
+            (
+                vec![
+                    token(TagOpenStart, &["", "a"], 0, 2),
+                    token(AttrName, &["", "b"], 3, 4),
+                    token(AttrQuote, &["\""], 5, 6),
+                    text("\\\">t", 7, 14),
+                    eof(14)
+                ],
+                vec![("Invalid hexadecimal escape sequence".to_string(), 9)]
+            )
+        );
+        assert_eq!(
+            lex_escaped(r#"<a b="\xzy">t"#),
+            (
+                vec![
+                    token(TagOpenStart, &["", "a"], 0, 2),
+                    token(AttrName, &["", "b"], 3, 4),
+                    text("\\\">t", 6, 13),
+                    eof(13)
+                ],
+                vec![("Invalid hexadecimal escape sequence".to_string(), 8)]
+            )
+        );
+        assert_eq!(
+            lex_escaped(r"<a b=x&y\xzz>"),
+            (
+                vec![
+                    token(TagOpenStart, &["", "a"], 0, 2),
+                    token(AttrName, &["", "b"], 3, 4),
+                    token(AttrValueText, &["x"], 5, 6),
+                    text("\\>", 8, 13),
+                    eof(13)
+                ],
+                vec![("Invalid hexadecimal escape sequence".to_string(), 10)]
+            )
+        );
+        assert_eq!(
+            lex_escaped(r#"<a b="{{x}}\xzz">"#),
+            (
+                vec![
+                    token(TagOpenStart, &["", "a"], 0, 2),
+                    token(AttrName, &["", "b"], 3, 4),
+                    token(AttrQuote, &["\""], 5, 6),
+                    token(AttrValueText, &[""], 6, 6),
+                    text("\\\">", 11, 17),
+                    eof(17)
+                ],
+                vec![("Invalid hexadecimal escape sequence".to_string(), 13)]
+            )
+        );
+        assert_eq!(
+            lex_escaped(r"<ab\xzzc>"),
+            (
+                vec![text("\\c>", 3, 9), eof(9)],
+                vec![("Invalid hexadecimal escape sequence".to_string(), 5)]
+            )
+        );
+        assert_eq!(
+            lex_escaped(r"<a b\xzz=c>"),
+            (
+                vec![token(TagOpenStart, &["", "a"], 0, 2), text("\\=c>", 4, 11), eof(11)],
+                vec![("Invalid hexadecimal escape sequence".to_string(), 6)]
+            )
+        );
+        assert_eq!(
+            lex_escaped(r"<a>\xzz"),
+            (
+                vec![token(TagOpenStart, &["", "a"], 0, 2), text("\\", 3, 7), eof(7)],
+                vec![("Invalid hexadecimal escape sequence".to_string(), 5)]
+            )
+        );
+        assert_eq!(
+            lex_escaped(r"<a/>\xzz"),
+            (
+                vec![token(TagOpenStart, &["", "a"], 0, 2), text("\\", 4, 8), eof(8)],
+                vec![("Invalid hexadecimal escape sequence".to_string(), 6)]
+            )
+        );
+    }
+}
