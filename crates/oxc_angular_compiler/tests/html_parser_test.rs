@@ -353,6 +353,13 @@ mod text_nodes {
     }
 
     #[test]
+    fn should_ignore_processing_instruction() {
+        // TS: it("should ignore processing instruction", ...)
+        let result = parse_and_humanize(r#"<?xml version="1.0" encoding="UTF-8"?>hello"#);
+        assert_eq!(result, vec![text("hello", 0)]);
+    }
+
+    #[test]
     fn should_parse_cdata() {
         // TS: it("should parse CDATA", ...)
         let result = parse_and_humanize("<![CDATA[text]]>");

@@ -1756,6 +1756,104 @@ mod let_declarations {
 }
 
 // ============================================================================
+// Processing Instruction Tests
+// ============================================================================
+
+mod processing_instructions {
+    use super::*;
+
+    fn pi(content: &str) -> (HtmlTokenType, Vec<String>) {
+        (HtmlTokenType::ProcessingInstruction, vec![content.to_string()])
+    }
+
+    fn text(value: &str) -> (HtmlTokenType, Vec<String>) {
+        (HtmlTokenType::Text, vec![value.to_string()])
+    }
+
+    fn eof() -> (HtmlTokenType, Vec<String>) {
+        (HtmlTokenType::Eof, vec![])
+    }
+
+    fn errors(input: &str) -> Vec<(String, u32)> {
+        tokenize(input).errors.into_iter().map(|e| (e.msg, e.offset)).collect()
+    }
+
+    #[test]
+    fn should_parse_a_processing_instruction() {
+        // TS: it("should parse a processing instruction", ...)
+        let result = tokenize_and_humanize_parts(r#"<?xml version="1.0" encoding="UTF-8"?>"#);
+        assert_eq!(result, vec![pi(r#"xml version="1.0" encoding="UTF-8""#), eof()]);
+    }
+
+    #[test]
+    fn should_parse_a_processing_instruction_ending_with_gt() {
+        // TS: it("should parse a processing instruction ending with > instead of ?>", ...)
+        let result = tokenize_and_humanize_parts(r#"<?xml version="1.0" encoding="UTF-8">"#);
+        assert_eq!(result, vec![pi(r#"xml version="1.0" encoding="UTF-8""#), eof()]);
+    }
+
+    #[test]
+    fn should_parse_a_processing_instruction_surrounded_by_other_content() {
+        // TS: it("should parse a processing instruction surrounded by other content", ...)
+        let result = tokenize_and_humanize_parts(
+            "<!DOCTYPE html>\n<?xml version=\"1.0\" encoding=\"UTF-8\"?> hello",
+        );
+        assert_eq!(
+            result,
+            vec![
+                (HtmlTokenType::DocType, vec!["DOCTYPE html".to_string()]),
+                text("\n"),
+                pi(r#"xml version="1.0" encoding="UTF-8""#),
+                text(" hello"),
+                eof(),
+            ]
+        );
+    }
+
+    #[test]
+    fn should_ignore_question_marks_inside_quotes() {
+        // TS: it("should parse a processing instruction that contains question marks inside quoted content", ...)
+        let result = tokenize_and_humanize_parts(r#"<?xml version="?" encoding="UTF?>-8"?>"#);
+        assert_eq!(result, vec![pi(r#"xml version="?" encoding="UTF?>-8""#), eof()]);
+        let result = tokenize_and_humanize_parts(r#"<?pi 'a?>' `b>` "c\"?>"?>d"#);
+        assert_eq!(result, vec![pi(r#"pi 'a?>' `b>` "c\"?>""#), text("d"), eof()]);
+    }
+
+    #[test]
+    fn should_report_missing_end_of_a_processing_instruction() {
+        // TS: it("should report missing end of a processing instruction", ...)
+        let eof_error = |offset| ("Unexpected character \"EOF\"".to_string(), offset);
+        assert_eq!(errors("<?"), [eof_error(2)]);
+        assert_eq!(errors("<?pi \"a?>"), [eof_error(9)]);
+        assert_eq!(errors("<?pi?"), [eof_error(5)]);
+        assert_eq!(tokenize_and_humanize_parts("<?pi"), vec![eof()]);
+        assert_eq!(errors("<?pi ?x>y"), [("Unexpected character \"x\"".to_string(), 6)]);
+    }
+
+    #[test]
+    fn should_end_text_and_interpolations_at_a_processing_instruction() {
+        assert_eq!(
+            tokenize_and_humanize_parts("a<?pi?>b"),
+            vec![text("a"), pi("pi"), text("b"), eof()]
+        );
+        assert_eq!(errors("{{ a <?b }}"), [("Unexpected character \"EOF\"".to_string(), 11)]);
+    }
+
+    #[test]
+    fn should_end_at_a_nul_like_angular() {
+        let result = tokenize_and_humanize_parts("<?x\0y?>z");
+        assert_eq!(result, vec![pi("x"), text("y?>z"), eof()]);
+        for nul in [r"\0", r"\x00", r"\u0000", r"\u{0}"] {
+            let input = format!("<?x{nul}y?>z");
+            let result = HtmlLexer::new(&input).with_escaped_string(true).tokenize();
+            let parts: Vec<_> =
+                result.tokens.into_iter().map(|t| (t.token_type, t.parts)).collect();
+            assert_eq!(parts, vec![pi("x"), text("y?>z"), eof()], "{input}");
+        }
+    }
+}
+
+// ============================================================================
 // DOCTYPE and CDATA Tests
 // ============================================================================
 

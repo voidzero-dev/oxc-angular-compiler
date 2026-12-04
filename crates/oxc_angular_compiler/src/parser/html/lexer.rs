@@ -869,6 +869,13 @@ impl<'a> HtmlLexer<'a> {
     /// structural character: the escape stays inside its token, whose text `process_escape_sequences` decodes,
     /// reporting the invalid ones and ending the text at NUL.
     fn code_point_escape_at(&self, pos: usize) -> Option<(char, usize)> {
+        let (value, len) = self.code_point_escape_value_at(pos)?;
+        let ch = value.and_then(char::from_u32).filter(|&ch| ch != '\0');
+        Some((ch.unwrap_or(char::REPLACEMENT_CHARACTER), len))
+    }
+
+    /// Like `code_point_escape_at`, but returns the raw code point.
+    fn code_point_escape_value_at(&self, pos: usize) -> Option<(Option<u32>, usize)> {
         let rest = self.input.get(pos..)?.strip_prefix('\\')?;
         let take_chars = |s: &str, n: usize| s.char_indices().nth(n).map_or(s.len(), |(i, _)| i);
         let (digits, radix, len, complete) = if let Some(braced) = rest.strip_prefix("u{") {
@@ -888,12 +895,17 @@ impl<'a> HtmlLexer<'a> {
             }
             (&rest[..octal], 8, 1 + octal, true)
         };
-        let ch = parse_int_prefix(digits, radix)
-            .filter(|_| complete)
-            .and_then(char::from_u32)
-            .filter(|&ch| ch != '\0')
-            .unwrap_or(char::REPLACEMENT_CHARACTER);
-        Some((ch, len))
+        Some((parse_int_prefix(digits, radix).filter(|_| complete), len))
+    }
+
+    /// Whether the cursor is at a raw or escaped NUL, which Angular peeks as EOF.
+    fn at_nul(&self) -> bool {
+        self.peek() == chars::EOF
+            || (self.escaped_string
+                && matches!(
+                    self.code_point_escape_value_at(self.index as usize),
+                    Some((Some(0), _))
+                ))
     }
 
     /// Peeks at a character at offset from current position.
@@ -3041,7 +3053,7 @@ impl<'a> HtmlLexer<'a> {
     /// `_consumeProcessingInstruction`: up to a `?` or `>` outside quotes, then `>`.
     fn scan_processing_instruction(&mut self, start: u32) {
         let content_start = self.index;
-        while self.index < self.length && self.peek() != '?' && self.peek() != '>' {
+        while !matches!(self.peek(), '?' | '>') && !self.at_nul() {
             let ch = self.peek();
             self.advance();
             if ch == '"' || ch == '\'' || ch == '`' {
