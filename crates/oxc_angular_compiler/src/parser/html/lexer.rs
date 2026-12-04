@@ -711,6 +711,13 @@ impl<'a> HtmlLexer<'a> {
         if self.escaped_string {
             // (message, offset): positions are worked out once all are known, in one pass.
             let mut errors_to_add: Vec<(String, u32)> = Vec::new();
+            // The errors the lexer already reported, without the expansion form hint: the escape pass finds some of
+            // them again.
+            let reported: std::collections::HashSet<(u32, &str)> = self
+                .errors
+                .iter()
+                .map(|e| (e.offset, e.msg.strip_suffix(ICU_HINT).unwrap_or(&e.msg)))
+                .collect();
             let mut cut_short_token = None;
             // Angular's `_processCarriageReturns` runs on the decoded text of text, attribute values, raw text and
             // interpolation expressions; not on an ICU's switch value and type, which are raw text too.
@@ -807,10 +814,7 @@ impl<'a> HtmlLexer<'a> {
                         } else {
                             u32::try_from(part_start + offset).unwrap_or(token.end)
                         };
-                        if !self.errors.iter().any(|e| {
-                            e.offset == offset
-                                && e.msg.strip_suffix(ICU_HINT).unwrap_or(&e.msg) == msg
-                        }) {
+                        if !reported.contains(&(offset, msg.as_str())) {
                             errors_to_add.push((msg, offset));
                         }
                     }
@@ -3148,12 +3152,19 @@ impl<'a> HtmlLexer<'a> {
             if self.escaped_string {
                 let text = &self.input[kept_end as usize..self.index as usize];
                 let first_raw = self.reads_raw_at(kept_end as usize);
-                for (msg, offset) in process_escape_sequences(text, text.len(), first_raw).1 {
-                    if let (false, Ok(offset)) = (msg == EOF_ERROR, u32::try_from(offset)) {
-                        let offset = kept_end + offset;
-                        let position = offsets_to_positions(self.input, &[offset])[0];
-                        self.push_error(msg, position, offset, offset);
-                    }
+                let errors: Vec<(String, u32)> =
+                    process_escape_sequences(text, text.len(), first_raw)
+                        .1
+                        .into_iter()
+                        .filter(|(msg, _)| msg != EOF_ERROR)
+                        .filter_map(|(msg, offset)| {
+                            Some((msg, kept_end + u32::try_from(offset).ok()?))
+                        })
+                        .collect();
+                let offsets: Vec<u32> = errors.iter().map(|&(_, offset)| offset).collect();
+                let positions = offsets_to_positions(self.input, &offsets);
+                for ((msg, offset), position) in errors.into_iter().zip(positions) {
+                    self.push_error(msg, position, offset, offset);
                 }
             }
             if kept_end > text_start {
