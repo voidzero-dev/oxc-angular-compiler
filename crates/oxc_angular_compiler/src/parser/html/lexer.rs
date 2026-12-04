@@ -54,7 +54,7 @@ enum EscapeError {
 const EOF_ERROR: &str = "Unexpected character \"EOF\"";
 
 /// What Angular's `_createError` adds to an error between the cases of an expansion form.
-const ICU_HINT: &str =
+pub const ICU_HINT: &str =
     " (Do you have an unescaped \"{\" in your template? Use \"{{ '{' }}\") to escape it.)";
 
 /// How far Angular's `EscapedCharacterCursor` gets through a code-point escape.

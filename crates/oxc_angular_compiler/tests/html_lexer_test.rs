@@ -2,7 +2,7 @@
 //!
 //! Ported from Angular's `test/ml_parser/lexer_spec.ts`.
 
-use oxc_angular_compiler::parser::html::{HtmlLexer, HtmlTokenType, HtmlTokenizeResult};
+use oxc_angular_compiler::parser::html::{HtmlLexer, HtmlTokenType, HtmlTokenizeResult, ICU_HINT};
 
 // ============================================================================
 // Helper Functions
@@ -57,6 +57,20 @@ fn lex(input: &str, escaped: bool) -> Lexed {
 /// Tokens with their spans, and errors with their offsets, of an escaped string.
 fn lex_escaped(input: &str) -> Lexed {
     lex(input, true)
+}
+
+/// Tokens with their spans, and errors with their offsets, of an escaped string with expansion forms.
+fn lex_icu(input: &str) -> Lexed {
+    let result =
+        HtmlLexer::new(input).with_escaped_string(true).with_expansion_forms(true).tokenize();
+    let tokens =
+        result.tokens.into_iter().map(|t| (t.token_type, t.parts, t.start, t.end)).collect();
+    (tokens, result.errors.into_iter().map(|e| (e.msg, e.offset)).collect())
+}
+
+/// A token of `token_type` with `parts` from byte `start` to `end`.
+fn token(token_type: HtmlTokenType, parts: &[&str], start: u32, end: u32) -> Token {
+    (token_type, parts.iter().map(ToString::to_string).collect(), start, end)
 }
 
 fn text(value: &str, start: u32, end: u32) -> Token {
@@ -567,52 +581,41 @@ mod attributes {
         // Angular's cursor throws at the end of the input before it ends the text token it is in. Expected values
         // are from Angular 22.3.0.
         use HtmlTokenType::*;
-        let lex = |input: &str, escaped: bool| {
-            let result = HtmlLexer::new(input).with_escaped_string(escaped).tokenize();
-            let tokens: Vec<_> = result
-                .tokens
-                .into_iter()
-                .map(|t| (t.token_type, t.parts, t.start, t.end))
-                .collect();
-            (tokens, result.errors.into_iter().map(|e| (e.msg, e.offset)).collect::<Vec<_>>())
-        };
-        let parts = |parts: &[&str]| parts.iter().map(ToString::to_string).collect::<Vec<_>>();
         let start = || {
             vec![
-                (TagOpenStart, parts(&["", "a"]), 0, 2),
-                (AttrName, parts(&["", "b"]), 3, 4),
-                (AttrQuote, parts(&["\""]), 5, 6),
+                token(TagOpenStart, &["", "a"], 0, 2),
+                token(AttrName, &["", "b"], 3, 4),
+                token(AttrQuote, &["\""], 5, 6),
             ]
         };
-        let eof_error = |offset| vec![("Unexpected character \"EOF\"".to_string(), offset)];
         let mut tokens = start();
-        tokens.push((Eof, vec![], 9, 9));
-        assert_eq!(lex(r#"<a b="abc"#, false), (tokens, eof_error(9)));
+        tokens.push(eof(9));
+        assert_eq!(lex(r#"<a b="abc"#, false), (tokens, vec![eof_error(9)]));
         let mut tokens = start();
-        tokens.push((AttrValueText, parts(&[""]), 6, 6));
-        tokens.push((AttrValueInterpolation, parts(&["{{", "x", "}}"]), 6, 11));
-        tokens.push((Eof, vec![], 14, 14));
-        assert_eq!(lex(r#"<a b="{{x}}abc"#, false), (tokens.clone(), eof_error(14)));
+        tokens.push(token(AttrValueText, &[""], 6, 6));
+        tokens.push(token(AttrValueInterpolation, &["{{", "x", "}}"], 6, 11));
+        tokens.push(eof(14));
+        assert_eq!(lex(r#"<a b="{{x}}abc"#, false), (tokens.clone(), vec![eof_error(14)]));
         tokens.pop();
-        tokens.push((Eof, vec![], 11, 11));
-        assert_eq!(lex(r#"<a b="{{x}}"#, false), (tokens, eof_error(11)));
+        tokens.push(eof(11));
+        assert_eq!(lex(r#"<a b="{{x}}"#, false), (tokens, vec![eof_error(11)]));
         assert_eq!(
             lex(r#"<a b="x&amp;"#, false).0[3..],
             [
-                (AttrValueText, parts(&["x"]), 6, 7),
-                (EncodedEntity, parts(&["&", "&amp;"]), 7, 12),
-                (Eof, vec![], 12, 12),
+                token(AttrValueText, &["x"], 6, 7),
+                token(EncodedEntity, &["&", "&amp;"], 7, 12),
+                eof(12),
             ]
         );
         // An escaped NUL ends an interpolation, not the value.
         let mut tokens = start();
-        tokens.push((AttrValueText, parts(&[""]), 6, 6));
-        tokens.push((AttrValueInterpolation, parts(&["{{", ""]), 6, 8));
-        tokens.push((Eof, vec![], 15, 15));
-        assert_eq!(lex(r#"<a b="{{\x00abc"#, true), (tokens, eof_error(15)));
+        tokens.push(token(AttrValueText, &[""], 6, 6));
+        tokens.push(token(AttrValueInterpolation, &["{{", ""], 6, 8));
+        tokens.push(eof(15));
+        assert_eq!(lex_escaped(r#"<a b="{{\x00abc"#), (tokens, vec![eof_error(15)]));
         // The bad escapes in it are still reported.
         let invalid = ("Invalid hexadecimal escape sequence".to_string(), 8);
-        assert_eq!(lex(r#"<a b="\xz"#, true).1, [invalid, eof_error(9)[0].clone()]);
+        assert_eq!(lex_escaped(r#"<a b="\xz"#).1, [invalid, eof_error(9)]);
     }
 
     #[test]
@@ -620,56 +623,41 @@ mod attributes {
         // Angular emits an `&` that starts no entity as a text token of its own, so only the text after it is lost.
         // Expected values are from Angular 22.3.0.
         use HtmlTokenType::*;
-        let lex = |input: &str, escaped: bool| {
-            let result = HtmlLexer::new(input).with_escaped_string(escaped).tokenize();
-            let tokens: Vec<_> = result
-                .tokens
-                .into_iter()
-                .skip(3)
-                .map(|t| (t.token_type, t.parts, t.start, t.end))
-                .collect();
-            (tokens, result.errors.into_iter().map(|e| (e.msg, e.offset)).collect::<Vec<_>>())
+        // The tokens after the open tag start, the attribute name and the quote.
+        let lex_value = |input: &str, escaped: bool| {
+            let (tokens, errors) = lex(input, escaped);
+            (tokens[3..].to_vec(), errors)
         };
-        let value = |text: &str, start, end| (AttrValueText, vec![text.to_string()], start, end);
-        let eof = |offset| {
-            ((Eof, vec![], offset, offset), ("Unexpected character \"EOF\"".to_string(), offset))
-        };
+        let value = |text: &str, start, end| token(AttrValueText, &[text], start, end);
         for escaped in [false, true] {
-            let (eof_token, eof_error) = eof(8);
             assert_eq!(
-                lex(r#"<a b="x&"#, escaped),
-                (vec![value("x&", 6, 8), eof_token], vec![eof_error])
+                lex_value(r#"<a b="x&"#, escaped),
+                (vec![value("x&", 6, 8), eof(8)], vec![eof_error(8)])
             );
-            let (eof_token, eof_error) = eof(7);
             assert_eq!(
-                lex(r#"<a b="&"#, escaped),
-                (vec![value("&", 6, 7), eof_token], vec![eof_error])
+                lex_value(r#"<a b="&"#, escaped),
+                (vec![value("&", 6, 7), eof(7)], vec![eof_error(7)])
             );
-            let (eof_token, eof_error) = eof(12);
-            let interpolation =
-                (AttrValueInterpolation, vec!["{{".into(), "x".into(), "}}".into()], 6, 11);
+            let interpolation = token(AttrValueInterpolation, &["{{", "x", "}}"], 6, 11);
             assert_eq!(
-                lex(r#"<a b="{{x}}&"#, escaped),
+                lex_value(r#"<a b="{{x}}&"#, escaped),
                 (
-                    vec![value("", 6, 6), interpolation, value("&", 11, 12), eof_token],
-                    vec![eof_error]
+                    vec![value("", 6, 6), interpolation, value("&", 11, 12), eof(12)],
+                    vec![eof_error(12)]
                 )
             );
-            let (eof_token, eof_error) = eof(11);
             assert_eq!(
-                lex(r#"<a b="x&y&z"#, escaped),
-                (vec![value("x&y&", 6, 10), eof_token], vec![eof_error])
+                lex_value(r#"<a b="x&y&z"#, escaped),
+                (vec![value("x&y&", 6, 10), eof(11)], vec![eof_error(11)])
             );
-            let (eof_token, eof_error) = eof(10);
             assert_eq!(
-                lex(r#"<a b="&amp"#, escaped),
-                (vec![value("&", 6, 7), eof_token], vec![eof_error])
+                lex_value(r#"<a b="&amp"#, escaped),
+                (vec![value("&", 6, 7), eof(10)], vec![eof_error(10)])
             );
         }
-        let (eof_token, eof_error) = eof(10);
         assert_eq!(
-            lex(r#"<a b="\x26"#, true),
-            (vec![value("&", 6, 10), eof_token], vec![eof_error])
+            lex_value(r#"<a b="\x26"#, true),
+            (vec![value("&", 6, 10), eof(10)], vec![eof_error(10)])
         );
     }
 }
@@ -1903,31 +1891,8 @@ mod let_declarations {
 mod processing_instructions {
     use super::*;
 
-    type Part = (HtmlTokenType, Vec<String>);
-    type Lexed = (Vec<(Part, u32, u32)>, Vec<(String, u32)>);
-
-    fn pi(content: &str) -> Part {
-        (HtmlTokenType::ProcessingInstruction, vec![content.to_string()])
-    }
-
-    fn text(value: &str) -> Part {
-        (HtmlTokenType::Text, vec![value.to_string()])
-    }
-
-    fn eof() -> Part {
-        (HtmlTokenType::Eof, vec![])
-    }
-
-    /// `super::lex`, with each token type and its parts paired.
-    fn lex(input: &str, escaped: bool) -> Lexed {
-        let (tokens, errors) = super::lex(input, escaped);
-        (
-            tokens
-                .into_iter()
-                .map(|(token_type, parts, start, end)| ((token_type, parts), start, end))
-                .collect(),
-            errors,
-        )
+    fn pi(content: &str, start: u32, end: u32) -> Token {
+        token(HtmlTokenType::ProcessingInstruction, &[content], start, end)
     }
 
     fn errors(input: &str) -> Vec<(String, u32)> {
@@ -1937,31 +1902,30 @@ mod processing_instructions {
     #[test]
     fn should_parse_a_processing_instruction() {
         // TS: it("should parse a processing instruction", ...)
-        let result = tokenize_and_humanize_parts(r#"<?xml version="1.0" encoding="UTF-8"?>"#);
-        assert_eq!(result, vec![pi(r#"xml version="1.0" encoding="UTF-8""#), eof()]);
+        let result = lex(r#"<?xml version="1.0" encoding="UTF-8"?>"#, false).0;
+        assert_eq!(result, vec![pi(r#"xml version="1.0" encoding="UTF-8""#, 0, 38), eof(38)]);
     }
 
     #[test]
     fn should_parse_a_processing_instruction_ending_with_gt() {
         // TS: it("should parse a processing instruction ending with > instead of ?>", ...)
-        let result = tokenize_and_humanize_parts(r#"<?xml version="1.0" encoding="UTF-8">"#);
-        assert_eq!(result, vec![pi(r#"xml version="1.0" encoding="UTF-8""#), eof()]);
+        let result = lex(r#"<?xml version="1.0" encoding="UTF-8">"#, false).0;
+        assert_eq!(result, vec![pi(r#"xml version="1.0" encoding="UTF-8""#, 0, 37), eof(37)]);
     }
 
     #[test]
     fn should_parse_a_processing_instruction_surrounded_by_other_content() {
         // TS: it("should parse a processing instruction surrounded by other content", ...)
-        let result = tokenize_and_humanize_parts(
-            "<!DOCTYPE html>\n<?xml version=\"1.0\" encoding=\"UTF-8\"?> hello",
-        );
+        let result =
+            lex("<!DOCTYPE html>\n<?xml version=\"1.0\" encoding=\"UTF-8\"?> hello", false).0;
         assert_eq!(
             result,
             vec![
-                (HtmlTokenType::DocType, vec!["DOCTYPE html".to_string()]),
-                text("\n"),
-                pi(r#"xml version="1.0" encoding="UTF-8""#),
-                text(" hello"),
-                eof(),
+                token(HtmlTokenType::DocType, &["DOCTYPE html"], 0, 15),
+                text("\n", 15, 16),
+                pi(r#"xml version="1.0" encoding="UTF-8""#, 16, 54),
+                text(" hello", 54, 60),
+                eof(60),
             ]
         );
     }
@@ -1969,8 +1933,8 @@ mod processing_instructions {
     #[test]
     fn should_parse_a_processing_instruction_that_contains_question_marks_inside_quoted_content() {
         // TS: it("should parse a processing instruction that contains question marks inside quoted content", ...)
-        let result = tokenize_and_humanize_parts(r#"<?xml version="?" encoding="UTF?>-8"?>"#);
-        assert_eq!(result, vec![pi(r#"xml version="?" encoding="UTF?>-8""#), eof()]);
+        let result = lex(r#"<?xml version="?" encoding="UTF?>-8"?>"#, false).0;
+        assert_eq!(result, vec![pi(r#"xml version="?" encoding="UTF?>-8""#, 0, 38), eof(38)]);
     }
 
     #[test]
@@ -1996,23 +1960,23 @@ mod processing_instructions {
 
     #[test]
     fn should_ignore_end_chars_inside_all_quote_kinds() {
-        let result = tokenize_and_humanize_parts(r#"<?pi 'a?>' `b>` "c\"?>"?>d"#);
-        assert_eq!(result, vec![pi(r#"pi 'a?>' `b>` "c\"?>""#), text("d"), eof()]);
+        let result = lex(r#"<?pi 'a?>' `b>` "c\"?>"?>d"#, false).0;
+        assert_eq!(result, vec![pi(r#"pi 'a?>' `b>` "c\"?>""#, 0, 25), text("d", 25, 26), eof(26)]);
     }
 
     #[test]
     fn should_report_an_unterminated_processing_instruction() {
         assert_eq!(errors("<?pi \"a?>"), [eof_error(9)]);
         assert_eq!(errors("<?pi?"), [eof_error(5)]);
-        assert_eq!(tokenize_and_humanize_parts("<?pi"), vec![eof()]);
+        assert_eq!(lex("<?pi", false).0, vec![eof(4)]);
         assert_eq!(errors("<?pi ?x>y"), [("Unexpected character \"x\"".to_string(), 6)]);
     }
 
     #[test]
     fn should_end_text_and_interpolations_at_a_processing_instruction() {
         assert_eq!(
-            tokenize_and_humanize_parts("a<?pi?>b"),
-            vec![text("a"), pi("pi"), text("b"), eof()]
+            lex("a<?pi?>b", false).0,
+            vec![text("a", 0, 1), pi("pi", 1, 7), text("b", 7, 8), eof(8)]
         );
         assert_eq!(errors("{{ a <?b }}"), [eof_error(11)]);
     }
@@ -2021,17 +1985,13 @@ mod processing_instructions {
 
     #[test]
     fn should_end_at_a_nul_like_angular() {
-        let ended =
-            |pi_end| (vec![(pi("x"), 0, pi_end), (text("y?>z"), pi_end, 8), (eof(), 8, 8)], vec![]);
+        let ended = |pi_end| (vec![pi("x", 0, pi_end), text("y?>z", pi_end, 8), eof(8)], vec![]);
         assert_eq!(lex("<?x\0y?>z", false), ended(4));
         assert_eq!(lex("<?x\0y?>z", true), ended(4));
         // NUL at the end of the input: the instruction ends there, with no error.
-        assert_eq!(lex("<?x\0", false), (vec![(pi("x"), 0, 4), (eof(), 4, 4)], vec![]));
+        assert_eq!(lex("<?x\0", false), (vec![pi("x", 0, 4), eof(4)], vec![]));
         // A NUL inside quotes does not end it.
-        assert_eq!(
-            lex("<?\"\0\"?>z", false).0,
-            [(pi("\"\0\""), 0, 7), (text("z"), 7, 8), (eof(), 8, 8)]
-        );
+        assert_eq!(lex("<?\"\0\"?>z", false).0, [pi("\"\0\"", 0, 7), text("z", 7, 8), eof(8)]);
     }
 
     #[test]
@@ -2039,14 +1999,14 @@ mod processing_instructions {
         for (nul, end) in [(r"\0", 5), (r"\000", 7), (r"\x00", 7), (r"\u0000", 9), (r"\u{0}", 8)] {
             let input = format!("<?x{nul}y?>z");
             let len = end + 4;
-            let tokens = vec![(pi("x"), 0, end), (text("y?>z"), end, len), (eof(), len, len)];
+            let tokens = vec![pi("x", 0, end), text("y?>z", end, len), eof(len)];
             assert_eq!(lex(&input, true), (tokens, vec![]), "{input}");
         }
         // A backslash before a raw NUL.
-        assert_eq!(lex("<?x\\\0y?>z", true).0[..2], [(pi("x"), 0, 5), (text("y?>z"), 5, 9)]);
+        assert_eq!(lex("<?x\\\0y?>z", true).0[..2], [pi("x", 0, 5), text("y?>z", 5, 9)]);
         // A backslash that ends the input is no NUL: the instruction is unterminated.
-        assert_eq!(lex(r"<?x\", true), (vec![(eof(), 4, 4)], vec![eof_error(4)]));
-        assert_eq!(lex(r"<?\", true), (vec![(eof(), 3, 3)], vec![eof_error(3)]));
+        assert_eq!(lex(r"<?x\", true), (vec![eof(4)], vec![eof_error(4)]));
+        assert_eq!(lex(r"<?\", true), (vec![eof(3)], vec![eof_error(3)]));
     }
 
     #[test]
@@ -2054,33 +2014,27 @@ mod processing_instructions {
         // Angular's escaped cursor skips a backslash and one CR or LF (a CRLF leaves its LF), and reads the
         // character after it as is: a NUL there ends the instruction, an escape there is not decoded.
         let ended = |content: &str, pi_end, len| {
-            vec![(pi(content), 0, pi_end), (text("y?>z"), pi_end, len), (eof(), len, len)]
+            vec![pi(content, 0, pi_end), text("y?>z", pi_end, len), eof(len)]
         };
         assert_eq!(lex("<?x\\\n\0y?>z", true), (ended("x", 6, 10), vec![]));
         assert_eq!(lex("<?x\\\r\n\0y?>z", true), (ended("x\n", 7, 11), vec![]));
         assert_eq!(
             lex("<?x\\\n\\0y?>z", true),
-            (vec![(pi("x\\0y"), 0, 10), (text("z"), 10, 11), (eof(), 11, 11)], vec![])
+            (vec![pi("x\\0y", 0, 10), text("z", 10, 11), eof(11)], vec![])
         );
         // A quote after it starts a quoted part.
         assert_eq!(
             lex("<?a\\\n'?>'?>z", true),
-            (vec![(pi("a'?>'"), 0, 11), (text("z"), 11, 12), (eof(), 12, 12)], vec![])
+            (vec![pi("a'?>'", 0, 11), text("z", 11, 12), eof(12)], vec![])
         );
-        assert_eq!(
-            lex("<?\\\n?>z", true),
-            (vec![(pi(""), 0, 6), (text("z"), 6, 7), (eof(), 7, 7)], vec![])
-        );
+        assert_eq!(lex("<?\\\n?>z", true), (vec![pi("", 0, 6), text("z", 6, 7), eof(7)], vec![]));
         assert_eq!(
             lex("<?\\\r\n?>z", true),
-            (vec![(pi("\n"), 0, 7), (text("z"), 7, 8), (eof(), 8, 8)], vec![])
+            (vec![pi("\n", 0, 7), text("z", 7, 8), eof(8)], vec![])
         );
         // One right after the instruction is part of its span.
-        assert_eq!(
-            lex("<?>\\\n{", true),
-            (vec![(pi(""), 0, 5), (text("{"), 5, 6), (eof(), 6, 6)], vec![])
-        );
-        assert_eq!(lex("<?>\\\n", true), (vec![(pi(""), 0, 5), (eof(), 5, 5)], vec![]));
+        assert_eq!(lex("<?>\\\n{", true), (vec![pi("", 0, 5), text("{", 5, 6), eof(6)], vec![]));
+        assert_eq!(lex("<?>\\\n", true), (vec![pi("", 0, 5), eof(5)], vec![]));
     }
 
     #[test]
@@ -2089,26 +2043,24 @@ mod processing_instructions {
         for (nul, len) in [(r"\0", 2), (r"\000", 4), (r"\x00", 4), (r"\u0000", 6), (r"\u{0}", 5)] {
             let input = format!("<?\"{nul}\"?>z");
             let end = len + 6;
-            let tokens =
-                vec![(pi("\"\0\""), 0, end), (text("z"), end, end + 1), (eof(), end + 1, end + 1)];
+            let tokens = vec![pi("\"\0\"", 0, end), text("z", end, end + 1), eof(end + 1)];
             assert_eq!(lex(&input, true), (tokens, vec![]), "{input}");
         }
         assert_eq!(
             lex(r#"<?x "a\0b"?>z"#, true),
-            (vec![(pi("x \"a\0b\""), 0, 12), (text("z"), 12, 13), (eof(), 13, 13)], vec![])
+            (vec![pi("x \"a\0b\"", 0, 12), text("z", 12, 13), eof(13)], vec![])
         );
-        assert_eq!(lex(r#"<?"a\08"?>z"#, true).0[0], (pi("\"a\u{0}8\""), 0, 10));
-        let tag = |kind, name: &str| (kind, vec![String::new(), name.to_string()]);
+        assert_eq!(lex(r#"<?"a\08"?>z"#, true).0[0], pi("\"a\u{0}8\"", 0, 10));
         assert_eq!(
             lex(r#"<?"a\0b"?>c<i></i>"#, true),
             (
                 vec![
-                    (pi("\"a\0b\""), 0, 10),
-                    (text("c"), 10, 11),
-                    (tag(HtmlTokenType::TagOpenStart, "i"), 11, 13),
-                    ((HtmlTokenType::TagOpenEnd, vec![]), 13, 14),
-                    (tag(HtmlTokenType::TagClose, "i"), 14, 18),
-                    (eof(), 18, 18),
+                    pi("\"a\0b\"", 0, 10),
+                    text("c", 10, 11),
+                    token(HtmlTokenType::TagOpenStart, &["", "i"], 11, 13),
+                    token(HtmlTokenType::TagOpenEnd, &[], 13, 14),
+                    token(HtmlTokenType::TagClose, &["", "i"], 14, 18),
+                    eof(18),
                 ],
                 vec![]
             )
@@ -2116,7 +2068,7 @@ mod processing_instructions {
         // After the quotes, a NUL ends the instruction again.
         assert_eq!(
             lex(r#"<?"a\0b"\0?>z"#, true),
-            (vec![(pi("\"a\0b\""), 0, 10), (text("?>z"), 10, 13), (eof(), 13, 13)], vec![])
+            (vec![pi("\"a\0b\"", 0, 10), text("?>z", 10, 13), eof(13)], vec![])
         );
     }
 
@@ -2126,21 +2078,18 @@ mod processing_instructions {
         // onto a bad escape throws before the token is emitted.
         let invalid = |offset| ("Invalid hexadecimal escape sequence".to_string(), offset);
         // Cut short by the end of the input: the input ends there.
-        assert_eq!(lex(r"<?x\0\u{y", true), (vec![(eof(), 9, 9)], vec![eof_error(9)]));
-        assert_eq!(lex(r"<?x?>\u{<?y?>", true), (vec![(eof(), 13, 13)], vec![eof_error(13)]));
+        assert_eq!(lex(r"<?x\0\u{y", true), (vec![eof(9)], vec![eof_error(9)]));
+        assert_eq!(lex(r"<?x?>\u{<?y?>", true), (vec![eof(13)], vec![eof_error(13)]));
         // Invalid digits: the cursor still peeks the backslash, read as text, then moves on from the escape's end.
-        assert_eq!(
-            lex(r"<?x\0\xZZ", true),
-            (vec![(text("\\"), 5, 9), (eof(), 9, 9)], vec![invalid(7)])
-        );
+        assert_eq!(lex(r"<?x\0\xZZ", true), (vec![text("\\", 5, 9), eof(9)], vec![invalid(7)]));
         assert_eq!(
             lex(r"<?x?>\xZZab<b>", true),
             (
                 vec![
-                    (text("\\ab"), 5, 11),
-                    ((HtmlTokenType::TagOpenStart, vec![String::new(), "b".to_string()]), 11, 13),
-                    ((HtmlTokenType::TagOpenEnd, vec![]), 13, 14),
-                    (eof(), 14, 14),
+                    text("\\ab", 5, 11),
+                    token(HtmlTokenType::TagOpenStart, &["", "b"], 11, 13),
+                    token(HtmlTokenType::TagOpenEnd, &[], 13, 14),
+                    eof(14),
                 ],
                 vec![invalid(7)]
             )
@@ -2149,35 +2098,22 @@ mod processing_instructions {
             lex(r"<?x>\u{zz}{{a}}", true),
             (
                 vec![
-                    (text("\\"), 4, 10),
-                    (
-                        (
-                            HtmlTokenType::Interpolation,
-                            vec!["{{".to_string(), "a".to_string(), "}}".to_string()]
-                        ),
-                        10,
-                        15
-                    ),
-                    (text(""), 15, 15),
-                    (eof(), 15, 15),
+                    text("\\", 4, 10),
+                    token(HtmlTokenType::Interpolation, &["{{", "a", "}}"], 10, 15),
+                    text("", 15, 15),
+                    eof(15),
                 ],
                 vec![invalid(7)]
             )
         );
         // Moving past the `?` of `?>` too.
-        assert_eq!(
-            lex(r"<?x?\xZZ>", true),
-            (vec![(text("\\>"), 4, 9), (eof(), 9, 9)], vec![invalid(6)])
-        );
+        assert_eq!(lex(r"<?x?\xZZ>", true), (vec![text("\\>", 4, 9), eof(9)], vec![invalid(6)]));
         // Invalid digits that end the input: the cursor then fails to move past them.
-        assert_eq!(
-            lex(r"<?x?>\uZZZ", true),
-            (vec![(eof(), 10, 10)], vec![invalid(7), eof_error(10)])
-        );
+        assert_eq!(lex(r"<?x?>\uZZZ", true), (vec![eof(10)], vec![invalid(7), eof_error(10)]));
         // A good escape keeps the instruction.
         assert_eq!(
             lex(r"<?x?>\u{41}", true),
-            (vec![(pi("x"), 0, 5), (text("A"), 5, 11), (eof(), 11, 11)], vec![])
+            (vec![pi("x", 0, 5), text("A", 5, 11), eof(11)], vec![])
         );
     }
 
@@ -2185,31 +2121,16 @@ mod processing_instructions {
     fn should_count_escape_digits_in_utf16_units_like_angular() {
         // `\x` takes 2 UTF-16 units and `\u` 4, so an emoji is both digits of `\x`. Offsets are in bytes.
         let invalid = |offset| ("Invalid hexadecimal escape sequence".to_string(), offset);
-        assert_eq!(
-            lex("<?x?>\\x😀", true),
-            (vec![(text("\\"), 5, 11), (eof(), 11, 11)], vec![invalid(7)])
-        );
-        assert_eq!(
-            lex("<?x?>\\x😀a", true),
-            (vec![(text("\\a"), 5, 12), (eof(), 12, 12)], vec![invalid(7)])
-        );
-        assert_eq!(
-            lex("<?x?>\\ué😀a", true),
-            (vec![(text("\\"), 5, 14), (eof(), 14, 14)], vec![invalid(7)])
-        );
+        assert_eq!(lex("<?x?>\\x😀", true), (vec![text("\\", 5, 11), eof(11)], vec![invalid(7)]));
+        assert_eq!(lex("<?x?>\\x😀a", true), (vec![text("\\a", 5, 12), eof(12)], vec![invalid(7)]));
+        assert_eq!(lex("<?x?>\\ué😀a", true), (vec![text("\\", 5, 14), eof(14)], vec![invalid(7)]));
     }
 
     #[test]
     fn should_keep_the_instruction_at_an_escape_after_a_line_continuation_like_angular() {
         // After a line continuation, Angular's cursor reads a backslash as is, so a bad escape there drops nothing.
-        assert_eq!(
-            lex("<?x?>\\\n\\xZZ", true).0,
-            [(pi("x"), 0, 7), (text("\\xZZ"), 7, 11), (eof(), 11, 11)]
-        );
-        assert_eq!(
-            lex("<?x>\\\n\\u{", true).0,
-            [(pi("x"), 0, 6), (text("\\u{"), 6, 9), (eof(), 9, 9)]
-        );
+        assert_eq!(lex("<?x?>\\\n\\xZZ", true).0, [pi("x", 0, 7), text("\\xZZ", 7, 11), eof(11)]);
+        assert_eq!(lex("<?x>\\\n\\u{", true).0, [pi("x", 0, 6), text("\\u{", 6, 9), eof(9)]);
     }
 
     #[test]
@@ -2217,10 +2138,10 @@ mod processing_instructions {
         // Angular's cursor peeks an escaped NUL as EOF, and the loop stops there: the EOF token is at the NUL.
         for nul in [r"\0", r"\x00", r"\u0000", r"\u{0}"] {
             let input = format!("<?x?{nul}>z");
-            assert_eq!(lex(&input, true), (vec![(eof(), 4, 4)], vec![eof_error(4)]), "{input}");
+            assert_eq!(lex(&input, true), (vec![eof(4)], vec![eof_error(4)]), "{input}");
         }
-        assert_eq!(lex("<?x?\0>z", false), (vec![(eof(), 4, 4)], vec![eof_error(4)]));
-        assert_eq!(lex(r"<??\0", true), (vec![(eof(), 3, 3)], vec![eof_error(3)]));
+        assert_eq!(lex("<?x?\0>z", false), (vec![eof(4)], vec![eof_error(4)]));
+        assert_eq!(lex(r"<??\0", true), (vec![eof(3)], vec![eof_error(3)]));
     }
 }
 
@@ -2320,11 +2241,7 @@ mod escaped_line_continuations {
         assert_eq!(part(r"<!DOCTYPE a\rb>", 0), "DOCTYPE a\rb");
         assert_eq!(part("<?x\r\\\r\n?>z", 0), "x\r\n");
         // So does an ICU's switch value.
-        let icu = HtmlLexer::new("{a\r\n\\r, select, c {d}}")
-            .with_escaped_string(true)
-            .with_expansion_forms(true)
-            .tokenize();
-        assert_eq!(icu.tokens[1].parts, ["a\r\n\r"]);
+        assert_eq!(lex_icu("{a\r\n\\r, select, c {d}}").0[1].1, ["a\r\n\r"]);
     }
 
     #[test]
@@ -2482,16 +2399,12 @@ mod escaped_code_points {
     fn should_read_the_digits_of_an_escape_past_a_trimmed_case_value() {
         // Angular reads the case value through its cursor, then trims it. Expected values are from Angular 22.3.0.
         let case_value = |input: &str| {
-            let result = HtmlLexer::new(input)
-                .with_escaped_string(true)
-                .with_expansion_forms(true)
-                .tokenize();
-            let token = result
-                .tokens
+            let (tokens, errors) = lex_icu(input);
+            let token = tokens
                 .into_iter()
-                .find(|t| t.token_type == HtmlTokenType::ExpansionCaseValue)
-                .map(|t| (t.parts, t.start, t.end));
-            (token, result.errors.len())
+                .find(|t| t.0 == HtmlTokenType::ExpansionCaseValue)
+                .map(|(_, parts, start, end)| (parts, start, end));
+            (token, errors.len())
         };
         let value = |text: &str, start, end| (Some((vec![text.to_string()], start, end)), 0);
         assert_eq!(case_value(r"{a, select, b\x4 {c}}"), value("b\u{4}", 12, 17));
@@ -2505,62 +2418,47 @@ mod escaped_code_points {
         // Angular's cursor throws when it moves past the `}` onto a bad escape, so the case or form is not ended.
         // Between the cases, the escape then starts a case value. Expected values are from Angular 22.3.0.
         use HtmlTokenType::*;
-        let lex_icu = |input: &str| {
-            let result = HtmlLexer::new(input)
-                .with_escaped_string(true)
-                .with_expansion_forms(true)
-                .tokenize();
-            let tokens: Vec<_> = result
-                .tokens
-                .into_iter()
-                .map(|t| (t.token_type, t.parts, t.start, t.end))
-                .collect();
-            (tokens, result.errors.into_iter().map(|e| (e.msg, e.offset)).collect::<Vec<_>>())
-        };
-        let token = |token_type, start, end| (token_type, vec![], start, end);
-        let part =
-            |token_type, part: &str, start, end| (token_type, vec![part.to_string()], start, end);
-        let hint =
-            " (Do you have an unescaped \"{\" in your template? Use \"{{ '{' }}\") to escape it.)";
+        let empty = |token_type, start, end| token(token_type, &[], start, end);
+        let part = |token_type, part: &str, start, end| token(token_type, &[part], start, end);
         let invalid =
             |hint: &str, offset| (format!("Invalid hexadecimal escape sequence{hint}"), offset);
-        let eof_error = |offset| (format!("Unexpected character \"EOF\"{hint}"), offset);
+        let icu_eof_error = |offset| (format!("Unexpected character \"EOF\"{ICU_HINT}"), offset);
         let start = |case_start: (u32, u32)| {
             vec![
-                token(ExpansionFormStart, 0, 1),
+                empty(ExpansionFormStart, 0, 1),
                 part(RawText, "a", 1, 2),
                 part(RawText, "select", 4, 10),
                 part(ExpansionCaseValue, "b", 12, 14),
-                token(ExpansionCaseExpStart, case_start.0, case_start.1),
+                empty(ExpansionCaseExpStart, case_start.0, case_start.1),
             ]
         };
         let mut tokens = start((14, 15));
-        tokens.extend([part(Text, "c", 15, 16), token(ExpansionCaseExpEnd, 16, 17), eof(22)]);
+        tokens.extend([part(Text, "c", 15, 16), empty(ExpansionCaseExpEnd, 16, 17), eof(22)]);
         assert_eq!(
             lex_icu(r"{a, select, b {c}}\xzz"),
-            (tokens, vec![invalid(hint, 20), eof_error(22)])
+            (tokens, vec![invalid(ICU_HINT, 20), icu_eof_error(22)])
         );
         let mut tokens = start((14, 17));
-        tokens.extend([token(ExpansionCaseExpEnd, 17, 18), eof(23)]);
+        tokens.extend([empty(ExpansionCaseExpEnd, 17, 18), eof(23)]);
         assert_eq!(
             lex_icu("{a, select, b {\\\n}}\\xzz"),
-            (tokens, vec![invalid(hint, 21), eof_error(23)])
+            (tokens, vec![invalid(ICU_HINT, 21), icu_eof_error(23)])
         );
         let mut tokens = start((14, 15));
-        tokens.extend([part(Text, "c\\", 15, 21), token(ExpansionCaseExpEnd, 21, 22), eof(22)]);
+        tokens.extend([part(Text, "c\\", 15, 21), empty(ExpansionCaseExpEnd, 21, 22), eof(22)]);
         assert_eq!(lex_icu(r"{a, select, b {c}\xzz}"), (tokens, vec![invalid("", 19)]));
         let mut tokens = start((14, 15));
         tokens.extend([
             part(Text, "c", 15, 16),
-            token(ExpansionCaseExpEnd, 16, 17),
+            empty(ExpansionCaseExpEnd, 16, 17),
             part(ExpansionCaseValue, "\\", 18, 23),
-            token(ExpansionCaseExpStart, 23, 24),
+            empty(ExpansionCaseExpStart, 23, 24),
             part(Text, "d", 24, 25),
-            token(ExpansionCaseExpEnd, 25, 26),
-            token(ExpansionFormEnd, 26, 27),
+            empty(ExpansionCaseExpEnd, 25, 26),
+            empty(ExpansionFormEnd, 26, 27),
             eof(27),
         ]);
-        assert_eq!(lex_icu(r"{a, select, b {c}}\xzz {d}}"), (tokens, vec![invalid(hint, 20)]));
+        assert_eq!(lex_icu(r"{a, select, b {c}}\xzz {d}}"), (tokens, vec![invalid(ICU_HINT, 20)]));
     }
 }
 
@@ -2624,21 +2522,9 @@ mod escaped_nul_errors {
         use HtmlTokenType::*;
         // Scans that do not stop at EOF read the NUL as a character and go on: quoted attribute values, comments,
         // CDATA, raw text, doctypes and ICU raw text.
-        let lexed = |input: &str| {
-            let result = HtmlLexer::new(input)
-                .with_escaped_string(true)
-                .with_expansion_forms(true)
-                .tokenize();
-            let tokens: Vec<_> = result
-                .tokens
-                .into_iter()
-                .map(|t| (t.token_type, t.parts, t.start, t.end))
-                .collect();
-            (tokens, result.errors.len())
-        };
         let nul_text = |input: &str, token: usize| {
-            let (tokens, errors) = lexed(input);
-            assert_eq!(errors, 0, "{input}");
+            let (tokens, errors) = lex_icu(input);
+            assert_eq!(errors, [], "{input}");
             let (ty, parts, start, end) = tokens[token].clone();
             (ty, parts[0].clone(), start, end, tokens.last().map(|t| t.0))
         };
@@ -2665,8 +2551,8 @@ mod escaped_nul_errors {
             (ExpansionCaseValue, s("c\0"), 15, 19, Some(Eof))
         );
         // The token after it is read too.
-        assert_eq!(lexed(r"<!--x\0y-->z").0[3], (Text, vec![s("z")], 11, 12));
-        assert_eq!(lexed(r"<!DOCTYPE x\0y>z").0[1], (Text, vec![s("z")], 15, 16));
+        assert_eq!(lex_icu(r"<!--x\0y-->z").0[3], (Text, vec![s("z")], 11, 12));
+        assert_eq!(lex_icu(r"<!DOCTYPE x\0y>z").0[1], (Text, vec![s("z")], 15, 16));
     }
 
     #[test]
