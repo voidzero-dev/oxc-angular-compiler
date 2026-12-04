@@ -339,6 +339,22 @@ const QUOTE_AFTER_NAME_CASES: &[(&str, &[(&str, &str)])] = &[
     ("<img class=a\"b>", &[("Opening tag \"img\" not terminated.", "<img class=a")]),
 ];
 
+/// A namespace prefix needs a name after it, as in Angular's `_consumePrefixAndName`:
+/// `b:` stops the tag, and `</p:>` is an error at the `>`.
+const PREFIX_WITHOUT_NAME_CASES: &[(&str, &[(&str, &str)])] = &[
+    (
+        "<a b:=c>x</a>",
+        &[
+            ("Opening tag \"a\" not terminated.", "<a b:"),
+            (
+                "Unexpected closing tag \"a\". It may happen when the tag has already been closed by another tag. For more info see https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags",
+                "</a>",
+            ),
+        ],
+    ),
+    ("<p>a</p:>", &[("Unexpected character \">\"", ">")]),
+];
+
 fn check(cases: &[(&str, &[(&str, &str)])]) {
     let mut mismatches = Vec::new();
     for (template, expected) in cases {
@@ -366,6 +382,11 @@ fn attribute_entity_errors_stop_the_tag_like_angular() {
 #[test]
 fn a_quote_after_a_name_stops_the_tag_like_angular() {
     check(QUOTE_AFTER_NAME_CASES);
+}
+
+#[test]
+fn a_prefix_without_a_name_is_an_error_like_angular() {
+    check(PREFIX_WITHOUT_NAME_CASES);
 }
 
 /// Entities in an unquoted attribute value are decoded, as Angular's

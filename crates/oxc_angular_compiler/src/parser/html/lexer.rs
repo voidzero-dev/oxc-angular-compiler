@@ -1983,6 +1983,13 @@ impl<'a> HtmlLexer<'a> {
         // Scan tag name
         let (prefix, name) = self.scan_tag_name();
 
+        if name.is_empty() && !prefix.is_empty() {
+            // `<a:` with no name: Angular's `_consumePrefixAndName` throws before the open tag token is made, and
+            // `_consumeTagOpen` emits a text `<` up to where it stopped instead.
+            self.tokens.push(HtmlToken::with_part(HtmlTokenType::Text, "<", start, self.index));
+            return;
+        }
+
         if name.is_empty() {
             // Incomplete tag
             self.tokens.push(HtmlToken::with_prefix_name(
@@ -2487,7 +2494,12 @@ impl<'a> HtmlLexer<'a> {
         let (prefix, name) = self.split_prefix(name_start, self.index);
         let (prefix, name) = (prefix.to_string(), name.to_string());
 
-        // An empty name is allowed (`</>`), as in Angular's `_consumeTagClose`.
+        // An empty name is allowed (`</>`), as in Angular's `_consumeTagClose`, but not after a prefix: `</a:>` is
+        // an error at the character after the `:`, and the end tag is dropped.
+        if !prefix.is_empty() && name.is_empty() {
+            self.error(&self.unexpected_character_message());
+            return;
+        }
         if self.advance_while_no_bad_escape(chars::is_whitespace) {
             return;
         }
@@ -2813,6 +2825,23 @@ impl<'a> HtmlLexer<'a> {
             }
 
             let (prefix, name) = self.split_prefix(attr_start, self.index);
+
+            // A prefix with no name after it (`b:`) throws in Angular's `_consumePrefixAndName`, which
+            // `_consumeTagOpen` catches: the tag is incomplete, and the text goes on after the `:`.
+            if !prefix.is_empty() && name.is_empty() {
+                for token in self.tokens.iter_mut().rev() {
+                    if token.token_type == HtmlTokenType::TagOpenStart {
+                        token.token_type = HtmlTokenType::IncompleteTagOpen;
+                        break;
+                    }
+                    if token.token_type == HtmlTokenType::ComponentOpenStart {
+                        token.token_type = HtmlTokenType::IncompleteComponentOpen;
+                        break;
+                    }
+                }
+                self.attr_value_unterminated = true;
+                return;
+            }
 
             self.tokens.push(HtmlToken::with_prefix_name(
                 HtmlTokenType::AttrName,

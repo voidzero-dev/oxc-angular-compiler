@@ -4670,3 +4670,37 @@ mod name_ends {
         );
     }
 }
+
+// ============================================================================
+// Namespace Prefixes Without a Name
+// ============================================================================
+
+mod prefix_without_name {
+    use super::*;
+
+    #[test]
+    fn a_prefix_needs_a_name() {
+        // Angular's `_consumePrefixAndName` requires a name after `prefix:`. In an open tag, `_consumeTagOpen` emits a
+        // text `<` instead; in an end tag, it is an error and the tag is dropped; in an attribute, the tag is incomplete.
+        // Expected values are from Angular 22.3.0.
+        use HtmlTokenType::*;
+        assert_eq!(lex(r"<a:>x", false), (vec![text("<>x", 0, 5), eof(5)], vec![]));
+        assert_eq!(lex(r"<a: b>", false), (vec![text("< b>", 0, 6), eof(6)], vec![]));
+        assert_eq!(
+            lex(r"</a:>b>", false),
+            (vec![text(">b>", 4, 7), eof(7)], vec![("Unexpected character \">\"".to_string(), 4)])
+        );
+        assert_eq!(
+            lex(r"</a: >b>", false),
+            (vec![text(" >b>", 4, 8), eof(8)], vec![("Unexpected character \" \"".to_string(), 4)])
+        );
+        assert_eq!(
+            lex(r"<a b:=c>x", false),
+            (vec![token(IncompleteTagOpen, &["", "a"], 0, 2), text("=c>x", 5, 9), eof(9)], vec![])
+        );
+        assert_eq!(
+            lex(r"<a b:>x", false),
+            (vec![token(IncompleteTagOpen, &["", "a"], 0, 2), text(">x", 5, 7), eof(7)], vec![])
+        );
+    }
+}
