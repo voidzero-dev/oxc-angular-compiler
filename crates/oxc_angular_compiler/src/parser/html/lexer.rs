@@ -400,7 +400,8 @@ fn process_escape_sequences(text: &str, first_raw: bool) -> (String, Vec<(String
         }
         i += 1 + next.len_utf8();
         match next {
-            'n' | 'r' => result.push('\n'), // \r gets normalized to \n
+            'n' => result.push('\n'),
+            'r' => result.push('\r'),
             'v' => result.push('\x0B'),
             't' => result.push('\t'),
             'b' => result.push('\x08'),
@@ -684,6 +685,29 @@ impl<'a> HtmlLexer<'a> {
             // (message, offset): positions are worked out once all are known, in one pass.
             let mut errors_to_add: Vec<(String, u32)> = Vec::new();
             let mut cut_short_token = None;
+            // Angular's `_processCarriageReturns` runs on the decoded text of text, attribute values, raw text and
+            // interpolation expressions; not on an ICU's switch value and type, which are raw text too.
+            let processes_crs: Vec<bool> = tokens
+                .iter()
+                .enumerate()
+                .map(|(i, token)| {
+                    let before = |n: usize| i.checked_sub(n).map(|j| tokens[j].token_type);
+                    match token.token_type {
+                        HtmlTokenType::Text
+                        | HtmlTokenType::AttrValueText
+                        | HtmlTokenType::EscapableRawText
+                        | HtmlTokenType::Interpolation
+                        | HtmlTokenType::AttrValueInterpolation => true,
+                        HtmlTokenType::RawText => {
+                            let icu_switch = before(1) == Some(HtmlTokenType::ExpansionFormStart);
+                            let icu_type = before(1) == Some(HtmlTokenType::RawText)
+                                && before(2) == Some(HtmlTokenType::ExpansionFormStart);
+                            !icu_switch && !icu_type
+                        }
+                        _ => false,
+                    }
+                })
+                .collect();
 
             'tokens: for (token_idx, token) in tokens.iter_mut().enumerate() {
                 // Where each part starts: at the token start, but the content of an interpolation, a processing
@@ -705,7 +729,11 @@ impl<'a> HtmlLexer<'a> {
                     let part_start = if part_idx == content_idx { content_start } else { start };
                     let first_raw = part.starts_with('\\') && self.reads_raw_at(part_start);
                     let (processed, errs) = process_escape_sequences(part, first_raw);
-                    *part = processed;
+                    *part = if processes_crs[token_idx] && part_idx == content_idx {
+                        normalize_line_endings(&processed)
+                    } else {
+                        processed
+                    };
                     // An escape cut short by the end of the input throws an EOF error there in Angular, which may be
                     // the one the lexer reports: the token is lost, and the input ends.
                     let mut cut_short = false;
@@ -779,27 +807,10 @@ impl<'a> HtmlLexer<'a> {
             && matches!(self.input.as_bytes()[pos + 1], b'\n' | b'\r')
     }
 
-    /// Normalizes the line endings of token text. In an escaped string, a CR right after a backslash stays: it ends
-    /// a line continuation, which the escape pass skips with the backslash, reading the LF of a CRLF after it as text
-    /// like Angular's cursor.
+    /// Normalizes the line endings of token text. In an escaped string, the escape pass does it once the escapes are
+    /// decoded, as Angular's `_processCarriageReturns` runs on the characters its cursor reads.
     fn normalize_line_endings(&self, text: &str) -> String {
-        if !self.escaped_string {
-            return normalize_line_endings(text);
-        }
-        let mut result = String::with_capacity(text.len());
-        let mut chars = text.chars().peekable();
-        while let Some(ch) = chars.next() {
-            match ch {
-                '\\' => {
-                    result.push(ch);
-                    result.extend(chars.next());
-                }
-                '\r' if chars.peek() == Some(&'\n') => {}
-                '\r' => result.push('\n'),
-                _ => result.push(ch),
-            }
-        }
-        result
+        if self.escaped_string { text.to_string() } else { normalize_line_endings(text) }
     }
 
     /// Whether the cursor reads the character at byte `pos` as is: it comes right after a line continuation.
@@ -3779,7 +3790,8 @@ mod tests {
                 ("Invalid hexadecimal escape sequence", (0, 14), 14),
                 ("Invalid hexadecimal escape sequence", (0, 19), 19),
                 ("Invalid hexadecimal escape sequence", (1, 5), 34),
-                ("Invalid hexadecimal escape sequence", (3, 1), 40),
+                // Angular's UTF-16 offset 40: the CR of the CRLF before it counts.
+                ("Invalid hexadecimal escape sequence", (3, 2), 41),
                 ("Unexpected character \"EOF\"", (5, 0), 58),
             ]
         );

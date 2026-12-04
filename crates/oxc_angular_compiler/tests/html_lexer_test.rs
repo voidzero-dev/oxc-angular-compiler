@@ -2150,6 +2150,39 @@ mod escaped_line_continuations {
     }
 
     #[test]
+    fn should_normalize_line_endings_after_decoding_escapes() {
+        // Angular's `_processCarriageReturns` runs on the characters the cursor reads: a CR before a line
+        // continuation and the LF after it are one line ending.
+        assert_eq!(lex("a\r\\\r\nb"), (vec![text("a\nb", 0, 6), eof(6)], vec![]));
+        assert_eq!(lex("a\\\n\\\r\nb"), (vec![text("a\\\nb", 0, 7), eof(7)], vec![]));
+        let parts = |parts: &[&str]| parts.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        let interpolation = (HtmlTokenType::Interpolation, parts(&["{{", "a"]), 4, 7);
+        assert_eq!(
+            lex("\\\r\\\r{{a"),
+            (vec![text("\\\n", 2, 4), interpolation, text("", 7, 7), eof(7)], vec![])
+        );
+        let part = |input: &str, token: usize| lex(input).0[token].1[0].clone();
+        assert_eq!(part("<a b=\"x\r\\\r\ny\">", 3), "x\ny");
+        assert_eq!(part("<!--x\r\\\r\ny-->", 1), "x\ny");
+        assert_eq!(part("<![CDATA[x\r\\\r\ny]]>", 1), "x\ny");
+        assert_eq!(part("<script>x\r\\\r\ny</script>", 2), "x\ny");
+        assert_eq!(part("<textarea>x\r\\\r\ny</textarea>", 2), "x\ny");
+        assert_eq!(lex("{{x\r\\\r\ny}}").0[1].1[1], "x\ny");
+        // An escaped CR is a CR too.
+        assert_eq!(lex(r"a\r").0[0].1[0], "a\n");
+        assert_eq!(lex("a\\r\nb"), (vec![text("a\nb", 0, 5), eof(5)], vec![]));
+        // A doctype and a processing instruction keep their CRs.
+        assert_eq!(part(r"<!DOCTYPE a\rb>", 0), "DOCTYPE a\rb");
+        assert_eq!(part("<?x\r\\\r\n?>z", 0), "x\r\n");
+        // So does an ICU's switch value.
+        let icu = HtmlLexer::new("{a\r\n\\r, select, c {d}}")
+            .with_escaped_string(true)
+            .with_expansion_forms(true)
+            .tokenize();
+        assert_eq!(icu.tokens[1].parts, ["a\r\n\r"]);
+    }
+
+    #[test]
     fn should_report_nothing_after_an_escaped_nul_in_text() {
         // Angular's text ends at the NUL, which ends the input: the open tag after it is not read.
         assert_eq!(lex("a\\0<a b=\""), (vec![text("a", 0, 1), eof(1)], vec![]));
