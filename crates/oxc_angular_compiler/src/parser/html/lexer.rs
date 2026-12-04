@@ -536,6 +536,8 @@ pub struct HtmlLexer<'a> {
     /// In an escaped string, the byte offsets right after each line continuation the cursor skips, in order.
     /// Angular's cursor reads the character there as is: an escape starting there is not decoded.
     continuation_ends: Vec<usize>,
+    /// Where the texts `recover_at_bad_escape` emitted start.
+    recovered_texts: Vec<u32>,
     /// Line offset for range mode.
     range_line_offset: u32,
     /// Column offset for range mode.
@@ -569,6 +571,7 @@ impl<'a> HtmlLexer<'a> {
             range_start_pos: 0,
             range_end_pos: length,
             continuation_ends: Vec::new(),
+            recovered_texts: Vec::new(),
             range_line_offset: 0,
             range_col_offset: 0,
         }
@@ -682,8 +685,7 @@ impl<'a> HtmlLexer<'a> {
 
         self.tokens.push(HtmlToken::empty(HtmlTokenType::Eof, self.index, self.index));
 
-        // Merge adjacent text tokens (Angular does this to combine empty text tokens with adjacent text)
-        let mut tokens = merge_text_tokens(std::mem::take(&mut self.tokens));
+        let mut tokens = std::mem::take(&mut self.tokens);
 
         // Process escape sequences if enabled
         if self.escaped_string {
@@ -786,7 +788,20 @@ impl<'a> HtmlLexer<'a> {
             }
 
             if let Some((idx, end)) = cut_short_token {
+                let cut = &tokens[idx];
+                let (cut_text, cut_start) = (cut.token_type == HtmlTokenType::Text, cut.start);
                 tokens.truncate(idx);
+                // The text Angular lost began earlier: after an entity or interpolation, or at the backslash its cursor
+                // peeked after an earlier bad escape.
+                if cut_text
+                    && tokens.last().is_some_and(|t| {
+                        t.token_type == HtmlTokenType::Text
+                            && t.end == cut_start
+                            && (t.start == t.end || self.recovered_texts.contains(&t.start))
+                    })
+                {
+                    tokens.pop();
+                }
                 tokens.push(HtmlToken::empty(HtmlTokenType::Eof, end, end));
             }
             let offsets: Vec<u32> = errors_to_add.iter().map(|&(_, offset)| offset).collect();
@@ -798,7 +813,8 @@ impl<'a> HtmlLexer<'a> {
             self.errors.sort_by_key(|error| error.offset);
         }
 
-        HtmlTokenizeResult { tokens, errors: self.errors }
+        // Merge adjacent text tokens (Angular does this to combine empty text tokens with adjacent text)
+        HtmlTokenizeResult { tokens: merge_text_tokens(tokens), errors: self.errors }
     }
 
     /// Peeks at the raw current character (no escape processing).
@@ -1048,6 +1064,7 @@ impl<'a> HtmlLexer<'a> {
                 self.move_raw_to(end);
                 // An escaped backslash, which the escape pass after tokenizing reads as `\`.
                 self.tokens.push(HtmlToken::with_part(HtmlTokenType::Text, "\\\\", start, end));
+                self.recovered_texts.push(start);
                 return true;
             }
         }

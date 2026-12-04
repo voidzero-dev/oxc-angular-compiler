@@ -2330,6 +2330,21 @@ mod escaped_code_points {
     }
 
     #[test]
+    fn should_drop_only_the_text_an_escape_cut_short_ends() {
+        // The text before an instruction dropped at a bad escape is its own token, which Angular keeps; the text
+        // after it begins at the backslash, and is lost with it. Offsets are in bytes.
+        let invalid = ("Invalid hexadecimal escape sequence".to_string(), 6);
+        assert_eq!(
+            lex(r"é<?\xzz\u{"),
+            (vec![text("é", 0, 2), eof(11)], vec![invalid, eof_error(11)])
+        );
+        // So is the text after an entity.
+        let entity =
+            (HtmlTokenType::EncodedEntity, vec!["&".to_string(), "&amp;".to_string()], 0, 5);
+        assert_eq!(lex(r"&amp;x\u{"), (vec![text("", 0, 0), entity, eof(9)], vec![eof_error(9)]));
+    }
+
+    #[test]
     fn should_report_the_bad_escapes_in_input_order() {
         let invalid = |offset| ("Invalid hexadecimal escape sequence".to_string(), offset);
         assert_eq!(
