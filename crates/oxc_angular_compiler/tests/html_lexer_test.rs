@@ -2491,6 +2491,14 @@ mod escaped_code_points {
         ]);
         assert_eq!(lex_icu(r"{a, select, b {c}}\xzz {d}}"), (tokens, vec![invalid(ICU_HINT, 20)]));
     }
+
+    #[test]
+    fn should_skip_only_javascript_whitespace_before_the_digits() {
+        // `parseInt` skips the whitespace `String.prototype.trim` removes, which U+0085 is not. Expected values are
+        // from Angular 22.3.0.
+        let invalid = ("Invalid hexadecimal escape sequence".to_string(), 3);
+        assert_eq!(lex_escaped("\\u{\u{85} 41}"), (vec![text("\\", 0, 9), eof(9)], vec![invalid]));
+    }
 }
 
 /// An escaped NUL where a character is required, which Angular reports as EOF. Expected values are from
@@ -3536,6 +3544,30 @@ mod expansion_forms {
                 (HtmlTokenType::ExpansionFormEnd, vec![]),
                 (HtmlTokenType::Eof, vec![]),
             ]
+        );
+    }
+
+    #[test]
+    fn should_trim_a_case_value_like_javascript() {
+        // `String.prototype.trim` keeps U+0085. Expected values are from Angular 22.3.0.
+        let case_value = |input: &str, escaped| {
+            let result = HtmlLexer::new(input)
+                .with_escaped_string(escaped)
+                .with_expansion_forms(true)
+                .tokenize();
+            result
+                .tokens
+                .into_iter()
+                .find(|t| t.token_type == HtmlTokenType::ExpansionCaseValue)
+                .map(|t| (t.parts, t.start, t.end))
+        };
+        assert_eq!(
+            case_value("{a, select, b\u{85} {c}}", false),
+            Some((vec!["b\u{85}".to_string()], 12, 16))
+        );
+        assert_eq!(
+            case_value(r"{a, select, b\x85 {c}}", true),
+            Some((vec!["b\u{85}".to_string()], 12, 18))
         );
     }
 }

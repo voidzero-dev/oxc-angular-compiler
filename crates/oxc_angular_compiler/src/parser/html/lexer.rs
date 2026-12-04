@@ -346,12 +346,23 @@ fn offsets_to_positions(input: &str, offsets: &[u32]) -> Vec<(u32, u32)> {
     positions
 }
 
+/// Whether JavaScript's `String.prototype.trim` and `parseInt` skip `ch` as whitespace: Rust's whitespace but
+/// U+0085, which JavaScript does not count, and U+FEFF, which it does.
+fn is_js_whitespace(ch: char) -> bool {
+    (ch.is_whitespace() && ch != '\u{85}') || ch == '\u{feff}'
+}
+
+/// `text` without the whitespace JavaScript's `String.prototype.trim` removes at its ends.
+fn js_trim(text: &str) -> &str {
+    text.trim_matches(is_js_whitespace)
+}
+
 /// The value JavaScript's `parseInt(digits, radix)` gives, for the values a character can have: leading whitespace
 /// is skipped, a `0x` prefix is allowed in base 16, and the longest run of digits counts. None when it is NaN.
 /// A sign is skipped too, so a negative value reads as its absolute value: right for `-0`, which the cursor reads as
 /// NUL too, while for `\x-5` Angular's `String.fromCodePoint` throws a `RangeError` and this reads U+0005.
 fn parse_int_prefix(digits: &str, radix: u32) -> Option<u32> {
-    let digits = digits.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let digits = digits.trim_start_matches(is_js_whitespace);
     let digits = digits.strip_prefix(['+', '-']).unwrap_or(digits);
     let digits = if radix == 16 {
         digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")).unwrap_or(digits)
@@ -799,8 +810,8 @@ impl<'a> HtmlLexer<'a> {
                     *part = if processes_crs[token_idx] && part_idx == content_idx {
                         normalize_line_endings(&processed)
                     } else if token.token_type == HtmlTokenType::ExpansionCaseValue {
-                        // Angular trims the characters its cursor read.
-                        processed.trim().to_string()
+                        // Angular trims the characters its cursor read, with JavaScript's `trim`.
+                        js_trim(&processed).to_string()
                     } else {
                         processed
                     };
@@ -3474,7 +3485,7 @@ impl<'a> HtmlLexer<'a> {
     fn scan_expansion_case_start(&mut self) {
         // Read case value (until '{')
         let value_start = self.index;
-        let value = self.read_until('{').trim().to_string();
+        let value = js_trim(&self.read_until('{')).to_string();
         if self.index >= self.length {
             // As Angular's `_readUntil`: the case value token is dropped.
             self.error("Unexpected character \"EOF\"");
