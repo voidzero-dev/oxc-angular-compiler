@@ -8,6 +8,99 @@
 pub mod expression;
 pub mod html;
 
+/// How deep an expression may nest.
+///
+/// The depth is that of its tree: `(a)` is 3 deep (the parentheses, the read of `a`,
+/// and the implicit receiver `a` is read from), and a chain such as `a + b + c` is
+/// as deep as its nested form `(a + b) + c`. A deeper expression is not compiled: it
+/// is reported with [`MAX_CALL_STACK_ERROR`].
+///
+/// The compiler walks expressions recursively, so a limit keeps any input from
+/// overflowing the call stack. ngc (on Node's default stack) overflows its own
+/// stack on expressions about 370 to 950 deep, depending on their shape, so every
+/// expression ngc compiles is below this limit.
+///
+/// An expression at the limit needs a large stack (see [`MAX_TEMPLATE_DEPTH`]).
+pub const MAX_EXPRESSION_DEPTH: usize = 2000;
+
+/// How deep a template may nest.
+///
+/// Elements, blocks, ICUs and ICU cases inside each other count, and so do the
+/// branches of one `@if` / `@else if` chain and the cases of one `@switch`, which
+/// compile to nested conditional expressions. A deeper template is not compiled: it
+/// is reported with [`MAX_CALL_STACK_ERROR`].
+///
+/// ngc overflows its stack on templates about 670 to 900 deep, and on chains of a
+/// few thousand `@else if` or `@case` branches.
+///
+/// Compiling a template or expression near these limits needs a larger stack than
+/// a thread's default (2 MiB for Rust threads, 8 MiB for most main threads): up to
+/// about 20 MiB in an optimized build. A Rust caller that may get such input can do
+/// as the NAPI binding does: compile with lower limits ([`with_depth_limits`]), and
+/// only when the input nests deeper, again on a thread with a large stack.
+pub const MAX_TEMPLATE_DEPTH: usize = 2000;
+
+/// The error for an expression or template nested deeper than
+/// [`MAX_EXPRESSION_DEPTH`] or [`MAX_TEMPLATE_DEPTH`]: the text of the error ngc
+/// reports when its stack overflows on one.
+pub const MAX_CALL_STACK_ERROR: &str = "RangeError: Maximum call stack size exceeded";
+
+/// How deep templates and expressions may nest on a thread (see
+/// [`with_depth_limits`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DepthLimits {
+    /// How deep a template may nest: [`MAX_TEMPLATE_DEPTH`] or less.
+    pub template: usize,
+    /// How deep an expression may nest: [`MAX_EXPRESSION_DEPTH`] or less.
+    pub expression: usize,
+}
+
+impl DepthLimits {
+    /// The limits outside [`with_depth_limits`].
+    pub const MAX: Self = Self { template: MAX_TEMPLATE_DEPTH, expression: MAX_EXPRESSION_DEPTH };
+}
+
+thread_local! {
+    static DEPTH_LIMITS: std::cell::Cell<DepthLimits> = const { std::cell::Cell::new(DepthLimits::MAX) };
+    static DEPTH_LIMIT_REACHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The depth limits in force on this thread.
+pub(crate) fn depth_limits() -> DepthLimits {
+    DEPTH_LIMITS.get()
+}
+
+/// Records that the input nests deeper than a limit of [`depth_limits`].
+pub(crate) fn depth_limit_reached() {
+    DEPTH_LIMIT_REACHED.set(true);
+}
+
+/// Runs `f` (a compilation) with lower depth limits, so that it needs little stack.
+///
+/// The stack a compilation needs grows with how deep its input nests, and at
+/// [`DepthLimits::MAX`] it is more than most threads have. With lower limits, a
+/// compilation can run on any thread: `Ok` is its result when the input nests no
+/// deeper than `limits`. `Err` is its result when the input nests deeper (it reports
+/// the input as too deep): run `f` again on a thread with a large stack, without
+/// these limits, for the real result.
+///
+/// # Errors
+///
+/// `Err` holds `f`'s result when the input nests deeper than `limits`.
+pub fn with_depth_limits<T>(limits: DepthLimits, f: impl FnOnce() -> T) -> Result<T, T> {
+    /// Puts the thread's limits back, even if `f` panics.
+    struct Restore(DepthLimits, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DEPTH_LIMITS.set(self.0);
+            DEPTH_LIMIT_REACHED.set(self.1);
+        }
+    }
+    let _restore = Restore(DEPTH_LIMITS.replace(limits), DEPTH_LIMIT_REACHED.replace(false));
+    let value = f();
+    if DEPTH_LIMIT_REACHED.get() { Err(value) } else { Ok(value) }
+}
+
 /// Template parsing options.
 ///
 /// These options control how the template parser processes HTML templates.

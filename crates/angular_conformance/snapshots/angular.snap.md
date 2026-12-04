@@ -7,15 +7,15 @@
 | ast_serializer | 6 | 0 | 0 | 0 | 6 | 100.0% |
 | ast_spans | 55 | 0 | 0 | 0 | 55 | 100.0% |
 | expression_lexer | 154 | 0 | 0 | 0 | 154 | 100.0% |
-| expression_parser | 401 | 1 | 1 | 0 | 403 | 99.5% |
+| expression_parser | 402 | 0 | 1 | 0 | 403 | 99.8% |
 | expression_serializer | 44 | 0 | 0 | 0 | 44 | 100.0% |
-| html_lexer | 291 | 6 | 0 | 0 | 297 | 98.0% |
-| html_parser | 89 | 1 | 0 | 0 | 90 | 98.9% |
+| html_lexer | 297 | 0 | 0 | 0 | 297 | 100.0% |
+| html_parser | 90 | 0 | 0 | 0 | 90 | 100.0% |
 | html_whitespace | 21 | 0 | 0 | 0 | 21 | 100.0% |
 | r3_transform | 180 | 4 | 0 | 0 | 184 | 97.8% |
 | shadow_css | 185 | 2 | 0 | 0 | 187 | 98.9% |
 | style_parser | 15 | 0 | 0 | 0 | 15 | 100.0% |
-| **Total** | **1441** | **14** | **1** | **0** | **1456** | **99.0%** |
+| **Total** | **1449** | **6** | **1** | **0** | **1456** | **99.5%** |
 
 ## Failed Tests
 
@@ -27,114 +27,6 @@ Path: `parser/parseAction/template literals/should report error if interpolation
 **Error:**
 ```
 Unexpected parse errors: ["Unexpected token } at column 10 in [`hello ${}`]", "Template literal interpolation cannot be empty at column 10 in [`hello ${}`]"]
-```
-
-#### should report an error if a template literal with an interpolation is not closed: ExpectBindingError { input: "`hello ${a}", error_contains: "Unterminated template literal" }
-Path: `parser/parseAction/template literals/should report an error if a template literal with an interpolation is not closed`
-
-**Expected:**
-```
-Error containing: Unterminated template literal
-```
-
-**Actual:**
-```
-No errors
-```
-
-### html_lexer
-
-#### should parse a processing instruction: HtmlLexerTest { input: "<?xml version=\"1.0\" encoding=\"UTF-8\"?>", test_type: HumanizeParts, expected: [Array [String("TokenType.PROCESSING_INSTRUCTION"), String("xml version=\"1.0\" encoding=\"UTF-8\"")], Array [String("TokenType.EOF")]], options: None }
-Path: `HtmlLexer/processing instructions/should parse a processing instruction`
-
-**Expected:**
-```
-Token 0: Array [String("TokenType.PROCESSING_INSTRUCTION"), String("xml version=\"1.0\" encoding=\"UTF-8\"")]
-```
-
-**Actual:**
-```
-Token 0: Array [String("TokenType.TEXT"), String("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")]
-```
-
-#### should parse a processing instruction ending with > instead of ?>: HtmlLexerTest { input: "<?xml version=\"1.0\" encoding=\"UTF-8\">", test_type: HumanizeParts, expected: [Array [String("TokenType.PROCESSING_INSTRUCTION"), String("xml version=\"1.0\" encoding=\"UTF-8\"")], Array [String("TokenType.EOF")]], options: None }
-Path: `HtmlLexer/processing instructions/should parse a processing instruction ending with > instead of ?>`
-
-**Expected:**
-```
-Token 0: Array [String("TokenType.PROCESSING_INSTRUCTION"), String("xml version=\"1.0\" encoding=\"UTF-8\"")]
-```
-
-**Actual:**
-```
-Token 0: Array [String("TokenType.TEXT"), String("<?xml version=\"1.0\" encoding=\"UTF-8\">")]
-```
-
-#### should parse a processing instruction surrounded by other content: HtmlLexerTest { input: "<!DOCTYPE html>\n<?xml version=\"1.0\" encoding=\"UTF-8\"?> hello", test_type: HumanizeParts, expected: [Array [String("TokenType.DOC_TYPE"), String("DOCTYPE html")], Array [String("TokenType.TEXT"), String("\n")], Array [String("TokenType.PROCESSING_INSTRUCTION"), String("xml version=\"1.0\" encoding=\"UTF-8\"")], Array [String("TokenType.TEXT"), String(" hello")], Array [String("TokenType.EOF")]], options: None }
-Path: `HtmlLexer/processing instructions/should parse a processing instruction surrounded by other content`
-
-**Expected:**
-```
-5 tokens
-```
-
-**Actual:**
-```
-3 tokens: [Array [String("TokenType.DOC_TYPE"), String("DOCTYPE html")], Array [String("TokenType.TEXT"), String("\n<?xml version=\"1.0\" encoding=\"UTF-8\"?> hello")], Array [String("TokenType.EOF")]]
-```
-
-#### should parse a processing instruction that contains question marks inside quoted content: HtmlLexerTest { input: "<?xml version=\"?\" encoding=\"UTF?>-8\"?>", test_type: HumanizeParts, expected: [Array [String("TokenType.PROCESSING_INSTRUCTION"), String("xml version=\"?\" encoding=\"UTF?>-8\"")], Array [String("TokenType.EOF")]], options: None }
-Path: `HtmlLexer/processing instructions/should parse a processing instruction that contains question marks inside quoted content`
-
-**Expected:**
-```
-Token 0: Array [String("TokenType.PROCESSING_INSTRUCTION"), String("xml version=\"?\" encoding=\"UTF?>-8\"")]
-```
-
-**Actual:**
-```
-Token 0: Array [String("TokenType.TEXT"), String("<?xml version=\"?\" encoding=\"UTF?>-8\"?>")]
-```
-
-#### should store the location of a processing instruction: HtmlLexerTest { input: "<?xml version=\"1.0\" encoding=\"UTF-8\"?>", test_type: HumanizeSourceSpans, expected: [Array [String("TokenType.PROCESSING_INSTRUCTION"), String("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")], Array [String("TokenType.EOF"), String("")]], options: None }
-Path: `HtmlLexer/processing instructions/should store the location of a processing instruction`
-
-**Expected:**
-```
-Token 0: Array [String("TokenType.PROCESSING_INSTRUCTION"), String("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")]
-```
-
-**Actual:**
-```
-Token 0: Array [String("TokenType.TEXT"), String("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")]
-```
-
-#### should report missing end of a processing instruction: HtmlLexerTest { input: "<?", test_type: HumanizeErrors, expected: [Array [String("Unexpected character \"EOF\""), String("0:2")]], options: None }
-Path: `HtmlLexer/processing instructions/should report missing end of a processing instruction`
-
-**Expected:**
-```
-1 errors
-```
-
-**Actual:**
-```
-0 errors
-```
-
-### html_parser
-
-#### should ignore processing instruction: HumanizeDom { input: "<?xml version=\"1.0\" encoding=\"UTF-8\"?>hello", expected: [Array [String("html.Text"), String("hello"), Number(0.0), Array [String("hello")]]] }
-Path: `HtmlParser/parse/ignored syntax/should ignore processing instruction`
-
-**Expected:**
-```
-[Array [String("html.Text"), String("hello"), Number(0.0), Array [String("hello")]]]
-```
-
-**Actual:**
-```
-[Array [String("html.Text"), String("<?xml version=\"1.0\" encoding=\"UTF-8\"?>hello"), Number(0), Array [String("<?xml version=\"1.0\" encoding=\"UTF-8\"?>hello")]]]
 ```
 
 ### r3_transform

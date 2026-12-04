@@ -1068,7 +1068,7 @@ impl JsEmitter {
     ) {
         ctx.print("`");
         for (i, element) in expr.elements.iter().enumerate() {
-            ctx.print(&element.raw_text);
+            ctx.print(&template_part_text(&element.raw_text));
             if i < expr.expressions.len() {
                 ctx.print("${");
                 self.visit_expression(&expr.expressions[i], ctx);
@@ -1533,6 +1533,24 @@ fn template_raw_text(raw: &str) -> Cow<'_, str> {
         }
     }
     Cow::Owned(result)
+}
+
+/// The raw text of a template literal part as ngtsc prints it. The TypeScript printer
+/// writes the raw text verbatim, and a lone surrogate there (`\`\uD83D\`` in a template
+/// expression, which Angular cooks to the code unit) comes out of its UTF-8 output as
+/// U+FFFD, so the runtime string holds U+FFFD too.
+fn template_part_text(raw: &str) -> Cow<'_, str> {
+    if !has_lone_surrogate(raw) {
+        return Cow::Borrowed(raw);
+    }
+    Cow::Owned(
+        pieces(raw)
+            .map(|piece| match piece {
+                Piece::Lone(_) => char::REPLACEMENT_CHARACTER,
+                Piece::Char(c) => c,
+            })
+            .collect(),
+    )
 }
 
 /// Push a `\uXXXX` escape sequence for a 16-bit code unit.

@@ -31,7 +31,15 @@ use crate::pipeline::phases::parse_extracted_styles::hyphenate;
 /// `is_ascii_alphanumeric()` and not Rust's `is_alphanumeric()` (which accepts
 /// Unicode letters/digits and would diverge for non-ASCII trigger names).
 fn sanitize_identifier(name: &str) -> String {
-    name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect()
+    use crate::util::lone_surrogate::{Piece, pieces};
+    // A stored lone surrogate (`util::lone_surrogate`) is the one code unit
+    // Angular's `/\W/g` replaces.
+    pieces(name)
+        .map(|piece| match piece {
+            Piece::Char(c) if c.is_ascii_alphanumeric() || c == '_' => c,
+            _ => '_',
+        })
+        .collect()
 }
 
 /// State for generating unique variable names.

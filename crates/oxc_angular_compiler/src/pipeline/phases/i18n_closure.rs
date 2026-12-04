@@ -455,7 +455,14 @@ pub fn generate_closure_var_name(
 ///
 /// Replaces non-alphanumeric characters with underscores.
 fn sanitize_identifier(s: &str) -> String {
-    s.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect()
+    use crate::util::lone_surrogate::{Piece, pieces};
+    // A stored lone surrogate (`util::lone_surrogate`) is one code unit.
+    pieces(s)
+        .map(|piece| match piece {
+            Piece::Char(c) if c.is_ascii_alphanumeric() => c,
+            _ => '_',
+        })
+        .collect()
 }
 
 /// Generates a file-based i18n suffix from a file path.

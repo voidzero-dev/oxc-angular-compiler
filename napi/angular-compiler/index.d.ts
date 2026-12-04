@@ -531,7 +531,12 @@ export interface ExtractedComponentMetadata {
   spanEnd: number
   /** The CSS selector. */
   selector?: string
-  /** Inline template string. */
+  /**
+   * Inline template string: the text Angular compiles, which for a literal
+   * written with escapes is what Angular's `EscapedCharacterCursor` reads
+   * from its raw text (`'\400'` is `"Ā"`, `\` CR LF keeps the LF). A lone
+   * surrogate (`'\uD83D'`) is kept as that one code unit.
+   */
   template?: string
   /** URL to an external template file. */
   templateUrl?: string

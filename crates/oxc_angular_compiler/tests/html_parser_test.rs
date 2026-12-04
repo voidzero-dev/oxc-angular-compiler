@@ -957,8 +957,8 @@ mod incomplete_blocks {
             "@if (cond {a} <p>(b)</p> ) <i>c</i>",
             &[(incomplete("if"), 0, 27)],
             &[
-                // Angular keeps the parameter's trailing space; this lexer trims parameters.
-                "Block \"if\" params=[\"cond {a} <p>(b)</p>\"] [0,27]",
+                // The parameter keeps its trailing space, as in Angular.
+                "Block \"if\" params=[\"cond {a} <p>(b)</p> \"] [0,27]",
                 "Element \"i\" [27,35]",
                 "  Text \"c\" [30,31]",
             ],
@@ -1027,8 +1027,8 @@ mod incomplete_blocks {
                 "Element \"p\" [0,8]",
                 "  Text \"a\" [3,4]",
                 "Text \"\\n  \" [8,11]",
-                // Angular keeps the parameter's trailing newline; this lexer trims parameters.
-                "Block \"if\" params=[\"cond {\"] [11,23]",
+                // The parameter keeps its trailing newline, as in Angular.
+                "Block \"if\" params=[\"cond {\\n\"] [11,23]",
             ],
         );
     }
@@ -1038,9 +1038,8 @@ mod incomplete_blocks {
         // The outer block never sees its `}`, so it is reported as unclosed too.
         check(
             "@if (a) {<p>x</p>@if (cond {y}}",
-            // Angular words the second error `Unclosed block "if"` and spans it [0,9]. That
-            // error predates this test and is left as this parser reports it.
-            &[(incomplete("if"), 17, 31), ("Unclosed block \"@if\"".to_string(), 0, 0)],
+            // Reported over the block start, as Angular's `Unclosed block "if"`.
+            &[(incomplete("if"), 17, 31), ("Unclosed block \"if\"".to_string(), 0, 9)],
             &[
                 "Block \"if\" params=[\"a\"] [0,9]",
                 "  Element \"p\" [9,17]",
@@ -2369,13 +2368,15 @@ mod expansion_forms {
         )
         .parse();
         // The case's `}` lands inside the block, so the block is unclosed and
-        // the expansion's own `}` is consumed as the case terminator.
+        // the expansion's own `}` is consumed as the case terminator. As in
+        // Angular, the expansion is then missing its `}`.
         assert_eq!(
             result.errors.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>(),
             [
                 "Unexpected character \"EOF\" (Do you have an unescaped \"{\" in your template? \
                  Use \"{{ '{' }}\") to escape it.)",
-                "Unclosed block \"@if\"",
+                "Unclosed block \"if\"",
+                "Invalid ICU message. Missing '}'.",
             ]
         );
     }
@@ -3269,7 +3270,7 @@ mod foreign_void_elements {
         assert_eq!(
             errors,
             vec![
-                "Unexpected closing tag \"svg\". It may happen when the tag has already been closed by another tag. For more info see https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags".to_string()
+                "Unexpected closing tag \":svg:svg\". It may happen when the tag has already been closed by another tag. For more info see https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags".to_string()
             ]
         );
     }

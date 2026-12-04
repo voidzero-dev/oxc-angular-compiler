@@ -274,3 +274,24 @@ const B = { ...A, '[attr.aria-label]': 't', role: 'link' };`,
     expect(hostOf(`const HOST = { ${ENTRIES} } as const;`, 'HOST')).toEqual(literal)
   })
 })
+
+// `template` is the text Angular compiles: what its `EscapedCharacterCursor`
+// reads from the literal's raw text.
+describe('extractComponentMetadataSync template', () => {
+  const templateOf = (literal: string) =>
+    extractComponentMetadataSync(
+      `import { Component } from '@angular/core';\n@Component({ selector: 'x', template: ${literal} })\nexport class X {}\n`,
+      'x.component.ts',
+    )[0]?.template
+
+  it('keeps a lone surrogate as one code unit', () => {
+    expect(templateOf(String.raw`'<p>a\uD83Db</p>'`)).toBe('<p>a\uD83Db</p>')
+    expect(templateOf(String.raw`'<p>a😀b</p>'`)).toBe('<p>a😀b</p>')
+  })
+
+  it('reads escapes like Angular', () => {
+    expect(templateOf(String.raw`'<p>a\400b</p>'`)).toBe('<p>aĀb</p>')
+    expect(templateOf("'<p>a\\\r\nb</p>'")).toBe('<p>a\nb</p>')
+    expect(templateOf("'<p>a\\\nb</p>'")).toBe('<p>ab</p>')
+  })
+})

@@ -22,6 +22,7 @@ use crate::util::ParseError;
 
 use super::lexer::{Lexer, Token};
 use super::{TemplateBindingParseResult, is_comment_only, strip_comments};
+use crate::parser::{MAX_CALL_STACK_ERROR, depth_limit_reached, depth_limits};
 
 /// Angular's error for an interpolation with a blank expression (`{{ }}`), raised by
 /// `splitInterpolation`; `column` is the offset of the `{{` in `input`.
@@ -132,6 +133,14 @@ pub struct Parser<'a> {
     /// For `parse_interpolation`: parse as Angular does without interpolation tokens,
     /// so the expressions' errors print the whole input.
     without_tokens: bool,
+    /// How deep an expression may nest: `MAX_EXPRESSION_DEPTH`, or the lower limit
+    /// of `with_depth_limits`.
+    max_depth: usize,
+    /// How many levels `nested` has entered: the parser's own recursion depth.
+    nesting: usize,
+    /// Set when the expression nests deeper than `max_depth`: the rest of the input
+    /// is skipped and the parse reports only `MAX_CALL_STACK_ERROR`.
+    too_deep: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -139,23 +148,16 @@ impl<'a> Parser<'a> {
     pub fn new(allocator: &'a Allocator, source: &'a str) -> Self {
         // Strip comments from the source before tokenizing. The stripped source is a prefix
         // of `source`, so it is borrowed rather than copied.
+        // The lexer's errors are error tokens, reported when the parser reaches them.
         let lexer = Lexer::new(allocator, strip_comments(source).stripped);
         let tokens = lexer.tokenize();
-
-        // Collect error tokens from the lexer
-        let mut errors = std::vec::Vec::new();
-        for token in &tokens {
-            if token.is_error() {
-                errors.push(ParseError::new(Default::default(), token.str_value.to_string()));
-            }
-        }
 
         Self {
             allocator,
             tokens,
             index: 0,
             source,
-            errors,
+            errors: std::vec::Vec::new(),
             absolute_offset: 0,
             rparens_expected: 0,
             rbrackets_expected: 0,
@@ -166,6 +168,9 @@ impl<'a> Parser<'a> {
             interpolation_offset: 0,
             error_input: None,
             without_tokens: false,
+            max_depth: depth_limits().expression,
+            nesting: 0,
+            too_deep: false,
         }
     }
 
@@ -198,6 +203,9 @@ impl<'a> Parser<'a> {
             interpolation_offset: 0,
             error_input: None,
             without_tokens: false,
+            max_depth: depth_limits().expression,
+            nesting: 0,
+            too_deep: false,
         }
     }
 
@@ -298,14 +306,43 @@ impl<'a> Parser<'a> {
         self.check_no_interpolation();
         // Angular parses a binding as a chain too, and reports each `;`.
         let ast = self.parse_chain();
-        ParseResult { ast, errors: self.errors }
+        self.finish(ast)
     }
 
     /// Parses an expression as Angular's `parseInterpolationExpression` (an ICU's switch
     /// value): a chain, with no check for `{{ }}` in it.
     pub fn parse_interpolation_expression(mut self) -> ParseResult<'a> {
         let ast = self.parse_chain();
+        self.finish(ast)
+    }
+
+    /// The result of a parse: the expression and its errors, or, for an expression
+    /// nested deeper than `max_depth`, the result of Angular's binding
+    /// parser for a parse that overflows the stack: an `'ERROR'` literal and only
+    /// `MAX_CALL_STACK_ERROR`, at the binding.
+    fn finish(self, ast: AngularExpression<'a>) -> ParseResult<'a> {
+        if self.too_deep || self.depth_exceeds_limit(&ast) {
+            return self.too_deep_result();
+        }
         ParseResult { ast, errors: self.errors }
+    }
+
+    /// Whether `ast` nests deeper than `max_depth`. Every node with children
+    /// consumes a token of its own, so an expression of few tokens is not walked.
+    fn depth_exceeds_limit(&self, ast: &AngularExpression<'a>) -> bool {
+        let exceeds =
+            self.tokens.len() * 2 + 2 > self.max_depth && ast.depth_exceeds(self.max_depth);
+        if exceeds {
+            depth_limit_reached();
+        }
+        exceeds
+    }
+
+    /// See `finish`.
+    fn too_deep_result(&self) -> ParseResult<'a> {
+        let ast = self.wrap_literal_primitive(Some("ERROR"), "", self.absolute_offset).ast;
+        let error = ParseError::new(crate::util::ParseSourceSpan::default(), MAX_CALL_STACK_ERROR);
+        ParseResult { ast, errors: vec![error] }
     }
 
     /// Sets Angular's `offset` of an interpolation's expression (the UTF-16 index just
@@ -326,7 +363,7 @@ impl<'a> Parser<'a> {
         self.check_no_interpolation();
         self.action_mode = true;
         let ast = self.parse_chain();
-        ParseResult { ast, errors: self.errors }
+        self.finish(ast)
     }
 
     /// Wraps a literal primitive value in an AST.
@@ -628,6 +665,20 @@ impl<'a> Parser<'a> {
             }
         }
 
+        // Angular's binding parser keeps no binding of a parse that overflows the stack.
+        let too_deep = self.too_deep
+            || bindings.iter().any(|binding| match binding {
+                TemplateBinding::Expression(ExpressionBinding { value: Some(value), .. }) => {
+                    self.depth_exceeds_limit(&value.ast)
+                }
+                _ => false,
+            });
+        if too_deep {
+            bindings.clear();
+            errors.push(MAX_CALL_STACK_ERROR.to_string());
+            return TemplateBindingParseResult { bindings, errors, warnings };
+        }
+
         // Collect any parse errors
         for err in &self.errors {
             errors.push(err.msg.clone());
@@ -877,7 +928,7 @@ impl<'a> Parser<'a> {
     /// the first `end_delimiter` outside quotes, or, after an unquoted `//`, the next
     /// `end_delimiter` anywhere. A quote preceded by an odd number of backslashes does not
     /// open or close a string (`_forEachUnquotedChar`). Returns a byte index into `input`.
-    fn find_interpolation_end(input: &str, end_delimiter: &str) -> Option<usize> {
+    pub(crate) fn find_interpolation_end(input: &str, end_delimiter: &str) -> Option<usize> {
         let bytes = input.as_bytes();
         let mut quote: Option<u8> = None;
         let mut escapes = 0usize;
@@ -970,14 +1021,20 @@ impl<'a> Parser<'a> {
                     );
                     // Counted on from the previous interpolation, not from the start
                     // of the text, so many interpolations stay linear.
-                    utf16_cursor.1 +=
-                        self.source[utf16_cursor.0..expr_start].encode_utf16().count();
+                    utf16_cursor.1 += crate::util::lone_surrogate::utf16_len(
+                        &self.source[utf16_cursor.0..expr_start],
+                    );
                     utf16_cursor.0 = expr_start;
                     expr_parser.interpolation_offset = utf16_cursor.1;
                     if self.without_tokens {
                         expr_parser.error_input = Some(self.source);
                     }
                     let result = expr_parser.parse_simple_binding();
+                    // Angular reports a parse that overflows the stack at the whole
+                    // text, with none of the text's other errors.
+                    if result.errors.len() == 1 && result.errors[0].msg == MAX_CALL_STACK_ERROR {
+                        return Some(self.too_deep_result());
+                    }
                     // With the interpolation's span known, its errors are placed
                     // there: only the offsets, as the error has no file to point into.
                     let mut errors = result.errors;
@@ -1170,18 +1227,34 @@ impl<'a> Parser<'a> {
     /// UTF-16 code units as in JavaScript, or the end of the expression.
     fn location_text(&self, token_index: usize) -> String {
         match self.tokens.get(token_index) {
-            Some(token) => format!("at column {} in", self.utf16_index(token.index as usize) + 1),
+            Some(token) => format!("at column {} in", self.token_utf16_index(token) + 1),
             None => "at the end of the expression".to_string(),
         }
     }
 
+    /// Angular's `index` of a token: the UTF-16 index where it starts. A lexer error
+    /// token carries its own (Angular's position of the error).
+    fn token_utf16_index(&self, token: &Token<'_>) -> usize {
+        if token.is_error() { token.error_column() } else { self.utf16_index(token.index as usize) }
+    }
+
+    /// Reports the lexer error token at `token_index`, as Angular does when its parser
+    /// reaches one; `location` is the token index Angular takes the location from.
+    fn push_lexer_error(&mut self, token_index: usize, location: usize) {
+        if let Some(token) = self.tokens.get(token_index) {
+            let message = token.str_value.to_string();
+            self.push_error_at_token(&message, location);
+        }
+    }
+
     /// The UTF-16 index of the byte offset `byte` in the source, clamped to the source.
+    /// A stored lone surrogate (`util::lone_surrogate`) is the one unit it stands for.
     fn utf16_index(&self, byte: usize) -> usize {
         let mut end = byte.min(self.source.len());
         while !self.source.is_char_boundary(end) {
             end -= 1;
         }
-        self.source[..end].encode_utf16().count()
+        crate::util::lone_surrogate::utf16_len(&self.source[..end])
     }
 
     /// `source[start..end]` with JavaScript `substring` rules (the bounds swap when
@@ -1210,14 +1283,9 @@ impl<'a> Parser<'a> {
         self.peek().map_or_else(|| self.current_end_index(), |t| t.index)
     }
 
-    /// The text Angular's `Token.toString()` gives for a token in a message: a
-    /// number's JavaScript value (`1.50` -> `1.5`), else the token's string value.
+    /// The text of a token in a message ([`Token::message_text`]).
     fn token_text(token: &Token<'_>) -> String {
-        if token.is_number() {
-            crate::output::emitter::format_number_like_js(token.num_value)
-        } else {
-            token.str_value.to_string()
-        }
+        token.message_text()
     }
 
     /// The text of the current token for a message (`''` at the end, as Angular's EOF).
@@ -1313,6 +1381,13 @@ impl<'a> Parser<'a> {
                 }
             } else {
                 break;
+            }
+
+            // Angular reports a lexer error it skips, located by a quirk at the token
+            // whose index is the error's column.
+            if let Some(token) = self.peek().filter(|token| token.is_error()) {
+                let location = token.error_column();
+                self.push_lexer_error(self.index, location);
             }
 
             self.advance();
@@ -1424,9 +1499,10 @@ impl<'a> Parser<'a> {
         let condition = self.parse_logical_or();
 
         if self.optional_character('?') {
-            let true_exp = self.parse_pipe();
+            // The branches nest in the conditional, and a branch can be one itself.
+            let true_exp = self.nested(Self::parse_pipe);
             let false_exp = if self.optional_character(':') {
-                self.parse_pipe()
+                self.nested(Self::parse_pipe)
             } else {
                 // Missing colon - emit error with the expression so far
                 let end = self.input_index();
@@ -1673,7 +1749,7 @@ impl<'a> Parser<'a> {
             }
 
             // Right-associative: recursively parse the right side
-            let right = self.parse_exponentiation();
+            let right = self.nested(Self::parse_exponentiation);
             let end = self.current_end_index();
             let span = ParseSpan::new(start, end);
             let source_span = span.to_absolute(self.absolute_offset);
@@ -1685,8 +1761,36 @@ impl<'a> Parser<'a> {
         result
     }
 
-    /// Parses prefix expressions.
+    /// Parses prefix expressions. Every operand is parsed through here.
     fn parse_prefix(&mut self) -> AngularExpression<'a> {
+        self.nested(Self::parse_prefix_operand)
+    }
+
+    /// Parses with `parse` an expression one level deeper in the tree. Every cycle of
+    /// the parser's recursion goes through here (an operand, a conditional's branch,
+    /// the right side of `**`), so this bounds the recursion: past `max_depth`, the
+    /// rest of the input is skipped. Each level entered is a node of the tree, so an
+    /// expression within `max_depth` is never cut.
+    fn nested(&mut self, parse: fn(&mut Self) -> AngularExpression<'a>) -> AngularExpression<'a> {
+        if self.nesting >= self.max_depth {
+            depth_limit_reached();
+            self.too_deep = true;
+            self.index = self.tokens.len();
+            let end = self.current_end_index();
+            let span = ParseSpan::new(end, end);
+            let source_span = span.to_absolute(self.absolute_offset);
+            return AngularExpression::Empty(Box::new_in(
+                EmptyExpr { span, source_span },
+                &self.allocator,
+            ));
+        }
+        self.nesting += 1;
+        let expr = parse(self);
+        self.nesting -= 1;
+        expr
+    }
+
+    fn parse_prefix_operand(&mut self) -> AngularExpression<'a> {
         let start = self.peek().map(|t| t.index).unwrap_or(0);
 
         if let Some(operator) = self.peek_update_operator() {
@@ -2624,10 +2728,12 @@ impl<'a> Parser<'a> {
             self.expect_character('}');
             self.rbraces_expected -= 1;
 
-            // Skip ahead to the next template part, as Angular does after an error
-            // (lexer error tokens were reported when the parser was created).
+            // Skip ahead to the next template part, as Angular does after an error,
+            // reporting the lexer errors on the way.
             while let Some(token) = self.peek().cloned() {
-                if token.is_template_middle() || token.is_template_tail() {
+                if token.is_error() {
+                    self.push_lexer_error(self.index, self.index);
+                } else if token.is_template_middle() || token.is_template_tail() {
                     self.advance();
                     let part_span = ParseSpan::new(token.index, token.end);
                     let part_source_span = part_span.to_absolute(self.absolute_offset);
@@ -2705,12 +2811,11 @@ impl<'a> Parser<'a> {
         self.advance();
 
         // Check for optional flags token
-        let (flags, end) = match self.peek() {
+        let (flags, end) = match self.peek().cloned() {
             Some(t) if t.is_regexp_flags() => {
-                let flags_str = t.str_value.clone();
-                let flags_end = t.end;
                 self.advance();
-                (Some(flags_str), flags_end)
+                self.check_regex_flags(&t);
+                (Some(t.str_value), t.end)
             }
             _ => (None, token.end),
         };
@@ -2720,6 +2825,38 @@ impl<'a> Parser<'a> {
 
         let regex = RegularExpressionLiteral { span, source_span, body, flags };
         AngularExpression::RegularExpressionLiteral(Box::new_in(regex, &self.allocator))
+    }
+
+    /// Angular's checks of a regular expression's flags (in `parseRegularExpressionLiteral`):
+    /// each error is located, by a quirk, at the token whose index is the flag's column.
+    fn check_regex_flags(&mut self, flags: &Token<'a>) {
+        let start = self.token_utf16_index(flags);
+        let mut seen = std::vec::Vec::new();
+        for (i, flag) in flags.str_value.chars().enumerate() {
+            if !matches!(flag, 'd' | 'g' | 'i' | 'm' | 's' | 'u' | 'v' | 'y') {
+                self.error_at_token(
+                    &format!(
+                        "Unsupported regular expression flag \"{flag}\". The supported flags are: \"d\", \"g\", \"i\", \"m\", \"s\", \"u\", \"v\", \"y\""
+                    ),
+                    start + i,
+                );
+            } else if seen.contains(&flag) {
+                self.error_at_token(
+                    &format!("Duplicate regular expression flag \"{flag}\""),
+                    start + i,
+                );
+            } else {
+                seen.push(flag);
+            }
+        }
+        // Not an error in Angular's parser, so it skips nothing; it is located at the flags
+        // (the token before the current one).
+        if seen.contains(&'u') && seen.contains(&'v') {
+            self.push_error_at_token(
+                "Regular expression flags 'u' and 'v' cannot be used together",
+                self.index.saturating_sub(1),
+            );
+        }
     }
 
     /// Parses an object literal.

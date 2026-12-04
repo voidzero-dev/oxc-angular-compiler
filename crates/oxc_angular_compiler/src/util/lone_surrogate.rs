@@ -40,6 +40,12 @@ pub(crate) fn js_str_to_str(value: JSStr<'_>) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Lone surrogate code unit `unit` as it is stored in a `&str`.
+pub fn stored(unit: u16) -> String {
+    let offset = u32::from(unit).saturating_sub(0xD800);
+    [MARK, char::from_u32(BASE + offset).unwrap_or(MARK)].into_iter().collect()
+}
+
 /// [`js_str_to_str`] as an [`Ident`].
 pub(crate) fn js_str_to_ident<'a>(value: JSStr<'a>, allocator: &'a Allocator) -> Ident<'a> {
     match js_str_to_str(value) {
@@ -77,7 +83,9 @@ pub(crate) fn has_lone_surrogate(s: &str) -> bool {
 }
 
 /// The UTF-16 code units of `s`, with each stored lone surrogate as its unit.
-pub(crate) fn encode_utf16(s: &str) -> impl Iterator<Item = u16> + '_ {
+///
+/// The NAPI binding uses it to hand such a string to JavaScript as it is.
+pub fn encode_utf16(s: &str) -> impl Iterator<Item = u16> + '_ {
     pieces(s)
         .flat_map(|piece| match piece {
             Piece::Lone(unit) => [Some(unit), None],
@@ -88,6 +96,40 @@ pub(crate) fn encode_utf16(s: &str) -> impl Iterator<Item = u16> + '_ {
             }
         })
         .flatten()
+}
+
+/// Adds the lone surrogate `unit` (`0xD800..=0xDFFF`) to `out`, stored as described above.
+pub fn push_lone_surrogate(out: &mut String, unit: u16) {
+    out.push(MARK);
+    out.push(char::from_u32(BASE + u32::from(unit.saturating_sub(0xD800))).unwrap_or(MARK));
+}
+
+/// The length of `s` in UTF-16 code units, a stored lone surrogate counting
+/// as the one unit it stands for (as JavaScript's `length`).
+pub fn utf16_len(s: &str) -> usize {
+    if s.contains(MARK) { encode_utf16(s).count() } else { s.encode_utf16().count() }
+}
+
+/// Whether `first` followed by `second` is a stored lone surrogate.
+pub fn is_stored(first: char, second: char) -> bool {
+    first == MARK && stored_unit(second).is_some()
+}
+
+/// `s` with each stored lone surrogate as U+FFFD, the character a lone
+/// surrogate turns into when JavaScript writes the string as UTF-8 (as
+/// `TextEncoder` and a terminal do).
+pub fn lossy(s: &str) -> Cow<'_, str> {
+    if !has_lone_surrogate(s) {
+        return Cow::Borrowed(s);
+    }
+    Cow::Owned(
+        pieces(s)
+            .map(|piece| match piece {
+                Piece::Char(c) => c,
+                Piece::Lone(_) => char::REPLACEMENT_CHARACTER,
+            })
+            .collect(),
+    )
 }
 
 /// The lone code unit the second character `c` of a stored one stands for.
@@ -113,6 +155,18 @@ mod tests {
         let text = js_str_to_str(value);
         assert!(has_lone_surrogate(&text));
         assert_eq!(encode_utf16(&text).collect::<Vec<_>>(), [0x78, 0x2D, 0xD800, 0x2D, 0xDFFF]);
+    }
+
+    #[test]
+    fn counts_and_prints_a_lone_surrogate_as_one_unit() {
+        let text = format!("a{}😀", stored(0xD83D));
+        assert_eq!(utf16_len(&text), 4);
+        assert_eq!(lossy(&text), "a\u{FFFD}😀");
+        let mut chars = text.chars().skip(1);
+        assert!(is_stored(chars.next().unwrap(), chars.next().unwrap()));
+        assert!(!is_stored(MARK, 'a'));
+        assert_eq!(utf16_len("a😀"), 3);
+        assert!(matches!(lossy("\u{FDD0}a"), Cow::Borrowed("\u{FDD0}a")));
     }
 
     #[test]

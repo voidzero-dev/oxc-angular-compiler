@@ -66,6 +66,10 @@ pub use transform::{HtmlToR3Transform, html_to_r3::html_ast_to_r3_ast};
 // column units as `helpMessage` and `ngc`.
 pub use util::{file_line_and_column, line_and_column};
 
+// The NAPI binding uses it to hand a string with a stored lone surrogate
+// (an inline template written with `\uD83D`) to JavaScript as it is.
+pub use util::lone_surrogate::encode_utf16;
+
 // Re-export component module types for convenience
 pub use component::{
     AngularVersion, ChangeDetectionStrategy, CompiledComponent, ComponentHmrFingerprint,

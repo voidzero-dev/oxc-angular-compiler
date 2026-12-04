@@ -94,18 +94,6 @@ pub fn is_digit(ch: char) -> bool {
     ch.is_ascii_digit()
 }
 
-/// Checks if a character is a hexadecimal digit (0-9, a-f, A-F).
-#[inline]
-pub fn is_ascii_hex_digit(ch: char) -> bool {
-    ch.is_ascii_hexdigit()
-}
-
-/// Checks if a character is an octal digit (0-7).
-#[inline]
-pub fn is_octal_digit(ch: char) -> bool {
-    matches!(ch, '0'..='7')
-}
-
 /// Checks if a character can start an identifier.
 #[inline]
 pub fn is_identifier_start(ch: char) -> bool {

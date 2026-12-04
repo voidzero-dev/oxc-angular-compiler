@@ -33,6 +33,7 @@ impl HtmlLexerRunner {
             HtmlTokenType::AttrValueText => "ATTR_VALUE_TEXT",
             HtmlTokenType::AttrValueInterpolation => "ATTR_VALUE_INTERPOLATION",
             HtmlTokenType::DocType => "DOC_TYPE",
+            HtmlTokenType::ProcessingInstruction => "PROCESSING_INSTRUCTION",
             HtmlTokenType::ExpansionFormStart => "EXPANSION_FORM_START",
             HtmlTokenType::ExpansionCaseValue => "EXPANSION_CASE_VALUE",
             HtmlTokenType::ExpansionCaseExpStart => "EXPANSION_CASE_EXP_START",

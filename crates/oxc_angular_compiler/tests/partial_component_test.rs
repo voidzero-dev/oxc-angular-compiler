@@ -102,7 +102,7 @@ export class BindingComponent {}
         transform_angular_file(&allocator, "broken.component.ts", source, Some(&options), None);
     let messages: Vec<_> = result.diagnostics.iter().map(|d| d.message.to_string()).collect();
     assert!(
-        messages.iter().any(|m| m.contains("Unclosed block \"@if\"")),
+        messages.iter().any(|m| m.contains("Unclosed block \"if\"")),
         "expected the HTML parse error, got: {messages:?}"
     );
     assert!(

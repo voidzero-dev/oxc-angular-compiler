@@ -1354,10 +1354,14 @@ fn ingest_element<'a>(
 
     // Start i18n block if element has i18n Message metadata AND has children.
     // Skip i18n for elements with no content (e.g., self-closing elements with i18n attr).
+    // An ngNonBindable element is the exception: its message comes from its HTML
+    // children, and its ICU children are dropped from the R3 children
+    // (`NonBindableVisitor.visitExpansion`), so Angular still starts the block for it.
     // Ported from Angular's ingest.ts lines 300-307
     let i18n_block_id = if let Some(I18nMeta::Message(ref message)) = element.i18n {
-        // Only create i18n block if there are children to translate
-        if element.children.is_empty() {
+        let non_bindable_with_message = !message.message_string.is_empty()
+            && element.attributes.iter().any(|attr| attr.name.as_str() == "ngNonBindable");
+        if element.children.is_empty() && !non_bindable_with_message {
             None
         } else {
             let i18n_xref = job.allocate_xref_id();

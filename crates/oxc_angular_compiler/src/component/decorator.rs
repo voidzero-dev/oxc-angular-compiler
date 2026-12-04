@@ -116,6 +116,23 @@ pub fn extract_component_metadata<'a>(
                         _ => None,
                     }
                     .map(|span| Span::new(span.start + 1, span.end - 1));
+                    // ngtsc parses an inline literal's raw text, escapes and all,
+                    // with Angular's `EscapedCharacterCursor`: the text it reads
+                    // can differ from the literal's value (`\400`, a line
+                    // continuation), and a lone surrogate has no `&str` value.
+                    if let (Some(span), Some(source)) = (metadata.template_span, source_text)
+                        && let Some(raw) = source.get(span.start as usize..span.end as usize)
+                        && raw.contains('\\')
+                    {
+                        let is_template_literal =
+                            matches!(&prop.value, Expression::TemplateLiteral(_));
+                        if let Some((text, _)) =
+                            super::source_locations::cook_literal(raw, 0, is_template_literal)
+                            && metadata.template.as_ref().is_none_or(|value| value.as_str() != text)
+                        {
+                            metadata.template = Some(Ident::from(allocator.alloc_str(&text)));
+                        }
+                    }
                 }
                 "templateUrl" => {
                     // Evaluated like ngtsc's `parseTemplateDeclaration`, so a

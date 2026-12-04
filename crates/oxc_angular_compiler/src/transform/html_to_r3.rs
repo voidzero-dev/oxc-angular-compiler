@@ -35,6 +35,7 @@ use crate::parser::expression::{
     BindingParser, blank_interpolation_error, comment_only_interpolation_error, is_comment_only,
 };
 use crate::parser::html::{decode_entities_in_string, get_html_tag_definition, split_ns_name};
+use crate::parser::{MAX_CALL_STACK_ERROR, depth_limit_reached, depth_limits};
 use crate::schema::{
     element_security_context_for, is_known_element, is_trusted_types_sink_at,
     strips_namespaced_svg_script, strips_namespaced_svg_style, uses_namespaced_schema,
@@ -344,6 +345,9 @@ pub struct HtmlToR3Transform<'a> {
     /// Parse errors.
     /// Uses std::vec::Vec since ParseError contains Drop types (Arc, String).
     errors: std::vec::Vec<ParseError>,
+    /// The start of the first `@switch` with more cases than the template depth
+    /// limit: it is left out, and reported if the template has no other errors.
+    too_many_cases: Option<u32>,
     styles: Vec<'a, Ident<'a>>,
     style_urls: Vec<'a, Ident<'a>>,
     ng_content_selectors: Vec<'a, Ident<'a>>,
@@ -508,6 +512,7 @@ impl<'a> HtmlToR3Transform<'a> {
             source_text,
             binding_parser: BindingParser::new(allocator),
             errors: std::vec::Vec::new(),
+            too_many_cases: None,
             styles: Vec::new_in(&allocator),
             style_urls: Vec::new_in(&allocator),
             ng_content_selectors: Vec::new_in(&allocator),
@@ -605,6 +610,14 @@ impl<'a> HtmlToR3Transform<'a> {
     pub fn transform(mut self, html_nodes: &[HtmlNode<'a>]) -> R3ParseResult<'a> {
         let nodes = self.visit_siblings(html_nodes);
 
+        // ngc's stack overflows on such a `@switch` only when it prints the compiled
+        // output, which it does only for a template without errors.
+        if let Some(start) = self.too_many_cases
+            && self.errors.is_empty()
+        {
+            self.report_error(MAX_CALL_STACK_ERROR, Span::new(start, start));
+        }
+
         R3ParseResult {
             nodes,
             errors: self.errors,
@@ -688,6 +701,8 @@ impl<'a> HtmlToR3Transform<'a> {
                 }
                 self.visit_let_declaration(decl)
             }
+            // Angular's `NonBindableVisitor.visitExpansion` drops an ICU (and its errors).
+            HtmlNode::Expansion(_) if self.non_bindable_depth > 0 => None,
             HtmlNode::Expansion(expansion) => self.visit_expansion(expansion),
             HtmlNode::ExpansionCase(_) => {
                 // Expansion cases are handled within visit_expansion
@@ -879,8 +894,12 @@ impl<'a> HtmlToR3Transform<'a> {
             (String::new(), Vec::new_in(&self.allocator), Ident::from(""))
         };
 
-        // Now create the i18n metadata with the generated message string
-        let i18n_meta = if let Some(attr) = i18n_attr {
+        // Now create the i18n metadata with the generated message string. An element
+        // inside an ngNonBindable element has none: Angular's `NonBindableVisitor`
+        // builds it without its i18n.
+        let i18n_meta = if self.non_bindable_depth > 0 {
+            None
+        } else if let Some(attr) = i18n_attr {
             // Element has its own i18n attribute - parse it as a Message with message string
             let instance_id = self.allocate_i18n_message_instance_id();
             let mut meta = parse_i18n_meta_with_message(
@@ -2531,8 +2550,9 @@ impl<'a> HtmlToR3Transform<'a> {
                 )))
             }
             BlockType::Switch => self.visit_switch_block(block),
-            BlockType::Case | BlockType::Default => {
-                // Standalone @case/@default outside @switch - emit error and create UnknownBlock
+            BlockType::Case | BlockType::Default | BlockType::Unknown => {
+                // Standalone @case/@default outside @switch, or a block with an unknown
+                // name - emit error and create UnknownBlock
                 // Reference: r3_template_transform.ts:518 - falls through to "Unrecognized block"
                 self.report_error(&format!("Unrecognized block @{}.", block.name), block.span);
                 Some(R3Node::UnknownBlock(Box::new_in(
@@ -2775,6 +2795,12 @@ impl<'a> HtmlToR3Transform<'a> {
         block: &HtmlBlock<'a>,
         connected_blocks: &[&HtmlBlock<'a>],
     ) -> Option<R3Node<'a>> {
+        // The branches compile to nested conditional expressions.
+        if connected_blocks.len() >= depth_limits().template {
+            depth_limit_reached();
+            self.report_error(MAX_CALL_STACK_ERROR, Span::new(block.span.start, block.span.start));
+            return None;
+        }
         let mut branches = Vec::new_in(&self.allocator);
 
         // Parse the main @if branch parameters (condition and optional "as" alias)
@@ -3084,6 +3110,20 @@ impl<'a> HtmlToR3Transform<'a> {
         use crate::ast::html::{BlockType, HtmlNode};
         use crate::ast::r3::{R3SwitchBlockCase, R3SwitchBlockCaseGroup, R3SwitchExhaustiveCheck};
 
+        // The cases compile to nested conditional expressions.
+        let case_count = block
+            .children
+            .iter()
+            .filter(|node| {
+                matches!(node, HtmlNode::Block(case) if matches!(case.block_type, BlockType::Case | BlockType::Default))
+            })
+            .count();
+        let too_many_cases = case_count > depth_limits().template;
+        if too_many_cases {
+            depth_limit_reached();
+            self.too_many_cases.get_or_insert(block.span.start);
+        }
+
         // Validation: @switch must have exactly one parameter.
         // Match Angular's createSwitchBlock: always parse the first parameter when present
         // (even if there are extra parameters), only use empty when there are no parameters.
@@ -3320,6 +3360,10 @@ impl<'a> HtmlToR3Transform<'a> {
             end_source_span: block.end_span,
             name_span: block.name_span,
         };
+        // Left out, so that nothing compiles it (see `too_many_cases`).
+        if too_many_cases {
+            return None;
+        }
         Some(R3Node::SwitchBlock(Box::new_in(switch_block, &self.allocator)))
     }
 
@@ -4674,6 +4718,16 @@ impl<'a> HtmlToR3Transform<'a> {
                         let full_name = expr.key.source.as_str();
                         let binding_name_atom = Ident::from(self.allocator.alloc_str(full_name));
 
+                        // A key with no value (`else` in `*ngIf="c; else"`) is a literal
+                        // attribute, which Angular lists before the bound ones.
+                        if expr.value.is_none() {
+                            attributes.push(Self::template_binding_literal_attr(
+                                binding_name_atom,
+                                Span::new(expr.key.span.start, expr.key.span.end),
+                            ));
+                            continue;
+                        }
+
                         let source_span = Span::new(expr.source_span.start, expr.source_span.end);
                         // Parse the expression value from source
                         let expr_value = if let Some(v) = &expr.value {
@@ -4761,6 +4815,22 @@ impl<'a> HtmlToR3Transform<'a> {
             i18n,
         };
         R3Node::Template(Box::new_in(template, &self.allocator))
+    }
+
+    /// Angular's `parseLiteralAttr(key, null, keySpan, ...)` for a microsyntax key with
+    /// no value: a literal template attribute whose spans are the key's.
+    /// Reference: binding_parser.ts `parseInlineTemplateBinding`, and
+    /// r3_template_transform.ts, which puts the literal template attributes before the
+    /// bound ones (`attrs.literal` then `attrs.bound`).
+    fn template_binding_literal_attr(name: Ident<'a>, key_span: Span) -> R3TextAttribute<'a> {
+        R3TextAttribute {
+            name,
+            value: Ident::from(""),
+            source_span: key_span,
+            key_span: Some(key_span),
+            value_span: None,
+            i18n: None,
+        }
     }
 
     /// Wraps a component node in a template for structural directives.
@@ -4917,6 +4987,14 @@ impl<'a> HtmlToR3Transform<'a> {
 
                         let full_name = expr.key.source.as_str();
                         let binding_name_atom = Ident::from(self.allocator.alloc_str(full_name));
+
+                        if expr.value.is_none() {
+                            attributes.push(Self::template_binding_literal_attr(
+                                binding_name_atom,
+                                Span::new(expr.key.span.start, expr.key.span.end),
+                            ));
+                            continue;
+                        }
 
                         let source_span = Span::new(expr.source_span.start, expr.source_span.end);
                         let expr_value = if let Some(v) = &expr.value {
@@ -5349,115 +5427,93 @@ impl<'a> HtmlToR3Transform<'a> {
         }
     }
 
-    /// Parses interpolation from tokens, using token spans for correct source positions.
-    /// This handles the case where HTML entities affect span calculations.
+    /// Parses the interpolations of a text with an HTML entity, as Angular's
+    /// `parseInterpolation(text.value, ...)`: the strings and expressions come from the
+    /// text's value (entities decoded, and whitespace folded unless it was preserved),
+    /// while the tokens give each expression's template span and offset.
     fn parse_interpolation_from_tokens(
         &mut self,
         text: &HtmlText<'a>,
     ) -> Option<AngularExpression<'a>> {
         use crate::ast::expression::Interpolation;
+        use crate::parser::expression::Parser;
         use crate::parser::html::NGSP_UNICODE;
 
-        let input = text.value.as_str();
+        const START: &str = "{{";
+        const END: &str = "}}";
+
+        let value = text.value.as_str();
+        let input: &'a str = if value.contains(NGSP_UNICODE) {
+            self.allocator.alloc_str(&value.replace(NGSP_UNICODE, " "))
+        } else {
+            value
+        };
 
         let mut strings = Vec::new_in(&self.allocator);
         let mut expressions = Vec::new_in(&self.allocator);
-
-        // Helper to accumulate text/entity content before committing to strings array.
-        // The invariant we maintain: strings.len() == expressions.len() after processing text/entity,
-        // and strings.len() == expressions.len() + 1 after processing interpolation.
-        // This ensures the final result has strings.len() == expressions.len() + 1.
-        let mut current_string = String::new();
-        // UTF-16 length of the decoded input before `current_string`, for error columns.
-        let mut committed_len = 0;
+        // The interpolation tokens, in order: the `n`th gives the `n`th expression's span.
+        let mut interpolation_tokens = text.tokens.iter().filter(|token| {
+            token.token_type == InterpolatedTokenType::Interpolation && token.parts.len() >= 3
+        });
         let mut index_map: Option<TemplateIndexMap> = None;
+        // `(byte offset, UTF-16 index)` in `input` of the last `{{` counted, so the
+        // columns are counted on from the previous one (linear in the text length).
+        let mut utf16_cursor = (0usize, 0usize);
         // Angular's `splitInterpolation` finds the blank `{{ }}`s before any expression is
         // parsed, so their errors come first; the others are reported in order after them.
         let mut blank_errors = std::vec::Vec::new();
         let mut errors = std::vec::Vec::new();
 
-        for token in &text.tokens {
-            match token.token_type {
-                InterpolatedTokenType::Text => {
-                    // Add text part (possibly with ngsp replaced)
-                    if let Some(text_value) = token.parts.first() {
-                        let text_str = text_value.as_str();
-                        if text_str.contains(NGSP_UNICODE) {
-                            current_string.push_str(&text_str.replace(NGSP_UNICODE, " "));
-                        } else {
-                            current_string.push_str(text_str);
-                        }
-                    }
-                }
-                InterpolatedTokenType::Interpolation => {
-                    // Interpolation token has parts = [startMarker, expression, endMarker]
-                    if token.parts.len() >= 3 {
-                        let start_marker = &token.parts[0];
-                        let expr_content = &token.parts[1];
-                        let end_marker = &token.parts[2];
-                        let column = committed_len + current_string.encode_utf16().count();
+        // Angular's `splitInterpolation`: a `{{` with no `}}` after it is text.
+        let mut pos = 0;
+        while let Some(found) = input[pos..].find(START) {
+            let full_start = pos + found;
+            let expr_start = full_start + START.len();
+            let Some(expr_len) = Parser::find_interpolation_end(&input[expr_start..], END) else {
+                break;
+            };
+            let expr_end = expr_start + expr_len;
+            strings.push(Ident::from_in(&input[pos..full_start], self.allocator));
+            pos = expr_end + END.len();
 
-                        // Before adding an expression, commit the current string buffer
-                        // (even if empty, we need a string before each expression)
-                        strings.push(Ident::from_in(current_string.as_str(), &self.allocator));
-                        current_string.clear();
+            utf16_cursor.1 += input[utf16_cursor.0..full_start].encode_utf16().count();
+            utf16_cursor.0 = full_start;
+            let column = utf16_cursor.1;
 
-                        // Calculate the expression span from the token span
-                        // Token span covers the whole interpolation: {{expr}}
-                        // Expression span is token.span.start + start_marker.len() to
-                        // token.span.end - end_marker.len()
-                        let expr_start = token.span.start + start_marker.len() as u32;
-                        let expr_end = token.span.end - end_marker.len() as u32;
-                        let expr_span = Span::new(expr_start, expr_end);
-
-                        // For backward compatibility, decode HTML entities in interpolation
-                        // expressions. This matches Angular's behavior where entities like
-                        // &times; inside string literals in interpolations are decoded.
-                        let decoded_expr = decode_entities_in_string(expr_content.as_str());
-                        committed_len = column
-                            + start_marker.encode_utf16().count()
-                            + decoded_expr.encode_utf16().count()
-                            + end_marker.encode_utf16().count();
-                        // Angular's `splitInterpolation` reports `{{ }}` and still parses it;
-                        // `parseInterpolation` reports an expression that is only a comment.
-                        // Both are reported at the whole value.
-                        if decoded_expr.trim().is_empty() {
-                            blank_errors.push(ParseError::new(
-                                crate::util::ParseSourceSpan::default(),
-                                blank_interpolation_error(column, input),
-                            ));
-                        }
-                        if is_comment_only(&decoded_expr) {
-                            errors.push((
-                                vec![ParseError::new(
-                                    crate::util::ParseSourceSpan::default(),
-                                    comment_only_interpolation_error(column, input),
-                                )],
-                                text.span,
-                            ));
-                        }
-                        let expr_str = self.allocator.alloc_str(&decoded_expr);
-                        let offset = index_map
-                            .get_or_insert_with(|| TemplateIndexMap::new(&text.tokens))
-                            .get(column)
-                            + start_marker.as_str().encode_utf16().count();
-                        let parse_result = self
-                            .binding_parser
-                            .parse_interpolation_part(expr_str, expr_span, offset);
-                        let at =
-                            interpolation_error_span(&text.tokens, expressions.len(), text.span);
-                        errors.push((parse_result.errors, at));
-                        expressions.push(parse_result.ast);
-                    }
-                }
-                InterpolatedTokenType::EncodedEntity => {
-                    // Encoded entity token has parts = [decoded, encoded]
-                    // Append the decoded value to the current string buffer
-                    if let Some(decoded) = token.parts.first() {
-                        current_string.push_str(decoded.as_str());
-                    }
-                }
+            let expr_text = &input[expr_start..expr_end];
+            // Angular's `splitInterpolation` reports `{{ }}` and still parses it;
+            // `parseInterpolation` reports an expression that is only a comment.
+            // Both are reported at the whole value.
+            if expr_text.trim().is_empty() {
+                blank_errors.push(ParseError::new(
+                    crate::util::ParseSourceSpan::default(),
+                    blank_interpolation_error(column, input),
+                ));
             }
+            if is_comment_only(expr_text) {
+                errors.push((
+                    vec![ParseError::new(
+                        crate::util::ParseSourceSpan::default(),
+                        comment_only_interpolation_error(column, input),
+                    )],
+                    text.span,
+                ));
+            }
+
+            // The expression's template span, inside the interpolation token's markers.
+            let expr_span = interpolation_tokens.next().map_or(text.span, |token| {
+                let start = token.span.start + token.parts[0].len() as u32;
+                let end = token.span.end.saturating_sub(token.parts[2].len() as u32);
+                Span::new(start, end.max(start))
+            });
+            let offset =
+                index_map.get_or_insert_with(|| TemplateIndexMap::new(&text.tokens)).get(column)
+                    + START.len();
+            let parse_result =
+                self.binding_parser.parse_interpolation_part(expr_text, expr_span, offset);
+            let at = interpolation_error_span(&text.tokens, expressions.len(), text.span);
+            errors.push((parse_result.errors, at));
+            expressions.push(parse_result.ast);
         }
 
         self.report_expression_errors(blank_errors, text.span);
@@ -5469,8 +5525,8 @@ impl<'a> HtmlToR3Transform<'a> {
             return None;
         }
 
-        // Commit the trailing string (after the last expression)
-        strings.push(Ident::from_in(current_string.as_str(), &self.allocator));
+        // The text after the last expression (with any unclosed `{{`).
+        strings.push(Ident::from_in(&input[pos..], self.allocator));
 
         // Create the Interpolation expression
         let span = ParseSpan::new(0, text.span.end - text.span.start);
