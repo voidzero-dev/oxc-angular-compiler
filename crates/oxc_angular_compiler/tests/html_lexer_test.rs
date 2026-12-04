@@ -2269,6 +2269,65 @@ mod escaped_nul_errors {
         let invalid = ("Invalid hexadecimal escape sequence".to_string(), 17);
         assert_eq!(lex(r#"<a b="\0"><?x?>\xZZ"#).1, [invalid]);
     }
+
+    #[test]
+    fn should_keep_an_escaped_nul_where_angular_moves_past_it() {
+        // Scans that do not stop at EOF read the NUL as a character and go on: quoted attribute values, comments,
+        // CDATA, raw text, doctypes and ICU raw text.
+        let lexed = |input: &str| {
+            let result = HtmlLexer::new(input)
+                .with_escaped_string(true)
+                .with_expansion_forms(true)
+                .tokenize();
+            let tokens: Vec<_> = result
+                .tokens
+                .into_iter()
+                .map(|t| (t.token_type, t.parts, t.start, t.end))
+                .collect();
+            (tokens, result.errors.len())
+        };
+        let nul_text = |input: &str, token: usize| {
+            let (tokens, errors) = lexed(input);
+            assert_eq!(errors, 0, "{input}");
+            let (ty, parts, start, end) = tokens[token].clone();
+            (ty, parts[0].clone(), start, end, tokens.last().map(|t| t.0))
+        };
+        use HtmlTokenType::*;
+        let s = |v: &str| v.to_string();
+        assert_eq!(
+            nul_text(r#"<a b="x\0y">c</a>"#, 3),
+            (AttrValueText, s("x\0y"), 6, 10, Some(Eof))
+        );
+        assert_eq!(nul_text(r#"<a b="x\x0gy">"#, 3), (AttrValueText, s("x\0y"), 6, 12, Some(Eof)));
+        assert_eq!(nul_text(r"<!--x\0y-->z", 1), (RawText, s("x\0y"), 4, 8, Some(Eof)));
+        assert_eq!(nul_text(r"<![CDATA[x\0y]]>z", 1), (RawText, s("x\0y"), 9, 13, Some(Eof)));
+        assert_eq!(nul_text(r"<script>x\0y</script>z", 2), (RawText, s("x\0y"), 8, 12, Some(Eof)));
+        assert_eq!(
+            nul_text(r"<textarea>x\0y</textarea>z", 2),
+            (EscapableRawText, s("x\0y"), 10, 14, Some(Eof))
+        );
+        assert_eq!(
+            nul_text(r"<!DOCTYPE x\0y>z", 0),
+            (DocType, s("DOCTYPE x\0y"), 0, 15, Some(Eof))
+        );
+        assert_eq!(nul_text(r"{a\0b, select, c\0 {d}}", 1), (RawText, s("a\0b"), 1, 5, Some(Eof)));
+        assert_eq!(
+            nul_text(r"{a\0b, select, c\0 {d}}", 3),
+            (ExpansionCaseValue, s("c\0"), 15, 19, Some(Eof))
+        );
+        // The token after it is read too.
+        assert_eq!(lexed(r"<!--x\0y-->z").0[3], (Text, vec![s("z")], 11, 12));
+        assert_eq!(lexed(r"<!DOCTYPE x\0y>z").0[1], (Text, vec![s("z")], 15, 16));
+    }
+
+    #[test]
+    fn should_peek_a_nul_escape_cut_short_by_the_end_of_the_input_as_eof() {
+        use HtmlTokenType::*;
+        // `parseInt("0", 16)` is 0 although `\x` wants 2 digits: the cursor peeks EOF there, but cannot move past.
+        assert_eq!(lex(r"\x0"), (vec![(Eof, 0, 0)], vec![]));
+        assert_eq!(lex(r"a\x0"), (vec![(Text, 0, 1), (Eof, 1, 1)], vec![]));
+        assert_eq!(lex(r"<?x\x0"), (vec![(Eof, 6, 6)], vec![eof_error(6)]));
+    }
 }
 
 // ============================================================================

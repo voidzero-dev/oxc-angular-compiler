@@ -351,18 +351,13 @@ fn parse_int_prefix(digits: &str, radix: u32) -> Option<u32> {
 }
 
 /// Processes escape sequences in text when in "escaped strings" mode.
-/// This is used when tokenize_expansion_forms is false (Angular's default for inline templates).
-/// Returns (processed_text, errors, encountered_null), with error offsets in bytes into `text`.
-/// When a null character (\0) is encountered, everything after it is discarded (EOF behavior),
-/// unless `keep_nul` is set: then it decodes to `\0` and the text goes on.
+/// Returns (processed_text, errors), with error offsets in bytes into `text`.
+/// An escaped NUL decodes to `\0`: the lexer already ended the token where Angular's cursor peeks one as EOF, so any
+/// NUL left in a token is one Angular's cursor moved past.
 /// Code-point escapes are read as Angular's cursor reads them (see `code_point_escape`): one cut short by the end of
 /// the text is an EOF error there, unless it is NUL.
 /// With `first_raw`, the first character is read as is, as Angular's cursor reads one after a line continuation.
-fn process_escape_sequences(
-    text: &str,
-    keep_nul: bool,
-    first_raw: bool,
-) -> (String, Vec<(String, usize)>, bool) {
+fn process_escape_sequences(text: &str, first_raw: bool) -> (String, Vec<(String, usize)>) {
     let mut result = String::with_capacity(text.len());
     let mut errors = Vec::new();
     let mut i = 0;
@@ -379,10 +374,6 @@ fn process_escape_sequences(
         };
         if let Some(escape) = code_point_escape(&text[i..]) {
             if escape.value == Some(0) {
-                // An escaped NUL: Angular's cursor peeks it as EOF
-                if !keep_nul {
-                    return (result, errors, true);
-                }
                 result.push('\0');
                 i += escape.len;
                 continue;
@@ -401,7 +392,7 @@ fn process_escape_sequences(
                 // reads nothing more.
                 _ => {
                     errors.push((EOF_ERROR.to_string(), text.len()));
-                    return (result, errors, false);
+                    return (result, errors);
                 }
             }
             i += escape.len;
@@ -427,7 +418,7 @@ fn process_escape_sequences(
         }
     }
 
-    (result, errors, false)
+    (result, errors)
 }
 
 /// Merges adjacent text tokens and adjacent attribute value text tokens.
@@ -692,18 +683,9 @@ impl<'a> HtmlLexer<'a> {
         if self.escaped_string {
             // (message, offset): positions are worked out once all are known, in one pass.
             let mut errors_to_add: Vec<(String, u32)> = Vec::new();
-            let mut null_encountered = false;
-            let mut null_token_idx = None;
             let mut cut_short_token = None;
 
-            for (token_idx, token) in tokens.iter_mut().enumerate() {
-                if null_encountered {
-                    break;
-                }
-
-                // Angular's cursor peeks a NUL as EOF but can move past it. Its processing instruction scan reaches
-                // one only inside quotes, which it moves past, so the NUL stays in the content and lexing goes on.
-                let keep_nul = token.token_type == HtmlTokenType::ProcessingInstruction;
+            'tokens: for (token_idx, token) in tokens.iter_mut().enumerate() {
                 // Where each part starts: at the token start, but the content of an interpolation, a processing
                 // instruction or a doctype after its start marker and a line continuation there. Angular's cursor
                 // reads the character after one as is.
@@ -722,8 +704,7 @@ impl<'a> HtmlLexer<'a> {
                 for (part_idx, part) in token.parts.iter_mut().enumerate() {
                     let part_start = if part_idx == content_idx { content_start } else { start };
                     let first_raw = part.starts_with('\\') && self.reads_raw_at(part_start);
-                    let (processed, errs, has_null) =
-                        process_escape_sequences(part, keep_nul, first_raw);
+                    let (processed, errs) = process_escape_sequences(part, first_raw);
                     *part = processed;
                     // An escape cut short by the end of the input throws an EOF error there in Angular, which may be
                     // the one the lexer reports: the token is lost, and the input ends.
@@ -741,13 +722,7 @@ impl<'a> HtmlLexer<'a> {
                     }
                     if cut_short {
                         cut_short_token = Some((token_idx, token.end));
-                        null_encountered = true;
-                        break;
-                    }
-                    if has_null {
-                        null_encountered = true;
-                        null_token_idx = Some(token_idx);
-                        break;
+                        break 'tokens;
                     }
                 }
             }
@@ -756,28 +731,6 @@ impl<'a> HtmlLexer<'a> {
                 tokens.truncate(idx);
                 tokens.push(HtmlToken::empty(HtmlTokenType::Eof, end, end));
             }
-            // If null was encountered, truncate tokens after that point and ensure EOF is present
-            if let Some(idx) = null_token_idx {
-                // Keep tokens up to and including the null token
-                tokens.truncate(idx + 1);
-
-                // If the last token has empty parts after null processing, and it's a TEXT token,
-                // we might need to remove it
-                if let Some(last) = tokens.last() {
-                    if last.token_type == HtmlTokenType::Text
-                        && last.parts.iter().all(|p| p.is_empty())
-                    {
-                        tokens.pop();
-                    }
-                }
-
-                // Add EOF if not already present
-                if tokens.last().is_none_or(|t| t.token_type != HtmlTokenType::Eof) {
-                    let eof_start = tokens.last().map(|t| t.end).unwrap_or(0);
-                    tokens.push(HtmlToken::empty(HtmlTokenType::Eof, eof_start, eof_start));
-                }
-            }
-
             let offsets: Vec<u32> = errors_to_add.iter().map(|&(_, offset)| offset).collect();
             let positions = offsets_to_positions(self.input, &offsets);
             self.errors.extend(errors_to_add.into_iter().zip(positions).map(
@@ -926,10 +879,10 @@ impl<'a> HtmlLexer<'a> {
     /// A code-point escape at byte `pos` (a backslash), read as one character by `code_point_escape_value_at`.
     /// Returns the character and the escape's length in bytes; none for any other escape.
     ///
-    /// NUL reads as `chars::EOF`, as Angular's cursor peeks it, so a scan stops there where Angular's does. An escape
-    /// with no digits, one cut short by the end of the input, or a surrogate reads as U+FFFD, which is no structural
-    /// character: the escape stays inside its token, whose text `process_escape_sequences` decodes, reporting the
-    /// invalid ones.
+    /// NUL reads as `chars::EOF`, as Angular's cursor peeks it, so a scan stops there where Angular's does, even when
+    /// the end of the input cuts it short. An escape with no digits, any other one cut short, or a surrogate reads as
+    /// U+FFFD, which is no structural character: the escape stays inside its token, whose text
+    /// `process_escape_sequences` decodes, reporting the invalid ones.
     fn code_point_escape_at(&self, pos: usize) -> Option<(char, usize)> {
         let (value, len) = self.code_point_escape_value_at(pos)?;
         let ch = value.and_then(char::from_u32);
@@ -938,12 +891,13 @@ impl<'a> HtmlLexer<'a> {
 
     /// A code-point escape at byte `pos` (a backslash), with the length Angular's `EscapedCharacterCursor` gives it
     /// (see `code_point_escape`). Returns the code point (none when the digits are NaN or the escape is cut short by
-    /// the end of the input) and the escape's length in bytes; none for any other escape.
+    /// the end of the input, but NUL, which Angular's cursor peeks there too) and the escape's length in bytes; none
+    /// for any other escape.
     ///
     /// The digits are read like JavaScript's `parseInt`, so `\u{41zz}` is `A`.
     fn code_point_escape_value_at(&self, pos: usize) -> Option<(Option<u32>, usize)> {
         let escape = code_point_escape(self.input.get(pos..)?)?;
-        Some((escape.value.filter(|_| escape.complete), escape.len))
+        Some((escape.value.filter(|&v| escape.complete || v == 0), escape.len))
     }
 
     /// Whether the cursor is at a raw or escaped NUL, which Angular's cursor peeks as EOF but can move past.
@@ -981,6 +935,17 @@ impl<'a> HtmlLexer<'a> {
             digits: at(escape.digits)?,
             end: if escape.complete { at(escape.len) } else { None },
         })
+    }
+
+    /// Whether the cursor is at a code-point escape that the end of the input cuts short, which it cannot move past.
+    fn at_escape_cut_short(&self) -> bool {
+        self.escaped_string
+            && !self.reads_raw_at(self.index as usize)
+            && self
+                .input
+                .get(self.index as usize..)
+                .and_then(code_point_escape)
+                .is_some_and(|escape| !escape.complete)
     }
 
     /// Moves the cursor to byte `target`, counting lines and columns over the raw characters.
@@ -3130,6 +3095,12 @@ impl<'a> HtmlLexer<'a> {
         }
         if self.index >= self.length {
             self.error("Unexpected character \"EOF\"");
+            return;
+        }
+        // At a NUL escape cut short by the end of the input (`\x0`), the cursor cannot move past the end.
+        if self.at_escape_cut_short() {
+            self.move_raw_to(self.length);
+            self.error(EOF_ERROR);
             return;
         }
         let content = self.input[content_start as usize..self.index as usize].to_string();
