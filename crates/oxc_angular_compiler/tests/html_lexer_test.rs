@@ -2428,6 +2428,63 @@ mod escaped_code_points {
         assert_eq!(lex(r"<!--\u{\xzz").1, [eof_error(11)]);
         assert_eq!(lex(r#"<a b="\u{\xzz"#).1, [eof_error(13)]);
     }
+
+    #[test]
+    fn should_split_a_name_at_the_colon_the_cursor_reads() {
+        // The `:` in the digits of `\x4:` is no prefix end, an escaped `:` is. Expected values are from Angular 22.3.0.
+        use HtmlTokenType::*;
+        let name = |token_type, prefix: &str, name: &str, start, end| {
+            (token_type, vec![prefix.to_string(), name.to_string()], start, end)
+        };
+        let open_end = |offset| (TagOpenEnd, vec![], offset, offset + 1);
+        assert_eq!(lex(r"</a\x4:b>"), (vec![name(TagClose, "", "a\u{4}b", 0, 9), eof(9)], vec![]));
+        assert_eq!(
+            lex(r"<a\x4:b>"),
+            (vec![name(TagOpenStart, "", "a\u{4}b", 0, 7), open_end(7), eof(8)], vec![])
+        );
+        assert_eq!(
+            lex(r"<a\u41:b>"),
+            (vec![name(TagOpenStart, "", "aA", 0, 8), open_end(8), eof(9)], vec![])
+        );
+        assert_eq!(
+            lex(r"<a\x3ab>"),
+            (vec![name(TagOpenStart, "a", "b", 0, 7), open_end(7), eof(8)], vec![])
+        );
+        assert_eq!(
+            lex(r"<a b\x3ac>"),
+            (
+                vec![
+                    name(TagOpenStart, "", "a", 0, 2),
+                    name(AttrName, "b", "c", 3, 9),
+                    open_end(9),
+                    eof(10)
+                ],
+                vec![]
+            )
+        );
+    }
+
+    #[test]
+    fn should_read_the_digits_of_an_escape_past_a_trimmed_case_value() {
+        // Angular reads the case value through its cursor, then trims it. Expected values are from Angular 22.3.0.
+        let case_value = |input: &str| {
+            let result = HtmlLexer::new(input)
+                .with_escaped_string(true)
+                .with_expansion_forms(true)
+                .tokenize();
+            let token = result
+                .tokens
+                .into_iter()
+                .find(|t| t.token_type == HtmlTokenType::ExpansionCaseValue)
+                .map(|t| (t.parts, t.start, t.end));
+            (token, result.errors.len())
+        };
+        let value = |text: &str, start, end| (Some((vec![text.to_string()], start, end)), 0);
+        assert_eq!(case_value(r"{a, select, b\x4 {c}}"), value("b\u{4}", 12, 17));
+        assert_eq!(case_value(r"{a, select, =\x4 {c}}"), value("=\u{4}", 12, 17));
+        assert_eq!(case_value(r"{a, select, \x4 {c}}"), value("\u{4}", 12, 16));
+        assert_eq!(case_value(r"{a, select, b\x20 {c}}"), value("b", 12, 18));
+    }
 }
 
 /// An escaped NUL where a character is required, which Angular reports as EOF. Expected values are from

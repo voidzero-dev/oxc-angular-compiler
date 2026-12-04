@@ -321,20 +321,6 @@ fn offsets_to_positions(input: &str, offsets: &[u32]) -> Vec<(u32, u32)> {
     positions
 }
 
-/// Splits an attribute name into its namespace prefix and local name, like
-/// Angular's `_consumePrefixAndName`: the prefix is the run of ASCII letters and
-/// digits at the start, and only counts when a `:` follows it. So `xlink:href`
-/// has the prefix `xlink`, while `(window:click)`, `on-window:click` and
-/// `[attr.x:y]` have none.
-/// Reference: lexer.ts (`_consumePrefixAndName`, `isPrefixEnd`)
-fn split_attr_ns_prefix(name: &str) -> (&str, &str) {
-    let end = name.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(name.len());
-    match name[end..].strip_prefix(':') {
-        Some(local_name) if end > 0 => (&name[..end], local_name),
-        _ => ("", name),
-    }
-}
-
 /// The value JavaScript's `parseInt(digits, radix)` gives, for the values a character can have: leading whitespace
 /// is skipped, a `0x` prefix is allowed in base 16, and the longest run of digits counts. None when it is NaN.
 /// A sign is skipped too, so a negative value reads as its absolute value: right for `-0`, which the cursor reads as
@@ -355,18 +341,24 @@ fn parse_int_prefix(digits: &str, radix: u32) -> Option<u32> {
 /// Returns (processed_text, errors), with error offsets in bytes into `text`.
 /// An escaped NUL decodes to `\0`: the lexer already ended the token where Angular's cursor peeks one as EOF, so any
 /// NUL left in a token is one Angular's cursor moved past.
-/// Code-point escapes are read as Angular's cursor reads them (see `code_point_escape`): one cut short by the end of
-/// the text is an EOF error there, unless it is NUL.
+/// Only the first `len` bytes of `text` are decoded, but an escape starting there reads its digits from the rest of
+/// `text`, as Angular's cursor reads them from the input: `text` runs to the end of the input when the token text is
+/// a slice of it. Code-point escapes are read as Angular's cursor reads them (see `code_point_escape`): one cut short
+/// by the end of `text` is an EOF error there, unless it is NUL.
 /// With `first_raw`, the first character is read as is, as Angular's cursor reads one after a line continuation.
-fn process_escape_sequences(text: &str, first_raw: bool) -> (String, Vec<(String, usize)>) {
-    let mut result = String::with_capacity(text.len());
+fn process_escape_sequences(
+    text: &str,
+    len: usize,
+    first_raw: bool,
+) -> (String, Vec<(String, usize)>) {
+    let mut result = String::with_capacity(len);
     let mut errors = Vec::new();
     let mut i = 0;
-    if first_raw && let Some(ch) = text.chars().next() {
+    if first_raw && let Some(ch) = text[..len].chars().next() {
         result.push(ch);
         i = ch.len_utf8();
     }
-    while let Some(ch) = text[i..].chars().next() {
+    while let Some(ch) = text.get(i..len).and_then(|rest| rest.chars().next()) {
         let next = text[i..].strip_prefix('\\').and_then(|rest| rest.chars().next());
         let Some(next) = next else {
             result.push(ch);
@@ -415,7 +407,7 @@ fn process_escape_sequences(text: &str, first_raw: bool) -> (String, Vec<(String
             '\n' | '\r' => {
                 // A line continuation: as Angular's cursor, skip the backslash and one CR or LF (so a CRLF
                 // leaves its LF), and read the character after it as is.
-                if let Some(ch) = text[i..].chars().next() {
+                if let Some(ch) = text.get(i..len).and_then(|rest| rest.chars().next()) {
                     result.push(ch);
                     i += ch.len_utf8();
                 }
@@ -734,7 +726,7 @@ impl<'a> HtmlLexer<'a> {
                 let content_start = marker_end + if after_continuation { 2 } else { 0 };
                 // The prefix of a tag or attribute name starts where the cursor starts the name: at the start of an
                 // attribute name, after the `<` of an open tag, after the `</` of a closing tag and the whitespace
-                // after it. The name starts there too, or after the prefix and its `:`.
+                // after it. The name starts there too, or where the cursor moves to past the prefix and its `:`.
                 let name_start = match token.token_type {
                     HtmlTokenType::AttrName => Some(start),
                     HtmlTokenType::TagOpenStart | HtmlTokenType::IncompleteTagOpen
@@ -749,21 +741,32 @@ impl<'a> HtmlLexer<'a> {
                 // Process escape sequences in token parts
                 for (part_idx, part) in token.parts.iter_mut().enumerate() {
                     let part_start = match name_start {
-                        Some(at) if part_idx == 1 && prefix_len > 0 => at + prefix_len + 1,
+                        Some(at)
+                            if part_idx == 1
+                                && prefix_len > 0
+                                && at + prefix_len < self.length as usize =>
+                        {
+                            self.next_cursor_pos(at + prefix_len)
+                        }
                         Some(at) => at,
                         None if part_idx == content_idx => content_start,
                         None => start,
                     };
-                    // (The closing tag of raw text has the name of its open tag, which may not be there.)
-                    let first_raw = part.starts_with('\\')
-                        && self.reads_raw_at(part_start)
-                        && self
-                            .input
-                            .get(part_start..)
-                            .is_some_and(|rest| rest.starts_with(part.as_str()));
-                    let (processed, errs) = process_escape_sequences(part, first_raw);
+                    // The input from the part on, when the part is a slice of it. (The closing tag of raw text has the
+                    // name of its open tag, which may not be there.)
+                    let rest = self
+                        .input
+                        .get(part_start..self.length as usize)
+                        .filter(|rest| rest.starts_with(part.as_str()));
+                    let first_raw =
+                        part.starts_with('\\') && self.reads_raw_at(part_start) && rest.is_some();
+                    let (processed, errs) =
+                        process_escape_sequences(rest.unwrap_or(part), part.len(), first_raw);
                     *part = if processes_crs[token_idx] && part_idx == content_idx {
                         normalize_line_endings(&processed)
+                    } else if token.token_type == HtmlTokenType::ExpansionCaseValue {
+                        // Angular trims the characters its cursor read.
+                        processed.trim().to_string()
                     } else {
                         processed
                     };
@@ -2460,6 +2463,42 @@ impl<'a> HtmlLexer<'a> {
         ));
     }
 
+    /// Splits the name from byte `start` to `end` into its prefix and name, at the first `:` the cursor reads
+    /// after characters that all pass `in_prefix`, as Angular's `_consumePrefixAndName` reads it: an escaped `:`
+    /// counts, a `:` inside an escape (the digits of `\x4:`) does not. Both are slices of the input, the name
+    /// starting where the cursor moves to past the `:`.
+    fn split_prefix(
+        &self,
+        start: u32,
+        end: u32,
+        in_prefix: fn(char) -> bool,
+    ) -> (&'a str, &'a str) {
+        let (start, end) = (start as usize, end as usize);
+        let mut pos = start;
+        while pos < end {
+            let ch = self.cursor_char_at(pos);
+            if ch == ':' && pos > start {
+                return (
+                    &self.input[start..pos],
+                    &self.input[self.next_cursor_pos(pos).min(end)..end],
+                );
+            }
+            if !in_prefix(ch) {
+                break;
+            }
+            pos = self.next_cursor_pos(pos);
+        }
+        ("", &self.input[start..end])
+    }
+
+    /// Splits an attribute name into its namespace prefix and local name, like Angular's `_consumePrefixAndName`:
+    /// the prefix is the run of ASCII letters and digits at the start, and only counts when a `:` follows it. So
+    /// `xlink:href` has the prefix `xlink`, while `(window:click)`, `on-window:click` and `[attr.x:y]` have none.
+    /// Reference: lexer.ts (`_consumePrefixAndName`, `isPrefixEnd`)
+    fn split_attr_ns_prefix(&self, start: u32, end: u32) -> (&'a str, &'a str) {
+        self.split_prefix(start, end, |ch| ch.is_ascii_alphanumeric())
+    }
+
     /// Scans a tag name (with optional namespace prefix).
     fn scan_tag_name(&mut self) -> (String, String) {
         self.skip_whitespace();
@@ -2474,16 +2513,9 @@ impl<'a> HtmlLexer<'a> {
             self.advance();
         }
 
-        let full_name = &self.input[name_start as usize..self.index as usize];
-
-        // Split on colon for namespace prefix
-        if let Some(colon_pos) = full_name.find(':') {
-            let prefix = &full_name[..colon_pos];
-            let name = &full_name[colon_pos + 1..];
-            (prefix.to_string(), name.to_string())
-        } else {
-            (String::new(), full_name.to_string())
-        }
+        // Split on the first colon for namespace prefix
+        let (prefix, name) = self.split_prefix(name_start, self.index, |_| true);
+        (prefix.to_string(), name.to_string())
     }
 
     /// Scans a selectorless directive: @DirectiveName or @DirectiveName(attrs)
@@ -2592,7 +2624,7 @@ impl<'a> HtmlLexer<'a> {
                 break;
             }
 
-            let (prefix, name) = split_attr_ns_prefix(attr_name);
+            let (prefix, name) = self.split_attr_ns_prefix(attr_start, self.index);
 
             self.tokens.push(HtmlToken::with_prefix_name(
                 HtmlTokenType::AttrName,
@@ -2738,7 +2770,7 @@ impl<'a> HtmlLexer<'a> {
                 }
             }
 
-            let (prefix, name) = split_attr_ns_prefix(attr_full_name);
+            let (prefix, name) = self.split_attr_ns_prefix(attr_start, self.index);
 
             self.tokens.push(HtmlToken::with_prefix_name(
                 HtmlTokenType::AttrName,
@@ -3106,7 +3138,7 @@ impl<'a> HtmlLexer<'a> {
             if self.escaped_string {
                 let text = &self.input[kept_end as usize..self.index as usize];
                 let first_raw = self.reads_raw_at(kept_end as usize);
-                for (msg, offset) in process_escape_sequences(text, first_raw).1 {
+                for (msg, offset) in process_escape_sequences(text, text.len(), first_raw).1 {
                     if let (false, Ok(offset)) = (msg == EOF_ERROR, u32::try_from(offset)) {
                         let offset = kept_end + offset;
                         let position = offsets_to_positions(self.input, &[offset])[0];
