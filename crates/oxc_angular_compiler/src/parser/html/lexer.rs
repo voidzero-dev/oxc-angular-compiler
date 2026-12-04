@@ -287,13 +287,27 @@ fn parse_int_prefix(digits: &str, radix: u32) -> Option<u32> {
 /// Processes escape sequences in text when in "escaped strings" mode.
 /// This is used when tokenize_expansion_forms is false (Angular's default for inline templates).
 /// Returns (processed_text, errors, encountered_null).
-/// When a null character (\0) is encountered, everything after it is discarded (EOF behavior).
-fn process_escape_sequences(text: &str) -> (String, Vec<(String, usize)>, bool) {
+/// When a null character (\0) is encountered, everything after it is discarded (EOF behavior),
+/// unless `keep_nul` is set: then it decodes to `\0` and the text goes on.
+fn process_escape_sequences(text: &str, keep_nul: bool) -> (String, Vec<(String, usize)>, bool) {
     let mut result = String::with_capacity(text.len());
     let mut errors = Vec::new();
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
     let mut encountered_null = false;
+
+    // An escaped NUL that ends at `next`: kept as `\0` with `keep_nul`, else the end of the text.
+    macro_rules! nul {
+        ($next:expr) => {{
+            if keep_nul {
+                result.push('\0');
+                i = $next;
+                continue;
+            }
+            encountered_null = true;
+            break;
+        }};
+    }
 
     while i < chars.len() {
         if chars[i] == '\\' && i + 1 < chars.len() {
@@ -346,19 +360,16 @@ fn process_escape_sequences(text: &str) -> (String, Vec<(String, usize)>, bool) 
                                 result.push(code as char);
                             } else {
                                 // Result is null - treat as EOF
-                                encountered_null = true;
-                                break;
+                                nul!(j);
                             }
                         }
                         i = j;
                     } else if i + 2 < chars.len() && chars[i + 2].is_ascii_digit() {
                         // \0 followed by 8 or 9 - \0 is null (EOF), stop processing
-                        encountered_null = true;
-                        break;
+                        nul!(i + 2);
                     } else {
                         // Just \0 - null character, treat as EOF
-                        encountered_null = true;
-                        break;
+                        nul!(i + 2);
                     }
                 }
                 '1'..='7' => {
@@ -374,8 +385,7 @@ fn process_escape_sequences(text: &str) -> (String, Vec<(String, usize)>, bool) 
                             result.push(code as char);
                         } else {
                             // Null character - treat as EOF
-                            encountered_null = true;
-                            break;
+                            nul!(j);
                         }
                     }
                     i = j;
@@ -397,8 +407,7 @@ fn process_escape_sequences(text: &str) -> (String, Vec<(String, usize)>, bool) 
                                 result.push(code as char);
                             } else {
                                 // Null character - treat as EOF
-                                encountered_null = true;
-                                break;
+                                nul!(i + 4);
                             }
                         }
                         i += 4;
@@ -430,8 +439,7 @@ fn process_escape_sequences(text: &str) -> (String, Vec<(String, usize)>, bool) 
                             if let Ok(code) = u32::from_str_radix(&hex, 16) {
                                 if code == 0 {
                                     // Null character - treat as EOF
-                                    encountered_null = true;
-                                    break;
+                                    nul!(j + 1);
                                 }
                                 if let Some(ch) = char::from_u32(code) {
                                     result.push(ch);
@@ -459,8 +467,7 @@ fn process_escape_sequences(text: &str) -> (String, Vec<(String, usize)>, bool) 
                             if let Ok(code) = u32::from_str_radix(&hex, 16) {
                                 if code == 0 {
                                     // Null character - treat as EOF
-                                    encountered_null = true;
-                                    break;
+                                    nul!(i + 6);
                                 }
                                 if let Some(ch) = char::from_u32(code) {
                                     result.push(ch);
@@ -776,9 +783,12 @@ impl<'a> HtmlLexer<'a> {
                     break;
                 }
 
+                // Angular's cursor peeks a NUL as EOF but can move past it. Its processing instruction scan reaches
+                // one only inside quotes, which it moves past, so the NUL stays in the content and lexing goes on.
+                let keep_nul = token.token_type == HtmlTokenType::ProcessingInstruction;
                 // Process escape sequences in token parts
                 for part in &mut token.parts {
-                    let (processed, errs, has_null) = process_escape_sequences(part);
+                    let (processed, errs, has_null) = process_escape_sequences(part, keep_nul);
                     *part = processed;
                     for (msg, offset) in errs {
                         // The error offset is relative to the token start

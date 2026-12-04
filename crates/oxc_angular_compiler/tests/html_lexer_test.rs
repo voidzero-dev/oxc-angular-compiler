@@ -1941,6 +1941,43 @@ mod processing_instructions {
         );
         assert_eq!(lex("<?>\\\n", true), (vec![(pi(""), 0, 5), (eof(), 5, 5)], vec![]));
     }
+
+    #[test]
+    fn should_keep_an_escaped_nul_inside_quotes_like_angular() {
+        // Angular moves past a NUL inside quotes: it stays in the content and lexing goes on.
+        for (nul, len) in [(r"\0", 2), (r"\000", 4), (r"\x00", 4), (r"\u0000", 6), (r"\u{0}", 5)] {
+            let input = format!("<?\"{nul}\"?>z");
+            let end = len + 6;
+            let tokens =
+                vec![(pi("\"\0\""), 0, end), (text("z"), end, end + 1), (eof(), end + 1, end + 1)];
+            assert_eq!(lex(&input, true), (tokens, vec![]), "{input}");
+        }
+        assert_eq!(
+            lex(r#"<?x "a\0b"?>z"#, true),
+            (vec![(pi("x \"a\0b\""), 0, 12), (text("z"), 12, 13), (eof(), 13, 13)], vec![])
+        );
+        assert_eq!(lex(r#"<?"a\08"?>z"#, true).0[0], (pi("\"a\u{0}8\""), 0, 10));
+        let tag = |kind, name: &str| (kind, vec![String::new(), name.to_string()]);
+        assert_eq!(
+            lex(r#"<?"a\0b"?>c<i></i>"#, true),
+            (
+                vec![
+                    (pi("\"a\0b\""), 0, 10),
+                    (text("c"), 10, 11),
+                    (tag(HtmlTokenType::TagOpenStart, "i"), 11, 13),
+                    ((HtmlTokenType::TagOpenEnd, vec![]), 13, 14),
+                    (tag(HtmlTokenType::TagClose, "i"), 14, 18),
+                    (eof(), 18, 18),
+                ],
+                vec![]
+            )
+        );
+        // After the quotes, a NUL ends the instruction again.
+        assert_eq!(
+            lex(r#"<?"a\0b"\0?>z"#, true),
+            (vec![(pi("\"a\0b\""), 0, 10), (text("?>z"), 10, 13), (eof(), 13, 13)], vec![])
+        );
+    }
 }
 
 mod escaped_line_continuations {
