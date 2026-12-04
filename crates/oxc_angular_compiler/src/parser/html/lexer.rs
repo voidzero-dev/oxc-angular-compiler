@@ -53,6 +53,10 @@ enum EscapeError {
 /// The error Angular reports when its cursor moves past the end of the input.
 const EOF_ERROR: &str = "Unexpected character \"EOF\"";
 
+/// What Angular's `_createError` adds to an error between the cases of an expansion form.
+const ICU_HINT: &str =
+    " (Do you have an unescaped \"{\" in your template? Use \"{{ '{' }}\") to escape it.)";
+
 /// A code-point escape as Angular's `EscapedCharacterCursor` reads it (see `code_point_escape`).
 #[derive(Debug, Clone, Copy)]
 struct CodePointEscape {
@@ -782,7 +786,10 @@ impl<'a> HtmlLexer<'a> {
                         } else {
                             u32::try_from(part_start + offset).unwrap_or(token.end)
                         };
-                        if !self.errors.iter().any(|e| e.offset == offset && e.msg == msg) {
+                        if !self.errors.iter().any(|e| {
+                            e.offset == offset
+                                && e.msg.strip_suffix(ICU_HINT).unwrap_or(&e.msg) == msg
+                        }) {
                             errors_to_add.push((msg, offset));
                         }
                     }
@@ -1058,14 +1065,23 @@ impl<'a> HtmlLexer<'a> {
 
     /// Angular's cursor decodes an escape as soon as it moves onto it, so a bad escape right after the last character
     /// of a token throws before the token is emitted. Returns whether the cursor is at one, after recovering like
-    /// Angular's `tokenize`: it reports the error and, for invalid digits, reads the escape as a `\` of text (the
-    /// cursor still peeks the backslash, then moves on from the escape's end); otherwise, the input ends.
+    /// Angular's `tokenize`: it reports the error and, for invalid digits, reads the escape as a `\` (the cursor still
+    /// peeks the backslash, then moves on from the escape's end): as text, or between the cases of an expansion form
+    /// as the start of a case value, which the cursor then reads from the backslash. Otherwise, the input ends.
     fn recover_at_bad_escape(&mut self) -> bool {
         let Some(error) = self.cursor_escape_error() else { return false };
         let start = self.index;
         if let EscapeError::InvalidHex { digits, end } = error {
+            let (line, column) = (self.line, self.column);
             self.move_raw_to(digits);
             self.error("Invalid hexadecimal escape sequence");
+            if end.is_some() && self.tokenize_icu && self.is_in_expansion_form() {
+                // The escape pass decodes the case value, reading the escape as a `\` again.
+                self.index = start;
+                self.line = line;
+                self.column = column;
+                return true;
+            }
             if let Some(end) = end {
                 self.move_raw_to(end);
                 // An escaped backslash, which the escape pass after tokenizing reads as `\`.
@@ -1209,9 +1225,7 @@ impl<'a> HtmlLexer<'a> {
     /// form (between its cases) tells how to escape a `{`.
     fn push_error(&mut self, mut msg: String, position: (u32, u32), offset: u32, end: u32) {
         if self.is_in_expansion_form() {
-            msg.push_str(
-                " (Do you have an unescaped \"{\" in your template? Use \"{{ '{' }}\") to escape it.)",
-            );
+            msg.push_str(ICU_HINT);
         }
         self.errors.push(HtmlTokenError { msg, position, offset, end });
     }
@@ -3501,6 +3515,10 @@ impl<'a> HtmlLexer<'a> {
     fn scan_expansion_case_end(&mut self) {
         let start = self.index;
         self.advance(); // consume '}'
+        // Angular's cursor throws when it moves past the `}` onto a bad escape: the case is not ended.
+        if self.recover_at_bad_escape() {
+            return;
+        }
         self.tokens.push(HtmlToken::empty(HtmlTokenType::ExpansionCaseExpEnd, start, self.index));
         self.skip_whitespace();
 
@@ -3511,6 +3529,10 @@ impl<'a> HtmlLexer<'a> {
     fn scan_expansion_form_end(&mut self) {
         let start = self.index;
         self.advance(); // consume '}'
+        // Angular's cursor throws when it moves past the `}` onto a bad escape: the form is not ended.
+        if self.recover_at_bad_escape() {
+            return;
+        }
         self.tokens.push(HtmlToken::empty(HtmlTokenType::ExpansionFormEnd, start, self.index));
 
         self.expansion_case_stack.pop();

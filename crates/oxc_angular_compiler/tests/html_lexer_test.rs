@@ -2485,6 +2485,69 @@ mod escaped_code_points {
         assert_eq!(case_value(r"{a, select, \x4 {c}}"), value("\u{4}", 12, 16));
         assert_eq!(case_value(r"{a, select, b\x20 {c}}"), value("b", 12, 18));
     }
+
+    #[test]
+    fn should_not_end_an_expansion_case_or_form_at_a_bad_escape_after_it() {
+        // Angular's cursor throws when it moves past the `}` onto a bad escape, so the case or form is not ended.
+        // Between the cases, the escape then starts a case value. Expected values are from Angular 22.3.0.
+        use HtmlTokenType::*;
+        let lex = |input: &str| {
+            let result = HtmlLexer::new(input)
+                .with_escaped_string(true)
+                .with_expansion_forms(true)
+                .tokenize();
+            let tokens: Vec<_> = result
+                .tokens
+                .into_iter()
+                .map(|t| (t.token_type, t.parts, t.start, t.end))
+                .collect();
+            (tokens, result.errors.into_iter().map(|e| (e.msg, e.offset)).collect::<Vec<_>>())
+        };
+        let token = |token_type, start, end| (token_type, vec![], start, end);
+        let part =
+            |token_type, part: &str, start, end| (token_type, vec![part.to_string()], start, end);
+        let hint =
+            " (Do you have an unescaped \"{\" in your template? Use \"{{ '{' }}\") to escape it.)";
+        let invalid =
+            |hint: &str, offset| (format!("Invalid hexadecimal escape sequence{hint}"), offset);
+        let eof_error = |offset| (format!("Unexpected character \"EOF\"{hint}"), offset);
+        let start = |case_start: (u32, u32)| {
+            vec![
+                token(ExpansionFormStart, 0, 1),
+                part(RawText, "a", 1, 2),
+                part(RawText, "select", 4, 10),
+                part(ExpansionCaseValue, "b", 12, 14),
+                token(ExpansionCaseExpStart, case_start.0, case_start.1),
+            ]
+        };
+        let mut tokens = start((14, 15));
+        tokens.extend([part(Text, "c", 15, 16), token(ExpansionCaseExpEnd, 16, 17), eof(22)]);
+        assert_eq!(
+            lex(r"{a, select, b {c}}\xzz"),
+            (tokens, vec![invalid(hint, 20), eof_error(22)])
+        );
+        let mut tokens = start((14, 17));
+        tokens.extend([token(ExpansionCaseExpEnd, 17, 18), eof(23)]);
+        assert_eq!(
+            lex("{a, select, b {\\\n}}\\xzz"),
+            (tokens, vec![invalid(hint, 21), eof_error(23)])
+        );
+        let mut tokens = start((14, 15));
+        tokens.extend([part(Text, "c\\", 15, 21), token(ExpansionCaseExpEnd, 21, 22), eof(22)]);
+        assert_eq!(lex(r"{a, select, b {c}\xzz}"), (tokens, vec![invalid("", 19)]));
+        let mut tokens = start((14, 15));
+        tokens.extend([
+            part(Text, "c", 15, 16),
+            token(ExpansionCaseExpEnd, 16, 17),
+            part(ExpansionCaseValue, "\\", 18, 23),
+            token(ExpansionCaseExpStart, 23, 24),
+            part(Text, "d", 24, 25),
+            token(ExpansionCaseExpEnd, 25, 26),
+            token(ExpansionFormEnd, 26, 27),
+            eof(27),
+        ]);
+        assert_eq!(lex(r"{a, select, b {c}}\xzz {d}}"), (tokens, vec![invalid(hint, 20)]));
+    }
 }
 
 /// An escaped NUL where a character is required, which Angular reports as EOF. Expected values are from
