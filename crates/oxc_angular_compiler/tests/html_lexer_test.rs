@@ -531,6 +531,56 @@ mod attributes {
         let result = tokenize(r#"<t a="b>"#);
         assert!(!result.errors.is_empty(), "Should report error for missing closing quote");
     }
+
+    #[test]
+    fn should_drop_the_text_an_unterminated_value_ends_in() {
+        // Angular's cursor throws at the end of the input before it ends the text token it is in. Expected values
+        // are from Angular 22.3.0.
+        use HtmlTokenType::*;
+        let lex = |input: &str, escaped: bool| {
+            let result = HtmlLexer::new(input).with_escaped_string(escaped).tokenize();
+            let tokens: Vec<_> = result
+                .tokens
+                .into_iter()
+                .map(|t| (t.token_type, t.parts, t.start, t.end))
+                .collect();
+            (tokens, result.errors.into_iter().map(|e| (e.msg, e.offset)).collect::<Vec<_>>())
+        };
+        let parts = |parts: &[&str]| parts.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        let start = || {
+            vec![
+                (TagOpenStart, parts(&["", "a"]), 0, 2),
+                (AttrName, parts(&["", "b"]), 3, 4),
+                (AttrQuote, parts(&["\""]), 5, 6),
+            ]
+        };
+        let eof_error = |offset| vec![("Unexpected character \"EOF\"".to_string(), offset)];
+        let mut tokens = start();
+        tokens.push((Eof, vec![], 9, 9));
+        assert_eq!(lex(r#"<a b="abc"#, false), (tokens, eof_error(9)));
+        let mut tokens = start();
+        tokens.push((AttrValueText, parts(&[""]), 6, 6));
+        tokens.push((AttrValueInterpolation, parts(&["{{", "x", "}}"]), 6, 11));
+        tokens.push((Eof, vec![], 14, 14));
+        assert_eq!(lex(r#"<a b="{{x}}abc"#, false), (tokens.clone(), eof_error(14)));
+        tokens.pop();
+        tokens.push((Eof, vec![], 11, 11));
+        assert_eq!(lex(r#"<a b="{{x}}"#, false), (tokens, eof_error(11)));
+        assert_eq!(
+            lex(r#"<a b="x&amp;"#, false).0[3..],
+            [
+                (AttrValueText, parts(&["x"]), 6, 7),
+                (EncodedEntity, parts(&["&", "&amp;"]), 7, 12),
+                (Eof, vec![], 12, 12),
+            ]
+        );
+        // An escaped NUL ends an interpolation, not the value.
+        let mut tokens = start();
+        tokens.push((AttrValueText, parts(&[""]), 6, 6));
+        tokens.push((AttrValueInterpolation, parts(&["{{", ""]), 6, 8));
+        tokens.push((Eof, vec![], 15, 15));
+        assert_eq!(lex(r#"<a b="{{\x00abc"#, true), (tokens, eof_error(15)));
+    }
 }
 
 // ============================================================================

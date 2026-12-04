@@ -3050,6 +3050,19 @@ impl<'a> HtmlLexer<'a> {
             }
         }
 
+        if self.index >= self.length {
+            // No closing quote: Angular's cursor throws at the end of the input before it ends the text token it is
+            // in, so that token is lost, with the empty one emitted after an interpolation or entity.
+            if self.tokens.last().is_some_and(|t| {
+                t.token_type == HtmlTokenType::AttrValueText
+                    && t.start == text_start
+                    && t.end == text_start
+            }) {
+                self.tokens.pop();
+            }
+            return;
+        }
+
         // Emit remaining text (only if there's actual content since we already emit empty tokens after interp/entity)
         if self.index > text_start {
             let text = &self.input[text_start as usize..self.index as usize];
