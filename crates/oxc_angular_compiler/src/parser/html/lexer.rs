@@ -868,9 +868,9 @@ impl<'a> HtmlLexer<'a> {
             && matches!(self.input.as_bytes()[pos + 1], b'\n' | b'\r')
     }
 
-    /// Normalizes the line endings of token text. In an escaped string, the escape pass does it once the escapes are
-    /// decoded, as Angular's `_processCarriageReturns` runs on the characters its cursor reads.
-    fn normalize_line_endings(&self, text: &str) -> String {
+    /// Normalizes the line endings of token text, but only outside an escaped string: there, the escape pass does it
+    /// once the escapes are decoded, as Angular's `_processCarriageReturns` runs on the characters its cursor reads.
+    fn normalize_plain_line_endings(&self, text: &str) -> String {
         if self.escaped_string { text.to_string() } else { normalize_line_endings(text) }
     }
 
@@ -1791,7 +1791,7 @@ impl<'a> HtmlLexer<'a> {
             if self.is_tag_start() {
                 // End interpolation token without the closing marker
                 let expr = &self.input[expr_start as usize..self.index as usize];
-                let normalized_expr = self.normalize_line_endings(expr);
+                let normalized_expr = self.normalize_plain_line_endings(expr);
                 let parts = vec![self.interpolation_start.to_string(), normalized_expr];
                 self.tokens.push(HtmlToken::new(
                     HtmlTokenType::Interpolation,
@@ -1862,7 +1862,7 @@ impl<'a> HtmlLexer<'a> {
 
         // Create interpolation token with parts: [startMarker, expression, endMarker]
         // Normalize line endings in the expression (CRLF -> LF, CR -> LF)
-        let normalized_expr = self.normalize_line_endings(expr);
+        let normalized_expr = self.normalize_plain_line_endings(expr);
         let parts = if has_end {
             vec![
                 self.interpolation_start.to_string(),
@@ -2099,7 +2099,7 @@ impl<'a> HtmlLexer<'a> {
                         // For escapable raw text, Angular ALWAYS emits a text token, even if empty.
                         // This ensures entities are surrounded by text tokens.
                         let text = &self.input[text_start as usize..saved_index as usize];
-                        let normalized = self.normalize_line_endings(text);
+                        let normalized = self.normalize_plain_line_endings(text);
                         self.tokens.push(HtmlToken::with_part(
                             token_type,
                             &normalized,
@@ -2110,7 +2110,7 @@ impl<'a> HtmlLexer<'a> {
                         // For raw text, only emit if there is actual content
                         if content_start < saved_index {
                             let content = &self.input[content_start as usize..saved_index as usize];
-                            let normalized = self.normalize_line_endings(content);
+                            let normalized = self.normalize_plain_line_endings(content);
                             self.tokens.push(HtmlToken::with_part(
                                 token_type,
                                 &normalized,
@@ -2147,7 +2147,7 @@ impl<'a> HtmlLexer<'a> {
                 if consume_entities {
                     if text_start < self.index {
                         let text = &self.input[text_start as usize..self.index as usize];
-                        let normalized = self.normalize_line_endings(text);
+                        let normalized = self.normalize_plain_line_endings(text);
                         self.tokens.push(HtmlToken::with_part(
                             token_type,
                             &normalized,
@@ -2157,7 +2157,7 @@ impl<'a> HtmlLexer<'a> {
                     }
                 } else if content_start < self.index {
                     let content = &self.input[content_start as usize..self.index as usize];
-                    let normalized = self.normalize_line_endings(content);
+                    let normalized = self.normalize_plain_line_endings(content);
                     self.tokens.push(HtmlToken::with_part(
                         token_type,
                         &normalized,
@@ -2175,7 +2175,7 @@ impl<'a> HtmlLexer<'a> {
                 // We emit the text token first, then try to scan the entity.
                 // If entity scanning fails, we pop the text token and treat & as regular text.
                 let text = &self.input[text_start as usize..self.index as usize];
-                let normalized = self.normalize_line_endings(text);
+                let normalized = self.normalize_plain_line_endings(text);
                 self.tokens.push(HtmlToken::with_part(
                     token_type,
                     &normalized,
@@ -2327,7 +2327,7 @@ impl<'a> HtmlLexer<'a> {
                 if close_name.eq_ignore_ascii_case(&expected_close) && self.peek() == '>' {
                     // Found the closing tag - emit content
                     let content = &self.input[content_start as usize..saved_index as usize];
-                    let normalized = self.normalize_line_endings(content);
+                    let normalized = self.normalize_plain_line_endings(content);
                     self.tokens.push(HtmlToken::with_part(
                         token_type,
                         &normalized,
@@ -2352,7 +2352,7 @@ impl<'a> HtmlLexer<'a> {
             if self.index >= self.length {
                 // EOF reached - emit whatever content we have
                 let content = &self.input[content_start as usize..self.index as usize];
-                let normalized = self.normalize_line_endings(content);
+                let normalized = self.normalize_plain_line_endings(content);
                 self.tokens.push(HtmlToken::with_part(
                     token_type,
                     &normalized,
@@ -2973,7 +2973,7 @@ impl<'a> HtmlLexer<'a> {
         // At a bad escape, Angular has ended the text token before the entity, an empty one too.
         if entity_start > text_start || bad_escape {
             let text = &self.input[text_start as usize..entity_start as usize];
-            let normalized = self.normalize_line_endings(text);
+            let normalized = self.normalize_plain_line_endings(text);
             self.tokens.push(HtmlToken::with_part(
                 HtmlTokenType::AttrValueText,
                 &normalized,
@@ -3026,7 +3026,7 @@ impl<'a> HtmlLexer<'a> {
             if self.starts_with(self.interpolation_start) {
                 // Emit any accumulated text first (or empty text token if at start of interpolation)
                 let text = &self.input[text_start as usize..self.index as usize];
-                let normalized = self.normalize_line_endings(text);
+                let normalized = self.normalize_plain_line_endings(text);
                 self.tokens.push(HtmlToken::with_part(
                     HtmlTokenType::AttrValueText,
                     &normalized,
@@ -3118,7 +3118,7 @@ impl<'a> HtmlLexer<'a> {
                 if self.scan_entity() {
                     // Entity was matched - emit any text before it (may be empty)
                     let text = &self.input[text_start as usize..entity_start as usize];
-                    let normalized = self.normalize_line_endings(text);
+                    let normalized = self.normalize_plain_line_endings(text);
                     // Insert before the entity token we just added
                     // Safety: scan_entity() pushes a token when returning true
                     if let Some(entity_token) = self.tokens.pop() {
@@ -3168,7 +3168,7 @@ impl<'a> HtmlLexer<'a> {
             }
             if kept_end > text_start {
                 let text = &self.input[text_start as usize..kept_end as usize];
-                let normalized = self.normalize_line_endings(text);
+                let normalized = self.normalize_plain_line_endings(text);
                 self.tokens.push(HtmlToken::with_part(
                     HtmlTokenType::AttrValueText,
                     &normalized,
@@ -3188,7 +3188,7 @@ impl<'a> HtmlLexer<'a> {
         // Emit remaining text (only if there's actual content since we already emit empty tokens after interp/entity)
         if self.index > text_start {
             let text = &self.input[text_start as usize..self.index as usize];
-            let normalized = self.normalize_line_endings(text);
+            let normalized = self.normalize_plain_line_endings(text);
             self.tokens.push(HtmlToken::with_part(
                 HtmlTokenType::AttrValueText,
                 &normalized,
@@ -3217,7 +3217,7 @@ impl<'a> HtmlLexer<'a> {
             self.advance();
         }
         let content = &self.input[content_start as usize..self.index as usize];
-        let normalized_content = self.normalize_line_endings(content);
+        let normalized_content = self.normalize_plain_line_endings(content);
 
         // Emit content as RAW_TEXT
         self.tokens.push(HtmlToken::with_part(
@@ -3347,7 +3347,7 @@ impl<'a> HtmlLexer<'a> {
             self.advance();
         }
         let content = &self.input[content_start as usize..self.index as usize];
-        let normalized = self.normalize_line_endings(content);
+        let normalized = self.normalize_plain_line_endings(content);
 
         // Emit content as RAW_TEXT
         self.tokens.push(HtmlToken::with_part(
@@ -3637,7 +3637,7 @@ impl<'a> HtmlLexer<'a> {
                         // Emit any text before entity
                         if entity_start > text_start {
                             let text = &self.input[text_start as usize..entity_start as usize];
-                            let normalized = self.normalize_line_endings(text);
+                            let normalized = self.normalize_plain_line_endings(text);
                             self.tokens.push(HtmlToken::with_part(
                                 HtmlTokenType::Text,
                                 &normalized,
@@ -3693,7 +3693,7 @@ impl<'a> HtmlLexer<'a> {
     /// Emits the text from byte `start` to `end` as a text token.
     fn push_text(&mut self, start: u32, end: u32) {
         let text = &self.input[start as usize..end as usize];
-        let normalized = self.normalize_line_endings(text);
+        let normalized = self.normalize_plain_line_endings(text);
         // Apply leading trivia calculation for source map accuracy
         let (adjusted_start, full_start) = self.calculate_start_with_trivia(start, end);
         self.tokens.push(HtmlToken::new_with_full_start(
