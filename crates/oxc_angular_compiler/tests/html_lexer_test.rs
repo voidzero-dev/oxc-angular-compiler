@@ -2336,6 +2336,16 @@ mod escaped_code_points {
     }
 
     #[test]
+    fn should_report_eof_after_invalid_digits_that_end_the_input() {
+        // The cursor fails to move past them: the token is lost, and the input ends.
+        let invalid = |offset| ("Invalid hexadecimal escape sequence".to_string(), offset);
+        assert_eq!(lex(r"\xz"), (vec![eof(3)], vec![invalid(2), eof_error(3)]));
+        assert_eq!(lex(r"a\xz"), (vec![eof(4)], vec![invalid(3), eof_error(4)]));
+        assert_eq!(lex(r"a\uZZZ"), (vec![eof(6)], vec![invalid(3), eof_error(6)]));
+        assert_eq!(lex(r"{{a\xz"), (vec![text("", 0, 0), eof(6)], vec![invalid(5), eof_error(6)]));
+    }
+
+    #[test]
     fn should_read_nothing_after_an_escape_cut_short_by_the_end_of_the_input() {
         // Angular's cursor throws at the end of the input: the bad escape after it is never read.
         assert_eq!(lex(r"a\u{\xzz"), (vec![eof(8)], vec![eof_error(8)]));

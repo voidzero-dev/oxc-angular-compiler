@@ -386,6 +386,11 @@ fn process_escape_sequences(text: &str, first_raw: bool) -> (String, Vec<(String
                         "Invalid hexadecimal escape sequence".to_string(),
                         i + escape.digits,
                     ));
+                    // Digits that end the input: the cursor then fails to move past them.
+                    if !escape.complete {
+                        errors.push((EOF_ERROR.to_string(), text.len()));
+                        return (result, errors);
+                    }
                     result.push('\\');
                 }
                 // The text ends inside the escape: Angular's cursor throws there, at the end of the input, and
