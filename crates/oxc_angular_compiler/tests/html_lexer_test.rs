@@ -3820,6 +3820,32 @@ mod entities_extended {
         );
         assert_eq!(lex_escaped("&#x;{{c}}"), (after(text("", 0, 4), 4), vec![unknown]));
     }
+
+    #[test]
+    fn should_move_one_utf16_unit_past_a_bad_numeric_entity() {
+        // Angular's cursor moves past one UTF-16 unit there: the CR of a CRLF. Expected values are from Angular 22.3.0.
+        let error = |entity: &str, kind: &str, offset| {
+            (
+                format!(
+                    "Unable to parse entity \"{entity}\" - {kind} character reference entities must end with \";\""
+                ),
+                offset,
+            )
+        };
+        for escaped in [false, true] {
+            assert_eq!(
+                lex("a&#x\r\nb", escaped),
+                (vec![text("a\nb", 0, 7), eof(7)], vec![error("&#x\r", "hexadecimal", 5)])
+            );
+        }
+        // Angular splits a character outside the BMP: its text holds the second half, its message the first, at
+        // UTF-16 offset 3. No `str` holds half a character: the text keeps the whole one and the message reads the
+        // first half as U+FFFD, at the character's start. The span of the text is Angular's.
+        assert_eq!(
+            lex("&#😀", false),
+            (vec![text("😀", 0, 6), eof(6)], vec![error("&#\u{fffd}", "decimal", 2)])
+        );
+    }
 }
 
 // ============================================================================

@@ -3852,8 +3852,20 @@ impl<'a> HtmlLexer<'a> {
                 );
                 self.entity_error = Some(EntityError::Eof(self.index, self.line, self.column));
             } else {
-                advance!();
-                let entity_str = self.cursor_text(start, self.index);
+                // Angular's cursor moves one UTF-16 unit here. That is the CR of a CRLF, which `advance` would move
+                // past with its LF. In a character outside the BMP, it is the first half, which Angular's message
+                // holds (it reads as U+FFFD): the lexer goes on at the whole character, as no `str` starts at its
+                // second half.
+                let raw = self.raw_peek();
+                let mut split_char = "";
+                if raw.len_utf16() == 2 {
+                    split_char = "\u{fffd}";
+                } else if raw == '\r' && self.input[self.index as usize..].starts_with("\r\n") {
+                    self.move_raw_to(self.index + 1);
+                } else {
+                    advance!();
+                }
+                let entity_str = self.cursor_text(start, self.index) + split_char;
                 let entity_type = if is_hex { "hexadecimal" } else { "decimal" };
                 self.push_error(format!(
                         "Unable to parse entity \"{entity_str}\" - {entity_type} character reference entities must end with \";\""
