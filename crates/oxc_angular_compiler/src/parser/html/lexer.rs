@@ -398,7 +398,7 @@ fn process_escape_sequences(
             }
             match escape.value {
                 Some(value) if escape.end == EscapeEnd::Complete => {
-                    result.extend(char::from_u32(value))
+                    result.extend(char::from_u32(value));
                 }
                 // Invalid digits: Angular reads the escape as a `\` of text
                 None if escape.end != EscapeEnd::Eof => {
@@ -1160,13 +1160,14 @@ impl<'a> HtmlLexer<'a> {
                 '\\'
             } else if let Some((ch, len)) = self.code_point_escape_at(pos) {
                 // A code-point escape is one character, as in Angular's cursor
-                self.index += len as u32;
-                self.column += len as u32;
+                let len = u32::try_from(len).unwrap_or(self.length);
+                self.index += len;
+                self.column += len;
                 ch
             } else {
                 // Otherwise skip the backslash and the escaped character
                 let next = self.input[pos + 1..].chars().next().unwrap_or(chars::EOF);
-                self.index += 1 + next.len_utf8() as u32;
+                self.index = u32::try_from(pos + 1 + next.len_utf8()).unwrap_or(self.length);
                 self.column += 2;
                 Self::unescape_char(next)
             }
@@ -1184,7 +1185,7 @@ impl<'a> HtmlLexer<'a> {
             self.column = 0;
             if crlf { '\n' } else { '\r' }
         } else {
-            self.index += raw_ch.len_utf8() as u32;
+            self.index = u32::try_from(pos + raw_ch.len_utf8()).unwrap_or(self.length);
             self.column += 1;
             raw_ch
         };
