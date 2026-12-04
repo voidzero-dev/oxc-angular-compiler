@@ -2327,6 +2327,15 @@ mod escaped_code_points {
     }
 
     #[test]
+    fn should_report_the_bad_escapes_in_input_order() {
+        let invalid = |offset| ("Invalid hexadecimal escape sequence".to_string(), offset);
+        assert_eq!(
+            lex(r"\xzz<?x?>\xzz"),
+            (vec![text("\\\\", 0, 13), eof(13)], vec![invalid(2), invalid(11)])
+        );
+    }
+
+    #[test]
     fn should_read_nothing_after_an_escape_cut_short_by_the_end_of_the_input() {
         // Angular's cursor throws at the end of the input: the bad escape after it is never read.
         assert_eq!(lex(r"a\u{\xzz"), (vec![eof(8)], vec![eof_error(8)]));

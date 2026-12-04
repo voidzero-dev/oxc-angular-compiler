@@ -789,6 +789,8 @@ impl<'a> HtmlLexer<'a> {
             self.errors.extend(errors_to_add.into_iter().zip(positions).map(
                 |((msg, offset), position)| HtmlTokenError { msg, position, offset, end: offset },
             ));
+            // In the order Angular's cursor meets them.
+            self.errors.sort_by_key(|error| error.offset);
         }
 
         HtmlTokenizeResult { tokens, errors: self.errors }
