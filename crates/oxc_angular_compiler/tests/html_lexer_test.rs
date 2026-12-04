@@ -4704,3 +4704,94 @@ mod prefix_without_name {
         );
     }
 }
+
+// ============================================================================
+// Entity Errors Inside a Tag
+// ============================================================================
+
+mod entity_errors_in_tags {
+    use super::*;
+
+    #[test]
+    fn an_entity_error_in_an_attribute_value_is_not_reported() {
+        // Angular's `_consumeTagOpen` catches the `ParseError` of an entity: the tag is incomplete, the error dropped, and
+        // the text token before the entity kept, even when empty. At the end of the input it is a `CursorError`, which is
+        // reported. Expected values are from Angular 22.3.0.
+        use HtmlTokenType::*;
+        assert_eq!(
+            lex(r"<div a=&#t>", false),
+            (
+                vec![
+                    token(IncompleteTagOpen, &["", "div"], 0, 4),
+                    token(AttrName, &["", "a"], 5, 6),
+                    token(AttrValueText, &[""], 7, 7),
+                    text(">", 10, 11),
+                    eof(11)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex(r#"<div a="&foo;">"#, false),
+            (
+                vec![
+                    token(IncompleteTagOpen, &["", "div"], 0, 4),
+                    token(AttrName, &["", "a"], 5, 6),
+                    token(AttrQuote, &["\""], 7, 8),
+                    token(AttrValueText, &[""], 8, 8),
+                    text("\">", 13, 15),
+                    eof(15)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex(r"<div a={{x}}&#t>", false),
+            (
+                vec![
+                    token(IncompleteTagOpen, &["", "div"], 0, 4),
+                    token(AttrName, &["", "a"], 5, 6),
+                    token(AttrValueText, &[""], 7, 7),
+                    token(AttrValueInterpolation, &["{{", "x", "}}"], 7, 12),
+                    token(AttrValueText, &[""], 12, 12),
+                    text(">", 15, 16),
+                    eof(16)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex(r"<div a=&#", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "div"], 0, 4),
+                    token(AttrName, &["", "a"], 5, 6),
+                    token(AttrValueText, &[""], 7, 7),
+                    eof(9)
+                ],
+                vec![eof_error(9)]
+            )
+        );
+    }
+
+    #[test]
+    fn an_entity_error_in_escapable_raw_text_ends_it() {
+        // Angular reads raw text after the `try` of `_consumeTagOpen`: the entity error is reported, and the lexer goes on
+        // as text from where the entity stopped. Expected values are from Angular 22.3.0.
+        use HtmlTokenType::*;
+        assert_eq!(
+            lex(r"<title>&#]</title>", false),
+            (
+                vec![token(TagOpenStart, &["", "title"], 0, 6), token(TagOpenEnd, &[], 6, 7), token(EscapableRawText, &[""], 7, 7), token(TagClose, &["", "title"], 10, 18), eof(18)],
+                vec![("Unable to parse entity \"&#]\" - decimal character reference entities must end with \";\"".to_string(), 10)]
+            )
+        );
+        assert_eq!(
+            lex(r"<title>a&#]]>", false),
+            (
+                vec![token(TagOpenStart, &["", "title"], 0, 6), token(TagOpenEnd, &[], 6, 7), token(EscapableRawText, &["a"], 7, 8), text("]>", 11, 13), eof(13)],
+                vec![("Unable to parse entity \"&#]\" - decimal character reference entities must end with \";\"".to_string(), 11)]
+            )
+        );
+    }
+}

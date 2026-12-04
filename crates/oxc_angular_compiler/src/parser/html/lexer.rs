@@ -2218,6 +2218,20 @@ impl<'a> HtmlLexer<'a> {
                 if self.scan_entity() {
                     // Entity was emitted, start new token position after entity
                     text_start = self.index;
+                } else if let Some(error) = self.entity_error.take() {
+                    // Angular reads the raw text after the `try` of `_consumeTagOpen`: the error reaches `tokenize`,
+                    // which reports it (`scan_entity` did) and goes on from where the entity stopped, outside the raw
+                    // text. The text before the entity is kept.
+                    let (EntityError::At(index, line, column)
+                    | EntityError::Eof(index, line, column)
+                    | EntityError::BadEscape(index, line, column)) = error;
+                    self.index = index;
+                    self.line = line;
+                    self.column = column;
+                    if matches!(error, EntityError::BadEscape(..)) {
+                        self.recover_at_bad_escape();
+                    }
+                    return;
                 } else {
                     // Not a valid entity - pop the text token we just emitted and
                     // treat & as regular text. scan_entity() has reverted index to &.
@@ -3004,26 +3018,29 @@ impl<'a> HtmlLexer<'a> {
 
     /// After a `scan_entity` in an attribute value: when the entity had an error,
     /// Angular's `_consumeTagOpen` catches it, marks the tag incomplete and goes on
-    /// after the entity. A `CursorError` (EOF, a bad escape) is not caught there: the
-    /// tag is left as it is, and lexing goes on as text from a bad escape. The text
-    /// before the entity is kept. Returns whether the tag was stopped.
+    /// after the entity, without reporting it. A `CursorError` (EOF, a bad escape) is
+    /// not caught there: it is reported, the tag is left as it is, and lexing goes on
+    /// as text from a bad escape. The text before the entity is kept, an empty one too,
+    /// as Angular ends that token before it reads the entity. Returns whether the tag
+    /// was stopped.
     fn abort_tag_on_entity_error(&mut self, text_start: u32, entity_start: u32) -> bool {
         let Some(error) = self.entity_error.take() else { return false };
         let (EntityError::At(index, line, column)
         | EntityError::Eof(index, line, column)
         | EntityError::BadEscape(index, line, column)) = error;
         let bad_escape = matches!(error, EntityError::BadEscape(..));
-        // At a bad escape, Angular has ended the text token before the entity, an empty one too.
-        if entity_start > text_start || bad_escape {
-            let text = &self.input[text_start as usize..entity_start as usize];
-            let normalized = self.normalize_plain_line_endings(text);
-            self.tokens.push(HtmlToken::with_part(
-                HtmlTokenType::AttrValueText,
-                &normalized,
-                text_start,
-                entity_start,
-            ));
+        if matches!(error, EntityError::At(..)) {
+            // The `ParseError` `scan_entity` reported, which `_consumeTagOpen` drops.
+            self.errors.pop();
         }
+        let text = &self.input[text_start as usize..entity_start as usize];
+        let normalized = self.normalize_plain_line_endings(text);
+        self.tokens.push(HtmlToken::with_part(
+            HtmlTokenType::AttrValueText,
+            &normalized,
+            text_start,
+            entity_start,
+        ));
         self.index = index;
         self.line = line;
         self.column = column;
