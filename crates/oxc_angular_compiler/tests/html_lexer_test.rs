@@ -584,6 +584,64 @@ mod attributes {
         let invalid = ("Invalid hexadecimal escape sequence".to_string(), 8);
         assert_eq!(lex(r#"<a b="\xz"#, true).1, [invalid, eof_error(9)[0].clone()]);
     }
+
+    #[test]
+    fn should_keep_the_text_up_to_an_ampersand_in_an_unterminated_value() {
+        // Angular emits an `&` that starts no entity as a text token of its own, so only the text after it is lost.
+        // Expected values are from Angular 22.3.0.
+        use HtmlTokenType::*;
+        let lex = |input: &str, escaped: bool| {
+            let result = HtmlLexer::new(input).with_escaped_string(escaped).tokenize();
+            let tokens: Vec<_> = result
+                .tokens
+                .into_iter()
+                .skip(3)
+                .map(|t| (t.token_type, t.parts, t.start, t.end))
+                .collect();
+            (tokens, result.errors.into_iter().map(|e| (e.msg, e.offset)).collect::<Vec<_>>())
+        };
+        let value = |text: &str, start, end| (AttrValueText, vec![text.to_string()], start, end);
+        let eof = |offset| {
+            ((Eof, vec![], offset, offset), ("Unexpected character \"EOF\"".to_string(), offset))
+        };
+        for escaped in [false, true] {
+            let (eof_token, eof_error) = eof(8);
+            assert_eq!(
+                lex(r#"<a b="x&"#, escaped),
+                (vec![value("x&", 6, 8), eof_token], vec![eof_error])
+            );
+            let (eof_token, eof_error) = eof(7);
+            assert_eq!(
+                lex(r#"<a b="&"#, escaped),
+                (vec![value("&", 6, 7), eof_token], vec![eof_error])
+            );
+            let (eof_token, eof_error) = eof(12);
+            let interpolation =
+                (AttrValueInterpolation, vec!["{{".into(), "x".into(), "}}".into()], 6, 11);
+            assert_eq!(
+                lex(r#"<a b="{{x}}&"#, escaped),
+                (
+                    vec![value("", 6, 6), interpolation, value("&", 11, 12), eof_token],
+                    vec![eof_error]
+                )
+            );
+            let (eof_token, eof_error) = eof(11);
+            assert_eq!(
+                lex(r#"<a b="x&y&z"#, escaped),
+                (vec![value("x&y&", 6, 10), eof_token], vec![eof_error])
+            );
+            let (eof_token, eof_error) = eof(10);
+            assert_eq!(
+                lex(r#"<a b="&amp"#, escaped),
+                (vec![value("&", 6, 7), eof_token], vec![eof_error])
+            );
+        }
+        let (eof_token, eof_error) = eof(10);
+        assert_eq!(
+            lex(r#"<a b="\x26"#, true),
+            (vec![value("&", 6, 10), eof_token], vec![eof_error])
+        );
+    }
 }
 
 // ============================================================================

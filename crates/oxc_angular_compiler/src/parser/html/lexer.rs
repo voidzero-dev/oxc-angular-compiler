@@ -2965,6 +2965,9 @@ impl<'a> HtmlLexer<'a> {
         }
 
         let mut text_start = self.index;
+        // Where the text Angular has ended a token for stops: after an `&` that starts no entity, which it emits as
+        // a text token of its own.
+        let mut kept_end = text_start;
 
         // Only the quote ends the value: like Angular, read a NUL as text (an interpolation still stops there).
         while self.peek() != quote && self.index < self.length {
@@ -3050,6 +3053,7 @@ impl<'a> HtmlLexer<'a> {
 
                 // Emit empty text token after interpolation
                 text_start = self.index;
+                kept_end = text_start;
                 self.tokens.push(HtmlToken::with_part(
                     HtmlTokenType::AttrValueText,
                     "",
@@ -3075,6 +3079,7 @@ impl<'a> HtmlLexer<'a> {
                         self.tokens.push(entity_token);
                         // Emit empty text token after entity
                         text_start = self.index;
+                        kept_end = text_start;
                         self.tokens.push(HtmlToken::with_part(
                             HtmlTokenType::AttrValueText,
                             "",
@@ -3087,6 +3092,7 @@ impl<'a> HtmlLexer<'a> {
                 } else {
                     // scan_entity reverted, so & is just regular text - advance past it
                     self.advance();
+                    kept_end = self.index;
                 }
             } else {
                 self.advance();
@@ -3095,20 +3101,29 @@ impl<'a> HtmlLexer<'a> {
 
         if self.index >= self.length {
             // No closing quote: Angular's cursor throws at the end of the input before it ends the text token it is
-            // in, so that token is lost, with the empty one emitted after an interpolation or entity. The bad escapes
-            // its cursor read in it are still reported.
+            // in, so the text after the last interpolation, entity or `&` is lost, with the empty token emitted after
+            // an interpolation or entity. The bad escapes its cursor read in it are still reported.
             if self.escaped_string {
-                let text = &self.input[text_start as usize..self.index as usize];
-                let first_raw = self.reads_raw_at(text_start as usize);
+                let text = &self.input[kept_end as usize..self.index as usize];
+                let first_raw = self.reads_raw_at(kept_end as usize);
                 for (msg, offset) in process_escape_sequences(text, first_raw).1 {
                     if let (false, Ok(offset)) = (msg == EOF_ERROR, u32::try_from(offset)) {
-                        let offset = text_start + offset;
+                        let offset = kept_end + offset;
                         let position = offsets_to_positions(self.input, &[offset])[0];
                         self.push_error(msg, position, offset, offset);
                     }
                 }
             }
-            if self.tokens.last().is_some_and(|t| {
+            if kept_end > text_start {
+                let text = &self.input[text_start as usize..kept_end as usize];
+                let normalized = self.normalize_line_endings(text);
+                self.tokens.push(HtmlToken::with_part(
+                    HtmlTokenType::AttrValueText,
+                    &normalized,
+                    text_start,
+                    kept_end,
+                ));
+            } else if self.tokens.last().is_some_and(|t| {
                 t.token_type == HtmlTokenType::AttrValueText
                     && t.start == text_start
                     && t.end == text_start
