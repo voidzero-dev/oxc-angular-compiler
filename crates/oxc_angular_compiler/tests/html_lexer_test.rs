@@ -1756,6 +1756,160 @@ mod let_declarations {
 }
 
 // ============================================================================
+// Processing Instruction Tests
+// ============================================================================
+
+mod processing_instructions {
+    use super::*;
+
+    type Part = (HtmlTokenType, Vec<String>);
+    type Lexed = (Vec<(Part, u32, u32)>, Vec<(String, u32)>);
+
+    fn pi(content: &str) -> Part {
+        (HtmlTokenType::ProcessingInstruction, vec![content.to_string()])
+    }
+
+    fn text(value: &str) -> Part {
+        (HtmlTokenType::Text, vec![value.to_string()])
+    }
+
+    fn eof() -> Part {
+        (HtmlTokenType::Eof, vec![])
+    }
+
+    fn eof_error(offset: u32) -> (String, u32) {
+        ("Unexpected character \"EOF\"".to_string(), offset)
+    }
+
+    /// Tokens with their spans, and errors with their offsets.
+    fn lex(input: &str, escaped: bool) -> Lexed {
+        let result = HtmlLexer::new(input).with_escaped_string(escaped).tokenize();
+        let tokens =
+            result.tokens.into_iter().map(|t| ((t.token_type, t.parts), t.start, t.end)).collect();
+        (tokens, result.errors.into_iter().map(|e| (e.msg, e.offset)).collect())
+    }
+
+    fn errors(input: &str) -> Vec<(String, u32)> {
+        lex(input, false).1
+    }
+
+    #[test]
+    fn should_parse_a_processing_instruction() {
+        // TS: it("should parse a processing instruction", ...)
+        let result = tokenize_and_humanize_parts(r#"<?xml version="1.0" encoding="UTF-8"?>"#);
+        assert_eq!(result, vec![pi(r#"xml version="1.0" encoding="UTF-8""#), eof()]);
+    }
+
+    #[test]
+    fn should_parse_a_processing_instruction_ending_with_gt() {
+        // TS: it("should parse a processing instruction ending with > instead of ?>", ...)
+        let result = tokenize_and_humanize_parts(r#"<?xml version="1.0" encoding="UTF-8">"#);
+        assert_eq!(result, vec![pi(r#"xml version="1.0" encoding="UTF-8""#), eof()]);
+    }
+
+    #[test]
+    fn should_parse_a_processing_instruction_surrounded_by_other_content() {
+        // TS: it("should parse a processing instruction surrounded by other content", ...)
+        let result = tokenize_and_humanize_parts(
+            "<!DOCTYPE html>\n<?xml version=\"1.0\" encoding=\"UTF-8\"?> hello",
+        );
+        assert_eq!(
+            result,
+            vec![
+                (HtmlTokenType::DocType, vec!["DOCTYPE html".to_string()]),
+                text("\n"),
+                pi(r#"xml version="1.0" encoding="UTF-8""#),
+                text(" hello"),
+                eof(),
+            ]
+        );
+    }
+
+    #[test]
+    fn should_parse_a_processing_instruction_that_contains_question_marks_inside_quoted_content() {
+        // TS: it("should parse a processing instruction that contains question marks inside quoted content", ...)
+        let result = tokenize_and_humanize_parts(r#"<?xml version="?" encoding="UTF?>-8"?>"#);
+        assert_eq!(result, vec![pi(r#"xml version="?" encoding="UTF?>-8""#), eof()]);
+    }
+
+    #[test]
+    fn should_store_the_location_of_a_processing_instruction() {
+        // TS: it("should store the location of a processing instruction", ...)
+        let input = r#"<?xml version="1.0" encoding="UTF-8"?>"#;
+        let tokens = tokenize(input).tokens;
+        let spans: Vec<_> = tokens
+            .iter()
+            .map(|t| (t.token_type, &input[t.start as usize..t.end as usize]))
+            .collect();
+        assert_eq!(
+            spans,
+            [(HtmlTokenType::ProcessingInstruction, input), (HtmlTokenType::Eof, "")]
+        );
+    }
+
+    #[test]
+    fn should_report_missing_end_of_a_processing_instruction() {
+        // TS: it("should report missing end of a processing instruction", ...)
+        assert_eq!(errors("<?"), [eof_error(2)]);
+    }
+
+    #[test]
+    fn should_ignore_end_chars_inside_all_quote_kinds() {
+        let result = tokenize_and_humanize_parts(r#"<?pi 'a?>' `b>` "c\"?>"?>d"#);
+        assert_eq!(result, vec![pi(r#"pi 'a?>' `b>` "c\"?>""#), text("d"), eof()]);
+    }
+
+    #[test]
+    fn should_report_an_unterminated_processing_instruction() {
+        assert_eq!(errors("<?pi \"a?>"), [eof_error(9)]);
+        assert_eq!(errors("<?pi?"), [eof_error(5)]);
+        assert_eq!(tokenize_and_humanize_parts("<?pi"), vec![eof()]);
+        assert_eq!(errors("<?pi ?x>y"), [("Unexpected character \"x\"".to_string(), 6)]);
+    }
+
+    #[test]
+    fn should_end_text_and_interpolations_at_a_processing_instruction() {
+        assert_eq!(
+            tokenize_and_humanize_parts("a<?pi?>b"),
+            vec![text("a"), pi("pi"), text("b"), eof()]
+        );
+        assert_eq!(errors("{{ a <?b }}"), [eof_error(11)]);
+    }
+
+    // Expected values below are from Angular 22.3.0.
+
+    #[test]
+    fn should_end_at_a_nul_like_angular() {
+        let ended =
+            |pi_end| (vec![(pi("x"), 0, pi_end), (text("y?>z"), pi_end, 8), (eof(), 8, 8)], vec![]);
+        assert_eq!(lex("<?x\0y?>z", false), ended(4));
+        assert_eq!(lex("<?x\0y?>z", true), ended(4));
+        // NUL at the end of the input: the instruction ends there, with no error.
+        assert_eq!(lex("<?x\0", false), (vec![(pi("x"), 0, 4), (eof(), 4, 4)], vec![]));
+        // A NUL inside quotes does not end it.
+        assert_eq!(
+            lex("<?\"\0\"?>z", false).0,
+            [(pi("\"\0\""), 0, 7), (text("z"), 7, 8), (eof(), 8, 8)]
+        );
+    }
+
+    #[test]
+    fn should_end_at_an_escaped_nul_like_angular() {
+        for (nul, end) in [(r"\0", 5), (r"\000", 7), (r"\x00", 7), (r"\u0000", 9), (r"\u{0}", 8)] {
+            let input = format!("<?x{nul}y?>z");
+            let len = end + 4;
+            let tokens = vec![(pi("x"), 0, end), (text("y?>z"), end, len), (eof(), len, len)];
+            assert_eq!(lex(&input, true), (tokens, vec![]), "{input}");
+        }
+        // A backslash before a raw NUL.
+        assert_eq!(lex("<?x\\\0y?>z", true).0[..2], [(pi("x"), 0, 5), (text("y?>z"), 5, 9)]);
+        // A backslash that ends the input is no NUL: the instruction is unterminated.
+        assert_eq!(lex(r"<?x\", true), (vec![(eof(), 4, 4)], vec![eof_error(4)]));
+        assert_eq!(lex(r"<?\", true), (vec![(eof(), 3, 3)], vec![eof_error(3)]));
+    }
+}
+
+// ============================================================================
 // DOCTYPE and CDATA Tests
 // ============================================================================
 
