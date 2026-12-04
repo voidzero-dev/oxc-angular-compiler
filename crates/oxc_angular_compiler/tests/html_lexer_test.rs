@@ -2307,6 +2307,26 @@ mod escaped_code_points {
     }
 
     #[test]
+    fn should_drop_the_token_its_cursor_is_in_at_a_bad_escape() {
+        // Angular's cursor decodes an escape as soon as it moves onto it. When the digits are invalid it throws: the
+        // token it is in is lost, and the backslash it still peeks starts a text. Here for a processing
+        // instruction, an end tag and the text of a comment.
+        let invalid = |offset| ("Invalid hexadecimal escape sequence".to_string(), offset);
+        assert_eq!(lex("\\\n<?\\xzz"), (vec![text("\\", 4, 8), eof(8)], vec![invalid(6)]));
+        assert_eq!(
+            lex(r"<?ab\xzzcd?>e"),
+            (vec![text("\\cd?>e", 4, 13), eof(13)], vec![invalid(6)])
+        );
+        assert_eq!(lex(r"<?'\xzz'?>e"), (vec![text("\\'?>e", 3, 11), eof(11)], vec![invalid(5)]));
+        assert_eq!(lex(r"x</a>\xzz"), (vec![text("x\\", 0, 9), eof(9)], vec![invalid(7)]));
+        let comment_start = (HtmlTokenType::CommentStart, vec![], 0, 4);
+        assert_eq!(
+            lex(r"<!--a\xzzb-->c"),
+            (vec![comment_start, text("\\b-->c", 5, 14), eof(14)], vec![invalid(7)])
+        );
+    }
+
+    #[test]
     fn should_read_nothing_after_an_escape_cut_short_by_the_end_of_the_input() {
         // Angular's cursor throws at the end of the input: the bad escape after it is never read.
         assert_eq!(lex(r"a\u{\xzz"), (vec![eof(8)], vec![eof_error(8)]));

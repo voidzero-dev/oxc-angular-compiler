@@ -2421,6 +2421,10 @@ impl<'a> HtmlLexer<'a> {
             return;
         }
         self.advance();
+        // Angular drops the end tag when its cursor moves past the `>` onto a bad escape.
+        if self.recover_at_bad_escape() {
+            return;
+        }
 
         self.tokens.push(HtmlToken::with_prefix_name(
             HtmlTokenType::TagClose,
@@ -3101,7 +3105,11 @@ impl<'a> HtmlLexer<'a> {
         self.tokens.push(HtmlToken::empty(HtmlTokenType::CommentStart, start, self.index));
 
         let content_start = self.index;
+        // Angular drops the comment's text when its cursor moves onto a bad escape inside it.
         while !self.starts_with("-->") && self.index < self.length {
+            if self.recover_at_bad_escape() {
+                return;
+            }
             self.advance();
         }
         let content = &self.input[content_start as usize..self.index as usize];
@@ -3153,13 +3161,29 @@ impl<'a> HtmlLexer<'a> {
     /// `_consumeProcessingInstruction`: up to a `?` or `>` outside quotes, then `>`.
     fn scan_processing_instruction(&mut self, start: u32) {
         let content_start = self.index;
-        while self.index < self.length && !matches!(self.peek(), '?' | '>') && !self.at_nul() {
+        // Angular drops the instruction when its cursor moves onto a bad escape inside it.
+        loop {
+            if self.recover_at_bad_escape() {
+                return;
+            }
+            if self.index >= self.length || matches!(self.peek(), '?' | '>') || self.at_nul() {
+                break;
+            }
             let ch = self.peek();
             self.advance();
             if ch == '"' || ch == '\'' || ch == '`' {
-                while self.index < self.length && self.peek() != ch {
+                loop {
+                    if self.recover_at_bad_escape() {
+                        return;
+                    }
+                    if self.index >= self.length || self.peek() == ch {
+                        break;
+                    }
                     if self.peek() == '\\' {
                         self.advance();
+                        if self.recover_at_bad_escape() {
+                            return;
+                        }
                     }
                     if self.index < self.length {
                         self.advance();
