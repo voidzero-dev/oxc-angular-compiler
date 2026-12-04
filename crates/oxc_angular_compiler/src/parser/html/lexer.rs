@@ -913,7 +913,8 @@ impl<'a> HtmlLexer<'a> {
         pos
     }
 
-    /// The characters the cursor reads from byte `start` to `end`, as Angular's `getChars`.
+    /// The characters the cursor reads from byte `start` to `end`, as Angular's `getChars`. A bad escape or one cut
+    /// short reads as U+FFFD: the entity scan, its only user, stops before either.
     fn cursor_text(&self, start: u32, end: u32) -> String {
         if !self.escaped_string {
             return self.input[start as usize..end as usize].to_string();
@@ -2523,7 +2524,7 @@ impl<'a> HtmlLexer<'a> {
             self.advance();
         }
 
-        // Split on the first colon for namespace prefix
+        // Split on the first `:` the cursor reads for namespace prefix
         let (prefix, name) = self.split_prefix(name_start, self.index, |_| true);
         (prefix.to_string(), name.to_string())
     }
