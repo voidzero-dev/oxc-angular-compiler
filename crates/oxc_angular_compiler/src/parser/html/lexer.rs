@@ -724,10 +724,35 @@ impl<'a> HtmlLexer<'a> {
                 let marker_end = start + marker_len;
                 let after_continuation = marker_len > 0 && self.is_line_continuation_at(marker_end);
                 let content_start = marker_end + if after_continuation { 2 } else { 0 };
+                // The prefix of a tag or attribute name starts where the cursor starts the name: at the start of an
+                // attribute name, after the `<` of an open tag, after the `</` of a closing tag and the whitespace
+                // after it. The name starts there too, or after the prefix and its `:`.
+                let name_start = match token.token_type {
+                    HtmlTokenType::AttrName => Some(start),
+                    HtmlTokenType::TagOpenStart | HtmlTokenType::IncompleteTagOpen
+                        if start < self.length as usize =>
+                    {
+                        Some(self.next_cursor_pos(start))
+                    }
+                    HtmlTokenType::TagClose => Some(self.tag_close_name_start(start)),
+                    _ => None,
+                };
+                let prefix_len = token.parts.first().map_or(0, String::len);
                 // Process escape sequences in token parts
                 for (part_idx, part) in token.parts.iter_mut().enumerate() {
-                    let part_start = if part_idx == content_idx { content_start } else { start };
-                    let first_raw = part.starts_with('\\') && self.reads_raw_at(part_start);
+                    let part_start = match name_start {
+                        Some(at) if part_idx == 1 && prefix_len > 0 => at + prefix_len + 1,
+                        Some(at) => at,
+                        None if part_idx == content_idx => content_start,
+                        None => start,
+                    };
+                    // (The closing tag of raw text has the name of its open tag, which may not be there.)
+                    let first_raw = part.starts_with('\\')
+                        && self.reads_raw_at(part_start)
+                        && self
+                            .input
+                            .get(part_start..)
+                            .is_some_and(|rest| rest.starts_with(part.as_str()));
                     let (processed, errs) = process_escape_sequences(part, first_raw);
                     *part = if processes_crs[token_idx] && part_idx == content_idx {
                         normalize_line_endings(&processed)
@@ -811,6 +836,20 @@ impl<'a> HtmlLexer<'a> {
     /// decoded, as Angular's `_processCarriageReturns` runs on the characters its cursor reads.
     fn normalize_line_endings(&self, text: &str) -> String {
         if self.escaped_string { text.to_string() } else { normalize_line_endings(text) }
+    }
+
+    /// Where the cursor starts the name of the closing tag at byte `start`: past the `</` and the whitespace after it.
+    fn tag_close_name_start(&self, start: usize) -> usize {
+        let mut pos = start;
+        for _ in 0..2 {
+            if pos < self.length as usize {
+                pos = self.next_cursor_pos(pos);
+            }
+        }
+        while pos < self.length as usize && chars::is_whitespace(self.cursor_char_at(pos)) {
+            pos = self.next_cursor_pos(pos);
+        }
+        pos
     }
 
     /// Whether the cursor reads the character at byte `pos` as is: it comes right after a line continuation.

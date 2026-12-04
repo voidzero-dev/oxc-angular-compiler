@@ -2141,6 +2141,22 @@ mod escaped_line_continuations {
     }
 
     #[test]
+    fn should_read_a_backslash_starting_a_name_after_it_as_is() {
+        use HtmlTokenType::*;
+        let tag = |ty, prefix: &str, name: &str, start, end| {
+            (ty, vec![prefix.to_string(), name.to_string()], start, end)
+        };
+        // Where the cursor starts the name: after the `</` of a closing tag and the whitespace after it.
+        assert_eq!(lex("</\\\n\\x41>").0[0], tag(TagClose, "", "\\x41", 0, 9));
+        assert_eq!(lex("</ \\\n\\x41>").0[0], tag(TagClose, "", "\\x41", 0, 10));
+        // Not after a prefix, nor at a tag starting there.
+        assert_eq!(lex("<a \\\nx:\\x41>").0[1], tag(AttrName, "x", "A", 5, 11));
+        assert_eq!(lex("\\\n<\\x41>").0[0], tag(TagOpenStart, "", "A", 2, 7));
+        assert_eq!(lex("\\\n<a:\\x62>").0[0], tag(TagOpenStart, "a", "b", 2, 9));
+        assert_eq!(lex("\\\n</\\x41>").0[0], tag(TagClose, "", "A", 2, 9));
+    }
+
+    #[test]
     fn should_skip_only_the_cr_of_a_crlf() {
         // The LF is read as is, and an escape after it is decoded.
         assert_eq!(lex("a\\\r\nb"), (vec![text("a\nb", 0, 5), eof(5)], vec![]));
