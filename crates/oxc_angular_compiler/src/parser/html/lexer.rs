@@ -57,6 +57,17 @@ const EOF_ERROR: &str = "Unexpected character \"EOF\"";
 const ICU_HINT: &str =
     " (Do you have an unescaped \"{\" in your template? Use \"{{ '{' }}\") to escape it.)";
 
+/// How far Angular's `EscapedCharacterCursor` gets through a code-point escape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscapeEnd {
+    /// The cursor can move past the escape.
+    Complete,
+    /// The text ends on the escape's last digit: the cursor reads it, but cannot move past it.
+    CutShort,
+    /// The cursor runs into the end of the text before it reads the digits, and throws EOF.
+    Eof,
+}
+
 /// A code-point escape as Angular's `EscapedCharacterCursor` reads it (see `code_point_escape`).
 #[derive(Debug, Clone, Copy)]
 struct CodePointEscape {
@@ -64,12 +75,10 @@ struct CodePointEscape {
     digits: usize,
     /// Length in bytes, up to the end of the text when the escape is cut short.
     len: usize,
-    /// The code point `parseInt` reads from the digits; none when it is NaN or `eof` is set.
+    /// The code point `parseInt` reads from the digits; none when it is NaN or the escape ends in `Eof`.
     value: Option<u32>,
-    /// Whether the cursor can move past the escape: false when the text ends inside it.
-    complete: bool,
-    /// Whether the cursor runs into the end of the text before it reads the digits, and throws EOF.
-    eof: bool,
+    /// How far the cursor gets through it.
+    end: EscapeEnd,
 }
 
 /// The code-point escape at the start of `text` (a backslash), as Angular's `EscapedCharacterCursor` reads it:
@@ -77,16 +86,18 @@ struct CodePointEscape {
 /// other escape.
 ///
 /// The cursor moves onto the last digit of `\u` and `\x`, so the text may end one unit short: then the escape still
-/// has a value, but is not complete. The value is not checked: it can be 0, a surrogate, or out of range.
+/// has a value, but is cut short. The value is not checked: it can be 0, a surrogate, or out of range.
 fn code_point_escape(text: &str) -> Option<CodePointEscape> {
     let rest = text.strip_prefix('\\')?;
-    let escape = |digits: usize, len: usize, value: Option<u32>, complete: bool, eof: bool| {
-        Some(CodePointEscape { digits, len, value: value.filter(|_| !eof), complete, eof })
+    let escape = |digits: usize, len: usize, value: Option<u32>, end: EscapeEnd| {
+        Some(CodePointEscape { digits, len, value: value.filter(|_| end != EscapeEnd::Eof), end })
     };
     if let Some(braced) = rest.strip_prefix("u{") {
         return match braced.find('}') {
-            Some(end) => escape(3, 4 + end, parse_int_prefix(&braced[..end], 16), true, false),
-            None => escape(3, text.len(), None, false, true),
+            Some(end) => {
+                escape(3, 4 + end, parse_int_prefix(&braced[..end], 16), EscapeEnd::Complete)
+            }
+            None => escape(3, text.len(), None, EscapeEnd::Eof),
         };
     }
     if let Some((fixed, width)) =
@@ -104,10 +115,18 @@ fn code_point_escape(text: &str) -> Option<CodePointEscape> {
             .map_or(fixed.len(), |(i, _)| i);
         let units = fixed[..end].encode_utf16().count();
         let value = parse_int_prefix(&fixed[..end], 16);
-        return escape(2, 2 + end, value, units >= width, units + 1 < width);
+        let escape_end = if units >= width {
+            EscapeEnd::Complete
+        } else if units + 1 == width {
+            EscapeEnd::CutShort
+        } else {
+            EscapeEnd::Eof
+        };
+        return escape(2, 2 + end, value, escape_end);
     }
     let octal = rest.bytes().take(3).take_while(|b| (b'0'..=b'7').contains(b)).count();
-    (octal > 0).then(|| escape(1, 1 + octal, parse_int_prefix(&rest[..octal], 8), true, false))?
+    (octal > 0)
+        .then(|| escape(1, 1 + octal, parse_int_prefix(&rest[..octal], 8), EscapeEnd::Complete))?
 }
 
 /// Token types for HTML templates.
@@ -378,15 +397,17 @@ fn process_escape_sequences(
                 continue;
             }
             match escape.value {
-                Some(value) if escape.complete => result.extend(char::from_u32(value)),
+                Some(value) if escape.end == EscapeEnd::Complete => {
+                    result.extend(char::from_u32(value))
+                }
                 // Invalid digits: Angular reads the escape as a `\` of text
-                None if !escape.eof => {
+                None if escape.end != EscapeEnd::Eof => {
                     errors.push((
                         "Invalid hexadecimal escape sequence".to_string(),
                         i + escape.digits,
                     ));
                     // Digits that end the input: the cursor then fails to move past them.
-                    if !escape.complete {
+                    if escape.end == EscapeEnd::CutShort {
                         errors.push((EOF_ERROR.to_string(), text.len()));
                         return (result, errors);
                     }
@@ -997,7 +1018,7 @@ impl<'a> HtmlLexer<'a> {
     /// The digits are read like JavaScript's `parseInt`, so `\u{41zz}` is `A`.
     fn code_point_escape_value_at(&self, pos: usize) -> Option<(Option<u32>, usize)> {
         let escape = code_point_escape(self.input.get(pos..)?)?;
-        Some((escape.value.filter(|&v| escape.complete || v == 0), escape.len))
+        Some((escape.value.filter(|&v| escape.end == EscapeEnd::Complete || v == 0), escape.len))
     }
 
     /// Whether the cursor is at a raw or escaped NUL, which Angular's cursor peeks as EOF but can move past.
@@ -1024,7 +1045,7 @@ impl<'a> HtmlLexer<'a> {
             return None;
         }
         let escape = code_point_escape(self.input.get(pos..)?)?;
-        if escape.eof {
+        if escape.end == EscapeEnd::Eof {
             return Some(EscapeError::Eof);
         }
         if escape.value.is_some() {
@@ -1033,7 +1054,7 @@ impl<'a> HtmlLexer<'a> {
         let at = |offset: usize| u32::try_from(pos + offset).ok();
         Some(EscapeError::InvalidHex {
             digits: at(escape.digits)?,
-            end: if escape.complete { at(escape.len) } else { None },
+            end: if escape.end == EscapeEnd::Complete { at(escape.len) } else { None },
         })
     }
 
@@ -1045,7 +1066,7 @@ impl<'a> HtmlLexer<'a> {
                 .input
                 .get(self.index as usize..)
                 .and_then(code_point_escape)
-                .is_some_and(|escape| !escape.complete)
+                .is_some_and(|escape| escape.end != EscapeEnd::Complete)
     }
 
     /// Moves the cursor to byte `target`, counting lines and columns over the raw characters.
