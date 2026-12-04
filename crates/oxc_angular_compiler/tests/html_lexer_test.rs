@@ -4099,6 +4099,17 @@ mod closing_tags {
         let result = tokenize("</test");
         assert!(!result.errors.is_empty());
     }
+
+    #[test]
+    fn should_drop_a_closing_tag_at_a_bad_escape_in_it() {
+        // Angular's cursor throws when it moves onto a bad escape anywhere in the tag. Expected values are from
+        // Angular 22.3.0.
+        assert_eq!(lex_escaped("</a\\\r\n\\ub>"), (vec![eof(10)], vec![eof_error(10)]));
+        assert_eq!(lex_escaped(r"</a \ub>"), (vec![eof(8)], vec![eof_error(8)]));
+        assert_eq!(lex_escaped(r"</a\u{b>"), (vec![eof(8)], vec![eof_error(8)]));
+        let invalid = ("Invalid hexadecimal escape sequence".to_string(), 6);
+        assert_eq!(lex_escaped(r"</a \xzz>b"), (vec![text("\\>b", 4, 10), eof(10)], vec![invalid]));
+    }
 }
 
 // ============================================================================

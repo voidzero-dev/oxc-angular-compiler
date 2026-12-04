@@ -1758,6 +1758,22 @@ impl<'a> HtmlLexer<'a> {
         }
     }
 
+    /// Advances while `pred` holds for the character the cursor peeks (never past a NUL or the end of the input).
+    /// Returns whether the cursor stopped at a bad escape instead, which Angular's cursor throws for: the token being
+    /// read is dropped, and the lexer recovers as Angular's `tokenize` does (see `recover_at_bad_escape`).
+    fn advance_while_no_bad_escape(&mut self, pred: impl Fn(char) -> bool) -> bool {
+        loop {
+            if self.recover_at_bad_escape() {
+                return true;
+            }
+            let ch = self.peek();
+            if ch == chars::EOF || !pred(ch) {
+                return false;
+            }
+            self.advance();
+        }
+    }
+
     /// Skips whitespace characters.
     fn skip_whitespace(&mut self) {
         while chars::is_whitespace(self.peek()) {
@@ -2462,12 +2478,24 @@ impl<'a> HtmlLexer<'a> {
             return;
         }
 
-        // Scan tag name
-        let (prefix, name) = self.scan_tag_name();
+        // As Angular's `_consumeTagClose`: whitespace, the name and whitespace. Its cursor throws when it moves onto
+        // a bad escape anywhere in the end tag, which drops it.
+        if self.advance_while_no_bad_escape(chars::is_whitespace) {
+            return;
+        }
+        let name_start = self.index;
+        if self.advance_while_no_bad_escape(|ch| {
+            !chars::is_whitespace(ch) && !matches!(ch, '>' | '/' | '<')
+        }) {
+            return;
+        }
+        let (prefix, name) = self.split_prefix(name_start, self.index);
+        let (prefix, name) = (prefix.to_string(), name.to_string());
 
         // An empty name is allowed (`</>`), as in Angular's `_consumeTagClose`.
-        // Skip whitespace
-        self.skip_whitespace();
+        if self.advance_while_no_bad_escape(chars::is_whitespace) {
+            return;
+        }
 
         // A missing `>` is an error at the character found instead, and the end tag
         // is dropped, as Angular's `_requireCharCode` throws out of `_consumeTagClose`.
