@@ -1116,85 +1116,54 @@ impl<'a> HtmlLexer<'a> {
         }
     }
 
-    /// Advances the index and returns the current character.
+    /// Advances the index and returns the current character, then skips a line continuation the cursor lands on.
     fn advance(&mut self) -> char {
-        let ch = self.advance_char();
-        self.skip_line_continuation();
-        ch
-    }
-
-    /// Moves past the current character, as `advance` but without skipping a line continuation after it.
-    fn advance_char(&mut self) -> char {
         if self.index >= self.length {
             return chars::EOF;
         }
 
         let raw_ch = self.raw_peek();
+        let pos = self.index as usize;
 
         // Handle escape sequences when escaped_string is true (not right after a line continuation)
-        if self.escaped_string && raw_ch == '\\' && !self.reads_raw_at(self.index as usize) {
-            let next_pos = self.index as usize + 1;
-            if next_pos >= self.length as usize {
+        let ch = if self.escaped_string && raw_ch == '\\' && !self.reads_raw_at(pos) {
+            if pos + 1 >= self.length as usize {
                 // Backslash at end of input - just advance past it
                 self.index += 1;
                 self.column += 1;
-                return '\\';
-            }
-
-            let next = self.input[next_pos..].chars().next().unwrap_or(chars::EOF);
-
-            // A code-point escape is one character, as in Angular's cursor
-            if let Some((ch, len)) = self.code_point_escape_at(self.index as usize) {
+                '\\'
+            } else if let Some((ch, len)) = self.code_point_escape_at(pos) {
+                // A code-point escape is one character, as in Angular's cursor
                 self.index += len as u32;
                 self.column += len as u32;
-                return ch;
+                ch
+            } else {
+                // Otherwise skip the backslash and the escaped character
+                let next = self.input[pos + 1..].chars().next().unwrap_or(chars::EOF);
+                self.index += 1 + next.len_utf8() as u32;
+                self.column += 2;
+                Self::unescape_char(next)
             }
-
-            // Otherwise skip the backslash and the escaped character
-            let unescaped = Self::unescape_char(next);
-
-            // Skip backslash
+        } else if raw_ch == '\n' {
             self.index += 1;
-            self.column += 1;
-
-            // Skip escaped character
-            self.index += next.len_utf8() as u32;
-            self.column += 1;
-
-            return unescaped;
-        }
-
-        // Normal character handling
-        if raw_ch == '\n' {
             self.line += 1;
             self.column = 0;
+            raw_ch
         } else if raw_ch == '\r' {
-            // CR can be standalone or part of CRLF
-            let next_pos = self.index as usize + 1;
-            let next = if next_pos < self.length as usize {
-                self.input[next_pos..].chars().next()
-            } else {
-                None
-            };
-            if next == Some('\n') {
-                // CRLF - consume both, count as single newline
-                self.index += 2;
-                self.line += 1;
-                self.column = 0;
-                return '\n';
-            } else {
-                // Standalone CR - treat as newline
-                self.index += 1;
-                self.line += 1;
-                self.column = 0;
-                return '\r';
-            }
+            // CR can be standalone or part of CRLF; either is one newline
+            let crlf =
+                self.input.get(pos + 1..self.length as usize).is_some_and(|s| s.starts_with('\n'));
+            self.index += if crlf { 2 } else { 1 };
+            self.line += 1;
+            self.column = 0;
+            if crlf { '\n' } else { '\r' }
         } else {
+            self.index += raw_ch.len_utf8() as u32;
             self.column += 1;
-        }
-        // Advance by the byte length of the current character
-        self.index += raw_ch.len_utf8() as u32;
-        raw_ch
+            raw_ch
+        };
+        self.skip_line_continuation();
+        ch
     }
 
     /// Checks if the input starts with the given string at current position.
