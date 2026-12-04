@@ -36,6 +36,8 @@ enum EntityError {
     At(u32, u32, u32),
     /// The input ended inside the entity, a `CursorError`.
     Eof(u32, u32, u32),
+    /// The cursor moved onto a bad escape inside the entity, which it throws for (see `recover_at_bad_escape`).
+    BadEscape(u32, u32, u32),
 }
 
 /// What Angular's `EscapedCharacterCursor` throws when it moves onto a bad escape (see `cursor_escape_error`).
@@ -2945,15 +2947,17 @@ impl<'a> HtmlLexer<'a> {
 
     /// After a `scan_entity` in an attribute value: when the entity had an error,
     /// Angular's `_consumeTagOpen` catches it, marks the tag incomplete and goes on
-    /// after the entity. EOF is not caught there: the tag is left as it is. The
-    /// text before the entity is kept. Returns whether the tag was stopped.
+    /// after the entity. A `CursorError` (EOF, a bad escape) is not caught there: the
+    /// tag is left as it is, and lexing goes on as text from a bad escape. The text
+    /// before the entity is kept. Returns whether the tag was stopped.
     fn abort_tag_on_entity_error(&mut self, text_start: u32, entity_start: u32) -> bool {
-        let (index, line, column, mark_incomplete) = match self.entity_error.take() {
-            None => return false,
-            Some(EntityError::At(index, line, column)) => (index, line, column, true),
-            Some(EntityError::Eof(index, line, column)) => (index, line, column, false),
-        };
-        if entity_start > text_start {
+        let Some(error) = self.entity_error.take() else { return false };
+        let (EntityError::At(index, line, column)
+        | EntityError::Eof(index, line, column)
+        | EntityError::BadEscape(index, line, column)) = error;
+        let bad_escape = matches!(error, EntityError::BadEscape(..));
+        // At a bad escape, Angular has ended the text token before the entity, an empty one too.
+        if entity_start > text_start || bad_escape {
             let text = &self.input[text_start as usize..entity_start as usize];
             let normalized = self.normalize_line_endings(text);
             self.tokens.push(HtmlToken::with_part(
@@ -2966,7 +2970,9 @@ impl<'a> HtmlLexer<'a> {
         self.index = index;
         self.line = line;
         self.column = column;
-        if mark_incomplete {
+        if bad_escape {
+            self.recover_at_bad_escape();
+        } else if matches!(error, EntityError::At(..)) {
             for token in self.tokens.iter_mut().rev() {
                 if token.token_type == HtmlTokenType::TagOpenStart {
                     token.token_type = HtmlTokenType::IncompleteTagOpen;
@@ -3639,10 +3645,14 @@ impl<'a> HtmlLexer<'a> {
                     // empty), the characters the entity read are lost, and lexing goes on where its cursor stopped.
                     self.push_text(text_start, entity_start);
                     let (EntityError::At(index, line, column)
-                    | EntityError::Eof(index, line, column)) = error;
+                    | EntityError::Eof(index, line, column)
+                    | EntityError::BadEscape(index, line, column)) = error;
                     self.index = index;
                     self.line = line;
                     self.column = column;
+                    if matches!(error, EntityError::BadEscape(..)) {
+                        self.recover_at_bad_escape();
+                    }
                     return;
                 }
                 // If entity parsing failed, scan_entity reverted the index
@@ -3681,13 +3691,27 @@ impl<'a> HtmlLexer<'a> {
         let start = self.index;
         let start_line = self.line;
         let start_col = self.column;
-        self.advance(); // consume '&'
+        // Moves past a character, but stops at a bad escape: Angular's cursor throws out of `_consumeEntity` there.
+        macro_rules! advance {
+            () => {
+                match self.advance_in_entity() {
+                    Some(ch) => ch,
+                    None => {
+                        self.index = start;
+                        self.line = start_line;
+                        self.column = start_col;
+                        return false;
+                    }
+                }
+            };
+        }
+        advance!(); // consume '&'
 
         if self.peek() == '#' {
             // Numeric entity: &#123; or &#x7B;
-            self.advance(); // consume '#'
+            advance!(); // consume '#'
             let is_hex = self.peek() == 'x' || self.peek() == 'X';
-            let hex_marker = if is_hex { Some(self.advance()) } else { None }; // consume 'x' or 'X'
+            let hex_marker = if is_hex { Some(advance!()) } else { None }; // consume 'x' or 'X'
 
             // Consume digits (the characters the cursor reads, so escaped ones count)
             let mut num_str = String::new();
@@ -3700,12 +3724,12 @@ impl<'a> HtmlLexer<'a> {
                 } else if !ch.is_ascii_digit() {
                     break;
                 }
-                num_str.push(self.advance());
+                num_str.push(advance!());
             }
 
             if self.peek() == ';' {
                 let num_str = num_str.as_str();
-                self.advance(); // consume ';'
+                advance!(); // consume ';'
 
                 // Parse and decode
                 let code_point =
@@ -3747,8 +3771,9 @@ impl<'a> HtmlLexer<'a> {
             // Numeric entity doesn't end with semicolon - this is an error
             // Advance cursor to include the peeked character in the error message
             // (unless we're at the end; a NUL is read like Angular's cursor does)
-            if self.index >= self.length {
-                // EOF - report "Unexpected character EOF"
+            if self.index >= self.length || self.at_escape_cut_short() {
+                // EOF, or an escape the cursor cannot move past - report "Unexpected character EOF" at the end
+                self.move_raw_to(self.length);
                 self.push_error(
                     "Unexpected character \"EOF\"".to_string(),
                     (self.line, self.column),
@@ -3757,7 +3782,7 @@ impl<'a> HtmlLexer<'a> {
                 );
                 self.entity_error = Some(EntityError::Eof(self.index, self.line, self.column));
             } else {
-                self.advance();
+                advance!();
                 let entity_str = self.cursor_text(start, self.index);
                 let entity_type = if is_hex { "hexadecimal" } else { "decimal" };
                 self.push_error(format!(
@@ -3779,12 +3804,12 @@ impl<'a> HtmlLexer<'a> {
             if !ch.is_ascii_alphanumeric() {
                 break;
             }
-            name.push(self.advance());
+            name.push(advance!());
         }
 
         // Check for semicolon (an empty name is an unknown entity, as in Angular)
         if self.peek() == ';' {
-            self.advance(); // consume ';'
+            advance!(); // consume ';'
 
             if get_named_entities().contains_key(name.as_str()) {
                 // As Angular's `getChars`, both parts hold the characters the cursor read
@@ -3822,6 +3847,17 @@ impl<'a> HtmlLexer<'a> {
         self.line = start_line;
         self.column = start_col;
         false
+    }
+
+    /// Moves past the cursor character inside an entity. When it lands on a bad escape, Angular's cursor throws out of
+    /// `_consumeEntity`: records where in `entity_error` and returns none.
+    fn advance_in_entity(&mut self) -> Option<char> {
+        let ch = self.advance();
+        if self.cursor_escape_error().is_some() {
+            self.entity_error = Some(EntityError::BadEscape(self.index, self.line, self.column));
+            return None;
+        }
+        Some(ch)
     }
 }
 

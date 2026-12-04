@@ -3607,6 +3607,41 @@ mod entities_extended {
     }
 
     #[test]
+    fn should_stop_an_entity_at_a_bad_escape_in_it() {
+        // Angular's cursor throws out of `_consumeEntity` when it moves onto a bad escape: the entity is lost, and its
+        // tokenizer reads the escape as a `\` of text. Expected values are from Angular 22.3.0 (with UTF-8 offsets).
+        use HtmlTokenType::*;
+        let text = |value: &str, start, end| (Text, vec![value.to_string()], start, end);
+        let eof = |offset| (Eof, vec![], offset, offset);
+        let invalid = |offset| vec![("Invalid hexadecimal escape sequence".to_string(), offset)];
+        assert_eq!(lex(r"&#\xz;", true), (vec![text("\\", 0, 6), eof(6)], invalid(4)));
+        assert_eq!(lex(r"&#1\xz;", true), (vec![text("\\", 0, 7), eof(7)], invalid(5)));
+        assert_eq!(lex(r"&#x\xé;", true), (vec![text("\\", 0, 8), eof(8)], invalid(5)));
+        assert_eq!(lex(r"&#4\ué00;", true), (vec![text("\\", 0, 10), eof(10)], invalid(5)));
+        assert_eq!(lex(r"a&#\xz;b", true), (vec![text("a\\b", 0, 8), eof(8)], invalid(5)));
+        assert_eq!(lex(r"&\xzz;", true), (vec![text("\\;", 0, 6), eof(6)], invalid(3)));
+        // In an attribute value, the tag is left as it is and lexing goes on as text.
+        let parts = |parts: &[&str]| parts.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            lex(r#"<a b="&#\xz;">"#, true),
+            (
+                vec![
+                    (TagOpenStart, parts(&["", "a"]), 0, 2),
+                    (AttrName, parts(&["", "b"]), 3, 4),
+                    (AttrQuote, parts(&["\""]), 5, 6),
+                    (AttrValueText, parts(&[""]), 6, 6),
+                    text("\\\">", 8, 14),
+                    eof(14),
+                ],
+                invalid(10)
+            )
+        );
+        // An escape the end of the input cuts short: the cursor cannot move past it.
+        let eof_error = vec![("Unexpected character \"EOF\"".to_string(), 6)];
+        assert_eq!(lex(r"&#1\x4", true), (vec![text("", 0, 0), eof(6)], eof_error));
+    }
+
+    #[test]
     fn should_parse_entities_with_more_than_4_hex_digits() {
         // TS: it("should parse entities with more than 4 hex digits", ...)
         // &#x1f600; is 😀 emoji (5 hex digits)
