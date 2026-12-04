@@ -2097,6 +2097,15 @@ mod escaped_line_continuations {
     }
 
     #[test]
+    fn should_skip_only_the_cr_of_a_crlf() {
+        // The LF is read as is, and an escape after it is decoded.
+        assert_eq!(lex("a\\\r\nb"), (vec![text("a\nb", 0, 5), eof(5)], vec![]));
+        assert_eq!(lex("a\\\r\n\\x41"), (vec![text("a\nA", 0, 8), eof(8)], vec![]));
+        // An escaped NUL there ends the input: the bad escape after it is not read.
+        assert_eq!(lex("a\\\r\n\\x00\\xzz").1, []);
+    }
+
+    #[test]
     fn should_report_nothing_after_an_escaped_nul_in_text() {
         // Angular's text ends at the NUL, which ends the input: the open tag after it is not read.
         assert_eq!(lex("\\0<a b=\""), (vec![eof(0)], vec![]));
