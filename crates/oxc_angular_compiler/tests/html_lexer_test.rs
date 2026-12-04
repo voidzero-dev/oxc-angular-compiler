@@ -2115,6 +2115,34 @@ mod escaped_line_continuations {
     }
 
     #[test]
+    fn should_read_a_backslash_starting_a_token_after_it_as_is() {
+        // The token starts after the line continuation, and its escape is not decoded.
+        assert_eq!(lex("\\\n\\x41"), (vec![text("\\x41", 2, 6), eof(6)], vec![]));
+        let block_close = (HtmlTokenType::BlockClose, vec![], 6, 7);
+        assert_eq!(lex("\\\n\\u{0}"), (vec![text("\\u{0", 2, 6), block_close, eof(7)], vec![]));
+        let parts = |parts: &[&str]| parts.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            lex("<a b=\"\\\n\\x41\">").0[3],
+            (HtmlTokenType::AttrValueText, parts(&["\\x41"]), 8, 12)
+        );
+        assert_eq!(
+            lex("<!--\\\n\\x41-->").0[1],
+            (HtmlTokenType::RawText, parts(&["\\x41"]), 6, 10)
+        );
+        // After a start marker too.
+        let interpolation = (HtmlTokenType::Interpolation, parts(&["{{", "\\u{", "}}"]), 0, 9);
+        assert_eq!(
+            lex("{{\\\n\\u{}}"),
+            (vec![text("", 0, 0), interpolation, text("", 9, 9), eof(9)], vec![])
+        );
+        let pi = (HtmlTokenType::ProcessingInstruction, parts(&["\\x0--"]), 0, 10);
+        assert_eq!(lex("<?\\\n\\x0-->"), (vec![pi, eof(10)], vec![]));
+        // And after a processing instruction that ends in error.
+        let unexpected = ("Unexpected character \"\\\"".to_string(), 6);
+        assert_eq!(lex("<?x?\\\n\\xZZ>"), (vec![text("\\xZZ>", 6, 11), eof(11)], vec![unexpected]));
+    }
+
+    #[test]
     fn should_skip_only_the_cr_of_a_crlf() {
         // The LF is read as is, and an escape after it is decoded.
         assert_eq!(lex("a\\\r\nb"), (vec![text("a\nb", 0, 5), eof(5)], vec![]));
@@ -2128,6 +2156,56 @@ mod escaped_line_continuations {
         // Angular's text ends at the NUL, which ends the input: the open tag after it is not read.
         assert_eq!(lex("\\0<a b=\""), (vec![eof(0)], vec![]));
         assert_eq!(lex("\\0\\\n<a b=\""), (vec![eof(0)], vec![]));
+    }
+}
+
+/// Code-point escapes (`\x`, `\u`, `\u{...}`) in the text of tokens, read as Angular's cursor reads them. Expected
+/// values are from Angular 22.3.0.
+mod escaped_code_points {
+    use super::*;
+
+    type Token = (HtmlTokenType, Vec<String>, u32, u32);
+    type Lexed = (Vec<Token>, Vec<(String, u32)>);
+
+    /// Tokens with their spans, and errors with their offsets, of an escaped string.
+    fn lex(input: &str) -> Lexed {
+        let result = HtmlLexer::new(input).with_escaped_string(true).tokenize();
+        let tokens =
+            result.tokens.into_iter().map(|t| (t.token_type, t.parts, t.start, t.end)).collect();
+        (tokens, result.errors.into_iter().map(|e| (e.msg, e.offset)).collect())
+    }
+
+    fn text(value: &str, start: u32, end: u32) -> Token {
+        (HtmlTokenType::Text, vec![value.to_string()], start, end)
+    }
+
+    fn eof(offset: u32) -> Token {
+        (HtmlTokenType::Eof, vec![], offset, offset)
+    }
+
+    fn eof_error(offset: u32) -> (String, u32) {
+        ("Unexpected character \"EOF\"".to_string(), offset)
+    }
+
+    #[test]
+    fn should_read_the_digits_like_parse_int() {
+        // `parseInt("0\\", 16)` is 0: an escaped NUL, which ends the text.
+        let (tokens, errors) = lex(r"a\x0\b");
+        assert_eq!((&tokens[0].1, errors), (&vec!["a".to_string()], vec![]));
+    }
+
+    #[test]
+    fn should_read_invalid_digits_as_a_backslash() {
+        let invalid = ("Invalid hexadecimal escape sequence".to_string(), 2);
+        assert_eq!(lex(r"\xzzb"), (vec![text("\\b", 0, 5), eof(5)], vec![invalid]));
+    }
+
+    #[test]
+    fn should_drop_the_token_at_an_escape_cut_short_by_the_end_of_the_input() {
+        // Angular's cursor throws inside the token: it is lost, and the error is the one at the end of the input.
+        assert_eq!(lex(r"a\u{12"), (vec![eof(6)], vec![eof_error(6)]));
+        assert_eq!(lex(r"{{a\u{"), (vec![text("", 0, 0), eof(6)], vec![eof_error(6)]));
+        assert_eq!(lex(r#"<a b="\u{"#).1, [eof_error(9)]);
     }
 }
 

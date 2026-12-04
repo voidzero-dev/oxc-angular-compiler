@@ -48,6 +48,9 @@ enum EscapeError {
     InvalidHex { digits: u32, end: Option<u32> },
 }
 
+/// The error Angular reports when its cursor moves past the end of the input.
+const EOF_ERROR: &str = "Unexpected character \"EOF\"";
+
 /// A code-point escape as Angular's `EscapedCharacterCursor` reads it (see `code_point_escape`).
 #[derive(Debug, Clone, Copy)]
 struct CodePointEscape {
@@ -349,231 +352,84 @@ fn parse_int_prefix(digits: &str, radix: u32) -> Option<u32> {
 
 /// Processes escape sequences in text when in "escaped strings" mode.
 /// This is used when tokenize_expansion_forms is false (Angular's default for inline templates).
-/// Returns (processed_text, errors, encountered_null).
+/// Returns (processed_text, errors, encountered_null), with error offsets in bytes into `text`.
 /// When a null character (\0) is encountered, everything after it is discarded (EOF behavior),
 /// unless `keep_nul` is set: then it decodes to `\0` and the text goes on.
-fn process_escape_sequences(text: &str, keep_nul: bool) -> (String, Vec<(String, usize)>, bool) {
+/// Code-point escapes are read as Angular's cursor reads them (see `code_point_escape`): one cut short by the end of
+/// the text is an EOF error there, unless it is NUL.
+/// With `first_raw`, the first character is read as is, as Angular's cursor reads one after a line continuation.
+fn process_escape_sequences(
+    text: &str,
+    keep_nul: bool,
+    first_raw: bool,
+) -> (String, Vec<(String, usize)>, bool) {
     let mut result = String::with_capacity(text.len());
     let mut errors = Vec::new();
-    let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
-    let mut encountered_null = false;
-
-    // An escaped NUL that ends at `next`: kept as `\0` with `keep_nul`, else the end of the text.
-    macro_rules! nul {
-        ($next:expr) => {{
-            if keep_nul {
+    if first_raw && let Some(ch) = text.chars().next() {
+        result.push(ch);
+        i = ch.len_utf8();
+    }
+    while let Some(ch) = text[i..].chars().next() {
+        let next = text[i..].strip_prefix('\\').and_then(|rest| rest.chars().next());
+        let Some(next) = next else {
+            result.push(ch);
+            i += ch.len_utf8();
+            continue;
+        };
+        if let Some(escape) = code_point_escape(&text[i..]) {
+            if escape.value == Some(0) {
+                // An escaped NUL: Angular's cursor peeks it as EOF
+                if !keep_nul {
+                    return (result, errors, true);
+                }
                 result.push('\0');
-                i = $next;
+                i += escape.len;
                 continue;
             }
-            encountered_null = true;
-            break;
-        }};
-    }
-
-    while i < chars.len() {
-        if chars[i] == '\\' && i + 1 < chars.len() {
-            let next = chars[i + 1];
-            match next {
-                // Standard escape sequences
-                '\'' | '"' | '`' | '\\' => {
-                    result.push(next);
-                    i += 2;
+            match escape.value {
+                Some(value) if escape.complete => result.extend(char::from_u32(value)),
+                // Invalid digits: Angular reads the escape as a `\` of text
+                None if !escape.eof => {
+                    errors.push((
+                        "Invalid hexadecimal escape sequence".to_string(),
+                        i + escape.digits,
+                    ));
+                    result.push('\\');
                 }
-                'n' => {
-                    result.push('\n');
-                    i += 2;
-                }
-                'r' => {
-                    // \r gets normalized to \n
-                    result.push('\n');
-                    i += 2;
-                }
-                'v' => {
-                    result.push('\x0B');
-                    i += 2;
-                }
-                't' => {
-                    result.push('\t');
-                    i += 2;
-                }
-                'b' => {
-                    result.push('\x08');
-                    i += 2;
-                }
-                'f' => {
-                    result.push('\x0C');
-                    i += 2;
-                }
-                '0' => {
-                    // \0 is null character - treat as EOF (everything after is discarded)
-                    // But if followed by more octal digits (1-7), it might produce a non-null value
-                    if i + 2 < chars.len() && ('0'..='7').contains(&chars[i + 2]) {
-                        // Could be octal like \001, \007, \077
-                        let mut octal = String::new();
-                        let mut j = i + 1; // Start from the first '0'
-                        while j < chars.len() && octal.len() < 3 && ('0'..='7').contains(&chars[j])
-                        {
-                            octal.push(chars[j]);
-                            j += 1;
-                        }
-                        if let Ok(code) = u8::from_str_radix(&octal, 8) {
-                            if code > 0 {
-                                result.push(code as char);
-                            } else {
-                                // Result is null - treat as EOF
-                                nul!(j);
-                            }
-                        }
-                        i = j;
-                    } else if i + 2 < chars.len() && chars[i + 2].is_ascii_digit() {
-                        // \0 followed by 8 or 9 - \0 is null (EOF), stop processing
-                        nul!(i + 2);
-                    } else {
-                        // Just \0 - null character, treat as EOF
-                        nul!(i + 2);
-                    }
-                }
-                '1'..='7' => {
-                    // Octal escape sequence
-                    let mut octal = String::new();
-                    let mut j = i + 1;
-                    while j < chars.len() && octal.len() < 3 && ('0'..='7').contains(&chars[j]) {
-                        octal.push(chars[j]);
-                        j += 1;
-                    }
-                    if let Ok(code) = u8::from_str_radix(&octal, 8) {
-                        if code > 0 {
-                            result.push(code as char);
-                        } else {
-                            // Null character - treat as EOF
-                            nul!(j);
-                        }
-                    }
-                    i = j;
-                }
-                '8' | '9' => {
-                    // Invalid octal - treat as literal
-                    result.push(next);
-                    i += 2;
-                }
-                'x' => {
-                    // Hex escape sequence: \xNN
-                    if i + 3 < chars.len()
-                        && chars[i + 2].is_ascii_hexdigit()
-                        && chars[i + 3].is_ascii_hexdigit()
-                    {
-                        let hex: String = chars[i + 2..i + 4].iter().collect();
-                        if let Ok(code) = u8::from_str_radix(&hex, 16) {
-                            if code > 0 {
-                                result.push(code as char);
-                            } else {
-                                // Null character - treat as EOF
-                                nul!(i + 4);
-                            }
-                        }
-                        i += 4;
-                    } else if i + 2 >= chars.len() {
-                        // Hit EOF after \x
-                        errors.push(("Unexpected character \"EOF\"".to_string(), i + 2));
-                        result.push('\\');
-                        result.push('x');
-                        i += 2;
-                    } else {
-                        // Invalid hex characters after \x
-                        errors.push(("Invalid hexadecimal escape sequence".to_string(), i + 2));
-                        result.push('\\');
-                        result.push('x');
-                        i += 2;
-                    }
-                }
-                'u' => {
-                    // Unicode escape sequence: \uNNNN or \u{N...}
-                    if i + 2 < chars.len() && chars[i + 2] == '{' {
-                        // Variable length Unicode: \u{N...}
-                        let mut j = i + 3;
-                        let mut hex = String::new();
-                        while j < chars.len() && chars[j] != '}' && chars[j].is_ascii_hexdigit() {
-                            hex.push(chars[j]);
-                            j += 1;
-                        }
-                        if j < chars.len() && chars[j] == '}' && !hex.is_empty() {
-                            if let Ok(code) = u32::from_str_radix(&hex, 16) {
-                                if code == 0 {
-                                    // Null character - treat as EOF
-                                    nul!(j + 1);
-                                }
-                                if let Some(ch) = char::from_u32(code) {
-                                    result.push(ch);
-                                }
-                            }
-                            i = j + 1;
-                        } else if j >= chars.len() {
-                            // Hit EOF
-                            errors.push(("Unexpected character \"EOF\"".to_string(), i + 3));
-                            result.push('\\');
-                            result.push('u');
-                            i += 2;
-                        } else {
-                            // Invalid characters (like \u{GG})
-                            errors.push(("Invalid hexadecimal escape sequence".to_string(), i + 3));
-                            result.push('\\');
-                            result.push('u');
-                            i += 2;
-                        }
-                    } else if i + 5 < chars.len() {
-                        // Fixed length Unicode: \uNNNN
-                        let valid = chars[i + 2..i + 6].iter().all(|c| c.is_ascii_hexdigit());
-                        if valid {
-                            let hex: String = chars[i + 2..i + 6].iter().collect();
-                            if let Ok(code) = u32::from_str_radix(&hex, 16) {
-                                if code == 0 {
-                                    // Null character - treat as EOF
-                                    nul!(i + 6);
-                                }
-                                if let Some(ch) = char::from_u32(code) {
-                                    result.push(ch);
-                                }
-                            }
-                            i += 6;
-                        } else {
-                            // Invalid characters (like \uGGGG)
-                            errors.push(("Invalid hexadecimal escape sequence".to_string(), i + 2));
-                            result.push('\\');
-                            result.push('u');
-                            i += 2;
-                        }
-                    } else {
-                        // Incomplete sequence (hit EOF)
-                        errors.push(("Unexpected character \"EOF\"".to_string(), i + 2));
-                        result.push('\\');
-                        result.push('u');
-                        i += 2;
-                    }
-                }
-                '\n' | '\r' => {
-                    // A line continuation: as Angular's cursor, skip the backslash and one CR or LF (so a CRLF
-                    // leaves its LF), and read the character after it as is.
-                    i += 2;
-                    if let Some(&ch) = chars.get(i) {
-                        result.push(ch);
-                        i += 1;
-                    }
-                }
+                // The text ends inside the escape
                 _ => {
-                    // Unknown escape - just use the character after backslash
+                    errors.push((EOF_ERROR.to_string(), text.len()));
+                    result.push('\\');
                     result.push(next);
                     i += 2;
+                    continue;
                 }
             }
-        } else {
-            result.push(chars[i]);
-            i += 1;
+            i += escape.len;
+            continue;
+        }
+        i += 1 + next.len_utf8();
+        match next {
+            'n' | 'r' => result.push('\n'), // \r gets normalized to \n
+            'v' => result.push('\x0B'),
+            't' => result.push('\t'),
+            'b' => result.push('\x08'),
+            'f' => result.push('\x0C'),
+            '\n' | '\r' => {
+                // A line continuation: as Angular's cursor, skip the backslash and one CR or LF (so a CRLF
+                // leaves its LF), and read the character after it as is.
+                if let Some(ch) = text[i..].chars().next() {
+                    result.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            // Any other escaped character, quotes and backslashes too, is itself
+            _ => result.push(next),
         }
     }
 
-    (result, errors, encountered_null)
+    (result, errors, false)
 }
 
 /// Merges adjacent text tokens and adjacent attribute value text tokens.
@@ -840,6 +696,7 @@ impl<'a> HtmlLexer<'a> {
             let mut errors_to_add: Vec<(String, u32)> = Vec::new();
             let mut null_encountered = false;
             let mut null_token_idx = None;
+            let mut cut_short_token = None;
 
             for (token_idx, token) in tokens.iter_mut().enumerate() {
                 if null_encountered {
@@ -849,13 +706,45 @@ impl<'a> HtmlLexer<'a> {
                 // Angular's cursor peeks a NUL as EOF but can move past it. Its processing instruction scan reaches
                 // one only inside quotes, which it moves past, so the NUL stays in the content and lexing goes on.
                 let keep_nul = token.token_type == HtmlTokenType::ProcessingInstruction;
+                // Where each part starts: at the token start, but the content of an interpolation, a processing
+                // instruction or a doctype after its start marker and a line continuation there. Angular's cursor
+                // reads the character after one as is.
+                let start = token.effective_full_start() as usize;
+                let (content_idx, marker_len) = match token.token_type {
+                    HtmlTokenType::Interpolation | HtmlTokenType::AttrValueInterpolation => {
+                        (1, token.parts.first().map_or(0, String::len))
+                    }
+                    HtmlTokenType::ProcessingInstruction | HtmlTokenType::DocType => (0, 2),
+                    _ => (0, 0),
+                };
+                let marker_end = start + marker_len;
+                let after_continuation = marker_len > 0 && self.is_line_continuation_at(marker_end);
+                let content_start = marker_end + if after_continuation { 2 } else { 0 };
                 // Process escape sequences in token parts
-                for part in &mut token.parts {
-                    let (processed, errs, has_null) = process_escape_sequences(part, keep_nul);
+                for (part_idx, part) in token.parts.iter_mut().enumerate() {
+                    let part_start = if part_idx == content_idx { content_start } else { start };
+                    let first_raw = part.starts_with('\\') && self.reads_raw_at(part_start);
+                    let (processed, errs, has_null) =
+                        process_escape_sequences(part, keep_nul, first_raw);
                     *part = processed;
+                    // An escape cut short by the end of the input throws an EOF error there in Angular, which may be
+                    // the one the lexer reports: the token is lost, and the input ends.
+                    let mut cut_short = false;
                     for (msg, offset) in errs {
-                        // The error offset is relative to the token start
-                        errors_to_add.push((msg, token.start + offset as u32));
+                        let offset = if msg == EOF_ERROR {
+                            cut_short = true;
+                            token.end
+                        } else {
+                            part_start as u32 + offset as u32
+                        };
+                        if !self.errors.iter().any(|e| e.offset == offset && e.msg == msg) {
+                            errors_to_add.push((msg, offset));
+                        }
+                    }
+                    if cut_short {
+                        cut_short_token = Some((token_idx, token.end));
+                        null_encountered = true;
+                        break;
                     }
                     if has_null {
                         null_encountered = true;
@@ -871,6 +760,10 @@ impl<'a> HtmlLexer<'a> {
                 }
             }
 
+            if let Some((idx, end)) = cut_short_token {
+                tokens.truncate(idx);
+                tokens.push(HtmlToken::empty(HtmlTokenType::Eof, end, end));
+            }
             // If null was encountered, truncate tokens after that point and ensure EOF is present
             if let Some(idx) = null_token_idx {
                 // Keep tokens up to and including the null token
@@ -1139,7 +1032,7 @@ impl<'a> HtmlLexer<'a> {
         let Some(error) = self.cursor_escape_error() else { return false };
         let past_nul = self.tokens.iter().any(|t| {
             t.token_type == HtmlTokenType::Text
-                && t.parts.iter().any(|p| process_escape_sequences(p, false).2)
+                && t.parts.iter().any(|p| process_escape_sequences(p, false, false).2)
         });
         if past_nul {
             return false;
@@ -3879,15 +3772,16 @@ mod tests {
                 0,
             ),
             ("\\u{zz}", &[Text, Eof][..], 1),
-            ("\\x7}", &[Text, Eof][..], 1),
+            // `parseInt("7}", 16)` is 7.
+            ("\\x7}", &[Text, Eof][..], 0),
             ("\\u{7b}{a}}", &[Text, Interpolation, Text, Eof][..], 0),
             ("{{ \\u{7d}}", &[Text, Interpolation, Text, Eof][..], 0),
             ("&amp\\x3b", &[Text, EncodedEntity, Text, Eof][..], 0),
             ("\\x26amp;", &[Text, EncodedEntity, Text, Eof][..], 0),
             ("\\x3c\\x21-- x -->", &[CommentStart, RawText, CommentEnd, Eof][..], 0),
             ("a \\x3c\\ud83d\\ude00 b", &[Text, Eof][..], 0),
-            // Cut short by the end of the input, as Angular's cursor reports it.
-            ("a\\u{7d", &[Text, Eof][..], 1),
+            // Cut short by the end of the input, as Angular's cursor reports it: the text is lost.
+            ("a\\u{7d", &[Eof][..], 1),
         ] {
             let result = HtmlLexer::new(input).with_escaped_string(true).tokenize();
             let found: Vec<_> = result.tokens.iter().map(|t| t.token_type).collect();
@@ -3946,11 +3840,9 @@ mod tests {
             [
                 ("Invalid hexadecimal escape sequence", (0, 14), 14),
                 ("Invalid hexadecimal escape sequence", (0, 19), 19),
-                ("Invalid hexadecimal escape sequence", (0, 26), 26),
-                ("Invalid hexadecimal escape sequence", (1, 4), 33),
-                ("Invalid hexadecimal escape sequence", (3, 0), 39),
-                ("Invalid hexadecimal escape sequence", (3, 4), 43),
-                ("Invalid hexadecimal escape sequence", (4, 1), 55),
+                ("Invalid hexadecimal escape sequence", (1, 5), 34),
+                ("Invalid hexadecimal escape sequence", (3, 1), 40),
+                ("Unexpected character \"EOF\"", (5, 0), 58),
             ]
         );
     }
