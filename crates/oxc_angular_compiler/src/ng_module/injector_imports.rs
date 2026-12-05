@@ -41,7 +41,6 @@ use super::module_with_providers::{MwpModule, static_method_ng_module, top_level
 use crate::component::ImportedName;
 use crate::directive::{StringConsts, angular_core_identifier, find_angular_class_decorator};
 use crate::output::ast::{LiteralArrayExpr, OutputExpression, ReadPropExpr, ReadVarExpr};
-use crate::util::is_metadata_property;
 
 /// How deep `const` lists and imports are followed in this file.
 const MAX_DEPTH: u16 = 64;
@@ -182,9 +181,6 @@ pub fn injector_entries<'s>(
     // Like `extract_ng_module_metadata_in`, a later property wins.
     for property in &object.properties {
         let ObjectPropertyKind::ObjectProperty(property) = property else { continue };
-        if !is_metadata_property(property) {
-            continue;
-        }
         let key = match &property.key {
             PropertyKey::StaticIdentifier(id) => id.name.as_str(),
             PropertyKey::StaticStringLiteral(lit) | PropertyKey::StringLiteral(lit) => {
@@ -299,7 +295,12 @@ fn decorator_fields<'s>(
         return None;
     };
     for property in &object.properties {
-        let ObjectPropertyKind::ObjectProperty(property) = property else { return None };
+        let property = match property {
+            ObjectPropertyKind::ObjectProperty(property) => property,
+            // Like ngtsc's `reflectObjectLiteral`, a method is not a field.
+            ObjectPropertyKind::MethodProperty(_) => continue,
+            ObjectPropertyKind::SpreadProperty(_) => return None,
+        };
         fields.push((property.key.static_name()?.into_cow_str()?, &property.value));
     }
     Some(fields)

@@ -39,8 +39,8 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, BindingPattern, CallExpression, Decorator,
     ExportDefaultDeclaration, Expression, ExpressionStatement, Function, IdentifierReference,
-    MethodDefinition, ObjectExpression, ObjectProperty, ObjectPropertyKind, Program, PropertyKey,
-    PropertyKind, Statement,
+    MethodDefinition, ObjectExpression, ObjectMethodProperty, ObjectPropertyKind, Program,
+    PropertyKey, Statement,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_diagnostics::OxcDiagnostic;
@@ -427,14 +427,10 @@ impl<'a> Visit<'a> for DeclarationCollector<'_, 'a> {
         self.method = outer;
     }
 
-    fn visit_object_property(&mut self, prop: &ObjectProperty<'a>) {
-        if prop.method || prop.kind != PropertyKind::Init {
-            let outer = self.method.replace(prop.value.span());
-            walk::walk_object_property(self, prop);
-            self.method = outer;
-        } else {
-            walk::walk_object_property(self, prop);
-        }
+    fn visit_object_method_property(&mut self, prop: &ObjectMethodProperty<'a>) {
+        let outer = self.method.replace(prop.value.span);
+        walk::walk_object_method_property(self, prop);
+        self.method = outer;
     }
 
     fn visit_function(&mut self, func: &Function<'a>, flags: ScopeFlags) {
@@ -2413,7 +2409,7 @@ fn host_directive_entry_property<'a>(
             };
             (key == name).then_some(&prop.value)
         }
-        ObjectPropertyKind::SpreadProperty(_) => None,
+        ObjectPropertyKind::MethodProperty(_) | ObjectPropertyKind::SpreadProperty(_) => None,
     })
 }
 
@@ -2459,7 +2455,8 @@ fn has_animate_leave_host(host: &ObjectExpression<'_>) -> bool {
                             }
                             _ => None,
                         },
-                        ObjectPropertyKind::SpreadProperty(_) => None,
+                        ObjectPropertyKind::MethodProperty(_)
+                        | ObjectPropertyKind::SpreadProperty(_) => None,
                     })
                     .collect()
             })

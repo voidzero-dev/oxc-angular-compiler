@@ -1856,6 +1856,13 @@ fn collect_expr_symbols<'a>(
                         }
                         collect_expr_symbols(&p.value, semantic, out, called);
                     }
+                    // A method body runs lazily, like a function expression;
+                    // only a computed key is read now.
+                    ObjectPropertyKind::MethodProperty(m) => {
+                        if let Some(key_expr) = m.key.as_expression() {
+                            collect_expr_symbols(key_expr, semantic, out, called);
+                        }
+                    }
                     ObjectPropertyKind::SpreadProperty(spread) => {
                         collect_expr_symbols(&spread.argument, semantic, out, called);
                     }

@@ -20,15 +20,14 @@ use oxc_ast::ast::{
     ForStatementInit, ForStatementLeft, FormalParameters, Function, FunctionBody,
     IdentifierReference, ImportDeclarationSpecifier, LogicalExpression, MethodDefinition,
     MethodDefinitionKind, ModuleExportName, ObjectExpression, ObjectPropertyKind, Program,
-    PropertyKey, PropertyKind, Statement, StaticBlock, StaticMemberExpression, Super,
-    SwitchStatement, TSCallSignatureDeclaration, TSConditionalType,
-    TSConstructSignatureDeclaration, TSConstructorType, TSEnumDeclaration, TSEnumMemberName,
-    TSFunctionType, TSInferType, TSInterfaceDeclaration, TSLiteral, TSMappedType,
-    TSMethodSignature, TSModuleReference, TSNamespaceDeclaration, TSNamespaceDeclarationBody,
-    TSQualifiedName, TSTupleElement, TSType, TSTypeAliasDeclaration, TSTypeName,
-    TSTypeOperatorOperator, TSTypeParameterDeclaration, TSTypeParameterInstantiation,
-    TSTypeQueryExprName, TSTypeReference, TemplateLiteral, ThisExpression, UnaryExpression,
-    VariableDeclaration, VariableDeclarationKind,
+    PropertyKey, Statement, StaticBlock, StaticMemberExpression, Super, SwitchStatement,
+    TSCallSignatureDeclaration, TSConditionalType, TSConstructSignatureDeclaration,
+    TSConstructorType, TSEnumDeclaration, TSEnumMemberName, TSFunctionType, TSInferType,
+    TSInterfaceDeclaration, TSLiteral, TSMappedType, TSMethodSignature, TSModuleReference,
+    TSNamespaceDeclaration, TSNamespaceDeclarationBody, TSQualifiedName, TSTupleElement, TSType,
+    TSTypeAliasDeclaration, TSTypeName, TSTypeOperatorOperator, TSTypeParameterDeclaration,
+    TSTypeParameterInstantiation, TSTypeQueryExprName, TSTypeReference, TemplateLiteral,
+    ThisExpression, UnaryExpression, VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::{GetSpan, Span};
@@ -982,15 +981,17 @@ impl<'a> FileScope<'a> {
                     if obj.properties.iter().any(spread) {
                         return None;
                     }
-                    obj.properties.iter().rev().find_map(|p| match p {
-                        ObjectPropertyKind::ObjectProperty(p)
-                            if !p.key.is_computed()
-                                && p.key.static_name().is_some_and(|n| n == *k) =>
-                        {
-                            Some(&p.value)
-                        }
-                        _ => None,
-                    })?
+                    // The last property with the key wins; a method there
+                    // holds no expression, so the path is unknown.
+                    obj.properties.iter().rev().find_map(|p| {
+                        let (key, value) = match p {
+                            ObjectPropertyKind::ObjectProperty(p) => (&p.key, Some(&p.value)),
+                            ObjectPropertyKind::MethodProperty(m) => (&m.key, None),
+                            ObjectPropertyKind::SpreadProperty(_) => return None,
+                        };
+                        (!key.is_computed() && key.static_name().is_some_and(|n| n == *k))
+                            .then_some(value)
+                    })??
                 }
                 // Up to the element, every one must be a plain expression.
                 (PathKey::Index(i), Expression::ArrayExpression(arr)) => {
@@ -1903,10 +1904,8 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         let mut props = std::vec::Vec::new();
         for prop in &obj.properties {
             match prop {
+                ObjectPropertyKind::MethodProperty(_) => return Value::Dynamic,
                 ObjectPropertyKind::ObjectProperty(p) => {
-                    if p.method || !matches!(p.kind, PropertyKind::Init) {
-                        return Value::Dynamic;
-                    }
                     let Some(key) = self.property_key(&p.key, p.key.is_computed(), depth, frame)
                     else {
                         return Value::Dynamic;

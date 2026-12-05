@@ -24,7 +24,6 @@ use super::metadata::{QueryPredicate, R3InputMetadata, R3QueryMetadata};
 use crate::output::ast::OutputExpression;
 use crate::output::oxc_converter::{convert_oxc_expression, make_raw_source};
 use crate::r3::CORE;
-use crate::util::is_metadata_property;
 use crate::util::lone_surrogate::{js_str_to_ident, js_str_to_str};
 
 // ============================================================================
@@ -392,8 +391,7 @@ pub(crate) fn literal_alias_error<'a>(
         let ObjectPropertyKind::ObjectProperty(prop) = prop else { continue };
         // `propertyNameToString` skips a computed key, so `['alias']` is not
         // an `alias` upstream.
-        if !is_metadata_property(prop)
-            || prop.key.is_computed()
+        if prop.key.is_computed()
             || !get_property_key_name(&prop.key).is_some_and(|key| key == "alias")
         {
             continue;
@@ -598,9 +596,7 @@ fn parse_literal_input_config<'a>(
             let mut config = InputConfig::default();
 
             for prop in &obj.properties {
-                if let ObjectPropertyKind::ObjectProperty(prop) = prop
-                    && is_metadata_property(prop)
-                {
+                if let ObjectPropertyKind::ObjectProperty(prop) = prop {
                     let Some(key_name) = get_property_key_name(&prop.key) else {
                         continue;
                     };
@@ -696,7 +692,6 @@ fn options_alias<'a>(
         // `propertyNameToString` skips a computed key, so `['alias']` is not
         // an `alias` upstream.
         if let ObjectPropertyKind::ObjectProperty(prop) = prop
-            && is_metadata_property(prop)
             && !prop.key.is_computed()
             && get_property_key_name(&prop.key).is_some_and(|key| key == "alias")
         {
@@ -1215,9 +1210,7 @@ fn parse_query_config<'a>(
     if let Some(second_arg) = call.arguments.get(1) {
         if let Argument::ObjectExpression(obj) = second_arg {
             for prop in &obj.properties {
-                if let ObjectPropertyKind::ObjectProperty(prop) = prop
-                    && is_metadata_property(prop)
-                {
+                if let ObjectPropertyKind::ObjectProperty(prop) = prop {
                     let Some(key_name) = get_property_key_name(&prop.key) else {
                         continue;
                     };
@@ -1354,9 +1347,7 @@ fn try_parse_signal_query<'a>(
     if let Some(second_arg) = call_expr.arguments.get(1) {
         if let Argument::ObjectExpression(obj) = second_arg {
             for prop in &obj.properties {
-                if let ObjectPropertyKind::ObjectProperty(prop) = prop
-                    && is_metadata_property(prop)
-                {
+                if let ObjectPropertyKind::ObjectProperty(prop) = prop {
                     let Some(key_name) = get_property_key_name(&prop.key) else {
                         continue;
                     };
@@ -2146,10 +2137,7 @@ fn reflect_object_literal<'a>(
     let mut entries: std::vec::Vec<(String, &'a Expression<'a>)> = std::vec::Vec::new();
     for prop in &obj.properties {
         let ObjectPropertyKind::ObjectProperty(prop) = prop else { continue };
-        if prop.method
-            || prop.key.is_computed()
-            || !matches!(prop.kind, oxc_ast::ast::PropertyKind::Init)
-        {
+        if prop.key.is_computed() {
             continue;
         }
         let name = match &prop.key {

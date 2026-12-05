@@ -1397,9 +1397,6 @@ fn decorator_forces_jit(decorator: &oxc_ast::ast::Decorator<'_>) -> bool {
     };
     for prop in &config.properties {
         let ObjectPropertyKind::ObjectProperty(prop) = prop else { continue };
-        if !crate::util::is_metadata_property(prop) {
-            continue;
-        }
         let is_jit = match &prop.key {
             PropertyKey::StaticIdentifier(id) => id.name.as_str() == "jit",
             PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => s.value == "jit",

@@ -26,7 +26,6 @@ use crate::factory::R3DependencyMetadata;
 use crate::output::ast::{OutputAstBuilder, OutputExpression};
 use crate::output::oxc_converter::{convert_oxc_expression, make_raw_source};
 use crate::r3::CORE;
-use crate::util::is_metadata_property;
 use crate::util::legacy_animation::{
     legacy_animation_event_errors, split_legacy_animation_event_name,
 };
@@ -138,9 +137,7 @@ pub fn extract_directive_metadata<'a>(
     // Parse each property in the config object (if present)
     if let Some(config_obj) = config_obj {
         for prop in &config_obj.properties {
-            if let ObjectPropertyKind::ObjectProperty(prop) = prop
-                && is_metadata_property(prop)
-            {
+            if let ObjectPropertyKind::ObjectProperty(prop) = prop {
                 let Some(key_name) = get_property_key_name(&prop.key, consts) else {
                     continue;
                 };
@@ -841,7 +838,6 @@ pub(super) fn config_property<'a>(
     config.properties.iter().rev().find_map(|prop| match prop {
         ObjectPropertyKind::ObjectProperty(prop)
             if !prop.key.is_computed()
-                && is_metadata_property(prop)
                 && get_property_key_name(&prop.key, consts).is_some_and(|k| k == name) =>
         {
             Some(&prop.value)
