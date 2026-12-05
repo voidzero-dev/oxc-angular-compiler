@@ -255,13 +255,12 @@ const CASES: &[(&str, &[(&str, &str)])] = &[
 
 /// An entity error in an attribute value stops the tag, as Angular's
 /// `_consumeTagOpen` does: the "Opening tag not terminated" and "Unexpected closing
-/// tag" errors are what `ngc` reports. The entity error before them is ours only
-/// (Angular swallows it); it is kept.
+/// tag" errors are what `ngc` reports. `_consumeTagOpen` catches the entity error
+/// and drops it, so it is not reported.
 const ATTRIBUTE_ENTITY_CASES: &[(&str, &[(&str, &str)])] = &[
     (
         "<div title=\"&foo;\"></div>",
         &[
-            ("Unknown entity \"foo\" - use the \"&#<decimal>;\" or  \"&#x<hex>;\" syntax", "&foo;"),
             ("Opening tag \"div\" not terminated.", "<div title=\"&foo;"),
             (
                 "Unexpected closing tag \"div\". It may happen when the tag has already been closed by another tag. For more info see https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags",
@@ -272,10 +271,6 @@ const ATTRIBUTE_ENTITY_CASES: &[(&str, &[(&str, &str)])] = &[
     (
         "<div title=&#12></div>",
         &[
-            (
-                "Unable to parse entity \"&#12>\" - decimal character reference entities must end with \";\"",
-                "<",
-            ),
             ("Opening tag \"div\" not terminated.", "<div title=&#12>"),
             (
                 "Unexpected closing tag \"div\". It may happen when the tag has already been closed by another tag. For more info see https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags",
@@ -286,7 +281,6 @@ const ATTRIBUTE_ENTITY_CASES: &[(&str, &[(&str, &str)])] = &[
     (
         "<svg><g title=\"&foo;\"></g></svg>",
         &[
-            ("Unknown entity \"foo\" - use the \"&#<decimal>;\" or  \"&#x<hex>;\" syntax", "&foo;"),
             ("Opening tag \":svg:g\" not terminated.", "<g title=\"&foo;"),
             (
                 "Unexpected closing tag \":svg:g\". It may happen when the tag has already been closed by another tag. For more info see https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags",
@@ -294,13 +288,59 @@ const ATTRIBUTE_ENTITY_CASES: &[(&str, &[(&str, &str)])] = &[
             ),
         ],
     ),
+    ("<img src=\"&foo;\">", &[("Opening tag \"img\" not terminated.", "<img src=\"&foo;")]),
+];
+
+/// A quote ends a tag name, an attribute name and an unquoted value, as Angular's
+/// `isNameEnd`: the tag is then incomplete, and "not terminated" up to the quote.
+const QUOTE_AFTER_NAME_CASES: &[(&str, &[(&str, &str)])] = &[
     (
-        "<img src=\"&foo;\">",
+        "<a\"b>c</a>",
         &[
-            ("Unknown entity \"foo\" - use the \"&#<decimal>;\" or  \"&#x<hex>;\" syntax", "&foo;"),
-            ("Opening tag \"img\" not terminated.", "<img src=\"&foo;"),
+            ("Opening tag \"a\" not terminated.", "<a"),
+            (
+                "Unexpected closing tag \"a\". It may happen when the tag has already been closed by another tag. For more info see https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags",
+                "</a>",
+            ),
         ],
     ),
+    (
+        "<div a\"b=c></div>",
+        &[
+            ("Opening tag \"div\" not terminated.", "<div a"),
+            (
+                "Unexpected closing tag \"div\". It may happen when the tag has already been closed by another tag. For more info see https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags",
+                "</div>",
+            ),
+        ],
+    ),
+    (
+        "<div class=a\"b></div>",
+        &[
+            ("Opening tag \"div\" not terminated.", "<div class=a"),
+            (
+                "Unexpected closing tag \"div\". It may happen when the tag has already been closed by another tag. For more info see https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags",
+                "</div>",
+            ),
+        ],
+    ),
+    ("<img class=a\"b>", &[("Opening tag \"img\" not terminated.", "<img class=a")]),
+];
+
+/// A namespace prefix needs a name after it, as in Angular's `_consumePrefixAndName`:
+/// `b:` stops the tag, and `</p:>` is an error at the `>`.
+const PREFIX_WITHOUT_NAME_CASES: &[(&str, &[(&str, &str)])] = &[
+    (
+        "<a b:=c>x</a>",
+        &[
+            ("Opening tag \"a\" not terminated.", "<a b:"),
+            (
+                "Unexpected closing tag \"a\". It may happen when the tag has already been closed by another tag. For more info see https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags",
+                "</a>",
+            ),
+        ],
+    ),
+    ("<p>a</p:>", &[("Unexpected character \">\"", ">")]),
 ];
 
 fn check(cases: &[(&str, &[(&str, &str)])]) {
@@ -325,6 +365,16 @@ fn html_errors_are_reported_like_angular() {
 #[test]
 fn attribute_entity_errors_stop_the_tag_like_angular() {
     check(ATTRIBUTE_ENTITY_CASES);
+}
+
+#[test]
+fn a_quote_after_a_name_stops_the_tag_like_angular() {
+    check(QUOTE_AFTER_NAME_CASES);
+}
+
+#[test]
+fn a_prefix_without_a_name_is_an_error_like_angular() {
+    check(PREFIX_WITHOUT_NAME_CASES);
 }
 
 /// Entities in an unquoted attribute value are decoded, as Angular's

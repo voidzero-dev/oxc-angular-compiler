@@ -4405,3 +4405,489 @@ mod raw_text_close {
         );
     }
 }
+
+// ============================================================================
+// Name Ends (Angular's `isNameEnd`)
+// ============================================================================
+
+mod name_ends {
+    use super::*;
+
+    #[test]
+    fn open_tag_names_end_at_a_quote_or_an_equals_sign() {
+        // As Angular's `_consumeTagOpenStart` (`isNameEnd`): `=` ends the name, and the attribute after it has an empty
+        // name; a quote ends it too, and makes the tag incomplete. Expected values are from Angular 22.3.0.
+        use HtmlTokenType::*;
+        assert_eq!(
+            lex(r"<a=b>", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "a"], 0, 2),
+                    token(AttrName, &["", ""], 2, 2),
+                    token(AttrValueText, &["b"], 3, 4),
+                    token(TagOpenEnd, &[], 4, 5),
+                    eof(5)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex(r#"<a"b>c</a>"#, false),
+            (
+                vec![
+                    token(IncompleteTagOpen, &["", "a"], 0, 2),
+                    text("\"b>c", 2, 6),
+                    token(TagClose, &["", "a"], 6, 10),
+                    eof(10)
+                ],
+                vec![]
+            )
+        );
+    }
+
+    #[test]
+    fn an_attribute_name_may_be_empty_before_an_equals_sign() {
+        // As Angular's `_consumeAttributeName`: an `=` where a name starts gives an attribute with an empty name, as in
+        // `href=x?a=b`, whose unquoted value ends at the second `=`. Expected values are from Angular 22.3.0.
+        use HtmlTokenType::*;
+        assert_eq!(
+            lex(r"<a href=x?a=b>l</a>", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "a"], 0, 2),
+                    token(AttrName, &["", "href"], 3, 7),
+                    token(AttrValueText, &["x?a"], 8, 11),
+                    token(AttrName, &["", ""], 11, 11),
+                    token(AttrValueText, &["b"], 12, 13),
+                    token(TagOpenEnd, &[], 13, 14),
+                    text("l", 14, 15),
+                    token(TagClose, &["", "a"], 15, 19),
+                    eof(19)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex(r"<div a=b=c>", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "div"], 0, 4),
+                    token(AttrName, &["", "a"], 5, 6),
+                    token(AttrValueText, &["b"], 7, 8),
+                    token(AttrName, &["", ""], 8, 8),
+                    token(AttrValueText, &["c"], 9, 10),
+                    token(TagOpenEnd, &[], 10, 11),
+                    eof(11)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex(r"<div [x]=y=z>", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "div"], 0, 4),
+                    token(AttrName, &["", "[x]"], 5, 8),
+                    token(AttrValueText, &["y"], 9, 10),
+                    token(AttrName, &["", ""], 10, 10),
+                    token(AttrValueText, &["z"], 11, 12),
+                    token(TagOpenEnd, &[], 12, 13),
+                    eof(13)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex(r#"<div a"b=c>"#, false),
+            (
+                vec![
+                    token(IncompleteTagOpen, &["", "div"], 0, 4),
+                    token(AttrName, &["", "a"], 5, 6),
+                    text("\"b=c>", 6, 11),
+                    eof(11)
+                ],
+                vec![]
+            )
+        );
+    }
+
+    #[test]
+    fn unquoted_values_end_where_angular_ends_them() {
+        // As Angular's `_consumeAttributeValue` (`isNameEnd`): a quote, `<` or `=` ends an unquoted value too; an
+        // interpolation may be anywhere in it, and stops at a name end too. Expected values are from Angular 22.3.0.
+        use HtmlTokenType::*;
+        assert_eq!(
+            lex(r#"<div class=a"b>"#, false),
+            (
+                vec![
+                    token(IncompleteTagOpen, &["", "div"], 0, 4),
+                    token(AttrName, &["", "class"], 5, 10),
+                    token(AttrValueText, &["a"], 11, 12),
+                    text("\"b>", 12, 15),
+                    eof(15)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex(r"<div a=b<c>", false),
+            (
+                vec![
+                    token(IncompleteTagOpen, &["", "div"], 0, 4),
+                    token(AttrName, &["", "a"], 5, 6),
+                    token(AttrValueText, &["b"], 7, 8),
+                    token(TagOpenStart, &["", "c"], 8, 10),
+                    token(TagOpenEnd, &[], 10, 11),
+                    eof(11)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex(r"<div a=x{{b}}c>", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "div"], 0, 4),
+                    token(AttrName, &["", "a"], 5, 6),
+                    token(AttrValueText, &["x"], 7, 8),
+                    token(AttrValueInterpolation, &["{{", "b", "}}"], 8, 13),
+                    token(AttrValueText, &["c"], 13, 14),
+                    token(TagOpenEnd, &[], 14, 15),
+                    eof(15)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex(r"<div a={{b c}}>", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "div"], 0, 4),
+                    token(AttrName, &["", "a"], 5, 6),
+                    token(AttrValueText, &[""], 7, 7),
+                    token(AttrValueInterpolation, &["{{", "b"], 7, 10),
+                    token(AttrValueText, &[""], 10, 10),
+                    token(AttrName, &["", "c}}"], 11, 14),
+                    token(TagOpenEnd, &[], 14, 15),
+                    eof(15)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex(r"<div a={{`}}`}}>", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "div"], 0, 4),
+                    token(AttrName, &["", "a"], 5, 6),
+                    token(AttrValueText, &[""], 7, 7),
+                    token(AttrValueInterpolation, &["{{", "`}}`", "}}"], 7, 15),
+                    token(AttrValueText, &[""], 15, 15),
+                    token(TagOpenEnd, &[], 15, 16),
+                    eof(16)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex(r"<div a={{b\ c}}d>", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "div"], 0, 4),
+                    token(AttrName, &["", "a"], 5, 6),
+                    token(AttrValueText, &[""], 7, 7),
+                    token(AttrValueInterpolation, &["{{", "b\\ c", "}}"], 7, 15),
+                    token(AttrValueText, &["d"], 15, 16),
+                    token(TagOpenEnd, &[], 16, 17),
+                    eof(17)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex(r"<div a=&amp;x=y>", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "div"], 0, 4),
+                    token(AttrName, &["", "a"], 5, 6),
+                    token(AttrValueText, &[""], 7, 7),
+                    token(EncodedEntity, &["&", "&amp;"], 7, 12),
+                    token(AttrValueText, &["x"], 12, 13),
+                    token(AttrName, &["", ""], 13, 13),
+                    token(AttrValueText, &["y"], 14, 15),
+                    token(TagOpenEnd, &[], 15, 16),
+                    eof(16)
+                ],
+                vec![]
+            )
+        );
+    }
+
+    #[test]
+    fn an_empty_unquoted_value_has_its_text_token() {
+        // Angular's `_consumeWithInterpolation` ends its text token even when it is empty. Expected values are from
+        // Angular 22.3.0.
+        use HtmlTokenType::*;
+        assert_eq!(
+            lex(r"<div a= =b>", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "div"], 0, 4),
+                    token(AttrName, &["", "a"], 5, 6),
+                    token(AttrValueText, &[""], 8, 8),
+                    token(AttrName, &["", ""], 8, 8),
+                    token(AttrValueText, &["b"], 9, 10),
+                    token(TagOpenEnd, &[], 10, 11),
+                    eof(11)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex(r"<div a=>", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "div"], 0, 4),
+                    token(AttrName, &["", "a"], 5, 6),
+                    token(AttrValueText, &[""], 7, 7),
+                    token(TagOpenEnd, &[], 7, 8),
+                    eof(8)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex(r"<div a=", false),
+            (
+                vec![
+                    token(IncompleteTagOpen, &["", "div"], 0, 4),
+                    token(AttrName, &["", "a"], 5, 6),
+                    token(AttrValueText, &[""], 7, 7),
+                    eof(7)
+                ],
+                vec![]
+            )
+        );
+    }
+}
+
+// ============================================================================
+// Namespace Prefixes Without a Name
+// ============================================================================
+
+mod prefix_without_name {
+    use super::*;
+
+    #[test]
+    fn a_prefix_needs_a_name() {
+        // Angular's `_consumePrefixAndName` requires a name after `prefix:`. In an open tag, `_consumeTagOpen` emits a
+        // text `<` instead; in an end tag, it is an error and the tag is dropped; in an attribute, the tag is incomplete.
+        // Expected values are from Angular 22.3.0.
+        use HtmlTokenType::*;
+        assert_eq!(lex(r"<a:>x", false), (vec![text("<>x", 0, 5), eof(5)], vec![]));
+        assert_eq!(lex(r"<a: b>", false), (vec![text("< b>", 0, 6), eof(6)], vec![]));
+        assert_eq!(
+            lex(r"</a:>b>", false),
+            (vec![text(">b>", 4, 7), eof(7)], vec![("Unexpected character \">\"".to_string(), 4)])
+        );
+        assert_eq!(
+            lex(r"</a: >b>", false),
+            (vec![text(" >b>", 4, 8), eof(8)], vec![("Unexpected character \" \"".to_string(), 4)])
+        );
+        assert_eq!(
+            lex(r"<a b:=c>x", false),
+            (vec![token(IncompleteTagOpen, &["", "a"], 0, 2), text("=c>x", 5, 9), eof(9)], vec![])
+        );
+        assert_eq!(
+            lex(r"<a b:>x", false),
+            (vec![token(IncompleteTagOpen, &["", "a"], 0, 2), text(">x", 5, 7), eof(7)], vec![])
+        );
+    }
+}
+
+// ============================================================================
+// Entity Errors Inside a Tag
+// ============================================================================
+
+mod entity_errors_in_tags {
+    use super::*;
+
+    #[test]
+    fn an_entity_error_in_an_attribute_value_is_not_reported() {
+        // Angular's `_consumeTagOpen` catches the `ParseError` of an entity: the tag is incomplete, the error dropped, and
+        // the text token before the entity kept, even when empty. At the end of the input it is a `CursorError`, which is
+        // reported. Expected values are from Angular 22.3.0.
+        use HtmlTokenType::*;
+        assert_eq!(
+            lex(r"<div a=&#t>", false),
+            (
+                vec![
+                    token(IncompleteTagOpen, &["", "div"], 0, 4),
+                    token(AttrName, &["", "a"], 5, 6),
+                    token(AttrValueText, &[""], 7, 7),
+                    text(">", 10, 11),
+                    eof(11)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex(r#"<div a="&foo;">"#, false),
+            (
+                vec![
+                    token(IncompleteTagOpen, &["", "div"], 0, 4),
+                    token(AttrName, &["", "a"], 5, 6),
+                    token(AttrQuote, &["\""], 7, 8),
+                    token(AttrValueText, &[""], 8, 8),
+                    text("\">", 13, 15),
+                    eof(15)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex(r"<div a={{x}}&#t>", false),
+            (
+                vec![
+                    token(IncompleteTagOpen, &["", "div"], 0, 4),
+                    token(AttrName, &["", "a"], 5, 6),
+                    token(AttrValueText, &[""], 7, 7),
+                    token(AttrValueInterpolation, &["{{", "x", "}}"], 7, 12),
+                    token(AttrValueText, &[""], 12, 12),
+                    text(">", 15, 16),
+                    eof(16)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex(r"<div a=&#", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "div"], 0, 4),
+                    token(AttrName, &["", "a"], 5, 6),
+                    token(AttrValueText, &[""], 7, 7),
+                    eof(9)
+                ],
+                vec![eof_error(9)]
+            )
+        );
+    }
+
+    #[test]
+    fn an_entity_error_in_escapable_raw_text_ends_it() {
+        // Angular reads raw text after the `try` of `_consumeTagOpen`: the entity error is reported, and the lexer goes on
+        // as text from where the entity stopped. Expected values are from Angular 22.3.0.
+        use HtmlTokenType::*;
+        assert_eq!(
+            lex(r"<title>&#]</title>", false),
+            (
+                vec![token(TagOpenStart, &["", "title"], 0, 6), token(TagOpenEnd, &[], 6, 7), token(EscapableRawText, &[""], 7, 7), token(TagClose, &["", "title"], 10, 18), eof(18)],
+                vec![("Unable to parse entity \"&#]\" - decimal character reference entities must end with \";\"".to_string(), 10)]
+            )
+        );
+        assert_eq!(
+            lex(r"<title>a&#]]>", false),
+            (
+                vec![token(TagOpenStart, &["", "title"], 0, 6), token(TagOpenEnd, &[], 6, 7), token(EscapableRawText, &["a"], 7, 8), text("]>", 11, 13), eof(13)],
+                vec![("Unable to parse entity \"&#]\" - decimal character reference entities must end with \";\"".to_string(), 11)]
+            )
+        );
+    }
+}
+
+// ============================================================================
+// Bad Escapes Inside a Tag
+// ============================================================================
+
+mod bad_escapes_in_tags {
+    use super::*;
+
+    #[test]
+    fn a_bad_escape_in_a_tag_stops_it() {
+        // Angular's cursor throws a `CursorError` when it moves onto a bad escape, which `_consumeTagOpen` does not catch:
+        // the token it is reading is lost, the tag is left as it is, and the lexer goes on as text. Expected values are
+        // from Angular 22.3.0.
+        use HtmlTokenType::*;
+        assert_eq!(
+            lex_escaped(r#"<a b="x\xzy">t"#),
+            (
+                vec![
+                    token(TagOpenStart, &["", "a"], 0, 2),
+                    token(AttrName, &["", "b"], 3, 4),
+                    token(AttrQuote, &["\""], 5, 6),
+                    text("\\\">t", 7, 14),
+                    eof(14)
+                ],
+                vec![("Invalid hexadecimal escape sequence".to_string(), 9)]
+            )
+        );
+        assert_eq!(
+            lex_escaped(r#"<a b="\xzy">t"#),
+            (
+                vec![
+                    token(TagOpenStart, &["", "a"], 0, 2),
+                    token(AttrName, &["", "b"], 3, 4),
+                    text("\\\">t", 6, 13),
+                    eof(13)
+                ],
+                vec![("Invalid hexadecimal escape sequence".to_string(), 8)]
+            )
+        );
+        assert_eq!(
+            lex_escaped(r"<a b=x&y\xzz>"),
+            (
+                vec![
+                    token(TagOpenStart, &["", "a"], 0, 2),
+                    token(AttrName, &["", "b"], 3, 4),
+                    token(AttrValueText, &["x"], 5, 6),
+                    text("\\>", 8, 13),
+                    eof(13)
+                ],
+                vec![("Invalid hexadecimal escape sequence".to_string(), 10)]
+            )
+        );
+        assert_eq!(
+            lex_escaped(r#"<a b="{{x}}\xzz">"#),
+            (
+                vec![
+                    token(TagOpenStart, &["", "a"], 0, 2),
+                    token(AttrName, &["", "b"], 3, 4),
+                    token(AttrQuote, &["\""], 5, 6),
+                    token(AttrValueText, &[""], 6, 6),
+                    text("\\\">", 11, 17),
+                    eof(17)
+                ],
+                vec![("Invalid hexadecimal escape sequence".to_string(), 13)]
+            )
+        );
+        assert_eq!(
+            lex_escaped(r"<ab\xzzc>"),
+            (
+                vec![text("\\c>", 3, 9), eof(9)],
+                vec![("Invalid hexadecimal escape sequence".to_string(), 5)]
+            )
+        );
+        assert_eq!(
+            lex_escaped(r"<a b\xzz=c>"),
+            (
+                vec![token(TagOpenStart, &["", "a"], 0, 2), text("\\=c>", 4, 11), eof(11)],
+                vec![("Invalid hexadecimal escape sequence".to_string(), 6)]
+            )
+        );
+        assert_eq!(
+            lex_escaped(r"<a>\xzz"),
+            (
+                vec![token(TagOpenStart, &["", "a"], 0, 2), text("\\", 3, 7), eof(7)],
+                vec![("Invalid hexadecimal escape sequence".to_string(), 5)]
+            )
+        );
+        assert_eq!(
+            lex_escaped(r"<a/>\xzz"),
+            (
+                vec![token(TagOpenStart, &["", "a"], 0, 2), text("\\", 4, 8), eof(8)],
+                vec![("Invalid hexadecimal escape sequence".to_string(), 6)]
+            )
+        );
+    }
+}
