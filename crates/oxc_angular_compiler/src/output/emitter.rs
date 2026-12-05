@@ -1962,7 +1962,7 @@ mod tests {
         let map = ctx.to_source_map(Some("test.js")).expect("should generate source map");
 
         // Verify the source map has the expected structure
-        assert!(map.get_sources().any(|s| s == "test.ts"));
+        assert!(map.get_sources().any(|s| s == Some("test.ts")));
         assert!(map.get_tokens().count() > 0);
     }
 

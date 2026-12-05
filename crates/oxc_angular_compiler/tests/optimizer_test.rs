@@ -207,7 +207,7 @@ export { Foo };
     assert!(!result.code.contains("ɵsetClassMetadata"), "{}", result.code);
     let map = result.map.expect("sourcemap requested");
     let map = oxc_sourcemap::SourceMap::from_json_string(&map).unwrap();
-    assert_eq!(map.get_sources().collect::<Vec<_>>(), ["foo.mjs"]);
+    assert_eq!(map.get_sources().collect::<Vec<_>>(), [Some("foo.mjs")]);
 
     let line_of = |text: &str| text.lines().position(|l| l.starts_with("export")).unwrap() as u32;
     let (src_line, out_line) = (line_of(code), line_of(&result.code));
