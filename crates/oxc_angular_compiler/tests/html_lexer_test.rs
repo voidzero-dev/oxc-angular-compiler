@@ -4981,3 +4981,209 @@ mod void_tag_end {
         );
     }
 }
+
+// ============================================================================
+// Comments in start tags (values from Angular 22.3.0's lexer)
+// ============================================================================
+
+mod in_element_comments {
+    use super::*;
+
+    fn comment(content: &str, kind: &str, start: u32, end: u32) -> Token {
+        token(HtmlTokenType::InElementComment, &[content, kind], start, end)
+    }
+
+    /// `_consumeSingleLineComment`: up to a newline or the end; the whitespace after it is skipped.
+    #[test]
+    fn should_lex_single_line_comments() {
+        use HtmlTokenType::*;
+        assert_eq!(
+            lex("<a // b>c</a>", false),
+            (
+                vec![
+                    token(IncompleteTagOpen, &["", "a"], 0, 2),
+                    comment(" b>c</a>", "single", 3, 13),
+                    eof(13)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex("<a // x\n b>", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "a"], 0, 2),
+                    comment(" x", "single", 3, 7),
+                    token(AttrName, &["", "b"], 9, 10),
+                    token(TagOpenEnd, &[], 10, 11),
+                    eof(11)
+                ],
+                vec![]
+            )
+        );
+        // Right after the tag name.
+        assert_eq!(
+            lex("<a//>", false),
+            (
+                vec![
+                    token(IncompleteTagOpen, &["", "a"], 0, 2),
+                    comment(">", "single", 2, 5),
+                    eof(5)
+                ],
+                vec![]
+            )
+        );
+        // After an empty unquoted value.
+        assert_eq!(
+            lex("<a a=//>", false),
+            (
+                vec![
+                    token(IncompleteTagOpen, &["", "a"], 0, 2),
+                    token(AttrName, &["", "a"], 3, 4),
+                    token(AttrValueText, &[""], 5, 5),
+                    comment(">", "single", 5, 8),
+                    eof(8)
+                ],
+                vec![]
+            )
+        );
+    }
+
+    /// `_consumeMultiLineComment`: up to `*/` or the end; the span takes the `*/` in.
+    #[test]
+    fn should_lex_multi_line_comments() {
+        use HtmlTokenType::*;
+        assert_eq!(
+            lex("<a /* b */ c>d</a>", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "a"], 0, 2),
+                    comment(" b ", "multi", 3, 10),
+                    token(AttrName, &["", "c"], 11, 12),
+                    token(TagOpenEnd, &[], 12, 13),
+                    text("d", 13, 14),
+                    token(TagClose, &["", "a"], 14, 18),
+                    eof(18)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex("<a b=c/**/d>", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "a"], 0, 2),
+                    token(AttrName, &["", "b"], 3, 4),
+                    token(AttrValueText, &["c"], 5, 6),
+                    comment("", "multi", 6, 10),
+                    token(AttrName, &["", "d"], 10, 11),
+                    token(TagOpenEnd, &[], 11, 12),
+                    eof(12)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex("<br /* x */>", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "br"], 0, 3),
+                    comment(" x ", "multi", 4, 11),
+                    token(TagOpenEnd, &[], 11, 12),
+                    eof(12)
+                ],
+                vec![]
+            )
+        );
+        // Not closed: up to the end.
+        assert_eq!(
+            lex("<a /*/>", false),
+            (
+                vec![
+                    token(IncompleteTagOpen, &["", "a"], 0, 2),
+                    comment("/>", "multi", 3, 7),
+                    eof(7)
+                ],
+                vec![]
+            )
+        );
+        // The line endings are kept as they are.
+        assert_eq!(
+            lex("<a /* x\r\ny */>", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "a"], 0, 2),
+                    comment(" x\r\ny ", "multi", 3, 13),
+                    token(TagOpenEnd, &[], 13, 14),
+                    eof(14)
+                ],
+                vec![]
+            )
+        );
+    }
+
+    /// In an escaped string the comment holds the characters the cursor reads, and an escaped newline ends a `//`.
+    #[test]
+    fn should_lex_comments_in_escaped_strings() {
+        use HtmlTokenType::*;
+        assert_eq!(
+            lex_escaped(r"<a // c\nd>"),
+            (
+                vec![
+                    token(TagOpenStart, &["", "a"], 0, 2),
+                    comment(" c", "single", 3, 7),
+                    token(AttrName, &["", "d"], 9, 10),
+                    token(TagOpenEnd, &[], 10, 11),
+                    eof(11)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex_escaped(r"<a /* \x41 */>"),
+            (
+                vec![
+                    token(TagOpenStart, &["", "a"], 0, 2),
+                    comment(" A ", "multi", 3, 13),
+                    token(TagOpenEnd, &[], 13, 14),
+                    eof(14)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex_escaped(r"<a /\x2f c>"),
+            (
+                vec![
+                    token(IncompleteTagOpen, &["", "a"], 0, 2),
+                    comment(" c>", "single", 3, 11),
+                    eof(11)
+                ],
+                vec![]
+            )
+        );
+    }
+
+    /// Moving onto a bad escape throws out of `_consumeTagOpen` before the comment token is made.
+    #[test]
+    fn should_drop_the_comment_at_a_bad_escape() {
+        use HtmlTokenType::*;
+        let bad = |offset| vec![("Invalid hexadecimal escape sequence".to_string(), offset)];
+        assert_eq!(
+            lex_escaped(r"<a // c\xZZd>"),
+            (vec![token(TagOpenStart, &["", "a"], 0, 2), text("\\d>", 7, 13), eof(13)], bad(9))
+        );
+        assert_eq!(
+            lex_escaped(r"<a //\xZZ>"),
+            (vec![token(TagOpenStart, &["", "a"], 0, 2), text("\\>", 5, 10), eof(10)], bad(7))
+        );
+        assert_eq!(
+            lex_escaped(r"<a /*\xZZ */>"),
+            (vec![token(TagOpenStart, &["", "a"], 0, 2), text("\\ */>", 5, 13), eof(13)], bad(7))
+        );
+        assert_eq!(
+            lex_escaped(r"<a /**/\xZZ>"),
+            (vec![token(TagOpenStart, &["", "a"], 0, 2), text("\\>", 7, 12), eof(12)], bad(9))
+        );
+    }
+}

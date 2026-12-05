@@ -13,8 +13,8 @@ use rustc_hash::FxHashMap;
 
 use crate::ast::html::{
     BlockType, HtmlAttribute, HtmlBlock, HtmlBlockParameter, HtmlComment, HtmlDirective,
-    HtmlElement, HtmlExpansion, HtmlExpansionCase, HtmlLetDeclaration, HtmlNode, HtmlText,
-    InterpolatedToken, InterpolatedTokenType,
+    HtmlElement, HtmlExpansion, HtmlExpansionCase, HtmlLetDeclaration, HtmlNode,
+    HtmlStartTagComment, HtmlText, InterpolatedToken, InterpolatedTokenType,
 };
 use crate::parser::expression::BindingParser;
 use crate::parser::{MAX_CALL_STACK_ERROR, depth_limit_reached, depth_limits};
@@ -296,6 +296,7 @@ impl<'a> HtmlParser<'a> {
                             is_component: false,
                             attrs: Vec::new_in(&self.allocator),
                             directives: Vec::new_in(&self.allocator),
+                            comments: Vec::new_in(&self.allocator),
                             children: Vec::new_in(&self.allocator),
                             span: Span::new(0, 0),
                             start_span: Span::new(0, 0),
@@ -522,6 +523,7 @@ impl<'a> HtmlParser<'a> {
                             is_component: false,
                             attrs: Vec::new_in(&self.allocator),
                             directives: Vec::new_in(&self.allocator),
+                            comments: Vec::new_in(&self.allocator),
                             children: Vec::new_in(&self.allocator),
                             span: Span::new(0, 0),
                             start_span: Span::new(0, 0),
@@ -606,6 +608,7 @@ impl<'a> HtmlParser<'a> {
                 is_component: false,
                 attrs: Vec::new_in(&self.allocator),
                 directives: Vec::new_in(&self.allocator),
+                comments: Vec::new_in(&self.allocator),
                 children: Vec::new_in(&self.allocator),
                 span: Span::new(0, 0),
                 start_span: Span::new(0, 0),
@@ -815,7 +818,7 @@ impl<'a> HtmlParser<'a> {
         self.auto_close_element_if_needed(&tag_name);
 
         // Parse attributes and directives
-        let (attrs, directives) = self.parse_attributes_and_directives();
+        let (attrs, directives, comments) = self.parse_attributes_and_directives();
 
         // Check for self-closing (/>) or regular close (>)
         // Track the end position of the consumed closing token
@@ -885,6 +888,7 @@ impl<'a> HtmlParser<'a> {
             is_component,
             attrs,
             directives,
+            comments,
             children: Vec::new_in(&self.allocator),
             span,
             start_span,
@@ -975,17 +979,31 @@ impl<'a> HtmlParser<'a> {
         }
     }
 
-    /// Parses attributes and directives.
-    /// Returns (attributes, directives).
+    /// Parses attributes, directives and comments, as Angular's `_consumeAttributesAndDirectives`.
+    /// Returns (attributes, directives, comments).
     /// New token sequence: AttrName → AttrQuote? → AttrValueText*/AttrValueInterpolation* → AttrQuote?
     /// Also handles directive tokens (DirectiveName, DirectiveOpen, DirectiveClose) when selectorless is enabled.
     fn parse_attributes_and_directives(
         &mut self,
-    ) -> (Vec<'a, HtmlAttribute<'a>>, Vec<'a, HtmlDirective<'a>>) {
+    ) -> (Vec<'a, HtmlAttribute<'a>>, Vec<'a, HtmlDirective<'a>>, Vec<'a, HtmlStartTagComment<'a>>)
+    {
         let mut attrs = Vec::new_in(&self.allocator);
         let mut directives = Vec::new_in(&self.allocator);
+        let mut comments = Vec::new_in(&self.allocator);
 
         while let Some(token) = self.peek() {
+            // A comment between the attributes: Angular's `StartTagComment`.
+            if token.token_type == HtmlTokenType::InElementComment {
+                let comment = HtmlStartTagComment {
+                    value: Ident::from_in(token.value(), self.allocator),
+                    is_multi_line: token.parts.get(1).is_some_and(|kind| kind == "multi"),
+                    span: self.make_span(token.start, token.end),
+                };
+                comments.push(comment);
+                self.advance();
+                continue;
+            }
+
             // Handle directive tokens (selectorless mode)
             if token.token_type == HtmlTokenType::DirectiveName {
                 if let Some(directive) = self.parse_directive() {
@@ -1206,7 +1224,7 @@ impl<'a> HtmlParser<'a> {
             attrs.push(attr);
         }
 
-        (attrs, directives)
+        (attrs, directives, comments)
     }
 
     /// Checks if the current parent element should have its leading LF stripped.
@@ -1416,6 +1434,7 @@ impl<'a> HtmlParser<'a> {
             is_component: false,
             attrs: Vec::new_in(&self.allocator),
             directives: Vec::new_in(&self.allocator),
+            comments: Vec::new_in(&self.allocator),
             children: Vec::new_in(&self.allocator),
             span,
             start_span,
@@ -1793,6 +1812,7 @@ impl<'a> HtmlParser<'a> {
                             is_component: false,
                             attrs: Vec::new_in(&self.allocator),
                             directives: Vec::new_in(&self.allocator),
+                            comments: Vec::new_in(&self.allocator),
                             children: Vec::new_in(&self.allocator),
                             span: Span::new(0, 0),
                             start_span: Span::new(0, 0),

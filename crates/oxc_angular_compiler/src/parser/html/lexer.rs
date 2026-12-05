@@ -157,6 +157,8 @@ pub enum HtmlTokenType {
     CommentStart,
     /// Comment end: `-->`
     CommentEnd,
+    /// A `// ...` or `/* ... */` comment between the attributes of a start tag - parts: [content, "single" | "multi"]
+    InElementComment,
     /// CDATA start: `<![CDATA[`
     CdataStart,
     /// CDATA end: `]]>`
@@ -765,7 +767,9 @@ impl<'a> HtmlLexer<'a> {
                     HtmlTokenType::Interpolation | HtmlTokenType::AttrValueInterpolation => {
                         (1, token.parts.first().map_or(0, String::len))
                     }
-                    HtmlTokenType::ProcessingInstruction | HtmlTokenType::DocType => (0, 2),
+                    HtmlTokenType::ProcessingInstruction
+                    | HtmlTokenType::DocType
+                    | HtmlTokenType::InElementComment => (0, 2),
                     _ => (0, 0),
                 };
                 let mut content_start = start;
@@ -2752,6 +2756,15 @@ impl<'a> HtmlLexer<'a> {
         loop {
             self.skip_whitespace();
 
+            // As Angular's `_consumeTagOpen`, a `//` or `/*` here starts a comment, before any attribute ends the tag.
+            if self.peek() == '/' && matches!(self.peek_at(1), '/' | '*') {
+                self.scan_in_element_comment();
+                if self.tag_stopped {
+                    return;
+                }
+                continue;
+            }
+
             // Check for end of tag
             if self.peek() == '>'
                 || (self.peek() == '/' && self.peek_at(1) == '>')
@@ -2871,6 +2884,81 @@ impl<'a> HtmlLexer<'a> {
                 if self.tag_stopped {
                     break;
                 }
+            }
+        }
+    }
+
+    /// Scans a comment in a start tag, as Angular's `_consumeSingleLineComment` (`// ...` up to a newline or the end)
+    /// and `_consumeMultiLineComment` (`/* ... */`, or up to the end), then the whitespace after it. The token spans
+    /// from the `/` to the end of the content, past the `*/` when there is one. Moving onto a bad escape throws out of
+    /// `_consumeTagOpen` before the token is made, the tag left as it is (see `recover_at_bad_escape`).
+    fn scan_in_element_comment(&mut self) {
+        let start = self.index;
+        let multi = self.peek_at(1) == '*';
+        for _ in 0..2 {
+            self.advance();
+            if self.recover_at_bad_escape() {
+                self.tag_stopped = true;
+                return;
+            }
+        }
+        let content_start = self.index;
+        // A NUL, raw or escaped, ends it too: Angular's cursor peeks one as `$EOF`.
+        while self.index < self.length && self.peek() != chars::EOF {
+            let ch = self.peek();
+            if if multi { ch == '*' && self.peek_at(1) == '/' } else { matches!(ch, '\n' | '\r') } {
+                break;
+            }
+            self.advance();
+            if self.recover_at_bad_escape() {
+                self.tag_stopped = true;
+                return;
+            }
+        }
+        let content_end = self.index;
+        let content = self.input[content_start as usize..content_end as usize].to_string();
+        let kind = if multi { "multi" } else { "single" };
+        if !multi {
+            self.tokens.push(HtmlToken::new(
+                HtmlTokenType::InElementComment,
+                vec![content, kind.to_string()],
+                start,
+                content_end,
+            ));
+            self.skip_whitespace_in_tag();
+            return;
+        }
+        let mut end = content_end;
+        if self.index < self.length && self.peek() == '*' {
+            // The whitespace after the `*/` is skipped before the token is made.
+            for _ in 0..2 {
+                self.advance();
+                if self.recover_at_bad_escape() {
+                    self.tag_stopped = true;
+                    return;
+                }
+            }
+            end = self.index;
+            self.skip_whitespace_in_tag();
+            if self.tag_stopped {
+                return;
+            }
+        }
+        self.tokens.push(HtmlToken::new(
+            HtmlTokenType::InElementComment,
+            vec![content, kind.to_string()],
+            start,
+            end,
+        ));
+    }
+
+    /// Skips whitespace in a start tag. Moving onto a bad escape stops the tag, as in `scan_in_element_comment`.
+    fn skip_whitespace_in_tag(&mut self) {
+        while chars::is_whitespace(self.peek()) {
+            self.advance();
+            if self.recover_at_bad_escape() {
+                self.tag_stopped = true;
+                return;
             }
         }
     }

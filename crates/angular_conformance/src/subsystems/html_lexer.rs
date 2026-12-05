@@ -26,6 +26,7 @@ impl HtmlLexerRunner {
             HtmlTokenType::EncodedEntity => "ENCODED_ENTITY",
             HtmlTokenType::CommentStart => "COMMENT_START",
             HtmlTokenType::CommentEnd => "COMMENT_END",
+            HtmlTokenType::InElementComment => "IN_ELEMENT_COMMENT",
             HtmlTokenType::CdataStart => "CDATA_START",
             HtmlTokenType::CdataEnd => "CDATA_END",
             HtmlTokenType::AttrName => "ATTR_NAME",

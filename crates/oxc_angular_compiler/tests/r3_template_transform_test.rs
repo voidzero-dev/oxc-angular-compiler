@@ -1551,6 +1551,28 @@ mod comments {
         assert_eq!(comments[0].trim(), "outer comment");
         assert_eq!(comments[1].trim(), "nested comment");
     }
+
+    /// Angular's `visitElement` collects the comments of a start tag after those of its children, not for
+    /// `<script>` nor inside `ngNonBindable` (values from Angular 22.3.0's `parseTemplate`).
+    #[test]
+    fn should_collect_start_tag_comments_after_the_children() {
+        let result = parse_with_comments(
+            "<div /* x */ [a]=\"b\" // c\n (d)=\"e()\"><!--k--><br/* q */></div>",
+        );
+        assert_eq!(result.comment_nodes.unwrap(), ["k", " q ", " x ", " c"]);
+        let result = parse_with_comments(
+            "<div *ngIf=\"c\" /* t */></div><ng-template // g\n></ng-template><ng-content /* p */></ng-content><script /* s */></script>",
+        );
+        assert_eq!(result.comment_nodes.unwrap(), [" t ", " g", " p "]);
+        let result = parse_with_comments("<div ngNonBindable /* n */><a /* x */></a></div>");
+        assert_eq!(result.comment_nodes.unwrap(), [" n "]);
+    }
+
+    #[test]
+    fn should_leave_start_tag_comments_out_of_the_nodes() {
+        assert_eq!(humanize("<div /* x */ a=\"b\"></div>"), humanize("<div a=\"b\"></div>"));
+        assert_eq!(humanize("<br // x\n/>"), humanize("<br/>"));
+    }
 }
 
 // ============================================================================

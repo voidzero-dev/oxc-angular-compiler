@@ -128,6 +128,20 @@ pub struct HtmlElement<'a> {
     /// Parsed from a selectorless component tag (`<MyComp>`, `<MyComp:iframe>`).
     /// The class is `name`; the host element is `component_prefix` / `component_tag_name`.
     pub is_component: bool,
+    /// The `// ...` and `/* ... */` comments between the attributes of the start tag.
+    pub comments: Vec<'a, HtmlStartTagComment<'a>>,
+}
+
+/// A comment between the attributes of a start tag, as Angular's `StartTagComment`: `<div // ...` up to a newline,
+/// or `<div /* ... */`. It never reaches the compiled output.
+#[derive(Debug)]
+pub struct HtmlStartTagComment<'a> {
+    /// The text after the `//` or `/*`, without the `*/`.
+    pub value: Ident<'a>,
+    /// Whether it is a `/* ... */` comment (Angular's type `'multi'`), not a `// ...` one (`'single'`).
+    pub is_multi_line: bool,
+    /// From the `/` to the end of the text, past the `*/` when there is one.
+    pub span: Span,
 }
 
 /// A selectorless component in the HTML AST.
@@ -526,6 +540,7 @@ mod tests {
             is_self_closing: false,
             is_void: false,
             is_component: false,
+            comments: Vec::new_in(&&allocator),
         };
 
         let child2 = HtmlElement {
@@ -541,6 +556,7 @@ mod tests {
             is_self_closing: false,
             is_void: false,
             is_component: false,
+            comments: Vec::new_in(&&allocator),
         };
 
         let mut children = Vec::new_in(&&allocator);
@@ -560,6 +576,7 @@ mod tests {
             is_self_closing: false,
             is_void: false,
             is_component: false,
+            comments: Vec::new_in(&&allocator),
         };
 
         let mut nodes = Vec::new_in(&&allocator);
