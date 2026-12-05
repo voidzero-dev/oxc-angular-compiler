@@ -4891,3 +4891,93 @@ mod bad_escapes_in_tags {
         );
     }
 }
+
+// ============================================================================
+// Void tag end (values from Angular 22.3.0's lexer)
+// ============================================================================
+
+mod void_tag_end {
+    use super::*;
+
+    /// As Angular's `_consumeTagOpenEnd`, the `TAG_OPEN_END_VOID` token starts after the `/`: it is only the `>`.
+    #[test]
+    fn should_span_only_the_closing_bracket() {
+        use HtmlTokenType::*;
+        assert_eq!(
+            lex("<a a=x/>", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "a"], 0, 2),
+                    token(AttrName, &["", "a"], 3, 4),
+                    token(AttrValueText, &["x"], 5, 6),
+                    token(TagOpenEndVoid, &[], 7, 8),
+                    eof(8)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex("<br/>", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "br"], 0, 3),
+                    token(TagOpenEndVoid, &[], 4, 5),
+                    eof(5)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex("<a\n/>", false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "a"], 0, 2),
+                    token(TagOpenEndVoid, &[], 4, 5),
+                    eof(5)
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(
+            lex(r#"<a b="c"/>"#, false),
+            (
+                vec![
+                    token(TagOpenStart, &["", "a"], 0, 2),
+                    token(AttrName, &["", "b"], 3, 4),
+                    token(AttrQuote, &["\""], 5, 6),
+                    token(AttrValueText, &["c"], 6, 7),
+                    token(AttrQuote, &["\""], 7, 8),
+                    token(TagOpenEndVoid, &[], 9, 10),
+                    eof(10)
+                ],
+                vec![]
+            )
+        );
+    }
+
+    /// Upstream's `_consumeComponentOpenEnd` reads the `/` before it starts the token too.
+    #[test]
+    fn should_span_only_the_closing_bracket_of_a_component() {
+        use HtmlTokenType::*;
+        let result = tokenize_selectorless("<MyComp />");
+        let tokens: Vec<_> =
+            result.tokens.into_iter().map(|t| (t.token_type, t.start, t.end)).collect();
+        assert_eq!(
+            tokens,
+            vec![(ComponentOpenStart, 0, 7), (ComponentOpenEndVoid, 9, 10), (Eof, 10, 10)]
+        );
+    }
+
+    /// Moving past the `/` onto a bad escape throws out of `_consumeTagOpen`: the tag is left as it is.
+    #[test]
+    fn should_keep_the_tag_at_a_bad_escape_after_the_slash() {
+        use HtmlTokenType::*;
+        assert_eq!(
+            lex_escaped(r"<a /\xZZ>"),
+            (
+                vec![token(TagOpenStart, &["", "a"], 0, 2), text("\\>", 4, 9), eof(9)],
+                vec![("Invalid hexadecimal escape sequence".to_string(), 6)]
+            )
+        );
+    }
+}

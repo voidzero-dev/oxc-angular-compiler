@@ -2049,8 +2049,9 @@ impl<'a> HtmlLexer<'a> {
 
         let is_void = self.peek() == '/' && self.peek_at(1) == '>';
         if is_void {
-            let close_start = self.index;
+            // As Angular's `_consumeTagOpenEnd`, the token starts after the `/`: it is only the `>`.
             self.advance();
+            let close_start = self.index;
             self.advance();
             if self.recover_at_bad_escape() {
                 return;
@@ -2091,6 +2092,10 @@ impl<'a> HtmlLexer<'a> {
             // `/` without `>` following - Angular consumes the `/` and fails on `>`
             // which marks the tag as incomplete
             self.advance(); // consume the `/`
+            // Moving onto a bad escape throws out of `_consumeTagOpen`, the tag left as it is.
+            if self.recover_at_bad_escape() {
+                return;
+            }
             // Mark tag as incomplete
             self.mark_tag_incomplete();
         } else if self.peek() == '<' || self.peek() == chars::EOF {
@@ -2305,8 +2310,9 @@ impl<'a> HtmlLexer<'a> {
         self.skip_whitespace();
 
         if self.peek() == '/' && self.peek_at(1) == '>' {
-            let close_start = self.index;
+            // The token is only the `>`, as for an element.
             self.advance();
+            let close_start = self.index;
             self.advance();
             self.tokens.push(HtmlToken::empty(
                 HtmlTokenType::ComponentOpenEndVoid,
