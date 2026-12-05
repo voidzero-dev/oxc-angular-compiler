@@ -872,6 +872,7 @@ impl<'a> HtmlLexer<'a> {
         }
 
         // The raw text of a comment or CDATA section the input ends in, which Angular's `_consumeRawText` never makes.
+        // Dropped here, not in `scan_comment` / `scan_cdata`, so the escape pass above still reports its errors.
         if let [.., before, raw, eof] = tokens.as_slice()
             && matches!(before.token_type, HtmlTokenType::CommentStart | HtmlTokenType::CdataStart)
             && raw.token_type == HtmlTokenType::RawText
@@ -2894,14 +2895,10 @@ impl<'a> HtmlLexer<'a> {
         }
         let content_end = self.index;
         let content = self.input[content_start as usize..content_end as usize].to_string();
-        let kind = if multi { "multi" } else { "single" };
+        // As Angular's `_consumeSingleLineComment` makes its token before the whitespace after it is skipped, and
+        // `_consumeMultiLineComment` after.
         if !multi {
-            self.tokens.push(HtmlToken::new(
-                HtmlTokenType::InElementComment,
-                vec![content, kind.to_string()],
-                start,
-                content_end,
-            ));
+            self.push_in_element_comment(content, false, start, content_end);
             self.skip_whitespace_in_tag();
             return;
         }
@@ -2921,6 +2918,12 @@ impl<'a> HtmlLexer<'a> {
                 return;
             }
         }
+        self.push_in_element_comment(content, true, start, end);
+    }
+
+    /// Pushes an in-element comment token: its text, then its kind (`multi` or `single`).
+    fn push_in_element_comment(&mut self, content: String, multi: bool, start: u32, end: u32) {
+        let kind = if multi { "multi" } else { "single" };
         self.tokens.push(HtmlToken::new(
             HtmlTokenType::InElementComment,
             vec![content, kind.to_string()],

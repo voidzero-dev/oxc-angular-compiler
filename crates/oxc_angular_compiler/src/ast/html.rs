@@ -134,7 +134,7 @@ pub struct HtmlElement<'a> {
 
 /// A comment between the attributes of a start tag, as Angular's `StartTagComment`: `<div // ...` up to a newline,
 /// or `<div /* ... */`. It never reaches the compiled output.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct HtmlStartTagComment<'a> {
     /// The text after the `//` or `/*`, without the `*/`.
     pub value: Ident<'a>,

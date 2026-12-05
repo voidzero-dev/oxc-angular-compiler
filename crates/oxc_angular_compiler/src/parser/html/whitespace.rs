@@ -440,15 +440,7 @@ impl<'a> WhitespaceVisitor<'a> {
         &self,
         comments: &[HtmlStartTagComment<'a>],
     ) -> Vec<'a, HtmlStartTagComment<'a>> {
-        let mut result = Vec::with_capacity_in(comments.len(), &self.allocator);
-        for comment in comments {
-            result.push(HtmlStartTagComment {
-                value: comment.value,
-                is_multi_line: comment.is_multi_line,
-                span: comment.span,
-            });
-        }
-        result
+        Vec::from_iter_in(comments.iter().copied(), &self.allocator)
     }
 
     /// Clone a component (including children).
