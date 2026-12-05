@@ -871,6 +871,15 @@ impl<'a> HtmlLexer<'a> {
             self.errors.sort_by_key(|error| error.offset);
         }
 
+        // The raw text of a comment or CDATA section the input ends in, which Angular's `_consumeRawText` never makes.
+        if let [.., before, raw, eof] = tokens.as_slice()
+            && matches!(before.token_type, HtmlTokenType::CommentStart | HtmlTokenType::CdataStart)
+            && raw.token_type == HtmlTokenType::RawText
+            && eof.token_type == HtmlTokenType::Eof
+        {
+            tokens.remove(tokens.len() - 2);
+        }
+
         // Merge adjacent text tokens (Angular does this to combine empty text tokens with adjacent text)
         HtmlTokenizeResult { tokens: merge_text_tokens(tokens), errors: self.errors }
     }
@@ -1949,53 +1958,21 @@ impl<'a> HtmlLexer<'a> {
             return;
         }
 
-        // Check for comment
-        if self.starts_with("!--") {
-            self.scan_comment(start);
-            return;
-        }
-
-        // Check for DOCTYPE
-        if self.starts_with("!DOCTYPE") || self.starts_with("!doctype") {
-            self.scan_doctype(start);
-            return;
-        }
-
-        // Check for CDATA
-        if self.starts_with("![CDATA[") {
-            self.scan_cdata(start);
-            return;
-        }
-
-        // Check for incomplete `<!` sequences - must report error
+        // As Angular's `tokenize`: after `<!`, a `[` starts a CDATA section, a `-` a comment, and anything else a
+        // DOCTYPE.
         if self.peek() == '!' {
-            self.advance(); // consume !
-
-            if self.peek() == '-' {
-                // `<!-` but not `<!--` - report error for the next char
-                self.advance(); // consume -
-                self.error(&self.unexpected_character_message());
-            } else if self.peek() == '[' {
-                // `<![` but not `<![CDATA[` - report error for the next char
-                self.advance(); // consume [
-                self.error(&self.unexpected_character_message());
-            } else if self.peek() == chars::EOF {
-                // Just `<!` at EOF
-                self.error("Unexpected character \"EOF\"");
-            } else if !self.input[self.index as usize..self.length as usize].contains('>') {
-                // Angular reads any other `<!` as a DOCTYPE, which runs to the end here.
-                while self.index < self.length {
+            match self.peek_at(1) {
+                '-' if self.starts_with("!--") => self.scan_comment(start),
+                '[' if self.starts_with("![CDATA[") => self.scan_cdata(start),
+                '-' | '[' => {
+                    // Angular's `_requireCharCode('-')` or `_requireStr('CDATA[')` throws at the character after the
+                    // `<!-` or `<![`, and the text goes on from there: the `<!-` or `<![` is lost.
                     self.advance();
+                    self.advance();
+                    self.error(&self.unexpected_character_message());
                 }
-                self.error("Unexpected character \"EOF\"");
-                return;
-            } else {
-                // `<!` followed by something unexpected
-                self.error(&format!("Unexpected character \"{}\"", self.peek()));
+                _ => self.scan_doctype(start),
             }
-            // Emit as text
-            let text = &self.input[start as usize..self.index as usize];
-            self.tokens.push(HtmlToken::with_part(HtmlTokenType::Text, text, start, self.index));
             return;
         }
 
@@ -3391,27 +3368,36 @@ impl<'a> HtmlLexer<'a> {
             self.index,
         ));
 
-        // Skip --> and emit COMMENT_END
-        if self.starts_with("-->") {
-            let end_start = self.index;
-            self.advance();
-            self.advance();
-            self.advance();
-            self.tokens.push(HtmlToken::empty(HtmlTokenType::CommentEnd, end_start, self.index));
-        } else {
+        // Angular's `_readChar` throws at the end of the input before the raw text token is made: it is lost once
+        // the escapes in it are read (see `tokenize`).
+        if !self.starts_with("-->") {
             self.error("Unexpected character \"EOF\"");
+            return;
         }
+
+        // Skip --> and emit COMMENT_END
+        let end_start = self.index;
+        self.advance();
+        self.advance();
+        self.advance();
+        self.tokens.push(HtmlToken::empty(HtmlTokenType::CommentEnd, end_start, self.index));
     }
 
-    /// Scans a DOCTYPE.
+    /// Scans a DOCTYPE after `<`, as Angular's `_consumeDocType`: any `<!` that starts no comment or CDATA section,
+    /// up to a `>`. Angular drops it when its cursor moves onto a bad escape in it.
     fn scan_doctype(&mut self, start: u32) {
-        // Skip the leading '!' - we're at "!DOCTYPE" or "!doctype"
         self.advance(); // Skip '!'
+        if self.recover_at_bad_escape() {
+            return;
+        }
 
         // Now scan the content until '>'
         let content_start = self.index;
         while self.peek() != '>' && self.index < self.length {
             self.advance();
+            if self.recover_at_bad_escape() {
+                return;
+            }
         }
         let content = &self.input[content_start as usize..self.index as usize];
 
@@ -3421,6 +3407,9 @@ impl<'a> HtmlLexer<'a> {
             return;
         }
         self.advance();
+        if self.recover_at_bad_escape() {
+            return;
+        }
 
         self.tokens.push(HtmlToken::with_part(HtmlTokenType::DocType, content, start, self.index));
     }
@@ -3521,16 +3510,19 @@ impl<'a> HtmlLexer<'a> {
             self.index,
         ));
 
-        // Skip ]]> and emit CDATA_END
-        if self.starts_with("]]>") {
-            let end_start = self.index;
-            self.advance();
-            self.advance();
-            self.advance();
-            self.tokens.push(HtmlToken::empty(HtmlTokenType::CdataEnd, end_start, self.index));
-        } else {
+        // Angular's `_readChar` throws at the end of the input before the raw text token is made: it is lost once
+        // the escapes in it are read (see `tokenize`).
+        if !self.starts_with("]]>") {
             self.error("Unexpected character \"EOF\"");
+            return;
         }
+
+        // Skip ]]> and emit CDATA_END
+        let end_start = self.index;
+        self.advance();
+        self.advance();
+        self.advance();
+        self.tokens.push(HtmlToken::empty(HtmlTokenType::CdataEnd, end_start, self.index));
     }
 
     // ========================================================================

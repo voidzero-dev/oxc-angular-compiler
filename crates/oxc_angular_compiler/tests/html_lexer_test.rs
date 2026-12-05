@@ -5187,3 +5187,62 @@ mod in_element_comments {
         );
     }
 }
+
+// ============================================================================
+// `<!` (values from Angular 22.3.0's lexer)
+// ============================================================================
+
+mod bang_tags {
+    use super::*;
+
+    /// As Angular's `tokenize`, any `<!` that starts no comment or CDATA section is a DOCTYPE.
+    #[test]
+    fn should_lex_any_other_bang_tag_as_a_doc_type() {
+        use HtmlTokenType::*;
+        assert_eq!(
+            lex("<!b>c", false),
+            (vec![token(DocType, &["b"], 0, 4), text("c", 4, 5), eof(5)], vec![])
+        );
+        assert_eq!(lex("<!>", false), (vec![token(DocType, &[""], 0, 3), eof(3)], vec![]));
+        assert_eq!(lex("<!b", false), (vec![eof(3)], vec![eof_error(3)]));
+        assert_eq!(
+            lex_escaped(r"<!b\xZZ>"),
+            (
+                vec![text("\\>", 3, 8), eof(8)],
+                vec![("Invalid hexadecimal escape sequence".to_string(), 5)]
+            )
+        );
+    }
+
+    /// `_requireCharCode('-')` and `_requireStr('CDATA[')` throw at the character after `<!-` or `<![`: the text
+    /// goes on from there.
+    #[test]
+    fn should_drop_a_bang_tag_that_starts_no_comment() {
+        assert_eq!(
+            lex("<!-x>", false),
+            (vec![text("x>", 3, 5), eof(5)], vec![("Unexpected character \"x\"".to_string(), 3)])
+        );
+        assert_eq!(
+            lex("<![CDAx>", false),
+            (
+                vec![text("CDAx>", 3, 8), eof(8)],
+                vec![("Unexpected character \"C\"".to_string(), 3)]
+            )
+        );
+        assert_eq!(lex("<!-", false), (vec![eof(3)], vec![eof_error(3)]));
+    }
+
+    /// `_consumeRawText` throws at the end of the input before its token is made.
+    #[test]
+    fn should_drop_the_text_of_an_unclosed_comment_or_cdata() {
+        use HtmlTokenType::*;
+        assert_eq!(
+            lex("<!--x", false),
+            (vec![token(CommentStart, &[], 0, 4), eof(5)], vec![eof_error(5)])
+        );
+        assert_eq!(
+            lex("<![CDATA[x", false),
+            (vec![token(CdataStart, &[], 0, 9), eof(10)], vec![eof_error(10)])
+        );
+    }
+}

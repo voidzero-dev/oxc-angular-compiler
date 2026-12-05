@@ -1450,6 +1450,8 @@ impl<'a> HtmlParser<'a> {
     fn parse_comment(&mut self) -> Option<HtmlNode<'a>> {
         let start_token = self.advance()?; // consume CommentStart
         let start = start_token.start;
+        // Without an end, Angular's `_consumeComment` keeps the span of the `<!--`.
+        let start_token_end = start_token.end;
 
         // Get comment content from RawText token
         let value = if let Some(tok) = self.peek() {
@@ -1471,10 +1473,10 @@ impl<'a> HtmlParser<'a> {
                 self.advance();
                 e
             } else {
-                self.peek().map(|t| t.start).unwrap_or(start)
+                start_token_end
             }
         } else {
-            start
+            start_token_end
         };
 
         let span = self.make_span(start, end);
