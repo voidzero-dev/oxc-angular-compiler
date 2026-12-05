@@ -624,7 +624,7 @@ export { P };
     assert!(result.linked);
     let map = result.map.expect("sourcemap requested");
     let map = oxc_sourcemap::SourceMap::from_json_string(&map).unwrap();
-    assert_eq!(map.get_sources().collect::<Vec<_>>(), ["p.mjs"]);
+    assert_eq!(map.get_sources().collect::<Vec<_>>(), [Some("p.mjs")]);
 
     let src_line = line_starting_with(code, "export");
     let out_line = line_starting_with(&result.code, "export");

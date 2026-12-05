@@ -55,7 +55,7 @@ export class TestComponent {
 
     let json = result.map.expect("map requested");
     let map = oxc_sourcemap::SourceMap::from_json_string(&json).unwrap();
-    assert_eq!(map.get_sources().collect::<Vec<_>>(), vec!["app.component.ts"]);
+    assert_eq!(map.get_sources().collect::<Vec<_>>(), vec![Some("app.component.ts")]);
     assert_eq!(map.get_source_contents().collect::<Vec<_>>(), vec![Some(source)]);
 
     let table = map.generate_lookup_table();
