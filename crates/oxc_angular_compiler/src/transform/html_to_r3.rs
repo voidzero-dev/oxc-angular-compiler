@@ -966,6 +966,16 @@ impl<'a> HtmlToR3Transform<'a> {
 
         self.namespace_stack.pop();
 
+        // Angular's `visitElement` and `visitComponent` collect the comments of the start tag after those of the
+        // children; `NonBindableVisitor` collects none.
+        if self.non_bindable_depth == 0
+            && let Some(ref mut comments) = self.comment_nodes
+        {
+            for comment in &element.comments {
+                comments.push(R3Comment { value: comment.value, source_span: comment.span });
+            }
+        }
+
         // Transform selectorless directives from HTML AST
         let directives = self.transform_directives(&element.directives, &security_name);
 

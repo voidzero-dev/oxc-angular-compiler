@@ -16,8 +16,8 @@ use oxc_str::Ident;
 
 use crate::ast::html::{
     HtmlAttribute, HtmlBlock, HtmlBlockParameter, HtmlComment, HtmlComponent, HtmlDirective,
-    HtmlElement, HtmlExpansion, HtmlExpansionCase, HtmlLetDeclaration, HtmlNode, HtmlText,
-    InterpolatedToken, InterpolatedTokenType,
+    HtmlElement, HtmlExpansion, HtmlExpansionCase, HtmlLetDeclaration, HtmlNode,
+    HtmlStartTagComment, HtmlText, InterpolatedToken, InterpolatedTokenType,
 };
 
 use super::entities::NGSP_UNICODE;
@@ -425,6 +425,7 @@ impl<'a> WhitespaceVisitor<'a> {
             is_component: el.is_component,
             attrs: self.clone_attributes(&el.attrs),
             directives: self.clone_directives(&el.directives),
+            comments: self.clone_start_tag_comments(&el.comments),
             children: self.clone_children(&el.children),
             span: el.span,
             start_span: el.start_span,
@@ -432,6 +433,14 @@ impl<'a> WhitespaceVisitor<'a> {
             is_self_closing: el.is_self_closing,
             is_void: el.is_void,
         }
+    }
+
+    /// Clone the comments of a start tag.
+    fn clone_start_tag_comments(
+        &self,
+        comments: &[HtmlStartTagComment<'a>],
+    ) -> Vec<'a, HtmlStartTagComment<'a>> {
+        Vec::from_iter_in(comments.iter().copied(), &self.allocator)
     }
 
     /// Clone a component (including children).
@@ -629,6 +638,7 @@ impl<'a> WhitespaceVisitor<'a> {
                     is_component: element.is_component,
                     attrs,
                     directives: self.clone_directives(&element.directives),
+                    comments: self.clone_start_tag_comments(&element.comments),
                     children: self.clone_children(&element.children),
                     span: element.span,
                     start_span: element.start_span,
@@ -651,6 +661,7 @@ impl<'a> WhitespaceVisitor<'a> {
                 is_component: element.is_component,
                 attrs: self.clone_attributes(&element.attrs),
                 directives: self.clone_directives(&element.directives),
+                comments: self.clone_start_tag_comments(&element.comments),
                 children,
                 span: element.span,
                 start_span: element.start_span,

@@ -3323,3 +3323,67 @@ mod foreign_void_elements {
         );
     }
 }
+
+// ============================================================================
+// Comments in start tags (values from Angular 22.3.0's `HtmlParser`)
+// ============================================================================
+
+mod start_tag_comments {
+    use super::*;
+
+    /// (value, multi line, start, end) of each start tag comment, with the element's start span, in document order.
+    type Comments = Vec<(String, (u32, u32), Vec<(String, bool, u32, u32)>)>;
+
+    fn start_tag_comments(html: &str) -> Comments {
+        fn collect(nodes: &[HtmlNode<'_>], out: &mut Comments) {
+            for node in nodes {
+                if let HtmlNode::Element(el) = node {
+                    let comments = el
+                        .comments
+                        .iter()
+                        .map(|c| (c.value.to_string(), c.is_multi_line, c.span.start, c.span.end))
+                        .collect();
+                    out.push((
+                        el.name.to_string(),
+                        (el.start_span.start, el.start_span.end),
+                        comments,
+                    ));
+                    collect(&el.children, out);
+                }
+            }
+        }
+        let allocator = Allocator::default();
+        let result = HtmlParser::new(&allocator, html, "TestComp").parse();
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        let mut out = Vec::new();
+        collect(&result.nodes, &mut out);
+        out
+    }
+
+    /// `_consumeAttributesAndDirectives` keeps them on the element, between its attributes.
+    #[test]
+    fn should_keep_the_comments_on_the_element() {
+        let html = "<div /* x */ [a]=\"b\" // c\n (d)=\"e()\"><!--k--><br/* q */></div>";
+        assert_eq!(
+            start_tag_comments(html),
+            vec![
+                (
+                    "div".to_string(),
+                    (0, 37),
+                    vec![(" x ".to_string(), true, 5, 12), (" c".to_string(), false, 21, 25)]
+                ),
+                ("br".to_string(), (45, 56), vec![(" q ".to_string(), true, 48, 55)]),
+            ]
+        );
+        assert_eq!(
+            parse_and_humanize(html),
+            vec![
+                element("div", 0),
+                attr("[a]", "b"),
+                attr("(d)", "e()"),
+                comment("k", 1),
+                element("br", 1),
+            ]
+        );
+    }
+}

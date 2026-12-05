@@ -169,7 +169,7 @@ fn incomplete_block_through_compile_template_to_js() {
 /// A lexer error is reported at the byte offset of the offending character, so
 /// the label lands on it and the help text has the real `line:column`. The
 /// location used to read the `(line, column)` pair as the byte offset, which
-/// pointed the label at the start of the file.
+/// pointed the label at the start of the file. (`<!-x` is not a comment: Angular reports the `x`.)
 #[test]
 fn lexer_error_in_an_inline_template_points_at_the_character() {
     let source = "import { Component } from '@angular/core';
@@ -178,7 +178,7 @@ fn lexer_error_in_an_inline_template_points_at_the_character() {
   selector: 'x-cut',
   template: `
     <p>before</p>
-    <!x
+    <!-x
     <p>after</p>
   `,
 })
@@ -193,9 +193,9 @@ export class Cut {}
     let [label] = diagnostic.labels.as_slice() else {
         panic!("expected one label, got {diagnostic:?}");
     };
-    assert_eq!(label.offset() as usize, source.find("<!x").unwrap() + 2);
+    assert_eq!(label.offset() as usize, source.find("<!-x").unwrap() + 3);
     assert_eq!(label.len(), 1);
-    assert_eq!(diagnostic.help.as_deref(), Some("/x/cut.ts:7:7"));
+    assert_eq!(diagnostic.help.as_deref(), Some("/x/cut.ts:7:8"));
 }
 
 /// The template from issue #742: the `@for` block on line 3 has no `track`
