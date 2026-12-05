@@ -283,7 +283,12 @@ pub(super) fn decorated_class_selector<'a>(
     let mut selector = None;
     let mut standalone = implicit_standalone;
     for property in &object.properties {
-        let ObjectPropertyKind::ObjectProperty(property) = property else { return None };
+        let property = match property {
+            ObjectPropertyKind::ObjectProperty(property) => property,
+            // Like ngtsc's `reflectObjectLiteral`, a method is not a field.
+            ObjectPropertyKind::MethodProperty(_) => continue,
+            ObjectPropertyKind::SpreadProperty(_) => return None,
+        };
         // A computed key can override `selector` or `standalone`.
         let key = property.key.static_name()?;
         if key == name_key {

@@ -41,12 +41,6 @@ pub fn file_line_and_column(text: &str, offset: u32) -> (usize, usize) {
     line_and_column(&text[skip..], u32::try_from(end - skip).unwrap_or(u32::MAX))
 }
 
-/// Whether a property of a decorator's options object is read as metadata.
-/// Like ngtsc's `reflectObjectLiteral`, methods and accessors are not.
-pub fn is_metadata_property(prop: &oxc_ast::ast::ObjectProperty<'_>) -> bool {
-    !prop.method && prop.kind == oxc_ast::ast::PropertyKind::Init
-}
-
 /// The class's constructor implementation: the one with a body. Overload
 /// signatures (no body) are skipped, since the implementation is what runs and
 /// what carries the parameter decorators.

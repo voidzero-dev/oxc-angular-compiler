@@ -238,10 +238,11 @@ fn object_ng_module<'b, 'a>(
 ) -> Option<ObjectModule<'b, 'a>> {
     let mut value = None;
     for property in &object.properties {
-        let ObjectPropertyKind::ObjectProperty(property) = property else { return None };
-        if property.kind != oxc_ast::ast::PropertyKind::Init || property.method {
-            return Some(ObjectModule::Dynamic);
-        }
+        let property = match property {
+            ObjectPropertyKind::ObjectProperty(property) => property,
+            ObjectPropertyKind::MethodProperty(_) => return Some(ObjectModule::Dynamic),
+            ObjectPropertyKind::SpreadProperty(_) => return None,
+        };
         if property.key.is_computed() {
             return None;
         }
@@ -501,7 +502,7 @@ pub fn read_module_lists(
                 }
                 _ => return None,
             };
-            (crate::util::is_metadata_property(property) && key == name).then_some(&property.value)
+            (key == name).then_some(&property.value)
         })
     };
     let mut walker = Walker {

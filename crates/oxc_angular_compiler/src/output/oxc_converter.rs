@@ -14,7 +14,7 @@
 use oxc_allocator::{Allocator, Box, Vec as OxcVec};
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, BindingPattern, Expression, ObjectPropertyKind, PropertyKey,
-    PropertyKind, UnaryOperator as OxcUnaryOperator,
+    UnaryOperator as OxcUnaryOperator,
 };
 use oxc_span::Span;
 use oxc_str::{Ident, JSStr};
@@ -370,7 +370,8 @@ fn convert_object_expression<'a>(
     // cannot be represented, nor can a key with a lone surrogate (`'\uD800'`).
     // Keep such objects as written rather than emitting an altered object.
     if obj.properties.iter().any(|prop| {
-        matches!(prop, ObjectPropertyKind::ObjectProperty(p) if !is_plain_property(p)
+        matches!(prop, ObjectPropertyKind::MethodProperty(_))
+            || matches!(prop, ObjectPropertyKind::ObjectProperty(p) if !is_plain_property(p)
             || matches!(&p.key, PropertyKey::StaticStringLiteral(lit) | PropertyKey::StringLiteral(lit) if lit.value.has_lone_surrogate()))
     }) {
         return make_raw_source(allocator, source_text, obj.span);
@@ -380,9 +381,7 @@ fn convert_object_expression<'a>(
 
 /// Whether a property is a `key: value` pair with an identifier, string or number key.
 pub fn is_plain_property(p: &oxc_ast::ast::ObjectProperty<'_>) -> bool {
-    !p.method
-        && !p.key.is_computed()
-        && p.kind == PropertyKind::Init
+    !p.key.is_computed()
         && matches!(
             p.key,
             PropertyKey::StaticIdentifier(_)
@@ -441,6 +440,8 @@ pub fn convert_plain_properties<'a>(
 
                 entries.push(LiteralMapEntry::new(key, value, quoted));
             }
+            // Not a plain property, so left out like the ones above.
+            ObjectPropertyKind::MethodProperty(_) => continue,
             ObjectPropertyKind::SpreadProperty(spread) => {
                 let value = convert_oxc_expression(allocator, &spread.argument, source_text)?;
                 entries.push(LiteralMapEntry::spread(value));
