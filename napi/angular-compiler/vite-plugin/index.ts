@@ -57,7 +57,11 @@ import {
  * Plugin options for the Angular Vite plugin.
  */
 export interface PluginOptions {
-  /** Path to tsconfig.json (used for file discovery, not TypeScript compilation). */
+  /**
+   * Path to the app's tsconfig. Vite strips TypeScript with its compiler options
+   * (Vite's `tsconfig`, unless the config sets one), so `useDefineForClassFields:
+   * false` there lowers class fields as `tsc` does.
+   */
   tsconfig?: string
 
   /** Workspace root directory. */
@@ -876,6 +880,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             exclude: ['@angular/platform-server'],
           },
           ...(options.tsconfig && {
+            // Vite's own option (Vite 8.3+) is what its TypeScript transform
+            // reads; without it, each file gets the nearest `tsconfig.json`,
+            // and an app tsconfig such as `tsconfig.app.json` (or the base
+            // config it extends) never sets `useDefineForClassFields` (#73).
+            ...(config.tsconfig === undefined && { tsconfig: options.tsconfig }),
             build: {
               rolldownOptions: {
                 tsconfig: options.tsconfig,
