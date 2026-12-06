@@ -310,7 +310,10 @@ pub fn shim_css_text_for_version(
     // Step 7: Scope all selectors with the content attribute
     if !content_attr.is_empty() {
         let css_nesting = has_css_nesting_support(angular_version);
-        let mut scoper = SelectorScoper::new(content_attr, host_attr, css_nesting);
+        let leaks_deep_detection =
+            css_nesting && angular_version.is_some_and(|v| !v.isolates_ng_deep_detection());
+        let mut scoper =
+            SelectorScoper::new(content_attr, host_attr, css_nesting, leaks_deep_detection);
         let mut scoped = String::with_capacity(result.len() * 2);
         scope_selectors(&result, &mut scoper, 0, &mut scoped);
         result = scoped;
@@ -1417,7 +1420,7 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
             } else if c == '}' {
                 unscoped_depth -= 1;
                 if unscoped_depth == 0 {
-                    push_unscoped_body(result, &unscoped_content, strip_unscoped_body);
+                    push_unscoped_body(result, &unscoped_content, strip_unscoped_body, scoper);
                     result.push('}');
                     unscoped_content.clear();
                     in_unscoped_at_rule = false;
@@ -1507,7 +1510,7 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
         if c == '{' {
             // End of selector, scope it
             // Only v22.2+ reads it (`scope_rule_body`).
-            rule_has_deep_combinator = css_nesting && contains_deep(&current_selector);
+            rule_has_deep_combinator = css_nesting && scoper.contains_deep(&current_selector);
             let scoped = scope_rule_selector(&current_selector, scoper);
             result.push_str(&scoped);
             result.push('{');
@@ -1528,7 +1531,7 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
 
     // An unterminated unscoped at-rule keeps its body as written (like ngtsc)
     if in_unscoped_at_rule {
-        push_unscoped_body(result, &unscoped_content, strip_unscoped_body);
+        push_unscoped_body(result, &unscoped_content, strip_unscoped_body, scoper);
     }
 
     // A rule body that is never closed runs to the end of `css`, as
@@ -1546,9 +1549,9 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
 
 /// Push the body of an unscoped at-rule: as written, or (`strip`, for
 /// `@font-face` and `@page`) without its `::ng-deep`, `>>>`, `/deep/` and `:host`.
-fn push_unscoped_body(result: &mut String, body: &str, strip: bool) {
+fn push_unscoped_body(result: &mut String, body: &str, strip: bool, scoper: &mut SelectorScoper) {
     if strip {
-        result.push_str(&strip_scoping_selectors(body));
+        scoper.push_stripped(body, result);
     } else {
         result.push_str(body);
     }
@@ -1566,7 +1569,7 @@ fn scope_rule_body(
     depth: usize,
 ) {
     if contains_deep || !has_nested_block(body) {
-        result.push_str(&strip_scoping_selectors(body));
+        scoper.push_stripped(body, result);
     } else if depth < MAX_NESTED_RULE_DEPTH {
         scope_selectors(body, scoper, depth + 1, result);
     } else {
@@ -1616,10 +1619,27 @@ struct SelectorScoper<'a> {
     should_scope: bool,
     /// `_safeSelector` of the current top-level selector.
     safe_selector: SafeSelector,
+    /// `_shadowDeepSelectors.lastIndex`, in UTF-16 code units, on the versions
+    /// whose `containsDeep` tests that global regex, so that its `lastIndex`
+    /// carries over from rule to rule (see
+    /// [`AngularVersion::isolates_ng_deep_detection`]). `None` on the others.
+    ///
+    /// Oxc deviation, so only a partial reproduction: Angular's regex is one
+    /// object for the whole process, so its `lastIndex` also carries over from
+    /// one stylesheet (or component) to the next, in compile order. Oxc cannot
+    /// know that order, so each stylesheet starts at 0. On these versions the
+    /// output matches Angular only when the stylesheet compiled before left
+    /// `lastIndex` at 0.
+    deep_selectors_last_index: Option<usize>,
 }
 
 impl<'a> SelectorScoper<'a> {
-    fn new(scope_selector: &'a str, host_selector: &'a str, css_nesting: bool) -> Self {
+    fn new(
+        scope_selector: &'a str,
+        host_selector: &'a str,
+        css_nesting: bool,
+        leaks_deep_detection: bool,
+    ) -> Self {
         Self {
             scope_selector,
             host_selector,
@@ -1627,7 +1647,53 @@ impl<'a> SelectorScoper<'a> {
             css_nesting,
             should_scope: false,
             safe_selector: SafeSelector::default(),
+            deep_selectors_last_index: leaks_deep_detection.then_some(0),
         }
+    }
+
+    /// Port of `containsDeep` in `_scopeSelectors`: whether a selector of the
+    /// rule's selector list has `::ng-deep`, `>>>` or `/deep/`.
+    ///
+    /// `raw` is the text before the rule's `{`. Only its selector counts, as
+    /// `_ruleRe` reads it (see [`rule_selector`]). Like Angular, it is checked
+    /// after `escapeInStrings`: a `::ng-deep` inside a string does not count,
+    /// because its colons are placeholders, but a `>>>` or `/deep/` there does.
+    fn contains_deep(&mut self, raw: &str) -> bool {
+        let Some(selector) = rule_selector(raw) else {
+            return false;
+        };
+        // `lastIndex` counts Angular's text, where every comment is `%COMMENT%`.
+        let selector = escape_in_strings(&unindexed_comment_placeholders(selector));
+        split_selector_list(&selector).into_iter().any(|part| self.test_deep(part))
+    }
+
+    /// `_shadowDeepSelectorRe.test(part)` or, on the leaking versions,
+    /// `_shadowDeepSelectors.test(part)`: that global regex starts searching at
+    /// its `lastIndex` and moves it to the end of the match, or back to 0.
+    fn test_deep(&mut self, part: &str) -> bool {
+        let Some(last_index) = self.deep_selectors_last_index else {
+            return contains_deep_combinator(part);
+        };
+        let units: Vec<u16> = part.encode_utf16().collect();
+        let end = (last_index..units.len()).find_map(|at| {
+            [">>>", "/deep/", "::ng-deep"].into_iter().find_map(|deep| {
+                let found = units[at..].iter().copied().take(deep.len()).eq(deep.encode_utf16());
+                found.then_some(at + deep.len())
+            })
+        });
+        self.deep_selectors_last_index = Some(end.unwrap_or(0));
+        end.is_some()
+    }
+
+    /// Push [`strip_scoping_selectors`] of `css` onto `result`.
+    ///
+    /// Its `.replace(_shadowDeepSelectors, ' ')` resets the regex's
+    /// `lastIndex` to 0, once for each rule `processRules` finds in `css`.
+    fn push_stripped(&mut self, css: &str, result: &mut String) {
+        if self.deep_selectors_last_index.is_some() && has_rule(css) {
+            self.deep_selectors_last_index = Some(0);
+        }
+        result.push_str(&strip_scoping_selectors(css));
     }
 
     /// Port of `_scopeSelector`: scope each selector of a list (`, `-joined),
@@ -2110,20 +2176,6 @@ fn scope_rule_selector(raw: &str, scoper: &mut SelectorScoper) -> String {
     result
 }
 
-/// Port of `containsDeep` in `_scopeSelectors`: whether a selector of the
-/// rule's selector list has `::ng-deep`, `>>>` or `/deep/`.
-///
-/// `raw` is the text before the rule's `{`. Only its selector counts, as
-/// `_ruleRe` reads it (see [`rule_selector`]). Like Angular, it is checked
-/// after `escapeInStrings`: a `::ng-deep` inside a string does not count,
-/// because its colons are placeholders, but a `>>>` or `/deep/` there does.
-fn contains_deep(raw: &str) -> bool {
-    let Some(selector) = rule_selector(raw) else {
-        return false;
-    };
-    split_selector_list(&escape_in_strings(selector)).into_iter().any(contains_deep_combinator)
-}
-
 /// Where the selector inside `raw` (`_ruleRe`'s
 /// `(\s*(?:%COMMENT%\s*)*)([^;\{\}]+?)(\s*)`) is, when it is not only
 /// whitespace and comments.
@@ -2253,6 +2305,44 @@ fn split_outside_strings(css: &str, delimiter: u8) -> Vec<&str> {
     }
     parts.push(&css[start..]);
     parts
+}
+
+/// Whether `processRules` finds a rule in the rule body `css`: some text at
+/// its top level (outside nested blocks) is not a `;`.
+fn has_rule(css: &str) -> bool {
+    let mask = string_mask(css);
+    let bytes = css.as_bytes();
+    let mut depth = 0u32;
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            _ if mask[at] && depth == 0 => return true,
+            _ if mask[at] => {}
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            b';' => {}
+            _ if depth == 0 => return true,
+            // A backslash escapes the next character (`\{` opens no block).
+            b'\\' => at += 1,
+            _ => {}
+        }
+        at += 1;
+    }
+    false
+}
+
+/// `s` with each comment placeholder as Angular's `%COMMENT%`, which has no
+/// index.
+fn unindexed_comment_placeholders(s: &str) -> String {
+    let mut text = String::with_capacity(s.len());
+    let mut at = 0;
+    while let Some((range, _)) = find_comment_placeholder(s, at) {
+        text.push_str(&s[at..range.start]);
+        text.push_str("%COMMENT%");
+        at = range.end;
+    }
+    text.push_str(&s[at..]);
+    text
 }
 
 /// Whether a rule body holds a nested block (`rule.content.includes('{')`,
@@ -3124,6 +3214,56 @@ mod tests {
             shim_css_text(r#".a[title=">>>"] { .b {} }"#, "contenta", ""),
             // Angular's output, quirk included: `_scopeSelector` also splits at it.
             r#".a[title="[contenta] "] { .b {} }"#
+        );
+    }
+
+    /// Shim `css` as Angular `version` does.
+    fn shim_at(css: &str, version: &str) -> String {
+        shim_css_text_for_version(css, "contenta", "", AngularVersion::parse(version))
+    }
+
+    #[test]
+    fn test_nested_ng_deep_detection_leaks_before_v22_2_2() {
+        // The global regex keeps `lastIndex` after `.foo ::ng-deep`, and the
+        // empty body does not reset it, so `::ng-deep .baz` is missed.
+        let css = ".foo ::ng-deep .bar {}\n::ng-deep .baz { .qux { color: red; } }";
+        let leaked = ".foo[contenta]     .bar {}\n  .baz { .qux[contenta] { color: red; } }";
+        let fixed = ".foo[contenta]     .bar {}\n  .baz { .qux { color: red; } }";
+        for version in ["22.2.0-next.2", "22.2.1", "22.3.0-next.0"] {
+            assert_eq!(shim_at(css, version), leaked, "{version}");
+        }
+        for version in ["22.2.2", "22.3.0-next.1", "22.3.0"] {
+            assert_eq!(shim_at(css, version), fixed, "{version}");
+        }
+        assert_eq!(shim_css_text(css, "contenta", ""), fixed);
+    }
+
+    #[test]
+    fn test_nested_ng_deep_detection_leak_follows_last_index() {
+        // A body with a rule (`x: y`) resets `lastIndex`.
+        assert_eq!(
+            shim_at(".a ::ng-deep { x: y; } ::ng-deep .b { .c {} }", "22.2.1"),
+            ".a[contenta]     { x: y; }   .b { .c {} }"
+        );
+        // `lastIndex` is 13 (UTF-16) after `.日本 ::ng-deep`: a `::ng-deep` at
+        // 12 is missed, one at 14 is found.
+        assert_eq!(
+            shim_at(".日本 ::ng-deep {} .cccccccccc ::ng-deep { .c {} }", "22.2.1"),
+            ".日本[contenta]     {} .cccccccccc[contenta]     { .c[contenta] {} }"
+        );
+        assert_eq!(
+            shim_at(".日本 ::ng-deep {} .cccccccccccc ::ng-deep { .c {} }", "22.2.1"),
+            ".日本[contenta]     {} .cccccccccccc[contenta]     { .c {} }"
+        );
+        // A rule whose selector is only a comment is tested too (`_ruleRe`
+        // reads `%COMMENT%`, or the space after it), and finds nothing.
+        assert_eq!(
+            shim_at(".foo ::ng-deep .bar {} /*x*/{} ::ng-deep .baz { .qux {} }", "22.2.1"),
+            ".foo[contenta]     .bar {} {}   .baz { .qux {} }"
+        );
+        assert_eq!(
+            shim_at(".foo ::ng-deep .bar {} /*x*/ {} ::ng-deep .baz { .qux {} }", "22.2.1"),
+            ".foo[contenta]     .bar {}    {}   .baz { .qux {} }"
         );
     }
 
