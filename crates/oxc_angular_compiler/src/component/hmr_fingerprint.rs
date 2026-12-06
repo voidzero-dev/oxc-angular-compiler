@@ -18,9 +18,7 @@
 use std::hash::{DefaultHasher, Hasher};
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{
-    Argument, Class, Expression, ObjectPropertyKind, Program, PropertyKey, PropertyKind,
-};
+use oxc_ast::ast::{Argument, Class, Expression, ObjectPropertyKind, Program, PropertyKey};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
 
@@ -118,11 +116,7 @@ fn collect_excluded_ranges(
         let ObjectPropertyKind::ObjectProperty(property) = property else { continue };
         // `get template() {}`, `styles() {}` and `{ styles }` name the field
         // but hold no literal; a computed key's name is not read.
-        if property.kind != PropertyKind::Init
-            || property.method
-            || property.shorthand
-            || property.key.is_computed()
-        {
+        if property.shorthand || property.key.is_computed() {
             continue;
         }
         let name = match &property.key {

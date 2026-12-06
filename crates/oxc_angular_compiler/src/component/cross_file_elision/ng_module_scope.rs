@@ -1513,7 +1513,12 @@ fn read_decorator<'a>(
     // A spread or a computed key can set any field.
     let mut fields: Vec<(std::borrow::Cow<'_, str>, &Expression<'a>)> = Vec::new();
     for property in object.iter().flat_map(|object| &object.properties) {
-        let ObjectPropertyKind::ObjectProperty(property) = property else { return None };
+        let property = match property {
+            ObjectPropertyKind::ObjectProperty(property) => property,
+            // Like ngtsc's `reflectObjectLiteral`, a method is not a field.
+            ObjectPropertyKind::MethodProperty(_) => continue,
+            ObjectPropertyKind::SpreadProperty(_) => return None,
+        };
         fields.push((property.key.static_name()?.into_cow_str()?, &property.value));
     }
     let field = |key: &str| fields.iter().rev().find(|(name, _)| name == key).map(|(_, v)| *v);

@@ -23,7 +23,6 @@ use crate::directive::{
     merge_host_bindings, parse_decorator_io, try_unwrap_forward_ref,
 };
 use crate::output::oxc_converter::convert_oxc_expression;
-use crate::util::is_metadata_property;
 
 /// Extract component metadata from a class with decorators.
 ///
@@ -76,9 +75,7 @@ pub fn extract_component_metadata<'a>(
 
     // Parse each property in the config object
     for prop in &config_obj.properties {
-        if let ObjectPropertyKind::ObjectProperty(prop) = prop
-            && is_metadata_property(prop)
-        {
+        if let ObjectPropertyKind::ObjectProperty(prop) = prop {
             // A string key with a lone surrogate (`'\uD800'`) has no `&str`
             // form and names no option, so it is ignored like any unknown key.
             if matches!(&prop.key, PropertyKey::StaticStringLiteral(lit) | PropertyKey::StringLiteral(lit) if lit.value.has_lone_surrogate())
@@ -468,9 +465,7 @@ pub fn extract_component_resource_urls_of<'a>(
     let mut template_url = None;
     let mut style_urls = Vec::new_in(&allocator);
     for prop in &config_obj.properties {
-        if let ObjectPropertyKind::ObjectProperty(prop) = prop
-            && is_metadata_property(prop)
-        {
+        if let ObjectPropertyKind::ObjectProperty(prop) = prop {
             if matches!(&prop.key, PropertyKey::StaticStringLiteral(lit) | PropertyKey::StringLiteral(lit) if lit.value.has_lone_surrogate())
             {
                 continue;

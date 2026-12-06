@@ -21,8 +21,7 @@ use std::cell::RefCell;
 use oxc_ast::ast::{
     AccessorProperty, Argument, AssignmentOperator, AssignmentTarget, CallExpression, ChainElement,
     Comment, Expression, ExpressionStatement, IdentifierReference, ImportDeclarationSpecifier,
-    ObjectPropertyKind, Program, PropertyDefinition, PropertyKey, PropertyKind, Statement,
-    VariableDeclarator,
+    ObjectPropertyKind, Program, PropertyDefinition, PropertyKey, Statement, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
@@ -425,9 +424,7 @@ fn insert_debug_name_into_call_expression(
         Some(Argument::ObjectExpression(object)) => {
             let has_debug_name = object.properties.iter().any(|property| {
                 matches!(property, ObjectPropertyKind::ObjectProperty(property)
-                    if property.kind == PropertyKind::Init
-                        && !property.method
-                        && !property.shorthand
+                    if !property.shorthand
                         && !property.key.is_computed()
                         && matches!(&property.key, PropertyKey::StaticIdentifier(key)
                             if key.name == "debugName"))

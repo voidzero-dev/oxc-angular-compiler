@@ -43,7 +43,7 @@
 
 use oxc_ast::ast::{
     AssignmentTarget, BindingPattern, Class, ClassElement, Declaration, Expression,
-    ObjectPropertyKind, Program, PropertyKey, PropertyKind, Statement, VariableDeclarationKind,
+    ObjectMethodKind, ObjectPropertyKind, Program, PropertyKey, Statement, VariableDeclarationKind,
 };
 use oxc_span::{GetSpan, Span};
 use rustc_hash::FxHashSet;
@@ -480,9 +480,13 @@ fn is_pure(expr: &Expression<'_>, bindings: &FxHashSet<&str>) -> bool {
             ObjectPropertyKind::ObjectProperty(prop) => {
                 let key_pure = !prop.key.is_computed()
                     || prop.key.as_expression().is_some_and(|k| is_pure(k, bindings));
-                key_pure
-                    && (prop.method || matches!(prop.kind, PropertyKind::Init))
-                    && (prop.method || is_pure(&prop.value, bindings))
+                key_pure && is_pure(&prop.value, bindings)
+            }
+            // `a() {}` is pure when its key is; `get a() {}` / `set a(v) {}` are not.
+            ObjectPropertyKind::MethodProperty(method) => {
+                method.kind == ObjectMethodKind::Method
+                    && (!method.key.is_computed()
+                        || method.key.as_expression().is_some_and(|k| is_pure(k, bindings)))
             }
         }),
         Expression::UnaryExpression(u) => is_pure(&u.argument, bindings),
