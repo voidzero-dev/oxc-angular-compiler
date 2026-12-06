@@ -66,7 +66,11 @@ export interface PluginOptions {
   /** Extension for inline styles (css, scss, etc.). */
   inlineStylesExtension?: string
 
-  /** Enable JIT compilation mode. */
+  /**
+   * Enable JIT compilation mode. Every compiled file then imports
+   * `@angular/compiler`, which compiles the components at run time (the Angular
+   * CLI adds it to the polyfills for `aot: false`).
+   */
   jit?: boolean
 
   /** Enable live reload / HMR. */
@@ -1505,7 +1509,10 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           if (tsdownCjsDtsPass) return
 
           return {
-            code: result.code,
+            // JIT: the runtime compiler must be loaded before a component is
+            // first used. Appended, so the source map stays as it is; an
+            // import runs before the module body wherever it stands.
+            code: pluginOptions.jit ? `${result.code}\nimport '@angular/compiler';\n` : result.code,
             map: result.map ?? null,
           }
         },
