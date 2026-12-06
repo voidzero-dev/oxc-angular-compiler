@@ -3463,8 +3463,7 @@ describe('@ng/component endpoint resolves the styles per class', () => {
   // ----------------------------------------------------------------
   // The endpoint re-parses the file from DISK; `transform` compiled the
   // `code` Vite handed it. Those are different byte streams whenever an
-  // upstream `load` / `transform: { order: 'pre' }` rewrote the module, or
-  // this plugin's own `fileReplacements` pointed `actualId` at another file.
+  // upstream `load` / `transform: { order: 'pre' }` rewrote the module.
   //
   // For every form the extractor cannot evaluate, the disk parse yields NO
   // styles — which, taken as definitive, emits `styles: []` and wipes CSS
