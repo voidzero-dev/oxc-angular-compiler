@@ -5,18 +5,27 @@ import { dirname, join } from 'node:path'
 import { transformForBrowser } from '#binding'
 import type { Plugin } from 'vite'
 
-// Application scripts. `.cjs`/`.cts` are left out: the runtime helpers are ES imports.
-const SCRIPT_REGEX = /\.(?:[jt]sx?|m[jt]s)$/
+// Scripts, with an optional Vite query string (`?v=…`). `.cjs`/`.cts` are left out:
+// the runtime helpers are ES imports.
+const SCRIPT_REGEX = /\.(?:[jt]sx?|m[jt]s)(?:\?.*)?$/
 const JSX_EXT_REGEX = /\.[jt]sx$/
 const SCRIPT_EXT_REGEX = /\.m?[jt]s$/
+const NODE_MODULES_REGEX = /(?:^|[\\/])node_modules[\\/]/
 
 /**
  * Downlevels `async` functions, async generators and `for await` to generators in
- * application code when the app runs zone.js, as the Angular CLI does
- * (esbuild `supported: { 'async-await': false }` unless the app is zoneless).
+ * application code and its dependencies when the app runs zone.js, as the Angular
+ * CLI does (esbuild `supported: { 'async-await': false }`, which esbuild applies to
+ * every file it bundles, unless the app is zoneless).
  * zone.js cannot patch native `await`, so without this `fakeAsync`/`tick()`
  * cannot drive code that awaits, and change detection after an `await` is not
  * triggered by a zone task.
+ *
+ * Dependencies are covered where they go through Vite's transform pipeline: in
+ * builds, and in dev for packages that are not prebundled. Without it, the code
+ * after a native `await` in a package (an `async` method of a library service, say)
+ * runs outside the zone: change detection does not follow, and an error thrown
+ * there bypasses Angular's `ErrorHandler`.
  *
  * Helpers are imported from `@oxc-project/runtime`, which Vite resolves itself.
  * Server transforms are left native.
@@ -24,9 +33,12 @@ const SCRIPT_EXT_REGEX = /\.m?[jt]s$/
 export function asyncDownlevelPlugin({
   zoneless,
   sourcemap,
+  vendorSourcemap = false,
 }: {
   zoneless: boolean | undefined
   sourcemap: boolean
+  /** Source maps for `node_modules` files (Angular CLI's `sourceMap.vendor`). Default: false */
+  vendorSourcemap?: boolean
 }): Plugin {
   let downlevelAsync = false
 
@@ -43,23 +55,34 @@ export function asyncDownlevelPlugin({
     },
     transform: {
       filter: {
-        id: { include: SCRIPT_REGEX, exclude: /node_modules/ },
+        id: SCRIPT_REGEX,
         code: /\basync\b/,
       },
       async handler(code, id, options) {
         if (!downlevelAsync || options?.ssr) return
 
+        const path = id.replace(/\?.*$/, '')
+        const inPackage = NODE_MODULES_REGEX.test(path)
+        // In a package, JavaScript only: TypeScript there is already stripped, and
+        // must not be read as TypeScript again. In the app, modules with a query are
+        // not scripts of the app.
+        if (inPackage ? !/\.m?js$/.test(path) : path !== id) return
+
         // The code is JavaScript by now: name it so, or it would be stripped as
         // TypeScript a second time, under Angular's class-field semantics. `.mjs`,
         // because Vite serves it as a module: as `.js`, a file without `import` or
         // `export` would get its helpers through `require()`. `.jsx` keeps parsing
-        // JSX that Vite was told to preserve.
-        const filename = JSX_EXT_REGEX.test(id)
-          ? id.replace(JSX_EXT_REGEX, '.jsx')
-          : id.replace(SCRIPT_EXT_REGEX, '.mjs')
+        // JSX that Vite was told to preserve. A package file keeps its own extension:
+        // as `.js`, oxc tells an ES module from a CommonJS script, which gets its
+        // helpers through `require()`.
+        const filename = inPackage
+          ? path
+          : JSX_EXT_REGEX.test(id)
+            ? id.replace(JSX_EXT_REGEX, '.jsx')
+            : id.replace(SCRIPT_EXT_REGEX, '.mjs')
         const result = await transformForBrowser(code, filename, {
           downlevelAsync: true,
-          sourcemap,
+          sourcemap: sourcemap && (!inPackage || vendorSourcemap),
         })
         if (result.errors.length > 0) {
           this.error(result.errors.map((error) => error.message).join('\n'))

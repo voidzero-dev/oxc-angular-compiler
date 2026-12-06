@@ -2076,6 +2076,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     asyncDownlevelPlugin({
       zoneless: options.zoneless,
       sourcemap: pluginOptions.sourceMap,
+      vendorSourcemap: pluginOptions.vendorSourceMap,
     }),
   ].filter(Boolean) as Plugin[]
 }

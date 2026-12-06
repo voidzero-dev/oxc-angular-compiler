@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import type { Plugin } from 'vite'
-import { createServer } from 'vite'
+import { build, createServer, type Rolldown } from 'vite'
 import { afterAll, describe, expect, it } from 'vitest'
 import { startVitest } from 'vitest/node'
 
@@ -107,6 +107,60 @@ describe('async downleveling for zone.js', () => {
     } finally {
       await server.close()
     }
+  })
+
+  it('downlevels dependencies too, as the Angular CLI does', async () => {
+    const code = await transform(
+      { zoneless: false },
+      {
+        id: '/app/node_modules/lib/fesm2022/lib.mjs?v=abc',
+        code: 'export async function f() {}\n',
+      },
+    )
+    expect(code).not.toMatch(/\basync\b/)
+    expect(code).toContain('import _asyncToGenerator from')
+  })
+
+  it('gives a CommonJS dependency its helpers through require()', async () => {
+    const code = await transform(
+      { zoneless: false },
+      { id: '/app/node_modules/lib/index.js', code: 'module.exports = async function f() {};\n' },
+    )
+    expect(code).not.toMatch(/\basync\b/)
+    expect(code).toContain('require(')
+    expect(code).not.toMatch(/^import /m)
+  })
+
+  it('leaves TypeScript in dependencies alone', async () => {
+    const id = '/app/node_modules/lib/index.ts'
+    expect(await transform({ zoneless: false }, { id })).toBeUndefined()
+  })
+
+  it('downlevels a dependency in a Vite build', async () => {
+    const root = tempRoot(true)
+    const lib = join(root, 'node_modules/lib')
+    mkdirSync(lib, { recursive: true })
+    writeFileSync(
+      join(lib, 'package.json'),
+      '{"name":"lib","type":"module","module":"index.mjs","sideEffects":false}',
+    )
+    writeFileSync(join(lib, 'index.mjs'), 'export async function load() {\n  return await 1\n}\n')
+    writeFileSync(join(root, 'main.js'), "import { load } from 'lib'\nload().then(console.log)\n")
+    const output = (await build({
+      root,
+      configFile: false,
+      logLevel: 'silent',
+      plugins: [angular({ liveReload: false })],
+      build: { write: false, minify: false, rolldownOptions: { input: join(root, 'main.js') } },
+    })) as Rolldown.RolldownOutput
+    const code = output.output
+      .map((chunk) => (chunk.type === 'chunk' ? chunk.code : ''))
+      .join()
+      // Rolldown's module path comments contain the temp dir name, which has "async" in it.
+      .replace(/^\/\/ .*$/gm, '')
+
+    expect(code).toContain('function load()')
+    expect(code).not.toMatch(/\basync\b|\bawait\b/)
   })
 
   it('keeps async native when zoneless', async () => {
