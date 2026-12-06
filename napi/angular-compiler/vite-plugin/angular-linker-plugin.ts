@@ -8,9 +8,10 @@ import { describeDiagnostic } from './utils/diagnostic.js'
 /**
  * Angular Linker plugin for Vite.
  *
- * Processes pre-compiled Angular library code from node_modules (or Yarn PnP cache)
- * that contains partial compilation declarations (ɵɵngDeclare*). These declarations
- * need to be "linked" (converted to full ɵɵdefine* calls) at build time.
+ * Processes pre-compiled Angular library code (from node_modules, the Yarn PnP cache,
+ * or a library built in the workspace) that contains partial compilation
+ * declarations (ɵɵngDeclare*). These declarations need to be "linked" (converted
+ * to full ɵɵdefine* calls) at build time.
  *
  * Without this plugin, Angular falls back to JIT compilation which requires
  * @angular/compiler at runtime.
@@ -32,13 +33,11 @@ const LINKER_DECLARATION_PREFIX = 'ngDeclare'
 // Skip these packages - they don't need linking
 const SKIP_REGEX = /[\\/]@angular[\\/](?:compiler|core)[\\/]/
 
-// Broad filter for the transform hook — deliberately simple so that every
-// Vite/Rolldown version can evaluate it.  Precise extension + query-string
-// checks are done inside the handler.
-const NODE_MODULES_JS_REGEX = /node_modules/
-
-// Precise check run inside the handler: matches .js / .mjs / .cjs with an
-// optional Vite query string (?v=…) and works on both Unix and Windows paths.
+// Filter for the transform hook, checked again inside the handler: matches
+// .js / .mjs / .cjs with an optional Vite query string (?v=…) and works on both
+// Unix and Windows paths. Not only node_modules: like the Angular CLI
+// (@angular/build `requiresLinking`), every JavaScript file with partial
+// declarations is linked, such as a workspace library resolved to its real path.
 const JS_EXT_REGEX = /\.[cm]?js(?:\?.*)?$/
 
 /**
@@ -223,7 +222,7 @@ export function angularLinkerPlugin({
 
     transform: {
       filter: {
-        id: NODE_MODULES_JS_REGEX,
+        id: JS_EXT_REGEX,
       },
       async handler(code, id) {
         // Only the dev server honours `optimizeDeps.exclude` (#210), with each

@@ -2057,7 +2057,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     dtsPlugin(),
     angularLinkerPlugin({
       angularVersion: angularVersionFor,
-      // The linker only sees node_modules files, so it follows the vendor setting
+      // The linker only sees library code, so it follows the vendor setting
       // (Angular CLI only maps third-party code when both scripts and vendor are on).
       sourcemap: pluginOptions.sourceMap && pluginOptions.vendorSourceMap,
     }),

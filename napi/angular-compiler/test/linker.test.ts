@@ -161,14 +161,11 @@ describe('Angular linker - chunk file linking', () => {
 })
 
 describe('Linker transform filter matching', () => {
-  // These mirror the two-stage filter from angular-linker-plugin.ts:
-  // 1. Broad static filter (NODE_MODULES_JS_REGEX) for Vite's filter mechanism
-  // 2. Precise handler-level check (JS_EXT_REGEX) inside the transform handler
-  const NODE_MODULES_JS_REGEX = /node_modules/
-  const JS_EXT_REGEX = /\.[cm]?js(?:\?.*)?$/
+  // The transform hook's filter from angular-linker-plugin.ts.
+  const filter = (angularLinkerPlugin() as any).transform.filter.id as RegExp
 
   function matches(id: string) {
-    return NODE_MODULES_JS_REGEX.test(id) && JS_EXT_REGEX.test(id)
+    return filter.test(id)
   }
 
   it('should match standard Angular FESM files', () => {
@@ -217,6 +214,60 @@ describe('Linker transform filter matching', () => {
 
   it('should not match application source files', () => {
     expect(matches('src/app/app.component.ts')).toBe(false)
+  })
+
+  it('should match libraries outside node_modules, like the Angular CLI', () => {
+    expect(matches('/repo/libs/ui/dist/fesm2022/ui.mjs')).toBe(true)
+    expect(matches('C:\\repo\\libs\\ui\\dist\\fesm2022\\ui.mjs?v=abc')).toBe(true)
+  })
+})
+
+describe('linker: libraries outside node_modules', () => {
+  const id = '/repo/libs/ui/dist/fesm2022/ui.mjs'
+
+  it('links a workspace library dist that resolves outside node_modules', async () => {
+    const result = await (angularLinkerPlugin() as any).transform.handler.call({}, PIPE_CHUNK, id)
+
+    expect(result?.code).toContain('definePipe')
+    expect(result.code).not.toContain('ngDeclare')
+  })
+
+  it('links it in a Vite build', async () => {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'oxc-angular-linker-local-')))
+    try {
+      mkdirSync(join(root, 'node_modules/@angular/core'), { recursive: true })
+      writeFileSync(
+        join(root, 'node_modules/@angular/core/package.json'),
+        JSON.stringify({ name: '@angular/core', type: 'module', module: 'index.mjs' }),
+      )
+      writeFileSync(join(root, 'node_modules/@angular/core/index.mjs'), 'export {};\n')
+      mkdirSync(join(root, 'libs/ui/dist/fesm2022'), { recursive: true })
+      writeFileSync(join(root, 'libs/ui/dist/fesm2022/ui.mjs'), PIPE_CHUNK)
+      writeFileSync(
+        join(root, 'main.js'),
+        "export { AsyncPipe } from './libs/ui/dist/fesm2022/ui.mjs';\n",
+      )
+      const output = (await build({
+        root,
+        configFile: false,
+        logLevel: 'silent',
+        plugins: [angular({ liveReload: false })],
+        build: {
+          write: false,
+          minify: false,
+          rolldownOptions: {
+            input: join(root, 'main.js'),
+            preserveEntrySignatures: 'strict',
+            external: [/^@angular\//],
+          },
+        },
+      })) as Rolldown.RolldownOutput
+      const code = output.output.map((chunk) => (chunk.type === 'chunk' ? chunk.code : '')).join()
+      expect(code).toContain('AsyncPipe_Factory')
+      expect(code).not.toContain('ngDeclare')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 })
 
