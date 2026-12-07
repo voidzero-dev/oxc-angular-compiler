@@ -25,7 +25,14 @@ export function fileReplacementsPlugin(replacements: Record<string, string>): Pl
     let map = byPath.get(preserveSymlinks)
     if (!map) {
       const toId = (path: string) => normalizePath(preserveSymlinks ? path : realPath(path))
-      map = new Map(Object.entries(replacements).map(([from, to]) => [toId(from), toId(to)]))
+      map = new Map()
+      for (const [from, to] of Object.entries(replacements)) {
+        const id = toId(to)
+        map.set(toId(from), id)
+        // Also as written (through `workspaceRoot`), for an earlier resolver
+        // that returns that spelling without asking Vite's resolver.
+        map.set(normalizePath(from), id)
+      }
       byPath.set(preserveSymlinks, map)
     }
     return map

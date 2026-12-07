@@ -139,23 +139,33 @@ describe('fileReplacements', () => {
     },
   )
 
-  it('replaces a module that an earlier pre plugin resolves itself', async () => {
-    const root = tempRoot()
-    // Like a tsconfig-paths plugin listed before `angular()`: it returns the id
-    // without asking the other resolvers.
-    const earlyResolver: Plugin = {
-      name: 'early-resolver',
-      enforce: 'pre',
-      resolveId(source) {
-        if (source === './environment') return normalizePath(join(root, 'src/environment.ts'))
-      },
-    }
+  it.each([false, true])(
+    'replaces a module that an earlier pre plugin resolves itself (symlinked root: %s)',
+    async (symlinked) => {
+      let root = tempRoot()
+      if (symlinked) {
+        const link = `${root}-link`
+        symlinkSync(root, link, 'junction')
+        roots.push(link)
+        root = link
+      }
+      // Like a tsconfig-paths plugin listed before `angular()`: it returns the
+      // id, spelled through the root it was given, without asking the other
+      // resolvers.
+      const earlyResolver: Plugin = {
+        name: 'early-resolver',
+        enforce: 'pre',
+        resolveId(source) {
+          if (source === './environment') return normalizePath(join(root, 'src/environment.ts'))
+        },
+      }
 
-    const code = await buildApp(root, { fileReplacements }, [earlyResolver])
+      const code = await buildApp(root, { workspaceRoot: root, fileReplacements }, [earlyResolver])
 
-    expect(code).toContain('PROD_ENVIRONMENT')
-    expect(code).not.toContain('DEV_ENVIRONMENT')
-  })
+      expect(code).toContain('PROD_ENVIRONMENT')
+      expect(code).not.toContain('DEV_ENVIRONMENT')
+    },
+  )
 
   it('serves the replacement in dev, for the client and SSR', async () => {
     const root = tempRoot()
