@@ -43,7 +43,9 @@ export function fileReplacementsPlugin(replacements: Record<string, string>): Pl
         if (!resolved || resolved.external) return resolved
         const query = resolved.id.indexOf('?')
         const path = query === -1 ? resolved.id : resolved.id.slice(0, query)
-        const preserveSymlinks = this.environment.config.resolve.preserveSymlinks
+        // No Vite environment in a plain Rolldown / tsdown build, whose resolver
+        // also returns real paths by default.
+        const preserveSymlinks = this.environment?.config.resolve.preserveSymlinks ?? false
         const replacement = replacementsFor(preserveSymlinks).get(normalizePath(path))
         if (!replacement) return resolved
         return { ...resolved, id: replacement + (query === -1 ? '' : resolved.id.slice(query)) }

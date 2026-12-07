@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { build, createServer, normalizePath, type Plugin, type Rolldown } from 'vite'
 import { afterAll, describe, expect, it } from 'vitest'
 
+import { fileReplacementsPlugin } from '../vite-plugin/angular-file-replacements-plugin.js'
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
 
 const roots: string[] = []
@@ -196,5 +197,20 @@ describe('fileReplacements', () => {
     } finally {
       await server.close()
     }
+  })
+
+  it('replaces without a Vite environment, as in a plain Rolldown / tsdown build', async () => {
+    const root = tempRoot()
+    const from = normalizePath(join(root, 'src/environment.ts'))
+    const to = normalizePath(join(root, 'src/replacements/environment.prod.ts'))
+    const hook = fileReplacementsPlugin({ [from]: to }).resolveId as {
+      handler: (this: unknown, source: string, importer?: string, options?: object) => unknown
+    }
+    // Only what Rolldown's plugin context offers: `resolve`, no `environment`.
+    const context = { resolve: async () => ({ id: `${from}?raw` }) }
+
+    await expect(
+      hook.handler.call(context, './environment.ts?raw', undefined, {}),
+    ).resolves.toEqual({ id: `${to}?raw` })
   })
 })
