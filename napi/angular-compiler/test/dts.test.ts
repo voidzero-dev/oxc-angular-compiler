@@ -1291,8 +1291,9 @@ describe('angular() dts plugin (#104)', () => {
     async function configure(
       config: Record<string, unknown>,
       mode: 'full' | 'partial' = 'partial',
+      options: Record<string, unknown> = {},
     ) {
-      const { dts } = getPlugins(mode)
+      const { dts } = getPlugins(mode, options)
       await hookOf(dts, 'tsdownConfig')(config)
       return config.inputOptions as InputOptions
     }
@@ -1311,6 +1312,18 @@ describe('angular() dts plugin (#104)', () => {
         '@oxc-angular/vite',
         '@oxc-angular/vite-dts',
         'tsdown:own',
+      ])
+    })
+
+    it('keeps fileReplacements in the cjs declaration pass', async () => {
+      const inputOptions = await configure({}, 'partial', {
+        fileReplacements: [{ replace: 'src/a.ts', with: 'src/a.prod.ts' }],
+      })
+      const dtsPass = await inputOptions({ plugins: [] }, 'cjs', { cjsDts: true })
+      expect(names(dtsPass.plugins)).toEqual([
+        '@oxc-angular/vite-file-replacements',
+        '@oxc-angular/vite',
+        '@oxc-angular/vite-dts',
       ])
     })
 

@@ -250,6 +250,11 @@ const ANGULAR_COMPONENT_PREFIX = '@ng/component'
 
 // Marks the instance `dtsPlugin` adds to tsdown's cjs declaration pass.
 const TSDOWN_CJS_DTS = Symbol('oxc-angular:tsdown-cjs-dts')
+const CJS_DTS_PASS_PLUGINS = new Set([
+  '@oxc-angular/vite-file-replacements',
+  '@oxc-angular/vite',
+  '@oxc-angular/vite-dts',
+])
 // Marks a tsdown `inputOptions` that `dtsPlugin` already wrapped.
 const TSDOWN_WRAPPED = Symbol.for('oxc-angular:tsdown-input-options')
 
@@ -1923,10 +1928,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
 
     // The extra plugins for tsdown's cjs declaration pass: a fresh instance
     // with the same options that only collects declarations, ahead of
-    // rolldown-plugin-dts (which then replaces each source with a stub).
+    // rolldown-plugin-dts (which then replaces each source with a stub). It
+    // keeps `fileReplacements`, so it reads the same sources as the JS build.
     function tsdownCjsDtsPlugins(): Plugin[] {
-      return angular({ ...options, [TSDOWN_CJS_DTS]: true } as PluginOptions).filter(
-        (plugin) => plugin.name === '@oxc-angular/vite' || plugin.name === '@oxc-angular/vite-dts',
+      return angular({ ...options, [TSDOWN_CJS_DTS]: true } as PluginOptions).filter((plugin) =>
+        CJS_DTS_PASS_PLUGINS.has(plugin.name),
       )
     }
 
