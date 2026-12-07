@@ -77,7 +77,9 @@ export function fileReplacementsPlugin(
       // parallel Rolldown builds), and only some list the declarations plugin
       // (tsdown < 0.21.9 has no `tsdownConfigResolved`). So once one does,
       // keep skipping: at worst a JS-only build also keeps the original files.
-      dtsPlugin = !viteServe && (dtsPlugin || (await hasDeclarationsPlugin(inputOptions.plugins)))
+      // Only ever set after the await, so a later-finishing check cannot clear it.
+      if (viteServe) dtsPlugin = false
+      else if (await hasDeclarationsPlugin(inputOptions.plugins)) dtsPlugin = true
     },
     resolveId: {
       // Ahead of other `enforce: 'pre'` resolvers listed before `angular()`:

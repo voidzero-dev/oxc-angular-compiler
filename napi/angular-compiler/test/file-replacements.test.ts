@@ -234,10 +234,12 @@ describe('fileReplacements', () => {
       (p) => p.name === '@oxc-angular/vite-file-replacements',
     ) as Plugin
     const options = plugin.options as (options: object) => Promise<void>
-    // Both builds' `options` run before any `resolveId`: the first lists the
-    // declarations plugin, the second (JS only) does not.
-    await options({ plugins: [...shared, { name: 'rolldown-plugin-dts:generate' }] })
-    await options({ plugins: shared })
+    // Both builds' `options` run at once, before any `resolveId`: one lists the
+    // declarations plugin, the other (JS only) does not, and its check ends last.
+    await Promise.all([
+      options({ plugins: [...shared, { name: 'rolldown-plugin-dts:generate' }] }),
+      options({ plugins: new Promise((done) => setTimeout(() => done(shared), 10)) }),
+    ])
     const hook = plugin.resolveId as {
       handler: (this: unknown, source: string, importer?: string, options?: object) => unknown
     }
