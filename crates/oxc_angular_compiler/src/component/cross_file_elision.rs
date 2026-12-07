@@ -24,7 +24,7 @@ use oxc_ast::ast::{
 };
 use oxc_parser::Parser;
 use oxc_resolver::{
-    ResolveOptions, Resolver, TsconfigDiscovery, TsconfigOptions, TsconfigReferences,
+    Resolution, ResolveOptions, Resolver, TsconfigDiscovery, TsconfigOptions, TsconfigReferences,
 };
 use oxc_span::SourceType;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -60,6 +60,22 @@ pub struct ExportInfo {
     /// it as a reference, which `StaticValue` can't hold, so
     /// [`Inner::export_value_at`] answers `None` without evaluating it.
     pub(crate) never_static: bool,
+}
+
+/// `file` as the resolver writes a real path: `/tmp` is a link on macOS,
+/// and on Windows without the `\\?\` prefix `canonicalize` adds.
+fn real_path(file: &Path) -> String {
+    let path = std::fs::canonicalize(file)
+        .unwrap_or_else(|_| file.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    if let Some(share) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{share}")
+    } else if let Some(local) = path.strip_prefix(r"\\?\") {
+        local.to_string()
+    } else {
+        path
+    }
 }
 
 /// Bounds a re-export chain (`export { X } from ...`, `export *`) followed
@@ -110,6 +126,9 @@ struct Inner {
     /// File path -> what the `const enum` lookups read of it (see
     /// [`const_enums`]).
     enum_shapes: RefCell<FxHashMap<String, std::sync::Arc<const_enums::EnumShape>>>,
+    /// `fileReplacements`: a file a module resolves to -> the file read in
+    /// its place (see [`CrossFileAnalyzer::with_file_replacements`]).
+    replacements: RefCell<FxHashMap<PathBuf, PathBuf>>,
 }
 
 /// A file parsed once per analyzer: its program, and the consts the
@@ -260,8 +279,35 @@ impl CrossFileAnalyzer {
                 this: this.clone(),
                 scope: ng_module_scope::ScopeState::default(),
                 enum_shapes: RefCell::new(FxHashMap::default()),
+                replacements: RefCell::new(FxHashMap::default()),
             }),
         }
+    }
+
+    /// Read `replacements`' values in place of their keys, like the Angular
+    /// CLI's `fileReplacements`: a module that resolves to a key resolves to
+    /// its value instead, wherever it is imported from. The replacement's own
+    /// imports then resolve from its directory, and it is the file reported
+    /// as a dependency of the values read.
+    ///
+    /// Keys and values are compared as the resolver writes paths (real paths),
+    /// and keys also as given. One level only, like the CLI: a value is not
+    /// looked up again.
+    #[must_use]
+    pub fn with_file_replacements<K: AsRef<Path>, V: AsRef<Path>>(
+        self,
+        replacements: impl IntoIterator<Item = (K, V)>,
+    ) -> Self {
+        {
+            let mut map = self.inner.replacements.borrow_mut();
+            for (from, to) in replacements {
+                let (from, to) = (from.as_ref(), to.as_ref());
+                let to = PathBuf::from(real_path(to));
+                map.insert(PathBuf::from(real_path(from)), to.clone());
+                map.insert(from.to_path_buf(), to);
+            }
+        }
+        self
     }
 
     /// Check if an import is type-only by analyzing the source file.
@@ -359,6 +405,37 @@ impl CrossFileAnalyzer {
 }
 
 impl Inner {
+    /// `path`, or the file that replaces it (see
+    /// [`CrossFileAnalyzer::with_file_replacements`]).
+    fn replace(&self, path: &Path) -> PathBuf {
+        self.replacements.borrow().get(path).cloned().unwrap_or_else(|| path.to_path_buf())
+    }
+
+    /// [`Self::replace`] for an absolute specifier, which no resolver turned
+    /// into a real path: also looked up as one (macOS `/var` is a link).
+    fn replace_absolute(&self, spec: &Path) -> PathBuf {
+        let map = self.replacements.borrow();
+        if map.is_empty() {
+            return spec.to_path_buf();
+        }
+        map.get(Path::new(&real_path(spec)))
+            .or_else(|| map.get(spec))
+            .cloned()
+            .unwrap_or_else(|| spec.to_path_buf())
+    }
+
+    /// The file `resolution` names, replaced, with its `?query#fragment`.
+    fn resolved_path(&self, resolution: &Resolution) -> PathBuf {
+        let mut path = self.replace(resolution.path()).into_os_string();
+        if let Some(query) = resolution.query() {
+            path.push(query);
+        }
+        if let Some(fragment) = resolution.fragment() {
+            path.push(fragment);
+        }
+        PathBuf::from(path)
+    }
+
     /// Check if an import is type-only by analyzing the source file.
     ///
     /// Returns `true` if the export is definitely type-only (interface, type alias).
@@ -379,7 +456,7 @@ impl Inner {
         let resolved = match from_file.parent() {
             Some(parent) => match self.resolver.resolve(parent, import_source) {
                 Ok(resolution) => {
-                    let full_path = resolution.full_path();
+                    let full_path = self.resolved_path(&resolution);
                     // Skip node_modules - pre-compiled packages don't have interface
                     // declarations visible in their source. Assume value (conservative).
                     if full_path.components().any(|c| c.as_os_str() == "node_modules") {
@@ -437,7 +514,7 @@ impl Inner {
 
         // Resolve the initial import path to a file
         let resolved = from_file.parent().and_then(|parent| {
-            self.resolver.resolve(parent, import_source).ok().map(|r| r.full_path().to_path_buf())
+            self.resolver.resolve(parent, import_source).ok().map(|r| self.resolved_path(&r))
         })?;
 
         // Ensure the file is analyzed
@@ -474,7 +551,7 @@ impl Inner {
         // opaque, like `is_type_only_import`.
         let parent = from_file.parent()?;
         let resolved = self.resolver.resolve(parent, import_source).ok()?;
-        let resolved_path = resolved.full_path();
+        let resolved_path = self.resolved_path(&resolved);
         if resolved_path.components().any(|c| c.as_os_str() == "node_modules") {
             return None;
         }
@@ -565,7 +642,7 @@ impl Inner {
     ) -> Option<Vec<(String, Option<crate::directive::StaticValue>)>> {
         let parent = from_file.parent()?;
         let resolved = self.resolver.resolve(parent, import_source).ok()?;
-        let resolved_path = resolved.full_path();
+        let resolved_path = self.resolved_path(&resolved);
         if resolved_path.components().any(|c| c.as_os_str() == "node_modules") {
             return None;
         }
@@ -787,12 +864,12 @@ impl Inner {
     /// file, not the file the consumer is looking at.
     fn resolve_module_spec(&self, parent: &Path, spec: &str) -> Option<String> {
         if Path::new(spec).is_absolute() {
-            return Some(spec.to_string());
+            return Some(self.replace_absolute(Path::new(spec)).to_string_lossy().into_owned());
         }
         self.resolver
             .resolve(parent, spec)
             .ok()
-            .map(|r| r.full_path().to_string_lossy().to_string())
+            .map(|r| self.resolved_path(&r).to_string_lossy().to_string())
     }
 
     /// The files [`Self::resolve_export_value`] has read since the last call.
@@ -883,9 +960,14 @@ impl Inner {
         let file_parent = Path::new(file_path).parent()?;
 
         for source in star_sources {
-            // Resolve the star export source
-            let resolved = match self.resolver.resolve(file_parent, &source) {
-                Ok(r) => r.full_path().to_string_lossy().to_string(),
+            // Resolve the star export source. `re_export_source` keeps the path
+            // before its replacement: consumers pass it to `resolve_module_spec`,
+            // which replaces it, and a replaced path must not be replaced again.
+            let (resolved, unreplaced) = match self.resolver.resolve(file_parent, &source) {
+                Ok(r) => (
+                    self.resolved_path(&r).to_string_lossy().to_string(),
+                    r.full_path().to_string_lossy().to_string(),
+                ),
                 Err(_) => continue,
             };
             if !visited.insert(resolved.clone()) {
@@ -909,7 +991,7 @@ impl Inner {
                 // `re_export_source` against the outer file's parent.
                 return Some(ExportInfo {
                     is_type_only: info.is_type_only,
-                    re_export_source: Some((resolved, export_name.to_string())),
+                    re_export_source: Some((unreplaced, export_name.to_string())),
                     value_local: None,
                     never_static: false,
                 });
@@ -919,7 +1001,7 @@ impl Inner {
             if let Some(info) = self.find_in_star_exports_inner(&resolved, export_name, visited) {
                 return Some(ExportInfo {
                     is_type_only: info.is_type_only,
-                    re_export_source: Some((resolved, export_name.to_string())),
+                    re_export_source: Some((unreplaced, export_name.to_string())),
                     value_local: None,
                     never_static: false,
                 });

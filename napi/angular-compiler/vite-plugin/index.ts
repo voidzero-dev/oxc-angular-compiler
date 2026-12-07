@@ -114,9 +114,10 @@ export interface PluginOptions {
    * come from the original files, with a warning. The Angular CLI has no `fileReplacements` for
    * libraries either.
    *
-   * Not yet replaced: when the compiler reads a decorator value from an imported file (for
-   * example `template: TEMPLATE` imported from a replaced file), the compiled component uses the
-   * original file's value.
+   * The compiler follows them too when it reads values from other files: a decorator value imported
+   * from a replaced file (for example `template: environment.TEMPLATE`, or a `templateUrl`) and
+   * `const enum` types come from the replacement. One level only, as in the Angular CLI: a
+   * replacement is not replaced again.
    */
   fileReplacements?: Array<{ replace: string; with: string }>
 
@@ -421,6 +422,15 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     rootDirs: options.rootDirs?.map((dir) => resolve(workspaceRoot, dir)),
     tsconfig: options.tsconfig,
   }
+
+  // Not in tsdown's cjs declaration pass: that instance's plugin list keeps
+  // only the Angular plugins, so this one's hooks would never run, and the
+  // `.d.cts` must describe the same files as the main pass's `.d.ts`, which
+  // keeps the originals (tsdown `dts`).
+  const replacementsPlugin =
+    pluginOptions.fileReplacements && !tsdownCjsDtsPass
+      ? fileReplacementsPlugin(pluginOptions.fileReplacements)
+      : undefined
 
   // The `caseSensitiveFileNames` option, else checked once on first use.
   let caseSensitiveFileNames = options.caseSensitiveFileNames
@@ -752,6 +762,9 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       resolveImportedValues: true,
       baseDir: dirname(id),
       tsconfigPath: pluginOptions.tsconfig,
+      // What `resolveId` replaces, so values the compiler reads from other
+      // files come from the same files as the bundled code.
+      fileReplacements: replacementsPlugin?.compilerReplacements(),
     }
   }
 
@@ -2060,7 +2073,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   }
 
   return [
-    pluginOptions.fileReplacements && fileReplacementsPlugin(pluginOptions.fileReplacements),
+    replacementsPlugin,
     angularPlugin(),
     dtsPlugin(),
     angularLinkerPlugin({

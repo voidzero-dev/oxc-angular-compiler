@@ -23,7 +23,7 @@ import { normalizePath } from 'vite'
  */
 export function fileReplacementsPlugin(
   replacements: Record<string, string>,
-): Plugin & TsdownConfigResolvedHook {
+): FileReplacementsPlugin {
   // Keyed the way Vite writes ids: real paths, unless `resolve.preserveSymlinks`.
   // So a `workspaceRoot` reached through a symlink (macOS `/tmp`) still
   // matches, and the replacement gets the id Vite gives it when it is imported
@@ -62,7 +62,21 @@ export function fileReplacementsPlugin(
   let viteServe = false
   let warned = false
 
+  // Real paths with native separators, as the compiler's resolver writes them.
+  let compilerMap: Record<string, string> | undefined
+
   return {
+    compilerReplacements() {
+      // The same decision as `resolveId`, read when each file is compiled.
+      if (tsdownDts || dtsPlugin) return undefined
+      if (!compilerMap) {
+        compilerMap = {}
+        for (const [from, to] of Object.entries(replacements)) {
+          compilerMap[realPath(from)] = realPath(to)
+        }
+      }
+      return compilerMap
+    },
     name: '@oxc-angular/vite-file-replacements',
     enforce: 'pre',
     configResolved(config) {
@@ -109,6 +123,17 @@ export function fileReplacementsPlugin(
       },
     },
   }
+}
+
+export interface FileReplacementsPlugin extends Plugin, TsdownConfigResolvedHook {
+  /**
+   * The replacements for the compiler's own reads of other files (decorator
+   * values imported from a replaced file, `const enum`s), as the compiler's
+   * `fileReplacements` option takes them: `undefined` when this plugin keeps
+   * the original files (builds that emit declarations), so the compiled
+   * metadata matches the code that is bundled.
+   */
+  compilerReplacements(): Record<string, string> | undefined
 }
 
 /** The tsdown hook this plugin uses (Vite and Rolldown ignore it). */

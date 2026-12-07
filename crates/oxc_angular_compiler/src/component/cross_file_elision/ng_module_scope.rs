@@ -27,7 +27,7 @@ use oxc_ast::ast::{
 use oxc_span::GetSpan;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::{CrossFileAnalyzer, Inner, MAX_EXPORT_CHAIN};
+use super::{CrossFileAnalyzer, Inner, MAX_EXPORT_CHAIN, real_path};
 use crate::component::metadata::{ComponentScope, ImportedName, ScopeEntry, ScopeKind};
 use crate::directive::{Evaluator, StringConsts, find_angular_class_decorator};
 use crate::ng_module::module_with_providers::{
@@ -508,22 +508,6 @@ fn scope_kind(declared: &Declared) -> Option<ScopeKind> {
     }
 }
 
-/// `file` as the resolver writes a real path: `/tmp` is a link on macOS,
-/// and on Windows without the `\\?\` prefix `canonicalize` adds.
-fn real_path(file: &Path) -> String {
-    let path = std::fs::canonicalize(file)
-        .unwrap_or_else(|_| file.to_path_buf())
-        .to_string_lossy()
-        .into_owned();
-    if let Some(share) = path.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{share}")
-    } else if let Some(local) = path.strip_prefix(r"\\?\") {
-        local.to_string()
-    } else {
-        path
-    }
-}
-
 /// Whether `file` is in a package rather than the workspace.
 pub(super) fn in_node_modules(file: &str) -> bool {
     Path::new(file).components().any(|part| part.as_os_str() == "node_modules")
@@ -564,7 +548,7 @@ impl Inner {
             self.resolver.clone_with_options(options)
         });
         let resolved = resolver.resolve_dts(from_file, spec).ok()?;
-        let file = resolved.path().to_string_lossy().into_owned();
+        let file = self.replace(resolved.path()).to_string_lossy().into_owned();
         // A package is no file the build watches.
         if !in_node_modules(&file) {
             self.value_dependencies.borrow_mut().insert(file.clone());
