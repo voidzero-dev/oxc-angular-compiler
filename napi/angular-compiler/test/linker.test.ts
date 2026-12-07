@@ -10,7 +10,14 @@ import {
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, sep } from 'node:path'
 
-import { build, createServer, normalizePath, type Rolldown, type ViteDevServer } from 'vite'
+import {
+  build,
+  createServer,
+  normalizePath,
+  type Plugin,
+  type Rolldown,
+  type ViteDevServer,
+} from 'vite'
 import { afterAll, describe, it, expect } from 'vitest'
 
 import { linkAngularPackageSync, type AngularVersion } from '../index.js'
@@ -576,10 +583,7 @@ describe('linker: angularVersion', () => {
     }) as any
     const [optimizerPlugin] = plugin.config({}, { command: 'serve' }).optimizeDeps.rolldownOptions
       .plugins
-    const code = await optimizerPlugin.load.handler.call(
-      { fs: { readFile: async () => IMG_SRC_COMPONENT } },
-      id,
-    )
+    const code = await optimizerPlugin.transform.handler.call({}, IMG_SRC_COMPONENT, id)
 
     expect(code).toContain('ɵɵdomProperty("src",ctx.url,i0.ɵɵsanitizeUrl)')
   })
@@ -642,14 +646,11 @@ describe('linker: sourcemap', () => {
     expect(JSON.parse((await transform(true)).map).sources).toEqual([id])
   })
 
-  it('returns the map from the dependency optimizer load hook', async () => {
+  it('returns the map from the dependency optimizer transform hook', async () => {
     const plugin = angularLinkerPlugin({ sourcemap: true, thirdPartySourcemaps: true }) as any
     const [optimizerPlugin] = plugin.config({}, { command: 'serve' }).optimizeDeps.rolldownOptions
       .plugins
-    const result = await optimizerPlugin.load.handler.call(
-      { fs: { readFile: async () => PIPE_CHUNK } },
-      id,
-    )
+    const result = await optimizerPlugin.transform.handler.call({}, PIPE_CHUNK, id)
 
     expect(result.code).toContain('definePipe')
     expect(JSON.parse(result.map).sources).toEqual([id])
@@ -659,16 +660,13 @@ describe('linker: sourcemap', () => {
     const plugin = angularLinkerPlugin({ sourcemap: true }) as any
     const [optimizerPlugin] = plugin.config({}, { command: 'serve' }).optimizeDeps.rolldownOptions
       .plugins
-    const result = await optimizerPlugin.load.handler.call(
-      { fs: { readFile: async () => PIPE_CHUNK } },
-      id,
-    )
+    const result = await optimizerPlugin.transform.handler.call({}, PIPE_CHUNK, id)
 
     expect(result).toEqual(expect.stringContaining('definePipe'))
   })
 
   it('keys the dependency optimizer cache on sourcemap', () => {
-    // The load hook returns `{ code, map }` instead of a string, so prebundled deps
+    // The transform hook returns `{ code, map }` instead of a string, so prebundled deps
     // must be rebuilt when the option changes.
     const nameFor = (options: Parameters<typeof angularLinkerPlugin>[0]) =>
       (angularLinkerPlugin(options) as any).config({}, { command: 'serve' }).optimizeDeps
@@ -763,7 +761,9 @@ describe('linker: template errors', () => {
     const [optimizerPlugin] = plugin.config({}, { command: 'serve' }).optimizeDeps.rolldownOptions
       .plugins
 
-    await expect(optimizerPlugin.load.handler.call(context, id)).rejects.toThrow(message)
+    await expect(
+      optimizerPlugin.transform.handler.call(context, TWO_WAY_SAFE_READ_COMPONENT, id),
+    ).rejects.toThrow(message)
   })
 })
 
@@ -1051,14 +1051,14 @@ describe('linker: linkerExclude', () => {
       const plugin = angularLinkerPlugin({ exclude }) as any
       const [optimizerPlugin] = plugin.config({}, { command: 'serve' }).optimizeDeps.rolldownOptions
         .plugins
-      return optimizerPlugin.load.handler.call({ fs: { readFile: async () => PIPE_CHUNK } }, UI)
+      return optimizerPlugin.transform.handler.call({}, PIPE_CHUNK, UI)
     }
     expect(await load(['@ws/ui'])).toBeUndefined()
     expect(await load(['other'])).toEqual(expect.stringContaining('definePipe'))
   })
 
   it('keys the dependency optimizer cache on the list', () => {
-    // The load hook returns other code for the listed packages.
+    // The transform hook returns other code for the listed packages.
     const nameFor = (options: Parameters<typeof angularLinkerPlugin>[0]) =>
       (angularLinkerPlugin(options) as any).config({}, { command: 'serve' }).optimizeDeps
         .rolldownOptions.plugins[0].name as string
@@ -1169,10 +1169,14 @@ describe('linker: linkerExclude', () => {
      * prebundled `fakelib`: the optimizer's output file, through Vite's
      * transform pipeline.
      */
-    async function servePrebundled(linkerExclude?: string[]) {
+    async function servePrebundled(linkerExclude?: string[], loader?: Plugin) {
       const dir = packagesRoot({ fakelib: PIPE_CHUNK })
       writeFileSync(join(dir, 'main.js'), "export { AsyncPipe } from 'fakelib';\n")
-      const optimizeDeps = { include: ['fakelib'], noDiscovery: true }
+      const optimizeDeps = {
+        include: ['fakelib'],
+        noDiscovery: true,
+        rolldownOptions: { plugins: loader ? [loader] : [] },
+      }
       const server = await createServer({
         root: dir,
         configFile: false,
@@ -1229,6 +1233,24 @@ describe('linker: linkerExclude', () => {
       expect(ssr!.onDisk).toContain('ngDeclarePipe({')
       expect(ssr!.code).toContain('AsyncPipe_Factory')
       expect(ssr!.code).not.toContain('ngDeclarePipe({')
+    }, 30_000)
+
+    it('links a prebundled file that another optimizer plugin loaded', async () => {
+      // Its load hook runs before the linker's plugin, and ends the load.
+      let loaded = false
+      const loader: Plugin = {
+        name: 'user-loader',
+        load(id) {
+          if (!/[\\/]fakelib[\\/]/.test(id)) return
+          loaded = true
+          return readFileSync(id, 'utf-8')
+        },
+      }
+      const { client } = await servePrebundled(undefined, loader)
+      expect(loaded).toBe(true)
+      expect(client!.onDisk).toContain('AsyncPipe_Factory')
+      expect(client!.code).toContain('AsyncPipe_Factory')
+      expect(client!.code).not.toContain('ngDeclarePipe({')
     }, 30_000)
 
     it('serves a prebundled dependency of a package in optimizeDeps.exclude linked', async () => {

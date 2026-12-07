@@ -23,7 +23,7 @@ import { describeDiagnostic } from './utils/diagnostic.js'
  * declaration types including ɵɵngDeclareComponent (with full template compilation).
  *
  * This plugin works in two phases:
- * 1. During dependency optimization (Rolldown pre-bundling) via a Rolldown load plugin
+ * 1. During dependency optimization (Rolldown pre-bundling) via a Rolldown transform plugin
  * 2. During Vite's transform pipeline for library JavaScript that is not
  *    prebundled, including workspace libraries resolved outside node_modules
  *
@@ -302,7 +302,7 @@ export interface AngularLinkerPluginOptions {
  * `optimizeDeps.rolldownOptions.plugins`, not their options, into the optimizer
  * cache key, so the version is part of the name: changing `angularVersion`
  * re-links prebundled deps instead of reusing ones linked for another version.
- * The source map options change what the load hook returns, so they add a
+ * The source map options change what the transform hook returns, so they add a
  * suffix: `+map` when node_modules files get maps too, `+map-local` when only
  * files outside node_modules do, none when `sourcemap` is off. So does the
  * `exclude` option: `+exclude-` and a short hash of its packages (sorted, so
@@ -458,19 +458,18 @@ export function angularLinkerPlugin({
             plugins: [
               {
                 name: optimizerName,
-                load: {
+                // A transform, not a load hook: it also runs when another
+                // optimizer plugin's load hook returned the file.
+                transform: {
                   filter: {
                     id: /\.[cm]?js$/,
+                    code: LINKER_DECLARATION_PREFIX,
                   },
-                  async handler(id: string) {
+                  async handler(code: string, id: string) {
                     // Skip @angular/compiler and @angular/core
                     if (SKIP_REGEX.test(id)) {
                       return
                     }
-
-                    const code = await this.fs.readFile(id, {
-                      encoding: 'utf8',
-                    })
 
                     // Quick check: skip files without partial declarations
                     if (!code.includes(LINKER_DECLARATION_PREFIX)) {
@@ -543,7 +542,7 @@ export function angularLinkerPlugin({
         // everywhere.
         const env = this.environment
         // A prebundled dependency (`cacheDir/deps*/…`), in an environment whose
-        // optimizer ran the load hook above.
+        // optimizer ran the dependency optimizer transform above.
         if (
           env?.mode === 'dev' &&
           env.depsOptimizer?.isOptimizedDepFile(id) &&
