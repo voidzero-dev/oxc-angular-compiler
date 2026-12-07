@@ -21,10 +21,13 @@ import { describeDiagnostic } from './utils/diagnostic.js'
  *
  * This plugin works in two phases:
  * 1. During dependency optimization (Rolldown pre-bundling) via a Rolldown load plugin
- * 2. During Vite's transform pipeline for non-optimized node_modules files
+ * 2. During Vite's transform pipeline for library JavaScript that is not
+ *    prebundled, including workspace libraries resolved outside node_modules
  *
  * In dev, the linker skips packages in that environment's `optimizeDeps.exclude`;
- * builds link every package.
+ * builds link every package. The skip matches a package by its node_modules or
+ * Yarn cache path, so a workspace library resolved to its real path is not
+ * matched by name.
  */
 
 // No `ɵɵ` prefix: minifiers may write it as `\u0275` escapes.
@@ -39,6 +42,10 @@ const SKIP_REGEX = /[\\/]@angular[\\/](?:compiler|core)[\\/]/
 // (@angular/build `requiresLinking`), every JavaScript file with partial
 // declarations is linked, such as a workspace library resolved to its real path.
 const JS_EXT_REGEX = /\.[cm]?js(?:\?.*)?$/
+
+// Files whose source maps follow `thirdPartySourcemaps` instead of `sourcemap`, and
+// that a `partial` build still links.
+const NODE_MODULES_REGEX = /[\\/]node_modules[\\/]/
 
 /**
  * Returns an exclude filter that returns `true` if the file should be
@@ -119,8 +126,22 @@ export interface AngularLinkerPluginOptions {
    * giving it for Vite's root. Assumes latest when unset.
    */
   angularVersion?: AngularVersion | ((root: string) => AngularVersion | undefined)
-  /** Return source maps from linked code back to the package file. Default: false */
+  /**
+   * Return source maps from linked code back to the library file, for code
+   * outside node_modules (such as workspace libraries). Default: false
+   */
   sourcemap?: boolean
+  /**
+   * With `sourcemap`, also return source maps for node_modules files, like the
+   * Angular CLI's `thirdPartySourcemaps`. Default: false
+   */
+  thirdPartySourcemaps?: boolean
+  /**
+   * A library build (`compilationMode: 'partial'`): builds keep code outside
+   * node_modules partial, so a bundled workspace library is still linked by
+   * the consuming app, for its own Angular version. Default: false
+   */
+  partial?: boolean
 }
 
 /**
@@ -128,13 +149,16 @@ export interface AngularLinkerPluginOptions {
  * `optimizeDeps.rolldownOptions.plugins`, not their options, into the optimizer
  * cache key, so the version is part of the name: changing `angularVersion`
  * re-links prebundled deps instead of reusing ones linked for another version.
- * `sourcemap` changes what the load hook returns, so it adds a `+map` suffix.
+ * The source map options change what the load hook returns, so they add a
+ * suffix: `+map` when node_modules files get maps too, `+map-local` when only
+ * files outside node_modules do, none when `sourcemap` is off.
  */
 function optimizerPluginName(
   angularVersion: AngularVersion | undefined,
   sourcemap: boolean,
+  thirdPartySourcemaps: boolean,
 ): string {
-  const map = sourcemap ? '+map' : ''
+  const map = !sourcemap ? '' : thirdPartySourcemaps ? '+map' : '+map-local'
   if (!angularVersion) return `angular-linker${map}`
   const { major, minor, patch, prerelease } = angularVersion
   return `angular-linker@${major}.${minor}.${patch}${prerelease != null ? `-${prerelease}` : ''}${map}`
@@ -143,8 +167,14 @@ function optimizerPluginName(
 export function angularLinkerPlugin({
   angularVersion: angularVersionOption,
   sourcemap = false,
+  thirdPartySourcemaps = false,
+  partial = false,
 }: AngularLinkerPluginOptions = {}): Plugin {
   let optimizeDepsExclude: readonly string[] = []
+  // Like the Angular CLI (@angular/build javascript-transformer): maps for code
+  // outside node_modules, and for node_modules only with `thirdPartySourcemaps`.
+  const wantsMap = (id: string) =>
+    sourcemap && (thirdPartySourcemaps || !NODE_MODULES_REGEX.test(id))
   // Recomputed for the config's root in `config`.
   let angularVersion =
     typeof angularVersionOption === 'function'
@@ -178,7 +208,7 @@ export function angularLinkerPlugin({
             },
             plugins: [
               {
-                name: optimizerPluginName(angularVersion, sourcemap),
+                name: optimizerPluginName(angularVersion, sourcemap, thirdPartySourcemaps),
                 load: {
                   filter: {
                     id: /\.[cm]?js$/,
@@ -201,7 +231,7 @@ export function angularLinkerPlugin({
                       return
                     }
 
-                    const result = await linkCode(code, id, angularVersion, sourcemap)
+                    const result = await linkCode(code, id, angularVersion, wantsMap(id))
 
                     const error = linkErrorMessage(result.errors)
                     if (error) this.error(error)
@@ -223,14 +253,26 @@ export function angularLinkerPlugin({
     transform: {
       filter: {
         id: JS_EXT_REGEX,
+        code: LINKER_DECLARATION_PREFIX,
       },
       async handler(code, id) {
+        // Quick check: skip files without partial declarations
+        if (!code.includes(LINKER_DECLARATION_PREFIX)) {
+          return
+        }
+
         // Only the dev server honours `optimizeDeps.exclude` (#210), with each
         // environment's own list: the top-level one is the client's. Builds link
         // every package, like the Angular CLI (@angular/build
         // src/tools/javascript-transformer/javascript-transformer.ts `requiresLinking`
         // checks no exclude list).
         const env = this.environment
+        // A library build publishes partial declarations, and ng-packagr never
+        // links: keep bundled workspace code as it is (node_modules code is
+        // linked, as before).
+        if (partial && env?.mode !== 'dev' && !NODE_MODULES_REGEX.test(id)) {
+          return
+        }
         if (
           env?.mode === 'dev' &&
           createExcludeFilter(env.config.optimizeDeps?.exclude ?? [])(id)
@@ -243,17 +285,12 @@ export function angularLinkerPlugin({
           return
         }
 
-        // Quick check: skip files without partial declarations
-        if (!code.includes(LINKER_DECLARATION_PREFIX)) {
-          return
-        }
-
         // Skip packages that don't need linking
         if (SKIP_REGEX.test(id)) {
           return
         }
 
-        const result = await linkCode(code, id, angularVersion, sourcemap)
+        const result = await linkCode(code, id, angularVersion, wantsMap(id))
 
         const error = linkErrorMessage(result.errors)
         if (error) this.error(error)

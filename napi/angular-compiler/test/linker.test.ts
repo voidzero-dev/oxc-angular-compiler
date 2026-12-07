@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -223,30 +223,80 @@ describe('Linker transform filter matching', () => {
 })
 
 describe('linker: libraries outside node_modules', () => {
-  const id = '/repo/libs/ui/dist/fesm2022/ui.mjs'
+  const LOCAL = '/repo/libs/ui/dist/fesm2022/ui.mjs'
+  const VENDOR = '/repo/node_modules/ui/fesm2022/ui.mjs'
+  const transform = (options: Parameters<typeof angularLinkerPlugin>[0], id: string) =>
+    (angularLinkerPlugin(options) as any).transform.handler.call({}, PIPE_CHUNK, id)
 
-  it('links a workspace library dist that resolves outside node_modules', async () => {
-    const result = await (angularLinkerPlugin() as any).transform.handler.call({}, PIPE_CHUNK, id)
+  it('maps files outside node_modules with sourcemap, node_modules ones with thirdPartySourcemaps', async () => {
+    const local = await transform({ sourcemap: true }, LOCAL)
+    expect(local.code).not.toContain('ngDeclare')
+    expect(JSON.parse(local.map).sources).toEqual([LOCAL])
+    expect((await transform({ sourcemap: true }, VENDOR)).map).toBeNull()
 
-    expect(result?.code).toContain('definePipe')
-    expect(result.code).not.toContain('ngDeclare')
+    const both = { sourcemap: true, thirdPartySourcemaps: true }
+    expect(JSON.parse((await transform(both, LOCAL)).map).sources).toEqual([LOCAL])
+    expect(JSON.parse((await transform(both, VENDOR)).map).sources).toEqual([VENDOR])
   })
 
-  it('links it in a Vite build', async () => {
-    const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'oxc-angular-linker-local-')))
-    try {
+  it('keeps code outside node_modules partial in a library build, not in dev', async () => {
+    const run = (mode: string, id: string) =>
+      (angularLinkerPlugin({ partial: true }) as any).transform.handler.call(
+        { environment: { mode, config: {} } },
+        PIPE_CHUNK,
+        id,
+      )
+    expect(await run('build', LOCAL)).toBeUndefined()
+    expect((await run('build', VENDOR)).code).not.toContain('ngDeclare')
+    expect((await run('dev', LOCAL)).code).not.toContain('ngDeclare')
+  })
+
+  it('leaves app JavaScript without partial declarations alone', async () => {
+    const code = 'export const answer = 42;\n'
+    const result = await (angularLinkerPlugin() as any).transform.handler.call(
+      {},
+      code,
+      '/repo/src/main.js',
+    )
+    expect(result).toBeUndefined()
+  })
+
+  describe('in Vite', () => {
+    const roots: string[] = []
+    afterAll(() => roots.forEach((root) => rmSync(root, { recursive: true, force: true })))
+
+    /**
+     * A pnpm-style workspace: `node_modules/ui` links to `libs/ui`, whose dist
+     * holds PIPE_CHUNK, and an empty `@angular/core` for the dev server to resolve.
+     */
+    function workspaceRoot(): string {
+      // realpath.native: the dev server only serves files under the real root.
+      const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'oxc-angular-linker-local-')))
+      roots.push(root)
+      mkdirSync(join(root, 'libs/ui/dist/fesm2022'), { recursive: true })
+      writeFileSync(
+        join(root, 'libs/ui/package.json'),
+        JSON.stringify({
+          name: 'ui',
+          type: 'module',
+          exports: { '.': { default: './dist/fesm2022/ui.mjs' } },
+        }),
+      )
+      writeFileSync(join(root, 'libs/ui/dist/fesm2022/ui.mjs'), PIPE_CHUNK)
       mkdirSync(join(root, 'node_modules/@angular/core'), { recursive: true })
       writeFileSync(
         join(root, 'node_modules/@angular/core/package.json'),
         JSON.stringify({ name: '@angular/core', type: 'module', module: 'index.mjs' }),
       )
       writeFileSync(join(root, 'node_modules/@angular/core/index.mjs'), 'export {};\n')
-      mkdirSync(join(root, 'libs/ui/dist/fesm2022'), { recursive: true })
-      writeFileSync(join(root, 'libs/ui/dist/fesm2022/ui.mjs'), PIPE_CHUNK)
-      writeFileSync(
-        join(root, 'main.js'),
-        "export { AsyncPipe } from './libs/ui/dist/fesm2022/ui.mjs';\n",
-      )
+      // 'junction': a directory link that Windows creates without admin rights.
+      symlinkSync(join(root, 'libs/ui'), join(root, 'node_modules/ui'), 'junction')
+      writeFileSync(join(root, 'main.js'), "export { AsyncPipe } from 'ui';\n")
+      return root
+    }
+
+    it('links a workspace library that resolves outside node_modules in a build', async () => {
+      const root = workspaceRoot()
       const output = (await build({
         root,
         configFile: false,
@@ -258,6 +308,8 @@ describe('linker: libraries outside node_modules', () => {
           rolldownOptions: {
             input: join(root, 'main.js'),
             preserveEntrySignatures: 'strict',
+            // Bundled, an empty @angular/core would let Rolldown drop the unused
+            // `i0.ɵɵngDeclare*` calls, and the `ngDeclare` check would prove nothing.
             external: [/^@angular\//],
           },
         },
@@ -265,9 +317,28 @@ describe('linker: libraries outside node_modules', () => {
       const code = output.output.map((chunk) => (chunk.type === 'chunk' ? chunk.code : '')).join()
       expect(code).toContain('AsyncPipe_Factory')
       expect(code).not.toContain('ngDeclare')
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-    }
+    })
+
+    it('links it in the dev server', async () => {
+      const root = workspaceRoot()
+      const server = await createServer({
+        root,
+        configFile: false,
+        logLevel: 'silent',
+        server: { middlewareMode: true, ws: false },
+        plugins: [angular({ liveReload: false })],
+        optimizeDeps: { noDiscovery: true },
+      })
+      try {
+        const result = await server.environments.client.transformRequest(
+          join(root, 'libs/ui/dist/fesm2022/ui.mjs'),
+        )
+        expect(result?.code).toContain('AsyncPipe_Factory')
+        expect(result?.code).not.toContain('ngDeclare')
+      } finally {
+        await server.close()
+      }
+    })
   })
 })
 
@@ -419,7 +490,8 @@ describe('linker: angularVersion', () => {
 })
 
 describe('linker: sourcemap', () => {
-  const id = 'node_modules/@angular/common/fesm2022/_pipes-chunk.mjs'
+  // Absolute, as Vite ids are: maps for node_modules files follow `thirdPartySourcemaps`.
+  const id = '/app/node_modules/@angular/common/fesm2022/_pipes-chunk.mjs'
 
   it('returns a source map only when requested', () => {
     expect(linkAngularPackageSync(PIPE_CHUNK, id).map ?? null).toBeNull()
@@ -433,14 +505,16 @@ describe('linker: sourcemap', () => {
 
   it('forwards the plugin sourcemap option through the Vite transform hook', async () => {
     const transform = async (sourcemap?: boolean) =>
-      (angularLinkerPlugin({ sourcemap }) as any).transform.handler.call({}, PIPE_CHUNK, id)
+      (
+        angularLinkerPlugin({ sourcemap, thirdPartySourcemaps: true }) as any
+      ).transform.handler.call({}, PIPE_CHUNK, id)
 
     expect((await transform()).map).toBeNull()
     expect(JSON.parse((await transform(true)).map).sources).toEqual([id])
   })
 
   it('returns the map from the dependency optimizer load hook', async () => {
-    const plugin = angularLinkerPlugin({ sourcemap: true }) as any
+    const plugin = angularLinkerPlugin({ sourcemap: true, thirdPartySourcemaps: true }) as any
     plugin.configResolved({ optimizeDeps: {} })
     const [optimizerPlugin] = plugin.config({}, { command: 'serve' }).optimizeDeps.rolldownOptions
       .plugins
@@ -453,6 +527,19 @@ describe('linker: sourcemap', () => {
     expect(JSON.parse(result.map).sources).toEqual([id])
   })
 
+  it('maps prebundled node_modules files only with thirdPartySourcemaps', async () => {
+    const plugin = angularLinkerPlugin({ sourcemap: true }) as any
+    plugin.configResolved({ optimizeDeps: {} })
+    const [optimizerPlugin] = plugin.config({}, { command: 'serve' }).optimizeDeps.rolldownOptions
+      .plugins
+    const result = await optimizerPlugin.load.handler.call(
+      { fs: { readFile: async () => PIPE_CHUNK } },
+      id,
+    )
+
+    expect(result).toEqual(expect.stringContaining('definePipe'))
+  })
+
   it('keys the dependency optimizer cache on sourcemap', () => {
     // The load hook returns `{ code, map }` instead of a string, so prebundled deps
     // must be rebuilt when the option changes.
@@ -461,19 +548,31 @@ describe('linker: sourcemap', () => {
         .rolldownOptions.plugins[0].name
 
     expect(nameFor({ sourcemap: false })).toBe('angular-linker')
-    expect(nameFor({ sourcemap: true })).toBe('angular-linker+map')
-    expect(nameFor({ angularVersion: { major: 22, minor: 2, patch: 2 }, sourcemap: true })).toBe(
-      'angular-linker@22.2.2+map',
-    )
+    expect(nameFor({ sourcemap: false, thirdPartySourcemaps: true })).toBe('angular-linker')
+    expect(nameFor({ sourcemap: true })).toBe('angular-linker+map-local')
+    expect(nameFor({ sourcemap: true, thirdPartySourcemaps: true })).toBe('angular-linker+map')
+    expect(
+      nameFor({
+        angularVersion: { major: 22, minor: 2, patch: 2 },
+        sourcemap: true,
+        thirdPartySourcemaps: true,
+      }),
+    ).toBe('angular-linker@22.2.2+map')
   })
 
   it('follows angular() sourceMap.vendor, like Angular CLI', async () => {
-    const link = async (sourceMap: PluginOptions['sourceMap']) => {
+    const link = async (sourceMap: PluginOptions['sourceMap'], file = id) => {
       const plugin = angular({ sourceMap }).find(
         (candidate) => candidate.name === '@oxc-angular/vite-linker',
       ) as any
-      return plugin.transform.handler.call({}, PIPE_CHUNK, id)
+      return plugin.transform.handler.call({}, PIPE_CHUNK, file)
     }
+
+    // Code outside node_modules, such as a workspace library, follows `scripts`.
+    const local = '/repo/libs/ui/dist/fesm2022/ui.mjs'
+    expect(JSON.parse((await link(undefined, local)).map).sources).toEqual([local])
+    expect((await link(false, local)).map).toBeNull()
+    expect((await link({ scripts: false, vendor: true }, local)).map).toBeNull()
 
     // Vendor maps are off by default and `sourceMap: true` only covers scripts.
     expect((await link(undefined)).map).toBeNull()

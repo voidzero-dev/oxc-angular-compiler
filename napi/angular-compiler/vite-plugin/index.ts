@@ -156,12 +156,13 @@ export interface PluginOptions {
    * - `'partial'` emits partial declarations (`ɵɵngDeclareComponent`,
    *   `ɵɵngDeclareDirective`, …) — what library builds publish. Consumer
    *   apps then run this package's linker (already integrated for
-   *   `node_modules` code) to expand the declarations back into full
-   *   Ivy form at their build time.
+   *   library JavaScript, including workspace libraries) to expand the
+   *   declarations back into full Ivy form at their build time.
    *
    * Setting `'partial'` on an app build is almost certainly wrong: the
-   * runtime needs full definitions and the linker only runs on
-   * `node_modules`. Use it from a separate library build pipeline
+   * runtime needs full definitions and the linker only links JavaScript
+   * files (libraries), never the app's TypeScript. Use it from a separate
+   * library build pipeline
    * (e.g. rolldown/tsdown producing an FESM).
    *
    * @example
@@ -2057,9 +2058,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     dtsPlugin(),
     angularLinkerPlugin({
       angularVersion: angularVersionFor,
-      // The linker only sees library code, so it follows the vendor setting
-      // (Angular CLI only maps third-party code when both scripts and vendor are on).
-      sourcemap: pluginOptions.sourceMap && pluginOptions.vendorSourceMap,
+      // Like the Angular CLI: `scripts` maps workspace code (such as a linked
+      // workspace library), and node_modules code also needs `vendor`.
+      sourcemap: pluginOptions.sourceMap,
+      thirdPartySourcemaps: pluginOptions.vendorSourceMap,
+      partial: pluginOptions.compilationMode === 'partial',
     }),
     pluginOptions.jit &&
       jitPlugin({
