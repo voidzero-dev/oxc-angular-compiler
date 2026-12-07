@@ -227,6 +227,27 @@ export interface PluginOptions {
    * system the way TypeScript checks it, so `false` on macOS and Windows by default.
    */
   caseSensitiveFileNames?: boolean
+
+  /**
+   * Packages the linker leaves partially compiled (`ɵɵngDeclare*`), in dev and
+   * in builds, in Vite's transform pipeline and in the dependency optimizer.
+   * An entry `pkg` or `pkg/*` matches `pkg` and its subpaths: a file by its
+   * node_modules or Yarn cache path, or by the `name` of its nearest
+   * `package.json`, such as the `dist/package.json` ng-packagr writes for a
+   * workspace library (its secondary entry points match the library's name).
+   *
+   * Files of these packages keep their partial declarations, so the app needs
+   * the JIT compiler (`@angular/compiler` loaded at runtime) to use them.
+   *
+   * For a third-party package, prefer `optimizeDeps.exclude`: in dev, the
+   * linker also skips packages listed there, matched by their node_modules or
+   * Yarn cache path only, and builds still link them. A workspace library
+   * listed in `optimizeDeps.exclude` (to keep it out of prebundling) is
+   * still linked.
+   *
+   * Default: none.
+   */
+  linkerExclude?: string[]
 }
 
 // Match all TypeScript files - we'll filter by @Component/@Directive decorator in the handler
@@ -2063,6 +2084,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       sourcemap: pluginOptions.sourceMap,
       thirdPartySourcemaps: pluginOptions.vendorSourceMap,
       partial: pluginOptions.compilationMode === 'partial',
+      exclude: options.linkerExclude,
     }),
     pluginOptions.jit &&
       jitPlugin({

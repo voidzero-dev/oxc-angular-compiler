@@ -1,8 +1,10 @@
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { homedir } from 'node:os'
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 
 import { linkAngularPackage, type AngularVersion, type LinkResult } from '#binding'
-import type { Plugin, ResolvedConfig } from 'vite'
+import type { EnvironmentModuleNode, Plugin, ResolvedConfig, ViteDevServer } from 'vite'
 
 import { describeDiagnostic } from './utils/diagnostic.js'
 
@@ -26,9 +28,13 @@ import { describeDiagnostic } from './utils/diagnostic.js'
  *    prebundled, including workspace libraries resolved outside node_modules
  *
  * In dev, the linker skips packages in that environment's `optimizeDeps.exclude`,
- * workspace libraries included: a file matches by its node_modules or Yarn cache
- * path, or else by the name of its nearest `package.json`. Builds link every
- * package.
+ * matched by their node_modules or Yarn cache path only, so a workspace library
+ * resolved to its real path is still linked. Builds link every package.
+ *
+ * The `exclude` option skips packages in dev and in builds, matched by their
+ * node_modules or Yarn cache path or by the name of their nearest
+ * `package.json`. Their files keep their partial declarations, so the app needs
+ * the JIT compiler for them.
  */
 
 // No `ɵɵ` prefix: minifiers may write it as `\u0275` escapes.
@@ -48,25 +54,37 @@ const JS_EXT_REGEX = /\.[cm]?js(?:\?.*)?$/
 // that a `partial` build still links.
 const NODE_MODULES_REGEX = /[\\/]node_modules[\\/]/
 
-type ExcludeFilter = (id: string) => boolean
+/** The package.json name lookup for a directory. */
+interface PackageNameLookup {
+  /** The nearest `name`, `undefined` when no package.json up to the root has one. */
+  name: string | undefined
+  /** The package.json paths looked at: from the directory up to the one with the name. */
+  files: string[]
+}
+
+/**
+ * The second argument, when given, receives the package.json lookup a name
+ * match did (none when the path matched, or the id is not a file path).
+ */
+type ExcludeFilter = (id: string, onLookup?: (lookup: PackageNameLookup) => void) => boolean
 
 /** Vite's `cleanUrl`: the file path of a module id, without `?query` or `#hash`. */
 const POSTFIX_REGEX = /[?#].*$/
 
 /**
- * Returns the `name` of the nearest `package.json` that has one, walking up
- * from a directory to the filesystem root, cached per directory. A
- * `package.json` without a string `name`, or one that cannot be read or
- * parsed, is passed over, as the walk goes on to its parent.
+ * Finds the `name` of the nearest `package.json` that has one, walking up
+ * from a directory to the filesystem root. Each directory's own `name` is
+ * cached. A `package.json` without a string `name`, or one that cannot be
+ * read or parsed, is passed over, as the walk goes on to its parent.
  */
 function createPackageNameResolver(): {
-  nameOf: (dir: string) => string | undefined
+  lookup: (dir: string) => PackageNameLookup
   clear: () => void
 } {
-  // `null`: no named package.json up to the root.
+  // `null`: no name in the directory's own package.json (or no package.json).
   const cache = new Map<string, string | null>()
 
-  function nameForDir(dir: string): string | null {
+  function ownName(dir: string): string | null {
     let name = cache.get(dir)
     if (name !== undefined) {
       return name
@@ -84,40 +102,60 @@ function createPackageNameResolver(): {
         // Not readable or not JSON: look further up.
       }
     }
-    if (name === null) {
-      const parent = dirname(dir)
-      name = parent === dir ? null : nameForDir(parent)
-    }
     cache.set(dir, name)
     return name
   }
 
-  return { nameOf: (dir) => nameForDir(dir) ?? undefined, clear: () => cache.clear() }
+  function lookup(dir: string): PackageNameLookup {
+    const files: string[] = []
+    for (let current = dir; ;) {
+      files.push(join(current, 'package.json'))
+      const name = ownName(current)
+      if (name !== null) return { name, files }
+      const parent = dirname(current)
+      if (parent === current) return { name: undefined, files }
+      current = parent
+    }
+  }
+
+  return { lookup, clear: () => cache.clear() }
+}
+
+/** Whether the dev server watches this package.json: see `trackLookup`. */
+function isWatchable(file: string): boolean {
+  const dir = dirname(file)
+  const home = homedir()
+  return dir !== dirname(dir) && home !== dir && !home.startsWith(dir + sep)
+}
+
+/** The packages of an exclude list: `pkg/*` stands for `pkg` and its subpaths, as `pkg` does. */
+function excludedPackages(exclude: readonly string[]): string[] {
+  // Allows the wildcard to specify any subpackage like primeng/*
+  // Not often used but valid.
+  return exclude.map((ex) => (ex.endsWith('/*') ? ex.slice(0, -2) : ex))
 }
 
 /**
  * Returns an exclude filter that returns `true` if the file should be
- * completely skipped by the linker because its package is listed in
- * `optimizeDeps.exclude`. An entry `pkg` or `pkg/*` matches `pkg` and its
- * subpaths.
+ * completely skipped by the linker because its package is listed. An entry
+ * `pkg` or `pkg/*` matches `pkg` and its subpaths.
  *
  * Supports:
  * - Classic node_modules paths (npm / pnpm / Yarn with nodeLinker: node-modules)
  * - Yarn PnP cache paths (default Yarn Berry behaviour with .zip files)
- * - Anything else, such as a workspace library resolved to its real path, by
+ * - With `lookupPackageName` (the `exclude` option, not `optimizeDeps.exclude`):
+ *   anything else, such as a workspace library resolved to its real path, by
  *   the name of its nearest `package.json` (ng-packagr writes one with the
  *   library's name into `dist`; its secondary entry points' files are under it,
  *   so they match the library's name, as in node_modules)
  */
 function createExcludeFilter(
   exclude: readonly string[],
-  packageNameOf: (dir: string) => string | undefined,
+  lookupPackageName?: (dir: string) => PackageNameLookup,
 ): ExcludeFilter {
   if (exclude.length === 0) return () => false
 
-  // Allows the wildcard to specify any subpackage like primeng/*
-  // Not often used but valid.
-  const packages = exclude.map((ex) => (ex.endsWith('/*') ? ex.slice(0, -2) : ex))
+  const packages = excludedPackages(exclude)
 
   const matchesPath = (normalizedId: string) =>
     packages.some((pkg) => {
@@ -147,15 +185,18 @@ function createExcludeFilter(
   // 3. The nearest package.json name, for files the path checks miss, such as
   // a workspace library. Virtual (`\0`) and other ids that are not file paths
   // have no package.json.
-  const matchesName = (id: string) => {
+  const matchesName = (id: string, onLookup?: (lookup: PackageNameLookup) => void) => {
+    if (!lookupPackageName) return false
     const file = id.replace(POSTFIX_REGEX, '')
     if (!isAbsolute(file)) return false
-    const name = packageNameOf(dirname(resolve(file)))
+    const lookup = lookupPackageName(dirname(resolve(file)))
+    onLookup?.(lookup)
+    const { name } = lookup
     return name !== undefined && packages.some((pkg) => name === pkg || name.startsWith(`${pkg}/`))
   }
 
   // Normalize path separators to forward slashes for easier matching
-  return (id) => matchesPath(id.replace(/\\/g, '/')) || matchesName(id)
+  return (id, onLookup) => matchesPath(id.replace(/\\/g, '/')) || matchesName(id, onLookup)
 }
 
 /**
@@ -207,6 +248,11 @@ export interface AngularLinkerPluginOptions {
    * the consuming app, for its own Angular version. Default: false
    */
   partial?: boolean
+  /**
+   * Packages to leave unlinked, in dev and in builds: see `linkerExclude` in
+   * the `angular()` options. Default: none
+   */
+  exclude?: readonly string[]
 }
 
 /**
@@ -216,17 +262,27 @@ export interface AngularLinkerPluginOptions {
  * re-links prebundled deps instead of reusing ones linked for another version.
  * The source map options change what the load hook returns, so they add a
  * suffix: `+map` when node_modules files get maps too, `+map-local` when only
- * files outside node_modules do, none when `sourcemap` is off.
+ * files outside node_modules do, none when `sourcemap` is off. So does the
+ * `exclude` option: `+exclude-` and a short hash of its packages (sorted, so
+ * the order of the entries does not matter), none when it is empty.
  */
 function optimizerPluginName(
   angularVersion: AngularVersion | undefined,
   sourcemap: boolean,
   thirdPartySourcemaps: boolean,
+  exclude: readonly string[],
 ): string {
   const map = !sourcemap ? '' : thirdPartySourcemaps ? '+map' : '+map-local'
-  if (!angularVersion) return `angular-linker${map}`
+  const skip =
+    exclude.length === 0
+      ? ''
+      : `+exclude-${createHash('sha256')
+          .update([...new Set(excludedPackages(exclude))].sort().join('\n'))
+          .digest('hex')
+          .slice(0, 8)}`
+  if (!angularVersion) return `angular-linker${map}${skip}`
   const { major, minor, patch, prerelease } = angularVersion
-  return `angular-linker@${major}.${minor}.${patch}${prerelease != null ? `-${prerelease}` : ''}${map}`
+  return `angular-linker@${major}.${minor}.${patch}${prerelease != null ? `-${prerelease}` : ''}${map}${skip}`
 }
 
 export function angularLinkerPlugin({
@@ -234,22 +290,80 @@ export function angularLinkerPlugin({
   sourcemap = false,
   thirdPartySourcemaps = false,
   partial = false,
+  exclude = [],
 }: AngularLinkerPluginOptions = {}): Plugin {
   let optimizeDepsExclude: readonly string[] = []
-  // One filter per exclude list (the client's, and each dev environment's),
-  // keyed by its entries so a list changed in place gets a new one, all
-  // sharing the package.json names already read.
+  // The `exclude` option, by path or package.json name, in dev and builds.
   const packageNames = createPackageNameResolver()
-  const excludeFilters = new Map<string, ExcludeFilter>()
-  const isExcluded = (exclude: readonly string[], id: string) => {
-    if (exclude.length === 0) return false
-    const key = exclude.join('\n')
-    let filter = excludeFilters.get(key)
-    if (!filter) {
-      filter = createExcludeFilter(exclude, packageNames.nameOf)
-      excludeFilters.set(key, filter)
+  const isLinkerExcluded = createExcludeFilter(exclude, packageNames.lookup)
+
+  // Dev only, with `exclude`: per library file (module id without query) whose
+  // name was looked up, the lookup it got. Vite keeps a module's transform until
+  // the file changes, so a change to one of these package.json files (a name
+  // changed, a package.json created closer to the file, or deleted) re-decides
+  // the files whose package it can change: see `onPackageJsonEvent`.
+  let devServer: ViteDevServer | undefined
+  const lookups = new Map<string, PackageNameLookup>()
+  // The package.json paths passed to `server.watcher.add`: chokidar adds a new
+  // listener on each call for a path it watches already.
+  const watched = new Set<string>()
+  const trackLookup = (server: ViteDevServer, file: string, lookup: PackageNameLookup) => {
+    lookups.set(file, lookup)
+    // Vite only watches its root (and files plugins add that exist): a
+    // workspace library is often outside it, and its package.json files may
+    // not exist yet. Chokidar watches a missing file through its directory, on
+    // macOS with a recursive FSEvents stream, so:
+    // - With no name found, the walk went up to the filesystem root: only up to
+    //   the nearest package.json that exists (the package's own manifest).
+    // - Not the filesystem root's, nor the home directory's or its parents' (no
+    //   library's manifest is there).
+    let files = lookup.files
+    if (lookup.name === undefined) {
+      const nearest = files.findIndex((candidate) => existsSync(candidate))
+      files = files.slice(0, nearest + 1)
     }
-    return filter(id)
+    const added = files.filter((candidate) => isWatchable(candidate) && !watched.has(candidate))
+    if (added.length === 0) return
+    for (const candidate of added) watched.add(candidate)
+    server.watcher.add(added)
+  }
+  const onPackageJsonEvent = (server: ViteDevServer, event: string, path: string) => {
+    if (event !== 'add' && event !== 'change' && event !== 'unlink') return
+    if (basename(path) !== 'package.json') return
+    const changed = resolve(path)
+    // Chokidar drops the watch of a deleted file: add it again if a lookup
+    // still walks it, so that creating it again is seen.
+    if (event === 'unlink') watched.delete(changed)
+    const stale = [...lookups].filter(([, lookup]) => lookup.files.includes(changed))
+    if (stale.length === 0) return
+    packageNames.clear()
+    const timestamp = Date.now()
+    let invalidated = false
+    for (const [file, previous] of stale) {
+      const lookup = packageNames.lookup(dirname(resolve(file)))
+      trackLookup(server, file, lookup)
+      // The same name (ng-packagr rewrites dist/package.json on each build) keeps
+      // the same decision.
+      if (lookup.name === previous.name) continue
+      for (const environment of Object.values(server.environments)) {
+        // As Vite does for a changed file: first so that a transform already
+        // running does not keep its result (an HMR invalidation does not
+        // discard it), then for HMR.
+        environment.moduleGraph.onFileChange(file)
+        const seen = new Set<EnvironmentModuleNode>()
+        for (const mod of environment.moduleGraph.getModulesByFile(file) ?? []) {
+          environment.moduleGraph.invalidateModule(mod, seen, timestamp, true)
+          invalidated = true
+        }
+      }
+    }
+    // Linked or not, the library's code changes: reload, as Vite does for a
+    // change no module accepts. Not with `server.hmr: false`, as Vite.
+    if (invalidated && server.config.server.hmr !== false) {
+      for (const environment of Object.values(server.environments)) {
+        environment.hot.send({ type: 'full-reload', path: '*' })
+      }
+    }
   }
   // Like the Angular CLI (@angular/build javascript-transformer): maps for code
   // outside node_modules, and for node_modules only with `thirdPartySourcemaps`.
@@ -288,7 +402,7 @@ export function angularLinkerPlugin({
             },
             plugins: [
               {
-                name: optimizerPluginName(angularVersion, sourcemap, thirdPartySourcemaps),
+                name: optimizerPluginName(angularVersion, sourcemap, thirdPartySourcemaps, exclude),
                 load: {
                   filter: {
                     id: /\.[cm]?js$/,
@@ -308,10 +422,12 @@ export function angularLinkerPlugin({
                       return
                     }
 
-                    // Skip packages in optimizeDeps.exclude. Checked last: a
-                    // name match reads package.json files, which only files
-                    // to link need.
-                    if (isExcluded(optimizeDepsExclude, id)) return
+                    // Skip packages in optimizeDeps.exclude, and in the
+                    // `exclude` option. Checked last: a name match reads
+                    // package.json files, which only files to link need.
+                    if (createExcludeFilter(optimizeDepsExclude)(id) || isLinkerExcluded(id)) {
+                      return
+                    }
 
                     const result = await linkCode(code, id, angularVersion, wantsMap(id))
 
@@ -332,10 +448,19 @@ export function angularLinkerPlugin({
       }
     },
 
-    // A package.json written or changed while the dev server runs (`ng-packagr
-    // --watch` writes the FESM before it) can change which package a file is in.
-    // Also on a JS change: Vite may not watch a workspace library's package.json
-    // (outside the root, not a module), but it watches the FESM it serves.
+    configureServer(server) {
+      devServer = server
+      lookups.clear()
+      watched.clear()
+      // Only the `exclude` option reads package.json names.
+      if (exclude.length === 0) return
+      server.watcher.on('all', (event, path) => onPackageJsonEvent(server, event, path))
+    },
+
+    // `vite build --watch`: a package.json written or changed since the last
+    // build (`ng-packagr --watch` writes the FESM before it) can change which
+    // package a file is in. The build does not watch it, but it watches the
+    // FESM it bundles. (The dev server watches the package.json files itself.)
     watchChange(id) {
       if (/[\\/]package\.json$/.test(id) || JS_EXT_REGEX.test(id)) packageNames.clear()
     },
@@ -351,12 +476,12 @@ export function angularLinkerPlugin({
           return
         }
 
-        // Only the dev server honours `optimizeDeps.exclude` (#210), for workspace
-        // libraries too (by package.json name), with each environment's own
-        // list: the top-level one is the client's. Builds link
-        // every package, like the Angular CLI (@angular/build
-        // src/tools/javascript-transformer/javascript-transformer.ts `requiresLinking`
-        // checks no exclude list).
+        // Only the dev server honours `optimizeDeps.exclude` (#210), by node_modules
+        // or Yarn cache path, with each environment's own list: the top-level one
+        // is the client's. Builds link every package, like the Angular CLI
+        // (@angular/build src/tools/javascript-transformer/javascript-transformer.ts
+        // `requiresLinking` checks no exclude list). The `exclude` option applies
+        // everywhere.
         const env = this.environment
         // A library build publishes partial declarations, and ng-packagr never
         // links: keep bundled workspace code as it is (node_modules code is
@@ -375,8 +500,20 @@ export function angularLinkerPlugin({
           return
         }
 
+        if (
+          env?.mode === 'dev' &&
+          createExcludeFilter(env.config.optimizeDeps?.exclude ?? [])(id)
+        ) {
+          return
+        }
+
         // Last, as it may read package.json files.
-        if (env?.mode === 'dev' && isExcluded(env.config.optimizeDeps?.exclude ?? [], id)) {
+        const server = env?.mode === 'dev' ? devServer : undefined
+        const track =
+          server &&
+          ((lookup: PackageNameLookup) =>
+            trackLookup(server, id.replace(POSTFIX_REGEX, ''), lookup))
+        if (isLinkerExcluded(id, track)) {
           return
         }
 

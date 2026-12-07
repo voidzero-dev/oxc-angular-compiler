@@ -1,8 +1,8 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, sep } from 'node:path'
 
-import { build, createServer, type Rolldown } from 'vite'
+import { build, createServer, type Rolldown, type ViteDevServer } from 'vite'
 import { afterAll, describe, it, expect } from 'vitest'
 
 import { linkAngularPackageSync, type AngularVersion } from '../index.js'
@@ -340,7 +340,9 @@ describe('linker: libraries outside node_modules', () => {
       }
     })
 
-    it('keeps it unlinked in the dev server when optimizeDeps.exclude lists it', async () => {
+    it('links it in the dev server though optimizeDeps.exclude lists it', async () => {
+      // Workspace libraries are often kept out of prebundling, for HMR: the app
+      // must not need the JIT compiler for them.
       const root = workspaceRoot()
       const server = await createServer({
         root,
@@ -354,10 +356,34 @@ describe('linker: libraries outside node_modules', () => {
         const result = await server.environments.client.transformRequest(
           join(root, 'libs/ui/dist/fesm2022/ui.mjs'),
         )
-        expect(result?.code).toContain('ngDeclare')
+        expect(result?.code).toContain('AsyncPipe_Factory')
+        expect(result?.code).toContain('\u0275\u0275definePipe(')
+        expect(result?.code).not.toContain('ngDeclare')
       } finally {
         await server.close()
       }
+    })
+
+    it('keeps it partial in a build when linkerExclude lists it', async () => {
+      const root = workspaceRoot()
+      const output = (await build({
+        root,
+        configFile: false,
+        logLevel: 'silent',
+        plugins: [angular({ liveReload: false, linkerExclude: ['ui'] })],
+        build: {
+          write: false,
+          minify: false,
+          rolldownOptions: {
+            input: join(root, 'main.js'),
+            preserveEntrySignatures: 'strict',
+            external: [/^@angular\//],
+          },
+        },
+      })) as Rolldown.RolldownOutput
+      const code = output.output.map((chunk) => (chunk.type === 'chunk' ? chunk.code : '')).join()
+      expect(code).toContain('\u0275\u0275ngDeclarePipe(')
+      expect(code).not.toContain('AsyncPipe_Factory')
     })
   })
 })
@@ -779,95 +805,6 @@ describe('linker: optimizeDeps.exclude (#695)', () => {
     expect(result?.code).not.toContain('ngDeclare')
   })
 
-  describe('workspace libraries, by package.json name', () => {
-    // An ng-packagr dist outside node_modules: one `dist/package.json` with the
-    // library's name, and every entry point's FESM in `dist/fesm2022`.
-    const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'oxc-angular-linker-name-')))
-    afterAll(() => rmSync(root, { recursive: true, force: true }))
-    const file = (path: string, content: string) => {
-      mkdirSync(dirname(join(root, path)), { recursive: true })
-      writeFileSync(join(root, path), content)
-      return join(root, path)
-    }
-    file('libs/ui/package.json', JSON.stringify({ name: 'ui-src' }))
-    file('libs/ui/dist/package.json', JSON.stringify({ name: '@ws/ui' }))
-    // No name: the walk goes on to dist/package.json.
-    file('libs/ui/dist/fesm2022/package.json', JSON.stringify({ type: 'module' }))
-    const UI = file('libs/ui/dist/fesm2022/ws-ui.mjs', PIPE_CHUNK)
-    const BUTTON = file('libs/ui/dist/fesm2022/ws-ui-button.mjs', PIPE_CHUNK)
-    file('libs/broken/package.json', '{ not json')
-    const BROKEN = file('libs/broken/index.mjs', PIPE_CHUNK)
-
-    // Whether the transform hook linked the file (it returns nothing when it skips it).
-    const linked = async (mode: string, id: string, exclude: string[]) => {
-      const result = await transform(env('client', mode, exclude), id)
-      return result !== undefined && !result.code.includes('ngDeclare')
-    }
-
-    it('skips a library listed by its exact name in dev', async () => {
-      expect(await linked('dev', UI, ['@ws/ui'])).toBe(false)
-      // The query is not part of the path (a `/` in it would change the directory).
-      expect(await linked('dev', `${UI}?x=/a/b`, ['@ws/ui'])).toBe(false)
-      expect(await linked('dev', `${UI}#x/y`, ['@ws/ui'])).toBe(false)
-    })
-
-    it('skips it for a `pkg/*` entry', async () => {
-      expect(await linked('dev', UI, ['@ws/ui/*'])).toBe(false)
-      expect(await linked('dev', BUTTON, ['@ws/ui/*'])).toBe(false)
-    })
-
-    it("matches a secondary entry point by the library's name", async () => {
-      // Like the node_modules path check: the file belongs to `@ws/ui`.
-      expect(await linked('dev', BUTTON, ['@ws/ui'])).toBe(false)
-      expect(await linked('dev', UI, ['@ws/ui/button'])).toBe(true)
-    })
-
-    it('reads a package.json written after the first lookup once it changes', async () => {
-      const plugin = angularLinkerPlugin() as any
-      const lib = file('libs/late/dist/fesm2022/late.mjs', PIPE_CHUNK)
-      const run = () =>
-        plugin.transform.handler.call(
-          { environment: env('client', 'dev', ['@ws/late']) },
-          PIPE_CHUNK,
-          lib,
-        )
-      expect(await run()).not.toBeUndefined()
-      file('libs/late/dist/package.json', JSON.stringify({ name: '@ws/late' }))
-      plugin.watchChange(join(root, 'libs/late/dist/package.json'), { event: 'create' })
-      expect(await run()).toBeUndefined()
-    })
-
-    it('links a library whose name is not listed', async () => {
-      expect(await linked('dev', UI, ['ui'])).toBe(true)
-      expect(await linked('dev', UI, ['ui-src'])).toBe(true)
-      expect(await linked('dev', UI, ['@ws/u'])).toBe(true)
-      expect(await linked('dev', UI, ['@ws/ui-extra'])).toBe(true)
-      expect(await linked('dev', BROKEN, ['@ws/ui'])).toBe(true)
-    })
-
-    it('links listed libraries in builds', async () => {
-      expect(await linked('build', UI, ['@ws/ui'])).toBe(true)
-      expect(await linked('build', BUTTON, ['@ws/ui/*'])).toBe(true)
-    })
-
-    it('links ids that are not file paths', async () => {
-      expect(await linked('dev', '\0virtual:ws-ui.mjs', ['@ws/ui'])).toBe(true)
-      expect(await linked('dev', 'libs/ui/dist/fesm2022/ws-ui.mjs', ['@ws/ui'])).toBe(true)
-    })
-
-    it('skips it in the dependency optimizer too', async () => {
-      const load = (exclude: string[]) => {
-        const plugin = angularLinkerPlugin() as any
-        plugin.configResolved({ optimizeDeps: { exclude } })
-        const [optimizerPlugin] = plugin.config({}, { command: 'serve' }).optimizeDeps
-          .rolldownOptions.plugins
-        return optimizerPlugin.load.handler.call({ fs: { readFile: async () => PIPE_CHUNK } }, UI)
-      }
-      expect(await load(['@ws/ui'])).toBeUndefined()
-      expect(await load(['other'])).toEqual(expect.stringContaining('definePipe'))
-    })
-  })
-
   describe('in Vite', () => {
     const roots: string[] = []
     afterAll(() => roots.forEach((root) => rmSync(root, { recursive: true, force: true })))
@@ -940,6 +877,355 @@ describe('linker: optimizeDeps.exclude (#695)', () => {
           join(root, 'node_modules/fakelib/fesm2022/index.mjs'),
         )
         expect(client?.code).toContain('ngDeclare')
+      } finally {
+        await server.close()
+      }
+    })
+  })
+})
+
+describe('linker: linkerExclude', () => {
+  // An ng-packagr dist outside node_modules: one `dist/package.json` with the
+  // library's name, and every entry point's FESM in `dist/fesm2022`.
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'oxc-angular-linker-name-')))
+  afterAll(() => rmSync(root, { recursive: true, force: true }))
+  const file = (path: string, content: string) => {
+    mkdirSync(dirname(join(root, path)), { recursive: true })
+    writeFileSync(join(root, path), content)
+    return join(root, path)
+  }
+  file('libs/ui/package.json', JSON.stringify({ name: 'ui-src' }))
+  file('libs/ui/dist/package.json', JSON.stringify({ name: '@ws/ui' }))
+  // No name: the walk goes on to dist/package.json.
+  file('libs/ui/dist/fesm2022/package.json', JSON.stringify({ type: 'module' }))
+  const UI = file('libs/ui/dist/fesm2022/ws-ui.mjs', PIPE_CHUNK)
+  const BUTTON = file('libs/ui/dist/fesm2022/ws-ui-button.mjs', PIPE_CHUNK)
+  file('libs/broken/package.json', '{ not json')
+  const BROKEN = file('libs/broken/index.mjs', PIPE_CHUNK)
+  // No package.json: matched by its path.
+  const VENDOR = file('node_modules/@ws/vendor/fesm2022/ws-vendor.mjs', PIPE_CHUNK)
+
+  const env = (mode: string, optimizeDepsExclude: string[] = []) => ({
+    name: 'client',
+    mode,
+    config: { optimizeDeps: { exclude: optimizeDepsExclude } },
+  })
+  // Whether the transform hook linked the file (it returns nothing when it skips
+  // it), in `mode`, or without an environment (plain Rolldown).
+  const linked = async (
+    mode: string | undefined,
+    id: string,
+    exclude: string[],
+    optimizeDepsExclude?: string[],
+  ) => {
+    const result = await (angularLinkerPlugin({ exclude }) as any).transform.handler.call(
+      { environment: mode === undefined ? undefined : env(mode, optimizeDepsExclude) },
+      PIPE_CHUNK,
+      id,
+    )
+    return result !== undefined && !result.code.includes('ngDeclare')
+  }
+
+  it('skips a library listed by its exact name, in dev and in builds', async () => {
+    expect(await linked('dev', UI, ['@ws/ui'])).toBe(false)
+    expect(await linked('build', UI, ['@ws/ui'])).toBe(false)
+    expect(await linked(undefined, UI, ['@ws/ui'])).toBe(false)
+    // The query is not part of the path (a `/` in it would change the directory).
+    expect(await linked('dev', `${UI}?x=/a/b`, ['@ws/ui'])).toBe(false)
+    expect(await linked('dev', `${UI}#x/y`, ['@ws/ui'])).toBe(false)
+  })
+
+  it('skips it for a `pkg/*` entry', async () => {
+    expect(await linked('dev', UI, ['@ws/ui/*'])).toBe(false)
+    expect(await linked('build', BUTTON, ['@ws/ui/*'])).toBe(false)
+  })
+
+  it("matches a secondary entry point by the library's name", async () => {
+    // Like the node_modules path check: the file belongs to `@ws/ui`.
+    expect(await linked('dev', BUTTON, ['@ws/ui'])).toBe(false)
+    expect(await linked('dev', UI, ['@ws/ui/button'])).toBe(true)
+  })
+
+  it('skips a node_modules package by its path, in builds too', async () => {
+    expect(await linked('build', VENDOR, ['@ws/vendor'])).toBe(false)
+    expect(await linked('dev', VENDOR, ['@ws/vendor/*'])).toBe(false)
+    expect(await linked('build', VENDOR, ['@ws/ui'])).toBe(true)
+  })
+
+  it('links a library whose name is not listed', async () => {
+    expect(await linked('dev', UI, ['ui'])).toBe(true)
+    expect(await linked('dev', UI, ['ui-src'])).toBe(true)
+    expect(await linked('dev', UI, ['@ws/u'])).toBe(true)
+    expect(await linked('dev', UI, ['@ws/ui-extra'])).toBe(true)
+    expect(await linked('dev', BROKEN, ['@ws/ui'])).toBe(true)
+    expect(await linked('build', UI, [])).toBe(true)
+  })
+
+  it('links ids that are not file paths', async () => {
+    expect(await linked('dev', '\0virtual:ws-ui.mjs', ['@ws/ui'])).toBe(true)
+    expect(await linked('dev', 'libs/ui/dist/fesm2022/ws-ui.mjs', ['@ws/ui'])).toBe(true)
+  })
+
+  it('leaves optimizeDeps.exclude matching by path only', async () => {
+    // Excluding a workspace library from prebundling does not leave it unlinked.
+    expect(await linked('dev', UI, [], ['@ws/ui'])).toBe(true)
+    expect(await linked('dev', VENDOR, [], ['@ws/vendor'])).toBe(false)
+  })
+
+  it('reads a package.json written since the last lookup once a watched file changes', async () => {
+    // `vite build --watch`: the build watches the FESM, not the package.json.
+    const plugin = angularLinkerPlugin({ exclude: ['@ws/late'] }) as any
+    const lib = file('libs/late/dist/fesm2022/late.mjs', PIPE_CHUNK)
+    const run = () => plugin.transform.handler.call({ environment: env('build') }, PIPE_CHUNK, lib)
+    expect(await run()).not.toBeUndefined()
+    file('libs/late/dist/package.json', JSON.stringify({ name: '@ws/late' }))
+    plugin.watchChange(lib, { event: 'update' })
+    expect(await run()).toBeUndefined()
+  })
+
+  it('skips it in the dependency optimizer too', async () => {
+    const load = (exclude: string[]) => {
+      const plugin = angularLinkerPlugin({ exclude }) as any
+      plugin.configResolved({ optimizeDeps: {} })
+      const [optimizerPlugin] = plugin.config({}, { command: 'serve' }).optimizeDeps.rolldownOptions
+        .plugins
+      return optimizerPlugin.load.handler.call({ fs: { readFile: async () => PIPE_CHUNK } }, UI)
+    }
+    expect(await load(['@ws/ui'])).toBeUndefined()
+    expect(await load(['other'])).toEqual(expect.stringContaining('definePipe'))
+  })
+
+  it('keys the dependency optimizer cache on the list', () => {
+    // The load hook returns other code for the listed packages.
+    const nameFor = (options: Parameters<typeof angularLinkerPlugin>[0]) =>
+      (angularLinkerPlugin(options) as any).config({}, { command: 'serve' }).optimizeDeps
+        .rolldownOptions.plugins[0].name as string
+
+    expect(nameFor({})).toBe('angular-linker')
+    expect(nameFor({ exclude: [] })).toBe('angular-linker')
+    const ui = nameFor({ exclude: ['@ws/ui'] })
+    expect(ui).toMatch(/^angular-linker\+exclude-[0-9a-f]{8}$/)
+    // Same packages, same key.
+    expect(nameFor({ exclude: ['@ws/ui/*'] })).toBe(ui)
+    expect(nameFor({ exclude: ['a', 'b'] })).toBe(nameFor({ exclude: ['b', 'a', 'a'] }))
+    expect(nameFor({ exclude: ['@ws/ui', 'b'] })).not.toBe(ui)
+    expect(nameFor({ exclude: ['@ws/other'] })).not.toBe(ui)
+    expect(
+      nameFor({
+        angularVersion: { major: 22, minor: 2, patch: 2 },
+        sourcemap: true,
+        thirdPartySourcemaps: true,
+        exclude: ['@ws/ui'],
+      }),
+    ).toBe(`angular-linker@22.2.2+map${ui.slice('angular-linker'.length)}`)
+  })
+
+  it('forwards angular() linkerExclude to the linker plugin', async () => {
+    const pluginFor = (linkerExclude?: string[]) =>
+      angular({ linkerExclude }).find(
+        (candidate) => candidate.name === '@oxc-angular/vite-linker',
+      ) as any
+    const link = (linkerExclude?: string[]) =>
+      pluginFor(linkerExclude).transform.handler.call({ environment: env('build') }, PIPE_CHUNK, UI)
+    expect(await link(['@ws/ui'])).toBeUndefined()
+    expect((await link()).code).not.toContain('ngDeclare')
+    const optimizerName = (linkerExclude?: string[]) =>
+      pluginFor(linkerExclude).config({}, { command: 'serve' }).optimizeDeps.rolldownOptions
+        .plugins[0].name
+    expect(optimizerName(['@ws/ui'])).toMatch(/\+exclude-[0-9a-f]{8}$/)
+  })
+
+  describe('in the dev server', () => {
+    const roots: string[] = []
+    afterAll(() => roots.forEach((dir) => rmSync(dir, { recursive: true, force: true })))
+
+    /**
+     * A workspace with a root package.json (without a name when `rootName` is
+     * `null`), a Vite root `app`, and outside it a library dist holding
+     * PIPE_CHUNK, with no package.json of its own yet.
+     */
+    function workspace(rootName: string | null = 'workspace') {
+      // realpath.native: the watcher reports real paths.
+      const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'oxc-angular-linker-watch-')))
+      roots.push(base)
+      const write = (path: string, content: string) => {
+        mkdirSync(dirname(join(base, path)), { recursive: true })
+        writeFileSync(join(base, path), content)
+        return join(base, path)
+      }
+      write(
+        'package.json',
+        JSON.stringify(rootName === null ? { private: true } : { name: rootName, private: true }),
+      )
+      write(
+        'node_modules/@angular/core/package.json',
+        JSON.stringify({ name: '@angular/core', type: 'module', module: 'index.mjs' }),
+      )
+      write('node_modules/@angular/core/index.mjs', 'export {};\n')
+      write('app/main.js', 'export {};\n')
+      return {
+        base,
+        root: join(base, 'app'),
+        lib: write('libs/late/dist/fesm2022/late.mjs', PIPE_CHUNK),
+        manifest: join(base, 'libs/late/dist/package.json'),
+      }
+    }
+
+    /** A dev server for `root`, and every path passed to its watcher's `add`. */
+    async function serverWatching(root: string) {
+      const server = await createServer({
+        root,
+        configFile: false,
+        logLevel: 'silent',
+        server: { middlewareMode: true, ws: false },
+        plugins: [angular({ liveReload: false, linkerExclude: ['@ws/late'] })],
+        optimizeDeps: { noDiscovery: true },
+      })
+      const added: string[] = []
+      const add = server.watcher.add.bind(server.watcher)
+      server.watcher.add = ((paths: string | readonly string[]) => {
+        added.push(...(typeof paths === 'string' ? [paths] : paths))
+        return add(paths)
+      }) as typeof server.watcher.add
+      return { server, added: () => added.filter((path) => path.endsWith('package.json')) }
+    }
+
+    it('adds each package.json to the watcher once', async () => {
+      const { root, lib } = workspace()
+      const { server, added } = await serverWatching(root)
+      try {
+        for (let round = 0; round < 5; round++) {
+          for (const environment of Object.values(server.environments)) {
+            for (const mod of environment.moduleGraph.getModulesByFile(lib) ?? []) {
+              environment.moduleGraph.invalidateModule(mod)
+            }
+            await environment.transformRequest(lib)
+          }
+        }
+        expect(added()).not.toEqual([])
+        expect(added()).toEqual([...new Set(added())])
+      } finally {
+        await server.close()
+      }
+    })
+
+    it('with no name found, watches only up to the nearest package.json', async () => {
+      const { base, root, lib, manifest } = workspace(null)
+      const { server, added } = await serverWatching(root)
+      try {
+        const result = await server.environments.client.transformRequest(lib)
+        expect(result?.code).not.toContain('ngDeclare')
+        expect(added()).toContain(manifest)
+        expect(added()).toContain(join(base, 'package.json'))
+        expect(added().filter((path) => !path.startsWith(base + sep))).toEqual([])
+      } finally {
+        await server.close()
+      }
+    })
+
+    /**
+     * Whether `lib` is linked in an environment, and a function that writes its
+     * package.json (no name: deletes it) until both environments give `linked`.
+     * Written again now and then: the watch the first transform added may not
+     * be set up yet.
+     */
+    function manifestWriter(server: ViteDevServer, lib: string, manifest: string) {
+      const isLinked = async (environment: 'client' | 'ssr') => {
+        const result = await server.environments[environment].transformRequest(lib)
+        expect(result?.code).toContain('AsyncPipe')
+        return !result!.code.includes('ngDeclare')
+      }
+      const writeUntil = async (name: string | undefined, linked: boolean) => {
+        const deadline = Date.now() + 15_000
+        for (let attempt = 0; ; attempt++) {
+          if (attempt % 20 === 0) {
+            if (name === undefined) rmSync(manifest, { force: true })
+            else writeFileSync(manifest, JSON.stringify({ name, attempt }))
+          }
+          if ((await isLinked('client')) === linked && (await isLinked('ssr')) === linked) return
+          if (Date.now() > deadline) {
+            throw new Error(`still ${linked ? 'unlinked' : 'linked'} after writing ${name}`)
+          }
+          await new Promise((resolve) => setTimeout(resolve, 50))
+        }
+      }
+      return { isLinked, writeUntil }
+    }
+
+    it('re-decides a library when only its package.json changes', async () => {
+      const { root, lib, manifest } = workspace()
+      const { server } = await serverWatching(root)
+      const reloads: unknown[] = []
+      const hot = server.environments.client.hot
+      const send = hot.send.bind(hot)
+      hot.send = ((payload: any) => {
+        if (payload?.type === 'full-reload') reloads.push(payload)
+        return send(payload)
+      }) as typeof hot.send
+      const { isLinked, writeUntil } = manifestWriter(server, lib, manifest)
+      try {
+        // The nearest name is the workspace's.
+        expect(await isLinked('client')).toBe(true)
+        expect(await isLinked('ssr')).toBe(true)
+
+        // ng-packagr writes dist/package.json; the FESM is not touched.
+        await writeUntil('@ws/late', false)
+        expect(reloads).not.toEqual([])
+
+        // Renamed away, then back, then deleted, then created again.
+        await writeUntil('@ws/other', true)
+        await writeUntil('@ws/late', false)
+        await writeUntil(undefined, true)
+        await writeUntil('@ws/late', false)
+      } finally {
+        await server.close()
+      }
+    }, 60_000)
+
+    it('does not keep a transform that was running when its package.json changed', async () => {
+      const { root, lib, manifest } = workspace()
+      // Holds the library's transform after the linker's, until `release`.
+      let reached!: () => void
+      let release!: () => void
+      const held = new Promise<void>((resolve) => (reached = resolve))
+      const gate = new Promise<void>((resolve) => (release = resolve))
+      let hold = false
+      const server = await createServer({
+        root,
+        configFile: false,
+        logLevel: 'silent',
+        server: { middlewareMode: true, ws: false },
+        plugins: [
+          angular({ liveReload: false, linkerExclude: ['@ws/late'] }),
+          {
+            name: 'hold',
+            async transform(_code, id) {
+              if (!hold || id !== lib) return
+              hold = false
+              reached()
+              await gate
+            },
+          },
+        ],
+        optimizeDeps: { noDiscovery: true },
+      })
+      const client = server.environments.client
+      const transform = async () => (await client.transformRequest(lib))!.code
+      try {
+        expect(await transform()).not.toContain('ngDeclare')
+        for (const mod of client.moduleGraph.getModulesByFile(lib) ?? []) {
+          client.moduleGraph.invalidateModule(mod)
+        }
+        // Linked under the workspace's name, then the package.json event
+        // arrives before the transform ends.
+        hold = true
+        const running = transform()
+        await held
+        writeFileSync(manifest, JSON.stringify({ name: '@ws/late' }))
+        server.watcher.emit('all', 'add', manifest)
+        release()
+        expect(await running).not.toContain('ngDeclare')
+        expect(await transform()).toContain('ngDeclare')
       } finally {
         await server.close()
       }

@@ -248,6 +248,12 @@ interface PluginOptions {
   // false lowercases those paths, like ngtsc on macOS and Windows
   // (default: checked on the project's file system, like ts.sys)
   caseSensitiveFileNames?: boolean
+
+  // Packages the linker leaves partial (`ɵɵngDeclare*`), in dev and builds,
+  // matched by node_modules path or nearest package.json name: they need the
+  // JIT compiler (@angular/compiler at runtime). For a third-party package in
+  // dev, prefer optimizeDeps.exclude (default: none)
+  linkerExclude?: string[]
 }
 ```
 
