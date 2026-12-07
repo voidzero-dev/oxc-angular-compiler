@@ -339,7 +339,103 @@ describe('linker: libraries outside node_modules', () => {
         await server.close()
       }
     })
+
+    it('keeps it unlinked in the dev server when optimizeDeps.exclude lists it', async () => {
+      const root = workspaceRoot()
+      const server = await createServer({
+        root,
+        configFile: false,
+        logLevel: 'silent',
+        server: { middlewareMode: true, ws: false },
+        plugins: [angular({ liveReload: false })],
+        optimizeDeps: { exclude: ['ui'], noDiscovery: true },
+      })
+      try {
+        const result = await server.environments.client.transformRequest(
+          join(root, 'libs/ui/dist/fesm2022/ui.mjs'),
+        )
+        expect(result?.code).toContain('ngDeclare')
+      } finally {
+        await server.close()
+      }
+    })
   })
+})
+
+/**
+ * A library built with `angular({ compilationMode: 'partial' })` and Vite's
+ * default minifier ships `false` as `!1`. Linking it must keep the meaning:
+ * Angular's linker reads `!0` / `!1` as booleans (`isMinifiedBooleanLiteral`).
+ */
+describe('linker: minified partial library round trip', () => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'oxc-angular-linker-minified-')))
+  afterAll(() => rmSync(root, { recursive: true, force: true }))
+  writeFileSync(
+    join(root, 'lib.ts'),
+    `
+import { Directive, Pipe } from '@angular/core';
+
+@Pipe({ name: 'shout', standalone: false, pure: false })
+export class ShoutPipe {
+  transform(value: string) {
+    return value.toUpperCase();
+  }
+}
+
+@Directive({ selector: '[hl]', standalone: false })
+export class HighlightDirective {}
+`,
+  )
+
+  async function buildLibrary(minify?: false): Promise<string> {
+    const output = (await build({
+      root,
+      configFile: false,
+      logLevel: 'silent',
+      plugins: [angular({ compilationMode: 'partial', liveReload: false })],
+      build: {
+        write: false,
+        // Left out: Vite's default minifier.
+        ...(minify === false ? { minify } : {}),
+        rolldownOptions: {
+          input: join(root, 'lib.ts'),
+          preserveEntrySignatures: 'strict',
+          external: [/^@angular\//],
+        },
+      },
+    })) as Rolldown.RolldownOutput
+    const chunks = output.output.filter((chunk) => chunk.type === 'chunk')
+    expect(chunks).toHaveLength(1)
+    return chunks[0].code
+  }
+
+  /** The object literals passed to `ɵɵdefinePipe` and `ɵɵdefineDirective`. */
+  function definitions(code: string): string[] {
+    return [...code.matchAll(/ɵɵdefine(?:Pipe|Directive)\(\{[^}]*\}/g)].map((m) => m[0])
+  }
+
+  it('keeps non-standalone pipes and directives non-standalone', async () => {
+    const minified = await buildLibrary()
+    // The minifier really wrote the flags as `!1`.
+    expect(minified).toContain('isStandalone:!1')
+    expect(minified).toContain('pure:!1')
+    expect(minified).not.toMatch(/isStandalone:\s*false/)
+
+    const linked = linkAngularPackageSync(minified, join(root, 'dist/lib.mjs'))
+    expect(linked.errors).toEqual([])
+    expect(linked.code).not.toContain('ngDeclare')
+    const defs = definitions(linked.code)
+    expect(defs).toHaveLength(2)
+    for (const def of defs) expect(def).toContain('standalone: false')
+    expect(defs.find((def) => def.includes('definePipe'))).toContain('pure: false')
+
+    // Same definitions as linking the unminified build (minus renamed classes).
+    const plain = await buildLibrary(false)
+    expect(plain).toContain('isStandalone: false')
+    const plainDefs = definitions(linkAngularPackageSync(plain, join(root, 'dist/lib.mjs')).code)
+    const withoutType = (def: string) => def.replace(/type: \w+/, 'type: T')
+    expect(defs.map(withoutType)).toEqual(plainDefs.map(withoutType))
+  }, 60_000)
 })
 
 /**
@@ -681,6 +777,95 @@ describe('linker: optimizeDeps.exclude (#695)', () => {
   it('links when there is no environment (plain Rolldown)', async () => {
     const result = await transform(undefined, PLATFORM_SERVER, ['@angular/platform-server'])
     expect(result?.code).not.toContain('ngDeclare')
+  })
+
+  describe('workspace libraries, by package.json name', () => {
+    // An ng-packagr dist outside node_modules: one `dist/package.json` with the
+    // library's name, and every entry point's FESM in `dist/fesm2022`.
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'oxc-angular-linker-name-')))
+    afterAll(() => rmSync(root, { recursive: true, force: true }))
+    const file = (path: string, content: string) => {
+      mkdirSync(dirname(join(root, path)), { recursive: true })
+      writeFileSync(join(root, path), content)
+      return join(root, path)
+    }
+    file('libs/ui/package.json', JSON.stringify({ name: 'ui-src' }))
+    file('libs/ui/dist/package.json', JSON.stringify({ name: '@ws/ui' }))
+    // No name: the walk goes on to dist/package.json.
+    file('libs/ui/dist/fesm2022/package.json', JSON.stringify({ type: 'module' }))
+    const UI = file('libs/ui/dist/fesm2022/ws-ui.mjs', PIPE_CHUNK)
+    const BUTTON = file('libs/ui/dist/fesm2022/ws-ui-button.mjs', PIPE_CHUNK)
+    file('libs/broken/package.json', '{ not json')
+    const BROKEN = file('libs/broken/index.mjs', PIPE_CHUNK)
+
+    // Whether the transform hook linked the file (it returns nothing when it skips it).
+    const linked = async (mode: string, id: string, exclude: string[]) => {
+      const result = await transform(env('client', mode, exclude), id)
+      return result !== undefined && !result.code.includes('ngDeclare')
+    }
+
+    it('skips a library listed by its exact name in dev', async () => {
+      expect(await linked('dev', UI, ['@ws/ui'])).toBe(false)
+      // The query is not part of the path (a `/` in it would change the directory).
+      expect(await linked('dev', `${UI}?x=/a/b`, ['@ws/ui'])).toBe(false)
+      expect(await linked('dev', `${UI}#x/y`, ['@ws/ui'])).toBe(false)
+    })
+
+    it('skips it for a `pkg/*` entry', async () => {
+      expect(await linked('dev', UI, ['@ws/ui/*'])).toBe(false)
+      expect(await linked('dev', BUTTON, ['@ws/ui/*'])).toBe(false)
+    })
+
+    it("matches a secondary entry point by the library's name", async () => {
+      // Like the node_modules path check: the file belongs to `@ws/ui`.
+      expect(await linked('dev', BUTTON, ['@ws/ui'])).toBe(false)
+      expect(await linked('dev', UI, ['@ws/ui/button'])).toBe(true)
+    })
+
+    it('reads a package.json written after the first lookup once it changes', async () => {
+      const plugin = angularLinkerPlugin() as any
+      const lib = file('libs/late/dist/fesm2022/late.mjs', PIPE_CHUNK)
+      const run = () =>
+        plugin.transform.handler.call(
+          { environment: env('client', 'dev', ['@ws/late']) },
+          PIPE_CHUNK,
+          lib,
+        )
+      expect(await run()).not.toBeUndefined()
+      file('libs/late/dist/package.json', JSON.stringify({ name: '@ws/late' }))
+      plugin.watchChange(join(root, 'libs/late/dist/package.json'), { event: 'create' })
+      expect(await run()).toBeUndefined()
+    })
+
+    it('links a library whose name is not listed', async () => {
+      expect(await linked('dev', UI, ['ui'])).toBe(true)
+      expect(await linked('dev', UI, ['ui-src'])).toBe(true)
+      expect(await linked('dev', UI, ['@ws/u'])).toBe(true)
+      expect(await linked('dev', UI, ['@ws/ui-extra'])).toBe(true)
+      expect(await linked('dev', BROKEN, ['@ws/ui'])).toBe(true)
+    })
+
+    it('links listed libraries in builds', async () => {
+      expect(await linked('build', UI, ['@ws/ui'])).toBe(true)
+      expect(await linked('build', BUTTON, ['@ws/ui/*'])).toBe(true)
+    })
+
+    it('links ids that are not file paths', async () => {
+      expect(await linked('dev', '\0virtual:ws-ui.mjs', ['@ws/ui'])).toBe(true)
+      expect(await linked('dev', 'libs/ui/dist/fesm2022/ws-ui.mjs', ['@ws/ui'])).toBe(true)
+    })
+
+    it('skips it in the dependency optimizer too', async () => {
+      const load = (exclude: string[]) => {
+        const plugin = angularLinkerPlugin() as any
+        plugin.configResolved({ optimizeDeps: { exclude } })
+        const [optimizerPlugin] = plugin.config({}, { command: 'serve' }).optimizeDeps
+          .rolldownOptions.plugins
+        return optimizerPlugin.load.handler.call({ fs: { readFile: async () => PIPE_CHUNK } }, UI)
+      }
+      expect(await load(['@ws/ui'])).toBeUndefined()
+      expect(await load(['other'])).toEqual(expect.stringContaining('definePipe'))
+    })
   })
 
   describe('in Vite', () => {
