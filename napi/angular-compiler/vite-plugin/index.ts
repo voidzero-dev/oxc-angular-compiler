@@ -105,8 +105,13 @@ export interface PluginOptions {
   minifyComponentStyles?: boolean | 'auto'
 
   /**
-   * File replacements (for environment files), as in `angular.json`. Every module that resolves
-   * to `replace` resolves to `with` instead, decorated or not.
+   * File replacements (for environment files), as in `angular.json`. Paths are relative to
+   * `workspaceRoot`. Every module that resolves to `replace` resolves to `with` instead, decorated
+   * or not.
+   *
+   * Not yet replaced: when the compiler reads a decorator value from an imported file (for
+   * example `template: TEMPLATE` imported from a replaced file), the compiled component uses the
+   * original file's value.
    */
   fileReplacements?: Array<{ replace: string; with: string }>
 

@@ -1,14 +1,15 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { build, createServer, normalizePath, type Rolldown } from 'vite'
+import { build, createServer, normalizePath, type Plugin, type Rolldown } from 'vite'
 import { afterAll, describe, expect, it } from 'vitest'
 
-import { angular } from '../vite-plugin/index.js'
+import { angular, type PluginOptions } from '../vite-plugin/index.js'
 
 const roots: string[] = []
-afterAll(() => roots.forEach((root) => rmSync(root, { recursive: true, force: true })))
+// Newest first: a symlink goes before its target, which `rmSync` cannot remove once dangling.
+afterAll(() => roots.reverse().forEach((root) => rmSync(root, { recursive: true, force: true })))
 
 /**
  * An app whose `main.ts` reads `environment.ts` (no decorator, like the CLI's
@@ -16,7 +17,7 @@ afterAll(() => roots.forEach((root) => rmSync(root, { recursive: true, force: tr
  * replacement under `src/replacements` that imports a sibling of its own.
  */
 function tempRoot(): string {
-  // realpath.native: the dev server only serves files under the real root.
+  // Real path: Vite resolves ids to real paths, and the tests compare them.
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'oxc-angular-file-replacements-')))
   roots.push(root)
   const write = (file: string, code: string) => {
@@ -26,8 +27,9 @@ function tempRoot(): string {
   write(
     'src/main.ts',
     "import { environment } from './environment'\n" +
+      "import environmentSource from './environment.ts?raw'\n" +
       "import { AppComponent } from './app.component'\n" +
-      'console.log(environment, AppComponent)\n',
+      'console.log(environment, environmentSource, AppComponent)\n',
   )
   write('src/environment.ts', "export const environment = 'DEV_ENVIRONMENT'\n")
   write(
@@ -56,31 +58,105 @@ const fileReplacements = [
   { replace: 'src/app.component.ts', with: 'src/replacements/app.component.prod.ts' },
 ]
 
+async function buildApp(
+  root: string,
+  options: PluginOptions,
+  plugins: Plugin[] = [],
+  preserveSymlinks = false,
+): Promise<string> {
+  const output = (await build({
+    root,
+    configFile: false,
+    logLevel: 'silent',
+    resolve: { preserveSymlinks },
+    plugins: [...plugins, angular({ workspaceRoot: root, liveReload: false, ...options })],
+    build: {
+      write: false,
+      minify: false,
+      rolldownOptions: { input: join(root, 'src/main.ts'), external: [/^@angular\//] },
+    },
+  })) as Rolldown.RolldownOutput
+  return output.output.map((chunk) => (chunk.type === 'chunk' ? chunk.code : '')).join()
+}
+
 describe('fileReplacements', () => {
   it('replaces every module in a build, also files without an Angular decorator', async () => {
-    const root = tempRoot()
-    const output = (await build({
-      root,
-      configFile: false,
-      logLevel: 'silent',
-      plugins: [angular({ workspaceRoot: root, liveReload: false, fileReplacements })],
-      build: {
-        write: false,
-        minify: false,
-        rolldownOptions: { input: join(root, 'src/main.ts'), external: [/^@angular\//] },
-      },
-    })) as Rolldown.RolldownOutput
-    const code = output.output.map((chunk) => (chunk.type === 'chunk' ? chunk.code : '')).join()
+    const code = await buildApp(tempRoot(), { fileReplacements })
 
     expect(code).toContain('PROD_ENVIRONMENT')
     expect(code).toContain('_SUFFIX')
+    // `?raw` keeps its query and reads the replacement too.
+    expect(code).toContain("export const environment = 'PROD_ENVIRONMENT' + suffix")
     expect(code).not.toContain('DEV_ENVIRONMENT')
     // The replacement's own template, read relative to the replacement.
     expect(code).toContain('PROD_TEMPLATE')
     expect(code).not.toContain('DEV_TEMPLATE')
   })
 
-  it('serves the replacement in dev', async () => {
+  it('replaces only the listed modules', async () => {
+    const code = await buildApp(tempRoot(), { fileReplacements: [fileReplacements[0]] })
+
+    expect(code).toContain('PROD_ENVIRONMENT')
+    expect(code).toContain('DEV_TEMPLATE')
+    expect(code).not.toContain('PROD_TEMPLATE')
+  })
+
+  it('leaves every module alone without fileReplacements', async () => {
+    const code = await buildApp(tempRoot(), {})
+
+    expect(code).toContain('DEV_ENVIRONMENT')
+    expect(code).toContain('DEV_TEMPLATE')
+  })
+
+  it.each([false, true])(
+    'replaces when workspaceRoot is reached through a symlink (preserveSymlinks: %s)',
+    async (preserveSymlinks) => {
+      const root = tempRoot()
+      // Also imported directly: it must stay one module, under one id.
+      writeFileSync(
+        join(root, 'src/main.ts'),
+        "import { environment } from './environment'\n" +
+          "import { environment as direct } from './replacements/environment.prod'\n" +
+          "import { AppComponent } from './app.component'\n" +
+          'console.log(environment, direct, AppComponent)\n',
+      )
+      const link = `${root}-link`
+      // 'junction' lets Windows link a directory without admin rights; ignored elsewhere.
+      symlinkSync(root, link, 'junction')
+      roots.push(link)
+
+      const code = await buildApp(
+        link,
+        { workspaceRoot: link, fileReplacements },
+        [],
+        preserveSymlinks,
+      )
+
+      expect(code.match(/PROD_ENVIRONMENT/g)).toHaveLength(1)
+      expect(code).not.toContain('DEV_ENVIRONMENT')
+      expect(code).toContain('PROD_TEMPLATE')
+    },
+  )
+
+  it('replaces a module that an earlier pre plugin resolves itself', async () => {
+    const root = tempRoot()
+    // Like a tsconfig-paths plugin listed before `angular()`: it returns the id
+    // without asking the other resolvers.
+    const earlyResolver: Plugin = {
+      name: 'early-resolver',
+      enforce: 'pre',
+      resolveId(source) {
+        if (source === './environment') return normalizePath(join(root, 'src/environment.ts'))
+      },
+    }
+
+    const code = await buildApp(root, { fileReplacements }, [earlyResolver])
+
+    expect(code).toContain('PROD_ENVIRONMENT')
+    expect(code).not.toContain('DEV_ENVIRONMENT')
+  })
+
+  it('serves the replacement in dev, for the client and SSR', async () => {
     const root = tempRoot()
     const server = await createServer({
       root,
@@ -88,35 +164,37 @@ describe('fileReplacements', () => {
       logLevel: 'silent',
       server: { middlewareMode: true, ws: false },
       optimizeDeps: { noDiscovery: true },
-      plugins: [angular({ workspaceRoot: root, liveReload: false, fileReplacements })],
+      plugins: [
+        {
+          // Nothing to resolve `@angular/core` from in the temp root.
+          name: 'external-angular',
+          resolveId: (source) =>
+            source.startsWith('@angular/') ? { id: source, external: true } : null,
+        },
+        angular({ workspaceRoot: root, fileReplacements }),
+      ],
     })
     try {
-      const resolved = await server.pluginContainer.resolveId(
+      const main = await server.transformRequest('/src/main.ts')
+      expect(main?.code).toContain('"/src/replacements/environment.prod.ts"')
+      expect(main?.code).toContain('"/src/replacements/app.component.prod.ts"')
+
+      const ssr = await server.environments.ssr.pluginContainer.resolveId(
         './environment',
         join(root, 'src/main.ts'),
       )
-      expect(resolved?.id).toBe(normalizePath(join(root, 'src/replacements/environment.prod.ts')))
+      expect(ssr?.id).toBe(normalizePath(join(root, 'src/replacements/environment.prod.ts')))
+
+      // HMR is keyed by the replacement, the file the component lives in.
+      const component = await server.transformRequest('/src/replacements/app.component.prod.ts')
+      expect(component?.code).toContain('angular:component-update')
+      expect(component?.code).toContain(
+        encodeURIComponent(
+          `${normalizePath(join(root, 'src/replacements/app.component.prod.ts'))}@AppComponent`,
+        ),
+      )
     } finally {
       await server.close()
     }
-  })
-
-  it('leaves modules that are not replaced alone', async () => {
-    const root = tempRoot()
-    const output = (await build({
-      root,
-      configFile: false,
-      logLevel: 'silent',
-      plugins: [angular({ workspaceRoot: root, liveReload: false })],
-      build: {
-        write: false,
-        minify: false,
-        rolldownOptions: { input: join(root, 'src/main.ts'), external: [/^@angular\//] },
-      },
-    })) as Rolldown.RolldownOutput
-    const code = output.output.map((chunk) => (chunk.type === 'chunk' ? chunk.code : '')).join()
-
-    expect(code).toContain('DEV_ENVIRONMENT')
-    expect(code).toContain('DEV_TEMPLATE')
   })
 })

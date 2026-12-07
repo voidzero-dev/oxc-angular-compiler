@@ -223,7 +223,8 @@ interface PluginOptions {
   inlineStylesExtension?: string
   minifyComponentStyles?: boolean | 'auto'
 
-  // File replacements, applied to every module that resolves to `replace`
+  // File replacements, relative to `workspaceRoot`, applied to every module
+  // that resolves to `replace`
   fileReplacements?: Array<{
     replace: string
     with: string

@@ -1,3 +1,6 @@
+import { realpathSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
+
 import type { Plugin } from 'vite'
 import { normalizePath } from 'vite'
 
@@ -13,21 +16,51 @@ import { normalizePath } from 'vite'
  * sees them.
  */
 export function fileReplacementsPlugin(replacements: Record<string, string>): Plugin {
-  const byPath = new Map(
-    Object.entries(replacements).map(([from, to]) => [normalizePath(from), normalizePath(to)]),
-  )
+  // Keyed the way Vite writes ids: real paths, unless `resolve.preserveSymlinks`.
+  // So a `workspaceRoot` reached through a symlink (macOS `/tmp`) still
+  // matches, and the replacement gets the id Vite gives it when it is imported
+  // directly (one module, not two). Built on first use, once files exist.
+  const byPath = new Map<boolean, Map<string, string>>()
+  const replacementsFor = (preserveSymlinks: boolean) => {
+    let map = byPath.get(preserveSymlinks)
+    if (!map) {
+      const toId = (path: string) => normalizePath(preserveSymlinks ? path : realPath(path))
+      map = new Map(Object.entries(replacements).map(([from, to]) => [toId(from), toId(to)]))
+      byPath.set(preserveSymlinks, map)
+    }
+    return map
+  }
 
   return {
     name: '@oxc-angular/vite-file-replacements',
     enforce: 'pre',
-    async resolveId(source, importer, options) {
-      const resolved = await this.resolve(source, importer, { ...options, skipSelf: true })
-      if (!resolved || resolved.external) return resolved
-      const query = resolved.id.indexOf('?')
-      const path = query === -1 ? resolved.id : resolved.id.slice(0, query)
-      const replacement = byPath.get(path)
-      if (!replacement) return resolved
-      return { ...resolved, id: replacement + (query === -1 ? '' : resolved.id.slice(query)) }
+    resolveId: {
+      // Ahead of other `enforce: 'pre'` resolvers listed before `angular()`:
+      // one that returns an id itself would otherwise end resolution first.
+      order: 'pre',
+      async handler(source, importer, options) {
+        const resolved = await this.resolve(source, importer, { ...options, skipSelf: true })
+        if (!resolved || resolved.external) return resolved
+        const query = resolved.id.indexOf('?')
+        const path = query === -1 ? resolved.id : resolved.id.slice(0, query)
+        const preserveSymlinks = this.environment.config.resolve.preserveSymlinks
+        const replacement = replacementsFor(preserveSymlinks).get(normalizePath(path))
+        if (!replacement) return resolved
+        return { ...resolved, id: replacement + (query === -1 ? '' : resolved.id.slice(query)) }
+      },
     },
+  }
+}
+
+/** The real path of `path`, or of its directory when the file does not exist (yet). */
+function realPath(path: string): string {
+  try {
+    return realpathSync.native(path)
+  } catch {
+    try {
+      return join(realpathSync.native(dirname(path)), basename(path))
+    } catch {
+      return path
+    }
   }
 }
