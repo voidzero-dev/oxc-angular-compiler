@@ -1366,7 +1366,25 @@ describe('linker: linkerExclude', () => {
       }
     })
 
-    it('with no name found, watches only up to the nearest package.json', async () => {
+    it('with no name found, also watches above a nameless package.json, up to the workspace', async () => {
+      const { base, root, lib, manifest } = workspace(null)
+      // As some libraries ship: no name, only the module type.
+      const nameless = join(base, 'libs/late/dist/fesm2022/package.json')
+      writeFileSync(nameless, JSON.stringify({ type: 'module' }))
+      const { server, added } = await serverWatching(root)
+      try {
+        const result = await server.environments.client.transformRequest(lib)
+        expect(result?.code).not.toContain('ngDeclare')
+        expect(added()).toContain(nameless)
+        expect(added()).toContain(manifest)
+        expect(added()).toContain(join(base, 'package.json'))
+        expect(added().filter((path) => !path.startsWith(base + sep))).toEqual([])
+      } finally {
+        await server.close()
+      }
+    })
+
+    it('with no name found, watches only up to the workspace', async () => {
       const { base, root, lib, manifest } = workspace(null)
       const { server, added } = await serverWatching(root)
       try {

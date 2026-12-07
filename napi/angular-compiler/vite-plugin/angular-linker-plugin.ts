@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 import { linkAngularPackage, type AngularVersion, type LinkResult } from '#binding'
 import type { DevEnvironment, EnvironmentModuleNode, Plugin, ViteDevServer } from 'vite'
@@ -125,6 +125,19 @@ function createPackageNameResolver(): {
   }
 
   return { lookup, clear: () => cache.clear() }
+}
+
+/** Whether `child` is `parent` or inside it. */
+function isInside(parent: string, child: string): boolean {
+  const path = relative(parent, child)
+  return path === '' || (!path.startsWith('..') && !isAbsolute(path))
+}
+
+/** The nearest directory that holds both `a` and `b` (the filesystem root at worst). */
+function sharedDir(a: string, b: string): string {
+  let dir = a
+  while (!isInside(dir, b) && dirname(dir) !== dir) dir = dirname(dir)
+  return dir
 }
 
 /** Whether the dev server watches this package.json: see `trackLookup`. */
@@ -355,13 +368,22 @@ export function angularLinkerPlugin({
     // not exist yet. Chokidar watches a missing file through its directory, on
     // macOS with a recursive FSEvents stream, so:
     // - With no name found, the walk went up to the filesystem root: only up to
-    //   the nearest package.json that exists (the package's own manifest).
+    //   the directory the file and the Vite root share (the workspace), so a
+    //   named package.json created anywhere in between is seen, even above a
+    //   nameless one (`fesm2022/package.json` with only a `type`). When they
+    //   share only the filesystem root, up to the nearest package.json that
+    //   exists (the package's own manifest).
     // - Not the filesystem root's, nor the home directory's or its parents' (no
     //   library's manifest is there).
     let files = lookup.files
     if (lookup.name === undefined) {
-      const nearest = files.findIndex((candidate) => existsSync(candidate))
-      files = files.slice(0, nearest + 1)
+      const shared = sharedDir(resolve(file), resolve(server.config.root))
+      if (dirname(shared) !== shared) {
+        files = files.filter((candidate) => isInside(shared, dirname(candidate)))
+      } else {
+        const nearest = files.findIndex((candidate) => existsSync(candidate))
+        files = files.slice(0, nearest + 1)
+      }
     }
     const added = files.filter((candidate) => isWatchable(candidate) && !watched.has(candidate))
     if (added.length === 0) return
