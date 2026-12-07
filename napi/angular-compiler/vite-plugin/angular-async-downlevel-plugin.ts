@@ -3,7 +3,7 @@ import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 
 import { transformForBrowser } from '#binding'
-import type { DevEnvironment, Logger, Plugin, UserConfig } from 'vite'
+import type { DevEnvironment, Logger, Plugin, Rolldown, UserConfig } from 'vite'
 
 // Scripts, with an optional Vite query string (`?v=…`). `.cjs` only for package
 // files in builds: an app's `.cjs` is left out.
@@ -14,6 +14,17 @@ const NODE_MODULES_REGEX = /(?:^|[\\/])node_modules[\\/]/
 /** Vite's `cleanUrl`: the file path of a module id, without `?query` or `#hash`. */
 const POSTFIX_REGEX = /[?#].*$/
 const ASYNC_REGEX = /\basync\b/
+/** Vite's query for a classic worker's entry (`workerFileRE` in Vite). */
+const CLASSIC_WORKER_REGEX = /[?&]worker_file&type=classic(?:&|$)/
+/**
+ * Native async syntax: `async` before a function, an arrow's parameters or a
+ * method name, or `await` (also `for await` and top-level `await`). A cheap
+ * gate: a match may be no syntax (a string, a comment), but no syntax is
+ * missed. Not matched: a word in an identifier (`_asyncToGenerator`), a property
+ * (`x.async`), a quoted `"async"`, or `async as` in an import or export list.
+ */
+const NATIVE_ASYNC_REGEX =
+  /(?<![\w$#"'`])(?<!(?:^|[^.])\.)(?:async(?:\s*[(*[#"'`]|\s+(?!as\s+[\w$])[\p{ID_Start}$_\d\\])|await(?![\w$]))/u
 const HELPER_PREFIX = '@oxc-project/runtime/helpers/'
 
 /** Base name of the dependency optimizer plugin: see `optimizerPluginName`. */
@@ -31,7 +42,7 @@ const OPTIMIZER_PLUGIN = '@oxc-angular/async-downlevel'
  * Dependencies are downleveled in builds, in dev when they are served as they
  * are, and inside the client's dependency optimizer for prebundled ones (a
  * Rolldown transform the `config` hook adds; the served transform then leaves
- * that optimizer's output alone).
+ * that optimizer's output alone, unless native async is left in it).
  *
  * Helpers are imported from `@oxc-project/runtime`, which Vite and Rolldown
  * resolve themselves. Server transforms are left native.
@@ -43,16 +54,37 @@ export function asyncDownlevelPlugin({
   zoneless: boolean | undefined
   sourcemap: boolean
 }): Plugin {
-  // Decided once, in `config`: the optimizer plugin's name depends on it.
+  // Decided in `config`, then again in `configResolved` from the final root,
+  // which every hook then uses.
   let downlevelAsync = false
-  let optimizerName: string | undefined
   let logger: Logger | undefined
+  const decide = (root: string) => !(zoneless ?? !isZoneJsInstalled(root))
   const packageTypes = createPackageTypeResolver()
   // Package files that failed to parse, warned about once.
   const warned = new Set<string>()
 
-  // Whether this environment's dependency optimizer runs the plugin that
-  // `config` adds (the client's). By name, as Vite may clone an environment's
+  // The client's dependency optimizer plugin, added by `config` whatever the
+  // mode, and named after the final decision in `configResolved`: Vite reads
+  // the names into the deps hash after that hook. It does nothing when zoneless.
+  const optimizerPlugin = {
+    name: optimizerPluginName(false, sourcemap),
+    buildStart() {
+      packageTypes.clear()
+    },
+    // A transform, not a load hook: it also runs when another optimizer
+    // plugin's load hook returned the file.
+    transform: {
+      filter: { id: /\.[cm]?js$/, code: ASYNC_REGEX },
+      handler(code: string, id: string) {
+        if (!downlevelAsync || id.startsWith('\0')) return
+        // The optimizer logs nothing (`logLevel: 'silent'`): Vite's logger.
+        return downlevelPackageFile(code, id, true, (message) => logger?.warn(message))
+      },
+    },
+  } satisfies Rolldown.Plugin
+
+  // Whether this environment's dependency optimizer runs that plugin,
+  // downleveling (the client's). By name, as Vite may clone an environment's
   // options.
   const optimizerDownlevels = (environment: DevEnvironment) => {
     const hasOptimizerPlugin = (option: unknown): boolean =>
@@ -61,10 +93,9 @@ export function asyncDownlevelPlugin({
         : typeof option === 'object' &&
           option !== null &&
           'name' in option &&
-          option.name === optimizerName
+          option.name === optimizerPluginName(true, sourcemap)
     return (
-      optimizerName !== undefined &&
-      hasOptimizerPlugin(environment.config.optimizeDeps.rolldownOptions?.plugins)
+      downlevelAsync && hasOptimizerPlugin(environment.config.optimizeDeps.rolldownOptions?.plugins)
     )
   }
 
@@ -108,40 +139,17 @@ export function asyncDownlevelPlugin({
     // which resolves the helper imports for the dev server.
     enforce: 'post',
     config(userConfig) {
-      downlevelAsync = !(zoneless ?? !isZoneJsInstalled(viteRoot(userConfig)))
-      // Zoneless: no optimizer plugin, so the deps hash stays what it was.
-      if (!downlevelAsync) {
-        optimizerName = undefined
-        return
-      }
-      optimizerName = optimizerPluginName(sourcemap)
-      return {
-        optimizeDeps: {
-          rolldownOptions: {
-            plugins: [
-              {
-                name: optimizerName,
-                buildStart() {
-                  packageTypes.clear()
-                },
-                // A transform, not a load hook: it also runs when another
-                // optimizer plugin's load hook returned the file.
-                transform: {
-                  filter: { id: /\.[cm]?js$/, code: ASYNC_REGEX },
-                  handler(code: string, id: string) {
-                    if (id.startsWith('\0')) return
-                    // The optimizer logs nothing (`logLevel: 'silent'`): Vite's logger.
-                    return downlevelPackageFile(code, id, true, (message) => logger?.warn(message))
-                  },
-                },
-              },
-            ],
-          },
-        },
-      }
+      // A first decision: a later plugin's `config` hook may still change the root.
+      downlevelAsync = decide(viteRoot(userConfig))
+      optimizerPlugin.name = optimizerPluginName(downlevelAsync, sourcemap)
+      return { optimizeDeps: { rolldownOptions: { plugins: [optimizerPlugin] } } }
     },
     configResolved(config) {
       logger = config.logger
+      // The final decision, from the root Vite resolved. The resolved config
+      // holds the same plugin object, so the deps hash reads this name.
+      downlevelAsync = decide(config.root)
+      optimizerPlugin.name = optimizerPluginName(downlevelAsync, sourcemap)
     },
     buildStart() {
       packageTypes.clear()
@@ -158,8 +166,14 @@ export function asyncDownlevelPlugin({
         const dev = env?.mode === 'dev'
         // A prebundled dependency.
         const optimized = dev && !!env.depsOptimizer?.isOptimizedDepFile(id)
-        // Already downleveled by this environment's optimizer.
-        if (optimized && optimizerDownlevels(env)) return
+        // Already downleveled by this environment's optimizer, unless native
+        // async is left: TypeScript, which Rolldown strips after the plugin's
+        // transform, keeps it.
+        if (optimized && optimizerDownlevels(env) && !NATIVE_ASYNC_REGEX.test(code)) return
+
+        // A classic worker (`new Worker(url)` without `type: 'module'`): the browser
+        // runs it as a script, which cannot import the helpers.
+        if (CLASSIC_WORKER_REGEX.test(id)) return
 
         const path = id.replace(POSTFIX_REGEX, '')
         // Another environment's prebundled files are package files too, wherever
@@ -198,10 +212,11 @@ export function asyncDownlevelPlugin({
 /**
  * Name of the dependency optimizer plugin. Vite hashes the names of
  * `optimizeDeps.rolldownOptions.plugins` into the deps cache key (and the `?v=`
- * hash), so what changes the output is in it: the plugin is only there when
- * downleveling, and `+map` when it returns source maps.
+ * hash), so what changes the output is in it: `@zoneless` when it does nothing,
+ * and `+map` when it returns source maps.
  */
-function optimizerPluginName(sourcemap: boolean): string {
+function optimizerPluginName(downlevelAsync: boolean, sourcemap: boolean): string {
+  if (!downlevelAsync) return `${OPTIMIZER_PLUGIN}@zoneless`
   return `${OPTIMIZER_PLUGIN}${sourcemap ? '+map' : ''}`
 }
 

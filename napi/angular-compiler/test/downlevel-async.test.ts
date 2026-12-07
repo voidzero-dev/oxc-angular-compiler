@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -109,7 +110,17 @@ function writePackage(root: string, name: string, pkg: object, files: Record<str
   const dir = join(root, 'node_modules', name)
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, 'package.json'), JSON.stringify({ name, ...pkg }))
-  for (const [file, code] of Object.entries(files)) writeFileSync(join(dir, file), code)
+  for (const [file, code] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, file)), { recursive: true })
+    writeFileSync(join(dir, file), code)
+  }
+}
+
+/** Whether code parses as an ES module, to Node. */
+function parsesAsModule(code: string): boolean {
+  const file = join(tempRoot(false), 'check.mjs')
+  writeFileSync(file, code)
+  return spawnSync(process.execPath, ['--check', file]).status === 0
 }
 
 async function buildCode(root: string, main: string, options: PluginOptions = {}) {
@@ -131,6 +142,50 @@ async function buildCode(root: string, main: string, options: PluginOptions = {}
 
 /** Code without comment lines: Rolldown's module path comments contain the temp dir name, which has "async" in it. */
 const withoutComments = (code: string) => code.replace(/^\s*\/\/.*$/gm, '')
+
+const NATIVE = /\basync\b|\bawait\b/
+
+/** An app with an async function in `src/main.ts` and an async dependency, `dep`. */
+function appWithDep(withZoneJs: boolean): string {
+  const root = tempRoot(withZoneJs)
+  mkdirSync(join(root, 'src'))
+  writeFileSync(join(root, 'src/main.ts'), 'export async function f() {\n  return await 1\n}\n')
+  writePackage(
+    root,
+    'dep',
+    { type: 'module', main: 'index.js' },
+    { 'index.js': 'export const f = async () => await 1;\n' },
+  )
+  return root
+}
+
+/** Serves an app from `root`, which a config hook after the plugin's moves to `finalRoot`. */
+async function serveMovedRoot(root: string, finalRoot: string, zoneless?: boolean) {
+  const server = await createServer({
+    root,
+    configFile: false,
+    logLevel: 'silent',
+    server: { middlewareMode: true, ws: false },
+    plugins: [
+      angular({ liveReload: false, zoneless }),
+      { name: 'move-root', enforce: 'post', config: () => ({ root: finalRoot }) },
+    ],
+    optimizeDeps: { include: ['dep'], noDiscovery: true, force: true },
+  })
+  try {
+    expect(server.config.root).toBe(finalRoot)
+    const environment = server.environments.client
+    const { file, id, metadata } = await optimizedDep(environment, 'dep')
+    return {
+      app: (await environment.transformRequest('/src/main.ts'))!.code,
+      onDisk: withoutComments(readFileSync(file, 'utf-8')),
+      served: withoutComments((await environment.transformRequest(id))!.code),
+      configHash: metadata.configHash,
+    }
+  } finally {
+    await server.close()
+  }
+}
 
 const VLQ = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
 
@@ -287,6 +342,19 @@ describe('async downleveling for zone.js', () => {
     ).toBeUndefined()
   })
 
+  it("leaves a dependency's classic worker alone", async () => {
+    // The browser runs it as a script: an import of the helpers would not load.
+    const code = 'self.onmessage = async () => { await 1 }\n'
+    const environment = { mode: 'dev', config: { isBundled: false } }
+    const transformWorker = (type: string) =>
+      transform(
+        { zoneless: false },
+        { id: `/app/node_modules/x/worker.js?worker_file&type=${type}`, code, environment },
+      )
+    expect(await transformWorker('classic')).toBeUndefined()
+    expect(await transformWorker('module')).toContain('_asyncToGenerator')
+  })
+
   it('leaves a dependency whose only async is a word as it is', async () => {
     const result = await transformResult(
       { zoneless: false },
@@ -298,7 +366,7 @@ describe('async downleveling for zone.js', () => {
     expect(result).toBeUndefined()
   })
 
-  it("leaves the output of an optimizer that downleveled it, and downlevels another environment's", async () => {
+  it("leaves the output of an optimizer that downleveled it, unless native async is left, and downlevels another environment's", async () => {
     const plugin = downlevelPlugin({ zoneless: false })
     const { plugins } = plugin.config({ root: tempRoot(false) }, { command: 'serve' }).optimizeDeps
       .rolldownOptions
@@ -310,18 +378,27 @@ describe('async downleveling for zone.js', () => {
       },
       depsOptimizer: { isOptimizedDepFile: (id: string) => id.startsWith('/app/.cache/deps/') },
     })
-    const run = (optimizerPlugins: unknown[]) =>
+    const warnings: string[] = []
+    const run = (optimizerPlugins: unknown[], code: string) =>
       plugin.transform.handler.call(
-        { environment: environment(optimizerPlugins) },
-        'globalThis.f = async () => await 1;\n',
+        {
+          environment: environment(optimizerPlugins),
+          warn: (message: string) => warnings.push(message),
+        },
+        code,
         // A `cacheDir` outside node_modules.
         '/app/.cache/deps/dep.js?v=abc',
         {},
       )
-    expect(await run([plugins])).toBeUndefined()
-    const code = (await run([]))?.code
-    expect(code).toContain('import _asyncToGenerator from')
-    expect(code).not.toMatch(/\basync\b|require\(/)
+    // Only the word async: not even parsed (it would warn that it does not parse).
+    expect(await run([plugins], 'globalThis.async = {;\n')).toBeUndefined()
+    expect(warnings).toEqual([])
+    // Native async the optimizer left (TypeScript), and another environment's.
+    for (const optimizerPlugins of [[plugins], []]) {
+      const code = (await run(optimizerPlugins, 'globalThis.f = async () => await 1;\n'))?.code
+      expect(code).toContain('import _asyncToGenerator from')
+      expect(code).not.toMatch(/\basync\b|require\(/)
+    }
   })
 
   it('downlevels prebundled dependencies in the dependency optimizer', async () => {
@@ -383,18 +460,86 @@ describe('async downleveling for zone.js', () => {
     expect(zoneless.configHash).not.toBe(zone.configHash)
   }, 30_000)
 
-  it('names the optimizer plugin after what it does, and adds none when zoneless', () => {
-    const names = (options: PluginOptions) =>
-      (
-        downlevelPlugin(options).config({ root: tempRoot(false) }, { command: 'serve' })
-          ?.optimizeDeps.rolldownOptions.plugins ?? []
-      ).map((plugin: Plugin) => plugin.name)
+  it('names the optimizer plugin after what it does, from the resolved root', () => {
+    const names = (options: PluginOptions, root = tempRoot(false), resolvedRoot = root) => {
+      const plugin = downlevelPlugin(options)
+      const { plugins } = plugin.config({ root }, { command: 'serve' }).optimizeDeps.rolldownOptions
+      plugin.configResolved({ root: resolvedRoot })
+      return plugins.map((optimizerPlugin: Plugin) => optimizerPlugin.name)
+    }
     expect(names({ zoneless: false })).toEqual(['@oxc-angular/async-downlevel'])
     expect(names({ zoneless: false, sourceMap: true })).toEqual([
       '@oxc-angular/async-downlevel+map',
     ])
-    expect(names({ zoneless: true })).toEqual([])
+    expect(names({ zoneless: true })).toEqual(['@oxc-angular/async-downlevel@zoneless'])
+    expect(names({}, tempRoot(false), tempRoot(true))).toEqual(['@oxc-angular/async-downlevel'])
+    expect(names({}, tempRoot(true), tempRoot(false))).toEqual([
+      '@oxc-angular/async-downlevel@zoneless',
+    ])
   })
+
+  it('downlevels a prebundled TypeScript dependency, which the optimizer leaves native', async () => {
+    const root = tempRoot(true)
+    writePackage(
+      root,
+      'tsdep',
+      { type: 'module', main: 'src/index.ts' },
+      {
+        'src/index.ts':
+          "import { js } from '../js.mjs'\nexport async function load(): Promise<number> {\n  return await js()\n}\n",
+        // Downleveled by the optimizer, so the chunk already has a helper.
+        'js.mjs': 'export async function js() {\n  return 1\n}\n',
+      },
+    )
+    const server = await createServer({
+      root,
+      configFile: false,
+      logLevel: 'silent',
+      server: { middlewareMode: true, ws: false },
+      plugins: [angular({ liveReload: false })],
+      optimizeDeps: { include: ['tsdep'], noDiscovery: true, force: true },
+    })
+    try {
+      const environment = server.environments.client
+      const { file, id } = await optimizedDep(environment, 'tsdep')
+      expect(withoutComments(readFileSync(file, 'utf-8'))).toMatch(/\basync function load\b/)
+      const served = (await environment.transformRequest(id))!.code
+      expect(withoutComments(served)).not.toMatch(/\basync\b|\bawait\b/)
+      expect(served).toMatch(/^import _asyncToGenerator\d* from /m)
+      // The new helper import does not clash with the helper already inlined.
+      expect(parsesAsModule(served)).toBe(true)
+    } finally {
+      await server.close()
+    }
+  }, 30_000)
+
+  it('downlevels the app and prebundled dependencies when a later config hook moves the root to a zone.js app', async () => {
+    const [zoneRoot, zonelessRoot] = [appWithDep(true), appWithDep(false)]
+    const served = await serveMovedRoot(zonelessRoot, zoneRoot)
+    expect(served.app).toContain('_asyncToGenerator')
+    expect(served.app).not.toMatch(NATIVE)
+    expect(served.onDisk).toContain('function _asyncToGenerator(')
+    expect(served.onDisk).not.toMatch(NATIVE)
+    expect(served.served).not.toMatch(NATIVE)
+    // The deps hash is the zone.js one, not the zoneless one.
+    const zone = await serveMovedRoot(zonelessRoot, zoneRoot, false)
+    const zoneless = await serveMovedRoot(zonelessRoot, zoneRoot, true)
+    expect(served.configHash).toBe(zone.configHash)
+    expect(served.configHash).not.toBe(zoneless.configHash)
+  }, 30_000)
+
+  it('keeps async native when a later config hook moves the root to a zoneless app', async () => {
+    const [zoneRoot, zonelessRoot] = [appWithDep(true), appWithDep(false)]
+    const served = await serveMovedRoot(zoneRoot, zonelessRoot)
+    expect(served.app).toMatch(/\basync function f\b/)
+    expect(served.app).not.toContain('_asyncToGenerator')
+    expect(served.onDisk).toMatch(/\basync\b/)
+    expect(served.served).toMatch(/\basync\b/)
+    const zone = await serveMovedRoot(zoneRoot, zonelessRoot, false)
+    const zoneless = await serveMovedRoot(zoneRoot, zonelessRoot, true)
+    expect(served.configHash).toBe(zoneless.configHash)
+    expect(served.configHash).not.toBe(zone.configHash)
+  }, 30_000)
 
   it('imports the helpers of a dependency served as it is in dev, though it has no import or export', async () => {
     const root = tempRoot(true)
