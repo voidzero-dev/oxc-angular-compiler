@@ -1,9 +1,9 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import type { Plugin } from 'vite'
+import type { DevEnvironment, Plugin } from 'vite'
 import { build, createServer, type Rolldown } from 'vite'
 import { afterAll, describe, expect, it } from 'vitest'
 import { startVitest } from 'vitest/node'
@@ -38,25 +38,133 @@ function tempRoot(withZoneJs: boolean): string {
   return root
 }
 
-async function transform(
-  options: PluginOptions,
-  { root = tempRoot(false), ssr = false, id = '/src/a.ts', code = SOURCE } = {},
-): Promise<string | undefined> {
-  const plugin = angular({ liveReload: false, sourceMap: false, ...options }).find(
+type DownlevelPlugin = Plugin & {
+  config: (config: unknown, env: unknown) => any
+  configResolved: (config: unknown) => void
+  transform: { filter: { id: RegExp; code: RegExp }; handler: Function }
+}
+
+function downlevelPlugin(options: PluginOptions): DownlevelPlugin {
+  return angular({ liveReload: false, sourceMap: false, ...options }).find(
     (candidate) => candidate.name === '@oxc-angular/vite-downlevel-async',
-  ) as Plugin & { configResolved: (config: unknown) => void; transform: { handler: Function } }
+  ) as DownlevelPlugin
+}
+
+/** The plugin's transform result, through its filter, as Vite runs it. */
+async function transformResult(
+  options: PluginOptions,
+  {
+    root = tempRoot(false),
+    ssr = false,
+    id = '/src/a.ts',
+    code = SOURCE,
+    environment = undefined as unknown,
+    warnings = [] as string[],
+  } = {},
+): Promise<{ code: string; map: unknown } | undefined> {
+  const plugin = downlevelPlugin(options)
+  plugin.config({ root }, { command: 'serve', mode: 'development' })
   plugin.configResolved({ root })
-  const result = await plugin.transform.handler.call(
+  const { filter, handler } = plugin.transform
+  if (!filter.id.test(id) || !filter.code.test(code)) return undefined
+  return handler.call(
     {
+      environment,
       error(message: string) {
         throw new Error(message)
+      },
+      warn(message: string) {
+        warnings.push(message)
       },
     },
     code,
     id,
     { ssr },
   )
-  return result?.code
+}
+
+async function transform(
+  options: PluginOptions,
+  input: Parameters<typeof transformResult>[1] = {},
+): Promise<string | undefined> {
+  return (await transformResult(options, input))?.code
+}
+
+/** Waits for an environment's dependency optimizer to write `dep`, and returns its file and id. */
+async function optimizedDep(environment: DevEnvironment, dep: string) {
+  const optimizer = environment.depsOptimizer!
+  await optimizer.init()
+  const deadline = Date.now() + 15_000
+  while (optimizer.initState !== 'initialized') {
+    if (Date.now() > deadline) throw new Error('the optimizer did not finish')
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  const info = optimizer.metadata.optimized[dep]!
+  await info.processing
+  return { file: info.file, id: optimizer.getOptimizedDepId(info), metadata: optimizer.metadata }
+}
+
+/** A package in the root's node_modules. */
+function writePackage(root: string, name: string, pkg: object, files: Record<string, string>) {
+  const dir = join(root, 'node_modules', name)
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name, ...pkg }))
+  for (const [file, code] of Object.entries(files)) writeFileSync(join(dir, file), code)
+}
+
+async function buildCode(root: string, main: string, options: PluginOptions = {}) {
+  writeFileSync(join(root, 'main.js'), main)
+  const output = (await build({
+    root,
+    configFile: false,
+    logLevel: 'silent',
+    plugins: [angular({ liveReload: false, ...options })],
+    build: {
+      write: false,
+      minify: false,
+      sourcemap: true,
+      rolldownOptions: { input: join(root, 'main.js') },
+    },
+  })) as Rolldown.RolldownOutput
+  return output.output.find((chunk) => chunk.type === 'chunk')!
+}
+
+/** Code without comment lines: Rolldown's module path comments contain the temp dir name, which has "async" in it. */
+const withoutComments = (code: string) => code.replace(/^\s*\/\/.*$/gm, '')
+
+const VLQ = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+
+/** The source and 1-based line a generated 1-based line and 0-based column map to. */
+function originalLine(map: Rolldown.SourceMap, line: number, column: number) {
+  const state = [0, 0, 0, 0]
+  let found: { source: string; line: number } | undefined
+  map.mappings.split(';').forEach((group, index) => {
+    state[0] = 0
+    for (const segment of group.split(',').filter(Boolean)) {
+      const values: number[] = []
+      let value = 0
+      let shift = 0
+      for (const char of segment) {
+        const digit = VLQ.indexOf(char)
+        value += (digit & 31) << shift
+        if (digit & 32) {
+          shift += 5
+        } else {
+          values.push(value & 1 ? -(value >>> 1) : value >>> 1)
+          value = shift = 0
+        }
+      }
+      state[0] += values[0]!
+      if (values.length < 4) continue
+      state[1] += values[1]!
+      state[2] += values[2]!
+      state[3] += values[3]!
+      if (index === line - 1 && state[0] <= column) {
+        found = { source: map.sources[state[1]]!, line: state[2] + 1 }
+      }
+    }
+  })
+  return found
 }
 
 describe('async downleveling for zone.js', () => {
@@ -161,6 +269,266 @@ describe('async downleveling for zone.js', () => {
 
     expect(code).toContain('function load()')
     expect(code).not.toMatch(/\basync\b|\bawait\b/)
+  })
+
+  it('leaves an app module with a query alone', async () => {
+    expect(await transform({ zoneless: false }, { id: '/src/a.ts?inline' })).toBeUndefined()
+  })
+
+  it('leaves .cjs alone in the app, and in dependencies served as they are', async () => {
+    const code = 'module.exports = async () => await 1;\n'
+    expect(await transform({ zoneless: false }, { id: '/src/a.cjs', code })).toBeUndefined()
+    const environment = { mode: 'dev', config: { isBundled: false } }
+    expect(
+      await transform(
+        { zoneless: false },
+        { id: '/app/node_modules/x/index.cjs', code, environment },
+      ),
+    ).toBeUndefined()
+  })
+
+  it('leaves a dependency whose only async is a word as it is', async () => {
+    const result = await transformResult(
+      { zoneless: false },
+      {
+        id: '/app/node_modules/rxjs/dist/esm/index.js',
+        code: "import { async } from './scheduler/async';\nexport { async };\n",
+      },
+    )
+    expect(result).toBeUndefined()
+  })
+
+  it("leaves the output of an optimizer that downleveled it, and downlevels another environment's", async () => {
+    const plugin = downlevelPlugin({ zoneless: false })
+    const { plugins } = plugin.config({ root: tempRoot(false) }, { command: 'serve' }).optimizeDeps
+      .rolldownOptions
+    const environment = (optimizerPlugins: unknown[]) => ({
+      mode: 'dev',
+      config: {
+        isBundled: false,
+        optimizeDeps: { rolldownOptions: { plugins: optimizerPlugins } },
+      },
+      depsOptimizer: { isOptimizedDepFile: (id: string) => id.startsWith('/app/.cache/deps/') },
+    })
+    const run = (optimizerPlugins: unknown[]) =>
+      plugin.transform.handler.call(
+        { environment: environment(optimizerPlugins) },
+        'globalThis.f = async () => await 1;\n',
+        // A `cacheDir` outside node_modules.
+        '/app/.cache/deps/dep.js?v=abc',
+        {},
+      )
+    expect(await run([plugins])).toBeUndefined()
+    const code = (await run([]))?.code
+    expect(code).toContain('import _asyncToGenerator from')
+    expect(code).not.toMatch(/\basync\b|require\(/)
+  })
+
+  it('downlevels prebundled dependencies in the dependency optimizer', async () => {
+    const root = tempRoot(true)
+    // Side effects only: no import or export.
+    writePackage(
+      root,
+      'dep',
+      { type: 'module', main: 'index.js' },
+      { 'index.js': 'globalThis.f = async () => await 1;\n' },
+    )
+    // CommonJS that returns early at the top level.
+    writePackage(
+      root,
+      'cjs',
+      { main: 'index.js' },
+      {
+        'index.js':
+          'module.exports = async () => await 1;\nif (globalThis.skip) return;\nmodule.exports.ready = true;\n',
+      },
+    )
+    writeFileSync(join(root, 'main.js'), "import 'dep'\n")
+    const serve = async (zoneless: boolean | undefined) => {
+      const server = await createServer({
+        root,
+        configFile: false,
+        logLevel: 'silent',
+        server: { middlewareMode: true, ws: false },
+        plugins: [angular({ liveReload: false, zoneless })],
+        optimizeDeps: { include: ['dep', 'cjs'], noDiscovery: true, force: true },
+      })
+      try {
+        const environment = server.environments.client
+        const { file, id, metadata } = await optimizedDep(environment, 'dep')
+        return {
+          onDisk: withoutComments(readFileSync(file, 'utf-8')),
+          cjs: withoutComments(
+            readFileSync((await optimizedDep(environment, 'cjs')).file, 'utf-8'),
+          ),
+          served: withoutComments((await environment.transformRequest(id))!.code),
+          configHash: metadata.configHash,
+        }
+      } finally {
+        await server.close()
+      }
+    }
+    const zone = await serve(undefined)
+    expect(zone.onDisk).toContain('function _asyncToGenerator(')
+    expect(zone.onDisk).not.toMatch(/\basync\b|require\(/)
+    expect(zone.served).toContain('function _asyncToGenerator(')
+    expect(zone.served).not.toMatch(/\basync\b|require\(/)
+    expect(zone.cjs).toContain('function _asyncToGenerator(')
+    expect(zone.cjs).toContain('ready = true')
+    expect(zone.cjs).not.toMatch(/\basync\b|\bawait\b/)
+
+    const zoneless = await serve(true)
+    expect(zoneless.onDisk).toMatch(/\basync\b/)
+    // The optimizer plugin's name is in the deps hash: switching re-optimizes.
+    expect(zoneless.configHash).not.toBe(zone.configHash)
+  }, 30_000)
+
+  it('names the optimizer plugin after what it does, and adds none when zoneless', () => {
+    const names = (options: PluginOptions) =>
+      (
+        downlevelPlugin(options).config({ root: tempRoot(false) }, { command: 'serve' })
+          ?.optimizeDeps.rolldownOptions.plugins ?? []
+      ).map((plugin: Plugin) => plugin.name)
+    expect(names({ zoneless: false })).toEqual(['@oxc-angular/async-downlevel'])
+    expect(names({ zoneless: false, sourceMap: true })).toEqual([
+      '@oxc-angular/async-downlevel+map',
+    ])
+    expect(names({ zoneless: true })).toEqual([])
+  })
+
+  it('imports the helpers of a dependency served as it is in dev, though it has no import or export', async () => {
+    const root = tempRoot(true)
+    writePackage(
+      root,
+      'plain',
+      { main: 'index.js' },
+      { 'index.js': 'globalThis.f = async () => await 1;\n' },
+    )
+    const server = await createServer({
+      root,
+      configFile: false,
+      logLevel: 'silent',
+      server: { middlewareMode: true, ws: false },
+      plugins: [angular({ liveReload: false })],
+      optimizeDeps: { noDiscovery: true },
+    })
+    try {
+      const code = (await server.transformRequest('/node_modules/plain/index.js'))!.code
+      expect(code).toContain('_asyncToGenerator')
+      expect(code).toMatch(/^import _asyncToGenerator from /m)
+      expect(code).not.toMatch(/\basync\b|require\(/)
+    } finally {
+      await server.close()
+    }
+  })
+
+  it('builds a CommonJS dependency that returns early at the top level, downleveled', async () => {
+    const root = tempRoot(true)
+    writePackage(
+      root,
+      'cjs',
+      { main: 'index.js' },
+      {
+        'index.js':
+          'exports.load = async () => await 1;\nif (typeof window === "undefined") return;\nexports.ready = true;\n',
+      },
+    )
+    const chunk = await buildCode(root, "import { load } from 'cjs'\nload().then(console.log)\n")
+    const code = withoutComments(chunk.code)
+    expect(code).toContain('_asyncToGenerator')
+    expect(code).not.toMatch(/\basync\b|\bawait\b/)
+  })
+
+  it('gives a dependency without import or export in a "type": "module" package ES helpers', async () => {
+    const root = tempRoot(true)
+    const id = join(root, 'node_modules/esm/index.js')
+    writePackage(root, 'esm', { type: 'module' }, { 'index.js': '' })
+    const environment = { mode: 'build', config: { isBundled: true } }
+    const code = await transform(
+      { zoneless: false },
+      { id, code: 'globalThis.f = async () => await 1;\n', environment },
+    )
+    expect(code).toContain('import _asyncToGenerator from')
+    expect(code).not.toContain('require(')
+    // Rolldown keeps it an ES module: no CommonJS wrapper.
+    writePackage(
+      root,
+      'esm',
+      { type: 'module', main: 'index.js' },
+      {
+        'index.js': 'globalThis.f = async () => await 1;\n',
+      },
+    )
+    const built = withoutComments((await buildCode(root, "import 'esm'\nglobalThis.f()\n")).code)
+    expect(built).toContain('_asyncToGenerator')
+    expect(built).not.toMatch(/\basync\b|__commonJS/)
+  })
+
+  it('downlevels a .cjs dependency in a build', async () => {
+    const root = tempRoot(true)
+    writePackage(
+      root,
+      'cjs',
+      { main: 'index.cjs' },
+      { 'index.cjs': 'exports.load = async () => await 1;\n' },
+    )
+    const chunk = await buildCode(root, "import { load } from 'cjs'\nload().then(console.log)\n")
+    const code = withoutComments(chunk.code)
+    expect(code).toContain('_asyncToGenerator')
+    expect(code).not.toMatch(/\basync\b|\bawait\b/)
+  })
+
+  it('leaves a dependency that does not parse native, with a warning', async () => {
+    const warnings: string[] = []
+    const plugin = downlevelPlugin({ zoneless: false })
+    plugin.config({ root: tempRoot(false) }, { command: 'build' })
+    const id = '/app/node_modules/lib/index.mjs'
+    const run = () =>
+      plugin.transform.handler.call(
+        { warn: (message: string) => warnings.push(message) },
+        'export async function f( {',
+        id,
+        {},
+      )
+    expect(await run()).toBeUndefined()
+    expect(await run()).toBeUndefined()
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]).toContain(id)
+  })
+
+  it('maps a downleveled dependency back to its lines', async () => {
+    const root = tempRoot(true)
+    writePackage(
+      root,
+      'lib',
+      { type: 'module', module: 'index.mjs' },
+      { 'index.mjs': "export async function load() {\n  await 1\n  return 'MARKER'\n}\n" },
+    )
+    const chunk = await buildCode(root, "import { load } from 'lib'\nload().then(console.log)\n")
+    const lines = chunk.code.split('\n')
+    const line = lines.findIndex((text) => text.includes('MARKER'))
+    expect(line).toBeGreaterThan(-1)
+    const position = originalLine(chunk.map!, line + 1, lines[line]!.indexOf('MARKER') - 1)
+    expect(position?.source).toMatch(/node_modules\/lib\/index\.mjs$/)
+    expect(position?.line).toBe(3)
+  })
+
+  it('leaves a downleveled dependency unmapped when the plugin makes no source maps', async () => {
+    const root = tempRoot(true)
+    writePackage(
+      root,
+      'lib',
+      { type: 'module', module: 'index.mjs' },
+      { 'index.mjs': "export async function load() {\n  await 1\n  return 'MARKER'\n}\n" },
+    )
+    const chunk = await buildCode(root, "import { load } from 'lib'\nload().then(console.log)\n", {
+      sourceMap: false,
+    })
+    const lines = chunk.code.split('\n')
+    const line = lines.findIndex((text) => text.includes('MARKER'))
+    expect(line).toBeGreaterThan(-1)
+    // Not a wrong line: the reprinted code has no map back to its source.
+    expect(originalLine(chunk.map!, line + 1, lines[line]!.indexOf('MARKER') - 1)).toBeUndefined()
   })
 
   it('keeps async native when zoneless', async () => {
