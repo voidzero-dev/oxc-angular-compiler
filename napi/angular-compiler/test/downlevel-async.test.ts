@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import type { DevEnvironment, Plugin } from 'vite'
-import { build, createServer, type Rolldown } from 'vite'
+import { build, createServer, normalizePath, type Rolldown } from 'vite'
 import { afterAll, describe, expect, it } from 'vitest'
 import { startVitest } from 'vitest/node'
 
@@ -173,7 +173,8 @@ async function serveMovedRoot(root: string, finalRoot: string, zoneless?: boolea
     optimizeDeps: { include: ['dep'], noDiscovery: true, force: true },
   })
   try {
-    expect(server.config.root).toBe(finalRoot)
+    // Vite writes the root with `/`, also on Windows.
+    expect(server.config.root).toBe(normalizePath(finalRoot))
     const environment = server.environments.client
     const { file, id, metadata } = await optimizedDep(environment, 'dep')
     return {
