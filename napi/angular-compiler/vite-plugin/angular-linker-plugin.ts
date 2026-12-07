@@ -4,7 +4,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 
 import { linkAngularPackage, type AngularVersion, type LinkResult } from '#binding'
-import type { EnvironmentModuleNode, Plugin, ResolvedConfig, ViteDevServer } from 'vite'
+import type { DevEnvironment, EnvironmentModuleNode, Plugin, ViteDevServer } from 'vite'
 
 import { describeDiagnostic } from './utils/diagnostic.js'
 
@@ -31,10 +31,16 @@ import { describeDiagnostic } from './utils/diagnostic.js'
  * matched by their node_modules or Yarn cache path only, so a workspace library
  * resolved to its real path is still linked. Builds link every package.
  *
- * The `exclude` option skips packages in dev and in builds, matched by their
- * node_modules or Yarn cache path or by the name of their nearest
- * `package.json`. Their files keep their partial declarations, so the app needs
- * the JIT compiler for them.
+ * The `exclude` option skips packages in dev and in builds, matched by the
+ * innermost package of their node_modules (or Yarn cache) path, or else by the
+ * name of their nearest `package.json`. Their files keep their partial
+ * declarations, so the app needs the JIT compiler for them.
+ *
+ * In dev, the transform hook leaves the dependency optimizer's output alone in
+ * an environment whose optimizer runs phase 1 (the client's: the plugin sets
+ * the top-level `optimizeDeps`), as phase 1 already linked each prebundled
+ * file, or skipped it. Another environment's prebundled files (such as SSR's,
+ * with `ssr.optimizeDeps.include`) are linked by phase 2, as other files.
  */
 
 // No `ɵɵ` prefix: minifiers may write it as `\u0275` escapes.
@@ -64,9 +70,9 @@ interface PackageNameLookup {
 
 /**
  * The second argument, when given, receives the package.json lookup a name
- * match did (none when the path matched, or the id is not a file path).
+ * match did (none for a node_modules path, or an id that is not a file path).
  */
-type ExcludeFilter = (id: string, onLookup?: (lookup: PackageNameLookup) => void) => boolean
+type LinkerExcludeFilter = (id: string, onLookup?: (lookup: PackageNameLookup) => void) => boolean
 
 /** Vite's `cleanUrl`: the file path of a module id, without `?query` or `#hash`. */
 const POSTFIX_REGEX = /[?#].*$/
@@ -136,23 +142,15 @@ function excludedPackages(exclude: readonly string[]): string[] {
 }
 
 /**
- * Returns an exclude filter that returns `true` if the file should be
- * completely skipped by the linker because its package is listed. An entry
- * `pkg` or `pkg/*` matches `pkg` and its subpaths.
+ * Returns an exclude filter for `optimizeDeps.exclude` that returns `true` if
+ * the file should be completely skipped by the linker because its package is
+ * listed. An entry `pkg` or `pkg/*` matches `pkg` and its subpaths.
  *
  * Supports:
  * - Classic node_modules paths (npm / pnpm / Yarn with nodeLinker: node-modules)
  * - Yarn PnP cache paths (default Yarn Berry behaviour with .zip files)
- * - With `lookupPackageName` (the `exclude` option, not `optimizeDeps.exclude`):
- *   anything else, such as a workspace library resolved to its real path, by
- *   the name of its nearest `package.json` (ng-packagr writes one with the
- *   library's name into `dist`; its secondary entry points' files are under it,
- *   so they match the library's name, as in node_modules)
  */
-function createExcludeFilter(
-  exclude: readonly string[],
-  lookupPackageName?: (dir: string) => PackageNameLookup,
-): ExcludeFilter {
+function createExcludeFilter(exclude: readonly string[]): (id: string) => boolean {
   if (exclude.length === 0) return () => false
 
   const packages = excludedPackages(exclude)
@@ -182,21 +180,65 @@ function createExcludeFilter(
       return false
     })
 
-  // 3. The nearest package.json name, for files the path checks miss, such as
-  // a workspace library. Virtual (`\0`) and other ids that are not file paths
-  // have no package.json.
-  const matchesName = (id: string, onLookup?: (lookup: PackageNameLookup) => void) => {
-    if (!lookupPackageName) return false
+  // Normalize path separators to forward slashes for easier matching
+  return (id) => matchesPath(id.replace(/\\/g, '/'))
+}
+
+const NODE_MODULES_SEGMENT = '/node_modules/'
+
+/**
+ * The package a file in node_modules is in: the name after the last
+ * `node_modules/` of its path (`@scope/name` for a scoped one), so that a
+ * package in another's own node_modules is not taken for it. pnpm
+ * (`.pnpm/x@1.0.0/node_modules/x/…`) and Yarn PnP
+ * (`.yarn/cache/x-npm-1.0.0-….zip/node_modules/x/…`) paths end that way too.
+ * `null` for a path without a node_modules segment, `undefined` for a file
+ * right in node_modules (or in a scope directory).
+ */
+function nodeModulesPackage(file: string): string | null | undefined {
+  // A leading `/`: a relative `node_modules/x/…` too.
+  const path = `/${file.replace(/\\/g, '/')}`
+  const at = path.lastIndexOf(NODE_MODULES_SEGMENT)
+  if (at === -1) return null
+  const segments = path.slice(at + NODE_MODULES_SEGMENT.length).split('/')
+  const length = segments[0].startsWith('@') ? 2 : 1
+  // The last segment is the file name.
+  return segments.length > length ? segments.slice(0, length).join('/') : undefined
+}
+
+/**
+ * Returns the filter of the `exclude` option, which returns `true` if the
+ * file should be completely skipped by the linker because its package is
+ * listed. An entry `pkg` or `pkg/*` matches `pkg` and its subpaths (`pkg/…`).
+ *
+ * The package of a file is:
+ * - In node_modules (npm, pnpm, Yarn node-modules mode or PnP cache), the
+ *   innermost one of its path: see `nodeModulesPackage`.
+ * - Anything else, such as a workspace library resolved to its real path, the
+ *   name of its nearest `package.json` (ng-packagr writes one with the
+ *   library's name into `dist`; its secondary entry points' files are under
+ *   it, so they match the library's name, as in node_modules). Virtual (`\0`)
+ *   and other ids that are not file paths have none.
+ */
+function createLinkerExcludeFilter(
+  exclude: readonly string[],
+  lookupPackageName: (dir: string) => PackageNameLookup,
+): LinkerExcludeFilter {
+  if (exclude.length === 0) return () => false
+
+  const packages = excludedPackages(exclude)
+  const isListed = (name: string | undefined) =>
+    name !== undefined && packages.some((pkg) => name === pkg || name.startsWith(`${pkg}/`))
+
+  return (id, onLookup) => {
     const file = id.replace(POSTFIX_REGEX, '')
+    const inNodeModules = nodeModulesPackage(file)
+    if (inNodeModules !== null) return isListed(inNodeModules)
     if (!isAbsolute(file)) return false
     const lookup = lookupPackageName(dirname(resolve(file)))
     onLookup?.(lookup)
-    const { name } = lookup
-    return name !== undefined && packages.some((pkg) => name === pkg || name.startsWith(`${pkg}/`))
+    return isListed(lookup.name)
   }
-
-  // Normalize path separators to forward slashes for easier matching
-  return (id, onLookup) => matchesPath(id.replace(/\\/g, '/')) || matchesName(id, onLookup)
 }
 
 /**
@@ -292,10 +334,9 @@ export function angularLinkerPlugin({
   partial = false,
   exclude = [],
 }: AngularLinkerPluginOptions = {}): Plugin {
-  let optimizeDepsExclude: readonly string[] = []
   // The `exclude` option, by path or package.json name, in dev and builds.
   const packageNames = createPackageNameResolver()
-  const isLinkerExcluded = createExcludeFilter(exclude, packageNames.lookup)
+  const isLinkerExcluded = createLinkerExcludeFilter(exclude, packageNames.lookup)
 
   // Dev only, with `exclude`: per library file (module id without query) whose
   // name was looked up, the lookup it got. Vite keeps a module's transform until
@@ -369,6 +410,24 @@ export function angularLinkerPlugin({
   // outside node_modules, and for node_modules only with `thirdPartySourcemaps`.
   const wantsMap = (id: string) =>
     sourcemap && (thirdPartySourcemaps || !NODE_MODULES_REGEX.test(id))
+  // The dependency optimizer plugin's name, set in `config`.
+  let optimizerName: string | undefined
+  // Whether this environment's dependency optimizer runs the plugin that
+  // `config` adds: a prebundled file's id no longer names its package, so the
+  // transform hook leaves the optimizer's output to it (which linked it, or
+  // skipped it for `exclude`). By name, as Vite may clone an environment's
+  // options.
+  const optimizerLinks = (environment: DevEnvironment) => {
+    // Plugin options nest arrays (a pending promise is not ours).
+    const hasOptimizerPlugin = (option: unknown): boolean =>
+      Array.isArray(option)
+        ? option.some(hasOptimizerPlugin)
+        : typeof option === 'object' &&
+          option !== null &&
+          'name' in option &&
+          option.name === optimizerName
+    return hasOptimizerPlugin(environment.config.optimizeDeps.rolldownOptions?.plugins)
+  }
   // Recomputed for the config's root in `config`.
   let angularVersion =
     typeof angularVersionOption === 'function'
@@ -378,11 +437,6 @@ export function angularLinkerPlugin({
   return {
     name: '@oxc-angular/vite-linker',
 
-    configResolved(config: ResolvedConfig) {
-      // The client's list, for the optimizer load hook (it only prebundles the client).
-      optimizeDepsExclude = config.optimizeDeps?.exclude ?? []
-    },
-
     config(userConfig, { command }) {
       if (typeof angularVersionOption === 'function') {
         // The root Vite resolves the config with (`resolveConfig`).
@@ -390,6 +444,7 @@ export function angularLinkerPlugin({
           userConfig.root ? resolve(userConfig.root) : process.cwd(),
         )
       }
+      optimizerName = optimizerPluginName(angularVersion, sourcemap, thirdPartySourcemaps, exclude)
       return {
         optimizeDeps: {
           rolldownOptions: {
@@ -402,7 +457,7 @@ export function angularLinkerPlugin({
             },
             plugins: [
               {
-                name: optimizerPluginName(angularVersion, sourcemap, thirdPartySourcemaps, exclude),
+                name: optimizerName,
                 load: {
                   filter: {
                     id: /\.[cm]?js$/,
@@ -422,10 +477,14 @@ export function angularLinkerPlugin({
                       return
                     }
 
-                    // Skip packages in optimizeDeps.exclude, and in the
-                    // `exclude` option. Checked last: a name match reads
-                    // package.json files, which only files to link need.
-                    if (createExcludeFilter(optimizeDepsExclude)(id) || isLinkerExcluded(id)) {
+                    // Skip packages in the `exclude` option. Checked last: a
+                    // name match reads package.json files, which only files to
+                    // link need. Not `optimizeDeps.exclude`: a file it matches
+                    // that is prebundled anyway (`parent > child` in
+                    // `optimizeDeps.include`, a Yarn cache name prefix) was
+                    // linked when served, and the transform hook leaves
+                    // prebundled files to this hook.
+                    if (isLinkerExcluded(id)) {
                       return
                     }
 
@@ -483,6 +542,16 @@ export function angularLinkerPlugin({
         // `requiresLinking` checks no exclude list). The `exclude` option applies
         // everywhere.
         const env = this.environment
+        // A prebundled dependency (`cacheDir/deps*/…`), in an environment whose
+        // optimizer ran the load hook above.
+        if (
+          env?.mode === 'dev' &&
+          env.depsOptimizer?.isOptimizedDepFile(id) &&
+          optimizerLinks(env)
+        ) {
+          return
+        }
+
         // A library build publishes partial declarations, and ng-packagr never
         // links: keep bundled workspace code as it is (node_modules code is
         // linked, as before).

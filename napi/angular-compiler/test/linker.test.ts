@@ -1,8 +1,16 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, sep } from 'node:path'
+import { basename, dirname, join, sep } from 'node:path'
 
-import { build, createServer, type Rolldown, type ViteDevServer } from 'vite'
+import { build, createServer, normalizePath, type Rolldown, type ViteDevServer } from 'vite'
 import { afterAll, describe, it, expect } from 'vitest'
 
 import { linkAngularPackageSync, type AngularVersion } from '../index.js'
@@ -566,7 +574,6 @@ describe('linker: angularVersion', () => {
     const plugin = angularLinkerPlugin({
       angularVersion: { major: 22, minor: 2, patch: 1 },
     }) as any
-    plugin.configResolved({ optimizeDeps: {} })
     const [optimizerPlugin] = plugin.config({}, { command: 'serve' }).optimizeDeps.rolldownOptions
       .plugins
     const code = await optimizerPlugin.load.handler.call(
@@ -637,7 +644,6 @@ describe('linker: sourcemap', () => {
 
   it('returns the map from the dependency optimizer load hook', async () => {
     const plugin = angularLinkerPlugin({ sourcemap: true, thirdPartySourcemaps: true }) as any
-    plugin.configResolved({ optimizeDeps: {} })
     const [optimizerPlugin] = plugin.config({}, { command: 'serve' }).optimizeDeps.rolldownOptions
       .plugins
     const result = await optimizerPlugin.load.handler.call(
@@ -651,7 +657,6 @@ describe('linker: sourcemap', () => {
 
   it('maps prebundled node_modules files only with thirdPartySourcemaps', async () => {
     const plugin = angularLinkerPlugin({ sourcemap: true }) as any
-    plugin.configResolved({ optimizeDeps: {} })
     const [optimizerPlugin] = plugin.config({}, { command: 'serve' }).optimizeDeps.rolldownOptions
       .plugins
     const result = await optimizerPlugin.load.handler.call(
@@ -755,7 +760,6 @@ describe('linker: template errors', () => {
 
   it('fails the dependency optimizer', async () => {
     const plugin = angularLinkerPlugin({ angularVersion: v20_1_4 }) as any
-    plugin.configResolved({ optimizeDeps: {} })
     const [optimizerPlugin] = plugin.config({}, { command: 'serve' }).optimizeDeps.rolldownOptions
       .plugins
 
@@ -769,7 +773,8 @@ describe('linker: optimizeDeps.exclude (#695)', () => {
 
   const transform = (environment: unknown, id: string, exclude?: string[]) => {
     const plugin = angularLinkerPlugin() as any
-    if (exclude) plugin.configResolved({ optimizeDeps: { exclude } })
+    // The top-level (client) list, which the transform hook does not use.
+    if (exclude) plugin.configResolved?.({ optimizeDeps: { exclude } })
     return plugin.transform.handler.call({ environment }, PIPE_CHUNK, id)
   }
   const env = (name: string, mode: string, exclude: string[]) => ({
@@ -952,6 +957,64 @@ describe('linker: linkerExclude', () => {
     expect(await linked('build', VENDOR, ['@ws/ui'])).toBe(true)
   })
 
+  it('matches a node_modules file by its innermost package', async () => {
+    // A dependency installed in the listed package's own node_modules is its own package.
+    const CHILD = '/app/node_modules/parent/node_modules/child/fesm2022/child.mjs'
+    expect(await linked('build', CHILD, ['parent'])).toBe(true)
+    expect(await linked('build', CHILD, ['parent/*'])).toBe(true)
+    expect(await linked('build', CHILD, ['child'])).toBe(false)
+    expect(await linked('build', '/app/node_modules/parent/fesm2022/parent.mjs', ['parent'])).toBe(
+      false,
+    )
+    expect(await linked('dev', '/app/node_modules/parent/index.mjs?v=1', ['parent/*'])).toBe(false)
+    // A name prefix is another package.
+    expect(await linked('build', '/app/node_modules/parent-extra/index.mjs', ['parent'])).toBe(true)
+  })
+
+  it('matches scoped node_modules packages by scope and name', async () => {
+    const SCOPED = '/app/node_modules/@scope/name/fesm2022/scope-name.mjs'
+    expect(await linked('build', SCOPED, ['@scope/name'])).toBe(false)
+    expect(await linked('build', SCOPED, ['@scope/name/*'])).toBe(false)
+    expect(await linked('build', SCOPED, ['@scope/other'])).toBe(true)
+    expect(await linked('build', SCOPED, ['@scope/nam'])).toBe(true)
+    expect(await linked('build', SCOPED, ['name'])).toBe(true)
+    const NESTED = '/app/node_modules/@scope/name/node_modules/@other/child/index.mjs'
+    expect(await linked('build', NESTED, ['@scope/name'])).toBe(true)
+    expect(await linked('build', NESTED, ['@other/child'])).toBe(false)
+  })
+
+  it('matches pnpm store paths by the package after the last node_modules', async () => {
+    const PNPM = '/app/node_modules/.pnpm/foo@1.0.0_bar@2.0.0/node_modules/foo/fesm2022/foo.mjs'
+    expect(await linked('build', PNPM, ['foo'])).toBe(false)
+    expect(await linked('build', PNPM, ['bar'])).toBe(true)
+    const SCOPED = '/app/node_modules/.pnpm/@scope+name@1.0.0/node_modules/@scope/name/index.mjs'
+    expect(await linked('build', SCOPED, ['@scope/name'])).toBe(false)
+    expect(await linked('build', SCOPED, ['@scope/other'])).toBe(true)
+  })
+
+  it('matches Yarn PnP cache paths by package, not by a name prefix', async () => {
+    const FOO = '/app/.yarn/cache/foo-npm-1.0.0-0123456789.zip/node_modules/foo/index.mjs'
+    const FOO_EXTRA =
+      '/app/.yarn/cache/foo-extra-npm-1.0.0-0123456789.zip/node_modules/foo-extra/index.mjs'
+    expect(await linked('build', FOO, ['foo'])).toBe(false)
+    expect(await linked('build', FOO, ['foo-extra'])).toBe(true)
+    expect(await linked('build', FOO_EXTRA, ['foo-extra'])).toBe(false)
+    expect(await linked('build', FOO_EXTRA, ['foo'])).toBe(true)
+    const SCOPED =
+      '/app/.yarn/cache/@scope-name-npm-1.0.0-0123456789.zip/node_modules/@scope/name/index.mjs'
+    expect(await linked('build', SCOPED, ['@scope/name'])).toBe(false)
+    expect(await linked('build', SCOPED, ['@scope/name-extra'])).toBe(true)
+  })
+
+  it('matches Windows paths', async () => {
+    const CHILD = 'C:\\app\\node_modules\\parent\\node_modules\\child\\index.mjs'
+    expect(await linked('build', CHILD, ['parent'])).toBe(true)
+    expect(await linked('build', CHILD, ['child'])).toBe(false)
+    expect(
+      await linked('dev', 'C:\\app\\node_modules\\@scope\\name\\index.mjs?v=1', ['@scope/name']),
+    ).toBe(false)
+  })
+
   it('links a library whose name is not listed', async () => {
     expect(await linked('dev', UI, ['ui'])).toBe(true)
     expect(await linked('dev', UI, ['ui-src'])).toBe(true)
@@ -986,7 +1049,6 @@ describe('linker: linkerExclude', () => {
   it('skips it in the dependency optimizer too', async () => {
     const load = (exclude: string[]) => {
       const plugin = angularLinkerPlugin({ exclude }) as any
-      plugin.configResolved({ optimizeDeps: {} })
       const [optimizerPlugin] = plugin.config({}, { command: 'serve' }).optimizeDeps.rolldownOptions
         .plugins
       return optimizerPlugin.load.handler.call({ fs: { readFile: async () => PIPE_CHUNK } }, UI)
@@ -1033,6 +1095,179 @@ describe('linker: linkerExclude', () => {
       pluginFor(linkerExclude).config({}, { command: 'serve' }).optimizeDeps.rolldownOptions
         .plugins[0].name
     expect(optimizerName(['@ws/ui'])).toMatch(/\+exclude-[0-9a-f]{8}$/)
+  })
+
+  describe('in Vite', () => {
+    const roots: string[] = []
+    afterAll(() => roots.forEach((dir) => rmSync(dir, { recursive: true, force: true })))
+
+    /**
+     * A root with node_modules packages holding PIPE_CHUNK (the class renamed
+     * for each) and an `@angular/core` whose functions the bundler keeps.
+     */
+    function packagesRoot(packages: Record<string, string>): string {
+      // realpath.native: the dev server only serves files under the real root.
+      const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'oxc-angular-linker-skip-')))
+      roots.push(dir)
+      const pkg = (path: string, code: string) => {
+        mkdirSync(join(dir, 'node_modules', path), { recursive: true })
+        writeFileSync(
+          join(dir, 'node_modules', path, 'package.json'),
+          JSON.stringify({ name: basename(path), type: 'module', module: 'index.mjs' }),
+        )
+        writeFileSync(join(dir, 'node_modules', path, 'index.mjs'), code)
+      }
+      // Empty functions or a missing export would let the bundler drop the
+      // `ngDeclare*` calls, and the checks would prove nothing.
+      pkg(
+        '@angular/core',
+        [
+          'export const ChangeDetectorRef = globalThis.ChangeDetectorRef;',
+          'export const \u0275\u0275FactoryTarget = globalThis.FactoryTarget;',
+          ...[
+            'ngDeclareFactory',
+            'ngDeclarePipe',
+            'definePipe',
+            'directiveInject',
+            'injectPipeChangeDetectorRef',
+          ].map((name) => `export function \u0275\u0275${name}(d) { return globalThis.track(d); }`),
+        ].join('\n'),
+      )
+      for (const [path, code] of Object.entries(packages)) pkg(path, code)
+      return dir
+    }
+
+    it('keeps a package partial in a build, not the dependency in its node_modules', async () => {
+      const dir = packagesRoot({
+        parent: `${PIPE_CHUNK}export { ChildPipe } from 'child';\n`,
+        'parent/node_modules/child': PIPE_CHUNK.replaceAll('AsyncPipe', 'ChildPipe'),
+      })
+      writeFileSync(join(dir, 'main.js'), "export { AsyncPipe, ChildPipe } from 'parent';\n")
+      const output = (await build({
+        root: dir,
+        configFile: false,
+        logLevel: 'silent',
+        plugins: [angular({ liveReload: false, linkerExclude: ['parent'] })],
+        build: {
+          write: false,
+          minify: false,
+          rolldownOptions: {
+            input: join(dir, 'main.js'),
+            preserveEntrySignatures: 'strict',
+            external: [/^@angular\//],
+          },
+        },
+      })) as Rolldown.RolldownOutput
+      const code = output.output.map((chunk) => (chunk.type === 'chunk' ? chunk.code : '')).join()
+      expect(code).toContain('ChildPipe_Factory')
+      expect(code).not.toContain('AsyncPipe_Factory')
+      expect(code.match(/ngDeclarePipe\(/g)).toHaveLength(1)
+    })
+
+    /**
+     * The code a dev server serves, in the client and SSR environments, for the
+     * prebundled `fakelib`: the optimizer's output file, through Vite's
+     * transform pipeline.
+     */
+    async function servePrebundled(linkerExclude?: string[]) {
+      const dir = packagesRoot({ fakelib: PIPE_CHUNK })
+      writeFileSync(join(dir, 'main.js'), "export { AsyncPipe } from 'fakelib';\n")
+      const optimizeDeps = { include: ['fakelib'], noDiscovery: true }
+      const server = await createServer({
+        root: dir,
+        configFile: false,
+        logLevel: 'silent',
+        server: { middlewareMode: true, ws: false },
+        plugins: [angular({ liveReload: false, linkerExclude })],
+        optimizeDeps,
+        ssr: { noExternal: true },
+        environments: { ssr: { optimizeDeps } },
+      })
+      try {
+        const served: Record<string, { onDisk: string; code: string }> = {}
+        for (const name of ['client', 'ssr'] as const) {
+          const environment = server.environments[name]
+          const optimizer = environment.depsOptimizer!
+          // `init` returns at once when the server started it already.
+          await optimizer.init()
+          const deadline = Date.now() + 15_000
+          while (optimizer.initState !== 'initialized') {
+            if (Date.now() > deadline) throw new Error(`the ${name} optimizer did not finish`)
+            await new Promise((resolve) => setTimeout(resolve, 20))
+          }
+          const info = optimizer.metadata.optimized['fakelib']!
+          await info.processing
+          const id = optimizer.getOptimizedDepId(info)
+          expect(id).toMatch(/[\\/]node_modules[\\/]\.vite[\\/]deps(?:_ssr)?[\\/]fakelib\.js\?v=/)
+          served[name] = {
+            onDisk: readFileSync(info.file, 'utf-8'),
+            code: (await environment.transformRequest(id))!.code,
+          }
+        }
+        return served
+      } finally {
+        await server.close()
+      }
+    }
+
+    it("keeps a listed package's prebundled code partial in the dev server", async () => {
+      const { client } = await servePrebundled(['fakelib'])
+      expect(client!.onDisk).toContain('ngDeclarePipe({')
+      expect(client!.code).toContain('ngDeclarePipe({')
+      expect(client!.code).not.toContain('AsyncPipe_Factory')
+    }, 30_000)
+
+    it('serves other prebundled packages linked', async () => {
+      const { client, ssr } = await servePrebundled()
+      // The client optimizer linked it: the transform hook has nothing left to do.
+      expect(client!.onDisk).toContain('AsyncPipe_Factory')
+      expect(client!.onDisk).not.toContain('ngDeclarePipe({')
+      expect(client!.code).toContain('AsyncPipe_Factory')
+      expect(client!.code).not.toContain('ngDeclarePipe({')
+      // The SSR optimizer does not run the linker (the plugin sets the
+      // top-level, client, `optimizeDeps`): the transform hook links its output.
+      expect(ssr!.onDisk).toContain('ngDeclarePipe({')
+      expect(ssr!.code).toContain('AsyncPipe_Factory')
+      expect(ssr!.code).not.toContain('ngDeclarePipe({')
+    }, 30_000)
+
+    it('serves a prebundled dependency of a package in optimizeDeps.exclude linked', async () => {
+      // Vite's advice for an excluded package's CommonJS dependency: `parent >
+      // child` in `include`. The child's path has `/node_modules/parent/` in it,
+      // so the optimizeDeps.exclude matcher takes it for `parent`, but it was
+      // linked when served before the transform hook left prebundled files to
+      // the optimizer.
+      const dir = packagesRoot({
+        parent: "export { AsyncPipe } from 'child';\n",
+        'parent/node_modules/child': PIPE_CHUNK,
+      })
+      writeFileSync(join(dir, 'main.js'), "export { AsyncPipe } from 'parent';\n")
+      const server = await createServer({
+        root: dir,
+        configFile: false,
+        logLevel: 'silent',
+        server: { middlewareMode: true, ws: false },
+        plugins: [angular({ liveReload: false })],
+        optimizeDeps: { exclude: ['parent'], include: ['parent > child'], noDiscovery: true },
+      })
+      try {
+        const environment = server.environments.client
+        const optimizer = environment.depsOptimizer!
+        await optimizer.init()
+        const deadline = Date.now() + 15_000
+        while (optimizer.initState !== 'initialized') {
+          if (Date.now() > deadline) throw new Error('the optimizer did not finish')
+          await new Promise((resolve) => setTimeout(resolve, 20))
+        }
+        const info = optimizer.metadata.optimized['parent > child']!
+        await info.processing
+        const { code } = (await environment.transformRequest(optimizer.getOptimizedDepId(info)))!
+        expect(code).toContain('AsyncPipe_Factory')
+        expect(code).not.toContain('ngDeclarePipe({')
+      } finally {
+        await server.close()
+      }
+    }, 30_000)
   })
 
   describe('in the dev server', () => {
@@ -1096,7 +1331,7 @@ describe('linker: linkerExclude', () => {
       try {
         for (let round = 0; round < 5; round++) {
           for (const environment of Object.values(server.environments)) {
-            for (const mod of environment.moduleGraph.getModulesByFile(lib) ?? []) {
+            for (const mod of environment.moduleGraph.getModulesByFile(normalizePath(lib)) ?? []) {
               environment.moduleGraph.invalidateModule(mod)
             }
             await environment.transformRequest(lib)
@@ -1200,7 +1435,8 @@ describe('linker: linkerExclude', () => {
           {
             name: 'hold',
             async transform(_code, id) {
-              if (!hold || id !== lib) return
+              // Vite ids use `/`, also on Windows.
+              if (!hold || id !== normalizePath(lib)) return
               hold = false
               reached()
               await gate
@@ -1213,7 +1449,7 @@ describe('linker: linkerExclude', () => {
       const transform = async () => (await client.transformRequest(lib))!.code
       try {
         expect(await transform()).not.toContain('ngDeclare')
-        for (const mod of client.moduleGraph.getModulesByFile(lib) ?? []) {
+        for (const mod of client.moduleGraph.getModulesByFile(normalizePath(lib)) ?? []) {
           client.moduleGraph.invalidateModule(mod)
         }
         // Linked under the workspace's name, then the package.json event
@@ -1229,6 +1465,6 @@ describe('linker: linkerExclude', () => {
       } finally {
         await server.close()
       }
-    })
+    }, 60_000)
   })
 })
