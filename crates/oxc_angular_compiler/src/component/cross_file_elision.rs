@@ -407,21 +407,19 @@ impl CrossFileAnalyzer {
 impl Inner {
     /// `path`, or the file that replaces it (see
     /// [`CrossFileAnalyzer::with_file_replacements`]).
+    ///
+    /// Looked up as written, then as a real path: an absolute specifier is
+    /// no resolver's output, and the resolver keeps its base directory's
+    /// spelling (a macOS `/var` link, a Windows 8.3 short name).
     fn replace(&self, path: &Path) -> PathBuf {
-        self.replacements.borrow().get(path).cloned().unwrap_or_else(|| path.to_path_buf())
-    }
-
-    /// [`Self::replace`] for an absolute specifier, which no resolver turned
-    /// into a real path: also looked up as one (macOS `/var` is a link).
-    fn replace_absolute(&self, spec: &Path) -> PathBuf {
         let map = self.replacements.borrow();
         if map.is_empty() {
-            return spec.to_path_buf();
+            return path.to_path_buf();
         }
-        map.get(Path::new(&real_path(spec)))
-            .or_else(|| map.get(spec))
+        map.get(path)
+            .or_else(|| map.get(Path::new(&real_path(path))))
             .cloned()
-            .unwrap_or_else(|| spec.to_path_buf())
+            .unwrap_or_else(|| path.to_path_buf())
     }
 
     /// The file `resolution` names, replaced, with its `?query#fragment`.
@@ -864,7 +862,7 @@ impl Inner {
     /// file, not the file the consumer is looking at.
     fn resolve_module_spec(&self, parent: &Path, spec: &str) -> Option<String> {
         if Path::new(spec).is_absolute() {
-            return Some(self.replace_absolute(Path::new(spec)).to_string_lossy().into_owned());
+            return Some(self.replace(Path::new(spec)).to_string_lossy().into_owned());
         }
         self.resolver
             .resolve(parent, spec)
