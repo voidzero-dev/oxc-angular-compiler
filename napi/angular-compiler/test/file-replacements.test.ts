@@ -5,7 +5,10 @@ import { join } from 'node:path'
 import { build, createLogger, createServer, normalizePath, type Plugin, type Rolldown } from 'vite'
 import { afterAll, describe, expect, it } from 'vitest'
 
-import { fileReplacementsPlugin } from '../vite-plugin/angular-file-replacements-plugin.js'
+import {
+  fileReplacementsPlugin,
+  type FileReplacementsPlugin,
+} from '../vite-plugin/angular-file-replacements-plugin.js'
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
 
 const roots: string[] = []
@@ -16,6 +19,8 @@ afterAll(() => roots.reverse().forEach((root) => rmSync(root, { recursive: true,
  * An app whose `main.ts` reads `environment.ts` (no decorator, like the CLI's
  * environment files) and `app.component.ts` (a component), each with a
  * replacement under `src/replacements` that imports a sibling of its own.
+ * Two more components read their `template` and `templateUrl` from
+ * `environment.ts`, as the compiler evaluates them.
  */
 function tempRoot(): string {
   // Real path: Vite resolves ids to real paths, and the tests compare them.
@@ -30,9 +35,27 @@ function tempRoot(): string {
     "import { environment } from './environment'\n" +
       "import environmentSource from './environment.ts?raw'\n" +
       "import { AppComponent } from './app.component'\n" +
-      'console.log(environment, environmentSource, AppComponent)\n',
+      "import { ConfigComponent, ConfigUrlComponent } from './config.component'\n" +
+      'console.log(environment, environmentSource, AppComponent, ConfigComponent, ConfigUrlComponent)\n',
   )
-  write('src/environment.ts', "export const environment = 'DEV_ENVIRONMENT'\n")
+  write(
+    'src/environment.ts',
+    "export const environment = 'DEV_ENVIRONMENT'\n" +
+      "export const config = { template: 'DEV_CONFIG_TEMPLATE', templateUrl: './dev-config.html' }\n",
+  )
+  write(
+    'src/config.component.ts',
+    "import { Component } from '@angular/core'\n" +
+      "import { config } from './environment'\n" +
+      "@Component({ selector: 'app-config', template: config.template })\n" +
+      'export class ConfigComponent { value = config.template }\n' +
+      "@Component({ selector: 'app-config-url', templateUrl: config.templateUrl })\n" +
+      'export class ConfigUrlComponent {}\n',
+  )
+  // Next to the component that names them, where ngtsc reads a `templateUrl`
+  // from (not next to the file the URL is written in).
+  write('src/dev-config.html', 'DEV_CONFIG_HTML')
+  write('src/prod-config.html', 'PROD_CONFIG_HTML')
   write(
     'src/app.component.ts',
     "import { Component } from '@angular/core'\n" +
@@ -41,7 +64,8 @@ function tempRoot(): string {
   )
   write(
     'src/replacements/environment.prod.ts',
-    "import { suffix } from './suffix'\nexport const environment = 'PROD_ENVIRONMENT' + suffix\n",
+    "import { suffix } from './suffix'\nexport const environment = 'PROD_ENVIRONMENT' + suffix\n" +
+      "export const config = { template: 'PROD_CONFIG_TEMPLATE' + suffix, templateUrl: './prod-config.html' }\n",
   )
   write('src/replacements/suffix.ts', "export const suffix = '_SUFFIX'\n")
   write(
@@ -98,6 +122,23 @@ describe('fileReplacements', () => {
     // The replacement's own template, read relative to the replacement.
     expect(code).toContain('PROD_TEMPLATE')
     expect(code).not.toContain('DEV_TEMPLATE')
+  })
+
+  it('compiles decorator values read from a replaced file from the replacement', async () => {
+    const code = await buildApp(tempRoot(), { fileReplacements })
+
+    // The compiled template, evaluated through the replacement and its own `./suffix`.
+    expect(code).toContain('"PROD_CONFIG_TEMPLATE_SUFFIX"')
+    // The runtime value, from the bundled replacement.
+    expect(code).toContain("template: 'PROD_CONFIG_TEMPLATE' + suffix")
+    expect(code).not.toContain('DEV_CONFIG_TEMPLATE')
+  })
+
+  it('reads a templateUrl from a replaced file from the replacement', async () => {
+    const code = await buildApp(tempRoot(), { fileReplacements })
+
+    expect(code).toContain('PROD_CONFIG_HTML')
+    expect(code).not.toContain('DEV_CONFIG_HTML')
   })
 
   it('replaces only the listed modules', async () => {
@@ -190,6 +231,11 @@ describe('fileReplacements', () => {
       expect(code).toContain('DEV_TEMPLATE')
       expect(code).not.toContain('PROD_ENVIRONMENT')
       expect(code).not.toContain('PROD_TEMPLATE')
+      // The compiler reads the original files too: template and runtime value agree.
+      expect(code).toContain('"DEV_CONFIG_TEMPLATE"')
+      expect(code).toContain("template: 'DEV_CONFIG_TEMPLATE'")
+      expect(code).toContain('DEV_CONFIG_HTML')
+      expect(code).not.toContain('PROD_CONFIG')
       // Two replaced files, one warning.
       expect(warnings.filter((w) => w.includes('fileReplacements is not applied'))).toHaveLength(1)
     },
@@ -202,7 +248,7 @@ describe('fileReplacements', () => {
     const root = tempRoot()
     const plugin = angular({ workspaceRoot: root, fileReplacements }).find(
       (p) => p.name === '@oxc-angular/vite-file-replacements',
-    ) as Plugin & { tsdownConfigResolved: (config: { dts?: unknown }) => void }
+    ) as FileReplacementsPlugin & { tsdownConfigResolved: (config: { dts?: unknown }) => void }
     // As tsdown runs a format's build: its cjs JS build lists no declarations
     // plugin, only tsdown's own plugins.
     plugin.tsdownConfigResolved({ dts })
@@ -223,6 +269,18 @@ describe('fileReplacements', () => {
     const file = replaces ? 'src/replacements/environment.prod.ts' : 'src/environment.ts'
     expect(resolved).toEqual({ id: normalizePath(join(root, file)) })
     expect(warnings).toHaveLength(replaces ? 0 : 1)
+    // The compiler gets the same decision, with real paths in native form.
+    expect(plugin.compilerReplacements()).toEqual(
+      replaces
+        ? {
+            [join(root, 'src/environment.ts')]: join(root, 'src/replacements/environment.prod.ts'),
+            [join(root, 'src/app.component.ts')]: join(
+              root,
+              'src/replacements/app.component.prod.ts',
+            ),
+          }
+        : undefined,
+    )
   })
 
   it.each([
@@ -283,6 +341,17 @@ describe('fileReplacements', () => {
         join(root, 'src/main.ts'),
       )
       expect(ssr?.id).toBe(normalizePath(join(root, 'src/replacements/environment.prod.ts')))
+
+      // The compiler read the replacement, so it is the file watched for the component.
+      const watched: string[] = []
+      const add = server.watcher.add.bind(server.watcher)
+      server.watcher.add = (paths) => {
+        watched.push(...[paths].flat().map((path) => normalizePath(path)))
+        return add(paths)
+      }
+      await server.transformRequest('/src/config.component.ts')
+      expect(watched).toContain(normalizePath(join(root, 'src/replacements/environment.prod.ts')))
+      expect(watched).not.toContain(normalizePath(join(root, 'src/environment.ts')))
 
       // HMR is keyed by the replacement, the file the component lives in.
       const component = await server.transformRequest('/src/replacements/app.component.prod.ts')
