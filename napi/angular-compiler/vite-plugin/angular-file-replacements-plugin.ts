@@ -50,10 +50,11 @@ export function fileReplacementsPlugin(
   // `resolve.symlinks` (default true, i.e. real paths) decides instead.
   let bundlerPreservesSymlinks = false
 
-  // Whether this build emits declarations, known before the first `resolveId`:
-  // tsdown says so for each format (its cjs JS build has no declarations
-  // plugin, its `.d.cts` comes from a separate pass without this plugin), a
-  // plain Rolldown or Vite build lists a declarations plugin.
+  // Whether a build that uses this plugin emits declarations, known before the
+  // first `resolveId`: tsdown says so for each format (its cjs JS build has no
+  // declarations plugin, its `.d.cts` comes from a separate pass without this
+  // plugin), a plain Rolldown or Vite build lists a declarations plugin. Once
+  // set, it stays set for this plugin instance.
   let tsdownDts = false
   let dtsPlugin = false
   // Vite's dev server (and Vitest) emits no declarations, and passes only
@@ -72,13 +73,11 @@ export function fileReplacementsPlugin(
     },
     async options(inputOptions) {
       bundlerPreservesSymlinks = inputOptions.resolve?.symlinks === false
-      const declarations = !viteServe && (await hasDeclarationsPlugin(inputOptions.plugins))
-      // tsdown runs its formats' builds at once, all with this plugin, and
-      // only one lists the declarations plugin (tsdown < 0.21.9 has no
-      // `tsdownConfigResolved`): a later format must not turn it back off.
-      dtsPlugin = (await hasPluginNamed(inputOptions.plugins, 'tsdown:'))
-        ? dtsPlugin || declarations
-        : declarations
+      // Builds that share this plugin can run at once (tsdown's formats, or
+      // parallel Rolldown builds), and only some list the declarations plugin
+      // (tsdown < 0.21.9 has no `tsdownConfigResolved`). So once one does,
+      // keep skipping: at worst a JS-only build also keeps the original files.
+      dtsPlugin = !viteServe && (dtsPlugin || (await hasDeclarationsPlugin(inputOptions.plugins)))
     },
     resolveId: {
       // Ahead of other `enforce: 'pre'` resolvers listed before `angular()`:

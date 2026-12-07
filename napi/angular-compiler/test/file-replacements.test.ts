@@ -225,18 +225,19 @@ describe('fileReplacements', () => {
     expect(warnings).toHaveLength(replaces ? 0 : 1)
   })
 
-  it('keeps skipping when a later tsdown format lists no declarations plugin (tsdown < 0.21.9)', async () => {
+  it.each([
+    ['tsdown < 0.21.9 formats', [{ name: 'tsdown:shebang' }]],
+    ['concurrent Rolldown builds', []],
+  ])('keeps skipping when a later build lists no declarations plugin (%s)', async (_, shared) => {
     const root = tempRoot()
     const plugin = angular({ workspaceRoot: root, fileReplacements }).find(
       (p) => p.name === '@oxc-angular/vite-file-replacements',
     ) as Plugin
     const options = plugin.options as (options: object) => Promise<void>
-    // Old tsdown calls no `tsdownConfigResolved`. Both formats' `options` run
-    // before any `resolveId`: esm lists the declarations plugin, cjs does not.
-    await options({
-      plugins: [{ name: 'tsdown:shebang' }, { name: 'rolldown-plugin-dts:generate' }],
-    })
-    await options({ plugins: [{ name: 'tsdown:shebang' }] })
+    // Both builds' `options` run before any `resolveId`: the first lists the
+    // declarations plugin, the second (JS only) does not.
+    await options({ plugins: [...shared, { name: 'rolldown-plugin-dts:generate' }] })
+    await options({ plugins: shared })
     const hook = plugin.resolveId as {
       handler: (this: unknown, source: string, importer?: string, options?: object) => unknown
     }
