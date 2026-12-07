@@ -1254,6 +1254,17 @@ export interface TransformOptions {
    */
   tsconfigPath?: string
   /**
+   * `fileReplacements`, as in `angular.json`: absolute path of a replaced
+   * file -> absolute path of the file that replaces it.
+   *
+   * When `resolveImportedValues` (or `crossFileElision`) reads another file
+   * and resolves a module to a replaced file, it reads the replacement
+   * instead: its values, its own imports and its `const enum`s. The
+   * replacement, not the original, is then listed in
+   * `TransformResult.dependencies`. One level only.
+   */
+  fileReplacements?: Record<string, string>
+  /**
    * Emit setClassMetadata() calls for TestBed support.
    *
    * When true, generates `ɵɵsetClassMetadata()` calls wrapped in a dev-mode guard

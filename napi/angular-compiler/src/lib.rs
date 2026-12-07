@@ -312,6 +312,17 @@ pub struct TransformOptions {
     /// Used when `cross_file_elision` is enabled to resolve path aliases.
     pub tsconfig_path: Option<String>,
 
+    /// `fileReplacements`, as in `angular.json`: absolute path of a replaced
+    /// file -> absolute path of the file that replaces it.
+    ///
+    /// When `resolveImportedValues` (or `crossFileElision`) reads another file
+    /// and resolves a module to a replaced file, it reads the replacement
+    /// instead: its values, its own imports and its `const enum`s. The
+    /// replacement, not the original, is then listed in
+    /// `TransformResult.dependencies`. One level only.
+    #[napi(ts_type = "Record<string, string>")]
+    pub file_replacements: Option<HashMap<String, String>>,
+
     /// Emit setClassMetadata() calls for TestBed support.
     ///
     /// When true, generates `ɵɵsetClassMetadata()` calls wrapped in a dev-mode guard
@@ -387,6 +398,15 @@ impl From<TransformOptions> for RustTransformOptions {
             base_dir: options.base_dir.map(std::path::PathBuf::from),
             #[cfg(feature = "cross_file_elision")]
             tsconfig_path: options.tsconfig_path.map(std::path::PathBuf::from),
+            #[cfg(feature = "cross_file_elision")]
+            file_replacements: options.file_replacements.map(|replacements| {
+                replacements
+                    .into_iter()
+                    .map(|(from, to)| {
+                        (std::path::PathBuf::from(from), std::path::PathBuf::from(to))
+                    })
+                    .collect()
+            }),
             // Resolved imports for host directives
             resolved_imports: options.resolved_imports,
             // Class metadata for TestBed support

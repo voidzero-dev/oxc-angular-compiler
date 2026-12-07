@@ -223,7 +223,9 @@ interface PluginOptions {
   inlineStylesExtension?: string
   minifyComponentStyles?: boolean | 'auto'
 
-  // File replacements
+  // File replacements, relative to `workspaceRoot`, applied to every module
+  // that resolves to `replace`. Not applied in builds that emit declarations
+  // (tsdown `dts`, rolldown-plugin-dts, vite-plugin-dts)
   fileReplacements?: Array<{
     replace: string
     with: string
@@ -248,6 +250,12 @@ interface PluginOptions {
   // false lowercases those paths, like ngtsc on macOS and Windows
   // (default: checked on the project's file system, like ts.sys)
   caseSensitiveFileNames?: boolean
+
+  // Packages the linker leaves partial (`ɵɵngDeclare*`), in dev and builds,
+  // matched by node_modules path or nearest package.json name: they need the
+  // JIT compiler (@angular/compiler at runtime). For a third-party package in
+  // dev, prefer optimizeDeps.exclude (default: none)
+  linkerExclude?: string[]
 }
 ```
 
