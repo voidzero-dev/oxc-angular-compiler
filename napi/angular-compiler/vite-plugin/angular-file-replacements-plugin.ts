@@ -38,9 +38,16 @@ export function fileReplacementsPlugin(replacements: Record<string, string>): Pl
     return map
   }
 
+  // A plain Rolldown / tsdown build has no Vite environment: its own
+  // `resolve.symlinks` (default true, i.e. real paths) decides instead.
+  let bundlerPreservesSymlinks = false
+
   return {
     name: '@oxc-angular/vite-file-replacements',
     enforce: 'pre',
+    options(inputOptions) {
+      bundlerPreservesSymlinks = inputOptions.resolve?.symlinks === false
+    },
     resolveId: {
       // Ahead of other `enforce: 'pre'` resolvers listed before `angular()`:
       // one that returns an id itself would otherwise end resolution first.
@@ -50,9 +57,8 @@ export function fileReplacementsPlugin(replacements: Record<string, string>): Pl
         if (!resolved || resolved.external) return resolved
         const query = resolved.id.indexOf('?')
         const path = query === -1 ? resolved.id : resolved.id.slice(0, query)
-        // No Vite environment in a plain Rolldown / tsdown build, whose resolver
-        // also returns real paths by default.
-        const preserveSymlinks = this.environment?.config.resolve.preserveSymlinks ?? false
+        const preserveSymlinks =
+          this.environment?.config.resolve.preserveSymlinks ?? bundlerPreservesSymlinks
         const replacement = replacementsFor(preserveSymlinks).get(normalizePath(path))
         if (!replacement) return resolved
         return { ...resolved, id: replacement + (query === -1 ? '' : resolved.id.slice(query)) }

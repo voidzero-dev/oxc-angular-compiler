@@ -209,18 +209,28 @@ describe('fileReplacements', () => {
     }
   })
 
-  it('replaces without a Vite environment, as in a plain Rolldown / tsdown build', async () => {
-    const root = tempRoot()
-    const from = normalizePath(join(root, 'src/environment.ts'))
-    const to = normalizePath(join(root, 'src/replacements/environment.prod.ts'))
-    const hook = fileReplacementsPlugin({ [from]: to }).resolveId as {
-      handler: (this: unknown, source: string, importer?: string, options?: object) => unknown
-    }
-    // Only what Rolldown's plugin context offers: `resolve`, no `environment`.
-    const context = { resolve: async () => ({ id: `${from}?raw` }) }
+  it.each([true, false])(
+    'replaces without a Vite environment, as in a plain Rolldown / tsdown build (resolve.symlinks: %s)',
+    async (symlinks) => {
+      const real = tempRoot()
+      const link = `${real}-link`
+      symlinkSync(real, link, 'junction')
+      roots.push(link)
+      // Rolldown ids are real paths unless `resolve.symlinks: false`.
+      const ids = normalizePath(symlinks ? real : link)
+      const plugin = fileReplacementsPlugin({
+        [join(link, 'src/environment.ts')]: join(link, 'src/replacements/environment.prod.ts'),
+      })
+      ;(plugin.options as (options: object) => void)({ resolve: { symlinks } })
+      const hook = plugin.resolveId as {
+        handler: (this: unknown, source: string, importer?: string, options?: object) => unknown
+      }
+      // Only what Rolldown's plugin context offers: `resolve`, no `environment`.
+      const context = { resolve: async () => ({ id: `${ids}/src/environment.ts?raw` }) }
 
-    await expect(
-      hook.handler.call(context, './environment.ts?raw', undefined, {}),
-    ).resolves.toEqual({ id: `${to}?raw` })
-  })
+      await expect(
+        hook.handler.call(context, './environment.ts?raw', undefined, {}),
+      ).resolves.toEqual({ id: `${ids}/src/replacements/environment.prod.ts?raw` })
+    },
+  )
 })
