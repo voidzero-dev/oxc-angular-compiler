@@ -171,12 +171,13 @@ export interface PluginOptions {
    * - `'partial'` emits partial declarations (`ɵɵngDeclareComponent`,
    *   `ɵɵngDeclareDirective`, …) — what library builds publish. Consumer
    *   apps then run this package's linker (already integrated for
-   *   `node_modules` code) to expand the declarations back into full
-   *   Ivy form at their build time.
+   *   library JavaScript, including workspace libraries) to expand the
+   *   declarations back into full Ivy form at their build time.
    *
    * Setting `'partial'` on an app build is almost certainly wrong: the
-   * runtime needs full definitions and the linker only runs on
-   * `node_modules`. Use it from a separate library build pipeline
+   * runtime needs full definitions and the linker only links JavaScript
+   * files (libraries), never the app's TypeScript. Use it from a separate
+   * library build pipeline
    * (e.g. rolldown/tsdown producing an FESM).
    *
    * @example
@@ -241,6 +242,27 @@ export interface PluginOptions {
    * system the way TypeScript checks it, so `false` on macOS and Windows by default.
    */
   caseSensitiveFileNames?: boolean
+
+  /**
+   * Packages the linker leaves partially compiled (`ɵɵngDeclare*`), in dev and
+   * in builds, in Vite's transform pipeline and in the dependency optimizer.
+   * An entry `pkg` or `pkg/*` matches `pkg` and its subpaths: a file by its
+   * node_modules or Yarn cache path, or by the `name` of its nearest
+   * `package.json`, such as the `dist/package.json` ng-packagr writes for a
+   * workspace library (its secondary entry points match the library's name).
+   *
+   * Files of these packages keep their partial declarations, so the app needs
+   * the JIT compiler (`@angular/compiler` loaded at runtime) to use them.
+   *
+   * For a third-party package, prefer `optimizeDeps.exclude`: in dev, the
+   * linker also skips packages listed there, matched by their node_modules or
+   * Yarn cache path only, and builds still link them. A workspace library
+   * listed in `optimizeDeps.exclude` (to keep it out of prebundling) is
+   * still linked.
+   *
+   * Default: none.
+   */
+  linkerExclude?: string[]
 }
 
 // Match all TypeScript files - we'll filter by @Component/@Directive decorator in the handler
@@ -2078,9 +2100,12 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     dtsPlugin(),
     angularLinkerPlugin({
       angularVersion: angularVersionFor,
-      // The linker only sees node_modules files, so it follows the vendor setting
-      // (Angular CLI only maps third-party code when both scripts and vendor are on).
-      sourcemap: pluginOptions.sourceMap && pluginOptions.vendorSourceMap,
+      // Like the Angular CLI: `scripts` maps workspace code (such as a linked
+      // workspace library), and node_modules code also needs `vendor`.
+      sourcemap: pluginOptions.sourceMap,
+      thirdPartySourcemaps: pluginOptions.vendorSourceMap,
+      partial: pluginOptions.compilationMode === 'partial',
+      exclude: options.linkerExclude,
     }),
     pluginOptions.jit &&
       jitPlugin({
