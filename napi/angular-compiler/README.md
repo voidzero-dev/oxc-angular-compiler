@@ -224,7 +224,8 @@ interface PluginOptions {
   minifyComponentStyles?: boolean | 'auto'
 
   // File replacements, relative to `workspaceRoot`, applied to every module
-  // that resolves to `replace`
+  // that resolves to `replace`. Not applied in builds that emit declarations
+  // (tsdown `dts`, rolldown-plugin-dts, vite-plugin-dts)
   fileReplacements?: Array<{
     replace: string
     with: string

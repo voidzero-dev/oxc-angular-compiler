@@ -14,8 +14,16 @@ import { normalizePath } from 'vite'
  * Done at resolution, not in `transform`: most replaced files
  * (`environment.ts`) have no Angular decorator, so the Angular transform never
  * sees them.
+ *
+ * Not applied in builds that emit declarations (tsdown `dts`,
+ * rolldown-plugin-dts, vite-plugin-dts): their generators resolve imports
+ * themselves, so the `.d.ts` files would still describe the original files.
+ * Both JS and types then come from the original files. The Angular CLI has no
+ * `fileReplacements` for libraries either (only its application builders do).
  */
-export function fileReplacementsPlugin(replacements: Record<string, string>): Plugin {
+export function fileReplacementsPlugin(
+  replacements: Record<string, string>,
+): Plugin & TsdownConfigResolvedHook {
   // Keyed the way Vite writes ids: real paths, unless `resolve.preserveSymlinks`.
   // So a `workspaceRoot` reached through a symlink (macOS `/tmp`) still
   // matches, and the replacement gets the id Vite gives it when it is imported
@@ -42,11 +50,35 @@ export function fileReplacementsPlugin(replacements: Record<string, string>): Pl
   // `resolve.symlinks` (default true, i.e. real paths) decides instead.
   let bundlerPreservesSymlinks = false
 
+  // Whether this build emits declarations, known before the first `resolveId`:
+  // tsdown says so for each format (its cjs JS build has no declarations
+  // plugin, its `.d.cts` comes from a separate pass without this plugin), a
+  // plain Rolldown or Vite build lists a declarations plugin.
+  let tsdownDts = false
+  let dtsPlugin = false
+  // Vite's dev server (and Vitest) emits no declarations, and passes only
+  // `build.rolldownOptions` to `options`.
+  let viteServe = false
+  let warned = false
+
   return {
     name: '@oxc-angular/vite-file-replacements',
     enforce: 'pre',
-    options(inputOptions) {
+    configResolved(config) {
+      viteServe = config.command === 'serve'
+    },
+    tsdownConfigResolved(config) {
+      if (config.dts) tsdownDts = true
+    },
+    async options(inputOptions) {
       bundlerPreservesSymlinks = inputOptions.resolve?.symlinks === false
+      const declarations = !viteServe && (await hasDeclarationsPlugin(inputOptions.plugins))
+      // tsdown runs its formats' builds at once, all with this plugin, and
+      // only one lists the declarations plugin (tsdown < 0.21.9 has no
+      // `tsdownConfigResolved`): a later format must not turn it back off.
+      dtsPlugin = (await hasPluginNamed(inputOptions.plugins, 'tsdown:'))
+        ? dtsPlugin || declarations
+        : declarations
     },
     resolveId: {
       // Ahead of other `enforce: 'pre'` resolvers listed before `angular()`:
@@ -61,10 +93,50 @@ export function fileReplacementsPlugin(replacements: Record<string, string>): Pl
           this.environment?.config.resolve.preserveSymlinks ?? bundlerPreservesSymlinks
         const replacement = replacementsFor(preserveSymlinks).get(normalizePath(path))
         if (!replacement) return resolved
+        if (tsdownDts || dtsPlugin) {
+          if (!warned) {
+            warned = true
+            this.warn(
+              'fileReplacements is not applied in builds that emit declarations: type ' +
+                'declarations cannot follow the replacements (the Angular CLI has no ' +
+                'fileReplacements for libraries either).',
+            )
+          }
+          return resolved
+        }
         return { ...resolved, id: replacement + (query === -1 ? '' : resolved.id.slice(query)) }
       },
     },
   }
+}
+
+/** The tsdown hook this plugin uses (Vite and Rolldown ignore it). */
+interface TsdownConfigResolvedHook {
+  tsdownConfigResolved?: (config: { dts?: unknown }) => void
+}
+
+/**
+ * Whether a Rolldown `plugins` option holds a plugin that emits declarations:
+ * rolldown-plugin-dts (also tsdown's), vite-plugin-dts 4 (`vite:dts`) or 5
+ * (`unplugin-dts`).
+ */
+async function hasDeclarationsPlugin(plugins: unknown): Promise<boolean> {
+  return (
+    (await hasPluginNamed(plugins, 'rolldown-plugin-dts:')) ||
+    (await hasPluginNamed(plugins, 'vite:dts', true)) ||
+    (await hasPluginNamed(plugins, 'unplugin-dts', true))
+  )
+}
+
+/** Whether a Rolldown `plugins` option holds a plugin whose name starts with (or is) `name`. */
+async function hasPluginNamed(plugins: unknown, name: string, exact = false): Promise<boolean> {
+  const plugin = await plugins
+  if (Array.isArray(plugin)) {
+    for (const item of plugin) if (await hasPluginNamed(item, name, exact)) return true
+    return false
+  }
+  const own = (plugin as { name?: unknown } | null | undefined)?.name
+  return typeof own === 'string' && (exact ? own === name : own.startsWith(name))
 }
 
 /** The real path of `path`, or of its directory when the file does not exist (yet). */

@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { build, createServer, normalizePath, type Plugin, type Rolldown } from 'vite'
+import { build, createLogger, createServer, normalizePath, type Plugin, type Rolldown } from 'vite'
 import { afterAll, describe, expect, it } from 'vitest'
 
 import { fileReplacementsPlugin } from '../vite-plugin/angular-file-replacements-plugin.js'
@@ -64,11 +64,17 @@ async function buildApp(
   options: PluginOptions,
   plugins: Plugin[] = [],
   preserveSymlinks = false,
+  warnings: string[] = [],
 ): Promise<string> {
   const output = (await build({
     root,
     configFile: false,
-    logLevel: 'silent',
+    logLevel: 'warn',
+    customLogger: {
+      ...createLogger('silent'),
+      warn: (message) => void warnings.push(message),
+      warnOnce: (message) => void warnings.push(message),
+    },
     resolve: { preserveSymlinks },
     plugins: [...plugins, angular({ workspaceRoot: root, liveReload: false, ...options })],
     build: {
@@ -167,6 +173,83 @@ describe('fileReplacements', () => {
     },
   )
 
+  it.each(['rolldown-plugin-dts:generate', 'vite:dts', 'unplugin-dts'])(
+    'keeps the original files in a build that emits declarations (%s), with one warning',
+    async (name) => {
+      const warnings: string[] = []
+      const code = await buildApp(
+        tempRoot(),
+        { fileReplacements },
+        [{ name, apply: 'build' }],
+        false,
+        warnings,
+      )
+
+      // The `.d.ts` files describe the original files, so the JS does too.
+      expect(code).toContain('DEV_ENVIRONMENT')
+      expect(code).toContain('DEV_TEMPLATE')
+      expect(code).not.toContain('PROD_ENVIRONMENT')
+      expect(code).not.toContain('PROD_TEMPLATE')
+      // Two replaced files, one warning.
+      expect(warnings.filter((w) => w.includes('fileReplacements is not applied'))).toHaveLength(1)
+    },
+  )
+
+  it.each([
+    [{}, false],
+    [false, true],
+  ])('follows tsdown’s resolved dts option (dts: %j replaces: %s)', async (dts, replaces) => {
+    const root = tempRoot()
+    const plugin = angular({ workspaceRoot: root, fileReplacements }).find(
+      (p) => p.name === '@oxc-angular/vite-file-replacements',
+    ) as Plugin & { tsdownConfigResolved: (config: { dts?: unknown }) => void }
+    // As tsdown runs a format's build: its cjs JS build lists no declarations
+    // plugin, only tsdown's own plugins.
+    plugin.tsdownConfigResolved({ dts })
+    await (plugin.options as (options: object) => Promise<void>)({
+      plugins: [[{ name: 'tsdown:shebang' }]],
+    })
+    const hook = plugin.resolveId as {
+      handler: (this: unknown, source: string, importer?: string, options?: object) => unknown
+    }
+    const warnings: string[] = []
+    const context = {
+      resolve: async () => ({ id: normalizePath(join(root, 'src/environment.ts')) }),
+      warn: (message: string) => void warnings.push(message),
+    }
+
+    const resolved = await hook.handler.call(context, './environment', undefined, {})
+
+    const file = replaces ? 'src/replacements/environment.prod.ts' : 'src/environment.ts'
+    expect(resolved).toEqual({ id: normalizePath(join(root, file)) })
+    expect(warnings).toHaveLength(replaces ? 0 : 1)
+  })
+
+  it('keeps skipping when a later tsdown format lists no declarations plugin (tsdown < 0.21.9)', async () => {
+    const root = tempRoot()
+    const plugin = angular({ workspaceRoot: root, fileReplacements }).find(
+      (p) => p.name === '@oxc-angular/vite-file-replacements',
+    ) as Plugin
+    const options = plugin.options as (options: object) => Promise<void>
+    // Old tsdown calls no `tsdownConfigResolved`. Both formats' `options` run
+    // before any `resolveId`: esm lists the declarations plugin, cjs does not.
+    await options({
+      plugins: [{ name: 'tsdown:shebang' }, { name: 'rolldown-plugin-dts:generate' }],
+    })
+    await options({ plugins: [{ name: 'tsdown:shebang' }] })
+    const hook = plugin.resolveId as {
+      handler: (this: unknown, source: string, importer?: string, options?: object) => unknown
+    }
+    const context = {
+      resolve: async () => ({ id: normalizePath(join(root, 'src/environment.ts')) }),
+      warn: () => {},
+    }
+
+    await expect(hook.handler.call(context, './environment', undefined, {})).resolves.toEqual({
+      id: normalizePath(join(root, 'src/environment.ts')),
+    })
+  })
+
   it('serves the replacement in dev, for the client and SSR', async () => {
     const root = tempRoot()
     const server = await createServer({
@@ -175,6 +258,8 @@ describe('fileReplacements', () => {
       logLevel: 'silent',
       server: { middlewareMode: true, ws: false },
       optimizeDeps: { noDiscovery: true },
+      // The dev server emits no declarations, whatever the build would do.
+      build: { rolldownOptions: { plugins: [{ name: 'rolldown-plugin-dts:generate' }] } },
       plugins: [
         {
           // Nothing to resolve `@angular/core` from in the temp root.
