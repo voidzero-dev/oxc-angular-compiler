@@ -80,9 +80,9 @@ export interface PluginOptions {
    * Whether the app runs without zone.js.
    *
    * Unless it is zoneless, `async`/`await`, async generators and `for await` in
-   * application code are downleveled to generators, as the Angular CLI does, so
-   * zone.js can track them (`fakeAsync`/`tick()`, change detection after an
-   * `await`). Server (SSR) transforms keep them native.
+   * application code and its dependencies are downleveled to generators, as the
+   * Angular CLI does, so zone.js can track them (`fakeAsync`/`tick()`, change
+   * detection after an `await`). Server (SSR) transforms keep them native.
    *
    * Default: zoneless unless `zone.js` is installed in a `node_modules` above the
    * Vite root.
