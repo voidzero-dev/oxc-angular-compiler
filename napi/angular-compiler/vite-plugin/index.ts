@@ -36,7 +36,7 @@ import {
 import { asyncDownlevelPlugin } from './angular-async-downlevel-plugin.js'
 import { buildOptimizerPlugin } from './angular-build-optimizer-plugin.js'
 import { fileReplacementsPlugin } from './angular-file-replacements-plugin.js'
-import { jitPlugin } from './angular-jit-plugin.js'
+import { jitCompilerPlugin, jitPlugin } from './angular-jit-plugin.js'
 import { angularLinkerPlugin } from './angular-linker-plugin.js'
 import { ssrManifestPlugin } from './angular-ssr-manifest-plugin.js'
 import { installedAngularVersion } from './utils/angular-version.js'
@@ -53,6 +53,7 @@ import {
   matchDtsSources,
   type DtsClassDeclaration,
 } from './utils/dts.js'
+import { identitySourceMap, prependJitCompilerImport } from './utils/jit-compiler-import.js'
 
 /**
  * Plugin options for the Angular Vite plugin.
@@ -68,9 +69,17 @@ export interface PluginOptions {
   inlineStylesExtension?: string
 
   /**
-   * Enable JIT compilation mode. Every compiled file then imports
-   * `@angular/compiler`, which compiles the components at run time (the Angular
-   * CLI adds it to the polyfills for `aot: false`).
+   * Enable JIT compilation mode: components are compiled at run time by
+   * `@angular/compiler`, which the app must then have installed.
+   *
+   * Like the Angular CLI with `aot: false` (it puts the compiler first in the
+   * browser and server polyfills), the compiler runs before any app code: each
+   * app module the plugin transforms (`.ts`/`.tsx` outside `node_modules`,
+   * decorated or not) starts with an import of a module that imports the
+   * compiler, resolved from Vite's `root`. Libraries that are not linked
+   * (`linkerExclude`, `optimizeDeps.exclude` in dev) then find it when their
+   * `ɵɵngDeclare*` calls run. Not in `compilationMode: 'partial'`, whose
+   * output must not depend on the compiler.
    */
   jit?: boolean
 
@@ -448,6 +457,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     rootDirs: options.rootDirs?.map((dir) => resolve(workspaceRoot, dir)),
     tsconfig: options.tsconfig,
   }
+
+  // JIT apps load the runtime compiler first (see `jit`). Library builds
+  // (partial output, tsdown's declaration pass) keep their output as it is.
+  const loadsJitCompiler =
+    pluginOptions.jit && pluginOptions.compilationMode !== 'partial' && !tsdownCjsDtsPass
 
   // Not in tsdown's cjs declaration pass: that instance's plugin list keeps
   // only the Angular plugins, so this one's hooks would never run, and the
@@ -925,7 +939,12 @@ export function angular(options: PluginOptions = {}): Plugin[] {
 
         return {
           optimizeDeps: {
-            include: ['rxjs/operators', 'rxjs'],
+            // In JIT, every app module imports the compiler (through
+            // `jitCompilerPlugin`), which the dependency scan cannot see.
+            // Found only on the first request, it would be prebundled in a
+            // second optimizer run (with a page reload when
+            // `optimizeDeps.holdUntilCrawlEnd` is false).
+            include: ['rxjs/operators', 'rxjs', ...(loadsJitCompiler ? ['@angular/compiler'] : [])],
             exclude: ['@angular/platform-server'],
           },
           ...(options.tsconfig && {
@@ -1269,7 +1288,13 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             !pluginOptions.jit &&
             (code.includes('@angular/core') || code.includes('@angular/common')) &&
             SIGNAL_API_NAME_REGEX.test(code)
+          // JIT: every app module imports the runtime compiler first (see
+          // `jit`), compiled or not: `main.ts` or `app.config.ts` may import a
+          // partial library before any component.
+          const importsJitCompiler = loadsJitCompiler && !id.startsWith('\0') && !isDtsFile(id)
           if (!hasAngularDecorator && !mayNameSignals) {
+            if (importsJitCompiler)
+              return prependJitCompilerImport(code, identitySourceMap(code, id))
             return
           }
 
@@ -1550,11 +1575,9 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           // generator after us reads it, not the compiled code.
           if (tsdownCjsDtsPass) return
 
+          if (importsJitCompiler) return prependJitCompilerImport(result.code, result.map)
           return {
-            // JIT: the runtime compiler must be loaded before a component is
-            // first used. Appended, so the source map stays as it is; an
-            // import runs before the module body wherever it stands.
-            code: pluginOptions.jit ? `${result.code}\nimport '@angular/compiler';\n` : result.code,
+            code: result.code,
             map: result.map ?? null,
           }
         },
@@ -2118,6 +2141,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       jitPlugin({
         inlineStylesExtension: pluginOptions.inlineStylesExtension,
       }),
+    loadsJitCompiler && jitCompilerPlugin(),
     buildOptimizerPlugin({
       jit: pluginOptions.jit,
       sourcemap: pluginOptions.sourceMap,

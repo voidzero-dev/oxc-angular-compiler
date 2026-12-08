@@ -7,8 +7,7 @@
  *   file back through the full resolution; a template syntax error does not.
  * - A file without an Angular decorator is compiled only when it calls a
  *   signal API, which ngtsc gives a `debugName`.
- * - JIT `transform` never reads external resources: its output imports them,
- *   and `@angular/compiler`.
+ * - JIT `transform` never reads external resources: its output imports them.
  * - The `@ng/component` endpoint compiles with the decorator's
  *   `preserveWhitespaces`, like the full transform.
  * - The first update of a component compiles once: `transform` hands the
@@ -594,24 +593,6 @@ describe('JIT transform', () => {
     } finally {
       warn.mockRestore()
     }
-  })
-
-  it('loads the runtime compiler, as the Angular CLI does for aot: false', async () => {
-    const source = `
-      import { Component } from '@angular/core';
-      @Component({ selector: 'app-compiler', template: '<p>a</p>' })
-      export class CompilerComponent {}
-    `
-    const file = join(appDir, 'compiler.component.ts')
-
-    const jit = getAngularPlugin({ jit: true, liveReload: true })
-    await setupPlugin(jit)
-    const { code } = await transform(jit, source, file)
-    expect(code).toMatch(/^import '@angular\/compiler';$/m)
-
-    const aot = getAngularPlugin({ liveReload: true })
-    await setupPlugin(aot)
-    expect((await transform(aot, source, file)).code).not.toContain('@angular/compiler')
   })
 })
 
