@@ -60,9 +60,10 @@ import { identitySourceMap, prependJitCompilerImport } from './utils/jit-compile
  */
 export interface PluginOptions {
   /**
-   * Path to the app's tsconfig. Vite strips TypeScript with its compiler options
-   * (Vite's `tsconfig`, unless the config sets one), so `useDefineForClassFields:
-   * false` there lowers class fields as `tsc` does.
+   * Path to the app's tsconfig, relative to the working directory. Vite strips
+   * TypeScript with its compiler options (Vite's `tsconfig`, unless the config
+   * sets one), so `useDefineForClassFields: false` there lowers class fields as
+   * `tsc` does.
    */
   tsconfig?: string
 
@@ -965,7 +966,9 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             // reads; without it, each file gets the nearest `tsconfig.json`,
             // and an app tsconfig such as `tsconfig.app.json` (or the base
             // config it extends) never sets `useDefineForClassFields` (#73).
-            ...(config.tsconfig === undefined && { tsconfig: options.tsconfig }),
+            // Absolute: Vite resolves a relative path from its `root`, while
+            // Rolldown and the compiler read it from the working directory.
+            ...(config.tsconfig === undefined && { tsconfig: resolve(options.tsconfig) }),
             build: {
               rolldownOptions: {
                 tsconfig: options.tsconfig,
