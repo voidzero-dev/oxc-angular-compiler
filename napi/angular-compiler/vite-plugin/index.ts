@@ -937,6 +937,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             }
           : undefined
 
+        // An include wins over an exclude: keep the user's exclude.
+        const excludesCompiler = [
+          config.optimizeDeps?.exclude,
+          config.environments?.client?.optimizeDeps?.exclude,
+        ].some((exclude) => exclude?.includes('@angular/compiler'))
         return {
           optimizeDeps: {
             // In JIT, every app module imports the compiler (through
@@ -944,7 +949,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             // Found only on the first request, it would be prebundled in a
             // second optimizer run (with a page reload when
             // `optimizeDeps.holdUntilCrawlEnd` is false).
-            include: ['rxjs/operators', 'rxjs', ...(loadsJitCompiler ? ['@angular/compiler'] : [])],
+            include: [
+              'rxjs/operators',
+              'rxjs',
+              ...(loadsJitCompiler && !excludesCompiler ? ['@angular/compiler'] : []),
+            ],
             exclude: ['@angular/platform-server'],
           },
           ...(options.tsconfig && {
@@ -2141,7 +2150,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       jitPlugin({
         inlineStylesExtension: pluginOptions.inlineStylesExtension,
       }),
-    loadsJitCompiler && jitCompilerPlugin(),
+    loadsJitCompiler && jitCompilerPlugin(workspaceRoot),
     buildOptimizerPlugin({
       jit: pluginOptions.jit,
       sourcemap: pluginOptions.sourceMap,

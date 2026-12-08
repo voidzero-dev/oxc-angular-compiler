@@ -4,17 +4,20 @@
  *
  * - Every app module the transform sees starts with an import of
  *   `virtual:@oxc-angular/jit-compiler`, compiled or not, with its source map
- *   shifted by one line; a shebang stays first, and leading pragma comments
- *   and a directive prologue stay before it. `node_modules`, AOT and partial
- *   (library) output are left as they are.
+ *   shifted to match; a shebang stays first, and leading pragma comments and
+ *   a directive prologue stay before it, also when code follows them on the
+ *   same line. `node_modules`, AOT and partial (library) output are left as
+ *   they are.
  * - A build evaluates a partial library (`linkerExclude`) that a component
  *   imports: its `ɵɵngDeclare*` calls find the compiler, also when modules
- *   are treated as side-effect free.
+ *   are treated as side-effect free, with the compiler bundled or external,
+ *   and in a plain Rolldown build (no Vite).
  * - The compiler is resolved from Vite's root: a shared component in a sibling
  *   package without `@angular/compiler` builds. Without one, the build names
  *   the option and the package.
  * - In dev, the compiler is prebundled from the start, and the virtual module
- *   imports that prebundled copy.
+ *   imports that prebundled copy, unless the config excludes it from
+ *   prebundling.
  */
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -149,6 +152,18 @@ function positionOf(code: string, needle: string): [number, number] {
   return [line, lines[line].indexOf(needle)]
 }
 
+/** Each needle (once in each code) maps back to its place in `source`. */
+function expectMapped(
+  result: { code: string; map: string | null },
+  source: string,
+  needles: string[],
+) {
+  for (const needle of needles) {
+    const [line, column] = positionOf(result.code, needle)
+    expect(originalPosition(result.map!, line, column), needle).toEqual(positionOf(source, needle))
+  }
+}
+
 describe('JIT transform', () => {
   const root = tempRoot('transform')
   const component = `import { Component } from '@angular/core';
@@ -213,11 +228,58 @@ export const appConfig: ApplicationConfig = { providers: [] };
     const jsx = await transformWithOxc(result!.code, 'view.tsx', { jsx: { runtime: 'automatic' } })
     expect(jsx.code).toContain('preact/jsx-runtime')
 
-    // Code after the end of a comment: the import goes before the comment.
+    // Code after the end of a comment on its line: the import goes between them.
     const inline = '/* a\n */ export const b = 1;\n'
-    expect((await transform(plugin, inline, join(root, 'src/inline.ts')))!.code).toBe(
-      `${VIRTUAL_IMPORT}\n${inline}`,
+    const inlineResult = (await transform(plugin, inline, join(root, 'src/inline.ts')))!
+    expect(inlineResult.code).toBe(`/* a\n */ ${VIRTUAL_IMPORT}\nexport const b = 1;\n`)
+    expectMapped(inlineResult, inline, ['export', 'b =', '1;'])
+  })
+
+  it('keeps a pragma before it when code follows the pragma on its line', async () => {
+    const plugin = await setup({ jit: true, liveReload: false }, root)
+    const source = '/* @jsxImportSource preact */ export const view = <div />;\n'
+    const result = (await transform(plugin, source, join(root, 'src/same-line.tsx')))!
+
+    expect(result.code).toBe(
+      `/* @jsxImportSource preact */ ${VIRTUAL_IMPORT}\nexport const view = <div />;\n`,
     )
+    expectMapped(result, source, ['@jsxImportSource', 'export', 'view', '<div', '/>;'])
+    const jsx = await transformWithOxc(result.code, 'view.tsx', { jsx: { runtime: 'automatic' } })
+    expect(jsx.code).toContain('preact/jsx-runtime')
+  })
+
+  it('puts it before code that shares a line with comments, mapped exactly', async () => {
+    const plugin = await setup({ jit: true, liveReload: false }, root)
+
+    // Undecorated (identity map): a comment, code, then another comment on one line.
+    const entry = "/* header */ import 'ui'; /* note */\nexport const a = 1;\n"
+    const result = (await transform(plugin, entry, join(root, 'src/entry.ts')))!
+    expect(result.code).toBe(
+      `/* header */ ${VIRTUAL_IMPORT}\nimport 'ui'; /* note */\nexport const a = 1;\n`,
+    )
+    expectMapped(result, entry, ['header', "'ui'", 'note', 'export', 'a ='])
+
+    // A block that opens on the comment's line: the import stays out of it.
+    const block = '/* header */ export function start() { /* comment */\n  return 1;\n}\n'
+    const blockResult = (await transform(plugin, block, join(root, 'src/start.ts')))!
+    expect(blockResult.code).toBe(
+      `/* header */ ${VIRTUAL_IMPORT}\nexport function start() { /* comment */\n  return 1;\n}\n`,
+    )
+    expectMapped(blockResult, block, ['start', 'comment', 'return'])
+
+    // Several comments, then a directive and code on one line.
+    const directive = "/* a */ /* b */ 'use strict'; run();\n"
+    const directiveResult = (await transform(plugin, directive, join(root, 'src/run.ts')))!
+    expect(directiveResult.code).toBe(`/* a */ /* b */ 'use strict'; ${VIRTUAL_IMPORT}\nrun();\n`)
+    expectMapped(directiveResult, directive, ['b */', 'use strict', 'run'])
+
+    // Compiled: the compiler output keeps the comment on the import's line.
+    const licensed = `/* @license x */ ${component}`
+    const compiled = (await transform(plugin, licensed, join(root, 'src/licensed.component.ts')))!
+    const lines = compiled.code.split('\n')
+    expect(lines[0]).toBe(`/* @license x */ ${VIRTUAL_IMPORT}`)
+    expect(lines[1]).toMatch(/^import \{ Component \} from "@angular\/core";/)
+    expectMapped(compiled, licensed, ['import { Component', 'Component }', 'title'])
   })
 
   it('leaves node_modules, declaration files, AOT and partial output without it', async () => {
@@ -252,6 +314,20 @@ export const appConfig: ApplicationConfig = { providers: [] };
     expect(await include({ jit: true, compilationMode: 'partial' })).not.toContain(
       '@angular/compiler',
     )
+  })
+
+  it('leaves the compiler out of prebundling when the config excludes it', async () => {
+    const include = async (config: object) =>
+      (await (mainPlugin({ jit: true }).config as Function)(config, { command: 'serve' }))
+        .optimizeDeps.include
+    expect(await include({ optimizeDeps: { exclude: ['@angular/compiler'] } })).not.toContain(
+      '@angular/compiler',
+    )
+    expect(
+      await include({
+        environments: { client: { optimizeDeps: { exclude: ['@angular/compiler'] } } },
+      }),
+    ).not.toContain('@angular/compiler')
   })
 })
 
@@ -342,6 +418,35 @@ describe('JIT build', () => {
     expect(code.lastIndexOf('publishFacade(')).toBeLessThan(code.indexOf('static ɵpipe ='))
   }, 60_000)
 
+  it('loads the compiler first when the entry imports the library after a comment', async () => {
+    const root = partialLibraryApp()
+    write(
+      join(root, 'src/main.ts'),
+      "/* header */ import { UiPipe } from 'ui'; /* note */\n\nexport const app = UiPipe;\n",
+    )
+    const code = await buildApp(root, { linkerExclude: ['ui'] })
+
+    expect(code).toContain('ɵɵngDeclarePipe({')
+    // An earlier bundle in this process may have published the facade already.
+    expect(code.lastIndexOf('publishFacade(')).toBeGreaterThan(-1)
+    expect(code.lastIndexOf('publishFacade(')).toBeLessThan(code.indexOf('static ɵpipe ='))
+    const exports = await evaluate(root, code)
+    expect(typeof exports.app).toBe('function')
+  }, 60_000)
+
+  it('keeps a pragma that shares its line with code', async () => {
+    const root = partialLibraryApp()
+    write(join(root, 'src/main.ts'), "export { view } from './view';\n")
+    write(
+      join(root, 'src/view.tsx'),
+      '/* @jsxImportSource preact */ export const view = <div />;\n',
+    )
+    const code = await buildApp(root, {}, { external: [/^preact/, /^react/, '@angular/compiler'] })
+
+    expect(code).toMatch(/^import .* from "preact\/jsx-(?:dev-)?runtime";$/m)
+    expect(code).not.toMatch(/"react\/jsx-/)
+  }, 60_000)
+
   it('keeps the compiler when the build treats modules as side-effect free', async () => {
     const root = partialLibraryApp()
     const code = await buildApp(
@@ -352,6 +457,40 @@ describe('JIT build', () => {
 
     expect(code).toContain('publishFacade(')
     const exports = await evaluate(root, code)
+    expect(typeof exports.app).toBe('function')
+
+    // An external compiler: its import stays, before the library's.
+    const external = await buildApp(
+      root,
+      { linkerExclude: ['ui'] },
+      { treeshake: { moduleSideEffects: false }, external: ['@angular/compiler'] },
+    )
+    expect(external).not.toContain('publishFacade(')
+    expect(external).toMatch(/^import "@angular\/compiler";$/m)
+    expect(await evaluate(root, external)).toHaveProperty('app')
+  }, 60_000)
+
+  it('builds with plain Rolldown, outside Vite', async () => {
+    const root = partialLibraryApp()
+    const vite = packageDir('vite')
+    const { rolldown } = (await import(
+      pathToFileURL(createRequire(join(vite, 'package.json')).resolve('rolldown')).href
+    )) as typeof import('vite').Rolldown & { rolldown: Function }
+    const bundle = await rolldown({
+      input: join(root, 'src/main.ts'),
+      cwd: root,
+      plugins: angular({
+        jit: true,
+        liveReload: false,
+        linkerExclude: ['ui'],
+        workspaceRoot: root,
+      }),
+    })
+    const { output } = await bundle.generate({ format: 'es' })
+    await bundle.close()
+
+    expect(output[0].code).toContain('publishFacade(')
+    const exports = await evaluate(root, output[0].code)
     expect(typeof exports.app).toBe('function')
   }, 60_000)
 
@@ -420,6 +559,30 @@ describe('JIT dev server', () => {
       )
       const virtual = await environment.transformRequest('\0virtual:@oxc-angular/jit-compiler')
       expect(virtual!.code).toMatch(/^import "[^"]*\/\.vite\/deps\/@angular_compiler\.js\?v=\w+";/)
+    } finally {
+      await server.close()
+    }
+  }, 60_000)
+
+  it('imports the compiler itself when the config excludes it from prebundling', async () => {
+    const root = partialLibraryApp()
+    const server = await createServer({
+      root,
+      configFile: false,
+      logLevel: 'silent',
+      cacheDir: join(root, '.vite'),
+      server: { middlewareMode: true, ws: false },
+      optimizeDeps: { exclude: ['@angular/compiler'] },
+      plugins: [angular({ jit: true, liveReload: false })],
+    })
+    try {
+      const environment = server.environments.client
+      const virtual = await environment.transformRequest('\0virtual:@oxc-angular/jit-compiler')
+      expect(virtual!.code).not.toContain('.vite/deps')
+      expect(virtual!.code).toMatch(/^import "[^"]*\/@angular\/compiler\/[^"]*\.mjs[^"]*";/)
+      await environment.depsOptimizer!.scanProcessing
+      const { discovered, optimized } = environment.depsOptimizer!.metadata
+      expect(Object.keys({ ...discovered, ...optimized })).not.toContain('@angular/compiler')
     } finally {
       await server.close()
     }

@@ -55,14 +55,24 @@ export function jitPlugin({ inlineStylesExtension }: { inlineStylesExtension: st
 }
 
 /**
- * Serves `JIT_COMPILER_MODULE`, which each app module imports first in JIT
- * mode (see `prependJitCompilerImport`): `import '@angular/compiler'`, resolved
- * from Vite's `root` (the app), not from the module that imports it. A shared
- * component in another workspace package need not depend on the compiler, as
- * when the app imported it itself.
+ * What `JIT_COMPILER_MODULE` imports: `@angular/compiler`, under a name that
+ * no `external` option matches. An external is decided on the name before
+ * any `resolveId` hook runs, and then has no side effects when the build
+ * treats modules as side-effect free; under this name, the hook resolves it
+ * (external or not) and keeps its side effects.
  */
-export function jitCompilerPlugin(): Plugin {
-  let root: string
+const COMPILER_IMPORT = 'virtual:@oxc-angular/jit-compiler/compiler'
+
+/**
+ * Serves `JIT_COMPILER_MODULE`, which each app module imports first in JIT
+ * mode (see `prependJitCompilerImport`): an import of `@angular/compiler`,
+ * resolved from Vite's `root` (the app), not from the module that imports it.
+ * A shared component in another workspace package need not depend on the
+ * compiler, as when the app imported it itself. Outside Vite (plain
+ * Rolldown, tsdown), which has no `root`, from `workspaceRoot`.
+ */
+export function jitCompilerPlugin(workspaceRoot: string): Plugin {
+  let root = workspaceRoot
 
   return {
     name: '@oxc-angular/vite-jit-compiler',
@@ -70,21 +80,21 @@ export function jitCompilerPlugin(): Plugin {
       root = config.root
     },
     resolveId: {
-      // Before `vite:resolve`, which would resolve the compiler for the
-      // virtual module itself.
+      // Before the other resolvers, which do not know these names.
       order: 'pre',
       filter: {
-        id: /^(?:virtual:@oxc-angular\/jit-compiler|@angular\/compiler)$/,
+        id: /^virtual:@oxc-angular\/jit-compiler(?:\/compiler)?$/,
       },
-      async handler(id, importer) {
-        // Imported only for its side effect: kept even when the build
-        // treats modules as side-effect free (`treeshake.moduleSideEffects`).
+      async handler(id) {
+        // Both are imported only for their side effects: kept even when the
+        // build treats modules as side-effect free (`treeshake.moduleSideEffects`).
         if (id === JIT_COMPILER_MODULE) {
           return { id: RESOLVED_JIT_COMPILER_MODULE, moduleSideEffects: true }
         }
-        if (importer !== RESOLVED_JIT_COMPILER_MODULE) return
         // An importer in the root: resolvers look from its directory.
-        const resolved = await this.resolve(id, join(root, 'index.html'), { skipSelf: true })
+        const resolved = await this.resolve('@angular/compiler', join(root, 'index.html'), {
+          skipSelf: true,
+        })
         if (!resolved) {
           this.error(
             `The \`jit\` option needs \`@angular/compiler\`, which compiles the ` +
@@ -92,7 +102,7 @@ export function jitCompilerPlugin(): Plugin {
               `Install @angular/compiler in the app.`,
           )
         }
-        return resolved
+        return { ...resolved, moduleSideEffects: true }
       },
     },
     load: {
@@ -100,7 +110,7 @@ export function jitCompilerPlugin(): Plugin {
         id: /^\0virtual:@oxc-angular\/jit-compiler$/,
       },
       handler() {
-        return "import '@angular/compiler';\n"
+        return `import '${COMPILER_IMPORT}';\n`
       },
     },
   }
