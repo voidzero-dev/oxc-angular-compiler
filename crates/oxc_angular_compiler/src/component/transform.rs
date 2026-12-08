@@ -197,6 +197,19 @@ pub struct TransformOptions {
     #[cfg(feature = "cross_file_elision")]
     pub tsconfig_path: Option<std::path::PathBuf>,
 
+    /// `fileReplacements`, as in `angular.json`: absolute path of a replaced
+    /// file -> absolute path of the file that replaces it.
+    ///
+    /// When the cross-file analysis (`resolve_imported_values`,
+    /// `cross_file_elision`) resolves a module to a replaced file, it reads
+    /// the replacement instead, like the Angular CLI's compiler host: its
+    /// values, its own imports (resolved from its directory) and its
+    /// `const enum`s. The replacement, not the original, is then reported in
+    /// `TransformResult::dependencies`. One level only: a replacement is not
+    /// replaced again.
+    #[cfg(feature = "cross_file_elision")]
+    pub file_replacements: Option<HashMap<std::path::PathBuf, std::path::PathBuf>>,
+
     /// Resolved import paths for host directives and other imports.
     ///
     /// Maps local identifier name (e.g., "AriaDisableDirective") to the resolved
@@ -340,6 +353,8 @@ impl Default for TransformOptions {
             base_dir: None,
             #[cfg(feature = "cross_file_elision")]
             tsconfig_path: None,
+            #[cfg(feature = "cross_file_elision")]
+            file_replacements: None,
             // Resolved imports for host directives
             resolved_imports: None,
             // Class metadata for TestBed support — matches ngc, which always emits
@@ -6060,17 +6075,23 @@ fn imported_const_enums<'a>(
 
 /// The analyzer behind both cross-file features (`cross_file_elision`'s
 /// type-only scan and `resolve_imported_values`), resolving modules from
-/// `path`'s directory (or `base_dir`) with `tsconfig_path`'s aliases.
+/// `path`'s directory (or `base_dir`) with `tsconfig_path`'s aliases, and
+/// reading `file_replacements`' replacements in place of the files they
+/// replace.
 #[cfg(feature = "cross_file_elision")]
 fn new_cross_file_analyzer(path: &str, options: &TransformOptions) -> Option<CrossFileAnalyzer> {
     let file_path = std::path::Path::new(path);
     let base_dir = options.base_dir.as_deref().or_else(|| file_path.parent());
     base_dir.map(|base| {
-        CrossFileAnalyzer::new(
+        let analyzer = CrossFileAnalyzer::new(
             base,
             options.tsconfig_path.as_deref(),
             options.resolve_imported_values,
-        )
+        );
+        match &options.file_replacements {
+            Some(replacements) => analyzer.with_file_replacements(replacements),
+            None => analyzer,
+        }
     })
 }
 

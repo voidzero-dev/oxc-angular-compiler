@@ -87,6 +87,25 @@ afterAll(() => {
   rmSync(root, { recursive: true, force: true })
 })
 
+describe('build optimizer: source maps', () => {
+  const code = 'class A {}\nA.ɵfac = function A_Factory() { return new A(); };\nexport { A };\n'
+  const run = async (id: string) => {
+    const plugin = buildOptimizerPlugin({
+      jit: false,
+      sourcemap: true,
+      thirdPartySourcemaps: false,
+    })
+    ;(plugin as any).config({ mode: 'production' })
+    return (await (plugin as any).transform.handler.call({}, code, id)).map
+  }
+
+  it('maps a workspace library FESM, not a node_modules one without thirdPartySourcemaps', async () => {
+    const local = '/repo/libs/ui/dist/fesm2022/ui.mjs'
+    expect(JSON.parse(await run(local)).sources).toEqual([local])
+    expect(await run('/repo/node_modules/ui/fesm2022/ui.mjs')).toBeNull()
+  })
+})
+
 describe('build optimizer: package sideEffects', () => {
   it('keeps top-level calls of zone.js, which is not an @angular package', async () => {
     const code = await optimize('zone.js/fesm2015/zone.js')

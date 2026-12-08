@@ -215,6 +215,9 @@ interface PluginOptions {
   angularVersion?: { major: number; minor: number; patch: number }
 
   // Features
+  // JIT: components compiled at run time. Each app module first imports
+  // @angular/compiler (resolved from Vite's root; install it in the app),
+  // like the Angular CLI's polyfills for aot: false. Not in partial mode.
   jit?: boolean
   liveReload?: boolean
   // Default: zoneless unless zone.js is installed (see below)
@@ -225,7 +228,9 @@ interface PluginOptions {
   inlineStylesExtension?: string
   minifyComponentStyles?: boolean | 'auto'
 
-  // File replacements
+  // File replacements, relative to `workspaceRoot`, applied to every module
+  // that resolves to `replace`. Not applied in builds that emit declarations
+  // (tsdown `dts`, rolldown-plugin-dts, vite-plugin-dts)
   fileReplacements?: Array<{
     replace: string
     with: string
@@ -250,6 +255,12 @@ interface PluginOptions {
   // false lowercases those paths, like ngtsc on macOS and Windows
   // (default: checked on the project's file system, like ts.sys)
   caseSensitiveFileNames?: boolean
+
+  // Packages the linker leaves partial (`ɵɵngDeclare*`), in dev and builds,
+  // matched by node_modules path or nearest package.json name: they need the
+  // JIT compiler (@angular/compiler at runtime). For a third-party package in
+  // dev, prefer optimizeDeps.exclude (default: none)
+  linkerExclude?: string[]
 }
 ```
 
@@ -264,13 +275,15 @@ For `"auto"`, the plugin uses `build.cssMinify` when it is set, otherwise it fal
 ### zone.js and `async`/`await`
 
 zone.js cannot track native `await`. Unless the app is zoneless, the plugin
-downlevels `async` functions, async generators and `for await` in application code
-to generators, as the Angular CLI does for apps with `zone.js` in their
-polyfills, so `fakeAsync` with `tick()`/`flushMicrotasks()` drives code that
-awaits, and change detection runs after an `await`. The helpers are imported
-from `@oxc-project/runtime`, which Vite resolves. Server (SSR) transforms and
-`node_modules` are left as they are. Vitest's `node` environment transforms as
-SSR, so run zone.js specs in `jsdom`, `happy-dom` or the browser.
+downlevels `async` functions, async generators and `for await` to generators in
+application code and in its dependencies (prebundled ones too), as the Angular
+CLI does for apps with `zone.js` in their polyfills, so `fakeAsync` with
+`tick()`/`flushMicrotasks()` drives code that awaits, and change detection runs
+after an `await`. The helpers are imported from `@oxc-project/runtime`, which
+Vite resolves. A dependency file that cannot be parsed is left as it is, with a
+warning. Server (SSR) transforms are left as they are. Vitest's `node`
+environment transforms as SSR, so run zone.js specs in `jsdom`, `happy-dom` or
+the browser.
 
 Without `zoneless`, an app is taken to be zoneless when no `node_modules` above
 the Vite root contains `zone.js`. Set `zoneless: true` to keep `async` native in a
