@@ -35,6 +35,7 @@ import {
 
 import { asyncDownlevelPlugin } from './angular-async-downlevel-plugin.js'
 import { buildOptimizerPlugin } from './angular-build-optimizer-plugin.js'
+import { fileReplacementsPlugin } from './angular-file-replacements-plugin.js'
 import { jitPlugin } from './angular-jit-plugin.js'
 import { angularLinkerPlugin } from './angular-linker-plugin.js'
 import { ssrManifestPlugin } from './angular-ssr-manifest-plugin.js'
@@ -83,9 +84,9 @@ export interface PluginOptions {
    * Whether the app runs without zone.js.
    *
    * Unless it is zoneless, `async`/`await`, async generators and `for await` in
-   * application code are downleveled to generators, as the Angular CLI does, so
-   * zone.js can track them (`fakeAsync`/`tick()`, change detection after an
-   * `await`). Server (SSR) transforms keep them native.
+   * application code and its dependencies are downleveled to generators, as the
+   * Angular CLI does, so zone.js can track them (`fakeAsync`/`tick()`, change
+   * detection after an `await`). Server (SSR) transforms keep them native.
    *
    * Default: zoneless unless `zone.js` is installed in a `node_modules` above the
    * Vite root.
@@ -107,7 +108,21 @@ export interface PluginOptions {
    */
   minifyComponentStyles?: boolean | 'auto'
 
-  /** File replacements (for environment files). */
+  /**
+   * File replacements (for environment files), as in `angular.json`. Paths are relative to
+   * `workspaceRoot`. Every module that resolves to `replace` resolves to `with` instead, decorated
+   * or not.
+   *
+   * Not applied in builds that emit declarations (tsdown `dts`, rolldown-plugin-dts,
+   * vite-plugin-dts), where the `.d.ts` files could not follow the replacements: JS and types both
+   * come from the original files, with a warning. The Angular CLI has no `fileReplacements` for
+   * libraries either.
+   *
+   * The compiler follows them too when it reads values from other files: a decorator value imported
+   * from a replaced file (for example `template: environment.TEMPLATE`, or a `templateUrl`) and
+   * `const enum` types come from the replacement. One level only, as in the Angular CLI: a
+   * replacement is not replaced again.
+   */
   fileReplacements?: Array<{ replace: string; with: string }>
 
   /** Path to main.server.ts for SSR manifest generation. Auto-detected from src/main.server.ts if not specified. */
@@ -160,12 +175,13 @@ export interface PluginOptions {
    * - `'partial'` emits partial declarations (`ɵɵngDeclareComponent`,
    *   `ɵɵngDeclareDirective`, …) — what library builds publish. Consumer
    *   apps then run this package's linker (already integrated for
-   *   `node_modules` code) to expand the declarations back into full
-   *   Ivy form at their build time.
+   *   library JavaScript, including workspace libraries) to expand the
+   *   declarations back into full Ivy form at their build time.
    *
    * Setting `'partial'` on an app build is almost certainly wrong: the
-   * runtime needs full definitions and the linker only runs on
-   * `node_modules`. Use it from a separate library build pipeline
+   * runtime needs full definitions and the linker only links JavaScript
+   * files (libraries), never the app's TypeScript. Use it from a separate
+   * library build pipeline
    * (e.g. rolldown/tsdown producing an FESM).
    *
    * @example
@@ -230,6 +246,27 @@ export interface PluginOptions {
    * system the way TypeScript checks it, so `false` on macOS and Windows by default.
    */
   caseSensitiveFileNames?: boolean
+
+  /**
+   * Packages the linker leaves partially compiled (`ɵɵngDeclare*`), in dev and
+   * in builds, in Vite's transform pipeline and in the dependency optimizer.
+   * An entry `pkg` or `pkg/*` matches `pkg` and its subpaths: a file by its
+   * node_modules or Yarn cache path, or by the `name` of its nearest
+   * `package.json`, such as the `dist/package.json` ng-packagr writes for a
+   * workspace library (its secondary entry points match the library's name).
+   *
+   * Files of these packages keep their partial declarations, so the app needs
+   * the JIT compiler (`@angular/compiler` loaded at runtime) to use them.
+   *
+   * For a third-party package, prefer `optimizeDeps.exclude`: in dev, the
+   * linker also skips packages listed there, matched by their node_modules or
+   * Yarn cache path only, and builds still link them. A workspace library
+   * listed in `optimizeDeps.exclude` (to keep it out of prebundling) is
+   * still linked.
+   *
+   * Default: none.
+   */
+  linkerExclude?: string[]
 }
 
 // Match all TypeScript files - we'll filter by @Component/@Directive decorator in the handler
@@ -411,6 +448,15 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     rootDirs: options.rootDirs?.map((dir) => resolve(workspaceRoot, dir)),
     tsconfig: options.tsconfig,
   }
+
+  // Not in tsdown's cjs declaration pass: that instance's plugin list keeps
+  // only the Angular plugins, so this one's hooks would never run, and the
+  // `.d.cts` must describe the same files as the main pass's `.d.ts`, which
+  // keeps the originals (tsdown `dts`).
+  const replacementsPlugin =
+    pluginOptions.fileReplacements && !tsdownCjsDtsPass
+      ? fileReplacementsPlugin(pluginOptions.fileReplacements)
+      : undefined
 
   // The `caseSensitiveFileNames` option, else checked once on first use.
   let caseSensitiveFileNames = options.caseSensitiveFileNames
@@ -700,11 +746,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   }
 
   /**
-   * The options `transform` compiles `actualId` with. The `@ng/component`
+   * The options `transform` compiles `id` with. The `@ng/component`
    * endpoint compiles updates with the same ones.
    */
   function transformOptionsFor(
-    actualId: string,
+    id: string,
     isSSR: boolean,
     context?: Parameters<typeof getMinifyComponentStyles>[0],
   ): TransformOptions {
@@ -740,8 +786,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       // `templateUrl: TEMPLATE_URL`). Read files land in
       // `result.dependencies`, tracked by `transform`.
       resolveImportedValues: true,
-      baseDir: dirname(actualId),
+      baseDir: dirname(id),
       tsconfigPath: pluginOptions.tsconfig,
+      // What `resolveId` replaces, so values the compiler reads from other
+      // files come from the same files as the bundled code.
+      fileReplacements: replacementsPlugin?.compilerReplacements(),
     }
   }
 
@@ -1035,8 +1084,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               // proof the component has no styles, so the compiler will not
               // turn it into a definitive `styles: []` that wipes live CSS;
               // nor will it for a disk source that is not the one `transform`
-              // compiled (another plugin's `load` / `transform`, or
-              // `fileReplacements`): the fingerprints differ then.
+              // compiled (another plugin's `load` / `transform`): the
+              // fingerprints differ then.
               const resources: PlainResources = { templates: {}, styles: {} }
               const attempted = new Set<string>()
               const readTemplate = async (url: string) => {
@@ -1224,16 +1273,13 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             return
           }
 
-          // Apply file replacements
-          const actualId = pluginOptions.fileReplacements?.[id] ?? id
-
           // Such a file has no component: nothing to resolve or register for HMR.
           if (mayNameSignals) {
             if (tsdownCjsDtsPass) return
             const result = await transformAngularFile(
               code,
-              actualId,
-              transformOptionsFor(actualId, !!options?.ssr, this as any),
+              id,
+              transformOptionsFor(id, !!options?.ssr, this as any),
               emptyResources().resources,
             )
             for (const error of result.errors) {
@@ -1263,13 +1309,13 @@ export function angular(options: PluginOptions = {}): Plugin[] {
 
           // Transform with Rust compiler. `extractComponentUrls` takes the same
           // options, so it evaluates the URLs exactly as the transform does.
-          const transformOptions = transformOptionsFor(actualId, !!options?.ssr, this as any)
+          const transformOptions = transformOptionsFor(id, !!options?.ssr, this as any)
 
           let { resources, dependencies } = mayHaveResourceUrls
-            ? await resolveResources(code, actualId, transformOptions)
+            ? await resolveResources(code, id, transformOptions)
             : emptyResources()
 
-          let result = await transformAngularFile(code, actualId, transformOptions, resources)
+          let result = await transformAngularFile(code, id, transformOptions, resources)
 
           // The compiler reads a key the way the parser does, so a component
           // can still name a resource without the plain text: an escaped key
@@ -1288,12 +1334,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             !mayHaveResourceUrls &&
             result.errors.filter(isResourceNotFound).length > result.missingLinkUrls.length
           ) {
-            ;({ resources, dependencies } = await resolveResources(
-              code,
-              actualId,
-              transformOptions,
-            ))
-            result = await transformAngularFile(code, actualId, transformOptions, resources)
+            ;({ resources, dependencies } = await resolveResources(code, id, transformOptions))
+            result = await transformAngularFile(code, id, transformOptions, resources)
           }
 
           // A template's `<link rel="stylesheet" href="...">` is one more
@@ -1308,12 +1350,12 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             const { styles } = plainResources(resources)
             let resolvedAny = false
             for (const linkUrl of new Set(result.missingLinkUrls)) {
-              if (await resolveStyle(dirname(actualId), linkUrl, styles, dependencies)) {
+              if (await resolveStyle(dirname(id), linkUrl, styles, dependencies)) {
                 resolvedAny = true
               }
             }
             if (resolvedAny) {
-              result = await transformAngularFile(code, actualId, transformOptions, resources)
+              result = await transformAngularFile(code, id, transformOptions, resources)
             }
           }
 
@@ -1324,7 +1366,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           // to metadata files leave stale compiled output. `result.dependencies`
           // also carries raw `templateUrl`/`styleUrl` strings — they can be
           // relative, so absolutize them against the component's directory.
-          const componentDir = dirname(actualId)
+          const componentDir = dirname(id)
           const allDeps = dependencies
             .concat(result.dependencies)
             .map((dep) => (isAbsolute(dep) ? dep : resolve(componentDir, dep)))
@@ -1349,19 +1391,19 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             // as component-owned.
             const newDeps = new Set(allDeps.map(normalizePath))
             for (const [resource, owner] of resourceToComponent) {
-              if (owner === actualId && !newDeps.has(resource)) {
+              if (owner === id && !newDeps.has(resource)) {
                 resourceToComponent.delete(resource)
               }
             }
             for (const [style, owners] of styleComponentOwners) {
-              if (owners.has(actualId) && !newDeps.has(style)) {
-                owners.delete(actualId)
+              if (owners.has(id) && !newDeps.has(style)) {
+                owners.delete(id)
                 if (owners.size === 0) styleComponentOwners.delete(style)
               }
             }
             for (const [template, owners] of templateComponentOwners) {
-              if (owners.has(actualId) && !newDeps.has(template)) {
-                owners.delete(actualId)
+              if (owners.has(id) && !newDeps.has(template)) {
+                owners.delete(id)
                 if (owners.size === 0) templateComponentOwners.delete(template)
               }
             }
@@ -1369,12 +1411,12 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             for (const dep of allDeps) {
               const normalizedDep = normalizePath(dep)
               // Track reverse mapping for HMR: resource → component
-              resourceToComponent.set(normalizedDep, actualId)
+              resourceToComponent.set(normalizedDep, id)
               // Every component that uses a style directly is an owner of it.
               if (directStyleUrls.has(normalizedDep)) {
                 let owners = styleComponentOwners.get(normalizedDep)
                 if (!owners) styleComponentOwners.set(normalizedDep, (owners = new Set()))
-                owners.add(actualId)
+                owners.add(id)
               }
               // Every component that uses an external template is an owner of
               // it. Membership is by ROLE (`directTemplateUrls`), not by
@@ -1382,7 +1424,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               if (directTemplateUrls.has(normalizedDep)) {
                 let owners = templateComponentOwners.get(normalizedDep)
                 if (!owners) templateComponentOwners.set(normalizedDep, (owners = new Set()))
-                owners.add(actualId)
+                owners.add(id)
               }
               // Watch the file so edits reach `handleHotUpdate` even when it
               // lives outside the dev-server root.
@@ -1447,7 +1489,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             const templateUpdateKeys = Object.keys(result.templateUpdates)
             debugTransform(
               'transform %s templateUpdates=%O deps=%O',
-              actualId,
+              id,
               templateUpdateKeys,
               dependencies,
             )
@@ -1462,20 +1504,20 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             // Without this, the HMR endpoint could find a stale
             // `pendingHmrUpdates` entry pointing at a className that's gone,
             // resolve no metadata for it, and orphan the slot forever.
-            const previouslyInFile = componentsByFile.get(actualId)
+            const previouslyInFile = componentsByFile.get(id)
             if (previouslyInFile) {
               for (const oldClass of previouslyInFile) {
                 if (classNamesInFile.has(oldClass)) continue
-                const staleKey = `${actualId}@${oldClass}`
+                const staleKey = `${id}@${oldClass}`
                 pendingHmrUpdates.delete(staleKey)
                 hmrResourceUrls.delete(staleKey)
                 debugHmr('pruned stale cache entries for %s', staleKey)
               }
             }
 
-            componentsByFile.set(actualId, classNamesInFile)
+            componentsByFile.set(id, classNamesInFile)
             for (const className of classNamesInFile) {
-              debugHmr('registered: %s -> %s', actualId, className)
+              debugHmr('registered: %s -> %s', id, className)
             }
 
             // Hand the endpoint the resources this compile read: the
@@ -1490,7 +1532,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
                 styleUrls: Object.keys(styles),
               }
               for (const className of classNamesInFile) {
-                hmrResourceUrls.set(`${actualId}@${className}`, urls)
+                hmrResourceUrls.set(`${id}@${className}`, urls)
               }
             }
 
@@ -1499,8 +1541,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             // it from its own parse when `hmr` is on; otherwise (SSR, build)
             // no class was compiled for HMR and nothing is left out.
             componentFingerprintCache.set(
-              actualId,
-              result.hmrFingerprint ?? fingerprintOf(code, actualId, classNamesInFile),
+              id,
+              result.hmrFingerprint ?? fingerprintOf(code, id, classNamesInFile),
             )
           }
 
@@ -2060,13 +2102,17 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   }
 
   return [
+    replacementsPlugin,
     angularPlugin(),
     dtsPlugin(),
     angularLinkerPlugin({
       angularVersion: angularVersionFor,
-      // The linker only sees node_modules files, so it follows the vendor setting
-      // (Angular CLI only maps third-party code when both scripts and vendor are on).
-      sourcemap: pluginOptions.sourceMap && pluginOptions.vendorSourceMap,
+      // Like the Angular CLI: `scripts` maps workspace code (such as a linked
+      // workspace library), and node_modules code also needs `vendor`.
+      sourcemap: pluginOptions.sourceMap,
+      thirdPartySourcemaps: pluginOptions.vendorSourceMap,
+      partial: pluginOptions.compilationMode === 'partial',
+      exclude: options.linkerExclude,
     }),
     pluginOptions.jit &&
       jitPlugin({

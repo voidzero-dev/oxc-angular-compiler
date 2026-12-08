@@ -161,6 +161,9 @@ describe('angularVersion default', () => {
       (candidate) => candidate.name === '@oxc-angular/vite-linker',
     ) as any
     const config = linker.config({ root: app }, { command: 'build', mode: 'production' })
-    expect(config.optimizeDeps.rolldownOptions.plugins[0].name).toBe('angular-linker@22.1.0')
+    // `+map-local`: the default `sourceMap` maps scripts, not vendor code.
+    expect(config.optimizeDeps.rolldownOptions.plugins[0].name).toBe(
+      'angular-linker@22.1.0+map-local',
+    )
   })
 })

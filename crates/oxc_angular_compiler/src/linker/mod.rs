@@ -47,6 +47,7 @@ use oxc_diagnostics::OxcDiagnostic;
 use oxc_parser::Parser;
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
+use oxc_syntax::operator::UnaryOperator;
 use oxc_syntax::reference::ReferenceId;
 use oxc_syntax::scope::{ScopeFlags, ScopeId};
 use rustc_hash::FxHashMap;
@@ -780,13 +781,14 @@ fn is_property_null(obj: &ObjectExpression<'_>, name: &str) -> bool {
     })
 }
 
-/// Check if a property exists and its value is the boolean literal `false`.
+/// Check if a property exists and its value is `false` (or a minified `!1`,
+/// see [`as_boolean_literal`]).
 fn is_property_false(obj: &ObjectExpression<'_>, name: &str) -> bool {
     obj.properties.iter().any(|prop| {
         matches!(prop,
             ObjectPropertyKind::ObjectProperty(p)
             if matches!(&p.key, PropertyKey::StaticIdentifier(ident) if ident.name == name)
-                && matches!(&p.value, Expression::BooleanLiteral(b) if !b.value)
+                && as_boolean_literal(&p.value) == Some(false)
         )
     })
 }
@@ -817,14 +819,36 @@ fn get_object_property<'a>(
     None
 }
 
-/// Extract boolean property value.
+/// The value of a boolean literal, read like Angular's linker
+/// (`parseBooleanLiteral` in `@angular/compiler-cli/linker/babel`): `true` /
+/// `false`, or the `!0` / `!1` that minifiers (Terser, esbuild, Rolldown) write
+/// for them in published libraries (`isMinifiedBooleanLiteral`: a prefix `!` on
+/// the number `0` or `1`). Parentheses are not part of the value (Babel's AST
+/// has none). `None` for anything else, `!2` included.
+#[expect(clippy::float_cmp, reason = "Angular compares the number's value exactly")]
+fn as_boolean_literal(expr: &Expression<'_>) -> Option<bool> {
+    match expr.without_parentheses() {
+        Expression::BooleanLiteral(lit) => Some(lit.value),
+        Expression::UnaryExpression(unary) if unary.operator == UnaryOperator::LogicalNot => {
+            match unary.argument.without_parentheses() {
+                Expression::NumericLiteral(num) if num.value == 0.0 || num.value == 1.0 => {
+                    Some(num.value == 0.0)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Extract boolean property value (see [`as_boolean_literal`]).
 fn get_bool_property(obj: &ObjectExpression<'_>, name: &str) -> Option<bool> {
     for prop in &obj.properties {
         if let ObjectPropertyKind::ObjectProperty(prop) = prop
             && matches!(&prop.key, PropertyKey::StaticIdentifier(ident) if ident.name == name)
-            && let Expression::BooleanLiteral(lit) = &prop.value
+            && let Some(value) = as_boolean_literal(&prop.value)
         {
-            return Some(lit.value.into());
+            return Some(value);
         }
     }
     None
@@ -1480,7 +1504,13 @@ fn link_pipe(
     type_name: &str,
 ) -> Option<String> {
     let pipe_name = escape_string_for_linker(get_string_property(meta, "name")?);
-    let pure = get_property_source(meta, "pure", source).unwrap_or("true");
+    // Angular emits `pure` as a new literal (`o.literal(meta.pure)`), so a
+    // minified `!1` comes out as `false`. A value that isn't a boolean is
+    // copied as written.
+    let pure = get_bool_property(meta, "pure")
+        .map(|pure| if pure { "true" } else { "false" })
+        .or_else(|| get_property_source(meta, "pure", source))
+        .unwrap_or("true");
     let standalone = get_bool_property(meta, "isStandalone")
         .unwrap_or_else(|| get_default_standalone_value(meta));
 

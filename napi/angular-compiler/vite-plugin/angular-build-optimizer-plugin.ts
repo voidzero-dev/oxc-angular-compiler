@@ -138,7 +138,10 @@ export function buildOptimizerPlugin({
           // that declare themselves side-effect-free.
           const markPure = /[\\/]node_modules[\\/]@angular[\\/]/.test(id) && !hasSideEffects(id)
           const result = await optimizeAngularPackage(code, id, {
-            sourcemap: sourcemap && thirdPartySourcemaps,
+            // Like the Angular CLI (and the linker before it): maps for code outside
+            // node_modules (a workspace library's FESM), node_modules only with
+            // `thirdPartySourcemaps`. A `null` map would drop the linker's.
+            sourcemap: sourcemap && (thirdPartySourcemaps || !/[\\/]node_modules[\\/]/.test(id)),
             elideMetadata: true,
             wrapStaticMembers: true,
             markPure,
