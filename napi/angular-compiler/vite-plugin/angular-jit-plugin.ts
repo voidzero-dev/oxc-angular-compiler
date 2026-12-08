@@ -1,6 +1,6 @@
 import { dirname, join, resolve } from 'node:path'
 
-import { normalizePath, type Plugin, preprocessCSS, type ResolvedConfig } from 'vite'
+import { normalizePath, type Plugin, preprocessCSS, type ResolvedConfig, type Rolldown } from 'vite'
 
 import { JIT_COMPILER_MODULE, RESOLVED_JIT_COMPILER_MODULE } from './utils/jit-compiler-import.js'
 
@@ -63,6 +63,27 @@ export function jitPlugin({ inlineStylesExtension }: { inlineStylesExtension: st
  */
 const COMPILER_IMPORT = 'virtual:@oxc-angular/jit-compiler/compiler'
 
+/** `JIT_COMPILER_MODULE`, `COMPILER_IMPORT`, and the id the first resolves to. */
+const OWN_ID = /^\0?virtual:@oxc-angular\/jit-compiler(?:\/compiler)?$/
+const OWN_IDS = [JIT_COMPILER_MODULE, COMPILER_IMPORT, RESOLVED_JIT_COMPILER_MODULE]
+
+/**
+ * `external`, except for `OWN_ID`: Rolldown tests a name against it before any
+ * `resolveId` hook, and an external virtual name stays in the output as an
+ * import nothing can load. A test that matches none of them is kept as it is.
+ */
+function excludeOwnIds(external: Rolldown.ExternalOption): Rolldown.ExternalOption {
+  if (typeof external === 'function') {
+    return (id, parentId, isResolved) =>
+      OWN_ID.test(id) ? false : external(id, parentId, isResolved)
+  }
+  const tests = Array.isArray(external) ? external : [external]
+  const matches = (test: string | RegExp, id: string) =>
+    typeof test === 'string' ? id === test : new RegExp(test).test(id)
+  if (!tests.some((test) => OWN_IDS.some((id) => matches(test, id)))) return external
+  return (id) => !OWN_ID.test(id) && tests.some((test) => matches(test, id))
+}
+
 /**
  * Serves `JIT_COMPILER_MODULE`, which each app module imports first in JIT
  * mode (see `prependJitCompilerImport`): an import of `@angular/compiler`,
@@ -78,6 +99,9 @@ export function jitCompilerPlugin(workspaceRoot: string): Plugin {
     name: '@oxc-angular/vite-jit-compiler',
     configResolved(config) {
       root = config.root
+    },
+    options(options) {
+      if (options.external) return { ...options, external: excludeOwnIds(options.external) }
     },
     resolveId: {
       // Before the other resolvers, which do not know these names.

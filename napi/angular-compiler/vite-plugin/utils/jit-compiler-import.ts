@@ -19,6 +19,8 @@ const LINE_TERMINATOR = /[\n\r\u2028\u2029]/
 const INLINE_SPACE = /[^\S\n\r\u2028\u2029]/
 /** A token that would continue an expression on the line before it. */
 const CONTINUATION = new Set('([`+-*%,.?:=<>&|^!~/')
+/** The keywords that would, as whole words: `'a'\nin b` is one expression. */
+const CONTINUATION_KEYWORD = /^(?:in|instanceof)(?![\p{ID_Continue}$\\])/u
 
 /**
  * The offset after the whitespace and comments at `from`, and whether they
@@ -35,8 +37,9 @@ function skipTrivia(code: string, from: number): { end: number; newline: boolean
     } else if (/\s/.test(char)) {
       i++
     } else if (code.startsWith('//', i)) {
-      const end = code.indexOf('\n', i)
-      i = end === -1 ? code.length : end
+      // It ends at any line terminator, not only \n.
+      const end = code.slice(i).search(LINE_TERMINATOR)
+      i = end === -1 ? code.length : i + end
     } else if (code.startsWith('/*', i)) {
       const end = code.indexOf('*/', i + 2)
       if (end === -1) break
@@ -76,7 +79,8 @@ function stringEnd(code: string, from: number): number {
  *   (`@jsxImportSource`), which the TS/JSX transform reads only before the
  *   first statement, keep working, and `'use strict'` / `'use client'` stay
  *   directives. A directive without `;` counts only when a line break follows
- *   it and the next code cannot continue it (`'a'\n+ b` is one expression).
+ *   it and the next code cannot continue it (`'a'\n+ b` and `'a'\nin b` are
+ *   one expression).
  */
 function firstStatement(code: string): number {
   let i = 0
@@ -93,7 +97,12 @@ function firstStatement(code: string): number {
     const after = skipTrivia(code, end)
     if (code[after.end] === ';') {
       i = after.end + 1
-    } else if (after.end === code.length || (after.newline && !CONTINUATION.has(code[after.end]))) {
+    } else if (
+      after.end === code.length ||
+      (after.newline &&
+        !CONTINUATION.has(code[after.end]) &&
+        !CONTINUATION_KEYWORD.test(code.slice(after.end, after.end + 11)))
+    ) {
       i = after.end
     } else {
       return i

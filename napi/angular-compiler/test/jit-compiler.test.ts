@@ -29,6 +29,7 @@ import {
   build,
   createServer,
   normalizePath,
+  parseAst,
   resolveConfig,
   transformWithOxc,
   type Plugin,
@@ -215,6 +216,20 @@ export const appConfig: ApplicationConfig = { providers: [] };
     expect(originalPosition(result!.map!, 3, 8)).toEqual([2, 8])
   })
 
+  it('puts it first when `in` or `instanceof` on the next line continues the string', async () => {
+    const plugin = await setup({ jit: true, liveReload: false }, root)
+    for (const source of ['"name"\n  in { name: true };\n', "'a'\n  instanceof String;\n"]) {
+      const result = (await transform(plugin, source, join(root, 'src/operator.ts')))!
+      await transformWithOxc(result.code, 'operator.ts')
+      expect(result.code).toBe(`${VIRTUAL_IMPORT}\n${source}`)
+    }
+
+    // A name that only starts with `in`: a statement of its own after the directive.
+    const directive = "'use strict'\ninside();\n"
+    const result = (await transform(plugin, directive, join(root, 'src/inside.ts')))!
+    expect(result.code).toBe(`'use strict'\n${VIRTUAL_IMPORT}\ninside();\n`)
+  })
+
   it('keeps leading pragma comments before it, where the JSX transform reads them', async () => {
     const plugin = await setup({ jit: true, liveReload: false }, root)
     const source =
@@ -258,6 +273,20 @@ export const appConfig: ApplicationConfig = { providers: [] };
       `/* header */ ${VIRTUAL_IMPORT}\nimport 'ui'; /* note */\nexport const a = 1;\n`,
     )
     expectMapped(result, entry, ['header', "'ui'", 'note', 'export', 'a ='])
+
+    // A line comment that ends at a CR, U+2028 or U+2029: the code after it
+    // is the first statement, mid-line for the map (its lines end at \n only).
+    for (const terminator of ['\r', '\u2028', '\u2029']) {
+      const source = `// header${terminator}export function start() {\n  return 1;\n}\n`
+      const result = (await transform(plugin, source, join(root, 'src/terminator.ts')))!
+      // A top-level import: the parser also takes one inside the function.
+      const body = parseAst(result.code, { lang: 'ts' }).body
+      expect(body.map((node) => node.type)).toEqual(['ImportDeclaration', 'ExportNamedDeclaration'])
+      expect(result.code).toBe(
+        `// header${terminator}${VIRTUAL_IMPORT}\nexport function start() {\n  return 1;\n}\n`,
+      )
+      expectMapped(result, source, ['start', 'return'])
+    }
 
     // A block that opens on the comment's line: the import stays out of it.
     const block = '/* header */ export function start() { /* comment */\n  return 1;\n}\n'
@@ -468,6 +497,24 @@ describe('JIT build', () => {
     expect(external).not.toContain('publishFacade(')
     expect(external).toMatch(/^import "@angular\/compiler";$/m)
     expect(await evaluate(root, external)).toHaveProperty('app')
+  }, 60_000)
+
+  it('keeps its own imports bundled when `external` takes every bare import', async () => {
+    const root = partialLibraryApp()
+    const external = await buildApp(
+      root,
+      { linkerExclude: ['ui'] },
+      // Like server configs that keep every package external: neither relative,
+      // absolute (POSIX or Windows), nor a plugin's \0 id. The virtual names are
+      // none of these, and `external` sees the raw name first.
+      { external: (id) => !/^([./]|[a-zA-Z]:[\\/]|\0)/.test(id) },
+    )
+
+    expect(external).not.toContain('virtual:')
+    expect(external).not.toContain('publishFacade(')
+    expect(external).toMatch(/^import "@angular\/compiler";$/m)
+    expect(external.indexOf('"@angular/compiler"')).toBeLessThan(external.indexOf('"ui"'))
+    expect(typeof (await evaluate(root, external)).app).toBe('function')
   }, 60_000)
 
   it('builds with plain Rolldown, outside Vite', async () => {
