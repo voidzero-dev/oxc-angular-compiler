@@ -85,8 +85,9 @@ function stringEnd(code: string, from: number): number {
 function firstStatement(code: string): number {
   let i = 0
   if (code.startsWith('#!')) {
-    const newline = code.indexOf('\n')
-    i = newline === -1 ? code.length : newline
+    // It ends at any line terminator, as a `//` comment does.
+    const end = code.search(LINE_TERMINATOR)
+    i = end === -1 ? code.length : end
   }
   for (;;) {
     i = skipTrivia(code, i).end

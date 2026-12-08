@@ -286,6 +286,15 @@ export const appConfig: ApplicationConfig = { providers: [] };
         `// header${terminator}${VIRTUAL_IMPORT}\nexport function start() {\n  return 1;\n}\n`,
       )
       expectMapped(result, source, ['start', 'return'])
+
+      // The same for a shebang line.
+      const shebang = `#!/usr/bin/env node${terminator}export function start() {\n  return 1;\n}\n`
+      const shebangResult = (await transform(plugin, shebang, join(root, 'src/bin.ts')))!
+      expect(parseAst(shebangResult.code, { lang: 'ts' }).body.map((node) => node.type)).toEqual([
+        'ImportDeclaration',
+        'ExportNamedDeclaration',
+      ])
+      expectMapped(shebangResult, shebang, ['start', 'return'])
     }
 
     // A block that opens on the comment's line: the import stays out of it.
