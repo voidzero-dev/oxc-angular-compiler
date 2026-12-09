@@ -1330,6 +1330,9 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
     let mut in_string = false;
     let mut string_char = '"';
     let mut current_selector = String::new();
+    // The quote of the string `current_selector` starts in, when an escaped
+    // brace in that string ended the rule before it.
+    let mut selector_quote: Option<u8> = None;
     let mut in_comment = false;
     let mut in_declaration = false;
     let mut declaration_depth: u32 = 0;
@@ -1341,6 +1344,11 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
     let mut strip_unscoped_body = false; // Strip ::ng-deep/:host from that body (@font-face/@page)
     let mut unscoped_depth: u32 = 0; // Brace depth inside the unscoped at-rule
     let mut unscoped_content = String::new(); // Collected body of the unscoped at-rule
+    // Before v22.2.0-next.2: whether a brace was read in a string, and
+    // whether one was before the unscoped at-rule body (see
+    // `strip_scoping_selectors`).
+    let mut saw_string_brace = false;
+    let mut body_after_string_brace = false;
 
     // Where comment and string text goes in the current state.
     macro_rules! sink {
@@ -1387,8 +1395,17 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
             sink.extend(next_c);
             // An escaped brace also ends an at-rule header: `_ruleRe` reads no
             // brace into one, so `@media x\{` stays plain text and the next
-            // rule is scoped on its own.
-            if in_at_rule_header && matches!(next_c, Some('{' | '}')) {
+            // rule is scoped on its own. So does an escaped `;`, which ends
+            // the at-rule (`@import a\;.b {}` scopes `.b`), but only from
+            // v22.2.0-next.2. Angular reads it so before too, but Oxc reads
+            // the rules after it the v22.2 way (a brace in a string is no
+            // block brace, a `}` ends an `@` header), and there that gave
+            // output further from Angular's than keeping the at-rule header
+            // going: in `a{"{"}@\;A{` the block of `a` runs to the end, and
+            // in `@import a\;@media x{@}a{}` the `@` header takes `}a`.
+            if in_at_rule_header
+                && (matches!(next_c, Some('{' | '}')) || (css_nesting && next_c == Some(';')))
+            {
                 in_at_rule_header = false;
                 at_rule_header.clear();
                 continue;
@@ -1403,12 +1420,39 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
             {
                 result.push_str(&current_selector);
                 current_selector.clear();
+                selector_quote = None;
             }
+            continue;
+        }
+
+        // After an escaped brace in a string (see below) `_ruleRe` reads a
+        // new rule, which is an at-rule when it starts with `@`, string or not:
+        // in `'\}@import a;' .b {}` the rule `@import a;' .b` is not scoped.
+        if in_string
+            && css_nesting
+            && c == '@'
+            && !in_unscoped_at_rule
+            && !in_at_rule_header
+            && !in_declaration
+            && trim_end_comments_and_space(&current_selector).is_empty()
+        {
+            result.push_str(&current_selector);
+            current_selector.clear();
+            selector_quote = None;
+            in_at_rule_header = true;
+            at_rule_header.clear();
+            at_rule_header.push(c);
+            result.push(c);
             continue;
         }
 
         // Handle strings
         if in_string || c == '"' || c == '\'' {
+            // An at-rule is told apart by the start of its header (`@media
+            // 'x' {`), strings included, as `_ruleRe` reads it.
+            if in_at_rule_header && c != '\\' {
+                at_rule_header.push(c);
+            }
             let sink = sink!();
             sink.push(c);
             if !in_string {
@@ -1416,11 +1460,37 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
                 string_char = c;
             } else if c == '\\' {
                 // An escaped character (`\"`, `\'`, `\\`) never ends the string.
-                if let Some(next_c) = chars.next() {
-                    sink.push(next_c);
+                let next_c = chars.next();
+                sink.extend(next_c);
+                if in_at_rule_header {
+                    at_rule_header.push(c);
+                    at_rule_header.extend(next_c);
+                }
+                // `escapeInStrings` skips the escaped character too, so an
+                // escaped brace stays a brace and, as outside strings, ends an
+                // at-rule header, and the selector text up to it is left
+                // unscoped. The next rule starts inside this string. So does
+                // an escaped `;`, which ends a rule for `_ruleRe`: the rule
+                // before it has no block and is not scoped, and in
+                // `x{'\;@'{}}` the nested rule `@'` is an at-rule. (Before
+                // v22.2.0-next.2 every brace in a string is one, which Oxc
+                // does not follow, and a rule with no block is scoped too.)
+                if css_nesting
+                    && matches!(next_c, Some('{' | '}' | ';'))
+                    && !in_unscoped_at_rule
+                    && !in_declaration
+                {
+                    in_at_rule_header = false;
+                    at_rule_header.clear();
+                    result.push_str(&current_selector);
+                    current_selector.clear();
+                    selector_quote = Some(string_char as u8);
                 }
             } else if c == string_char {
                 in_string = false;
+            } else if !css_nesting && matches!(c, '{' | '}') {
+                // `escapeBlocks` reads this brace (see `strip_scoping_selectors`).
+                saw_string_brace = true;
             }
             continue;
         }
@@ -1435,6 +1505,7 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
             } else if c == '}' {
                 unscoped_depth -= 1;
                 if unscoped_depth == 0 {
+                    scoper.after_string_brace = body_after_string_brace;
                     push_unscoped_body(result, &unscoped_content, strip_unscoped_body, scoper);
                     result.push('}');
                     unscoped_content.clear();
@@ -1462,12 +1533,23 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
             if !current_selector.is_empty() {
                 result.push_str(&current_selector);
                 current_selector.clear();
+                selector_quote = None;
             }
             in_at_rule_header = true;
             at_rule_header.clear();
             at_rule_header.push(c);
             result.push(c);
             continue;
+        }
+
+        // `_ruleRe` reads no `}` into a selector, so a `}` also ends an at-rule
+        // header (`@media x }`, `url(a@2x)}`): the header is plain text and
+        // the `}` is handled below, as if no at-rule had started. Only from
+        // v22.2.0-next.2: before it a brace in a string is one too, which Oxc
+        // does not follow, and the change gave output further from Angular's.
+        if in_at_rule_header && c == '}' && css_nesting {
+            in_at_rule_header = false;
+            at_rule_header.clear();
         }
 
         if in_at_rule_header {
@@ -1484,6 +1566,7 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
                     strip_unscoped_body =
                         STRIP_SCOPING_AT_RULES.iter().any(|r| at_rule_header.starts_with(r));
                     unscoped_depth = 1;
+                    body_after_string_brace = saw_string_brace;
                 }
                 at_rule_header.clear();
             } else if c == ';' {
@@ -1500,6 +1583,7 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
             // a rule; Angular leaves it unscoped, in place.
             result.push_str(&current_selector);
             current_selector.clear();
+            selector_quote = None;
             at_rule_depth = at_rule_depth.saturating_sub(1);
             result.push(c);
             continue;
@@ -1530,11 +1614,13 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
         if c == '{' {
             // End of selector, scope it
             // Only v22.2+ reads it (`scope_rule_body`).
-            rule_has_deep_combinator = css_nesting && scoper.contains_deep(&current_selector);
-            let scoped = scope_rule_selector(&current_selector, scoper);
+            rule_has_deep_combinator =
+                css_nesting && scoper.contains_deep(&current_selector, selector_quote);
+            let scoped = scope_rule_selector(&current_selector, scoper, selector_quote);
             result.push_str(&scoped);
             result.push('{');
             current_selector.clear();
+            selector_quote = None;
             in_declaration = true;
             declaration_depth = 1;
             declaration_start = result.len();
@@ -1543,6 +1629,7 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
             // A stray `}`: keep the text before it unscoped, in place.
             result.push_str(&current_selector);
             current_selector.clear();
+            selector_quote = None;
             result.push(c);
         } else {
             current_selector.push(c);
@@ -1551,6 +1638,7 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
 
     // An unterminated unscoped at-rule keeps its body as written (like ngtsc)
     if in_unscoped_at_rule {
+        scoper.after_string_brace = body_after_string_brace;
         push_unscoped_body(result, &unscoped_content, strip_unscoped_body, scoper);
     }
 
@@ -1578,6 +1666,12 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
 /// with escaped braces or unclosed quotes, where Oxc reads strings
 /// differently from `_ruleRe`, and the output got further from Angular's.
 fn at_rule_starts_after(text: &str) -> bool {
+    let rest = trim_end_comments_and_space(text);
+    rest.is_empty() || rest.ends_with(';')
+}
+
+/// `text` without the whitespace and comment placeholders at its end.
+fn trim_end_comments_and_space(text: &str) -> &str {
     let mut rest = text.trim_end_matches(is_js_space);
     while let Some(before) = rest
         .strip_suffix('%')
@@ -1587,7 +1681,7 @@ fn at_rule_starts_after(text: &str) -> bool {
     {
         rest = before.trim_end_matches(is_js_space);
     }
-    rest.is_empty() || rest.ends_with(';')
+    rest
 }
 
 /// Push the body of an unscoped at-rule: as written, or (`strip`, for
@@ -1682,6 +1776,12 @@ struct SelectorScoper<'a> {
     /// How many rule bodies deep nested rules are scoped:
     /// [`MAX_NESTED_RULE_DEPTH`], or the lower limit of `with_depth_limits`.
     max_nested_rule_depth: usize,
+    /// Whether the next top-level selector passed to `scope_selector` starts
+    /// inside a string (see `selector_quote` in [`scope_selectors`]).
+    starts_in_string: bool,
+    /// Whether a brace was read in a string before the unscoped at-rule body
+    /// being stripped, before v22.2.0-next.2 (see [`strip_scoping_selectors`]).
+    after_string_brace: bool,
 }
 
 impl<'a> SelectorScoper<'a> {
@@ -1700,6 +1800,8 @@ impl<'a> SelectorScoper<'a> {
             safe_selector: SafeSelector::default(),
             deep_selectors_last_index: leaks_deep_detection.then_some(0),
             max_nested_rule_depth: depth_limits().css,
+            starts_in_string: false,
+            after_string_brace: false,
         }
     }
 
@@ -1710,13 +1812,17 @@ impl<'a> SelectorScoper<'a> {
     /// `_ruleRe` reads it (see [`rule_selector`]). Like Angular, it is checked
     /// after `escapeInStrings`: a `::ng-deep` inside a string does not count,
     /// because its colons are placeholders, but a `>>>` or `/deep/` there does.
-    fn contains_deep(&mut self, raw: &str) -> bool {
-        let Some(selector) = rule_selector(raw) else {
+    ///
+    /// `quote` is the quote of the string `raw` starts in, if any (see
+    /// `selector_quote` in [`scope_selectors`]).
+    fn contains_deep(&mut self, raw: &str, quote: Option<u8>) -> bool {
+        let Some((selector, quote)) = rule_selector(raw, quote) else {
             return false;
         };
         // `lastIndex` counts Angular's text, where every comment is `%COMMENT%`.
         // Only v22.2+ calls it, so the braces are escaped too.
-        let selector = escape_in_strings(&unindexed_comment_placeholders(selector), true);
+        let selector =
+            escape_in_strings_from(&unindexed_comment_placeholders(selector), true, quote);
         split_selector_list(&selector).into_iter().any(|part| self.test_deep(part))
     }
 
@@ -1746,12 +1852,13 @@ impl<'a> SelectorScoper<'a> {
         if self.deep_selectors_last_index.is_some() && has_rule(css) {
             self.deep_selectors_last_index = Some(0);
         }
-        result.push_str(&strip_scoping_selectors(css));
+        result.push_str(&strip_scoping_selectors(css, self.css_nesting, self.after_string_brace));
     }
 
     /// Port of `_scopeSelector`: scope each selector of a list (`, `-joined),
     /// leaving everything after a `::ng-deep`, `>>>` or `/deep/` unscoped.
     fn scope_selector(&mut self, selector: &str, is_parent_selector: bool) -> String {
+        let starts_in_string = is_parent_selector && std::mem::take(&mut self.starts_in_string);
         let mut result = String::with_capacity(selector.len() * 2);
         for (i, part) in split_selector_list(selector).into_iter().enumerate() {
             if i > 0 {
@@ -1760,7 +1867,12 @@ impl<'a> SelectorScoper<'a> {
             let mut deep_parts = split_on_deep_combinators(part).into_iter();
             let shallow_part = deep_parts.next().unwrap_or_default();
             if self.selector_needs_scoping(shallow_part) {
-                result.push_str(&self.apply_selector_scope(shallow_part, is_parent_selector));
+                let keep_first_part = starts_in_string && i == 0;
+                result.push_str(&self.apply_selector_scope(
+                    shallow_part,
+                    is_parent_selector,
+                    keep_first_part,
+                ));
             } else {
                 result.push_str(shallow_part);
             }
@@ -1804,7 +1916,19 @@ impl<'a> SelectorScoper<'a> {
     /// `` `${scopedPart} ${separator} ` ``. That is where Angular's runs of
     /// spaces come from: `a > b` is split at the space (`a`) and again at the
     /// `>` (an empty part), giving `a[c]    > b[c]`.
-    fn apply_selector_scope(&mut self, selector: &str, is_parent_selector: bool) -> String {
+    ///
+    /// With `keep_first_part`, for a selector that starts inside a string, the
+    /// Oxc-only newline and tab split is not made in the part Angular's own
+    /// split gives first, the one where the string ends. Angular never splits
+    /// there, and nor did Oxc while the string, with the escaped brace that
+    /// ends the rule before (see `selector_quote` in [`scope_selectors`]),
+    /// was part of the selector: `"\}"\na {}` keeps `"\na` whole.
+    fn apply_selector_scope(
+        &mut self,
+        selector: &str,
+        is_parent_selector: bool,
+        keep_first_part: bool,
+    ) -> String {
         let escaped;
         let selector = if is_parent_selector {
             self.safe_selector = SafeSelector::new(selector);
@@ -1835,7 +1959,7 @@ impl<'a> SelectorScoper<'a> {
         // Start of the part Angular's own split is in, and whether the Oxc-only
         // split is allowed in it (worked out on the first newline or tab).
         let mut angular_part_start = 0;
-        let mut other_whitespace_split: Option<bool> = None;
+        let mut other_whitespace_split: Option<bool> = keep_first_part.then_some(false);
         let closes_paren = closes_enclosing_paren_table(selector);
         while let Some((at, separator, end)) =
             find_combinator_separator(selector, &closes_paren, from, leading)
@@ -2212,8 +2336,11 @@ fn apply_simple_selector_scope(selector: &str, host_selector: &str) -> String {
 /// keeps its leading whitespace and comments and its trailing whitespace
 /// around the selector. Only the last one owns the block; the rules before it
 /// have none and are only scoped before v22.2.
-fn scope_rule_selector(raw: &str, scoper: &mut SelectorScoper) -> String {
-    let segments = split_outside_strings(raw, b';');
+///
+/// `quote` is the quote of the string `raw` starts in, if any; the text after
+/// a `;` (outside strings) starts outside.
+fn scope_rule_selector(raw: &str, scoper: &mut SelectorScoper, quote: Option<u8>) -> String {
+    let segments = split_outside_strings_from(raw, b';', quote);
     let mut result = String::with_capacity(raw.len() * 2);
     let last = segments.len() - 1;
     for (i, segment) in segments.into_iter().enumerate() {
@@ -2223,7 +2350,8 @@ fn scope_rule_selector(raw: &str, scoper: &mut SelectorScoper) -> String {
         if i < last && scoper.css_nesting {
             result.push_str(segment);
         } else {
-            result.push_str(&scope_one_rule_selector(segment, scoper));
+            let quote = if i == 0 { quote } else { None };
+            result.push_str(&scope_one_rule_selector(segment, scoper, quote));
         }
     }
     result
@@ -2252,23 +2380,29 @@ fn rule_selector_range(raw: &str) -> Option<Range<usize>> {
 /// A segment of only whitespace and comments is still a rule: the regex
 /// backtracks to some of that text for its selector. Which part does not
 /// matter, as it never holds a `::ng-deep`, so the whole segment stands in.
-fn rule_selector(raw: &str) -> Option<&str> {
-    let segment = split_outside_strings(raw, b';').pop().unwrap_or_default();
+///
+/// Also gives the quote of the string the selector starts in: `quote`, the
+/// one `raw` starts in, when `raw` has a single segment.
+fn rule_selector(raw: &str, quote: Option<u8>) -> Option<(&str, Option<u8>)> {
+    let mut segments = split_outside_strings_from(raw, b';', quote);
+    let quote = if segments.len() == 1 { quote } else { None };
+    let segment = segments.pop().unwrap_or_default();
     if segment.is_empty() {
         return None;
     }
-    Some(rule_selector_range(segment).map_or(segment, |range| &segment[range]))
+    Some((rule_selector_range(segment).map_or(segment, |range| &segment[range]), quote))
 }
 
 /// Scope the selector inside `raw` (`_ruleRe`'s
 /// `(\s*(?:%COMMENT%\s*)*)([^;\{\}]+?)(\s*)`), keeping the text around it.
-fn scope_one_rule_selector(raw: &str, scoper: &mut SelectorScoper) -> String {
+fn scope_one_rule_selector(raw: &str, scoper: &mut SelectorScoper, quote: Option<u8>) -> String {
     if let Some(range) = rule_selector_range(raw) {
         let (lead, end) = (range.start, range.end);
         let selector = &raw[lead..end];
-        let scoped = if selector.contains(['"', '\'']) {
+        let scoped = if quote.is_some() || selector.contains(['"', '\'']) {
             let braces = scoper.css_nesting;
-            let escaped = escape_in_strings(selector, braces);
+            let escaped = escape_in_strings_from(selector, braces, quote);
+            scoper.starts_in_string = quote.is_some();
             unescape_in_strings(&scoper.scope_selector(&escaped, true), braces)
         } else {
             scoper.scope_selector(selector, true)
@@ -2291,9 +2425,14 @@ fn scope_one_rule_selector(raw: &str, scoper: &mut SelectorScoper) -> String {
 /// `escapeInStrings` sees it (a backslash skips the next character; the
 /// quotes themselves are outside).
 fn string_mask(css: &str) -> Vec<bool> {
+    string_mask_from(css, None)
+}
+
+/// [`string_mask`] of text that starts inside a string opened by `quote`.
+fn string_mask_from(css: &str, quote: Option<u8>) -> Vec<bool> {
     let bytes = css.as_bytes();
     let mut mask = vec![false; bytes.len()];
-    let mut quote = None;
+    let mut quote = quote;
     let mut at = 0;
     while at < bytes.len() {
         let b = bytes[at];
@@ -2322,8 +2461,10 @@ const RBRACE_IN_PLACEHOLDER: &str = "%RBRACE_IN_PLACEHOLDER%";
 /// and `:` inside quoted strings, so `a[title="a,b"]` is not split at the
 /// comma. With `braces` (v22.2.0-next.2+, like [`has_css_nesting_support`]) it
 /// also hides `{` and `}`.
-fn escape_in_strings(selector: &str, braces: bool) -> String {
-    let mask = string_mask(selector);
+///
+/// `quote` is the quote of the string `selector` starts in, if any.
+fn escape_in_strings_from(selector: &str, braces: bool, quote: Option<u8>) -> String {
+    let mask = string_mask_from(selector, quote);
     let mut escaped = String::with_capacity(selector.len());
     for (at, c) in selector.char_indices() {
         match c {
@@ -2338,7 +2479,7 @@ fn escape_in_strings(selector: &str, braces: bool) -> String {
     escaped
 }
 
-/// Port of `unescapeInStrings`, undoing [`escape_in_strings`] (pass the same
+/// Port of `unescapeInStrings`, undoing [`escape_in_strings_from`] (pass the same
 /// `braces`).
 fn unescape_in_strings(selector: &str, braces: bool) -> String {
     let unescaped = selector
@@ -2353,8 +2494,10 @@ fn unescape_in_strings(selector: &str, braces: bool) -> String {
 }
 
 /// Split `css` at every `delimiter` outside quoted strings.
-fn split_outside_strings(css: &str, delimiter: u8) -> Vec<&str> {
-    let mask = string_mask(css);
+///
+/// `quote` is the quote of the string `css` starts in, if any.
+fn split_outside_strings_from(css: &str, delimiter: u8, quote: Option<u8>) -> Vec<&str> {
+    let mask = string_mask_from(css, quote);
     let mut parts = Vec::new();
     let mut start = 0;
     for (at, &b) in css.as_bytes().iter().enumerate() {
@@ -2418,8 +2561,24 @@ fn has_nested_block(body: &str) -> bool {
 /// In every rule of `css` (nested blocks are left alone) `>>>`, `/deep/` and
 /// `::ng-deep` become a space, and then so does the first host marker
 /// together with the compound selector attached to it.
-fn strip_scoping_selectors(css: &str) -> String {
+///
+/// `css_nesting` is [`has_css_nesting_support`]. Before v22.2.0-next.2
+/// `escapeInStrings` hides no `{` or `}`, so a brace in a string still opens
+/// or closes a block for `escapeBlocks` and ends a rule for `_ruleRe`, and
+/// `_ruleRe` has no `$` branch: text after the last `;` or block is no rule.
+///
+/// Oxc reads strings the v22.2 way when it finds the blocks of a stylesheet,
+/// so before v22.2.0-next.2 `css` may not be a body Angular reads: after a
+/// brace in a string before it (`after_string_brace`), or when a `}` in a
+/// string closes the block and a rule follows (in `@font-face{'}@page{>>>{}}`
+/// the `@font-face` body is `'`, and `@page` is a rule of its own). Then
+/// `css` is stripped as before the v22.2 port (see
+/// [`strip_scoping_selectors_as_text`]).
+fn strip_scoping_selectors(css: &str, css_nesting: bool, after_string_brace: bool) -> String {
     let mask = string_mask(css);
+    if !css_nesting && after_string_brace {
+        return strip_scoping_selectors_as_text(css, &mask);
+    }
     let bytes = css.as_bytes();
     let mut result = String::with_capacity(css.len());
     let mut depth = 0u32;
@@ -2445,6 +2604,84 @@ fn strip_scoping_selectors(css: &str) -> String {
                     _ => {}
                 }
             }
+            at += 2;
+            continue;
+        }
+        if !mask[at] || (!css_nesting && matches!(b, b'{' | b'}')) {
+            match b {
+                b'{' => {
+                    if depth == 0 {
+                        result.push_str(&strip_rule_scoping(
+                            &css[segment_start..at],
+                            &mask[segment_start..at],
+                        ));
+                        segment_start = at;
+                    }
+                    depth += 1;
+                }
+                b'}' if depth > 0 => {
+                    depth -= 1;
+                    if depth == 0 {
+                        result.push_str(&css[segment_start..=at]);
+                        segment_start = at + 1;
+                    }
+                }
+                b'}' if depth == 0 && mask[at] && has_rule_end(&css[at + 1..]) => {
+                    return strip_scoping_selectors_as_text(css, &mask);
+                }
+                // `_ruleRe` reads no rule that ends at a `}`: the text is kept.
+                b'}' if depth == 0 => {
+                    result.push_str(&css[segment_start..at]);
+                    segment_start = at;
+                }
+                b';' if depth == 0 => {
+                    result.push_str(&strip_rule_scoping(
+                        &css[segment_start..at],
+                        &mask[segment_start..at],
+                    ));
+                    segment_start = at;
+                }
+                _ => {}
+            }
+        }
+        at += 1;
+    }
+    if depth == 0 && css_nesting {
+        result.push_str(&strip_rule_scoping(&css[segment_start..], &mask[segment_start..]));
+    } else {
+        result.push_str(&css[segment_start..]);
+    }
+    result
+}
+
+/// Whether `css` has a `{` or `;` that is not escaped.
+fn has_rule_end(css: &str) -> bool {
+    let bytes = css.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' => at += 1,
+            b'{' | b';' => return true,
+            _ => {}
+        }
+        at += 1;
+    }
+    false
+}
+
+/// [`strip_scoping_selectors`] before v22.2.0-next.2 of a body Angular may
+/// not read, as Oxc stripped it before the v22.2 port: braces in strings
+/// (`mask`) are text, and every rule, the text after the last one included,
+/// is stripped.
+fn strip_scoping_selectors_as_text(css: &str, mask: &[bool]) -> String {
+    let bytes = css.as_bytes();
+    let mut result = String::with_capacity(css.len());
+    let mut depth = 0u32;
+    let mut segment_start = 0;
+    let mut at = 0;
+    while at < bytes.len() {
+        let b = bytes[at];
+        if b == b'\\' {
             at += 2;
             continue;
         }
@@ -3078,7 +3315,8 @@ mod tests {
     fn test_strip_scoping_selectors() {
         // Test the strip function directly
         // `::ng-deep` becomes a space; the space after it and the block stay.
-        let result = strip_scoping_selectors(" ::ng-deep @top-left { content: \"Hamlet\";}");
+        let result =
+            strip_scoping_selectors(" ::ng-deep @top-left { content: \"Hamlet\";}", true, false);
         assert_eq!(result, "   @top-left { content: \"Hamlet\";}");
     }
 
@@ -3364,6 +3602,261 @@ mod tests {
             shim_at(".a ::ng-deep {} @page {} ::ng-deep .b { .c {} }", "22.2.1"),
             ".a[contenta]     {} @page {}   .b { .c[contenta] {} }"
         );
+    }
+
+    fn shim_ng(css: &str, version: &str) -> String {
+        shim_css_text_for_version(
+            css,
+            "_ngcontent-%COMP%",
+            "_nghost-%COMP%",
+            AngularVersion::parse(version),
+        )
+    }
+
+    // Expected outputs below come from the real `@angular/compiler`
+    // (`encapsulateStyle`) of each version.
+
+    #[test]
+    fn test_closing_brace_ends_an_at_rule_header() {
+        // `_ruleRe` reads no `}` into a selector: the `@` of `url(a@2x)`
+        // starts no rule that runs past the `}`, so `@page` is its own rule.
+        // Its body (with a rule) resets `lastIndex` on the leaking versions.
+        let css = ".a ::ng-deep {} url(a@2x)} @page { x: y } ::ng-deep .b { .c {} }";
+        let expected = ".a[_ngcontent-%COMP%]     {} url(a@2x)} @page { x: y }   .b { .c {} }";
+        for version in ["22.2.1", "22.3.0-next.0", "22.2.0-next.2", "22.4.0-next.0", "22.1.8"] {
+            assert_eq!(shim_ng(css, version), expected, "{version}");
+        }
+        for version in ["22.4.0-next.0", "22.2.1", "22.2.0-next.2"] {
+            assert_eq!(
+                shim_ng("@media x } .a {}", version),
+                "@media x } .a[_ngcontent-%COMP%] {}",
+                "{version}"
+            );
+            assert_eq!(
+                shim_ng("@media x { @foo } .a {}", version),
+                "@media x { @foo } .a[_ngcontent-%COMP%] {}",
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_escaped_brace_in_a_string_ends_the_rule() {
+        // `escapeInStrings` skips the character after a `\`, so `\}` in a
+        // string stays a `}` that `_ruleRe` stops at. The rule after it,
+        // `@import a;' .b`, starts with `@` and is not scoped.
+        let cases = [
+            (
+                ".a ::ng-deep {} ::ng-deep{'\\}@import a;' .b { .c {} }",
+                ".a[_ngcontent-%COMP%]     {}  {'\\}@import a;' .b { .c {} }",
+            ),
+            (
+                ".x{'\\}@import a;' .b { .c {} }}",
+                ".x[_ngcontent-%COMP%]{'\\}@import a;' .b { .c {} }}",
+            ),
+        ];
+        for (css, expected) in cases {
+            for version in ["22.2.1", "22.3.0-next.0", "22.4.0-next.0", "22.1.8"] {
+                assert_eq!(shim_ng(css, version), expected, "{version}: {css}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_rule_after_an_escaped_brace_in_a_string_starts_in_it() {
+        // After `'\}` the rule `' ::ng-deep .b` starts inside the string,
+        // which its `'` closes: the `::ng-deep` is outside it and counts.
+        let css = ".x{'\\}' ::ng-deep .b { .c {} }}";
+        let expected = ".x[_ngcontent-%COMP%]{'\\}'[_ngcontent-%COMP%]     .b { .c {} }}";
+        // And an at-rule there is told apart with its string text.
+        let at_rule = "'\\}@media x' .a { .b {} }";
+        let at_rule_expected = "'\\}@media x' .a { .b[_ngcontent-%COMP%] {} }";
+        for version in ["22.2.1", "22.2.2", "22.4.0-next.0"] {
+            assert_eq!(shim_ng(css, version), expected, "{version}");
+            assert_eq!(shim_ng(at_rule, version), at_rule_expected, "{version}");
+        }
+    }
+
+    #[test]
+    fn test_escaped_semicolon_ends_an_at_rule_header() {
+        // `escapeInStrings` and `escapeBlocks` skip the `;` after a `\`, but
+        // `_ruleRe` ends the rule there.
+        for version in ["22.4.0-next.0", "22.2.1", "22.2.0-next.2"] {
+            assert_eq!(
+                shim_ng(r"@import a\;.b {}", version),
+                r"@import a\;.b[_ngcontent-%COMP%] {}",
+                "{version}"
+            );
+            assert_eq!(
+                shim_ng(r"@media x\;.b {}", version),
+                r"@media x\;.b[_ngcontent-%COMP%] {}",
+                "{version}"
+            );
+        }
+        // On the leaking versions the `@font-face` body that follows resets
+        // `lastIndex`.
+        let css = r".a ::ng-deep {} @media x\;@font-face {/deep/x: y\} ::ng-deep .b { .c {} }";
+        let expected =
+            r".a[_ngcontent-%COMP%]     {} @media x\;@font-face {/deep/x: y\}   .b { .c {} }";
+        for version in ["22.2.1", "22.3.0-next.0", "22.4.0-next.0", "22.1.8"] {
+            assert_eq!(shim_ng(css, version), expected, "{version}");
+        }
+    }
+
+    #[test]
+    fn test_escaped_semicolon_keeps_the_at_rule_header_before_v22_2() {
+        // Oxc deviation: Angular also ends the rule at `\;` before
+        // v22.2.0-next.2, but Oxc reads the rules after it the v22.2 way, and
+        // that gave output further from Angular's. So the at-rule header is
+        // kept going, as before Oxc read the `\;`.
+        let cases = [
+            // The brace in a string opens a block for `escapeBlocks`, so the
+            // block of `a` runs to the end and `A` is in it.
+            (r#"a{"{"}@\;A{"#, r#"a[_ngcontent-%COMP%]{"{"}@\;A{"#, true),
+            // A string brace after the `;` counts too: Angular reads the
+            // `@page` rule as `@page'` with the body `'{:host`.
+            (r"@\;@page'{'{:host", r"@\;@page'{'{-shadowcsshost-no-combinator", true),
+            // The `@` header in the `@media` body ends at the `}` for
+            // `_ruleRe`, and not for Oxc before v22.2.0-next.2.
+            (r"@import a\;@media x{@}a{}", r"@import a\;@media x{@}a[_ngcontent-%COMP%]{}", true),
+            (r"@\;@supports{@}>{", r"@\;@supports{@} > {", true),
+            // Where Angular scopes the rule after the `;`, so does Oxc only
+            // from v22.2.0-next.2.
+            (r"@import a\;.b {}", r"@import a\;.b[_ngcontent-%COMP%] {}", false),
+        ];
+        for (css, angular, matches) in cases {
+            for version in ["22.2.0-next.1", "22.1.8", "21.2.27"] {
+                let output = shim_ng(css, version);
+                assert_eq!(output == angular, matches, "{css} {version}: {output}");
+            }
+        }
+        assert_eq!(shim_ng(r"@import a\;.b {}", "22.1.8"), r"@import a\;.b {}");
+        // From v22.2.0-next.2 a brace in a string is no block brace.
+        let cases = [
+            (r#"a{"{"}@\;A{"#, r#"a[_ngcontent-%COMP%]{"{"}@\;A[_ngcontent-%COMP%]{"#),
+            (r"@\;@page'{'{:host", r"@\;@page'{'{"),
+            (r"@import a\;@media x{@}a{}", r"@import a\;@media x{@}a[_ngcontent-%COMP%]{}"),
+            (r"@\;@supports{@}>{", r"@\;@supports{@} > {"),
+        ];
+        for (css, expected) in cases {
+            for version in ["22.2.0-next.2", "22.2.1", "22.4.0-next.0"] {
+                assert_eq!(shim_ng(css, version), expected, "{css} {version}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_escaped_semicolon_in_a_string_ends_a_rule() {
+        // `escapeInStrings` skips the `;` after a `\`, so `_ruleRe` ends the
+        // rule there; the rule has no block and is not scoped, and the next
+        // one starts inside the string: `@'` is an at-rule.
+        let cases = [
+            (r"x{'\;@'{}}", r"x[_ngcontent-%COMP%]{'\;@'{}}"),
+            (r"@media q{'\;@'{}}", r"@media q{'\;@'{}}"),
+            (r"'\;@'{}", r"'\;@'{}"),
+            (r#"""}"\;@"{"#, r#"""}"\;@"{"#),
+            (r"@media 'x\;' .b{}", r"@media 'x\;'[_ngcontent-%COMP%]   .b[_ngcontent-%COMP%]{}"),
+            (
+                r"x{'\;a' b{}}",
+                r"x[_ngcontent-%COMP%]{'\;a'[_ngcontent-%COMP%]   b[_ngcontent-%COMP%]{}}",
+            ),
+            (r"[t='\;'] b{}", r"[t='\;'][_ngcontent-%COMP%]   b[_ngcontent-%COMP%]{}"),
+        ];
+        for (css, expected) in cases {
+            for version in ["22.2.0-next.2", "22.2.1", "22.3.0-next.0", "22.4.0-next.0"] {
+                assert_eq!(shim_ng(css, version), expected, "{css} {version}");
+            }
+        }
+        // Before v22.2.0-next.2 rule bodies are not scoped.
+        for version in ["22.2.0-next.1", "22.1.8", "21.2.27"] {
+            assert_eq!(shim_ng(r"x{'\;@'{}}", version), r"x[_ngcontent-%COMP%]{'\;@'{}}");
+        }
+    }
+
+    #[test]
+    fn test_text_after_the_last_rule_of_a_stripped_body_before_v22_2() {
+        // `_ruleRe` gained its `$` branch in v22.2.0-next.2: before it the
+        // text after the last `;` or block is no rule and is not stripped.
+        let cases = [("@page {>>>}", "@page { }"), ("@page {a;>>>}", "@page {a; }")];
+        for (css, stripped) in cases {
+            for version in ["22.1.8", "22.2.0-next.1", "21.2.27"] {
+                assert_eq!(shim_ng(css, version), css, "{version}");
+            }
+            for version in ["22.2.0-next.2", "22.2.1", "22.4.0-next.0"] {
+                assert_eq!(shim_ng(css, version), stripped, "{version}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_braces_in_strings_of_stripped_bodies_before_v22_2() {
+        // Before v22.2.0-next.2 `escapeInStrings` hides no brace, so the `{`
+        // in the string opens a block and `/deep/` before it is stripped.
+        let css = "@page {'x /deep/{\\}";
+        for version in ["22.1.8", "22.2.0-next.1", "21.2.27"] {
+            assert_eq!(shim_ng(css, version), "@page {'x  {\\}", "{version}");
+        }
+        for version in ["22.2.0-next.2", "22.2.1", "22.4.0-next.0"] {
+            assert_eq!(shim_ng(css, version), css, "{version}");
+        }
+        // A `}` in a string then ends the text before it, which no rule
+        // matches: the `>>>` there is kept.
+        let css = "@page {'>>>}' a}";
+        for version in ["22.1.8", "22.2.0-next.1", "21.2.27"] {
+            assert_eq!(shim_ng(css, version), css, "{version}");
+        }
+        for version in ["22.2.0-next.2", "22.2.1", "22.4.0-next.0"] {
+            assert_eq!(shim_ng(css, version), "@page {' }' a}", "{version}");
+        }
+    }
+
+    #[test]
+    fn test_rule_after_an_escaped_brace_keeps_its_newline() {
+        // The rule after `"\}` is `"\na`, which starts in the string. Angular
+        // splits a selector on no newline or tab, so `"\na` is one part, as
+        // it was for Oxc while the string was part of the selector.
+        let cases = [
+            ("\"\\}\"\na{}", "\"\\}\"\na[_ngcontent-%COMP%]{}"),
+            ("\"\\}\"\nz{}", "\"\\}\"\nz[_ngcontent-%COMP%]{}"),
+            ("\"\\}\"\r\na{}", "\"\\}\"\r\na[_ngcontent-%COMP%]{}"),
+            ("'\\{'\ta{}", "'\\{'\ta[_ngcontent-%COMP%]{}"),
+            ("@media x{'\\}'\na{}}", "@media x{'\\}'\na[_ngcontent-%COMP%]{}}"),
+            (".p{\"\\}\"\na{}}", ".p[_ngcontent-%COMP%]{\"\\}\"\na[_ngcontent-%COMP%]{}}"),
+        ];
+        for (css, expected) in cases {
+            for version in ["22.2.0-next.2", "22.2.1", "22.3.0-next.0", "22.4.0-next.0"] {
+                assert_eq!(shim_ng(css, version), expected, "{version}: {css:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_rules_after_the_end_of_a_stripped_body_before_v22_2() {
+        // Before v22.2.0-next.2 `escapeBlocks` reads no strings: the
+        // `@font-face` body is `'`, and `@page` is a rule of its own, inside
+        // the string, whose body is stripped. Oxc runs the body to the end,
+        // and strips it as one text, as before the v22.2 port. Only
+        // `::ng-deep` keeps its colons hidden there.
+        // Expected outputs come from the real `@angular/compiler`.
+        let cases = [
+            ("@font-face{'}@page{>>>{}}", "@font-face{'}@page{ {}}"),
+            ("@page{\"}@font-face{/deep/{}}", "@page{\"}@font-face{ {}}"),
+            ("@media{@font-face{'}@page{>>>{}}}", "@media{@font-face{'}@page{ {}}}"),
+            ("@font-face{\\\n{}'}@container{>>>{}}", "@font-face{\\\n{}'}@container{ {}}"),
+            ("@font-face{'}@page{::ng-deep{}}", "@font-face{'}@page{::ng-deep{}}"),
+            ("@font-face{content:\"}\"} .a{}", "@font-face{content:\"}\"} .a[_ngcontent-%COMP%]{}"),
+            // After a brace in a string, Oxc's blocks may not be Angular's:
+            // here the `{'{'` block runs to the end, and Angular reads no
+            // `@page` rule.
+            ("\n{'{'}@page{{\"}:host{", "{'{'}@page{{\"}-shadowcsshost-no-combinator{"),
+            // With no rule after the end, the text is kept.
+            ("@page {'>>>}' a}", "@page {'>>>}' a}"),
+        ];
+        for (css, expected) in cases {
+            for version in ["21.2.27", "22.1.8", "22.2.0-next.1"] {
+                assert_eq!(shim_ng(css, version), expected, "{version}: {css:?}");
+            }
+        }
     }
 
     #[test]
