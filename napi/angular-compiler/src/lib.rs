@@ -81,15 +81,18 @@ fn compile_guarded<T: Send>(compile: impl Fn() -> T + Sync) -> Result<T, NoCompi
         Err(shallow) => shallow,
     };
     std::thread::scope(|scope| {
-        #[cfg(test)]
-        if tests::NO_COMPILE_THREAD.get() {
-            let error = std::io::Error::other("no thread in this test");
-            return Err(NoCompileThread { shallow, error });
-        }
-        let thread = std::thread::Builder::new()
+        let builder = std::thread::Builder::new()
             .name("oxc-angular-compile".to_string())
-            .stack_size(COMPILE_STACK_SIZE)
-            .spawn_scoped(scope, &compile);
+            .stack_size(COMPILE_STACK_SIZE);
+        // Tests make the spawn fail here, so the arm below is the one they check.
+        #[cfg(test)]
+        let thread = if tests::NO_COMPILE_THREAD.get() {
+            Err(std::io::Error::other("no thread in this test"))
+        } else {
+            builder.spawn_scoped(scope, &compile)
+        };
+        #[cfg(not(test))]
+        let thread = builder.spawn_scoped(scope, &compile);
         match thread {
             Ok(thread) => {
                 Ok(thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
@@ -1880,10 +1883,15 @@ impl Task for TransformAngularFileTask {
             )
         })
         .unwrap_or_else(|no_thread| {
-            // Like any error, it comes with the code, and fails the build.
+            // The shallow code may hold partly scoped CSS: give none, so a
+            // caller that only reads `code` cannot publish it.
             let diagnostic = no_thread.diagnostic();
             let mut result = no_thread.shallow;
             result.diagnostics.insert(0, diagnostic);
+            result.code = String::new();
+            result.map = None;
+            result.template_updates.clear();
+            result.style_updates.clear();
             result
         });
 
@@ -3631,10 +3639,14 @@ pub fn link_angular_package_sync(
         link_with_options(&Allocator::default(), &code, &filename, &rust_options)
     })
     .unwrap_or_else(|no_thread| {
-        // Like any error, it comes with the code, and fails the build.
+        // The shallow output may hold partly scoped CSS: give the input back
+        // unlinked, with the error.
         let diagnostic = no_thread.diagnostic();
         let mut result = no_thread.shallow;
         result.errors.insert(0, diagnostic);
+        result.code.clone_from(&code);
+        result.map = None;
+        result.linked = false;
         result
     });
 
@@ -3850,14 +3862,40 @@ mod tests {
         // The ɵcmp styles scope every rule (the class metadata keeps them as written).
         let all_scoped = ".a[_ngcontent-%COMP%] {".repeat(INLINE_DEPTH_LIMITS.css + 10);
         assert!(scoped.code.contains(&all_scoped), "{}", scoped.code);
+        // Without the thread: the error, and no code (it would be partly scoped).
         let shallow = without_compile_thread(|| transform(&css));
-        assert!(!shallow.code.contains(&all_scoped));
         assert!(shallow.errors[0].message.contains(NO_THREAD), "{}", shallow.errors[0].message);
+        assert_eq!(shallow.code, "");
+        assert_eq!(shallow.map, None);
         // Within the limit, the same output as with a thread.
         let css = ".a { .b {} }";
         let within = without_compile_thread(|| transform(css));
         assert!(within.errors.is_empty());
         assert_eq!(within.code, transform(css).code);
+    }
+
+    #[test]
+    fn link_reports_a_missing_thread() {
+        let css = deep_css();
+        let code = format!(
+            "import * as i0 from '@angular/core';\n\
+             export class A {{}}\n\
+             A.ɵcmp = i0.ɵɵngDeclareComponent({{ minVersion: '14.0.0', version: '22.3.0', \
+             ngImport: i0, type: A, selector: 'x-a', template: '<p></p>', isInline: true, \
+             styles: [`{css}`] }});\n"
+        );
+        let link = || link_angular_package_sync(code.clone(), "a.mjs".into(), None);
+        let linked = link();
+        assert!(linked.errors.is_empty(), "{:?}", linked.errors[0].message);
+        assert!(linked.linked);
+        let all_scoped = ".a[_ngcontent-%COMP%] {".repeat(INLINE_DEPTH_LIMITS.css + 10);
+        assert!(linked.code.contains(&all_scoped), "{}", linked.code);
+        // Without the thread: the error, and the input back unlinked.
+        let shallow = without_compile_thread(link);
+        assert!(shallow.errors[0].message.contains(NO_THREAD), "{}", shallow.errors[0].message);
+        assert!(!shallow.linked);
+        assert_eq!(shallow.code, code);
+        assert_eq!(shallow.map, None);
     }
 
     #[test]
