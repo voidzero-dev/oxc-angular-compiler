@@ -235,7 +235,9 @@ afterAll(() => {
   rmSync(root, { recursive: true, force: true })
 })
 
-describe('augmentDeclarations with a tsconfig', () => {
+// Each test runs tsc (a separate process, often two or three times), which
+// takes several seconds on a busy CI runner.
+describe('augmentDeclarations with a tsconfig', { timeout: 60_000 }, () => {
   it("gives ngc's declaration files for a tsc build, also for files only reached by imports", async () => {
     const dir = project('basic')
     tsc(dir, '-p', 'tsconfig.json')
@@ -517,7 +519,7 @@ describe('augmentDeclarations with a tsconfig', () => {
   })
 })
 
-describe('augmentDeclarations with sources', () => {
+describe('augmentDeclarations with sources', { timeout: 60_000 }, () => {
   const sources = Object.keys(SOURCES).filter((file) => file.endsWith('.ts'))
 
   it('matches files without maps by the layout tsc used, without TypeScript', async () => {
