@@ -42,19 +42,20 @@ use oxc_napi::OxcError;
 /// limits it needs at most about 1 MiB of stack more than a flat template (about
 /// 10 KiB per template level and 2 KiB per expression level in an optimized build,
 /// 30 KiB and 120 KiB in an unoptimized one), which any thread that calls the
-/// binding has. Real templates rarely nest deeper.
+/// binding has. Nested CSS rules need about 0.6 KiB per level (1.25 KiB in an
+/// unoptimized build). Real templates and stylesheets rarely nest deeper.
 const INLINE_DEPTH_LIMITS: DepthLimits = if cfg!(debug_assertions) {
-    DepthLimits { template: 8, expression: 8 }
+    DepthLimits { template: 8, expression: 8, css: 64 }
 } else {
-    DepthLimits { template: 32, expression: 64 }
+    DepthLimits { template: 32, expression: 64, css: 256 }
 };
 
 /// The stack size of the thread a compilation runs on when its input nests deeper
 /// than `INLINE_DEPTH_LIMITS`: enough for one nested as deep as the compiler allows
 /// (`MAX_TEMPLATE_DEPTH`, `MAX_EXPRESSION_DEPTH`; deeper ones are reported, not
-/// compiled). At those limits an optimized build uses up to about 20 MiB, an
-/// unoptimized one up to about 500 MiB. Only the part of the stack used is backed
-/// by memory.
+/// compiled; and `MAX_NESTED_RULE_DEPTH`, below which CSS rules are scoped). At
+/// those limits an optimized build uses up to about 20 MiB, an unoptimized one up
+/// to about 500 MiB. Only the part of the stack used is backed by memory.
 const COMPILE_STACK_SIZE: usize = if cfg!(debug_assertions) { 1 << 30 } else { 64 << 20 };
 
 /// Runs `compile` (a compilation of Angular templates) so that a deep template or
@@ -1438,7 +1439,9 @@ pub fn encapsulate_style(
     component_id: String,
     angular_version: Option<AngularVersion>,
 ) -> String {
-    rust_encapsulate_style_for_version(&css, &component_id, angular_version.map(Into::into))
+    let angular_version = angular_version.map(Into::into);
+    // Nested CSS rules are scoped recursively.
+    compile_guarded(|| rust_encapsulate_style_for_version(&css, &component_id, angular_version))
 }
 
 /// URLs extracted from @Component decorators in a file.

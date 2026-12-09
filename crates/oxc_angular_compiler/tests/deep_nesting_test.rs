@@ -368,7 +368,7 @@ fn template_literals_are_lexed_on_a_default_stack() {
 fn lower_limits_need_a_small_stack() {
     // The NAPI binding's limits for unoptimized builds (very large stack frames).
     let (t, e) = (8, 8);
-    let limits = DepthLimits { template: t, expression: e };
+    let limits = DepthLimits { template: t, expression: e, ..DepthLimits::MAX };
     let deep = [
         nested(t + 1, "<div>", "x", "</div>"),
         nested(t / 2 + 1, "{a, select, x {", "y", "}}"),
