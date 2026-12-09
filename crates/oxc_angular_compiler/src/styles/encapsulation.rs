@@ -2580,6 +2580,9 @@ fn strip_scoping_selectors(css: &str, css_nesting: bool, after_string_brace: boo
         return strip_scoping_selectors_as_text(css, &mask);
     }
     let bytes = css.as_bytes();
+    // Before v22.2.0-next.2: where the last `{` or `;` that is not escaped is,
+    // found once, so the test at each `}` in a string stays linear.
+    let last_rule_end = if css_nesting { None } else { last_rule_end(css) };
     let mut result = String::with_capacity(css.len());
     let mut depth = 0u32;
     let mut segment_start = 0;
@@ -2626,7 +2629,7 @@ fn strip_scoping_selectors(css: &str, css_nesting: bool, after_string_brace: boo
                         segment_start = at + 1;
                     }
                 }
-                b'}' if depth == 0 && mask[at] && has_rule_end(&css[at + 1..]) => {
+                b'}' if depth == 0 && mask[at] && last_rule_end.is_some_and(|end| end > at) => {
                     return strip_scoping_selectors_as_text(css, &mask);
                 }
                 // `_ruleRe` reads no rule that ends at a `}`: the text is kept.
@@ -2654,19 +2657,22 @@ fn strip_scoping_selectors(css: &str, css_nesting: bool, after_string_brace: boo
     result
 }
 
-/// Whether `css` has a `{` or `;` that is not escaped.
-fn has_rule_end(css: &str) -> bool {
+/// The offset of the last `{` or `;` in `css` that is not escaped. Escapes are
+/// read from the start, as [`strip_scoping_selectors`] reads them, so a `}` it
+/// stops at is followed by such a character exactly when this offset is greater.
+fn last_rule_end(css: &str) -> Option<usize> {
     let bytes = css.as_bytes();
+    let mut last = None;
     let mut at = 0;
     while at < bytes.len() {
         match bytes[at] {
             b'\\' => at += 1,
-            b'{' | b';' => return true,
+            b'{' | b';' => last = Some(at),
             _ => {}
         }
         at += 1;
     }
-    false
+    last
 }
 
 /// [`strip_scoping_selectors`] before v22.2.0-next.2 of a body Angular may
