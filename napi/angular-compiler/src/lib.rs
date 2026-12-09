@@ -67,23 +67,69 @@ const COMPILE_STACK_SIZE: usize = if cfg!(debug_assertions) { 1 << 30 } else { 6
 /// limits (`INLINE_DEPTH_LIMITS`), which costs nothing. Only when its input nests
 /// deeper does it run again, on a new thread with a large stack and the compiler's
 /// own limits. (Handing every compilation to another thread made a compilation up
-/// to almost 3 times as slow on a busy machine.) If that thread cannot start, the
-/// input is reported as too deep.
-fn compile_guarded<T: Send>(compile: impl Fn() -> T + Sync) -> T {
+/// to almost 3 times as slow on a busy machine.)
+///
+/// # Errors
+///
+/// [`NoCompileThread`] when the input nests deeper than `INLINE_DEPTH_LIMITS` and
+/// that thread cannot start. Its result is not a success: CSS rules nested deeper
+/// than the limit are kept as written without an error, so each caller reports
+/// [`NoCompileThread::message`] as an error.
+fn compile_guarded<T: Send>(compile: impl Fn() -> T + Sync) -> Result<T, NoCompileThread<T>> {
     let shallow = match with_depth_limits(INLINE_DEPTH_LIMITS, &compile) {
-        Ok(value) => return value,
+        Ok(value) => return Ok(value),
         Err(shallow) => shallow,
     };
     std::thread::scope(|scope| {
+        #[cfg(test)]
+        if tests::NO_COMPILE_THREAD.get() {
+            let error = std::io::Error::other("no thread in this test");
+            return Err(NoCompileThread { shallow, error });
+        }
         let thread = std::thread::Builder::new()
             .name("oxc-angular-compile".to_string())
             .stack_size(COMPILE_STACK_SIZE)
             .spawn_scoped(scope, &compile);
         match thread {
-            Ok(thread) => thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-            Err(_) => shallow,
+            Ok(thread) => {
+                Ok(thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            }
+            Err(error) => Err(NoCompileThread { shallow, error }),
         }
     })
+}
+
+/// A compilation that [`compile_guarded`] could not run on a thread with a large
+/// stack.
+struct NoCompileThread<T> {
+    /// The result with `INLINE_DEPTH_LIMITS`, which the input nests deeper than.
+    shallow: T,
+    /// Why the thread did not start.
+    error: std::io::Error,
+}
+
+impl<T> NoCompileThread<T> {
+    /// The error each caller reports.
+    fn message(&self) -> String {
+        format!(
+            "The input nests deeper than the compiler can handle on this thread, and a thread \
+             with a larger stack could not be started: {}",
+            self.error
+        )
+    }
+
+    fn diagnostic(&self) -> OxcDiagnostic {
+        OxcDiagnostic::error(self.message())
+    }
+}
+
+impl<O> NoCompileThread<Result<O, Vec<OxcDiagnostic>>> {
+    /// A failed compilation: this error first, then those of the shallow one.
+    fn into_failure(self) -> Result<O, Vec<OxcDiagnostic>> {
+        let mut diagnostics = vec![self.diagnostic()];
+        diagnostics.extend(self.shallow.err().unwrap_or_default());
+        Err(diagnostics)
+    }
 }
 
 /// Angular version for version-conditional behavior.
@@ -824,7 +870,9 @@ pub fn compile_template_sync(
             &file_path,
             &opts,
         )
-    }) {
+    })
+    .unwrap_or_else(NoCompileThread::into_failure)
+    {
         Ok(output) => {
             // Convert source map to JSON string if present
             let map = output.map.map(|m| m.to_json_string());
@@ -992,7 +1040,9 @@ pub fn compile_for_hmr_sync(
             &file_path,
             &opts,
         )
-    }) {
+    })
+    .unwrap_or_else(NoCompileThread::into_failure)
+    {
         Ok(output) => {
             let template_js = output.template_js;
             let declarations_js = if output.declarations_js.is_empty() {
@@ -1264,6 +1314,16 @@ impl Task for CompileComponentHmrUpdateTask {
                 Some(&rust_options),
                 rust_resources.as_ref(),
             )
+        })
+        .unwrap_or_else(|no_thread| {
+            // Nothing is sent, as when compiling fails.
+            let diagnostic = no_thread.diagnostic();
+            let mut update = no_thread.shallow;
+            update.module = None;
+            update.template_js = String::new();
+            update.styles = None;
+            update.diagnostics.insert(0, diagnostic);
+            update
         });
 
         Ok(ComponentHmrUpdateResult {
@@ -1422,6 +1482,11 @@ pub struct ComponentIdParts {
 ///
 /// The CSS with all selectors scoped to the component.
 ///
+/// # Errors
+///
+/// Throws when the CSS nests too deep to scope on the calling thread and a
+/// thread with a larger stack could not be started.
+///
 /// # Example
 ///
 /// Input:
@@ -1438,10 +1503,11 @@ pub fn encapsulate_style(
     css: String,
     component_id: String,
     angular_version: Option<AngularVersion>,
-) -> String {
+) -> napi::Result<String> {
     let angular_version = angular_version.map(Into::into);
     // Nested CSS rules are scoped recursively.
     compile_guarded(|| rust_encapsulate_style_for_version(&css, &component_id, angular_version))
+        .map_err(|no_thread| napi::Error::from_reason(no_thread.message()))
 }
 
 /// URLs extracted from @Component decorators in a file.
@@ -1812,6 +1878,13 @@ impl Task for TransformAngularFileTask {
                 Some(&rust_options),
                 rust_resources.as_ref(),
             )
+        })
+        .unwrap_or_else(|no_thread| {
+            // Like any error, it comes with the code, and fails the build.
+            let diagnostic = no_thread.diagnostic();
+            let mut result = no_thread.shallow;
+            result.diagnostics.insert(0, diagnostic);
+            result
         });
 
         // Convert diagnostics to errors (for simplicity, all diagnostics become
@@ -3556,6 +3629,13 @@ pub fn link_angular_package_sync(
     };
     let result = compile_guarded(|| {
         link_with_options(&Allocator::default(), &code, &filename, &rust_options)
+    })
+    .unwrap_or_else(|no_thread| {
+        // Like any error, it comes with the code, and fails the build.
+        let diagnostic = no_thread.diagnostic();
+        let mut result = no_thread.shallow;
+        result.errors.insert(0, diagnostic);
+        result
     });
 
     let errors = js_errors(&filename, Source::File(&code), result.errors);
@@ -3704,4 +3784,92 @@ pub fn transform_for_browser(
     options: Option<BrowserTransformOptions>,
 ) -> AsyncTask<TransformForBrowserTask> {
     AsyncTask::new(TransformForBrowserTask { code, filename, options })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    thread_local! {
+        /// Makes `compile_guarded` act as if its thread could not start.
+        pub(super) static NO_COMPILE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    fn without_compile_thread<R>(f: impl FnOnce() -> R) -> R {
+        NO_COMPILE_THREAD.set(true);
+        let value = f();
+        NO_COMPILE_THREAD.set(false);
+        value
+    }
+
+    const NO_THREAD: &str = "a thread with a larger stack could not be started";
+
+    /// CSS rules nested deeper than `INLINE_DEPTH_LIMITS.css`.
+    fn deep_css() -> String {
+        let depth = INLINE_DEPTH_LIMITS.css + 10;
+        ".a {".repeat(depth) + &"}".repeat(depth)
+    }
+
+    fn transform(css: &str) -> TransformResult {
+        let source = format!(
+            "import {{ Component }} from '@angular/core';\n\
+             @Component({{ selector: 'x-a', template: '<p></p>', styles: [`{css}`] }})\n\
+             export class A {{}}\n"
+        );
+        let mut task = TransformAngularFileTask {
+            source,
+            filename: "a.component.ts".to_string(),
+            options: None,
+            resolved_resources: None,
+        };
+        task.compute().unwrap()
+    }
+
+    #[test]
+    fn encapsulate_style_reports_a_missing_thread() {
+        let css = deep_css();
+        // Scoped on the thread with a large stack: every rule.
+        let scoped = encapsulate_style(css.clone(), "abc".to_string(), None).unwrap();
+        assert_eq!(scoped, rust_encapsulate_style_for_version(&css, "abc", None));
+        assert!(!scoped.contains(".a {"), "{scoped}");
+        // Without it, the rules below the inline limit would stay as written.
+        let error =
+            without_compile_thread(|| encapsulate_style(css, "abc".to_string(), None)).unwrap_err();
+        assert!(error.reason.contains(NO_THREAD), "{}", error.reason);
+        // CSS within the limit needs no thread.
+        let css = ".a { .b {} }".to_string();
+        let shallow = without_compile_thread(|| encapsulate_style(css.clone(), "abc".into(), None));
+        assert_eq!(shallow.unwrap(), rust_encapsulate_style_for_version(&css, "abc", None));
+    }
+
+    #[test]
+    fn transform_reports_a_missing_thread() {
+        let css = deep_css();
+        let scoped = transform(&css);
+        assert!(scoped.errors.is_empty(), "{:?}", scoped.errors[0].message);
+        // The ɵcmp styles scope every rule (the class metadata keeps them as written).
+        let all_scoped = ".a[_ngcontent-%COMP%] {".repeat(INLINE_DEPTH_LIMITS.css + 10);
+        assert!(scoped.code.contains(&all_scoped), "{}", scoped.code);
+        let shallow = without_compile_thread(|| transform(&css));
+        assert!(!shallow.code.contains(&all_scoped));
+        assert!(shallow.errors[0].message.contains(NO_THREAD), "{}", shallow.errors[0].message);
+        // Within the limit, the same output as with a thread.
+        let css = ".a { .b {} }";
+        let within = without_compile_thread(|| transform(css));
+        assert!(within.errors.is_empty());
+        assert_eq!(within.code, transform(css).code);
+    }
+
+    #[test]
+    fn deep_template_reports_a_missing_thread() {
+        let depth = INLINE_DEPTH_LIMITS.template + 10;
+        let template = "<div>".repeat(depth) + &"</div>".repeat(depth);
+        let compile = || compile_template_sync(template.clone(), "A".into(), "a.html".into(), None);
+        let compiled = compile();
+        assert!(compiled.errors.is_empty(), "{:?}", compiled.errors[0].message);
+        assert_ne!(compiled.code, "");
+        let shallow = without_compile_thread(compile);
+        assert_eq!(shallow.code, "");
+        assert!(shallow.errors[0].message.contains(NO_THREAD), "{}", shallow.errors[0].message);
+    }
 }
