@@ -189,12 +189,22 @@ function project(name: string): string {
   return dir
 }
 
+type ExecError = { stdout?: string; stderr?: string; signal?: string }
+
 function tsc(dir: string, ...args: string[]): void {
   try {
-    execFileSync(process.execPath, [tscBin, ...args], { cwd: dir, stdio: 'pipe', encoding: 'utf8' })
+    // Killed before the test's own timeout, which cannot fire while this
+    // call blocks the worker.
+    execFileSync(process.execPath, [tscBin, ...args], {
+      cwd: dir,
+      stdio: 'pipe',
+      encoding: 'utf8',
+      timeout: 50_000,
+    })
   } catch (error) {
-    const { stdout = '', stderr = '' } = error as { stdout?: string; stderr?: string }
-    throw new Error(`tsc ${args.join(' ')} failed in ${dir}:\n${stdout}${stderr}`)
+    const { stdout = '', stderr = '', signal } = error as ExecError
+    const how = signal ? `was killed (${signal})` : 'failed'
+    throw new Error(`tsc ${args.join(' ')} ${how} in ${dir}:\n${stdout}${stderr}`)
   }
 }
 
