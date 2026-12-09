@@ -1034,7 +1034,15 @@ pub fn compile_for_hmr_sync(
     // Generate component ID
     let component_id = format!("{file_path}@{component_name}");
 
-    // Compile template for HMR (returns template function, declarations, and template styles)
+    // Apply style encapsulation. Angular uses %COMP% as a placeholder that the
+    // runtime replaces with the component ID. Only Emulated encapsulation shims
+    // selectors; None and ShadowDom styles are served as written (the caller
+    // passes the component's encapsulation through `options.encapsulation`).
+    let emulate = opts.encapsulation.unwrap_or_default() == RustViewEncapsulation::Emulated;
+
+    // Compile template for HMR (returns template function, declarations, and
+    // template styles), and scope the styles in the same guarded run: nested CSS
+    // rules recurse too.
     match compile_guarded(|| {
         compile_template_for_hmr(
             &Allocator::default(),
@@ -1043,10 +1051,30 @@ pub fn compile_for_hmr_sync(
             &file_path,
             &opts,
         )
+        .map(|mut output| {
+            // Merge external styles with styles extracted from template <style> tags
+            let mut all_styles: Vec<String> = styles.clone().unwrap_or_default();
+            all_styles.append(&mut output.styles);
+            let encapsulated: Vec<String> = all_styles
+                .iter()
+                .map(|style| {
+                    oxc_angular_compiler::styles::finalize_component_style(
+                        style,
+                        emulate,
+                        "_ngcontent-%COMP%",
+                        "_nghost-%COMP%",
+                        opts.minify_component_styles,
+                        opts.angular_version,
+                    )
+                })
+                .filter(|style| !style.trim().is_empty())
+                .collect();
+            (output, encapsulated)
+        })
     })
     .unwrap_or_else(NoCompileThread::into_failure)
     {
-        Ok(output) => {
+        Ok((output, encapsulated)) => {
             let template_js = output.template_js;
             let declarations_js = if output.declarations_js.is_empty() {
                 None
@@ -1062,31 +1090,6 @@ pub fn compile_for_hmr_sync(
             // Collapsing an empty-but-definitive answer to `None` here is what
             // left a component's last stylesheet applied after HMR.
             let caller_is_definitive = styles.is_some();
-
-            // Merge external styles with styles extracted from template <style> tags
-            let mut all_styles: Vec<String> = styles.unwrap_or_default();
-            all_styles.extend(output.styles);
-
-            // Apply style encapsulation. Angular uses %COMP% as a placeholder
-            // that the runtime replaces with the component ID. Only Emulated
-            // encapsulation shims selectors; None and ShadowDom styles are
-            // served as written (the caller passes the component's
-            // encapsulation through `options.encapsulation`).
-            let emulate = opts.encapsulation.unwrap_or_default() == RustViewEncapsulation::Emulated;
-            let encapsulated: Vec<String> = all_styles
-                .iter()
-                .map(|style| {
-                    oxc_angular_compiler::styles::finalize_component_style(
-                        style,
-                        emulate,
-                        "_ngcontent-%COMP%",
-                        "_nghost-%COMP%",
-                        opts.minify_component_styles,
-                        opts.angular_version,
-                    )
-                })
-                .filter(|style| !style.trim().is_empty())
-                .collect();
 
             // Emit the array when it is an answer: the caller was definitive,
             // or the template's own <style> tags produced content.
@@ -3896,6 +3899,27 @@ mod tests {
         assert!(!shallow.linked);
         assert_eq!(shallow.code, code);
         assert_eq!(shallow.map, None);
+    }
+
+    #[test]
+    fn hmr_styles_report_a_missing_thread() {
+        // A flat template: only the styles nest deeper than the inline limit.
+        let compile = || {
+            compile_for_hmr_sync(
+                "<p></p>".into(),
+                "A".into(),
+                "a.ts".into(),
+                Some(vec![deep_css()]),
+                None,
+            )
+        };
+        let compiled = compile();
+        assert!(compiled.errors.is_empty(), "{:?}", compiled.errors[0].message);
+        let all_scoped = ".a[_ngcontent-%COMP%] {".repeat(INLINE_DEPTH_LIMITS.css + 10);
+        assert!(compiled.hmr_module.contains(&all_scoped), "{}", compiled.hmr_module);
+        let shallow = without_compile_thread(compile);
+        assert!(shallow.errors[0].message.contains(NO_THREAD), "{}", shallow.errors[0].message);
+        assert_eq!(shallow.hmr_module, "");
     }
 
     #[test]
