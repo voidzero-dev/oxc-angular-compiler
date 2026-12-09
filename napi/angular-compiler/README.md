@@ -206,6 +206,9 @@ interface TransformOptions {
 ```typescript
 interface PluginOptions {
   // Project configuration
+  // The app's tsconfig (relative to the working directory), also used by
+  // Vite to strip TypeScript (its `tsconfig` option, Vite 8.3+), so
+  // `useDefineForClassFields: false` applies
   tsconfig?: string
   workspaceRoot?: string
   // Application's Angular version, used for app code and linked libraries
