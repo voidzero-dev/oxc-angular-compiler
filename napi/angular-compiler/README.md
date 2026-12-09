@@ -206,6 +206,9 @@ interface TransformOptions {
 ```typescript
 interface PluginOptions {
   // Project configuration
+  // The app's tsconfig (relative to the working directory), also used by
+  // Vite to strip TypeScript (its `tsconfig` option, Vite 8.3+), so
+  // `useDefineForClassFields: false` applies
   tsconfig?: string
   workspaceRoot?: string
   // Application's Angular version, used for app code and linked libraries
@@ -213,6 +216,9 @@ interface PluginOptions {
   angularVersion?: { major: number; minor: number; patch: number }
 
   // Features
+  // JIT: components compiled at run time. Each app module first imports
+  // @angular/compiler (resolved from Vite's root; install it in the app),
+  // like the Angular CLI's polyfills for aot: false. Not in partial mode.
   jit?: boolean
   liveReload?: boolean
   // Default: zoneless unless zone.js is installed (see below)

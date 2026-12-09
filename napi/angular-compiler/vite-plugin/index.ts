@@ -36,7 +36,7 @@ import {
 import { asyncDownlevelPlugin } from './angular-async-downlevel-plugin.js'
 import { buildOptimizerPlugin } from './angular-build-optimizer-plugin.js'
 import { fileReplacementsPlugin } from './angular-file-replacements-plugin.js'
-import { jitPlugin } from './angular-jit-plugin.js'
+import { jitCompilerPlugin, jitPlugin } from './angular-jit-plugin.js'
 import { angularLinkerPlugin } from './angular-linker-plugin.js'
 import { ssrManifestPlugin } from './angular-ssr-manifest-plugin.js'
 import { installedAngularVersion } from './utils/angular-version.js'
@@ -53,12 +53,18 @@ import {
   matchDtsSources,
   type DtsClassDeclaration,
 } from './utils/dts.js'
+import { identitySourceMap, prependJitCompilerImport } from './utils/jit-compiler-import.js'
 
 /**
  * Plugin options for the Angular Vite plugin.
  */
 export interface PluginOptions {
-  /** Path to tsconfig.json (used for file discovery, not TypeScript compilation). */
+  /**
+   * Path to the app's tsconfig, relative to the working directory. Vite strips
+   * TypeScript with its compiler options (Vite's `tsconfig`, unless the config
+   * sets one), so `useDefineForClassFields: false` there lowers class fields as
+   * `tsc` does.
+   */
   tsconfig?: string
 
   /** Workspace root directory. */
@@ -67,7 +73,19 @@ export interface PluginOptions {
   /** Extension for inline styles (css, scss, etc.). */
   inlineStylesExtension?: string
 
-  /** Enable JIT compilation mode. */
+  /**
+   * Enable JIT compilation mode: components are compiled at run time by
+   * `@angular/compiler`, which the app must then have installed.
+   *
+   * Like the Angular CLI with `aot: false` (it puts the compiler first in the
+   * browser and server polyfills), the compiler runs before any app code: each
+   * app module the plugin transforms (`.ts`/`.tsx` outside `node_modules`,
+   * decorated or not) starts with an import of a module that imports the
+   * compiler, resolved from Vite's `root`. Libraries that are not linked
+   * (`linkerExclude`, `optimizeDeps.exclude` in dev) then find it when their
+   * `ɵɵngDeclare*` calls run. Not in `compilationMode: 'partial'`, whose
+   * output must not depend on the compiler.
+   */
   jit?: boolean
 
   /** Enable live reload / HMR. */
@@ -444,6 +462,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     rootDirs: options.rootDirs?.map((dir) => resolve(workspaceRoot, dir)),
     tsconfig: options.tsconfig,
   }
+
+  // JIT apps load the runtime compiler first (see `jit`). Library builds
+  // (partial output, tsdown's declaration pass) keep their output as it is.
+  const loadsJitCompiler =
+    pluginOptions.jit && pluginOptions.compilationMode !== 'partial' && !tsdownCjsDtsPass
 
   // Not in tsdown's cjs declaration pass: that instance's plugin list keeps
   // only the Angular plugins, so this one's hooks would never run, and the
@@ -919,12 +942,33 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             }
           : undefined
 
+        // An include wins over an exclude: keep the user's exclude.
+        const excludesCompiler = [
+          config.optimizeDeps?.exclude,
+          config.environments?.client?.optimizeDeps?.exclude,
+        ].some((exclude) => exclude?.includes('@angular/compiler'))
         return {
           optimizeDeps: {
-            include: ['rxjs/operators', 'rxjs'],
+            // In JIT, every app module imports the compiler (through
+            // `jitCompilerPlugin`), which the dependency scan cannot see.
+            // Found only on the first request, it would be prebundled in a
+            // second optimizer run (with a page reload when
+            // `optimizeDeps.holdUntilCrawlEnd` is false).
+            include: [
+              'rxjs/operators',
+              'rxjs',
+              ...(loadsJitCompiler && !excludesCompiler ? ['@angular/compiler'] : []),
+            ],
             exclude: ['@angular/platform-server'],
           },
           ...(options.tsconfig && {
+            // Vite's own option (Vite 8.3+) is what its TypeScript transform
+            // reads; without it, each file gets the nearest `tsconfig.json`,
+            // and an app tsconfig such as `tsconfig.app.json` (or the base
+            // config it extends) never sets `useDefineForClassFields` (#73).
+            // Absolute: Vite resolves a relative path from its `root`, while
+            // Rolldown and the compiler read it from the working directory.
+            ...(config.tsconfig === undefined && { tsconfig: resolve(options.tsconfig) }),
             build: {
               rolldownOptions: {
                 tsconfig: options.tsconfig,
@@ -1265,7 +1309,13 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             !pluginOptions.jit &&
             (code.includes('@angular/core') || code.includes('@angular/common')) &&
             SIGNAL_API_NAME_REGEX.test(code)
+          // JIT: every app module imports the runtime compiler first (see
+          // `jit`), compiled or not: `main.ts` or `app.config.ts` may import a
+          // partial library before any component.
+          const importsJitCompiler = loadsJitCompiler && !id.startsWith('\0') && !isDtsFile(id)
           if (!hasAngularDecorator && !mayNameSignals) {
+            if (importsJitCompiler)
+              return prependJitCompilerImport(code, identitySourceMap(code, id))
             return
           }
 
@@ -1546,6 +1596,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           // generator after us reads it, not the compiled code.
           if (tsdownCjsDtsPass) return
 
+          if (importsJitCompiler) return prependJitCompilerImport(result.code, result.map)
           return {
             code: result.code,
             map: result.map ?? null,
@@ -2111,6 +2162,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       jitPlugin({
         inlineStylesExtension: pluginOptions.inlineStylesExtension,
       }),
+    loadsJitCompiler && jitCompilerPlugin(workspaceRoot),
     buildOptimizerPlugin({
       jit: pluginOptions.jit,
       sourcemap: pluginOptions.sourceMap,

@@ -189,12 +189,22 @@ function project(name: string): string {
   return dir
 }
 
+type ExecError = { stdout?: string; stderr?: string; signal?: string }
+
 function tsc(dir: string, ...args: string[]): void {
   try {
-    execFileSync(process.execPath, [tscBin, ...args], { cwd: dir, stdio: 'pipe', encoding: 'utf8' })
+    // Killed before the test's own timeout, which cannot fire while this
+    // call blocks the worker.
+    execFileSync(process.execPath, [tscBin, ...args], {
+      cwd: dir,
+      stdio: 'pipe',
+      encoding: 'utf8',
+      timeout: 50_000,
+    })
   } catch (error) {
-    const { stdout = '', stderr = '' } = error as { stdout?: string; stderr?: string }
-    throw new Error(`tsc ${args.join(' ')} failed in ${dir}:\n${stdout}${stderr}`)
+    const { stdout = '', stderr = '', signal } = error as ExecError
+    const how = signal ? `was killed (${signal})` : 'failed'
+    throw new Error(`tsc ${args.join(' ')} ${how} in ${dir}:\n${stdout}${stderr}`)
   }
 }
 
@@ -235,7 +245,9 @@ afterAll(() => {
   rmSync(root, { recursive: true, force: true })
 })
 
-describe('augmentDeclarations with a tsconfig', () => {
+// Each test runs tsc (a separate process, often two or three times), which
+// takes several seconds on a busy CI runner.
+describe('augmentDeclarations with a tsconfig', { timeout: 60_000 }, () => {
   it("gives ngc's declaration files for a tsc build, also for files only reached by imports", async () => {
     const dir = project('basic')
     tsc(dir, '-p', 'tsconfig.json')
@@ -517,7 +529,7 @@ describe('augmentDeclarations with a tsconfig', () => {
   })
 })
 
-describe('augmentDeclarations with sources', () => {
+describe('augmentDeclarations with sources', { timeout: 60_000 }, () => {
   const sources = Object.keys(SOURCES).filter((file) => file.endsWith('.ts'))
 
   it('matches files without maps by the layout tsc used, without TypeScript', async () => {
