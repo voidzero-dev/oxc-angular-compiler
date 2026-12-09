@@ -2343,3 +2343,196 @@ export class Named {}
     assert!(code.contains("import { LazyCmp } from './lazy';"), "{code}");
     assert!(!code.contains("m.LazyCmp"), "{code}");
 }
+
+/// A package laid out like Angular's own: an `exports` map whose `types`
+/// condition names bundled typings, which import the class from a chunk and
+/// export it. `is_standalone` is the `IsStandalone` type argument of `ɵcmp`.
+fn ui_package(dir: &TempDir, is_standalone: &str) {
+    create_test_file(
+        dir.path(),
+        "node_modules/@ui/kit/package.json",
+        r#"{
+  "name": "@ui/kit",
+  "exports": {
+    "./bar": { "types": "./types/bar.d.ts", "default": "./fesm2022/bar.mjs" }
+  }
+}"#,
+    );
+    create_test_file(
+        dir.path(),
+        "node_modules/@ui/kit/fesm2022/bar.mjs",
+        "export class UiBar {}\nexport class UiShout {}\n",
+    );
+    create_test_file(
+        dir.path(),
+        "node_modules/@ui/kit/types/bar.d.ts",
+        r#"import { UiBar } from './_bar-chunk.js';
+export { UiShout } from './_bar-chunk.js';
+export { UiBar };
+"#,
+    );
+    create_test_file(
+        dir.path(),
+        "node_modules/@ui/kit/types/_bar-chunk.d.ts",
+        &format!(
+            r#"import * as i0 from '@angular/core';
+declare class UiBar {{
+    static ɵfac: i0.ɵɵFactoryDeclaration<UiBar, never>;
+    static ɵcmp: i0.ɵɵComponentDeclaration<UiBar, "ui-bar", ["uiBar"], {{ "value": {{ "alias": "value"; "required": false; }}; }}, {{}}, never, never, {is_standalone}, never>;
+}}
+declare class UiShout {{
+    static ɵfac: i0.ɵɵFactoryDeclaration<UiShout, never>;
+    static ɵpipe: i0.ɵɵPipeDeclaration<UiShout, "shout", {is_standalone}>;
+}}
+export {{ UiBar, UiShout }};
+"#
+        ),
+    );
+}
+
+#[test]
+fn package_component_used_only_inside_defer_is_lazy_loaded() {
+    let dir = TempDir::new().unwrap();
+    ui_package(&dir, "true");
+    let result = transform(
+        &dir,
+        r#"
+import { Component } from '@angular/core';
+import { UiBar } from '@ui/kit/bar';
+
+@Component({
+    selector: 'app-parent',
+    imports: [UiBar],
+    template: '@defer { <ui-bar/> }',
+})
+export class Parent {}
+"#,
+    );
+    let code = &result.code;
+    assert_lazy(code, "@ui/kit/bar", "UiBar");
+    assert!(!compact(code).contains("dependencies:"), "{code}");
+    assert!(!code.contains("import { UiBar }"), "{code}");
+}
+
+#[test]
+fn package_component_also_used_outside_defer_stays_eager() {
+    let dir = TempDir::new().unwrap();
+    ui_package(&dir, "true");
+    let result = transform(
+        &dir,
+        r#"
+import { Component } from '@angular/core';
+import { UiBar } from '@ui/kit/bar';
+
+@Component({
+    selector: 'app-parent',
+    imports: [UiBar],
+    template: '<ui-bar/> @defer { <ui-bar/> }',
+})
+export class Parent {}
+"#,
+    );
+    let code = &result.code;
+    assert_eager(code, "@ui/kit/bar");
+    assert!(code.contains("import { UiBar }"), "{code}");
+}
+
+#[test]
+fn package_component_not_declared_standalone_stays_eager() {
+    let dir = TempDir::new().unwrap();
+    ui_package(&dir, "false");
+    let result = transform(
+        &dir,
+        r#"
+import { Component } from '@angular/core';
+import { UiBar } from '@ui/kit/bar';
+
+@Component({
+    selector: 'app-parent',
+    imports: [UiBar],
+    template: '@defer { <ui-bar/> }',
+})
+export class Parent {}
+"#,
+    );
+    assert_eager(&result.code, "@ui/kit/bar");
+}
+
+#[test]
+fn package_pipe_used_only_inside_defer_is_lazy_loaded() {
+    let dir = TempDir::new().unwrap();
+    ui_package(&dir, "true");
+    let result = transform(
+        &dir,
+        r#"
+import { Component } from '@angular/core';
+import { UiShout } from '@ui/kit/bar';
+
+@Component({
+    selector: 'app-parent',
+    imports: [UiShout],
+    template: '@defer { {{ "hi" | shout }} }',
+})
+export class Parent {}
+"#,
+    );
+    assert_lazy(&result.code, "@ui/kit/bar", "UiShout");
+}
+
+#[test]
+fn package_with_a_types_field_and_export_star_is_lazy_loaded() {
+    let dir = TempDir::new().unwrap();
+    create_test_file(
+        dir.path(),
+        "node_modules/old-kit/package.json",
+        r#"{ "name": "old-kit", "main": "index.js", "typings": "index.d.ts" }"#,
+    );
+    create_test_file(dir.path(), "node_modules/old-kit/index.js", "export class OldCard {}\n");
+    create_test_file(dir.path(), "node_modules/old-kit/index.d.ts", "export * from './card';\n");
+    create_test_file(
+        dir.path(),
+        "node_modules/old-kit/card.d.ts",
+        r#"import * as i0 from '@angular/core';
+export declare class OldCard {
+    static ɵcmp: i0.ɵɵComponentDeclaration<OldCard, "old-card", never, {}, {}, never, never, true, never>;
+}
+"#,
+    );
+    let result = transform(
+        &dir,
+        r#"
+import { Component } from '@angular/core';
+import { OldCard } from 'old-kit';
+
+@Component({
+    selector: 'app-parent',
+    imports: [OldCard],
+    template: '@defer { <old-card/> }',
+})
+export class Parent {}
+"#,
+    );
+    assert_lazy(&result.code, "old-kit", "OldCard");
+}
+
+#[test]
+fn source_file_re_exporting_a_package_component_is_lazy_loaded() {
+    let dir = TempDir::new().unwrap();
+    ui_package(&dir, "true");
+    create_test_file(dir.path(), "app/ui.ts", "export { UiBar } from '@ui/kit/bar';\n");
+    let result = transform(
+        &dir,
+        r#"
+import { Component } from '@angular/core';
+import { UiBar } from './ui';
+
+@Component({
+    selector: 'app-parent',
+    imports: [UiBar],
+    template: '@defer { <ui-bar/> }',
+})
+export class Parent {}
+"#,
+    );
+    assert_lazy(&result.code, "./ui", "UiBar");
+}

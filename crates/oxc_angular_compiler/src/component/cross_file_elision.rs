@@ -19,8 +19,8 @@ use std::rc::{Rc, Weak};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    BindingPattern, Class, Declaration, ExportDefaultDeclarationKind, Expression, Program,
-    Statement, TSNamespaceDeclarationBody,
+    BindingPattern, Class, Declaration, ExportDefaultDeclarationKind, Expression,
+    ImportDeclarationSpecifier, Program, Statement, TSNamespaceDeclarationBody,
 };
 use oxc_parser::Parser;
 use oxc_resolver::{
@@ -29,7 +29,7 @@ use oxc_resolver::{
 use oxc_span::SourceType;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::defer_resolver::{ClassUse, decorated_class_selector};
+use super::defer_resolver::{ClassUse, declared_class_selector, decorated_class_selector};
 use crate::directive::{ImportValueResolver, StringConsts};
 
 mod const_enums;
@@ -98,6 +98,10 @@ pub struct CrossFileAnalyzer {
 
 struct Inner {
     resolver: Resolver,
+    /// Resolves a module to its type declarations (the `types` condition,
+    /// `types`/`typings` fields, `.d.ts` files), as TypeScript does: the
+    /// selector of a class a package exports is read from its `.d.ts`.
+    types_resolver: Resolver,
     /// Cache of file path -> export analysis
     cache: RefCell<FxHashMap<String, FxHashMap<String, ExportInfo>>>,
     /// Files currently being analyzed (for circular import detection)
@@ -245,6 +249,51 @@ fn standalone_class_selector<'a>(
     decorated_class_selector(class, consts, implicit_standalone)
 }
 
+/// What a local name of a `.d.ts` file is bound to.
+enum DeclaredBinding {
+    /// A standalone component, directive or pipe the file declares.
+    Class(ClassUse),
+    /// `import { imported as local } from source`.
+    Import(String, String),
+}
+
+/// The [`DeclaredBinding`] of the top-level name `local` in the `.d.ts`
+/// `program`: `None` for a class that isn't a standalone component,
+/// directive or pipe, and for anything else.
+fn declared_binding(program: &Program<'_>, local: &str) -> Option<DeclaredBinding> {
+    program.body.iter().find_map(|stmt| match stmt {
+        Statement::ClassDeclaration(class)
+            if class.id.as_ref().is_some_and(|id| id.name == local) =>
+        {
+            Some(declared_class_selector(class).map(DeclaredBinding::Class))
+        }
+        Statement::ExportDeclaration(decl) => match &decl.declaration {
+            Declaration::ClassDeclaration(class)
+                if class.id.as_ref().is_some_and(|id| id.name == local) =>
+            {
+                Some(declared_class_selector(class).map(DeclaredBinding::Class))
+            }
+            _ => None,
+        },
+        Statement::ImportDeclaration(import) if !import.import_kind.is_type() => {
+            import.specifiers.iter().flatten().find_map(|spec| match spec {
+                ImportDeclarationSpecifier::ImportSpecifier(spec)
+                    if spec.local.name == local && !spec.import_kind.is_type() =>
+                {
+                    Some(import.source.value.as_str().map(|source| {
+                        DeclaredBinding::Import(
+                            source.to_string(),
+                            spec.imported.name().to_string(),
+                        )
+                    }))
+                }
+                _ => None,
+            })
+        }
+        _ => None,
+    })?
+}
+
 impl CrossFileAnalyzer {
     /// Create a new cross-file analyzer.
     ///
@@ -266,9 +315,24 @@ impl CrossFileAnalyzer {
             ..Default::default()
         };
 
+        let resolver = Resolver::new(options.clone());
+        let types_resolver = resolver.clone_with_options(ResolveOptions {
+            condition_names: vec!["types".into(), "import".into()],
+            main_fields: vec!["types".into(), "typings".into()],
+            extensions: vec![".d.ts".into(), ".d.mts".into(), ".d.cts".into()],
+            // `.d.ts` files import each other as `./chunk.js`.
+            extension_alias: vec![
+                (".js".into(), vec![".d.ts".into()]),
+                (".mjs".into(), vec![".d.mts".into()]),
+                (".cjs".into(), vec![".d.cts".into()]),
+            ],
+            ..options
+        });
+
         Self {
             inner: Rc::new_cyclic(|this| Inner {
-                resolver: Resolver::new(options),
+                resolver,
+                types_resolver,
                 cache: RefCell::new(FxHashMap::default()),
                 analyzing: RefCell::new(FxHashSet::default()),
                 parsed: RefCell::new(FxHashMap::default()),
@@ -361,11 +425,16 @@ impl CrossFileAnalyzer {
     /// with the file that declares the class and the class's name there,
     /// which tell two references to one class apart from two classes.
     ///
-    /// `None` when the import can't be followed to a class declared in a
-    /// source file (packages, `export *`, unresolvable paths), the class isn't
-    /// a standalone component or directive, or its `selector` or `standalone`
-    /// isn't a literal: the caller keeps the import eager. Files read are
-    /// recorded in [`Self::take_value_dependencies`].
+    /// A class a package exports is read from the package's `.d.ts` (the
+    /// `ɵcmp`, `ɵdir` or `ɵpipe` declaration its compiler wrote), as ngtsc
+    /// does (#769).
+    ///
+    /// `None` when the import can't be followed to a class declaration
+    /// (a source file's `export *`, unresolvable paths, a package without
+    /// typings), the class isn't a standalone component or directive, or its
+    /// `selector` or `standalone` isn't a literal: the caller keeps the
+    /// import eager. Source files read are recorded in
+    /// [`Self::take_value_dependencies`].
     pub(crate) fn standalone_directive_selector(
         &self,
         import_source: &str,
@@ -571,11 +640,16 @@ impl Inner {
         from_file: &Path,
         implicit_standalone: bool,
     ) -> Option<(ClassUse, (String, String))> {
-        let mut file = self.resolve_module_spec(from_file.parent()?, import_source)?;
+        let mut dir = from_file.parent()?.to_path_buf();
+        let mut spec = import_source.to_string();
         let mut name = import_name.to_string();
         for _ in 0..MAX_EXPORT_CHAIN {
+            let file = self.resolve_module_spec(&dir, &spec)?;
             if Path::new(&file).components().any(|c| c.as_os_str() == "node_modules") {
-                return None;
+                // A package: its classes are compiled, and their selector is
+                // in its type declarations.
+                let file = self.resolve_types_spec(&dir, &spec)?;
+                return self.declared_class_selector_at(file, &name, 0);
             }
             self.value_dependencies.borrow_mut().insert(file.clone());
             if !self.cache.borrow().contains_key(&file) {
@@ -596,12 +670,73 @@ impl Inner {
                     if original == "*" {
                         return None;
                     }
-                    file = self.resolve_module_spec(Path::new(&file).parent()?, &source)?;
+                    dir = Path::new(&file).parent()?.to_path_buf();
+                    spec = source;
                     name = original;
                 }
             }
         }
         None
+    }
+
+    /// `spec`, as written in a file of `dir`, resolved to its type
+    /// declarations: `None` unless that is a `.d.ts` file.
+    fn resolve_types_spec(&self, dir: &Path, spec: &str) -> Option<String> {
+        let path = self.types_resolver.resolve(dir, spec).ok()?.into_path_buf();
+        let path = path.to_string_lossy().into_owned();
+        [".d.ts", ".d.mts", ".d.cts"].iter().any(|ext| path.ends_with(ext)).then_some(path)
+    }
+
+    /// The [`ClassUse`] of the class the `.d.ts` file `file` exports as
+    /// `name`, with the file that declares it and its name there, following
+    /// re-exports, `export *` and `import { X } from …; export { X }`, as
+    /// bundled typings split a package into chunks. `depth` bounds the chain.
+    fn declared_class_selector_at(
+        &self,
+        file: String,
+        name: &str,
+        depth: u16,
+    ) -> Option<(ClassUse, (String, String))> {
+        if depth >= MAX_EXPORT_CHAIN {
+            return None;
+        }
+        if !self.cache.borrow().contains_key(&file) {
+            if self.analyzing.borrow().contains(&file) {
+                return None; // Circular import
+            }
+            self.analyze_file(&file);
+        }
+        let dir = Path::new(&file).parent()?.to_path_buf();
+        let follow = |spec: &str, name: &str| {
+            let next = self.resolve_types_spec(&dir, spec)?;
+            self.declared_class_selector_at(next, name, depth + 1)
+        };
+        let (info, star_sources) = {
+            let cache = self.cache.borrow();
+            let exports = cache.get(&file)?;
+            let star_sources: Vec<String> = exports
+                .iter()
+                .filter(|(key, _)| key.starts_with("*:"))
+                .filter_map(|(_, info)| info.re_export_source.as_ref().map(|(s, _)| s.clone()))
+                .collect();
+            (exports.get(name).cloned(), star_sources)
+        };
+        let Some(info) = info else {
+            return star_sources.iter().find_map(|source| follow(source, name));
+        };
+        if info.is_type_only {
+            return None;
+        }
+        if let Some((source, original)) = info.re_export_source {
+            return if original == "*" { None } else { follow(&source, &original) };
+        }
+        let local = info.value_local?;
+        let binding =
+            self.parsed_file(&file)?.with(|_, program, _| declared_binding(program, &local))?;
+        match binding {
+            DeclaredBinding::Class(class_use) => Some((class_use, (file, local))),
+            DeclaredBinding::Import(source, imported) => follow(&source, &imported),
+        }
     }
 
     /// [`standalone_class_selector`] memoized per `(file, exported, local)`,
