@@ -23,6 +23,7 @@ use super::compilation::{
     HostBindingCompilationJob, I18nMessageMetadata, TemplateCompilationMode,
 };
 use super::conversion::prefix_with_namespace;
+use super::phases::{create_placeholder_expression, is_control_eligible};
 use crate::ast::expression::{AngularExpression, ParsedEventType};
 use crate::ast::r3::{
     I18nIcuPlaceholder, I18nMessage, I18nMeta, I18nNode, R3BoundAttribute, R3BoundEvent,
@@ -42,8 +43,8 @@ use crate::ir::expression::{
 };
 use crate::ir::ops::{
     AnimationListenerOp, BindingOp, BoundaryCreateOp, BoundaryErrorCreateOp, BoundaryUpdateOp,
-    ConditionalBranchCreateOp, ConditionalOp, ConditionalUpdateOp, CreateOp, CreateOpBase,
-    DeclareLetOp, DeferOnOp, DeferOp, DeferWhenOp, ElementEndOp, ElementStartOp,
+    ConditionalBranchCreateOp, ConditionalOp, ConditionalUpdateOp, ControlOp, CreateOp,
+    CreateOpBase, DeclareLetOp, DeferOnOp, DeferOp, DeferWhenOp, ElementEndOp, ElementStartOp,
     ExtractedAttributeOp, I18nAttributesOp, I18nEndOp, I18nPlaceholder, I18nSlotHandle,
     I18nStartOp, IcuEndOp, IcuStartOp, InterpolateTextOp, ListenerOp, LocalRef, ProjectionOp,
     RepeaterCreateOp, RepeaterOp, RepeaterVarNames, SlotId, StatementOp, StoreLetOp, TemplateOp,
@@ -1548,10 +1549,64 @@ fn ingest_static_attributes_with_i18n<'a>(
             trusted_value_fn: None,
         };
 
+        // See `static_control_op`: we extract the attribute here, so the
+        // control phase needs a `Control` op at its update position. Angular
+        // matches the local name, so a namespaced `xlink:ngModel` counts too.
+        // Structural attributes stay in the update list as `Template` bindings,
+        // which `specialize_bindings` turns into `Attribute` ops; adding a
+        // `Control` op for them would duplicate the pair.
+        let control = if is_structural_template_attribute {
+            None
+        } else {
+            static_control_op(
+                job,
+                element_xref,
+                local_name,
+                security_context,
+                Some(attr.source_span),
+            )
+        };
+
         if let Some(view) = job.view_mut(view_xref) {
             view.create.push(CreateOp::ExtractedAttribute(extracted));
+            if let Some(control) = control {
+                view.update.push(control);
+            }
         }
     }
+}
+
+/// Returns the `Control` op for a static `formControlName` / `ngModel`
+/// attribute, or `None` when the attribute emits no control instructions.
+///
+/// Angular keeps static attributes in the update list as `Attribute` ops until
+/// `extractAttributes`, so `specializeControlProperties` pairs a static
+/// `formControlName` / `ngModel` with `ɵɵcontrolCreate()` / `ɵɵcontrol()` on
+/// v22+. We extract non-structural static attributes during ingest, so the
+/// control phase never sees an `Attribute` op for them. (Text structural
+/// attributes such as `<input *ngModel>` need no help: `specialize_bindings`
+/// already turns their `Template` binding into an `Attribute` op.) The caller
+/// pushes this op into the update list where Angular's `Attribute` op would
+/// be. `specialize_control_properties` adds the matching `ControlCreate` op,
+/// or drops this op when the target has no valid anchor (for example a
+/// template on v22.2+).
+fn static_control_op<'a>(
+    job: &ComponentCompilationJob<'a>,
+    target: XrefId,
+    name: Ident<'a>,
+    security_context: SecurityContext,
+    source_span: Option<oxc_span::Span>,
+) -> Option<UpdateOp<'a>> {
+    let extended = job.angular_version.is_none_or(|v| v.supports_extended_control_properties());
+    is_control_eligible(name.as_str(), crate::ir::enums::OpKind::Attribute, extended).then(|| {
+        UpdateOp::Control(ControlOp {
+            base: UpdateOpBase { source_span, ..Default::default() },
+            target,
+            name,
+            expression: create_placeholder_expression(job.allocator),
+            security_context,
+        })
+    })
 }
 
 /// Ingests a single static attribute.

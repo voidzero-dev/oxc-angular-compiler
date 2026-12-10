@@ -84,6 +84,9 @@ mod var_counting;
 mod variable_optimization;
 mod wrap_icus;
 
+pub(crate) use binding_specialization::create_placeholder_expression;
+pub(crate) use specialize_control_properties::is_control_eligible;
+
 // ============================================================================
 // Phase Infrastructure
 // ============================================================================

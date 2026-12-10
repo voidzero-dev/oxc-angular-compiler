@@ -6,6 +6,13 @@
 //!      element/container create op that owns the binding target, and
 //!   2. inserts an `UpdateOp::Control` right after the binding update op.
 //!
+//! Static (non-structural) `formControlName` / `ngModel` attributes are the
+//! exception. Angular sees them here as `Attribute` ops, but we extract static
+//! attributes during ingest, so ingest leaves an `UpdateOp::Control` at the
+//! attribute's update position instead (see `static_control_op` in ingest).
+//! For those ops this phase only inserts the `ControlCreateOp`, or removes the
+//! `Control` op when the target has no valid anchor.
+//!
 //! Reification emits `ɵɵcontrolCreate()` / `ɵɵcontrol()` for these ops.
 //!
 //! Version differences (see `AngularVersion` predicates):
@@ -74,6 +81,11 @@ struct Eligible<'a> {
     source_span: Option<Span>,
     /// Security context copied to the `Control` op.
     security_context: SecurityContext,
+    /// `true` when `update_ptr` is the `Control` op that ingest left for a
+    /// static `formControlName` / `ngModel` attribute. That op already exists,
+    /// so this phase only adds the `ControlCreate` op, or removes the `Control`
+    /// op when the target has no anchor.
+    from_static_attribute: bool,
 }
 
 fn process_view<'a>(
@@ -85,20 +97,42 @@ fn process_view<'a>(
 ) {
     // Collect eligible update ops first so we can mutate both lists freely.
     let mut eligible: Vec<Eligible<'a>> = Vec::new();
+    let mut stray: Vec<NonNull<UpdateOp<'a>>> = Vec::new();
     let mut ptr = update.head_ptr();
     while let Some(op_ptr) = ptr {
         // SAFETY: pointers come from a live op list and outlive this loop.
         let op = unsafe { op_ptr.as_ref() };
-        if let Some(e) = eligible_entry(op_ptr, op, extended) {
+        if let UpdateOp::Control(c) = op
+            && !is_control_eligible(c.name.as_str(), OpKind::Attribute, extended)
+        {
+            // Only `static_control_op` in ingest creates `Control` ops before
+            // this phase, and only for eligible static attributes. If its gate
+            // and `extended` ever disagree, drop the op rather than emit
+            // instructions Angular would not.
+            debug_assert!(
+                false,
+                "unexpected Control op before specializeControlProperties: {}",
+                c.name
+            );
+            stray.push(op_ptr);
+        } else if let Some(e) = eligible_entry(op_ptr, op, extended) {
             eligible.push(e);
         }
         ptr = op.next();
+    }
+    for op_ptr in stray {
+        // SAFETY: `op_ptr` is a live node of `update`, collected above.
+        unsafe { update.remove(op_ptr) };
     }
 
     for entry in eligible {
         let Some(anchor) = find_control_anchor(create, entry.target, first_anchor) else {
             // v22+: no valid anchor (e.g. `ng-template` targets) drops both
             // instructions. v21.2 upstream throws; we skip instead.
+            if entry.from_static_attribute {
+                // SAFETY: `entry.update_ptr` is a live node of `update`.
+                unsafe { update.remove(entry.update_ptr) };
+            }
             continue;
         };
         let span = entry.source_span;
@@ -111,6 +145,9 @@ fn process_view<'a>(
                     base: CreateOpBase { source_span: span, ..Default::default() },
                 }),
             );
+        }
+        if entry.from_static_attribute {
+            continue;
         }
         // SAFETY: `entry.update_ptr` is a live node of `update`.
         unsafe {
@@ -128,26 +165,18 @@ fn process_view<'a>(
     }
 }
 
-/// Returns an `Eligible` entry when `op` is a control-eligible binding.
+/// Whether a binding named `name` of op `kind` gets control instructions.
 ///
 /// Mirrors Angular's `ELIGIBLE_CONTROL_PROPERTIES`:
 ///   - `formField`: Property
 ///   - `formControl`: Property (v22+)
 ///   - `formControlName`: Property or Attribute (v22+)
 ///   - `ngModel`: Attribute, Property, or TwoWayProperty (v22+)
-fn eligible_entry<'a>(
-    update_ptr: NonNull<UpdateOp<'a>>,
-    op: &UpdateOp<'a>,
-    extended: bool,
-) -> Option<Eligible<'a>> {
-    let kind = op.kind();
-    let (name, target, source_span, security_context) = match op {
-        UpdateOp::Property(p) => (p.name, p.target, p.base.source_span, p.security_context),
-        UpdateOp::Attribute(a) => (a.name, a.target, a.base.source_span, a.security_context),
-        UpdateOp::TwoWayProperty(t) => (t.name, t.target, t.base.source_span, t.security_context),
-        _ => return None,
-    };
-    let eligible = match name.as_str() {
+///
+/// `extended` is `supports_extended_control_properties()` (v22+). Ingest also
+/// uses this with `OpKind::Attribute` for static attributes.
+pub fn is_control_eligible(name: &str, kind: OpKind, extended: bool) -> bool {
+    match name {
         "formField" => kind == OpKind::Property,
         "formControl" => extended && kind == OpKind::Property,
         "formControlName" => extended && matches!(kind, OpKind::Property | OpKind::Attribute),
@@ -156,8 +185,43 @@ fn eligible_entry<'a>(
                 && matches!(kind, OpKind::Attribute | OpKind::Property | OpKind::TwoWayProperty)
         }
         _ => false,
+    }
+}
+
+/// Returns an `Eligible` entry when `op` is a control-eligible binding.
+///
+/// A `Control` op here came from ingest for a static attribute (see
+/// `Eligible::from_static_attribute`); ingest only adds it when eligible.
+fn eligible_entry<'a>(
+    update_ptr: NonNull<UpdateOp<'a>>,
+    op: &UpdateOp<'a>,
+    extended: bool,
+) -> Option<Eligible<'a>> {
+    if let UpdateOp::Control(c) = op {
+        return Some(Eligible {
+            update_ptr,
+            target: c.target,
+            name: c.name,
+            source_span: c.base.source_span,
+            security_context: c.security_context,
+            from_static_attribute: true,
+        });
+    }
+    let kind = op.kind();
+    let (name, target, source_span, security_context) = match op {
+        UpdateOp::Property(p) => (p.name, p.target, p.base.source_span, p.security_context),
+        UpdateOp::Attribute(a) => (a.name, a.target, a.base.source_span, a.security_context),
+        UpdateOp::TwoWayProperty(t) => (t.name, t.target, t.base.source_span, t.security_context),
+        _ => return None,
     };
-    eligible.then_some(Eligible { update_ptr, target, name, source_span, security_context })
+    is_control_eligible(name.as_str(), kind, extended).then_some(Eligible {
+        update_ptr,
+        target,
+        name,
+        source_span,
+        security_context,
+        from_static_attribute: false,
+    })
 }
 
 /// Finds the create-op anchor for `ɵɵcontrolCreate()`.
