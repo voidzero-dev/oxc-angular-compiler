@@ -2343,3 +2343,751 @@ export class Named {}
     assert!(code.contains("import { LazyCmp } from './lazy';"), "{code}");
     assert!(!code.contains("m.LazyCmp"), "{code}");
 }
+
+/// A package laid out like Angular's own: an `exports` map whose `types`
+/// condition names bundled typings, which import the class from a chunk and
+/// export it. `is_standalone` is the `IsStandalone` type argument of `ɵcmp`.
+fn ui_package(dir: &TempDir, is_standalone: &str) {
+    create_test_file(
+        dir.path(),
+        "node_modules/@ui/kit/package.json",
+        r#"{
+  "name": "@ui/kit",
+  "exports": {
+    "./bar": { "types": "./types/bar.d.ts", "default": "./fesm2022/bar.mjs" }
+  }
+}"#,
+    );
+    create_test_file(
+        dir.path(),
+        "node_modules/@ui/kit/fesm2022/bar.mjs",
+        "export class UiBar {}\nexport class UiShout {}\n",
+    );
+    create_test_file(
+        dir.path(),
+        "node_modules/@ui/kit/types/bar.d.ts",
+        r"import { UiBar } from './_bar-chunk.js';
+export { UiShout } from './_bar-chunk.js';
+export { UiBar };
+",
+    );
+    create_test_file(
+        dir.path(),
+        "node_modules/@ui/kit/types/_bar-chunk.d.ts",
+        &format!(
+            r#"import * as i0 from '@angular/core';
+declare class UiBar {{
+    static ɵfac: i0.ɵɵFactoryDeclaration<UiBar, never>;
+    static ɵcmp: i0.ɵɵComponentDeclaration<UiBar, "ui-bar", ["uiBar"], {{ "value": {{ "alias": "value"; "required": false; }}; }}, {{}}, never, never, {is_standalone}, never>;
+}}
+declare class UiShout {{
+    static ɵfac: i0.ɵɵFactoryDeclaration<UiShout, never>;
+    static ɵpipe: i0.ɵɵPipeDeclaration<UiShout, "shout", {is_standalone}>;
+}}
+export {{ UiBar, UiShout }};
+"#
+        ),
+    );
+}
+
+#[test]
+fn package_component_used_only_inside_defer_is_lazy_loaded() {
+    let dir = TempDir::new().unwrap();
+    ui_package(&dir, "true");
+    let result = transform(
+        &dir,
+        r"
+import { Component } from '@angular/core';
+import { UiBar } from '@ui/kit/bar';
+
+@Component({
+    selector: 'app-parent',
+    imports: [UiBar],
+    template: '@defer { <ui-bar/> }',
+})
+export class Parent {}
+",
+    );
+    let code = &result.code;
+    assert_lazy(code, "@ui/kit/bar", "UiBar");
+    assert!(!compact(code).contains("dependencies:"), "{code}");
+    assert!(!code.contains("import { UiBar }"), "{code}");
+}
+
+#[test]
+fn package_component_also_used_outside_defer_stays_eager() {
+    let dir = TempDir::new().unwrap();
+    ui_package(&dir, "true");
+    let result = transform(
+        &dir,
+        r"
+import { Component } from '@angular/core';
+import { UiBar } from '@ui/kit/bar';
+
+@Component({
+    selector: 'app-parent',
+    imports: [UiBar],
+    template: '<ui-bar/> @defer { <ui-bar/> }',
+})
+export class Parent {}
+",
+    );
+    let code = &result.code;
+    assert_eager(code, "@ui/kit/bar");
+    assert!(code.contains("import { UiBar }"), "{code}");
+}
+
+#[test]
+fn package_component_not_declared_standalone_stays_eager() {
+    let dir = TempDir::new().unwrap();
+    ui_package(&dir, "false");
+    let result = transform(
+        &dir,
+        r"
+import { Component } from '@angular/core';
+import { UiBar } from '@ui/kit/bar';
+
+@Component({
+    selector: 'app-parent',
+    imports: [UiBar],
+    template: '@defer { <ui-bar/> }',
+})
+export class Parent {}
+",
+    );
+    let code = &result.code;
+    assert_eager(code, "@ui/kit/bar");
+    assert!(code.contains("import { UiBar } from '@ui/kit/bar';"), "{code}");
+    assert!(compact(code).contains("ɵɵgetComponentDepsFactory(Parent,[UiBar])"), "{code}");
+}
+
+#[test]
+fn package_pipe_used_only_inside_defer_is_lazy_loaded() {
+    let dir = TempDir::new().unwrap();
+    ui_package(&dir, "true");
+    let result = transform(
+        &dir,
+        r#"
+import { Component } from '@angular/core';
+import { UiShout } from '@ui/kit/bar';
+
+@Component({
+    selector: 'app-parent',
+    imports: [UiShout],
+    template: '@defer { {{ "hi" | shout }} }',
+})
+export class Parent {}
+"#,
+    );
+    let code = &result.code;
+    assert_lazy(code, "@ui/kit/bar", "UiShout");
+    assert!(!compact(code).contains("dependencies:"), "{code}");
+    assert!(!code.contains("import { UiShout }"), "{code}");
+}
+
+#[test]
+fn package_with_a_types_field_and_export_star_is_lazy_loaded() {
+    let dir = TempDir::new().unwrap();
+    create_test_file(
+        dir.path(),
+        "node_modules/old-kit/package.json",
+        r#"{ "name": "old-kit", "main": "index.js", "typings": "index.d.ts" }"#,
+    );
+    create_test_file(dir.path(), "node_modules/old-kit/index.js", "export class OldCard {}\n");
+    create_test_file(dir.path(), "node_modules/old-kit/index.d.ts", "export * from './card';\n");
+    create_test_file(
+        dir.path(),
+        "node_modules/old-kit/card.d.ts",
+        r#"import * as i0 from '@angular/core';
+export declare class OldCard {
+    static ɵcmp: i0.ɵɵComponentDeclaration<OldCard, "old-card", never, {}, {}, never, never, true, never>;
+}
+"#,
+    );
+    let result = transform(
+        &dir,
+        r"
+import { Component } from '@angular/core';
+import { OldCard } from 'old-kit';
+
+@Component({
+    selector: 'app-parent',
+    imports: [OldCard],
+    template: '@defer { <old-card/> }',
+})
+export class Parent {}
+",
+    );
+    assert_lazy(&result.code, "old-kit", "OldCard");
+}
+
+#[test]
+fn source_file_re_exporting_a_package_component_is_lazy_loaded() {
+    let dir = TempDir::new().unwrap();
+    ui_package(&dir, "true");
+    create_test_file(dir.path(), "app/ui.ts", "export { UiBar } from '@ui/kit/bar';\n");
+    let result = transform(
+        &dir,
+        r"
+import { Component } from '@angular/core';
+import { UiBar } from './ui';
+
+@Component({
+    selector: 'app-parent',
+    imports: [UiBar],
+    template: '@defer { <ui-bar/> }',
+})
+export class Parent {}
+",
+    );
+    assert_lazy(&result.code, "./ui", "UiBar");
+}
+
+/// The `.d.ts` text of a standalone component `KCard` with the selector
+/// `selector`, written after `prefix` (`export declare `, `declare `,
+/// `export default `).
+fn declared_card(prefix: &str, selector: &str) -> String {
+    format!(
+        r#"import * as i0 from '@angular/core';
+{prefix}class KCard {{
+    static ɵfac: i0.ɵɵFactoryDeclaration<KCard, never>;
+    static ɵcmp: i0.ɵɵComponentDeclaration<KCard, "{selector}", never, {{}}, {{}}, never, never, true, never>;
+}}
+"#
+    )
+}
+
+/// The `.d.ts` text of an NgModule `name`.
+fn declared_module(name: &str) -> String {
+    format!(
+        r"import * as i0 from '@angular/core';
+export declare class {name} {{
+    static ɵmod: i0.ɵɵNgModuleDeclaration<{name}, never, never, never>;
+    static ɵinj: i0.ɵɵInjectorDeclaration<{name}>;
+}}
+"
+    )
+}
+
+/// Write the files of the package `kit` (paths relative to it).
+fn kit_package(dir: &TempDir, files: &[(&str, &str)]) {
+    for (name, content) in files {
+        create_test_file(dir.path(), &format!("node_modules/kit/{name}"), content);
+    }
+}
+
+/// A parent that imports `KCard` with `import_line` and uses it only inside
+/// `@defer`.
+fn deferred_card_parent(import_line: &str) -> String {
+    format!(
+        r"
+import {{ Component }} from '@angular/core';
+{import_line}
+
+@Component({{
+    selector: 'app-parent',
+    imports: [KCard],
+    template: '@defer {{ <k-card/> }}',
+}})
+export class Parent {{}}
+"
+    )
+}
+
+/// `KCard` from `module` is lazy-loaded as `member`, and its static import
+/// is gone.
+fn assert_card_lazy(code: &str, module: &str, member: &str) {
+    assert_lazy(code, module, member);
+    assert!(!code.contains(&format!("from '{module}'")), "{code}");
+    assert!(!compact(code).contains("dependencies:"), "{code}");
+}
+
+/// Transform `source` as `app/parent.component.ts` on another thread and
+/// return its code, failing when that takes longer than `limit`.
+fn transform_within(dir: &TempDir, source: String, limit: std::time::Duration) -> String {
+    let path = create_test_file(dir.path(), "app/parent.component.ts", &source);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let allocator = Allocator::default();
+        let result = transform_angular_file(
+            &allocator,
+            path.to_str().unwrap(),
+            &source,
+            Some(&options()),
+            None,
+        );
+        let _ = sender.send(result.code);
+    });
+    receiver.recv_timeout(limit).expect("the transform did not finish in time")
+}
+
+#[test]
+fn package_export_star_cycle_is_read_once() {
+    // Each file of the cycle has two `export *`: walking every path through
+    // it takes 2^64 steps. `XModule` is an NgModule, so no path finds a
+    // class to defer and none stops the walk early.
+    let dir = TempDir::new().unwrap();
+    kit_package(
+        &dir,
+        &[
+            (
+                "package.json",
+                r#"{ "name": "kit", "exports": { ".": { "types": "./index.d.ts", "default": "./index.mjs" } } }"#,
+            ),
+            ("index.mjs", "export class XModule {}\n"),
+            ("index.d.ts", "export * from './a';\nexport * from './b';\nexport * from './d';\n"),
+            ("a.d.ts", "export * from './index';\nexport * from './b';\n"),
+            ("b.d.ts", "export * from './index';\nexport * from './a';\n"),
+            ("d.d.ts", &declared_module("XModule")),
+        ],
+    );
+    let limit = std::time::Duration::from_secs(20);
+    let code = transform_within(
+        &dir,
+        r"
+import { Component } from '@angular/core';
+import { XModule } from 'kit';
+
+@Component({
+    selector: 'app-parent',
+    imports: [XModule],
+    template: '@defer { <span>x</span> }',
+})
+export class Parent {}
+"
+        .to_string(),
+        limit,
+    );
+    assert!(code.contains("import { XModule } from 'kit';"), "{code}");
+    assert!(compact(&code).contains("ɵɵgetComponentDepsFactory(Parent,[XModule])"), "{code}");
+
+    // A name no file of the cycle exports.
+    let code = transform_within(
+        &dir,
+        r"
+import { Component } from '@angular/core';
+import { Missing } from 'kit';
+
+@Component({
+    selector: 'app-parent',
+    imports: [Missing],
+    template: '@defer { <k-missing/> }',
+})
+export class Parent {}
+"
+        .to_string(),
+        limit,
+    );
+    assert!(code.contains("import { Missing } from 'kit';"), "{code}");
+    assert!(compact(&code).contains("ɵɵgetComponentDepsFactory(Parent,[Missing])"), "{code}");
+}
+
+#[test]
+fn package_exports_without_a_default_condition_is_lazy_loaded() {
+    let dir = TempDir::new().unwrap();
+    kit_package(
+        &dir,
+        &[
+            (
+                "package.json",
+                r#"{ "name": "kit", "type": "module", "exports": { ".": { "types": "./types/index.d.ts", "import": "./index.mjs" } } }"#,
+            ),
+            ("index.mjs", "export class KCard {}\n"),
+            ("types/index.d.ts", &declared_card("export declare ", "k-card")),
+        ],
+    );
+    let result = transform(&dir, &deferred_card_parent("import { KCard } from 'kit';"));
+    assert_card_lazy(&result.code, "kit", "KCard");
+}
+
+#[test]
+fn package_with_types_nested_in_import_condition_is_lazy_loaded() {
+    let dir = TempDir::new().unwrap();
+    kit_package(
+        &dir,
+        &[
+            (
+                "package.json",
+                r#"{ "name": "kit", "exports": { ".": {
+  "import": { "types": "./index.d.mts", "default": "./index.mjs" },
+  "require": { "types": "./index.d.cts", "default": "./index.cjs" }
+} } }"#,
+            ),
+            ("index.mjs", "export class KCard {}\n"),
+            ("index.cjs", "exports.KCard = class KCard {};\n"),
+            ("index.d.mts", &declared_card("export declare ", "k-card")),
+            ("index.d.cts", &declared_card("export declare ", "k-cjs-card")),
+        ],
+    );
+    let result = transform(&dir, &deferred_card_parent("import { KCard } from 'kit';"));
+    assert_card_lazy(&result.code, "kit", "KCard");
+}
+
+#[test]
+fn package_with_only_module_and_typings_fields_is_lazy_loaded() {
+    let dir = TempDir::new().unwrap();
+    kit_package(
+        &dir,
+        &[
+            (
+                "package.json",
+                r#"{ "name": "kit", "module": "fesm2015/kit.mjs", "typings": "kit.d.ts" }"#,
+            ),
+            ("fesm2015/kit.mjs", "export class KCard {}\n"),
+            ("kit.d.ts", &declared_card("export declare ", "k-card")),
+        ],
+    );
+    let result = transform(&dir, &deferred_card_parent("import { KCard } from 'kit';"));
+    assert_card_lazy(&result.code, "kit", "KCard");
+}
+
+#[test]
+fn package_typings_found_through_types_versions_are_read() {
+    let dir = TempDir::new().unwrap();
+    kit_package(
+        &dir,
+        &[
+            (
+                "package.json",
+                r#"{ "name": "kit", "main": "./index.js", "typesVersions": { "*": { "*": ["dist/types/*"] } } }"#,
+            ),
+            ("index.js", "export {};\n"),
+            ("card.js", "export class KCard {}\n"),
+            ("dist/types/card.d.ts", &declared_card("export declare ", "k-card")),
+        ],
+    );
+    let result = transform(&dir, &deferred_card_parent("import { KCard } from 'kit/card';"));
+    assert_card_lazy(&result.code, "kit/card", "KCard");
+}
+
+#[test]
+fn package_main_with_a_sibling_declaration_file_is_lazy_loaded() {
+    let dir = TempDir::new().unwrap();
+    kit_package(
+        &dir,
+        &[
+            ("package.json", r#"{ "name": "kit", "main": "lib/index.js" }"#),
+            ("lib/index.js", "export class KCard {}\n"),
+            ("lib/index.d.ts", &declared_card("export declare ", "k-card")),
+        ],
+    );
+    let result = transform(&dir, &deferred_card_parent("import { KCard } from 'kit';"));
+    assert_card_lazy(&result.code, "kit", "KCard");
+}
+
+#[test]
+fn package_types_condition_after_default_is_read() {
+    // TypeScript tries `default` first, finds no `index.d.mts` for
+    // `index.mjs`, and moves on to `types`.
+    let dir = TempDir::new().unwrap();
+    kit_package(
+        &dir,
+        &[
+            (
+                "package.json",
+                r#"{ "name": "kit", "exports": { ".": { "default": "./index.mjs", "types": "./index.d.ts" } } }"#,
+            ),
+            ("index.mjs", "export class KCard {}\n"),
+            ("index.d.ts", &declared_card("export declare ", "k-card")),
+        ],
+    );
+    let result = transform(&dir, &deferred_card_parent("import { KCard } from 'kit';"));
+    assert_card_lazy(&result.code, "kit", "KCard");
+}
+
+#[test]
+fn package_typed_by_an_at_types_package_is_lazy_loaded() {
+    let dir = TempDir::new().unwrap();
+    kit_package(
+        &dir,
+        &[
+            ("package.json", r#"{ "name": "kit", "main": "index.js" }"#),
+            ("index.js", "export class KCard {}\n"),
+        ],
+    );
+    create_test_file(
+        dir.path(),
+        "node_modules/@types/kit/package.json",
+        r#"{ "name": "@types/kit", "types": "index.d.ts" }"#,
+    );
+    create_test_file(
+        dir.path(),
+        "node_modules/@types/kit/index.d.ts",
+        &declared_card("export declare ", "k-card"),
+    );
+    let result = transform(&dir, &deferred_card_parent("import { KCard } from 'kit';"));
+    assert_card_lazy(&result.code, "kit", "KCard");
+}
+
+/// A library built with ng-packagr into `dist/my-lib`. A tsconfig `paths`
+/// entry for its directory reads `typings`, not `exports`.
+fn dist_library(dir: &TempDir) {
+    create_test_file(
+        dir.path(),
+        "dist/my-lib/package.json",
+        r#"{
+  "name": "my-lib",
+  "module": "fesm2022/my-lib.mjs",
+  "typings": "types/my-lib.d.ts",
+  "exports": {
+    ".": { "types": "./types/my-lib.d.ts", "default": "./fesm2022/my-lib.mjs" }
+  }
+}"#,
+    );
+    create_test_file(dir.path(), "dist/my-lib/fesm2022/my-lib.mjs", "export class KCard {}\n");
+    create_test_file(
+        dir.path(),
+        "dist/my-lib/types/my-lib.d.ts",
+        &declared_card("export declare ", "k-card"),
+    );
+}
+
+/// Whether `dependencies` lists `file` of `dir`.
+fn lists(dependencies: &[String], dir: &TempDir, file: &str) -> bool {
+    let file = std::fs::canonicalize(dir.path().join(file)).unwrap();
+    dependencies.iter().any(|d| std::fs::canonicalize(d).is_ok_and(|d| d == file))
+}
+
+#[cfg(unix)]
+#[test]
+fn library_linked_into_node_modules_is_lazy_loaded() {
+    // A workspace package (`workspace:*`, `link:`) resolves to its real path,
+    // outside `node_modules`.
+    let dir = TempDir::new().unwrap();
+    dist_library(&dir);
+    std::fs::create_dir_all(dir.path().join("node_modules")).unwrap();
+    std::os::unix::fs::symlink("../dist/my-lib", dir.path().join("node_modules/my-lib")).unwrap();
+    let result = transform(&dir, &deferred_card_parent("import { KCard } from 'my-lib';"));
+    assert_card_lazy(&result.code, "my-lib", "KCard");
+    // It is rebuilt while the app is watched.
+    assert!(
+        lists(&result.dependencies, &dir, "dist/my-lib/types/my-lib.d.ts"),
+        "{:?}",
+        result.dependencies
+    );
+}
+
+#[test]
+fn library_mapped_by_tsconfig_paths_is_lazy_loaded() {
+    let dir = TempDir::new().unwrap();
+    dist_library(&dir);
+    let tsconfig = create_test_file(
+        dir.path(),
+        "tsconfig.json",
+        r#"{ "compilerOptions": { "paths": { "my-lib": ["./dist/my-lib"] } } }"#,
+    );
+    let options = TransformOptions { tsconfig_path: Some(tsconfig), ..options() };
+    let result =
+        transform_with(&dir, &deferred_card_parent("import { KCard } from 'my-lib';"), &options);
+    assert_card_lazy(&result.code, "my-lib", "KCard");
+}
+
+#[test]
+fn source_file_next_to_a_declaration_file_is_read_as_source() {
+    // `./lazy` is `lazy.ts`, as for TypeScript: its decorator, not the
+    // `.d.ts` beside it, gives the selector.
+    let dir = TempDir::new().unwrap();
+    lazy_cmp(&dir);
+    create_test_file(
+        dir.path(),
+        "app/lazy.d.ts",
+        r#"import * as i0 from '@angular/core';
+export declare class LazyCmp {
+    static ɵcmp: i0.ɵɵComponentDeclaration<LazyCmp, "app-other", never, {}, {}, never, never, true, never>;
+}
+"#,
+    );
+    let result = transform(
+        &dir,
+        r"
+import { Component } from '@angular/core';
+import { LazyCmp } from './lazy';
+
+@Component({
+    selector: 'app-parent',
+    imports: [LazyCmp],
+    template: '@defer { <app-lazy/> }',
+})
+export class Parent {}
+",
+    );
+    let code = &result.code;
+    assert_lazy(code, "./lazy", "LazyCmp");
+    assert!(!code.contains("import { LazyCmp }"), "{code}");
+    assert!(lists(&result.dependencies, &dir, "app/lazy.ts"), "{:?}", result.dependencies);
+}
+
+#[test]
+fn package_default_exported_class_is_lazy_loaded_as_default() {
+    for typings in [
+        declared_card("export default ", "k-card"),
+        format!("{}export default KCard;\n", declared_card("declare ", "k-card")),
+    ] {
+        let dir = TempDir::new().unwrap();
+        kit_package(
+            &dir,
+            &[
+                ("package.json", r#"{ "name": "kit", "types": "./index.d.ts" }"#),
+                ("index.js", "export default class KCard {}\n"),
+                ("index.d.ts", &typings),
+            ],
+        );
+        let result = transform(&dir, &deferred_card_parent("import KCard from 'kit';"));
+        assert_card_lazy(&result.code, "kit", "default");
+    }
+}
+
+#[test]
+fn package_export_star_sources_are_read_in_order() {
+    // Both stars export a `KCard`: TypeScript keeps the first one's.
+    let dir = TempDir::new().unwrap();
+    kit_package(
+        &dir,
+        &[
+            ("package.json", r#"{ "name": "kit", "types": "./index.d.ts" }"#),
+            ("index.d.ts", "export * from './xa';\nexport * from './ya';\n"),
+            ("xa.d.ts", &declared_card("export declare ", "k-a")),
+            ("ya.d.ts", &declared_card("export declare ", "k-card")),
+        ],
+    );
+    let result = transform(
+        &dir,
+        r"
+import { Component } from '@angular/core';
+import { KCard } from 'kit';
+
+@Component({
+    selector: 'app-parent',
+    imports: [KCard],
+    template: '@defer { <k-a/> }',
+})
+export class Parent {}
+",
+    );
+    assert_card_lazy(&result.code, "kit", "KCard");
+}
+
+#[test]
+fn package_export_star_stops_at_the_first_source_exporting_the_name() {
+    // The first star's `KCard` is an NgModule: the second's standalone
+    // `KCard` is not what the import names.
+    let dir = TempDir::new().unwrap();
+    kit_package(
+        &dir,
+        &[
+            (
+                "package.json",
+                r#"{ "name": "kit", "exports": { ".": { "types": "./index.d.ts", "default": "./index.mjs" } } }"#,
+            ),
+            ("index.mjs", "export class KCard {}\n"),
+            ("index.d.ts", "export * from './xa';\nexport * from './ya';\n"),
+            ("xa.d.ts", &declared_module("KCard")),
+            ("ya.d.ts", &declared_card("export declare ", "k-card")),
+        ],
+    );
+    let result = transform(
+        &dir,
+        r"
+import { Component, CUSTOM_ELEMENTS_SCHEMA } from '@angular/core';
+import { KCard } from 'kit';
+
+@Component({
+    selector: 'app-parent',
+    imports: [KCard],
+    schemas: [CUSTOM_ELEMENTS_SCHEMA],
+    template: '@defer { <k-card/> }',
+})
+export class Parent {}
+",
+    );
+    let code = &result.code;
+    assert_eager(code, "kit");
+    assert!(code.contains("import { KCard } from 'kit';"), "{code}");
+    assert!(compact(code).contains("ɵɵgetComponentDepsFactory(Parent,[KCard])"), "{code}");
+}
+
+#[test]
+fn package_export_import_equals_shadows_export_star() {
+    // `export import KCard = Ns.RealModule` is the file's own export, so the
+    // standalone `KCard` of `export *` is not what the import names.
+    let dir = TempDir::new().unwrap();
+    kit_package(
+        &dir,
+        &[
+            (
+                "package.json",
+                r#"{ "name": "kit", "exports": { ".": { "types": "./index.d.ts", "default": "./index.mjs" } } }"#,
+            ),
+            ("index.mjs", "export class KCard {}\n"),
+            (
+                "index.d.ts",
+                r"import * as i0 from '@angular/core';
+export declare namespace Ns {
+    class RealModule {
+        static ɵmod: i0.ɵɵNgModuleDeclaration<RealModule, never, never, never>;
+    }
+}
+export import KCard = Ns.RealModule;
+export * from './star';
+",
+            ),
+            ("star.d.ts", &declared_card("export declare ", "k-card")),
+        ],
+    );
+    let result = transform(
+        &dir,
+        r"
+import { Component, CUSTOM_ELEMENTS_SCHEMA } from '@angular/core';
+import { KCard } from 'kit';
+
+@Component({
+    selector: 'app-parent',
+    imports: [KCard],
+    schemas: [CUSTOM_ELEMENTS_SCHEMA],
+    template: '@defer { <k-card/> }',
+})
+export class Parent {}
+",
+    );
+    let code = &result.code;
+    assert_eager(code, "kit");
+    assert!(code.contains("import { KCard } from 'kit';"), "{code}");
+}
+
+#[test]
+fn package_typings_listed_in_file_replacements_are_read_from_the_replacement() {
+    // The package's `KCard` is an NgModule; the replacement's is a standalone
+    // component, which is what the build reads.
+    let dir = TempDir::new().unwrap();
+    kit_package(
+        &dir,
+        &[
+            (
+                "package.json",
+                r#"{ "name": "kit", "exports": { ".": { "types": "./index.d.ts", "default": "./index.mjs" } } }"#,
+            ),
+            ("index.mjs", "export class KCard {}\n"),
+            ("index.d.ts", &declared_module("KCard")),
+        ],
+    );
+    create_test_file(
+        dir.path(),
+        "app/replacements/kit.d.ts",
+        &declared_card("export declare ", "k-card"),
+    );
+    let options = TransformOptions {
+        file_replacements: Some(std::collections::HashMap::from([(
+            dir.path().join("node_modules/kit/index.d.ts"),
+            dir.path().join("app/replacements/kit.d.ts"),
+        )])),
+        ..options()
+    };
+    let result =
+        transform_with(&dir, &deferred_card_parent("import { KCard } from 'kit';"), &options);
+    assert_card_lazy(&result.code, "kit", "KCard");
+    assert!(
+        lists(&result.dependencies, &dir, "app/replacements/kit.d.ts"),
+        "{:?}",
+        result.dependencies
+    );
+}

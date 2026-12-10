@@ -41,8 +41,8 @@
 use indexmap::IndexMap;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Class, Declaration, ExportDefaultDeclarationKind, Expression, ObjectPropertyKind, Program,
-    Statement,
+    Class, ClassElement, Declaration, ExportDefaultDeclarationKind, Expression, ObjectPropertyKind,
+    Program, Statement, TSLiteral, TSType,
 };
 
 use crate::ast::expression::AngularExpression;
@@ -301,6 +301,47 @@ pub(super) fn decorated_class_selector<'a>(
     }
     let selector = selector.filter(|selector| standalone && !selector.trim().is_empty())?;
     Some(if name_key == "name" { ClassUse::Pipe(selector) } else { ClassUse::Selector(selector) })
+}
+
+/// The [`ClassUse`] of a class a `.d.ts` file declares, when it is a
+/// standalone component, directive or pipe: read from the type of its static
+/// `ɵcmp` or `ɵdir` (`ɵɵComponentDeclaration<T, "selector", …, IsStandalone,
+/// …>`) or `ɵpipe` (`ɵɵPipeDeclaration<T, "name", IsStandalone>`), as ngtsc's
+/// `DtsMetadataReader` reads a class compiled into a package.
+pub(super) fn declared_class_selector(class: &Class<'_>) -> Option<ClassUse> {
+    let (property, standalone_index) = class.body.body.iter().find_map(|element| {
+        let ClassElement::PropertyDefinition(property) = element else { return None };
+        if !property.r#static {
+            return None;
+        }
+        let key = property.key.static_name()?;
+        if key == "ɵcmp" || key == "ɵdir" {
+            Some((property, 7))
+        } else if key == "ɵpipe" {
+            Some((property, 2))
+        } else {
+            None
+        }
+    })?;
+    let TSType::TSTypeReference(reference) = &property.type_annotation.as_ref()?.type_annotation
+    else {
+        return None;
+    };
+    let params = &reference.type_arguments.as_ref()?.params;
+    let literal = |index: usize| match params.get(index) {
+        Some(TSType::TSLiteralType(literal)) => Some(&literal.literal),
+        _ => None,
+    };
+    // A missing or non-literal `IsStandalone` is `false`, as for ngtsc.
+    if !matches!(literal(standalone_index), Some(TSLiteral::BooleanLiteral(value)) if value.value) {
+        return None;
+    }
+    let Some(TSLiteral::StringLiteral(name)) = literal(1) else { return None };
+    let name = name.value.as_str()?.to_string();
+    if name.trim().is_empty() {
+        return None;
+    }
+    Some(if standalone_index == 2 { ClassUse::Pipe(name) } else { ClassUse::Selector(name) })
 }
 
 /// What a template matches against an `imports` class to tell whether it
