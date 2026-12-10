@@ -2315,6 +2315,32 @@ fn test_unclosed_comment_stays_as_text() {
 }
 
 #[test]
+fn test_unclosed_comment_text_names_no_keyframes() {
+    // The text of an unclosed comment is CSS, but `@keyframes` there starts
+    // no rule, so a global `pulse` keeps its name. A local keyframes is
+    // still scoped in an animation after the `/*`.
+    let cases = [
+        (
+            ".live { animation: pulse 1s; } /* TODO: use @keyframes pulse",
+            ".live[_ngcontent-%COMP%] { animation: pulse 1s; } /* TODO: use @keyframes pulse",
+        ),
+        (
+            "@keyframes p {} a{animation: p 1s} /* b{animation: p 2s}",
+            "@keyframes _ngcontent-%COMP%_p {} a[_ngcontent-%COMP%]{animation: _ngcontent-%COMP%_p 1s} /*[_ngcontent-%COMP%]   b[_ngcontent-%COMP%]{animation: _ngcontent-%COMP%_p 2s}",
+        ),
+    ];
+    for version in SHIM_VERSIONS {
+        for (css, expected) in cases {
+            assert_eq!(
+                shim_css_text_for_version(css, NG_CONTENT, NG_HOST, version),
+                expected,
+                "{css:?} at {version:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn test_unclosed_quote_at_end_does_not_panic() {
     let cases = [
         ("a{animation-name: '}", "a[_ngcontent-%COMP%]{animation-name: '}"),

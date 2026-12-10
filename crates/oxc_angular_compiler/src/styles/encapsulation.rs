@@ -472,9 +472,15 @@ const ANIMATION_KEYWORDS: &[&str] = &[
 
 /// Scope keyframes rules and animation properties.
 fn scope_keyframes_related_css(css: &str, scope_selector: &str) -> String {
-    // First pass: scope @keyframes names and collect them
+    // First pass: scope @keyframes names and collect them. A `/*` left after
+    // `extract_comments` is never closed, and its text stays CSS. Our name
+    // scan finds `@keyframes` anywhere, while Angular's only matches one that
+    // starts a rule, so `a{animation:p 1s} /* use @keyframes p` would rename
+    // a global `p`: names are only read before that `/*`.
     let mut local_keyframes: HashSet<String> = HashSet::new();
-    let result = scope_keyframes_names(css, scope_selector, &mut local_keyframes);
+    let (head, tail) = css.split_at(css.find("/*").unwrap_or(css.len()));
+    let mut result = scope_keyframes_names(head, scope_selector, &mut local_keyframes);
+    result.push_str(tail);
 
     // Second pass: scope animation and animation-name properties
     scope_animation_rules(&result, scope_selector, &local_keyframes)
