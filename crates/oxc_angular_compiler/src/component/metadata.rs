@@ -261,6 +261,26 @@ impl AngularVersion {
         self.is_at_least_22_2_next(5)
     }
 
+    /// Check if `ShadowCss` looks for `::ng-deep` in each rule's selector with
+    /// a fresh regex (v22.2.2+ / v22.3.0-next.1+).
+    ///
+    /// `angular/angular@a4f1a94948` (v22.2.0-next.2) called `.test()` on the
+    /// global `_shadowDeepSelectors` regex, so its `lastIndex` carried over to
+    /// the next rule when nothing reset it, and a following `::ng-deep` could
+    /// be missed. `angular/angular@ff0dbf1cd4` fixed that in v22.3.0-next.1,
+    /// and it was cherry-picked into v22.2.2 (`fa63bfad14`).
+    ///
+    /// Oxc reproduces the leak only within one stylesheet: in Angular the regex
+    /// is shared by the whole process, so `lastIndex` also carries over from
+    /// the stylesheet compiled before, which Oxc cannot know. See
+    /// `SelectorScoper::deep_selectors_last_index` in `styles/encapsulation.rs`.
+    pub fn isolates_ng_deep_detection(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(22, 2, 2),
+            Self::new(22, 3, 0).with_prerelease(Prerelease::Next(1)),
+        ])
+    }
+
     /// Check if this version's runtime supports chained query instructions
     /// (`ɵɵviewQuery(p1)(p2)`, `ɵɵcontentQuerySignal(...)(...)`).
     ///
