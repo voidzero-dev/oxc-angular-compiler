@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.0.47 - 2026-12-10
+
+- Deferred standalone components, directives and pipes from packages and workspace libraries when they are used only in `@defer`, reading their `.d.ts` like ngtsc.
+- Matched Angular's style encapsulation: nested rules under `::ng-deep`, an unclosed comment kept as text (no more panics at the end of a stylesheet), and keyframes scoped only where a rule starts with `@keyframes`.
+- Fixed the Vite plugin: `fileReplacements` for every module and for imported values, linking partial declarations outside `node_modules`, async downleveled in dependencies for zone.js apps, `@angular/compiler` loaded in JIT mode, TypeScript stripped with the plugin's tsconfig, and Vite's `server.hmr` setting respected.
+- Fixed source maps (columns inside copied code, line starts, JS line breaks, JIT), stale Vitest watch caches, and Vitest re-runs with `liveReload: false`.
+- Matched Angular's template parser and errors: positions, counts and code frames, CRLF and escaped inline templates, BOM, void tags, comments, doctypes, tag and attribute names, escaped strings, and processing instructions.
+- Updated Oxc to 0.162, napi-rs to 3.17.0, and other dependencies.
+
 ## 0.0.46 - 2026-11-26
 
 - Failed like ngtsc on bad legacy animation event names, like `(@fade.typo)`, instead of turning them into DOM listeners.
