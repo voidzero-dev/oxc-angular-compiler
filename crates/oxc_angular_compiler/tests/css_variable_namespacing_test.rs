@@ -153,3 +153,23 @@ export class C { v = 1; }
         assert!(update.contains(expected), "{version:?}:\n{update}");
     }
 }
+
+/// `bind-x` is `[x]`, so `bind-style.*` / `bind-class.*` / `bind-attr.*` are
+/// split like their bracket forms (and CSS variables are namespaced).
+#[test]
+fn bind_prefix_splits_style_class_and_attr() {
+    let code = compile(
+        r#"import {Component} from '@angular/core';
+@Component({selector: 'c', template: '<div bind-style.--a="v" bind-style.width.px="v" bind-class.on="v" bind-attr.role="v"></div>'})
+export class C { v = 1; }
+"#,
+        None,
+    );
+    assert!(
+        has(&code, r#"i0.ɵɵstyleProp("--%NS%a", ctx.v)("width", ctx.v, "px")"#),
+        "style:\n{code}"
+    );
+    assert!(has(&code, r#"i0.ɵɵclassProp("on", ctx.v)"#), "class:\n{code}");
+    assert!(has(&code, r#"i0.ɵɵattribute("role", ctx.v)"#), "attr:\n{code}");
+    assert!(!code.contains("domProperty"), "no DOM property:\n{code}");
+}

@@ -591,6 +591,33 @@ impl<'a> HtmlToR3Transform<'a> {
         self.angular_version.is_none_or(|v| v.supports_animate_instructions())
     }
 
+    /// Splits a bound property name (`[name]` or `bind-name`) into its binding
+    /// type, the name it binds and a unit, as Angular's
+    /// `createBoundElementProperty` does: `attr.x`, `class.x`, `style.x`,
+    /// `style.x.unit`, `animate.x`, or a plain property.
+    fn split_property_name<'s>(
+        &self,
+        prop_name: &'s str,
+    ) -> (BindingType, &'s str, Option<&'s str>) {
+        if let Some(stripped) = prop_name.strip_prefix("attr.") {
+            (BindingType::Attribute, stripped, None)
+        } else if let Some(stripped) = prop_name.strip_prefix("class.") {
+            (BindingType::Class, stripped, None)
+        } else if let Some(stripped) = prop_name.strip_prefix("style.") {
+            // Check for unit suffix: style.width.px -> property="width", unit="px"
+            if let Some(dot_pos) = stripped.find('.') {
+                (BindingType::Style, &stripped[..dot_pos], Some(&stripped[dot_pos + 1..]))
+            } else {
+                (BindingType::Style, stripped, None)
+            }
+        } else if prop_name.starts_with("animate.") && self.supports_animate() {
+            // [animate.xxx] keeps the full name "animate.xxx"
+            (BindingType::Animation, prop_name, None)
+        } else {
+            (BindingType::Property, prop_name, None)
+        }
+    }
+
     /// The name a `[style.x]` binding binds: Angular's binding parser namespaces
     /// a CSS variable (`--x` to `--%NS%x`) from v22.1.0-next.5
     /// (`namespaceCssVariable` in `createBoundElementProperty`).
@@ -3935,13 +3962,17 @@ impl<'a> HtmlToR3Transform<'a> {
                                 key_span,
                             ));
                         } else {
+                            // `bind-style.x` is `[style.x]`: Angular's `parsePropertyBinding`
+                            // handles both forms the same way.
+                            let (binding_type, final_name, unit) = self.split_property_name(rest);
+                            // Angular looks i18n meta up by the full name (`attr.title`).
                             let i18n = i18n_attrs_meta.remove(rest);
                             let mut bound_attr = self.create_bound_attribute(
                                 element_name,
-                                rest,
+                                final_name,
                                 attr,
-                                BindingType::Property,
-                                None,
+                                binding_type,
+                                unit,
                                 key_span,
                             );
                             bound_attr.i18n = i18n;
@@ -4053,26 +4084,7 @@ impl<'a> HtmlToR3Transform<'a> {
                     ));
                     continue;
                 }
-                let (binding_type, final_name, unit) =
-                    if let Some(stripped) = prop_name.strip_prefix("attr.") {
-                        (BindingType::Attribute, stripped, None)
-                    } else if let Some(stripped) = prop_name.strip_prefix("class.") {
-                        (BindingType::Class, stripped, None)
-                    } else if let Some(stripped) = prop_name.strip_prefix("style.") {
-                        // Check for unit suffix: style.width.px -> property="width", unit="px"
-                        if let Some(dot_pos) = stripped.find('.') {
-                            let prop = &stripped[..dot_pos];
-                            let unit_str = &stripped[dot_pos + 1..];
-                            (BindingType::Style, prop, Some(unit_str))
-                        } else {
-                            (BindingType::Style, stripped, None)
-                        }
-                    } else if prop_name.starts_with("animate.") && self.supports_animate() {
-                        // [animate.xxx] keeps the full name "animate.xxx"
-                        (BindingType::Animation, prop_name, None)
-                    } else {
-                        (BindingType::Property, prop_name, None)
-                    };
+                let (binding_type, final_name, unit) = self.split_property_name(prop_name);
                 // Look up i18n metadata for this property binding (e.g., i18n-heading for [heading])
                 // Ported from Angular's categorizePropertyAttributes in r3_template_transform.ts
                 let i18n = i18n_attrs_meta.remove(final_name);
