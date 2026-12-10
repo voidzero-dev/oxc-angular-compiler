@@ -2779,7 +2779,11 @@ fn top_level_binding_names(program: &Program<'_>) -> rustc_hash::FxHashSet<Strin
                 }
             }
             BindingPattern::ArrayPattern(arr) => {
-                for el in arr.elements.iter().flatten() {
+                for el in arr
+                    .elements
+                    .iter()
+                    .filter_map(oxc_ast::ast::ArrayPatternElement::as_binding_pattern)
+                {
                     collect_pattern(el, out);
                 }
                 if let Some(rest) = &arr.rest {

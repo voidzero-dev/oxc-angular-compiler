@@ -1473,7 +1473,11 @@ impl<'a> LocalDecls<'a> {
                 }
             }
             BindingPattern::ArrayPattern(arr) => {
-                for elem in arr.elements.iter().flatten() {
+                for elem in arr
+                    .elements
+                    .iter()
+                    .filter_map(oxc_ast::ast::ArrayPatternElement::as_binding_pattern)
+                {
                     Self::collect_binding_names(elem, out);
                 }
                 if let Some(rest) = &arr.rest {

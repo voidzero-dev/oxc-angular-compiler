@@ -1819,7 +1819,11 @@ fn track_binding_pattern_names(pattern: &oxc_ast::ast::BindingPattern, names: &m
             }
         }
         BindingPattern::ArrayPattern(arr) => {
-            for elem in arr.elements.iter().flatten() {
+            for elem in arr
+                .elements
+                .iter()
+                .filter_map(oxc_ast::ast::ArrayPatternElement::as_binding_pattern)
+            {
                 track_binding_pattern_names(elem, names);
             }
             if let Some(rest) = &arr.rest {

@@ -1192,7 +1192,7 @@ fn for_each_binding_identifier<'a>(
         }
         BindingPattern::ArrayPattern(arr) => {
             for el in &arr.elements {
-                if let Some(el) = el {
+                if let Some(el) = el.as_binding_pattern() {
                     for_each_binding_identifier(el, f);
                 }
             }
@@ -1233,7 +1233,7 @@ fn for_each_pattern_default<'a, 'src>(
         }
         BindingPattern::ArrayPattern(arr) => {
             for el in &arr.elements {
-                if let Some(el) = el {
+                if let Some(el) = el.as_binding_pattern() {
                     for_each_pattern_default(el, f);
                 }
             }
@@ -2073,7 +2073,9 @@ fn collect_assignment_target_symbols<'a>(
         T::TSNonNullExpression(ts) => collect_expr_symbols(&ts.expression, semantic, out, called),
         T::TSTypeAssertion(ts) => collect_expr_symbols(&ts.expression, semantic, out, called),
         T::ArrayAssignmentTarget(arr) => {
-            for el in arr.elements.iter().flatten() {
+            for el in arr.elements.iter().filter_map(
+                oxc_ast::ast::ArrayAssignmentTargetElement::as_assignment_target_maybe_default,
+            ) {
                 collect_assignment_target_maybe_default_symbols(el, semantic, out, called);
             }
             if let Some(rest) = &arr.rest {
@@ -2162,7 +2164,9 @@ fn collect_assignment_target_maybe_default_symbols<'a>(
         D::TSNonNullExpression(ts) => collect_expr_symbols(&ts.expression, semantic, out, called),
         D::TSTypeAssertion(ts) => collect_expr_symbols(&ts.expression, semantic, out, called),
         D::ArrayAssignmentTarget(arr) => {
-            for el in arr.elements.iter().flatten() {
+            for el in arr.elements.iter().filter_map(
+                oxc_ast::ast::ArrayAssignmentTargetElement::as_assignment_target_maybe_default,
+            ) {
                 collect_assignment_target_maybe_default_symbols(el, semantic, out, called);
             }
             if let Some(rest) = &arr.rest {
