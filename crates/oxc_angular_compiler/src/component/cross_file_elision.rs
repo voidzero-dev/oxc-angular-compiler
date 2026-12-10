@@ -818,9 +818,11 @@ impl Inner {
     }
 
     /// `spec`, as written in `containing_file`, resolved as TypeScript
-    /// resolves it: `None` unless that is a declaration file.
+    /// resolves it and replaced (`file_replacements`): `None` unless that is
+    /// a declaration file.
     fn resolve_declaration(&self, containing_file: &Path, spec: &str) -> Option<String> {
-        let path = self.dts_resolver.resolve_dts(containing_file, spec).ok()?.into_path_buf();
+        let resolved = self.dts_resolver.resolve_dts(containing_file, spec).ok()?;
+        let path = self.replace(resolved.path());
         is_declaration_file(&path).then(|| path.to_string_lossy().into_owned())
     }
 

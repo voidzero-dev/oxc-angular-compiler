@@ -3053,3 +3053,41 @@ export class Parent {}
     assert_eager(code, "kit");
     assert!(code.contains("import { KCard } from 'kit';"), "{code}");
 }
+
+#[test]
+fn package_typings_listed_in_file_replacements_are_read_from_the_replacement() {
+    // The package's `KCard` is an NgModule; the replacement's is a standalone
+    // component, which is what the build reads.
+    let dir = TempDir::new().unwrap();
+    kit_package(
+        &dir,
+        &[
+            (
+                "package.json",
+                r#"{ "name": "kit", "exports": { ".": { "types": "./index.d.ts", "default": "./index.mjs" } } }"#,
+            ),
+            ("index.mjs", "export class KCard {}\n"),
+            ("index.d.ts", &declared_module("KCard")),
+        ],
+    );
+    create_test_file(
+        dir.path(),
+        "app/replacements/kit.d.ts",
+        &declared_card("export declare ", "k-card"),
+    );
+    let options = TransformOptions {
+        file_replacements: Some(std::collections::HashMap::from([(
+            dir.path().join("node_modules/kit/index.d.ts"),
+            dir.path().join("app/replacements/kit.d.ts"),
+        )])),
+        ..options()
+    };
+    let result =
+        transform_with(&dir, &deferred_card_parent("import { KCard } from 'kit';"), &options);
+    assert_card_lazy(&result.code, "kit", "KCard");
+    assert!(
+        lists(&result.dependencies, &dir, "app/replacements/kit.d.ts"),
+        "{:?}",
+        result.dependencies
+    );
+}
