@@ -98,10 +98,11 @@ pub struct CrossFileAnalyzer {
 
 struct Inner {
     resolver: Resolver,
-    /// Resolves a module to its type declarations (the `types` condition,
-    /// `types`/`typings` fields, `.d.ts` files), as TypeScript does: the
-    /// selector of a class a package exports is read from its `.d.ts`.
-    types_resolver: Resolver,
+    /// Resolves modules as TypeScript does (`Resolver::resolve_dts`, i.e.
+    /// `ts.resolveModuleName` with `moduleResolution: "bundler"`): a module
+    /// that resolves to a `.d.ts` is compiled, and the selector of a class it
+    /// exports is read from the `.d.ts`, as ngtsc's `DtsMetadataReader` does.
+    dts_resolver: Resolver,
     /// Cache of file path -> export analysis
     cache: RefCell<FxHashMap<String, FxHashMap<String, ExportInfo>>>,
     /// Files currently being analyzed (for circular import detection)
@@ -249,49 +250,184 @@ fn standalone_class_selector<'a>(
     decorated_class_selector(class, consts, implicit_standalone)
 }
 
-/// What a local name of a `.d.ts` file is bound to.
-enum DeclaredBinding {
-    /// A standalone component, directive or pipe the file declares.
-    Class(ClassUse),
-    /// `import { imported as local } from source`.
-    Import(String, String),
+/// What a `.d.ts` file binds one of its exports to (see
+/// [`declared_export_step`]).
+enum DeclaredStep {
+    /// A class the file declares, under the local name `.1`: its
+    /// [`ClassUse`] when it is a standalone component, directive or pipe.
+    Class(Option<ClassUse>, String),
+    /// The export `.1` of the module `.0`: `export { .1 as name } from '.0'`,
+    /// or a local name imported from it.
+    Follow(String, String),
+    /// Anything else: a type, a variable, a namespace.
+    Other,
+    /// The file doesn't export the name itself: these `export *` sources,
+    /// in source order, each with whether it is `export type *`.
+    Stars(Vec<(String, bool)>),
 }
 
-/// The [`DeclaredBinding`] of the top-level name `local` in the `.d.ts`
-/// `program`: `None` for a class that isn't a standalone component,
-/// directive or pipe, and for anything else.
-fn declared_binding(program: &Program<'_>, local: &str) -> Option<DeclaredBinding> {
-    program.body.iter().find_map(|stmt| match stmt {
-        Statement::ClassDeclaration(class)
-            if class.id.as_ref().is_some_and(|id| id.name == local) =>
-        {
-            Some(declared_class_selector(class).map(DeclaredBinding::Class))
+/// Whether the class `class` is named `name`.
+fn class_named(class: &Class<'_>, name: &str) -> bool {
+    class.id.as_ref().is_some_and(|id| id.name == name)
+}
+
+/// Whether `decl` declares the value or type `name` (other than a class).
+fn declares(decl: &Declaration<'_>, name: &str) -> bool {
+    match decl {
+        Declaration::VariableDeclaration(vars) => vars
+            .declarations
+            .iter()
+            .any(|var| var.id.get_binding_identifiers().iter().any(|id| id.name == name)),
+        Declaration::FunctionDeclaration(f) => f.id.as_ref().is_some_and(|id| id.name == name),
+        Declaration::TSInterfaceDeclaration(d) => d.id.name == name,
+        Declaration::TSTypeAliasDeclaration(d) => d.id.name == name,
+        Declaration::TSEnumDeclaration(d) => d.id.name == name,
+        Declaration::TSNamespaceDeclaration(d) => d.id.name == name,
+        // `export import name = Ns.X`
+        Declaration::TSImportEqualsDeclaration(d) => d.id.name == name,
+        _ => false,
+    }
+}
+
+/// What the `.d.ts` `program` exports as `name`, as TypeScript's
+/// `getExportsOfModule` sees it: its own exports first, then its
+/// `export *` sources in order (which never re-export `default`).
+fn declared_export_step(program: &Program<'_>, name: &str) -> DeclaredStep {
+    let mut stars = Vec::new();
+    let mut other = false;
+    for stmt in &program.body {
+        match stmt {
+            Statement::ExportDeclaration(decl) => match &decl.declaration {
+                Declaration::ClassDeclaration(class) if class_named(class, name) => {
+                    return DeclaredStep::Class(declared_class_selector(class), name.to_string());
+                }
+                // Keep looking: a class may merge with an interface of its name.
+                decl => other |= declares(decl, name),
+            },
+            Statement::ExportNamedDeclaration(decl) => {
+                if let Some(spec) = decl.specifiers.iter().find(|spec| spec.exported.name() == name)
+                {
+                    if decl.export_kind.is_type() || spec.export_kind.is_type() {
+                        return DeclaredStep::Other;
+                    }
+                    return declared_local_binding(program, &spec.local.name());
+                }
+            }
+            Statement::ExportFromDeclaration(decl) => {
+                if let Some(spec) = decl.specifiers.iter().find(|spec| spec.exported.name() == name)
+                {
+                    if decl.export_kind.is_type() || spec.export_kind.is_type() {
+                        return DeclaredStep::Other;
+                    }
+                    // A source with a lone surrogate (`'\uD800'`) can't be resolved.
+                    return match decl.source.value.as_str() {
+                        Some(source) => {
+                            DeclaredStep::Follow(source.to_string(), spec.local.name().to_string())
+                        }
+                        None => DeclaredStep::Other,
+                    };
+                }
+            }
+            Statement::ExportDefaultDeclaration(decl) if name == "default" => {
+                return match &decl.declaration {
+                    ExportDefaultDeclarationKind::ClassDeclaration(class) => DeclaredStep::Class(
+                        declared_class_selector(class),
+                        class
+                            .id
+                            .as_ref()
+                            .map_or_else(|| "default".to_string(), |id| id.name.to_string()),
+                    ),
+                    ExportDefaultDeclarationKind::Identifier(id) => {
+                        declared_local_binding(program, &id.name)
+                    }
+                    _ => DeclaredStep::Other,
+                };
+            }
+            Statement::ExportAllDeclaration(decl) => match &decl.exported {
+                Some(exported) if exported.name() == name => return DeclaredStep::Other,
+                Some(_) => {}
+                None => {
+                    if let Some(source) = decl.source.value.as_str() {
+                        stars.push((source.to_string(), decl.export_kind.is_type()));
+                    }
+                }
+            },
+            _ => {}
         }
+    }
+    if other {
+        DeclaredStep::Other
+    } else if name == "default" {
+        DeclaredStep::Stars(Vec::new())
+    } else {
+        DeclaredStep::Stars(stars)
+    }
+}
+
+/// What the top-level name `local` of the `.d.ts` `program` is bound to: a
+/// class it declares, or a value it imports.
+fn declared_local_binding(program: &Program<'_>, local: &str) -> DeclaredStep {
+    // A class first: it may merge with an interface of its name.
+    let class = program.body.iter().find_map(|stmt| match stmt {
+        Statement::ClassDeclaration(class) if class_named(class, local) => Some(&**class),
         Statement::ExportDeclaration(decl) => match &decl.declaration {
-            Declaration::ClassDeclaration(class)
-                if class.id.as_ref().is_some_and(|id| id.name == local) =>
-            {
-                Some(declared_class_selector(class).map(DeclaredBinding::Class))
+            Declaration::ClassDeclaration(class) if class_named(class, local) => Some(&**class),
+            _ => None,
+        },
+        Statement::ExportDefaultDeclaration(decl) => match &decl.declaration {
+            ExportDefaultDeclarationKind::ClassDeclaration(class) if class_named(class, local) => {
+                Some(&**class)
             }
             _ => None,
         },
-        Statement::ImportDeclaration(import) if !import.import_kind.is_type() => {
-            import.specifiers.iter().flatten().find_map(|spec| match spec {
-                ImportDeclarationSpecifier::ImportSpecifier(spec)
-                    if spec.local.name == local && !spec.import_kind.is_type() =>
-                {
-                    Some(import.source.value.as_str().map(|source| {
-                        DeclaredBinding::Import(
-                            source.to_string(),
-                            spec.imported.name().to_string(),
-                        )
-                    }))
-                }
-                _ => None,
-            })
-        }
         _ => None,
-    })?
+    });
+    if let Some(class) = class {
+        return DeclaredStep::Class(declared_class_selector(class), local.to_string());
+    }
+    let import = program.body.iter().find_map(|stmt| {
+        let Statement::ImportDeclaration(import) = stmt else { return None };
+        let step = import.specifiers.iter().flatten().find_map(|spec| match spec {
+            ImportDeclarationSpecifier::ImportSpecifier(spec) if spec.local.name == local => {
+                Some((spec.import_kind.is_type(), spec.imported.name().to_string()))
+            }
+            ImportDeclarationSpecifier::ImportDefaultSpecifier(spec)
+                if spec.local.name == local =>
+            {
+                Some((false, "default".to_string()))
+            }
+            ImportDeclarationSpecifier::ImportNamespaceSpecifier(spec)
+                if spec.local.name == local =>
+            {
+                Some((true, String::new()))
+            }
+            _ => None,
+        })?;
+        Some(match (step, import.source.value.as_str()) {
+            ((false, imported), Some(source)) if !import.import_kind.is_type() => {
+                DeclaredStep::Follow(source.to_string(), imported)
+            }
+            _ => DeclaredStep::Other,
+        })
+    });
+    import.unwrap_or(DeclaredStep::Other)
+}
+
+/// What [`Inner::declared_export`] finds.
+enum DeclaredLookup {
+    /// The file doesn't export the name: the `export *` that reached it
+    /// moves on to the next one, as in TypeScript's `getExportsOfModule`.
+    Missing,
+    /// The class the name is bound to, with the file that declares it and
+    /// its name there, when it is a standalone component, directive or pipe;
+    /// `None` when the name is bound to anything else.
+    Found(Option<(ClassUse, (String, String))>),
+}
+
+/// Whether `path` is a TypeScript declaration file.
+fn is_declaration_file(path: &Path) -> bool {
+    let path = path.as_os_str().as_encoded_bytes();
+    [b".d.ts".as_slice(), b".d.mts", b".d.cts"].iter().any(|ext| path.ends_with(ext))
 }
 
 impl CrossFileAnalyzer {
@@ -316,23 +452,17 @@ impl CrossFileAnalyzer {
         };
 
         let resolver = Resolver::new(options.clone());
-        let types_resolver = resolver.clone_with_options(ResolveOptions {
-            condition_names: vec!["types".into(), "import".into()],
-            main_fields: vec!["types".into(), "typings".into()],
-            extensions: vec![".d.ts".into(), ".d.mts".into(), ".d.cts".into()],
-            // `.d.ts` files import each other as `./chunk.js`.
-            extension_alias: vec![
-                (".js".into(), vec![".d.ts".into()]),
-                (".mjs".into(), vec![".d.mts".into()]),
-                (".cjs".into(), vec![".d.cts".into()]),
-            ],
+        // `resolve_dts` adds `types` (and the tsconfig's `customConditions`)
+        // to these, as `moduleResolution: "bundler"` does for an `import`.
+        let dts_resolver = resolver.clone_with_options(ResolveOptions {
+            condition_names: vec!["import".into()],
             ..options
         });
 
         Self {
             inner: Rc::new_cyclic(|this| Inner {
                 resolver,
-                types_resolver,
+                dts_resolver,
                 cache: RefCell::new(FxHashMap::default()),
                 analyzing: RefCell::new(FxHashSet::default()),
                 parsed: RefCell::new(FxHashMap::default()),
@@ -425,16 +555,17 @@ impl CrossFileAnalyzer {
     /// with the file that declares the class and the class's name there,
     /// which tell two references to one class apart from two classes.
     ///
-    /// A class a package exports is read from the package's `.d.ts` (the
-    /// `ɵcmp`, `ɵdir` or `ɵpipe` declaration its compiler wrote), as ngtsc
-    /// does (#769).
+    /// A class from a module TypeScript resolves to a `.d.ts` (a package, or
+    /// a library built into `dist/`) is read from the `.d.ts` (the `ɵcmp`,
+    /// `ɵdir` or `ɵpipe` declaration its compiler wrote), as ngtsc does
+    /// (#769).
     ///
     /// `None` when the import can't be followed to a class declaration
     /// (a source file's `export *`, unresolvable paths, a package without
     /// typings), the class isn't a standalone component or directive, or its
     /// `selector` or `standalone` isn't a literal: the caller keeps the
-    /// import eager. Source files read are recorded in
-    /// [`Self::take_value_dependencies`].
+    /// import eager. Files read are recorded in
+    /// [`Self::take_value_dependencies`], except those in `node_modules`.
     pub(crate) fn standalone_directive_selector(
         &self,
         import_source: &str,
@@ -640,16 +771,23 @@ impl Inner {
         from_file: &Path,
         implicit_standalone: bool,
     ) -> Option<(ClassUse, (String, String))> {
-        let mut dir = from_file.parent()?.to_path_buf();
+        let mut from = from_file.to_path_buf();
         let mut spec = import_source.to_string();
         let mut name = import_name.to_string();
         for _ in 0..MAX_EXPORT_CHAIN {
-            let file = self.resolve_module_spec(&dir, &spec)?;
+            // A module TypeScript resolves to a `.d.ts` (a package, a library
+            // built into `dist/`) is compiled: the selector of its class is in
+            // the `.d.ts`.
+            if let Some(declaration) = self.resolve_declaration(&from, &spec) {
+                let mut visited = FxHashSet::default();
+                return match self.declared_export(declaration, &name, 0, &mut visited) {
+                    DeclaredLookup::Found(found) => found,
+                    DeclaredLookup::Missing => None,
+                };
+            }
+            let file = self.resolve_module_spec(from.parent()?, &spec)?;
             if Path::new(&file).components().any(|c| c.as_os_str() == "node_modules") {
-                // A package: its classes are compiled, and their selector is
-                // in its type declarations.
-                let file = self.resolve_types_spec(&dir, &spec)?;
-                return self.declared_class_selector_at(file, &name, 0);
+                return None;
             }
             self.value_dependencies.borrow_mut().insert(file.clone());
             if !self.cache.borrow().contains_key(&file) {
@@ -670,7 +808,7 @@ impl Inner {
                     if original == "*" {
                         return None;
                     }
-                    dir = Path::new(&file).parent()?.to_path_buf();
+                    from = PathBuf::from(file);
                     spec = source;
                     name = original;
                 }
@@ -679,63 +817,65 @@ impl Inner {
         None
     }
 
-    /// `spec`, as written in a file of `dir`, resolved to its type
-    /// declarations: `None` unless that is a `.d.ts` file.
-    fn resolve_types_spec(&self, dir: &Path, spec: &str) -> Option<String> {
-        let path = self.types_resolver.resolve(dir, spec).ok()?.into_path_buf();
-        let path = path.to_string_lossy().into_owned();
-        [".d.ts", ".d.mts", ".d.cts"].iter().any(|ext| path.ends_with(ext)).then_some(path)
+    /// `spec`, as written in `containing_file`, resolved as TypeScript
+    /// resolves it: `None` unless that is a declaration file.
+    fn resolve_declaration(&self, containing_file: &Path, spec: &str) -> Option<String> {
+        let path = self.dts_resolver.resolve_dts(containing_file, spec).ok()?.into_path_buf();
+        is_declaration_file(&path).then(|| path.to_string_lossy().into_owned())
     }
 
-    /// The [`ClassUse`] of the class the `.d.ts` file `file` exports as
-    /// `name`, with the file that declares it and its name there, following
+    /// The class the `.d.ts` file `file` exports as `name`, following
     /// re-exports, `export *` and `import { X } from …; export { X }`, as
-    /// bundled typings split a package into chunks. `depth` bounds the chain.
-    fn declared_class_selector_at(
+    /// bundled typings split a package into chunks. `visited` holds the
+    /// `(file, name)` pairs this lookup has read, so each is read once even
+    /// when `export *` loops back; `depth` bounds the chain.
+    fn declared_export(
         &self,
         file: String,
         name: &str,
         depth: u16,
-    ) -> Option<(ClassUse, (String, String))> {
+        visited: &mut FxHashSet<(String, String)>,
+    ) -> DeclaredLookup {
+        if !visited.insert((file.clone(), name.to_string())) {
+            // `getExportsOfModule` reads each module once.
+            return DeclaredLookup::Missing;
+        }
         if depth >= MAX_EXPORT_CHAIN {
-            return None;
+            return DeclaredLookup::Found(None);
         }
-        if !self.cache.borrow().contains_key(&file) {
-            if self.analyzing.borrow().contains(&file) {
-                return None; // Circular import
+        // A library outside `node_modules` (linked into it, or a tsconfig
+        // `paths` entry) is rebuilt while the app is watched.
+        if !Path::new(&file).components().any(|c| c.as_os_str() == "node_modules") {
+            self.value_dependencies.borrow_mut().insert(file.clone());
+        }
+        let Some(parsed) = self.parsed_file(&file) else { return DeclaredLookup::Missing };
+        let step = parsed.with(|_, program, _| declared_export_step(program, name));
+        let from = Path::new(&file);
+        match step {
+            DeclaredStep::Class(class_use, local) => {
+                DeclaredLookup::Found(class_use.map(|class_use| (class_use, (file, local))))
             }
-            self.analyze_file(&file);
-        }
-        let dir = Path::new(&file).parent()?.to_path_buf();
-        let follow = |spec: &str, name: &str| {
-            let next = self.resolve_types_spec(&dir, spec)?;
-            self.declared_class_selector_at(next, name, depth + 1)
-        };
-        let (info, star_sources) = {
-            let cache = self.cache.borrow();
-            let exports = cache.get(&file)?;
-            let star_sources: Vec<String> = exports
-                .iter()
-                .filter(|(key, _)| key.starts_with("*:"))
-                .filter_map(|(_, info)| info.re_export_source.as_ref().map(|(s, _)| s.clone()))
-                .collect();
-            (exports.get(name).cloned(), star_sources)
-        };
-        let Some(info) = info else {
-            return star_sources.iter().find_map(|source| follow(source, name));
-        };
-        if info.is_type_only {
-            return None;
-        }
-        if let Some((source, original)) = info.re_export_source {
-            return if original == "*" { None } else { follow(&source, &original) };
-        }
-        let local = info.value_local?;
-        let binding =
-            self.parsed_file(&file)?.with(|_, program, _| declared_binding(program, &local))?;
-        match binding {
-            DeclaredBinding::Class(class_use) => Some((class_use, (file, local))),
-            DeclaredBinding::Import(source, imported) => follow(&source, &imported),
+            DeclaredStep::Other => DeclaredLookup::Found(None),
+            DeclaredStep::Follow(spec, imported) => {
+                DeclaredLookup::Found(self.resolve_declaration(from, &spec).and_then(|next| {
+                    match self.declared_export(next, &imported, depth + 1, visited) {
+                        DeclaredLookup::Found(found) => found,
+                        DeclaredLookup::Missing => None,
+                    }
+                }))
+            }
+            DeclaredStep::Stars(stars) => {
+                for (spec, type_only) in stars {
+                    let Some(next) = self.resolve_declaration(from, &spec) else { continue };
+                    if let DeclaredLookup::Found(found) =
+                        self.declared_export(next, name, depth + 1, visited)
+                    {
+                        // `export type *` re-exports it as a type.
+                        return DeclaredLookup::Found(found.filter(|_| !type_only));
+                    }
+                }
+                DeclaredLookup::Missing
+            }
         }
     }
 
