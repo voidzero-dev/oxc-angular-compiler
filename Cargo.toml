@@ -87,19 +87,19 @@ multiple_crate_versions = "allow"
 
 [workspace.dependencies]
 # External oxc crates from crates.io
-oxc_allocator = "0.161"
-oxc_ast = "0.161"
-oxc_ast_visit = "0.161"
-oxc_diagnostics = "0.161"
-oxc_napi = "0.161"
-oxc_parser = "0.161"
-oxc_semantic = "0.161"
-oxc_span = "0.161"
-oxc_syntax = "0.161"
+oxc_allocator = "0.162"
+oxc_ast = "0.162"
+oxc_ast_visit = "0.162"
+oxc_diagnostics = "0.162"
+oxc_napi = "0.162"
+oxc_parser = "0.162"
+oxc_semantic = "0.162"
+oxc_span = "0.162"
+oxc_syntax = "0.162"
 oxc_sourcemap = "11.0.0"
-oxc_str = "0.161"
-oxc_transformer = "0.161"
-oxc_codegen = "0.161"
+oxc_str = "0.162"
+oxc_transformer = "0.162"
+oxc_codegen = "0.162"
 
 # Internal
 oxc_angular_compiler = { path = "crates/oxc_angular_compiler" }
