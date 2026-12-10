@@ -476,14 +476,33 @@ fn scope_keyframes_related_css(css: &str, scope_selector: &str) -> String {
     // `extract_comments` is never closed, and its text stays CSS. Our name
     // scan finds `@keyframes` anywhere, while Angular's only matches one that
     // starts a rule, so `a{animation:p 1s} /* use @keyframes p` would rename
-    // a global `p`: names are only read before that `/*`.
+    // a global `p`: names are only read before that `/*`. A `/*` in a string
+    // (`content: "/*"`) opens nothing, and the rules after it are read.
     let mut local_keyframes: HashSet<String> = HashSet::new();
-    let (head, tail) = css.split_at(css.find("/*").unwrap_or(css.len()));
+    let (head, tail) = css.split_at(unquoted_comment_start(css).unwrap_or(css.len()));
     let mut result = scope_keyframes_names(head, scope_selector, &mut local_keyframes);
     result.push_str(tail);
 
     // Second pass: scope animation and animation-name properties
     scope_animation_rules(&result, scope_selector, &local_keyframes)
+}
+
+/// The offset of the first `/*` in `css` outside a quoted string.
+fn unquoted_comment_start(css: &str) -> Option<usize> {
+    let bytes = css.as_bytes();
+    let mut quote = None;
+    let mut at = 0;
+    while at < bytes.len() {
+        match (bytes[at], quote) {
+            (b'\\', _) => at += 1,
+            (b'"' | b'\'', None) => quote = Some(bytes[at]),
+            (b, Some(q)) if b == q => quote = None,
+            (b'/', None) if bytes.get(at + 1) == Some(&b'*') => return Some(at),
+            _ => {}
+        }
+        at += 1;
+    }
+    None
 }
 
 /// Find and replace @keyframes names with scoped versions.

@@ -2327,6 +2327,10 @@ fn test_unclosed_comment_text_names_no_keyframes() {
         (
             "@keyframes p {} a{animation: p 1s} /* b{animation: p 2s}",
             "@keyframes _ngcontent-%COMP%_p {} a[_ngcontent-%COMP%]{animation: _ngcontent-%COMP%_p 1s} /*[_ngcontent-%COMP%]   b[_ngcontent-%COMP%]{animation: _ngcontent-%COMP%_p 2s}",
+        ), // A `/*` in a string opens no comment: the keyframes after it is local.
+        (
+            ".l::before{content:\"/*\"} @keyframes pulse{to{opacity:0}} .i{animation:pulse 1s}",
+            ".l[_ngcontent-%COMP%]::before{content:\"/*\"} @keyframes _ngcontent-%COMP%_pulse{to{opacity:0}} .i[_ngcontent-%COMP%]{animation:_ngcontent-%COMP%_pulse 1s}",
         ),
     ];
     for version in SHIM_VERSIONS {
