@@ -344,29 +344,35 @@ fn extract_comments(css: &str) -> (String, Vec<String>) {
         // Check for comment start: /*
         if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
             let comment_start = i;
-            i += 2;
 
-            // Find comment end: */
-            while i + 1 < len {
-                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    i += 2;
-                    break;
+            // Find comment end: */. Angular's `/\/\*[\s\S]*?\*\//g` does not
+            // match a `/*` that is never closed, so it and everything after it
+            // stay plain CSS text (no later `/*` can be closed either).
+            let Some(end) = css[i + 2..].find("*/") else {
+                let rest = &css[i..];
+                // Known difference: Angular scopes the text after a `/*` that
+                // reads as a sourcemap comment too, but some passes still read
+                // that text unlike Angular (an `@keyframes` or `@font-face`
+                // that does not start a rule, `polyfill-unscoped-rule`). So
+                // such a comment keeps its old handling, which matches Angular
+                // more often: all of it but the last character is held back.
+                let last = rest.chars().next_back().map_or(0, char::len_utf8);
+                let held = if rest.len() > 2 { &rest[..rest.len() - last] } else { rest };
+                if is_sourcemap_comment(held) {
+                    result.push_str(&comment_placeholder(comments.len()));
+                    result.push_str(&rest[held.len()..]);
+                    comments.push(held.to_string());
+                } else {
+                    result.push_str(rest);
                 }
-                i += 1;
-            }
+                break;
+            };
+            i += 2 + end + 2;
 
             let comment = &css[comment_start..i];
 
-            // Check if it's a sourcemap comment: /* # source... or /*# source...
-            // Matches regex r"/\*\s*#\s*source"
-            let is_sourcemap = {
-                let after_start = &comment[2..]; // skip /*
-                let trimmed = after_start.trim_start();
-                trimmed.starts_with('#') && trimmed[1..].trim_start().starts_with("source")
-            };
-
             let index = comments.len();
-            if is_sourcemap {
+            if is_sourcemap_comment(comment) {
                 comments.push(comment.to_string());
             } else {
                 // Preserve only the newlines that were inside the comment. Angular
@@ -387,6 +393,13 @@ fn extract_comments(css: &str) -> (String, Vec<String>) {
     }
 
     (result, comments)
+}
+
+/// Whether `comment` (starting with `/*`) is a sourcemap comment:
+/// `/* # source...` or `/*# source...`, like `r"/\*\s*#\s*source"`.
+fn is_sourcemap_comment(comment: &str) -> bool {
+    let trimmed = comment[2..].trim_start();
+    trimmed.starts_with('#') && trimmed[1..].trim_start().starts_with("source")
 }
 
 /// Restore comments from placeholders.
@@ -516,6 +529,11 @@ fn scope_keyframes_names(
                                 name_end += 1;
                             }
                         }
+                        if name_end >= len {
+                            // Unterminated quote: no name to scope.
+                            i += push_utf8_char(&mut result, css, i);
+                            continue;
+                        }
                         let name = &css[name_start..name_end];
                         (name, name_end + 1, Some('\''))
                     } else if bytes[j] == b'"' {
@@ -529,6 +547,11 @@ fn scope_keyframes_names(
                             } else {
                                 name_end += 1;
                             }
+                        }
+                        if name_end >= len {
+                            // Unterminated quote: no name to scope.
+                            i += push_utf8_char(&mut result, css, i);
+                            continue;
                         }
                         let name = &css[name_start..name_end];
                         (name, name_end + 1, Some('"'))
@@ -860,8 +883,11 @@ fn scope_animation_keyframe(
     let trailing = &keyframe[keyframe.trim_end().len()..];
 
     // Check for quotes
-    let (quote, name) = if (trimmed.starts_with('"') && trimmed.ends_with('"'))
-        || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
+    // A lone quote is not a quoted name (Angular's `(['"]?)(.+?)\2` needs a
+    // closing quote after it).
+    let (quote, name) = if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
     {
         let q = &trimmed[..1];
         let n = &trimmed[1..trimmed.len() - 1];
@@ -1333,7 +1359,6 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
     // The quote of the string `current_selector` starts in, when an escaped
     // brace in that string ended the rule before it.
     let mut selector_quote: Option<u8> = None;
-    let mut in_comment = false;
     let mut in_declaration = false;
     let mut declaration_depth: u32 = 0;
     let mut declaration_start = 0; // Where the current rule body starts in `result`
@@ -1363,23 +1388,10 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
         };
     }
 
+    // No comment handling here: `extract_comments` has replaced every closed
+    // comment with a placeholder, and a `/*` that is never closed is plain
+    // text to Angular's `_scopeCssText` too.
     while let Some(c) = chars.next() {
-        // Handle comments
-        if !in_string && c == '/' && chars.clone().next() == Some('*') {
-            in_comment = true;
-        }
-        if in_comment {
-            let sink = sink!();
-            sink.push(c);
-            if c == '*' && chars.clone().next() == Some('/') {
-                if let Some(next_c) = chars.next() {
-                    sink.push(next_c);
-                }
-                in_comment = false;
-            }
-            continue;
-        }
-
         // A backslash outside a string escapes the next character, as in
         // Angular's `escapeInStrings` and `escapeBlocks`: `\'`, `\{`, `\}` and
         // `\@` (Tailwind's `.font-\[\'Inter\'\]`) open no string, block or
@@ -2834,7 +2846,7 @@ fn parse_polyfill_next_selector(s: &str) -> Option<(String, usize)> {
 
     // Find "content:" (case-insensitive)
     while i + 8 <= len {
-        if s[i..].to_ascii_lowercase().starts_with("content") {
+        if bytes[i..i + 7].eq_ignore_ascii_case(b"content") {
             let after_content = i + 7;
             // Skip whitespace and colon
             let mut j = after_content;
@@ -2959,7 +2971,7 @@ fn parse_polyfill_rule(s: &str) -> Option<(String, String, usize)> {
     let mut body_start = i;
 
     while i + 8 <= len {
-        if s[i..].to_ascii_lowercase().starts_with("content") {
+        if bytes[i..i + 7].eq_ignore_ascii_case(b"content") {
             let after_content = i + 7;
             let mut j = after_content;
             while j < len && bytes[j].is_ascii_whitespace() {
@@ -2977,6 +2989,10 @@ fn parse_polyfill_rule(s: &str) -> Option<(String, String, usize)> {
                     let mut content_end = content_start;
                     while content_end < len && bytes[content_end] != quote {
                         content_end += 1;
+                    }
+                    if content_end >= len {
+                        // Unterminated quote: Angular's regex needs the closing one.
+                        return None;
                     }
                     selector = s[content_start..content_end].to_string();
                     content_found = true;
@@ -3089,7 +3105,7 @@ fn parse_polyfill_unscoped_rule(s: &str) -> Option<(String, String, usize)> {
     let mut body_start = i;
 
     while i + 8 <= len {
-        if s[i..].to_ascii_lowercase().starts_with("content") {
+        if bytes[i..i + 7].eq_ignore_ascii_case(b"content") {
             let after_content = i + 7;
             let mut j = after_content;
             while j < len && bytes[j].is_ascii_whitespace() {
@@ -3107,6 +3123,10 @@ fn parse_polyfill_unscoped_rule(s: &str) -> Option<(String, String, usize)> {
                     let mut content_end = content_start;
                     while content_end < len && bytes[content_end] != quote {
                         content_end += 1;
+                    }
+                    if content_end >= len {
+                        // Unterminated quote: Angular's regex needs the closing one.
+                        return None;
                     }
                     selector = s[content_start..content_end].to_string();
                     content_found = true;
@@ -4216,5 +4236,69 @@ mod tests {
         assert!(result.contains("syntax:\"*\""), "Got: {}", result);
         let result = shim_css_text("@font-face{font-family:x;src:url(a.woff)", "c1", "");
         assert!(result.contains("font-family:x"), "Got: {}", result);
+    }
+
+    #[test]
+    fn test_extract_comments_leaves_unclosed_comment_as_text() {
+        // Angular's `/\/\*[\s\S]*?\*\//g` does not match a `/*` that is never
+        // closed, so the text stays. A multibyte last character used to panic.
+        for css in ["/*é", "/*中", "a{ b: c }/*😀", "/*abc", "a{}/*b", "/*", "/**", "/*/"] {
+            assert_eq!(extract_comments(css), (css.to_string(), vec![]), "{css:?}");
+        }
+        // A closed comment before it is still extracted.
+        assert_eq!(
+            extract_comments("/*a*/b/*c"),
+            (format!("{}b/*c", comment_placeholder(0)), vec![String::new()])
+        );
+    }
+
+    #[test]
+    fn test_extract_comments_unclosed_sourcemap_comment_on_multibyte_text() {
+        // An unclosed sourcemap-like comment keeps its old handling (all but
+        // the last character held back), without slicing inside `é`.
+        assert_eq!(
+            extract_comments("/*# sourceMappingURL=é"),
+            (format!("{}é", comment_placeholder(0)), vec!["/*# sourceMappingURL=".to_string()])
+        );
+    }
+
+    #[test]
+    fn test_unclosed_keyframes_name_quote_does_not_panic() {
+        // Only checks that there is no panic. The output is a known difference
+        // from Angular 22.2.0-next.2 and later, which give `@keyframes c_'abc`
+        // (21.2.27 and 22.1.8 leave it unchanged).
+        for css in ["@keyframes 'abc", "@keyframes \"abc", "a{} @keyframes \"é", "@keyframes 'a\\"]
+        {
+            scope_keyframes_names(css, "c", &mut HashSet::new());
+        }
+    }
+
+    #[test]
+    fn test_lone_quote_animation_name_does_not_panic() {
+        // `(['"]?)(.+?)\2` reads a lone quote as an unquoted name.
+        let names = HashSet::from(["'".to_string()]);
+        assert_eq!(scope_animation_keyframe(" '", "c", &HashSet::new()), " '");
+        assert_eq!(scope_animation_keyframe("'", "c", &names), "c_'");
+    }
+
+    #[test]
+    fn test_polyfill_content_scan_on_multibyte_text() {
+        // The `content` search stepped one byte at a time and sliced the
+        // string there, inside `é`.
+        assert_eq!(
+            parse_polyfill_next_selector("polyfill-next-selector {é content: 'x'} y {"),
+            Some(("x".to_string(), 44))
+        );
+        assert!(parse_polyfill_rule("polyfill-rule {é content: 'x'; color: red}").is_some());
+        assert!(
+            parse_polyfill_unscoped_rule("polyfill-unscoped-rule {é content: 'x'; a: b}").is_some()
+        );
+    }
+
+    #[test]
+    fn test_polyfill_unclosed_content_quote_is_no_rule() {
+        // Angular's `(['"])(.*?)\3` needs the closing quote.
+        assert_eq!(parse_polyfill_rule("polyfill-rule {content: \"x"), None);
+        assert_eq!(parse_polyfill_unscoped_rule("polyfill-unscoped-rule{content:'y"), None);
     }
 }

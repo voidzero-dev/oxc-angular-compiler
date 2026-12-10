@@ -19,7 +19,9 @@ workspace = true
 
 [lib]
 crate-type = ["cdylib", "lib"]
-test = false
+# The unit tests run with `cargo test`: `napi` loads the Node-API symbols at
+# runtime (its default `dyn-symbols` feature), so the test binary links without
+# Node. Doc tests stay off: the doc comments hold only CSS/TS/JS examples.
 doctest = false
 
 [dependencies]
