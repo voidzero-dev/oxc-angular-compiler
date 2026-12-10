@@ -15,6 +15,7 @@
 
 use oxc_str::Ident;
 
+use crate::component::AngularVersion;
 use crate::ir::enums::BindingKind;
 use crate::ir::ops::UpdateOp;
 use crate::pipeline::compilation::{ComponentCompilationJob, HostBindingCompilationJob};
@@ -31,6 +32,7 @@ const BANG_IMPORTANT: &str = "!important";
 /// into specific style/class bindings with proper names and units.
 pub fn parse_host_style_properties(job: &mut ComponentCompilationJob<'_>) {
     let allocator = job.allocator;
+    let angular_version = job.angular_version;
 
     // Only process the root view (host bindings)
     let root_xref = job.root.xref;
@@ -57,11 +59,12 @@ pub fn parse_host_style_properties(job: &mut ComponentCompilationJob<'_>) {
                     binding.kind = BindingKind::StyleProperty;
                     let prop_name = &name[STYLE_DOT.len()..];
 
-                    // Convert camelCase to kebab-case unless it's a CSS custom property
+                    // Convert camelCase to kebab-case unless it's a CSS custom property,
+                    // which is namespaced instead
                     let hyphenated = if !is_css_custom_property(prop_name) {
                         hyphenate(prop_name)
                     } else {
-                        prop_name.to_string()
+                        custom_property_name(prop_name, angular_version)
                     };
 
                     // Parse property and unit suffix
@@ -90,6 +93,15 @@ pub fn parse_host_style_properties(job: &mut ComponentCompilationJob<'_>) {
 /// Checks whether property name is a custom CSS property (starts with --).
 fn is_css_custom_property(name: &str) -> bool {
     name.starts_with("--")
+}
+
+/// Namespaces a CSS variable (`--x` to `--%NS%x`) from v22.1.0-next.5.
+fn custom_property_name(name: &str, angular_version: Option<AngularVersion>) -> String {
+    if angular_version.is_none_or(|v| v.namespaces_css_variables()) {
+        crate::styles::namespace_css_variable(name)
+    } else {
+        name.to_string()
+    }
 }
 
 /// Converts camelCase to kebab-case.
@@ -156,11 +168,12 @@ pub fn parse_host_style_properties_for_host(job: &mut HostBindingCompilationJob<
                 binding.kind = BindingKind::StyleProperty;
                 let prop_name = &name[STYLE_DOT.len()..];
 
-                // Convert camelCase to kebab-case unless it's a CSS custom property
+                // Convert camelCase to kebab-case unless it's a CSS custom property,
+                // which is namespaced instead
                 let hyphenated = if !is_css_custom_property(prop_name) {
                     hyphenate(prop_name)
                 } else {
-                    prop_name.to_string()
+                    custom_property_name(prop_name, job.angular_version)
                 };
 
                 // Parse property and unit suffix

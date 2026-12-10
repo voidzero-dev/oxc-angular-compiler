@@ -6,9 +6,13 @@
 
 mod encapsulation;
 mod minify;
+mod namespace;
 
 pub use encapsulation::{
     MAX_NESTED_RULE_DEPTH, encapsulate_style, encapsulate_style_for_version, shim_css_text,
     shim_css_text_for_version,
 };
 pub use minify::{finalize_component_style, minify_component_style};
+pub use namespace::{
+    CSS_VAR_NAMESPACE_PLACEHOLDER, namespace_css_variable, namespace_css_variables,
+};

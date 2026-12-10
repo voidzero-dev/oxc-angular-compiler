@@ -368,6 +368,17 @@ impl AngularVersion {
         self.is_at_least(20, 1, 0)
     }
 
+    /// Check if this version namespaces CSS custom properties (v22.1.0-next.5+,
+    /// `angular/angular#68846`).
+    ///
+    /// Component styles (`namespaceCssVariables`), template `[style.--x]`
+    /// bindings and host `[style.--x]` bindings rename `--x` to `--%NS%x`, and
+    /// `--global--x` to `--x`. The renderer of the same release replaces `%NS%`
+    /// with `CSS_VAR_NAMESPACE`, so an older runtime would keep it literally.
+    pub fn namespaces_css_variables(&self) -> bool {
+        self.cmp_release(&Self::new(22, 1, 0).with_prerelease(Prerelease::Next(5))).is_ge()
+    }
+
     /// Check if this version's `ShadowCss` still runs the legacy Shadow DOM
     /// polyfill passes (before v22.0.0-rc.0).
     ///

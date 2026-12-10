@@ -7735,12 +7735,24 @@ fn compile_component_full<'a>(
     // otherwise.
     let template_js = if options.hmr && hmr_update.is_none() {
         Some(
-            compile_template_to_js(allocator, template, metadata.class_name.as_str(), file_path)
-                .map_err(|diags| {
-                    let mut all_diags = diagnostics.clone();
-                    all_diags.extend(diags);
-                    all_diags
-                })?,
+            // Same Angular version as the ɵcmp, so version-gated emit (such as
+            // `--%NS%x` style bindings) agrees between the two.
+            compile_template_to_js_with_options(
+                allocator,
+                template,
+                metadata.class_name.as_str(),
+                file_path,
+                &TransformOptions {
+                    angular_version: options.angular_version,
+                    ..Default::default()
+                },
+            )
+            .map(|output| output.code)
+            .map_err(|diags| {
+                let mut all_diags = diagnostics.clone();
+                all_diags.extend(diags);
+                all_diags
+            })?,
         )
     } else {
         None

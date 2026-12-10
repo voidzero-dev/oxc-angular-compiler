@@ -4570,7 +4570,17 @@ fn ingest_host_dom_property<'a>(
             BindingType::Animation => BindingKind::Animation,
             BindingType::LegacyAnimation => BindingKind::LegacyAnimation,
         };
-        (kind, property.name)
+        // Angular's `parseHostStyleProperties` namespaces a CSS variable
+        // (`--x` to `--%NS%x`) from v22.1.0-next.5.
+        let name = if kind == BindingKind::StyleProperty
+            && property.name.starts_with("--")
+            && job.angular_version.is_none_or(|v| v.namespaces_css_variables())
+        {
+            Ident::from(allocator.alloc_str(&crate::styles::namespace_css_variable(&property.name)))
+        } else {
+            property.name
+        };
+        (kind, name)
     };
 
     // Convert expression, handling interpolations

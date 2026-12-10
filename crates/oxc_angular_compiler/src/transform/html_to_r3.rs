@@ -591,6 +591,20 @@ impl<'a> HtmlToR3Transform<'a> {
         self.angular_version.is_none_or(|v| v.supports_animate_instructions())
     }
 
+    /// The name a `[style.x]` binding binds: Angular's binding parser namespaces
+    /// a CSS variable (`--x` to `--%NS%x`) from v22.1.0-next.5
+    /// (`namespaceCssVariable` in `createBoundElementProperty`).
+    fn bound_name(&self, binding_type: BindingType, name: &str) -> &'a str {
+        if binding_type == BindingType::Style
+            && name.starts_with("--")
+            && self.angular_version.is_none_or(|v| v.namespaces_css_variables())
+        {
+            self.allocator.alloc_str(&crate::styles::namespace_css_variable(name))
+        } else {
+            self.allocator.alloc_str(name)
+        }
+    }
+
     fn security_context(&self, element: &str, property: &str) -> SecurityContext {
         // Element bindings go through `calcPossibleSecurityContexts` upstream,
         // which promotes a bare element missing from the DOM schema to its
@@ -4211,7 +4225,7 @@ impl<'a> HtmlToR3Transform<'a> {
     ) -> R3BoundAttribute<'a> {
         let value_span = attr.value_span.unwrap_or(attr.span);
         let value = self.parse_binding_expression(&attr.value, value_span);
-        let name_atom = Ident::from(self.allocator.alloc_str(property_name));
+        let name_atom = Ident::from(self.bound_name(binding_type, property_name));
 
         // Look up security context based on element and property
         let security_context = self.security_context(element_name, property_name);
@@ -5735,7 +5749,7 @@ impl<'a> HtmlToR3Transform<'a> {
                 (BindingType::Property, name, None, security_context)
             };
 
-        let name_atom = Ident::from(self.allocator.alloc_str(final_name));
+        let name_atom = Ident::from(self.bound_name(binding_type, final_name));
 
         R3BoundAttribute {
             name: name_atom,

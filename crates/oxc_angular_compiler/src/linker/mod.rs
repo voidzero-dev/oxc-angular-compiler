@@ -2926,15 +2926,22 @@ fn link_component<'a>(
             // where `to_expression` would panic.
             let Some(expr) = el.as_expression() else { continue };
             let Some(style) = as_static_string(expr) else { continue };
+            // Angular's `compileComponentFromMetadata` namespaces CSS variables
+            // before scoping, in every encapsulation mode.
+            let style = if options.angular_version.is_none_or(|v| v.namespaces_css_variables()) {
+                crate::styles::namespace_css_variables(style)
+            } else {
+                Cow::Borrowed(style)
+            };
             let style = if is_emulated {
                 Cow::Owned(crate::styles::shim_css_text_for_version(
-                    style,
+                    &style,
                     "_ngcontent-%COMP%",
                     "_nghost-%COMP%",
                     options.angular_version,
                 ))
             } else {
-                Cow::Borrowed(style)
+                style
             };
             if style.trim().is_empty() {
                 continue;
