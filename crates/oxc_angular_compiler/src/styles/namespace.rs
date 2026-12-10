@@ -10,6 +10,8 @@
 
 use std::borrow::Cow;
 
+use crate::component::AngularVersion;
+
 /// The placeholder Angular's renderer replaces with the CSS variable namespace.
 pub const CSS_VAR_NAMESPACE_PLACEHOLDER: &str = "%NS%";
 
@@ -38,16 +40,21 @@ pub fn namespace_css_variable(var_name: &str) -> String {
 /// like Angular, it also rewrites a BEM class before a pseudo-class
 /// (`.foo--bar:hover` to `.foo--%NS%bar:hover`) and a name in a media
 /// feature (`@media (--x: 1)`).
-pub fn namespace_css_variables(css: &str) -> Cow<'_, str> {
-    if !css.contains("--") {
+///
+/// `angular_version` (`None` = latest) picks the regex: nothing is namespaced
+/// before v22.1.0-next.5, and the `@property\s+` branch exists only from
+/// v22.1.6 / v22.2.0-next.6 (`angular/angular@9b80d4ce9e`).
+pub fn namespace_css_variables(css: &str, angular_version: Option<AngularVersion>) -> Cow<'_, str> {
+    if !css.contains("--") || angular_version.is_some_and(|v| !v.namespaces_css_variables()) {
         return Cow::Borrowed(css);
     }
+    let property_rules = angular_version.is_none_or(|v| v.namespaces_property_rule_names());
     let bytes = css.as_bytes();
     let mut out = String::with_capacity(css.len() + 16);
     let mut copied = 0;
     let mut i = 0;
     while i < bytes.len() {
-        let Some(m) = match_at(css, i) else {
+        let Some(m) = match_at(css, i, property_rules) else {
             // Advance by one char, not one byte.
             i += css[i..].chars().next().map_or(1, char::len_utf8);
             continue;
@@ -75,8 +82,8 @@ struct VarMatch {
 }
 
 /// Tries the regex at `start`: the optional prefix first, then without it.
-fn match_at(css: &str, start: usize) -> Option<VarMatch> {
-    if let Some(after_prefix) = match_prefix(css, start) {
+fn match_at(css: &str, start: usize, property_rules: bool) -> Option<VarMatch> {
+    if let Some(after_prefix) = match_prefix(css, start, property_rules) {
         if let Some(m) = match_name(css, after_prefix, true) {
             return Some(m);
         }
@@ -84,12 +91,13 @@ fn match_at(css: &str, start: usize) -> Option<VarMatch> {
     match_name(css, start, false)
 }
 
-/// Matches `var\(\s*` or `@property\s+` and returns the end offset.
-fn match_prefix(css: &str, start: usize) -> Option<usize> {
+/// Matches `var\(\s*` or (with `property_rules`) `@property\s+` and returns
+/// the end offset.
+fn match_prefix(css: &str, start: usize, property_rules: bool) -> Option<usize> {
     let rest = &css[start..];
     if let Some(after) = rest.strip_prefix("var(") {
         Some(start + 4 + leading_whitespace_len(after))
-    } else if let Some(after) = rest.strip_prefix("@property") {
+    } else if let Some(after) = rest.strip_prefix("@property").filter(|_| property_rules) {
         let ws = leading_whitespace_len(after);
         (ws > 0).then_some(start + "@property".len() + ws)
     } else {
@@ -127,9 +135,34 @@ fn is_js_whitespace(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{namespace_css_variable, namespace_css_variables};
+    use crate::component::AngularVersion;
 
     fn ns(css: &str) -> String {
-        namespace_css_variables(css).into_owned()
+        namespace_css_variables(css, None).into_owned()
+    }
+
+    fn ns_at(css: &str, version: &str) -> String {
+        namespace_css_variables(css, AngularVersion::parse(version)).into_owned()
+    }
+
+    #[test]
+    fn property_rule_names_need_22_1_6_or_22_2_next_6() {
+        let css = "@property --x { inherits: false; } a { b: var(--x); }";
+        let without = "@property --x { inherits: false; } a { b: var(--%NS%x); }";
+        let with = "@property --%NS%x { inherits: false; } a { b: var(--%NS%x); }";
+        for (version, expected) in [
+            ("22.0.6", css),
+            ("22.1.0-next.4", css),
+            ("22.1.0-next.5", without),
+            ("22.1.5", without),
+            ("22.2.0-next.5", without),
+            ("22.1.6", with),
+            ("22.2.0-next.6", with),
+            ("22.2.0", with),
+            ("22.3.0", with),
+        ] {
+            assert_eq!(ns_at(css, version), expected, "{version}");
+        }
     }
 
     #[test]

@@ -2928,11 +2928,7 @@ fn link_component<'a>(
             let Some(style) = as_static_string(expr) else { continue };
             // Angular's `compileComponentFromMetadata` namespaces CSS variables
             // before scoping, in every encapsulation mode.
-            let style = if options.angular_version.is_none_or(|v| v.namespaces_css_variables()) {
-                crate::styles::namespace_css_variables(style)
-            } else {
-                Cow::Borrowed(style)
-            };
+            let style = crate::styles::namespace_css_variables(style, options.angular_version);
             let style = if is_emulated {
                 Cow::Owned(crate::styles::shim_css_text_for_version(
                     &style,

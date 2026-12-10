@@ -21,11 +21,7 @@ pub fn finalize_component_style(
     minify: bool,
     angular_version: Option<AngularVersion>,
 ) -> String {
-    let style = if angular_version.is_none_or(|v| v.namespaces_css_variables()) {
-        super::namespace_css_variables(style)
-    } else {
-        std::borrow::Cow::Borrowed(style)
-    };
+    let style = super::namespace_css_variables(style, angular_version);
     let style = if encapsulate {
         super::shim_css_text_for_version(&style, content_attr, host_attr, angular_version)
     } else {
