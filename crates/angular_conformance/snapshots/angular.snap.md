@@ -13,9 +13,9 @@
 | html_parser | 90 | 0 | 0 | 0 | 90 | 100.0% |
 | html_whitespace | 21 | 0 | 0 | 0 | 21 | 100.0% |
 | r3_transform | 180 | 4 | 0 | 0 | 184 | 97.8% |
-| shadow_css | 185 | 2 | 0 | 0 | 187 | 98.9% |
+| shadow_css | 187 | 0 | 0 | 0 | 187 | 100.0% |
 | style_parser | 15 | 0 | 0 | 0 | 15 | 100.0% |
-| **Total** | **1449** | **6** | **1** | **0** | **1456** | **99.5%** |
+| **Total** | **1451** | **4** | **1** | **0** | **1456** | **99.7%** |
 
 ## Failed Tests
 
@@ -143,43 +143,5 @@ Path: `R3 template transform/@content blocks/should parse a valid @content block
 -[Element, span]
 -[Text, Icon content]
 
-```
-
-### shadow_css
-
-#### should disable encapsulation of nested selectors if the parent selector ends with ::ng-deep: ShimCss { input: ".foo { .bar ::ng-deep { .baz { color: red; } } }", content_attr: "contenta", host_attr: None, expected: ".foo[contenta] { .bar[contenta] { .baz { color: red; } } }", normalized: true }
-Path: `ShadowCss nesting/should disable encapsulation of nested selectors if the parent selector ends with ::ng-deep`
-
-**Expected:**
-```
-.foo[contenta] { .bar[contenta] { .baz { color: red; } } }
-```
-
-**Actual:**
-```
-.foo[contenta] { .bar ::ng-deep { .baz { color: red; } } }
-```
-
-**Diff:**
-```diff
-Normalized comparison: expected='.foo[contenta]{ .bar[contenta]{ .baz{ color:red;}}}', actual='.foo[contenta]{ .bar ::ng-deep{ .baz{ color:red;}}}'
-```
-
-#### should disable encapsulation of nested selectors if the parent selector starts with ::ng-deep: ShimCss { input: ".foo { ::ng-deep .bar { .baz { color: red; } } }", content_attr: "contenta", host_attr: None, expected: ".foo[contenta] { .bar { .baz { color: red; } } }", normalized: true }
-Path: `ShadowCss nesting/should disable encapsulation of nested selectors if the parent selector starts with ::ng-deep`
-
-**Expected:**
-```
-.foo[contenta] { .bar { .baz { color: red; } } }
-```
-
-**Actual:**
-```
-.foo[contenta] { ::ng-deep .bar { .baz { color: red; } } }
-```
-
-**Diff:**
-```diff
-Normalized comparison: expected='.foo[contenta]{ .bar{ .baz{ color:red;}}}', actual='.foo[contenta]{ ::ng-deep .bar{ .baz{ color:red;}}}'
 ```
 

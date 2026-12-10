@@ -6,6 +6,7 @@
 //! - packages/compiler/test/shadow_css/ng_deep_spec.ts
 //! - packages/compiler/test/shadow_css/keyframes_spec.ts
 //! - packages/compiler/test/shadow_css/at_rules_spec.ts
+//! - packages/compiler/test/shadow_css/nesting_spec.ts
 //!
 //! The goal is to have 1:1 compatibility with Angular's ShadowCss implementation.
 
@@ -1882,4 +1883,393 @@ fn test_newline_does_not_split_host_markers_angular_scopes_together() {
         ng_shim(".p\n.q :host(.h)\n:host {}"),
         ".p   .q   .h[_nghost-%COMP%]\n[_nghost-%COMP%] {}"
     );
+}
+
+// ============================================================================
+// CSS Nesting Tests (from nesting_spec.ts)
+// ============================================================================
+
+#[test]
+fn test_nesting_shim_simple_nested_selector() {
+    let css = "
+      .parent {
+        color: blue;
+        background: red;
+
+        .child {
+          color: red;
+          background: blue;
+        }
+      }
+    ";
+    let expected = "
+      .parent[contenta] {
+        color: blue;
+        background: red;
+
+        .child[contenta] {
+          color: red;
+          background: blue;
+        }
+      }
+    ";
+    assert_css_eq!(shim(css, "contenta"), expected);
+}
+
+#[test]
+fn test_nesting_shim_nested_selector_with_ampersand() {
+    let css = "
+      .parent {
+        color: blue;
+        background: red;
+
+        & .child {
+          color: red;
+          background: blue;
+        }
+      }
+    ";
+    let expected = "
+      .parent[contenta] {
+        color: blue;
+        background: red;
+
+        & .child[contenta] {
+          color: red;
+          background: blue;
+        }
+      }
+    ";
+    assert_css_eq!(shim(css, "contenta"), expected);
+}
+
+#[test]
+fn test_nesting_shim_selector_with_modifier_applying_to_ampersand() {
+    let css = "
+      .parent {
+        color: blue;
+
+        &.modifier {
+          color: red;
+        }
+      }
+    ";
+    let expected = "
+      .parent[contenta] {
+        color: blue;
+
+        &.modifier[contenta] {
+          color: red;
+        }
+      }
+    ";
+    assert_css_eq!(shim(css, "contenta"), expected);
+}
+
+#[test]
+fn test_nesting_shim_selector_with_multiple_ampersands() {
+    let css = "
+      .parent {
+        color: blue;
+
+        & ~ & {
+          color: red;
+        }
+      }
+    ";
+    let expected = "
+      .parent[contenta] {
+        color: blue;
+
+        & ~ & {
+          color: red;
+        }
+      }
+    ";
+    assert_css_eq!(shim(css, "contenta"), expected);
+}
+
+#[test]
+fn test_nesting_shim_nested_selector_with_multiple_child_selectors() {
+    let css = "
+      .parent {
+        color: blue;
+        background: red;
+
+        .child {
+          color: red;
+          background: blue;
+        }
+
+        .other-child {
+          color: green;
+          background: yellow;
+        }
+      }
+    ";
+    let expected = "
+      .parent[contenta] {
+        color: blue;
+        background: red;
+
+        .child[contenta] {
+          color: red;
+          background: blue;
+        }
+
+        .other-child[contenta] {
+          color: green;
+          background: yellow;
+        }
+      }
+    ";
+    assert_css_eq!(shim(css, "contenta"), expected);
+}
+
+#[test]
+fn test_nesting_shim_nested_selector_followed_by_declarations() {
+    let css = "
+      .parent {
+        color: blue;
+
+        .child {
+          color: red;
+          background: blue;
+        }
+
+        background: red;
+
+        .other-child {
+          color: green;
+          background: yellow;
+        }
+
+        font-family: sans-serif;
+      }
+    ";
+    let expected = "
+      .parent[contenta] {
+        color: blue;
+
+        .child[contenta] {
+          color: red;
+          background: blue;
+        }
+
+        background: red;
+
+        .other-child[contenta] {
+          color: green;
+          background: yellow;
+        }
+
+        font-family: sans-serif;
+      }
+    ";
+    assert_css_eq!(shim(css, "contenta"), expected);
+}
+
+#[test]
+fn test_nesting_shim_nested_selector_with_comma_separated_child_selectors() {
+    let css = "
+      .parent {
+        color: blue;
+        background: red;
+
+        .child, .other-child {
+          color: red;
+          background: blue;
+        }
+      }
+    ";
+    let expected = "
+      .parent[contenta] {
+        color: blue;
+        background: red;
+
+        .child[contenta], .other-child[contenta] {
+          color: red;
+          background: blue;
+        }
+      }
+    ";
+    assert_css_eq!(shim(css, "contenta"), expected);
+}
+
+#[test]
+fn test_nesting_shim_nested_selector_targeting_a_direct_descendant() {
+    let css = "
+      .parent {
+        color: blue;
+        background: red;
+
+        > .child {
+          color: red;
+          background: blue;
+        }
+      }
+    ";
+    let expected = "
+      .parent[contenta] {
+        color: blue;
+        background: red;
+
+        > .child[contenta] {
+          color: red;
+          background: blue;
+        }
+      }
+    ";
+    assert_css_eq!(shim(css, "contenta"), expected);
+}
+
+#[test]
+fn test_nesting_shim_multiple_levels_of_nested_selectors() {
+    let css = "
+      .parent {
+        color: blue;
+        background: red;
+
+        > .child {
+          color: red;
+          background: blue;
+
+          > .grand-child {
+            color: green;
+            background: orange;
+
+            .great-grand-child {
+              color: orange;
+              background: green;
+            }
+          }
+        }
+      }
+    ";
+    let expected = "
+      .parent[contenta] {
+        color: blue;
+        background: red;
+
+        > .child[contenta] {
+          color: red;
+          background: blue;
+
+          > .grand-child[contenta] {
+            color: green;
+            background: orange;
+
+            .great-grand-child[contenta] {
+              color: orange;
+              background: green;
+            }
+          }
+        }
+      }
+    ";
+    assert_css_eq!(shim(css, "contenta"), expected);
+}
+
+#[test]
+fn test_nesting_shim_selectors_nested_in_host() {
+    let css = "
+      :host(.foo) {
+        color: blue;
+        background: red;
+
+        .child {
+          color: red;
+          background: blue;
+        }
+      }
+    ";
+    let expected = "
+      .foo[a-host] {
+        color: blue;
+        background: red;
+
+        .child[contenta] {
+          color: red;
+          background: blue;
+        }
+      }
+    ";
+    assert_css_eq!(shim_with_host(css, "contenta", "a-host"), expected);
+}
+
+#[test]
+fn test_nesting_shim_selectors_nested_in_host_context() {
+    let css = "
+      :host-context(.foo) {
+        color: blue;
+        background: red;
+
+        .child {
+          color: red;
+          background: blue;
+        }
+      }
+    ";
+    let expected = "
+      .foo[a-host], .foo [a-host] {
+        color: blue;
+        background: red;
+
+        .child[contenta] {
+          color: red;
+          background: blue;
+        }
+      }
+    ";
+    assert_css_eq!(shim_with_host(css, "contenta", "a-host"), expected);
+}
+
+#[test]
+fn test_nesting_shim_a_selector_with_a_nested_media_query() {
+    let css = "
+      .parent {
+        color: red;
+
+        @media (width >= 1024px) {
+          color: blue;
+        }
+      }
+    ";
+    let expected = "
+      .parent[contenta] {
+        color: red;
+
+        @media (width >= 1024px) {
+          color: blue;
+        }
+      }
+    ";
+    assert_css_eq!(shim(css, "contenta"), expected);
+}
+
+#[test]
+fn test_nesting_shim_a_selector_with_a_nested_media_query_and_an_ampersand() {
+    let css = "
+      .parent {
+        color: red;
+
+        @media (width >= 1024px) {
+          &.modifier {
+            color: blue;
+          }
+        }
+      }
+    ";
+    let expected = "
+      .parent[contenta] {
+        color: red;
+
+        @media (width >= 1024px) {
+          &.modifier[contenta] {
+            color: blue;
+          }
+        }
+      }
+    ";
+    assert_css_eq!(shim(css, "contenta"), expected);
 }

@@ -8,6 +8,8 @@
 pub mod expression;
 pub mod html;
 
+use crate::styles::MAX_NESTED_RULE_DEPTH;
+
 /// How deep an expression may nest.
 ///
 /// The depth is that of its tree: `(a)` is 3 deep (the parentheses, the read of `a`,
@@ -45,7 +47,7 @@ pub const MAX_TEMPLATE_DEPTH: usize = 2000;
 /// reports when its stack overflows on one.
 pub const MAX_CALL_STACK_ERROR: &str = "RangeError: Maximum call stack size exceeded";
 
-/// How deep templates and expressions may nest on a thread (see
+/// How deep templates, expressions and CSS rules may nest on a thread (see
 /// [`with_depth_limits`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DepthLimits {
@@ -53,11 +55,18 @@ pub struct DepthLimits {
     pub template: usize,
     /// How deep an expression may nest: [`MAX_EXPRESSION_DEPTH`] or less.
     pub expression: usize,
+    /// How many rule bodies deep nested CSS rules are scoped:
+    /// [`MAX_NESTED_RULE_DEPTH`] or less.
+    pub css: usize,
 }
 
 impl DepthLimits {
     /// The limits outside [`with_depth_limits`].
-    pub const MAX: Self = Self { template: MAX_TEMPLATE_DEPTH, expression: MAX_EXPRESSION_DEPTH };
+    pub const MAX: Self = Self {
+        template: MAX_TEMPLATE_DEPTH,
+        expression: MAX_EXPRESSION_DEPTH,
+        css: MAX_NESTED_RULE_DEPTH,
+    };
 }
 
 thread_local! {

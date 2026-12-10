@@ -433,6 +433,11 @@ export interface DtsInjectResult {
  *
  * The CSS with all selectors scoped to the component.
  *
+ * # Errors
+ *
+ * Throws when the CSS nests too deep to scope on the calling thread and a
+ * thread with a larger stack could not be started.
+ *
  * # Example
  *
  * Input:
