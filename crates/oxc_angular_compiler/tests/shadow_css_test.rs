@@ -2273,3 +2273,114 @@ fn test_nesting_shim_a_selector_with_a_nested_media_query_and_an_ampersand() {
     ";
     assert_css_eq!(shim(css, "contenta"), expected);
 }
+
+// ============================================================================
+// Unclosed comments and quotes at the end of the stylesheet. Unless a test
+// says otherwise, expected strings are the exact output of `@angular/compiler`'s
+// `encapsulateStyle` (21.2.27, 22.1.8, 22.2.0-next.2, 22.2.1, 22.3.2 and 22.3.3
+// all agree).
+// ============================================================================
+
+#[test]
+fn test_unclosed_comment_stays_as_text() {
+    let cases = [
+        // A multibyte last character used to panic.
+        ("/*é", "/*é"),
+        ("/*中", "/*中"),
+        ("a{ b: c }/*😀", "a[_ngcontent-%COMP%]{ b: c }/*😀"),
+        // The text used to be dropped like a comment.
+        ("/*abc", "/*abc"),
+        ("a{}/*b", "a[_ngcontent-%COMP%]{}/*b"),
+        ("/*", "/*"),
+        ("/**", "/**"),
+        ("/*/", "/*/"),
+        ("a{} /*a*/ b{} /*", "a[_ngcontent-%COMP%]{}  b[_ngcontent-%COMP%]{} /*"),
+        // And the rules after it are scoped.
+        (".a{ color: red }/*x{", ".a[_ngcontent-%COMP%]{ color: red }/*x[_ngcontent-%COMP%]{"),
+        ("x/*y{}", "x/*y[_ngcontent-%COMP%]{}"),
+        (".a /*y{}", ".a[_ngcontent-%COMP%]   /*y[_ngcontent-%COMP%]{}"),
+        // Unchanged: an unclosed sourcemap-like comment.
+        ("/* # sourceMappingURL=x", "/* # sourceMappingURL=x"),
+        ("/*# sourceMappingURL=x", "/*# sourceMappingURL=x"),
+    ];
+    for version in SHIM_VERSIONS {
+        for (css, expected) in cases {
+            assert_eq!(
+                shim_css_text_for_version(css, NG_CONTENT, NG_HOST, version),
+                expected,
+                "{css:?} at {version:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_unclosed_comment_text_names_no_keyframes() {
+    // The text of an unclosed comment is CSS, but `@keyframes` there starts
+    // no rule, so a global `pulse` keeps its name. A local keyframes is
+    // still scoped in an animation after the `/*`.
+    let cases = [
+        (
+            ".live { animation: pulse 1s; } /* TODO: use @keyframes pulse",
+            ".live[_ngcontent-%COMP%] { animation: pulse 1s; } /* TODO: use @keyframes pulse",
+        ),
+        (
+            "@keyframes p {} a{animation: p 1s} /* b{animation: p 2s}",
+            "@keyframes _ngcontent-%COMP%_p {} a[_ngcontent-%COMP%]{animation: _ngcontent-%COMP%_p 1s} /*[_ngcontent-%COMP%]   b[_ngcontent-%COMP%]{animation: _ngcontent-%COMP%_p 2s}",
+        ), // A `/*` in a string opens no comment: the keyframes after it is local.
+        (
+            ".l::before{content:\"/*\"} @keyframes pulse{to{opacity:0}} .i{animation:pulse 1s}",
+            ".l[_ngcontent-%COMP%]::before{content:\"/*\"} @keyframes _ngcontent-%COMP%_pulse{to{opacity:0}} .i[_ngcontent-%COMP%]{animation:_ngcontent-%COMP%_pulse 1s}",
+        ),
+    ];
+    for version in SHIM_VERSIONS {
+        for (css, expected) in cases {
+            assert_eq!(
+                shim_css_text_for_version(css, NG_CONTENT, NG_HOST, version),
+                expected,
+                "{css:?} at {version:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_unclosed_quote_at_end_does_not_panic() {
+    let cases = [
+        ("a{animation-name: '}", "a[_ngcontent-%COMP%]{animation-name: '}"),
+        ("polyfill-rule {content: \"x", "polyfill-rule[_ngcontent-%COMP%] {content: \"x"),
+        (
+            "polyfill-next-selector {content: \"z",
+            "polyfill-next-selector[_ngcontent-%COMP%] {content: \"z",
+        ),
+    ];
+    for version in SHIM_VERSIONS {
+        for (css, expected) in cases {
+            assert_eq!(
+                shim_css_text_for_version(css, NG_CONTENT, NG_HOST, version),
+                expected,
+                "{css:?} at {version:?}"
+            );
+        }
+    }
+    // An unclosed `@keyframes` name quote. Angular 21.2.27 and 22.1.8 give this.
+    // Known difference: 22.2.0-next.2 and later give
+    // `a[_ngcontent-%COMP%]{} @keyframes _ngcontent-%COMP%_"é`, so at the
+    // latest version only check that it does not panic.
+    let css = "a{} @keyframes \"é";
+    assert_eq!(
+        shim_css_text_for_version(css, NG_CONTENT, NG_HOST, V21),
+        "a[_ngcontent-%COMP%]{} @keyframes \"é"
+    );
+    shim_css_text_for_version(css, NG_CONTENT, NG_HOST, None);
+    // Angular 21.2.27 gives `x[_ngcontent-%COMP%]{}`.
+    assert_css_eq!(
+        shim_css_text_for_version(
+            "polyfill-next-selector {é content: 'x'} y {}",
+            NG_CONTENT,
+            NG_HOST,
+            V21
+        ),
+        "x[_ngcontent-%COMP%]{}"
+    );
+}
