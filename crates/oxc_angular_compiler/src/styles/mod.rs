@@ -14,5 +14,5 @@ pub use encapsulation::{
 };
 pub use minify::{finalize_component_style, minify_component_style};
 pub use namespace::{
-    CSS_VAR_NAMESPACE_PLACEHOLDER, namespace_css_variable, namespace_css_variables,
+    CSS_VAR_NAMESPACE_PLACEHOLDER, namespace_css_variables, namespace_style_binding_name,
 };

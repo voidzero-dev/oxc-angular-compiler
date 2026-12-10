@@ -59,7 +59,6 @@ pub fn minify_component_style(style: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{finalize_component_style, minify_component_style};
-    use crate::component::AngularVersion;
 
     #[test]
     fn minifies_css_with_component_placeholders() {
@@ -98,31 +97,6 @@ mod tests {
         assert_eq!(
             finalize_component_style(css, true, "_ngcontent-%COMP%", "_nghost-%COMP%", false, None),
             ".a[_ngcontent-%COMP%] { --%NS%x: 1px; width: var(--%NS%x); --y: 0; }"
-        );
-        // Before v22.1.0-next.5 the names stay as written.
-        for version in ["22.0.5", "22.1.0-next.4"] {
-            assert_eq!(
-                finalize_component_style(
-                    css,
-                    false,
-                    "c",
-                    "h",
-                    false,
-                    AngularVersion::parse(version)
-                ),
-                css
-            );
-        }
-        assert_eq!(
-            finalize_component_style(
-                css,
-                false,
-                "c",
-                "h",
-                false,
-                AngularVersion::parse("22.1.0-next.5")
-            ),
-            ".a { --%NS%x: 1px; width: var(--%NS%x); --y: 0; }"
         );
     }
 

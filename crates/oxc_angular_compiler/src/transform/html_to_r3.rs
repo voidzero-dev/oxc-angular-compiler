@@ -618,15 +618,12 @@ impl<'a> HtmlToR3Transform<'a> {
         }
     }
 
-    /// The name a `[style.x]` binding binds: Angular's binding parser namespaces
-    /// a CSS variable (`--x` to `--%NS%x`) from v22.1.0-next.5
-    /// (`namespaceCssVariable` in `createBoundElementProperty`).
+    /// The name a binding binds: a `[style.--x]` CSS variable is namespaced
+    /// (`namespaceCssVariable` in Angular's `createBoundElementProperty`).
     fn bound_name(&self, binding_type: BindingType, name: &str) -> &'a str {
-        if binding_type == BindingType::Style
-            && name.starts_with("--")
-            && self.angular_version.is_none_or(|v| v.namespaces_css_variables())
-        {
-            self.allocator.alloc_str(&crate::styles::namespace_css_variable(name))
+        if binding_type == BindingType::Style {
+            self.allocator
+                .alloc_str(&crate::styles::namespace_style_binding_name(name, self.angular_version))
         } else {
             self.allocator.alloc_str(name)
         }

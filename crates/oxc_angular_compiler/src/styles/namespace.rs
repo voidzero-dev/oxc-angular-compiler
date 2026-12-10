@@ -17,10 +17,26 @@ pub const CSS_VAR_NAMESPACE_PLACEHOLDER: &str = "%NS%";
 
 const GLOBAL_PREFIX: &str = "--global--";
 
+/// Namespaces the name a `[style.x]` binding (template or host) binds.
+///
+/// A CSS variable is namespaced from v22.1.0-next.5 (`angular_version`
+/// `None` = latest), as in Angular's binding parser and
+/// `parseHostStyleProperties`; any other name is returned as is.
+pub fn namespace_style_binding_name(
+    name: &str,
+    angular_version: Option<AngularVersion>,
+) -> Cow<'_, str> {
+    if name.starts_with("--") && angular_version.is_none_or(|v| v.namespaces_css_variables()) {
+        Cow::Owned(namespace_css_variable(name))
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
 /// Namespaces one CSS variable name that starts with `--`.
 ///
 /// `--foo` becomes `--%NS%foo`; `--global--foo` becomes `--foo`.
-pub fn namespace_css_variable(var_name: &str) -> String {
+fn namespace_css_variable(var_name: &str) -> String {
     if let Some(rest) = var_name.strip_prefix(GLOBAL_PREFIX) {
         format!("--{rest}")
     } else {
@@ -49,11 +65,10 @@ pub fn namespace_css_variables(css: &str, angular_version: Option<AngularVersion
         return Cow::Borrowed(css);
     }
     let property_rules = angular_version.is_none_or(|v| v.namespaces_property_rule_names());
-    let bytes = css.as_bytes();
     let mut out = String::with_capacity(css.len() + 16);
     let mut copied = 0;
     let mut i = 0;
-    while i < bytes.len() {
+    while i < css.len() {
         let Some(m) = match_at(css, i, property_rules) else {
             // Advance by one char, not one byte.
             i += css[i..].chars().next().map_or(1, char::len_utf8);
@@ -83,12 +98,9 @@ struct VarMatch {
 
 /// Tries the regex at `start`: the optional prefix first, then without it.
 fn match_at(css: &str, start: usize, property_rules: bool) -> Option<VarMatch> {
-    if let Some(after_prefix) = match_prefix(css, start, property_rules) {
-        if let Some(m) = match_name(css, after_prefix, true) {
-            return Some(m);
-        }
-    }
-    match_name(css, start, false)
+    match_prefix(css, start, property_rules)
+        .and_then(|after_prefix| match_name(css, after_prefix, true))
+        .or_else(|| match_name(css, start, false))
 }
 
 /// Matches `var\(\s*` or (with `property_rules`) `@property\s+` and returns
