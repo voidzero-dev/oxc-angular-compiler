@@ -281,6 +281,17 @@ impl AngularVersion {
         ])
     }
 
+    /// Check if `ShadowCss` also scopes an `animation` or `animation-name`
+    /// declaration that follows a `{`, and ends its value at a `}` too
+    /// (v22.1.4+ / v22.2.0-next.4+, `angular/angular@58b0cb4735`, "scope
+    /// animations declared in minified nested rules").
+    pub fn scopes_minified_animation_declarations(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(22, 1, 4),
+            Self::new(22, 2, 0).with_prerelease(Prerelease::Next(4)),
+        ])
+    }
+
     /// Check if this version's runtime supports chained query instructions
     /// (`ɵɵviewQuery(p1)(p2)`, `ɵɵcontentQuerySignal(...)(...)`).
     ///
@@ -1537,6 +1548,33 @@ mod tests {
             AngularVersion::new(u32::MAX, 0, 0),
         ] {
             assert!(!version.uses_shadow_css_polyfills(), "{version:?}");
+        }
+    }
+
+    #[test]
+    fn minified_animation_declarations_from_22_1_4_and_22_2_0_next_4() {
+        let parse = |s| AngularVersion::parse(s).unwrap();
+
+        for version in [
+            parse("21.2.27"),
+            parse("22.0.8"),
+            parse("22.1.0"),
+            parse("22.1.3"),
+            parse("22.2.0-next.3"),
+        ] {
+            assert!(!version.scopes_minified_animation_declarations(), "{version:?}");
+        }
+
+        for version in [
+            parse("22.1.4"),
+            parse("22.1.8"),
+            parse("22.2.0-next.4"),
+            parse("22.2.0-rc.0"),
+            parse("22.2.1"),
+            parse("22.3.0-next.0"),
+            parse("23.0.0"),
+        ] {
+            assert!(version.scopes_minified_animation_declarations(), "{version:?}");
         }
     }
 

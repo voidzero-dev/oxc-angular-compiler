@@ -2363,16 +2363,17 @@ fn test_unclosed_quote_at_end_does_not_panic() {
             );
         }
     }
-    // An unclosed `@keyframes` name quote. Angular 21.2.27 and 22.1.8 give this.
-    // Known difference: 22.2.0-next.2 and later give
-    // `a[_ngcontent-%COMP%]{} @keyframes _ngcontent-%COMP%_"é`, so at the
-    // latest version only check that it does not panic.
+    // An unclosed `@keyframes` name quote. Angular 21.2.27 and 22.1.8 give the
+    // first, 22.2.0-next.2 and later the second.
     let css = "a{} @keyframes \"é";
     assert_eq!(
         shim_css_text_for_version(css, NG_CONTENT, NG_HOST, V21),
         "a[_ngcontent-%COMP%]{} @keyframes \"é"
     );
-    shim_css_text_for_version(css, NG_CONTENT, NG_HOST, None);
+    assert_eq!(
+        shim_css_text_for_version(css, NG_CONTENT, NG_HOST, None),
+        "a[_ngcontent-%COMP%]{} @keyframes _ngcontent-%COMP%_\"é"
+    );
     // Angular 21.2.27 gives `x[_ngcontent-%COMP%]{}`.
     assert_css_eq!(
         shim_css_text_for_version(
@@ -2383,4 +2384,258 @@ fn test_unclosed_quote_at_end_does_not_panic() {
         ),
         "x[_ngcontent-%COMP%]{}"
     );
+}
+
+// ============================================================================
+// Keyframes detection. Expected strings are the exact output of
+// `@angular/compiler`'s `encapsulateStyle` at 21.2.27, 22.1.8, 22.2.0-next.1,
+// 22.2.0-next.2, 22.2.1, 22.3.2, 22.3.3 and 22.4.0-next.0, which all agree
+// unless a test says otherwise.
+// ============================================================================
+
+/// The versions the keyframes tests run at (`None` is the latest).
+const KEYFRAMES_VERSIONS: [&str; 7] =
+    ["latest", "22.3.2", "22.2.1", "22.2.0-next.2", "22.2.0-next.1", "22.1.8", "21.2.27"];
+
+fn ng_shim_at(css: &str, version: &str) -> String {
+    let version = if version == "latest" { None } else { AngularVersion::parse(version) };
+    shim_css_text_for_version(css, NG_CONTENT, NG_HOST, version)
+}
+
+#[test]
+fn test_keyframes_name_in_a_comment_is_not_collected() {
+    // The `@keyframes` is in an unclosed comment, which Angular reads as text
+    // that is no rule: a global `pulse` must keep its name.
+    let css = ".live { animation: pulse 1s; } /* TODO: use @keyframes pulse";
+    for version in KEYFRAMES_VERSIONS {
+        assert_eq!(
+            ng_shim_at(css, version),
+            ".live[_ngcontent-%COMP%] { animation: pulse 1s; } /* TODO: use @keyframes pulse",
+            "{version}"
+        );
+    }
+}
+
+#[test]
+fn test_keyframes_that_start_no_rule_selector_are_not_collected() {
+    let cases = [
+        // In an `@media` body: `processRules` only reads top-level rules.
+        (
+            "@media (min-width: 1px) { @keyframes pulse {} .a { animation: pulse 1s; } }",
+            "@media (min-width: 1px) { @keyframes pulse {} .a[_ngcontent-%COMP%] { animation: pulse 1s; } }",
+        ),
+        // In a string of a selector, or of a declaration.
+        (
+            "a[title=\"@keyframes pulse\"] { animation: pulse 1s; }",
+            "a[title=\"@keyframes pulse\"][_ngcontent-%COMP%] { animation: pulse 1s; }",
+        ),
+        (
+            ".a { content: \"@keyframes pulse\"; animation: pulse 1s; }",
+            ".a[_ngcontent-%COMP%] { content: \"@keyframes pulse\"; animation: pulse 1s; }",
+        ),
+        // In a rule body.
+        (
+            ".a { @keyframes pulse {} animation: pulse 1s; }",
+            ".a[_ngcontent-%COMP%] { @keyframes pulse {} animation: pulse 1s; }",
+        ),
+        // In an unclosed sourcemap-like comment, where a line break ends `.+`.
+        (
+            "@keyframes /*# sourceMappingURL=x /*\nanimation: pulse 1s;",
+            "@keyframes /*# sourceMappingURL=x /*\nanimation: pulse 1s;",
+        ),
+    ];
+    for version in KEYFRAMES_VERSIONS {
+        for (css, expected) in cases {
+            assert_eq!(ng_shim_at(css, version), expected, "{css:?} at {version}");
+        }
+    }
+}
+
+#[test]
+fn test_keyframes_after_other_selector_text_are_not_collected() {
+    // Angular gives
+    // `.live[_ngcontent-%COMP%] { animation: pulse 1s; } x[_ngcontent-%COMP%]   @keyframes[_ngcontent-%COMP%]   pulse[_ngcontent-%COMP%] {}`.
+    // Known difference: Oxc reads an `@` after other selector text at the top
+    // level as an at-rule, so it keeps `x @keyframes pulse {}` unscoped. The
+    // keyframes name is left alone, as in Angular.
+    let css = ".live { animation: pulse 1s; } x @keyframes pulse {}";
+    for version in KEYFRAMES_VERSIONS {
+        assert_eq!(
+            ng_shim_at(css, version),
+            ".live[_ngcontent-%COMP%] { animation: pulse 1s; } x @keyframes pulse {}",
+            "{version}"
+        );
+    }
+}
+
+#[test]
+fn test_keyframes_rules_are_still_scoped() {
+    let cases = [
+        (
+            "@keyframes pulse { from { opacity: 0 } } .live { animation: pulse 1s; }",
+            "@keyframes _ngcontent-%COMP%_pulse { from { opacity: 0 } } .live[_ngcontent-%COMP%] { animation: _ngcontent-%COMP%_pulse 1s; }",
+        ),
+        (
+            "@-webkit-keyframes pulse { from { opacity: 0 } } .live { -webkit-animation: pulse 1s; animation-name: pulse; }",
+            "@-webkit-keyframes _ngcontent-%COMP%_pulse { from { opacity: 0 } } .live[_ngcontent-%COMP%] { -webkit-animation: _ngcontent-%COMP%_pulse 1s; animation-name: _ngcontent-%COMP%_pulse; }",
+        ),
+        // Quoted names, a name with a space, and a name `[A-Za-z_]` does not start.
+        (
+            "@keyframes \"pulse\" {} @keyframes 'a b' {} .a { animation-name: \"pulse\", 'a b', pulse; }",
+            "@keyframes \"_ngcontent-%COMP%_pulse\" {} @keyframes '_ngcontent-%COMP%_a b' {} .a[_ngcontent-%COMP%] { animation-name: \"_ngcontent-%COMP%_pulse\", '_ngcontent-%COMP%_a b', _ngcontent-%COMP%_pulse; }",
+        ),
+        (
+            "@keyframes 'a b' {} .a { animation: 'a b' 1s, x; }",
+            "@keyframes '_ngcontent-%COMP%_a b' {} .a[_ngcontent-%COMP%] { animation: '_ngcontent-%COMP%_a b' 1s, x; }",
+        ),
+        (
+            "@keyframes 1abc {} .a{animation-name:1abc}",
+            "@keyframes _ngcontent-%COMP%_1abc {} .a[_ngcontent-%COMP%]{animation-name:_ngcontent-%COMP%_1abc}",
+        ),
+        // A comment before the name stays in it.
+        (
+            "@keyframes /*c*/ pulse {} .a { animation: pulse; }",
+            "@keyframes _ngcontent-%COMP%_ pulse {} .a[_ngcontent-%COMP%] { animation: pulse; }",
+        ),
+        // A rule with no block.
+        (
+            ".a{} @keyframes pulse; .b{animation: pulse 1s}",
+            ".a[_ngcontent-%COMP%]{} @keyframes _ngcontent-%COMP%_pulse; .b[_ngcontent-%COMP%]{animation: _ngcontent-%COMP%_pulse 1s}",
+        ),
+    ];
+    for version in KEYFRAMES_VERSIONS {
+        for (css, expected) in cases {
+            assert_eq!(ng_shim_at(css, version), expected, "{css:?} at {version}");
+        }
+    }
+}
+
+#[test]
+fn test_keyframes_text_after_the_last_rule_from_v22_2() {
+    // Only from v22.2.0-next.2 is the text after the last rule a rule.
+    let css = ".a { animation: pulse 1s; } @keyframes pulse";
+    for version in ["latest", "22.3.2", "22.2.1", "22.2.0-next.2"] {
+        assert_eq!(
+            ng_shim_at(css, version),
+            ".a[_ngcontent-%COMP%] { animation: _ngcontent-%COMP%_pulse 1s; } @keyframes _ngcontent-%COMP%_pulse",
+            "{version}"
+        );
+    }
+    for version in ["22.2.0-next.1", "22.1.8", "21.2.27"] {
+        assert_eq!(
+            ng_shim_at(css, version),
+            ".a[_ngcontent-%COMP%] { animation: pulse 1s; } @keyframes pulse",
+            "{version}"
+        );
+    }
+}
+
+#[test]
+fn test_animation_declarations_follow_each_version() {
+    // Before v22.0.0-rc.0 the commas before an `animation` value are dropped.
+    let css = "@keyframes pulse {} .a{animation: ,,pulse 1s}";
+    for version in ["latest", "22.2.1", "22.2.0-next.2", "22.1.8"] {
+        assert_eq!(
+            ng_shim_at(css, version),
+            "@keyframes _ngcontent-%COMP%_pulse {} .a[_ngcontent-%COMP%]{animation: ,,_ngcontent-%COMP%_pulse 1s}",
+            "{version}"
+        );
+    }
+    assert_eq!(
+        ng_shim_at(css, "21.2.27"),
+        "@keyframes _ngcontent-%COMP%_pulse {} .a[_ngcontent-%COMP%]{animation: _ngcontent-%COMP%_pulse 1s}"
+    );
+    // A declaration after a `{` is scoped from v22.1.4 and v22.2.0-next.4.
+    let css = "a{animation: pulse} @media x { b{animation: pulse} } @keyframes pulse {}";
+    for version in ["latest", "22.3.2", "22.2.1", "22.1.8"] {
+        assert_eq!(
+            ng_shim_at(css, version),
+            "a[_ngcontent-%COMP%]{animation: _ngcontent-%COMP%_pulse} @media x { b[_ngcontent-%COMP%]{animation: _ngcontent-%COMP%_pulse} } @keyframes _ngcontent-%COMP%_pulse {}",
+            "{version}"
+        );
+    }
+    for version in ["22.2.0-next.2", "22.2.0-next.1", "21.2.27"] {
+        assert_eq!(
+            ng_shim_at(css, version),
+            "a[_ngcontent-%COMP%]{animation: _ngcontent-%COMP%_pulse} @media x { b[_ngcontent-%COMP%]{animation: pulse} } @keyframes _ngcontent-%COMP%_pulse {}",
+            "{version}"
+        );
+    }
+    // A quoted name in a value that runs past an unclosed brace.
+    assert_eq!(
+        ng_shim_at("@keyframes k{animation:{@keyframes \"k\" {from{}}", "latest"),
+        "@keyframes _ngcontent-%COMP%_k{animation:{@keyframes \"_ngcontent-%COMP%_k\" {from{}}"
+    );
+}
+
+#[test]
+fn test_keyframes_names_compare_hidden_string_characters() {
+    // `escapeInStrings` hides the `,` and `:` inside strings in both passes, so
+    // a quoted animation name only matches a keyframes name that hid the same
+    // characters: `"a,b"` is not the unquoted `a,b`.
+    let cases = [
+        (
+            ".x{animation:\"a,b\" 1s}@keyframes a,b {}",
+            ".x[_ngcontent-%COMP%]{animation:\"a,b\" 1s}@keyframes _ngcontent-%COMP%_a,b {}",
+        ),
+        (
+            "@keyframes a:b {} .x { animation-name: \"a:b\"; }",
+            "@keyframes _ngcontent-%COMP%_a:b {} .x[_ngcontent-%COMP%] { animation-name: \"a:b\"; }",
+        ),
+        (
+            "@keyframes \"a:b\" {} .x{animation-name:a:b}",
+            "@keyframes \"_ngcontent-%COMP%_a:b\" {} .x[_ngcontent-%COMP%]{animation-name:a:b}",
+        ),
+        // Both quoted, or the same string inside both names: they match.
+        (
+            "@keyframes \"a,b\" {} .x { animation-name: \"a,b\"; }",
+            "@keyframes \"_ngcontent-%COMP%_a,b\" {} .x[_ngcontent-%COMP%] { animation-name: \"_ngcontent-%COMP%_a,b\"; }",
+        ),
+        (
+            "@keyframes \"a,b\" {} .x { animation: \"a,b\" 1s; }",
+            "@keyframes \"_ngcontent-%COMP%_a,b\" {} .x[_ngcontent-%COMP%] { animation: \"_ngcontent-%COMP%_a,b\" 1s; }",
+        ),
+        (
+            "@keyframes a\"x,y\"b {} .x{animation-name: a\"x,y\"b}",
+            "@keyframes _ngcontent-%COMP%_a\"x,y\"b {} .x[_ngcontent-%COMP%]{animation-name: _ngcontent-%COMP%_a\"x,y\"b}",
+        ),
+    ];
+    for (css, expected) in cases {
+        for version in KEYFRAMES_VERSIONS {
+            assert_eq!(ng_shim_at(css, version), expected, "{version}: {css}");
+        }
+    }
+}
+
+#[test]
+fn test_keyframes_text_in_strings_names_nothing() {
+    // `@keyframes` in a string starts no rule, so a global `pulse` keeps its
+    // name; a quoted keyframes name is scoped in the shorthand too.
+    let cases = [
+        (
+            ".demo::before{content:\"Try @keyframes pulse here\"}.live{animation:pulse 1s}",
+            ".demo[_ngcontent-%COMP%]::before{content:\"Try @keyframes pulse here\"}.live[_ngcontent-%COMP%]{animation:pulse 1s}",
+        ),
+        (
+            ".demo::before{content:\"/* Try @keyframes pulse here\"}.live{animation:pulse 1s}",
+            ".demo[_ngcontent-%COMP%]::before{content:\"/* Try @keyframes pulse here\"}.live[_ngcontent-%COMP%]{animation:pulse 1s}",
+        ),
+        (
+            "@keyframes \"pulse\"{to{opacity:0}}.live{animation:1s \"pulse\"}",
+            "@keyframes \"_ngcontent-%COMP%_pulse\"{to{opacity:0}}.live[_ngcontent-%COMP%]{animation:1s \"_ngcontent-%COMP%_pulse\"}",
+        ),
+        (
+            "@keyframes \"pulse/*\"{to{opacity:0}}.live{animation:1s \"pulse/*\"}",
+            "@keyframes \"_ngcontent-%COMP%_pulse/*\"{to{opacity:0}}.live[_ngcontent-%COMP%]{animation:1s \"_ngcontent-%COMP%_pulse/*\"}",
+        ),
+    ];
+    for version in SHIM_VERSIONS {
+        for (css, expected) in cases {
+            assert_eq!(
+                shim_css_text_for_version(css, NG_CONTENT, NG_HOST, version),
+                expected,
+                "{css:?} at {version:?}"
+            );
+        }
+    }
 }

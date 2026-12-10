@@ -305,7 +305,30 @@ pub fn shim_css_text_for_version(
 
     // Step 6: Scope keyframes and animation properties
     if !content_attr.is_empty() {
-        result = scope_keyframes_related_css(&result, content_attr);
+        let css_nesting = has_css_nesting_support(angular_version);
+        let regexes = AnimationRuleRegexes::for_version(angular_version);
+        // Angular reads the text of an unclosed comment as CSS, but
+        // `extract_comments` still holds back an unclosed sourcemap-like one
+        // for the other passes. This one reads its text, which is held back
+        // again afterwards unless this pass changed it.
+        let unclosed_comment = comments
+            .iter()
+            .enumerate()
+            .find(|(_, comment)| comment.starts_with("/*") && !comment.ends_with("*/"))
+            .map(|(index, comment)| (comment_placeholder(index), comment.as_str()));
+        result = match unclosed_comment {
+            Some((placeholder, text)) if result.contains(&placeholder) => {
+                let expanded = result.replace(&placeholder, text);
+                let scoped =
+                    scope_keyframes_related_css(&expanded, content_attr, css_nesting, regexes);
+                if scoped.matches(text).count() == expanded.matches(text).count() {
+                    scoped.replace(text, &placeholder)
+                } else {
+                    scoped
+                }
+            }
+            _ => scope_keyframes_related_css(&result, content_attr, css_nesting, regexes),
+        };
     }
 
     // Step 7: Scope all selectors with the content attribute
@@ -351,11 +374,13 @@ fn extract_comments(css: &str) -> (String, Vec<String>) {
             let Some(end) = css[i + 2..].find("*/") else {
                 let rest = &css[i..];
                 // Known difference: Angular scopes the text after a `/*` that
-                // reads as a sourcemap comment too, but some passes still read
-                // that text unlike Angular (an `@keyframes` or `@font-face`
-                // that does not start a rule, `polyfill-unscoped-rule`). So
-                // such a comment keeps its old handling, which matches Angular
-                // more often: all of it but the last character is held back.
+                // reads as a sourcemap comment too, but the selector passes
+                // still read that text unlike Angular (an at-rule after other
+                // selector text, which leaves a `::ng-deep` before it, or
+                // `polyfill-unscoped-rule`). So such a comment keeps its old
+                // handling, which matches Angular more often: all of it but
+                // the last character is held back. The keyframes pass reads
+                // the text (see `shim_css_text_for_version`).
                 let last = rest.chars().next_back().map_or(0, char::len_utf8);
                 let held = if rest.len() > 2 { &rest[..rest.len() - last] } else { rest };
                 if is_sourcemap_comment(held) {
@@ -470,465 +495,628 @@ const ANIMATION_KEYWORDS: &[&str] = &[
     "start",
 ];
 
-/// Scope keyframes rules and animation properties.
-fn scope_keyframes_related_css(css: &str, scope_selector: &str) -> String {
-    // First pass: scope @keyframes names and collect them. A `/*` left after
-    // `extract_comments` is never closed, and its text stays CSS. Our name
-    // scan finds `@keyframes` anywhere, while Angular's only matches one that
-    // starts a rule, so `a{animation:p 1s} /* use @keyframes p` would rename
-    // a global `p`: names are only read before that `/*`. A `/*` in a string
-    // (`content: "/*"`) opens nothing, and the rules after it are read.
-    let mut local_keyframes: HashSet<String> = HashSet::new();
-    let (head, tail) = css.split_at(unquoted_comment_start(css).unwrap_or(css.len()));
-    let mut result = scope_keyframes_names(head, scope_selector, &mut local_keyframes);
-    result.push_str(tail);
-
-    // Second pass: scope animation and animation-name properties
-    scope_animation_rules(&result, scope_selector, &local_keyframes)
+/// Which `_scopeAnimationRule` regular expressions an Angular version uses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnimationRuleRegexes {
+    /// Before v22.0.0-rc.0: `((?:^|\s+|;)(?:-webkit-)?animation\s*:\s*),*([^;]+)`
+    /// (the commas before an `animation` value are dropped) and
+    /// `((?:^|\s+|;)(?:-webkit-)?animation-name(?:\s*):(?:\s*))([^;]+)`.
+    DropLeadingCommas,
+    /// The same without the `,*`.
+    Semicolon,
+    /// v22.1.4+ and v22.2.0-next.4+ (`angular/angular@58b0cb4735`): a
+    /// declaration may also follow a `{`, and its value ends at a `}` too:
+    /// `((?:^|[\s;{])(?:-webkit-)?animation\s*:\s*)([^;}]+)` and the same for
+    /// `animation-name`.
+    Minified,
 }
 
-/// The offset of the first `/*` in `css` outside a quoted string.
-fn unquoted_comment_start(css: &str) -> Option<usize> {
-    let bytes = css.as_bytes();
-    let mut quote = None;
-    let mut at = 0;
-    while at < bytes.len() {
-        match (bytes[at], quote) {
-            (b'\\', _) => at += 1,
-            (b'"' | b'\'', None) => quote = Some(bytes[at]),
-            (b, Some(q)) if b == q => quote = None,
-            (b'/', None) if bytes.get(at + 1) == Some(&b'*') => return Some(at),
-            _ => {}
+impl AnimationRuleRegexes {
+    fn for_version(version: Option<AngularVersion>) -> Self {
+        match version {
+            None => Self::Minified,
+            Some(v) if v.scopes_minified_animation_declarations() => Self::Minified,
+            Some(v) if v.uses_shadow_css_polyfills() => Self::DropLeadingCommas,
+            Some(_) => Self::Semicolon,
         }
-        at += 1;
     }
-    None
 }
 
-/// Find and replace @keyframes names with scoped versions.
+/// Scope keyframes rules and animation properties (`_scopeKeyframesRelatedCss`).
+///
+/// `css_nesting` is [`has_css_nesting_support`]: it changes how
+/// `processRules` splits `css` into rules (see [`top_level_rules`]).
+fn scope_keyframes_related_css(
+    css: &str,
+    scope_selector: &str,
+    css_nesting: bool,
+    regexes: AnimationRuleRegexes,
+) -> String {
+    // First pass: scope @keyframes names and collect them
+    let mut local_keyframes: HashSet<String> = HashSet::new();
+    let result = scope_keyframes_names(css, scope_selector, css_nesting, &mut local_keyframes);
+    if local_keyframes.is_empty() && regexes != AnimationRuleRegexes::DropLeadingCommas {
+        // Nothing to scope, and nothing to drop.
+        return result;
+    }
+
+    // Second pass: scope animation and animation-name properties, in the
+    // block of each top-level rule (`_scopeAnimationRule` reads `rule.content`).
+    let hidden = hidden_in_strings(&result, css_nesting);
+    let scoper = AnimationScoper { scope_selector, local_keyframes: &local_keyframes, regexes };
+    let mut scoped = String::with_capacity(result.len());
+    let mut copied = 0;
+    for block in top_level_rules(&result, css_nesting).into_iter().filter_map(|rule| rule.block) {
+        scoped.push_str(&result[copied..block.start]);
+        let content: Vec<(char, bool)> = result[block.clone()]
+            .char_indices()
+            .map(|(at, c)| (c, hidden[block.start + at]))
+            .collect();
+        scoped.extend(scoper.scope_rule_content(&content).into_iter().map(|(c, _)| c));
+        copied = block.end;
+    }
+    scoped.push_str(&result[copied..]);
+    scoped
+}
+
+/// For each byte of `css`, whether `escapeInStrings` replaces it with a
+/// placeholder: a `;`, `,` or `:` (and, with `css_nesting`, a `{` or `}`)
+/// inside a quoted string.
+fn hidden_in_strings(css: &str, css_nesting: bool) -> Vec<bool> {
+    let mut mask = string_mask(css);
+    for (at, b) in css.bytes().enumerate() {
+        mask[at] &= matches!(b, b';' | b',' | b':') || (css_nesting && matches!(b, b'{' | b'}'));
+    }
+    mask
+}
+
+/// Port of `_scopeLocalKeyframeDeclarations` run over `processRules`: the
+/// name of each top-level rule whose selector is `@keyframes NAME` or
+/// `@-webkit-keyframes NAME` gets the `scope_selector_` prefix, and is added
+/// to `local_keyframes`.
+///
+/// Like Angular, only the selectors of top-level rules count: an `@keyframes`
+/// inside an `@media` body, after other selector text (`x @keyframes a {}`)
+/// or in text that is no rule (an unclosed comment) is left alone.
 fn scope_keyframes_names(
     css: &str,
     scope_selector: &str,
+    css_nesting: bool,
     local_keyframes: &mut HashSet<String>,
 ) -> String {
     let mut result = String::with_capacity(css.len());
-    let bytes = css.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-
-    while i < len {
-        // Check for @keyframes or @-webkit-keyframes
-        if bytes[i] == b'@' {
-            let remaining = &css[i..];
-
-            // Try @-webkit-keyframes first (longer)
-            let (prefix_end, is_keyframes) =
-                if remaining.len() >= 18 && remaining[1..].starts_with("-webkit-keyframes") {
-                    (i + 18, true)
-                } else if remaining.len() >= 10 && remaining[1..].starts_with("keyframes") {
-                    (i + 10, true)
-                } else {
-                    (i, false)
-                };
-
-            if is_keyframes {
-                // Skip whitespace after @keyframes
-                let mut j = prefix_end;
-                while j < len && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-
-                if j < len {
-                    let prefix = &css[i..j];
-
-                    // Check for quoted or unquoted name
-                    let (name, name_end, quote_char) = if bytes[j] == b'\'' {
-                        // Single-quoted name
-                        let name_start = j + 1;
-                        let mut name_end = name_start;
-                        while name_end < len && bytes[name_end] != b'\'' {
-                            // Handle escaped quotes
-                            if bytes[name_end] == b'\\' && name_end + 1 < len {
-                                name_end += 2;
-                            } else {
-                                name_end += 1;
-                            }
-                        }
-                        if name_end >= len {
-                            // Unterminated quote: no name to scope.
-                            i += push_utf8_char(&mut result, css, i);
-                            continue;
-                        }
-                        let name = &css[name_start..name_end];
-                        (name, name_end + 1, Some('\''))
-                    } else if bytes[j] == b'"' {
-                        // Double-quoted name
-                        let name_start = j + 1;
-                        let mut name_end = name_start;
-                        while name_end < len && bytes[name_end] != b'"' {
-                            // Handle escaped quotes
-                            if bytes[name_end] == b'\\' && name_end + 1 < len {
-                                name_end += 2;
-                            } else {
-                                name_end += 1;
-                            }
-                        }
-                        if name_end >= len {
-                            // Unterminated quote: no name to scope.
-                            i += push_utf8_char(&mut result, css, i);
-                            continue;
-                        }
-                        let name = &css[name_start..name_end];
-                        (name, name_end + 1, Some('"'))
-                    } else if is_valid_unquoted_keyframe_name_start(bytes[j]) {
-                        // Unquoted name: [A-Za-z_][\w-]*
-                        let name_start = j;
-                        let mut name_end = j + 1;
-                        while name_end < len
-                            && is_valid_unquoted_keyframe_name_char(bytes[name_end])
-                        {
-                            name_end += 1;
-                        }
-                        let name = &css[name_start..name_end];
-                        (name, name_end, None)
-                    } else {
-                        // No valid name found
-                        i += push_utf8_char(&mut result, css, i);
-                        continue;
-                    };
-
-                    // Capture trailing whitespace
-                    let mut trailing_end = name_end;
-                    while trailing_end < len && bytes[trailing_end].is_ascii_whitespace() {
-                        trailing_end += 1;
-                    }
-                    let trailing = &css[name_end..trailing_end];
-
-                    // Store the unquoted name for animation scoping
-                    let unquoted_name = if quote_char.is_some() {
-                        unescape_quotes(name, true)
-                    } else {
-                        name.to_string()
-                    };
-                    local_keyframes.insert(unquoted_name);
-
-                    // Write the scoped version
-                    match quote_char {
-                        Some('\'') => {
-                            result.push_str(prefix);
-                            result.push('\'');
-                            result.push_str(scope_selector);
-                            result.push('_');
-                            result.push_str(name);
-                            result.push('\'');
-                            result.push_str(trailing);
-                        }
-                        Some('"') => {
-                            result.push_str(prefix);
-                            result.push('"');
-                            result.push_str(scope_selector);
-                            result.push('_');
-                            result.push_str(name);
-                            result.push('"');
-                            result.push_str(trailing);
-                        }
-                        None => {
-                            result.push_str(prefix);
-                            result.push_str(scope_selector);
-                            result.push('_');
-                            result.push_str(name);
-                            result.push_str(trailing);
-                        }
-                        Some(q) => {
-                            // Other quote characters (shouldn't happen in practice,
-                            // but handle gracefully).
-                            result.push_str(prefix);
-                            result.push(q);
-                            result.push_str(scope_selector);
-                            result.push('_');
-                            result.push_str(name);
-                            result.push(q);
-                            result.push_str(trailing);
-                        }
-                    }
-
-                    i = trailing_end;
-                    continue;
-                }
-            }
-        }
-
-        i += push_utf8_char(&mut result, css, i);
+    let mut copied = 0;
+    let mut hidden = None;
+    for selector in top_level_rules(css, css_nesting).into_iter().filter_map(|rule| rule.selector) {
+        let selector_text = &css[selector.clone()];
+        let Some((name, quoted)) = keyframes_rule_name(selector_text) else {
+            continue;
+        };
+        let name_start = selector.start + name.start;
+        let hidden = hidden.get_or_insert_with(|| hidden_in_strings(css, css_nesting));
+        let name_chars = css[name_start..selector.start + name.end]
+            .char_indices()
+            .map(|(at, c)| (c, hidden[name_start + at]));
+        local_keyframes.insert(keyframes_set_key(name_chars, quoted));
+        result.push_str(&css[copied..name_start]);
+        result.push_str(scope_selector);
+        result.push('_');
+        copied = name_start;
     }
-
+    result.push_str(&css[copied..]);
     result
 }
 
-/// Check if a byte is a valid start character for an unquoted keyframe name.
-fn is_valid_unquoted_keyframe_name_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_'
+/// A rule `processRules` reads at the top level of a stylesheet, as byte ranges.
+struct TopLevelRule {
+    /// Its selector, when it holds more than whitespace and comments (see
+    /// [`rule_selector_in_run`]).
+    selector: Option<Range<usize>>,
+    /// The text inside its block, when it has one (to the end of the
+    /// stylesheet when the block is never closed).
+    block: Option<Range<usize>>,
 }
 
-/// Check if a byte is a valid continuation character for an unquoted keyframe name.
-fn is_valid_unquoted_keyframe_name_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+/// The rules `processRules` reads at the top level of `css` (rules nested in
+/// a block are not read).
+///
+/// `processRules` hides the `;` in strings (and, from v22.2.0-next.2, the `{`
+/// and `}`; see `escapeInStrings`), replaces each top-level block with
+/// `%BLOCK%` (`escapeBlocks`, where a backslash escapes the next character),
+/// and then matches
+/// `(\s*(?:%COMMENT%\s*)*)([^;\{\}]+?)(\s*)((?:{%BLOCK%}?\s*;?)|(?:\s*;)|$)`.
+/// So a rule is the text up to a `;` or a block, its selector being that text
+/// without the whitespace and comments around it. Text ending at a `}` or at
+/// an escaped `{` (which opens no block) is no rule, and neither, before
+/// v22.2.0-next.2 (no `$` branch), is the text after the last `;` or block.
+/// A block with no text before it is no rule either (Angular then gives its
+/// content to the next rule with a block, which Oxc does not follow).
+fn top_level_rules(css: &str, css_nesting: bool) -> Vec<TopLevelRule> {
+    let mask = string_mask(css);
+    let bytes = css.as_bytes();
+    // A character `escapeInStrings` replaces with a placeholder.
+    let hidden = |at: usize| {
+        mask[at] && (bytes[at] == b';' || (css_nesting && matches!(bytes[at], b'{' | b'}')))
+    };
+    let mut rules = Vec::new();
+    let mut push_rule = |run: Range<usize>, block: Option<Range<usize>>| {
+        if !run.is_empty() {
+            rules.push(TopLevelRule { selector: rule_selector_in_run(css, run), block });
+        }
+    };
+    let mut run_start = 0;
+    let mut at = 0;
+    while at < bytes.len() {
+        let b = bytes[at];
+        if b == b'\\' {
+            // An escaped `;` still ends a rule; an escaped brace ends the text
+            // without a block, so it is no rule.
+            match bytes.get(at + 1) {
+                Some(b';') => push_rule(run_start..at + 1, None),
+                Some(b'{' | b'}') => {}
+                _ => {
+                    at += 2;
+                    continue;
+                }
+            }
+            at += 2;
+            run_start = at;
+            continue;
+        }
+        if hidden(at) {
+            at += 1;
+            continue;
+        }
+        match b {
+            b';' => {
+                push_rule(run_start..at, None);
+                at += 1;
+                run_start = at;
+            }
+            b'{' => {
+                let run = run_start..at;
+                // Skip the block, as `escapeBlocks` reads it.
+                let block_start = at + 1;
+                let mut block_end = bytes.len();
+                let mut depth = 1u32;
+                at += 1;
+                while at < bytes.len() {
+                    match bytes[at] {
+                        b'\\' => at += 1,
+                        b'{' if !hidden(at) => depth += 1,
+                        b'}' if !hidden(at) => {
+                            depth -= 1;
+                            if depth == 0 {
+                                block_end = at;
+                                at += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    at += 1;
+                }
+                at = at.min(bytes.len());
+                push_rule(run, Some(block_start..block_end));
+                run_start = at;
+            }
+            b'}' => {
+                at += 1;
+                run_start = at;
+            }
+            _ => at += 1,
+        }
+    }
+    if css_nesting {
+        push_rule(run_start..bytes.len(), None);
+    }
+    rules
 }
 
-/// Unescape quotes in a string if it was quoted.
+/// The selector `_ruleRe` reads in `run` (text up to a `;`, a block or the
+/// end): `run` without the whitespace and comment placeholders before it and
+/// the whitespace after it. `None` when nothing else is left (then `_ruleRe`
+/// gives back some of that whitespace or a comment, which is no keyframes
+/// selector).
+fn rule_selector_in_run(css: &str, run: Range<usize>) -> Option<Range<usize>> {
+    let mut start = run.start;
+    loop {
+        let rest = &css[start..run.end];
+        let trimmed = rest.trim_start_matches(is_js_space);
+        start += rest.len() - trimmed.len();
+        if !trimmed.starts_with(COMMENT_PLACEHOLDER_PREFIX) {
+            break;
+        }
+        match find_comment_placeholder(trimmed, 0) {
+            Some((range, _)) if range.start == 0 => start += range.end,
+            _ => break,
+        }
+    }
+    let end = start + css[start..run.end].trim_end_matches(is_js_space).len();
+    (start < end).then_some(start..end)
+}
+
+/// Match `^@(?:-webkit-)?keyframes(?:\s+)(['"]?)(.+)\2(\s*)$` (no `m` flag,
+/// so `.` matches no line terminator) against a rule selector, giving the
+/// byte range of the name in `selector` and whether it is quoted.
+fn keyframes_rule_name(selector: &str) -> Option<(Range<usize>, bool)> {
+    let rest = selector
+        .strip_prefix("@-webkit-keyframes")
+        .or_else(|| selector.strip_prefix("@keyframes"))?;
+    let text = rest.trim_start_matches(is_js_space);
+    if text.len() == rest.len() || text.is_empty() {
+        // `\s+` needs a space. (With nothing after the spaces, `\s+` would
+        // give some back to `.+`, but a selector never ends with a space.)
+        return None;
+    }
+    let offset = selector.len() - text.len();
+    // `.+` runs to the first line terminator; only spaces may follow it.
+    let line = text.find(is_js_line_terminator).unwrap_or(text.len());
+    let body = text[..line].trim_end_matches(is_js_space);
+    if !text[body.len()..].chars().all(is_js_space) {
+        return None;
+    }
+    // A quoted name: the quote, then at least one character, then the same
+    // quote, last on the line.
+    if let Some(quote) = body.chars().next().filter(|&c| c == '\'' || c == '"')
+        && body.len() >= 3
+        && body.ends_with(quote)
+    {
+        return Some((offset + 1..offset + body.len() - 1, true));
+    }
+    // Otherwise `(['"]?)` is empty and the name is the whole line, spaces at
+    // its end included.
+    (line > 0).then_some((offset..offset + line, false))
+}
+
+/// A keyframes name as Angular stores it in, or looks it up in,
+/// `unscopedKeyframesSet`: with each character `escapeInStrings` hides
+/// written as its placeholder (so the `,` in `"a,b"` is not the `,` of an
+/// unquoted `a,b`), then passed through `unescapeQuotes`.
+fn keyframes_set_key(name: impl Iterator<Item = ContentChar>, is_quoted: bool) -> String {
+    let mut text = String::new();
+    for (c, hidden) in name {
+        match (hidden, c) {
+            (true, ';') => text.push_str(SEMI_IN_PLACEHOLDER),
+            (true, ',') => text.push_str(COMMA_IN_PLACEHOLDER),
+            (true, ':') => text.push_str(COLON_IN_PLACEHOLDER),
+            (true, '{') => text.push_str(LBRACE_IN_PLACEHOLDER),
+            (true, '}') => text.push_str(RBRACE_IN_PLACEHOLDER),
+            _ => text.push(c),
+        }
+    }
+    unescape_quotes(&text, is_quoted)
+}
+
+/// Port of `unescapeQuotes`: for a quoted name, drop each backslash before a
+/// quote that is not itself escaped (`/((?:^|[^\\])(?:\\\\)*)\\(?=['"])/g`).
 fn unescape_quotes(s: &str, is_quoted: bool) -> String {
     if !is_quoted {
         return s.to_string();
     }
-    // Remove backslash escape sequences before quotes
-    // e.g., \' becomes ' and \" becomes "
-    s.replace("\\'", "'").replace("\\\"", "\"")
-}
-
-/// Scope animation-name and animation property values.
-fn scope_animation_rules(
-    css: &str,
-    scope_selector: &str,
-    local_keyframes: &HashSet<String>,
-) -> String {
-    let mut result = String::with_capacity(css.len());
-    let bytes = css.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-
-    while i < len {
-        // Check if we're at a position where an animation property could start
-        // (start of string, after whitespace, or after semicolon)
-        let at_property_start = i == 0
-            || bytes[i - 1].is_ascii_whitespace()
-            || bytes[i - 1] == b';'
-            || bytes[i - 1] == b'{';
-
-        if at_property_start && css.is_char_boundary(i) {
-            // Try to match animation or animation-name property
-            if let Some((prefix_end, value_start, value_end, is_animation_name)) =
-                find_animation_property(&css[i..])
-            {
-                // Ensure all slice boundaries are valid
-                if !css.is_char_boundary(i + prefix_end)
-                    || !css.is_char_boundary(i + value_start)
-                    || !css.is_char_boundary(i + value_end)
-                {
-                    i += push_utf8_char(&mut result, css, i);
-                    continue;
-                }
-                let prefix = &css[i..i + prefix_end];
-                let value = &css[i + value_start..i + value_end];
-
-                result.push_str(prefix);
-
-                if is_animation_name {
-                    // animation-name: just scope the names
-                    let scoped_names: Vec<String> = value
-                        .split(',')
-                        .map(|name| scope_animation_keyframe(name, scope_selector, local_keyframes))
-                        .collect();
-                    result.push_str(&scoped_names.join(","));
-                } else {
-                    // animation: scope the full declaration
-                    let scoped_decl =
-                        scope_animation_declaration(value, scope_selector, local_keyframes);
-                    result.push_str(&scoped_decl);
-                }
-
-                i += value_end;
-                continue;
+    let chars: Vec<char> = s.chars().collect();
+    let mut result = String::with_capacity(s.len());
+    let mut at = 0;
+    while at < chars.len() {
+        // Where a match starting at `at` drops its backslash: after `^` (only
+        // at the very start) or one other character, then pairs of
+        // backslashes, then a backslash before a quote.
+        let dropped = [0usize, 1].into_iter().find_map(|lead| {
+            if (lead == 0 && at != 0) || (lead == 1 && chars[at] == '\\') {
+                return None;
             }
-        }
-
-        i += push_utf8_char(&mut result, css, i);
-    }
-
-    result
-}
-
-/// Find an animation or animation-name property starting at the given position.
-/// Returns (prefix_end, value_start, value_end, is_animation_name) if found.
-fn find_animation_property(s: &str) -> Option<(usize, usize, usize, bool)> {
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-
-    // Check for -webkit- prefix
-    let prop_start = if s.starts_with("-webkit-") { 8 } else { 0 };
-
-    // Check for animation-name or animation
-    let remaining = &s[prop_start..];
-    let (prop_name_end, is_animation_name) = if remaining.starts_with("animation-name") {
-        (prop_start + 14, true)
-    } else if remaining.starts_with("animation") {
-        // Make sure it's not animation-* (other than animation-name)
-        let after_animation = &remaining[9..];
-        if after_animation.starts_with("-") && !after_animation.starts_with("-name") {
-            return None;
-        }
-        (prop_start + 9, false)
-    } else {
-        return None;
-    };
-
-    // Skip whitespace after property name
-    let mut i = prop_name_end;
-    while i < len && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-
-    // Expect colon
-    if i >= len || bytes[i] != b':' {
-        return None;
-    }
-    i += 1;
-
-    // Skip whitespace after colon
-    while i < len && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-
-    // Skip any leading commas (the regex had `,*`)
-    while i < len && bytes[i] == b',' {
-        i += 1;
-    }
-
-    let value_start = i;
-
-    // Find the end of the value (until semicolon, closing brace, or end)
-    while i < len && bytes[i] != b';' && bytes[i] != b'}' {
-        i += 1;
-    }
-
-    let value_end = i;
-
-    // Don't match empty values
-    if value_start >= value_end {
-        return None;
-    }
-
-    Some((value_start, value_start, value_end, is_animation_name))
-}
-
-/// Scope animation property names in a declaration like "foo 10s ease".
-fn scope_animation_declaration(
-    declaration: &str,
-    scope_selector: &str,
-    local_keyframes: &HashSet<String>,
-) -> String {
-    // Parse the declaration and scope keyframe names
-    // Split by whitespace, keeping track of what could be an animation name
-    let mut result = String::new();
-    let mut chars = declaration.chars().peekable();
-    let mut current_word = String::new();
-
-    while let Some(c) = chars.next() {
-        if c.is_whitespace() || c == ',' {
-            // End of a word - process it
-            if !current_word.is_empty() {
-                result.push_str(&scope_animation_word(
-                    &current_word,
-                    scope_selector,
-                    local_keyframes,
-                ));
-                current_word.clear();
+            let mut p = at + lead;
+            while chars.get(p) == Some(&'\\') && chars.get(p + 1) == Some(&'\\') {
+                p += 2;
             }
-            result.push(c);
-        } else if c == '(' {
-            // Start of a function - skip until matching close paren
-            result.push_str(&current_word);
-            current_word.clear();
-            result.push(c);
-            let mut depth = 1;
-            while depth > 0 {
-                if let Some(next) = chars.next() {
-                    result.push(next);
-                    if next == '(' {
-                        depth += 1;
-                    } else if next == ')' {
-                        depth -= 1;
-                    }
-                } else {
-                    break;
-                }
-            }
+            // `(?:\\\\)*` gives back pairs, but then the backslash before the
+            // quote would be the second of a pair: no other match.
+            (chars.get(p) == Some(&'\\') && matches!(chars.get(p + 1), Some('\'' | '"')))
+                .then_some(p)
+        });
+        if let Some(p) = dropped {
+            result.extend(&chars[at..p]);
+            at = p + 1;
         } else {
-            current_word.push(c);
+            result.push(chars[at]);
+            at += 1;
         }
     }
-
-    // Handle the last word
-    if !current_word.is_empty() {
-        result.push_str(&scope_animation_word(&current_word, scope_selector, local_keyframes));
-    }
-
     result
 }
 
-/// Scope a single word from an animation declaration if it's a keyframe name.
-fn scope_animation_word(
-    word: &str,
-    scope_selector: &str,
-    local_keyframes: &HashSet<String>,
-) -> String {
-    // Check if it's a valid CSS identifier that could be a keyframe name
-    let is_valid_ident =
-        word.chars().next().map_or(false, |c| c.is_alphabetic() || c == '-' || c == '_')
-            && word.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_');
+/// A character of a rule block, with whether `escapeInStrings` hides it
+/// behind a placeholder (see [`hidden_in_strings`]).
+type ContentChar = (char, bool);
 
-    if !is_valid_ident {
-        return word.to_string();
+/// Port of `_scopeAnimationRule` and the helpers it calls.
+struct AnimationScoper<'a> {
+    scope_selector: &'a str,
+    local_keyframes: &'a HashSet<String>,
+    regexes: AnimationRuleRegexes,
+}
+
+/// The character the regular expressions see: a hidden one is part of a
+/// placeholder (`%SEMI_IN_PLACEHOLDER%`), which only `.` matches.
+fn seen(content: &[ContentChar], at: usize) -> Option<char> {
+    content.get(at).map(|&(c, hidden)| if hidden { '%' } else { c })
+}
+
+fn seen_is_space(content: &[ContentChar], at: usize) -> bool {
+    seen(content, at).is_some_and(is_js_space)
+}
+
+fn seen_starts_with(content: &[ContentChar], at: usize, text: &str) -> bool {
+    (at..).zip(text.chars()).all(|(p, c)| seen(content, p) == Some(c))
+}
+
+impl AnimationScoper<'_> {
+    /// `rule.content` with its `animation` and then its `animation-name`
+    /// declarations scoped.
+    fn scope_rule_content(&self, content: &[ContentChar]) -> Vec<ContentChar> {
+        let content = self
+            .scope_declarations(content, "animation", |value| self.scope_animation_value(value));
+        self.scope_declarations(&content, "animation-name", |value| {
+            // `.split(',')`: a comma in a string is hidden and splits nothing.
+            let mut scoped = Vec::with_capacity(value.len());
+            for (index, keyframe) in value.split(|&(c, hidden)| c == ',' && !hidden).enumerate() {
+                if index > 0 {
+                    scoped.push((',', false));
+                }
+                scoped.extend(self.scope_animation_keyframe(keyframe));
+            }
+            scoped
+        })
     }
 
-    // Don't scope animation keywords
-    if ANIMATION_KEYWORDS.contains(&word) {
-        return word.to_string();
+    /// Replace each match of the `property` regular expression of
+    /// [`AnimationRuleRegexes`] in `content`, scoping its value with `scope`.
+    fn scope_declarations(
+        &self,
+        content: &[ContentChar],
+        property: &str,
+        scope: impl Fn(&[ContentChar]) -> Vec<ContentChar>,
+    ) -> Vec<ContentChar> {
+        let minified = self.regexes == AnimationRuleRegexes::Minified;
+        let drop_commas =
+            property == "animation" && self.regexes == AnimationRuleRegexes::DropLeadingCommas;
+        let ends_value = |c: char| c == ';' || (minified && c == '}');
+        let mut result = Vec::with_capacity(content.len());
+        let mut copied = 0;
+        let mut at = 0;
+        while at < content.len() {
+            // The leading `^` or (in order) `[\s;{]`, or `\s+` or `;`. A match
+            // that fails after `\s+` fails from each of its spaces too.
+            let mut spaces_end = None;
+            let after_start = match seen(content, at) {
+                Some(c) if minified && (is_js_space(c) || c == ';' || c == '{') => Some(at + 1),
+                Some(c) if !minified && is_js_space(c) => {
+                    let mut p = at;
+                    while seen_is_space(content, p) {
+                        p += 1;
+                    }
+                    spaces_end = Some(p);
+                    spaces_end
+                }
+                Some(';') if !minified => Some(at + 1),
+                _ => None,
+            };
+            let starts = [(at == 0).then_some(at), after_start];
+            let found = starts.into_iter().flatten().find_map(|start| {
+                let mut p = start;
+                if seen_starts_with(content, p, "-webkit-") {
+                    p += 8;
+                }
+                if !seen_starts_with(content, p, property) {
+                    return None;
+                }
+                p += property.chars().count();
+                while seen_is_space(content, p) {
+                    p += 1;
+                }
+                if seen(content, p) != Some(':') {
+                    return None;
+                }
+                p += 1;
+                let spaces_start = p;
+                while seen_is_space(content, p) {
+                    p += 1;
+                }
+                let commas_start = p;
+                if drop_commas {
+                    while seen(content, p) == Some(',') {
+                        p += 1;
+                    }
+                }
+                let mut end = p;
+                while seen(content, end).is_some_and(|c| !ends_value(c)) {
+                    end += 1;
+                }
+                // The value needs a character: `,*`, then `\s*`, give one back.
+                if end == p {
+                    if p > commas_start {
+                        p -= 1;
+                    } else if p > spaces_start {
+                        p -= 1;
+                        return Some((p, p, p + 1));
+                    } else {
+                        return None;
+                    }
+                }
+                Some((commas_start.min(p), p, end))
+            });
+            let Some((prefix_end, value_start, value_end)) = found else {
+                at = spaces_end.unwrap_or(at + 1);
+                continue;
+            };
+            result.extend_from_slice(&content[copied..prefix_end]);
+            result.extend(scope(&content[value_start..value_end]));
+            copied = value_end;
+            at = value_end;
+        }
+        result.extend_from_slice(&content[copied..]);
+        result
     }
 
-    // Scope if it's a local keyframe
-    if local_keyframes.contains(word) {
-        format!("{}_{}", scope_selector, word)
-    } else {
-        word.to_string()
+    /// Scope the names in an `animation` value, as
+    /// `/(^|\s+|,)(?:(?:(['"])((?:\\\\|\\\2|(?!\2).)+)\2)|(-?[A-Za-z][\w\-]*))(?=[,\s]|$)/g`
+    /// finds them.
+    fn scope_animation_value(&self, value: &[ContentChar]) -> Vec<ContentChar> {
+        let ends_name =
+            |p: usize| p == value.len() || seen(value, p) == Some(',') || seen_is_space(value, p);
+        // Found on the first quoted name, for each quote.
+        let mut quoted_names: [Option<QuotedNames>; 2] = [None, None];
+        let mut result = Vec::with_capacity(value.len());
+        let mut copied = 0;
+        let mut at = 0;
+        while at < value.len() {
+            // The leading `^`, or (in order) `\s+` or `,`. A match that fails
+            // after `\s+` fails from each of its spaces too.
+            let mut spaces_end = None;
+            let after_lead = if seen_is_space(value, at) {
+                let mut p = at;
+                while seen_is_space(value, p) {
+                    p += 1;
+                }
+                spaces_end = Some(p);
+                spaces_end
+            } else if seen(value, at) == Some(',') {
+                Some(at + 1)
+            } else {
+                None
+            };
+            let leads = [(at == 0).then_some(at), after_lead];
+            let found = leads.into_iter().flatten().find_map(|lead| match seen(value, lead)? {
+                quote @ ('\'' | '"') => {
+                    let names = quoted_names[usize::from(quote == '"')]
+                        .get_or_insert_with(|| QuotedNames::new(value, quote, &ends_name));
+                    names.end(value, lead + 1).map(|end| (lead, end, true))
+                }
+                c => {
+                    let mut p = lead;
+                    if c == '-' {
+                        p += 1;
+                    }
+                    if !seen(value, p).is_some_and(|c| c.is_ascii_alphabetic()) {
+                        return None;
+                    }
+                    while seen(value, p)
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                    {
+                        p += 1;
+                    }
+                    ends_name(p).then_some((lead, p, false))
+                }
+            });
+            let Some((lead, end, quoted)) = found else {
+                at = spaces_end.unwrap_or(at + 1);
+                continue;
+            };
+            let name: String = value[lead..end].iter().map(|&(c, _)| c).collect();
+            result.extend_from_slice(&value[copied..lead]);
+            if quoted || !ANIMATION_KEYWORDS.contains(&name.as_str()) {
+                result.extend(self.scope_animation_keyframe(&value[lead..end]));
+            } else {
+                result.extend_from_slice(&value[lead..end]);
+            }
+            copied = end;
+            at = end;
+        }
+        result.extend_from_slice(&value[copied..]);
+        result
+    }
+
+    /// Port of `_scopeAnimationKeyframe`: `keyframe` matched against
+    /// `/^(\s*)(['"]?)(.+?)\2(\s*)$/`, with the scope prefix before the name
+    /// when the name is a local keyframes name.
+    fn scope_animation_keyframe(&self, keyframe: &[ContentChar]) -> Vec<ContentChar> {
+        let spaces = keyframe.iter().take_while(|&&(c, hidden)| !hidden && is_js_space(c)).count();
+        // Where the trailing spaces start: `(\s*)$` matches from there on.
+        let end =
+            (0..keyframe.len()).rev().find(|&p| !seen_is_space(keyframe, p)).map_or(0, |p| p + 1);
+        let spaces_to_end = |from: usize| from >= end;
+        let is_line_end = |p: usize| seen(keyframe, p).is_some_and(is_js_line_terminator);
+        let quoted = seen(keyframe, spaces).filter(|&c| c == '\'' || c == '"').and_then(|quote| {
+            // The lazy `.+?` stops at the first closing quote followed by
+            // nothing but spaces; `.` matches no line terminator.
+            let mut p = spaces + 1;
+            if p >= keyframe.len() || is_line_end(p) {
+                return None;
+            }
+            p += 1;
+            while p < keyframe.len() {
+                if seen(keyframe, p) == Some(quote) && spaces_to_end(p + 1) {
+                    return Some(spaces + 1..p);
+                }
+                if is_line_end(p) {
+                    return None;
+                }
+                p += 1;
+            }
+            None
+        });
+        let (name, is_quoted) = if let Some(name) = quoted {
+            (name, true)
+        } else {
+            if end <= spaces || (spaces..end).any(is_line_end) {
+                // No match (or only spaces, which name no keyframes).
+                return keyframe.to_vec();
+            }
+            (spaces..end, false)
+        };
+        let key = keyframes_set_key(keyframe[name.clone()].iter().copied(), is_quoted);
+        let mut result = keyframe.to_vec();
+        if self.local_keyframes.contains(&key) {
+            let prefix =
+                self.scope_selector.chars().chain(std::iter::once('_')).map(|c| (c, false));
+            result.splice(name.start..name.start, prefix);
+        }
+        result
     }
 }
 
-/// Scope a single animation keyframe name (preserving surrounding whitespace and quotes).
-fn scope_animation_keyframe(
-    keyframe: &str,
-    scope_selector: &str,
-    local_keyframes: &HashSet<String>,
-) -> String {
-    let trimmed = keyframe.trim();
-    if trimmed.is_empty() {
-        return keyframe.to_string();
+/// Where the quoted names of an animation value end (after the closing
+/// quote), matching `((?:\\\\|\\\2|(?!\2).)+)\2(?=[,\s]|$)` after an opening
+/// `quote` the way a backtracking regex engine does.
+struct QuotedNames {
+    quote: char,
+    /// `after[p]`: where the match ends when the repetition is at `p` with at
+    /// least one character read. The engine tries `\\\\`, then `\\\2`, then
+    /// `(?!\2).`, each followed by more repetitions, and only when all fail
+    /// ends the name with the closing quote at `p`. Each depends only on
+    /// later positions, so they are found from the end, once per value.
+    after: Vec<Option<usize>>,
+}
+
+impl QuotedNames {
+    fn new(value: &[ContentChar], quote: char, ends_name: &impl Fn(usize) -> bool) -> Self {
+        let mut after: Vec<Option<usize>> = vec![None; value.len() + 2];
+        for p in (0..value.len()).rev() {
+            after[p] = Self::read(value, quote, p, &after)
+                .or_else(|| (seen(value, p) == Some(quote) && ends_name(p + 1)).then_some(p + 1));
+        }
+        Self { quote, after }
     }
 
-    // Preserve leading/trailing whitespace
-    let leading = &keyframe[..keyframe.len() - keyframe.trim_start().len()];
-    let trailing = &keyframe[keyframe.trim_end().len()..];
+    /// The match after reading one more character (or escape) at `p`.
+    fn read(
+        value: &[ContentChar],
+        quote: char,
+        p: usize,
+        after: &[Option<usize>],
+    ) -> Option<usize> {
+        let escapes = |c: char| seen(value, p) == Some('\\') && seen(value, p + 1) == Some(c);
+        let is_char = seen(value, p).is_some_and(|c| c != quote && !is_js_line_terminator(c));
+        (escapes('\\').then(|| after[p + 2]).flatten())
+            .or_else(|| escapes(quote).then(|| after[p + 2]).flatten())
+            .or_else(|| is_char.then(|| after[p + 1]).flatten())
+    }
 
-    // Check for quotes
-    // A lone quote is not a quoted name (Angular's `(['"]?)(.+?)\2` needs a
-    // closing quote after it).
-    let (quote, name) = if trimmed.len() >= 2
-        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
-    {
-        let q = &trimmed[..1];
-        let n = &trimmed[1..trimmed.len() - 1];
-        (q, n)
-    } else {
-        ("", trimmed)
-    };
-
-    let unescaped = unescape_quotes(name, !quote.is_empty());
-    let scoped_name = if local_keyframes.contains(&unescaped) {
-        format!("{}_{}", scope_selector, name)
-    } else {
-        name.to_string()
-    };
-
-    format!("{}{}{}{}{}", leading, quote, scoped_name, quote, trailing)
+    /// Where the quoted name whose text starts at `start` ends, if it does.
+    fn end(&self, value: &[ContentChar], start: usize) -> Option<usize> {
+        // The first character is read before the name may end.
+        Self::read(value, self.quote, start, &self.after)
+    }
 }
 
 /// Backwards-compatible function that generates the attribute format internally.
@@ -4288,22 +4476,47 @@ mod tests {
     }
 
     #[test]
-    fn test_unclosed_keyframes_name_quote_does_not_panic() {
-        // Only checks that there is no panic. The output is a known difference
-        // from Angular 22.2.0-next.2 and later, which give `@keyframes c_'abc`
-        // (21.2.27 and 22.1.8 leave it unchanged).
-        for css in ["@keyframes 'abc", "@keyframes \"abc", "a{} @keyframes \"é", "@keyframes 'a\\"]
-        {
-            scope_keyframes_names(css, "c", &mut HashSet::new());
+    fn test_unclosed_keyframes_name_quote() {
+        // Angular 22.2.0-next.2 and later read the text after the last rule as
+        // a rule, and `(['"]?)(.+)\2` then a name with the lone quote in it.
+        // Before, that text is no rule.
+        for (css, nested) in [
+            ("@keyframes 'abc", "@keyframes c_'abc"),
+            ("@keyframes \"abc", "@keyframes c_\"abc"),
+            ("a{} @keyframes \"é", "a{} @keyframes c_\"é"),
+            ("@keyframes 'a\\", "@keyframes c_'a\\"),
+        ] {
+            assert_eq!(scope_keyframes_names(css, "c", true, &mut HashSet::new()), nested);
+            assert_eq!(scope_keyframes_names(css, "c", false, &mut HashSet::new()), css);
         }
     }
 
     #[test]
-    fn test_lone_quote_animation_name_does_not_panic() {
+    fn test_lone_quote_animation_name() {
         // `(['"]?)(.+?)\2` reads a lone quote as an unquoted name.
         let names = HashSet::from(["'".to_string()]);
-        assert_eq!(scope_animation_keyframe(" '", "c", &HashSet::new()), " '");
-        assert_eq!(scope_animation_keyframe("'", "c", &names), "c_'");
+        let scope = |keyframe: &str, local_keyframes: &HashSet<String>| -> String {
+            let scoper = AnimationScoper {
+                scope_selector: "c",
+                local_keyframes,
+                regexes: AnimationRuleRegexes::Minified,
+            };
+            let content: Vec<ContentChar> = keyframe.chars().map(|c| (c, false)).collect();
+            scoper.scope_animation_keyframe(&content).into_iter().map(|(c, _)| c).collect()
+        };
+        assert_eq!(scope(" '", &HashSet::new()), " '");
+        assert_eq!(scope("'", &names), "c_'");
+    }
+
+    #[test]
+    fn test_unescape_quotes_like_angular() {
+        // `/((?:^|[^\\])(?:\\\\)*)\\(?=['"])/g`: only a backslash that is not
+        // itself escaped is dropped.
+        assert_eq!(unescape_quotes(r"a\'b", true), "a'b");
+        assert_eq!(unescape_quotes(r"\'\'", true), "''");
+        assert_eq!(unescape_quotes(r"a\\\'", true), r"a\\'");
+        assert_eq!(unescape_quotes(r"\\'", true), r"\\'");
+        assert_eq!(unescape_quotes(r"a\'b", false), r"a\'b");
     }
 
     #[test]
