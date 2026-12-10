@@ -1081,7 +1081,7 @@ fn collect_bindings<'a>(
         }
         BindingPattern::ArrayPattern(p) => {
             for (i, element) in p.elements.iter().enumerate() {
-                if let Some(element) = element {
+                if let Some(element) = element.as_binding_pattern() {
                     path.push(PathKey::Index(i));
                     collect_bindings(element, path, out);
                     path.pop();
@@ -3184,7 +3184,9 @@ fn bound_names(pattern: &BindingPattern<'_>, out: &mut std::vec::Vec<String>) {
             }
         }
         BindingPattern::ArrayPattern(p) => {
-            for element in p.elements.iter().flatten() {
+            for element in
+                p.elements.iter().filter_map(oxc_ast::ast::ArrayPatternElement::as_binding_pattern)
+            {
                 bound_names(element, out);
             }
             if let Some(rest) = &p.rest {

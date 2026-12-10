@@ -1356,7 +1356,7 @@ impl<'a> TypePrinter<'_, 'a> {
                 let mut cursor = a.span.start as usize + 1;
                 let mut trailing = false;
                 for element in &a.elements {
-                    match element {
+                    match element.as_binding_pattern() {
                         Some(element) => {
                             items.push(El::Binding(element));
                             cursor = element.span().end as usize;
