@@ -387,7 +387,8 @@ fn build_template_entry<'a>(allocator: &'a Allocator, content: &'a str) -> Liter
 /// Build constructor parameters metadata.
 ///
 /// Creates: `() => [{ type: SomeService, decorators: [...] }, ...]`
-/// Returns `None` if the class has no constructor.
+/// Returns `None` only if the class has no constructor implementation; an explicit
+/// constructor without parameters gives `() => []`, like ngtsc.
 ///
 /// For imported types, generates namespace-prefixed references (e.g., `i1.SomeService`)
 /// using the constructor dependency metadata and namespace registry. This matches
@@ -509,12 +510,8 @@ pub fn build_ctor_params_metadata_in<'a>(
         )));
     }
 
-    // Return null if no parameters
-    if param_entries.is_empty() {
-        return None;
-    }
-
-    // Wrap in arrow function: () => [...]
+    // Wrap in arrow function: () => [...], even when empty: ngtsc's
+    // `getConstructorParameters` gives `[]` for a constructor without params.
     let array_expr = OutputExpression::LiteralArray(Box::new_in(
         LiteralArrayExpr { entries: param_entries, source_span: None },
         &allocator,

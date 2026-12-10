@@ -1194,8 +1194,9 @@ struct JitClassInfo {
     is_default_export: bool,
     /// Whether the class is abstract.
     is_abstract: bool,
-    /// Constructor parameter info for ctorParameters.
-    ctor_params: std::vec::Vec<JitCtorParam>,
+    /// Constructor parameter info for ctorParameters; `None` when the class
+    /// has no constructor.
+    ctor_params: Option<std::vec::Vec<JitCtorParam>>,
     /// Member decorator info for propDecorators (Angular decorators like @Input, @Output).
     member_decorators: std::vec::Vec<JitMemberDecorator>,
     /// All class-level decorator expression texts for __decorate call, in source order.
@@ -1469,15 +1470,19 @@ fn find_jit_forced_decorator<'a>(
 /// `{ type: ng.Optional }`). Any other one stays a decorator of the class,
 /// lowered as `__param(index, decorator)`; those are returned second, in
 /// source order.
+///
+/// The params are `None` only when the class has no constructor
+/// implementation; an explicit constructor without parameters gives
+/// `Some(vec![])`, which ngtsc still emits as `ctorParameters = () => []`.
 fn extract_jit_ctor_params(
     source: &str,
     class: &oxc_ast::ast::Class<'_>,
     consts: &crate::directive::StringConsts<'_>,
-) -> (std::vec::Vec<JitCtorParam>, std::vec::Vec<String>) {
+) -> (Option<std::vec::Vec<JitCtorParam>>, std::vec::Vec<String>) {
     let constructor = crate::util::find_constructor(class);
 
     let Some(ctor) = constructor else {
-        return (std::vec::Vec::new(), std::vec::Vec::new());
+        return (None, std::vec::Vec::new());
     };
 
     let mut params = std::vec::Vec::new();
@@ -1525,7 +1530,7 @@ fn extract_jit_ctor_params(
         params.push(JitCtorParam { type_name, decorators });
     }
 
-    (params, other_decorators)
+    (Some(params), other_decorators)
 }
 
 /// Extract all member decorators for JIT transformation in a single pass.
@@ -2335,9 +2340,14 @@ fn extract_ts_type_name_left(name: &oxc_ast::ast::TSTypeName<'_>) -> String {
 }
 
 /// Build the ctorParameters static property text.
-fn build_ctor_parameters_text(params: &[JitCtorParam]) -> Option<String> {
+///
+/// `None` params (no constructor) give no property. An explicit constructor
+/// without parameters gives `() => []`, like ngtsc's downlevel decorator
+/// transform, which emits `ctorParameters` for any constructor with a body.
+fn build_ctor_parameters_text(params: Option<&[JitCtorParam]>) -> Option<String> {
+    let params = params?;
     if params.is_empty() {
-        return None;
+        return Some("static ctorParameters = () => []".to_string());
     }
 
     let mut entries = std::vec::Vec::new();
@@ -3160,7 +3170,7 @@ fn jit_class_edits(
         if !extra_statics.is_empty() {
             class_statics.push_str(&format!("\n{};", extra_statics));
         }
-        if let Some(ctor_text) = build_ctor_parameters_text(&jit_info.ctor_params) {
+        if let Some(ctor_text) = build_ctor_parameters_text(jit_info.ctor_params.as_deref()) {
             class_statics.push_str(&format!("\n{};", ctor_text));
         }
         if let Some(prop_text) = build_prop_decorators_text(&jit_info.member_decorators) {
