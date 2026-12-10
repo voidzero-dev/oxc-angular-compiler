@@ -2606,3 +2606,36 @@ fn test_keyframes_names_compare_hidden_string_characters() {
         }
     }
 }
+
+#[test]
+fn test_keyframes_text_in_strings_names_nothing() {
+    // `@keyframes` in a string starts no rule, so a global `pulse` keeps its
+    // name; a quoted keyframes name is scoped in the shorthand too.
+    let cases = [
+        (
+            ".demo::before{content:\"Try @keyframes pulse here\"}.live{animation:pulse 1s}",
+            ".demo[_ngcontent-%COMP%]::before{content:\"Try @keyframes pulse here\"}.live[_ngcontent-%COMP%]{animation:pulse 1s}",
+        ),
+        (
+            ".demo::before{content:\"/* Try @keyframes pulse here\"}.live{animation:pulse 1s}",
+            ".demo[_ngcontent-%COMP%]::before{content:\"/* Try @keyframes pulse here\"}.live[_ngcontent-%COMP%]{animation:pulse 1s}",
+        ),
+        (
+            "@keyframes \"pulse\"{to{opacity:0}}.live{animation:1s \"pulse\"}",
+            "@keyframes \"_ngcontent-%COMP%_pulse\"{to{opacity:0}}.live[_ngcontent-%COMP%]{animation:1s \"_ngcontent-%COMP%_pulse\"}",
+        ),
+        (
+            "@keyframes \"pulse/*\"{to{opacity:0}}.live{animation:1s \"pulse/*\"}",
+            "@keyframes \"_ngcontent-%COMP%_pulse/*\"{to{opacity:0}}.live[_ngcontent-%COMP%]{animation:1s \"_ngcontent-%COMP%_pulse/*\"}",
+        ),
+    ];
+    for version in SHIM_VERSIONS {
+        for (css, expected) in cases {
+            assert_eq!(
+                shim_css_text_for_version(css, NG_CONTENT, NG_HOST, version),
+                expected,
+                "{css:?} at {version:?}"
+            );
+        }
+    }
+}
