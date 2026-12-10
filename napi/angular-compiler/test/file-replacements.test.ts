@@ -317,7 +317,10 @@ describe('fileReplacements', () => {
       root,
       configFile: false,
       logLevel: 'silent',
-      server: { middlewareMode: true, ws: false },
+      // No pre-transform of `main.ts`'s imports: it would transform
+      // `config.component.ts` in the background, before `watcher.add` is
+      // patched below, and the later request would get the cached result.
+      server: { middlewareMode: true, ws: false, preTransformRequests: false },
       optimizeDeps: { noDiscovery: true },
       // The dev server emits no declarations, whatever the build would do.
       build: { rolldownOptions: { plugins: [{ name: 'rolldown-plugin-dts:generate' }] } },
