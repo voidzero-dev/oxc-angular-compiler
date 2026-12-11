@@ -97,6 +97,26 @@ impl AngularVersion {
         self.major >= 20
     }
 
+    /// Check if an interpolation call drops a trailing `""` argument when no
+    /// other argument follows it (v20.0.0-next.2+).
+    ///
+    /// Before, `ɵɵtextInterpolate1("a", ctx.y, "")` and the v19
+    /// `ɵɵpropertyInterpolate*` family kept it (verified against the published
+    /// `@angular/compiler@20.0.0-next.1` and `@20.0.0-next.2`).
+    pub fn drops_trailing_empty_interpolation_string(&self) -> bool {
+        self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Next(2))).is_ge()
+    }
+
+    /// Check if a template property binding can be `ɵɵariaProperty`
+    /// (v20.2.0-next.2+).
+    ///
+    /// Before, every property binding is `ɵɵproperty` (or `ɵɵdomProperty`),
+    /// ARIA names too (verified against the published
+    /// `@angular/compiler@20.2.0-next.1` and `@20.2.0-next.2`).
+    pub fn supports_aria_property(&self) -> bool {
+        self.cmp_release(&Self::new(20, 2, 0).with_prerelease(Prerelease::Next(2))).is_ge()
+    }
+
     /// Check if this version supports `ɵɵdomProperty` (v20.0.0+).
     ///
     /// Angular v20 introduced `ɵɵdomProperty` for host/DomOnly property bindings.
@@ -522,6 +542,11 @@ impl AngularVersion {
     /// 20.3.x backport `angular/angular@542cd0019a` (#64089, first in 20.3.3).
     /// They replace the rule of
     /// [`AngularVersion::reifies_host_aria_properties_as_attributes`].
+    ///
+    /// The same change applies to DomOnly templates, and makes a template
+    /// `[ariaLabel]` binding a plain `ɵɵproperty` again (verified against the
+    /// published `@angular/compiler@20.3.2`, `@20.3.3`, `@21.0.0-next.4` and
+    /// `@21.0.0-next.5`).
     pub fn specializes_host_aria_attributes(&self) -> bool {
         self.fixed_since(&[
             Self::new(20, 3, 3),
@@ -536,6 +561,10 @@ impl AngularVersion {
     ///
     /// `angular/angular@4138aca91f` (#62630) added it in 20.2.0-next.2;
     /// [`AngularVersion::specializes_host_aria_attributes`] replaced it.
+    ///
+    /// In the same versions a template property with such a name is
+    /// `ɵɵariaProperty(name, ...)` in Full mode and
+    /// `ɵɵattribute(ariaAttrName(name), ...)` in DomOnly mode.
     pub fn reifies_host_aria_properties_as_attributes(&self) -> bool {
         !self.specializes_host_aria_attributes()
             && self.cmp_release(&Self::new(20, 2, 0).with_prerelease(Prerelease::Next(2))).is_ge()
