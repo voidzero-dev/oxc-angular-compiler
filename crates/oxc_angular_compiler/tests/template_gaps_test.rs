@@ -137,6 +137,39 @@ fn non_bindable_child_drops_element_i18n_but_keeps_attribute_message() {
     );
 }
 
+/// An interpolated `i18n-*` attribute inside ngNonBindable has a placeholder
+/// with no value. Angular fails on it: @angular/compiler@22.3.0, 20.3.0 and
+/// 19.2.15 (JIT facade) throw "Cannot read properties of undefined (reading
+/// 'visitExpression')". So oxc reports an error, and the text names the
+/// ngNonBindable case.
+#[test]
+fn non_bindable_interpolated_i18n_attribute_is_an_error() {
+    for template in [
+        r#"<div ngNonBindable><span i18n-title title="{{x}}"></span></div>"#,
+        r#"<div ngNonBindable><span i18n-title title="a {{x}} b"></span></div>"#,
+    ] {
+        let source = format!(
+            "import {{ Component }} from '@angular/core';\n\
+             @Component({{ selector: 'x', standalone: false, template: `{template}` }})\n\
+             export class X {{ x = true; }}\n"
+        );
+        let allocator = Allocator::default();
+        let result = transform_angular_file(
+            &allocator,
+            "/x/a.ts",
+            &source,
+            Some(&TransformOptions::default()),
+            None,
+        );
+        let messages: Vec<String> = result.diagnostics.iter().map(ToString::to_string).collect();
+        assert!(
+            messages.iter().any(|m| m.contains("\"INTERPOLATION\" has no value")
+                && m.contains("i18n-* attribute inside ngNonBindable")),
+            "`{template}`: {messages:?}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // <ng-template> inside <svg> / <math>
 // ---------------------------------------------------------------------------
