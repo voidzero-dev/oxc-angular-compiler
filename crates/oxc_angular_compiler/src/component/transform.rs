@@ -3140,6 +3140,21 @@ fn strip_typescript(
         }
     }
 
+    // A `declare const enum` has no runtime object, so TypeScript inlines its
+    // member reads (`E.A` -> `1`). Only those are inlined here: a const enum
+    // with a body keeps its object and its reads, as under `isolatedModules`.
+    // Marking those as plain enums limits `optimize_const_enums` to the
+    // ambient ones.
+    struct KeepConstEnumObjects;
+    impl<'a> oxc_ast_visit::VisitMut<'a> for KeepConstEnumObjects {
+        fn visit_ts_enum_declaration(&mut self, it: &mut oxc_ast::ast::TSEnumDeclaration<'a>) {
+            if !it.declare {
+                it.r#const = false;
+            }
+        }
+    }
+    oxc_ast_visit::VisitMut::visit_program(&mut KeepConstEnumObjects, &mut program);
+
     // The transformer's enum lowering reads the member values that
     // `with_enum_eval` computes; without them it panics on any `enum`.
     let semantic_ret = oxc_semantic::SemanticBuilder::new()
@@ -3147,8 +3162,11 @@ fn strip_typescript(
         .with_enum_eval(true)
         .build(&program);
 
-    let ts_options =
-        oxc_transformer::TypeScriptOptions { only_remove_type_imports: true, ..Default::default() };
+    let ts_options = oxc_transformer::TypeScriptOptions {
+        only_remove_type_imports: true,
+        optimize_const_enums: true,
+        ..Default::default()
+    };
 
     let transform_options =
         oxc_transformer::TransformOptions { typescript: ts_options, ..Default::default() };
