@@ -419,3 +419,153 @@ export class F {
         "{code}"
     );
 }
+
+/// A value in a `declare global` namespace only counts for that member:
+/// `NodeJS.Timeout` stays a lib interface next to `var marker`, and is a
+/// value once the block declares `var Timeout`.
+/// Verified against @angular/compiler-cli@22.3.0's JIT transform and ngtsc
+/// full compilation, with `types: ["node"]`.
+#[test]
+fn declare_global_namespace_members() {
+    let source = r"
+import { Injectable } from '@angular/core';
+declare global {
+  namespace NodeJS { var marker: number; interface ProcessEnv { FOO?: string } }
+}
+@Injectable()
+export class S {
+  constructor(a: NodeJS.Timeout, b: NodeJS.ProcessEnv) {}
+}
+";
+    assert_eq!(ctor_types(&jit(source)), ["undefined", "undefined"]);
+    assert_eq!(metadata_types(&aot(source)), ["undefined", "undefined"]);
+
+    let source = r"
+import { Injectable } from '@angular/core';
+declare global {
+  namespace NodeJS { var Timeout: any; interface ProcessEnv { FOO?: string } }
+}
+@Injectable()
+export class S {
+  constructor(a: NodeJS.Timeout, b: NodeJS.ProcessEnv, c: NodeJS.Immediate) {}
+}
+";
+    let expected = ["NodeJS.Timeout", "undefined", "undefined"];
+    assert_eq!(ctor_types(&jit(source)), expected);
+    assert_eq!(metadata_types(&aot(source)), expected);
+}
+
+/// In a type, a namespace (or a function merged with one) doesn't shadow a
+/// lib type, and a class doesn't shadow the namespace of `Intl.X`; an
+/// interface merged with a namespace does shadow it.
+/// Verified against @angular/compiler-cli@22.3.0's JIT transform and ngtsc
+/// full compilation.
+#[test]
+fn namespaces_do_not_shadow_lib_types() {
+    let source = r"
+import { Injectable } from '@angular/core';
+class Dep {}
+namespace Partial { export const x = 1; }
+declare namespace Readonly { interface X {} }
+class Intl {}
+module Pick { export const y = 2; }
+@Injectable()
+export class S {
+  constructor(a: Partial<Dep>, b: Readonly<Dep>, c: Intl.DateTimeFormatOptions, d: Pick<Dep, never>, f: Intl) {}
+}
+";
+    let expected = ["undefined", "undefined", "undefined", "undefined", "Intl"];
+    assert_eq!(ctor_types(&jit(source)), expected);
+    assert_eq!(metadata_types(&aot(source)), expected);
+
+    let code = jit(r"
+import { Injectable } from '@angular/core';
+class Dep {}
+export function f() {
+  namespace Partial { export const x = 1; }
+  class Readonly<T> {}
+  @Injectable()
+  class Inner { constructor(a: Partial<Inner>, b: Readonly<Inner>, c: Required<Inner>) {} }
+  return Inner;
+}
+export function g(Partial: any, Record: any) {
+  const Readonly = 1;
+  function Pick() {}
+  namespace Omit { export const z = 1; }
+  @Injectable()
+  class Inner2 { constructor(a: Partial<Dep>, b: Record<string, Dep>, c: Readonly<Dep>, d: Pick<Dep, never>, e: Omit<Dep, never>) {} }
+  return Inner2;
+}
+export function h() {
+  function Pick() {}
+  namespace Pick { export const a = 1; }
+  class Intl {}
+  namespace Readonly { export const b = 1; }
+  interface Readonly<T> { z: T }
+  @Injectable()
+  class Inner3 { constructor(a: Pick<Dep, never>, b: Intl.DateTimeFormatOptions, c: Readonly<Dep>, d: Partial<Dep>) {} }
+  return Inner3;
+}
+");
+    assert!(
+        code.contains("ctorParameters=()=>[{type:undefined},{type:Readonly},{type:undefined}]"),
+        "{code}"
+    );
+    assert!(
+        code.contains(
+            "ctorParameters=()=>[{type:undefined},{type:undefined},{type:undefined},{type:undefined},{type:undefined}]"
+        ),
+        "{code}"
+    );
+    assert!(
+        code.contains(
+            "ctorParameters=()=>[{type:undefined},{type:undefined},{type:Readonly},{type:undefined}]"
+        ),
+        "{code}"
+    );
+}
+
+/// The JIT transform finds no declaration for `globalThis`, so any
+/// `globalThis.X` is `undefined`. AOT keeps `globalThis.X` unless `X` is a
+/// lib type with no value.
+/// Verified against @angular/compiler-cli@22.3.0's JIT transform and ngtsc
+/// full compilation, with `types: ["node"]`.
+#[test]
+fn global_this_types() {
+    let source = r"
+import { Injectable } from '@angular/core';
+class Dep {}
+declare global { var Readonly: any; }
+@Injectable()
+export class S {
+  constructor(a: globalThis.Partial<Dep>, b: globalThis.Promise<Dep>, c: globalThis.Intl.DateTimeFormatOptions, d: globalThis.NodeJS.Timeout, e: globalThis.Readonly<Dep>, f: globalThis.HTMLElement) {}
+}
+";
+    assert_eq!(ctor_types(&jit(source)), ["undefined"; 6]);
+    assert_eq!(
+        metadata_types(&aot(source)),
+        [
+            "undefined",
+            "globalThis.Promise",
+            "undefined",
+            "undefined",
+            "globalThis.Readonly",
+            "globalThis.HTMLElement"
+        ]
+    );
+
+    let code = aot(r"
+import { Component } from '@angular/core';
+class Dep {}
+declare global { var Readonly: any; }
+@Component({ selector: 'x-y', template: '', jit: true })
+export class C {
+  constructor(a: globalThis.Partial<Dep>, b: globalThis.Promise<Dep>, c: globalThis.Intl.DateTimeFormatOptions, e: globalThis.Readonly<Dep>, f: globalThis.HTMLElement, g: Promise<Dep>) {}
+}
+");
+    assert_eq!(
+        ctor_types(&code),
+        ["undefined", "undefined", "undefined", "undefined", "undefined", "Promise"],
+        "{code}"
+    );
+}

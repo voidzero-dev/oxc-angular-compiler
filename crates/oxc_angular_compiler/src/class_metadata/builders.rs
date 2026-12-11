@@ -1244,9 +1244,9 @@ pub(crate) struct LocalDecls<'a> {
     /// Names a `declare global` block declares (root only). See
     /// [`Self::is_type_only_token`].
     global_names: FxHashSet<&'a str>,
-    /// The `global_names` with a runtime value. See
-    /// [`Self::declares_global_value`].
-    global_values: FxHashSet<&'a str>,
+    /// The members of the file's `declare global` blocks, merged (root
+    /// only). See [`Self::declares_global_value`].
+    global_decls: Option<std::boxed::Box<LocalDecls<'a>>>,
     /// Names declared by a `const enum` (also in `value_decls`). See
     /// [`Self::is_const_enum`].
     const_enums: FxHashSet<&'a str>,
@@ -1267,6 +1267,7 @@ impl<'a> LocalDecls<'a> {
         // LocalDecls discovered them.
         let mut globals: std::vec::Vec<&'a Statement<'a>> = std::vec::Vec::new();
         decls.insert_all(stmts, &mut globals);
+        let mut global_decls = LocalDecls::default();
         let mut i = 0;
         while i < globals.len() {
             let stmt = globals[i];
@@ -1274,11 +1275,13 @@ impl<'a> LocalDecls<'a> {
             decls.insert_statement(stmt, &mut globals);
             let mut global = LocalDecls::default();
             global.insert_statement(stmt, &mut std::vec::Vec::new());
-            decls.global_names.extend(global.type_decls);
-            decls.global_values.extend(&global.value_decls);
-            decls.global_values.extend(&global.instantiated_namespaces);
-            decls.global_names.extend(global.value_decls);
-            decls.global_names.extend(global.namespaces.into_keys());
+            decls.global_names.extend(&global.type_decls);
+            decls.global_names.extend(&global.value_decls);
+            decls.global_names.extend(global.namespaces.keys());
+            global_decls.merge(global);
+        }
+        if !globals.is_empty() {
+            decls.global_decls = Some(std::boxed::Box::new(global_decls));
         }
         decls
     }
@@ -1648,11 +1651,24 @@ impl<'a> LocalDecls<'a> {
             && self.is_type_only(path)
     }
 
-    /// Whether a `declare global` block of the file declares `name` as a
-    /// value (a `var`, `function`, `class`, `enum` or instantiated
-    /// namespace). An interface there only merges with the lib type.
-    pub(crate) fn declares_global_value(&self, name: &str) -> bool {
-        self.global_values.contains(name)
+    /// Whether a `declare global` block of the file declares the global at
+    /// `path` as a value (a `var`, `function`, `class`, `enum` or
+    /// instantiated namespace). An interface there only merges with the lib
+    /// type. For `NS.Name` only the member counts: a value in `namespace NS`
+    /// leaves `NS.Timeout` a lib interface.
+    pub(crate) fn declares_global_value(&self, path: &[&str]) -> bool {
+        let (Some((name, namespaces)), Some(mut decls)) =
+            (path.split_last(), self.global_decls.as_deref())
+        else {
+            return false;
+        };
+        for namespace in namespaces {
+            match decls.namespaces.get(namespace) {
+                Some(nested) => decls = nested,
+                None => return false,
+            }
+        }
+        decls.value_decls.contains(name) || decls.instantiated_namespaces.contains(name)
     }
 
     /// Whether a namespace on `path` (all names but the last) is also a value.

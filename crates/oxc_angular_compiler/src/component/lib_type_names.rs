@@ -1495,8 +1495,8 @@ pub(super) fn is_lib_type_only(path: &[&str]) -> bool {
 /// Whether `path`, written in a type at the top level of `program`, names a
 /// global with no runtime value ([`is_lib_type_only`]): no import or
 /// top-level declaration of the file shadows its first name, and no `declare
-/// global` block gives that name a value. ngtsc's checker finds no value for
-/// it, so the name would throw a `ReferenceError` at runtime.
+/// global` block gives that global a value. ngtsc's checker finds no value
+/// for it, so the name would throw a `ReferenceError` at runtime.
 ///
 /// In a type, TypeScript skips bindings without a type meaning: a top-level
 /// `const Record = 1` leaves `Record<K, V>` the lib type. The first name of a
@@ -1506,14 +1506,26 @@ pub(crate) fn names_top_level_lib_type(
     decls: &crate::class_metadata::LocalDecls<'_>,
     path: &[&str],
 ) -> bool {
-    is_lib_type_only(path)
-        && !decls.declares_global_value(path[0])
-        && !binds_at_top_level(program, path[0], path.len() > 1)
+    is_unshadowed_lib_type(decls, path) && !binds_at_top_level(program, path[0], path.len() > 1)
+}
+
+/// [`is_lib_type_only`] for `path` (`globalThis.X` reads the global `X`),
+/// unless a `declare global` block of the file gives it a value. Bindings
+/// of the file are left to the caller.
+pub(crate) fn is_unshadowed_lib_type(
+    decls: &crate::class_metadata::LocalDecls<'_>,
+    path: &[&str],
+) -> bool {
+    let path = match path {
+        ["globalThis", rest @ ..] if !rest.is_empty() => rest,
+        _ => path,
+    };
+    is_lib_type_only(path) && !decls.declares_global_value(path)
 }
 
 /// Whether an import or a top-level declaration of `program` binds `name`
 /// with a type meaning, or a namespace meaning when `as_namespace`.
-fn binds_at_top_level(program: &Program<'_>, name: &str, as_namespace: bool) -> bool {
+pub(super) fn binds_at_top_level(program: &Program<'_>, name: &str, as_namespace: bool) -> bool {
     program.body.iter().any(|stmt| match stmt {
         Statement::ImportDeclaration(import) => {
             import.specifiers.iter().flatten().any(|spec| spec.local().name == name)

@@ -2600,8 +2600,9 @@ fn type_ref_has_no_value<'a>(
 /// (`Partial`, `Record`, `Intl.DateTimeFormatOptions`, `NodeJS.Timeout`, see
 /// [`super::lib_type_names`]) that nothing in the file shadows. ngtsc's
 /// checker finds no value for it, and the name would throw a
-/// `ReferenceError`. A name a `declare global` block of the file gives a
-/// value is left out.
+/// `ReferenceError`. A global a `declare global` block of the file gives a
+/// value is left out. Any `globalThis.X` is `undefined` too: the transform
+/// finds no declaration for `globalThis`.
 fn names_lib_type(
     name: &oxc_ast::ast::TSTypeName<'_>,
     path: &[Ident<'_>],
@@ -2612,18 +2613,47 @@ fn names_lib_type(
         return false;
     };
     let path = path.iter().map(Ident::as_str).collect::<std::vec::Vec<_>>();
-    match scoping {
-        // The reference resolves to a type meaning only, like the checker.
-        Some(scoping) => {
-            leading_identifier(name).is_some_and(|id| {
-                id.reference_id
-                    .get()
-                    .is_some_and(|reference| scoping.get_reference(reference).symbol_id().is_none())
-            }) && !decls.declares_global_value(path[0])
-                && super::lib_type_names::is_lib_type_only(&path)
-        }
+    let as_namespace = path.len() > 1;
+    let unbound = match scoping {
+        Some(scoping) => leading_identifier(name)
+            .is_some_and(|id| !binds_with_meaning(scoping, id, as_namespace)),
         // Only top-level classes are read: the top-level bindings decide.
-        None => super::lib_type_names::names_top_level_lib_type(program, decls, &path),
+        None => !super::lib_type_names::binds_at_top_level(program, path[0], as_namespace),
+    };
+    unbound
+        && (as_namespace && path[0] == "globalThis"
+            || super::lib_type_names::is_unshadowed_lib_type(decls, &path))
+}
+
+/// Whether `id`, the first name of a type reference, resolves in the file to
+/// a binding with a type meaning, or a namespace meaning when
+/// `as_namespace`. oxc binds a type reference to a same-named namespace or
+/// merged function too; TypeScript skips those and looks further out.
+fn binds_with_meaning(
+    scoping: &oxc_semantic::Scoping,
+    id: &oxc_ast::ast::IdentifierReference<'_>,
+    as_namespace: bool,
+) -> bool {
+    use oxc_syntax::symbol::SymbolFlags;
+    let Some(mut symbol) =
+        id.reference_id.get().and_then(|reference| scoping.get_reference(reference).symbol_id())
+    else {
+        return false;
+    };
+    let meaning = SymbolFlags::Import
+        | SymbolFlags::TypeImport
+        | if as_namespace { SymbolFlags::Namespace } else { SymbolFlags::Type };
+    loop {
+        if scoping.symbol_flags(symbol).intersects(meaning) {
+            return true;
+        }
+        let Some(next) = scoping
+            .scope_parent_id(scoping.symbol_scope_id(symbol))
+            .and_then(|scope| scoping.find_binding(scope, id.name))
+        else {
+            return false;
+        };
+        symbol = next;
     }
 }
 
