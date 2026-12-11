@@ -460,3 +460,60 @@ export class Foo {}
         );
     }
 }
+
+#[test]
+fn jit_rest_param_typed_with_a_type_only_import() {
+    // A type-only import is erased, so its name would throw when Angular
+    // reads `ctorParameters`. ngtsc gives `undefined` for these types
+    // (`args.ts` exports `type Args = [string, number]`,
+    // `interface IArr extends Array<string>` and a default `type D = string[]`).
+    let code = transform_jit(
+        r"
+import {Injectable, Inject, InjectionToken} from '@angular/core';
+import type {Args} from './args';
+import {type IArr} from './args';
+import type * as ns from './args';
+import type Def from './args';
+export const TOKEN = new InjectionToken<any>('t');
+@Injectable() export class R1 { constructor(@Inject(TOKEN) ...args: Args) {} }
+@Injectable() export class R2 { constructor(@Inject(TOKEN) ...args: IArr) {} }
+@Injectable() export class R3 { constructor(@Inject(TOKEN) ...args: ns.Args) {} }
+@Injectable() export class R4 { constructor(@Inject(TOKEN) ...args: Def) {} }
+@Injectable() export class R5 { constructor(@Inject(TOKEN) ...args: Args | null) {} }
+",
+    );
+    for class in ["R1", "R2", "R3", "R4", "R5"] {
+        assert!(
+            code.contains(&format!(
+                "class{class}{{constructor(...args){{}}staticctorParameters=()=>[{{type:undefined,decorators:[{{type:Inject,args:[TOKEN]}}]}}];"
+            )),
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn aot_rest_param_typed_with_a_type_only_import() {
+    // Already `type: undefined` in the class metadata, with the explicit
+    // token in the factory, like ngtsc.
+    let source = r"
+import {Injectable, Inject, InjectionToken} from '@angular/core';
+import type {Args} from './args';
+export const TOKEN = new InjectionToken<any>('t');
+@Injectable() export class R1 { constructor(@Inject(TOKEN) ...args: Args) {} }
+";
+    let full = transform(source);
+    assert!(full.contains("i0.ɵɵinject(TOKEN)"), "{full}");
+    assert!(
+        full.contains("()=>[{type:undefined,decorators:[{type:Inject,args:[TOKEN]}]}]"),
+        "{full}"
+    );
+    let partial = transform_partial(source);
+    assert!(partial.contains("deps:[{token:TOKEN}]"), "{partial}");
+    assert!(
+        partial.contains(
+            "ctorParameters:()=>[{type:undefined,decorators:[{type:Inject,args:[TOKEN]}]}]"
+        ),
+        "{partial}"
+    );
+}

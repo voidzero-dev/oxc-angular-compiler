@@ -2426,9 +2426,16 @@ fn extract_type_name_from_annotation(type_annotation: &oxc_ast::ast::TSType<'_>)
 /// `typeReferenceToExpression` (downlevel_decorators_transform.ts) gives it:
 /// an array or tuple type is `Array`, also after dropping `null` from a union;
 /// a type reference is its name (`...args: Array<T>` → `Array`) unless
-/// `entityNameToExpression` finds no value for it: a class type parameter, or
-/// an interface or type alias declared in the file. Anything else is
-/// `undefined`: ngtsc writes `null` only for a parameter with no annotation.
+/// `entityNameToExpression` finds no value for it: a class type parameter, an
+/// interface or type alias declared in the file, or a name from a type-only
+/// import. Anything else is `undefined`: ngtsc writes `null` only for a
+/// parameter with no annotation.
+///
+/// A type-only import is erased, so its name would throw a `ReferenceError`
+/// when Angular reads `ctorParameters`. ngtsc follows the import to the other
+/// file: an exported type (`type Args = [..]`) is `undefined`, but a class
+/// (`class MyArr extends Array<..>`) keeps its name, and throws. One file can't
+/// tell them apart, so it is always `undefined` here.
 fn extract_rest_type_name<'a>(
     type_annotation: &oxc_ast::ast::TSType<'a>,
     class: &oxc_ast::ast::Class<'a>,
@@ -2453,6 +2460,9 @@ fn extract_rest_type_name<'a>(
                         || consts
                             .local_decls()
                             .is_some_and(|decls| decls.is_type_only_token(&path, class))
+                        || consts
+                            .program()
+                            .is_some_and(|program| is_type_only_import(program, &path[0]))
                 });
             if has_no_value {
                 "undefined".to_string()
@@ -2463,6 +2473,27 @@ fn extract_rest_type_name<'a>(
         }
         _ => "undefined".to_string(),
     }
+}
+
+/// Whether `name` is bound by a type-only import: `import type { X }`,
+/// `import { type X }`, `import type X` or `import type * as X`.
+fn is_type_only_import(program: &oxc_ast::ast::Program<'_>, name: &str) -> bool {
+    use oxc_ast::ast::ImportDeclarationSpecifier;
+    program.body.iter().any(|stmt| {
+        let Statement::ImportDeclaration(import) = stmt else { return false };
+        import.specifiers.iter().flatten().any(|spec| match spec {
+            ImportDeclarationSpecifier::ImportSpecifier(spec) => {
+                spec.local.name == name
+                    && (import.import_kind.is_type() || spec.import_kind.is_type())
+            }
+            ImportDeclarationSpecifier::ImportDefaultSpecifier(spec) => {
+                spec.local.name == name && import.import_kind.is_type()
+            }
+            ImportDeclarationSpecifier::ImportNamespaceSpecifier(spec) => {
+                spec.local.name == name && import.import_kind.is_type()
+            }
+        })
+    })
 }
 
 /// Helper to extract the string from a TSTypeName (left side of qualified name).
