@@ -1066,6 +1066,20 @@ fn build_param_type_expression<'a>(
     {
         return None;
     }
+    // A global with no runtime value (`Partial`, `NodeJS.Timeout`): ngtsc's
+    // `typeToValue` finds an interface or type alias, or nothing, so it's
+    // `undefined` in every mode. Only for a top-level class, which sees just
+    // the file-scope names.
+    if let Some(consts) = const_enum_scope
+        && let (Some(program), Some(decls)) = (consts.program(), local_decls)
+        && crate::component::lib_type_names::names_top_level_lib_type(
+            program,
+            decls,
+            &path.iter().map(Ident::as_str).collect::<std::vec::Vec<_>>(),
+        )
+    {
+        return None;
+    }
     Some(read_prop_path(
         allocator,
         OutputExpression::ReadVar(Box::new_in(

@@ -10,7 +10,8 @@
 //! A global type from TypeScript's lib or `@types/node` with no runtime value
 //! (`Partial<T>`, `Record<K, V>`, `Intl.DateTimeFormatOptions`,
 //! `NodeJS.Timeout`) is `undefined` too, since ngtsc's checker finds no value
-//! for it; a lib class (`Promise`, `Map`, `HTMLElement`) keeps its name.
+//! for it; a lib class (`Promise`, `Map`, `HTMLElement`) keeps its name. The
+//! AOT `ɵsetClassMetadata` ctor parameters drop such a name the same way.
 //!
 //! Every expectation is the output of `constructorParametersDownlevelTransform`
 //! from @angular/compiler-cli@22.3.0 (TypeScript 6.0.3, target ES2022), and of
@@ -38,6 +39,13 @@ fn aot(source: &str) -> String {
 fn ctor_types(code: &str) -> Vec<String> {
     let start = code.find("staticctorParameters=()=>[").expect(code) + 26;
     entry_types(code, start, code[start..].find("];").expect(code))
+}
+
+/// The `type` of each entry of the `ɵsetClassMetadata` ctor parameters.
+fn metadata_types(code: &str) -> Vec<String> {
+    let call = code.find("setClassMetadata(").expect(code);
+    let start = call + code[call..].find("()=>[").expect(code) + 5;
+    entry_types(code, start, code[start..].find("],null)").expect(code))
 }
 
 fn entry_types(code: &str, start: usize, len: usize) -> Vec<String> {
@@ -310,8 +318,8 @@ export class C { constructor(a: Record<string, Dep>, b: Readonly<Dep>, c: Pick<D
 }
 
 /// Type-only globals of `@types/node`; `Buffer` has a value.
-/// Verified against @angular/compiler-cli@22.3.0's JIT transform, with
-/// `types: ["node"]` (@types/node 24.1.0).
+/// Verified against @angular/compiler-cli@22.3.0's JIT transform and ngtsc
+/// full compilation, with `types: ["node"]` (@types/node 24.1.0).
 #[test]
 fn node_types_without_a_value_are_undefined() {
     let source = r"
@@ -321,19 +329,19 @@ export class T {
   constructor(a: NodeJS.Timeout, b: NodeJS.ProcessEnv, c: BufferEncoding, d: NodeRequire, e: Buffer) {}
 }
 ";
+    let expected = ["undefined", "undefined", "undefined", "undefined", "Buffer"];
     let code = jit(source);
-    assert_eq!(
-        ctor_types(&code),
-        ["undefined", "undefined", "undefined", "undefined", "Buffer"],
-        "{code}"
-    );
+    assert_eq!(ctor_types(&code), expected, "{code}");
+    let code = aot(source);
+    assert_eq!(metadata_types(&code), expected, "{code}");
 }
 
 /// A `declare global` interface only merges with the lib type; a `var`
 /// there gives the name a value. `Iterator` has no value in the ES2022 lib,
 /// `StyleMedia` is only in TypeScript 5.x, `GPUError` is a lib class.
-/// Verified against @angular/compiler-cli@22.3.0's JIT transform, with
-/// `./partial` exporting `class Partial<T>` and `types: ["node"]`.
+/// Verified against @angular/compiler-cli@22.3.0's JIT transform and ngtsc
+/// full compilation, with `./partial` exporting `class Partial<T>` and
+/// `types: ["node"]`.
 #[test]
 fn declare_global_and_shadowing() {
     let source = r"
@@ -369,6 +377,45 @@ export class F {
             "undefined",
             "GPUError"
         ],
+        "{code}"
+    );
+    let code = aot(source);
+    // The import is read through its module (`i1.Partial`) in AOT.
+    assert_eq!(
+        metadata_types(&code)[1..],
+        [
+            "Record",
+            "undefined",
+            "undefined",
+            "PromiseLike",
+            "undefined",
+            "undefined",
+            "undefined",
+            "GPUError"
+        ],
+        "{code}"
+    );
+}
+
+/// The AOT `ɵsetClassMetadata` ctor parameters: keyword and array types are
+/// already `undefined` there; a lib type with no value is `undefined` too.
+/// Verified against @angular/compiler-cli@22.3.0 ngtsc full compilation.
+#[test]
+fn aot_class_metadata_lib_types() {
+    let code = aot(r"
+import { Injectable } from '@angular/core';
+class Dep {}
+@Injectable()
+export class F {
+  constructor(
+    a: string, b: Partial<Dep>, c: Dep[], d: Dep | null, e: ArrayLike<Dep>,
+    f: Intl.DateTimeFormatOptions, g: Promise<Dep>,
+  ) {}
+}
+");
+    assert_eq!(
+        metadata_types(&code),
+        ["undefined", "undefined", "undefined", "Dep", "undefined", "undefined", "Promise"],
         "{code}"
     );
 }
