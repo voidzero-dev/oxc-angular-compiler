@@ -1658,21 +1658,42 @@ fn extract_all_jit_member_decorators(
     let mut synthesized_any = false;
 
     for element in &class.body.body {
-        let (key, is_static, is_property, decorators, initializer) = match element {
-            ClassElement::PropertyDefinition(prop) => {
-                (&prop.key, prop.r#static, true, &prop.decorators, prop.value.as_ref())
-            }
-            ClassElement::MethodDefinition(method) => {
-                if method.kind == MethodDefinitionKind::Constructor {
-                    continue;
+        // `ambient`: a member TypeScript strips from the class body (`declare
+        // x`, `abstract x`, `abstract accessor x`). Its `__decorate` names the
+        // key as written, never through a temporary that the stripped member
+        // would assign, on the prototype, with `void 0` (TypeScript makes it a
+        // `declare` property and drops its other modifiers, `static` too).
+        // `bodyless`: a method or accessor with no body (`abstract m(): void;`,
+        // an overload), whose decorators TypeScript drops.
+        let (key, is_static, is_property, decorators, initializer, ambient, bodyless) =
+            match element {
+                ClassElement::PropertyDefinition(prop) => {
+                    let ambient = prop.declare || prop.r#type.is_abstract();
+                    let value = prop.value.as_ref();
+                    (
+                        &prop.key,
+                        prop.r#static && !ambient,
+                        true,
+                        &prop.decorators,
+                        value,
+                        ambient,
+                        false,
+                    )
                 }
-                (&method.key, method.r#static, false, &method.decorators, None)
-            }
-            ClassElement::AccessorProperty(accessor) => {
-                (&accessor.key, accessor.r#static, false, &accessor.decorators, None)
-            }
-            _ => continue,
-        };
+                ClassElement::MethodDefinition(method) => {
+                    if method.kind == MethodDefinitionKind::Constructor {
+                        continue;
+                    }
+                    let bodyless = method.value.body.is_none();
+                    (&method.key, method.r#static, false, &method.decorators, None, false, bodyless)
+                }
+                ClassElement::AccessorProperty(accessor) => {
+                    let ambient = accessor.r#type.is_abstract();
+                    let is_static = accessor.r#static && !ambient;
+                    (&accessor.key, is_static, ambient, &accessor.decorators, None, ambient, false)
+                }
+                _ => continue,
+            };
         // A lone surrogate (`'\uD800'`) in a string key is stored as
         // [`crate::util::lone_surrogate`] describes.
         let (member_name, quoted_key) = match key {
@@ -1688,12 +1709,13 @@ fn extract_all_jit_member_decorators(
                 // decorator of the member to TypeScript's own `__decorate`
                 // emit, and there are no initializer API decorators
                 // (`reflectClassMember` gives no member).
-                if decorators.is_empty() {
+                if decorators.is_empty() || bodyless {
                     continue;
                 }
-                // A literal key is emitted as written (`1`, `[`a`]`), any other
-                // computed key goes through a temporary.
-                let key = match key.as_expression() {
+                // A literal key, or any key of an `ambient` member, is emitted
+                // as written (`1`, `[`a`]`), any other computed key goes
+                // through a temporary.
+                let key = match key.as_expression().filter(|_| !ambient) {
                     Some(
                         Expression::NumericLiteral(_)
                         | Expression::BigIntLiteral(_)
@@ -1814,7 +1836,7 @@ fn extract_all_jit_member_decorators(
         // it to TypeScript's `__decorate` on any other member.
         let decorator_texts: std::vec::Vec<String> = non_angular_texts
             .into_iter()
-            .filter(|(_, read)| *read || !lowers_angular)
+            .filter(|(_, read)| !bodyless && (*read || !lowers_angular))
             .map(|(text, _)| text)
             .collect();
         if !decorator_texts.is_empty() {

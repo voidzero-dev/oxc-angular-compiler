@@ -617,3 +617,75 @@ export class Plain {
     );
     assert!(!code.contains("\"c\",void0"), "{code}");
 }
+
+/// TypeScript strips a `declare` or `abstract` property and an `abstract
+/// accessor` from the class body, so a temporary assigned in its computed key
+/// would never be set: its `__decorate` names the key as written. TypeScript
+/// makes the member a `declare` property, dropping `static` too, so the call
+/// targets the prototype with `void 0`.
+#[test]
+fn stripped_members_with_computed_keys_name_the_key_as_written() {
+    let code = jit(r"
+function Register(t: any, k: any, d?: any): any {}
+const key = 'k';
+export abstract class A {
+  @Input() z: string;
+  @Register declare [key + 'a']: string;
+  @Register abstract [key + 'b']: string;
+  @Register abstract accessor [key + 'e']: string;
+  @Register static declare [key + 'f']: string;
+  @Register declare [key]: string;
+  @Register [key + 'g']: string;
+  @Register static declare i: string;
+  @Register abstract 1: string;
+}
+");
+    assert!(
+        code.contains(
+            "exportclassA{z;[_a=key+\"g\"];staticpropDecorators={z:[{type:Input}]};}\
+             var_a;\
+             __decorate([Register],A.prototype,key+\"a\",void0);\
+             __decorate([Register],A.prototype,key+\"b\",void0);\
+             __decorate([Register],A.prototype,key+\"e\",void0);\
+             __decorate([Register],A.prototype,key+\"f\",void0);\
+             __decorate([Register],A.prototype,key,void0);\
+             __decorate([Register],A.prototype,_a,void0);\
+             __decorate([Register],A.prototype,\"i\",void0);\
+             __decorate([Register],A.prototype,1,void0);"
+        ),
+        "{code}"
+    );
+}
+
+/// TypeScript drops the decorators of a method or accessor with no body (an
+/// abstract one or an overload, which oxc reports), so no temporary is made
+/// for its computed key. The implementation's own decorators are kept.
+#[test]
+fn bodyless_methods_with_computed_keys_drop_their_decorators() {
+    let (code, diagnostics) = transform_jit_with_diagnostics(&format!(
+        "{PRELUDE}{}",
+        r"
+function Register(t: any, k: any, d?: any): any {}
+const key = 'k';
+export abstract class A {
+  @Input() z: string;
+  @Register abstract [key + 'c'](): void;
+  @Register abstract get [key + 'd'](): string;
+  @Register abstract set [key + 's'](v: string);
+  @Register abstract h(): void;
+  @Register [key + 'i'](): void;
+  @Register [key + 'i'](x?: any): void {}
+}
+"
+    ));
+    assert!(diagnostics > 0);
+    assert!(
+        code.contains(
+            "exportclassA{z;[_a=key+\"i\"](x){}staticpropDecorators={z:[{type:Input}]};}\
+             var_a;\
+             __decorate([Register],A.prototype,_a,null);"
+        ),
+        "{code}"
+    );
+    assert_eq!(code.matches("__decorate(").count(), 1, "{code}");
+}
