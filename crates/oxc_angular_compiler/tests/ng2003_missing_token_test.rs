@@ -313,3 +313,29 @@ fn anonymous_class_is_not_reported() {
     );
     assert!(diags.is_empty(), "{diags:?}");
 }
+
+/// A `@Directive` config in parentheses or behind `as` still has its
+/// selector read: ngtsc's `unwrapExpression` strips only those two. A
+/// `satisfies`, `<T>` or `!` wrapper is NG1001 in ngtsc, not NG2003.
+/// Verified against @angular/compiler-cli 22.3.0, full and partial mode.
+#[test]
+fn directive_config_in_parens_or_as() {
+    let (diags, _, _) = full(
+        "@Directive(({selector: '[d4]'})) export class D4 { constructor(x: string) {} }\n\
+         @Directive({selector: '[d5]'} as any) export class D5 { constructor(x: string) {} }\n\
+         @Directive((({selector: '[d6]'}) as any)) export class D6 { constructor(x: string) {} }\n\
+         @Directive({selector: '[d7]'} satisfies any) export class D7 { constructor(x: string) {} }\n\
+         @Directive(<any>{selector: '[d8]'}) export class D8 { constructor(x: string) {} }\n\
+         @Directive({selector: '[d9]'}!) export class D9 { constructor(x: string) {} }",
+    );
+    assert_eq!(
+        diags,
+        ["D4", "D5", "D6"].map(|class| expected(
+            "x",
+            class,
+            "x",
+            INJECT_HELP,
+            Some(("string", UNSUPPORTED))
+        ))
+    );
+}

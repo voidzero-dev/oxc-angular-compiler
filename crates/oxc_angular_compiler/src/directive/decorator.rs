@@ -1800,15 +1800,28 @@ fn requires_valid_ctor_deps<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>)
             Some("Component" | "Pipe" | "NgModule") => true,
             // `extractDirectiveMetadata` validates when `selector` is set. An
             // empty or non-string one is its own error first.
-            Some("Directive") => match &decorator.expression {
-                Expression::CallExpression(call) => match call.arguments.first() {
-                    Some(Argument::ObjectExpression(config)) => {
+            Some("Directive") => {
+                let Expression::CallExpression(call) = &decorator.expression else {
+                    return false;
+                };
+                let Some(mut arg) = call.arguments.first().and_then(Argument::as_expression) else {
+                    return false;
+                };
+                // Like ngtsc's `unwrapExpression`: strip `(...)` and `as` only.
+                loop {
+                    match arg {
+                        Expression::ParenthesizedExpression(e) => arg = &e.expression,
+                        Expression::TSAsExpression(e) => arg = &e.expression,
+                        _ => break,
+                    }
+                }
+                match arg {
+                    Expression::ObjectExpression(config) => {
                         config_property(config, "selector", consts).is_some()
                     }
                     _ => false,
-                },
-                _ => false,
-            },
+                }
+            }
             _ => false,
         }
     })
