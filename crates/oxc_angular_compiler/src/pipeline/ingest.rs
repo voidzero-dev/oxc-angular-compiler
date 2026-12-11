@@ -2346,6 +2346,7 @@ fn ingest_template<'a>(
         } else {
             // For explicit <ng-template>, process bindings normally.
             // These are not structural template attributes, so use false.
+            let input = ng_template_binding_as_property(allocator, input);
             ingest_binding_owned(job, view_xref, xref, input, false);
         }
     }
@@ -2494,6 +2495,34 @@ fn ingest_template<'a>(
             view.create.push(CreateOp::I18nEnd(i18n_end));
         }
     }
+}
+
+/// Angular's `createTemplateBinding` turns a dynamic attribute, class or style binding on a
+/// plain `<ng-template>` into a property binding.
+///
+/// The name and security context are set the way Angular's binding parser sets them, since a
+/// property binding uses both: an attribute keeps its namespace as `:ns:name`, a style binding
+/// is `STYLE` and a class binding is `NONE`.
+fn ng_template_binding_as_property<'a>(
+    allocator: &'a Allocator,
+    mut input: R3BoundAttribute<'a>,
+) -> R3BoundAttribute<'a> {
+    use crate::ast::expression::BindingType;
+    match input.binding_type {
+        BindingType::Attribute => {
+            if let Some(idx) = input.name.as_str().find(':') {
+                let name = input.name.as_str();
+                let merged =
+                    crate::parser::html::merge_ns_and_name(Some(&name[..idx]), &name[idx + 1..]);
+                input.name = Ident::from(allocator.alloc_str(&merged));
+            }
+        }
+        BindingType::Class => input.security_context = SecurityContext::None,
+        BindingType::Style => input.security_context = SecurityContext::Style,
+        _ => return input,
+    }
+    input.binding_type = BindingType::Property;
+    input
 }
 
 /// Ingests ng-content.
