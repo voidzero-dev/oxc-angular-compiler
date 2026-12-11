@@ -868,8 +868,12 @@ fn strip_expression_types(expr_source: &str) -> String {
     }
 
     let mut program = parser_ret.program;
-    let semantic_ret =
-        oxc_semantic::SemanticBuilder::new().with_excess_capacity(2.0).build(&program);
+    // The transformer's enum lowering reads the member values that
+    // `with_enum_eval` computes; without them it panics on any `enum`.
+    let semantic_ret = oxc_semantic::SemanticBuilder::new()
+        .with_excess_capacity(2.0)
+        .with_enum_eval(true)
+        .build(&program);
 
     let transform_options = oxc_transformer::TransformOptions {
         typescript: oxc_transformer::TypeScriptOptions {

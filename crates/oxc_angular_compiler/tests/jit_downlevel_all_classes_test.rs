@@ -897,3 +897,173 @@ export function shadow() { const URL = './inner.html'; return URL; }
         "{code}"
     );
 }
+
+// An `enum` in a file whose classes are lowered goes through the same
+// TypeScript strip. TypeScript writes `var E; (function (E) {...})(E || (E = {}));`;
+// oxc writes the same member assignments as `var E = function(E) {...; return E;}(E || {})`.
+
+#[test]
+fn top_level_enum_is_lowered_next_to_a_lowered_class() {
+    let code = jit(r"
+enum Color { Red, Green, Blue = 5, Next }
+@Injectable() export class S { constructor(@Inject(T) t: Dep) {} c = Color.Green; }
+");
+    assert!(
+        code.contains(
+            "varColor=/*@__PURE__*/function(Color){\
+             Color[Color[\"Red\"]=0]=\"Red\";Color[Color[\"Green\"]=1]=\"Green\";\
+             Color[Color[\"Blue\"]=5]=\"Blue\";Color[Color[\"Next\"]=6]=\"Next\";\
+             returnColor;}(Color||{});"
+        ),
+        "{code}"
+    );
+    assert!(
+        code.contains(
+            "letS=classS{constructor(t){}c=Color.Green;\
+             staticctorParameters=()=>[{type:Dep,decorators:[{type:Inject,args:[T]}]}];};\
+             S=__decorate([Injectable()],S);"
+        ),
+        "{code}"
+    );
+}
+
+/// TypeScript declares a function-scoped enum with `let`, as oxc does.
+#[test]
+fn enum_in_a_function_next_to_a_nested_lowered_class() {
+    let code = jit(r"
+export function f() {
+  enum Mode { A, B }
+  @Injectable() class Inner { constructor(@Inject(T) t: Dep) {} m = Mode.B; }
+  return Inner;
+}
+");
+    assert!(
+        code.contains(
+            "exportfunctionf(){letMode=/*@__PURE__*/function(Mode){\
+             Mode[Mode[\"A\"]=0]=\"A\";Mode[Mode[\"B\"]=1]=\"B\";returnMode;}({});\
+             letInner=classInner{constructor(t){}m=Mode.B;\
+             staticctorParameters=()=>[{type:Dep,decorators:[{type:Inject,args:[T]}]}];};\
+             Inner=__decorate([Injectable()],Inner);returnInner;}"
+        ),
+        "{code}"
+    );
+}
+
+/// A string member gets no reverse mapping. TypeScript folds the computed
+/// members it can evaluate (`X = 20`, `Z = 21`, `W = 22`); oxc keeps the
+/// expressions, which give the same values at runtime.
+#[test]
+fn string_and_computed_member_enums() {
+    let code = jit(r"
+const base = 10;
+enum Str { A = 'a', B = 'b' }
+enum Comp { X = base * 2, Y = 'abc'.length, Z = X | 1, W }
+@Injectable() export class S { constructor(@Inject(T) t: Dep) {} }
+");
+    assert!(
+        code.contains(
+            "varStr=/*@__PURE__*/function(Str){Str[\"A\"]=\"a\";Str[\"B\"]=\"b\";returnStr;}(Str||{});"
+        ),
+        "{code}"
+    );
+    assert!(
+        code.contains(
+            "varComp=/*@__PURE__*/function(Comp){\
+             Comp[Comp[\"X\"]=base*2]=\"X\";Comp[Comp[\"Y\"]=\"abc\".length]=\"Y\";\
+             Comp[Comp[\"Z\"]=Comp.X|1]=\"Z\";Comp[Comp[\"W\"]=1+Comp[\"Z\"]]=\"W\";\
+             returnComp;}(Comp||{});"
+        ),
+        "{code}"
+    );
+    assert!(code.contains("S=__decorate([Injectable()],S);"), "{code}");
+}
+
+/// TypeScript writes `export var Dir;` before the IIFE.
+#[test]
+fn exported_enum() {
+    let code = jit(r"
+export enum Dir { Up = 1, Down }
+@Injectable() export class S { constructor(@Inject(T) t: Dep) {} d = Dir.Down; }
+");
+    assert!(
+        code.contains(
+            "exportletDir=/*@__PURE__*/function(Dir){\
+             Dir[Dir[\"Up\"]=1]=\"Up\";Dir[Dir[\"Down\"]=2]=\"Down\";returnDir;}({});"
+        ),
+        "{code}"
+    );
+    assert!(code.contains("d=Dir.Down;"), "{code}");
+}
+
+/// The namespace adds to the enum's object, as in TypeScript's
+/// `(function (Kind) { Kind.extra = 1; })(Kind || (Kind = {}));`.
+#[test]
+fn enum_merged_with_a_namespace() {
+    let code = jit(r"
+enum Kind { A, B }
+namespace Kind { export const extra = 1; }
+@Injectable() export class S { constructor(@Inject(T) t: Dep) {} k = Kind.extra; }
+");
+    assert!(
+        code.contains(
+            "varKind=/*@__PURE__*/function(Kind){\
+             Kind[Kind[\"A\"]=0]=\"A\";Kind[Kind[\"B\"]=1]=\"B\";returnKind;}(Kind||{});\
+             (function(_Kind){constextra=_Kind.extra=1;})(Kind||(Kind={}));"
+        ),
+        "{code}"
+    );
+    assert!(code.contains("k=Kind.extra;"), "{code}");
+}
+
+/// An ambient enum has no output; its uses stay as written, as in TypeScript.
+#[test]
+fn declare_enum_is_dropped() {
+    let code = jit(r"
+declare enum Ambient { A, B }
+@Injectable() export class S { constructor(@Inject(T) t: Dep) {} a = Ambient.B; }
+");
+    assert!(!code.contains("enum"), "{code}");
+    assert!(!code.contains("varAmbient"), "{code}");
+    assert!(code.contains("letS=classS{constructor(t){}a=Ambient.B;"), "{code}");
+}
+
+/// TypeScript (without `isolatedModules`) inlines a `const enum`'s uses
+/// (`v = 2 /* CE.B */`) and drops it. The file is compiled alone here, as
+/// with `isolatedModules`, so it is kept as a regular enum and read at runtime.
+#[test]
+fn const_enum_is_emitted_as_a_regular_enum() {
+    let code = jit(r"
+const enum CE { A = 1, B = 2 }
+@Injectable() export class S { constructor(@Inject(T) t: Dep) {} v = CE.B; }
+");
+    assert!(
+        code.contains(
+            "varCE=/*@__PURE__*/function(CE){CE[CE[\"A\"]=1]=\"A\";CE[CE[\"B\"]=2]=\"B\";returnCE;}(CE||{});"
+        ),
+        "{code}"
+    );
+    assert!(code.contains("v=CE.B;"), "{code}");
+}
+
+#[test]
+fn enum_member_in_a_decorator_argument() {
+    let code = jit(r"
+enum Strategy { OnPush = 0, Default = 1 }
+@Component({selector: 'c', template: '', changeDetection: Strategy.OnPush})
+export class C { constructor(@Inject(T) t: Dep) {} }
+");
+    assert!(
+        code.contains(
+            "varStrategy=/*@__PURE__*/function(Strategy){\
+             Strategy[Strategy[\"OnPush\"]=0]=\"OnPush\";Strategy[Strategy[\"Default\"]=1]=\"Default\";\
+             returnStrategy;}(Strategy||{});"
+        ),
+        "{code}"
+    );
+    assert!(
+        code.contains(
+            "C=__decorate([Component({selector:\"c\",template:\"\",changeDetection:Strategy.OnPush})],C);"
+        ),
+        "{code}"
+    );
+}
