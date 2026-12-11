@@ -837,6 +837,7 @@ fn module_export_name_to_str<'a>(name: &ModuleExportName<'a>) -> Option<&'a str>
 ///
 /// A token that is not imported but names an interface or type alias declared in the
 /// file has no value either, so the dep is invalid, as for a type-only import (#653).
+/// So does a class type parameter.
 fn resolve_factory_dep_namespaces<'a>(
     allocator: &'a Allocator,
     deps: &mut oxc_allocator::Vec<'a, crate::factory::R3DependencyMetadata<'a>>,
@@ -849,6 +850,7 @@ fn resolve_factory_dep_namespaces<'a>(
     let params: std::vec::Vec<_> = crate::util::find_constructor(class)
         .map(|ctor| crate::util::ctor_params(&ctor.value.params).collect())
         .unwrap_or_default();
+    let type_params = crate::class_metadata::type_param_names_of(class);
     let is_inject_with_token = |decorator: &oxc_ast::ast::Decorator<'a>| {
         crate::directive::angular_param_decorator(decorator, Some(string_consts)) == Some("Inject")
             && matches!(
@@ -866,6 +868,13 @@ fn resolve_factory_dep_namespaces<'a>(
         // Only process bare variable references (ReadVar)
         let OutputExpression::ReadVar(var) = root else { continue };
         let name = var.name;
+        // A class type parameter has no value (`typeToValue` in
+        // reflection/src/type_to_value.ts), even one named like an import.
+        if !from_inject && !is_member_chain && type_params.contains(&name) {
+            dep.token = None;
+            dep.type_only_invalid = true;
+            continue;
+        }
         // Look up this identifier in the import map
         let Some(import_info) = import_map.get(&name) else {
             // An interface or type alias declared in the file is erased too, so
@@ -1495,7 +1504,7 @@ fn extract_jit_ctor_params(
     for (index, param) in crate::util::ctor_params(&ctor.value.params).enumerate() {
         let type_name = param.type_annotation.and_then(|ann| {
             if param.is_rest {
-                extract_rest_type_name(&ann.type_annotation)
+                Some(extract_rest_type_name(&ann.type_annotation, class, consts))
             } else {
                 extract_type_name_from_annotation(&ann.type_annotation)
             }
@@ -2335,23 +2344,46 @@ fn extract_type_name_from_annotation(type_annotation: &oxc_ast::ast::TSType<'_>)
     }
 }
 
-/// The JIT `type` of a rest parameter. Its annotation is an array type, which
-/// `typeReferenceToExpression` (downlevel_decorators_transform.ts) gives as
-/// `Array`, also after dropping `null` from a union; any other form goes
-/// through [`extract_type_name_from_annotation`] (`...args: Array<T>` → `Array`).
-fn extract_rest_type_name(type_annotation: &oxc_ast::ast::TSType<'_>) -> Option<String> {
+/// The JIT `type` of a rest parameter's annotation, as
+/// `typeReferenceToExpression` (downlevel_decorators_transform.ts) gives it:
+/// an array or tuple type is `Array`, also after dropping `null` from a union;
+/// a type reference is its name (`...args: Array<T>` → `Array`) unless
+/// `entityNameToExpression` finds no value for it: a class type parameter, or
+/// an interface or type alias declared in the file. Anything else is
+/// `undefined`: ngtsc writes `null` only for a parameter with no annotation.
+fn extract_rest_type_name<'a>(
+    type_annotation: &oxc_ast::ast::TSType<'a>,
+    class: &oxc_ast::ast::Class<'a>,
+    consts: &crate::directive::StringConsts<'_>,
+) -> String {
     use oxc_ast::ast::TSType;
     match type_annotation {
-        TSType::TSArrayType(_) | TSType::TSTupleType(_) => Some("Array".to_string()),
+        TSType::TSArrayType(_) | TSType::TSTupleType(_) => "Array".to_string(),
         TSType::TSUnionType(union) => {
             let mut non_null =
                 union.types.iter().filter(|t| !matches!(t, TSType::TSNullKeyword(_)));
             match (non_null.next(), non_null.next()) {
-                (Some(only), None) => extract_rest_type_name(only),
-                _ => None,
+                (Some(only), None) => extract_rest_type_name(only, class, consts),
+                _ => "undefined".to_string(),
             }
         }
-        _ => extract_type_name_from_annotation(type_annotation),
+        TSType::TSTypeReference(type_ref) => {
+            let has_no_value =
+                crate::class_metadata::entity_path(&type_ref.type_name).is_none_or(|path| {
+                    path.len() == 1
+                        && crate::class_metadata::type_param_names_of(class).contains(&path[0])
+                        || consts
+                            .local_decls()
+                            .is_some_and(|decls| decls.is_type_only_token(&path, class))
+                });
+            if has_no_value {
+                "undefined".to_string()
+            } else {
+                extract_type_name_from_annotation(type_annotation)
+                    .unwrap_or_else(|| "undefined".to_string())
+            }
+        }
+        _ => "undefined".to_string(),
     }
 }
 

@@ -1030,6 +1030,15 @@ fn extract_param_dependency<'a>(
 
     // Build the dependency metadata
     let mut dep = match &token {
+        // A class type parameter has no value (`typeToValue` in
+        // reflection/src/type_to_value.ts), even one named like an import.
+        Some(token_name)
+            if !from_inject
+                && member_path.is_empty()
+                && crate::class_metadata::type_param_names_of(class).contains(token_name) =>
+        {
+            R3DependencyMetadata::type_only_invalid()
+        }
         Some(token_name) => {
             // Look up the token in the import map to find its source module and import type
             if let Some(import_info) = import_map.get(token_name) {

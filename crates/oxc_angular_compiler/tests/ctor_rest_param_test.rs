@@ -335,3 +335,128 @@ import {Service} from '@angular/core';
         ]
     );
 }
+
+const TYPE_PARAMS: &str = r"
+import {Injectable, Inject, InjectionToken} from '@angular/core';
+export const T = new InjectionToken<string>('T');
+export class Foo {}
+@Injectable() export class Gen<P extends any[]> { constructor(...args: P) {} }
+@Injectable() export class Shadow<Foo extends any[]> { constructor(...args: Foo) {} }
+@Injectable() export class GenInject<P extends any[]> { constructor(@Inject(T) ...args: P) {} }
+@Injectable() export class GenMixed<P extends any[]> { constructor(a: Foo, @Inject(T) ...args: P) {} }
+@Injectable() export class GenNR<P> { constructor(x: P) {} }
+";
+
+#[test]
+fn rest_param_typed_with_a_class_type_parameter_has_no_token() {
+    // A type parameter has no value (`typeToValue`), also one named like a
+    // class of the file; a plain parameter typed with one too (`GenNR`).
+    let code = transform(TYPE_PARAMS);
+    for class in ["Gen", "Shadow", "GenNR"] {
+        assert!(
+            code.contains(&format!(
+                "function{class}_Factory(__ngFactoryType__){{i0.ɵɵinvalidFactory();}}"
+            )),
+            "{code}"
+        );
+        assert!(
+            code.contains(&format!(
+                "ɵsetClassMetadata({class},[{{type:Injectable}}],()=>[{{type:undefined}}],null)"
+            )),
+            "{code}"
+        );
+    }
+    assert!(code.contains("returnnew(__ngFactoryType__||GenInject)(i0.ɵɵinject(T));"), "{code}");
+    assert!(
+        code.contains("returnnew(__ngFactoryType__||GenMixed)(i0.ɵɵinject(Foo),i0.ɵɵinject(T));"),
+        "{code}"
+    );
+
+    let partial = transform_partial(TYPE_PARAMS);
+    assert!(partial.contains("type:Gen,deps:\"invalid\""), "{partial}");
+    assert!(partial.contains("type:Shadow,deps:\"invalid\""), "{partial}");
+    assert!(partial.contains("type:GenNR,deps:\"invalid\""), "{partial}");
+    assert!(partial.contains("type:GenInject,deps:[{token:T}]"), "{partial}");
+    assert!(partial.contains("type:GenMixed,deps:[{token:Foo},{token:T}]"), "{partial}");
+
+    let jit = transform_jit(TYPE_PARAMS);
+    assert!(
+        jit.contains("classGen{constructor(...args){}staticctorParameters=()=>[{type:undefined}];"),
+        "{jit}"
+    );
+    assert!(
+        jit.contains(
+            "classShadow{constructor(...args){}staticctorParameters=()=>[{type:undefined}];"
+        ),
+        "{jit}"
+    );
+    assert!(
+        jit.contains(
+            "classGenInject{constructor(...args){}staticctorParameters=()=>[{type:undefined,decorators:[{type:Inject,args:[T]}]}];"
+        ),
+        "{jit}"
+    );
+    assert!(
+        jit.contains(
+            "classGenMixed{constructor(a,...args){}staticctorParameters=()=>[{type:Foo},{type:undefined,decorators:[{type:Inject,args:[T]}]}];"
+        ),
+        "{jit}"
+    );
+}
+
+#[test]
+fn component_rest_param_typed_with_a_class_type_parameter_has_no_token() {
+    // ngtsc rejects this class (NG2003, no suitable injection token), as it
+    // does `x: string`; we write the invalid factory for both, never `P`.
+    let source = r"
+import {Component} from '@angular/core';
+@Component({selector: 'c', template: ''}) export class GenCmp<P extends any[]> { constructor(...args: P) {} }
+";
+    let code = transform(source);
+    assert!(
+        code.contains("functionGenCmp_Factory(__ngFactoryType__){i0.ɵɵinvalidFactory();}"),
+        "{code}"
+    );
+    let partial = transform_partial(source);
+    assert!(partial.contains("type:GenCmp,deps:\"invalid\""), "{partial}");
+}
+
+#[test]
+fn jit_rest_param_typed_with_a_local_type_alias() {
+    let code = transform_jit(
+        r"
+import {Injectable} from '@angular/core';
+export class Foo {}
+type Args = Foo[];
+@Injectable() export class Alias { constructor(...args: Args) {} }
+",
+    );
+    assert!(
+        code.contains(
+            "classAlias{constructor(...args){}staticctorParameters=()=>[{type:undefined}];"
+        ),
+        "{code}"
+    );
+}
+
+#[test]
+fn jit_rest_annotation_it_cannot_serialize_is_type_undefined() {
+    // `null` is only for a parameter with no annotation and no decorators.
+    let code = transform_jit(
+        r"
+import {Injectable} from '@angular/core';
+export class Foo {}
+@Injectable() export class RoArr { constructor(...args: readonly Foo[]) {} }
+@Injectable() export class UndefU { constructor(...args: Foo[] | undefined) {} }
+@Injectable() export class Paren { constructor(...args: (Foo[])) {} }
+",
+    );
+    for class in ["RoArr", "UndefU", "Paren"] {
+        assert!(
+            code.contains(&format!(
+                "class{class}{{constructor(...args){{}}staticctorParameters=()=>[{{type:undefined}}];"
+            )),
+            "{code}"
+        );
+    }
+}
