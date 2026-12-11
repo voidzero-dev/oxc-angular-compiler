@@ -1283,10 +1283,13 @@ impl JitDecoratorScope<'_> {
         }
         impl<'a> oxc_ast_visit::Visit<'a> for Reads<'_> {
             fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
+                // A type position (`URL as S`) reads no value.
                 let Some(symbol) = it
                     .reference_id
                     .get()
-                    .and_then(|reference| self.scoping.get_reference(reference).symbol_id())
+                    .map(|reference| self.scoping.get_reference(reference))
+                    .filter(|reference| reference.is_value())
+                    .and_then(|reference| reference.symbol_id())
                 else {
                     return;
                 };

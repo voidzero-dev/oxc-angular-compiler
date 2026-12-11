@@ -837,6 +837,28 @@ export function list(CSS: string) {
 
 /// A nested class whose URL reads a top-level `const` (nothing shadows it)
 /// still folds, and so does a top-level class next to a shadowing function.
+/// A local type in a type position (`URL as S`) reads no value, so the
+/// top-level `URL` still folds.
+#[test]
+fn resource_url_cast_to_a_local_type_still_folds() {
+    let code = compact(&transform_jit(
+        r"
+import {Component} from '@angular/core';
+const URL = './outer.html';
+export function make() {
+  type S = string;
+  @Component({selector: 'c', templateUrl: URL as S}) class C {}
+  return C;
+}
+",
+    ));
+    assert!(
+        code.contains("import__NG_CLI_RESOURCE__0from\"angular:jit:template:file;./outer.html\";"),
+        "{code}"
+    );
+    assert!(code.contains("template:__NG_CLI_RESOURCE__0"), "{code}");
+}
+
 #[test]
 fn resource_urls_reading_a_top_level_const_still_fold() {
     let code = compact(&transform_jit(
