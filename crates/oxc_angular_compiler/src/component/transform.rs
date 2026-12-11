@@ -3234,7 +3234,9 @@ impl<'a> oxc_ast_visit::VisitMut<'a> for NamespaceParamRenamer<'_, 'a> {
 /// something other than the namespace once TypeScript is stripped: a value of
 /// that name declared in the body (`namespace N { const N = 1; }`), or in an
 /// outer namespace's body for a nested one. A type, or an ambient
-/// declaration, leaves no binding behind.
+/// declaration, leaves no binding behind. Flags of merged declarations are
+/// unioned, so each declaration is checked on its own: `declare namespace N`
+/// next to `class N` still leaves the class.
 fn namespace_name_is_shadowed(
     scoping: &oxc_semantic::Scoping,
     namespace: JitNamespace<'_>,
@@ -3246,10 +3248,17 @@ fn namespace_name_is_shadowed(
     else {
         return false;
     };
-    let flags = scoping.symbol_flags(symbol);
+    let is_runtime = |flags: SymbolFlags| {
+        !flags.contains(SymbolFlags::Ambient)
+            && flags.intersects(SymbolFlags::Value | SymbolFlags::Import)
+    };
+    let declarations = scoping.symbol_redeclarations(symbol);
     Some(symbol) != namespace.symbol_id
-        && !flags.contains(SymbolFlags::Ambient)
-        && flags.intersects(SymbolFlags::Value | SymbolFlags::Import)
+        && if declarations.is_empty() {
+            is_runtime(scoping.symbol_flags(symbol))
+        } else {
+            declarations.iter().any(|declaration| is_runtime(declaration.flags))
+        }
 }
 
 /// A name no identifier of `source` uses, for a placeholder in the JIT output.

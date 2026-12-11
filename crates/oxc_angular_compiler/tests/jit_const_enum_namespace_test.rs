@@ -249,6 +249,50 @@ export const r = N;
     );
 }
 
+/// A runtime value merged with an ambient declaration of the same name still
+/// shadows the namespace: TypeScript exports through `N_1` for each of these
+/// and the namespace object ends up as `{C}` (`{C, N: {w}}` for the inner
+/// namespace). oxc used to export onto the local value (`N.C = C`).
+#[test]
+fn values_merged_with_ambient_declarations_named_like_the_namespace() {
+    let class = lowered("C");
+    for (body, kept) in [
+        (
+            "class N { static z = 1; } declare namespace N { const q: number; }",
+            "classN{staticz=1;}",
+        ),
+        (
+            "function N() { return 1; } declare namespace N { const q: number; }",
+            "functionN(){return1;}",
+        ),
+        (
+            "enum N { A } declare namespace N { const q: number; }",
+            "letN=/*@__PURE__*/function(N){N[N[\"A\"]=0]=\"A\";returnN;}({});",
+        ),
+        ("declare var N: number; var N = 1;", "varN=1;"),
+        (
+            "export namespace N { export const w = 2; } export declare namespace N { const q: number; }",
+            "letN;(function(_N2){constw=_N2.w=2;})(N||(N=_N.N||(_N.N={})));",
+        ),
+    ] {
+        let code = jit(&format!(
+            "namespace N {{ {body} @Injectable() export class C {{ constructor(d: Dep) {{}} }} }}\nexport const r = N;"
+        ));
+        assert!(
+            code.contains(&format!("(function(_N){{{kept}{class}_N.C=C;}})(N||(N={{}}));")),
+            "{body}: {code}"
+        );
+    }
+
+    // TypeScript: `let N; (function (N) { N[N["B"] = 1] = "B"; })(N || (N = {}));
+    // ... N_1.C = C;`. oxc's enum lowering drops the `let N` here (a separate
+    // issue), so only the export is checked.
+    let code = jit(&format!(
+        "namespace N {{ declare enum N {{ A }} enum N {{ B = 1 }} @Injectable() export class C {{ constructor(d: Dep) {{}} }} }}\nexport const r = N;"
+    ));
+    assert!(code.contains(&format!("{class}_N.C=C;}})(N||(N={{}}));")), "{code}");
+}
+
 /// A type or an ambient declaration named `N` leaves no binding, so `N` is
 /// still the namespace: TypeScript emits `N.C = C` for an interface, a type
 /// alias and a namespace of types (for the ambient ones it renames to `N_1`,
