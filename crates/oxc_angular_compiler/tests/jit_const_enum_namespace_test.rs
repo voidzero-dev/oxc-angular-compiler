@@ -1,15 +1,20 @@
-//! Whole-file JIT output strips TypeScript itself, so TypeScript's lowerings
+//! Whole-file JIT output strips TypeScript itself, so two TypeScript lowerings
 //! have to come out right:
 //!
 //! - A `declare const enum` has no runtime object: TypeScript inlines its
 //!   member reads (`E.A` -> `1 /* E.A */`). A `const enum` with a body keeps
 //!   its object and its reads, as TypeScript emits it under `isolatedModules`.
+//! - A class exported from a namespace becomes `let X = class X` plus an
+//!   export onto the namespace object. When the body declares a value named
+//!   like the namespace, TypeScript renames the namespace's parameter
+//!   (`(function (N_1) { ... N_1.X = X; })`) and exports through it. oxc's
+//!   namespace lowering names that parameter `_N`.
 //!
 //! Expected output was checked against TypeScript's emit with ngtsc's JIT
 //! transform (`constructorParametersDownlevelTransform`, @angular/compiler-cli
 //! 22.3.0, the transform the Angular CLI uses for JIT), and the namespace
-//! objects were compared at runtime. The `/* E.A */` comments are
-//! TypeScript's own and differ here.
+//! objects were compared at runtime. The `/* E.A */` comments and the
+//! parameter names are TypeScript's own and differ here.
 
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::{TransformOptions, transform_angular_file};
@@ -35,6 +40,14 @@ fn transform(body: &str, sourcemap: bool) -> String {
 
 fn jit(body: &str) -> String {
     compact(&transform(body, false))
+}
+
+/// The class `C` with a `Dep` constructor, lowered.
+fn lowered(name: &str) -> String {
+    format!(
+        "let{name}=class{name}{{constructor(d){{}}staticctorParameters=()=>[{{type:Dep}}];}};\
+         {name}=__decorate([Injectable()],{name});"
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -110,4 +123,212 @@ export class C { x = CE.X; r = RE.R; g = Amb.G; constructor(d: Dep) {} }
         "{code}"
     );
     assert!(code.contains("x=CE.X;r=RE.R;g=Amb.G;"), "{code}");
+}
+
+// ---------------------------------------------------------------------------
+// Namespaces whose body declares the namespace's name
+// ---------------------------------------------------------------------------
+
+/// TypeScript: `(function (N_1) { let N = class N {...}; N = __decorate(...);
+/// N_1.N = N; })(N || (N = {}))`. oxc used to leave the class unlowered.
+#[test]
+fn class_named_like_its_namespace() {
+    let code = jit(r"
+namespace N { @Injectable() export class N { constructor(d: Dep) {} } }
+export const r = N;
+");
+    assert!(
+        code.contains(&format!("letN;(function(_N){{{}_N.N=N;}})(N||(N={{}}));", lowered("N"))),
+        "{code}"
+    );
+}
+
+/// TypeScript: `(function (N_1) { const N = 1; let C = ...; N_1.C = C; })`.
+#[test]
+fn value_named_like_its_namespace() {
+    let code = jit(r#"
+namespace N { const N = 1; @Component({selector: "c", template: ""}) export class C { constructor(d: Dep) {} } }
+export const r = N;
+"#);
+    assert!(
+        code.contains(
+            "(function(_N){constN=1;letC=classC{constructor(d){}staticctorParameters=()=>[{type:Dep}];};\
+             C=__decorate([Component({selector:\"c\",template:\"\"})],C);_N.C=C;})(N||(N={}));"
+        ),
+        "{code}"
+    );
+}
+
+/// TypeScript exports `Y` through the outer parameter (`NS_1.Y = Y`) and `X`
+/// through the inner one (`NS.X = X`). oxc used to export `Y` onto the inner
+/// namespace (`NS.Y = Y` with the inner `let NS`).
+#[test]
+fn nested_namespace_named_like_its_parent() {
+    let code = jit(r"
+export namespace NS {
+  export namespace NS { @Injectable() export class X { constructor(d: Dep) {} } }
+  @Injectable() export class Y { constructor(d: Dep) {} }
+}
+");
+    assert!(
+        code.contains(&format!(
+            "exportletNS;(function(_NS){{letNS;(function(_NS2){{{}NS.X=X;}})(NS||(NS=_NS.NS||(_NS.NS={{}})));\
+             {}_NS.Y=Y;}})(NS||(NS={{}}));",
+            lowered("X"),
+            lowered("Y")
+        )),
+        "{code}"
+    );
+}
+
+/// Three levels named `N`: TypeScript exports through `N`, `N_2` and `N_1`.
+#[test]
+fn three_namespaces_with_one_name() {
+    let code = jit(r"
+export namespace N {
+  export namespace N {
+    export namespace N { @Injectable() export class C { constructor(d: Dep) {} } }
+    @Injectable() export class D { constructor(d: Dep) {} }
+  }
+  @Injectable() export class E { constructor(d: Dep) {} }
+}
+");
+    assert!(
+        code.contains(&format!(
+            "(function(_N3){{{}N.C=C;}})(N||(N=_N2.N||(_N2.N={{}})));{}_N2.D=D;}})(N||(N=_N.N||(_N.N={{}})));\
+             {}_N.E=E;}})(N||(N={{}}));",
+            lowered("C"),
+            lowered("D"),
+            lowered("E")
+        )),
+        "{code}"
+    );
+}
+
+/// Every runtime value named `N` in the body makes TypeScript use `N_1`: an
+/// enum, a function, a `var` in a block (it is function-scoped), an import
+/// alias, an exported `const`. In a merged namespace, only the declaration
+/// whose body has one.
+#[test]
+fn other_values_named_like_the_namespace() {
+    let class = lowered("C");
+    for (body, kept) in [
+        (
+            "export enum N { A }",
+            "letN=/*@__PURE__*/function(N){N[N[\"A\"]=0]=\"A\";returnN;}(_N.N||{});_N.N=N;",
+        ),
+        ("function N() {}", "functionN(){}"),
+        ("if (Math.random()) { var N = 1; }", "if(Math.random()){varN=1;}"),
+        ("import N = Other;", "varN=Other;"),
+        ("export const N = 1;", "constN=_N.N=1;"),
+        ("const enum N { A }", "letN=/*@__PURE__*/function(N){N[N[\"A\"]=0]=\"A\";returnN;}({});"),
+    ] {
+        let code = jit(&format!(
+            "namespace Other {{ export const z = 1; }}\n\
+             namespace N {{ {body} @Injectable() export class C {{ constructor(d: Dep) {{}} }} }}\n\
+             export const r = N;"
+        ));
+        assert!(
+            code.contains(&format!("(function(_N){{{kept}{class}_N.C=C;}})(N||(N={{}}));")),
+            "{body}: {code}"
+        );
+    }
+
+    let code = jit(r"
+namespace N { @Injectable() export class C { constructor(d: Dep) {} } }
+namespace N { const N = 1; @Injectable() export class D { constructor(d: Dep) {} } }
+export const r = N;
+");
+    assert!(
+        code.contains(&format!(
+            "(function(_N){{{}N.C=C;}})(N||(N={{}}));(function(_N2){{constN=1;{}_N2.D=D;}})(N||(N={{}}));",
+            lowered("C"),
+            lowered("D")
+        )),
+        "{code}"
+    );
+}
+
+/// A type or an ambient declaration named `N` leaves no binding, so `N` is
+/// still the namespace: TypeScript emits `N.C = C` for an interface, a type
+/// alias and a namespace of types (for the ambient ones it renames to `N_1`,
+/// the same object). Each of these used to leave the class unlowered.
+#[test]
+fn types_and_ambient_declarations_named_like_the_namespace() {
+    let class = lowered("C");
+    for body in [
+        "export interface N {}",
+        "type N = string;",
+        "export namespace N { export interface I {} }",
+        "export declare namespace N { const q: number; }",
+        "declare const N: number;",
+        "export declare class N {}",
+    ] {
+        let code = jit(&format!(
+            "namespace N {{ {body} @Injectable() export class C {{ constructor(d: Dep) {{}} }} }}\nexport const r = N;"
+        ));
+        assert!(
+            code.contains(&format!("(function(_N){{{class}N.C=C;}})(N||(N={{}}));")),
+            "{body}: {code}"
+        );
+    }
+
+    // TypeScript: `x = 1 /* N.A */`.
+    let code = jit(r"
+namespace N { declare const enum N { A = 1 } @Injectable() export class C { x = N.A; constructor(d: Dep) {} } }
+export const r = N;
+");
+    assert!(code.contains("letC=classC{x=1;constructor(d){}"), "{code}");
+    assert!(code.contains("N.C=C;})(N||(N={}));"), "{code}");
+}
+
+/// No same-name value in the body: the export goes through the namespace's
+/// name as before, for a name used only deeper down, a class, enum or
+/// function merged with the namespace, merged namespaces and `A.B`.
+#[test]
+fn namespaces_without_a_shadow_keep_their_name() {
+    let class = lowered("C");
+    for (before, body) in [
+        ("", "export namespace M { export const N = 1; }"),
+        ("", "{ const N = 2; }"),
+        ("enum N { A }", ""),
+        ("function N() {}", ""),
+        ("class N { static z = 1; }", ""),
+        ("namespace N { export const a = 1; }", ""),
+    ] {
+        let code = jit(&format!(
+            "{before}\nnamespace N {{ {body} @Injectable() export class C {{ constructor(d: Dep) {{}} }} }}\nexport const r = N;"
+        ));
+        assert!(
+            code.contains(&format!("{class}N.C=C;}})(N||(N={{}}));")),
+            "{before}{body}: {code}"
+        );
+    }
+
+    let code = jit(r"
+namespace A.B { export const q = 1; }
+namespace A.B { @Injectable() export class W { constructor(d: Dep) {} } }
+namespace N.N { @Injectable() export class C { constructor(d: Dep) {} } }
+");
+    assert!(
+        code.contains(&format!(
+            "(function(_B2){{{}B.W=W;}})(B||(B=_A2.B||(_A2.B={{}})));",
+            lowered("W")
+        )),
+        "{code}"
+    );
+    assert!(
+        code.contains(&format!("(function(_N2){{{class}N.C=C;}})(N||(N=_N.N||(_N.N={{}})));")),
+        "{code}"
+    );
+}
+
+/// The source map path prints the same code.
+#[test]
+fn shadowed_namespace_with_a_source_map() {
+    let body = r"
+namespace N { @Injectable() export class N { constructor(d: Dep) {} } }
+export const r = N;
+";
+    assert_eq!(transform(body, true), transform(body, false));
 }

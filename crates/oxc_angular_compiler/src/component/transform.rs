@@ -3098,11 +3098,16 @@ fn remove_parameter_property_fields(
 ///
 /// With `sourcemap`, also returns the printer's map (JSON) from the output back
 /// to `code`. Returns no map when `code` is returned as is.
+///
+/// `namespace_param_placeholder` names the namespace exports that go through
+/// the parameter of the namespace's function (see [`namespace_name_is_shadowed`]):
+/// each one is renamed to that parameter once the namespace is lowered.
 fn strip_typescript(
     allocator: &Allocator,
     path: &str,
     code: &str,
     sourcemap: bool,
+    namespace_param_placeholder: Option<&str>,
 ) -> (String, Option<String>) {
     let source_type = SourceType::from_path(path).unwrap_or_default();
     let parser_ret = Parser::new(allocator, code, source_type).parse();
@@ -3179,6 +3184,11 @@ fn strip_typescript(
     // oxc 0.129.0 adds field declarations for parameter properties, but we don't want them in JIT mode.
     remove_parameter_property_fields(&mut program, &param_property_names);
 
+    if let Some(placeholder) = namespace_param_placeholder {
+        let mut renamer = NamespaceParamRenamer { placeholder, params: std::vec::Vec::new() };
+        oxc_ast_visit::VisitMut::visit_program(&mut renamer, &mut program);
+    }
+
     let codegen_options = oxc_codegen::CodegenOptions {
         source_map_path: sourcemap.then(|| std::path::PathBuf::from(path)),
         ..Default::default()
@@ -3189,6 +3199,65 @@ fn strip_typescript(
         .build(&program);
 
     (codegen_ret.code, codegen_ret.map.map(|map| map.to_json_string()))
+}
+
+/// Renames each read of `placeholder` to the first parameter of the function
+/// around it. A placeholder only stands at a namespace body's top level, so
+/// that function is the namespace's, and its parameter is the namespace object.
+struct NamespaceParamRenamer<'p, 'a> {
+    placeholder: &'p str,
+    params: std::vec::Vec<Option<Ident<'a>>>,
+}
+
+impl<'a> oxc_ast_visit::VisitMut<'a> for NamespaceParamRenamer<'_, 'a> {
+    fn visit_function(
+        &mut self,
+        it: &mut oxc_ast::ast::Function<'a>,
+        flags: oxc_semantic::ScopeFlags,
+    ) {
+        let param = it.params.items.first().and_then(|p| p.pattern.get_binding_identifier());
+        self.params.push(param.map(|id| id.name));
+        oxc_ast_visit::walk_mut::walk_function(self, it, flags);
+        self.params.pop();
+    }
+
+    fn visit_identifier_reference(&mut self, it: &mut oxc_ast::ast::IdentifierReference<'a>) {
+        if it.name == self.placeholder
+            && let Some(Some(param)) = self.params.last()
+        {
+            it.name = *param;
+        }
+    }
+}
+
+/// Whether the namespace's name, read at the top level of its body, names
+/// something other than the namespace once TypeScript is stripped: a value of
+/// that name declared in the body (`namespace N { const N = 1; }`), or in an
+/// outer namespace's body for a nested one. A type, or an ambient
+/// declaration, leaves no binding behind.
+fn namespace_name_is_shadowed(
+    scoping: &oxc_semantic::Scoping,
+    namespace: JitNamespace<'_>,
+) -> bool {
+    use oxc_semantic::SymbolFlags;
+    let Some(symbol) = namespace
+        .scope_id
+        .and_then(|scope_id| scoping.find_binding(scope_id, Ident::from(namespace.name)))
+    else {
+        return false;
+    };
+    let flags = scoping.symbol_flags(symbol);
+    Some(symbol) != namespace.symbol_id
+        && !flags.contains(SymbolFlags::Ambient)
+        && flags.intersects(SymbolFlags::Value | SymbolFlags::Import)
+}
+
+/// A name no identifier of `source` uses, for a placeholder in the JIT output.
+fn jit_placeholder_name(source: &str) -> String {
+    (0u32..)
+        .map(|n| if n == 0 { "__ngNamespace".to_string() } else { format!("__ngNamespace_{n}") })
+        .find(|name| !source.contains(name.as_str()))
+        .expect("a free name")
 }
 
 /// Chain `outer` (final code -> `intermediate`) onto `inner`
@@ -3901,8 +3970,16 @@ struct JitClassSite<'a> {
     is_exported: bool,
     is_default_export: bool,
     /// The innermost namespace the class is exported from, where `export`
-    /// can't become `export { X }`, with the namespace body's scope.
-    namespace: Option<(&'a str, Option<oxc_semantic::ScopeId>)>,
+    /// can't become `export { X }`.
+    namespace: Option<JitNamespace<'a>>,
+}
+
+/// A namespace's name, its body's scope and its own symbol.
+#[derive(Clone, Copy)]
+struct JitNamespace<'a> {
+    name: &'a str,
+    scope_id: Option<oxc_semantic::ScopeId>,
+    symbol_id: Option<oxc_semantic::SymbolId>,
 }
 
 /// Every class declaration of a file, nested ones included, in source order.
@@ -3918,7 +3995,7 @@ struct JitClassCollector<'a> {
     classes: std::vec::Vec<JitClassSite<'a>>,
     /// Set by the `export` statement around the next class.
     export: Option<(u32, bool)>,
-    namespaces: std::vec::Vec<(&'a str, Option<oxc_semantic::ScopeId>)>,
+    namespaces: std::vec::Vec<JitNamespace<'a>>,
 }
 
 impl<'a> oxc_ast_visit::Visit<'a> for JitClassCollector<'a> {
@@ -3943,7 +4020,11 @@ impl<'a> oxc_ast_visit::Visit<'a> for JitClassCollector<'a> {
         if it.declare {
             return;
         }
-        self.namespaces.push((it.id.name.as_str(), it.scope_id.get()));
+        self.namespaces.push(JitNamespace {
+            name: it.id.name.as_str(),
+            scope_id: it.scope_id.get(),
+            symbol_id: it.id.symbol_id.get(),
+        });
         oxc_ast_visit::walk::walk_ts_namespace_declaration(self, it);
         self.namespaces.pop();
     }
@@ -4058,28 +4139,27 @@ fn transform_angular_file_jit(
     // the classes inside them.
     let mut synthesized_class_spans: std::vec::Vec<Span> = std::vec::Vec::new();
     let mut key_temps = JitKeyTemps::default();
+    // The name a namespace's export goes through when the namespace's own
+    // name is shadowed in its body (see `namespace` below).
+    let mut namespace_param_placeholder: Option<String> = None;
 
     for site in collector.classes {
         let class = site.class;
         let angular = find_angular_decorator(class, &import_map, &string_consts, scope);
         // A class exported from a namespace becomes `let X = class X` with an
-        // `NS.X = X`, which needs `NS` to name the namespace in its body.
-        // TypeScript renames the namespace's parameter when the body declares
-        // the name too (`namespace X { export class X {} }`); such a class
-        // isn't lowered yet. An Angular class always restructures, so it's
-        // skipped before its resources are collected.
-        let namespace = site.namespace.and_then(|(namespace, scope_id)| {
-            let scoping = semantic.scoping();
-            scope_id
-                .and_then(|scope_id| scoping.find_binding(scope_id, Ident::from(namespace)))
-                .is_some_and(|symbol| {
-                    scoping.symbol_flags(symbol).contains(oxc_semantic::SymbolFlags::ValueModule)
-                })
-                .then_some(namespace)
-        });
-        if namespace.is_none() && site.namespace.is_some() && angular.is_some() {
-            continue;
-        }
+        // `NS.X = X`. When the body declares a value named `NS` too
+        // (`namespace N { export class N {} }`), TypeScript exports through
+        // its renamed parameter instead (`N_1.N = N`). The placeholder becomes
+        // that parameter once `strip_typescript` lowers the namespace.
+        let namespace = match site.namespace {
+            Some(namespace) if namespace_name_is_shadowed(semantic.scoping(), namespace) => Some(
+                namespace_param_placeholder
+                    .get_or_insert_with(|| jit_placeholder_name(source))
+                    .clone(),
+            ),
+            Some(namespace) => Some(namespace.name.to_string()),
+            None => None,
+        };
 
         // A nameless class (only possible as `export default`) still gets
         // downleveled upstream; synthesize a name like TypeScript's `default_N`.
@@ -4132,11 +4212,7 @@ fn transform_angular_file_jit(
         if angular.is_none() && info.ctor_params.is_none() && info.member_decorators.is_empty() {
             continue;
         }
-        // Not lowered yet: see `namespace` above.
-        if namespace.is_none() && site.namespace.is_some() && info.restructure {
-            continue;
-        }
-        info.namespace = namespace.map(str::to_string);
+        info.namespace = namespace;
         if info.synthesized_signal_apis {
             synthesized_class_spans.push(class.span);
         }
@@ -4255,7 +4331,13 @@ fn transform_angular_file_jit(
 
     // 5. Strip TypeScript syntax from JIT output. The printer moves code
     // around, so chain its map onto the edit map.
-    let (code, codegen_map) = strip_typescript(allocator, path, &result.code, options.sourcemap);
+    let (code, codegen_map) = strip_typescript(
+        allocator,
+        path,
+        &result.code,
+        options.sourcemap,
+        namespace_param_placeholder.as_deref(),
+    );
     if let (Some(edit_map), Some(codegen_map)) = (&result.map, &codegen_map) {
         result.map = Some(compose_sourcemaps(codegen_map, edit_map));
     }
