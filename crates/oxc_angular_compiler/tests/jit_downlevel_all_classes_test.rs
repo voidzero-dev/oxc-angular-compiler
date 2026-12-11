@@ -350,3 +350,187 @@ export default class { @Input() a: string; @Foo() b: string; }
         "{code}"
     );
 }
+
+/// ngtsc resolves a decorator or initializer API through the type checker: a
+/// parameter or local declaration shadowing the import isn't Angular's, so it
+/// stays a decorator of its own (`__decorate`, `__param`).
+#[test]
+fn shadowed_angular_names_in_a_nested_scope_are_not_angular() {
+    let code = jit(r"
+export function f(Input: any) {
+  @Injectable() class C { @Input() x: string; constructor(d: Dep) {} }
+  return C;
+}
+export function g(input: any) {
+  @Directive({selector: '[d]'}) class D { s = input(0); }
+  return D;
+}
+export function h(Inject: any) {
+  function Component(x: any): any { return () => {}; }
+  @Component({selector: 'x', template: ''}) class E { @Input() y: string; constructor(@Inject(T) t: Dep) {} }
+  return E;
+}
+");
+    assert!(
+        code.contains(
+            "exportfunctionf(Input){letC=classC{x;constructor(d){}staticctorParameters=()=>[{type:Dep}];};\
+             __decorate([Input()],C.prototype,\"x\",void0);C=__decorate([Injectable()],C);returnC;}"
+        ),
+        "{code}"
+    );
+    assert!(
+        code.contains(
+            "exportfunctiong(input){letD=classD{s=input(0);};\
+             D=__decorate([Directive({selector:\"[d]\"})],D);returnD;}"
+        ),
+        "{code}"
+    );
+    assert!(
+        code.contains(
+            "letE=classE{y;constructor(t){}staticpropDecorators={y:[{type:Input}]};};\
+             E=__decorate([Component({selector:\"x\",template:\"\"}),__param(0,Inject(T))],E);returnE;}"
+        ),
+        "{code}"
+    );
+}
+
+/// Only shadowed names on the class: nothing for ngtsc's downlevel transform.
+#[test]
+fn class_with_only_shadowed_angular_decorators_gets_no_statics() {
+    let code = jit(r"
+export function f(Input: any) {
+  function Inject(x: any): any { return () => {}; }
+  class C { @Input() x: string; constructor(@Inject(T) t: Dep) {} }
+  return C;
+}
+export function g() {
+  const Component = Foo;
+  @Component({selector: 'x', template: ''}) class X { constructor(d: Dep) {} }
+  return X;
+}
+");
+    assert!(!code.contains("ctorParameters"), "{code}");
+    assert!(!code.contains("propDecorators"), "{code}");
+}
+
+/// `transformClassDeclaration` keeps a class declaration's `extends` clause
+/// unvisited; a class expression's is walked.
+#[test]
+fn class_in_an_extends_clause_is_visited_only_for_a_class_expression() {
+    let code = jit(r"
+export class A extends (() => { @Injectable() class B { constructor(d: Dep) {} } return B; })() {}
+export const E = class extends (() => { @Injectable() class InExpr { constructor(d: Dep) {} } return InExpr; })() {};
+");
+    assert!(
+        code.contains(
+            "exportconstE=classextends(()=>{letInExpr=classInExpr{constructor(d){}\
+             staticctorParameters=()=>[{type:Dep}];};\
+             InExpr=__decorate([Injectable()],InExpr);returnInExpr;})(){};"
+        ),
+        "{code}"
+    );
+    assert_eq!(code.matches("ctorParameters").count(), 1, "{code}");
+}
+
+/// ngtsc's initializer API transform doesn't visit the classes inside a class
+/// it rewrote, but does inside one it left alone.
+#[test]
+fn initializer_apis_of_a_class_inside_a_rewritten_class_are_left_alone() {
+    let code = jit(r"
+@Directive({selector: '[o]'}) export class Outer {
+  s = input(0);
+  make() { @Directive({selector: '[n]'}) class Nested { t = input(1); } return Nested; }
+}
+@Directive({selector: '[p]'}) export class Plain {
+  make() { @Directive({selector: '[q]'}) class Inner { u = input(2); } return Inner; }
+}
+");
+    assert!(
+        code.contains(
+            "make(){letNested=classNested{t=input(1);};\
+             Nested=__decorate([Directive({selector:\"[n]\"})],Nested);returnNested;}\
+             staticpropDecorators={s:[{type:i0.Input,"
+        ),
+        "{code}"
+    );
+    assert!(
+        code.contains(
+            "make(){letInner=classInner{u=input(2);\
+             staticpropDecorators={u:[{type:i0.Input,args:[{isSignal:true,alias:\"u\",required:false,transform:undefined}]}]};};\
+             Inner=__decorate([Directive({selector:\"[q]\"})],Inner);returnInner;}"
+        ),
+        "{code}"
+    );
+}
+
+/// A class exported from a namespace becomes `let X = class X` with an
+/// `NS.X = X`, the innermost namespace's, as in TypeScript's namespace emit.
+#[test]
+fn exported_classes_in_a_namespace_are_lowered() {
+    let code = jit(r"
+namespace NS {
+  @Injectable() export class S { constructor(d: Dep) {} }
+  @Foo() export class F { constructor(@Inject(T) t: Dep) {} }
+  export class P { @Input() p: string; }
+}
+namespace A.B {
+  @Injectable() export class AB { constructor(d: Dep) {} }
+}
+namespace C {
+  export namespace D { @Injectable() export class CD { constructor(d: Dep) {} } }
+}
+");
+    assert!(
+        code.contains(
+            "letS=classS{constructor(d){}staticctorParameters=()=>[{type:Dep}];};\
+             S=__decorate([Injectable()],S);NS.S=S;\
+             letF=classF{constructor(t){}staticctorParameters=()=>[{type:Dep,decorators:[{type:Inject,args:[T]}]}];};\
+             F=__decorate([Foo()],F);NS.F=F;\
+             classP{p;staticpropDecorators={p:[{type:Input}]};}"
+        ),
+        "{code}"
+    );
+    assert!(
+        code.contains(
+            "letAB=classAB{constructor(d){}staticctorParameters=()=>[{type:Dep}];};\
+             AB=__decorate([Injectable()],AB);B.AB=AB;"
+        ),
+        "{code}"
+    );
+    assert!(
+        code.contains(
+            "letCD=classCD{constructor(d){}staticctorParameters=()=>[{type:Dep}];};\
+             CD=__decorate([Injectable()],CD);D.CD=CD;"
+        ),
+        "{code}"
+    );
+}
+
+/// A class lowered inside a member or constructor parameter decorator moves
+/// with the decorator's text, into `propDecorators`, `ctorParameters` or the
+/// member's `__decorate`.
+#[test]
+fn classes_in_member_and_parameter_decorators_are_lowered() {
+    let code = jit(r"
+export class A {
+  @Foo((() => { @Injectable() class InForeign { constructor(d: Dep) {} } return 1; })()) b: string;
+  @Input((() => { class Mid { @Input((() => { @Injectable() class Deep { constructor(d: Dep) {} } return 'x'; })()) m: string; } return 'y'; })()) a: string;
+  constructor(@Inject((() => { @Injectable() class InParam { constructor(d: Dep) {} } return T; })()) t: Dep) {}
+}
+");
+    assert!(
+        code.contains(
+            "exportclassA{b;a;constructor(t){}\
+             staticctorParameters=()=>[{type:Dep,decorators:[{type:Inject,args:[(()=>{\
+             letInParam=classInParam{constructor(d){}staticctorParameters=()=>[{type:Dep}];};\
+             InParam=__decorate([Injectable()],InParam);returnT;})()]}]}];\
+             staticpropDecorators={a:[{type:Input,args:[(()=>{classMid{m;\
+             staticpropDecorators={m:[{type:Input,args:[(()=>{\
+             letDeep=classDeep{constructor(d){}staticctorParameters=()=>[{type:Dep}];};\
+             Deep=__decorate([Injectable()],Deep);return\"x\";})()]}]};}return\"y\";})()]}]};}\
+             __decorate([Foo((()=>{letInForeign=classInForeign{constructor(d){}staticctorParameters=()=>[{type:Dep}];};\
+             InForeign=__decorate([Injectable()],InForeign);return1;})())],A.prototype,\"b\",void0);"
+        ),
+        "{code}"
+    );
+}
