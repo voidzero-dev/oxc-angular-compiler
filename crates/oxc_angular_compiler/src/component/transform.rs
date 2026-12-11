@@ -1576,7 +1576,7 @@ fn extract_jit_ctor_params(
     for (index, param) in crate::util::ctor_params(&ctor.value.params).enumerate() {
         let type_name = param.type_annotation.and_then(|ann| {
             if param.is_rest {
-                Some(extract_rest_type_name(&ann.type_annotation, class, consts))
+                Some(extract_rest_type_name(&ann.type_annotation, class, consts, scope.scoping))
             } else {
                 extract_type_name_from_annotation(&ann.type_annotation)
             }
@@ -2436,10 +2436,16 @@ fn extract_type_name_from_annotation(type_annotation: &oxc_ast::ast::TSType<'_>)
 /// file: an exported type (`type Args = [..]`) is `undefined`, but a class
 /// (`class MyArr extends Array<..>`) keeps its name, and throws. One file can't
 /// tell them apart, so it is always `undefined` here.
+///
+/// With the file's `scoping` (whole-file JIT, which reaches nested classes),
+/// the name is resolved like ngtsc's type checker does: a local class that
+/// shadows the import keeps its name, and a local type alias, interface or
+/// type parameter declared inside a function or block is `undefined`.
 fn extract_rest_type_name<'a>(
     type_annotation: &oxc_ast::ast::TSType<'a>,
     class: &oxc_ast::ast::Class<'a>,
     consts: &crate::directive::StringConsts<'_>,
+    scoping: Option<&oxc_semantic::Scoping>,
 ) -> String {
     use oxc_ast::ast::TSType;
     match type_annotation {
@@ -2448,7 +2454,7 @@ fn extract_rest_type_name<'a>(
             let mut non_null =
                 union.types.iter().filter(|t| !matches!(t, TSType::TSNullKeyword(_)));
             match (non_null.next(), non_null.next()) {
-                (Some(only), None) => extract_rest_type_name(only, class, consts),
+                (Some(only), None) => extract_rest_type_name(only, class, consts, scoping),
                 _ => "undefined".to_string(),
             }
         }
@@ -2460,9 +2466,12 @@ fn extract_rest_type_name<'a>(
                         || consts
                             .local_decls()
                             .is_some_and(|decls| decls.is_type_only_token(&path, class))
-                        || consts
-                            .program()
-                            .is_some_and(|program| is_type_only_import(program, &path[0]))
+                        || match scoping {
+                            Some(scoping) => resolves_to_no_value(scoping, &type_ref.type_name),
+                            None => consts
+                                .program()
+                                .is_some_and(|program| is_type_only_import(program, &path[0])),
+                        }
                 });
             if has_no_value {
                 "undefined".to_string()
@@ -2473,6 +2482,37 @@ fn extract_rest_type_name<'a>(
         }
         _ => "undefined".to_string(),
     }
+}
+
+/// Whether the leading name of `name` (`ns` in `ns.Args`) resolves to a
+/// binding with no runtime value: a type-only import, or a type alias,
+/// interface or type parameter declared inside a function or block. A
+/// top-level declaration is left to [`crate::class_metadata::LocalDecls`],
+/// which knows what it merges with.
+fn resolves_to_no_value(
+    scoping: &oxc_semantic::Scoping,
+    name: &oxc_ast::ast::TSTypeName<'_>,
+) -> bool {
+    let mut name = name;
+    let id = loop {
+        match name {
+            oxc_ast::ast::TSTypeName::IdentifierReference(id) => break id,
+            oxc_ast::ast::TSTypeName::QualifiedName(qualified) => name = &qualified.left,
+            oxc_ast::ast::TSTypeName::ThisExpression(_) => return false,
+        }
+    };
+    let Some(symbol) =
+        id.reference_id.get().and_then(|reference| scoping.get_reference(reference).symbol_id())
+    else {
+        return false;
+    };
+    let flags = scoping.symbol_flags(symbol);
+    if flags.is_import() {
+        return flags.is_type_import();
+    }
+    scoping.symbol_scope_id(symbol) != scoping.root_scope_id()
+        && !flags.is_value()
+        && (flags.is_type_alias() || flags.is_interface() || flags.is_type_parameter())
 }
 
 /// Whether `name` is bound by a type-only import: `import type { X }`,

@@ -517,3 +517,55 @@ export const TOKEN = new InjectionToken<any>('t');
         "{partial}"
     );
 }
+
+#[test]
+fn jit_rest_param_type_resolves_through_local_scopes() {
+    // A nested class's rest type names whatever binds it there, like ngtsc's
+    // type checker: a local class that shadows the type-only import keeps its
+    // name; a local type alias, interface or the function's type parameter
+    // has no value (`undefined`), and so does the import itself.
+    let code = transform_jit(
+        r"
+import {Injectable, Inject, InjectionToken} from '@angular/core';
+import type {Args} from './args';
+export const TOKEN = new InjectionToken<any>('t');
+export function make() {
+  class Args extends Array<string> {}
+  @Injectable() class Inner { constructor(@Inject(TOKEN) ...args: Args) {} }
+  return [Inner, Args];
+}
+export function make2() {
+  type Args = string[];
+  @Injectable() class Inner2 { constructor(@Inject(TOKEN) ...args: Args) {} }
+  return [Inner2];
+}
+export function make3() {
+  interface Args extends Array<string> {}
+  @Injectable() class Inner3 { constructor(@Inject(TOKEN) ...args: Args) {} }
+  return [Inner3];
+}
+export function make4() {
+  @Injectable() class Inner4 { constructor(@Inject(TOKEN) ...args: Args) {} }
+  return [Inner4];
+}
+export function make5<Args extends any[]>() {
+  @Injectable() class Inner5 { constructor(@Inject(TOKEN) ...args: Args) {} }
+  return [Inner5];
+}
+",
+    );
+    for (class, ty) in [
+        ("Inner", "Args"),
+        ("Inner2", "undefined"),
+        ("Inner3", "undefined"),
+        ("Inner4", "undefined"),
+        ("Inner5", "undefined"),
+    ] {
+        assert!(
+            code.contains(&format!(
+                "class{class}{{constructor(...args){{}}staticctorParameters=()=>[{{type:{ty},decorators:[{{type:Inject,args:[TOKEN]}}]}}];"
+            )),
+            "{class}: {code}"
+        );
+    }
+}
