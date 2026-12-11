@@ -17,15 +17,16 @@
 //!
 //! Version differences (see `AngularVersion` predicates):
 //!   - `< v21.2`: no control instructions at all.
-//!   - `v21.2`–`v22.1.x`: `ɵɵcontrolCreate()` is anchored after the *last*
+//!   - `v21.2`–`v22.1.7`: `ɵɵcontrolCreate()` is anchored after the *last*
 //!     create op for the target (`ElementEnd`/`ContainerEnd`/`Template` count),
 //!     so it lands just after the element ends.
-//!   - `v22.2+`: `ɵɵcontrolCreate()` is anchored after the *first* create op
+//!   - `v22.1.8+` / `v22.2+`: `ɵɵcontrolCreate()` is anchored after the *first* create op
 //!     for the target (only `Element`/`ElementStart`/`Container`/`ContainerStart`
 //!     count), so it lands right after the element start. `ng-template` stops
 //!     being a valid anchor, which drops control instructions there entirely.
 //!
-//! Ported from Angular's `template/pipeline/src/phases/specialize_control_properties.ts`.
+//! Ported from `specializeControlProperties` in Angular's
+//! `template/pipeline/src/phases/control_directives.ts`.
 
 use std::ptr::NonNull;
 
@@ -127,8 +128,9 @@ fn process_view<'a>(
 
     for entry in eligible {
         let Some(anchor) = find_control_anchor(create, entry.target, first_anchor) else {
-            // v22+: no valid anchor (e.g. `ng-template` targets) drops both
-            // instructions. v21.2 upstream throws; we skip instead.
+            // No valid anchor drops both instructions. On v22.1.8+ that
+            // covers `ng-template` targets; on v21.2 upstream throws, and we
+            // skip instead.
             if entry.from_static_attribute {
                 // SAFETY: `entry.update_ptr` is a live node of `update`.
                 unsafe { update.remove(entry.update_ptr) };
@@ -226,8 +228,8 @@ fn eligible_entry<'a>(
 
 /// Finds the create-op anchor for `ɵɵcontrolCreate()`.
 ///
-/// Pre-v22.2 upstream keeps the *last* relevant create op for the target
-/// (element/container ends and templates included). v22.2+ keeps the *first*
+/// Through v22.1.7 upstream keeps the *last* relevant create op for the target
+/// (element/container ends and templates included). v22.1.8+ keeps the *first*
 /// and only accepts element/container starts (or their collapsed forms).
 fn find_control_anchor<'a>(
     create: &CreateOpList<'a>,

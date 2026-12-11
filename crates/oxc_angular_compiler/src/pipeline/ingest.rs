@@ -1552,9 +1552,10 @@ fn ingest_static_attributes_with_i18n<'a>(
         // See `static_control_op`: we extract the attribute here, so the
         // control phase needs a `Control` op at its update position. Angular
         // matches the local name, so a namespaced `xlink:ngModel` counts too.
-        // Structural attributes stay in the update list as `Template` bindings,
-        // which `specialize_bindings` turns into `Attribute` ops; adding a
-        // `Control` op for them would duplicate the pair.
+        // Both callers pass `false` today: structural attributes (`*ngModel`)
+        // go through `ingest_template_bindings` and stay in the update list
+        // as `Template` bindings, which the control phase pairs itself. The
+        // guard keeps a future structural caller from duplicating the pair.
         let control = if is_structural_template_attribute {
             None
         } else {

@@ -196,17 +196,19 @@ impl AngularVersion {
     }
 
     /// Check if this version anchors `ɵɵcontrolCreate()` at the element's first
-    /// create instruction (v22.2.0+).
+    /// create instruction (v22.1.8+ and v22.2.0+).
     ///
-    /// Through v22.1.x, `findCreateInstruction` kept the *last* matching create
+    /// Through v22.1.7, `findCreateInstruction` kept the *last* matching create
     /// op, so `ɵɵcontrolCreate()` landed after `ElementEnd`/`ContainerEnd` (and
     /// `Template` was a valid anchor). v22.2.0 switched to the *first* matching
     /// op and narrowed the anchor kinds to `Element`, `ElementStart`,
     /// `Container`, and `ContainerStart`, so the instruction sits right after
     /// the element start (before listeners) and `ng-template` no longer gets
-    /// control instructions.
+    /// control instructions. The change was backported to v22.1.8 (verified
+    /// against the published `@angular/compiler@22.1.7` and `@22.1.8`).
     pub fn uses_first_control_anchor(&self) -> bool {
-        self.major > 22 || (self.major == 22 && self.minor >= 2)
+        self.major > 22
+            || (self.major == 22 && (self.minor >= 2 || (self.minor == 1 && self.patch >= 8)))
     }
 
     /// Check if this version uses modern optional-chaining semantics (v22.0.0+).

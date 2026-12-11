@@ -32,7 +32,7 @@ export class StaticFormControlNameComponent {
   label = 'l';
 }
     `.trim(),
-    expectedFeatures: ['ɵɵcontrolCreate', 'ɵɵcontrol'],
+    expectedFeatures: ['ɵɵcontrolCreate(', 'ɵɵcontrol('],
   },
   {
     name: 'static-ng-model',
@@ -62,6 +62,6 @@ export class StaticNgModelComponent {
   t = 't';
 }
     `.trim(),
-    expectedFeatures: ['ɵɵcontrolCreate', 'ɵɵcontrol'],
+    expectedFeatures: ['ɵɵcontrolCreate(', 'ɵɵcontrol('],
   },
 ]
