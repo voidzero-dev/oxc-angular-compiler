@@ -412,12 +412,24 @@ fn component_rest_param_typed_with_a_class_type_parameter_has_no_token() {
 import {Component} from '@angular/core';
 @Component({selector: 'c', template: ''}) export class GenCmp<P extends any[]> { constructor(...args: P) {} }
 ";
-    let code = transform(source);
+    let compile = |mode| {
+        let allocator = Allocator::default();
+        let options = TransformOptions { compilation_mode: mode, ..Default::default() };
+        let result = transform_angular_file(&allocator, "test.ts", source, Some(&options), None);
+        let messages: Vec<String> =
+            result.diagnostics.iter().map(|d| d.message.to_string()).collect();
+        assert_eq!(
+            messages,
+            ["No suitable injection token for parameter 'args' of class 'GenCmp'."]
+        );
+        result.code.chars().filter(|c| !c.is_whitespace()).collect::<String>()
+    };
+    let code = compile(CompilationMode::Full);
     assert!(
         code.contains("functionGenCmp_Factory(__ngFactoryType__){i0.ɵɵinvalidFactory();}"),
         "{code}"
     );
-    let partial = transform_partial(source);
+    let partial = compile(CompilationMode::Partial);
     assert!(partial.contains("type:GenCmp,deps:\"invalid\""), "{partial}");
 }
 

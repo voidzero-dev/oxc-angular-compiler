@@ -9,7 +9,7 @@ use oxc_allocator::{Allocator, Box, Vec};
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, BindingPattern, CallExpression, Class, ClassElement,
     Declaration, Decorator, Expression, MethodDefinitionKind, ObjectExpression, ObjectPropertyKind,
-    Program, PropertyKey, Statement, TemplateLiteral, VariableDeclarationKind,
+    Program, PropertyKey, Statement, TSType, TemplateLiteral, VariableDeclarationKind,
 };
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::{GetSpan, Span};
@@ -1749,6 +1749,134 @@ pub fn param_decorator_errors<'a>(
         })
         .into_iter()
         .collect()
+}
+
+/// ngtsc's NG2003 (`createUnsuitableInjectionTokenError` in `di.ts`): the
+/// first constructor parameter with no DI token, for a class whose deps
+/// must be valid. That is a `@Component`, a `@Directive` with a `selector`,
+/// a `@Pipe` or an `@NgModule`. A directive without a selector and an
+/// `@Injectable` keep `ɵɵinvalidFactory()` (ngtsc checks an injectable only
+/// with `strictInjectionParameters`, which oxc has no option for).
+///
+/// A parameter has a token when it has `@Inject(x)` or `@Attribute(x)`, or
+/// when its type has a value (`typeToValue`). Only what this file shows is
+/// checked: an import is assumed to have a value unless it is type-only.
+/// Run it only when [`param_decorator_errors`] found nothing: ngtsc throws
+/// those while it reads the parameters, before this check.
+pub fn param_token_error<'a>(
+    class: &'a Class<'a>,
+    import_map: &crate::component::ImportMap<'a>,
+    consts: &StringConsts<'a>,
+) -> Option<OxcDiagnostic> {
+    // ngtsc does not compile a class without a name.
+    let class_name = class.id.as_ref()?.name;
+    if !requires_valid_ctor_deps(class, consts) {
+        return None;
+    }
+    let ctor = crate::util::find_constructor(class)?;
+    let type_params = crate::class_metadata::type_param_names_of(class);
+    crate::util::ctor_params(&ctor.value.params).enumerate().find_map(|(index, param)| {
+        let (help, hint) = missing_token(class, param, &type_params, import_map, consts)?;
+        let (name, name_span) = match param.pattern {
+            BindingPattern::BindingIdentifier(id) => (id.name.to_string(), id.span),
+            pattern => (index.to_string(), pattern.span()),
+        };
+        let diagnostic = OxcDiagnostic::error(format!(
+            "No suitable injection token for parameter '{name}' of class '{class_name}'."
+        ))
+        .with_help(help)
+        .with_label(name_span);
+        Some(match hint {
+            Some((span, message)) => diagnostic.and_label(span.label(message)),
+            None => diagnostic,
+        })
+    })
+}
+
+/// Whether ngtsc validates `class`'s constructor deps (see [`param_token_error`]).
+fn requires_valid_ctor_deps<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>) -> bool {
+    class.decorators.iter().any(|decorator| {
+        match super::angular_class_decorator(decorator, consts) {
+            Some("Component" | "Pipe" | "NgModule") => true,
+            // `extractDirectiveMetadata` validates when `selector` is set. An
+            // empty or non-string one is its own error first.
+            Some("Directive") => match &decorator.expression {
+                Expression::CallExpression(call) => match call.arguments.first() {
+                    Some(Argument::ObjectExpression(config)) => {
+                        config_property(config, "selector", consts).is_some()
+                    }
+                    _ => false,
+                },
+                _ => false,
+            },
+            _ => false,
+        }
+    })
+}
+
+/// Why `param` has no DI token, as ngtsc's chain message and the hint on its
+/// type node, or `None` when it has one.
+fn missing_token<'a>(
+    class: &Class<'a>,
+    param: crate::util::CtorParam<'_, 'a>,
+    type_params: &rustc_hash::FxHashSet<Ident<'a>>,
+    import_map: &crate::component::ImportMap<'a>,
+    consts: &StringConsts<'a>,
+) -> Option<(&'static str, Option<(Span, &'static str)>)> {
+    const INJECT: &str = "Consider using the @Inject decorator to specify an injection token.";
+    const UNSUPPORTED: &str = "This type is not supported as injection token.";
+    const NO_VALUE: &str =
+        "This type does not have a value, so it cannot be used as injection token.";
+
+    // `@Inject(x)` / `@Attribute(x)`: any argument is the token.
+    if param.decorators.iter().any(|d| {
+        matches!(super::angular_param_decorator(d, Some(consts)), Some("Inject" | "Attribute"))
+    }) {
+        return None;
+    }
+    let Some(annotation) = param.type_annotation else {
+        return Some((
+            "Consider adding a type to the parameter or use the @Inject decorator to specify an injection token.",
+            None,
+        ));
+    };
+    // `getConstructorParameters` narrows `T | null` to `T` (only a bare
+    // `null`, not `(null)`), and `typeToValue` reads a type reference only,
+    // not one in parentheses.
+    let mut ty = &annotation.type_annotation;
+    if let TSType::TSUnionType(union) = ty {
+        let mut rest = union.types.iter().filter(|t| !matches!(t, TSType::TSNullKeyword(_)));
+        if let (Some(only), None) = (rest.next(), rest.next()) {
+            ty = only;
+        }
+    }
+    let TSType::TSTypeReference(reference) = ty else {
+        return Some((INJECT, Some((ty.span(), UNSUPPORTED))));
+    };
+    let path = crate::class_metadata::entity_path(&reference.type_name)?;
+    let root = path.first()?;
+    let no_value = Some((INJECT, Some((ty.span(), NO_VALUE))));
+    if path.len() == 1 && type_params.contains(root) {
+        return no_value;
+    }
+    if let Some(import) = import_map.get(root) {
+        if import.is_type_only {
+            return Some((
+                "Consider changing the type-only import to a regular import, or use the @Inject decorator to specify an injection token.",
+                Some((
+                    ty.span(),
+                    "This type is imported using a type-only import, which prevents it from being usable as an injection token.",
+                )),
+            ));
+        }
+        return if consts.is_imported_const_enum(&path) { no_value } else { None };
+    }
+    let decls = consts.local_decls()?;
+    if decls.is_type_only_token(&path, class) || decls.is_const_enum(&path) {
+        no_value
+    } else {
+        None
+    }
 }
 
 /// ngtsc's error for the `@Input(...)` decorator of the member `name`

@@ -49,7 +49,7 @@ use crate::directive::{
     R3QueryMetadata, create_content_queries_function, create_view_queries_function,
     decorator_io_errors, extract_class_queries, extract_directive_metadata,
     find_directive_decorator, generate_directive_definitions, param_decorator_errors,
-    parse_host_property_name, styles_error,
+    param_token_error, parse_host_property_name, styles_error,
 };
 use crate::dts;
 use crate::injectable::{
@@ -5199,10 +5199,16 @@ pub fn transform_angular_file(
                 let param_errors = param_decorator_errors(class, &string_consts);
                 result.diagnostics.extend(param_errors.iter().cloned());
                 if param_errors.is_empty() {
-                    // `styles` resolves in the component handler, after
-                    // `extractDirectiveMetadata` — including the constructor
-                    // checks above — has passed.
-                    result.diagnostics.extend(styles_error(class, &string_consts));
+                    // NG2003 comes once the parameters are read.
+                    let token_error = param_token_error(class, &import_map, &string_consts);
+                    if token_error.is_some() {
+                        result.diagnostics.extend(token_error);
+                    } else {
+                        // `styles` resolves in the component handler, after
+                        // `extractDirectiveMetadata` — including the constructor
+                        // checks above — has passed.
+                        result.diagnostics.extend(styles_error(class, &string_consts));
+                    }
                 }
             }
 
