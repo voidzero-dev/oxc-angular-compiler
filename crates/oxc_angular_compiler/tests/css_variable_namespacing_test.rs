@@ -154,6 +154,32 @@ export class C { v = 1; }
     }
 }
 
+/// An explicit `legacyOptionalChaining` reaches the HMR update too, so on v22
+/// it emits the same `== null ? null` form as the ɵcmp.
+#[test]
+fn hmr_template_updates_follow_legacy_optional_chaining() {
+    let source = "import {Component} from '@angular/core';
+@Component({selector: 'c', template: '<span>{{a?.b}}</span>'})
+export class C { a: any; }
+";
+    for (legacy, expected) in [(Some(true), "((ctx.a == null)? null: ctx.a.b)"), (None, "ctx.a?.b")]
+    {
+        let allocator = Allocator::default();
+        let options = TransformOptions {
+            compilation_mode: CompilationMode::Full,
+            hmr: true,
+            angular_version: AngularVersion::parse("22.3.0"),
+            legacy_optional_chaining: legacy,
+            ..Default::default()
+        };
+        let result = transform_angular_file(&allocator, "test.ts", source, Some(&options), None);
+        assert!(!result.has_errors(), "unexpected errors: {:?}", result.diagnostics);
+        assert!(result.code.contains(expected), "{legacy:?} ɵcmp:\n{}", result.code);
+        let update = &result.template_updates["test.ts@C"];
+        assert!(update.contains(expected), "{legacy:?} update:\n{update}");
+    }
+}
+
 /// `bind-x` is `[x]`, so `bind-style.*` / `bind-class.*` / `bind-attr.*` are
 /// split like their bracket forms (and CSS variables are namespaced).
 #[test]
