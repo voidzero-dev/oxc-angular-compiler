@@ -3167,6 +3167,15 @@ fn strip_typescript(
         .with_enum_eval(true)
         .build(&program);
 
+    // TypeScript also inlines a read keyed by a plain template (`E[`A`]`);
+    // the transformer only takes a string key.
+    let scoping = semantic_ret.semantic.into_scoping();
+    let mut template_keys = ConstEnumTemplateKeys {
+        scoping: &scoping,
+        ast: oxc_ast::builder::AstBuilder::new(allocator),
+    };
+    oxc_ast_visit::VisitMut::visit_program(&mut template_keys, &mut program);
+
     let ts_options = oxc_transformer::TypeScriptOptions {
         only_remove_type_imports: true,
         optimize_const_enums: true,
@@ -3178,7 +3187,7 @@ fn strip_typescript(
 
     let transformer =
         oxc_transformer::Transformer::new(allocator, Path::new(path), &transform_options);
-    transformer.build_with_scoping(semantic_ret.semantic.into_scoping(), &mut program);
+    transformer.build_with_scoping(scoping, &mut program);
 
     // Remove field declarations that were generated from parameter properties.
     // oxc 0.129.0 adds field declarations for parameter properties, but we don't want them in JIT mode.
@@ -3199,6 +3208,38 @@ fn strip_typescript(
         .build(&program);
 
     (codegen_ret.code, codegen_ret.map.map(|map| map.to_json_string()))
+}
+
+/// Turns `E[`A`]` into `E["A"]` when `E` is a const enum.
+struct ConstEnumTemplateKeys<'s, 'a> {
+    scoping: &'s oxc_semantic::Scoping,
+    ast: oxc_ast::builder::AstBuilder<'a>,
+}
+
+impl<'a> oxc_ast_visit::VisitMut<'a> for ConstEnumTemplateKeys<'_, 'a> {
+    fn visit_computed_member_expression(
+        &mut self,
+        it: &mut oxc_ast::ast::ComputedMemberExpression<'a>,
+    ) {
+        oxc_ast_visit::walk_mut::walk_computed_member_expression(self, it);
+        let Expression::Identifier(ident) = &it.object else { return };
+        let is_const_enum = ident
+            .reference_id
+            .get()
+            .and_then(|id| self.scoping.get_reference(id).symbol_id())
+            .is_some_and(|symbol| self.scoping.is_const_enum(symbol));
+        if !is_const_enum {
+            return;
+        }
+        let Expression::TemplateLiteral(template) = &it.expression else { return };
+        if !template.expressions.is_empty() {
+            return;
+        }
+        let Some(value) = template.quasis.first().and_then(|quasi| quasi.value.cooked) else {
+            return;
+        };
+        it.expression = Expression::new_string_literal(template.span, value, None, &self.ast);
+    }
 }
 
 /// Renames each read of `placeholder` to the first parameter of the function

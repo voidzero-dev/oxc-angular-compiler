@@ -91,6 +91,24 @@ export const t = (DE.A as number) + DE.B!;
     assert!(!code.contains("DE") && !code.contains("Auto") && !code.contains("Ref."), "{code}");
 }
 
+/// TypeScript inlines a key written as a plain template too:
+/// `q = 1 /* DE["A"] */ + 1 /* DE[`A`] */`, `x = 1`, `o = "b"`. Other
+/// objects keep the template: `obj[`a`]`.
+#[test]
+fn declare_const_enum_template_keys_are_inlined() {
+    let code = jit(r#"
+declare const enum DE { A = 1, B = 'b' }
+const obj = {a: 1};
+export const q = DE["A"] + DE[`A`];
+export const s = obj[`a`];
+@Injectable()
+export class C { x = DE[`A`]; o = DE?.[`B`]; constructor(d: Dep) {} }
+"#);
+    assert!(code.contains("exportconstq=1+1;exportconsts=obj[`a`];"), "{code}");
+    assert!(code.contains("letC=classC{x=1;o=\"b\";constructor(d){}"), "{code}");
+    assert!(!code.contains("DE"), "{code}");
+}
+
 /// Inside a namespace the enum is read by its own name: TypeScript emits
 /// `NS.k = 5 /* E.K */`.
 #[test]
