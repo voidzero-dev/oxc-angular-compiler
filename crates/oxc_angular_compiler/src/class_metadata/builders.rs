@@ -1230,6 +1230,9 @@ pub(crate) struct LocalDecls<'a> {
     /// Names a `declare global` block declares (root only). See
     /// [`Self::is_type_only_token`].
     global_names: FxHashSet<&'a str>,
+    /// The `global_names` with a runtime value. See
+    /// [`Self::declares_global_value`].
+    global_values: FxHashSet<&'a str>,
     /// Names declared by a `const enum` (also in `value_decls`). See
     /// [`Self::is_const_enum`].
     const_enums: FxHashSet<&'a str>,
@@ -1258,6 +1261,8 @@ impl<'a> LocalDecls<'a> {
             let mut global = LocalDecls::default();
             global.insert_statement(stmt, &mut std::vec::Vec::new());
             decls.global_names.extend(global.type_decls);
+            decls.global_values.extend(&global.value_decls);
+            decls.global_values.extend(&global.instantiated_namespaces);
             decls.global_names.extend(global.value_decls);
             decls.global_names.extend(global.namespaces.into_keys());
         }
@@ -1629,18 +1634,11 @@ impl<'a> LocalDecls<'a> {
             && self.is_type_only(path)
     }
 
-    /// Whether the file declares `name` at its top level, in a `declare
-    /// global` block included.
-    pub(crate) fn binds(&self, name: &str) -> bool {
-        self.type_decls.contains(name)
-            || self.value_decls.contains(name)
-            || self.namespaces.contains_key(name)
-            || self.global_names.contains(name)
-    }
-
-    /// Whether a `declare global` block of the file declares `name`.
-    pub(crate) fn declares_global(&self, name: &str) -> bool {
-        self.global_names.contains(name)
+    /// Whether a `declare global` block of the file declares `name` as a
+    /// value (a `var`, `function`, `class`, `enum` or instantiated
+    /// namespace). An interface there only merges with the lib type.
+    pub(crate) fn declares_global_value(&self, name: &str) -> bool {
+        self.global_values.contains(name)
     }
 
     /// Whether a namespace on `path` (all names but the last) is also a value.

@@ -7,10 +7,10 @@
 //! `{ type: undefined }`. A bare `null` entry is only for a parameter with no
 //! annotation and no Angular decorator.
 //!
-//! A global type from TypeScript's lib with no runtime value (`Partial<T>`,
-//! `Record<K, V>`, `Intl.DateTimeFormatOptions`) is `undefined` too, since
-//! ngtsc's checker finds no value for it; a lib class (`Promise`, `Map`,
-//! `HTMLElement`) keeps its name.
+//! A global type from TypeScript's lib or `@types/node` with no runtime value
+//! (`Partial<T>`, `Record<K, V>`, `Intl.DateTimeFormatOptions`,
+//! `NodeJS.Timeout`) is `undefined` too, since ngtsc's checker finds no value
+//! for it; a lib class (`Promise`, `Map`, `HTMLElement`) keeps its name.
 //!
 //! Every expectation is the output of `constructorParametersDownlevelTransform`
 //! from @angular/compiler-cli@22.3.0 (TypeScript 6.0.3, target ES2022), and of
@@ -37,7 +37,11 @@ fn aot(source: &str) -> String {
 /// The `type` of each entry, in order (`null` for a bare `null` entry).
 fn ctor_types(code: &str) -> Vec<String> {
     let start = code.find("staticctorParameters=()=>[").expect(code) + 26;
-    let end = start + code[start..].find("];").expect(code);
+    entry_types(code, start, code[start..].find("];").expect(code))
+}
+
+fn entry_types(code: &str, start: usize, len: usize) -> Vec<String> {
+    let end = start + len;
     let mut types = Vec::new();
     let mut rest = &code[start..end];
     while !rest.is_empty() {
@@ -285,6 +289,86 @@ export class C {
     assert_eq!(
         ctor_types(&code),
         ["Partial", "Record", "undefined", "undefined", "Intl.DateTimeFormat"],
+        "{code}"
+    );
+}
+
+/// In a type, a value-only top-level binding doesn't shadow the lib type.
+/// Verified against @angular/compiler-cli@22.3.0 ngtsc full compilation.
+#[test]
+fn jit_forced_component_value_bindings_do_not_shadow() {
+    let code = aot(r"
+import { Component } from '@angular/core';
+class Dep {}
+const Record = 1;
+function Readonly(x?: any) { return x; }
+let Pick = 2;
+@Component({ selector: 'x-y', template: '', jit: true })
+export class C { constructor(a: Record<string, Dep>, b: Readonly<Dep>, c: Pick<Dep, never>) {} }
+");
+    assert_eq!(ctor_types(&code), ["undefined", "undefined", "undefined"], "{code}");
+}
+
+/// Type-only globals of `@types/node`; `Buffer` has a value.
+/// Verified against @angular/compiler-cli@22.3.0's JIT transform, with
+/// `types: ["node"]` (@types/node 24.1.0).
+#[test]
+fn node_types_without_a_value_are_undefined() {
+    let source = r"
+import { Injectable } from '@angular/core';
+@Injectable()
+export class T {
+  constructor(a: NodeJS.Timeout, b: NodeJS.ProcessEnv, c: BufferEncoding, d: NodeRequire, e: Buffer) {}
+}
+";
+    let code = jit(source);
+    assert_eq!(
+        ctor_types(&code),
+        ["undefined", "undefined", "undefined", "undefined", "Buffer"],
+        "{code}"
+    );
+}
+
+/// A `declare global` interface only merges with the lib type; a `var`
+/// there gives the name a value. `Iterator` has no value in the ES2022 lib,
+/// `StyleMedia` is only in TypeScript 5.x, `GPUError` is a lib class.
+/// Verified against @angular/compiler-cli@22.3.0's JIT transform, with
+/// `./partial` exporting `class Partial<T>` and `types: ["node"]`.
+#[test]
+fn declare_global_and_shadowing() {
+    let source = r"
+import { Injectable } from '@angular/core';
+import { Partial } from './partial';
+class Dep {}
+class Record {}
+const Readonly = 1;
+declare global {
+  interface ArrayLike<T> { extra?: 1 }
+  var PromiseLike: any;
+  namespace NodeJS { interface ProcessEnv { FOO?: string } }
+}
+@Injectable()
+export class F {
+  constructor(
+    a: Partial<Dep>, b: Record, c: Readonly<Dep>, d: ArrayLike<Dep>, e: PromiseLike<Dep>,
+    f: NodeJS.ProcessEnv, g: Iterator<Dep>, h: StyleMedia, i: GPUError,
+  ) {}
+}
+";
+    let code = jit(source);
+    assert_eq!(
+        ctor_types(&code),
+        [
+            "Partial",
+            "Record",
+            "undefined",
+            "undefined",
+            "PromiseLike",
+            "undefined",
+            "undefined",
+            "undefined",
+            "GPUError"
+        ],
         "{code}"
     );
 }

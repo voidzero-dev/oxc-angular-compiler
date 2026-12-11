@@ -1,12 +1,30 @@
-//! Global names from TypeScript's lib that have no runtime value.
+//! Global names with no runtime value, from TypeScript's lib and
+//! `@types/node`. Both lists are kept sorted (byte order) for binary search.
 //!
-//! Generated from the `lib.*.d.ts` files of TypeScript 6.0.3: every name
+//! [`LIB_TYPE_ONLY_NAMES`] is generated from the `lib.*.d.ts` files of
+//! TypeScript 6.0.3, the only TypeScript Angular 22 supports: every name
 //! declared at global scope (or in a global namespace, as `Intl.Name`) only
 //! as an interface, a type alias, a `const enum` or a namespace holding only
 //! types, in all of those files. A name with a `declare var`, `function`,
 //! `class`, `enum` or instantiated namespace in any lib file is left out,
-//! so the list holds whatever `lib` setting a project uses. Kept sorted
-//! (byte order) for binary search.
+//! so the list holds whatever `lib` setting a project uses, with these
+//! changes:
+//! - `Iterator` is in: the ES2022 lib the Angular CLI sets up has no value
+//!   for it (only `es2025` and `esnext` add one).
+//! - Names that only TypeScript 5.5 to 5.9 declare, all as types, are in
+//!   (`StyleMedia`, `PopoverInvokerElement`, ...). Under TypeScript 6 they
+//!   don't resolve, and ngtsc writes `undefined` for such a name too.
+//! - Known gaps for Angular 21 and older on TypeScript 5.x: `Report` and
+//!   `ReportBody` are classes there (ngtsc writes the name, here it is
+//!   `undefined`), and `GPUError` is an interface in 5.8 and 5.9 but a class
+//!   in 6.0, so it is left out.
+//!
+//! [`NODE_TYPE_ONLY_NAMES`] holds the global names `@types/node` 18.19.130,
+//! 20.19.43, 22.20.8, 24.19.5 and 26.6.12 declare with no value in any of
+//! them (TypeScript checker, ES2022 lib with and without DOM), that no lib
+//! file declares as a value, and that are not in the lib list.
+
+use oxc_ast::ast::{Declaration, ExportDefaultDeclarationKind, Program, Statement};
 
 /// See the module docs.
 pub(super) const LIB_TYPE_ONLY_NAMES: &[&str] = &[
@@ -124,6 +142,7 @@ pub(super) const LIB_TYPE_ONLY_NAMES: &[&str] = &[
     "BigIntToLocaleStringOptions",
     "BigInteger",
     "BigUint64ArrayConstructor",
+    "BinaryData",
     "BinaryType",
     "BiquadFilterOptions",
     "BiquadFilterType",
@@ -598,6 +617,7 @@ pub(super) const LIB_TYPE_ONLY_NAMES: &[&str] = &[
     "ImportCallOptions",
     "ImportMeta",
     "ImportNodeOptions",
+    "InnerHTML",
     "InputEventInit",
     "InsertPosition",
     "InstanceType",
@@ -606,6 +626,7 @@ pub(super) const LIB_TYPE_ONLY_NAMES: &[&str] = &[
     "Int32List",
     "Int8ArrayConstructor",
     "IntersectionObserverCallback",
+    "IntersectionObserverEntryInit",
     "IntersectionObserverInit",
     "Intl.CollatorConstructor",
     "Intl.CollatorOptions",
@@ -683,6 +704,7 @@ pub(super) const LIB_TYPE_ONLY_NAMES: &[&str] = &[
     "Iterable",
     "IterableIterator",
     "IterationCompositeOperation",
+    "Iterator",
     "IteratorConstructor",
     "IteratorObject",
     "IteratorObjectConstructor",
@@ -912,6 +934,7 @@ pub(super) const LIB_TYPE_ONLY_NAMES: &[&str] = &[
     "PointerEventInit",
     "PointerLockOptions",
     "PopStateEventInit",
+    "PopoverInvokerElement",
     "PopoverTargetAttributes",
     "PositionAlignSetting",
     "PositionCallback",
@@ -943,6 +966,7 @@ pub(super) const LIB_TYPE_ONLY_NAMES: &[&str] = &[
     "PublicKeyCredentialDescriptor",
     "PublicKeyCredentialDescriptorJSON",
     "PublicKeyCredentialEntity",
+    "PublicKeyCredentialJSON",
     "PublicKeyCredentialParameters",
     "PublicKeyCredentialRequestOptions",
     "PublicKeyCredentialRequestOptionsJSON",
@@ -978,6 +1002,7 @@ pub(super) const LIB_TYPE_ONLY_NAMES: &[&str] = &[
     "RTCEncodedAudioFrameMetadata",
     "RTCEncodedFrameMetadata",
     "RTCEncodedVideoFrameMetadata",
+    "RTCEncodedVideoFrameType",
     "RTCErrorDetailType",
     "RTCErrorEventInit",
     "RTCErrorInit",
@@ -1014,6 +1039,7 @@ pub(super) const LIB_TYPE_ONLY_NAMES: &[&str] = &[
     "RTCRtcpParameters",
     "RTCRtpCapabilities",
     "RTCRtpCodec",
+    "RTCRtpCodecCapability",
     "RTCRtpCodecParameters",
     "RTCRtpCodingParameters",
     "RTCRtpContributingSource",
@@ -1029,6 +1055,7 @@ pub(super) const LIB_TYPE_ONLY_NAMES: &[&str] = &[
     "RTCRtpSynchronizationSource",
     "RTCRtpTransceiverDirection",
     "RTCRtpTransceiverInit",
+    "RTCRtpTransform",
     "RTCSctpTransportEventMap",
     "RTCSctpTransportState",
     "RTCSdpType",
@@ -1178,6 +1205,7 @@ pub(super) const LIB_TYPE_ONLY_NAMES: &[&str] = &[
     "StringConstructor",
     "StringIterator",
     "StructuredSerializeOptions",
+    "StyleMedia",
     "StylePropertyMapReadOnlyIterator",
     "SubmitEventInit",
     "SuppressedErrorConstructor",
@@ -1298,6 +1326,7 @@ pub(super) const LIB_TYPE_ONLY_NAMES: &[&str] = &[
     "UnderlyingSourcePullCallback",
     "UnderlyingSourceStartCallback",
     "UnknownCredentialOptions",
+    "UpdateCallback",
     "Uppercase",
     "UserVerificationRequirement",
     "VBArrayConstructor",
@@ -1414,11 +1443,109 @@ pub(super) const LIB_TYPE_ONLY_NAMES: &[&str] = &[
     "XPathNSResolver",
 ];
 
-/// Whether the dotted `path` names a TypeScript lib global with no runtime
-/// value: its first name, or a namespace member like `Intl.DateTimeFormatOptions`.
+/// See the module docs.
+pub(super) const NODE_TYPE_ONLY_NAMES: &[&str] = &[
+    "AllowSharedBuffer",
+    "BufferConstructor",
+    "BufferEncoding",
+    "Global",
+    "NodeJS",
+    "NodeModule",
+    "NodeRequire",
+    "NonSharedBuffer",
+    "QuotaExceededErrorOptions",
+    "RelativeIndexable",
+    "RequireResolve",
+    "WebSocketInit",
+    "_Blob",
+    "_ByteLengthQueuingStrategy",
+    "_CompressionStream",
+    "_CountQueuingStrategy",
+    "_DecompressionStream",
+    "_File",
+    "_QueuingStrategy",
+    "_ReadableByteStreamController",
+    "_ReadableStream",
+    "_ReadableStreamBYOBReader",
+    "_ReadableStreamBYOBRequest",
+    "_ReadableStreamDefaultController",
+    "_ReadableStreamDefaultReader",
+    "_ReadableWritablePair",
+    "_TextDecoderStream",
+    "_TextEncoderStream",
+    "_TransformStream",
+    "_TransformStreamDefaultController",
+    "_WritableStream",
+    "_WritableStreamDefaultController",
+    "_WritableStreamDefaultWriter",
+    "console.ConsoleConstructor",
+    "console.ConsoleConstructorOptions",
+];
+
+/// Whether the dotted `path` names a global with no runtime value: its first
+/// name, or a namespace member like `Intl.DateTimeFormatOptions`.
 pub(super) fn is_lib_type_only(path: &[&str]) -> bool {
-    (1..=path.len())
-        .any(|len| LIB_TYPE_ONLY_NAMES.binary_search(&path[..len].join(".").as_str()).is_ok())
+    (1..=path.len()).any(|len| {
+        let name = path[..len].join(".");
+        LIB_TYPE_ONLY_NAMES.binary_search(&name.as_str()).is_ok()
+            || NODE_TYPE_ONLY_NAMES.binary_search(&name.as_str()).is_ok()
+    })
+}
+
+/// Whether `path`, written in a type at the top level of `program`, names a
+/// global with no runtime value ([`is_lib_type_only`]): no import or
+/// top-level declaration of the file shadows its first name, and no `declare
+/// global` block gives that name a value. ngtsc's checker finds no value for
+/// it, so the name would throw a `ReferenceError` at runtime.
+///
+/// In a type, TypeScript skips bindings without a type meaning: a top-level
+/// `const Record = 1` leaves `Record<K, V>` the lib type. The first name of a
+/// dotted path (`Intl` in `Intl.X`) is read as a namespace instead.
+pub(crate) fn names_top_level_lib_type(
+    program: &Program<'_>,
+    decls: &crate::class_metadata::LocalDecls<'_>,
+    path: &[&str],
+) -> bool {
+    is_lib_type_only(path)
+        && !decls.declares_global_value(path[0])
+        && !binds_at_top_level(program, path[0], path.len() > 1)
+}
+
+/// Whether an import or a top-level declaration of `program` binds `name`
+/// with a type meaning, or a namespace meaning when `as_namespace`.
+fn binds_at_top_level(program: &Program<'_>, name: &str, as_namespace: bool) -> bool {
+    program.body.iter().any(|stmt| match stmt {
+        Statement::ImportDeclaration(import) => {
+            import.specifiers.iter().flatten().any(|spec| spec.local().name == name)
+        }
+        Statement::ExportDeclaration(export) => {
+            declaration_binds(&export.declaration, name, as_namespace)
+        }
+        Statement::ExportDefaultDeclaration(export) => match &export.declaration {
+            ExportDefaultDeclarationKind::ClassDeclaration(class) => {
+                !as_namespace && class.id.as_ref().is_some_and(|id| id.name == name)
+            }
+            ExportDefaultDeclarationKind::TSInterfaceDeclaration(decl) => {
+                !as_namespace && decl.id.name == name
+            }
+            _ => false,
+        },
+        _ => stmt.as_declaration().is_some_and(|decl| declaration_binds(decl, name, as_namespace)),
+    })
+}
+
+fn declaration_binds(decl: &Declaration<'_>, name: &str, as_namespace: bool) -> bool {
+    match decl {
+        Declaration::ClassDeclaration(class) => {
+            !as_namespace && class.id.as_ref().is_some_and(|id| id.name == name)
+        }
+        Declaration::TSInterfaceDeclaration(decl) => !as_namespace && decl.id.name == name,
+        Declaration::TSTypeAliasDeclaration(decl) => !as_namespace && decl.id.name == name,
+        Declaration::TSNamespaceDeclaration(decl) => as_namespace && decl.id.name == name,
+        Declaration::TSEnumDeclaration(decl) => decl.id.name == name,
+        Declaration::TSImportEqualsDeclaration(decl) => decl.id.name == name,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -1428,14 +1555,18 @@ mod tests {
     #[test]
     fn names_are_sorted() {
         assert!(LIB_TYPE_ONLY_NAMES.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(NODE_TYPE_ONLY_NAMES.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
     #[test]
     fn lookup() {
         assert!(is_lib_type_only(&["Partial"]));
         assert!(is_lib_type_only(&["Intl", "DateTimeFormatOptions"]));
+        assert!(is_lib_type_only(&["NodeJS", "Timeout"]));
+        assert!(is_lib_type_only(&["Iterator"]));
         assert!(!is_lib_type_only(&["Intl", "DateTimeFormat"]));
         assert!(!is_lib_type_only(&["Promise"]));
         assert!(!is_lib_type_only(&["HTMLElement"]));
+        assert!(!is_lib_type_only(&["Buffer"]));
     }
 }

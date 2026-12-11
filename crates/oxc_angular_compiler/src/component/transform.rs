@@ -2596,36 +2596,35 @@ fn type_ref_has_no_value<'a>(
         || names_lib_type(&type_ref.type_name, &path, consts, scoping)
 }
 
-/// Whether `name` (with its dotted `path`) is a TypeScript lib global with no
-/// runtime value (`Partial`, `Record`, `Intl.DateTimeFormatOptions`, see
+/// Whether `name` (with its dotted `path`) is a global with no runtime value
+/// (`Partial`, `Record`, `Intl.DateTimeFormatOptions`, `NodeJS.Timeout`, see
 /// [`super::lib_type_names`]) that nothing in the file shadows. ngtsc's
 /// checker finds no value for it, and the name would throw a
-/// `ReferenceError`. A name a `declare global` block of the file declares is
-/// left out: it can merge with a value.
+/// `ReferenceError`. A name a `declare global` block of the file gives a
+/// value is left out.
 fn names_lib_type(
     name: &oxc_ast::ast::TSTypeName<'_>,
     path: &[Ident<'_>],
     consts: &crate::directive::StringConsts<'_>,
     scoping: Option<&oxc_semantic::Scoping>,
 ) -> bool {
-    let root = path[0].as_str();
-    let unbound = match scoping {
-        Some(scoping) => leading_identifier(name).is_some_and(|id| {
-            id.reference_id
-                .get()
-                .is_some_and(|reference| scoping.get_reference(reference).symbol_id().is_none())
-        }),
-        // Only top-level classes are read: the top-level bindings decide.
-        None => {
-            consts.local_decls().is_some_and(|decls| !decls.binds(root))
-                && consts.program().is_some_and(|program| !imports_name(program, root))
-        }
+    let (Some(program), Some(decls)) = (consts.program(), consts.local_decls()) else {
+        return false;
     };
-    unbound
-        && !consts.local_decls().is_some_and(|decls| decls.declares_global(root))
-        && super::lib_type_names::is_lib_type_only(
-            &path.iter().map(Ident::as_str).collect::<std::vec::Vec<_>>(),
-        )
+    let path = path.iter().map(Ident::as_str).collect::<std::vec::Vec<_>>();
+    match scoping {
+        // The reference resolves to a type meaning only, like the checker.
+        Some(scoping) => {
+            leading_identifier(name).is_some_and(|id| {
+                id.reference_id
+                    .get()
+                    .is_some_and(|reference| scoping.get_reference(reference).symbol_id().is_none())
+            }) && !decls.declares_global_value(path[0])
+                && super::lib_type_names::is_lib_type_only(&path)
+        }
+        // Only top-level classes are read: the top-level bindings decide.
+        None => super::lib_type_names::names_top_level_lib_type(program, decls, &path),
+    }
 }
 
 /// The leading name of `name` (`ns` in `ns.Args`), `None` for `this`.
@@ -2637,14 +2636,6 @@ fn leading_identifier<'b, 'a>(
         oxc_ast::ast::TSTypeName::QualifiedName(qualified) => leading_identifier(&qualified.left),
         oxc_ast::ast::TSTypeName::ThisExpression(_) => None,
     }
-}
-
-/// Whether an import declaration of the file binds `name`.
-fn imports_name(program: &oxc_ast::ast::Program<'_>, name: &str) -> bool {
-    program.body.iter().any(|stmt| {
-        let Statement::ImportDeclaration(import) = stmt else { return false };
-        import.specifiers.iter().flatten().any(|spec| spec.local().name == name)
-    })
 }
 
 /// Whether the leading name of `name` (`ns` in `ns.Args`) resolves to a
