@@ -1840,6 +1840,12 @@ fn extract_all_jit_member_decorators(
             .map(|(text, _)| text)
             .collect();
         if !decorator_texts.is_empty() {
+            // ngtsc rebuilds a member it lowers Angular decorators of, and
+            // TypeScript then emits a `declare` one as a field that keeps
+            // `static`: the other decorators target the class.
+            let is_static = is_static
+                || (lowers_angular
+                    && matches!(element, ClassElement::PropertyDefinition(prop) if prop.r#static));
             non_angular_members.push(JitNonAngularMemberDecorator {
                 key: JitMemberKey::Name(member_name),
                 is_static,

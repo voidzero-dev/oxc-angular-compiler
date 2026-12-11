@@ -657,6 +657,22 @@ export abstract class A {
     );
 }
 
+/// A `static declare` property that ngtsc lowers an Angular decorator of is
+/// rebuilt by `transformClassElement`, and TypeScript keeps its `static`: the
+/// other decorators target the class. Without one, they target the prototype.
+#[test]
+fn static_declare_member_with_a_lowered_angular_decorator_targets_the_class() {
+    let code = jit(r"
+function Register(t: any, k: any, d?: any): any {}
+export class A {
+  @Input() @Register static declare named: string;
+  @Register static declare named2: string;
+}
+");
+    assert!(code.contains("__decorate([Register],A,\"named\",void0);"), "{code}");
+    assert!(code.contains("__decorate([Register],A.prototype,\"named2\",void0);"), "{code}");
+}
+
 /// TypeScript drops the decorators of a method or accessor with no body (an
 /// abstract one or an overload, which oxc reports), so no temporary is made
 /// for its computed key. The implementation's own decorators are kept.
