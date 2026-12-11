@@ -91,6 +91,17 @@ fn expected(
     }
 }
 
+impl Ng2003 {
+    /// Adds ngtsc's second hint: the declaration or the type-only import.
+    fn and(mut self, text: &str, message: &str) -> Self {
+        self.labels.push((text.to_string(), Some(message.to_string())));
+        self
+    }
+}
+
+const DECLARED: &str = "The type is declared here.";
+const IMPORTED: &str = "The type-only import occurs here.";
+
 /// Unsupported types: keywords, unions of two types, arrays, parentheses.
 /// ngtsc: `UNSUPPORTED` with the hint on the type node.
 #[test]
@@ -135,12 +146,16 @@ fn missing_type() {
 
 /// Types with no value declared in this file: an interface, a type alias, a
 /// `const enum`, an interface in a namespace, a class type parameter.
-/// ngtsc: `NO_VALUE_DECLARATION`.
+/// ngtsc: `NO_VALUE_DECLARATION`, with a second hint on the declaration.
 #[test]
 fn types_without_value() {
-    for (ty, cls) in
-        [("Local", "Cmp"), ("Alias", "Cmp"), ("CE", "Cmp"), ("NS.I", "Cmp"), ("T", "Cmp<T>")]
-    {
+    for (ty, cls, decl) in [
+        ("Local", "Cmp", "interface Local {}"),
+        ("Alias", "Cmp", "type Alias = {a: number};"),
+        ("CE", "Cmp", "const enum CE { A }"),
+        ("NS.I", "Cmp", "export interface I {}"),
+        ("T", "Cmp<T>", "T"),
+    ] {
         let (diags, _, _) = full(&format!(
             "interface Local {{}}\ntype Alias = {{a: number}};\nconst enum CE {{ A }}\n\
              namespace NS {{ export interface I {{}} }}\n\
@@ -148,24 +163,36 @@ fn types_without_value() {
         ));
         assert_eq!(
             diags,
-            vec![expected("x", "Cmp", "x", INJECT_HELP, Some((ty, NO_VALUE)))],
+            vec![expected("x", "Cmp", "x", INJECT_HELP, Some((ty, NO_VALUE))).and(decl, DECLARED)],
             "{ty}"
         );
     }
 }
 
-/// Type-only imports of every kind. ngtsc: `TYPE_ONLY_IMPORT`.
+/// Type-only imports of every kind. ngtsc: `TYPE_ONLY_IMPORT`, with a
+/// second hint on the import clause, or on the specifier of `{type X}`.
 #[test]
 fn type_only_imports() {
-    for ty in ["A", "B", "Def", "tns.Svc"] {
+    for (ty, import) in [
+        ("A", "type {A}"),
+        ("B", "type Svc as B"),
+        ("Def", "type Def"),
+        ("tns.Svc", "type * as tns"),
+        ("D", "type   {  C ,  D  }"),
+        ("Y", "type Y"),
+    ] {
         let (diags, _, _) = full(&format!(
             "import type {{A}} from './a';\nimport {{type Svc as B}} from './a';\n\
              import type Def from './def';\nimport type * as tns from './a';\n\
+             import   type   {{  C ,  D  }}   from './a';\nimport {{X, type Y}} from './a';\n\
              @Component({{selector: 'c', template: ''}}) export class Cmp {{ constructor(x: {ty}) {{}} }}"
         ));
         assert_eq!(
             diags,
-            vec![expected("x", "Cmp", "x", TYPE_ONLY_HELP, Some((ty, TYPE_ONLY)))],
+            vec![
+                expected("x", "Cmp", "x", TYPE_ONLY_HELP, Some((ty, TYPE_ONLY)))
+                    .and(import, IMPORTED)
+            ],
             "{ty}"
         );
     }
@@ -185,8 +212,10 @@ fn parameter_names() {
     assert_eq!(
         diags,
         vec![
-            expected("0", "C11", "{a}", INJECT_HELP, Some(("I", NO_VALUE))),
-            expected("1", "C12", "[b]", INJECT_HELP, Some(("I", NO_VALUE))),
+            expected("0", "C11", "{a}", INJECT_HELP, Some(("I", NO_VALUE)))
+                .and("interface I {}", DECLARED),
+            expected("1", "C12", "[b]", INJECT_HELP, Some(("I", NO_VALUE)))
+                .and("interface I {}", DECLARED),
             expected("xs", "C14", "xs", INJECT_HELP, Some(("Date[]", UNSUPPORTED))),
             expected("z", "C13", "z", INJECT_HELP, Some(("number", UNSUPPORTED))),
         ]
@@ -200,7 +229,13 @@ fn first_bad_parameter_only() {
         "interface I {}\n\
          @Component({selector: 'c', template: ''}) export class Cmp { constructor(x: I, y: string) {} }",
     );
-    assert_eq!(diags, vec![expected("x", "Cmp", "x", INJECT_HELP, Some(("I", NO_VALUE)))]);
+    assert_eq!(
+        diags,
+        vec![
+            expected("x", "Cmp", "x", INJECT_HELP, Some(("I", NO_VALUE)))
+                .and("interface I {}", DECLARED)
+        ]
+    );
 }
 
 /// Parameters ngtsc gives a token: any `@Inject(expr)` / `@Attribute(expr)`
@@ -331,6 +366,82 @@ fn directive_config_in_parens_or_as() {
     assert_eq!(
         diags,
         ["D4", "D5", "D6"].map(|class| expected(
+            "x",
+            class,
+            "x",
+            INJECT_HELP,
+            Some(("string", UNSUPPORTED))
+        ))
+    );
+}
+
+/// Where "The type is declared here." points: the symbol's first
+/// declaration, with its `export` / `declare` modifiers, a type parameter
+/// with its modifiers, constraint and default, and a namespace merged
+/// before a `const enum`.
+/// Verified against @angular/compiler-cli 22.3.0, full and partial mode.
+#[test]
+fn declaration_hints() {
+    let (diags, other, _) = full(
+        "import {Svc} from './svc';\n\
+         declare const enum DCE { A }\n\
+         export interface EI {}\n\
+         interface Twice { a: 1 }\ninterface Twice { b: 2 }\n\
+         namespace AB.C { export interface I {} }\n\
+         namespace Q { interface Hidden {} }\nnamespace Q { export interface I {} }\n\
+         namespace M { export interface I {} }\nconst enum M { A }\n\
+         export const enum ECE { A }\n\
+         type AliasSvc = Svc;\n\
+         @Component({selector: 'h6', template: ''}) export class H6 { constructor(x: DCE) {} }\n\
+         @Component({selector: 'h7', template: ''}) export class H7 { constructor(x: EI) {} }\n\
+         @Component({selector: 'h8', template: ''}) export class H8 { constructor(x: Twice) {} }\n\
+         @Component({selector: 'h9', template: ''}) export class H9 { constructor(x: AB.C.I) {} }\n\
+         @Component({selector: 'h10', template: ''}) export class H10 { constructor(x: Q.I) {} }\n\
+         @Component({selector: 'h11', template: ''}) export class H11 { constructor(x: M) {} }\n\
+         @Component({selector: 'h12', template: ''}) export class H12 { constructor(x: ECE) {} }\n\
+         @Component({selector: 'h13', template: ''}) export class H13<const T extends Svc = Svc> { constructor(x: T | null) {} }\n\
+         @Component({selector: 'h14', template: ''}) export class H14 { constructor(x: AliasSvc) {} }",
+    );
+    assert!(other.is_empty(), "{other:?}");
+    let no_value = |class: &str, ty: &str, decl: &str| {
+        expected("x", class, "x", INJECT_HELP, Some((ty, NO_VALUE))).and(decl, DECLARED)
+    };
+    assert_eq!(
+        diags,
+        vec![
+            no_value("H6", "DCE", "declare const enum DCE { A }"),
+            no_value("H7", "EI", "export interface EI {}"),
+            no_value("H8", "Twice", "interface Twice { a: 1 }"),
+            no_value("H9", "AB.C.I", "export interface I {}"),
+            no_value("H10", "Q.I", "export interface I {}"),
+            no_value("H11", "M", "namespace M { export interface I {} }"),
+            no_value("H12", "ECE", "export const enum ECE { A }"),
+            no_value("H13", "T", "const T extends Svc = Svc"),
+            no_value("H14", "AliasSvc", "type AliasSvc = Svc;"),
+        ]
+    );
+}
+
+/// A `jit` key in a config wrapped in `(...)` or `as` still forces JIT:
+/// ngtsc reads `has('jit')` after `unwrapExpression`, so it never checks
+/// the deps of a component, directive or NgModule. A pipe has no `jit`
+/// option, and a computed `['jit']` key is not read, so those are reported.
+/// Verified against @angular/compiler-cli 22.3.0, full and partial mode.
+#[test]
+fn wrapped_jit_config_is_unchecked() {
+    let (diags, other, _) = full(
+        "@Component(({selector: 's1', template: '', jit: true})) export class S1 { constructor(x: string) {} }\n\
+         @Directive(({selector: '[s2]', jit: true})) export class S2 { constructor(x: string) {} }\n\
+         @Directive({selector: '[s3]', jit: true} as any) export class S3 { constructor(x: string) {} }\n\
+         @NgModule(({jit: true})) export class S4 { constructor(x: string) {} }\n\
+         @Component({selector: 'j5', template: '', jit: true} as any) export class J5 { constructor(x: string) {} }\n\
+         @Pipe(({name: 'j1', jit: true} as any)) export class J1 { constructor(x: string) {} transform() {} }\n\
+         @NgModule(({['jit']: true})) export class J4 { constructor(x: string) {} }",
+    );
+    assert!(other.is_empty(), "{other:?}");
+    assert_eq!(
+        diags,
+        ["J1", "J4"].map(|class| expected(
             "x",
             class,
             "x",
