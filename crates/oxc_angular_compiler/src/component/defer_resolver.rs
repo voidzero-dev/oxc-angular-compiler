@@ -883,10 +883,11 @@ fn element_selector(
 
 /// A template as Angular matches directives against it: an `<ng-template>`
 /// like an element, a structural directive's template (`*ngIf`) by the names
-/// of its template attributes.
+/// of its template attributes. `isNgTemplate` strips the namespace, so
+/// `<svg><ng-template>` counts as an `<ng-template>`.
 fn template_selector(template: &R3Template<'_>) -> CssSelector {
     match &template.tag_name {
-        Some(tag_name) if tag_name.as_str() == "ng-template" => element_selector(
+        Some(tag_name) if split_ns_name(tag_name).1 == "ng-template" => element_selector(
             "ng-template",
             &template.attributes,
             &template.inputs,

@@ -136,3 +136,157 @@ fn non_bindable_child_drops_element_i18n_but_keeps_attribute_message() {
         &["ɵɵi18n"],
     );
 }
+
+// ---------------------------------------------------------------------------
+// <ng-template> inside <svg> / <math>
+// ---------------------------------------------------------------------------
+
+/// verified against @angular/compiler@22.3.0 and 20.3.0:
+/// `template(1,C__svg_ng_template_1_Template,0,0,'ng-template',0)`,
+/// `advance(); property('foo',ctx.x)`, `consts: [[3,'foo']]`, `vars: 1`.
+#[test]
+fn svg_ng_template_keeps_property_binding() {
+    assert_output(
+        r#"<svg><ng-template [foo]="x"></ng-template></svg>"#,
+        &[
+            r#"decls:2,vars:1,consts:[[3,"foo"]],"#,
+            r#"i0.ɵɵnamespaceSVG();i0.ɵɵelementStart(0,"svg");i0.ɵɵtemplate(1,X__svg_ng_template_1_Template,0,0,"ng-template",0);i0.ɵɵelementEnd();"#,
+            r#"if((rf&2)){i0.ɵɵadvance();i0.ɵɵproperty("foo",ctx.x);}"#,
+        ],
+        &[],
+    );
+}
+
+/// verified against @angular/compiler@22.3.0 and 20.3.0:
+/// `consts: [['attr','a',3,'bar','foo','z']]`, `vars: 2`, a `bar` listener
+/// after the template, `property('foo',ctx.x)('z',ctx.x)`.
+#[test]
+fn svg_ng_template_keeps_listener_and_attr_binding() {
+    assert_output(
+        r#"<svg><ng-template [foo]="x" (bar)="y()" attr="a" [attr.z]="x" let-item><g></g></ng-template></svg>"#,
+        &[
+            r#"decls:2,vars:2,consts:[["attr","a",3,"bar","foo","z"]],"#,
+            r#"i0.ɵɵtemplate(1,X__svg_ng_template_1_Template,1,0,"ng-template",0);i0.ɵɵlistener("bar",functionX_Template_ng_template_bar_1_listener(){returnctx.y();});i0.ɵɵelementEnd();"#,
+            r#"i0.ɵɵadvance();i0.ɵɵproperty("foo",ctx.x)("z",ctx.x);"#,
+            r#"functionX__svg_ng_template_1_Template(rf,ctx){if((rf&1)){i0.ɵɵnamespaceSVG();i0.ɵɵelement(0,"g");}}"#,
+        ],
+        &[],
+    );
+}
+
+/// verified against @angular/compiler@22.3.0:
+/// `template(1,C__math_ng_template_1_Template,0,0,'ng-template',0)`,
+/// `property('foo',ctx.x)`, `vars: 1`.
+#[test]
+fn math_ng_template_keeps_property_binding() {
+    assert_output(
+        r#"<math><ng-template [foo]="x"></ng-template></math>"#,
+        &[
+            r#"decls:2,vars:1,consts:[[3,"foo"]],"#,
+            r#"i0.ɵɵnamespaceMathML();i0.ɵɵelementStart(0,"math");i0.ɵɵtemplate(1,X__math_ng_template_1_Template,0,0,"ng-template",0);"#,
+            r#"i0.ɵɵadvance();i0.ɵɵproperty("foo",ctx.x);"#,
+        ],
+        &[],
+    );
+}
+
+/// verified against @angular/compiler@22.3.0: with `*ngIf` the inner
+/// svg template is plain and binds `foo` from the outer context:
+/// `C_1__svg_ng_template_0_Template`, `property('foo',ctx_r0.x)`,
+/// `consts: [[4,'ngIf'],[3,'foo']]`.
+#[test]
+fn svg_ng_template_with_structural_directive() {
+    assert_output(
+        r#"<svg><ng-template *ngIf="x" [foo]="x"></ng-template></svg>"#,
+        &[
+            r#"consts:[[4,"ngIf"],[3,"foo"]],"#,
+            r#"i0.ɵɵtemplate(0,X_1__svg_ng_template_0_Template,0,0,"ng-template",1);"#,
+            r#"constctx_r0=i0.ɵɵnextContext();i0.ɵɵproperty("foo",ctx_r0.x);"#,
+            r#"i0.ɵɵtemplate(1,X_1_Template,1,1,null,0);"#,
+        ],
+        &[],
+    );
+}
+
+/// verified against @angular/compiler@22.3.0: `i18n` on an svg template
+/// opens an i18n block in its view (`i18n(0,0)`), `consts: [i18n_0]`.
+#[test]
+fn svg_ng_template_with_i18n_content() {
+    assert_output(
+        r#"<svg><ng-template i18n>hello</ng-template></svg>"#,
+        &[
+            r#"functionX__svg_ng_template_1_Template(rf,ctx){if((rf&1)){i0.ɵɵi18n(0,0);}}"#,
+            r#"constMSG_EXTERNAL_3964919876711037238$$_X_A_TS_0=goog.getMsg("hello");"#,
+            "return[i18n_0];",
+            r#"i0.ɵɵtemplate(1,X__svg_ng_template_1_Template,1,0,"ng-template");"#,
+        ],
+        &[],
+    );
+}
+
+// ---------------------------------------------------------------------------
+// @defer dependency matching sees an svg <ng-template> like a plain one
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "cross_file_elision")]
+mod defer_matching {
+    use oxc_allocator::Allocator;
+    use oxc_angular_compiler::{TransformOptions, transform_angular_file};
+    use tempfile::TempDir;
+
+    fn compile(template: &str) -> String {
+        let dir = TempDir::new().unwrap();
+        let app = dir.path().join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(
+            app.join("dep.ts"),
+            "import { Directive } from '@angular/core';\n\
+             @Directive({ selector: '[appDep]' })\n\
+             export class Dep {}\n",
+        )
+        .unwrap();
+        let source = format!(
+            "import {{ Component }} from '@angular/core';\n\
+             import {{ Dep }} from './dep';\n\
+             @Component({{ selector: 'app-parent', imports: [Dep], template: `{template}` }})\n\
+             export class Parent {{}}\n"
+        );
+        let path = app.join("parent.component.ts");
+        std::fs::write(&path, &source).unwrap();
+        let allocator = Allocator::default();
+        let options = TransformOptions { resolve_imported_values: true, ..Default::default() };
+        let result = transform_angular_file(
+            &allocator,
+            path.to_str().unwrap(),
+            &source,
+            Some(&options),
+            None,
+        );
+        assert!(!result.has_errors(), "{:?}", result.diagnostics);
+        result.code
+    }
+
+    /// verified against @angular/compiler-cli@22.3.0 (ngtsc full): the svg
+    /// template matches `[appDep]`, so `Dep` stays eager:
+    /// `Parent_Defer_3_DepsFn = () => [Dep]`, `dependencies: [Dep]`.
+    #[test]
+    fn svg_ng_template_used_eagerly_keeps_dependency_eager() {
+        let code = compile(
+            "<svg><ng-template appDep></ng-template></svg> @defer { <ng-template appDep></ng-template> }",
+        );
+        assert!(!code.contains("import(\"./dep\")"), "`./dep` must stay eager:\n{code}");
+    }
+
+    /// verified against @angular/compiler-cli@22.3.0 (ngtsc full): used only
+    /// inside `@defer`, `Dep` is lazy: `import("./dep").then(m => m.Dep)`.
+    #[test]
+    fn svg_ng_template_used_only_inside_defer_is_lazy_loaded() {
+        let code = compile("@defer { <svg><ng-template appDep></ng-template></svg> }");
+        let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            compact.contains("import(\"./dep\").then((m)=>m.Dep)")
+                || compact.contains("import(\"./dep\").then(m=>m.Dep)"),
+            "`Dep` must be lazy:\n{code}"
+        );
+    }
+}
