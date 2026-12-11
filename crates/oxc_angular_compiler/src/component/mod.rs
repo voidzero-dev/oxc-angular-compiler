@@ -15,6 +15,7 @@ mod dependency;
 mod hmr_fingerprint;
 mod hoist;
 mod import_elision;
+mod lib_type_names;
 mod metadata;
 mod namespace_registry;
 pub(crate) mod signal_debug_name;

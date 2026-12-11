@@ -10958,12 +10958,13 @@ export class TestComponent {
         result.code
     );
 
-    // The foreign @Inject is not Angular's: upstream emits `null` for a param
-    // with no type and no (Angular) decorators, and it's lowered as __param.
+    // The foreign @Inject is not Angular's: the param keeps only its type
+    // (`any` gives `{ type: undefined }`, `null` is only for a param with no
+    // annotation), and it's lowered as __param. Verified against
+    // @angular/compiler-cli@22.3.0's JIT transform.
     assert!(
-        compact.contains("type:Injectable}]},\nnull]")
-            || compact.contains("type:Injectable}]},null]"),
-        "foreign-decorated param should be emitted as null. Got:\n{}",
+        compact.contains("type:Injectable}]},{type:undefined}]"),
+        "foreign-decorated param should be emitted as {{ type: undefined }}. Got:\n{}",
         result.code
     );
     assert!(

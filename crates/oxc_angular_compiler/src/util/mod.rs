@@ -69,8 +69,6 @@ pub struct CtorParam<'c, 'a> {
     pub decorators: &'c oxc_allocator::Vec<'a, oxc_ast::ast::Decorator<'a>>,
     /// The parameter's type annotation.
     pub type_annotation: Option<&'c oxc_ast::ast::TSTypeAnnotation<'a>>,
-    /// Whether this is the rest parameter (`...args`).
-    pub is_rest: bool,
 }
 
 /// Every parameter of `params` in order, the rest parameter last.
@@ -84,12 +82,10 @@ pub fn ctor_params<'c, 'a>(
     let items = params.items.iter().map(|param| CtorParam {
         decorators: &param.decorators,
         type_annotation: param.type_annotation.as_deref(),
-        is_rest: false,
     });
     let rest = params.rest.iter().map(|rest| CtorParam {
         decorators: &rest.decorators,
         type_annotation: rest.type_annotation.as_deref(),
-        is_rest: true,
     });
     items.chain(rest)
 }

@@ -1629,6 +1629,20 @@ impl<'a> LocalDecls<'a> {
             && self.is_type_only(path)
     }
 
+    /// Whether the file declares `name` at its top level, in a `declare
+    /// global` block included.
+    pub(crate) fn binds(&self, name: &str) -> bool {
+        self.type_decls.contains(name)
+            || self.value_decls.contains(name)
+            || self.namespaces.contains_key(name)
+            || self.global_names.contains(name)
+    }
+
+    /// Whether a `declare global` block of the file declares `name`.
+    pub(crate) fn declares_global(&self, name: &str) -> bool {
+        self.global_names.contains(name)
+    }
+
     /// Whether a namespace on `path` (all names but the last) is also a value.
     fn merges_a_value(&self, path: &[Ident<'_>]) -> bool {
         match path {

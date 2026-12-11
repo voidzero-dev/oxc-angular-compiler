@@ -1629,13 +1629,9 @@ fn extract_jit_ctor_params(
     let mut params = std::vec::Vec::new();
     let mut other_decorators = std::vec::Vec::new();
     for (index, param) in crate::util::ctor_params(&ctor.value.params).enumerate() {
-        let type_name = param.type_annotation.and_then(|ann| {
-            if param.is_rest {
-                Some(extract_rest_type_name(&ann.type_annotation, class, consts, scope.scoping))
-            } else {
-                extract_param_type_name(&ann.type_annotation, class, consts, scope.scoping)
-            }
-        });
+        let type_name = param
+            .type_annotation
+            .map(|ann| jit_param_type(&ann.type_annotation, class, consts, scope.scoping));
 
         // Angular's decorators go into ctorParameters, by their written name.
         // The gate is the `@angular/core` import alone, like ngtsc's
@@ -2507,115 +2503,65 @@ fn build_prop_decorators_text(members: &[JitMemberDecorator]) -> Option<String> 
     Some(format!("static propDecorators = {{\n{}\n}}", entries.join(",\n")))
 }
 
-/// Extract a type name from a TypeScript type annotation for JIT ctorParameters.
-fn extract_type_name_from_annotation(type_annotation: &oxc_ast::ast::TSType<'_>) -> Option<String> {
-    match type_annotation {
-        oxc_ast::ast::TSType::TSTypeReference(type_ref) => {
-            // Simple type reference: `SomeClass`
-            match &type_ref.type_name {
-                oxc_ast::ast::TSTypeName::IdentifierReference(id) => Some(id.name.to_string()),
-                oxc_ast::ast::TSTypeName::QualifiedName(qn) => {
-                    // Qualified name: `ns.SomeClass`
-                    Some(format!("{}.{}", extract_ts_type_name_left(&qn.left), qn.right.name))
-                }
-                _ => None,
-            }
-        }
-        oxc_ast::ast::TSType::TSUnionType(union) => {
-            // Match Angular's typeReferenceToExpression behavior:
-            // filter out only `null` literal types, and if exactly one type remains,
-            // resolve that type. Otherwise, return None (unresolvable).
-            // See: angular/packages/compiler-cli/src/ngtsc/transform/jit/src/downlevel_decorators_transform.ts
-            let non_null: std::vec::Vec<_> = union
-                .types
-                .iter()
-                .filter(|t| !matches!(t, oxc_ast::ast::TSType::TSNullKeyword(_)))
-                .collect();
-            if non_null.len() == 1 { extract_type_name_from_annotation(non_null[0]) } else { None }
-        }
-        _ => None,
-    }
-}
-
-/// The JIT `type` of a rest parameter's annotation, as
+/// The JIT `type` of a constructor parameter's annotation, as ngtsc's
 /// `typeReferenceToExpression` (downlevel_decorators_transform.ts) gives it:
-/// an array or tuple type is `Array`, also after dropping `null` from a union;
-/// a type reference is its name (`...args: Array<T>` → `Array`) unless
-/// `entityNameToExpression` finds no value for it: a class type parameter, an
-/// interface or type alias declared in the file, or a name from a type-only
-/// import. Anything else is `undefined`: ngtsc writes `null` only for a
-/// parameter with no annotation.
+/// a keyword or literal type is its runtime value (`String`, `Number`,
+/// `Boolean`, `Object`), an array or tuple type is `Array`, a function or
+/// constructor type is `Function`, a union is read after dropping only
+/// `null`, and a type reference is its name unless it has no runtime value
+/// (see [`type_ref_has_no_value`]), ignoring type arguments
+/// (`Array<T>` → `Array`). Anything else is `undefined`: ngtsc writes `null`
+/// only for a parameter with no annotation.
 ///
-/// A type-only import is erased, so its name would throw a `ReferenceError`
-/// when Angular reads `ctorParameters`. ngtsc follows the import to the other
-/// file: an exported type (`type Args = [..]`) is `undefined`, but a class
-/// (`class MyArr extends Array<..>`) keeps its name, and throws. One file can't
-/// tell them apart, so it is always `undefined` here.
+/// A name from a type-only import is erased, so it would throw a
+/// `ReferenceError` when Angular reads `ctorParameters`. ngtsc follows the
+/// import to the other file: an exported type is `undefined`, but a class
+/// keeps its name. One file can't tell them apart, so it is always
+/// `undefined` here.
 ///
 /// With the file's `scoping` (whole-file JIT, which reaches nested classes),
 /// the name is resolved like ngtsc's type checker does: a local class that
 /// shadows the import keeps its name, and a local type alias, interface or
 /// type parameter declared inside a function or block is `undefined`.
-fn extract_rest_type_name<'a>(
+fn jit_param_type<'a>(
     type_annotation: &oxc_ast::ast::TSType<'a>,
     class: &oxc_ast::ast::Class<'a>,
     consts: &crate::directive::StringConsts<'_>,
     scoping: Option<&oxc_semantic::Scoping>,
 ) -> String {
-    use oxc_ast::ast::TSType;
-    match type_annotation {
-        TSType::TSArrayType(_) | TSType::TSTupleType(_) => "Array".to_string(),
+    use oxc_ast::ast::{TSLiteral, TSType};
+    let name = match type_annotation {
+        TSType::TSFunctionType(_) | TSType::TSConstructorType(_) => "Function",
+        TSType::TSArrayType(_) | TSType::TSTupleType(_) => "Array",
+        TSType::TSBooleanKeyword(_) => "Boolean",
+        TSType::TSStringKeyword(_) => "String",
+        TSType::TSObjectKeyword(_) => "Object",
+        TSType::TSNumberKeyword(_) => "Number",
+        // `-1`, `1n` and `` `x` `` are other literal kinds in TypeScript.
+        TSType::TSLiteralType(literal) => match &literal.literal {
+            TSLiteral::BooleanLiteral(_) => "Boolean",
+            TSLiteral::StringLiteral(_) => "String",
+            TSLiteral::NumericLiteral(_) => "Number",
+            _ => "undefined",
+        },
         TSType::TSUnionType(union) => {
             let mut non_null =
                 union.types.iter().filter(|t| !matches!(t, TSType::TSNullKeyword(_)));
-            match (non_null.next(), non_null.next()) {
-                (Some(only), None) => extract_rest_type_name(only, class, consts, scoping),
+            return match (non_null.next(), non_null.next()) {
+                (Some(only), None) => jit_param_type(only, class, consts, scoping),
                 _ => "undefined".to_string(),
-            }
+            };
         }
         TSType::TSTypeReference(type_ref) => {
             if type_ref_has_no_value(type_ref, class, consts, scoping) {
-                "undefined".to_string()
+                "undefined"
             } else {
-                extract_type_name_from_annotation(type_annotation)
-                    .unwrap_or_else(|| "undefined".to_string())
+                return extract_ts_type_name_left(&type_ref.type_name);
             }
         }
-        _ => "undefined".to_string(),
-    }
-}
-
-/// The JIT `type` of an ordinary (not rest) parameter's annotation: a type
-/// reference, also after dropping `null` from a union, is its name, or
-/// `undefined` when ngtsc's `entityNameToExpression` finds no runtime value
-/// for it (see [`type_ref_has_no_value`]): `Options` would throw a
-/// `ReferenceError` when Angular reads `ctorParameters`. Any other annotation
-/// is `None`, as before.
-fn extract_param_type_name<'a>(
-    type_annotation: &oxc_ast::ast::TSType<'a>,
-    class: &oxc_ast::ast::Class<'a>,
-    consts: &crate::directive::StringConsts<'_>,
-    scoping: Option<&oxc_semantic::Scoping>,
-) -> Option<String> {
-    use oxc_ast::ast::TSType;
-    match type_annotation {
-        TSType::TSTypeReference(type_ref) => {
-            if type_ref_has_no_value(type_ref, class, consts, scoping) {
-                Some("undefined".to_string())
-            } else {
-                extract_type_name_from_annotation(type_annotation)
-            }
-        }
-        TSType::TSUnionType(union) => {
-            let mut non_null =
-                union.types.iter().filter(|t| !matches!(t, TSType::TSNullKeyword(_)));
-            match (non_null.next(), non_null.next()) {
-                (Some(only), None) => extract_param_type_name(only, class, consts, scoping),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
+        _ => "undefined",
+    };
+    name.to_string()
 }
 
 /// Whether ngtsc's `entityNameToExpression` finds no runtime value for a
@@ -2647,6 +2593,58 @@ fn type_ref_has_no_value<'a>(
             Some(scoping) => resolves_to_no_value(scoping, &type_ref.type_name),
             None => consts.program().is_some_and(|program| is_type_only_import(program, &path[0])),
         }
+        || names_lib_type(&type_ref.type_name, &path, consts, scoping)
+}
+
+/// Whether `name` (with its dotted `path`) is a TypeScript lib global with no
+/// runtime value (`Partial`, `Record`, `Intl.DateTimeFormatOptions`, see
+/// [`super::lib_type_names`]) that nothing in the file shadows. ngtsc's
+/// checker finds no value for it, and the name would throw a
+/// `ReferenceError`. A name a `declare global` block of the file declares is
+/// left out: it can merge with a value.
+fn names_lib_type(
+    name: &oxc_ast::ast::TSTypeName<'_>,
+    path: &[Ident<'_>],
+    consts: &crate::directive::StringConsts<'_>,
+    scoping: Option<&oxc_semantic::Scoping>,
+) -> bool {
+    let root = path[0].as_str();
+    let unbound = match scoping {
+        Some(scoping) => leading_identifier(name).is_some_and(|id| {
+            id.reference_id
+                .get()
+                .is_some_and(|reference| scoping.get_reference(reference).symbol_id().is_none())
+        }),
+        // Only top-level classes are read: the top-level bindings decide.
+        None => {
+            consts.local_decls().is_some_and(|decls| !decls.binds(root))
+                && consts.program().is_some_and(|program| !imports_name(program, root))
+        }
+    };
+    unbound
+        && !consts.local_decls().is_some_and(|decls| decls.declares_global(root))
+        && super::lib_type_names::is_lib_type_only(
+            &path.iter().map(Ident::as_str).collect::<std::vec::Vec<_>>(),
+        )
+}
+
+/// The leading name of `name` (`ns` in `ns.Args`), `None` for `this`.
+fn leading_identifier<'b, 'a>(
+    name: &'b oxc_ast::ast::TSTypeName<'a>,
+) -> Option<&'b oxc_ast::ast::IdentifierReference<'a>> {
+    match name {
+        oxc_ast::ast::TSTypeName::IdentifierReference(id) => Some(id),
+        oxc_ast::ast::TSTypeName::QualifiedName(qualified) => leading_identifier(&qualified.left),
+        oxc_ast::ast::TSTypeName::ThisExpression(_) => None,
+    }
+}
+
+/// Whether an import declaration of the file binds `name`.
+fn imports_name(program: &oxc_ast::ast::Program<'_>, name: &str) -> bool {
+    program.body.iter().any(|stmt| {
+        let Statement::ImportDeclaration(import) = stmt else { return false };
+        import.specifiers.iter().flatten().any(|spec| spec.local().name == name)
+    })
 }
 
 /// Whether the leading name of `name` (`ns` in `ns.Args`) resolves to a
