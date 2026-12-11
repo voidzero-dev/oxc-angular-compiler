@@ -31,13 +31,17 @@ use crate::pipeline::compilation::{ComponentCompilationJob, HostBindingCompilati
 /// with no surrounding text.
 pub fn collapse_singleton_interpolations(job: &mut ComponentCompilationJob<'_>) {
     let allocator = job.allocator;
+    // Angular 19 collapses only attribute interpolations; style and class ones
+    // joined in 20.0.0-rc.3 with the `ɵɵinterpolate*` instructions (verified
+    // against the published @angular/compiler@20.0.0-rc.2 and @20.0.0-rc.3).
+    let styles = job.supports_value_interpolation();
 
     // Process root view
-    collapse_in_view(&mut job.root.update, &allocator);
+    collapse_in_view(&mut job.root.update, &allocator, styles);
 
     // Process embedded views
     for view in job.views.values_mut() {
-        collapse_in_view(&mut view.update, &allocator);
+        collapse_in_view(&mut view.update, &allocator, styles);
     }
 }
 
@@ -86,9 +90,12 @@ fn try_collapse_interpolation<'a>(
 }
 
 /// Collapses singleton interpolations within a single view's update list.
+///
+/// `styles` also collapses style and class interpolations.
 fn collapse_in_view<'a>(
     update_ops: &mut crate::ir::list::UpdateOpList<'a>,
     allocator: &'a oxc_allocator::Allocator,
+    styles: bool,
 ) {
     let mut cursor = update_ops.cursor();
 
@@ -97,13 +104,13 @@ fn collapse_in_view<'a>(
             Some(UpdateOp::Attribute(attr)) => {
                 try_collapse_interpolation(&mut attr.expression, &allocator);
             }
-            Some(UpdateOp::StyleProp(style)) => {
+            Some(UpdateOp::StyleProp(style)) if styles => {
                 try_collapse_interpolation(&mut style.expression, &allocator);
             }
-            Some(UpdateOp::StyleMap(style)) => {
+            Some(UpdateOp::StyleMap(style)) if styles => {
                 try_collapse_interpolation(&mut style.expression, &allocator);
             }
-            Some(UpdateOp::ClassMap(class)) => {
+            Some(UpdateOp::ClassMap(class)) if styles => {
                 try_collapse_interpolation(&mut class.expression, &allocator);
             }
             _ => {}
@@ -115,5 +122,5 @@ fn collapse_in_view<'a>(
 ///
 /// Host version - only processes the root unit (no embedded views).
 pub fn collapse_singleton_interpolations_for_host(job: &mut HostBindingCompilationJob<'_>) {
-    collapse_in_view(&mut job.root.update, &job.allocator);
+    collapse_in_view(&mut job.root.update, &job.allocator, true);
 }

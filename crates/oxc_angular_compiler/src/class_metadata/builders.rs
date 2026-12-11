@@ -1066,6 +1066,20 @@ fn build_param_type_expression<'a>(
     {
         return None;
     }
+    // A global with no runtime value (`Partial`, `NodeJS.Timeout`): ngtsc's
+    // `typeToValue` finds an interface or type alias, or nothing, so it's
+    // `undefined` in every mode. Only for a top-level class, which sees just
+    // the file-scope names.
+    if let Some(consts) = const_enum_scope
+        && let (Some(program), Some(decls)) = (consts.program(), local_decls)
+        && crate::component::lib_type_names::names_top_level_lib_type(
+            program,
+            decls,
+            &path.iter().map(Ident::as_str).collect::<std::vec::Vec<_>>(),
+        )
+    {
+        return None;
+    }
     Some(read_prop_path(
         allocator,
         OutputExpression::ReadVar(Box::new_in(
@@ -1230,6 +1244,9 @@ pub(crate) struct LocalDecls<'a> {
     /// Names a `declare global` block declares (root only). See
     /// [`Self::is_type_only_token`].
     global_names: FxHashSet<&'a str>,
+    /// The members of the file's `declare global` blocks, merged (root
+    /// only). See [`Self::declares_global_value`].
+    global_decls: Option<std::boxed::Box<LocalDecls<'a>>>,
     /// Names declared by a `const enum` (also in `value_decls`). See
     /// [`Self::is_const_enum`].
     const_enums: FxHashSet<&'a str>,
@@ -1250,6 +1267,7 @@ impl<'a> LocalDecls<'a> {
         // LocalDecls discovered them.
         let mut globals: std::vec::Vec<&'a Statement<'a>> = std::vec::Vec::new();
         decls.insert_all(stmts, &mut globals);
+        let mut global_decls = LocalDecls::default();
         let mut i = 0;
         while i < globals.len() {
             let stmt = globals[i];
@@ -1257,9 +1275,13 @@ impl<'a> LocalDecls<'a> {
             decls.insert_statement(stmt, &mut globals);
             let mut global = LocalDecls::default();
             global.insert_statement(stmt, &mut std::vec::Vec::new());
-            decls.global_names.extend(global.type_decls);
-            decls.global_names.extend(global.value_decls);
-            decls.global_names.extend(global.namespaces.into_keys());
+            decls.global_names.extend(&global.type_decls);
+            decls.global_names.extend(&global.value_decls);
+            decls.global_names.extend(global.namespaces.keys());
+            global_decls.merge(global);
+        }
+        if !globals.is_empty() {
+            decls.global_decls = Some(std::boxed::Box::new(global_decls));
         }
         decls
     }
@@ -1627,6 +1649,26 @@ impl<'a> LocalDecls<'a> {
             && !self.global_names.contains(root.as_str())
             && !self.merges_a_value(path)
             && self.is_type_only(path)
+    }
+
+    /// Whether a `declare global` block of the file declares the global at
+    /// `path` as a value (a `var`, `function`, `class`, `enum` or
+    /// instantiated namespace). An interface there only merges with the lib
+    /// type. For `NS.Name` only the member counts: a value in `namespace NS`
+    /// leaves `NS.Timeout` a lib interface.
+    pub(crate) fn declares_global_value(&self, path: &[&str]) -> bool {
+        let (Some((name, namespaces)), Some(mut decls)) =
+            (path.split_last(), self.global_decls.as_deref())
+        else {
+            return false;
+        };
+        for namespace in namespaces {
+            match decls.namespaces.get(namespace) {
+                Some(nested) => decls = nested,
+                None => return false,
+            }
+        }
+        decls.value_decls.contains(name) || decls.instantiated_namespaces.contains(name)
     }
 
     /// Whether a namespace on `path` (all names but the last) is also a value.

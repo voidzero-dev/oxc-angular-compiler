@@ -24,7 +24,7 @@ let TestComponent = class TestComponent {
 			type: undefined,
 			decorators: [{ type: Injectable }]
 		},
-		null
+		{ type: undefined }
 	];
 };
 TestComponent = __decorate([Component({

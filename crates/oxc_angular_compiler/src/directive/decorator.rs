@@ -9,7 +9,7 @@ use oxc_allocator::{Allocator, Box, Vec};
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, BindingPattern, CallExpression, Class, ClassElement,
     Declaration, Decorator, Expression, MethodDefinitionKind, ObjectExpression, ObjectPropertyKind,
-    Program, PropertyKey, Statement, TemplateLiteral, VariableDeclarationKind,
+    Program, PropertyKey, Statement, TSType, TemplateLiteral, VariableDeclarationKind,
 };
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::{GetSpan, Span};
@@ -1749,6 +1749,266 @@ pub fn param_decorator_errors<'a>(
         })
         .into_iter()
         .collect()
+}
+
+/// ngtsc's NG2003 (`createUnsuitableInjectionTokenError` in `di.ts`): the
+/// first constructor parameter with no DI token, for a class whose deps
+/// must be valid. That is a `@Component`, a `@Directive` with a `selector`,
+/// a `@Pipe` or an `@NgModule`. A directive without a selector and an
+/// `@Injectable` keep `ɵɵinvalidFactory()` (ngtsc checks an injectable only
+/// with `strictInjectionParameters`, which oxc has no option for).
+///
+/// A parameter has a token when it has `@Inject(x)` or `@Attribute(x)`, or
+/// when its type has a value (`typeToValue`). Only what this file shows is
+/// checked: an import is assumed to have a value unless it is type-only.
+/// Run it only when [`param_decorator_errors`] found nothing: ngtsc throws
+/// those while it reads the parameters, before this check.
+pub fn param_token_error<'a>(
+    class: &'a Class<'a>,
+    import_map: &crate::component::ImportMap<'a>,
+    consts: &StringConsts<'a>,
+) -> Option<OxcDiagnostic> {
+    // ngtsc does not compile a class without a name.
+    let class_name = class.id.as_ref()?.name;
+    if !requires_valid_ctor_deps(class, consts) {
+        return None;
+    }
+    let ctor = crate::util::find_constructor(class)?;
+    crate::util::ctor_params(&ctor.value.params).enumerate().find_map(|(index, param)| {
+        let (help, hints) = missing_token(class, param, import_map, consts)?;
+        let (name, name_span) = match param.pattern {
+            BindingPattern::BindingIdentifier(id) => (id.name.to_string(), id.span),
+            pattern => (index.to_string(), pattern.span()),
+        };
+        let diagnostic = OxcDiagnostic::error(format!(
+            "No suitable injection token for parameter '{name}' of class '{class_name}'."
+        ))
+        .with_help(help)
+        .with_label(name_span);
+        Some(
+            hints
+                .into_iter()
+                .fold(diagnostic, |d, (span, message)| d.and_label(span.label(message))),
+        )
+    })
+}
+
+/// Whether ngtsc validates `class`'s constructor deps (see [`param_token_error`]).
+fn requires_valid_ctor_deps<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>) -> bool {
+    class.decorators.iter().any(|decorator| {
+        let kind = super::angular_class_decorator(decorator, consts);
+        if !matches!(kind, Some("Component" | "Directive" | "Pipe" | "NgModule")) {
+            return false;
+        }
+        // Like ngtsc's `unwrapExpression`: strip `(...)` and `as` only.
+        let mut config = match &decorator.expression {
+            Expression::CallExpression(call) => {
+                call.arguments.first().and_then(Argument::as_expression)
+            }
+            _ => None,
+        };
+        while let Some(arg) = config {
+            config = match arg {
+                Expression::ParenthesizedExpression(e) => Some(&e.expression),
+                Expression::TSAsExpression(e) => Some(&e.expression),
+                _ => break,
+            };
+        }
+        let config = match config {
+            Some(Expression::ObjectExpression(config)) => Some(config.as_ref()),
+            _ => None,
+        };
+        // A `jit` key forces JIT for a component, directive or NgModule, so
+        // ngtsc never reads its deps. A pipe has no `jit` option.
+        if kind != Some("Pipe")
+            && config.is_some_and(|c| config_property(c, "jit", consts).is_some())
+        {
+            return false;
+        }
+        match kind {
+            // `extractDirectiveMetadata` validates when `selector` is set. An
+            // empty or non-string one is its own error first.
+            Some("Directive") => {
+                config.is_some_and(|c| config_property(c, "selector", consts).is_some())
+            }
+            _ => true,
+        }
+    })
+}
+
+/// Why `param` has no DI token, as ngtsc's chain message and its hints (the
+/// type node, then the declaration or import), or `None` when it has one.
+fn missing_token<'a>(
+    class: &Class<'a>,
+    param: crate::util::CtorParam<'_, 'a>,
+    import_map: &crate::component::ImportMap<'a>,
+    consts: &StringConsts<'a>,
+) -> Option<(&'static str, std::vec::Vec<(Span, &'static str)>)> {
+    const INJECT: &str = "Consider using the @Inject decorator to specify an injection token.";
+    const UNSUPPORTED: &str = "This type is not supported as injection token.";
+    const NO_VALUE: &str =
+        "This type does not have a value, so it cannot be used as injection token.";
+    const DECLARED: &str = "The type is declared here.";
+
+    // `@Inject(x)` / `@Attribute(x)`: any argument is the token.
+    if param.decorators.iter().any(|d| {
+        matches!(super::angular_param_decorator(d, Some(consts)), Some("Inject" | "Attribute"))
+    }) {
+        return None;
+    }
+    let Some(annotation) = param.type_annotation else {
+        return Some((
+            "Consider adding a type to the parameter or use the @Inject decorator to specify an injection token.",
+            vec![],
+        ));
+    };
+    // `getConstructorParameters` narrows `T | null` to `T` (only a bare
+    // `null`, not `(null)`), and `typeToValue` reads a type reference only,
+    // not one in parentheses.
+    let mut ty = &annotation.type_annotation;
+    if let TSType::TSUnionType(union) = ty {
+        let mut rest = union.types.iter().filter(|t| !matches!(t, TSType::TSNullKeyword(_)));
+        if let (Some(only), None) = (rest.next(), rest.next()) {
+            ty = only;
+        }
+    }
+    let TSType::TSTypeReference(reference) = ty else {
+        return Some((INJECT, vec![(ty.span(), UNSUPPORTED)]));
+    };
+    let path = crate::class_metadata::entity_path(&reference.type_name)?;
+    let root = path.first()?;
+    // `decl` is where the type is declared, when it is in this file.
+    let no_value = |decl: Option<Span>| {
+        let mut hints = vec![(ty.span(), NO_VALUE)];
+        hints.extend(decl.map(|span| (span, DECLARED)));
+        Some((INJECT, hints))
+    };
+    if path.len() == 1
+        && let Some(param) = class
+            .type_parameters
+            .as_ref()
+            .and_then(|tp| tp.params.iter().find(|p| p.name.name.as_str() == root.as_str()))
+    {
+        return no_value(Some(param.span));
+    }
+    if let Some(import) = import_map.get(root) {
+        if import.is_type_only {
+            let mut hints = vec![(
+                ty.span(),
+                "This type is imported using a type-only import, which prevents it from being usable as an injection token.",
+            )];
+            hints.extend(
+                consts
+                    .program()
+                    .and_then(|program| type_only_import_span(program, root.as_str()))
+                    .map(|span| (span, "The type-only import occurs here.")),
+            );
+            return Some((
+                "Consider changing the type-only import to a regular import, or use the @Inject decorator to specify an injection token.",
+                hints,
+            ));
+        }
+        // The declaration is in the other file.
+        return if consts.is_imported_const_enum(&path) { no_value(None) } else { None };
+    }
+    let decls = consts.local_decls()?;
+    if decls.is_type_only_token(&path, class) || decls.is_const_enum(&path) {
+        no_value(consts.program().and_then(|program| first_declaration(&program.body, &path)))
+    } else {
+        None
+    }
+}
+
+/// The node ngtsc's "The type-only import occurs here." points at for the
+/// import of `local`: the specifier of `import {type X}`, or the import
+/// clause (`type {X}`, `type X`, `type * as X`) of `import type`.
+fn type_only_import_span(program: &Program<'_>, local: &str) -> Option<Span> {
+    use oxc_ast::ast::ImportDeclarationSpecifier as Spec;
+    program.body.iter().find_map(|stmt| {
+        let Statement::ImportDeclaration(import) = stmt else { return None };
+        let spec = import.specifiers.as_ref()?.iter().find(|spec| spec.local().name == local)?;
+        if let Spec::ImportSpecifier(spec) = spec
+            && spec.import_kind.is_type()
+        {
+            return Some(spec.span);
+        }
+        if !import.import_kind.is_type() {
+            return None;
+        }
+        // The clause runs from `type` to the end of the bindings, before `from`.
+        let text = program.source_text;
+        let after_import = import.span.start as usize + "import".len();
+        let start = after_import + text[after_import..].find("type")?;
+        let before_from = text[..import.source.span.start as usize].trim_end();
+        let end = before_from.strip_suffix("from")?.trim_end().len();
+        (start < end).then(|| Span::new(start as u32, end as u32))
+    })
+}
+
+/// The first declaration of the type `path` (`["NS", "I"]`) in `stmts`, as
+/// the TypeScript symbol's `declarations[0]`: an interface, type alias, enum
+/// or namespace, with its `export` / `declare` modifiers.
+fn first_declaration(stmts: &[Statement<'_>], path: &[Ident<'_>]) -> Option<Span> {
+    use oxc_ast::ast::ExportDefaultDeclarationKind;
+    let (name, rest) = path.split_first()?;
+    let name = name.as_str();
+    stmts.iter().find_map(|stmt| {
+        let (decl, span) = match stmt {
+            Statement::ExportDeclaration(export) => (&export.declaration, export.span),
+            Statement::ExportDefaultDeclaration(export) => {
+                return match &export.declaration {
+                    ExportDefaultDeclarationKind::TSInterfaceDeclaration(iface)
+                        if rest.is_empty() && iface.id.name == name =>
+                    {
+                        Some(export.span)
+                    }
+                    _ => None,
+                };
+            }
+            stmt => (stmt.as_declaration()?, stmt.span()),
+        };
+        match decl {
+            Declaration::TSInterfaceDeclaration(d) if d.id.name == name => {
+                rest.is_empty().then_some(span)
+            }
+            Declaration::TSTypeAliasDeclaration(d) if d.id.name == name => {
+                rest.is_empty().then_some(span)
+            }
+            Declaration::TSEnumDeclaration(d) if d.id.name == name => {
+                rest.is_empty().then_some(span)
+            }
+            Declaration::TSNamespaceDeclaration(d) if d.id.name == name => {
+                if rest.is_empty() {
+                    Some(span)
+                } else {
+                    namespace_declaration(&d.body, rest)
+                }
+            }
+            _ => None,
+        }
+    })
+}
+
+/// [`first_declaration`] inside a namespace body.
+fn namespace_declaration(
+    body: &oxc_ast::ast::TSNamespaceDeclarationBody<'_>,
+    path: &[Ident<'_>],
+) -> Option<Span> {
+    use oxc_ast::ast::TSNamespaceDeclarationBody as Body;
+    match body {
+        Body::TSModuleBlock(block) => first_declaration(&block.body, path),
+        // `namespace A.B {}`: `B` is the only name declared in `A`.
+        Body::TSNamespaceDeclaration(inner) => {
+            let (name, rest) = path.split_first()?;
+            if inner.id.name != name.as_str() {
+                None
+            } else if rest.is_empty() {
+                Some(inner.span)
+            } else {
+                namespace_declaration(&inner.body, rest)
+            }
+        }
+    }
 }
 
 /// ngtsc's error for the `@Input(...)` decorator of the member `name`

@@ -10958,12 +10958,13 @@ export class TestComponent {
         result.code
     );
 
-    // The foreign @Inject is not Angular's: upstream emits `null` for a param
-    // with no type and no (Angular) decorators, and it's lowered as __param.
+    // The foreign @Inject is not Angular's: the param keeps only its type
+    // (`any` gives `{ type: undefined }`, `null` is only for a param with no
+    // annotation), and it's lowered as __param. Verified against
+    // @angular/compiler-cli@22.3.0's JIT transform.
     assert!(
-        compact.contains("type:Injectable}]},\nnull]")
-            || compact.contains("type:Injectable}]},null]"),
-        "foreign-decorated param should be emitted as null. Got:\n{}",
+        compact.contains("type:Injectable}]},{type:undefined}]"),
+        "foreign-decorated param should be emitted as {{ type: undefined }}. Got:\n{}",
         result.code
     );
     assert!(
@@ -16754,7 +16755,9 @@ export class X {
 
     let result = transform_angular_file(&allocator, "x.component.ts", source, None, None);
 
-    assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
+    // ngtsc rejects the class with NG2003 (checked against @angular/compiler-cli 22.3.0).
+    let messages: Vec<String> = result.diagnostics.iter().map(|d| d.message.to_string()).collect();
+    assert_eq!(messages, ["No suitable injection token for parameter 'svc' of class 'X'."]);
 
     let code = &result.code;
 
@@ -16803,7 +16806,9 @@ export class X {
 
     let result = transform_angular_file(&allocator, "x.component.ts", source, None, None);
 
-    assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
+    // ngtsc rejects the class with NG2003 (checked against @angular/compiler-cli 22.3.0).
+    let messages: Vec<String> = result.diagnostics.iter().map(|d| d.message.to_string()).collect();
+    assert_eq!(messages, ["No suitable injection token for parameter 'svc' of class 'X'."]);
 
     let code = &result.code;
 
@@ -16845,7 +16850,12 @@ export class XDirective {
 
     let result = transform_angular_file(&allocator, "x.directive.ts", source, None, None);
 
-    assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
+    // ngtsc rejects the class with NG2003 (checked against @angular/compiler-cli 22.3.0).
+    let messages: Vec<String> = result.diagnostics.iter().map(|d| d.message.to_string()).collect();
+    assert_eq!(
+        messages,
+        ["No suitable injection token for parameter 'svc' of class 'XDirective'."]
+    );
 
     let code = &result.code;
 
@@ -18638,7 +18648,12 @@ fn test_param_decorator_checks_respect_import_and_kind() {
             Some("Unexpected decorator Inj on parameter."),
         ),
     ] {
-        let diagnostics = expect_diagnostics(source);
+        // With no param-decorator error, `x: any` gets NG2003 (no suitable
+        // injection token), as in ngtsc.
+        let diagnostics: Vec<String> = expect_diagnostics(source)
+            .into_iter()
+            .filter(|d| !d.starts_with("No suitable injection token"))
+            .collect();
         match expected {
             Some(expected) => assert!(
                 diagnostics.iter().any(|d| d.contains(expected)),

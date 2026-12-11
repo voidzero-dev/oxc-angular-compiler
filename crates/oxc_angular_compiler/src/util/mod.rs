@@ -71,6 +71,8 @@ pub struct CtorParam<'c, 'a> {
     pub type_annotation: Option<&'c oxc_ast::ast::TSTypeAnnotation<'a>>,
     /// Whether this is the rest parameter (`...args`).
     pub is_rest: bool,
+    /// The parameter's name or pattern (`xs` for `...xs`).
+    pub pattern: &'c oxc_ast::ast::BindingPattern<'a>,
 }
 
 /// Every parameter of `params` in order, the rest parameter last.
@@ -85,11 +87,13 @@ pub fn ctor_params<'c, 'a>(
         decorators: &param.decorators,
         type_annotation: param.type_annotation.as_deref(),
         is_rest: false,
+        pattern: &param.pattern,
     });
     let rest = params.rest.iter().map(|rest| CtorParam {
         decorators: &rest.decorators,
         type_annotation: rest.type_annotation.as_deref(),
         is_rest: true,
+        pattern: &rest.rest.argument,
     });
     items.chain(rest)
 }

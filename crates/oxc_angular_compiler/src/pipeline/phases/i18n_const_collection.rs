@@ -890,8 +890,9 @@ fn create_cooked_raw_string(meta_block: &str, message_part: &str) -> (String, St
 /// `params[ph.text]`).
 ///
 /// A placeholder with no value is an error. Angular's `params[ph.text]` is then
-/// `undefined` and ngtsc fails to emit the template (this happens for i18n in or around
-/// `@boundary` / `@error` blocks, whose views the i18n phases skip).
+/// `undefined` and ngtsc fails to emit the template. This happens for i18n in or around
+/// `@boundary` / `@error` blocks, whose views the i18n phases skip, and for an
+/// interpolated `i18n-*` attribute inside `ngNonBindable`, which has no binding.
 fn find_param_value(
     params_map: &FxHashMap<String, I18nParamExpr>,
     placeholder_name: &str,
@@ -899,7 +900,7 @@ fn find_param_value(
 ) -> I18nParamExpr {
     params_map.get(placeholder_name).cloned().unwrap_or_else(|| {
         errors.push(OxcDiagnostic::error(format!(
-            "The i18n placeholder \"{placeholder_name}\" has no value. Angular's compiler also fails on this template: i18n placeholders in or around @boundary and @error blocks are not supported yet."
+            "The i18n placeholder \"{placeholder_name}\" has no value. Angular's compiler also fails on this template. This happens when i18n meets ngNonBindable (i18n on or around an ngNonBindable element, or an interpolated i18n-* attribute inside one), and for i18n placeholders in or around @boundary and @error blocks."
         )));
         I18nParamExpr::Literal(String::new())
     })

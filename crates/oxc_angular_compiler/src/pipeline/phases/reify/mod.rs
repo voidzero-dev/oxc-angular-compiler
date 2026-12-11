@@ -19,6 +19,7 @@ use oxc_str::Ident;
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
 
+use crate::AngularVersion;
 use crate::ast::expression::AngularExpression;
 use crate::ir::enums::BindingKind;
 use crate::ir::expression::{
@@ -117,6 +118,68 @@ fn convert_output_expr_ir_nodes<'a>(
     }
 }
 
+/// Version-dependent choices for reifying update ops.
+#[derive(Debug, Clone, Copy)]
+struct UpdateReifyOptions {
+    /// Whether to use standalone `ɵɵinterpolate*` (Angular 20+) or combined
+    /// `ɵɵpropertyInterpolate*`/`ɵɵattributeInterpolate*` (Angular 19-).
+    supports_value_interpolation: bool,
+    /// Whether to use `ɵɵdomProperty` (Angular 20+) or `ɵɵhostProperty` (Angular 19-).
+    supports_dom_property: bool,
+    /// Whether an interpolation call keeps a trailing `""` argument
+    /// (before v20.0.0-next.2).
+    keeps_trailing_empty_string: bool,
+    /// Which template property names are ARIA bindings.
+    aria: AriaBindings,
+}
+
+impl UpdateReifyOptions {
+    /// The options for `version`; `None` means the latest version.
+    fn new(version: Option<AngularVersion>) -> Self {
+        Self {
+            supports_value_interpolation: version.is_none_or(|v| v.supports_value_interpolation()),
+            supports_dom_property: version.is_none_or(|v| v.supports_dom_property()),
+            keeps_trailing_empty_string: version
+                .is_some_and(|v| !v.drops_trailing_empty_interpolation_string()),
+            aria: AriaBindings::new(version),
+        }
+    }
+}
+
+/// How a template property binding with an ARIA name is reified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AriaBindings {
+    /// Before v20.2.0-next.2: like any other property.
+    None,
+    /// v20.2.0-next.2 to v20.3.2 and v21.0.0-next.0 to next.4: a name that
+    /// starts with `aria` (`isAriaProperty`) is `ɵɵariaProperty(name)` in Full
+    /// mode and `ɵɵattribute(ariaAttrName(name))` in DomOnly mode.
+    AriaPrefix,
+    /// Later: an `aria-*` name is `ɵɵariaProperty(name)` in Full mode. In
+    /// DomOnly mode binding specialization already made it an attribute.
+    AriaDashPrefix,
+}
+
+impl AriaBindings {
+    fn new(version: Option<AngularVersion>) -> Self {
+        match version {
+            None => Self::AriaDashPrefix,
+            Some(v) if !v.supports_aria_property() => Self::None,
+            Some(v) if v.reifies_host_aria_properties_as_attributes() => Self::AriaPrefix,
+            Some(_) => Self::AriaDashPrefix,
+        }
+    }
+
+    /// Whether `name` is an ARIA binding name.
+    fn matches(self, name: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::AriaPrefix => is_aria_property(name),
+            Self::AriaDashPrefix => is_aria_attribute(name),
+        }
+    }
+}
+
 /// Context for reifying operations, holding information needed across views.
 struct ReifyContext<'a> {
     /// Map from view xref to its function name (set by naming phase).
@@ -129,11 +192,8 @@ struct ReifyContext<'a> {
     mode: TemplateCompilationMode,
     /// Whether to use `ɵɵconditionalCreate` (Angular 20+) or `ɵɵtemplate` (Angular 19-).
     supports_conditional_create: bool,
-    /// Whether to use standalone `ɵɵinterpolate*` (Angular 20+) or combined
-    /// `ɵɵpropertyInterpolate*`/`ɵɵattributeInterpolate*` (Angular 19-).
-    supports_value_interpolation: bool,
-    /// Whether to use `ɵɵdomProperty` (Angular 20+) or `ɵɵhostProperty` (Angular 19-).
-    supports_dom_property: bool,
+    /// Version-dependent choices for update ops.
+    options: UpdateReifyOptions,
     /// Namespace identifier for `@angular/core` runtime imports (`i0.ɵɵ*`).
     core_namespace: &'a str,
 }
@@ -165,16 +225,14 @@ pub fn reify(job: &mut ComponentCompilationJob<'_>) {
         }
     }
     let supports_conditional_create = job.supports_conditional_create();
-    let supports_value_interpolation = job.supports_value_interpolation();
-    let supports_dom_property = job.supports_dom_property();
+    let options = UpdateReifyOptions::new(job.angular_version);
     let ctx = ReifyContext {
         view_fn_names,
         view_decls,
         view_vars,
         mode,
         supports_conditional_create,
-        supports_value_interpolation,
-        supports_dom_property,
+        options,
         core_namespace: job.core_namespace.as_str(),
     };
 
@@ -227,8 +285,7 @@ struct ArrowFunctionReifier<'a, 'b> {
     expressions: &'b ExpressionStore<'a>,
     root_xref: XrefId,
     mode: TemplateCompilationMode,
-    supports_value_interpolation: bool,
-    supports_dom_property: bool,
+    options: UpdateReifyOptions,
     pool: RefCell<&'b mut ConstantPool<'a>>,
     diagnostics: RefCell<&'b mut Vec<OxcDiagnostic>>,
 }
@@ -271,8 +328,7 @@ impl<'a> ArrowFunctionReifier<'a, '_> {
                 self.root_xref,
                 self.mode,
                 &mut self.diagnostics.borrow_mut(),
-                self.supports_value_interpolation,
-                self.supports_dom_property,
+                self.options,
             ) {
                 statements.push(stmt);
             }
@@ -354,8 +410,7 @@ fn arrow_reifier<'a, 'b>(
         expressions,
         root_xref,
         mode: ctx.mode,
-        supports_value_interpolation: ctx.supports_value_interpolation,
-        supports_dom_property: ctx.supports_dom_property,
+        options: ctx.options,
         pool: RefCell::new(pool),
         diagnostics: RefCell::new(diagnostics),
     }
@@ -430,8 +485,7 @@ fn reify_view_to_stmts<'a>(
             root_xref,
             ctx.mode,
             diagnostics,
-            ctx.supports_value_interpolation,
-            ctx.supports_dom_property,
+            ctx.options,
         );
         if let Some(s) = stmt {
             update_stmts.push(s);
@@ -584,8 +638,7 @@ fn reify_create_op<'a>(
                     root_xref,
                     ctx.mode,
                     diagnostics,
-                    ctx.supports_value_interpolation,
-                    ctx.supports_dom_property,
+                    ctx.options,
                 ) {
                     handler_stmts.push(stmt);
                 }
@@ -906,8 +959,7 @@ fn reify_create_op<'a>(
                     root_xref,
                     ctx.mode,
                     diagnostics,
-                    ctx.supports_value_interpolation,
-                    ctx.supports_dom_property,
+                    ctx.options,
                 ) {
                     handler_stmts.push(stmt);
                 }
@@ -932,8 +984,7 @@ fn reify_create_op<'a>(
                     root_xref,
                     ctx.mode,
                     diagnostics,
-                    ctx.supports_value_interpolation,
-                    ctx.supports_dom_property,
+                    ctx.options,
                 ) {
                     handler_stmts.push(stmt);
                 }
@@ -971,8 +1022,7 @@ fn reify_create_op<'a>(
                     root_xref,
                     ctx.mode,
                     diagnostics,
-                    ctx.supports_value_interpolation,
-                    ctx.supports_dom_property,
+                    ctx.options,
                 ) {
                     handler_stmts.push(stmt);
                 }
@@ -1150,10 +1200,15 @@ fn reify_update_op<'a>(
     root_xref: XrefId,
     mode: TemplateCompilationMode,
     diagnostics: &mut Vec<OxcDiagnostic>,
-    supports_value_interpolation: bool,
-    supports_dom_property: bool,
+    options: UpdateReifyOptions,
 ) -> Option<OutputStatement<'a>> {
     let is_dom_only = mode == TemplateCompilationMode::DomOnly;
+    let UpdateReifyOptions {
+        supports_value_interpolation,
+        supports_dom_property,
+        keeps_trailing_empty_string,
+        aria,
+    } = options;
 
     match op {
         UpdateOp::Property(prop) => {
@@ -1172,7 +1227,7 @@ fn reify_update_op<'a>(
                     &prop.expression,
                     expressions,
                     root_xref,
-                    has_extra_args,
+                    has_extra_args || keeps_trailing_empty_string,
                 );
                 Some(create_property_interpolate_stmt(
                     &allocator,
@@ -1192,7 +1247,18 @@ fn reify_update_op<'a>(
                     root_xref,
                 );
                 if is_dom_only && !is_animation {
-                    if supports_dom_property {
+                    if aria == AriaBindings::AriaPrefix && aria.matches(prop.name.as_str()) {
+                        let name = aria_attr_name(prop.name.as_str());
+                        let name = Ident::from(allocator.alloc_str(&name));
+                        Some(create_attribute_stmt_with_expr(
+                            allocator,
+                            core_namespace,
+                            &name,
+                            expr,
+                            None,
+                            None,
+                        ))
+                    } else if supports_dom_property {
                         Some(create_dom_property_stmt(
                             &allocator,
                             core_namespace,
@@ -1209,7 +1275,7 @@ fn reify_update_op<'a>(
                             prop.sanitizer.as_ref(),
                         ))
                     }
-                } else if is_aria_attribute(prop.name.as_str()) {
+                } else if aria.matches(prop.name.as_str()) {
                     Some(create_aria_property_stmt(allocator, core_namespace, &prop.name, expr))
                 } else {
                     Some(create_property_stmt_with_expr(
@@ -1230,7 +1296,7 @@ fn reify_update_op<'a>(
                 &interp.interpolation,
                 expressions,
                 root_xref,
-                false,
+                keeps_trailing_empty_string,
             );
             Some(create_text_interpolate_stmt_with_args(
                 allocator,
@@ -1263,7 +1329,7 @@ fn reify_update_op<'a>(
                     &style.expression,
                     expressions,
                     root_xref,
-                    has_extra_args,
+                    has_extra_args || keeps_trailing_empty_string,
                 );
                 Some(create_style_prop_interpolate_stmt(
                     &allocator,
@@ -1309,15 +1375,16 @@ fn reify_update_op<'a>(
             let is_interpolation = matches!(*attr.expression, IrExpression::Interpolation(_));
 
             if is_interpolation && !supports_value_interpolation {
-                // Angular 19: Use ɵɵattributeInterpolate*("name", s0, v0, s1, ..., [sanitizer], [ns])
-                let has_extra_args = attr.sanitizer.is_some() || attr.namespace.is_some();
+                // Angular 19: Use ɵɵattributeInterpolate*("name", s0, v0, s1, ..., [sanitizer]).
+                // It takes no namespace.
+                let has_extra_args = attr.sanitizer.is_some();
                 let (interp_args, expr_count) = reify_interpolation(
                     &allocator,
                     core_namespace,
                     &attr.expression,
                     expressions,
                     root_xref,
-                    has_extra_args,
+                    has_extra_args || keeps_trailing_empty_string,
                 );
                 Some(create_attribute_interpolate_stmt(
                     &allocator,
@@ -1326,7 +1393,6 @@ fn reify_update_op<'a>(
                     interp_args,
                     expr_count,
                     attr.sanitizer.as_ref(),
-                    attr.namespace.as_ref(),
                 ))
             } else {
                 // Angular 20+: Use ɵɵattribute("name", ɵɵinterpolate1(...))
@@ -1433,7 +1499,7 @@ fn reify_update_op<'a>(
                     &style.expression,
                     expressions,
                     root_xref,
-                    false,
+                    keeps_trailing_empty_string,
                 );
                 Some(create_style_map_interpolate_stmt(
                     allocator,
@@ -1464,7 +1530,7 @@ fn reify_update_op<'a>(
                     &class.expression,
                     expressions,
                     root_xref,
-                    false,
+                    keeps_trailing_empty_string,
                 );
                 Some(create_class_map_interpolate_stmt(
                     allocator,
@@ -1589,16 +1655,16 @@ fn reify_update_op<'a>(
 /// Reify an interpolation expression to arguments for textInterpolate.
 /// Converts an IR interpolation expression to a flat list of interleaved string/expression args.
 ///
-/// When `has_extra_args` is true, trailing empty strings are preserved so that extra args
-/// (sanitizer, namespace, unit) occupy the correct positional slot. When false, trailing
-/// empty strings are dropped (the Angular runtime defaults them to "").
+/// When `keep_trailing_empty` is true, a trailing empty string is kept: extra args
+/// (sanitizer, unit) follow it, or the version keeps it (before v20.0.0-next.2). When
+/// false, it is dropped (the Angular runtime defaults it to "").
 fn reify_interpolation<'a>(
     allocator: &'a oxc_allocator::Allocator,
     core_namespace: &'a str,
     interpolation: &IrExpression<'a>,
     expressions: &ExpressionStore<'a>,
     root_xref: XrefId,
-    has_extra_args: bool,
+    keep_trailing_empty: bool,
 ) -> (OxcVec<'a, OutputExpression<'a>>, usize) {
     match interpolation {
         IrExpression::Interpolation(ir_interp) => {
@@ -1636,11 +1702,9 @@ fn reify_interpolation<'a>(
                 }
                 if ir_interp.strings.len() > ir_interp.expressions.len() {
                     if let Some(trailing) = ir_interp.strings.last() {
-                        // Drop trailing empty strings only when no extra args follow.
-                        // When extra args (sanitizer, namespace, unit) are appended by the
-                        // caller, the trailing empty string must be kept as a positional
-                        // separator so the extra args occupy the correct slots.
-                        if !trailing.is_empty() || has_extra_args {
+                        // Drop a trailing empty string unless extra args (sanitizer, unit)
+                        // follow it, or the version keeps it (before v20.0.0-next.2).
+                        if !trailing.is_empty() || keep_trailing_empty {
                             args.push(OutputExpression::Literal(Box::new_in(
                                 LiteralExpr {
                                     value: LiteralValue::String(trailing.clone()),
@@ -1684,7 +1748,7 @@ fn reify_interpolation<'a>(
                     }
                     if ang_interp.strings.len() > ang_interp.expressions.len() {
                         if let Some(trailing) = ang_interp.strings.last() {
-                            if !trailing.is_empty() || has_extra_args {
+                            if !trailing.is_empty() || keep_trailing_empty {
                                 args.push(OutputExpression::Literal(Box::new_in(
                                     LiteralExpr {
                                         value: LiteralValue::String(trailing.clone()),
@@ -1727,8 +1791,7 @@ fn reify_interpolation<'a>(
 pub fn reify_host(job: &mut HostBindingCompilationJob<'_>) {
     let allocator = job.allocator;
     let root_xref = job.root.xref;
-    let supports_value_interpolation = job.supports_value_interpolation();
-    let supports_dom_property = job.supports_dom_property();
+    let options = UpdateReifyOptions::new(job.angular_version);
     let core_namespace = job.core_namespace.as_str();
     let mut diagnostics = Vec::new();
 
@@ -1740,8 +1803,7 @@ pub fn reify_host(job: &mut HostBindingCompilationJob<'_>) {
             expressions: &job.expressions,
             root_xref,
             mode: TemplateCompilationMode::Full,
-            supports_value_interpolation,
-            supports_dom_property,
+            options,
             pool: RefCell::new(&mut job.pool),
             diagnostics: RefCell::new(&mut diagnostics),
         };
@@ -1763,8 +1825,7 @@ pub fn reify_host(job: &mut HostBindingCompilationJob<'_>) {
             &job.expressions,
             root_xref,
             &mut diagnostics,
-            supports_value_interpolation,
-            supports_dom_property,
+            options,
         );
         if let Some(s) = stmt {
             job.root.create_statements.push(s);
@@ -1810,8 +1871,7 @@ pub fn reify_host(job: &mut HostBindingCompilationJob<'_>) {
             root_xref,
             TemplateCompilationMode::Full,
             &mut diagnostics,
-            supports_value_interpolation,
-            supports_dom_property,
+            options,
         );
         if let Some(s) = stmt {
             job.root.update_statements.push(s);
@@ -1829,8 +1889,7 @@ fn reify_host_create_op<'a>(
     expressions: &ExpressionStore<'a>,
     root_xref: XrefId,
     diagnostics: &mut Vec<OxcDiagnostic>,
-    supports_value_interpolation: bool,
-    supports_dom_property: bool,
+    options: UpdateReifyOptions,
 ) -> Option<OutputStatement<'a>> {
     match op {
         CreateOp::Listener(listener) => {
@@ -1857,8 +1916,7 @@ fn reify_host_create_op<'a>(
                     root_xref,
                     TemplateCompilationMode::Full,
                     diagnostics,
-                    supports_value_interpolation,
-                    supports_dom_property,
+                    options,
                 ) {
                     handler_stmts.push(stmt);
                 }
@@ -1935,8 +1993,7 @@ fn reify_host_create_op<'a>(
                     root_xref,
                     TemplateCompilationMode::Full,
                     diagnostics,
-                    supports_value_interpolation,
-                    supports_dom_property,
+                    options,
                 ) {
                     handler_stmts.push(stmt);
                 }
@@ -1975,8 +2032,7 @@ fn reify_host_create_op<'a>(
                     root_xref,
                     TemplateCompilationMode::Full,
                     diagnostics,
-                    supports_value_interpolation,
-                    supports_dom_property,
+                    options,
                 ) {
                     handler_stmts.push(stmt);
                 }
@@ -2150,8 +2206,7 @@ fn reify_track_by<'a>(
                 root_xref,
                 TemplateCompilationMode::Full,
                 diagnostics,
-                true, // supports_value_interpolation (not relevant for track-by)
-                true, // supports_dom_property (not relevant for track-by)
+                UpdateReifyOptions::new(None),
             ) {
                 statements.push(stmt);
             }
