@@ -1269,6 +1269,41 @@ impl JitDecoratorScope<'_> {
             .is_some_and(|symbol| !scoping.symbol_flags(symbol).is_import())
     }
 
+    /// Whether `expr` reads a binding of a scope around the class other than
+    /// the file's (`URL` in `function f() { const URL = ''; @Component({
+    /// templateUrl: URL }) class C {} }`). The resource folding reads names
+    /// from the file's top-level declarations only, so it would read a
+    /// same-named one there instead. Bindings declared inside `expr` itself
+    /// are left to the evaluator.
+    fn reads_enclosing_binding(&self, expr: &Expression<'_>) -> bool {
+        struct Reads<'s> {
+            scoping: &'s oxc_semantic::Scoping,
+            span: Span,
+            found: bool,
+        }
+        impl<'a> oxc_ast_visit::Visit<'a> for Reads<'_> {
+            fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
+                let Some(symbol) = it
+                    .reference_id
+                    .get()
+                    .and_then(|reference| self.scoping.get_reference(reference).symbol_id())
+                else {
+                    return;
+                };
+                let declared = self.scoping.symbol_span(symbol);
+                if self.scoping.symbol_scope_id(symbol) != self.scoping.root_scope_id()
+                    && !(self.span.start <= declared.start && declared.end <= self.span.end)
+                {
+                    self.found = true;
+                }
+            }
+        }
+        let Some(scoping) = self.scoping else { return false };
+        let mut reads = Reads { scoping, span: expr.span(), found: false };
+        oxc_ast_visit::Visit::visit_expression(&mut reads, expr);
+        reads.found
+    }
+
     /// The source text of `span`, with the nested classes' edits inside it.
     fn text(&self, source: &str, span: Span) -> String {
         let edits: std::vec::Vec<Edit> = self
@@ -2766,7 +2801,18 @@ fn build_jit_decorator_text<'a>(
     resource_counter: &mut u32,
     resource_imports: &mut std::vec::Vec<(String, String)>, // (import_name, specifier)
     consts: &crate::directive::StringConsts<'a>,
+    scope: JitDecoratorScope<'_>,
 ) -> String {
+    // A URL that reads a binding of an enclosing function or block stays as
+    // written, like any URL the folding can't read (see
+    // [`JitDecoratorScope::reads_enclosing_binding`]).
+    let resolve = |expr: &'a Expression<'a>| {
+        if scope.reads_enclosing_binding(expr) {
+            None
+        } else {
+            crate::directive::evaluate_string_value(allocator, expr, consts)
+        }
+    };
     let expr_start = decorator.expression.span().start as usize;
     let expr_end = decorator.expression.span().end as usize;
     let expr_text = &source[expr_start..expr_end];
@@ -2811,9 +2857,7 @@ fn build_jit_decorator_text<'a>(
                     // Resolve the URL the way AOT extraction reads it (the
                     // const folder, then the partial evaluator) so JIT and AOT
                     // accept the same metadata shapes.
-                    if let Some(url) =
-                        crate::directive::evaluate_string_value(allocator, &prop.value, consts)
-                    {
+                    if let Some(url) = resolve(&prop.value) {
                         let import_name = format!("__NG_CLI_RESOURCE__{}", *resource_counter);
                         let specifier = format!("angular:jit:template:file;{}", url.as_str());
                         resource_imports.push((import_name.clone(), specifier));
@@ -2828,9 +2872,7 @@ fn build_jit_decorator_text<'a>(
                 }
                 Some("styleUrl") => {
                     // Single style URL
-                    if let Some(url) =
-                        crate::directive::evaluate_string_value(allocator, &prop.value, consts)
-                    {
+                    if let Some(url) = resolve(&prop.value) {
                         let import_name = format!("__NG_CLI_RESOURCE__{}", *resource_counter);
                         let specifier = format!("angular:jit:style:file;{}", url.as_str());
                         resource_imports.push((import_name.clone(), specifier));
@@ -2853,9 +2895,7 @@ fn build_jit_decorator_text<'a>(
                             // through `as_expression()` and let the resolver
                             // decide which shapes fold.
                             let Some(elem_expr) = elem.as_expression() else { continue };
-                            if let Some(url) = crate::directive::evaluate_string_value(
-                                allocator, elem_expr, consts,
-                            ) {
+                            if let Some(url) = resolve(elem_expr) {
                                 let import_name =
                                     format!("__NG_CLI_RESOURCE__{}", *resource_counter);
                                 let specifier = format!("angular:jit:style:file;{}", url.as_str());
@@ -3465,6 +3505,7 @@ fn collect_jit_class_info<'a>(
                 resource_counter,
                 resource_imports,
                 string_consts,
+                scope,
             );
             all_class_decorator_texts.push(text);
         } else {

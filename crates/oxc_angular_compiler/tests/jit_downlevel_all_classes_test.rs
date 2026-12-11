@@ -779,3 +779,99 @@ export function f() {
         .collect();
     assert!(code.contains(&format!("staticctorParameters=()=>[{}];", params.join(","))), "{code}");
 }
+
+/// The resource URLs fold against the file's top-level `const`s by name. A
+/// URL that reads a binding of the function or block around a nested class
+/// isn't the top-level one, so it stays as written, like any URL the folding
+/// can't read (the Angular CLI's JIT resource transform rewrites only string
+/// literals).
+#[test]
+fn resource_urls_reading_a_shadowing_local_binding_are_not_folded() {
+    let code = compact(&transform_jit(
+        r"
+import {Component} from '@angular/core';
+const URL = './outer.html';
+const CSS = './outer.css';
+export function make() {
+  const URL = './inner.html';
+  const CSS = './inner.css';
+  @Component({selector: 'c', templateUrl: URL, styleUrl: CSS}) class C {}
+  return C;
+}
+export function list(CSS: string) {
+  @Component({selector: 'l', template: '', styleUrls: [CSS, `${CSS}`, './x' + CSS, 'a.css']}) class L {}
+  return L;
+}
+{
+  const URL = './block.html';
+  @Component({selector: 'b', templateUrl: `${URL}`}) class B {}
+}
+",
+    ));
+    // `a.css` is the only resource import.
+    assert!(
+        code.contains(
+            "import{__decorate}from\"tslib\";\
+             import__NG_CLI_RESOURCE__0from\"angular:jit:style:file;a.css\";constURL="
+        ),
+        "{code}"
+    );
+    assert!(!code.contains("__NG_CLI_RESOURCE__1"), "{code}");
+    assert!(
+        code.contains(
+            "C=__decorate([Component({selector:\"c\",templateUrl:URL,styleUrl:CSS})],C);"
+        ),
+        "{code}"
+    );
+    assert!(
+        code.contains(
+            "L=__decorate([Component({selector:\"l\",template:\"\",styles:[__NG_CLI_RESOURCE__0]})],L);"
+        ),
+        "{code}"
+    );
+    assert!(
+        code.contains("B=__decorate([Component({selector:\"b\",templateUrl:`${URL}`})],B);"),
+        "{code}"
+    );
+}
+
+/// A nested class whose URL reads a top-level `const` (nothing shadows it)
+/// still folds, and so does a top-level class next to a shadowing function.
+#[test]
+fn resource_urls_reading_a_top_level_const_still_fold() {
+    let code = compact(&transform_jit(
+        r"
+import {Component} from '@angular/core';
+const URL = './outer.html';
+const CSS = './outer.css';
+export function make() {
+  @Component({selector: 'c', templateUrl: URL, styleUrls: [`${CSS}`]}) class C {}
+  return C;
+}
+export function shadow() { const URL = './inner.html'; return URL; }
+@Component({selector: 'd', templateUrl: URL, styleUrl: CSS}) export class D {}
+",
+    ));
+    assert!(
+        code.contains(
+            "import{__decorate}from\"tslib\";\
+             import__NG_CLI_RESOURCE__0from\"angular:jit:template:file;./outer.html\";\
+             import__NG_CLI_RESOURCE__1from\"angular:jit:style:file;./outer.css\";\
+             import__NG_CLI_RESOURCE__2from\"angular:jit:template:file;./outer.html\";\
+             import__NG_CLI_RESOURCE__3from\"angular:jit:style:file;./outer.css\";"
+        ),
+        "{code}"
+    );
+    assert!(
+        code.contains(
+            "C=__decorate([Component({selector:\"c\",template:__NG_CLI_RESOURCE__0,styles:[__NG_CLI_RESOURCE__1]})],C);"
+        ),
+        "{code}"
+    );
+    assert!(
+        code.contains(
+            "D=__decorate([Component({selector:\"d\",template:__NG_CLI_RESOURCE__2,styles:[__NG_CLI_RESOURCE__3]})],D);"
+        ),
+        "{code}"
+    );
+}
