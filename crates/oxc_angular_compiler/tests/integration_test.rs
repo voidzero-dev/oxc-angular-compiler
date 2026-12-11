@@ -8606,6 +8606,193 @@ fn test_ng_model_control_instructions_obey_angular_version_gate() {
     }
 }
 
+/// Static `formControlName` / `ngModel` attributes emit the control
+/// instructions on v22+, like their bound forms: Angular's
+/// `specializeControlProperties` accepts `Attribute` ops for both names.
+#[test]
+fn test_static_control_attributes_emit_control_instructions() {
+    for template in [
+        r#"<input formControlName="name">"#,
+        r"<input ngModel>",
+        // Angular matches the local name, so a namespaced attribute counts.
+        r#"<svg><g xlink:ngModel="x"></g></svg>"#,
+    ] {
+        for version in [AngularVersion::new(20, 0, 0), AngularVersion::new(21, 2, 0)] {
+            let code =
+                compile_template_to_js_with_version(template, "TestComponent", Some(version));
+            assert!(
+                !code.contains("ɵɵcontrolCreate(") && !code.contains("ɵɵcontrol("),
+                "{template} v{version:?}: must NOT emit control instructions. Output:\n{code}"
+            );
+        }
+        for version in
+            [Some(AngularVersion::new(22, 0, 0)), Some(AngularVersion::new(22, 3, 0)), None]
+        {
+            let code = compile_template_to_js_with_version(template, "TestComponent", version);
+            assert_eq!(
+                code.matches("ɵɵcontrolCreate(").count(),
+                1,
+                "{template} v{version:?}: expected one ɵɵcontrolCreate. Output:\n{code}"
+            );
+            assert_eq!(
+                code.matches("ɵɵcontrol(").count(),
+                1,
+                "{template} v{version:?}: expected one ɵɵcontrol. Output:\n{code}"
+            );
+        }
+    }
+
+    // Through v22.1.7 the `ng-template` itself anchors the pair; v22.1.8+ has
+    // no `ng-template` anchor, so the static attribute emits nothing (verified
+    // against `@angular/compiler@22.1.7` and `@22.1.8`).
+    let template = r"<ng-template ngModel></ng-template>";
+    let code = compile_template_to_js_with_version(
+        template,
+        "TestComponent",
+        Some(AngularVersion::new(22, 1, 7)),
+    );
+    assert_eq!(
+        code.matches("ɵɵcontrolCreate()").count(),
+        1,
+        "v22.1.7 ng-template. Output:\n{code}"
+    );
+    assert_eq!(code.matches("ɵɵcontrol()").count(), 1, "v22.1.7 ng-template. Output:\n{code}");
+    for version in [AngularVersion::new(22, 1, 8), AngularVersion::new(22, 3, 0)] {
+        let code = compile_template_to_js_with_version(template, "TestComponent", Some(version));
+        assert!(
+            !code.contains("ɵɵcontrol"),
+            "v{version:?}: ng-template must not emit control. Output:\n{code}"
+        );
+    }
+}
+
+/// v22.1.8 backported the first-anchor rule: `ɵɵcontrolCreate()` moves from
+/// after the element end to right after the element start, before listeners,
+/// so the control exists when a listener fires. Expected order verified
+/// against `@angular/compiler@22.1.7` and `@22.1.8`.
+#[test]
+fn test_static_control_attribute_anchor_moves_before_listeners_on_v22_1_8() {
+    let template = r#"<input formControlName="a" (focus)="f()">"#;
+    for (version, before_listener) in [
+        (AngularVersion::new(22, 0, 0), false),
+        (AngularVersion::new(22, 1, 7), false),
+        (AngularVersion::new(22, 1, 8), true),
+        (AngularVersion::new(22, 2, 0), true),
+        (AngularVersion::new(22, 3, 0), true),
+    ] {
+        let code = compile_template_to_js_with_version(template, "TestComponent", Some(version));
+        let pos = |needle: &str| {
+            code.find(needle)
+                .unwrap_or_else(|| panic!("v{version:?}: no {needle}. Output:\n{code}"))
+        };
+        let (create, listener, end) =
+            (pos("ɵɵcontrolCreate()"), pos("ɵɵlistener("), pos("ɵɵelementEnd()"));
+        if before_listener {
+            assert!(
+                pos("ɵɵelementStart(") < create && create < listener,
+                "v{version:?}: ɵɵcontrolCreate must sit before the listener. Output:\n{code}"
+            );
+        } else {
+            assert!(
+                listener < end && end < create,
+                "v{version:?}: ɵɵcontrolCreate must follow ɵɵelementEnd. Output:\n{code}"
+            );
+        }
+        assert_eq!(code.matches("ɵɵcontrolCreate()").count(), 1, "v{version:?}. Output:\n{code}");
+        assert_eq!(code.matches("ɵɵcontrol()").count(), 1, "v{version:?}. Output:\n{code}");
+    }
+}
+
+/// `<input *ngIf="c" ngModel>` hoists `ngModel` onto the template as a static
+/// attribute. v22.0–v22.1.7 anchor a control pair on the template in the
+/// parent view as well as the one on the `input` in the embedded view; v22.1.8+
+/// keeps only the embedded one (verified against `@angular/compiler@22.1.0`,
+/// `@22.1.7` and `@22.1.8`).
+#[test]
+fn test_hoisted_static_control_attribute_on_structural_template() {
+    let template = r#"<input *ngIf="c" ngModel>"#;
+    for (version, expected) in [
+        (AngularVersion::new(22, 0, 0), 2),
+        (AngularVersion::new(22, 1, 0), 2),
+        (AngularVersion::new(22, 1, 7), 2),
+        (AngularVersion::new(22, 1, 8), 1),
+        (AngularVersion::new(22, 3, 0), 1),
+    ] {
+        let code = compile_template_to_js_with_version(template, "TestComponent", Some(version));
+        let parent = &code[code.find("function TestComponent_Template").expect("parent fn")..];
+        let parent_count = usize::from(expected == 2);
+        assert_eq!(
+            parent.matches("ɵɵcontrolCreate()").count(),
+            parent_count,
+            "v{version:?}: parent view controlCreate count. Output:\n{code}"
+        );
+        assert_eq!(
+            parent.matches("ɵɵcontrol()").count(),
+            parent_count,
+            "v{version:?}: parent view control count. Output:\n{code}"
+        );
+        assert_eq!(
+            code.matches("ɵɵcontrolCreate()").count(),
+            expected,
+            "v{version:?}: total controlCreate count. Output:\n{code}"
+        );
+        assert_eq!(
+            code.matches("ɵɵcontrol()").count(),
+            expected,
+            "v{version:?}: total control count. Output:\n{code}"
+        );
+    }
+}
+
+/// A text structural template attribute (`<input *ngModel>`) is an `Attribute`
+/// binding on the template in Angular's `ingestTemplateBindings`, so it is
+/// control-eligible. v22.0–v22.1.7 anchor one control pair on the template op;
+/// v22.1.8+ has no template anchor and emits nothing (verified against
+/// `@angular/compiler@22.1.0`, `@22.1.7` and `@22.1.8`).
+#[test]
+fn test_structural_text_control_attribute_anchors_on_template_before_v22_1_8() {
+    for template in [r"<input *ngModel>", r"<input *formControlName>"] {
+        for version in [
+            AngularVersion::new(22, 0, 0),
+            AngularVersion::new(22, 1, 0),
+            AngularVersion::new(22, 1, 7),
+        ] {
+            let code =
+                compile_template_to_js_with_version(template, "TestComponent", Some(version));
+            let create = code.find("ɵɵcontrolCreate()").unwrap_or_else(|| {
+                panic!("{template} v{version:?}: expected ɵɵcontrolCreate. Output:\n{code}")
+            });
+            let template_op = code.find("ɵɵtemplate(").expect("template instruction");
+            assert!(
+                template_op < create,
+                "{template} v{version:?}: ɵɵcontrolCreate must follow ɵɵtemplate. Output:\n{code}"
+            );
+            assert_eq!(
+                code.matches("ɵɵcontrolCreate()").count(),
+                1,
+                "{template} v{version:?}: expected one ɵɵcontrolCreate. Output:\n{code}"
+            );
+            assert_eq!(
+                code.matches("ɵɵcontrol()").count(),
+                1,
+                "{template} v{version:?}: expected one ɵɵcontrol. Output:\n{code}"
+            );
+        }
+        for version in [
+            Some(AngularVersion::new(21, 2, 0)),
+            Some(AngularVersion::new(22, 1, 8)),
+            Some(AngularVersion::new(22, 3, 0)),
+            None,
+        ] {
+            let code = compile_template_to_js_with_version(template, "TestComponent", version);
+            assert!(
+                !code.contains("ɵɵcontrol"),
+                "{template} v{version:?}: must NOT emit control instructions. Output:\n{code}"
+            );
+        }
+    }
+}
+
 #[test]
 fn test_for_loop_multiple_index_aliases_in_track() {
     // When multiple aliases reference $index (e.g., `let i = $index, j = $index`),

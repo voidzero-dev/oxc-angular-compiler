@@ -172,7 +172,7 @@ fn get_element_info(op: &CreateOp<'_>) -> Option<(XrefId, ElementInfo)> {
 }
 
 /// Creates a placeholder expression.
-pub(super) fn create_placeholder_expression<'a>(
+pub fn create_placeholder_expression<'a>(
     allocator: &'a oxc_allocator::Allocator,
 ) -> Box<'a, IrExpression<'a>> {
     let empty_expr = AngularExpression::Empty(Box::new_in(
