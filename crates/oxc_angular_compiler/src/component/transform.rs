@@ -1218,6 +1218,10 @@ struct JitClassInfo {
     param_decorator_texts: std::vec::Vec<String>,
     /// Non-Angular member decorators that need __decorate() calls.
     non_angular_member_decorators: std::vec::Vec<JitNonAngularMemberDecorator>,
+    /// Whether the class becomes `let X = class X {}` with an `X = __decorate(...)`:
+    /// it has class or parameter decorators left to apply, or it has no name and
+    /// a member `__decorate` needs one. Always true for an Angular-decorated class.
+    restructure: bool,
 }
 
 /// Constructor parameter info for JIT ctorParameters generation.
@@ -1554,11 +1558,15 @@ fn extract_jit_ctor_params(
 /// Returns two collections:
 /// - Angular decorators (`@angular/core` imports) → `static propDecorators = { ... }`
 /// - Non-Angular decorators → emitted as `__decorate([...], target, "name", desc)` calls
+///
+/// `synthesize_signal_apis` adds the decorators for `input()`, `output()`, ...
+/// initializers (off for a class without an Angular class decorator).
 fn extract_all_jit_member_decorators(
     source: &str,
     class: &oxc_ast::ast::Class<'_>,
     string_consts: &crate::directive::StringConsts<'_>,
     core_namespace: &str,
+    synthesize_signal_apis: bool,
 ) -> (std::vec::Vec<JitMemberDecorator>, std::vec::Vec<JitNonAngularMemberDecorator>) {
     use oxc_ast::ast::{ClassElement, MethodDefinitionKind, PropertyKey};
 
@@ -1665,7 +1673,7 @@ fn extract_all_jit_member_decorators(
         // initializers so the runtime JIT facade can discover them via `propDecorators`.
         // Mirrors `packages/compiler-cli/src/ngtsc/transform/jit/src/initializer_api_transforms/`.
         // When an explicit matching decorator already exists, the explicit one wins.
-        if let Some(init) = initializer {
+        if let Some(init) = initializer.filter(|_| synthesize_signal_apis) {
             let synthesized = synthesize_signal_api_decorators(
                 source,
                 init,
@@ -2400,10 +2408,11 @@ fn extract_ts_type_name_left(name: &oxc_ast::ast::TSTypeName<'_>) -> String {
 
 /// Build the ctorParameters static property text.
 ///
-/// `None` params (no constructor implementation) give no property. An
-/// explicit constructor without parameters gives `() => []`, like ngtsc's
-/// downlevel decorator transform: for an Angular-decorated class, which is all
-/// this path sees, it emits `ctorParameters` for any constructor with a body.
+/// `None` params (no constructor implementation, or one ngtsc's downlevel
+/// decorator transform skips, see [`collect_jit_class_info`]) give no
+/// property. An explicit constructor without parameters gives `() => []`, like
+/// ngtsc: for an Angular-decorated class it emits `ctorParameters` for any
+/// constructor with a body.
 fn build_ctor_parameters_text(params: Option<&[JitCtorParam]>) -> Option<String> {
     let params = params?;
     if params.is_empty() {
@@ -3063,6 +3072,12 @@ fn synthetic_default_name(taken: &mut rustc_hash::FxHashSet<String>) -> String {
 /// and texts (the primary Angular decorator's text rewritten for resources,
 /// the rest verbatim), constructor parameters, and member decorators.
 ///
+/// `angular_decorator` is `None` for a class the whole-file JIT path lowers
+/// only for its Angular member or parameter decorators. Like ngtsc's
+/// `transformClassDeclaration` (`downlevel_decorators_transform.ts`), the
+/// constructor parameters are kept only when a class decorator or a parameter
+/// decorator is Angular's.
+///
 /// Shared by the whole-file JIT path and the `jit: true` opt-out in the AOT
 /// path (`find_jit_forced_decorator`), which upstream registers in
 /// `jitDeclarationRegistry` and downlevels through the same JIT transform.
@@ -3075,8 +3090,7 @@ fn collect_jit_class_info<'a>(
     stmt_start: u32,
     is_exported: bool,
     is_default_export: bool,
-    angular_decorator: &oxc_ast::ast::Decorator<'a>,
-    decorator_kind: AngularDecoratorKind,
+    angular_decorator: Option<(&oxc_ast::ast::Decorator<'a>, AngularDecoratorKind)>,
     resource_counter: &mut u32,
     resource_imports: &mut std::vec::Vec<(String, String)>,
     string_consts: &crate::directive::StringConsts<'a>,
@@ -3089,7 +3103,9 @@ fn collect_jit_class_info<'a>(
         all_class_decorator_spans.push(dec.span);
 
         // Check if this is the Angular decorator that needs special text transformation
-        if dec.span == angular_decorator.span {
+        if let Some((angular_decorator, decorator_kind)) = angular_decorator
+            && dec.span == angular_decorator.span
+        {
             let text = build_jit_decorator_text(
                 allocator,
                 source,
@@ -3111,10 +3127,27 @@ fn collect_jit_class_info<'a>(
     // parameter decorators for the class's `__decorate`.
     let (ctor_params, param_decorator_texts) =
         extract_jit_ctor_params(source, class, string_consts);
+    let has_angular_decorator = angular_decorator.is_some()
+        || class
+            .decorators
+            .iter()
+            .any(|d| crate::directive::is_angular_core_decorator(d, Some(string_consts)));
+    let ctor_params = ctor_params
+        .filter(|params| has_angular_decorator || params.iter().any(|p| !p.decorators.is_empty()));
 
-    // Extract Angular and non-Angular member decorators
-    let (member_decorators, non_angular_member_decorators) =
-        extract_all_jit_member_decorators(source, class, string_consts, core_namespace);
+    // Extract Angular and non-Angular member decorators. ngtsc's initializer
+    // API transform only rewrites an Angular-decorated class.
+    let (member_decorators, non_angular_member_decorators) = extract_all_jit_member_decorators(
+        source,
+        class,
+        string_consts,
+        core_namespace,
+        angular_decorator.is_some(),
+    );
+
+    let restructure = !all_class_decorator_texts.is_empty()
+        || !param_decorator_texts.is_empty()
+        || (class.id.is_none() && !non_angular_member_decorators.is_empty());
 
     JitClassInfo {
         class_name,
@@ -3130,6 +3163,7 @@ fn collect_jit_class_info<'a>(
         all_class_decorator_texts,
         param_decorator_texts,
         non_angular_member_decorators,
+        restructure,
     }
 }
 
@@ -3189,23 +3223,26 @@ fn jit_class_edits(
 
     // Class restructuring: `export class X` → `let X = class X`. `class_start`
     // includes the decorators (their deletes begin there), so the replace ends
-    // at `class_start`, never inside them.
-    let insert_start = if jit_info.is_exported || jit_info.is_default_export {
-        jit_info.stmt_start
-    } else {
-        jit_info.class_start
-    };
-    edits.push(Edit::replace(
-        insert_start,
-        jit_info.class_start,
-        format!("let {} = ", jit_info.class_name),
-    ));
+    // at `class_start`, never inside them. A class with no class-level
+    // decorators left stays a declaration, as in TypeScript's emit.
+    if jit_info.restructure {
+        let insert_start = if jit_info.is_exported || jit_info.is_default_export {
+            jit_info.stmt_start
+        } else {
+            jit_info.class_start
+        };
+        edits.push(Edit::replace(
+            insert_start,
+            jit_info.class_start,
+            format!("let {} = ", jit_info.class_name),
+        ));
+    }
 
     // For abstract classes, strip the `abstract` keyword — class expressions
     // can't be abstract. Searching past the decorators matters: `class_start`
     // is the first decorator's `@`, so a raw `find("class")` could land inside
     // a decorator's own text (e.g. `@my.class(...)`).
-    if jit_info.is_abstract {
+    if jit_info.restructure && jit_info.is_abstract {
         let search_from = jit_info
             .all_class_decorator_spans
             .iter()
@@ -3243,7 +3280,7 @@ fn jit_class_edits(
     }
 
     // After class body, add member __decorate calls, then class __decorate call, then export
-    let mut after_class = String::from(";\n");
+    let mut after_class = String::from(if jit_info.restructure { ";\n" } else { "\n" });
 
     // Emit __decorate() for non-Angular member decorators (before class __decorate).
     // Match TypeScript's ordering: instance (prototype) members first, then static members.
@@ -3279,14 +3316,16 @@ fn jit_class_edits(
         .map(String::as_str)
         .collect::<std::vec::Vec<_>>()
         .join(",\n    ");
-    after_class.push_str(&format!(
-        "{} = __decorate([\n    {}\n], {});\n",
-        jit_info.class_name, all_decorator_text, jit_info.class_name
-    ));
+    if !all_decorator_text.is_empty() {
+        after_class.push_str(&format!(
+            "{} = __decorate([\n    {}\n], {});\n",
+            jit_info.class_name, all_decorator_text, jit_info.class_name
+        ));
+    }
 
-    if jit_info.is_exported {
+    if jit_info.restructure && jit_info.is_exported {
         after_class.push_str(&format!("export {{ {} }};\n", jit_info.class_name));
-    } else if jit_info.is_default_export {
+    } else if jit_info.restructure && jit_info.is_default_export {
         after_class.push_str(&format!("export default {};\n", jit_info.class_name));
     }
 
@@ -3296,7 +3335,92 @@ fn jit_class_edits(
         after_class.push_str(after_class_extra);
     }
 
-    edits.push(Edit::insert(jit_info.class_body_end, after_class));
+    if after_class != "\n" {
+        edits.push(Edit::insert(jit_info.class_body_end, after_class));
+    }
+}
+
+/// A class declaration the whole-file JIT path may lower.
+struct JitClassSite<'a> {
+    class: &'a oxc_ast::ast::Class<'a>,
+    /// Start of the `export` statement, or of the class.
+    stmt_start: u32,
+    is_exported: bool,
+    is_default_export: bool,
+    /// Exported from a namespace, where `export` can't become `export { X }`.
+    namespace_export: bool,
+}
+
+/// Every class declaration of a file, nested ones included, in source order.
+///
+/// Mirrors ngtsc's `decoratorDownlevelVisitor` (`downlevel_decorators_transform.ts`),
+/// which transforms each `ClassDeclaration` it meets through `ts.visitEachChild`;
+/// a class expression isn't transformed, but its body is walked. Decorators are
+/// skipped: their text is moved or deleted as a whole. So is anything ambient
+/// (`declare`), which has no output.
+#[derive(Default)]
+struct JitClassCollector<'a> {
+    classes: std::vec::Vec<JitClassSite<'a>>,
+    /// Set by the `export` statement around the next class.
+    export: Option<(u32, bool)>,
+    namespace_depth: u32,
+}
+
+impl<'a> oxc_ast_visit::Visit<'a> for JitClassCollector<'a> {
+    fn visit_decorator(&mut self, _it: &oxc_ast::ast::Decorator<'a>) {}
+
+    fn visit_export_declaration(&mut self, it: &oxc_ast::ast::ExportDeclaration<'a>) {
+        if matches!(it.declaration, Declaration::ClassDeclaration(_)) {
+            self.export = Some((it.span.start, false));
+        }
+        oxc_ast_visit::walk::walk_export_declaration(self, it);
+    }
+
+    fn visit_export_default_declaration(
+        &mut self,
+        it: &oxc_ast::ast::ExportDefaultDeclaration<'a>,
+    ) {
+        if matches!(it.declaration, ExportDefaultDeclarationKind::ClassDeclaration(_)) {
+            self.export = Some((it.span.start, true));
+        }
+        oxc_ast_visit::walk::walk_export_default_declaration(self, it);
+    }
+
+    fn visit_ts_namespace_declaration(&mut self, it: &oxc_ast::ast::TSNamespaceDeclaration<'a>) {
+        if it.declare {
+            return;
+        }
+        self.namespace_depth += 1;
+        oxc_ast_visit::walk::walk_ts_namespace_declaration(self, it);
+        self.namespace_depth -= 1;
+    }
+
+    fn visit_ts_external_module_declaration(
+        &mut self,
+        _it: &oxc_ast::ast::TSExternalModuleDeclaration<'a>,
+    ) {
+    }
+
+    fn visit_ts_global_declaration(&mut self, _it: &oxc_ast::ast::TSGlobalDeclaration<'a>) {}
+
+    fn visit_class(&mut self, it: &oxc_ast::ast::Class<'a>) {
+        let export = self.export.take();
+        if it.declare {
+            return;
+        }
+        if it.is_declaration() {
+            let class = self.alloc(it);
+            let namespace_export = export.is_some() && self.namespace_depth > 0;
+            self.classes.push(JitClassSite {
+                class,
+                stmt_start: export.map_or(class.span.start, |(start, _)| start),
+                is_exported: !namespace_export && matches!(export, Some((_, false))),
+                is_default_export: matches!(export, Some((_, true))),
+                namespace_export,
+            });
+        }
+        oxc_ast_visit::walk::walk_class(self, it);
+    }
 }
 
 /// JIT mode produces output compatible with Angular's JIT runtime compiler:
@@ -3350,41 +3474,28 @@ fn transform_angular_file_jit(
     let (core_namespace, core_namespace_imported) =
         jit_angular_core_namespace(&parser_ret.program, allocator);
 
-    // 3. Walk AST to find Angular-decorated classes
+    // 3. Walk the AST for every class declaration, nested ones included, like
+    // ngtsc's `decoratorDownlevelVisitor`.
+    let mut collector = JitClassCollector::default();
+    oxc_ast_visit::Visit::visit_program(&mut collector, &parser_ret.program);
+
     let mut jit_classes: std::vec::Vec<JitClassInfo> = std::vec::Vec::new();
+    let mut jit_class_nodes: std::vec::Vec<&oxc_ast::ast::Class<'_>> = std::vec::Vec::new();
     let mut resource_counter: u32 = 0;
     let mut resource_imports: std::vec::Vec<(String, String)> = std::vec::Vec::new();
     // Lazily collected once an anonymous (nameless) class needs a synthesized
     // name — then kept as the pool of taken names.
     let mut taken_names: Option<rustc_hash::FxHashSet<String>> = None;
 
-    for stmt in &parser_ret.program.body {
-        let (class, stmt_start, is_exported, is_default_export) = match stmt {
-            Statement::ClassDeclaration(class) => {
-                (Some(class.as_ref()), class.span.start, false, false)
-            }
-            Statement::ExportDefaultDeclaration(export) => match &export.declaration {
-                ExportDefaultDeclarationKind::ClassDeclaration(class) => {
-                    (Some(class.as_ref()), export.span.start, false, true)
-                }
-                _ => (None, 0, false, false),
-            },
-            Statement::ExportDeclaration(export) => match &export.declaration {
-                Declaration::ClassDeclaration(class) => {
-                    (Some(class.as_ref()), export.span.start, true, false)
-                }
-                _ => (None, 0, false, false),
-            },
-            _ => (None, 0, false, false),
-        };
-
-        let Some(class) = class else { continue };
-
-        let Some((decorator_kind, angular_decorator)) =
-            find_angular_decorator(class, &import_map, &string_consts)
-        else {
+    for site in collector.classes {
+        let class = site.class;
+        let angular = find_angular_decorator(class, &import_map, &string_consts);
+        // Not lowered yet: a namespace's exported class that would become
+        // `let X = class X`, which needs `NS.X = X` after it. An Angular class
+        // always would; it's skipped before its resources are collected.
+        if site.namespace_export && angular.is_some() {
             continue;
-        };
+        }
 
         // A nameless class (only possible as `export default`) still gets
         // downleveled upstream; synthesize a name like TypeScript's `default_N`.
@@ -3402,7 +3513,7 @@ fn transform_angular_file_jit(
         // older version, surface the gap and leave the decorator unchanged (pass-through)
         // so the JIT downlevel pipeline doesn't emit metadata the runtime can't consume.
         // When the version is unknown, assume support (matches the `map_or(true, …)` pattern).
-        if matches!(decorator_kind, AngularDecoratorKind::Service)
+        if matches!(angular, Some((AngularDecoratorKind::Service, _)))
             && !options.angular_version.map_or(true, |v| v.supports_service_decorator())
         {
             result.diagnostics.push(OxcDiagnostic::error(format!(
@@ -3412,24 +3523,34 @@ fn transform_angular_file_jit(
             continue;
         }
 
-        jit_classes.push(collect_jit_class_info(
+        let info = collect_jit_class_info(
             allocator,
             source,
             class,
             class_name,
-            stmt_start,
-            is_exported,
-            is_default_export,
-            angular_decorator,
-            decorator_kind,
+            site.stmt_start,
+            site.is_exported,
+            site.is_default_export,
+            angular.map(|(kind, decorator)| (decorator, kind)),
             &mut resource_counter,
             &mut resource_imports,
             &string_consts,
             core_namespace.as_str(),
-        ));
+        );
+
+        // Without an Angular class decorator, ngtsc leaves a class that gets
+        // neither `ctorParameters` nor `propDecorators` unchanged.
+        if angular.is_none() && info.ctor_params.is_none() && info.member_decorators.is_empty() {
+            continue;
+        }
+        if site.namespace_export && info.restructure {
+            continue;
+        }
 
         result.component_count +=
-            if matches!(decorator_kind, AngularDecoratorKind::Component) { 1 } else { 0 };
+            if matches!(angular, Some((AngularDecoratorKind::Component, _))) { 1 } else { 0 };
+        jit_classes.push(info);
+        jit_class_nodes.push(class);
     }
 
     if jit_classes.is_empty() {
@@ -3494,31 +3615,9 @@ fn transform_angular_file_jit(
         edits.push(Edit::insert(0, additional_imports).with_priority(10));
     }
 
-    // Process each Angular class - generate edits for class restructuring
-    // Also need to collect member/constructor decorator spans from the AST
-    // Build a lookup of class positions to match against JitClassInfo
-    for stmt in parser_ret.program.body.iter() {
-        let class = match stmt {
-            Statement::ClassDeclaration(class) => Some(class.as_ref()),
-            Statement::ExportDefaultDeclaration(export) => match &export.declaration {
-                ExportDefaultDeclarationKind::ClassDeclaration(class) => Some(class.as_ref()),
-                _ => None,
-            },
-            Statement::ExportDeclaration(export) => match &export.declaration {
-                Declaration::ClassDeclaration(class) => Some(class.as_ref()),
-                _ => None,
-            },
-            _ => None,
-        };
-
-        let Some(class) = class else { continue };
-
-        // Find the matching JitClassInfo by class start position
-        let Some(jit_info) = jit_classes.iter().find(|info| info.class_start == class.span.start)
-        else {
-            continue;
-        };
-
+    // Generate the edits for each class. A nested class's edits fall inside
+    // its outer class's body, apart from the outer one's own decorators.
+    for (class, jit_info) in jit_class_nodes.iter().zip(&jit_classes) {
         jit_class_edits(source, class, jit_info, "", "", &mut edits);
     }
 
@@ -4077,8 +4176,7 @@ pub fn transform_angular_file(
                     stmt_start,
                     is_exported,
                     is_default_export,
-                    jit_decorator,
-                    jit_kind,
+                    Some((jit_decorator, jit_kind)),
                     &mut jit_resource_counter,
                     &mut jit_resource_imports,
                     &string_consts,
