@@ -1195,7 +1195,7 @@ struct JitClassInfo {
     /// Whether the class is abstract.
     is_abstract: bool,
     /// Constructor parameter info for ctorParameters; `None` when the class
-    /// has no constructor.
+    /// has no constructor implementation.
     ctor_params: Option<std::vec::Vec<JitCtorParam>>,
     /// Member decorator info for propDecorators (Angular decorators like @Input, @Output).
     member_decorators: std::vec::Vec<JitMemberDecorator>,
@@ -1471,9 +1471,12 @@ fn find_jit_forced_decorator<'a>(
 /// lowered as `__param(index, decorator)`; those are returned second, in
 /// source order.
 ///
-/// The params are `None` only when the class has no constructor
-/// implementation; an explicit constructor without parameters gives
-/// `Some(vec![])`, which ngtsc still emits as `ctorParameters = () => []`.
+/// The params are `None` when the class has no constructor implementation; an
+/// explicit constructor without parameters gives `Some(vec![])`, which ngtsc
+/// still emits as `ctorParameters = () => []`. A rest parameter isn't read
+/// yet, so a constructor whose only parameter is one also gives `None`: an
+/// empty `ctorParameters` would make Angular's JIT runtime inject nothing,
+/// where ngtsc lists the rest parameter with its decorators.
 fn extract_jit_ctor_params(
     source: &str,
     class: &oxc_ast::ast::Class<'_>,
@@ -1484,6 +1487,9 @@ fn extract_jit_ctor_params(
     let Some(ctor) = constructor else {
         return (None, std::vec::Vec::new());
     };
+    if ctor.value.params.items.is_empty() && ctor.value.params.rest.is_some() {
+        return (None, std::vec::Vec::new());
+    }
 
     let mut params = std::vec::Vec::new();
     let mut other_decorators = std::vec::Vec::new();
@@ -2341,9 +2347,10 @@ fn extract_ts_type_name_left(name: &oxc_ast::ast::TSTypeName<'_>) -> String {
 
 /// Build the ctorParameters static property text.
 ///
-/// `None` params (no constructor) give no property. An explicit constructor
-/// without parameters gives `() => []`, like ngtsc's downlevel decorator
-/// transform, which emits `ctorParameters` for any constructor with a body.
+/// `None` params (no constructor implementation) give no property. An
+/// explicit constructor without parameters gives `() => []`, like ngtsc's
+/// downlevel decorator transform: for an Angular-decorated class, which is all
+/// this path sees, it emits `ctorParameters` for any constructor with a body.
 fn build_ctor_parameters_text(params: Option<&[JitCtorParam]>) -> Option<String> {
     let params = params?;
     if params.is_empty() {

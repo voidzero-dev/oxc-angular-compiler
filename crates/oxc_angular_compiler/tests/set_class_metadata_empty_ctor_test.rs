@@ -3,7 +3,11 @@
 //! when the class has no constructor. That holds for `ɵsetClassMetadata`, the
 //! partial `ɵɵngDeclareClassMetadata(Async)` declarations, and JIT's
 //! `static ctorParameters` (ngtsc's downlevel decorator transform emits it for
-//! any constructor with a body).
+//! an Angular-decorated class's constructor with a body).
+//!
+//! A rest parameter isn't read yet, so a constructor whose only parameter is
+//! one keeps the old output (`null` / no `ctorParameters`) instead of an empty
+//! list that says it takes nothing.
 
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::{CompilationMode, TransformOptions, transform_angular_file};
@@ -62,7 +66,7 @@ fn no_constructor_gives_null_ctor_params() {
 }
 
 #[test]
-fn constructor_overloads_without_implementation_params() {
+fn constructor_overload_with_empty_implementation_gives_empty_ctor_params() {
     let code = transform(
         r"
 import {Injectable} from '@angular/core';
@@ -139,8 +143,8 @@ fn jit_no_constructor_has_no_ctor_parameters() {
 
 #[test]
 fn jit_constructor_overload_without_implementation_has_no_ctor_parameters() {
-    // A declared class's overload signature alone has no body, so ngtsc's
-    // downlevel transform skips it: no `ctorParameters`.
+    // An overload signature alone has no body, so ngtsc's downlevel
+    // transform skips it: no `ctorParameters`.
     let code = transform_jit(
         r"
 import {Injectable} from '@angular/core';
@@ -151,5 +155,87 @@ export abstract class Service {
 }
 ",
     );
+    assert!(!code.contains("ctorParameters"), "{code}");
+}
+
+#[test]
+fn derived_class_constructor_calling_super_gives_empty_ctor_params() {
+    // Upstream GOLDEN_PARTIAL `DerivedInjectableWithCtor`.
+    let source = r"
+import {Injectable} from '@angular/core';
+
+@Injectable()
+export class Base {
+  constructor(readonly name: string) {}
+}
+
+@Injectable()
+export class Derived extends Base {
+  constructor() {
+    super('derived');
+  }
+}
+";
+    assert!(
+        transform(source).contains("ɵsetClassMetadata(Derived,[{type:Injectable}],()=>[],null)")
+    );
+    let partial = transform_partial(source);
+    assert!(
+        partial.contains("type:Derived,decorators:[{type:Injectable}],ctorParameters:()=>[]"),
+        "{partial}"
+    );
+    let jit = transform_jit(source);
+    assert!(jit.contains("super(\"derived\");}staticctorParameters=()=>[];"), "{jit}");
+}
+
+#[test]
+fn aot_jit_opt_out_explicit_empty_constructor_gives_empty_ctor_parameters() {
+    // `jit: true` on the decorator lowers just this class like the JIT
+    // transform, inside an AOT build.
+    let code = transform(
+        r"
+import {Component} from '@angular/core';
+
+@Component({selector: 'app', template: '', jit: true})
+export class App {
+  constructor() {}
+}
+",
+    );
+    assert!(code.contains("staticctorParameters=()=>[];"), "{code}");
+}
+
+const REST_ONLY_CTOR: &str = r"
+import {Inject, Injectable, InjectionToken} from '@angular/core';
+
+export const T = new InjectionToken<string>('T');
+
+@Injectable()
+export class Service {
+  constructor(@Inject(T) ...args: string[]) {}
+}
+";
+
+#[test]
+fn rest_only_constructor_keeps_null_ctor_params() {
+    // ngtsc lists the rest parameter (`() => [{ type: undefined, decorators:
+    // [...] }]`). We don't read it yet, so the output stays `null` rather
+    // than `() => []`.
+    let code = transform(REST_ONLY_CTOR);
+    assert!(code.contains("ɵsetClassMetadata(Service,[{type:Injectable}],null,null)"), "{code}");
+}
+
+#[test]
+fn partial_rest_only_constructor_has_no_ctor_params() {
+    let code = transform_partial(REST_ONLY_CTOR);
+    assert!(code.contains("ɵɵngDeclareClassMetadata("), "{code}");
+    assert!(!code.contains("ctorParameters"), "{code}");
+}
+
+#[test]
+fn jit_rest_only_constructor_has_no_ctor_parameters() {
+    // An empty `ctorParameters` would make Angular's JIT runtime inject
+    // nothing into `args`.
+    let code = transform_jit(REST_ONLY_CTOR);
     assert!(!code.contains("ctorParameters"), "{code}");
 }
