@@ -1232,6 +1232,8 @@ struct JitClassInfo {
     /// Whether any initializer got one: ngtsc's initializer API transform
     /// then doesn't look at the classes inside this one.
     synthesized_signal_apis: bool,
+    /// The temporaries of the [`JitMemberKey::Temp`] keys, in source order.
+    key_temps: std::vec::Vec<String>,
 }
 
 /// What reading a class's decorators needs besides the class itself.
@@ -1315,8 +1317,8 @@ struct JitMemberDecorator {
 
 /// A non-Angular member decorator that needs to be lowered via __decorate().
 struct JitNonAngularMemberDecorator {
-    /// The member name.
-    member_name: String,
+    /// How the `__decorate` call names the member.
+    key: JitMemberKey,
     /// Whether the member is static.
     is_static: bool,
     /// Whether this is a property (field) vs a method/accessor.
@@ -1324,6 +1326,20 @@ struct JitNonAngularMemberDecorator {
     is_property: bool,
     /// The decorator expression texts (e.g., "Selector()", "Action(AddTodo)").
     decorator_texts: std::vec::Vec<String>,
+}
+
+/// How a member's `__decorate` call names the member, as TypeScript's
+/// `getExpressionForPropertyName` (legacy decorators) does.
+enum JitMemberKey {
+    /// A static name, emitted as a string literal.
+    Name(String),
+    /// A key emitted as written: a numeric key (`1`, `[1]`), or a computed
+    /// key that is another simple literal (`[`a`]`, `[true]`).
+    Literal(String),
+    /// Any other computed key, which TypeScript evaluates once into a
+    /// temporary: the key becomes `[_a = key]` and `__decorate` gets `_a`.
+    /// Holds the start of the key expression.
+    Temp(u32),
 }
 
 /// Whether the class declares its own constructor with at least one parameter,
@@ -1642,48 +1658,72 @@ fn extract_all_jit_member_decorators(
     let mut synthesized_any = false;
 
     for element in &class.body.body {
+        let (key, is_static, is_property, decorators, initializer) = match element {
+            ClassElement::PropertyDefinition(prop) => {
+                (&prop.key, prop.r#static, true, &prop.decorators, prop.value.as_ref())
+            }
+            ClassElement::MethodDefinition(method) => {
+                if method.kind == MethodDefinitionKind::Constructor {
+                    continue;
+                }
+                (&method.key, method.r#static, false, &method.decorators, None)
+            }
+            ClassElement::AccessorProperty(accessor) => {
+                (&accessor.key, accessor.r#static, false, &accessor.decorators, None)
+            }
+            _ => continue,
+        };
         // A lone surrogate (`'\uD800'`) in a string key is stored as
         // [`crate::util::lone_surrogate`] describes.
-        let (member_name, quoted_key, is_static, is_property, decorators, initializer) =
-            match element {
-                ClassElement::PropertyDefinition(prop) => {
-                    let (name, quoted) = match &prop.key {
-                        PropertyKey::StaticIdentifier(id) => (id.name.to_string(), false),
-                        PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
-                            (js_str_to_str(s.value).into_owned(), true)
-                        }
-                        _ => continue,
-                    };
-                    (name, quoted, prop.r#static, true, &prop.decorators, prop.value.as_ref())
+        let (member_name, quoted_key) = match key {
+            PropertyKey::StaticIdentifier(id) => (id.name.to_string(), false),
+            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                (js_str_to_str(s.value).into_owned(), true)
+            }
+            // A private name can't be decorated.
+            PropertyKey::PrivateIdentifier(_) => continue,
+            _ => {
+                // Any other name (`1`, `[key]`) is one ngtsc's
+                // `transformClassElement` can't analyze: it leaves every
+                // decorator of the member to TypeScript's own `__decorate`
+                // emit, and there are no initializer API decorators
+                // (`reflectClassMember` gives no member).
+                if decorators.is_empty() {
+                    continue;
                 }
-                ClassElement::MethodDefinition(method) => {
-                    if method.kind == MethodDefinitionKind::Constructor {
-                        continue;
+                // A literal key is emitted as written (`1`, `[`a`]`), any other
+                // computed key goes through a temporary.
+                let key = match key.as_expression() {
+                    Some(
+                        Expression::NumericLiteral(_)
+                        | Expression::BigIntLiteral(_)
+                        | Expression::BooleanLiteral(_)
+                        | Expression::NullLiteral(_)
+                        | Expression::ThisExpression(_),
+                    )
+                    | None => JitMemberKey::Literal(scope.text(source, key.span())),
+                    Some(Expression::TemplateLiteral(t)) if t.expressions.is_empty() => {
+                        JitMemberKey::Literal(scope.text(source, key.span()))
                     }
-                    let (name, quoted) = match &method.key {
-                        PropertyKey::StaticIdentifier(id) => (id.name.to_string(), false),
-                        PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
-                            (js_str_to_str(s.value).into_owned(), true)
-                        }
-                        _ => continue,
-                    };
-                    (name, quoted, method.r#static, false, &method.decorators, None)
-                }
-                ClassElement::AccessorProperty(accessor) => {
-                    let (name, quoted) = match &accessor.key {
-                        PropertyKey::StaticIdentifier(id) => (id.name.to_string(), false),
-                        PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
-                            (js_str_to_str(s.value).into_owned(), true)
-                        }
-                        _ => continue,
-                    };
-                    (name, quoted, accessor.r#static, false, &accessor.decorators, None)
-                }
-                _ => continue,
-            };
+                    Some(expr) => JitMemberKey::Temp(expr.span().start),
+                };
+                non_angular_members.push(JitNonAngularMemberDecorator {
+                    key,
+                    is_static,
+                    is_property,
+                    decorator_texts: decorators
+                        .iter()
+                        .map(|decorator| scope.text(source, decorator.expression.span()))
+                        .collect(),
+                });
+                continue;
+            }
+        };
 
         let mut angular_decs: std::vec::Vec<JitParamDecorator> = std::vec::Vec::new();
-        let mut non_angular_texts: std::vec::Vec<String> = std::vec::Vec::new();
+        // The other decorators, and whether ngtsc's reflection host reads
+        // each one.
+        let mut non_angular_texts: std::vec::Vec<(String, bool)> = std::vec::Vec::new();
         let mut explicit_field_decorators: rustc_hash::FxHashSet<String> =
             rustc_hash::FxHashSet::default();
 
@@ -1703,6 +1743,7 @@ fn extract_all_jit_member_decorators(
             };
             if !matches!(callee, Expression::Identifier(_) | Expression::StaticMemberExpression(_))
             {
+                non_angular_texts.push((scope.text(source, decorator.expression.span()), false));
                 continue;
             }
 
@@ -1731,7 +1772,7 @@ fn extract_all_jit_member_decorators(
             } else {
                 // Non-Angular decorator (another module's `@Input` or `@Inject`
                 // too) → goes into __decorate() call
-                non_angular_texts.push(scope.text(source, decorator.expression.span()));
+                non_angular_texts.push((scope.text(source, decorator.expression.span()), true));
             }
         }
 
@@ -1758,7 +1799,8 @@ fn extract_all_jit_member_decorators(
             angular_decs.splice(0..0, synthesized);
         }
 
-        if !angular_decs.is_empty() {
+        let lowers_angular = !angular_decs.is_empty();
+        if lowers_angular {
             angular_members.push(JitMemberDecorator {
                 member_name: member_name.clone(),
                 quoted_key,
@@ -1766,12 +1808,21 @@ fn extract_all_jit_member_decorators(
             });
         }
 
-        if !non_angular_texts.is_empty() {
+        // ngtsc's reflection host doesn't read a decorator that isn't a name
+        // or `ns.name` (`@(Register as any)`), so `transformClassElement`
+        // drops it from a member it lowers Angular decorators of, and leaves
+        // it to TypeScript's `__decorate` on any other member.
+        let decorator_texts: std::vec::Vec<String> = non_angular_texts
+            .into_iter()
+            .filter(|(_, read)| *read || !lowers_angular)
+            .map(|(text, _)| text)
+            .collect();
+        if !decorator_texts.is_empty() {
             non_angular_members.push(JitNonAngularMemberDecorator {
-                member_name,
+                key: JitMemberKey::Name(member_name),
                 is_static,
                 is_property,
-                decorator_texts: non_angular_texts,
+                decorator_texts,
             });
         }
     }
@@ -3192,6 +3243,64 @@ fn top_level_binding_names(program: &Program<'_>) -> rustc_hash::FxHashSet<Strin
     names
 }
 
+/// Names for the temporaries of computed member keys ([`JitMemberKey::Temp`]),
+/// in TypeScript's sequence (`_a` to `_z` without `_i` and `_n`, then `_0`,
+/// `_1`, ...), skipping every name the file uses.
+#[derive(Default)]
+struct JitKeyTemps {
+    taken: Option<rustc_hash::FxHashSet<String>>,
+    count: u32,
+}
+
+impl JitKeyTemps {
+    /// Give `info` a temporary for each of its computed member keys.
+    fn assign(&mut self, info: &mut JitClassInfo, program: &Program<'_>) {
+        let needed = info
+            .non_angular_member_decorators
+            .iter()
+            .filter(|member| matches!(member.key, JitMemberKey::Temp(_)))
+            .count();
+        info.key_temps = (0..needed).map(|_| self.next(program)).collect();
+    }
+
+    fn next(&mut self, program: &Program<'_>) -> String {
+        let taken = self.taken.get_or_insert_with(|| {
+            #[derive(Default)]
+            struct Names(rustc_hash::FxHashSet<String>);
+            impl<'a> oxc_ast_visit::Visit<'a> for Names {
+                fn visit_identifier_reference(
+                    &mut self,
+                    it: &oxc_ast::ast::IdentifierReference<'a>,
+                ) {
+                    self.0.insert(it.name.to_string());
+                }
+                fn visit_binding_identifier(&mut self, it: &oxc_ast::ast::BindingIdentifier<'a>) {
+                    self.0.insert(it.name.to_string());
+                }
+            }
+            let mut names = Names::default();
+            oxc_ast_visit::Visit::visit_program(&mut names, program);
+            names.0
+        });
+        loop {
+            let count = self.count;
+            self.count += 1;
+            // TypeScript keeps `_i` and `_n` for loop variables.
+            if count == 8 || count == 13 {
+                continue;
+            }
+            let name = if count < 26 {
+                format!("_{}", char::from(b'a' + count as u8))
+            } else {
+                format!("_{}", count - 26)
+            };
+            if taken.insert(name.clone()) {
+                return name;
+            }
+        }
+    }
+}
+
 /// The synthesized name for a jit-forced class with no `id` — upstream's JIT
 /// downleveling registers the node regardless of a name, so `export default
 /// @Component({ jit: true, ... }) class {}` still opts out of AOT. The
@@ -3292,6 +3401,7 @@ fn collect_jit_class_info<'a>(
         has_angular_decorator,
         synthesize_signal_apis,
         synthesized_signal_apis: false,
+        key_temps: std::vec::Vec::new(),
     };
     read_jit_class_members(&mut info, source, class, string_consts, core_namespace, scope);
     info.restructure = !info.all_class_decorator_texts.is_empty()
@@ -3448,14 +3558,34 @@ fn jit_class_edits(
     // After class body, add member __decorate calls, then class __decorate call, then export
     let mut after_class = String::from(if jit_info.restructure { ";\n" } else { "\n" });
 
+    // The key each member `__decorate` names. A computed key is evaluated
+    // once into a temporary (`[_a = key]`), in source order. TypeScript
+    // declares the temporaries with a hoisted `var` at the top of the scope;
+    // a `var` after the class is hoisted the same way.
+    let mut key_temps = jit_info.key_temps.iter();
+    let member_keys: std::vec::Vec<String> = jit_info
+        .non_angular_member_decorators
+        .iter()
+        .map(|member_dec| match &member_dec.key {
+            JitMemberKey::Name(name) => format!("\"{}\"", escape_js_string(name)),
+            JitMemberKey::Literal(text) => text.clone(),
+            JitMemberKey::Temp(key_start) => {
+                let temp = key_temps.next().expect("a temporary for each computed key").clone();
+                edits.push(Edit::insert(*key_start, format!("{temp} = ")));
+                temp
+            }
+        })
+        .collect();
+    if !jit_info.key_temps.is_empty() {
+        after_class.push_str(&format!("var {};\n", jit_info.key_temps.join(", ")));
+    }
+
     // Emit __decorate() for non-Angular member decorators (before class __decorate).
     // Match TypeScript's ordering: instance (prototype) members first, then static members.
     // Within each group, preserve source declaration order.
-    for member_dec in jit_info
-        .non_angular_member_decorators
-        .iter()
-        .filter(|m| !m.is_static)
-        .chain(jit_info.non_angular_member_decorators.iter().filter(|m| m.is_static))
+    let members = jit_info.non_angular_member_decorators.iter().zip(&member_keys);
+    for (member_dec, key) in
+        members.clone().filter(|(m, _)| !m.is_static).chain(members.filter(|(m, _)| m.is_static))
     {
         let target = if member_dec.is_static {
             jit_info.class_name.clone()
@@ -3466,10 +3596,10 @@ fn jit_class_edits(
         // and `void 0` for properties (no existing descriptor).
         let desc = if member_dec.is_property { "void 0" } else { "null" };
         after_class.push_str(&format!(
-            "__decorate([{}], {}, \"{}\", {});\n",
+            "__decorate([{}], {}, {}, {});\n",
             member_dec.decorator_texts.join(", "),
             target,
-            escape_js_string(&member_dec.member_name),
+            key,
             desc
         ));
     }
@@ -3672,6 +3802,7 @@ fn transform_angular_file_jit(
     // API transform (`initializer_api_transforms/transform.ts`) doesn't visit
     // the classes inside them.
     let mut synthesized_class_spans: std::vec::Vec<Span> = std::vec::Vec::new();
+    let mut key_temps = JitKeyTemps::default();
 
     for site in collector.classes {
         let class = site.class;
@@ -3754,6 +3885,8 @@ fn transform_angular_file_jit(
         if info.synthesized_signal_apis {
             synthesized_class_spans.push(class.span);
         }
+
+        key_temps.assign(&mut info, &parser_ret.program);
 
         result.component_count +=
             if matches!(angular, Some((AngularDecoratorKind::Component, _))) { 1 } else { 0 };
@@ -4011,6 +4144,7 @@ pub fn transform_angular_file(
     // Lazily collected once a nameless jit-forced class needs a name
     // (top-level bindings + synthesized names).
     let mut taken_names: Option<rustc_hash::FxHashSet<String>> = None;
+    let mut jit_key_temps = JitKeyTemps::default();
     // Set when a jit-forced class also carries @Injectable: the emitted
     // ɵfac/ɵprov reference `i0`, so the registry's `import * as i0` must be
     // emitted even when no AOT-compiled class exists.
@@ -4405,7 +4539,7 @@ pub fn transform_angular_file(
                         },
                         |id| id.name.to_string(),
                     );
-                let info = collect_jit_class_info(
+                let mut info = collect_jit_class_info(
                     allocator,
                     source,
                     class,
@@ -4421,6 +4555,7 @@ pub fn transform_angular_file(
                     true,
                     JitDecoratorScope::default(),
                 );
+                jit_key_temps.assign(&mut info, &parser_ret.program);
 
                 // A co-located @Injectable still compiles: upstream's
                 // InjectableHandler runs independently of the jitForced

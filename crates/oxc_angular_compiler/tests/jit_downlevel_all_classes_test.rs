@@ -534,3 +534,86 @@ export class A {
         "{code}"
     );
 }
+
+/// ngtsc's `transformClassElement` can't name a member with a computed or
+/// numeric key, so it leaves all of the member's decorators, Angular's too,
+/// to TypeScript's own `__decorate` emit. TypeScript evaluates a computed key
+/// once into a temporary (`[_a = key]`), skipping the names the file uses,
+/// and writes a numeric key as is.
+#[test]
+fn members_with_computed_or_numeric_keys_keep_their_decorators() {
+    let code = jit(r"
+const _a = 'taken';
+const key = 'k';
+function getKey() { return 'g'; }
+function Register(t: any, k: any, d?: any): any {}
+export class Plain {
+  @Input() value: string;
+  @Register [key]() {}
+  @Register static [getKey()]: number;
+  @Input() 1: string;
+}
+@Component({selector: 'x', template: ''})
+export class Cmp {
+  @Input() @Register [getKey()]: number;
+}
+function f() {
+  class Inner {
+    @Input() v: string;
+    @Register [key]() {}
+  }
+  return Inner;
+}
+");
+    assert!(
+        code.contains(
+            "exportclassPlain{value;[_b=key](){}static[_c=getKey()];1;\
+             staticpropDecorators={value:[{type:Input}]};}\
+             var_b,_c;\
+             __decorate([Register],Plain.prototype,_b,null);\
+             __decorate([Input()],Plain.prototype,1,void0);\
+             __decorate([Register],Plain,_c,void0);"
+        ),
+        "{code}"
+    );
+    assert!(
+        code.contains(
+            "letCmp=classCmp{[_d=getKey()];};var_d;\
+             __decorate([Input(),Register],Cmp.prototype,_d,void0);\
+             Cmp=__decorate([Component({selector:\"x\",template:\"\"})],Cmp);"
+        ),
+        "{code}"
+    );
+    assert!(
+        code.contains(
+            "functionf(){classInner{v;[_e=key](){}staticpropDecorators={v:[{type:Input}]};}\
+             var_e;__decorate([Register],Inner.prototype,_e,null);returnInner;}"
+        ),
+        "{code}"
+    );
+}
+
+/// ngtsc's reflection host only reads a decorator that is a name or
+/// `ns.name`. `transformClassElement` drops any other one from a member whose
+/// Angular decorators it lowers, and leaves it to TypeScript's `__decorate`
+/// on a member it doesn't lower.
+#[test]
+fn decorators_ngtsc_cannot_read_are_kept_unless_the_member_is_lowered() {
+    let code = jit(r"
+function Register(t: any, k: any, d?: any): any {}
+export class Plain {
+  @Input() value: string;
+  @(Register as any) a: string;
+  @Input() @(Register as any) c: string;
+}
+");
+    assert!(
+        code.contains(
+            "exportclassPlain{value;a;c;\
+             staticpropDecorators={value:[{type:Input}],c:[{type:Input}]};}\
+             __decorate([Register],Plain.prototype,\"a\",void0);"
+        ),
+        "{code}"
+    );
+    assert!(!code.contains("\"c\",void0"), "{code}");
+}
