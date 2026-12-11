@@ -180,4 +180,26 @@ export class StyleMapBindingComponent {
     `.trim(),
     expectedFeatures: ['ɵɵstyleMap'],
   },
+  {
+    name: 'bind-prefix-style-class-attr',
+    category: 'bindings',
+    description: 'bind-style.x, bind-class.x and bind-attr.x bind like their bracket forms',
+    className: 'BindPrefixComponent',
+    type: 'full-transform',
+    sourceCode: `
+import { Component } from '@angular/core';
+
+@Component({
+  selector: 'app-bind-prefix',
+  standalone: true,
+  template: \`
+    <div bind-style.--a="v" bind-style.width.px="v" bind-class.on="v" bind-attr.role="v"></div>
+  \`,
+})
+export class BindPrefixComponent {
+  v = 1;
+}
+    `.trim(),
+    expectedFeatures: ['ɵɵstyleProp', 'ɵɵclassProp', 'ɵɵattribute'],
+  },
 ]

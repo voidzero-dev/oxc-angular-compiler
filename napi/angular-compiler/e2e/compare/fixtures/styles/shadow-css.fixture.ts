@@ -1792,7 +1792,7 @@ export class EscapedQuoteComponent {}
     name: 'shadow-css-declaration-at-rules',
     category: 'styles',
     description:
-      'Bodies of at-rules other than the scoped ones are copied unchanged (@property is left out: ngtsc 22.2 namespaces its name to --%NS%x outside ShadowCss)',
+      'Bodies of at-rules other than the scoped ones are copied unchanged (the @property name is namespaced to --%NS%x before ShadowCss runs)',
     className: 'DeclarationAtRulesComponent',
     type: 'full-transform',
     sourceCode: `
@@ -1802,7 +1802,7 @@ import { Component, ViewEncapsulation } from '@angular/core';
   selector: 'app-shadow-css-declaration-at-rules',
   standalone: true,
   template: \`<div class="a">Content</div>\`,
-  styles: [\`@counter-style thumbs { system: cyclic; symbols: "*"; suffix: " "; } @font-feature-values Font One { @styleset { nice-style: 12; } } .a { color: red; }\`],
+  styles: [\`@counter-style thumbs { system: cyclic; symbols: "*"; suffix: " "; } @font-feature-values Font One { @styleset { nice-style: 12; } } @property --x { syntax: '<length>'; inherits: false; initial-value: 0px; } .a { color: red; width: var(--x); }\`],
   encapsulation: ViewEncapsulation.Emulated,
 })
 export class DeclarationAtRulesComponent {}
@@ -1893,5 +1893,30 @@ import { Component, ViewEncapsulation } from '@angular/core';
 export class NestingSelectorComponent {}
     `.trim(),
     expectedFeatures: ['styles:'],
+  },
+
+  {
+    name: 'css-variable-namespacing',
+    category: 'styles',
+    description:
+      'Angular 22.1 namespaces CSS variables to --%NS%x in styles, template [style.--x] and host [style.--x] bindings; --global--x opts out',
+    className: 'CssVariableNamespacingComponent',
+    type: 'full-transform',
+    sourceCode: `
+import { Component, ViewEncapsulation } from '@angular/core';
+
+@Component({
+  selector: 'app-css-variable-namespacing',
+  standalone: true,
+  template: \`<div [style.--camelCase]="value" [style.--kebab-case]="value" [style.--global--g.px]="value" style.--interp="a{{ value }}" [style.color]="value"></div>\`,
+  host: { '[style.--host-var]': 'value', '[style.--global--host-g]': 'value' },
+  styles: [\`:host { --x: 1px; } .a { width: var(--x, var(--y)); --global--z: 0; content: "--q"; } .b--c { color: red; }\`],
+  encapsulation: ViewEncapsulation.Emulated,
+})
+export class CssVariableNamespacingComponent {
+  value = 1;
+}
+    `.trim(),
+    expectedFeatures: ['styles:', 'ɵɵstyleProp'],
   },
 ]

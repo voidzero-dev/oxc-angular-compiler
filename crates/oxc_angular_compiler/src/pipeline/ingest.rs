@@ -4655,7 +4655,15 @@ fn ingest_host_dom_property<'a>(
             BindingType::Animation => BindingKind::Animation,
             BindingType::LegacyAnimation => BindingKind::LegacyAnimation,
         };
-        (kind, property.name)
+        // Angular's `parseHostStyleProperties` namespaces a CSS variable.
+        let name = if kind == BindingKind::StyleProperty {
+            let name =
+                crate::styles::namespace_style_binding_name(&property.name, job.angular_version);
+            Ident::from(allocator.alloc_str(&name))
+        } else {
+            property.name
+        };
+        (kind, name)
     };
 
     // Convert expression, handling interpolations
