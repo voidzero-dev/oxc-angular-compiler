@@ -206,3 +206,37 @@ fn dom_only_mode() {
         &[],
     );
 }
+
+/// A nested `ngNonBindable` keeps its value as text, so an interpolation in it
+/// never runs; the element still gets its own disable/enable pair.
+/// verified against @angular/compiler@22.3.0
+#[test]
+fn nested_non_bindable_value_stays_text() {
+    assert_output(
+        r#"<div ngNonBindable><span ngNonBindable="{{probe()}}">{{a}}</span><b mark></b></div>"#,
+        false,
+        &[
+            r#"decls:4,vars:0,consts:[["mark",""]],"#,
+            r#"i0.ɵɵelementStart(0,"div");i0.ɵɵdisableBindings();i0.ɵɵelementStart(1,"span");i0.ɵɵdisableBindings();i0.ɵɵtext(2,"{{a}}");i0.ɵɵenableBindings();i0.ɵɵelementEnd();i0.ɵɵelement(3,"b",0);i0.ɵɵenableBindings();i0.ɵɵelementEnd();"#,
+        ],
+        &["ctx.probe", "ɵɵproperty("],
+    );
+    assert_output(
+        r#"<div ngNonBindable><ng-content ngNonBindable="{{probe()}}"></ng-content></div>"#,
+        false,
+        &[
+            "decls:2,vars:0,template:",
+            r#"i0.ɵɵelementStart(0,"div");i0.ɵɵdisableBindings();i0.ɵɵelement(1,"ng-content");i0.ɵɵenableBindings();i0.ɵɵelementEnd();"#,
+        ],
+        &["ctx.probe", "ɵɵproperty(", "consts:"],
+    );
+    assert_output(
+        r#"<div ngNonBindable><span [ngNonBindable]="x">{{a}}</span></div>"#,
+        false,
+        &[
+            r#"decls:3,vars:0,consts:[["[ngNonBindable]","x"]],"#,
+            r#"i0.ɵɵelementStart(0,"div");i0.ɵɵdisableBindings();i0.ɵɵelementStart(1,"span",0);i0.ɵɵtext(2,"{{a}}");i0.ɵɵelementEnd();i0.ɵɵenableBindings();i0.ɵɵelementEnd();"#,
+        ],
+        &["ɵɵproperty("],
+    );
+}

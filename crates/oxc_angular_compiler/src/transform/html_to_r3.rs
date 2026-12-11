@@ -3861,10 +3861,10 @@ impl<'a> HtmlToR3Transform<'a> {
                 continue;
             }
 
-            // Inside ngNonBindable, all bindings become text attributes.
-            // The only exception is ngNonBindable itself which is handled elsewhere.
-            // TypeScript NonBindableVisitor.visitElement does this transformation.
-            if self.non_bindable_depth > 0 && raw_name != "ngNonBindable" {
+            // Inside ngNonBindable, `NonBindableVisitor.visitElement` keeps every
+            // attribute as text, a nested `ngNonBindable="{{x}}"` included. (The
+            // element's own `ngNonBindable` is parsed before the depth goes up.)
+            if self.non_bindable_depth > 0 {
                 attributes.push(R3TextAttribute {
                     name: attr.name,
                     value: attr.value,
