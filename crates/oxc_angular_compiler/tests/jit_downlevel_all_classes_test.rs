@@ -1067,3 +1067,180 @@ export class C { constructor(@Inject(T) t: Dep) {} }
         "{code}"
     );
 }
+
+// TypeScript's `importHelpers` imports `__decorate` / `__param` under a name
+// no identifier of the file has (`__decorate as __decorate_1`), so the calls
+// never resolve to a local binding such as a function parameter.
+
+/// The `import ... from "tslib"` line of `code`, compacted.
+fn tslib_import(code: &str) -> String {
+    let line = code.lines().find(|line| line.contains("from \"tslib\"")).expect("a tslib import");
+    compact(line)
+}
+
+#[test]
+fn helper_names_shadowed_by_a_nested_class_scope_are_renamed() {
+    let code = transform_jit(
+        r"
+import {Injectable, Inject, InjectionToken} from '@angular/core';
+export const T = new InjectionToken<string>('t');
+function Foo(): ParameterDecorator { return () => {}; }
+class Dep {}
+export function make(__decorate: any, __param: any) {
+  @Injectable() class C { constructor(@Foo() @Inject(T) t: Dep) {} }
+  return C;
+}
+",
+    );
+    assert_eq!(
+        tslib_import(&code),
+        "import{__decorateas__decorate_1,__paramas__param_1}from\"tslib\";",
+        "{code}"
+    );
+    assert!(
+        compact(&code).contains(
+            "exportfunctionmake(__decorate,__param){letC=classC{constructor(t){}\
+             staticctorParameters=()=>[{type:Dep,decorators:[{type:Inject,args:[T]}]}];};\
+             C=__decorate_1([Injectable(),__param_1(0,Foo())],C);returnC;}"
+        ),
+        "{code}"
+    );
+}
+
+#[test]
+fn helper_name_used_anywhere_in_the_file_is_renamed() {
+    let code = transform_jit(
+        r"
+import {Injectable} from '@angular/core';
+@Injectable() export class Top {}
+export function unrelated(__decorate: any) { return __decorate; }
+",
+    );
+    assert_eq!(tslib_import(&code), "import{__decorateas__decorate_1}from\"tslib\";", "{code}");
+    assert!(compact(&code).contains("Top=__decorate_1([Injectable()],Top);"), "{code}");
+}
+
+#[test]
+fn helper_name_skips_suffixes_the_file_uses() {
+    let code = transform_jit(
+        r"
+import {Injectable} from '@angular/core';
+@Injectable() export class Top {}
+export function usesName() { return typeof __decorate_1; }
+export function unrelated(__decorate: any) { return __decorate; }
+",
+    );
+    assert_eq!(tslib_import(&code), "import{__decorateas__decorate_2}from\"tslib\";", "{code}");
+    assert!(compact(&code).contains("Top=__decorate_2([Injectable()],Top);"), "{code}");
+}
+
+#[test]
+fn helper_name_in_a_string_or_comment_does_not_count() {
+    let code = transform_jit(
+        r"
+import {Injectable} from '@angular/core';
+@Injectable() export class Top {}
+// __decorate in a comment
+export const s = '__decorate';
+export const t = `${1} __decorate`;
+",
+    );
+    assert_eq!(tslib_import(&code), "import{__decorate}from\"tslib\";", "{code}");
+    assert!(compact(&code).contains("Top=__decorate([Injectable()],Top);"), "{code}");
+}
+
+#[test]
+fn helper_name_as_a_property_or_type_name_counts() {
+    let code = transform_jit(
+        r"
+import {Injectable} from '@angular/core';
+function Foo(): PropertyDecorator { return () => {}; }
+type __decorate = number;
+@Injectable() export class Top { @Foo() x: __decorate = 1; }
+export const o = { __decorate: 1 }; export const p = (o as any).__param;
+",
+    );
+    // `__param` is used too, but no class needs it.
+    assert_eq!(tslib_import(&code), "import{__decorateas__decorate_1}from\"tslib\";", "{code}");
+    assert!(
+        compact(&code).contains(
+            "__decorate_1([Foo()],Top.prototype,\"x\",void0);Top=__decorate_1([Injectable()],Top);"
+        ),
+        "{code}"
+    );
+}
+
+#[test]
+fn param_helper_is_renamed_on_its_own() {
+    let code = transform_jit(
+        r"
+import {Injectable, Inject, InjectionToken} from '@angular/core';
+export const T = new InjectionToken<string>('t');
+function Foo(): ParameterDecorator { return () => {}; }
+class Dep {}
+@Injectable() export class C { constructor(@Foo() @Inject(T) t: Dep) {} }
+export function g(__param: any) { return __param; }
+",
+    );
+    assert_eq!(
+        tslib_import(&code),
+        "import{__decorate,__paramas__param_1}from\"tslib\";",
+        "{code}"
+    );
+    assert!(
+        compact(&code).contains("C=__decorate([Injectable(),__param_1(0,Foo())],C);"),
+        "{code}"
+    );
+}
+
+#[test]
+fn helper_imported_by_the_file_gets_its_own_name() {
+    let code = transform_jit(
+        r"
+import {Injectable} from '@angular/core';
+import {__decorate} from 'tslib';
+@Injectable() export class C {}
+export const k = __decorate;
+",
+    );
+    assert!(
+        compact(&code).contains(
+            "import{__decorate}from\"tslib\";import{__decorateas__decorate_1}from\"tslib\";"
+        ),
+        "{code}"
+    );
+    assert!(compact(&code).contains("C=__decorate_1([Injectable()],C);"), "{code}");
+}
+
+#[test]
+fn aot_jit_opt_out_class_renames_shadowed_helpers() {
+    let allocator = Allocator::default();
+    let source = r"
+import {Component, Inject, InjectionToken} from '@angular/core';
+export const T = new InjectionToken<string>('t');
+function Foo(): ParameterDecorator { return () => {}; }
+class Dep {}
+@Component({ jit: true, selector: 'c', template: '' })
+export class C { constructor(@Foo() @Inject(T) t: Dep) {} }
+export function g(__decorate: any, __param: any) { return [__decorate, __param]; }
+";
+    let result = transform_angular_file(&allocator, "c.component.ts", source, None, None);
+    assert!(result.diagnostics.is_empty(), "unexpected diagnostics: {:?}", result.diagnostics);
+    let code = result.code;
+    assert_eq!(
+        tslib_import(&code),
+        "import{__decorateas__decorate_1,__paramas__param_1}from\"tslib\";",
+        "{code}"
+    );
+    assert!(
+        compact(&code).contains(
+            "C=__decorate_1([Component({jit:true,selector:'c',template:''}),__param_1(0,Foo())],C);"
+        ),
+        "{code}"
+    );
+    assert!(
+        compact(&code)
+            .contains("exportfunctiong(__decorate:any,__param:any){return[__decorate,__param];}"),
+        "{code}"
+    );
+}
