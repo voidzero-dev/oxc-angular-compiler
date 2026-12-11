@@ -5,9 +5,7 @@
 //! `static ctorParameters` (ngtsc's downlevel decorator transform emits it for
 //! an Angular-decorated class's constructor with a body).
 //!
-//! A rest parameter isn't read yet, so a constructor whose only parameter is
-//! one keeps the old output (`null` / no `ctorParameters`) instead of an empty
-//! list that says it takes nothing.
+//! A constructor whose only parameter is a rest parameter lists that one.
 
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::{CompilationMode, TransformOptions, transform_angular_file};
@@ -217,25 +215,36 @@ export class Service {
 ";
 
 #[test]
-fn rest_only_constructor_keeps_null_ctor_params() {
-    // ngtsc lists the rest parameter (`() => [{ type: undefined, decorators:
-    // [...] }]`). We don't read it yet, so the output stays `null` rather
-    // than `() => []`.
+fn rest_only_constructor_lists_the_rest_param() {
+    // ngtsc: `() => [{ type: undefined, decorators: [{ type: Inject, args: [T] }] }]`.
     let code = transform(REST_ONLY_CTOR);
-    assert!(code.contains("ɵsetClassMetadata(Service,[{type:Injectable}],null,null)"), "{code}");
+    assert!(
+        code.contains(
+            "ɵsetClassMetadata(Service,[{type:Injectable}],()=>[{type:undefined,decorators:[{type:Inject,args:[T]}]}],null)"
+        ),
+        "{code}"
+    );
 }
 
 #[test]
-fn partial_rest_only_constructor_has_no_ctor_params() {
+fn partial_rest_only_constructor_lists_the_rest_param() {
     let code = transform_partial(REST_ONLY_CTOR);
-    assert!(code.contains("ɵɵngDeclareClassMetadata("), "{code}");
-    assert!(!code.contains("ctorParameters"), "{code}");
+    assert!(
+        code.contains("ctorParameters:()=>[{type:undefined,decorators:[{type:Inject,args:[T]}]}]"),
+        "{code}"
+    );
 }
 
 #[test]
-fn jit_rest_only_constructor_has_no_ctor_parameters() {
-    // An empty `ctorParameters` would make Angular's JIT runtime inject
-    // nothing into `args`.
+fn jit_rest_only_constructor_lists_the_rest_param() {
+    // ngtsc's downlevel transform: `{ type: Array, decorators: [...] }`, and
+    // `@Inject(T)` is gone from the constructor.
     let code = transform_jit(REST_ONLY_CTOR);
-    assert!(!code.contains("ctorParameters"), "{code}");
+    assert!(
+        code.contains(
+            "staticctorParameters=()=>[{type:Array,decorators:[{type:Inject,args:[T]}]}];"
+        ),
+        "{code}"
+    );
+    assert!(code.contains("constructor(...args){}"), "{code}");
 }

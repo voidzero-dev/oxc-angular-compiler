@@ -10,7 +10,7 @@ use oxc_ast::ast::{
 use oxc_ast::ast_kind::AstKind;
 use oxc_ast_visit::Visit;
 use oxc_diagnostics::OxcDiagnostic;
-use oxc_semantic::{AstNode, Semantic, SemanticBuilder};
+use oxc_semantic::{AstNode, Semantic};
 
 use crate::directive::{
     INPUT_API, InitializerApi, MODEL_API, OUTPUT_API, OUTPUT_FROM_OBSERVABLE_API, QUERY_APIS,
@@ -252,24 +252,6 @@ impl<'a> Visit<'a> for InitializerApiUsage<'_, 'a> {
     }
 }
 
-/// ngtsc's `InitializerApiUsageRule` (UNSUPPORTED_INITIALIZER_API_USAGE): a
-/// diagnostic for every call to an initializer API outside the initializer of
-/// a property on a `@Component` / `@Directive` class.
-pub fn initializer_api_usage_errors<'a>(
-    program: &'a Program<'a>,
-    consts: &StringConsts<'a>,
-) -> std::vec::Vec<OxcDiagnostic> {
-    if !should_check(program) {
-        return std::vec::Vec::new();
-    }
-    // Built here so `IdentifierReference.reference_id`s are populated for the
-    // visitor's binding resolution — upstream's `checker.getSymbolAtLocation`.
-    // `with_build_nodes` keeps the node store for the declaration kinds and
-    // their `ImportDeclaration` parents; resolution doesn't need it.
-    let semantic_ret = SemanticBuilder::new().with_build_nodes(true).build(program);
-    initializer_api_usage_errors_with_semantic(program, consts, &semantic_ret.semantic)
-}
-
 /// Whether [`initializer_api_usage_errors_with_semantic`] reads the semantic
 /// model at all, so a caller building one to share knows if it needs the
 /// node store (`SemanticBuilder::with_build_nodes`).
@@ -277,9 +259,14 @@ pub fn initializer_api_usage_needs_semantic(program: &Program<'_>) -> bool {
     should_check(program)
 }
 
-/// [`initializer_api_usage_errors`] with a semantic model the caller already
-/// built for `program`. When [`initializer_api_usage_needs_semantic`] holds,
-/// it must have been built `with_build_nodes(true)`.
+/// ngtsc's `InitializerApiUsageRule` (UNSUPPORTED_INITIALIZER_API_USAGE): a
+/// diagnostic for every call to an initializer API outside the initializer of
+/// a property on a `@Component` / `@Directive` class.
+///
+/// `semantic` was built for `program`, so the `IdentifierReference`s resolve to
+/// their bindings like upstream's `checker.getSymbolAtLocation`. When
+/// [`initializer_api_usage_needs_semantic`] holds, it must have been built
+/// `with_build_nodes(true)`.
 pub fn initializer_api_usage_errors_with_semantic<'a>(
     program: &'a Program<'a>,
     consts: &StringConsts<'a>,

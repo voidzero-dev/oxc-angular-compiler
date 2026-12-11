@@ -301,7 +301,7 @@ fn extract_constructor_deps<'a>(
     let params = &constructor.value.params;
     let mut deps = Vec::with_capacity_in(params.items.len(), &allocator);
 
-    for param in &params.items {
+    for param in crate::util::ctor_params(params) {
         let dep = extract_param_dependency(allocator, param, source_text, consts);
         deps.push(dep);
     }
@@ -314,7 +314,7 @@ fn extract_constructor_deps<'a>(
 /// `@angular/core` (see [`crate::directive::angular_param_decorator`]).
 fn extract_param_dependency<'a>(
     allocator: &'a Allocator,
-    param: &oxc_ast::ast::FormalParameter<'a>,
+    param: crate::util::CtorParam<'_, 'a>,
     source_text: Option<&'a str>,
     consts: Option<&StringConsts<'_>>,
 ) -> R3DependencyMetadata<'a> {
@@ -328,7 +328,7 @@ fn extract_param_dependency<'a>(
     // The attribute name as written, when ngtsc keeps it (see `string_literal_as_written`).
     let mut attribute_source: Option<Ident<'a>> = None;
 
-    for decorator in &param.decorators {
+    for decorator in param.decorators {
         if let Some(name) = crate::directive::angular_param_decorator(decorator, consts) {
             match name {
                 "Inject" => {
@@ -404,10 +404,9 @@ fn extract_param_dependency<'a>(
 /// Extract the injection token from a parameter's type annotation.
 fn extract_param_token<'a>(
     allocator: &'a Allocator,
-    param: &oxc_ast::ast::FormalParameter<'a>,
+    param: crate::util::CtorParam<'_, 'a>,
 ) -> Option<OutputExpression<'a>> {
-    // First try to get the type annotation (directly on FormalParameter, not on pattern)
-    let type_annotation = param.type_annotation.as_ref()?;
+    let type_annotation = param.type_annotation?;
     // Narrow `T | null` unions to `T` to match the reference compiler.
     let ts_type = crate::util::resolve_di_token_type(&type_annotation.type_annotation)?;
 

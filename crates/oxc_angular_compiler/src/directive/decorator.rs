@@ -319,7 +319,7 @@ fn extract_constructor_deps<'a>(
             let params = &ctor.value.params;
             let mut deps = Vec::with_capacity_in(params.items.len(), &allocator);
 
-            for param in &params.items {
+            for param in crate::util::ctor_params(params) {
                 let dep = extract_param_dependency(allocator, param, source_text, consts);
                 deps.push(dep);
             }
@@ -341,7 +341,7 @@ fn extract_constructor_deps<'a>(
 /// [`super::angular_param_decorator`]).
 fn extract_param_dependency<'a>(
     allocator: &'a Allocator,
-    param: &oxc_ast::ast::FormalParameter<'a>,
+    param: crate::util::CtorParam<'_, 'a>,
     source_text: Option<&'a str>,
     consts: &StringConsts<'a>,
 ) -> R3DependencyMetadata<'a> {
@@ -355,7 +355,7 @@ fn extract_param_dependency<'a>(
     // The attribute name as written, when ngtsc keeps it (see `string_literal_as_written`).
     let mut attribute_source: Option<Ident<'a>> = None;
 
-    for decorator in &param.decorators {
+    for decorator in param.decorators {
         if let Some(name) = super::angular_param_decorator(decorator, Some(consts)) {
             match name {
                 "Inject" => {
@@ -437,10 +437,9 @@ fn extract_param_dependency<'a>(
 /// it to a namespace-prefixed `ReadProp` (e.g., `i1.Store`).
 fn extract_param_token<'a>(
     allocator: &'a Allocator,
-    param: &oxc_ast::ast::FormalParameter<'a>,
+    param: crate::util::CtorParam<'_, 'a>,
 ) -> Option<OutputExpression<'a>> {
-    // Get the type annotation (directly on FormalParameter)
-    let type_annotation = param.type_annotation.as_ref()?;
+    let type_annotation = param.type_annotation?;
     // Narrow `T | null` unions to `T` to match the reference compiler.
     let ts_type = crate::util::resolve_di_token_type(&type_annotation.type_annotation)?;
 
@@ -1727,7 +1726,7 @@ pub fn param_decorator_errors<'a>(
 
     crate::util::find_constructor(class)
         .into_iter()
-        .flat_map(|ctor| ctor.value.params.items.iter())
+        .flat_map(|ctor| crate::util::ctor_params(&ctor.value.params))
         .flat_map(|param| param.decorators.iter())
         .filter(|d| super::is_angular_core_decorator(d, Some(consts)))
         .find_map(|decorator| {

@@ -837,6 +837,7 @@ fn module_export_name_to_str<'a>(name: &ModuleExportName<'a>) -> Option<&'a str>
 ///
 /// A token that is not imported but names an interface or type alias declared in the
 /// file has no value either, so the dep is invalid, as for a type-only import (#653).
+/// So does a class type parameter.
 fn resolve_factory_dep_namespaces<'a>(
     allocator: &'a Allocator,
     deps: &mut oxc_allocator::Vec<'a, crate::factory::R3DependencyMetadata<'a>>,
@@ -845,8 +846,11 @@ fn resolve_factory_dep_namespaces<'a>(
     import_map: &ImportMap<'a>,
     namespace_registry: &mut NamespaceRegistry<'a>,
 ) {
-    // One dep per constructor parameter, in order.
-    let params = crate::util::find_constructor(class).map(|ctor| &ctor.value.params.items);
+    // One dep per constructor parameter, in order, the rest parameter last.
+    let params: std::vec::Vec<_> = crate::util::find_constructor(class)
+        .map(|ctor| crate::util::ctor_params(&ctor.value.params).collect())
+        .unwrap_or_default();
+    let type_params = crate::class_metadata::type_param_names_of(class);
     let is_inject_with_token = |decorator: &oxc_ast::ast::Decorator<'a>| {
         crate::directive::angular_param_decorator(decorator, Some(string_consts)) == Some("Inject")
             && matches!(
@@ -857,13 +861,20 @@ fn resolve_factory_dep_namespaces<'a>(
     for (index, dep) in deps.iter_mut().enumerate() {
         let Some(token) = dep.token.as_mut() else { continue };
         let from_inject = params
-            .and_then(|params| params.get(index))
+            .get(index)
             .is_some_and(|param| param.decorators.iter().any(is_inject_with_token));
         let is_member_chain = matches!(token, OutputExpression::ReadProp(_));
         let root = member_chain_root(token);
         // Only process bare variable references (ReadVar)
         let OutputExpression::ReadVar(var) = root else { continue };
         let name = var.name;
+        // A class type parameter has no value (`typeToValue` in
+        // reflection/src/type_to_value.ts), even one named like an import.
+        if !from_inject && !is_member_chain && type_params.contains(&name) {
+            dep.token = None;
+            dep.type_only_invalid = true;
+            continue;
+        }
         // Look up this identifier in the import map
         let Some(import_info) = import_map.get(&name) else {
             // An interface or type alias declared in the file is erased too, so
@@ -1202,11 +1213,118 @@ struct JitClassInfo {
     /// All class-level decorator expression texts for __decorate call, in source order.
     all_class_decorator_texts: std::vec::Vec<String>,
     /// Constructor parameter decorators that aren't Angular's, as
-    /// `__param(index, decorator)` texts for the class's __decorate call, after
-    /// the class decorators (TypeScript's order).
-    param_decorator_texts: std::vec::Vec<String>,
+    /// `(index, decorator)` pairs that become `__param(index, decorator)` in
+    /// the class's __decorate call, after the class decorators (TypeScript's
+    /// order).
+    param_decorator_texts: std::vec::Vec<(usize, String)>,
     /// Non-Angular member decorators that need __decorate() calls.
     non_angular_member_decorators: std::vec::Vec<JitNonAngularMemberDecorator>,
+    /// Whether the class becomes `let X = class X {}` with an `X = __decorate(...)`:
+    /// it has class or parameter decorators left to apply, or it has no name and
+    /// a member `__decorate` needs one. Always true for an Angular-decorated class.
+    restructure: bool,
+    /// The innermost namespace the class is exported from, which gets an
+    /// `NS.X = X` after the `let X = class X` (TypeScript's namespace emit).
+    namespace: Option<String>,
+    /// Whether a class decorator is Angular's, which lists the constructor.
+    has_angular_decorator: bool,
+    /// Whether `input()`, `output()`, ... initializers get their decorators.
+    synthesize_signal_apis: bool,
+    /// Whether any initializer got one: ngtsc's initializer API transform
+    /// then doesn't look at the classes inside this one.
+    synthesized_signal_apis: bool,
+    /// The temporaries of the [`JitMemberKey::Temp`] keys, in source order.
+    key_temps: std::vec::Vec<String>,
+}
+
+/// What reading a class's decorators needs besides the class itself.
+#[derive(Clone, Copy, Default)]
+struct JitDecoratorScope<'s> {
+    /// The file's bindings, to tell a decorator or initializer API that a
+    /// local declaration shadows from the import: ngtsc resolves them through
+    /// the type checker. `None` where only top-level classes are read.
+    scoping: Option<&'s oxc_semantic::Scoping>,
+    /// The edits of the classes lowered inside the class's member and
+    /// constructor parameter decorators. They go with the decorator text the
+    /// class moves.
+    nested: &'s [Edit],
+}
+
+impl JitDecoratorScope<'_> {
+    /// Whether `expr`'s leading name (`Input` in `Input()`, `ng` in
+    /// `ng.Input()`) is bound by a local declaration, not by an import.
+    fn binds_locally(&self, expr: &Expression<'_>) -> bool {
+        let Some(scoping) = self.scoping else { return false };
+        let mut expr = expr;
+        let id = loop {
+            match expr {
+                Expression::CallExpression(call) => expr = &call.callee,
+                Expression::StaticMemberExpression(member) => expr = &member.object,
+                Expression::Identifier(id) => break id,
+                _ => return false,
+            }
+        };
+        id.reference_id
+            .get()
+            .and_then(|reference| scoping.get_reference(reference).symbol_id())
+            .is_some_and(|symbol| !scoping.symbol_flags(symbol).is_import())
+    }
+
+    /// Whether `expr` reads a binding of a scope around the class other than
+    /// the file's (`URL` in `function f() { const URL = ''; @Component({
+    /// templateUrl: URL }) class C {} }`). The resource folding reads names
+    /// from the file's top-level declarations only, so it would read a
+    /// same-named one there instead. Bindings declared inside `expr` itself
+    /// are left to the evaluator.
+    fn reads_enclosing_binding(&self, expr: &Expression<'_>) -> bool {
+        struct Reads<'s> {
+            scoping: &'s oxc_semantic::Scoping,
+            span: Span,
+            found: bool,
+        }
+        impl<'a> oxc_ast_visit::Visit<'a> for Reads<'_> {
+            fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
+                // A type position (`URL as S`) reads no value.
+                let Some(symbol) = it
+                    .reference_id
+                    .get()
+                    .map(|reference| self.scoping.get_reference(reference))
+                    .filter(|reference| reference.is_value())
+                    .and_then(|reference| reference.symbol_id())
+                else {
+                    return;
+                };
+                let declared = self.scoping.symbol_span(symbol);
+                if self.scoping.symbol_scope_id(symbol) != self.scoping.root_scope_id()
+                    && !(self.span.start <= declared.start && declared.end <= self.span.end)
+                {
+                    self.found = true;
+                }
+            }
+        }
+        let Some(scoping) = self.scoping else { return false };
+        let mut reads = Reads { scoping, span: expr.span(), found: false };
+        oxc_ast_visit::Visit::visit_expression(&mut reads, expr);
+        reads.found
+    }
+
+    /// The source text of `span`, with the nested classes' edits inside it.
+    fn text(&self, source: &str, span: Span) -> String {
+        let edits: std::vec::Vec<Edit> = self
+            .nested
+            .iter()
+            .filter(|edit| span.start <= edit.start && edit.end <= span.end)
+            .map(|edit| Edit {
+                start: edit.start - span.start,
+                end: edit.end - span.start,
+                ..edit.clone()
+            })
+            .collect();
+        if edits.is_empty() {
+            return signal_debug_name::source_text(source, span).into_owned();
+        }
+        apply_edits(&source[span.start as usize..span.end as usize], edits)
+    }
 }
 
 /// Constructor parameter info for JIT ctorParameters generation.
@@ -1238,8 +1356,8 @@ struct JitMemberDecorator {
 
 /// A non-Angular member decorator that needs to be lowered via __decorate().
 struct JitNonAngularMemberDecorator {
-    /// The member name.
-    member_name: String,
+    /// How the `__decorate` call names the member.
+    key: JitMemberKey,
     /// Whether the member is static.
     is_static: bool,
     /// Whether this is a property (field) vs a method/accessor.
@@ -1249,7 +1367,22 @@ struct JitNonAngularMemberDecorator {
     decorator_texts: std::vec::Vec<String>,
 }
 
-/// Whether the class declares its own constructor with at least one parameter.
+/// How a member's `__decorate` call names the member, as TypeScript's
+/// `getExpressionForPropertyName` (legacy decorators) does.
+enum JitMemberKey {
+    /// A static name, emitted as a string literal.
+    Name(String),
+    /// A key emitted as written: a numeric key (`1`, `[1]`), or a computed
+    /// key that is another simple literal (`[`a`]`, `[true]`).
+    Literal(String),
+    /// Any other computed key, which TypeScript evaluates once into a
+    /// temporary: the key becomes `[_a = key]` and `__decorate` gets `_a`.
+    /// Holds the start of the key expression.
+    Temp(u32),
+}
+
+/// Whether the class declares its own constructor with at least one parameter,
+/// a rest parameter included (`getConstructorParameters` lists it).
 ///
 /// Used by the `@Service` handler to catch the common-but-broken pattern of
 /// declaring constructor-based DI on a service: upstream service.ts:278-309
@@ -1261,7 +1394,8 @@ struct JitNonAngularMemberDecorator {
 /// also skips that walk, and our single-file transform is closer to LOCAL
 /// mode than to a full reflector.
 fn class_has_own_constructor_params(class: &oxc_ast::ast::Class<'_>) -> bool {
-    crate::util::find_constructor(class).is_some_and(|ctor| !ctor.value.params.items.is_empty())
+    crate::util::find_constructor(class)
+        .is_some_and(|ctor| !ctor.value.params.items.is_empty() || ctor.value.params.rest.is_some())
 }
 
 /// Return the `@Service` decorator on a class iff the `Service` identifier
@@ -1359,14 +1493,19 @@ fn find_conflicting_angular_decorator(
 /// `@angular/core`, by name under any alias or through a namespace import (see
 /// [`crate::directive::angular_class_decorator`]); a same-named decorator from
 /// another library, a local or an undeclared one is left alone. `@Service` is
-/// matched against the import map the same way.
+/// matched against the import map the same way. A name a local declaration
+/// shadows (see [`JitDecoratorScope::binds_locally`]) isn't the import.
 fn find_angular_decorator<'a>(
     class: &'a oxc_ast::ast::Class<'a>,
     import_map: &ImportMap<'a>,
     string_consts: &crate::directive::StringConsts<'_>,
+    scope: JitDecoratorScope<'_>,
 ) -> Option<(AngularDecoratorKind, &'a oxc_ast::ast::Decorator<'a>)> {
     for decorator in &class.decorators {
         let Expression::CallExpression(call) = &decorator.expression else { continue };
+        if scope.binds_locally(&call.callee) {
+            continue;
+        }
         let kind = match crate::directive::angular_class_decorator(decorator, string_consts) {
             Some("Component") => AngularDecoratorKind::Component,
             Some("Directive") => AngularDecoratorKind::Directive,
@@ -1468,61 +1607,54 @@ fn find_jit_forced_decorator<'a>(
 /// [`crate::directive::is_angular_core_decorator`]), so even `@Component()` on
 /// a parameter counts, listed as written (`{ type: Inj }`,
 /// `{ type: ng.Optional }`). Any other one stays a decorator of the class,
-/// lowered as `__param(index, decorator)`; those are returned second, in
-/// source order.
+/// lowered as `__param(index, decorator)`; those are returned second, as
+/// `(index, decorator text)` pairs in source order.
 ///
 /// The params are `None` when the class has no constructor implementation; an
 /// explicit constructor without parameters gives `Some(vec![])`, which ngtsc
-/// still emits as `ctorParameters = () => []`. A rest parameter isn't read
-/// yet, so a constructor whose only parameter is one also gives `None`: an
-/// empty `ctorParameters` would make Angular's JIT runtime inject nothing,
-/// where ngtsc lists the rest parameter with its decorators.
+/// still emits as `ctorParameters = () => []`. The rest parameter is listed
+/// last, like any other one.
 fn extract_jit_ctor_params(
     source: &str,
     class: &oxc_ast::ast::Class<'_>,
     consts: &crate::directive::StringConsts<'_>,
-) -> (Option<std::vec::Vec<JitCtorParam>>, std::vec::Vec<String>) {
+    scope: JitDecoratorScope<'_>,
+) -> (Option<std::vec::Vec<JitCtorParam>>, std::vec::Vec<(usize, String)>) {
     let constructor = crate::util::find_constructor(class);
 
     let Some(ctor) = constructor else {
         return (None, std::vec::Vec::new());
     };
-    if ctor.value.params.items.is_empty() && ctor.value.params.rest.is_some() {
-        return (None, std::vec::Vec::new());
-    }
 
     let mut params = std::vec::Vec::new();
     let mut other_decorators = std::vec::Vec::new();
-    for (index, param) in ctor.value.params.items.iter().enumerate() {
-        // Extract type name from type annotation (directly on FormalParameter)
-        let type_name = param
-            .type_annotation
-            .as_ref()
-            .and_then(|ann| extract_type_name_from_annotation(&ann.type_annotation));
+    for (index, param) in crate::util::ctor_params(&ctor.value.params).enumerate() {
+        let type_name = param.type_annotation.and_then(|ann| {
+            if param.is_rest {
+                Some(extract_rest_type_name(&ann.type_annotation, class, consts, scope.scoping))
+            } else {
+                extract_param_type_name(&ann.type_annotation, class, consts, scope.scoping)
+            }
+        });
 
         // Angular's decorators go into ctorParameters, by their written name.
         // The gate is the `@angular/core` import alone, like ngtsc's
         // `isAngularDecorator`: `@Component()` or a custom name imported from
         // it on a parameter counts too.
         let mut decorators = std::vec::Vec::new();
-        for decorator in &param.decorators {
-            if !crate::directive::is_angular_core_decorator(decorator, Some(consts)) {
-                other_decorators.push(format!(
-                    "__param({index}, {})",
-                    signal_debug_name::source_text(source, decorator.expression.span())
-                ));
+        for decorator in param.decorators {
+            if !crate::directive::is_angular_core_decorator(decorator, Some(consts))
+                || scope.binds_locally(&decorator.expression)
+            {
+                other_decorators.push((index, scope.text(source, decorator.expression.span())));
                 continue;
             }
             let (callee, args) = match &decorator.expression {
                 Expression::CallExpression(call) => {
                     let args = match (call.arguments.first(), call.arguments.last()) {
-                        (Some(first), Some(last)) => Some(
-                            signal_debug_name::source_text(
-                                source,
-                                Span::new(first.span().start, last.span().end),
-                            )
-                            .into_owned(),
-                        ),
+                        (Some(first), Some(last)) => {
+                            Some(scope.text(source, Span::new(first.span().start, last.span().end)))
+                        }
                         _ => None,
                     };
                     (call.callee.span(), args)
@@ -1544,60 +1676,112 @@ fn extract_jit_ctor_params(
 /// Returns two collections:
 /// - Angular decorators (`@angular/core` imports) → `static propDecorators = { ... }`
 /// - Non-Angular decorators → emitted as `__decorate([...], target, "name", desc)` calls
+///
+/// `synthesize_signal_apis` adds the decorators for `input()`, `output()`, ...
+/// initializers; the third value tells whether any was added.
 fn extract_all_jit_member_decorators(
     source: &str,
     class: &oxc_ast::ast::Class<'_>,
     string_consts: &crate::directive::StringConsts<'_>,
     core_namespace: &str,
-) -> (std::vec::Vec<JitMemberDecorator>, std::vec::Vec<JitNonAngularMemberDecorator>) {
+    synthesize_signal_apis: bool,
+    scope: JitDecoratorScope<'_>,
+) -> (std::vec::Vec<JitMemberDecorator>, std::vec::Vec<JitNonAngularMemberDecorator>, bool) {
     use oxc_ast::ast::{ClassElement, MethodDefinitionKind, PropertyKey};
 
     let mut angular_members: std::vec::Vec<JitMemberDecorator> = std::vec::Vec::new();
     let mut non_angular_members: std::vec::Vec<JitNonAngularMemberDecorator> = std::vec::Vec::new();
+    let mut synthesized_any = false;
 
     for element in &class.body.body {
-        // A lone surrogate (`'\uD800'`) in a string key is stored as
-        // [`crate::util::lone_surrogate`] describes.
-        let (member_name, quoted_key, is_static, is_property, decorators, initializer) =
+        // `ambient`: a member TypeScript strips from the class body (`declare
+        // x`, `abstract x`, `abstract accessor x`). Its `__decorate` names the
+        // key as written, never through a temporary that the stripped member
+        // would assign, on the prototype, with `void 0` (TypeScript makes it a
+        // `declare` property and drops its other modifiers, `static` too).
+        // `bodyless`: a method or accessor with no body (`abstract m(): void;`,
+        // an overload), whose decorators TypeScript drops.
+        let (key, is_static, is_property, decorators, initializer, ambient, bodyless) =
             match element {
                 ClassElement::PropertyDefinition(prop) => {
-                    let (name, quoted) = match &prop.key {
-                        PropertyKey::StaticIdentifier(id) => (id.name.to_string(), false),
-                        PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
-                            (js_str_to_str(s.value).into_owned(), true)
-                        }
-                        _ => continue,
-                    };
-                    (name, quoted, prop.r#static, true, &prop.decorators, prop.value.as_ref())
+                    let ambient = prop.declare || prop.r#type.is_abstract();
+                    let value = prop.value.as_ref();
+                    (
+                        &prop.key,
+                        prop.r#static && !ambient,
+                        true,
+                        &prop.decorators,
+                        value,
+                        ambient,
+                        false,
+                    )
                 }
                 ClassElement::MethodDefinition(method) => {
                     if method.kind == MethodDefinitionKind::Constructor {
                         continue;
                     }
-                    let (name, quoted) = match &method.key {
-                        PropertyKey::StaticIdentifier(id) => (id.name.to_string(), false),
-                        PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
-                            (js_str_to_str(s.value).into_owned(), true)
-                        }
-                        _ => continue,
-                    };
-                    (name, quoted, method.r#static, false, &method.decorators, None)
+                    let bodyless = method.value.body.is_none();
+                    (&method.key, method.r#static, false, &method.decorators, None, false, bodyless)
                 }
                 ClassElement::AccessorProperty(accessor) => {
-                    let (name, quoted) = match &accessor.key {
-                        PropertyKey::StaticIdentifier(id) => (id.name.to_string(), false),
-                        PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
-                            (js_str_to_str(s.value).into_owned(), true)
-                        }
-                        _ => continue,
-                    };
-                    (name, quoted, accessor.r#static, false, &accessor.decorators, None)
+                    let ambient = accessor.r#type.is_abstract();
+                    let is_static = accessor.r#static && !ambient;
+                    (&accessor.key, is_static, ambient, &accessor.decorators, None, ambient, false)
                 }
                 _ => continue,
             };
+        // A lone surrogate (`'\uD800'`) in a string key is stored as
+        // [`crate::util::lone_surrogate`] describes.
+        let (member_name, quoted_key) = match key {
+            PropertyKey::StaticIdentifier(id) => (id.name.to_string(), false),
+            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                (js_str_to_str(s.value).into_owned(), true)
+            }
+            // A private name can't be decorated.
+            PropertyKey::PrivateIdentifier(_) => continue,
+            _ => {
+                // Any other name (`1`, `[key]`) is one ngtsc's
+                // `transformClassElement` can't analyze: it leaves every
+                // decorator of the member to TypeScript's own `__decorate`
+                // emit, and there are no initializer API decorators
+                // (`reflectClassMember` gives no member).
+                if decorators.is_empty() || bodyless {
+                    continue;
+                }
+                // A literal key, or any key of an `ambient` member, is emitted
+                // as written (`1`, `[`a`]`), any other computed key goes
+                // through a temporary.
+                let key = match key.as_expression().filter(|_| !ambient) {
+                    Some(
+                        Expression::NumericLiteral(_)
+                        | Expression::BigIntLiteral(_)
+                        | Expression::BooleanLiteral(_)
+                        | Expression::NullLiteral(_)
+                        | Expression::ThisExpression(_),
+                    )
+                    | None => JitMemberKey::Literal(scope.text(source, key.span())),
+                    Some(Expression::TemplateLiteral(t)) if t.expressions.is_empty() => {
+                        JitMemberKey::Literal(scope.text(source, key.span()))
+                    }
+                    Some(expr) => JitMemberKey::Temp(expr.span().start),
+                };
+                non_angular_members.push(JitNonAngularMemberDecorator {
+                    key,
+                    is_static,
+                    is_property,
+                    decorator_texts: decorators
+                        .iter()
+                        .map(|decorator| scope.text(source, decorator.expression.span()))
+                        .collect(),
+                });
+                continue;
+            }
+        };
 
         let mut angular_decs: std::vec::Vec<JitParamDecorator> = std::vec::Vec::new();
-        let mut non_angular_texts: std::vec::Vec<String> = std::vec::Vec::new();
+        // The other decorators, and whether ngtsc's reflection host reads
+        // each one.
+        let mut non_angular_texts: std::vec::Vec<(String, bool)> = std::vec::Vec::new();
         let mut explicit_field_decorators: rustc_hash::FxHashSet<String> =
             rustc_hash::FxHashSet::default();
 
@@ -1609,10 +1793,7 @@ fn extract_all_jit_member_decorators(
                     } else {
                         let start = call.arguments.first().unwrap().span().start;
                         let end = call.arguments.last().unwrap().span().end;
-                        Some(
-                            signal_debug_name::source_text(source, Span::new(start, end))
-                                .into_owned(),
-                        )
+                        Some(scope.text(source, Span::new(start, end)))
                     };
                     (&call.callee, args)
                 }
@@ -1620,11 +1801,15 @@ fn extract_all_jit_member_decorators(
             };
             if !matches!(callee, Expression::Identifier(_) | Expression::StaticMemberExpression(_))
             {
+                non_angular_texts.push((scope.text(source, decorator.expression.span()), false));
                 continue;
             }
 
+            // A local declaration shadowing the import makes it another decorator.
+            let shadowed = scope.binds_locally(callee);
             if let Some(field) =
                 crate::directive::angular_member_decorator(decorator, Some(string_consts))
+                    .filter(|_| !shadowed)
             {
                 // Angular field decorator (imported from `@angular/core`) → goes into
                 // propDecorators, referenced as written (`In`, `core.Input`), like ngtsc.
@@ -1632,7 +1817,9 @@ fn extract_all_jit_member_decorators(
                 let name =
                     source[callee.span().start as usize..callee.span().end as usize].to_string();
                 angular_decs.push(JitParamDecorator { name, args: call_args });
-            } else if crate::directive::is_angular_core_decorator(decorator, Some(string_consts)) {
+            } else if !shadowed
+                && crate::directive::is_angular_core_decorator(decorator, Some(string_consts))
+            {
                 // Any other `@angular/core` decorator on a member (`@Inject`,
                 // `@Optional`, `@Attribute`, even `@Component`) also goes into
                 // propDecorators: ngtsc's `isAngularDecorator` checks only the
@@ -1643,10 +1830,7 @@ fn extract_all_jit_member_decorators(
             } else {
                 // Non-Angular decorator (another module's `@Input` or `@Inject`
                 // too) → goes into __decorate() call
-                non_angular_texts.push(
-                    signal_debug_name::source_text(source, decorator.expression.span())
-                        .into_owned(),
-                );
+                non_angular_texts.push((scope.text(source, decorator.expression.span()), true));
             }
         }
 
@@ -1655,7 +1839,9 @@ fn extract_all_jit_member_decorators(
         // initializers so the runtime JIT facade can discover them via `propDecorators`.
         // Mirrors `packages/compiler-cli/src/ngtsc/transform/jit/src/initializer_api_transforms/`.
         // When an explicit matching decorator already exists, the explicit one wins.
-        if let Some(init) = initializer {
+        if let Some(init) = initializer.filter(|init| {
+            synthesize_signal_apis && !scope.binds_locally(unwrap_jit_initializer(init))
+        }) {
             let synthesized = synthesize_signal_api_decorators(
                 source,
                 init,
@@ -1667,10 +1853,12 @@ fn extract_all_jit_member_decorators(
             // Upstream inserts the synthesized decorator ahead of the member's
             // existing decorators (`[newDecorator, ...member.node.modifiers]`),
             // so it precedes any explicit ones in `propDecorators`.
+            synthesized_any |= !synthesized.is_empty();
             angular_decs.splice(0..0, synthesized);
         }
 
-        if !angular_decs.is_empty() {
+        let lowers_angular = !angular_decs.is_empty();
+        if lowers_angular {
             angular_members.push(JitMemberDecorator {
                 member_name: member_name.clone(),
                 quoted_key,
@@ -1678,17 +1866,32 @@ fn extract_all_jit_member_decorators(
             });
         }
 
-        if !non_angular_texts.is_empty() {
+        // ngtsc's reflection host doesn't read a decorator that isn't a name
+        // or `ns.name` (`@(Register as any)`), so `transformClassElement`
+        // drops it from a member it lowers Angular decorators of, and leaves
+        // it to TypeScript's `__decorate` on any other member.
+        let decorator_texts: std::vec::Vec<String> = non_angular_texts
+            .into_iter()
+            .filter(|(_, read)| !bodyless && (*read || !lowers_angular))
+            .map(|(text, _)| text)
+            .collect();
+        if !decorator_texts.is_empty() {
+            // ngtsc rebuilds a member it lowers Angular decorators of, and
+            // TypeScript then emits a `declare` one as a field that keeps
+            // `static`: the other decorators target the class.
+            let is_static = is_static
+                || (lowers_angular
+                    && matches!(element, ClassElement::PropertyDefinition(prop) if prop.r#static));
             non_angular_members.push(JitNonAngularMemberDecorator {
-                member_name,
+                key: JitMemberKey::Name(member_name),
                 is_static,
                 is_property,
-                decorator_texts: non_angular_texts,
+                decorator_texts,
             });
         }
     }
 
-    (angular_members, non_angular_members)
+    (angular_members, non_angular_members, synthesized_any)
 }
 
 /// Strip `as`/`satisfies`/parenthesized wrappers around an initializer expression,
@@ -1811,8 +2014,8 @@ fn collect_decorator_identifiers<'a>(
                 for decorator in &method.decorators {
                     identifiers.visit_decorator(decorator);
                 }
-                for param in &method.value.params.items {
-                    for decorator in &param.decorators {
+                for param in crate::util::ctor_params(&method.value.params) {
+                    for decorator in param.decorators {
                         identifiers.visit_decorator(decorator);
                     }
                 }
@@ -1895,8 +2098,8 @@ fn names_enclosing_binding(
     }
     if let Some(constructor) = crate::util::find_constructor(class) {
         reads.types = true;
-        for param in &constructor.value.params.items {
-            if let Some(annotation) = &param.type_annotation {
+        for param in crate::util::ctor_params(&constructor.value.params) {
+            if let Some(annotation) = param.type_annotation {
                 reads.visit_ts_type_annotation(annotation);
             }
         }
@@ -1908,8 +2111,8 @@ fn names_enclosing_binding(
                 for decorator in &method.decorators {
                     reads.visit_decorator(decorator);
                 }
-                for param in &method.value.params.items {
-                    for decorator in &param.decorators {
+                for param in crate::util::ctor_params(&method.value.params) {
+                    for decorator in param.decorators {
                         reads.visit_decorator(decorator);
                     }
                 }
@@ -2334,6 +2537,190 @@ fn extract_type_name_from_annotation(type_annotation: &oxc_ast::ast::TSType<'_>)
     }
 }
 
+/// The JIT `type` of a rest parameter's annotation, as
+/// `typeReferenceToExpression` (downlevel_decorators_transform.ts) gives it:
+/// an array or tuple type is `Array`, also after dropping `null` from a union;
+/// a type reference is its name (`...args: Array<T>` → `Array`) unless
+/// `entityNameToExpression` finds no value for it: a class type parameter, an
+/// interface or type alias declared in the file, or a name from a type-only
+/// import. Anything else is `undefined`: ngtsc writes `null` only for a
+/// parameter with no annotation.
+///
+/// A type-only import is erased, so its name would throw a `ReferenceError`
+/// when Angular reads `ctorParameters`. ngtsc follows the import to the other
+/// file: an exported type (`type Args = [..]`) is `undefined`, but a class
+/// (`class MyArr extends Array<..>`) keeps its name, and throws. One file can't
+/// tell them apart, so it is always `undefined` here.
+///
+/// With the file's `scoping` (whole-file JIT, which reaches nested classes),
+/// the name is resolved like ngtsc's type checker does: a local class that
+/// shadows the import keeps its name, and a local type alias, interface or
+/// type parameter declared inside a function or block is `undefined`.
+fn extract_rest_type_name<'a>(
+    type_annotation: &oxc_ast::ast::TSType<'a>,
+    class: &oxc_ast::ast::Class<'a>,
+    consts: &crate::directive::StringConsts<'_>,
+    scoping: Option<&oxc_semantic::Scoping>,
+) -> String {
+    use oxc_ast::ast::TSType;
+    match type_annotation {
+        TSType::TSArrayType(_) | TSType::TSTupleType(_) => "Array".to_string(),
+        TSType::TSUnionType(union) => {
+            let mut non_null =
+                union.types.iter().filter(|t| !matches!(t, TSType::TSNullKeyword(_)));
+            match (non_null.next(), non_null.next()) {
+                (Some(only), None) => extract_rest_type_name(only, class, consts, scoping),
+                _ => "undefined".to_string(),
+            }
+        }
+        TSType::TSTypeReference(type_ref) => {
+            if type_ref_has_no_value(type_ref, class, consts, scoping) {
+                "undefined".to_string()
+            } else {
+                extract_type_name_from_annotation(type_annotation)
+                    .unwrap_or_else(|| "undefined".to_string())
+            }
+        }
+        _ => "undefined".to_string(),
+    }
+}
+
+/// The JIT `type` of an ordinary (not rest) parameter's annotation: a type
+/// reference, also after dropping `null` from a union, is its name, or
+/// `undefined` when ngtsc's `entityNameToExpression` finds no runtime value
+/// for it (see [`type_ref_has_no_value`]): `Options` would throw a
+/// `ReferenceError` when Angular reads `ctorParameters`. Any other annotation
+/// is `None`, as before.
+fn extract_param_type_name<'a>(
+    type_annotation: &oxc_ast::ast::TSType<'a>,
+    class: &oxc_ast::ast::Class<'a>,
+    consts: &crate::directive::StringConsts<'_>,
+    scoping: Option<&oxc_semantic::Scoping>,
+) -> Option<String> {
+    use oxc_ast::ast::TSType;
+    match type_annotation {
+        TSType::TSTypeReference(type_ref) => {
+            if type_ref_has_no_value(type_ref, class, consts, scoping) {
+                Some("undefined".to_string())
+            } else {
+                extract_type_name_from_annotation(type_annotation)
+            }
+        }
+        TSType::TSUnionType(union) => {
+            let mut non_null =
+                union.types.iter().filter(|t| !matches!(t, TSType::TSNullKeyword(_)));
+            match (non_null.next(), non_null.next()) {
+                (Some(only), None) => extract_param_type_name(only, class, consts, scoping),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether ngtsc's `entityNameToExpression` finds no runtime value for a
+/// parameter's type reference (`symbolIsRuntimeValue` is false): a class
+/// type parameter, an interface or type alias, a `const enum`, or a name
+/// from a type-only import.
+///
+/// The file's top-level declarations ([`crate::class_metadata::LocalDecls`])
+/// only count when the name resolves to file scope: with the file's
+/// `scoping` (whole-file JIT), a class nested in a function or block that
+/// shadows a top-level interface keeps its name.
+fn type_ref_has_no_value<'a>(
+    type_ref: &oxc_ast::ast::TSTypeReference<'a>,
+    class: &oxc_ast::ast::Class<'a>,
+    consts: &crate::directive::StringConsts<'_>,
+    scoping: Option<&oxc_semantic::Scoping>,
+) -> bool {
+    let Some(path) = crate::class_metadata::entity_path(&type_ref.type_name) else {
+        return true;
+    };
+    let file_scope =
+        scoping.is_none_or(|scoping| resolves_at_file_scope(scoping, &type_ref.type_name));
+    path.len() == 1 && crate::class_metadata::type_param_names_of(class).contains(&path[0])
+        || file_scope
+            && consts.local_decls().is_some_and(|decls| {
+                decls.is_type_only_token(&path, class) || decls.is_const_enum(&path)
+            })
+        || match scoping {
+            Some(scoping) => resolves_to_no_value(scoping, &type_ref.type_name),
+            None => consts.program().is_some_and(|program| is_type_only_import(program, &path[0])),
+        }
+}
+
+/// Whether the leading name of `name` (`ns` in `ns.Args`) resolves to a
+/// file-scope declaration, or to none in the file.
+fn resolves_at_file_scope(
+    scoping: &oxc_semantic::Scoping,
+    name: &oxc_ast::ast::TSTypeName<'_>,
+) -> bool {
+    let mut name = name;
+    let id = loop {
+        match name {
+            oxc_ast::ast::TSTypeName::IdentifierReference(id) => break id,
+            oxc_ast::ast::TSTypeName::QualifiedName(qualified) => name = &qualified.left,
+            oxc_ast::ast::TSTypeName::ThisExpression(_) => return false,
+        }
+    };
+    id.reference_id
+        .get()
+        .and_then(|reference| scoping.get_reference(reference).symbol_id())
+        .is_none_or(|symbol| scoping.symbol_scope_id(symbol) == scoping.root_scope_id())
+}
+
+/// Whether the leading name of `name` (`ns` in `ns.Args`) resolves to a
+/// binding with no runtime value: a type-only import, or a type alias,
+/// interface or type parameter declared inside a function or block. A
+/// top-level declaration is left to [`crate::class_metadata::LocalDecls`],
+/// which knows what it merges with.
+fn resolves_to_no_value(
+    scoping: &oxc_semantic::Scoping,
+    name: &oxc_ast::ast::TSTypeName<'_>,
+) -> bool {
+    let mut name = name;
+    let id = loop {
+        match name {
+            oxc_ast::ast::TSTypeName::IdentifierReference(id) => break id,
+            oxc_ast::ast::TSTypeName::QualifiedName(qualified) => name = &qualified.left,
+            oxc_ast::ast::TSTypeName::ThisExpression(_) => return false,
+        }
+    };
+    let Some(symbol) =
+        id.reference_id.get().and_then(|reference| scoping.get_reference(reference).symbol_id())
+    else {
+        return false;
+    };
+    let flags = scoping.symbol_flags(symbol);
+    if flags.is_import() {
+        return flags.is_type_import();
+    }
+    scoping.symbol_scope_id(symbol) != scoping.root_scope_id()
+        && !flags.is_value()
+        && (flags.is_type_alias() || flags.is_interface() || flags.is_type_parameter())
+}
+
+/// Whether `name` is bound by a type-only import: `import type { X }`,
+/// `import { type X }`, `import type X` or `import type * as X`.
+fn is_type_only_import(program: &oxc_ast::ast::Program<'_>, name: &str) -> bool {
+    use oxc_ast::ast::ImportDeclarationSpecifier;
+    program.body.iter().any(|stmt| {
+        let Statement::ImportDeclaration(import) = stmt else { return false };
+        import.specifiers.iter().flatten().any(|spec| match spec {
+            ImportDeclarationSpecifier::ImportSpecifier(spec) => {
+                spec.local.name == name
+                    && (import.import_kind.is_type() || spec.import_kind.is_type())
+            }
+            ImportDeclarationSpecifier::ImportDefaultSpecifier(spec) => {
+                spec.local.name == name && import.import_kind.is_type()
+            }
+            ImportDeclarationSpecifier::ImportNamespaceSpecifier(spec) => {
+                spec.local.name == name && import.import_kind.is_type()
+            }
+        })
+    })
+}
+
 /// Helper to extract the string from a TSTypeName (left side of qualified name).
 fn extract_ts_type_name_left(name: &oxc_ast::ast::TSTypeName<'_>) -> String {
     match name {
@@ -2347,10 +2734,11 @@ fn extract_ts_type_name_left(name: &oxc_ast::ast::TSTypeName<'_>) -> String {
 
 /// Build the ctorParameters static property text.
 ///
-/// `None` params (no constructor implementation) give no property. An
-/// explicit constructor without parameters gives `() => []`, like ngtsc's
-/// downlevel decorator transform: for an Angular-decorated class, which is all
-/// this path sees, it emits `ctorParameters` for any constructor with a body.
+/// `None` params (no constructor implementation, or one ngtsc's downlevel
+/// decorator transform skips, see [`collect_jit_class_info`]) give no
+/// property. An explicit constructor without parameters gives `() => []`, like
+/// ngtsc: for an Angular-decorated class it emits `ctorParameters` for any
+/// constructor with a body.
 fn build_ctor_parameters_text(params: Option<&[JitCtorParam]>) -> Option<String> {
     let params = params?;
     if params.is_empty() {
@@ -2414,7 +2802,18 @@ fn build_jit_decorator_text<'a>(
     resource_counter: &mut u32,
     resource_imports: &mut std::vec::Vec<(String, String)>, // (import_name, specifier)
     consts: &crate::directive::StringConsts<'a>,
+    scope: JitDecoratorScope<'_>,
 ) -> String {
+    // A URL that reads a binding of an enclosing function or block stays as
+    // written, like any URL the folding can't read (see
+    // [`JitDecoratorScope::reads_enclosing_binding`]).
+    let resolve = |expr: &'a Expression<'a>| {
+        if scope.reads_enclosing_binding(expr) {
+            None
+        } else {
+            crate::directive::evaluate_string_value(allocator, expr, consts)
+        }
+    };
     let expr_start = decorator.expression.span().start as usize;
     let expr_end = decorator.expression.span().end as usize;
     let expr_text = &source[expr_start..expr_end];
@@ -2459,9 +2858,7 @@ fn build_jit_decorator_text<'a>(
                     // Resolve the URL the way AOT extraction reads it (the
                     // const folder, then the partial evaluator) so JIT and AOT
                     // accept the same metadata shapes.
-                    if let Some(url) =
-                        crate::directive::evaluate_string_value(allocator, &prop.value, consts)
-                    {
+                    if let Some(url) = resolve(&prop.value) {
                         let import_name = format!("__NG_CLI_RESOURCE__{}", *resource_counter);
                         let specifier = format!("angular:jit:template:file;{}", url.as_str());
                         resource_imports.push((import_name.clone(), specifier));
@@ -2476,9 +2873,7 @@ fn build_jit_decorator_text<'a>(
                 }
                 Some("styleUrl") => {
                     // Single style URL
-                    if let Some(url) =
-                        crate::directive::evaluate_string_value(allocator, &prop.value, consts)
-                    {
+                    if let Some(url) = resolve(&prop.value) {
                         let import_name = format!("__NG_CLI_RESOURCE__{}", *resource_counter);
                         let specifier = format!("angular:jit:style:file;{}", url.as_str());
                         resource_imports.push((import_name.clone(), specifier));
@@ -2501,9 +2896,7 @@ fn build_jit_decorator_text<'a>(
                             // through `as_expression()` and let the resolver
                             // decide which shapes fold.
                             let Some(elem_expr) = elem.as_expression() else { continue };
-                            if let Some(url) = crate::directive::evaluate_string_value(
-                                allocator, elem_expr, consts,
-                            ) {
+                            if let Some(url) = resolve(elem_expr) {
                                 let import_name =
                                     format!("__NG_CLI_RESOURCE__{}", *resource_counter);
                                 let specifier = format!("angular:jit:style:file;{}", url.as_str());
@@ -2728,8 +3121,12 @@ fn strip_typescript(
         }
     }
 
-    let semantic_ret =
-        oxc_semantic::SemanticBuilder::new().with_excess_capacity(2.0).build(&program);
+    // The transformer's enum lowering reads the member values that
+    // `with_enum_eval` computes; without them it panics on any `enum`.
+    let semantic_ret = oxc_semantic::SemanticBuilder::new()
+        .with_excess_capacity(2.0)
+        .with_enum_eval(true)
+        .build(&program);
 
     let ts_options =
         oxc_transformer::TypeScriptOptions { only_remove_type_imports: true, ..Default::default() };
@@ -2771,6 +3168,74 @@ fn compose_sourcemaps(outer: &str, inner: &str) -> String {
         return inner.to_string();
     };
     outer_map.compose(inner_map).to_json_string()
+}
+
+/// The local names the lowered classes call tslib's `__decorate` and
+/// `__param` by. TypeScript's `importHelpers` imports a helper under a unique
+/// name: the helper's own name unless an identifier of the file has that text
+/// (a binding, a reference, a property or type name, anywhere in the file),
+/// else the first free `__decorate_1`, `__decorate_2`, ... A string or comment
+/// doesn't count.
+struct JitHelperNames {
+    decorate: String,
+    param: String,
+}
+
+impl JitHelperNames {
+    fn new(program: &Program<'_>) -> Self {
+        /// The identifier texts that start like a helper name.
+        #[derive(Default)]
+        struct Collector(rustc_hash::FxHashSet<String>);
+        impl Collector {
+            fn note(&mut self, name: &str) {
+                if name.starts_with("__decorate") || name.starts_with("__param") {
+                    self.0.insert(name.to_string());
+                }
+            }
+        }
+        impl<'a> oxc_ast_visit::Visit<'a> for Collector {
+            fn visit_identifier_name(&mut self, it: &oxc_ast::ast::IdentifierName<'a>) {
+                self.note(&it.name);
+            }
+            fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
+                self.note(&it.name);
+            }
+            fn visit_binding_identifier(&mut self, it: &oxc_ast::ast::BindingIdentifier<'a>) {
+                self.note(&it.name);
+            }
+            fn visit_label_identifier(&mut self, it: &oxc_ast::ast::LabelIdentifier<'a>) {
+                self.note(&it.name);
+            }
+            fn visit_jsx_identifier(&mut self, it: &oxc_ast::ast::JSXIdentifier<'a>) {
+                self.note(&it.name);
+            }
+        }
+        let mut collector = Collector::default();
+        oxc_ast_visit::Visit::visit_program(&mut collector, program);
+        let unique = |base: &str| {
+            if !collector.0.contains(base) {
+                return base.to_string();
+            }
+            (1u32..)
+                .map(|n| format!("{base}_{n}"))
+                .find(|name| !collector.0.contains(name))
+                .expect("a free name")
+        };
+        Self { decorate: unique("__decorate"), param: unique("__param") }
+    }
+
+    /// The `import { __decorate, __param } from "tslib";` line, with
+    /// `__param` only when `needs_param`.
+    fn tslib_import(&self, needs_param: bool) -> String {
+        let specifier = |name: &str, local: &str| {
+            if name == local { name.to_string() } else { format!("{name} as {local}") }
+        };
+        let mut specifiers = vec![specifier("__decorate", &self.decorate)];
+        if needs_param {
+            specifiers.push(specifier("__param", &self.param));
+        }
+        format!("import {{ {} }} from \"tslib\";\n", specifiers.join(", "))
+    }
 }
 
 /// Every name bound at the program's top level (imports, declarations,
@@ -2989,6 +3454,64 @@ fn top_level_binding_names(program: &Program<'_>) -> rustc_hash::FxHashSet<Strin
     names
 }
 
+/// Names for the temporaries of computed member keys ([`JitMemberKey::Temp`]),
+/// in TypeScript's sequence (`_a` to `_z` without `_i` and `_n`, then `_0`,
+/// `_1`, ...), skipping every name the file uses.
+#[derive(Default)]
+struct JitKeyTemps {
+    taken: Option<rustc_hash::FxHashSet<String>>,
+    count: u32,
+}
+
+impl JitKeyTemps {
+    /// Give `info` a temporary for each of its computed member keys.
+    fn assign(&mut self, info: &mut JitClassInfo, program: &Program<'_>) {
+        let needed = info
+            .non_angular_member_decorators
+            .iter()
+            .filter(|member| matches!(member.key, JitMemberKey::Temp(_)))
+            .count();
+        info.key_temps = (0..needed).map(|_| self.next(program)).collect();
+    }
+
+    fn next(&mut self, program: &Program<'_>) -> String {
+        let taken = self.taken.get_or_insert_with(|| {
+            #[derive(Default)]
+            struct Names(rustc_hash::FxHashSet<String>);
+            impl<'a> oxc_ast_visit::Visit<'a> for Names {
+                fn visit_identifier_reference(
+                    &mut self,
+                    it: &oxc_ast::ast::IdentifierReference<'a>,
+                ) {
+                    self.0.insert(it.name.to_string());
+                }
+                fn visit_binding_identifier(&mut self, it: &oxc_ast::ast::BindingIdentifier<'a>) {
+                    self.0.insert(it.name.to_string());
+                }
+            }
+            let mut names = Names::default();
+            oxc_ast_visit::Visit::visit_program(&mut names, program);
+            names.0
+        });
+        loop {
+            let count = self.count;
+            self.count += 1;
+            // TypeScript keeps `_i` and `_n` for loop variables.
+            if count == 8 || count == 13 {
+                continue;
+            }
+            let name = if count < 26 {
+                format!("_{}", char::from(b'a' + count as u8))
+            } else {
+                format!("_{}", count - 26)
+            };
+            if taken.insert(name.clone()) {
+                return name;
+            }
+        }
+    }
+}
+
 /// The synthesized name for a jit-forced class with no `id` — upstream's JIT
 /// downleveling registers the node regardless of a name, so `export default
 /// @Component({ jit: true, ... }) class {}` still opts out of AOT. The
@@ -3010,6 +3533,13 @@ fn synthetic_default_name(taken: &mut rustc_hash::FxHashSet<String>) -> String {
 /// and texts (the primary Angular decorator's text rewritten for resources,
 /// the rest verbatim), constructor parameters, and member decorators.
 ///
+/// `angular_decorator` is `None` for a class the whole-file JIT path lowers
+/// only for its Angular member or parameter decorators. Like ngtsc's
+/// `transformClassDeclaration` (`downlevel_decorators_transform.ts`), the
+/// constructor parameters are kept only when a class decorator or a parameter
+/// decorator is Angular's. `synthesize_signal_apis` says whether initializer
+/// APIs get their decorators, and `scope` how the decorators are read.
+///
 /// Shared by the whole-file JIT path and the `jit: true` opt-out in the AOT
 /// path (`find_jit_forced_decorator`), which upstream registers in
 /// `jitDeclarationRegistry` and downlevels through the same JIT transform.
@@ -3022,12 +3552,13 @@ fn collect_jit_class_info<'a>(
     stmt_start: u32,
     is_exported: bool,
     is_default_export: bool,
-    angular_decorator: &oxc_ast::ast::Decorator<'a>,
-    decorator_kind: AngularDecoratorKind,
+    angular_decorator: Option<(&oxc_ast::ast::Decorator<'a>, AngularDecoratorKind)>,
     resource_counter: &mut u32,
     resource_imports: &mut std::vec::Vec<(String, String)>,
     string_consts: &crate::directive::StringConsts<'a>,
     core_namespace: &str,
+    synthesize_signal_apis: bool,
+    scope: JitDecoratorScope<'_>,
 ) -> JitClassInfo {
     let mut all_class_decorator_spans: std::vec::Vec<Span> = std::vec::Vec::new();
     let mut all_class_decorator_texts: std::vec::Vec<String> = std::vec::Vec::new();
@@ -3036,7 +3567,9 @@ fn collect_jit_class_info<'a>(
         all_class_decorator_spans.push(dec.span);
 
         // Check if this is the Angular decorator that needs special text transformation
-        if dec.span == angular_decorator.span {
+        if let Some((angular_decorator, decorator_kind)) = angular_decorator
+            && dec.span == angular_decorator.span
+        {
             let text = build_jit_decorator_text(
                 allocator,
                 source,
@@ -3045,6 +3578,7 @@ fn collect_jit_class_info<'a>(
                 resource_counter,
                 resource_imports,
                 string_consts,
+                scope,
             );
             all_class_decorator_texts.push(text);
         } else {
@@ -3054,16 +3588,13 @@ fn collect_jit_class_info<'a>(
         }
     }
 
-    // Extract constructor parameters for ctorParameters, and the other
-    // parameter decorators for the class's `__decorate`.
-    let (ctor_params, param_decorator_texts) =
-        extract_jit_ctor_params(source, class, string_consts);
+    let has_angular_decorator = angular_decorator.is_some()
+        || class.decorators.iter().any(|d| {
+            crate::directive::is_angular_core_decorator(d, Some(string_consts))
+                && !scope.binds_locally(&d.expression)
+        });
 
-    // Extract Angular and non-Angular member decorators
-    let (member_decorators, non_angular_member_decorators) =
-        extract_all_jit_member_decorators(source, class, string_consts, core_namespace);
-
-    JitClassInfo {
+    let mut info = JitClassInfo {
         class_name,
         all_class_decorator_spans,
         stmt_start,
@@ -3072,12 +3603,55 @@ fn collect_jit_class_info<'a>(
         is_exported,
         is_default_export,
         is_abstract: class.r#abstract,
-        ctor_params,
-        member_decorators,
+        ctor_params: None,
+        member_decorators: std::vec::Vec::new(),
         all_class_decorator_texts,
-        param_decorator_texts,
-        non_angular_member_decorators,
-    }
+        param_decorator_texts: std::vec::Vec::new(),
+        non_angular_member_decorators: std::vec::Vec::new(),
+        restructure: false,
+        namespace: None,
+        has_angular_decorator,
+        synthesize_signal_apis,
+        synthesized_signal_apis: false,
+        key_temps: std::vec::Vec::new(),
+    };
+    read_jit_class_members(&mut info, source, class, string_consts, core_namespace, scope);
+    info.restructure = !info.all_class_decorator_texts.is_empty()
+        || !info.param_decorator_texts.is_empty()
+        || (class.id.is_none() && !info.non_angular_member_decorators.is_empty());
+    info
+}
+
+/// Fill in the constructor parameters and the member decorators of `info`.
+/// The whole-file JIT path reads them again once the classes lowered inside
+/// the decorators have their edits (`scope.nested`).
+fn read_jit_class_members(
+    info: &mut JitClassInfo,
+    source: &str,
+    class: &oxc_ast::ast::Class<'_>,
+    string_consts: &crate::directive::StringConsts<'_>,
+    core_namespace: &str,
+    scope: JitDecoratorScope<'_>,
+) {
+    // Extract constructor parameters for ctorParameters, and the other
+    // parameter decorators for the class's `__decorate`.
+    let (ctor_params, param_decorator_texts) =
+        extract_jit_ctor_params(source, class, string_consts, scope);
+    info.ctor_params = ctor_params.filter(|params| {
+        info.has_angular_decorator || params.iter().any(|p| !p.decorators.is_empty())
+    });
+    info.param_decorator_texts = param_decorator_texts;
+
+    // Extract Angular and non-Angular member decorators.
+    (info.member_decorators, info.non_angular_member_decorators, info.synthesized_signal_apis) =
+        extract_all_jit_member_decorators(
+            source,
+            class,
+            string_consts,
+            core_namespace,
+            info.synthesize_signal_apis,
+            scope,
+        );
 }
 
 /// Generate the text edits that downlevel one class to JIT output:
@@ -3095,6 +3669,7 @@ fn jit_class_edits(
     source: &str,
     class: &oxc_ast::ast::Class<'_>,
     jit_info: &JitClassInfo,
+    helpers: &JitHelperNames,
     extra_statics: &str,
     after_class_extra: &str,
     edits: &mut std::vec::Vec<Edit>,
@@ -3136,23 +3711,27 @@ fn jit_class_edits(
 
     // Class restructuring: `export class X` → `let X = class X`. `class_start`
     // includes the decorators (their deletes begin there), so the replace ends
-    // at `class_start`, never inside them.
-    let insert_start = if jit_info.is_exported || jit_info.is_default_export {
-        jit_info.stmt_start
-    } else {
-        jit_info.class_start
-    };
-    edits.push(Edit::replace(
-        insert_start,
-        jit_info.class_start,
-        format!("let {} = ", jit_info.class_name),
-    ));
+    // at `class_start`, never inside them. A class with no class-level
+    // decorators left stays a declaration, as in TypeScript's emit.
+    if jit_info.restructure {
+        let insert_start =
+            if jit_info.is_exported || jit_info.is_default_export || jit_info.namespace.is_some() {
+                jit_info.stmt_start
+            } else {
+                jit_info.class_start
+            };
+        edits.push(Edit::replace(
+            insert_start,
+            jit_info.class_start,
+            format!("let {} = ", jit_info.class_name),
+        ));
+    }
 
     // For abstract classes, strip the `abstract` keyword — class expressions
     // can't be abstract. Searching past the decorators matters: `class_start`
     // is the first decorator's `@`, so a raw `find("class")` could land inside
     // a decorator's own text (e.g. `@my.class(...)`).
-    if jit_info.is_abstract {
+    if jit_info.restructure && jit_info.is_abstract {
         let search_from = jit_info
             .all_class_decorator_spans
             .iter()
@@ -3190,16 +3769,36 @@ fn jit_class_edits(
     }
 
     // After class body, add member __decorate calls, then class __decorate call, then export
-    let mut after_class = String::from(";\n");
+    let mut after_class = String::from(if jit_info.restructure { ";\n" } else { "\n" });
+
+    // The key each member `__decorate` names. A computed key is evaluated
+    // once into a temporary (`[_a = key]`), in source order. TypeScript
+    // declares the temporaries with a hoisted `var` at the top of the scope;
+    // a `var` after the class is hoisted the same way.
+    let mut key_temps = jit_info.key_temps.iter();
+    let member_keys: std::vec::Vec<String> = jit_info
+        .non_angular_member_decorators
+        .iter()
+        .map(|member_dec| match &member_dec.key {
+            JitMemberKey::Name(name) => format!("\"{}\"", escape_js_string(name)),
+            JitMemberKey::Literal(text) => text.clone(),
+            JitMemberKey::Temp(key_start) => {
+                let temp = key_temps.next().expect("a temporary for each computed key").clone();
+                edits.push(Edit::insert(*key_start, format!("{temp} = ")));
+                temp
+            }
+        })
+        .collect();
+    if !jit_info.key_temps.is_empty() {
+        after_class.push_str(&format!("var {};\n", jit_info.key_temps.join(", ")));
+    }
 
     // Emit __decorate() for non-Angular member decorators (before class __decorate).
     // Match TypeScript's ordering: instance (prototype) members first, then static members.
     // Within each group, preserve source declaration order.
-    for member_dec in jit_info
-        .non_angular_member_decorators
-        .iter()
-        .filter(|m| !m.is_static)
-        .chain(jit_info.non_angular_member_decorators.iter().filter(|m| m.is_static))
+    let members = jit_info.non_angular_member_decorators.iter().zip(&member_keys);
+    for (member_dec, key) in
+        members.clone().filter(|(m, _)| !m.is_static).chain(members.filter(|(m, _)| m.is_static))
     {
         let target = if member_dec.is_static {
             jit_info.class_name.clone()
@@ -3210,31 +3809,40 @@ fn jit_class_edits(
         // and `void 0` for properties (no existing descriptor).
         let desc = if member_dec.is_property { "void 0" } else { "null" };
         after_class.push_str(&format!(
-            "__decorate([{}], {}, \"{}\", {});\n",
+            "{}([{}], {}, {}, {});\n",
+            helpers.decorate,
             member_dec.decorator_texts.join(", "),
             target,
-            escape_js_string(&member_dec.member_name),
+            key,
             desc
         ));
     }
 
     // Emit class-level __decorate() with ALL class decorators
+    let param_decorator_texts = jit_info
+        .param_decorator_texts
+        .iter()
+        .map(|(index, text)| format!("{}({index}, {text})", helpers.param));
     let all_decorator_text = jit_info
         .all_class_decorator_texts
         .iter()
-        .chain(&jit_info.param_decorator_texts)
-        .map(String::as_str)
+        .cloned()
+        .chain(param_decorator_texts)
         .collect::<std::vec::Vec<_>>()
         .join(",\n    ");
-    after_class.push_str(&format!(
-        "{} = __decorate([\n    {}\n], {});\n",
-        jit_info.class_name, all_decorator_text, jit_info.class_name
-    ));
+    if !all_decorator_text.is_empty() {
+        after_class.push_str(&format!(
+            "{} = {}([\n    {}\n], {});\n",
+            jit_info.class_name, helpers.decorate, all_decorator_text, jit_info.class_name
+        ));
+    }
 
-    if jit_info.is_exported {
+    if jit_info.restructure && jit_info.is_exported {
         after_class.push_str(&format!("export {{ {} }};\n", jit_info.class_name));
-    } else if jit_info.is_default_export {
+    } else if jit_info.restructure && jit_info.is_default_export {
         after_class.push_str(&format!("export default {};\n", jit_info.class_name));
+    } else if let Some(namespace) = jit_info.namespace.as_ref().filter(|_| jit_info.restructure) {
+        after_class.push_str(&format!("{namespace}.{0} = {0};\n", jit_info.class_name));
     }
 
     // Ivy compile statements (setClassMetadata for a co-located @Injectable)
@@ -3243,7 +3851,94 @@ fn jit_class_edits(
         after_class.push_str(after_class_extra);
     }
 
-    edits.push(Edit::insert(jit_info.class_body_end, after_class));
+    if after_class != "\n" {
+        edits.push(Edit::insert(jit_info.class_body_end, after_class));
+    }
+}
+
+/// A class declaration the whole-file JIT path may lower.
+struct JitClassSite<'a> {
+    class: &'a oxc_ast::ast::Class<'a>,
+    /// Start of the `export` statement, or of the class.
+    stmt_start: u32,
+    is_exported: bool,
+    is_default_export: bool,
+    /// The innermost namespace the class is exported from, where `export`
+    /// can't become `export { X }`, with the namespace body's scope.
+    namespace: Option<(&'a str, Option<oxc_semantic::ScopeId>)>,
+}
+
+/// Every class declaration of a file, nested ones included, in source order.
+///
+/// Mirrors ngtsc's `decoratorDownlevelVisitor` (`downlevel_decorators_transform.ts`),
+/// which transforms each `ClassDeclaration` it meets through `ts.visitEachChild`.
+/// `transformClassDeclaration` visits only the members, with their decorators,
+/// not the class decorators or the `extends` clause. A class expression isn't
+/// transformed, but all of it is walked. Anything ambient (`declare`) is
+/// skipped: it has no output.
+#[derive(Default)]
+struct JitClassCollector<'a> {
+    classes: std::vec::Vec<JitClassSite<'a>>,
+    /// Set by the `export` statement around the next class.
+    export: Option<(u32, bool)>,
+    namespaces: std::vec::Vec<(&'a str, Option<oxc_semantic::ScopeId>)>,
+}
+
+impl<'a> oxc_ast_visit::Visit<'a> for JitClassCollector<'a> {
+    fn visit_export_declaration(&mut self, it: &oxc_ast::ast::ExportDeclaration<'a>) {
+        if matches!(it.declaration, Declaration::ClassDeclaration(_)) {
+            self.export = Some((it.span.start, false));
+        }
+        oxc_ast_visit::walk::walk_export_declaration(self, it);
+    }
+
+    fn visit_export_default_declaration(
+        &mut self,
+        it: &oxc_ast::ast::ExportDefaultDeclaration<'a>,
+    ) {
+        if matches!(it.declaration, ExportDefaultDeclarationKind::ClassDeclaration(_)) {
+            self.export = Some((it.span.start, true));
+        }
+        oxc_ast_visit::walk::walk_export_default_declaration(self, it);
+    }
+
+    fn visit_ts_namespace_declaration(&mut self, it: &oxc_ast::ast::TSNamespaceDeclaration<'a>) {
+        if it.declare {
+            return;
+        }
+        self.namespaces.push((it.id.name.as_str(), it.scope_id.get()));
+        oxc_ast_visit::walk::walk_ts_namespace_declaration(self, it);
+        self.namespaces.pop();
+    }
+
+    fn visit_ts_external_module_declaration(
+        &mut self,
+        _it: &oxc_ast::ast::TSExternalModuleDeclaration<'a>,
+    ) {
+    }
+
+    fn visit_ts_global_declaration(&mut self, _it: &oxc_ast::ast::TSGlobalDeclaration<'a>) {}
+
+    fn visit_class(&mut self, it: &oxc_ast::ast::Class<'a>) {
+        let export = self.export.take();
+        if it.declare {
+            return;
+        }
+        if !it.is_declaration() {
+            oxc_ast_visit::walk::walk_class(self, it);
+            return;
+        }
+        let class = self.alloc(it);
+        let namespace = export.and(self.namespaces.last().copied());
+        self.classes.push(JitClassSite {
+            class,
+            stmt_start: export.map_or(class.span.start, |(start, _)| start),
+            is_exported: namespace.is_none() && matches!(export, Some((_, false))),
+            is_default_export: namespace.is_none() && matches!(export, Some((_, true))),
+            namespace,
+        });
+        self.visit_class_body(&it.body);
+    }
 }
 
 /// JIT mode produces output compatible with Angular's JIT runtime compiler:
@@ -3280,11 +3975,22 @@ fn transform_angular_file_jit(
     // / `styleUrls`, matching the AOT metadata extraction path.
     let string_consts = collect_string_consts(allocator, &parser_ret.program);
 
+    // The bindings, to resolve the decorators of nested classes and the
+    // validation's calls. Semantic errors are dropped, as in the AOT path.
+    let semantic = oxc_semantic::SemanticBuilder::new()
+        .with_build_nodes(crate::validation::initializer_api_usage_needs_semantic(
+            &parser_ret.program,
+        ))
+        .build(&parser_ret.program)
+        .semantic;
+    let scope = JitDecoratorScope { scoping: Some(semantic.scoping()), nested: &[] };
+
     // ngtsc's source-file rules (validation/): initializer APIs used outside a
     // class member initializer (UNSUPPORTED_INITIALIZER_API_USAGE).
-    result.diagnostics.extend(crate::validation::initializer_api_usage_errors(
+    result.diagnostics.extend(crate::validation::initializer_api_usage_errors_with_semantic(
         &parser_ret.program,
         &string_consts,
+        &semantic,
     ));
 
     // Build an import map so `find_angular_decorator` can verify that a bare
@@ -3297,41 +4003,46 @@ fn transform_angular_file_jit(
     let (core_namespace, core_namespace_imported) =
         jit_angular_core_namespace(&parser_ret.program, allocator);
 
-    // 3. Walk AST to find Angular-decorated classes
+    // 3. Walk the AST for every class declaration, nested ones included, like
+    // ngtsc's `decoratorDownlevelVisitor`.
+    let mut collector = JitClassCollector::default();
+    oxc_ast_visit::Visit::visit_program(&mut collector, &parser_ret.program);
+
     let mut jit_classes: std::vec::Vec<JitClassInfo> = std::vec::Vec::new();
+    let mut jit_class_nodes: std::vec::Vec<&oxc_ast::ast::Class<'_>> = std::vec::Vec::new();
     let mut resource_counter: u32 = 0;
     let mut resource_imports: std::vec::Vec<(String, String)> = std::vec::Vec::new();
     // Lazily collected once an anonymous (nameless) class needs a synthesized
     // name — then kept as the pool of taken names.
     let mut taken_names: Option<rustc_hash::FxHashSet<String>> = None;
 
-    for stmt in &parser_ret.program.body {
-        let (class, stmt_start, is_exported, is_default_export) = match stmt {
-            Statement::ClassDeclaration(class) => {
-                (Some(class.as_ref()), class.span.start, false, false)
-            }
-            Statement::ExportDefaultDeclaration(export) => match &export.declaration {
-                ExportDefaultDeclarationKind::ClassDeclaration(class) => {
-                    (Some(class.as_ref()), export.span.start, false, true)
-                }
-                _ => (None, 0, false, false),
-            },
-            Statement::ExportDeclaration(export) => match &export.declaration {
-                Declaration::ClassDeclaration(class) => {
-                    (Some(class.as_ref()), export.span.start, true, false)
-                }
-                _ => (None, 0, false, false),
-            },
-            _ => (None, 0, false, false),
-        };
+    // The classes whose initializer APIs got decorators: ngtsc's initializer
+    // API transform (`initializer_api_transforms/transform.ts`) doesn't visit
+    // the classes inside them.
+    let mut synthesized_class_spans: std::vec::Vec<Span> = std::vec::Vec::new();
+    let mut key_temps = JitKeyTemps::default();
 
-        let Some(class) = class else { continue };
-
-        let Some((decorator_kind, angular_decorator)) =
-            find_angular_decorator(class, &import_map, &string_consts)
-        else {
+    for site in collector.classes {
+        let class = site.class;
+        let angular = find_angular_decorator(class, &import_map, &string_consts, scope);
+        // A class exported from a namespace becomes `let X = class X` with an
+        // `NS.X = X`, which needs `NS` to name the namespace in its body.
+        // TypeScript renames the namespace's parameter when the body declares
+        // the name too (`namespace X { export class X {} }`); such a class
+        // isn't lowered yet. An Angular class always restructures, so it's
+        // skipped before its resources are collected.
+        let namespace = site.namespace.and_then(|(namespace, scope_id)| {
+            let scoping = semantic.scoping();
+            scope_id
+                .and_then(|scope_id| scoping.find_binding(scope_id, Ident::from(namespace)))
+                .is_some_and(|symbol| {
+                    scoping.symbol_flags(symbol).contains(oxc_semantic::SymbolFlags::ValueModule)
+                })
+                .then_some(namespace)
+        });
+        if namespace.is_none() && site.namespace.is_some() && angular.is_some() {
             continue;
-        };
+        }
 
         // A nameless class (only possible as `export default`) still gets
         // downleveled upstream; synthesize a name like TypeScript's `default_N`.
@@ -3349,7 +4060,7 @@ fn transform_angular_file_jit(
         // older version, surface the gap and leave the decorator unchanged (pass-through)
         // so the JIT downlevel pipeline doesn't emit metadata the runtime can't consume.
         // When the version is unknown, assume support (matches the `map_or(true, …)` pattern).
-        if matches!(decorator_kind, AngularDecoratorKind::Service)
+        if matches!(angular, Some((AngularDecoratorKind::Service, _)))
             && !options.angular_version.map_or(true, |v| v.supports_service_decorator())
         {
             result.diagnostics.push(OxcDiagnostic::error(format!(
@@ -3359,24 +4070,46 @@ fn transform_angular_file_jit(
             continue;
         }
 
-        jit_classes.push(collect_jit_class_info(
+        let mut info = collect_jit_class_info(
             allocator,
             source,
             class,
             class_name,
-            stmt_start,
-            is_exported,
-            is_default_export,
-            angular_decorator,
-            decorator_kind,
+            site.stmt_start,
+            site.is_exported,
+            site.is_default_export,
+            angular.map(|(kind, decorator)| (decorator, kind)),
             &mut resource_counter,
             &mut resource_imports,
             &string_consts,
             core_namespace.as_str(),
-        ));
+            angular.is_some()
+                && !synthesized_class_spans
+                    .iter()
+                    .any(|outer| outer.start <= class.span.start && class.span.end <= outer.end),
+            scope,
+        );
+
+        // Without an Angular class decorator, ngtsc leaves a class that gets
+        // neither `ctorParameters` nor `propDecorators` unchanged.
+        if angular.is_none() && info.ctor_params.is_none() && info.member_decorators.is_empty() {
+            continue;
+        }
+        // Not lowered yet: see `namespace` above.
+        if namespace.is_none() && site.namespace.is_some() && info.restructure {
+            continue;
+        }
+        info.namespace = namespace.map(str::to_string);
+        if info.synthesized_signal_apis {
+            synthesized_class_spans.push(class.span);
+        }
+
+        key_temps.assign(&mut info, &parser_ret.program);
 
         result.component_count +=
-            if matches!(decorator_kind, AngularDecoratorKind::Component) { 1 } else { 0 };
+            if matches!(angular, Some((AngularDecoratorKind::Component, _))) { 1 } else { 0 };
+        jit_classes.push(info);
+        jit_class_nodes.push(class);
     }
 
     if jit_classes.is_empty() {
@@ -3399,11 +4132,9 @@ fn transform_angular_file_jit(
     // `i0.Input`/`i0.Output`/etc. at runtime).
     let mut additional_imports = String::new();
     // `__param` lowers a parameter decorator that isn't Angular's.
-    if jit_classes.iter().any(|c| !c.param_decorator_texts.is_empty()) {
-        additional_imports.push_str("import { __decorate, __param } from \"tslib\";\n");
-    } else {
-        additional_imports.push_str("import { __decorate } from \"tslib\";\n");
-    }
+    let helpers = JitHelperNames::new(&parser_ret.program);
+    let needs_param = jit_classes.iter().any(|c| !c.param_decorator_texts.is_empty());
+    additional_imports.push_str(&helpers.tslib_import(needs_param));
     if !core_namespace_imported
         && jit_classes_need_angular_core_namespace(&jit_classes, core_namespace.as_str())
     {
@@ -3441,33 +4172,40 @@ fn transform_angular_file_jit(
         edits.push(Edit::insert(0, additional_imports).with_priority(10));
     }
 
-    // Process each Angular class - generate edits for class restructuring
-    // Also need to collect member/constructor decorator spans from the AST
-    // Build a lookup of class positions to match against JitClassInfo
-    for stmt in parser_ret.program.body.iter() {
-        let class = match stmt {
-            Statement::ClassDeclaration(class) => Some(class.as_ref()),
-            Statement::ExportDefaultDeclaration(export) => match &export.declaration {
-                ExportDefaultDeclarationKind::ClassDeclaration(class) => Some(class.as_ref()),
-                _ => None,
-            },
-            Statement::ExportDeclaration(export) => match &export.declaration {
-                Declaration::ClassDeclaration(class) => Some(class.as_ref()),
-                _ => None,
-            },
-            _ => None,
-        };
-
-        let Some(class) = class else { continue };
-
-        // Find the matching JitClassInfo by class start position
-        let Some(jit_info) = jit_classes.iter().find(|info| info.class_start == class.span.start)
-        else {
-            continue;
-        };
-
-        jit_class_edits(source, class, jit_info, "", "", &mut edits);
+    // Generate the edits for each class, innermost first. A class lowered
+    // inside another class's decorator moves with that decorator's text, so
+    // its edits go into the text rather than in place.
+    let mut class_edits: std::vec::Vec<std::vec::Vec<Edit>> =
+        std::iter::repeat_with(std::vec::Vec::new).take(jit_classes.len()).collect();
+    for (index, (class, jit_info)) in
+        jit_class_nodes.iter().zip(jit_classes.iter_mut()).enumerate().rev()
+    {
+        let mut moved_spans: std::vec::Vec<Span> =
+            class.decorators.iter().map(|decorator| decorator.span).collect();
+        super::decorator::collect_all_constructor_decorator_spans(class, &mut moved_spans);
+        super::decorator::collect_all_member_decorator_spans(class, &mut moved_spans);
+        let mut nested: std::vec::Vec<Edit> = std::vec::Vec::new();
+        // Only a class after this one in source order can be inside it.
+        for inner in &mut class_edits[index + 1..] {
+            let (inside, outside) = std::mem::take(inner).into_iter().partition(|edit: &Edit| {
+                moved_spans.iter().any(|span| span.start <= edit.start && edit.end <= span.end)
+            });
+            *inner = outside;
+            nested.extend::<std::vec::Vec<Edit>>(inside);
+        }
+        if !nested.is_empty() {
+            read_jit_class_members(
+                jit_info,
+                source,
+                class,
+                &string_consts,
+                core_namespace.as_str(),
+                JitDecoratorScope { nested: &nested, ..scope },
+            );
+        }
+        jit_class_edits(source, class, jit_info, &helpers, "", "", &mut class_edits[index]);
     }
+    edits.extend(class_edits.into_iter().flatten());
 
     // Apply all edits
     if options.sourcemap {
@@ -3622,6 +4360,10 @@ pub fn transform_angular_file(
     // Lazily collected once a nameless jit-forced class needs a name
     // (top-level bindings + synthesized names).
     let mut taken_names: Option<rustc_hash::FxHashSet<String>> = None;
+    let mut jit_key_temps = JitKeyTemps::default();
+    // The local names of tslib's helpers, chosen once a jit-forced class is
+    // lowered.
+    let mut jit_helpers: Option<JitHelperNames> = None;
     // Set when a jit-forced class also carries @Injectable: the emitted
     // ɵfac/ɵprov reference `i0`, so the registry's `import * as i0` must be
     // emitted even when no AOT-compiled class exists.
@@ -4016,7 +4758,7 @@ pub fn transform_angular_file(
                         },
                         |id| id.name.to_string(),
                     );
-                let info = collect_jit_class_info(
+                let mut info = collect_jit_class_info(
                     allocator,
                     source,
                     class,
@@ -4024,13 +4766,15 @@ pub fn transform_angular_file(
                     stmt_start,
                     is_exported,
                     is_default_export,
-                    jit_decorator,
-                    jit_kind,
+                    Some((jit_decorator, jit_kind)),
                     &mut jit_resource_counter,
                     &mut jit_resource_imports,
                     &string_consts,
                     core_namespace.as_str(),
+                    true,
+                    JitDecoratorScope::default(),
                 );
+                jit_key_temps.assign(&mut info, &parser_ret.program);
 
                 // A co-located @Injectable still compiles: upstream's
                 // InjectableHandler runs independently of the jitForced
@@ -4098,6 +4842,7 @@ pub fn transform_angular_file(
                     source,
                     class,
                     &info,
+                    jit_helpers.get_or_insert_with(|| JitHelperNames::new(&parser_ret.program)),
                     &extra_statics,
                     &after_class_extra,
                     &mut jit_edits,
@@ -5512,22 +6257,14 @@ pub fn transform_angular_file(
     // jit-forced classes additionally need tslib's `__decorate`/`__param`, the
     // `@angular/core` namespace for synthesized signal-API propDecorators, and
     // the `angular:jit:*` resource imports — same as `transform_angular_file_jit`.
-    // Helpers the file already imports are skipped so the transform stays
-    // idempotent.
+    // The helpers get local names no identifier of the file uses, so a file
+    // that already imports `__decorate` gets `__decorate as __decorate_1`,
+    // like TypeScript's `importHelpers`.
     let mut additional_imports = String::new();
     let mut jit_needs_core_ns = false;
-    if !jit_classes.is_empty() {
+    if let Some(helpers) = jit_helpers.as_ref().filter(|_| !jit_classes.is_empty()) {
         let needs_param = jit_classes.iter().any(|c| !c.param_decorator_texts.is_empty());
-        let mut tslib_names: Vec<&str> =
-            if needs_param { vec!["__decorate", "__param"] } else { vec!["__decorate"] };
-        tslib_names.retain(|name| {
-            !matches!(import_map.get(&Ident::from(*name)),
-                Some(info) if info.source_module.as_str() == "tslib")
-        });
-        if !tslib_names.is_empty() {
-            additional_imports
-                .push_str(&format!("import {{ {} }} from \"tslib\";\n", tslib_names.join(", ")));
-        }
+        additional_imports.push_str(&helpers.tslib_import(needs_param));
         let (core_namespace, core_namespace_imported) = jit_core_namespace
             .unwrap_or_else(|| jit_angular_core_namespace(&parser_ret.program, allocator));
         jit_needs_core_ns = !core_namespace_imported
