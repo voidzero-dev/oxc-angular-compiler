@@ -137,16 +137,20 @@ fn non_bindable_child_drops_element_i18n_but_keeps_attribute_message() {
     );
 }
 
-/// An interpolated `i18n-*` attribute inside ngNonBindable has a placeholder
-/// with no value. Angular fails on it: @angular/compiler@22.3.0, 20.3.0 and
-/// 19.2.15 (JIT facade) throw "Cannot read properties of undefined (reading
-/// 'visitExpression')". So oxc reports an error, and the text names the
-/// ngNonBindable case.
+/// i18n mixed with ngNonBindable leaves placeholders with no value: an
+/// interpolated `i18n-*` attribute inside ngNonBindable, or `i18n` on or
+/// around the ngNonBindable element. Angular fails on all of them:
+/// @angular/compiler@22.3.0 (JIT facade) throws "Cannot read properties of
+/// undefined (reading 'visitExpression')", as do 20.3.0 and 19.2.15 for the
+/// attribute cases. So oxc reports an error, and the text names ngNonBindable.
 #[test]
-fn non_bindable_interpolated_i18n_attribute_is_an_error() {
-    for template in [
-        r#"<div ngNonBindable><span i18n-title title="{{x}}"></span></div>"#,
-        r#"<div ngNonBindable><span i18n-title title="a {{x}} b"></span></div>"#,
+fn non_bindable_i18n_placeholder_is_an_error() {
+    for (template, placeholder) in [
+        (r#"<div ngNonBindable><span i18n-title title="{{x}}"></span></div>"#, "INTERPOLATION"),
+        (r#"<div ngNonBindable><span i18n-title title="a {{x}} b"></span></div>"#, "INTERPOLATION"),
+        (r#"<div ngNonBindable i18n>x {{y}}</div>"#, "INTERPOLATION"),
+        (r#"<div i18n><b ngNonBindable>x {{y}}</b></div>"#, "INTERPOLATION"),
+        (r#"<div ngNonBindable i18n><span>x</span></div>"#, "START_TAG_SPAN"),
     ] {
         let source = format!(
             "import {{ Component }} from '@angular/core';\n\
@@ -163,8 +167,8 @@ fn non_bindable_interpolated_i18n_attribute_is_an_error() {
         );
         let messages: Vec<String> = result.diagnostics.iter().map(ToString::to_string).collect();
         assert!(
-            messages.iter().any(|m| m.contains("\"INTERPOLATION\" has no value")
-                && m.contains("i18n-* attribute inside ngNonBindable")),
+            messages.iter().any(|m| m.contains(&format!("\"{placeholder}\" has no value"))
+                && m.contains("i18n meets ngNonBindable")),
             "`{template}`: {messages:?}"
         );
     }

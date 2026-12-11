@@ -900,7 +900,7 @@ fn find_param_value(
 ) -> I18nParamExpr {
     params_map.get(placeholder_name).cloned().unwrap_or_else(|| {
         errors.push(OxcDiagnostic::error(format!(
-            "The i18n placeholder \"{placeholder_name}\" has no value. Angular's compiler also fails on this template. This happens for an interpolated i18n-* attribute inside ngNonBindable, and for i18n placeholders in or around @boundary and @error blocks."
+            "The i18n placeholder \"{placeholder_name}\" has no value. Angular's compiler also fails on this template. This happens when i18n meets ngNonBindable (i18n on or around an ngNonBindable element, or an interpolated i18n-* attribute inside one), and for i18n placeholders in or around @boundary and @error blocks."
         )));
         I18nParamExpr::Literal(String::new())
     })
