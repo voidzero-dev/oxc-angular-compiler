@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use std::path::Path;
 
-use oxc_allocator::{Allocator, FromIn, Vec as OxcVec};
+use oxc_allocator::{Allocator, FromIn, TakeIn, Vec as OxcVec};
 use oxc_ast::ast::{
     Argument, Declaration, ExportDefaultDeclarationKind, Expression, ImportDeclarationSpecifier,
     ImportOrExportKind, ModuleExportName, ObjectPropertyKind, Program, PropertyKey, Statement,
@@ -3162,19 +3162,29 @@ fn strip_typescript(
 
     // The transformer's enum lowering reads the member values that
     // `with_enum_eval` computes; without them it panics on any `enum`.
-    let semantic_ret = oxc_semantic::SemanticBuilder::new()
-        .with_excess_capacity(2.0)
-        .with_enum_eval(true)
-        .build(&program);
+    let build_scoping = |program: &Program<'_>| {
+        oxc_semantic::SemanticBuilder::new()
+            .with_excess_capacity(2.0)
+            .with_enum_eval(true)
+            .build(program)
+            .semantic
+            .into_scoping()
+    };
+    let mut scoping = build_scoping(&program);
 
-    // TypeScript also inlines a read keyed by a plain template (`E[`A`]`);
-    // the transformer only takes a string key.
-    let scoping = semantic_ret.semantic.into_scoping();
-    let mut template_keys = ConstEnumTemplateKeys {
+    // Rewrite the const enum reads TypeScript inlines but the transformer
+    // skips. A rewritten initializer can now be evaluated, so build the
+    // member values again.
+    let mut reads = ConstEnumReads {
         scoping: &scoping,
         ast: oxc_ast::builder::AstBuilder::new(allocator),
+        ambient: 0,
+        changed: false,
     };
-    oxc_ast_visit::VisitMut::visit_program(&mut template_keys, &mut program);
+    oxc_ast_visit::VisitMut::visit_program(&mut reads, &mut program);
+    if reads.changed {
+        scoping = build_scoping(&program);
+    }
 
     let ts_options = oxc_transformer::TypeScriptOptions {
         only_remove_type_imports: true,
@@ -3210,25 +3220,171 @@ fn strip_typescript(
     (codegen_ret.code, codegen_ret.map.map(|map| map.to_json_string()))
 }
 
-/// Turns `E[`A`]` into `E["A"]` when `E` is a const enum.
-struct ConstEnumTemplateKeys<'s, 'a> {
+/// Rewrites reads of a `declare const enum` that TypeScript inlines but
+/// oxc's inliner skips, which needs a bare name and a string key:
+/// - `E[`A`]` -> `E["A"]`.
+/// - `(E).A`, `E!.A`, `(E satisfies T).A`, `(E as typeof E).A` -> `E.A`.
+///   TypeScript does not evaluate these in a member initializer, so they are
+///   kept in an ambient enum, whose initializers are only evaluated.
+/// - `E?.A` -> `E.A` in an ambient enum's initializer, which TypeScript
+///   evaluates and oxc's evaluator does not. Elsewhere the inliner takes it.
+struct ConstEnumReads<'s, 'a> {
     scoping: &'s oxc_semantic::Scoping,
     ast: oxc_ast::builder::AstBuilder<'a>,
+    /// Depth of `declare` enums and namespaces around the visited node.
+    ambient: u32,
+    changed: bool,
 }
 
-impl<'a> oxc_ast_visit::VisitMut<'a> for ConstEnumTemplateKeys<'_, 'a> {
+impl<'a> ConstEnumReads<'_, 'a> {
+    fn const_enum_symbol(
+        &self,
+        ident: &oxc_ast::ast::IdentifierReference<'a>,
+    ) -> Option<oxc_semantic::SymbolId> {
+        let symbol = self.scoping.get_reference(ident.reference_id.get()?).symbol_id()?;
+        self.scoping.is_const_enum(symbol).then_some(symbol)
+    }
+
+    /// Whether `object` is a const enum name inside parens, `!`, `satisfies`
+    /// or casts to `typeof` that name.
+    fn is_wrapped_const_enum(&self, object: &Expression<'a>) -> bool {
+        use oxc_ast::ast::{TSType, TSTypeQueryExprName};
+        let mut casts = std::vec::Vec::new();
+        let mut inner = object;
+        loop {
+            inner = match inner {
+                Expression::ParenthesizedExpression(e) => &e.expression,
+                Expression::TSNonNullExpression(e) => &e.expression,
+                Expression::TSSatisfiesExpression(e) => &e.expression,
+                Expression::TSAsExpression(e) => {
+                    casts.push(&e.type_annotation);
+                    &e.expression
+                }
+                Expression::TSTypeAssertion(e) => {
+                    casts.push(&e.type_annotation);
+                    &e.expression
+                }
+                _ => break,
+            };
+        }
+        let Expression::Identifier(ident) = inner else { return false };
+        if std::ptr::eq(inner, object) {
+            return false;
+        }
+        let Some(symbol) = self.const_enum_symbol(ident) else { return false };
+        casts.iter().all(|ty| match ty {
+            TSType::TSTypeQuery(query) => {
+                query.type_arguments.is_none()
+                    && matches!(&query.expr_name, TSTypeQueryExprName::IdentifierReference(name)
+                        if name.reference_id.get().and_then(|id| self.scoping.get_reference(id).symbol_id())
+                            == Some(symbol))
+            }
+            _ => false,
+        })
+    }
+
+    fn unwrap_object(&mut self, object: &mut Expression<'a>) {
+        if self.ambient > 0 || !self.is_wrapped_const_enum(object) {
+            return;
+        }
+        let mut expr = object.take_in(&self.ast);
+        *object = loop {
+            expr = match expr {
+                Expression::ParenthesizedExpression(e) => e.unbox().expression,
+                Expression::TSNonNullExpression(e) => e.unbox().expression,
+                Expression::TSSatisfiesExpression(e) => e.unbox().expression,
+                Expression::TSAsExpression(e) => e.unbox().expression,
+                Expression::TSTypeAssertion(e) => e.unbox().expression,
+                name => break name,
+            };
+        };
+        self.changed = true;
+    }
+
+    fn is_const_enum_name(&self, object: &Expression<'a>) -> bool {
+        matches!(object, Expression::Identifier(ident) if self.const_enum_symbol(ident).is_some())
+    }
+}
+
+impl<'a> oxc_ast_visit::VisitMut<'a> for ConstEnumReads<'_, 'a> {
+    fn visit_ts_enum_declaration(&mut self, it: &mut oxc_ast::ast::TSEnumDeclaration<'a>) {
+        self.ambient += u32::from(it.declare);
+        oxc_ast_visit::walk_mut::walk_ts_enum_declaration(self, it);
+        self.ambient -= u32::from(it.declare);
+    }
+
+    fn visit_ts_namespace_declaration(
+        &mut self,
+        it: &mut oxc_ast::ast::TSNamespaceDeclaration<'a>,
+    ) {
+        self.ambient += u32::from(it.declare);
+        oxc_ast_visit::walk_mut::walk_ts_namespace_declaration(self, it);
+        self.ambient -= u32::from(it.declare);
+    }
+
+    fn visit_ts_external_module_declaration(
+        &mut self,
+        it: &mut oxc_ast::ast::TSExternalModuleDeclaration<'a>,
+    ) {
+        self.ambient += 1;
+        oxc_ast_visit::walk_mut::walk_ts_external_module_declaration(self, it);
+        self.ambient -= 1;
+    }
+
+    fn visit_ts_global_declaration(&mut self, it: &mut oxc_ast::ast::TSGlobalDeclaration<'a>) {
+        self.ambient += 1;
+        oxc_ast_visit::walk_mut::walk_ts_global_declaration(self, it);
+        self.ambient -= 1;
+    }
+
+    fn visit_expression(&mut self, it: &mut Expression<'a>) {
+        oxc_ast_visit::walk_mut::walk_expression(self, it);
+        if self.ambient == 0 {
+            return;
+        }
+        let Expression::ChainExpression(chain) = it else { return };
+        let is_optional_read = match &chain.expression {
+            oxc_ast::ast::ChainElement::StaticMemberExpression(member) => {
+                member.optional && self.is_const_enum_name(&member.object)
+            }
+            oxc_ast::ast::ChainElement::ComputedMemberExpression(member) => {
+                member.optional && self.is_const_enum_name(&member.object)
+            }
+            _ => false,
+        };
+        if !is_optional_read {
+            return;
+        }
+        let Expression::ChainExpression(chain) = it.take_in(&self.ast) else { unreachable!() };
+        *it = match chain.unbox().expression {
+            oxc_ast::ast::ChainElement::StaticMemberExpression(mut member) => {
+                member.optional = false;
+                Expression::StaticMemberExpression(member)
+            }
+            oxc_ast::ast::ChainElement::ComputedMemberExpression(mut member) => {
+                member.optional = false;
+                Expression::ComputedMemberExpression(member)
+            }
+            _ => unreachable!(),
+        };
+        self.changed = true;
+    }
+
+    fn visit_static_member_expression(
+        &mut self,
+        it: &mut oxc_ast::ast::StaticMemberExpression<'a>,
+    ) {
+        oxc_ast_visit::walk_mut::walk_static_member_expression(self, it);
+        self.unwrap_object(&mut it.object);
+    }
+
     fn visit_computed_member_expression(
         &mut self,
         it: &mut oxc_ast::ast::ComputedMemberExpression<'a>,
     ) {
         oxc_ast_visit::walk_mut::walk_computed_member_expression(self, it);
-        let Expression::Identifier(ident) = &it.object else { return };
-        let is_const_enum = ident
-            .reference_id
-            .get()
-            .and_then(|id| self.scoping.get_reference(id).symbol_id())
-            .is_some_and(|symbol| self.scoping.is_const_enum(symbol));
-        if !is_const_enum {
+        self.unwrap_object(&mut it.object);
+        if !self.is_const_enum_name(&it.object) {
             return;
         }
         let Expression::TemplateLiteral(template) = &it.expression else { return };
@@ -3239,6 +3395,7 @@ impl<'a> oxc_ast_visit::VisitMut<'a> for ConstEnumTemplateKeys<'_, 'a> {
             return;
         };
         it.expression = Expression::new_string_literal(template.span, value, None, &self.ast);
+        self.changed = true;
     }
 }
 

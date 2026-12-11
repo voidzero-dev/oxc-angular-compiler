@@ -109,6 +109,45 @@ export class C { x = DE[`A`]; o = DE?.[`B`]; constructor(d: Dep) {} }
     assert!(!code.contains("DE"), "{code}");
 }
 
+/// TypeScript inlines a read whose enum name sits in parens, `!`,
+/// `satisfies` or a cast to `typeof DE`: `a = 1 /* (DE).A */`, `k = "b" /*
+/// (DE)[`B`] */`, `x = 1`, `y = "b"`, Inject `args: [1]`. It does not inline
+/// through a cast to another type or a parenthesized key: `h = DE.A`, `q =
+/// DE.B`, `j = DE[("A")]`.
+#[test]
+fn declare_const_enum_reads_through_wrappers_are_inlined() {
+    let code = jit(r#"
+declare const enum DE { A = 1, B = 'b' }
+export const a = (DE).A, b = DE!.A, c = (DE!).A, d = (DE)?.A, e = (DE)["A"], f = DE![`A`], g = ((DE)).A, i = (DE satisfies any).A, k = (DE)[`B`];
+export const l = (DE as typeof DE).A, m = (<typeof DE>DE).B, n = (DE!)!.A, o = DE!?.[`B`], p = (DE satisfies typeof DE)!.A;
+export const h = (<any>DE).A, q = (DE as any).B, j = DE[("A")];
+@Injectable() export class ZZ { x = (DE).A; y = DE!.B; constructor(@Inject((DE).A) d: Dep) {} }
+"#);
+    assert!(code.contains("exportconsta=1,b=1,c=1,d=1,e=1,f=1,g=1,i=1,k=\"b\";"), "{code}");
+    assert!(code.contains("exportconstl=1,m=\"b\",n=1,o=\"b\",p=1;"), "{code}");
+    assert!(code.contains("exportconsth=DE.A,q=DE.B,j=DE[\"A\"];"), "{code}");
+    assert!(code.contains("letZZ=classZZ{x=1;y=\"b\";constructor(d){}"), "{code}");
+    assert!(code.contains("{type:Dep,decorators:[{type:Inject,args:[1]}]}"), "{code}");
+}
+
+/// TypeScript evaluates a template key in a member initializer like a string
+/// key, but not a read through parens or `!`: `a = [1 /* DE.B */, 2, DE.D,
+/// DE.E, 1, 3, "x", 1, 1]`. In a plain enum the initializer is emitted, so it
+/// is inlined there: `RE[RE["X"] = 1 /* (DE).A */] = "X"`.
+#[test]
+fn declare_const_enum_template_keys_in_initializers_are_evaluated() {
+    let code = jit(r#"
+declare const enum DE { A = 1, B = DE[`A`], C = DE["A"] + 1, D = (DE).A, E = DE!.A, F = (A), G = DE[`B`] + DE[`C`], H = `x`, I = DE[`H`] }
+declare const enum DF { A = 1, B = DF?.A, C = DF?.[`A`] }
+enum RE { X = (DE).A, Y = DE![`B`] }
+export const a = [DE.B, DE.C, DE.D, DE.E, DE.F, DE.G, DE.I, DF.B, DF.C];
+@Injectable() export class ZZ { r = RE.X; constructor(d: Dep) {} }
+"#);
+    assert!(code.contains("exportconsta=[1,2,DE.D,DE.E,1,3,\"x\",1,1];"), "{code}");
+    assert!(code.contains("RE[RE[\"X\"]=1]=\"X\";RE[RE[\"Y\"]=1]=\"Y\";"), "{code}");
+    assert!(code.contains("r=RE.X;"), "{code}");
+}
+
 /// Inside a namespace the enum is read by its own name: TypeScript emits
 /// `NS.k = 5 /* E.K */`.
 #[test]
