@@ -705,3 +705,77 @@ export abstract class A {
     );
     assert_eq!(code.matches("__decorate(").count(), 1, "{code}");
 }
+
+/// An ordinary parameter typed by something with no runtime value gets
+/// `type: undefined`, like ngtsc's `entityNameToExpression`: an interface, a
+/// type alias, a `declare const enum`, a class type parameter, a namespace's
+/// interface, a name from a type-only import. A class or a namespace's class
+/// keeps its name. Naming the others would throw a `ReferenceError` when
+/// Angular reads `ctorParameters`.
+#[test]
+fn plain_params_typed_with_no_runtime_value_are_undefined() {
+    let code = jit(r"
+import type {ExtIface, ExtAlias} from './types';
+import type * as NS from './types';
+interface Options { x: number }
+type Alias = { y: string };
+declare const enum CE { A }
+namespace N { export interface I {} export class C {} }
+export class Plain<P> {
+  constructor(@Inject(T) o: Options, @Inject(T) a: Alias, @Inject(T) ce: CE, @Inject(T) p: P,
+              @Inject(T) ni: N.I, @Inject(T) nc: N.C, @Inject(T) d: Dep | null, @Inject(T) u: Options | null,
+              @Inject(T) i: ExtIface, @Inject(T) al: ExtAlias, @Inject(T) ns: NS.ExtIface) {}
+}
+@Injectable()
+export class Svc {
+  constructor(o: Options, a: Alias | null, d: Dep) {}
+}
+");
+    let inject = "decorators:[{type:Inject,args:[T]}]";
+    let types = [
+        "undefined",
+        "undefined",
+        "undefined",
+        "undefined",
+        "undefined",
+        "N.C",
+        "Dep",
+        "undefined",
+        "undefined",
+        "undefined",
+        "undefined",
+    ];
+    let params: Vec<String> = types.iter().map(|t| format!("{{type:{t},{inject}}}")).collect();
+    assert!(code.contains(&format!("staticctorParameters=()=>[{}];", params.join(","))), "{code}");
+    assert!(
+        code.contains("staticctorParameters=()=>[{type:undefined},{type:undefined},{type:Dep}];"),
+        "{code}"
+    );
+}
+
+/// In a nested class, a local class shadowing a top-level interface or a
+/// type-only import keeps its name, and a local interface, type alias or
+/// type parameter is `undefined`, as ngtsc's type checker resolves them.
+#[test]
+fn nested_plain_params_resolve_their_types_through_local_scopes() {
+    let code = jit(r"
+import type {ExtClass} from './types';
+interface Options { x: number }
+export function f() {
+  class Options {}
+  class ExtClass {}
+  interface Local {}
+  type LA = {};
+  class Inner<U> {
+    constructor(@Inject(T) o: Options, @Inject(T) e: ExtClass, @Inject(T) l: Local, @Inject(T) la: LA, @Inject(T) u: U) {}
+  }
+  return Inner;
+}
+");
+    let inject = "decorators:[{type:Inject,args:[T]}]";
+    let params: Vec<String> = ["Options", "ExtClass", "undefined", "undefined", "undefined"]
+        .iter()
+        .map(|t| format!("{{type:{t},{inject}}}"))
+        .collect();
+    assert!(code.contains(&format!("staticctorParameters=()=>[{}];", params.join(","))), "{code}");
+}

@@ -1594,7 +1594,7 @@ fn extract_jit_ctor_params(
             if param.is_rest {
                 Some(extract_rest_type_name(&ann.type_annotation, class, consts, scope.scoping))
             } else {
-                extract_type_name_from_annotation(&ann.type_annotation)
+                extract_param_type_name(&ann.type_annotation, class, consts, scope.scoping)
             }
         });
 
@@ -2538,21 +2538,7 @@ fn extract_rest_type_name<'a>(
             }
         }
         TSType::TSTypeReference(type_ref) => {
-            let has_no_value =
-                crate::class_metadata::entity_path(&type_ref.type_name).is_none_or(|path| {
-                    path.len() == 1
-                        && crate::class_metadata::type_param_names_of(class).contains(&path[0])
-                        || consts
-                            .local_decls()
-                            .is_some_and(|decls| decls.is_type_only_token(&path, class))
-                        || match scoping {
-                            Some(scoping) => resolves_to_no_value(scoping, &type_ref.type_name),
-                            None => consts
-                                .program()
-                                .is_some_and(|program| is_type_only_import(program, &path[0])),
-                        }
-                });
-            if has_no_value {
+            if type_ref_has_no_value(type_ref, class, consts, scoping) {
                 "undefined".to_string()
             } else {
                 extract_type_name_from_annotation(type_annotation)
@@ -2561,6 +2547,90 @@ fn extract_rest_type_name<'a>(
         }
         _ => "undefined".to_string(),
     }
+}
+
+/// The JIT `type` of an ordinary (not rest) parameter's annotation: a type
+/// reference, also after dropping `null` from a union, is its name, or
+/// `undefined` when ngtsc's `entityNameToExpression` finds no runtime value
+/// for it (see [`type_ref_has_no_value`]): `Options` would throw a
+/// `ReferenceError` when Angular reads `ctorParameters`. Any other annotation
+/// is `None`, as before.
+fn extract_param_type_name<'a>(
+    type_annotation: &oxc_ast::ast::TSType<'a>,
+    class: &oxc_ast::ast::Class<'a>,
+    consts: &crate::directive::StringConsts<'_>,
+    scoping: Option<&oxc_semantic::Scoping>,
+) -> Option<String> {
+    use oxc_ast::ast::TSType;
+    match type_annotation {
+        TSType::TSTypeReference(type_ref) => {
+            if type_ref_has_no_value(type_ref, class, consts, scoping) {
+                Some("undefined".to_string())
+            } else {
+                extract_type_name_from_annotation(type_annotation)
+            }
+        }
+        TSType::TSUnionType(union) => {
+            let mut non_null =
+                union.types.iter().filter(|t| !matches!(t, TSType::TSNullKeyword(_)));
+            match (non_null.next(), non_null.next()) {
+                (Some(only), None) => extract_param_type_name(only, class, consts, scoping),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether ngtsc's `entityNameToExpression` finds no runtime value for a
+/// parameter's type reference (`symbolIsRuntimeValue` is false): a class
+/// type parameter, an interface or type alias, a `const enum`, or a name
+/// from a type-only import.
+///
+/// The file's top-level declarations ([`crate::class_metadata::LocalDecls`])
+/// only count when the name resolves to file scope: with the file's
+/// `scoping` (whole-file JIT), a class nested in a function or block that
+/// shadows a top-level interface keeps its name.
+fn type_ref_has_no_value<'a>(
+    type_ref: &oxc_ast::ast::TSTypeReference<'a>,
+    class: &oxc_ast::ast::Class<'a>,
+    consts: &crate::directive::StringConsts<'_>,
+    scoping: Option<&oxc_semantic::Scoping>,
+) -> bool {
+    let Some(path) = crate::class_metadata::entity_path(&type_ref.type_name) else {
+        return true;
+    };
+    let file_scope =
+        scoping.is_none_or(|scoping| resolves_at_file_scope(scoping, &type_ref.type_name));
+    path.len() == 1 && crate::class_metadata::type_param_names_of(class).contains(&path[0])
+        || file_scope
+            && consts.local_decls().is_some_and(|decls| {
+                decls.is_type_only_token(&path, class) || decls.is_const_enum(&path)
+            })
+        || match scoping {
+            Some(scoping) => resolves_to_no_value(scoping, &type_ref.type_name),
+            None => consts.program().is_some_and(|program| is_type_only_import(program, &path[0])),
+        }
+}
+
+/// Whether the leading name of `name` (`ns` in `ns.Args`) resolves to a
+/// file-scope declaration, or to none in the file.
+fn resolves_at_file_scope(
+    scoping: &oxc_semantic::Scoping,
+    name: &oxc_ast::ast::TSTypeName<'_>,
+) -> bool {
+    let mut name = name;
+    let id = loop {
+        match name {
+            oxc_ast::ast::TSTypeName::IdentifierReference(id) => break id,
+            oxc_ast::ast::TSTypeName::QualifiedName(qualified) => name = &qualified.left,
+            oxc_ast::ast::TSTypeName::ThisExpression(_) => return false,
+        }
+    };
+    id.reference_id
+        .get()
+        .and_then(|reference| scoping.get_reference(reference).symbol_id())
+        .is_none_or(|symbol| scoping.symbol_scope_id(symbol) == scoping.root_scope_id())
 }
 
 /// Whether the leading name of `name` (`ns` in `ns.Args`) resolves to a
