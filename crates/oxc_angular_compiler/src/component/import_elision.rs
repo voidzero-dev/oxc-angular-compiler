@@ -332,7 +332,7 @@ impl<'a> ImportElisionAnalyzer<'a> {
         }
         let type_params = crate::class_metadata::type_param_names_of(class);
         if let Some(method) = crate::util::find_constructor(class) {
-            for param in &method.value.params.items {
+            for param in crate::util::ctor_params(&method.value.params) {
                 // `@Inject(TOKEN)` / `@Attribute('x')` replace the type as the
                 // factory's token (`getConstructorDependencies` in
                 // `annotations/common/src/di.ts`), so only the metadata's
@@ -346,7 +346,7 @@ impl<'a> ImportElisionAnalyzer<'a> {
                 if !emit_metadata && token_replaced {
                     continue;
                 }
-                let Some(annotation) = &param.type_annotation else {
+                let Some(annotation) = param.type_annotation else {
                     continue;
                 };
                 let Some(type_ref) =
@@ -629,8 +629,11 @@ impl<'a> ImportElisionAnalyzer<'a> {
                 continue;
             }
             let constructor = crate::util::find_constructor(class);
-            for param in constructor.into_iter().flat_map(|ctor| &ctor.value.params.items) {
-                for decorator in &param.decorators {
+            for param in constructor
+                .into_iter()
+                .flat_map(|ctor| crate::util::ctor_params(&ctor.value.params))
+            {
+                for decorator in param.decorators {
                     // by what it resolves to: `@I(TOKEN)` for `import { Inject as I }` is removed too
                     if crate::directive::angular_param_decorator(decorator, Some(consts)).is_none()
                     {

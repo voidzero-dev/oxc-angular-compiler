@@ -914,7 +914,7 @@ fn extract_constructor_deps<'a>(
             // Constructor found - extract parameters (may be empty)
             let mut deps = Vec::new_in(&allocator);
             let params = &ctor.value.params;
-            for param in &params.items {
+            for param in crate::util::ctor_params(params) {
                 let dep = extract_param_dependency(allocator, class, param, import_map, consts);
                 deps.push(dep);
             }
@@ -940,7 +940,7 @@ fn extract_constructor_deps<'a>(
 fn extract_param_dependency<'a>(
     allocator: &'a Allocator,
     class: &Class<'a>,
-    param: &'a oxc_ast::ast::FormalParameter<'a>,
+    param: crate::util::CtorParam<'a, 'a>,
     import_map: &ImportMap<'a>,
     consts: &StringConsts<'a>,
 ) -> R3DependencyMetadata<'a> {
@@ -957,7 +957,7 @@ fn extract_param_dependency<'a>(
     let mut inject_literal_source: Option<Ident<'a>> = None;
     let mut attribute_source: Option<Ident<'a>> = None;
 
-    for decorator in &param.decorators {
+    for decorator in param.decorators {
         if let Some(name) = crate::directive::angular_param_decorator(decorator, Some(consts)) {
             match name {
                 "Inject" => {
@@ -1114,10 +1114,9 @@ fn extract_inject_token<'a>(
 /// leftmost name and the members read off it (`ns.one.One` → `ns`, `[one, One]`).
 fn extract_param_token<'a>(
     allocator: &'a Allocator,
-    param: &'a oxc_ast::ast::FormalParameter<'a>,
+    param: crate::util::CtorParam<'a, 'a>,
 ) -> Option<(Ident<'a>, &'a [Ident<'a>])> {
-    // Get the type annotation (directly on FormalParameter)
-    let type_annotation = param.type_annotation.as_ref()?;
+    let type_annotation = param.type_annotation?;
     // Narrow `T | null` unions to `T` to match the reference compiler.
     let ts_type = crate::util::resolve_di_token_type(&type_annotation.type_annotation)?;
 
@@ -1170,7 +1169,9 @@ fn for_each_constructor_param_decorator<'a>(
     mut f: impl FnMut(&'a Decorator<'a>),
 ) {
     let constructor = crate::util::find_constructor(class);
-    for param in constructor.into_iter().flat_map(|ctor| &ctor.value.params.items) {
+    for param in
+        constructor.into_iter().flat_map(|ctor| crate::util::ctor_params(&ctor.value.params))
+    {
         param.decorators.iter().for_each(&mut f);
     }
 }

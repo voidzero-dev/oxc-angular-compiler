@@ -60,6 +60,40 @@ pub fn find_constructor<'c, 'a>(
     })
 }
 
+/// A constructor parameter as ngtsc's `getConstructorParameters` sees it: a
+/// plain parameter or the rest parameter, which oxc keeps apart in
+/// `FormalParameters.rest`.
+#[derive(Clone, Copy)]
+pub struct CtorParam<'c, 'a> {
+    /// The parameter's decorators.
+    pub decorators: &'c oxc_allocator::Vec<'a, oxc_ast::ast::Decorator<'a>>,
+    /// The parameter's type annotation.
+    pub type_annotation: Option<&'c oxc_ast::ast::TSTypeAnnotation<'a>>,
+    /// Whether this is the rest parameter (`...args`).
+    pub is_rest: bool,
+}
+
+/// Every parameter of `params` in order, the rest parameter last.
+///
+/// See: packages/compiler-cli/src/ngtsc/reflection/src/typescript.ts
+/// (`TypeScriptReflectionHost.getConstructorParameters` maps all of
+/// `node.parameters`, the rest one included)
+pub fn ctor_params<'c, 'a>(
+    params: &'c oxc_ast::ast::FormalParameters<'a>,
+) -> impl Iterator<Item = CtorParam<'c, 'a>> {
+    let items = params.items.iter().map(|param| CtorParam {
+        decorators: &param.decorators,
+        type_annotation: param.type_annotation.as_deref(),
+        is_rest: false,
+    });
+    let rest = params.rest.iter().map(|rest| CtorParam {
+        decorators: &rest.decorators,
+        type_annotation: rest.type_annotation.as_deref(),
+        is_rest: true,
+    });
+    items.chain(rest)
+}
+
 /// A class declaration of a file, with the top-level statement it is in.
 pub struct DeclaredClass<'p, 'a> {
     /// The declaration.

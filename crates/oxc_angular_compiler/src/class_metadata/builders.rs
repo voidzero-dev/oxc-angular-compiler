@@ -6,8 +6,8 @@
 use oxc_allocator::{Allocator, Box, Vec as AllocVec};
 use oxc_ast::ast::{
     BindingPattern, ChainElement, Class, ClassElement, Declaration, Decorator, Expression,
-    ForStatementInit, ForStatementLeft, FormalParameter, ObjectPropertyKind, Program, PropertyKey,
-    Statement, TSNamespaceDeclarationBody, TSType, TSTypeName, VariableDeclaration,
+    ForStatementInit, ForStatementLeft, ObjectPropertyKind, Program, PropertyKey, Statement,
+    TSNamespaceDeclarationBody, TSType, TSTypeName, VariableDeclaration,
 };
 use oxc_span::GetSpan;
 use oxc_str::Ident;
@@ -388,9 +388,7 @@ fn build_template_entry<'a>(allocator: &'a Allocator, content: &'a str) -> Liter
 ///
 /// Creates: `() => [{ type: SomeService, decorators: [...] }, ...]`
 /// Returns `None` if the class has no constructor implementation; an explicit
-/// constructor without parameters gives `() => []`, like ngtsc. A rest
-/// parameter isn't read yet, so a constructor whose only parameter is one also
-/// gives `None` rather than a `() => []` that says it takes nothing.
+/// constructor without parameters gives `() => []`, like ngtsc.
 ///
 /// For imported types, generates namespace-prefixed references (e.g., `i1.SomeService`)
 /// using the constructor dependency metadata and namespace registry. This matches
@@ -444,13 +442,6 @@ pub fn build_ctor_params_metadata_in<'a>(
     let _ = constructor_deps;
     // Find constructor
     let params = &crate::util::find_constructor(class)?.value.params;
-    // ngtsc lists a rest parameter too (`{ type: undefined }` for `...args: T[]`).
-    // We don't read it yet: with no other parameter, keep `None` instead of an
-    // empty list.
-    if params.items.is_empty() && params.rest.is_some() {
-        return None;
-    }
-    let constructor = params.items.as_slice();
 
     // Names the type annotation may resolve to locally but not in value space:
     // interfaces, type aliases, `const enum`s, and the class's type parameters —
@@ -469,7 +460,9 @@ pub fn build_ctor_params_metadata_in<'a>(
 
     let mut param_entries = AllocVec::new_in(&allocator);
 
-    for param in constructor {
+    // The rest parameter is listed too, like ngtsc (`{ type: undefined }` for
+    // `...args: T[]`).
+    for param in crate::util::ctor_params(params) {
         let mut map_entries = AllocVec::new_in(&allocator);
 
         // Extract type from TypeScript type annotation, using namespace-prefixed
@@ -981,7 +974,7 @@ fn string_literal<'a>(allocator: &'a Allocator, value: Ident<'a>) -> OutputExpre
 /// class nested in a function or block).
 fn build_param_type_expression<'a>(
     allocator: &'a Allocator,
-    param: &FormalParameter<'a>,
+    param: crate::util::CtorParam<'_, 'a>,
     namespace_registry: &mut NamespaceRegistry<'a>,
     import_map: &ImportMap<'a>,
     type_params: &FxHashSet<Ident<'a>>,
@@ -993,7 +986,7 @@ fn build_param_type_expression<'a>(
     // (typescript.ts); `typeToValue` then requires a bare `TypeReferenceNode`
     // — `(X)`, `X | undefined`, `X | Y`, `typeof`, `this`, primitives are
     // `unsupportedType` → `undefined`.
-    let type_annotation = param.type_annotation.as_ref()?;
+    let type_annotation = param.type_annotation?;
     let type_ref = param_type_reference(&type_annotation.type_annotation)?;
 
     // The entity path: `Foo` → ["Foo"], `ns.Foo` → ["ns", "Foo"]. `this` is
@@ -1655,7 +1648,7 @@ impl<'a> LocalDecls<'a> {
 /// parameter decorator names ([`crate::directive::angular_param_decorator`]):
 /// provenance can't be proven, so a bare name-match is all that's safe.
 fn extract_angular_decorators_from_param<'a, 'b>(
-    param: &'b FormalParameter<'a>,
+    param: crate::util::CtorParam<'b, 'a>,
     consts: Option<&StringConsts<'a>>,
 ) -> std::vec::Vec<&'b Decorator<'a>> {
     param

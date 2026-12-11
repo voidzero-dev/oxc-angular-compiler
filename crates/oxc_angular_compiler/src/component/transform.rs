@@ -845,8 +845,10 @@ fn resolve_factory_dep_namespaces<'a>(
     import_map: &ImportMap<'a>,
     namespace_registry: &mut NamespaceRegistry<'a>,
 ) {
-    // One dep per constructor parameter, in order.
-    let params = crate::util::find_constructor(class).map(|ctor| &ctor.value.params.items);
+    // One dep per constructor parameter, in order, the rest parameter last.
+    let params: std::vec::Vec<_> = crate::util::find_constructor(class)
+        .map(|ctor| crate::util::ctor_params(&ctor.value.params).collect())
+        .unwrap_or_default();
     let is_inject_with_token = |decorator: &oxc_ast::ast::Decorator<'a>| {
         crate::directive::angular_param_decorator(decorator, Some(string_consts)) == Some("Inject")
             && matches!(
@@ -857,7 +859,7 @@ fn resolve_factory_dep_namespaces<'a>(
     for (index, dep) in deps.iter_mut().enumerate() {
         let Some(token) = dep.token.as_mut() else { continue };
         let from_inject = params
-            .and_then(|params| params.get(index))
+            .get(index)
             .is_some_and(|param| param.decorators.iter().any(is_inject_with_token));
         let is_member_chain = matches!(token, OutputExpression::ReadProp(_));
         let root = member_chain_root(token);
@@ -1249,7 +1251,8 @@ struct JitNonAngularMemberDecorator {
     decorator_texts: std::vec::Vec<String>,
 }
 
-/// Whether the class declares its own constructor with at least one parameter.
+/// Whether the class declares its own constructor with at least one parameter,
+/// a rest parameter included (`getConstructorParameters` lists it).
 ///
 /// Used by the `@Service` handler to catch the common-but-broken pattern of
 /// declaring constructor-based DI on a service: upstream service.ts:278-309
@@ -1261,7 +1264,8 @@ struct JitNonAngularMemberDecorator {
 /// also skips that walk, and our single-file transform is closer to LOCAL
 /// mode than to a full reflector.
 fn class_has_own_constructor_params(class: &oxc_ast::ast::Class<'_>) -> bool {
-    crate::util::find_constructor(class).is_some_and(|ctor| !ctor.value.params.items.is_empty())
+    crate::util::find_constructor(class)
+        .is_some_and(|ctor| !ctor.value.params.items.is_empty() || ctor.value.params.rest.is_some())
 }
 
 /// Return the `@Service` decorator on a class iff the `Service` identifier
@@ -1473,10 +1477,8 @@ fn find_jit_forced_decorator<'a>(
 ///
 /// The params are `None` when the class has no constructor implementation; an
 /// explicit constructor without parameters gives `Some(vec![])`, which ngtsc
-/// still emits as `ctorParameters = () => []`. A rest parameter isn't read
-/// yet, so a constructor whose only parameter is one also gives `None`: an
-/// empty `ctorParameters` would make Angular's JIT runtime inject nothing,
-/// where ngtsc lists the rest parameter with its decorators.
+/// still emits as `ctorParameters = () => []`. The rest parameter is listed
+/// last, like any other one.
 fn extract_jit_ctor_params(
     source: &str,
     class: &oxc_ast::ast::Class<'_>,
@@ -1487,25 +1489,24 @@ fn extract_jit_ctor_params(
     let Some(ctor) = constructor else {
         return (None, std::vec::Vec::new());
     };
-    if ctor.value.params.items.is_empty() && ctor.value.params.rest.is_some() {
-        return (None, std::vec::Vec::new());
-    }
 
     let mut params = std::vec::Vec::new();
     let mut other_decorators = std::vec::Vec::new();
-    for (index, param) in ctor.value.params.items.iter().enumerate() {
-        // Extract type name from type annotation (directly on FormalParameter)
-        let type_name = param
-            .type_annotation
-            .as_ref()
-            .and_then(|ann| extract_type_name_from_annotation(&ann.type_annotation));
+    for (index, param) in crate::util::ctor_params(&ctor.value.params).enumerate() {
+        let type_name = param.type_annotation.and_then(|ann| {
+            if param.is_rest {
+                extract_rest_type_name(&ann.type_annotation)
+            } else {
+                extract_type_name_from_annotation(&ann.type_annotation)
+            }
+        });
 
         // Angular's decorators go into ctorParameters, by their written name.
         // The gate is the `@angular/core` import alone, like ngtsc's
         // `isAngularDecorator`: `@Component()` or a custom name imported from
         // it on a parameter counts too.
         let mut decorators = std::vec::Vec::new();
-        for decorator in &param.decorators {
+        for decorator in param.decorators {
             if !crate::directive::is_angular_core_decorator(decorator, Some(consts)) {
                 other_decorators.push(format!(
                     "__param({index}, {})",
@@ -1811,8 +1812,8 @@ fn collect_decorator_identifiers<'a>(
                 for decorator in &method.decorators {
                     identifiers.visit_decorator(decorator);
                 }
-                for param in &method.value.params.items {
-                    for decorator in &param.decorators {
+                for param in crate::util::ctor_params(&method.value.params) {
+                    for decorator in param.decorators {
                         identifiers.visit_decorator(decorator);
                     }
                 }
@@ -1895,8 +1896,8 @@ fn names_enclosing_binding(
     }
     if let Some(constructor) = crate::util::find_constructor(class) {
         reads.types = true;
-        for param in &constructor.value.params.items {
-            if let Some(annotation) = &param.type_annotation {
+        for param in crate::util::ctor_params(&constructor.value.params) {
+            if let Some(annotation) = param.type_annotation {
                 reads.visit_ts_type_annotation(annotation);
             }
         }
@@ -1908,8 +1909,8 @@ fn names_enclosing_binding(
                 for decorator in &method.decorators {
                     reads.visit_decorator(decorator);
                 }
-                for param in &method.value.params.items {
-                    for decorator in &param.decorators {
+                for param in crate::util::ctor_params(&method.value.params) {
+                    for decorator in param.decorators {
                         reads.visit_decorator(decorator);
                     }
                 }
@@ -2331,6 +2332,26 @@ fn extract_type_name_from_annotation(type_annotation: &oxc_ast::ast::TSType<'_>)
             if non_null.len() == 1 { extract_type_name_from_annotation(non_null[0]) } else { None }
         }
         _ => None,
+    }
+}
+
+/// The JIT `type` of a rest parameter. Its annotation is an array type, which
+/// `typeReferenceToExpression` (downlevel_decorators_transform.ts) gives as
+/// `Array`, also after dropping `null` from a union; any other form goes
+/// through [`extract_type_name_from_annotation`] (`...args: Array<T>` → `Array`).
+fn extract_rest_type_name(type_annotation: &oxc_ast::ast::TSType<'_>) -> Option<String> {
+    use oxc_ast::ast::TSType;
+    match type_annotation {
+        TSType::TSArrayType(_) | TSType::TSTupleType(_) => Some("Array".to_string()),
+        TSType::TSUnionType(union) => {
+            let mut non_null =
+                union.types.iter().filter(|t| !matches!(t, TSType::TSNullKeyword(_)));
+            match (non_null.next(), non_null.next()) {
+                (Some(only), None) => extract_rest_type_name(only),
+                _ => None,
+            }
+        }
+        _ => extract_type_name_from_annotation(type_annotation),
     }
 }
 
