@@ -116,4 +116,66 @@ export class NonBindableCodeExampleComponent {}
     // which emits ɵɵdomElement instead of ɵɵelement
     expectedFeatures: ['ɵɵdomElement', 'ɵɵtext'],
   },
+  {
+    name: 'non-bindable-ng-template-ng-content',
+    category: 'templates',
+    description:
+      'ng-template and ng-content inside ngNonBindable are plain elements, not views or slots',
+    className: 'NonBindableNgTemplateComponent',
+    type: 'full-transform',
+    sourceCode: `
+import { Component } from '@angular/core';
+
+@Component({
+  selector: 'app-non-bindable-ng-template',
+  standalone: false,
+  template: \`
+      <div ngNonBindable>
+        <ng-template><span>{{a}}</span></ng-template>
+        <ng-template [ngIf]="x" (click)="f()" title="t">{{b}}</ng-template>
+        <p><ng-template #r let-i>{{c}}</ng-template></p>
+        <ng-template *ngIf="x">{{d}}</ng-template>
+        <svg><ng-template><circle></circle></ng-template></svg>
+        <ng-content select="a"></ng-content>
+      </div>
+      <ng-template ngNonBindable><ng-template>{{e}}</ng-template></ng-template>
+      <ng-content select="b"></ng-content>
+    \`,
+})
+export class NonBindableNgTemplateComponent {
+  x = true;
+  f() {}
+}
+    `.trim(),
+    expectedFeatures: ['ɵɵelementStart', 'ɵɵdisableBindings', 'ɵɵprojection'],
+  },
+  {
+    name: 'non-bindable-ng-template-dom-only',
+    category: 'templates',
+    description: 'ng-template inside ngNonBindable in DOM-only mode',
+    className: 'NonBindableNgTemplateDomOnlyComponent',
+    type: 'full-transform',
+    sourceCode: `
+import { Component } from '@angular/core';
+
+@Component({
+  selector: 'app-non-bindable-ng-template-dom-only',
+  standalone: true,
+  template: \`
+      <div ngNonBindable>
+        <ng-template><span>{{a}}</span></ng-template>
+        <ng-template [ngIf]="x" (click)="f()" title="t">{{b}}</ng-template>
+        <ng-content select="a"></ng-content>
+        <ng-container>c</ng-container>
+      </div>
+    \`,
+})
+export class NonBindableNgTemplateDomOnlyComponent {
+  x = true;
+  f() {}
+}
+    `.trim(),
+    // Standalone components without directive imports use DomOnly mode
+    expectedFeatures: ['ɵɵdomElementStart', 'ɵɵdisableBindings'],
+  },
 ]

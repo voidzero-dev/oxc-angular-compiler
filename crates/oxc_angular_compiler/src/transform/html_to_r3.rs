@@ -982,12 +982,17 @@ impl<'a> HtmlToR3Transform<'a> {
         // Determine if element is self-closing (explicitly closed with />)
         let is_self_closing = element.is_self_closing;
 
+        // Inside ngNonBindable, `NonBindableVisitor.visitElement` builds every child
+        // as a plain `t.Element`: an `<ng-content>` or `<ng-template>` there is not
+        // a projection slot or an embedded view.
+        let in_non_bindable = self.non_bindable_depth > 0;
+
         // Check for ng-content
         // Reference: r3_template_transform.ts lines 191-204
         // Children are passed directly without extra whitespace filtering
         // `preparseElement` lowercases the name and `isNgContent` reads the local
         // name, so namespaced and capitalised spellings both count.
-        if split_ns_name(raw_name).1.eq_ignore_ascii_case("ng-content") {
+        if !in_non_bindable && split_ns_name(raw_name).1.eq_ignore_ascii_case("ng-content") {
             let selector = self.get_ng_content_selector(element);
             self.ng_content_selectors.push(selector);
 
@@ -1041,7 +1046,7 @@ impl<'a> HtmlToR3Transform<'a> {
         // Check for ng-template. `isNgTemplate` reads the local name without
         // lowering it: a namespaced `<svg:ng-template>` is a template, but a
         // capitalised `<NG-TEMPLATE>` is an ordinary element.
-        if split_ns_name(raw_name).1 == "ng-template" {
+        if !in_non_bindable && split_ns_name(raw_name).1 == "ng-template" {
             let name = Ident::from_in(resolved_name.as_str(), &self.allocator);
             let template = R3Template {
                 tag_name: Some(name),
