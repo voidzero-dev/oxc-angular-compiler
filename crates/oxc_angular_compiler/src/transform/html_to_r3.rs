@@ -3864,6 +3864,7 @@ impl<'a> HtmlToR3Transform<'a> {
             // Inside ngNonBindable, `NonBindableVisitor.visitElement` keeps every
             // attribute as text, a nested `ngNonBindable="{{x}}"` included. (The
             // element's own `ngNonBindable` is parsed before the depth goes up.)
+            // `visitAttribute` keeps the attribute's i18n message.
             if self.non_bindable_depth > 0 {
                 attributes.push(R3TextAttribute {
                     name: attr.name,
@@ -3871,7 +3872,7 @@ impl<'a> HtmlToR3Transform<'a> {
                     source_span: attr.span,
                     key_span: Some(attr.name_span),
                     value_span: attr.value_span,
-                    i18n: None,
+                    i18n: i18n_attrs_meta.remove(name),
                 });
                 continue;
             }
