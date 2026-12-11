@@ -387,7 +387,10 @@ fn build_template_entry<'a>(allocator: &'a Allocator, content: &'a str) -> Liter
 /// Build constructor parameters metadata.
 ///
 /// Creates: `() => [{ type: SomeService, decorators: [...] }, ...]`
-/// Returns `None` if the class has no constructor.
+/// Returns `None` if the class has no constructor implementation; an explicit
+/// constructor without parameters gives `() => []`, like ngtsc. A rest
+/// parameter isn't read yet, so a constructor whose only parameter is one also
+/// gives `None` rather than a `() => []` that says it takes nothing.
 ///
 /// For imported types, generates namespace-prefixed references (e.g., `i1.SomeService`)
 /// using the constructor dependency metadata and namespace registry. This matches
@@ -440,7 +443,14 @@ pub fn build_ctor_params_metadata_in<'a>(
     // purely from the type annotation (`typeToValue`), never the DI token.
     let _ = constructor_deps;
     // Find constructor
-    let constructor = crate::util::find_constructor(class)?.value.params.items.as_slice();
+    let params = &crate::util::find_constructor(class)?.value.params;
+    // ngtsc lists a rest parameter too (`{ type: undefined }` for `...args: T[]`).
+    // We don't read it yet: with no other parameter, keep `None` instead of an
+    // empty list.
+    if params.items.is_empty() && params.rest.is_some() {
+        return None;
+    }
+    let constructor = params.items.as_slice();
 
     // Names the type annotation may resolve to locally but not in value space:
     // interfaces, type aliases, `const enum`s, and the class's type parameters —
@@ -509,12 +519,8 @@ pub fn build_ctor_params_metadata_in<'a>(
         )));
     }
 
-    // Return null if no parameters
-    if param_entries.is_empty() {
-        return None;
-    }
-
-    // Wrap in arrow function: () => [...]
+    // Wrap in arrow function: () => [...], even when empty: ngtsc's
+    // `getConstructorParameters` gives `[]` for a constructor without params.
     let array_expr = OutputExpression::LiteralArray(Box::new_in(
         LiteralArrayExpr { entries: param_entries, source_span: None },
         &allocator,

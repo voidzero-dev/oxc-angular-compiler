@@ -12,10 +12,9 @@
 //! soft-wrapped). Field order and content are what we're validating —
 //! formatting is decoupled.
 //!
-//! When parity divergences are intentional (e.g. our metadata can't
-//! distinguish "no constructor" from "no-arg constructor"), the test
-//! asserts the divergence with an explanatory comment rather than
-//! claiming false parity.
+//! When parity divergences are intentional, the test asserts the
+//! divergence with an explanatory comment rather than claiming false
+//! parity.
 
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::{CompilationMode, TransformOptions, transform_angular_file};
