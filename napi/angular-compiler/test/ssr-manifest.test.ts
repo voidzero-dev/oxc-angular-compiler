@@ -99,7 +99,8 @@ describe('SSR Manifest Generation (Issue #60)', () => {
       expect(code).toContain('./src/main.server')
       expect(code).toContain('bootstrap')
       expect(code).toContain('inlineCriticalCss')
-      expect(code).toContain('index.server.html')
+      // One page object, served under both names.
+      expect(code).toMatch(/'index\.csr\.html': (\w+),\n\s*'index\.server\.html': \1,/)
       expect(code).toContain('<html><body><app-root></app-root></body></html>')
     })
 
@@ -305,6 +306,39 @@ describe('SSR Manifest Generation (Issue #60)', () => {
       expect(result).toEqual({
         events: ['src ssr', 'app manifest', 'engine manifest'],
         bootstrap: 'src bootstrap',
+      })
+    })
+
+    it('serves the page as index.csr.html and index.server.html, like the Angular CLI', async () => {
+      // AngularServerApp reads index.csr.html for RenderMode.Client routes and
+      // for serveClientSidePage (the fallback of a rejected Host header).
+      const page = '<html><body><mp-root></mp-root>ü`${x}`\\</body></html>'
+      const result = await buildAndRun(
+        {
+          ...fakeSsrPackage('ssr'),
+          'index.html': page,
+          'main.server.ts': 'export default () => {}',
+          'server.js': `
+            import { state } from '@angular/ssr'
+            class AngularNodeAppEngine {}
+            const read = async (name) => {
+              const asset = state.app.assets[name]
+              return asset && { size: asset.size, hash: asset.hash, text: await asset.text() }
+            }
+            console.log(JSON.stringify({
+              names: Object.keys(state.app.assets),
+              csr: await read('index.csr.html'),
+              server: await read('index.server.html'),
+            }))
+          `,
+        },
+        { input: 'server.js', ssrEntry: 'main.server.ts' },
+      )
+      const asset = { size: Buffer.byteLength(page, 'utf-8'), hash: '', text: page }
+      expect(result).toEqual({
+        names: ['index.csr.html', 'index.server.html'],
+        csr: asset,
+        server: asset,
       })
     })
 
@@ -589,8 +623,8 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         // Round 1: the server renders while the client round runs.
         await build.clientStart()
         const [code] = await build.server(ENGINE)
-        expect(code).toContain('size: __oxc_angular_index_server_html_size__,')
-        expect(code).toContain('text: () => Promise.resolve(__oxc_angular_index_server_html__),')
+        expect(code).toContain('size: __oxc_angular_index_html_size__,')
+        expect(code).toContain('text: () => Promise.resolve(__oxc_angular_index_html__),')
         expect(code).not.toContain('/src/main.ts')
         const first = build.render(code!)
         build.clientEnd()
@@ -600,6 +634,10 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         expect(out).toContain('size: 130,')
         expect(out).toContain(filled(BUILT))
         expect(out).not.toContain('__oxc_angular')
+        // One copy of the page, served under both names.
+        expect(out!.split(BUILT)).toHaveLength(2)
+        expect(out).toContain("'index.csr.html': __oxc_indexHtml,")
+        expect(out).toContain("'index.server.html': __oxc_indexHtml,")
         // The server waited for this page, so the client does not rebuild it.
         expect(build.watched).toHaveLength(1)
         expect(readFileSync(build.watched[0], 'utf-8')).toBe('')
@@ -647,7 +685,7 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         expect(await build.render(code!)).toContain('/src/main.ts')
         expect(build.warnings).toEqual([
           `built client index.html not found at ${join(root, 'dist/client/index.html')}; ` +
-            `embedding the source ${join(root, 'index.html')}, so SSR pages will load the source entry.`,
+            `embedding the source ${join(root, 'index.html')}, so server- and client-rendered pages will load the source entry.`,
         ])
 
         const built = tempRoot(BUILT)
@@ -676,7 +714,7 @@ describe('SSR Manifest Generation (Issue #60)', () => {
           else emit('ERROR')
           expect(await rendered).toContain(filled(BUILT))
           expect(build.warnings).toEqual([
-            'the client build failed, so the SSR page comes from its previous build and may be stale.',
+            'the client build failed, so the server- and client-rendered page comes from its previous build and may be stale.',
           ])
         }
       })
@@ -806,10 +844,7 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         const out = (await rendered)!
 
         const literal = (c: string) =>
-          c.slice(
-            c.indexOf('Promise.resolve(') + 'Promise.resolve('.length,
-            c.indexOf('),\n    },\n  },'),
-          )
+          c.slice(c.indexOf('Promise.resolve(') + 'Promise.resolve('.length, c.indexOf('),\n};'))
         expect(literal(out)).toBe('`<html>\\n<body>\\`\\${x}\\\\</body>\\n</html>\\n`')
         const outside = generateAppManifestCode({
           ssrEntryImport: './main.server',
