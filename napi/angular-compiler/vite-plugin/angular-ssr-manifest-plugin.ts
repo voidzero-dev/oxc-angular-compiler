@@ -46,11 +46,37 @@ export function generateAppManifestCode(options: {
   indexHtmlContent: string
 }): string {
   const { ssrEntryImport, baseHref, indexHtmlContent } = options
-  const escapedHtml = escapeUnsafeChars(indexHtmlContent)
-  const htmlSize = Buffer.byteLength(indexHtmlContent, 'utf-8')
+  return appManifestCode(
+    ssrEntryImport,
+    baseHref,
+    `\`${escapeUnsafeChars(indexHtmlContent)}\``,
+    String(Buffer.byteLength(indexHtmlContent, 'utf-8')),
+  )
+}
 
+/** The app manifest, with the page and its size as JavaScript expressions. */
+function appManifestCode(
+  ssrEntryImport: string,
+  baseHref: string,
+  page: string,
+  size: string,
+): string {
+  // Like the Angular CLI in server output mode, ship the page as both assets:
+  // `index.server.html` is rendered, and `index.csr.html` is served without
+  // server rendering for `RenderMode.Client` routes and when a request falls
+  // back to client-side rendering (`AngularServerApp.serveClientSidePage`).
+  // Unlike the CLI, the plugin does not inline critical CSS into
+  // `index.csr.html` at build time, so client-rendered routes load their
+  // stylesheets without it (server-rendered ones still get it at render time
+  // through `inlineCriticalCss`).
   return `
 import { ɵsetAngularAppManifest as __oxc_setAppManifest } from '@angular/ssr';
+
+const __oxc_indexHtml = {
+  size: ${size},
+  hash: '',
+  text: () => Promise.resolve(${page}),
+};
 
 __oxc_setAppManifest({
   bootstrap: () => import('${ssrEntryImport}').then(m => m.default),
@@ -60,11 +86,8 @@ __oxc_setAppManifest({
   routes: undefined,
   entryPointToBrowserMapping: undefined,
   assets: {
-    'index.server.html': {
-      size: ${htmlSize},
-      hash: '',
-      text: () => Promise.resolve(\`${escapedHtml}\`),
-    },
+    'index.csr.html': __oxc_indexHtml,
+    'index.server.html': __oxc_indexHtml,
   },
 });
 `
@@ -113,8 +136,8 @@ export interface SsrManifestPluginOptions {
 
 // In `vite build --app --watch`, the server's manifest holds these free
 // identifiers until its renderChunk fills in the page of the client round.
-const PAGE_TOKEN = '__oxc_angular_index_server_html__'
-const PAGE_SIZE_TOKEN = '__oxc_angular_index_server_html_size__'
+const PAGE_TOKEN = '__oxc_angular_index_html__'
+const PAGE_SIZE_TOKEN = '__oxc_angular_index_html_size__'
 
 // The entry imports its manifest module as `./<entry file>?oxc-angular-ssr-manifest`,
 // which resolves to `<entry path>?oxc-angular-ssr-manifest`. Neither looks like a
@@ -252,7 +275,7 @@ async function fallbackPage(
       page,
       warning:
         `built client index.html not found${builtPath ? ` at ${builtPath}` : ''}; ` +
-        `embedding the source ${sourcePath}, so SSR pages will load the source entry.` +
+        `embedding the source ${sourcePath}, so server- and client-rendered pages will load the source entry.` +
         (builder
           ? advice
           : ' Build the client first (`vite build --app`) or set ' +
@@ -467,8 +490,8 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
 
         // Like the Angular CLI, serve the built browser page, which loads the
         // hashed bundles, not the source one (@angular/build
-        // src/utils/index-file/index-html-generator.ts builds index.server.html
-        // from the augmented page).
+        // src/utils/index-file/index-html-generator.ts builds index.csr.html and
+        // index.server.html from the augmented page).
         if (clientIndexHtml) {
           indexHtmlContent = sourceText(clientIndexHtml.source)
           return
@@ -536,9 +559,7 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
 
       // In `vite build --app --watch`, renderChunk fills in the page.
       const appManifest = isAppWatchServer(this.environment, this.meta)
-        ? generateAppManifestCode({ ssrEntryImport, baseHref, indexHtmlContent: '' })
-            .replace('size: 0,', `size: ${PAGE_SIZE_TOKEN},`)
-            .replace('Promise.resolve(``)', `Promise.resolve(${PAGE_TOKEN})`)
+        ? appManifestCode(ssrEntryImport, baseHref, PAGE_TOKEN, PAGE_SIZE_TOKEN)
         : generateAppManifestCode({
             ssrEntryImport,
             baseHref,
@@ -582,7 +603,7 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
         ;({ page, warning } = await fallbackPage(environment.config, true, ''))
       } else if (round?.failed) {
         warning =
-          'the client build failed, so the SSR page comes from its previous build and may be stale.'
+          'the client build failed, so the server- and client-rendered page comes from its previous build and may be stale.'
       }
       server.page = page
       if (warning && !server.warned) {

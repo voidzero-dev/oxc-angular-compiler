@@ -18,6 +18,10 @@ const __dirname = fileURLToPath(new URL('.', import.meta.url))
 const APP_DIR = join(__dirname, '../app')
 const SSR_OUT_DIR = join(APP_DIR, 'dist-ssr')
 
+/** `index.csr.html` and `index.server.html` share one page object (any quotes, minified names). */
+const SHARED_PAGE =
+  /["']index\.csr\.html["']:\s*([\w$]+),\s*["']index\.server\.html["']:\s*\1(?![\w$])/
+
 /**
  * Helper: write a temporary file in the e2e app and track it for cleanup.
  */
@@ -161,6 +165,7 @@ export default defineConfig({
 
     const content = readFileSync(join(SSR_OUT_DIR, 'server/server.js'), 'utf-8')
     expect(content).toContain('index.server.html')
+    expect(content).toMatch(SHARED_PAGE)
     expect(content).toContain('/assets/index-')
     expect(content).not.toContain('/src/main.ts')
 
@@ -228,6 +233,7 @@ export default defineConfig({
       // Round 1, fresh outDir.
       const first = await settle()
       expect(first.server).toContain('index.server.html')
+      expect(first.server).toMatch(SHARED_PAGE)
       expect(first.server).not.toContain('/src/main.ts')
 
       // A client-only change: the server has no import of main.ts.
@@ -288,12 +294,12 @@ export default defineConfig({
     expect(content).toContain('bootstrap')
   })
 
-  test('injected manifest includes index.server.html asset', () => {
+  test('injected manifest includes index.csr.html and index.server.html assets', () => {
     const serverOut = join(SSR_OUT_DIR, 'server.js')
     const content = readFileSync(serverOut, 'utf-8')
 
-    // The app manifest should include the index.html content as a server asset
-    expect(content).toContain('index.server.html')
+    // One page object, served as both assets of the app manifest
+    expect(content).toMatch(SHARED_PAGE)
   })
 
   test('injected engine manifest includes entryPoints and supportedLocales', () => {
