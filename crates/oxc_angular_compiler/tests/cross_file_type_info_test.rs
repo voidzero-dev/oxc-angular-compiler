@@ -956,6 +956,7 @@ fn imported_negative_member_at_statement_start_and_in_extends() {
         assert_contains(&compact, "classKextends(-2/*D.N*/){}");
         assert_not_contains(&compact, "./d");
     }
+}
 
 // ---------------------------------------------------------------------------
 // What other files are read, and reading them again once they change
