@@ -362,3 +362,92 @@ export class C { a = E.A; b = E.B; c = E.C; }";
         assert_contains(&code, "c = \"\\u00E9\\uD83D\\uDE00\" /* E.C */;");
     }
 }
+
+/// A negative member as a class's `extends` clause is wrapped. ngtsc
+/// 22.3.0 (full and partial): `class K extends (-2 /* E.N */) {`,
+/// `class K3 extends 3 /* E.P */ {`; for the class expression it writes
+/// `class extends -2 /* E.N */ {`, which does not parse, and oxc wraps it
+/// too. The JIT output (oxc's transformer) wraps both as well.
+#[test]
+fn negative_member_in_extends_is_wrapped() {
+    let source = "import { Component } from '@angular/core';
+declare const enum E { N = -2, P = 3 }
+@Component({ selector: 'c', template: '' })
+export class C {}
+class K extends E.N {}
+const K2 = class extends E.N! {};
+class K3 extends E.P {}";
+    for mode in [CompilationMode::Full, CompilationMode::Partial] {
+        let options = TransformOptions { compilation_mode: mode, ..Default::default() };
+        let code = compile_parsed(source, &options);
+        assert_contains(&code, "class K extends (-2 /* E.N */) {}");
+        assert_contains(&code, "class extends (-2 /* E.N */)! {}");
+        assert_contains(&code, "class K3 extends 3 /* E.P */ {}");
+    }
+    let code = compile_parsed(source, &TransformOptions { jit: true, ..Default::default() });
+    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    assert_contains(&compact, "classKextends(-2){}");
+    assert_contains(&compact, "classextends(-2){}");
+    assert!(!compact.contains("E.N"), "{code}");
+}
+
+/// The AOT edit keeps the source's missing semicolons, so a wrapped or
+/// negative read starting a statement after one with no `;` gets one: it
+/// would call `f()` otherwise. ngtsc 22.3.0 (full and partial) prints every
+/// `;`: `const a = f(); (-2 /* E.N */).toFixed(); const b = f();
+/// -2 /* E.N */(); const c = g; (-2 /* E.N */) `x`; const e = f();
+/// 3 /* E.P */.toFixed();`. A read after a `;`, a `{` or a non-wrapped one
+/// gets none, and `let h = 1` then `-E.N` stays one statement, as in the
+/// source. After a directive with no `;` it gets one too.
+#[test]
+fn read_starting_a_statement_does_not_continue_the_previous_one() {
+    let source = "import { Component } from '@angular/core';
+declare const enum E { N = -2, P = 3 }
+declare function f(...a: any[]): any;
+declare const g: any;
+@Component({ selector: 'c', template: '' })
+export class C {
+  m() {
+    const a = f()
+    E.N.toFixed()
+    const b = f()
+    E.N!()
+    const c = g
+    E.N`x`
+    const d = f()
+    E.N ** 2
+    const e = f()
+    E.P.toFixed()
+    const k = f();
+    E.N.toFixed()
+    let h = 1
+    -E.N
+    { E.N.toFixed() }
+  }
+  s() {
+    'use strict'
+    E.N.toFixed()
+  }
+}";
+    for mode in [CompilationMode::Full, CompilationMode::Partial] {
+        let options = TransformOptions { compilation_mode: mode, ..Default::default() };
+        let code = compile_parsed(source, &options);
+        let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+        for expected in [
+            "consta=f();(-2/*E.N*/).toFixed()",
+            "constb=f();(-2/*E.N*/)!()",
+            "constc=g;(-2/*E.N*/)`x`",
+            "constd=f();(-2/*E.N*/)**2",
+            "conste=f()3/*E.P*/.toFixed()",
+            "constk=f();(-2/*E.N*/).toFixed()",
+            "leth=1--2/*E.N*/{(-2/*E.N*/).toFixed()}",
+            "'usestrict';(-2/*E.N*/).toFixed()",
+        ] {
+            assert_contains(&compact, expected);
+        }
+        assert!(!compact.contains(";;"), "{code}");
+    }
+    let code = compile_parsed(source, &TransformOptions { jit: true, ..Default::default() });
+    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    assert_contains(&compact, "consta=f();(-2).toFixed();constb=f();(-2)();");
+}

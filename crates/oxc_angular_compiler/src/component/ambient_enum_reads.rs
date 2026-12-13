@@ -72,6 +72,9 @@ pub(crate) struct ReadSite {
     pub(crate) span: Span,
     pub(crate) value: ConstantValue,
     pub(crate) operand: Operand,
+    /// When the read starts an expression statement that follows another
+    /// statement (or a directive) in a statement list: where that one ends.
+    pub(crate) after_statement: Option<u32>,
 }
 
 /// What a read is the operand of, for the parentheses its inlined value
@@ -84,7 +87,8 @@ pub(crate) enum Operand {
     /// through a non-null assertion (`D.N!.toFixed()`).
     Object,
     /// Where a negative number needs parentheses too: a callee (`D.N()`,
-    /// `new D.N()`), a tag (`` D.N`t` ``) and the left side of `**`.
+    /// `new D.N()`), a tag (`` D.N`t` ``), the left side of `**` and a
+    /// class's `extends` clause.
     Tight,
 }
 
@@ -93,8 +97,20 @@ pub(crate) enum Operand {
 /// `(-1 /* D.N */).toFixed()`, `new (-1 /* D.N */)()`. A negative number on
 /// the left of `**` is wrapped too, `(-1 /* D.N */) ** 2`, and one right
 /// after a `-` gets a space, `3 - -1`, `- -1` (TypeScript writes `-1 ** 2`
-/// and `--1`, which do not parse).
+/// and `--1`, which do not parse). The edit keeps the source's missing
+/// semicolons, so a text starting with `(` or `-` at the start of a
+/// statement after one with no `;` gets one, `;(-1 /* D.N */).toFixed()`:
+/// it would continue the statement before (TypeScript prints the `;`).
 pub(crate) fn inlined_text(site: &ReadSite, source: &str) -> String {
+    let text = operand_text(site, source);
+    let continues_previous =
+        site.after_statement.is_some_and(|end| !source[..end as usize].ends_with(';'))
+            && text.starts_with(['(', '-']);
+    if continues_previous { format!(";{text}") } else { text }
+}
+
+/// [`inlined_text`] without the statement's `;`.
+fn operand_text(site: &ReadSite, source: &str) -> String {
     let written = &source[site.span.start as usize..site.span.end as usize];
     let (literal, number) = match &site.value {
         ConstantValue::Number(n) => (crate::output::emitter::format_number_like_js(*n), Some(*n)),
@@ -566,9 +582,16 @@ pub(crate) fn collect_local_reads(
     let mut inlined = FxHashSet::default();
     let mut visitor = Sites {
         operand: Operand::Other,
-        on_read: |expr: &Expression<'_>, operand| {
+        directives_end: None,
+        statement_starts: FxHashMap::default(),
+        on_read: |expr: &Expression<'_>, operand, after_statement| {
             let Some(value) = resolver.value_of(expr) else { return false };
-            sites.push(ReadSite { span: expr.span(), value: value.clone(), operand });
+            sites.push(ReadSite {
+                span: expr.span(),
+                value: value.clone(),
+                operand,
+                after_statement,
+            });
             inlined.extend(head_reference(expr));
             true
         },
@@ -578,18 +601,43 @@ pub(crate) fn collect_local_reads(
     (sites, aliases)
 }
 
-/// Walks a program's expressions, calling `on_read` with each and what it
-/// is the operand of. `on_read` returns whether to skip what the expression
-/// holds.
+/// Walks a program's expressions, calling `on_read` with each, what it is
+/// the operand of and, when it starts an expression statement after
+/// another statement, where that one ends ([`ReadSite::after_statement`]).
+/// `on_read` returns whether to skip what the expression holds.
 struct Sites<F> {
     operand: Operand,
+    /// The end of the directives just visited, for the statements after.
+    directives_end: Option<u32>,
+    /// The start of each expression statement that follows another
+    /// statement in a list, to where that one ends.
+    statement_starts: FxHashMap<u32, u32>,
     on_read: F,
 }
 
-impl<'a, F: FnMut(&Expression<'a>, Operand) -> bool> Visit<'a> for Sites<F> {
+impl<'a, F: FnMut(&Expression<'a>, Operand, Option<u32>) -> bool> Visit<'a> for Sites<F> {
+    fn visit_directives(&mut self, it: &oxc_allocator::Vec<'a, oxc_ast::ast::Directive<'a>>) {
+        self.directives_end = it.last().map(|directive| directive.span.end);
+        oxc_ast_visit::walk::walk_directives(self, it);
+    }
+
+    fn visit_statements(&mut self, it: &oxc_allocator::Vec<'a, Statement<'a>>) {
+        // `"use strict"` then `E.N.toFixed()` continues the directive too.
+        let mut previous_end = self.directives_end.take();
+        for stmt in it {
+            if let (Statement::ExpressionStatement(expr), Some(end)) = (stmt, previous_end) {
+                self.statement_starts.insert(expr.span.start, end);
+            }
+            previous_end = Some(stmt.span().end);
+        }
+        oxc_ast_visit::walk::walk_statements(self, it);
+    }
+
     fn visit_expression(&mut self, it: &Expression<'a>) {
         let operand = std::mem::take(&mut self.operand);
-        if (self.on_read)(it, operand) {
+        // Only the expression a statement starts with starts where it does.
+        let after_statement = self.statement_starts.get(&it.span().start).copied();
+        if (self.on_read)(it, operand, after_statement) {
             return;
         }
         // `D.N!.toFixed()`: the assertion is no operator in the output.
@@ -639,6 +687,12 @@ impl<'a, F: FnMut(&Expression<'a>, Operand) -> bool> Visit<'a> for Sites<F> {
         }
         self.visit_expression(&it.left);
         self.visit_expression(&it.right);
+    }
+
+    /// `class K extends (-2 /* E.N */) {}`: `extends -2` does not parse.
+    fn visit_class_heritage(&mut self, it: &oxc_ast::ast::ClassHeritage<'a>) {
+        self.operand = Operand::Tight;
+        oxc_ast_visit::walk::walk_class_heritage(self, it);
     }
 }
 
@@ -776,6 +830,7 @@ struct Found {
     reference: oxc_syntax::reference::ReferenceId,
     span: Span,
     operand: Operand,
+    after_statement: Option<u32>,
     local: String,
     path: Vec<String>,
 }
@@ -825,7 +880,9 @@ pub(crate) fn collect_imported_reads(
     let mut found: Vec<Found> = Vec::new();
     let mut visitor = Sites {
         operand: Operand::Other,
-        on_read: |expr: &Expression<'_>, operand| {
+        directives_end: None,
+        statement_starts: FxHashMap::default(),
+        on_read: |expr: &Expression<'_>, operand, after_statement| {
             if let Some((head, path)) = read_path(expr)
                 && let Some(reference) = head.reference_id.get()
                 && let Some(symbol) = scoping.get_reference(reference).symbol_id()
@@ -836,6 +893,7 @@ pub(crate) fn collect_imported_reads(
                     reference,
                     span: expr.span(),
                     operand,
+                    after_statement,
                     local: head.name.to_string(),
                     path: path.iter().map(|s| (*s).to_string()).collect(),
                 });
@@ -852,7 +910,7 @@ pub(crate) fn collect_imported_reads(
     let mut inlined_locals: FxHashSet<String> = FxHashSet::default();
     let mut members_of: FxHashMap<(String, Vec<String>), Option<EnumMembers>> =
         FxHashMap::default();
-    for Found { reference, span, operand, local, path } in found {
+    for Found { reference, span, operand, after_statement, local, path } in found {
         // Inside a read already inlined.
         if inlined.contains(&reference) {
             continue;
@@ -873,7 +931,7 @@ pub(crate) fn collect_imported_reads(
         if let Some(value) = members.as_ref().and_then(|members| members.get(member)) {
             inlined.insert(reference);
             inlined_locals.insert(local.clone());
-            result.sites.push(ReadSite { span, value: value.clone(), operand });
+            result.sites.push(ReadSite { span, value: value.clone(), operand, after_statement });
             let mut name = vec![local];
             name.extend(path.iter().cloned());
             result.reads.insert(name, value.clone());

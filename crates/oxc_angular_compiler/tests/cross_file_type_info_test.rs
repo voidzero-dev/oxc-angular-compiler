@@ -924,3 +924,36 @@ fn imported_numeric_inject_token_is_inlined() {
     assert_contains(&code, "i0.ɵɵdirectiveInject(D.X)");
     assert_contains(&code, "from'./d'");
 }
+
+const STATEMENT_READS: &str = "import { Component } from '@angular/core';
+import { D } from './d';
+declare function f(...a: any[]): any;
+@Component({ selector: 'c', template: '' })
+export class C {
+  m() {
+    const a = f()
+    D.N.toFixed()
+    const b = f();
+    D.N.toFixed()
+  }
+}
+class K extends D.N {}";
+
+/// An imported negative member as an `extends` clause is wrapped, and one
+/// starting a statement after one with no `;` gets one. ngtsc 22.3.0 (full
+/// and partial): `const a = f(); (-2 /* D.N */).toFixed(); const b = f();
+/// (-2 /* D.N */).toFixed();`, `class K extends (-2 /* D.N */) {`.
+#[test]
+fn imported_negative_member_at_statement_start_and_in_extends() {
+    let files = [("d.ts", OPERAND_ENUMS), ("a.ts", STATEMENT_READS)];
+    for mode in MODES {
+        let code = compile_parsed(&files, &aot(mode, true));
+        let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+        assert_contains(
+            &compact,
+            "consta=f();(-2/*D.N*/).toFixed()constb=f();(-2/*D.N*/).toFixed()",
+        );
+        assert_contains(&compact, "classKextends(-2/*D.N*/){}");
+        assert_not_contains(&compact, "./d");
+    }
+}
