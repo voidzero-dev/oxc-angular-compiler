@@ -223,6 +223,77 @@ fn structural_namespaced_binding_is_dropped() {
     );
 }
 
+/// An interpolated namespaced attribute (`xlink:href="{{x}}"`, named `:xlink:href`)
+/// is an attribute binding too: `parsePropertyInterpolation` goes through
+/// `createBoundElementProperty`. `@angular/compiler` 22.3.0-rc.0, JIT facade.
+#[test]
+fn interpolated_namespaced_attribute() {
+    let cases = [
+        (
+            r#"<svg><use xlink:href="{{x}}"></use></svg>"#,
+            vec![r#"i0.ɵɵattribute("href",ctx.x,null,"xlink")"#],
+        ),
+        (
+            r#"<div xlink:href="a{{x}}"></div>"#,
+            vec![r#"i0.ɵɵattribute("href",i0.ɵɵinterpolate1("a",ctx.x),null,"xlink")"#],
+        ),
+        (
+            r#"<a xlink:href="{{x}}"></a>"#,
+            vec![r#"i0.ɵɵattribute("href",ctx.x,i0.ɵɵsanitizeUrl,"xlink")"#],
+        ),
+        (
+            r#"<math xlink:href="{{x}}"></math>"#,
+            vec![r#"i0.ɵɵattribute("href",ctx.x,i0.ɵɵsanitizeUrl,"xlink")"#],
+        ),
+        (r#"<div foo:bar="{{x}}"></div>"#, vec![r#"i0.ɵɵattribute("bar",ctx.x,null,"foo")"#]),
+        (
+            r#"<div *ngIf="c" xlink:href="{{x}}"></div>"#,
+            vec![r#"i0.ɵɵattribute("href",ctx_r0.x,null,"xlink")"#, r#"consts:[[4,"ngIf"]]"#],
+        ),
+        (
+            r#"<div *ngIf="c" xlink:href="{{x}}" title="{{y}}"></div>"#,
+            vec![
+                r#"i0.ɵɵattribute("href",ctx_r0.x,null,"xlink")"#,
+                r#"consts:[[3,"title",4,"ngIf"],[3,"title"]]"#,
+            ],
+        ),
+        // `i18n-xlink:title` is the attribute `:i18n-xlink:title`, not i18n metadata.
+        (
+            r#"<div xlink:title="hi {{x}}" i18n-xlink:title></div>"#,
+            vec![r#"i0.ɵɵattribute("title",i0.ɵɵinterpolate1("hi ",ctx.x),null,"xlink")"#],
+        ),
+    ];
+    for v in [None, version("22.3.0-rc.0")] {
+        for (template, snippets) in &cases {
+            let code = compile_template(template, v);
+            assert_has(&code, template, snippets);
+            assert_lacks(&code, template, &["\":xlink:", "\":foo:", "ɵɵi18n"]);
+        }
+    }
+    // 22.3.0-next.4 still binds the property.
+    let template = r#"<svg><use xlink:href="{{x}}"></use></svg>"#;
+    let code = compile_template(template, version("22.3.0-next.4"));
+    assert_has(
+        &code,
+        template,
+        &[
+            r#"consts:[[3,":xlink:href"]]"#,
+            r#"i0.ɵɵdomProperty(":xlink:href",i0.ɵɵinterpolate(ctx.x))"#,
+        ],
+    );
+    // On a plain `<ng-template>` it is a property in every version.
+    let template = r#"<ng-template xlink:href="{{x}}"></ng-template>"#;
+    let code = compile_template(template, None);
+    assert_has(
+        &code,
+        template,
+        &[
+            r#"consts:[[3,":xlink:href"]]"#,
+            r#"i0.ɵɵdomProperty(":xlink:href",i0.ɵɵinterpolate(ctx.x))"#,
+        ],
+    );
+}
+
 /// "Attribute bindings are not supported on ng-container", as for `[attr.x]`.
 #[test]
 fn ng_container_rejects_namespaced_binding() {

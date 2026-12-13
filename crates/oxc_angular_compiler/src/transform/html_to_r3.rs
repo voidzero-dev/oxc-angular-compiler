@@ -6080,6 +6080,13 @@ impl<'a> HtmlToR3Transform<'a> {
                 } else {
                     (BindingType::Style, stripped, None, SecurityContext::Style)
                 }
+            } else if self.is_namespaced_attribute(name) {
+                // `xlink:href="{{x}}"` (named `:xlink:href`) is an attribute binding from
+                // 22.3.0-rc.0, with the security context of `attr.xlink:href`, as for
+                // `[:xlink:href]`.
+                let security_context =
+                    self.security_context(element_name, name.trim_start_matches(':'));
+                (BindingType::Attribute, name, None, security_context)
             } else {
                 // Property bindings use the property security context
                 let security_context = self.security_context(element_name, name);
