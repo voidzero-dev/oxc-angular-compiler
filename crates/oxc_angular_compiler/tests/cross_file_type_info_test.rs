@@ -877,3 +877,39 @@ export class Cmp { v = E.A; }";
     std::fs::File::options().write(true).open(&e).unwrap().set_modified(later).unwrap();
     assert_contains(&compile_now(), "v=33/*E.A*/;");
 }
+
+/// The tsconfig's `lib` is read through its `extends` chain each time a
+/// file of the chain changes: editing only the base config, in the same
+/// process, turns `type: undefined` (ES2022) into `type: Iterator` (ESNext),
+/// as a new ngtsc program would.
+#[test]
+fn edited_tsconfig_base_is_read_again() {
+    let dir = TempDir::new().unwrap();
+    let path = write(&dir, "a.ts", ITERATOR);
+    write(&dir, "base.json", r#"{ "compilerOptions": { "lib": ["es2022"] } }"#);
+    let tsconfig = write(
+        &dir,
+        "tsconfig.json",
+        r#"{ "extends": "./base.json", "compilerOptions": { "target": "ES2022" } }"#,
+    );
+    let first_type = || {
+        let options = TransformOptions {
+            resolve_imported_values: true,
+            tsconfig_path: Some(tsconfig.clone().into()),
+            ..Default::default()
+        };
+        let allocator = Allocator::default();
+        let result = oxc_angular_compiler::transform_angular_file(
+            &allocator,
+            &path,
+            ITERATOR,
+            Some(&options),
+            None,
+        );
+        let code: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
+        param_types(&code)[0].to_string()
+    };
+    assert_eq!(first_type(), "undefined");
+    write(&dir, "base.json", r#"{ "compilerOptions": { "lib": ["esnext"] } }"#);
+    assert_eq!(first_type(), "Iterator");
+}
