@@ -801,3 +801,126 @@ export class S { constructor(a: t.I1, b: u.I1, c: u.Svc) {} }",
     let code = compile(&files, &jit(false));
     assert_contains(&code, "import*astfrom\"./types\";");
 }
+
+// ---------------------------------------------------------------------------
+// Inlined reads as operands, and numeric `@Inject` tokens
+// ---------------------------------------------------------------------------
+
+/// The compiled `a.ts`, asserting it parses (as TypeScript: the AOT output
+/// keeps the source's types).
+fn compile_parsed(files: &[(&str, &str)], options: &TransformOptions) -> String {
+    let result = transform(files, options);
+    assert!(!result.has_errors(), "unexpected errors: {:?}", result.diagnostics);
+    let allocator = Allocator::default();
+    let parsed =
+        oxc_parser::Parser::new(&allocator, &result.code, oxc_span::SourceType::ts()).parse();
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "output does not parse ({:?}):\n{}",
+        parsed.diagnostics,
+        result.code
+    );
+    result.code
+}
+
+const OPERAND_ENUMS: &str = "export const enum D { N = -2, P = 3 }
+export declare const enum AD { N = -4 }
+";
+
+const OPERAND_READS: &str = "import { Component } from '@angular/core';
+import { D, AD } from './d';
+@Component({
+  selector: 'c',
+  template: '',
+  providers: [{ provide: 'a', useValue: D.N ** 2 }, { provide: 'b', useValue: -AD.N }],
+})
+export class C {
+  a = D.N ** 2;
+  b = 1 - D.N;
+  c = -AD.N;
+  d = D.N!.toFixed();
+  e = D.N();
+  f = new AD.N();
+  g = AD.N`x`;
+  h = D.N?.();
+  i = D.P.toFixed();
+}";
+
+/// ngtsc 22.3.0 (full and partial) writes `a = -2 /* D.N */ ** 2` and
+/// `c = --4 /* AD.N */`, which do not parse, and `d = -2 /* D.N */.toFixed()`;
+/// oxc wraps them. The rest as ngtsc: `b = 1 - -2 /* D.N */`,
+/// `e = (-2 /* D.N */)()`, `f = new (-4 /* AD.N */)()`,
+/// `g = (-4 /* AD.N */) `x``, `h = (-2 /* D.N */)?.()`,
+/// `i = 3 /* D.P */.toFixed()`, and the import goes.
+#[test]
+fn imported_negative_members_are_inlined_where_they_parse() {
+    let files = [("d.ts", OPERAND_ENUMS), ("a.ts", OPERAND_READS)];
+    for mode in MODES {
+        let code = compile_parsed(&files, &aot(mode, true));
+        for expected in [
+            "a = (-2 /* D.N */) ** 2;",
+            "b = 1 - -2 /* D.N */;",
+            "c = - -4 /* AD.N */;",
+            "d = (-2 /* D.N */)!.toFixed();",
+            "e = (-2 /* D.N */)();",
+            "f = new (-4 /* AD.N */)();",
+            "g = (-4 /* AD.N */)`x`;",
+            "h = (-2 /* D.N */)?.();",
+            "i = 3 /* D.P */.toFixed();",
+        ] {
+            assert_contains(&code, expected);
+        }
+        let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+        assert_contains(
+            &compact,
+            "{provide:\"a\",useValue:((-2)**2)},{provide:\"b\",useValue:--4}",
+        );
+        assert_not_contains(&compact, "./d");
+    }
+    let code = compile_parsed(&files, &jit(true));
+    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    assert_contains(&compact, "a=(-2)**2;b=1--2;c=--4;d=(-2).toFixed();e=(-2)();f=new(-4)();");
+    assert_contains(&compact, "useValue:(-2)**2");
+    assert_not_contains(&compact, "./d");
+}
+
+const NUMERIC_TOKENS: &str = "import { Component, Directive, Inject, Optional } from '@angular/core';
+import { D, AD } from './d';
+@Component({ selector: 'c', template: '' })
+export class C { constructor(@Inject(D.X) a: number, @Optional() @Inject(AD.Y) b: number, @Inject(D.NEG) c: number) {} }
+@Directive({ selector: '[d]' })
+export class Dir { constructor(@Inject(D.X) a: number) {} }";
+
+/// A numeric `@Inject` token read from another file's `const enum` is the
+/// number, and the import goes. ngtsc 22.3.0: full
+/// `ɵɵdirectiveInject(5 /* D.X */), ɵɵdirectiveInject(6 /* AD.Y */, 8),
+/// ɵɵdirectiveInject(-1 /* D.NEG */)`, partial `deps: [{ token: 5 /* D.X */ },
+/// { token: 6 /* AD.Y */, optional: true }, { token: -1 /* D.NEG */ }]`
+/// (oxc leaves out the comments, as for a string token).
+#[test]
+fn imported_numeric_inject_token_is_inlined() {
+    let files = [
+        (
+            "d.ts",
+            "export const enum D { X = 5, NEG = -1 }\nexport declare const enum AD { Y = 6 }\n",
+        ),
+        ("a.ts", NUMERIC_TOKENS),
+    ];
+    let code = compile_parsed(&files, &aot(CompilationMode::Full, true));
+    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    assert_contains(
+        &compact,
+        "(i0.ɵɵdirectiveInject(5),i0.ɵɵdirectiveInject(6,8),i0.ɵɵdirectiveInject(-1))",
+    );
+    assert_contains(&compact, "(__ngFactoryType__||Dir)(i0.ɵɵdirectiveInject(5))");
+    assert_not_contains(&compact, "./d");
+    let code = compile_parsed(&files, &aot(CompilationMode::Partial, true));
+    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    assert_contains(&compact, "deps:[{token:5},{token:6,optional:true},{token:-1}]");
+    assert_contains(&compact, "type:Dir,deps:[{token:5}]");
+    assert_not_contains(&compact, "./d");
+    // Without the option: the reads and the import stay.
+    let code = compile(&files, &aot(CompilationMode::Full, false));
+    assert_contains(&code, "i0.ɵɵdirectiveInject(D.X)");
+    assert_contains(&code, "from'./d'");
+}

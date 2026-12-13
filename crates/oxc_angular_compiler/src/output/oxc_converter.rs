@@ -98,24 +98,42 @@ pub fn literal_as_written<'a>(
     }
 }
 
-/// The receiver of a member access. A negative number there can only be an
-/// inlined `const enum` read (a negative literal in the source is a unary
-/// `-`), and is wrapped as TypeScript prints it: `(-1).toFixed()`.
+/// The receiver of a member access (see [`number_operand`]).
 fn member_receiver<'a>(
     allocator: &'a Allocator,
     object: &Expression<'a>,
     source_text: Option<&'a str>,
 ) -> Option<OutputExpression<'a>> {
     let receiver = convert_oxc_expression(allocator, object, source_text)?;
-    if !matches!(&receiver, OutputExpression::Literal(lit)
-        if matches!(lit.value, LiteralValue::Number(n) if n < 0.0))
-    {
-        return Some(receiver);
+    Some(number_operand(allocator, receiver, true))
+}
+
+/// `operand` in parentheses when it is a number literal that would not
+/// parse as one there: a negative number (`(-1).toFixed()`, `(-1)()`,
+/// `new (-1)()`, `(-1) ** 2`), and, as the receiver of a member access
+/// (`member`), an integer (`(5).toFixed()`, not `5.toFixed()`). A negative
+/// number here can only be an inlined `const enum` read (a negative literal
+/// in the source is a unary `-`); an integer receiver is mostly one too
+/// (the source's `(5)` stays a parenthesized expression), and the source's
+/// `5..toFixed()` prints `(5).toFixed()`.
+fn number_operand<'a>(
+    allocator: &'a Allocator,
+    operand: OutputExpression<'a>,
+    member: bool,
+) -> OutputExpression<'a> {
+    let wrap = matches!(&operand, OutputExpression::Literal(lit)
+        if matches!(lit.value, LiteralValue::Number(n) if n < 0.0
+            || (member
+                && crate::output::emitter::format_number_like_js(n)
+                    .bytes()
+                    .all(|b| b.is_ascii_digit()))));
+    if !wrap {
+        return operand;
     }
-    Some(OutputExpression::Parenthesized(Box::new_in(
-        ParenthesizedExpr { expr: Box::new_in(receiver, &allocator), source_span: None },
+    OutputExpression::Parenthesized(Box::new_in(
+        ParenthesizedExpr { expr: Box::new_in(operand, &allocator), source_span: None },
         &allocator,
-    )))
+    ))
 }
 
 /// Convert an OXC Expression to an OutputExpression.
@@ -249,7 +267,10 @@ pub fn convert_oxc_expression<'a>(
 
         // Binary expressions
         Expression::BinaryExpression(bin) => {
-            let lhs = convert_oxc_expression(allocator, &bin.left, source_text)?;
+            let mut lhs = convert_oxc_expression(allocator, &bin.left, source_text)?;
+            if bin.operator == oxc_ast::ast::BinaryOperator::Exponential {
+                lhs = number_operand(allocator, lhs, false);
+            }
             let rhs = convert_oxc_expression(allocator, &bin.right, source_text)?;
             let operator = convert_oxc_binary_operator(bin.operator)?;
             Some(OutputExpression::BinaryOperator(Box::new_in(
@@ -519,6 +540,7 @@ fn convert_call_expression_with_optional<'a>(
 ) -> Option<OutputExpression<'a>> {
     // Convert the callee
     let fn_expr = convert_oxc_expression(allocator, &call.callee, source_text)?;
+    let fn_expr = number_operand(allocator, fn_expr, false);
 
     // Convert arguments
     let mut args = OxcVec::with_capacity_in(call.arguments.len(), &allocator);
@@ -560,6 +582,7 @@ fn convert_new_expression<'a>(
 ) -> Option<OutputExpression<'a>> {
     // Convert the callee (class expression)
     let class_expr = convert_oxc_expression(allocator, &new_expr.callee, source_text)?;
+    let class_expr = number_operand(allocator, class_expr, false);
 
     // Convert arguments
     let mut args = OxcVec::with_capacity_in(new_expr.arguments.len(), &allocator);
@@ -796,7 +819,7 @@ fn convert_chain_element<'a>(
             convert_oxc_expression(allocator, &ts_non_null.expression, source_text)
         }
         ChainElement::ComputedMemberExpression(member) => {
-            let receiver = convert_oxc_expression(allocator, &member.object, source_text)?;
+            let receiver = member_receiver(allocator, &member.object, source_text)?;
             let index = convert_oxc_expression(allocator, &member.expression, source_text)?;
             Some(OutputExpression::ReadKey(Box::new_in(
                 ReadKeyExpr {
@@ -809,7 +832,7 @@ fn convert_chain_element<'a>(
             )))
         }
         ChainElement::StaticMemberExpression(member) => {
-            let receiver = convert_oxc_expression(allocator, &member.object, source_text)?;
+            let receiver = member_receiver(allocator, &member.object, source_text)?;
             Some(OutputExpression::ReadProp(Box::new_in(
                 ReadPropExpr {
                     receiver: Box::new_in(receiver, &allocator),

@@ -10,6 +10,7 @@ use oxc_ast::ast::{
 };
 use oxc_span::Span;
 use oxc_str::Ident;
+use oxc_syntax::constant_value::ConstantValue;
 
 use super::dependency::R3DependencyMetadata;
 use super::metadata::{
@@ -951,6 +952,7 @@ fn extract_param_dependency<'a>(
     let mut host = false;
     let mut inject_token: Option<(Ident<'a>, &'a [Ident<'a>])> = None;
     let mut inject_token_is_string = false;
+    let mut inject_token_number: Option<f64> = None;
     let mut attribute_name: Option<Ident<'a>> = None;
     // The string token or attribute name as written, when ngtsc keeps it
     // (see `string_literal_as_written`).
@@ -965,16 +967,25 @@ fn extract_param_dependency<'a>(
                     if let Expression::CallExpression(call) = &decorator.expression {
                         if let Some(arg) = call.arguments.first() {
                             // `@Inject('TOKEN')`: a string token, as ngtsc compiles it.
-                            // The last `@Inject` wins, so the flag is set on every one.
+                            // The last `@Inject` wins, so the flags are set on every one.
+                            let inlined =
+                                arg.as_expression().and_then(|expr| inlined_token(expr, consts));
                             let string_token = arg
                                 .as_expression()
                                 .and_then(extract_string_inject_token)
-                                .or_else(|| {
-                                    arg.as_expression().and_then(|expr| {
-                                        inlined_string_token(allocator, expr, consts)
-                                    })
+                                .or_else(|| match &inlined {
+                                    Some(ConstantValue::String(s)) => {
+                                        Some(Ident::from(allocator.alloc_str(s.as_str())))
+                                    }
+                                    _ => None,
                                 });
                             inject_token_is_string = string_token.is_some();
+                            inject_token_number = match inlined {
+                                Some(ConstantValue::Number(n)) if !inject_token_is_string => {
+                                    Some(n)
+                                }
+                                _ => None,
+                            };
                             inject_literal_source = arg.as_expression().and_then(|expr| {
                                 crate::output::oxc_converter::literal_as_written(
                                     allocator,
@@ -1020,6 +1031,17 @@ fn extract_param_dependency<'a>(
     if let Some(attr_name) = attribute_name {
         let mut dep = R3DependencyMetadata::attribute(attr_name);
         dep.literal_source = attribute_source;
+        return dep;
+    }
+
+    if let Some(number) = inject_token_number {
+        let text = crate::output::emitter::format_number_like_js(number);
+        let mut dep = R3DependencyMetadata::new(Ident::from(allocator.alloc_str(&text)));
+        dep.token_number = Some(number);
+        dep.optional = optional;
+        dep.skip_self = skip_self;
+        dep.self_ = self_;
+        dep.host = host;
         return dep;
     }
 
@@ -1116,24 +1138,16 @@ fn extract_string_inject_token<'a>(expr: &'a Expression<'a>) -> Option<Ident<'a>
     }
 }
 
-/// The value of an `@Inject` token that reads an ambient `const enum`
-/// member holding a string (`@Inject(Tokens.A)`): TypeScript inlines the
-/// read (see `ambient_enum_reads`), so ngtsc's token is that string.
-fn inlined_string_token<'a>(
-    allocator: &'a Allocator,
-    expr: &Expression<'a>,
-    consts: &StringConsts<'a>,
-) -> Option<Ident<'a>> {
+/// The value of an `@Inject` token that reads a `const enum` member whose
+/// reads are inlined (`@Inject(Tokens.A)`, also in parentheses or a cast):
+/// TypeScript inlines the read (see `ambient_enum_reads`), so ngtsc's token
+/// is that string or number.
+fn inlined_token(expr: &Expression<'_>, consts: &StringConsts<'_>) -> Option<ConstantValue> {
     let source = consts.program()?.source_text;
-    match crate::component::signal_debug_name::inlined_const_enum(
+    crate::component::signal_debug_name::inlined_const_enum(
         source,
-        oxc_span::GetSpan::span(expr),
-    )? {
-        oxc_syntax::constant_value::ConstantValue::String(s) => {
-            Some(Ident::from(allocator.alloc_str(s.as_str())))
-        }
-        oxc_syntax::constant_value::ConstantValue::Number(_) => None,
-    }
+        oxc_span::GetSpan::span(expr.get_inner_expression()),
+    )
 }
 
 /// Extract the injection token from an @Inject decorator argument: its leftmost

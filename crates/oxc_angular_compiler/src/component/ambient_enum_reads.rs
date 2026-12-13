@@ -18,15 +18,20 @@
 //!   of its own file, as under `isolatedModules`, but its reads in other
 //!   files are inlined, as ngtsc (without `isolatedModules`) writes them.
 //!
-//! The AOT output is edited as text, like TypeScript prints it:
-//! `5 /* NS.E.K */`, `(-1 /* D.N */).toFixed()`, `3 - -1 /* D.N */`. The JIT
-//! output is rewritten in the AST, and its printer leaves out the comment.
+//! The AOT output is edited as text, the way TypeScript prints an inlined
+//! read: `5 /* NS.E.K */`, `"a\tb" /* E.S */`, `(-1 /* D.N */).toFixed()`.
+//! Where TypeScript's text does not parse, the edit adds parentheses or a
+//! space instead: `(-1 /* D.N */) ** 2` (TypeScript writes `-1 ** 2`) and
+//! `- -1 /* D.N */` for `-D.N` (TypeScript writes `--1`). The JIT output is
+//! rewritten in the AST, and its printer, which adds the parentheses itself,
+//! leaves out the comment.
 
 use oxc_allocator::TakeIn;
 use oxc_ast::ast::{
-    ComputedMemberExpression, Declaration, Expression, IdentifierReference,
-    ImportDeclarationSpecifier, ImportOrExportKind, PrivateFieldExpression, Program, Statement,
-    StaticMemberExpression, TSEnumDeclaration, TSNamespaceDeclarationBody, UnaryOperator,
+    BinaryExpression, BinaryOperator, CallExpression, ComputedMemberExpression, Declaration,
+    Expression, IdentifierReference, ImportDeclarationSpecifier, ImportOrExportKind, NewExpression,
+    PrivateFieldExpression, Program, Statement, StaticMemberExpression, TSEnumDeclaration,
+    TSNamespaceDeclarationBody, TaggedTemplateExpression, UnaryOperator,
 };
 use oxc_ast_visit::Visit;
 use oxc_semantic::Scoping;
@@ -66,22 +71,34 @@ pub(crate) struct ImportedEnumReads {
 pub(crate) struct ReadSite {
     pub(crate) span: Span,
     pub(crate) value: ConstantValue,
-    /// The read is the object of a member access (`D.N.toFixed()`).
-    pub(crate) member_object: bool,
+    pub(crate) operand: Operand,
 }
 
-/// The text TypeScript writes for the read `site` of `source`:
-/// `5 /* D.X */`, `"b" /* E[`B`] */`, `Infinity /* D.H */`. A negative
-/// number read as an object is wrapped, `(-1 /* D.N */).toFixed()`, and one
-/// right after a `-` gets a space, `3 - -1` (TypeScript writes `--1` for a
-/// unary `-D.N`, which does not parse).
+/// What a read is the operand of, for the parentheses its inlined value
+/// needs.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Operand {
+    #[default]
+    Other,
+    /// The object of a member access: `D.N.toFixed()`, `D.N?.[0]`, also
+    /// through a non-null assertion (`D.N!.toFixed()`).
+    Object,
+    /// Where a negative number needs parentheses too: a callee (`D.N()`,
+    /// `new D.N()`), a tag (`` D.N`t` ``) and the left side of `**`.
+    Tight,
+}
+
+/// The text for the read `site` of `source`, as TypeScript writes it where
+/// that parses: `5 /* D.X */`, `"b" /* E[`B`] */`, `Infinity /* D.H */`,
+/// `(-1 /* D.N */).toFixed()`, `new (-1 /* D.N */)()`. A negative number on
+/// the left of `**` is wrapped too, `(-1 /* D.N */) ** 2`, and one right
+/// after a `-` gets a space, `3 - -1`, `- -1` (TypeScript writes `-1 ** 2`
+/// and `--1`, which do not parse).
 pub(crate) fn inlined_text(site: &ReadSite, source: &str) -> String {
     let written = &source[site.span.start as usize..site.span.end as usize];
     let (literal, number) = match &site.value {
         ConstantValue::Number(n) => (crate::output::emitter::format_number_like_js(*n), Some(*n)),
-        ConstantValue::String(s) => {
-            (crate::output::emitter::escape_string(s.as_str(), false), None)
-        }
+        ConstantValue::String(s) => (typescript_string_literal(s.as_str()), None),
     };
     // A `*/` in the source would end the comment early.
     let comment = !written.contains("*/");
@@ -89,13 +106,67 @@ pub(crate) fn inlined_text(site: &ReadSite, source: &str) -> String {
     let negative = number.is_some_and(|n| n < 0.0);
     // Without the comment, `5.toFixed` would read `5.` as the number.
     let bare_digits = !comment && number.is_some_and(f64::is_finite);
-    if site.member_object && (negative || bare_digits) {
+    let parenthesize = match site.operand {
+        Operand::Object => negative || bare_digits,
+        Operand::Tight => negative,
+        Operand::Other => false,
+    };
+    if parenthesize {
         return format!("({text})");
     }
     if negative && source[..site.span.start as usize].ends_with('-') {
         return format!(" {text}");
     }
     text
+}
+
+/// `value` as a string literal, the way TypeScript's printer writes one it
+/// creates (`escapeString` and `escapeNonAsciiString` in its utilities):
+/// `\t`, `\v`, `\f`, `\b`, `\r`, `\n` and `\0` (`\x00` before a digit),
+/// `\uXXXX` for the other control characters and for each UTF-16 unit
+/// outside ASCII, and DEL as it is.
+fn typescript_string_literal(value: &str) -> String {
+    use crate::util::lone_surrogate::{Piece, pieces};
+    fn push_escape(out: &mut String, unit: u32) {
+        use std::fmt::Write;
+        let _ = write!(out, "\\u{unit:04X}");
+    }
+    let pieces: Vec<Piece> = pieces(value).collect();
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for (i, piece) in pieces.iter().enumerate() {
+        let c = match *piece {
+            Piece::Lone(unit) => {
+                push_escape(&mut out, u32::from(unit));
+                continue;
+            }
+            Piece::Char(c) => c,
+        };
+        match c {
+            '\0' => {
+                let digit_next =
+                    matches!(pieces.get(i + 1), Some(Piece::Char(next)) if next.is_ascii_digit());
+                out.push_str(if digit_next { "\\x00" } else { "\\0" });
+            }
+            '\t' => out.push_str("\\t"),
+            '\u{0B}' => out.push_str("\\v"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\u{08}' => out.push_str("\\b"),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c if c < ' ' => push_escape(&mut out, c as u32),
+            c if c.is_ascii() => out.push(c),
+            c => {
+                for unit in c.encode_utf16(&mut [0u16; 2]) {
+                    push_escape(&mut out, u32::from(*unit));
+                }
+            }
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// The names of a member read: `NS.E['K']` gives `NS` and `["E", "K"]`.
@@ -372,7 +443,8 @@ fn ambient_enums_by_symbol(
                 && (it.declare || self.ambient > 0)
                 && let Some(symbol) = it.id.symbol_id.get()
             {
-                self.found.insert(symbol, enum_members(it, self.scoping));
+                // A merged declaration adds its members to the earlier ones'.
+                self.found.entry(symbol).or_default().extend(enum_members(it, self.scoping));
             }
         }
 
@@ -493,10 +565,10 @@ pub(crate) fn collect_local_reads(
     let mut sites = Vec::new();
     let mut inlined = FxHashSet::default();
     let mut visitor = Sites {
-        member_object: false,
-        on_read: |expr: &Expression<'_>, member_object| {
+        operand: Operand::Other,
+        on_read: |expr: &Expression<'_>, operand| {
             let Some(value) = resolver.value_of(expr) else { return false };
-            sites.push(ReadSite { span: expr.span(), value: value.clone(), member_object });
+            sites.push(ReadSite { span: expr.span(), value: value.clone(), operand });
             inlined.extend(head_reference(expr));
             true
         },
@@ -506,37 +578,67 @@ pub(crate) fn collect_local_reads(
     (sites, aliases)
 }
 
-/// Walks a program's expressions, calling `on_read` with each and whether
-/// it is the object of a member access. `on_read` returns whether to skip
-/// what the expression holds.
+/// Walks a program's expressions, calling `on_read` with each and what it
+/// is the operand of. `on_read` returns whether to skip what the expression
+/// holds.
 struct Sites<F> {
-    member_object: bool,
+    operand: Operand,
     on_read: F,
 }
 
-impl<'a, F: FnMut(&Expression<'a>, bool) -> bool> Visit<'a> for Sites<F> {
+impl<'a, F: FnMut(&Expression<'a>, Operand) -> bool> Visit<'a> for Sites<F> {
     fn visit_expression(&mut self, it: &Expression<'a>) {
-        let member_object = std::mem::take(&mut self.member_object);
-        if (self.on_read)(it, member_object) {
+        let operand = std::mem::take(&mut self.operand);
+        if (self.on_read)(it, operand) {
             return;
+        }
+        // `D.N!.toFixed()`: the assertion is no operator in the output.
+        if matches!(it, Expression::TSNonNullExpression(_)) {
+            self.operand = operand;
         }
         oxc_ast_visit::walk::walk_expression(self, it);
     }
 
     fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
-        self.member_object = true;
+        self.operand = Operand::Object;
         self.visit_expression(&it.object);
     }
 
     fn visit_computed_member_expression(&mut self, it: &ComputedMemberExpression<'a>) {
-        self.member_object = true;
+        self.operand = Operand::Object;
         self.visit_expression(&it.object);
         self.visit_expression(&it.expression);
     }
 
     fn visit_private_field_expression(&mut self, it: &PrivateFieldExpression<'a>) {
-        self.member_object = true;
+        self.operand = Operand::Object;
         self.visit_expression(&it.object);
+    }
+
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        self.operand = Operand::Tight;
+        self.visit_expression(&it.callee);
+        self.visit_arguments(&it.arguments);
+    }
+
+    fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
+        self.operand = Operand::Tight;
+        self.visit_expression(&it.callee);
+        self.visit_arguments(&it.arguments);
+    }
+
+    fn visit_tagged_template_expression(&mut self, it: &TaggedTemplateExpression<'a>) {
+        self.operand = Operand::Tight;
+        self.visit_expression(&it.tag);
+        self.visit_template_literal(&it.quasi);
+    }
+
+    fn visit_binary_expression(&mut self, it: &BinaryExpression<'a>) {
+        if it.operator == BinaryOperator::Exponential {
+            self.operand = Operand::Tight;
+        }
+        self.visit_expression(&it.left);
+        self.visit_expression(&it.right);
     }
 }
 
@@ -673,7 +775,7 @@ struct Imported<'p> {
 struct Found {
     reference: oxc_syntax::reference::ReferenceId,
     span: Span,
-    member_object: bool,
+    operand: Operand,
     local: String,
     path: Vec<String>,
 }
@@ -722,8 +824,8 @@ pub(crate) fn collect_imported_reads(
     // then `D.N`, which is the enum read.
     let mut found: Vec<Found> = Vec::new();
     let mut visitor = Sites {
-        member_object: false,
-        on_read: |expr: &Expression<'_>, member_object| {
+        operand: Operand::Other,
+        on_read: |expr: &Expression<'_>, operand| {
             if let Some((head, path)) = read_path(expr)
                 && let Some(reference) = head.reference_id.get()
                 && let Some(symbol) = scoping.get_reference(reference).symbol_id()
@@ -733,7 +835,7 @@ pub(crate) fn collect_imported_reads(
                 found.push(Found {
                     reference,
                     span: expr.span(),
-                    member_object,
+                    operand,
                     local: head.name.to_string(),
                     path: path.iter().map(|s| (*s).to_string()).collect(),
                 });
@@ -750,7 +852,7 @@ pub(crate) fn collect_imported_reads(
     let mut inlined_locals: FxHashSet<String> = FxHashSet::default();
     let mut members_of: FxHashMap<(String, Vec<String>), Option<EnumMembers>> =
         FxHashMap::default();
-    for Found { reference, span, member_object, local, path } in found {
+    for Found { reference, span, operand, local, path } in found {
         // Inside a read already inlined.
         if inlined.contains(&reference) {
             continue;
@@ -771,7 +873,7 @@ pub(crate) fn collect_imported_reads(
         if let Some(value) = members.as_ref().and_then(|members| members.get(member)) {
             inlined.insert(reference);
             inlined_locals.insert(local.clone());
-            result.sites.push(ReadSite { span, value: value.clone(), member_object });
+            result.sites.push(ReadSite { span, value: value.clone(), operand });
             let mut name = vec![local];
             name.extend(path.iter().cloned());
             result.reads.insert(name, value.clone());

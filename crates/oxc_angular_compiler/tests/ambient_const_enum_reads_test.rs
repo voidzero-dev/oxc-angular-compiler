@@ -157,3 +157,208 @@ export class S { b = E3.K; constructor(@Inject('x') a: E3) {} }";
     assert_contains(&code, "b=5;");
     assert_contains(&code, "varE3=NS.E;");
 }
+
+/// Compiles `source` as `a.ts` and asserts the output parses (as
+/// TypeScript: the AOT output keeps the source's types).
+fn compile_parsed(source: &str, options: &TransformOptions) -> String {
+    let allocator = Allocator::default();
+    let result = oxc_angular_compiler::transform_angular_file(
+        &allocator,
+        "a.ts",
+        source,
+        Some(options),
+        None,
+    );
+    assert!(!result.has_errors(), "unexpected errors: {:?}", result.diagnostics);
+    let parsed =
+        oxc_parser::Parser::new(&allocator, &result.code, oxc_span::SourceType::ts()).parse();
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "output does not parse ({:?}):\n{}",
+        parsed.diagnostics,
+        result.code
+    );
+    result.code
+}
+
+/// `code` without its `/* ... */` comments.
+fn without_comments(code: &str) -> String {
+    let mut out = String::new();
+    let mut rest = code;
+    while let Some(start) = rest.find("/*") {
+        out.push_str(&rest[..start]);
+        rest = rest[start..].find("*/").map_or("", |end| &rest[start + end + 2..]);
+    }
+    out.push_str(rest);
+    out
+}
+
+const OPERANDS: &str = "import { Component, Input } from '@angular/core';
+declare const enum E { N = -2, P = 3 }
+@Component({
+  selector: 'c',
+  template: '',
+  providers: [
+    { provide: 'a', useValue: E.N ** 2 },
+    { provide: 'b', useValue: -E.N },
+    { provide: 'c', useValue: E.N!.toFixed() },
+    { provide: 'd', useValue: E.N?.toFixed() },
+    { provide: 'e', useValue: E.P.toFixed() },
+    { provide: 'f', useFactory: () => E.N ** 2 },
+  ],
+})
+export class C {
+  @Input({ transform: (v: number) => v ** E.N + E.N ** 2 }) x = 0;
+  a = E.N ** 2;
+  b = 1 - E.N;
+  c = -E.N;
+  d = typeof E.N;
+  e = E.N.toFixed();
+  f = E.P.toFixed();
+  g = E.N?.toFixed();
+  h = E.N`x`;
+  i = new E.N();
+  j = E.N!.toFixed();
+  l = E.N[0];
+  m = E.N();
+  n = E.N?.();
+  q = 2 ** E.N;
+  s = E.P ** 2;
+  x2 = - -E.N;
+  y = E.N?.[0];
+}";
+
+/// A negative member's inlined value is wrapped where a unary `-` would not
+/// parse or would bind differently. ngtsc 22.3.0 (full and partial) writes
+/// `a = -2 /* E.N */ ** 2` (a SyntaxError), `c = --2 /* E.N */` (also), and
+/// `j = -2 /* E.N */.toFixed()` (which reads `-(2).toFixed()`); oxc writes
+/// `(-2 /* E.N */) ** 2`, `- -2 /* E.N */` and `(-2 /* E.N */)!.toFixed()`.
+/// The other reads are as ngtsc writes them: `b = 1 - -2 /* E.N */`,
+/// `d = typeof -2 /* E.N */`, `e = (-2 /* E.N */).toFixed()`,
+/// `f = 3 /* E.P */.toFixed()`, `g = (-2 /* E.N */)?.toFixed()`,
+/// `h = (-2 /* E.N */) `x``, `i = new (-2 /* E.N */)()`,
+/// `l = (-2 /* E.N */)[0]`, `m = (-2 /* E.N */)()`, `q = 2 ** -2 /* E.N */`,
+/// `s = 3 /* E.P */ ** 2`, `y = (-2 /* E.N */)?.[0]`. The decorator
+/// arguments printed from the AST (`ɵcmp`, the class metadata) take the
+/// same parentheses, without the comments.
+#[test]
+fn negative_members_are_inlined_where_they_parse() {
+    for mode in [CompilationMode::Full, CompilationMode::Partial] {
+        let options = TransformOptions { compilation_mode: mode, ..Default::default() };
+        let code = compile_parsed(OPERANDS, &options);
+        for expected in [
+            "a = (-2 /* E.N */) ** 2;",
+            "b = 1 - -2 /* E.N */;",
+            "c = - -2 /* E.N */;",
+            "d = typeof -2 /* E.N */;",
+            "e = (-2 /* E.N */).toFixed();",
+            "f = 3 /* E.P */.toFixed();",
+            "g = (-2 /* E.N */)?.toFixed();",
+            "h = (-2 /* E.N */)`x`;",
+            "i = new (-2 /* E.N */)();",
+            "j = (-2 /* E.N */)!.toFixed();",
+            "l = (-2 /* E.N */)[0];",
+            "m = (-2 /* E.N */)();",
+            "n = (-2 /* E.N */)?.();",
+            "q = 2 ** -2 /* E.N */;",
+            "s = 3 /* E.P */ ** 2;",
+            "x2 = - - -2 /* E.N */;",
+            "y = (-2 /* E.N */)?.[0];",
+        ] {
+            assert_contains(&code, expected);
+        }
+        let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+        for expected in [
+            "{provide:\"a\",useValue:((-2)**2)}",
+            "{provide:\"b\",useValue:--2}",
+            "{provide:\"c\",useValue:(-2).toFixed()}",
+            "{provide:\"d\",useValue:(-2)?.toFixed()}",
+            "{provide:\"e\",useValue:(3).toFixed()}",
+            "{provide:\"f\",useFactory:()=>((-2)**2)}",
+            "(v)=>((v**-2)+((-2)**2))",
+        ] {
+            assert_contains(&compact, expected);
+        }
+        assert!(!without_comments(&compact).contains("E.N"), "{code}");
+    }
+    let code = compile_parsed(OPERANDS, &TransformOptions { jit: true, ..Default::default() });
+    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    for expected in [
+        "a=(-2)**2;",
+        "b=1--2;",
+        "c=--2;",
+        "e=(-2).toFixed();",
+        "h=(-2)`x`;",
+        "i=new(-2)();",
+        "j=(-2).toFixed();",
+        "m=(-2)();",
+        "useValue:(-2)**2",
+        "(v)=>v**-2+(-2)**2",
+    ] {
+        assert_contains(&compact, expected);
+    }
+    assert!(!compact.contains("E.N"), "{code}");
+}
+
+/// A numeric `@Inject` token read from the file's own `declare const enum`
+/// is the number. ngtsc 22.3.0: full `ɵɵdirectiveInject(3 /* T.N */, 8)`,
+/// `ɵɵdirectiveInject((-1 /* T.M */))`, partial `deps: [{ token: "tok" /* T.A */ },
+/// { token: 3 /* T.N */, optional: true }, { token: (-1 /* T.M */) }]`. oxc
+/// leaves out the comments and parentheses, as for the string token.
+#[test]
+fn numeric_inject_token_of_a_declare_const_enum_is_inlined() {
+    let source = "import { Component, Inject, Optional } from '@angular/core';
+declare const enum T { A = 'tok', N = 3, M = -1 }
+@Component({ selector: 'c', template: '' })
+export class C {
+  constructor(@Inject(T.A) e: string, @Optional() @Inject(T.N) g: any, @Inject((T.M)) h: any) {}
+}";
+    let code = compile_source(
+        source,
+        &TransformOptions { compilation_mode: CompilationMode::Full, ..Default::default() },
+    );
+    assert_contains(
+        &code,
+        "i0.ɵɵdirectiveInject(\"tok\"),i0.ɵɵdirectiveInject(3,8),i0.ɵɵdirectiveInject(-1)",
+    );
+    assert!(!code.contains("Inject(T."), "{code}");
+    let code = compile_source(
+        source,
+        &TransformOptions { compilation_mode: CompilationMode::Partial, ..Default::default() },
+    );
+    assert_contains(&code, "deps:[{token:\"tok\"},{token:3,optional:true},{token:-1}]");
+}
+
+/// Merged `declare const enum` blocks: the members of each are inlined.
+/// ngtsc 22.3.0 (full and partial): `a = 1 /* E.A */; b = 2 /* E.B */;`.
+#[test]
+fn merged_declare_const_enum_members_are_all_inlined() {
+    let source = "import { Component } from '@angular/core';
+declare const enum E { A = 1 }
+declare const enum E { B = A + 1 }
+@Component({ selector: 'c', template: '' })
+export class C { a = E.A; b = E.B; }";
+    for mode in [CompilationMode::Full, CompilationMode::Partial] {
+        let options = TransformOptions { compilation_mode: mode, ..Default::default() };
+        assert_contains(&compile_source(source, &options), "a=1/*E.A*/;b=2/*E.B*/;");
+    }
+}
+
+/// A string member is written as TypeScript's printer writes the string it
+/// creates. ngtsc 22.3.0 (full and partial):
+/// `a = "a\tb\0c\u0001d<DEL>e f\u0085g\x001" /* E.A */`,
+/// `b = "q\"'`\\\v\f\b\r\n" /* E.B */`, `c = "é😀" /* E.C */`.
+#[test]
+fn string_members_are_escaped_like_typescript() {
+    let source = "import { Component } from '@angular/core';
+declare const enum E { A = 'a\\tb\\0c\\x01d\\x7fe\\u2028f\\u0085g\\0' + '1', B = 'q\"\\'`\\\\\\v\\f\\b\\r\\n', C = 'é😀' }
+@Component({ selector: 'c', template: '' })
+export class C { a = E.A; b = E.B; c = E.C; }";
+    for mode in [CompilationMode::Full, CompilationMode::Partial] {
+        let options = TransformOptions { compilation_mode: mode, ..Default::default() };
+        let code = compile_parsed(source, &options);
+        assert_contains(&code, "a = \"a\\tb\\0c\\u0001d\x7fe\\u2028f\\u0085g\\x001\" /* E.A */;");
+        assert_contains(&code, "b = \"q\\\"'`\\\\\\v\\f\\b\\r\\n\" /* E.B */;");
+        assert_contains(&code, "c = \"\\u00E9\\uD83D\\uDE00\" /* E.C */;");
+    }
+}
