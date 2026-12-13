@@ -566,6 +566,64 @@ fn selectorless_components_and_directives() {
     }
 }
 
+/// A selectorless directive's attribute with an interpolation is a bound property
+/// (`parsePropertyInterpolation`), so its name is checked (22.2.7, 21.2.13 and
+/// 20.3.20 with `enableSelectorless`; 20.3.19 has no check). Only the event attribute
+/// errors are compared here: Angular also reports "Binding is not supported in a
+/// directive context" for an interpolation, which oxc does not.
+#[test]
+fn selectorless_directive_interpolations() {
+    let event_errors = |html: &str, v: &str| -> Vec<(String, String)> {
+        selectorless_errors(html, version(v))
+            .into_iter()
+            .filter(|(msg, _)| msg.starts_with("Binding to event attribute"))
+            .collect()
+    };
+    let ev = |name: &str, event: &str, text: &str| {
+        let (msg, text, _) = ev(name, event, text, 0);
+        (msg, text)
+    };
+    let cases: Vec<(&str, Vec<(String, String)>)> = vec![
+        (
+            r#"<div @Dir(attr.onclick="{{x}}")></div>"#,
+            vec![ev("onclick", "click", r#"attr.onclick="{{x}}""#)],
+        ),
+        (
+            r#"<div @Dir(attr.onclick="a{{x}}")></div>"#,
+            vec![ev("onclick", "click", r#"attr.onclick="a{{x}}""#)],
+        ),
+        (
+            r#"<MyComp @Dir(attr.onclick="{{x}}")/>"#,
+            vec![ev("onclick", "click", r#"attr.onclick="{{x}}""#)],
+        ),
+        (r#"<div @Dir(attr.onclick="x")></div>"#, vec![]),
+        (r#"<div @Dir(attr.onclick="{{x")></div>"#, vec![]),
+        (r#"<div @Dir(onclick="{{x}}")></div>"#, vec![]),
+        (r#"<div @Dir(attr.title="{{x}}")></div>"#, vec![]),
+        (
+            r#"<div @Dir(attr.onclick="{{x}}")><b [attr.onbar]="z"></b></div>"#,
+            vec![
+                ev("onclick", "click", r#"attr.onclick="{{x}}""#),
+                ev("onbar", "bar", r#"[attr.onbar]="z""#),
+            ],
+        ),
+        (
+            r#"<div [attr.onfoo]="y" @Dir(attr.onclick="{{x}}" [attr.onq]="q")></div>"#,
+            vec![
+                ev("onclick", "click", r#"attr.onclick="{{x}}""#),
+                ev("onq", "q", r#"[attr.onq]="q""#),
+                ev("onfoo", "foo", r#"[attr.onfoo]="y""#),
+            ],
+        ),
+    ];
+    for (html, expected) in cases {
+        for v in ["22.2.7", "21.2.13", "20.3.20"] {
+            assert_eq!(event_errors(html, v), expected, "{html} at {v}");
+        }
+        assert_eq!(event_errors(html, "20.3.19"), vec![], "{html} at 20.3.19");
+    }
+}
+
 /// A template binding is reported at Angular's `binding.sourceSpan`: up to the next
 /// token after the value and its `;` / `,`, or to the end of the last token
 /// (22.3.0, 22.2.7 and 20.3.20).
@@ -619,6 +677,42 @@ fn template_binding_spans() {
         (
             r#"<div *attr.onclick="'&lt;' ; foo: y"></div>"#,
             vec![onclick(r#"attr.onclick="'&lt;'"#, 6), foo(" ; foo", 26)],
+        ),
+        // The index counts UTF-16 units, as Angular's does; the start offsets here are
+        // in bytes (Angular's count UTF-16 units: 28 and 26 for the last two).
+        (
+            r#"<div *attr.onclick="'&nbsp;' ; foo: y"></div>"#,
+            vec![onclick(r#"attr.onclick="'&nbsp"#, 6), foo(";' ; f", 26)],
+        ),
+        (
+            r#"<div *attr.onclick="x &nbsp; ; foo: y"></div>"#,
+            vec![onclick(r#"attr.onclick="x &nbs"#, 6), foo("p; ; f", 26)],
+        ),
+        (
+            r#"<div *attr.onclick="x; foo: '&lt;€'"></div>"#,
+            vec![onclick(r#"attr.onclick="x; "#, 6), foo("foo: '&lt", 23)],
+        ),
+        (
+            r#"<div *attr.onclick="x; foo: '€&lt;'"></div>"#,
+            vec![onclick(r#"attr.onclick="x; "#, 6), foo("foo: '€&l", 23)],
+        ),
+        (
+            r#"<div *attr.onclick="a &lt; b; foo: '😀😀'"></div>"#,
+            vec![onclick(r#"attr.onclick="a &lt; "#, 6), foo("b; foo: '😀", 27)],
+        ),
+        (
+            r#"<div *attr.onclick="'😀&lt;' ; foo: y"></div>"#,
+            vec![onclick(r#"attr.onclick="'😀&lt;'"#, 6), foo(" ; foo", 30)],
+        ),
+        (
+            r#"<div *attr.onclick="'é' ; foo: y"></div>"#,
+            vec![onclick(r#"attr.onclick="'é' ; "#, 6), foo("foo: y", 27)],
+        ),
+        // Angular's offset falls between the two UTF-16 units of 😀 (the labels are
+        // "attr.onclick=\"'&lt;\u{d83d}" and "\u{de00}';fo"); here it stops before 😀.
+        (
+            r#"<div *attr.onclick="'&lt;😀';foo:y"></div>"#,
+            vec![onclick(r#"attr.onclick="'&lt;"#, 6), foo("😀';fo", 25)],
         ),
     ];
     for v in [None, version("22.2.7"), version("20.3.20")] {

@@ -183,6 +183,15 @@ fn validate_attribute_name(name: &str) -> Option<String> {
     starts_with_on(local_name).then(|| event_attribute_binding_message(name, &local_name[2..]))
 }
 
+/// Whether `value` has an interpolation, as Angular's `splitInterpolation` finds
+/// them: a `{{` with a `}}` after it.
+fn has_interpolation(value: &str) -> bool {
+    value.find("{{").is_some_and(|start| {
+        crate::parser::expression::Parser::find_interpolation_end(&value[start + 2..], "}}")
+            .is_some()
+    })
+}
+
 /// Whether `name` starts with `on`, ignoring case (`name.toLowerCase().startsWith('on')`).
 fn starts_with_on(name: &str) -> bool {
     name.as_bytes().get(..2).is_some_and(|start| start.eq_ignore_ascii_case(b"on"))
@@ -206,7 +215,9 @@ fn event_attribute_binding_message(name: &str, event: &str) -> String {
 /// and an offset is `value_start` (in the source) plus an index in `value`, as in
 /// Angular: with an entity in the value, the end is not where the token is in the
 /// source (`*attr.onclick="x&#59; foo: y"` ends the first binding at `&#`).
-fn template_binding_span(value: &str, value_start: u32, binding: Span) -> Span {
+/// Angular's index counts UTF-16 units, so it is moved that many UTF-16 units on
+/// from `value_start` in `source` (see [`source_offset_after`]).
+fn template_binding_span(source: &str, value: &str, value_start: u32, binding: Span) -> Span {
     let bytes = value.as_bytes();
     let limit = bytes.len();
     let index = |offset: u32| (offset.saturating_sub(value_start) as usize).min(limit);
@@ -234,7 +245,34 @@ fn template_binding_span(value: &str, value_start: u32, binding: Span) -> Span {
             end = next;
         }
     }
-    Span::new(binding.start, value_start + end as u32)
+    // The first binding starts at the key, before the value.
+    let span_start = if binding.start < value_start {
+        binding.start
+    } else {
+        source_offset_after(source, value, value_start, start)
+    };
+    Span::new(span_start, source_offset_after(source, value, value_start, end))
+}
+
+/// The source offset of Angular's `value_start + index`, where `index` is the
+/// UTF-16 index of the byte `index` of `value`: the offset that many UTF-16 units
+/// after `value_start` in `source`. It stops before a character it would split,
+/// and at the end of `source`.
+fn source_offset_after(source: &str, value: &str, value_start: u32, index: usize) -> u32 {
+    let mut index = index.min(value.len());
+    while !value.is_char_boundary(index) {
+        index -= 1;
+    }
+    let mut units = value[..index].encode_utf16().count();
+    let mut offset = value_start as usize;
+    for ch in source.get(offset..).unwrap_or_default().chars() {
+        if ch.len_utf16() > units {
+            break;
+        }
+        units -= ch.len_utf16();
+        offset += ch.len_utf8();
+    }
+    offset as u32
 }
 
 /// The errors of an element's bound property names, with the span of each
@@ -753,7 +791,8 @@ impl<'a> HtmlToR3Transform<'a> {
                     bound_property_name_error(expr.key.source.as_str(), self.angular_version)
             {
                 let span = Span::new(expr.source_span.start, expr.source_span.end);
-                self.report_error(&msg, template_binding_span(value, value_start, span));
+                let span = template_binding_span(self.source_text, value, value_start, span);
+                self.report_error(&msg, span);
             }
         }
     }
@@ -1686,7 +1725,8 @@ impl<'a> HtmlToR3Transform<'a> {
             }
 
             // `extractDirectives` categorizes the directive's bound properties before it
-            // rejects the ones that are not property or two-way bindings.
+            // rejects the ones that are not property or two-way bindings. An attribute
+            // with an interpolation is one of them (`parsePropertyInterpolation`).
             for attr in &html_dir.attrs {
                 let attr_name = attr.name.as_str();
                 let prop_name = match self.parse_binding_prefix(attr_name) {
@@ -1694,7 +1734,10 @@ impl<'a> HtmlToR3Transform<'a> {
                     Some(_) => None,
                     None => match binding_delims(attr_name) {
                         Some((BANANA_BOX_START | "[", name)) => Some(name),
-                        _ => None,
+                        Some(_) => None,
+                        None => (!attr_name.starts_with('#')
+                            && has_interpolation(attr.value.as_str()))
+                        .then_some(attr_name),
                     },
                 };
                 if let Some(name) = prop_name {
