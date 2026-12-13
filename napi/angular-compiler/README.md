@@ -186,7 +186,8 @@ interface TransformOptions {
   // Angular compiler options of the same name (default: false / unset)
   forbidOrphanComponents?: boolean
   enableTemplateSourceLocations?: boolean // needs rootDirs; full mode only
-  // NG2003 for an @Injectable whose constructor has a parameter with no DI token
+  // NG2003 for an @Injectable whose constructor has a parameter with no DI token,
+  // NG2016 for an @Injectable/@Component/@Directive inheriting such a constructor
   strictInjectionParameters?: boolean
   // Roots that ɵsetClassDebugInfo's filePath and source locations are relative to
   rootDirs?: string[]
@@ -253,7 +254,8 @@ interface PluginOptions {
   forbidOrphanComponents?: boolean
   enableTemplateSourceLocations?: boolean
   // NG2003 for an @Injectable whose constructor has a parameter with no DI
-  // token; the plugin does not read angularCompilerOptions, so set it to match
+  // token, NG2016 for an @Injectable/@Component/@Directive inheriting one;
+  // the plugin does not read angularCompilerOptions, so set it to match
   strictInjectionParameters?: boolean
   // Roots for ɵsetClassDebugInfo's filePath and source locations,
   // resolved against workspaceRoot (default: [workspaceRoot], like ngtsc)

@@ -239,7 +239,9 @@ export interface PluginOptions {
    * the plugin does not read): a concrete `@Injectable` whose constructor has a
    * parameter with no DI token fails the build (NG2003), unless its metadata
    * sets `useValue`, `useExisting`, `useClass` or `useFactory`. Without it, the
-   * class's factory throws at run time instead. Not used with `jit`.
+   * class's factory throws at run time instead. A concrete `@Injectable`,
+   * `@Component` or `@Directive` that inherits such a constructor from a
+   * decorated base also fails (NG2016). Not used with `jit`.
    *
    * Default: `false`, as in ngtsc (`ng new` turns it on in `tsconfig.json`).
    */

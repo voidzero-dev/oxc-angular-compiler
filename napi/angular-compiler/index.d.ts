@@ -1202,8 +1202,11 @@ export interface TransformOptions {
    * When `true`, a concrete `@Injectable` whose constructor has a parameter
    * with no DI token is an error (NG2003), unless its metadata sets
    * `useValue`, `useExisting`, `useClass` or `useFactory`. When `false`, its
-   * factory throws at run time instead. Not used in JIT mode. Defaults to
-   * `false`, as in ngtsc (`ng new` turns it on in `tsconfig.json`).
+   * factory throws at run time instead. It also makes a concrete
+   * `@Injectable`, `@Component` or `@Directive` that inherits such a
+   * constructor from a decorated base an error (NG2016). Not used in JIT
+   * mode. Defaults to `false`, as in ngtsc (`ng new` turns it on in
+   * `tsconfig.json`).
    */
   strictInjectionParameters?: boolean
   /** The CSS selector that identifies this component in a template. */

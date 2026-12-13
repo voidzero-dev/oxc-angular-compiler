@@ -5,8 +5,10 @@
 //! constructor: always for `@Injectable()`, and for `@Injectable({...})`
 //! unless the object has a `useValue`, `useExisting`, `useClass` or
 //! `useFactory` key. Off (ngtsc's default), the factory stays
-//! `ɵɵinvalidFactory()`. Components, directives, pipes and NgModules are
-//! checked the same either way. JIT never checks.
+//! `ɵɵinvalidFactory()`. A class's own constructor in a component,
+//! directive, pipe or NgModule is checked the same either way (the option's
+//! NG2016 for an inherited constructor is in `ng2016_inherited_ctor_test.rs`).
+//! JIT never checks.
 //!
 //! Every expectation was checked against @angular/compiler-cli 22.3.0
 //! (`NgtscProgram` with `strictInjectionParameters: true`, semantic
@@ -312,10 +314,11 @@ fn with_other_decorators() {
     );
 }
 
-/// The option does not change what is checked for the other decorators:
-/// still no NG2003 for a directive without a selector.
+/// The option leaves NG2003 for a component's, directive's, pipe's or
+/// NgModule's own constructor as it is: still none for a directive without
+/// a selector (22.3.0).
 #[test]
-fn other_decorators_unchanged() {
+fn own_ctor_of_other_decorators_unchanged() {
     let body = "@Component({template: ''}) export class C1 { constructor(x: string) {} }
 @Directive({selector: '[d]'}) export class D1 { constructor(x: string) {} }
 @Directive() export class D2 { constructor(x: string) {} }
