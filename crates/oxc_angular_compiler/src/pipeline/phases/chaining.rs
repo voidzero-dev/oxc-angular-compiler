@@ -44,69 +44,9 @@ const fn chain_compatible_instruction(instruction: &str) -> Option<&'static str>
         }
         b if const_eq(b, Identifiers::ARIA_PROPERTY.as_bytes()) => Some(Identifiers::ARIA_PROPERTY),
 
-        // Angular 19 combined interpolation instructions – chain with themselves
-        b if const_eq(b, Identifiers::PROPERTY_INTERPOLATE.as_bytes()) => {
-            Some(Identifiers::PROPERTY_INTERPOLATE)
-        }
-        b if const_eq(b, Identifiers::PROPERTY_INTERPOLATE_1.as_bytes()) => {
-            Some(Identifiers::PROPERTY_INTERPOLATE_1)
-        }
-        b if const_eq(b, Identifiers::PROPERTY_INTERPOLATE_2.as_bytes()) => {
-            Some(Identifiers::PROPERTY_INTERPOLATE_2)
-        }
-        b if const_eq(b, Identifiers::PROPERTY_INTERPOLATE_3.as_bytes()) => {
-            Some(Identifiers::PROPERTY_INTERPOLATE_3)
-        }
-        b if const_eq(b, Identifiers::PROPERTY_INTERPOLATE_4.as_bytes()) => {
-            Some(Identifiers::PROPERTY_INTERPOLATE_4)
-        }
-        b if const_eq(b, Identifiers::PROPERTY_INTERPOLATE_5.as_bytes()) => {
-            Some(Identifiers::PROPERTY_INTERPOLATE_5)
-        }
-        b if const_eq(b, Identifiers::PROPERTY_INTERPOLATE_6.as_bytes()) => {
-            Some(Identifiers::PROPERTY_INTERPOLATE_6)
-        }
-        b if const_eq(b, Identifiers::PROPERTY_INTERPOLATE_7.as_bytes()) => {
-            Some(Identifiers::PROPERTY_INTERPOLATE_7)
-        }
-        b if const_eq(b, Identifiers::PROPERTY_INTERPOLATE_8.as_bytes()) => {
-            Some(Identifiers::PROPERTY_INTERPOLATE_8)
-        }
-        b if const_eq(b, Identifiers::PROPERTY_INTERPOLATE_V.as_bytes()) => {
-            Some(Identifiers::PROPERTY_INTERPOLATE_V)
-        }
-        b if const_eq(b, Identifiers::ATTRIBUTE_INTERPOLATE.as_bytes()) => {
-            Some(Identifiers::ATTRIBUTE_INTERPOLATE)
-        }
-        b if const_eq(b, Identifiers::ATTRIBUTE_INTERPOLATE_1.as_bytes()) => {
-            Some(Identifiers::ATTRIBUTE_INTERPOLATE_1)
-        }
-        b if const_eq(b, Identifiers::ATTRIBUTE_INTERPOLATE_2.as_bytes()) => {
-            Some(Identifiers::ATTRIBUTE_INTERPOLATE_2)
-        }
-        b if const_eq(b, Identifiers::ATTRIBUTE_INTERPOLATE_3.as_bytes()) => {
-            Some(Identifiers::ATTRIBUTE_INTERPOLATE_3)
-        }
-        b if const_eq(b, Identifiers::ATTRIBUTE_INTERPOLATE_4.as_bytes()) => {
-            Some(Identifiers::ATTRIBUTE_INTERPOLATE_4)
-        }
-        b if const_eq(b, Identifiers::ATTRIBUTE_INTERPOLATE_5.as_bytes()) => {
-            Some(Identifiers::ATTRIBUTE_INTERPOLATE_5)
-        }
-        b if const_eq(b, Identifiers::ATTRIBUTE_INTERPOLATE_6.as_bytes()) => {
-            Some(Identifiers::ATTRIBUTE_INTERPOLATE_6)
-        }
-        b if const_eq(b, Identifiers::ATTRIBUTE_INTERPOLATE_7.as_bytes()) => {
-            Some(Identifiers::ATTRIBUTE_INTERPOLATE_7)
-        }
-        b if const_eq(b, Identifiers::ATTRIBUTE_INTERPOLATE_8.as_bytes()) => {
-            Some(Identifiers::ATTRIBUTE_INTERPOLATE_8)
-        }
-        b if const_eq(b, Identifiers::ATTRIBUTE_INTERPOLATE_V.as_bytes()) => {
-            Some(Identifiers::ATTRIBUTE_INTERPOLATE_V)
-        }
-
-        // Angular 19 combined style prop interpolation instructions – chain with themselves
+        // Angular 19 combined style prop interpolation instructions – chain with themselves.
+        // The other v19 `*Interpolate*` instructions do not chain (`CHAINABLE` in
+        // @angular/compiler@19.2).
         b if const_eq(b, Identifiers::STYLE_PROP_INTERPOLATE_1.as_bytes()) => {
             Some(Identifiers::STYLE_PROP_INTERPOLATE_1)
         }
@@ -133,64 +73,6 @@ const fn chain_compatible_instruction(instruction: &str) -> Option<&'static str>
         }
         b if const_eq(b, Identifiers::STYLE_PROP_INTERPOLATE_V.as_bytes()) => {
             Some(Identifiers::STYLE_PROP_INTERPOLATE_V)
-        }
-
-        // Angular 19 combined style map interpolation instructions – chain with themselves
-        b if const_eq(b, Identifiers::STYLE_MAP_INTERPOLATE_1.as_bytes()) => {
-            Some(Identifiers::STYLE_MAP_INTERPOLATE_1)
-        }
-        b if const_eq(b, Identifiers::STYLE_MAP_INTERPOLATE_2.as_bytes()) => {
-            Some(Identifiers::STYLE_MAP_INTERPOLATE_2)
-        }
-        b if const_eq(b, Identifiers::STYLE_MAP_INTERPOLATE_3.as_bytes()) => {
-            Some(Identifiers::STYLE_MAP_INTERPOLATE_3)
-        }
-        b if const_eq(b, Identifiers::STYLE_MAP_INTERPOLATE_4.as_bytes()) => {
-            Some(Identifiers::STYLE_MAP_INTERPOLATE_4)
-        }
-        b if const_eq(b, Identifiers::STYLE_MAP_INTERPOLATE_5.as_bytes()) => {
-            Some(Identifiers::STYLE_MAP_INTERPOLATE_5)
-        }
-        b if const_eq(b, Identifiers::STYLE_MAP_INTERPOLATE_6.as_bytes()) => {
-            Some(Identifiers::STYLE_MAP_INTERPOLATE_6)
-        }
-        b if const_eq(b, Identifiers::STYLE_MAP_INTERPOLATE_7.as_bytes()) => {
-            Some(Identifiers::STYLE_MAP_INTERPOLATE_7)
-        }
-        b if const_eq(b, Identifiers::STYLE_MAP_INTERPOLATE_8.as_bytes()) => {
-            Some(Identifiers::STYLE_MAP_INTERPOLATE_8)
-        }
-        b if const_eq(b, Identifiers::STYLE_MAP_INTERPOLATE_V.as_bytes()) => {
-            Some(Identifiers::STYLE_MAP_INTERPOLATE_V)
-        }
-
-        // Angular 19 combined class map interpolation instructions – chain with themselves
-        b if const_eq(b, Identifiers::CLASS_MAP_INTERPOLATE_1.as_bytes()) => {
-            Some(Identifiers::CLASS_MAP_INTERPOLATE_1)
-        }
-        b if const_eq(b, Identifiers::CLASS_MAP_INTERPOLATE_2.as_bytes()) => {
-            Some(Identifiers::CLASS_MAP_INTERPOLATE_2)
-        }
-        b if const_eq(b, Identifiers::CLASS_MAP_INTERPOLATE_3.as_bytes()) => {
-            Some(Identifiers::CLASS_MAP_INTERPOLATE_3)
-        }
-        b if const_eq(b, Identifiers::CLASS_MAP_INTERPOLATE_4.as_bytes()) => {
-            Some(Identifiers::CLASS_MAP_INTERPOLATE_4)
-        }
-        b if const_eq(b, Identifiers::CLASS_MAP_INTERPOLATE_5.as_bytes()) => {
-            Some(Identifiers::CLASS_MAP_INTERPOLATE_5)
-        }
-        b if const_eq(b, Identifiers::CLASS_MAP_INTERPOLATE_6.as_bytes()) => {
-            Some(Identifiers::CLASS_MAP_INTERPOLATE_6)
-        }
-        b if const_eq(b, Identifiers::CLASS_MAP_INTERPOLATE_7.as_bytes()) => {
-            Some(Identifiers::CLASS_MAP_INTERPOLATE_7)
-        }
-        b if const_eq(b, Identifiers::CLASS_MAP_INTERPOLATE_8.as_bytes()) => {
-            Some(Identifiers::CLASS_MAP_INTERPOLATE_8)
-        }
-        b if const_eq(b, Identifiers::CLASS_MAP_INTERPOLATE_V.as_bytes()) => {
-            Some(Identifiers::CLASS_MAP_INTERPOLATE_V)
         }
 
         // Element instructions

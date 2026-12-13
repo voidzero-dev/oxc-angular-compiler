@@ -42,7 +42,7 @@ pub(crate) use decorator::{
 };
 pub use decorator::{
     StringConsts, collect_string_consts, decorator_io_errors, extract_directive_metadata,
-    find_directive_decorator_span, param_decorator_errors,
+    find_directive_decorator_span, param_decorator_errors, param_token_error,
 };
 pub(crate) use decorator::{merge_by_class_property, parse_decorator_io};
 pub use definition::{DirectiveDefinitions, generate_directive_definitions};

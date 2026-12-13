@@ -30,6 +30,21 @@ fn compile(source: &str) -> String {
     compile_with(source, &TransformOptions::default())
 }
 
+/// Like [`compile_with`], but allows NG2003 ("No suitable injection token"),
+/// which ngtsc reports for a component, a directive with a selector, a pipe
+/// or an NgModule here (see ng2003_missing_token_test.rs).
+fn compile_invalid_deps(source: &str, mode: CompilationMode) -> String {
+    let allocator = Allocator::default();
+    let options = TransformOptions { compilation_mode: mode, ..Default::default() };
+    let result = transform_angular_file(&allocator, "test.ts", source, Some(&options), None);
+    assert!(
+        result.diagnostics.iter().all(|d| d.message.starts_with("No suitable injection token")),
+        "Should not have other errors: {:?}",
+        result.diagnostics
+    );
+    result.code.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
 fn compile_partial(source: &str) -> String {
     compile_with(
         source,
@@ -276,7 +291,7 @@ export class S {{ constructor(@Inject(FOO) f: Foo) {{}} }}"
 #[test]
 fn invalid_ctor_dep_makes_the_full_factory_invalid() {
     for (name, source) in INVALID_DEP_CASES {
-        let code = compile(source);
+        let code = compile_invalid_deps(source, CompilationMode::Full);
         assert!(
             code.contains("_Factory(__ngFactoryType__){i0.ɵɵinvalidFactory();}"),
             "{name}:\n{code}"
@@ -288,7 +303,7 @@ fn invalid_ctor_dep_makes_the_full_factory_invalid() {
 #[test]
 fn invalid_ctor_dep_makes_the_partial_deps_invalid() {
     for (name, source) in INVALID_DEP_CASES {
-        let code = compile_partial(source);
+        let code = compile_invalid_deps(source, CompilationMode::Partial);
         assert!(code.contains("deps:\"invalid\""), "{name}:\n{code}");
         assert!(!code.contains("token:null"), "{name}:\n{code}");
     }

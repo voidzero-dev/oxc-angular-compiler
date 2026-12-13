@@ -2080,9 +2080,10 @@ fn create_animation_listener_op<'a>(
 }
 
 /// Checks if a template is an explicit `<ng-template>` (as opposed to a structural directive).
-/// Ported from Angular's `isPlainTemplate` in `ingest.ts`.
+/// Ported from Angular's `isPlainTemplate` in `ingest.ts`. The namespace is
+/// stripped, so `<svg><ng-template>` (`:svg:ng-template`) is plain too.
 fn is_plain_template(tag_name: &Option<Ident>) -> bool {
-    tag_name.as_ref().map_or(false, |tag| tag.as_str() == NG_TEMPLATE_TAG_NAME)
+    tag_name.as_ref().is_some_and(|tag| split_ns_name(tag.as_str()).1 == NG_TEMPLATE_TAG_NAME)
 }
 
 /// Ingests a template (ng-template or structural directive).
@@ -2201,6 +2202,7 @@ fn ingest_template<'a>(
     // Build the tag atom from the stripped tag name (without namespace prefix).
     // TypeScript passes `tagNameWithoutNamespace` to createTemplateOp (line 367).
     let tag = tag_name_without_namespace.map(|s| Ident::from(allocator.alloc_str(s)));
+    let listener_tag = tag.clone();
 
     // Convert references to local refs - needed for template op creation
     let local_refs = ingest_references_owned(allocator, references);
@@ -2365,7 +2367,8 @@ fn ingest_template<'a>(
             if output.event_type == ParsedEventType::Animation {
                 output.event_type = ParsedEventType::Regular;
             }
-            ingest_listener_owned(job, view_xref, xref, tag_name.clone(), output);
+            // Angular passes `templateOp.tag`, the name without its namespace.
+            ingest_listener_owned(job, view_xref, xref, listener_tag.clone(), output);
         } else {
             // For structural directives, create ExtractedAttributeOp for directive matching.
             // The actual listener will be created when the child element is ingested.

@@ -17,7 +17,7 @@ let MyService = class MyService {
 	}
 	normalMethod() {}
 	static ctorParameters = () => [{
-		type: undefined,
+		type: String,
 		decorators: [{
 			type: Inject,
 			args: ["TOKEN"]

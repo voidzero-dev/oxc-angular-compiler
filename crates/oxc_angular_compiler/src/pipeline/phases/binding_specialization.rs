@@ -90,6 +90,9 @@ pub fn specialize_bindings(job: &mut ComponentCompilationJob<'_>) {
     let mode = job.mode;
     // Before v20.2 an `animate.*` attribute is a plain attribute.
     let animate = job.angular_version.is_none_or(|v| v.supports_animate_instructions());
+    // DomOnly `[aria-*]` bindings become attribute bindings from v20.3.3 /
+    // v21.0.0-next.5. Before, they stay properties (reify decides).
+    let aria_attributes = job.angular_version.is_none_or(|v| v.specializes_host_aria_attributes());
 
     // First pass: Build element map from create operations
     let mut elements: FxHashMap<XrefId, ElementInfo> = FxHashMap::default();
@@ -114,14 +117,26 @@ pub fn specialize_bindings(job: &mut ComponentCompilationJob<'_>) {
     let mut all_non_bindable: Vec<XrefId> = Vec::new();
 
     // Process root view
-    let root_non_bindable =
-        specialize_in_view(&mut job.root.update, &allocator, &elements, mode, animate);
+    let root_non_bindable = specialize_in_view(
+        &mut job.root.update,
+        &allocator,
+        &elements,
+        mode,
+        animate,
+        aria_attributes,
+    );
     all_non_bindable.extend(root_non_bindable);
 
     // Process embedded views
     for view in job.views.values_mut() {
-        let view_non_bindable =
-            specialize_in_view(&mut view.update, &allocator, &elements, mode, animate);
+        let view_non_bindable = specialize_in_view(
+            &mut view.update,
+            &allocator,
+            &elements,
+            mode,
+            animate,
+            aria_attributes,
+        );
         all_non_bindable.extend(view_non_bindable);
     }
 
@@ -190,6 +205,7 @@ fn specialize_in_view<'a>(
     _elements: &FxHashMap<XrefId, ElementInfo>,
     mode: TemplateCompilationMode,
     animate: bool,
+    aria_attributes: bool,
 ) -> Vec<XrefId> {
     // Track ops to remove (ngNonBindable)
     let mut to_remove: Vec<std::ptr::NonNull<UpdateOp<'a>>> = Vec::new();
@@ -282,7 +298,9 @@ fn specialize_in_view<'a>(
                     // In DomOnly mode, ARIA attributes should become attribute bindings
                     // since they are HTML attributes, not DOM properties.
                     // Per TypeScript's binding_specialization.ts lines 97-117.
-                    if mode == TemplateCompilationMode::DomOnly && is_aria_attribute(name.as_str())
+                    if mode == TemplateCompilationMode::DomOnly
+                        && aria_attributes
+                        && is_aria_attribute(name.as_str())
                     {
                         if let Some(UpdateOp::Binding(binding)) = cursor.current_mut() {
                             let is_text_attribute = binding.is_text_attribute;

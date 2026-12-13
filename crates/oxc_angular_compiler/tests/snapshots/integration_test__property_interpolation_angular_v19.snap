@@ -8,5 +8,5 @@ function TestComponent_Template(rf,ctx) {
     i0.ɵɵtext(1,"static");
     i0.ɵɵelementEnd();
   }
-  if ((rf & 2)) { i0.ɵɵpropertyInterpolate1("title","Hello ",ctx.name); }
+  if ((rf & 2)) { i0.ɵɵpropertyInterpolate1("title","Hello ",ctx.name,""); }
 }

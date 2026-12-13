@@ -10,8 +10,8 @@ import { __decorate } from "tslib";
 let TestComponent = class TestComponent {
 	constructor(svcA, svcB, svcC) {}
 	static ctorParameters = () => [
-		null,
-		null,
+		{ type: undefined },
+		{ type: undefined },
 		{ type: ServiceC }
 	];
 };

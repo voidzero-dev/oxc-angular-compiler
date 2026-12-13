@@ -7,5 +7,6 @@ function TestComponent_Template(rf,ctx) {
     i0.ɵɵnamespaceSVG();
     i0.ɵɵelement(0,"svg");
   }
-  if ((rf & 2)) { i0.ɵɵattributeInterpolate2("viewBox","0 0 ",ctx.svgSize," ",ctx.svgSize); }
+  if ((rf & 2)) { i0.ɵɵattributeInterpolate2("viewBox","0 0 ",ctx.svgSize," ",ctx.svgSize,
+      ""); }
 }

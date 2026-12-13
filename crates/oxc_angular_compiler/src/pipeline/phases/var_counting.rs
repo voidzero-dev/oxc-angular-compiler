@@ -29,8 +29,17 @@ pub fn count_variables(job: &mut ComponentCompilationJob<'_>) {
     let mut view_vars: FxHashMap<XrefId, u32> = FxHashMap::default();
 
     // Process root view with three-pass algorithm
-    let mut root_var_count =
-        count_vars_in_view_base(&job.root.create, &job.root.update, &job.expressions);
+    // Angular 19 gives a singleton property interpolation (`title="{{a}}"`) one
+    // slot; 20.0.0-rc.3 added one for the stringified value, with the
+    // `ɵɵinterpolate*` instructions (verified against the published
+    // @angular/compiler@20.0.0-rc.2 and @20.0.0-rc.3).
+    let singleton_slot = job.supports_value_interpolation();
+    let mut root_var_count = count_vars_in_view_base(
+        &job.root.create,
+        &job.root.update,
+        &job.expressions,
+        singleton_slot,
+    );
 
     // Pass 2: Assign var_offset to non-PureFunction expressions in ALL ops (create + update)
     // TypeScript's unit.ops() iterates both create and update ops
@@ -49,8 +58,10 @@ pub fn count_variables(job: &mut ComponentCompilationJob<'_>) {
     for view_xref in view_xrefs {
         let base_count = {
             let view = job.views.get(&view_xref);
-            view.map(|v| count_vars_in_view_base(&v.create, &v.update, &job.expressions))
-                .unwrap_or(0)
+            view.map(|v| {
+                count_vars_in_view_base(&v.create, &v.update, &job.expressions, singleton_slot)
+            })
+            .unwrap_or(0)
         };
         if let Some(view) = job.views.get_mut(&view_xref) {
             let mut var_count = base_count;
@@ -77,6 +88,7 @@ fn count_vars_in_view_base<'a>(
     create_ops: &crate::ir::list::CreateOpList<'a>,
     update_ops: &crate::ir::list::UpdateOpList<'a>,
     expressions: &crate::pipeline::expression_store::ExpressionStore<'a>,
+    singleton_slot: bool,
 ) -> u32 {
     let mut var_count: u32 = 0;
 
@@ -87,7 +99,7 @@ fn count_vars_in_view_base<'a>(
 
     // Count variables from update operations (top-level only)
     for op in update_ops.iter() {
-        var_count += vars_used_by_update_op(op, expressions);
+        var_count += vars_used_by_update_op(op, expressions, singleton_slot);
     }
 
     var_count
@@ -157,27 +169,27 @@ fn vars_used_by_create_op(op: &CreateOp<'_>) -> u32 {
 /// Counts variables used by an update operation.
 ///
 /// This counts the slots used by the operation itself, not by nested expressions.
+///
+/// Without `singleton_slot` (Angular 19), a property's singleton interpolation
+/// takes no extra slot.
 fn vars_used_by_update_op(
     op: &UpdateOp<'_>,
     expressions: &crate::pipeline::expression_store::ExpressionStore<'_>,
+    singleton_slot: bool,
 ) -> u32 {
+    let property_slots = |expr: &IrExpression<'_>| {
+        // Property bindings use 1 slot, plus 1 for each interpolation expression
+        let mut slots = 1;
+        if let Some(interp_len) = get_interpolation_length(expr, expressions) {
+            if singleton_slot || !is_singleton_interpolation(expr, expressions) {
+                slots += interp_len;
+            }
+        }
+        slots
+    };
     match op {
-        UpdateOp::Property(prop) => {
-            // Property bindings use 1 slot, plus 1 for each interpolation expression
-            let mut slots = 1;
-            if let Some(interp_len) = get_interpolation_length(&prop.expression, expressions) {
-                slots += interp_len;
-            }
-            slots
-        }
-        UpdateOp::DomProperty(prop) => {
-            // DomProperty bindings use 1 slot, plus 1 for each interpolation expression
-            let mut slots = 1;
-            if let Some(interp_len) = get_interpolation_length(&prop.expression, expressions) {
-                slots += interp_len;
-            }
-            slots
-        }
+        UpdateOp::Property(prop) => property_slots(&prop.expression),
+        UpdateOp::DomProperty(prop) => property_slots(&prop.expression),
         UpdateOp::Attribute(attr) => {
             // Attribute bindings use 1 slot, plus 1 for each interpolation expression
             // (unless it's a singleton interpolation)
@@ -259,15 +271,7 @@ fn vars_used_by_update_op(
                 BindingKind::Property
                 | BindingKind::Template
                 | BindingKind::LegacyAnimation
-                | BindingKind::Animation => {
-                    let mut slots = 1;
-                    if let Some(interp_len) =
-                        get_interpolation_length(&binding.expression, expressions)
-                    {
-                        slots += interp_len;
-                    }
-                    slots
-                }
+                | BindingKind::Animation => property_slots(&binding.expression),
                 // Attribute bindings use 1 slot
                 BindingKind::Attribute => {
                     let mut slots = 1;
@@ -945,7 +949,8 @@ fn propagate_vars_in_ops<'a>(
 /// Uses the same three-pass algorithm as component compilation.
 pub fn count_variables_for_host(job: &mut HostBindingCompilationJob<'_>) {
     // Count vars in root unit (Pass 1)
-    let base_count = count_vars_in_view_base(&job.root.create, &job.root.update, &job.expressions);
+    let base_count =
+        count_vars_in_view_base(&job.root.create, &job.root.update, &job.expressions, true);
     let mut var_count = base_count;
 
     // Pass 2: Assign var_offset to non-PureFunction expressions in ALL ops

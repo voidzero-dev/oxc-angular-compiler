@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use std::path::Path;
 
-use oxc_allocator::{Allocator, FromIn, Vec as OxcVec};
+use oxc_allocator::{Allocator, FromIn, TakeIn, Vec as OxcVec};
 use oxc_ast::ast::{
     Argument, Declaration, ExportDefaultDeclarationKind, Expression, ImportDeclarationSpecifier,
     ImportOrExportKind, ModuleExportName, ObjectPropertyKind, Program, PropertyKey, Statement,
@@ -49,7 +49,7 @@ use crate::directive::{
     R3QueryMetadata, create_content_queries_function, create_view_queries_function,
     decorator_io_errors, extract_class_queries, extract_directive_metadata,
     find_directive_decorator, generate_directive_definitions, param_decorator_errors,
-    parse_host_property_name, styles_error,
+    param_token_error, parse_host_property_name, styles_error,
 };
 use crate::dts;
 use crate::injectable::{
@@ -1629,13 +1629,9 @@ fn extract_jit_ctor_params(
     let mut params = std::vec::Vec::new();
     let mut other_decorators = std::vec::Vec::new();
     for (index, param) in crate::util::ctor_params(&ctor.value.params).enumerate() {
-        let type_name = param.type_annotation.and_then(|ann| {
-            if param.is_rest {
-                Some(extract_rest_type_name(&ann.type_annotation, class, consts, scope.scoping))
-            } else {
-                extract_param_type_name(&ann.type_annotation, class, consts, scope.scoping)
-            }
-        });
+        let type_name = param
+            .type_annotation
+            .map(|ann| jit_param_type(&ann.type_annotation, class, consts, scope.scoping));
 
         // Angular's decorators go into ctorParameters, by their written name.
         // The gate is the `@angular/core` import alone, like ngtsc's
@@ -2507,115 +2503,65 @@ fn build_prop_decorators_text(members: &[JitMemberDecorator]) -> Option<String> 
     Some(format!("static propDecorators = {{\n{}\n}}", entries.join(",\n")))
 }
 
-/// Extract a type name from a TypeScript type annotation for JIT ctorParameters.
-fn extract_type_name_from_annotation(type_annotation: &oxc_ast::ast::TSType<'_>) -> Option<String> {
-    match type_annotation {
-        oxc_ast::ast::TSType::TSTypeReference(type_ref) => {
-            // Simple type reference: `SomeClass`
-            match &type_ref.type_name {
-                oxc_ast::ast::TSTypeName::IdentifierReference(id) => Some(id.name.to_string()),
-                oxc_ast::ast::TSTypeName::QualifiedName(qn) => {
-                    // Qualified name: `ns.SomeClass`
-                    Some(format!("{}.{}", extract_ts_type_name_left(&qn.left), qn.right.name))
-                }
-                _ => None,
-            }
-        }
-        oxc_ast::ast::TSType::TSUnionType(union) => {
-            // Match Angular's typeReferenceToExpression behavior:
-            // filter out only `null` literal types, and if exactly one type remains,
-            // resolve that type. Otherwise, return None (unresolvable).
-            // See: angular/packages/compiler-cli/src/ngtsc/transform/jit/src/downlevel_decorators_transform.ts
-            let non_null: std::vec::Vec<_> = union
-                .types
-                .iter()
-                .filter(|t| !matches!(t, oxc_ast::ast::TSType::TSNullKeyword(_)))
-                .collect();
-            if non_null.len() == 1 { extract_type_name_from_annotation(non_null[0]) } else { None }
-        }
-        _ => None,
-    }
-}
-
-/// The JIT `type` of a rest parameter's annotation, as
+/// The JIT `type` of a constructor parameter's annotation, as ngtsc's
 /// `typeReferenceToExpression` (downlevel_decorators_transform.ts) gives it:
-/// an array or tuple type is `Array`, also after dropping `null` from a union;
-/// a type reference is its name (`...args: Array<T>` → `Array`) unless
-/// `entityNameToExpression` finds no value for it: a class type parameter, an
-/// interface or type alias declared in the file, or a name from a type-only
-/// import. Anything else is `undefined`: ngtsc writes `null` only for a
-/// parameter with no annotation.
+/// a keyword or literal type is its runtime value (`String`, `Number`,
+/// `Boolean`, `Object`), an array or tuple type is `Array`, a function or
+/// constructor type is `Function`, a union is read after dropping only
+/// `null`, and a type reference is its name unless it has no runtime value
+/// (see [`type_ref_has_no_value`]), ignoring type arguments
+/// (`Array<T>` → `Array`). Anything else is `undefined`: ngtsc writes `null`
+/// only for a parameter with no annotation.
 ///
-/// A type-only import is erased, so its name would throw a `ReferenceError`
-/// when Angular reads `ctorParameters`. ngtsc follows the import to the other
-/// file: an exported type (`type Args = [..]`) is `undefined`, but a class
-/// (`class MyArr extends Array<..>`) keeps its name, and throws. One file can't
-/// tell them apart, so it is always `undefined` here.
+/// A name from a type-only import is erased, so it would throw a
+/// `ReferenceError` when Angular reads `ctorParameters`. ngtsc follows the
+/// import to the other file: an exported type is `undefined`, but a class
+/// keeps its name. One file can't tell them apart, so it is always
+/// `undefined` here.
 ///
 /// With the file's `scoping` (whole-file JIT, which reaches nested classes),
 /// the name is resolved like ngtsc's type checker does: a local class that
 /// shadows the import keeps its name, and a local type alias, interface or
 /// type parameter declared inside a function or block is `undefined`.
-fn extract_rest_type_name<'a>(
+fn jit_param_type<'a>(
     type_annotation: &oxc_ast::ast::TSType<'a>,
     class: &oxc_ast::ast::Class<'a>,
     consts: &crate::directive::StringConsts<'_>,
     scoping: Option<&oxc_semantic::Scoping>,
 ) -> String {
-    use oxc_ast::ast::TSType;
-    match type_annotation {
-        TSType::TSArrayType(_) | TSType::TSTupleType(_) => "Array".to_string(),
+    use oxc_ast::ast::{TSLiteral, TSType};
+    let name = match type_annotation {
+        TSType::TSFunctionType(_) | TSType::TSConstructorType(_) => "Function",
+        TSType::TSArrayType(_) | TSType::TSTupleType(_) => "Array",
+        TSType::TSBooleanKeyword(_) => "Boolean",
+        TSType::TSStringKeyword(_) => "String",
+        TSType::TSObjectKeyword(_) => "Object",
+        TSType::TSNumberKeyword(_) => "Number",
+        // `-1`, `1n` and `` `x` `` are other literal kinds in TypeScript.
+        TSType::TSLiteralType(literal) => match &literal.literal {
+            TSLiteral::BooleanLiteral(_) => "Boolean",
+            TSLiteral::StringLiteral(_) => "String",
+            TSLiteral::NumericLiteral(_) => "Number",
+            _ => "undefined",
+        },
         TSType::TSUnionType(union) => {
             let mut non_null =
                 union.types.iter().filter(|t| !matches!(t, TSType::TSNullKeyword(_)));
-            match (non_null.next(), non_null.next()) {
-                (Some(only), None) => extract_rest_type_name(only, class, consts, scoping),
+            return match (non_null.next(), non_null.next()) {
+                (Some(only), None) => jit_param_type(only, class, consts, scoping),
                 _ => "undefined".to_string(),
-            }
+            };
         }
         TSType::TSTypeReference(type_ref) => {
             if type_ref_has_no_value(type_ref, class, consts, scoping) {
-                "undefined".to_string()
+                "undefined"
             } else {
-                extract_type_name_from_annotation(type_annotation)
-                    .unwrap_or_else(|| "undefined".to_string())
+                return extract_ts_type_name_left(&type_ref.type_name);
             }
         }
-        _ => "undefined".to_string(),
-    }
-}
-
-/// The JIT `type` of an ordinary (not rest) parameter's annotation: a type
-/// reference, also after dropping `null` from a union, is its name, or
-/// `undefined` when ngtsc's `entityNameToExpression` finds no runtime value
-/// for it (see [`type_ref_has_no_value`]): `Options` would throw a
-/// `ReferenceError` when Angular reads `ctorParameters`. Any other annotation
-/// is `None`, as before.
-fn extract_param_type_name<'a>(
-    type_annotation: &oxc_ast::ast::TSType<'a>,
-    class: &oxc_ast::ast::Class<'a>,
-    consts: &crate::directive::StringConsts<'_>,
-    scoping: Option<&oxc_semantic::Scoping>,
-) -> Option<String> {
-    use oxc_ast::ast::TSType;
-    match type_annotation {
-        TSType::TSTypeReference(type_ref) => {
-            if type_ref_has_no_value(type_ref, class, consts, scoping) {
-                Some("undefined".to_string())
-            } else {
-                extract_type_name_from_annotation(type_annotation)
-            }
-        }
-        TSType::TSUnionType(union) => {
-            let mut non_null =
-                union.types.iter().filter(|t| !matches!(t, TSType::TSNullKeyword(_)));
-            match (non_null.next(), non_null.next()) {
-                (Some(only), None) => extract_param_type_name(only, class, consts, scoping),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
+        _ => "undefined",
+    };
+    name.to_string()
 }
 
 /// Whether ngtsc's `entityNameToExpression` finds no runtime value for a
@@ -2647,6 +2593,79 @@ fn type_ref_has_no_value<'a>(
             Some(scoping) => resolves_to_no_value(scoping, &type_ref.type_name),
             None => consts.program().is_some_and(|program| is_type_only_import(program, &path[0])),
         }
+        || names_lib_type(&type_ref.type_name, &path, consts, scoping)
+}
+
+/// Whether `name` (with its dotted `path`) is a global with no runtime value
+/// (`Partial`, `Record`, `Intl.DateTimeFormatOptions`, `NodeJS.Timeout`, see
+/// [`super::lib_type_names`]) that nothing in the file shadows. ngtsc's
+/// checker finds no value for it, and the name would throw a
+/// `ReferenceError`. A global a `declare global` block of the file gives a
+/// value is left out. Any `globalThis.X` is `undefined` too: the transform
+/// finds no declaration for `globalThis`.
+fn names_lib_type(
+    name: &oxc_ast::ast::TSTypeName<'_>,
+    path: &[Ident<'_>],
+    consts: &crate::directive::StringConsts<'_>,
+    scoping: Option<&oxc_semantic::Scoping>,
+) -> bool {
+    let (Some(program), Some(decls)) = (consts.program(), consts.local_decls()) else {
+        return false;
+    };
+    let path = path.iter().map(Ident::as_str).collect::<std::vec::Vec<_>>();
+    let as_namespace = path.len() > 1;
+    let unbound = match scoping {
+        Some(scoping) => leading_identifier(name)
+            .is_some_and(|id| !binds_with_meaning(scoping, id, as_namespace)),
+        // Only top-level classes are read: the top-level bindings decide.
+        None => !super::lib_type_names::binds_at_top_level(program, path[0], as_namespace),
+    };
+    unbound
+        && (as_namespace && path[0] == "globalThis"
+            || super::lib_type_names::is_unshadowed_lib_type(decls, &path))
+}
+
+/// Whether `id`, the first name of a type reference, resolves in the file to
+/// a binding with a type meaning, or a namespace meaning when
+/// `as_namespace`. oxc binds a type reference to a same-named namespace or
+/// merged function too; TypeScript skips those and looks further out.
+fn binds_with_meaning(
+    scoping: &oxc_semantic::Scoping,
+    id: &oxc_ast::ast::IdentifierReference<'_>,
+    as_namespace: bool,
+) -> bool {
+    use oxc_syntax::symbol::SymbolFlags;
+    let Some(mut symbol) =
+        id.reference_id.get().and_then(|reference| scoping.get_reference(reference).symbol_id())
+    else {
+        return false;
+    };
+    let meaning = SymbolFlags::Import
+        | SymbolFlags::TypeImport
+        | if as_namespace { SymbolFlags::Namespace } else { SymbolFlags::Type };
+    loop {
+        if scoping.symbol_flags(symbol).intersects(meaning) {
+            return true;
+        }
+        let Some(next) = scoping
+            .scope_parent_id(scoping.symbol_scope_id(symbol))
+            .and_then(|scope| scoping.find_binding(scope, id.name))
+        else {
+            return false;
+        };
+        symbol = next;
+    }
+}
+
+/// The leading name of `name` (`ns` in `ns.Args`), `None` for `this`.
+fn leading_identifier<'b, 'a>(
+    name: &'b oxc_ast::ast::TSTypeName<'a>,
+) -> Option<&'b oxc_ast::ast::IdentifierReference<'a>> {
+    match name {
+        oxc_ast::ast::TSTypeName::IdentifierReference(id) => Some(id),
+        oxc_ast::ast::TSTypeName::QualifiedName(qualified) => leading_identifier(&qualified.left),
+        oxc_ast::ast::TSTypeName::ThisExpression(_) => None,
+    }
 }
 
 /// Whether the leading name of `name` (`ns` in `ns.Args`) resolves to a
@@ -3079,11 +3098,16 @@ fn remove_parameter_property_fields(
 ///
 /// With `sourcemap`, also returns the printer's map (JSON) from the output back
 /// to `code`. Returns no map when `code` is returned as is.
+///
+/// `namespace_param_placeholder` names the namespace exports that go through
+/// the parameter of the namespace's function (see [`namespace_name_is_shadowed`]):
+/// each one is renamed to that parameter once the namespace is lowered.
 fn strip_typescript(
     allocator: &Allocator,
     path: &str,
     code: &str,
     sourcemap: bool,
+    namespace_param_placeholder: Option<&str>,
 ) -> (String, Option<String>) {
     let source_type = SourceType::from_path(path).unwrap_or_default();
     let parser_ret = Parser::new(allocator, code, source_type).parse();
@@ -3121,26 +3145,68 @@ fn strip_typescript(
         }
     }
 
+    // A `declare const enum` has no runtime object, so TypeScript inlines its
+    // member reads (`E.A` -> `1`). Only those are inlined here: a const enum
+    // with a body keeps its object and its reads, as under `isolatedModules`.
+    // Marking those as plain enums limits `optimize_const_enums` to the
+    // ambient ones.
+    struct KeepConstEnumObjects;
+    impl<'a> oxc_ast_visit::VisitMut<'a> for KeepConstEnumObjects {
+        fn visit_ts_enum_declaration(&mut self, it: &mut oxc_ast::ast::TSEnumDeclaration<'a>) {
+            if !it.declare {
+                it.r#const = false;
+            }
+        }
+    }
+    oxc_ast_visit::VisitMut::visit_program(&mut KeepConstEnumObjects, &mut program);
+
     // The transformer's enum lowering reads the member values that
     // `with_enum_eval` computes; without them it panics on any `enum`.
-    let semantic_ret = oxc_semantic::SemanticBuilder::new()
-        .with_excess_capacity(2.0)
-        .with_enum_eval(true)
-        .build(&program);
+    let build_scoping = |program: &Program<'_>| {
+        oxc_semantic::SemanticBuilder::new()
+            .with_excess_capacity(2.0)
+            .with_enum_eval(true)
+            .build(program)
+            .semantic
+            .into_scoping()
+    };
+    let mut scoping = build_scoping(&program);
 
-    let ts_options =
-        oxc_transformer::TypeScriptOptions { only_remove_type_imports: true, ..Default::default() };
+    // Rewrite the const enum reads TypeScript inlines but the transformer
+    // skips. A rewritten initializer can now be evaluated, so build the
+    // member values again.
+    let mut reads = ConstEnumReads {
+        scoping: &scoping,
+        ast: oxc_ast::builder::AstBuilder::new(allocator),
+        ambient: 0,
+        changed: false,
+    };
+    oxc_ast_visit::VisitMut::visit_program(&mut reads, &mut program);
+    if reads.changed {
+        scoping = build_scoping(&program);
+    }
+
+    let ts_options = oxc_transformer::TypeScriptOptions {
+        only_remove_type_imports: true,
+        optimize_const_enums: true,
+        ..Default::default()
+    };
 
     let transform_options =
         oxc_transformer::TransformOptions { typescript: ts_options, ..Default::default() };
 
     let transformer =
         oxc_transformer::Transformer::new(allocator, Path::new(path), &transform_options);
-    transformer.build_with_scoping(semantic_ret.semantic.into_scoping(), &mut program);
+    transformer.build_with_scoping(scoping, &mut program);
 
     // Remove field declarations that were generated from parameter properties.
     // oxc 0.129.0 adds field declarations for parameter properties, but we don't want them in JIT mode.
     remove_parameter_property_fields(&mut program, &param_property_names);
+
+    if let Some(placeholder) = namespace_param_placeholder {
+        let mut renamer = NamespaceParamRenamer { placeholder, params: std::vec::Vec::new() };
+        oxc_ast_visit::VisitMut::visit_program(&mut renamer, &mut program);
+    }
 
     let codegen_options = oxc_codegen::CodegenOptions {
         source_map_path: sourcemap.then(|| std::path::PathBuf::from(path)),
@@ -3152,6 +3218,253 @@ fn strip_typescript(
         .build(&program);
 
     (codegen_ret.code, codegen_ret.map.map(|map| map.to_json_string()))
+}
+
+/// Rewrites reads of a `declare const enum` that TypeScript inlines but
+/// oxc's inliner skips, which needs a bare name and a string key:
+/// - `E[`A`]` -> `E["A"]`.
+/// - `(E).A`, `E!.A`, `(E satisfies T).A`, `(E as typeof E).A` -> `E.A`.
+///   TypeScript does not evaluate these in a member initializer, so they are
+///   kept in an ambient enum, whose initializers are only evaluated.
+/// - `E?.A` -> `E.A` in an ambient enum's initializer, which TypeScript
+///   evaluates and oxc's evaluator does not. Elsewhere the inliner takes it.
+struct ConstEnumReads<'s, 'a> {
+    scoping: &'s oxc_semantic::Scoping,
+    ast: oxc_ast::builder::AstBuilder<'a>,
+    /// Depth of `declare` enums and namespaces around the visited node.
+    ambient: u32,
+    changed: bool,
+}
+
+impl<'a> ConstEnumReads<'_, 'a> {
+    fn const_enum_symbol(
+        &self,
+        ident: &oxc_ast::ast::IdentifierReference<'a>,
+    ) -> Option<oxc_semantic::SymbolId> {
+        let symbol = self.scoping.get_reference(ident.reference_id.get()?).symbol_id()?;
+        self.scoping.is_const_enum(symbol).then_some(symbol)
+    }
+
+    /// Whether `object` is a const enum name inside parens, `!`, `satisfies`
+    /// or casts to `typeof` that name.
+    fn is_wrapped_const_enum(&self, object: &Expression<'a>) -> bool {
+        use oxc_ast::ast::{TSType, TSTypeQueryExprName};
+        let mut casts = std::vec::Vec::new();
+        let mut inner = object;
+        loop {
+            inner = match inner {
+                Expression::ParenthesizedExpression(e) => &e.expression,
+                Expression::TSNonNullExpression(e) => &e.expression,
+                Expression::TSSatisfiesExpression(e) => &e.expression,
+                Expression::TSAsExpression(e) => {
+                    casts.push(&e.type_annotation);
+                    &e.expression
+                }
+                Expression::TSTypeAssertion(e) => {
+                    casts.push(&e.type_annotation);
+                    &e.expression
+                }
+                _ => break,
+            };
+        }
+        let Expression::Identifier(ident) = inner else { return false };
+        if std::ptr::eq(inner, object) {
+            return false;
+        }
+        let Some(symbol) = self.const_enum_symbol(ident) else { return false };
+        casts.iter().all(|ty| match ty {
+            TSType::TSTypeQuery(query) => {
+                query.type_arguments.is_none()
+                    && matches!(&query.expr_name, TSTypeQueryExprName::IdentifierReference(name)
+                        if name.reference_id.get().and_then(|id| self.scoping.get_reference(id).symbol_id())
+                            == Some(symbol))
+            }
+            _ => false,
+        })
+    }
+
+    fn unwrap_object(&mut self, object: &mut Expression<'a>) {
+        if self.ambient > 0 || !self.is_wrapped_const_enum(object) {
+            return;
+        }
+        let mut expr = object.take_in(&self.ast);
+        *object = loop {
+            expr = match expr {
+                Expression::ParenthesizedExpression(e) => e.unbox().expression,
+                Expression::TSNonNullExpression(e) => e.unbox().expression,
+                Expression::TSSatisfiesExpression(e) => e.unbox().expression,
+                Expression::TSAsExpression(e) => e.unbox().expression,
+                Expression::TSTypeAssertion(e) => e.unbox().expression,
+                name => break name,
+            };
+        };
+        self.changed = true;
+    }
+
+    fn is_const_enum_name(&self, object: &Expression<'a>) -> bool {
+        matches!(object, Expression::Identifier(ident) if self.const_enum_symbol(ident).is_some())
+    }
+}
+
+impl<'a> oxc_ast_visit::VisitMut<'a> for ConstEnumReads<'_, 'a> {
+    fn visit_ts_enum_declaration(&mut self, it: &mut oxc_ast::ast::TSEnumDeclaration<'a>) {
+        self.ambient += u32::from(it.declare);
+        oxc_ast_visit::walk_mut::walk_ts_enum_declaration(self, it);
+        self.ambient -= u32::from(it.declare);
+    }
+
+    fn visit_ts_namespace_declaration(
+        &mut self,
+        it: &mut oxc_ast::ast::TSNamespaceDeclaration<'a>,
+    ) {
+        self.ambient += u32::from(it.declare);
+        oxc_ast_visit::walk_mut::walk_ts_namespace_declaration(self, it);
+        self.ambient -= u32::from(it.declare);
+    }
+
+    fn visit_ts_external_module_declaration(
+        &mut self,
+        it: &mut oxc_ast::ast::TSExternalModuleDeclaration<'a>,
+    ) {
+        self.ambient += 1;
+        oxc_ast_visit::walk_mut::walk_ts_external_module_declaration(self, it);
+        self.ambient -= 1;
+    }
+
+    fn visit_ts_global_declaration(&mut self, it: &mut oxc_ast::ast::TSGlobalDeclaration<'a>) {
+        self.ambient += 1;
+        oxc_ast_visit::walk_mut::walk_ts_global_declaration(self, it);
+        self.ambient -= 1;
+    }
+
+    fn visit_expression(&mut self, it: &mut Expression<'a>) {
+        oxc_ast_visit::walk_mut::walk_expression(self, it);
+        if self.ambient == 0 {
+            return;
+        }
+        let Expression::ChainExpression(chain) = it else { return };
+        let is_optional_read = match &chain.expression {
+            oxc_ast::ast::ChainElement::StaticMemberExpression(member) => {
+                member.optional && self.is_const_enum_name(&member.object)
+            }
+            oxc_ast::ast::ChainElement::ComputedMemberExpression(member) => {
+                member.optional && self.is_const_enum_name(&member.object)
+            }
+            _ => false,
+        };
+        if !is_optional_read {
+            return;
+        }
+        let Expression::ChainExpression(chain) = it.take_in(&self.ast) else { unreachable!() };
+        *it = match chain.unbox().expression {
+            oxc_ast::ast::ChainElement::StaticMemberExpression(mut member) => {
+                member.optional = false;
+                Expression::StaticMemberExpression(member)
+            }
+            oxc_ast::ast::ChainElement::ComputedMemberExpression(mut member) => {
+                member.optional = false;
+                Expression::ComputedMemberExpression(member)
+            }
+            _ => unreachable!(),
+        };
+        self.changed = true;
+    }
+
+    fn visit_static_member_expression(
+        &mut self,
+        it: &mut oxc_ast::ast::StaticMemberExpression<'a>,
+    ) {
+        oxc_ast_visit::walk_mut::walk_static_member_expression(self, it);
+        self.unwrap_object(&mut it.object);
+    }
+
+    fn visit_computed_member_expression(
+        &mut self,
+        it: &mut oxc_ast::ast::ComputedMemberExpression<'a>,
+    ) {
+        oxc_ast_visit::walk_mut::walk_computed_member_expression(self, it);
+        self.unwrap_object(&mut it.object);
+        if !self.is_const_enum_name(&it.object) {
+            return;
+        }
+        let Expression::TemplateLiteral(template) = &it.expression else { return };
+        if !template.expressions.is_empty() {
+            return;
+        }
+        let Some(value) = template.quasis.first().and_then(|quasi| quasi.value.cooked) else {
+            return;
+        };
+        it.expression = Expression::new_string_literal(template.span, value, None, &self.ast);
+        self.changed = true;
+    }
+}
+
+/// Renames each read of `placeholder` to the first parameter of the function
+/// around it. A placeholder only stands at a namespace body's top level, so
+/// that function is the namespace's, and its parameter is the namespace object.
+struct NamespaceParamRenamer<'p, 'a> {
+    placeholder: &'p str,
+    params: std::vec::Vec<Option<Ident<'a>>>,
+}
+
+impl<'a> oxc_ast_visit::VisitMut<'a> for NamespaceParamRenamer<'_, 'a> {
+    fn visit_function(
+        &mut self,
+        it: &mut oxc_ast::ast::Function<'a>,
+        flags: oxc_semantic::ScopeFlags,
+    ) {
+        let param = it.params.items.first().and_then(|p| p.pattern.get_binding_identifier());
+        self.params.push(param.map(|id| id.name));
+        oxc_ast_visit::walk_mut::walk_function(self, it, flags);
+        self.params.pop();
+    }
+
+    fn visit_identifier_reference(&mut self, it: &mut oxc_ast::ast::IdentifierReference<'a>) {
+        if it.name == self.placeholder
+            && let Some(Some(param)) = self.params.last()
+        {
+            it.name = *param;
+        }
+    }
+}
+
+/// Whether the namespace's name, read at the top level of its body, names
+/// something other than the namespace once TypeScript is stripped: a value of
+/// that name declared in the body (`namespace N { const N = 1; }`), or in an
+/// outer namespace's body for a nested one. A type, or an ambient
+/// declaration, leaves no binding behind. Flags of merged declarations are
+/// unioned, so each declaration is checked on its own: `declare namespace N`
+/// next to `class N` still leaves the class.
+fn namespace_name_is_shadowed(
+    scoping: &oxc_semantic::Scoping,
+    namespace: JitNamespace<'_>,
+) -> bool {
+    use oxc_semantic::SymbolFlags;
+    let Some(symbol) = namespace
+        .scope_id
+        .and_then(|scope_id| scoping.find_binding(scope_id, Ident::from(namespace.name)))
+    else {
+        return false;
+    };
+    let is_runtime = |flags: SymbolFlags| {
+        !flags.contains(SymbolFlags::Ambient)
+            && flags.intersects(SymbolFlags::Value | SymbolFlags::Import)
+    };
+    let declarations = scoping.symbol_redeclarations(symbol);
+    Some(symbol) != namespace.symbol_id
+        && if declarations.is_empty() {
+            is_runtime(scoping.symbol_flags(symbol))
+        } else {
+            declarations.iter().any(|declaration| is_runtime(declaration.flags))
+        }
+}
+
+/// A name no identifier of `source` uses, for a placeholder in the JIT output.
+fn jit_placeholder_name(source: &str) -> String {
+    (0u32..)
+        .map(|n| if n == 0 { "__ngNamespace".to_string() } else { format!("__ngNamespace_{n}") })
+        .find(|name| !source.contains(name.as_str()))
+        .expect("a free name")
 }
 
 /// Chain `outer` (final code -> `intermediate`) onto `inner`
@@ -3864,8 +4177,16 @@ struct JitClassSite<'a> {
     is_exported: bool,
     is_default_export: bool,
     /// The innermost namespace the class is exported from, where `export`
-    /// can't become `export { X }`, with the namespace body's scope.
-    namespace: Option<(&'a str, Option<oxc_semantic::ScopeId>)>,
+    /// can't become `export { X }`.
+    namespace: Option<JitNamespace<'a>>,
+}
+
+/// A namespace's name, its body's scope and its own symbol.
+#[derive(Clone, Copy)]
+struct JitNamespace<'a> {
+    name: &'a str,
+    scope_id: Option<oxc_semantic::ScopeId>,
+    symbol_id: Option<oxc_semantic::SymbolId>,
 }
 
 /// Every class declaration of a file, nested ones included, in source order.
@@ -3881,7 +4202,7 @@ struct JitClassCollector<'a> {
     classes: std::vec::Vec<JitClassSite<'a>>,
     /// Set by the `export` statement around the next class.
     export: Option<(u32, bool)>,
-    namespaces: std::vec::Vec<(&'a str, Option<oxc_semantic::ScopeId>)>,
+    namespaces: std::vec::Vec<JitNamespace<'a>>,
 }
 
 impl<'a> oxc_ast_visit::Visit<'a> for JitClassCollector<'a> {
@@ -3906,7 +4227,11 @@ impl<'a> oxc_ast_visit::Visit<'a> for JitClassCollector<'a> {
         if it.declare {
             return;
         }
-        self.namespaces.push((it.id.name.as_str(), it.scope_id.get()));
+        self.namespaces.push(JitNamespace {
+            name: it.id.name.as_str(),
+            scope_id: it.scope_id.get(),
+            symbol_id: it.id.symbol_id.get(),
+        });
         oxc_ast_visit::walk::walk_ts_namespace_declaration(self, it);
         self.namespaces.pop();
     }
@@ -4021,28 +4346,27 @@ fn transform_angular_file_jit(
     // the classes inside them.
     let mut synthesized_class_spans: std::vec::Vec<Span> = std::vec::Vec::new();
     let mut key_temps = JitKeyTemps::default();
+    // The name a namespace's export goes through when the namespace's own
+    // name is shadowed in its body (see `namespace` below).
+    let mut namespace_param_placeholder: Option<String> = None;
 
     for site in collector.classes {
         let class = site.class;
         let angular = find_angular_decorator(class, &import_map, &string_consts, scope);
         // A class exported from a namespace becomes `let X = class X` with an
-        // `NS.X = X`, which needs `NS` to name the namespace in its body.
-        // TypeScript renames the namespace's parameter when the body declares
-        // the name too (`namespace X { export class X {} }`); such a class
-        // isn't lowered yet. An Angular class always restructures, so it's
-        // skipped before its resources are collected.
-        let namespace = site.namespace.and_then(|(namespace, scope_id)| {
-            let scoping = semantic.scoping();
-            scope_id
-                .and_then(|scope_id| scoping.find_binding(scope_id, Ident::from(namespace)))
-                .is_some_and(|symbol| {
-                    scoping.symbol_flags(symbol).contains(oxc_semantic::SymbolFlags::ValueModule)
-                })
-                .then_some(namespace)
-        });
-        if namespace.is_none() && site.namespace.is_some() && angular.is_some() {
-            continue;
-        }
+        // `NS.X = X`. When the body declares a value named `NS` too
+        // (`namespace N { export class N {} }`), TypeScript exports through
+        // its renamed parameter instead (`N_1.N = N`). The placeholder becomes
+        // that parameter once `strip_typescript` lowers the namespace.
+        let namespace = match site.namespace {
+            Some(namespace) if namespace_name_is_shadowed(semantic.scoping(), namespace) => Some(
+                namespace_param_placeholder
+                    .get_or_insert_with(|| jit_placeholder_name(source))
+                    .clone(),
+            ),
+            Some(namespace) => Some(namespace.name.to_string()),
+            None => None,
+        };
 
         // A nameless class (only possible as `export default`) still gets
         // downleveled upstream; synthesize a name like TypeScript's `default_N`.
@@ -4095,11 +4419,7 @@ fn transform_angular_file_jit(
         if angular.is_none() && info.ctor_params.is_none() && info.member_decorators.is_empty() {
             continue;
         }
-        // Not lowered yet: see `namespace` above.
-        if namespace.is_none() && site.namespace.is_some() && info.restructure {
-            continue;
-        }
-        info.namespace = namespace.map(str::to_string);
+        info.namespace = namespace;
         if info.synthesized_signal_apis {
             synthesized_class_spans.push(class.span);
         }
@@ -4218,7 +4538,13 @@ fn transform_angular_file_jit(
 
     // 5. Strip TypeScript syntax from JIT output. The printer moves code
     // around, so chain its map onto the edit map.
-    let (code, codegen_map) = strip_typescript(allocator, path, &result.code, options.sourcemap);
+    let (code, codegen_map) = strip_typescript(
+        allocator,
+        path,
+        &result.code,
+        options.sourcemap,
+        namespace_param_placeholder.as_deref(),
+    );
     if let (Some(edit_map), Some(codegen_map)) = (&result.map, &codegen_map) {
         result.map = Some(compose_sourcemaps(codegen_map, edit_map));
     }
@@ -4873,10 +5199,16 @@ pub fn transform_angular_file(
                 let param_errors = param_decorator_errors(class, &string_consts);
                 result.diagnostics.extend(param_errors.iter().cloned());
                 if param_errors.is_empty() {
-                    // `styles` resolves in the component handler, after
-                    // `extractDirectiveMetadata` — including the constructor
-                    // checks above — has passed.
-                    result.diagnostics.extend(styles_error(class, &string_consts));
+                    // NG2003 comes once the parameters are read.
+                    let token_error = param_token_error(class, &import_map, &string_consts);
+                    if token_error.is_some() {
+                        result.diagnostics.extend(token_error);
+                    } else {
+                        // `styles` resolves in the component handler, after
+                        // `extractDirectiveMetadata` — including the constructor
+                        // checks above — has passed.
+                        result.diagnostics.extend(styles_error(class, &string_consts));
+                    }
                 }
             }
 

@@ -360,7 +360,8 @@ pub fn create_property_interpolate_stmt<'a>(
 /// `ɵɵattributeInterpolate1("title", "Hello ", name, "")` instead of
 /// `ɵɵattribute("title", ɵɵinterpolate1("Hello ", name, ""))`.
 ///
-/// Arguments: name, [s0, v0, s1, v1, ..., sN], [sanitizer], [namespace]
+/// Arguments: name, [s0, v0, s1, v1, ..., sN], [sanitizer]. Angular 19 passes no
+/// namespace here, even for `attr.xlink:href`.
 pub fn create_attribute_interpolate_stmt<'a>(
     allocator: &'a oxc_allocator::Allocator,
     core_namespace: &'a str,
@@ -368,7 +369,6 @@ pub fn create_attribute_interpolate_stmt<'a>(
     interp_args: OxcVec<'a, OutputExpression<'a>>,
     expr_count: usize,
     sanitizer: Option<&Ident<'a>>,
-    namespace: Option<&Ident<'a>>,
 ) -> OutputStatement<'a> {
     // Save length before consuming — same reason as create_property_interpolate_stmt.
     let interp_args_len = interp_args.len();
@@ -382,23 +382,9 @@ pub fn create_attribute_interpolate_stmt<'a>(
     for arg in interp_args {
         args.push(arg);
     }
-    // Optional sanitizer, or null if namespace is present
-    if sanitizer.is_some() || namespace.is_some() {
-        if let Some(san) = sanitizer {
-            args.push(create_sanitizer_expr(allocator, core_namespace, san));
-        } else {
-            args.push(OutputExpression::Literal(Box::new_in(
-                LiteralExpr { value: LiteralValue::Null, source_span: None },
-                &allocator,
-            )));
-        }
-    }
-    // Optional namespace
-    if let Some(ns) = namespace {
-        args.push(OutputExpression::Literal(Box::new_in(
-            LiteralExpr { value: LiteralValue::String(ns.clone()), source_span: None },
-            &allocator,
-        )));
+    // Optional sanitizer
+    if let Some(san) = sanitizer {
+        args.push(create_sanitizer_expr(allocator, core_namespace, san));
     }
     let instruction = if expr_count == 1 && interp_args_len == 1 {
         Identifiers::ATTRIBUTE_INTERPOLATE
@@ -446,6 +432,8 @@ pub fn create_style_prop_interpolate_stmt<'a>(
     expr_count: usize,
     unit: Option<&Ident<'a>>,
 ) -> OutputStatement<'a> {
+    // A singleton `{{expr}}` is a plain `ɵɵstyleProp`, as in Angular's variadic config.
+    let singleton = expr_count == 1 && interp_args.len() == 1;
     let mut args = OxcVec::new_in(&allocator);
     // First arg: style property name
     args.push(OutputExpression::Literal(Box::new_in(
@@ -463,7 +451,11 @@ pub fn create_style_prop_interpolate_stmt<'a>(
             &allocator,
         )));
     }
-    let instruction = get_style_prop_interpolate_instruction(expr_count);
+    let instruction = if singleton {
+        Identifiers::STYLE_PROP
+    } else {
+        get_style_prop_interpolate_instruction(expr_count)
+    };
     create_instruction_call_stmt(allocator, core_namespace, instruction, args)
 }
 
@@ -480,7 +472,12 @@ pub fn create_style_map_interpolate_stmt<'a>(
     interp_args: OxcVec<'a, OutputExpression<'a>>,
     expr_count: usize,
 ) -> OutputStatement<'a> {
-    let instruction = get_style_map_interpolate_instruction(expr_count);
+    // A singleton `{{expr}}` is a plain `ɵɵstyleMap`.
+    let instruction = if expr_count == 1 && interp_args.len() == 1 {
+        Identifiers::STYLE_MAP
+    } else {
+        get_style_map_interpolate_instruction(expr_count)
+    };
     create_instruction_call_stmt(allocator, core_namespace, instruction, interp_args)
 }
 
@@ -497,6 +494,11 @@ pub fn create_class_map_interpolate_stmt<'a>(
     interp_args: OxcVec<'a, OutputExpression<'a>>,
     expr_count: usize,
 ) -> OutputStatement<'a> {
-    let instruction = get_class_map_interpolate_instruction(expr_count);
+    // A singleton `{{expr}}` is a plain `ɵɵclassMap`.
+    let instruction = if expr_count == 1 && interp_args.len() == 1 {
+        Identifiers::CLASS_MAP
+    } else {
+        get_class_map_interpolate_instruction(expr_count)
+    };
     create_instruction_call_stmt(allocator, core_namespace, instruction, interp_args)
 }
