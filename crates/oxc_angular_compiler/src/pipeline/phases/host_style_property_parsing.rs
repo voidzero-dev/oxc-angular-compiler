@@ -18,6 +18,7 @@ use oxc_str::Ident;
 use crate::ir::enums::BindingKind;
 use crate::ir::ops::UpdateOp;
 use crate::pipeline::compilation::{ComponentCompilationJob, HostBindingCompilationJob};
+use crate::styles::namespace_style_binding_name;
 
 const STYLE_DOT: &str = "style.";
 const CLASS_DOT: &str = "class.";
@@ -31,6 +32,7 @@ const BANG_IMPORTANT: &str = "!important";
 /// into specific style/class bindings with proper names and units.
 pub fn parse_host_style_properties(job: &mut ComponentCompilationJob<'_>) {
     let allocator = job.allocator;
+    let angular_version = job.angular_version;
 
     // Only process the root view (host bindings)
     let root_xref = job.root.xref;
@@ -57,11 +59,12 @@ pub fn parse_host_style_properties(job: &mut ComponentCompilationJob<'_>) {
                     binding.kind = BindingKind::StyleProperty;
                     let prop_name = &name[STYLE_DOT.len()..];
 
-                    // Convert camelCase to kebab-case unless it's a CSS custom property
+                    // Convert camelCase to kebab-case unless it's a CSS custom property,
+                    // which is namespaced instead
                     let hyphenated = if !is_css_custom_property(prop_name) {
                         hyphenate(prop_name)
                     } else {
-                        prop_name.to_string()
+                        namespace_style_binding_name(prop_name, angular_version).into_owned()
                     };
 
                     // Parse property and unit suffix
@@ -156,11 +159,12 @@ pub fn parse_host_style_properties_for_host(job: &mut HostBindingCompilationJob<
                 binding.kind = BindingKind::StyleProperty;
                 let prop_name = &name[STYLE_DOT.len()..];
 
-                // Convert camelCase to kebab-case unless it's a CSS custom property
+                // Convert camelCase to kebab-case unless it's a CSS custom property,
+                // which is namespaced instead
                 let hyphenated = if !is_css_custom_property(prop_name) {
                     hyphenate(prop_name)
                 } else {
-                    prop_name.to_string()
+                    namespace_style_binding_name(prop_name, job.angular_version).into_owned()
                 };
 
                 // Parse property and unit suffix
