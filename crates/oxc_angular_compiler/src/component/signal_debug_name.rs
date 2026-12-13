@@ -116,6 +116,11 @@ impl SignalDebugNames {
         self.inlined_reads.insert((span.start, span.end), value);
     }
 
+    /// Remove the top-level statement at `span`.
+    pub(crate) fn add_removed_statement(&mut self, span: Span) {
+        self.edits.push((span, Edit::delete(span.start, span.end)));
+    }
+
     /// The edits of the declarations inside `span`, relative to its start.
     fn edits_within(&self, span: Span) -> Vec<Edit> {
         self.edits

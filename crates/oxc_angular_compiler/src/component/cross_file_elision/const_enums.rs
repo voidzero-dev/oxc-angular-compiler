@@ -4,8 +4,9 @@
 //! (#623) or has no value declaration (an interface or type alias), wherever
 //! it is declared: a source file, a `.d.ts` file or a package's typings,
 //! reached through named imports, namespace imports, re-exports,
-//! namespaces (`k.NS.Inner`) and `import X = NS.Inner` aliases. The member values of an ambient `const enum`
-//! are kept too, so a read of one (`E.A`) can be inlined like TypeScript does.
+//! namespaces (`k.NS.Inner`) and `import X = NS.Inner` aliases. The member
+//! values of a `const enum` are kept too, so a read of one (`E.A`) can be
+//! inlined like TypeScript does.
 //!
 //! Each file read is kept as an [`EnumShape`]: its imports, `const enum`s,
 //! types, values, namespaces and exports. A type name is followed through
@@ -80,8 +81,13 @@ struct Binding {
     /// [`settle_namespace_values`]).
     value_from_aliases: bool,
     /// A name a namespace declares without exporting it: it can't be read
-    /// through the namespace, but an alias inside it can name it.
+    /// through the namespace, but an alias inside the same block can name it.
     local_only: bool,
+    /// For a [`Self::local_only`] name, the namespace block declaring it
+    /// ([`MANY_BLOCKS`] when blocks of a merged namespace both do).
+    block: Option<u32>,
+    /// For an alias, the namespace blocks it is declared in, outermost first.
+    alias_blocks: Vec<u32>,
     /// The exported members of the namespaces declared under the name,
     /// across all their blocks.
     members: Option<Scope>,
@@ -158,21 +164,26 @@ impl CrossFileAnalyzer {
             .unwrap_or_default()
     }
 
-    /// The member values of the ambient `const enum` (`declare const enum`,
-    /// or one in a `declare namespace` or `.d.ts` file) that `path` (as in
-    /// [`Self::type_path_end`]) ends at. It has no runtime object, so
-    /// TypeScript inlines its member reads. `None` for anything else.
-    pub(crate) fn ambient_const_enum_members(
+    /// The member values of the `const enum` that `path` (as in
+    /// [`Self::type_path_end`]) ends at, whose member reads TypeScript
+    /// (without `isolatedModules`) inlines. With `ambient_only`, only an
+    /// ambient one (`declare const enum`, or one in a `declare namespace` or
+    /// `.d.ts` file): it has no runtime object. `None` for anything else,
+    /// also a `const enum` merged with a namespace.
+    pub(crate) fn const_enum_members(
         &self,
         import_source: &str,
         path: &[&str],
         from_file: &Path,
+        ambient_only: bool,
     ) -> Option<EnumMembers> {
         let file = self.inner.resolve_types(&from_file.to_string_lossy(), import_source)?;
         self.inner
             .export_path(&file, path, 0, &mut FxHashSet::default(), &|binding: &Binding| {
-                (binding.const_enum && !binding.concrete_enum && binding.members.is_none())
-                    .then(|| binding.enum_members.clone())
+                (binding.const_enum
+                    && !(ambient_only && binding.concrete_enum)
+                    && binding.members.is_none())
+                .then(|| binding.enum_members.clone())
             })
             .flatten()
     }
@@ -401,8 +412,13 @@ impl Binding {
         self.value_decl |= other.value_decl;
         self.value_from_aliases |= other.value_from_aliases;
         self.local_only &= other.local_only;
+        self.block = match (self.block, other.block) {
+            (Some(a), Some(b)) if a != b => Some(MANY_BLOCKS),
+            (a, b) => a.or(b),
+        };
         if other.alias.is_some() {
             self.alias = other.alias;
+            self.alias_blocks = other.alias_blocks;
         }
         if let Some(members) = other.members {
             self.merge_members(members);
@@ -432,6 +448,7 @@ fn collect_enum_shape(
             _ => false,
         });
     let mut shape = EnumShape::default();
+    let mut walk = Walk { scoping, next_block: 0, blocks: Vec::new() };
     for stmt in &program.body {
         match stmt {
             Statement::ImportDeclaration(import) => {
@@ -457,7 +474,7 @@ fn collect_enum_shape(
                 }
             }
             Statement::ExportDeclaration(export) => {
-                declare(&mut shape, &export.declaration, declaration_file, true, scoping);
+                declare(&mut shape, &export.declaration, declaration_file, true, &mut walk);
             }
             Statement::ExportNamedDeclaration(export) => {
                 for spec in &export.specifiers {
@@ -500,7 +517,7 @@ fn collect_enum_shape(
             Statement::TSExportAssignment(_) => shape.opaque = true,
             _ => {
                 if let Some(declaration) = stmt.as_declaration() {
-                    declare(&mut shape, declaration, declaration_file, export_context, scoping);
+                    declare(&mut shape, declaration, declaration_file, export_context, &mut walk);
                 }
             }
         }
@@ -521,7 +538,7 @@ fn declare(
     declaration: &Declaration<'_>,
     ambient: bool,
     exported: bool,
-    scoping: Option<&Scoping>,
+    walk: &mut Walk<'_>,
 ) {
     if let Declaration::TSImportEqualsDeclaration(d) = declaration
         && (d.import_kind.is_type() || alias_path(d).is_none())
@@ -533,7 +550,7 @@ fn declare(
         return;
     }
     let mut names: Vec<String> = Vec::new();
-    declare_in(&mut shape.locals, declaration, ambient, scoping, &mut names);
+    declare_in(&mut shape.locals, declaration, ambient, walk, &mut names);
     if exported {
         for name in names {
             let how = Export::Local(name.clone());
@@ -548,7 +565,7 @@ fn declare_in(
     scope: &mut Scope,
     declaration: &Declaration<'_>,
     ambient: bool,
-    scoping: Option<&Scoping>,
+    walk: &mut Walk<'_>,
     names: &mut Vec<String>,
 ) {
     fn bind<'s>(scope: &'s mut Scope, names: &mut Vec<String>, name: &str) -> &'s mut Binding {
@@ -559,13 +576,13 @@ fn declare_in(
         Declaration::TSEnumDeclaration(e) => {
             let binding = bind(scope, names, &e.id.name);
             if e.r#const {
-                add_const_enum(binding, e, ambient, scoping);
+                add_const_enum(binding, e, ambient, walk.scoping);
             } else {
                 binding.value_decl = true;
             }
         }
         Declaration::TSNamespaceDeclaration(ns) => {
-            let members = namespace_members(&ns.body, ambient || ns.declare, scoping);
+            let members = namespace_members(&ns.body, ambient || ns.declare, walk);
             let binding = bind(scope, names, &ns.id.name);
             set_namespace_value(binding, &ns.body);
             binding.merge_members(members);
@@ -595,6 +612,7 @@ fn declare_in(
                 binding.type_decl = true;
             } else if let Some(path) = alias_path(d) {
                 binding.alias = Some(path);
+                binding.alias_blocks.clone_from(&walk.blocks);
             } else {
                 binding.value_decl = true;
             }
@@ -603,16 +621,32 @@ fn declare_in(
     }
 }
 
+/// [`Binding::block`] of a hidden name that blocks of a merged namespace
+/// both declare.
+const MANY_BLOCKS: u32 = u32::MAX;
+
+/// State while reading a file's declarations.
+struct Walk<'s> {
+    scoping: Option<&'s Scoping>,
+    /// The id the next namespace block gets.
+    next_block: u32,
+    /// The namespace blocks being read, outermost first.
+    blocks: Vec<u32>,
+}
+
 /// The members a namespace body exports: in an `ambient` (`declare`d) one,
 /// every member.
 fn namespace_members(
     body: &TSNamespaceDeclarationBody<'_>,
     ambient: bool,
-    scoping: Option<&Scoping>,
+    walk: &mut Walk<'_>,
 ) -> Scope {
     let mut members = Scope::default();
     match body {
         TSNamespaceDeclarationBody::TSModuleBlock(block) => {
+            let id = walk.next_block;
+            walk.next_block += 1;
+            walk.blocks.push(id);
             let mut hidden = Scope::default();
             for stmt in &block.body {
                 let (declaration, scope) = match stmt {
@@ -623,16 +657,18 @@ fn namespace_members(
                         None => continue,
                     },
                 };
-                declare_in(scope, declaration, ambient, scoping, &mut Vec::new());
+                declare_in(scope, declaration, ambient, walk, &mut Vec::new());
             }
+            walk.blocks.pop();
             for (name, mut binding) in hidden {
                 binding.local_only = true;
+                binding.block = Some(id);
                 members.entry(name).or_insert(binding);
             }
         }
         // `namespace A.B { ... }`: `B` is a member of `A`.
         TSNamespaceDeclarationBody::TSNamespaceDeclaration(ns) => {
-            let nested = namespace_members(&ns.body, ambient || ns.declare, scoping);
+            let nested = namespace_members(&ns.body, ambient || ns.declare, walk);
             let binding = members.entry(ns.id.name.to_string()).or_default();
             set_namespace_value(binding, &ns.body);
             binding.merge_members(nested);
@@ -737,7 +773,9 @@ fn resolve_aliases(top: &mut Scope) {
             match target {
                 AliasTarget::Found(target) => {
                     binding.alias = None;
-                    binding.merge(Binding { local_only: binding.local_only, ..target });
+                    let local_only = binding.local_only;
+                    let block = binding.block;
+                    binding.merge(Binding { local_only, block, ..target });
                     progress = true;
                 }
                 AliasTarget::Unknown => {
@@ -775,7 +813,7 @@ fn collect_alias_targets<'s>(
     for (name, binding) in scope {
         key.push(name.clone());
         if let Some(alias) = &binding.alias {
-            found.push((key.clone(), alias_target(chain, alias)));
+            found.push((key.clone(), alias_target(chain, alias, &binding.alias_blocks)));
         }
         if let Some(members) = &binding.members {
             collect_alias_targets(members, chain, key, found);
@@ -785,12 +823,24 @@ fn collect_alias_targets<'s>(
     chain.pop();
 }
 
-/// What `alias` names, looked up from the innermost scope of `chain`.
-fn alias_target(chain: &[&Scope], alias: &[String]) -> AliasTarget {
+/// What `alias`, declared in the namespace `blocks`, names, looked up from
+/// the innermost scope of `chain`. A name another block of a merged
+/// namespace declares without exporting it is not seen there.
+fn alias_target(chain: &[&Scope], alias: &[String], blocks: &[u32]) -> AliasTarget {
     let Some((head, rest)) = alias.split_first() else { return AliasTarget::Unknown };
-    let Some(mut binding) = chain.iter().rev().find_map(|scope| scope.get(head)) else {
-        return AliasTarget::Unknown;
-    };
+    let mut found = None;
+    for scope in chain.iter().rev() {
+        let Some(binding) = scope.get(head) else { continue };
+        match binding.block {
+            _ if !binding.local_only => {}
+            Some(MANY_BLOCKS) | None => return AliasTarget::Unknown,
+            Some(block) if !blocks.contains(&block) => continue,
+            Some(_) => {}
+        }
+        found = Some(binding);
+        break;
+    }
+    let Some(mut binding) = found else { return AliasTarget::Unknown };
     for (i, name) in std::iter::once(head).chain(rest).enumerate() {
         if i > 0 {
             match binding.members.as_ref().and_then(|m| m.get(name)).filter(|b| !b.local_only) {

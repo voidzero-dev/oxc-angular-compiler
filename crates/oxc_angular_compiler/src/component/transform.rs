@@ -193,7 +193,9 @@ pub struct TransformOptions {
     /// Path to tsconfig.json for path aliases.
     ///
     /// Used when `cross_file_elision` is enabled to resolve path aliases
-    /// defined in tsconfig.json (e.g., `@app/*` -> `src/app/*`).
+    /// defined in tsconfig.json (e.g., `@app/*` -> `src/app/*`). With
+    /// `cross_file_elision` or `resolve_imported_values`, its `lib` and
+    /// `target` also tell whether `Iterator` has a value (es2025, esnext).
     #[cfg(feature = "cross_file_elision")]
     pub tsconfig_path: Option<std::path::PathBuf>,
 
@@ -3245,6 +3247,7 @@ fn strip_typescript(
     if !ambient_reads.is_empty() || has_dropped_imports {
         oxc_ast_visit::VisitMut::visit_program(&mut ambient_reads, &mut program);
         ambient_reads.drop_imports(&mut program);
+        ambient_reads.drop_aliases(&mut program);
         scoping = build_scoping(&program);
     }
 
@@ -4984,11 +4987,16 @@ pub fn transform_angular_file(
     // A read of the file's own ambient `const enum` (`NS.E.K`, `G.A` of a
     // `declare global` block, `E.K` of a `declare const enum`) is inlined like
     // TypeScript does (`5 /* NS.E.K */`): nothing defines it at runtime.
-    for site in
-        super::ambient_enum_reads::collect_local_reads(&parser_ret.program, semantic.scoping())
-    {
+    // An `import T2 = T` alias whose reads were all inlined goes, as
+    // TypeScript drops it: `var T2 = T` would throw for an ambient `T`.
+    let (local_reads, unused_aliases) =
+        super::ambient_enum_reads::collect_local_reads(&parser_ret.program, semantic.scoping());
+    for site in local_reads {
         let text = super::ambient_enum_reads::inlined_text(&site, source);
         debug_names.add_inlined_read(site.span, text, site.value);
+    }
+    for span in unused_aliases {
+        debug_names.add_removed_statement(span);
     }
     // With `resolve_imported_values`, a read of another file's ambient
     // `const enum` (`D.X`) is inlined too: the other module has no `D` at
@@ -6714,10 +6722,12 @@ pub fn transform_angular_file(
             import_elision_mut.elide(Ident::from_in(name.as_str(), allocator));
         }
     }
-    // An import of an ambient `const enum` whose reads were all inlined.
+    // An import whose reads were all inlined, or that names only types with
+    // no value: a `jit: true` class's downleveled output does not name it
+    // either (`1 /* D.A */`, `type: undefined`).
     #[cfg(feature = "cross_file_elision")]
     for name in &dropped_enum_imports {
-        import_elision_mut.elide(Ident::from_in(name.as_str(), allocator));
+        import_elision_mut.force_elide(Ident::from_in(name.as_str(), allocator));
     }
     let elision_edits = import_elision_edits(source, &parser_ret.program, &import_elision_mut);
 
@@ -7311,10 +7321,13 @@ fn imported_type_ends<'a>(
 }
 
 /// Whether the global `Iterator` has a value under `tsconfig_path`'s `lib`
-/// and `target` (see `tsconfig_lib`); `false` without one.
+/// and `target` (see `tsconfig_lib`). Read only where oxc already reads other
+/// files (`resolve_imported_values` or `cross_file_elision`); `false`
+/// otherwise, as before.
 #[cfg(feature = "cross_file_elision")]
 fn iterator_has_value(options: &TransformOptions) -> bool {
-    options.tsconfig_path.as_deref().is_some_and(super::tsconfig_lib::iterator_has_value)
+    (options.resolve_imported_values || options.cross_file_elision)
+        && options.tsconfig_path.as_deref().is_some_and(super::tsconfig_lib::iterator_has_value)
 }
 
 /// The analyzer behind both cross-file features (`cross_file_elision`'s

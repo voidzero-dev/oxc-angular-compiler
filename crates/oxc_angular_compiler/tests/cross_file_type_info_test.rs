@@ -8,13 +8,14 @@
 //!    with a plain `import`: `type: undefined` in the class metadata and in
 //!    JIT `ctorParameters`, no DI token (`ɵɵinvalidFactory`, NG2003 "This type
 //!    does not have a value"), and the import goes.
-//! 2. A read of another file's ambient `const enum` (`declare const enum`, or
-//!    one in a `.d.ts` file) is inlined (`5 /* D.X */`), and its import goes:
-//!    the other module has no runtime `D`. In JIT output, the file's own
-//!    qualified reads (`NS.E.K`, a `declare global` one) are inlined too
-//!    (AOT: `ambient_const_enum_reads_test.rs`).
+//! 2. A read of another file's `const enum` is inlined (`5 /* D.X */`), and
+//!    its import goes when nothing else uses it. An ambient one (`declare
+//!    const enum`, or one in a `.d.ts` file) has no runtime `D` at all. In
+//!    JIT output, the file's own qualified reads (`NS.E.K`, a `declare
+//!    global` one) are inlined too (AOT: `ambient_const_enum_reads_test.rs`).
 //! 3. `Iterator` has a value under the `es2025` and `esnext` libs (also
-//!    `esnext.iterator`): read from the tsconfig's `lib` and `target`.
+//!    `esnext.iterator`): read from the tsconfig's `lib` and `target`, only
+//!    with `resolve_imported_values` (or `cross_file_elision`).
 //!
 //! Without the options, the output stays as before.
 
@@ -330,7 +331,7 @@ export class Svc { constructor(@Inject('a') a: E, @Inject('b') b: D, r: R, @Inje
 }
 
 // ---------------------------------------------------------------------------
-// 2. Ambient `const enum` reads
+// 2. `const enum` reads
 // ---------------------------------------------------------------------------
 
 const ENUM_READS: &str = "import { Component, Input, HostBinding } from '@angular/core';
@@ -363,20 +364,24 @@ fn enum_read_files() -> [(&'static str, &'static str); 3] {
 
 /// TypeScript writes `w = "y" /* D.Y */`, `n = 5 /* ns.D.X */`, `d = 5 /* D.X */`,
 /// `[1 /* E.A */, 5 /* D.X */, ...]` and `useValue: 5 /* D.X */` in the
-/// providers of `ɵcmp` and the class metadata, and drops `D` from the import.
-/// A `const enum` with a body (`E`) keeps its object and reads in oxc's
-/// output, as under `isolatedModules`, like a same-file one.
+/// providers of `ɵcmp` and the class metadata. A `const enum` with a body
+/// (`E`) is inlined too in this file (`v = 8 /* E.C */`, `r = "b" /* RE.B */`,
+/// `m = "b" /* ns.E['B'] */`), though oxc keeps its object in its own file,
+/// as under `isolatedModules`. Only `import { R } from './e'` is left.
 #[test]
-fn ambient_const_enum_reads_are_inlined() {
+fn const_enum_reads_are_inlined() {
     for mode in MODES {
         let code = compile(&enum_read_files(), &aot(mode, true));
-        assert_contains(&code, "w=\"y\"/*D.Y*/;");
-        assert_contains(&code, "n=5/*ns.D.X*/;");
+        assert_contains(&code, "v=8/*E.C*/;w=\"y\"/*D.Y*/;r=\"b\"/*RE.B*/;");
+        assert_contains(&code, "n=5/*ns.D.X*/;m=\"b\"/*ns.E['B']*/;");
+        assert_contains(&code, "i:number=1/*E.A*/;");
         assert_contains(&code, "d=5/*D.X*/;");
-        assert_contains(&code, "return[E.A,5/*D.X*/,E[`B`]];");
-        assert_contains(&code, "{provide:\"y\",useValue:5}");
+        assert_contains(&code, "return[1/*E.A*/,5/*D.X*/,\"b\"/*E[`B`]*/];");
+        assert_contains(&code, "{provide:\"x\",useValue:1},{provide:\"y\",useValue:5}");
         assert_not_contains(&code, "useValue:D.X");
-        assert_contains(&code, "import{E,R}from\"./e\";");
+        assert_contains(&code, "import{R}from\"./e\";");
+        assert_not_contains(&code, "./barrel");
+        assert_not_contains(&code, "*asns");
     }
 }
 
@@ -389,18 +394,18 @@ fn ambient_const_enum_reads_stay_without_the_option() {
     assert_contains(&code, "w=D.Y;");
 }
 
-/// JIT: the same reads inlined (oxc's printer leaves out the comments), `D`
-/// dropped from the import.
+/// JIT: the same reads inlined (oxc's printer leaves out the comments), and
+/// only `import { R } from './e'` left.
 #[test]
-fn jit_ambient_const_enum_reads_are_inlined() {
+fn jit_const_enum_reads_are_inlined() {
     let code = compile(&enum_read_files(), &jit(true));
-    assert_contains(&code, "w=\"y\";");
-    assert_contains(&code, "n=5;");
-    assert_contains(&code, "d=5;");
-    assert_contains(&code, "return[E.A,5,E[`B`]];");
+    assert_contains(&code, "v=8;w=\"y\";r=\"b\";n=5;m=\"b\";i=1;d=5;");
+    assert_contains(&code, "return[1,5,\"b\"];");
+    assert_contains(&code, "provide:\"x\",useValue:1");
     assert_contains(&code, "provide:\"y\",useValue:5");
-    assert_contains(&code, "import{E,R}from\"./e\";");
-    assert_contains(&code, "v=E.C;");
+    assert_contains(&code, "import{R}from\"./e\";");
+    assert_not_contains(&code, "./barrel");
+    assert_not_contains(&code, "*asns");
 }
 
 /// Every `const enum` of a `.d.ts` file is ambient. TypeScript:
@@ -495,6 +500,12 @@ const ITERATOR: &str = "import { Injectable, Inject } from '@angular/core';
 export class Svc { constructor(@Inject('i') it: Iterator<number>) {} }";
 
 fn iterator_types(tsconfig: Option<&str>) -> Vec<String> {
+    iterator_types_with(tsconfig, true)
+}
+
+/// The `type:` of the first `Iterator` parameter in full, partial and JIT
+/// output, with `resolve_imported_values` set to `values`.
+fn iterator_types_with(tsconfig: Option<&str>, values: bool) -> Vec<String> {
     let dir = TempDir::new().unwrap();
     let path = write(&dir, "a.ts", ITERATOR);
     let tsconfig_path = tsconfig.map(|text| write(&dir, "tsconfig.json", text).into());
@@ -507,6 +518,7 @@ fn iterator_types(tsconfig: Option<&str>) -> Vec<String> {
         let options = TransformOptions {
             compilation_mode: mode,
             jit,
+            resolve_imported_values: values,
             tsconfig_path: tsconfig_path.clone(),
             ..Default::default()
         };
@@ -550,6 +562,14 @@ fn iterator_has_a_value_under_the_esnext_iterator_lib() {
     let tsconfig =
         r#"{"compilerOptions":{"target":"ES2022","lib":["es2022","dom","esnext.iterator"]}}"#;
     assert_eq!(iterator_types(Some(tsconfig)), ["Iterator", "Iterator", "Iterator"]);
+}
+
+/// The tsconfig's `lib` is read only where oxc reads other files: with
+/// `tsconfig_path` alone, the output stays as before.
+#[test]
+fn iterator_lib_is_not_read_without_the_option() {
+    let tsconfig = r#"{"compilerOptions":{"lib":["esnext","dom"]}}"#;
+    assert_eq!(iterator_types_with(Some(tsconfig), false), ["undefined", "undefined", "undefined"]);
 }
 
 // ---------------------------------------------------------------------------
@@ -687,4 +707,97 @@ fn alias_of_an_interface_has_no_type() {
     // Without the option: the names as written.
     let code = compile(&files, &aot(CompilationMode::Full, false));
     assert_eq!(param_types(&code), ["i1.Q.Z", "i1.R.Z", "i1.Top", "i1.Q.C"]);
+}
+
+// ---------------------------------------------------------------------------
+// Merged namespaces, `jit: true` classes, namespace imports
+// ---------------------------------------------------------------------------
+
+const MERGED: &str = "export namespace Lib2 { export declare const enum E { A = 1 } export class Thing {} }
+export namespace P2 { namespace Lib2 { export declare const enum E { A = 2 } export interface Thing {} } export const k = 1; }
+export namespace P2 { export import H = Lib2.E; export import T = Lib2.Thing; }
+export namespace Lib3 { export interface Thing {} }
+export namespace P3 { namespace Lib3 { export class Thing {} } export const k = Lib3.Thing; }
+export namespace P3 { export import H = Lib3.Thing; }
+export namespace Q { namespace Lib2 { export interface Thing {} } export import Same = Lib2.Thing; }
+";
+
+const MERGED_USES: &str = "import { Directive, Inject } from '@angular/core';
+import { P2, P3, Q } from './types';
+@Directive({ selector: '[d]' })
+export class Dir {
+  a = P2.H.A;
+  constructor(t: P2.T, @Inject('x') h: P3.H, @Inject('y') s: Q.Same) {}
+}";
+
+/// A name another block of a merged namespace declares without exporting it
+/// is not seen by an alias in this block: `Lib2` is the top-level one.
+/// ngtsc 22.3.0 (TypeScript 6.0.3): `a = 1 /* P2.H.A */`, `type: P2.T` with
+/// `ɵɵdirectiveInject(P2.T)`, `type: undefined` for `P3.H` (the top-level
+/// interface) and for `Q.Same` (a hidden name of the same block), and
+/// `import { P2 } from './types'` kept for `P2.T`.
+#[test]
+fn alias_skips_hidden_names_of_other_blocks() {
+    let files = [("types.ts", MERGED), ("a.ts", MERGED_USES)];
+    for mode in MODES {
+        let code = compile(&files, &aot(mode, true));
+        assert_contains(&code, "a=1/*P2.H.A*/;");
+        assert_eq!(param_types(&code), ["i1.P2.T", "undefined", "undefined"]);
+        assert_not_contains(&code, "invalidFactory");
+    }
+    let code = compile(&files, &jit(true));
+    assert_contains(&code, "a=1;");
+    assert_eq!(param_types(&code), ["P2.T", "undefined", "undefined"]);
+    assert_contains(&code, "import{P2,P3}from\"./types\";");
+}
+
+/// ngtsc 22.3.0 (full and partial): a `jit: true` class keeps
+/// `useValue: 1 /* D.A */` and `type: undefined` for the interface `I1`, and
+/// only `import { Svc } from './types'` is left of the two imports.
+#[test]
+fn jit_true_class_drops_inlined_and_valueless_imports() {
+    let files = [
+        ("e.ts", "export declare const enum D { A = 1 }\n"),
+        ("types.ts", "export interface I1 {}\nexport class Svc {}\n"),
+        (
+            "a.ts",
+            "import { Component } from '@angular/core';
+import { D } from './e';
+import { I1, Svc } from './types';
+@Component({ jit: true, selector: 'j', template: '', providers: [{ provide: 'k', useValue: D.A }] })
+export class J { constructor(a: I1, b: Svc) {} }",
+        ),
+    ];
+    for mode in MODES {
+        let code = compile(&files, &aot(mode, true));
+        assert_contains(&code, "useValue:1/*D.A*/");
+        assert_eq!(param_types(&code), ["undefined", "Svc"]);
+        assert_contains(&code, "import{Svc}from\"./types\";");
+        assert_not_contains(&code, "./e");
+    }
+}
+
+/// ngtsc 22.3.0 (full, partial and JIT): `import * as t` goes when its only
+/// uses are constructor parameter types with no value (`type: undefined`);
+/// `u` stays for `type: u.Svc`.
+#[test]
+fn namespace_import_of_valueless_param_types_goes() {
+    let files = [
+        ("types.ts", "export interface I1 {}\nexport class Svc {}\n"),
+        (
+            "a.ts",
+            "import { Injectable } from '@angular/core';
+import * as t from './types';
+import * as u from './types';
+@Injectable()
+export class S { constructor(a: t.I1, b: u.I1, c: u.Svc) {} }",
+        ),
+    ];
+    let code = compile(&files, &jit(true));
+    assert_eq!(param_types(&code), ["undefined", "undefined", "u.Svc"]);
+    assert_not_contains(&code, "*ast");
+    assert_contains(&code, "import*asufrom\"./types\";");
+    // Without the option: kept, with the names as written.
+    let code = compile(&files, &jit(false));
+    assert_contains(&code, "import*astfrom\"./types\";");
 }

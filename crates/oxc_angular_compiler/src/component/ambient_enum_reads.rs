@@ -12,8 +12,11 @@
 //! - in AOT output only, `E.K` of the file's own `declare const enum E`
 //!   (in JIT output oxc's transformer inlines it);
 //! - with `resolve_imported_values`, a read through an import of another
-//!   file's ambient `const enum` (`D.X`, `ns.D.X`, a re-export), whose import
-//!   is then dropped: the other module exports no `D` at runtime.
+//!   file's `const enum` (`D.X`, `ns.D.X`, a re-export), whose import is
+//!   then dropped when nothing else uses it. An ambient one has no runtime
+//!   `D` at all. A `const enum` with a body keeps its object in oxc's output
+//!   of its own file, as under `isolatedModules`, but its reads in other
+//!   files are inlined, as ngtsc (without `isolatedModules`) writes them.
 //!
 //! The AOT output is edited as text, like TypeScript prints it:
 //! `5 /* NS.E.K */`, `(-1 /* D.N */).toFixed()`, `3 - -1 /* D.N */`. The JIT
@@ -29,13 +32,17 @@ use oxc_ast_visit::Visit;
 use oxc_semantic::Scoping;
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::constant_value::ConstantValue;
+use oxc_syntax::reference::ReferenceId;
 use oxc_syntax::symbol::SymbolId;
 use rustc_hash::{FxHashMap, FxHashSet};
+
+#[cfg(feature = "cross_file_elision")]
+use super::cross_file_elision::PathEnd;
 
 /// The member values of a `const enum`, by member name.
 pub(crate) type EnumMembers = FxHashMap<String, ConstantValue>;
 
-/// The reads of other files' ambient `const enum`s found in a file (see
+/// The reads of other files' `const enum`s found in a file (see
 /// [`collect_imported_reads`]).
 #[derive(Debug, Default)]
 pub(crate) struct ImportedEnumReads {
@@ -48,7 +55,9 @@ pub(crate) struct ImportedEnumReads {
     /// The local names of the imports to drop: those whose every value use
     /// is an inlined read, and named or default imports, used only in types,
     /// of an ambient `const enum`, interface or type alias (the other module
-    /// exports no value for them).
+    /// exports no value for them), and namespace imports used only in
+    /// constructor parameter types that have no value (`a: t.I1`). The
+    /// output names none of them, also in a `jit: true` class.
     pub(crate) dropped_imports: FxHashSet<String>,
 }
 
@@ -120,11 +129,26 @@ fn read_path<'b, 'a>(
 
 /// The ambient `const enum`s a file declares, by qualified name: those in
 /// its namespaces (`["NS", "E"]`) and those in its `declare global` blocks.
+/// Also the file's top-level `import X = NS.E` aliases.
 #[derive(Default)]
 struct AmbientEnums {
     namespaced: FxHashMap<Vec<String>, EnumMembers>,
     global: FxHashMap<Vec<String>, EnumMembers>,
+    aliases: FxHashMap<SymbolId, Alias>,
 }
+
+/// A top-level `import X = NS.E`: the symbol `NS` resolves to, and `E`.
+struct Alias {
+    head: SymbolId,
+    /// The reference to `NS`.
+    head_reference: ReferenceId,
+    rest: Vec<String>,
+    /// The statement, when not exported.
+    statement: Option<Span>,
+}
+
+/// Bounds a chain of aliases (`import A = NS; import B = A.E`).
+const MAX_ALIAS_CHAIN: usize = 8;
 
 impl AmbientEnums {
     fn collect(program: &Program<'_>, scoping: &Scoping) -> Self {
@@ -145,6 +169,16 @@ impl AmbientEnums {
                 Declaration::TSGlobalDeclaration(global) => {
                     for stmt in &global.body.body {
                         enums.member(stmt, true, &mut Vec::new(), scoping, true);
+                    }
+                }
+                Declaration::TSImportEqualsDeclaration(d) if !d.import_kind.is_type() => {
+                    if let Some(symbol) = d.id.symbol_id.get()
+                        && let Some(mut alias) = Alias::of(d, scoping)
+                    {
+                        if matches!(stmt, Statement::TSImportEqualsDeclaration(_)) {
+                            alias.statement = Some(stmt.span());
+                        }
+                        enums.aliases.insert(symbol, alias);
                     }
                 }
                 _ => {}
@@ -213,6 +247,95 @@ impl AmbientEnums {
             _ => {}
         }
     }
+}
+
+impl Alias {
+    /// What `import X = NS.E` names; `None` for `import X = require(...)`.
+    fn of(d: &oxc_ast::ast::TSImportEqualsDeclaration<'_>, scoping: &Scoping) -> Option<Self> {
+        use oxc_ast::ast::{TSModuleReference, TSTypeName};
+        let mut rest = Vec::new();
+        let mut name = match &d.module_reference {
+            TSModuleReference::IdentifierReference(id) => return Self::new(id, rest, scoping),
+            TSModuleReference::QualifiedName(name) => name,
+            TSModuleReference::ExternalModuleReference(_) => return None,
+        };
+        loop {
+            rest.push(name.right.name.to_string());
+            match &name.left {
+                TSTypeName::IdentifierReference(id) => {
+                    rest.reverse();
+                    return Self::new(id, rest, scoping);
+                }
+                TSTypeName::QualifiedName(left) => name = left,
+                TSTypeName::ThisExpression(_) => return None,
+            }
+        }
+    }
+
+    fn new(head: &IdentifierReference<'_>, rest: Vec<String>, scoping: &Scoping) -> Option<Self> {
+        let head_reference = head.reference_id.get()?;
+        let head = scoping.get_reference(head_reference).symbol_id()?;
+        Some(Self { head, head_reference, rest, statement: None })
+    }
+}
+
+impl AmbientEnums {
+    /// The statements of the aliases whose reads were all inlined
+    /// (`inlined` holds the heads of those reads): TypeScript then drops
+    /// them, and `var T2 = T` would throw for an ambient `T`. An exported
+    /// alias, or one still read, stays. With `types_read`, a use in a type
+    /// counts as a read too: the AOT class metadata may print it
+    /// (`type: E3`).
+    fn unused_aliases(
+        &self,
+        scoping: &Scoping,
+        inlined: &FxHashSet<ReferenceId>,
+        types_read: bool,
+    ) -> Vec<Span> {
+        let mut gone = inlined.clone();
+        // A reference from another alias (`import N4 = N2`) counts as a read.
+        let alias_heads: FxHashSet<ReferenceId> =
+            self.aliases.values().map(|alias| alias.head_reference).collect();
+        let mut removed: FxHashSet<SymbolId> = FxHashSet::default();
+        let mut spans = Vec::new();
+        loop {
+            let mut progress = false;
+            for (symbol, alias) in &self.aliases {
+                let Some(statement) = alias.statement else { continue };
+                if removed.contains(symbol) {
+                    continue;
+                }
+                let references = scoping.get_resolved_reference_ids(*symbol);
+                let read_left = references.iter().any(|id| {
+                    !gone.contains(id)
+                        && (types_read
+                            || scoping.get_reference(*id).is_value()
+                            || alias_heads.contains(id))
+                });
+                if read_left || !references.iter().any(|id| gone.contains(id)) {
+                    continue;
+                }
+                removed.insert(*symbol);
+                gone.insert(alias.head_reference);
+                spans.push(statement);
+                progress = true;
+            }
+            if !progress {
+                return spans;
+            }
+        }
+    }
+}
+
+/// The reference id of the head of the member read `expr` (`NS` of
+/// `NS.E.K`).
+fn head_reference(expr: &Expression<'_>) -> Option<ReferenceId> {
+    read_path(expr)?.0.reference_id.get()
+}
+
+/// The symbol `id` resolves to.
+fn reference_symbol(id: &IdentifierReference<'_>, scoping: &Scoping) -> Option<SymbolId> {
+    scoping.get_reference(id.reference_id.get()?).symbol_id()
 }
 
 /// The members of `e` whose value `scoping` (built with enum evaluation)
@@ -290,35 +413,54 @@ struct Resolver<'s> {
     scoping: &'s Scoping,
     enums: AmbientEnums,
     imported: Option<&'s ImportedEnumReads>,
-    /// The unqualified reads to inline (AOT only).
-    by_symbol: Option<FxHashMap<SymbolId, EnumMembers>>,
+    /// The `declare const enum`s, by symbol.
+    by_symbol: FxHashMap<SymbolId, EnumMembers>,
+    /// Whether `E.K` of a `declare const enum E` is inlined (AOT only: in JIT
+    /// output oxc's transformer does it). Through an alias it always is.
+    unqualified: bool,
 }
 
 impl Resolver<'_> {
     /// The value `expr` reads, when it is one of the reads to inline.
     fn value_of(&self, expr: &Expression<'_>) -> Option<&ConstantValue> {
         let (head, path) = read_path(expr)?;
-        let (member, enum_path) = path.split_last()?;
-        let symbol = head
-            .reference_id
-            .get()
-            .and_then(|reference| self.scoping.get_reference(reference).symbol_id());
-        let Some(symbol) = symbol else {
+        let Some(mut symbol) = reference_symbol(head, self.scoping) else {
             // An unbound name: a global a `declare global` block declares.
+            let (member, enum_path) = path.split_last()?;
             let mut name = vec![head.name.to_string()];
             name.extend(enum_path.iter().map(|s| (*s).to_string()));
             return self.enums.global.get(&name)?.get(*member);
         };
+        // The names read, from the namespace or enum the head names.
+        let mut names: Vec<&str> = path;
+        let mut head_name = head.name.as_str();
+        let mut aliased = false;
+        // `import N2 = NS` or `import E3 = NS.E`: TypeScript inlines through
+        // the alias (`5 /* E3.K */`).
+        for _ in 0..MAX_ALIAS_CHAIN {
+            let Some(alias) = self.enums.aliases.get(&symbol) else { break };
+            symbol = alias.head;
+            head_name = self.scoping.symbol_name(symbol);
+            names = alias.rest.iter().map(String::as_str).chain(names).collect();
+            aliased = true;
+        }
+        let (member, enum_path) = names.split_last()?;
         let at_root = self.scoping.symbol_scope_id(symbol) == self.scoping.root_scope_id();
         let flags = self.scoping.symbol_flags(symbol);
         if at_root && flags.is_import() {
-            let mut name = vec![head.name.to_string()];
-            name.extend(path.iter().map(|s| (*s).to_string()));
+            if aliased {
+                return None;
+            }
+            let mut name = vec![head_name.to_string()];
+            name.extend(names.iter().map(|s| (*s).to_string()));
             return self.imported?.reads.get(&name);
         }
         // `E.K` of a `declare const enum E`, in any scope.
         if enum_path.is_empty() {
-            return self.by_symbol.as_ref()?.get(&symbol)?.get(*member);
+            if !(self.unqualified || aliased) {
+                return None;
+            }
+            return self.by_symbol.get(&symbol)?.get(*member);
         }
         // A file-level namespace (`NS.E.K`).
         if !at_root
@@ -329,7 +471,7 @@ impl Resolver<'_> {
         {
             return None;
         }
-        let mut name = vec![head.name.to_string()];
+        let mut name = vec![head_name.to_string()];
         name.extend(enum_path.iter().map(|s| (*s).to_string()));
         self.enums.namespaced.get(&name)?.get(*member)
     }
@@ -338,24 +480,30 @@ impl Resolver<'_> {
 /// The reads of the file's own ambient `const enum`s in `program` (see the
 /// module docs), for the AOT output. `scoping` has to be built with enum
 /// evaluation.
-pub(crate) fn collect_local_reads(program: &Program<'_>, scoping: &Scoping) -> Vec<ReadSite> {
+pub(crate) fn collect_local_reads(
+    program: &Program<'_>,
+    scoping: &Scoping,
+) -> (Vec<ReadSite>, Vec<Span>) {
     let by_symbol = ambient_enums_by_symbol(program, scoping);
     let enums = AmbientEnums::collect(program, scoping);
     if by_symbol.is_empty() && enums.namespaced.is_empty() && enums.global.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
-    let resolver = Resolver { scoping, enums, imported: None, by_symbol: Some(by_symbol) };
+    let resolver = Resolver { scoping, enums, imported: None, by_symbol, unqualified: true };
     let mut sites = Vec::new();
+    let mut inlined = FxHashSet::default();
     let mut visitor = Sites {
         member_object: false,
         on_read: |expr: &Expression<'_>, member_object| {
             let Some(value) = resolver.value_of(expr) else { return false };
             sites.push(ReadSite { span: expr.span(), value: value.clone(), member_object });
+            inlined.extend(head_reference(expr));
             true
         },
     };
     visitor.visit_program(program);
-    sites
+    let aliases = resolver.enums.unused_aliases(scoping, &inlined, true);
+    (sites, aliases)
 }
 
 /// Walks a program's expressions, calling `on_read` with each and whether
@@ -398,6 +546,8 @@ pub(crate) struct InlineAmbientEnumReads<'s, 'a> {
     resolver: Resolver<'s>,
     ast: oxc_ast::builder::AstBuilder<'a>,
     pub(crate) changed: bool,
+    /// The heads of the reads inlined.
+    inlined: FxHashSet<ReferenceId>,
 }
 
 impl<'s, 'a> InlineAmbientEnumReads<'s, 'a> {
@@ -408,14 +558,21 @@ impl<'s, 'a> InlineAmbientEnumReads<'s, 'a> {
         imported: Option<&'s ImportedEnumReads>,
     ) -> Self {
         let enums = AmbientEnums::collect(program, scoping);
-        let resolver = Resolver { scoping, enums, imported, by_symbol: None };
-        Self { resolver, ast, changed: false }
+        // Only reads through an alias need them.
+        let by_symbol = if enums.aliases.is_empty() {
+            FxHashMap::default()
+        } else {
+            ambient_enums_by_symbol(program, scoping)
+        };
+        let resolver = Resolver { scoping, enums, imported, by_symbol, unqualified: false };
+        Self { resolver, ast, changed: false, inlined: FxHashSet::default() }
     }
 
     /// Whether there is nothing to rewrite.
     pub(crate) fn is_empty(&self) -> bool {
         self.resolver.enums.namespaced.is_empty()
             && self.resolver.enums.global.is_empty()
+            && self.resolver.by_symbol.is_empty()
             && self.resolver.imported.is_none_or(|imported| imported.reads.is_empty())
     }
 
@@ -444,6 +601,17 @@ impl<'s, 'a> InlineAmbientEnumReads<'s, 'a> {
                     oxc_allocator::GetAllocator::allocator(&self.ast).alloc_str(s.as_str());
                 Expression::new_string_literal(span, s, None, &self.ast)
             }
+        }
+    }
+
+    /// Drop the top-level `import X = NS.E` aliases whose reads were all
+    /// inlined (see [`AmbientEnums::unused_aliases`]).
+    pub(crate) fn drop_aliases(&self, program: &mut Program<'a>) {
+        // The JIT `ctorParameters` are in the program already: a type use
+        // left is erased.
+        let spans = self.resolver.enums.unused_aliases(self.resolver.scoping, &self.inlined, false);
+        if !spans.is_empty() {
+            program.body.retain(|stmt| !spans.contains(&stmt.span()));
         }
     }
 
@@ -480,6 +648,7 @@ impl<'s, 'a> InlineAmbientEnumReads<'s, 'a> {
 impl<'a> oxc_ast_visit::VisitMut<'a> for InlineAmbientEnumReads<'_, 'a> {
     fn visit_expression(&mut self, it: &mut Expression<'a>) {
         if let Some(value) = self.resolver.value_of(it) {
+            self.inlined.extend(head_reference(it));
             let literal = self.literal(value, it.span());
             let _ = it.take_in(&self.ast);
             *it = literal;
@@ -509,8 +678,8 @@ struct Found {
     path: Vec<String>,
 }
 
-/// The reads of other files' ambient `const enum`s in `program`, through
-/// its imports, with `analyzer` resolving them from `path`, and the imports
+/// The reads of other files' `const enum`s in `program`, through its
+/// imports, with `analyzer` resolving them from `path`, and the imports
 /// to drop (see [`ImportedEnumReads::dropped_imports`]): TypeScript elides
 /// them, and oxc's JIT output keeps imports otherwise.
 #[cfg(feature = "cross_file_elision")]
@@ -520,8 +689,6 @@ pub(crate) fn collect_imported_reads(
     analyzer: &super::CrossFileAnalyzer,
     path: &str,
 ) -> ImportedEnumReads {
-    use oxc_syntax::reference::ReferenceId;
-
     let mut imports: FxHashMap<&str, Imported<'_>> = FxHashMap::default();
     for stmt in &program.body {
         let Statement::ImportDeclaration(import) = stmt else { continue };
@@ -599,7 +766,7 @@ pub(crate) fn collect_imported_reads(
             continue;
         }
         let members = members_of.entry((local.clone(), enum_path.to_vec())).or_insert_with(|| {
-            analyzer.ambient_const_enum_members(imported.module, &export_path, from)
+            analyzer.const_enum_members(imported.module, &export_path, from, false)
         });
         if let Some(value) = members.as_ref().and_then(|members| members.get(member)) {
             inlined.insert(reference);
@@ -613,6 +780,10 @@ pub(crate) fn collect_imported_reads(
 
     // An import with no value use left: dropped when every value use was an
     // inlined read, or when the other file shows no runtime value for it.
+    // A constructor parameter type that names it and has a value keeps it:
+    // `ctorParameters` (JIT, a `jit: true` class) and the class metadata
+    // write `type: P2.T`.
+    let param_paths = ctor_param_type_paths(program);
     for (local, imported) in &imports {
         let Some(symbol) = scoping.get_root_binding((*local).into()) else { continue };
         let value_uses_left = scoping.get_resolved_reference_ids(symbol).iter().any(|id| {
@@ -622,22 +793,94 @@ pub(crate) fn collect_imported_reads(
         if value_uses_left {
             continue;
         }
+        let param_types = param_types_of(&param_paths, local, imported, analyzer, from);
+        if param_types == ParamTypes::Value {
+            continue;
+        }
         if inlined_locals.contains(*local) {
             result.dropped_imports.insert((*local).to_string());
             continue;
         }
-        let Some(name) = imported.name else { continue };
-        let export_path = [name];
-        let no_value = match analyzer.type_path_end(imported.module, &export_path, from) {
-            super::cross_file_elision::PathEnd::NoValue => true,
-            super::cross_file_elision::PathEnd::ConstEnum => {
-                analyzer.ambient_const_enum_members(imported.module, &export_path, from).is_some()
+        let no_value = match imported.name {
+            Some(name) => {
+                let export_path = [name];
+                match analyzer.type_path_end(imported.module, &export_path, from) {
+                    PathEnd::NoValue => true,
+                    PathEnd::ConstEnum => analyzer
+                        .const_enum_members(imported.module, &export_path, from, true)
+                        .is_some(),
+                    PathEnd::Unknown => false,
+                }
             }
-            super::cross_file_elision::PathEnd::Unknown => false,
+            // `import * as t` used only in types: dropped when constructor
+            // parameter types name it, all with no value (`a: t.I1`).
+            None => param_types == ParamTypes::NoValue,
         };
         if no_value {
             result.dropped_imports.insert((*local).to_string());
         }
     }
     result
+}
+
+/// What the constructor parameter types that name an import end at.
+#[cfg(feature = "cross_file_elision")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParamTypes {
+    /// None names it.
+    None,
+    /// Each is a `const enum`, interface or type alias: the class metadata
+    /// and `ctorParameters` write `type: undefined`.
+    NoValue,
+    /// One has a value, or can't be followed: the output names the import.
+    Value,
+}
+
+/// The constructor parameter types of the file's classes, as names
+/// (`["t", "I1"]` for `a: t.I1`, after `T | null` narrowing).
+#[cfg(feature = "cross_file_elision")]
+fn ctor_param_type_paths<'a>(program: &Program<'a>) -> Vec<Vec<oxc_str::Ident<'a>>> {
+    let mut paths = Vec::new();
+    for site in crate::util::declared_classes(program) {
+        let Some(ctor) = crate::util::find_constructor(site.class) else { continue };
+        for param in &ctor.value.params.items {
+            paths.extend(
+                param
+                    .type_annotation
+                    .as_ref()
+                    .and_then(|annotation| {
+                        crate::class_metadata::param_type_reference(&annotation.type_annotation)
+                    })
+                    .and_then(|type_ref| crate::class_metadata::entity_path(&type_ref.type_name)),
+            );
+        }
+    }
+    paths
+}
+
+/// [`ParamTypes`] of the import `local` (`a: t.I1`, `t: P2.T`), from the
+/// [`ctor_param_type_paths`].
+#[cfg(feature = "cross_file_elision")]
+fn param_types_of(
+    param_paths: &[Vec<oxc_str::Ident<'_>>],
+    local: &str,
+    imported: &Imported<'_>,
+    analyzer: &super::CrossFileAnalyzer,
+    from: &std::path::Path,
+) -> ParamTypes {
+    let mut found = ParamTypes::None;
+    for type_path in param_paths.iter().filter(|path| path[0].as_str() == local) {
+        let export_path: Vec<&str> = imported
+            .name
+            .into_iter()
+            .chain(type_path[1..].iter().map(oxc_str::Ident::as_str))
+            .collect();
+        if export_path.is_empty()
+            || analyzer.type_path_end(imported.module, &export_path, from) == PathEnd::Unknown
+        {
+            return ParamTypes::Value;
+        }
+        found = ParamTypes::NoValue;
+    }
+    found
 }

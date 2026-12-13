@@ -708,6 +708,15 @@ impl<'a> ImportElisionAnalyzer<'a> {
         }
     }
 
+    /// Remove `name`'s import even where [`Self::preserve`] kept it: the
+    /// compiled output names it nowhere, such as an import whose every read
+    /// was inlined (`ambient_enum_reads`).
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn force_elide(&mut self, name: Ident<'a>) {
+        self.kept_by_output.remove(&name);
+        self.type_only_specifiers.insert(name);
+    }
+
     /// Check if a specifier name should be elided (removed).
     pub fn should_elide(&self, name: &str) -> bool {
         self.type_only_specifiers.contains(&Ident::from(name))

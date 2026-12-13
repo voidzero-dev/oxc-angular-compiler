@@ -87,3 +87,73 @@ fn own_ambient_const_enum_reads_are_inlined() {
         }
     }
 }
+
+const ALIASES: &str = "import { Injectable } from '@angular/core';
+export namespace NS { export declare const enum E { K = 5 } export const z = 1; }
+declare const enum T { A = 7 }
+import N2 = NS;
+import E3 = NS.E;
+import N4 = N2;
+import T2 = T;
+import Z = NS;
+@Injectable()
+export class S { a = N2.E.K; b = E3.K; c = N4.E['K']; d = T2.A; z = Z.z; e = Z.E.K; }";
+
+fn compile_source(source: &str, options: &TransformOptions) -> String {
+    let allocator = Allocator::default();
+    let result = oxc_angular_compiler::transform_angular_file(
+        &allocator,
+        "a.ts",
+        source,
+        Some(options),
+        None,
+    );
+    assert!(!result.has_errors(), "unexpected errors: {:?}", result.diagnostics);
+    result.code.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Reads through `import X = NS.E` aliases are inlined, and an alias left
+/// with no read goes: `var T2 = T` would throw, `T` being ambient. ngtsc
+/// 22.3.0 (full, partial and JIT): `a = 5 /* N2.E.K */`, `b = 5 /* E3.K */`,
+/// `c = 5 /* N4.E['K'] */`, `d = 7 /* T2.A */`, `e = 5 /* Z.E.K */`; only
+/// `var Z = NS` stays, for `z = Z.z`.
+#[test]
+fn reads_through_aliases_are_inlined() {
+    for mode in [CompilationMode::Full, CompilationMode::Partial] {
+        let options = TransformOptions { compilation_mode: mode, ..Default::default() };
+        let code = compile_source(ALIASES, &options);
+        assert_contains(
+            &code,
+            "a=5/*N2.E.K*/;b=5/*E3.K*/;c=5/*N4.E['K']*/;d=7/*T2.A*/;z=Z.z;e=5/*Z.E.K*/;",
+        );
+        assert_contains(&code, "importZ=NS;");
+        for alias in ["importN2", "importE3", "importN4", "importT2"] {
+            assert!(!code.contains(alias), "{alias} in:\n{code}");
+        }
+    }
+    let code = compile_source(ALIASES, &TransformOptions { jit: true, ..Default::default() });
+    assert_contains(&code, "a=5;b=5;c=5;d=7;z=Z.z;e=5;");
+    assert_contains(&code, "varZ=NS;");
+    for alias in ["varN2", "varE3", "varN4", "varT2"] {
+        assert!(!code.contains(alias), "{alias} in:\n{code}");
+    }
+}
+
+/// An alias still named by a constructor parameter type stays: the class
+/// metadata and `ctorParameters` print the type. (ngtsc 22.3.0 writes
+/// `type: undefined` for it and drops the alias; oxc keeps both, which runs.)
+#[test]
+fn alias_used_as_a_param_type_stays() {
+    let source = "import { Injectable, Inject } from '@angular/core';
+export namespace NS { export declare const enum E { K = 5 } export const z = 1; }
+import E3 = NS.E;
+@Injectable()
+export class S { b = E3.K; constructor(@Inject('x') a: E3) {} }";
+    let options = TransformOptions::default();
+    let code = compile_source(source, &options);
+    assert_contains(&code, "b=5/*E3.K*/;");
+    assert_contains(&code, "importE3=NS.E;");
+    let code = compile_source(source, &TransformOptions { jit: true, ..Default::default() });
+    assert_contains(&code, "b=5;");
+    assert_contains(&code, "varE3=NS.E;");
+}
