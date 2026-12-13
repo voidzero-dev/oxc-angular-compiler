@@ -9,7 +9,7 @@
 //! - `@Pipe` and `@NgModule`.
 //!
 //! An abstract `@Directive()` (no selector) and `@Injectable` (unless
-//! `strictInjectionParameters`, which oxc has no option for) keep
+//! `strictInjectionParameters`, see `strict_injection_parameters_test`) keep
 //! `ɵɵinvalidFactory()` instead. JIT never checks tokens.
 //!
 //! Every expectation was checked against @angular/compiler-cli 22.3.0
