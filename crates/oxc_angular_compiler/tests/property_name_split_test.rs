@@ -315,7 +315,8 @@ fn structural_attr_and_animate_keys_are_dropped() {
 //
 // Templates: `@angular/compiler` 22.3.0 (JIT facade) and ngtsc 22.3.2. Host
 // bindings: the JIT facade of 19.2.25, 21.2.27, 22.2.2 and 22.3.3, and ngtsc
-// 22.3.2 for `@HostBinding`.
+// 22.3.2 for `@HostBinding`. The `class!class.zz` line is from 22.3.0 only:
+// 22.3.2 and 22.3.3 emit `domProperty("class!class.zz", ctx.v)`.
 
 #[test]
 fn template_name_is_split_once() {
@@ -355,6 +356,7 @@ fn host_name_is_split_once() {
     }
     assert_has(&host("class.class.h", None), r#"i0.ɵɵclassProp("class.h", ctx.v)"#);
     assert_has(&host("class.class.a.b", None), r#"i0.ɵɵclassProp("class.a.b", ctx.v)"#);
+    // 22.3.0 JIT facade (22.3.2 and 22.3.3 keep `class!class.zz` as a DOM property).
     assert_has(&host("class!class.zz", None), r#"i0.ɵɵclassProp("class.zz", ctx.v)"#);
     assert_has(&host_binding("class.class.hc", None), r#"i0.ɵɵclassProp("class.hc", ctx.p)"#);
     for version in ["19.2.25", "21.2.27", "22.2.2"] {
