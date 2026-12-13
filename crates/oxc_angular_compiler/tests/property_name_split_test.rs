@@ -241,3 +241,72 @@ fn template_important() {
     let code = template(r#"<div [class.a.b!important]="w"></div>"#, Some("22.2.2"));
     assert_has(&code, r#"i0.ɵɵclassProp("a", ctx.w)"#);
 }
+
+// ---- 5. Structural keys: split as `[x]`, then `createTemplateBinding` ----
+//
+// The structural template keeps a `style.` / `class.` key as a style or class
+// binding on the template (no consts entry) and drops an `attr.` or
+// `animate.` one. Same in ngtsc 22.3.2 (full mode).
+
+#[test]
+fn structural_style_and_class_keys() {
+    let code = template(r#"<div *style.width.px="w"></div>"#, None);
+    assert_has(&code, r#"i0.ɵɵdomTemplate(0, C_div_0_Template, 1, 0, "div");"#);
+    assert_has(&code, r#"if ((rf & 2)) { i0.ɵɵstyleProp("width", ctx.w, "px"); }"#);
+    assert!(!code.contains("consts"), "{code}");
+    assert!(!code.contains("Property("), "{code}");
+
+    let code = template(r#"<div *style.--x="w"></div>"#, None);
+    assert_has(&code, r#"i0.ɵɵstyleProp("--%NS%x", ctx.w);"#);
+    assert!(!code.contains("consts"), "{code}");
+
+    let code = template(r#"<div *class.foo="w"></div>"#, None);
+    assert_has(&code, r#"i0.ɵɵclassProp("foo", ctx.w);"#);
+    assert!(!code.contains("consts"), "{code}");
+
+    let code = template(r#"<div *class.a.b="w"></div>"#, None);
+    assert_has(&code, r#"i0.ɵɵclassProp("a.b", ctx.w);"#);
+
+    // On an `<ng-template>`, the binding is on the outer template.
+    let code = template(r#"<ng-template *style.width="w"></ng-template>"#, None);
+    assert_has(&code, r#"if ((rf & 2)) { i0.ɵɵstyleProp("width", ctx.w); }"#);
+    assert!(!code.contains("consts"), "{code}");
+
+    // 19.2.25, 21.2.27, 22.2.2: same, `class.a.b` binds `a`, no namespace.
+    for version in ["19.2.25", "21.2.27", "22.2.2"] {
+        let v = Some(version);
+        let code = template(r#"<div *style.width.px="w"></div>"#, v);
+        assert_has(&code, r#"("width", ctx.w, "px")"#);
+        assert!(!code.contains("consts"), "{code}");
+        assert_has(&template(r#"<div *class.a.b="w"></div>"#, v), r#"Prop("a", ctx.w)"#);
+    }
+    let code = template(r#"<div *style.--x="w"></div>"#, Some("21.2.27"));
+    assert_has(&code, r#"i0.ɵɵstyleProp("--x", ctx.w);"#);
+    // 22.2.3: `class.a.b` binds `a.b`.
+    assert_has(&template(r#"<div *class.a.b="w"></div>"#, Some("22.2.3")), r#"("a.b", ctx.w)"#);
+}
+
+#[test]
+fn structural_attr_and_animate_keys_are_dropped() {
+    for tpl in [
+        r#"<div *attr.title="w"></div>"#,
+        r#"<div *attr.x="a; b: w"></div>"#,
+        r#"<div *animate.x="w"></div>"#,
+    ] {
+        let code = template(tpl, None);
+        assert!(!code.contains("rf&2"), "{tpl}: {code}");
+        assert!(!code.contains("consts"), "{tpl}: {code}");
+    }
+    let code = template(r#"<div *attr.title="w" title="t"></div>"#, None);
+    assert_has(&code, r#"consts: [["title", "t"]]"#);
+    assert!(!code.contains("rf&2"), "{code}");
+
+    // Before 20.2 (checked on 19.2.25 and 20.1.8), `animate.x` is a property.
+    for version in ["19.2.25", "20.1.8"] {
+        let code = template(r#"<div *animate.x="w"></div>"#, Some(version));
+        assert_has(&code, r#"consts: [[4, "animate.x"]]"#);
+        assert_has(&code, r#"("animate.x", ctx.w)"#);
+        let code = template(r#"<div *attr.title="w"></div>"#, Some(version));
+        assert!(!code.contains("rf&2"), "{code}");
+    }
+}

@@ -967,15 +967,28 @@ impl<'a> HtmlToR3Transform<'a> {
         }
     }
 
-    /// The binding type of a structural template's bound key: an attribute for
-    /// `*:xlink:href="x"` (see [`Self::is_namespaced_attribute`]), which ingest
-    /// drops as Angular's `createTemplateBinding` does, else a property.
-    fn template_binding_type(&self, key: &str) -> BindingType {
-        if self.is_namespaced_attribute(key) {
-            BindingType::Attribute
-        } else {
-            BindingType::Property
-        }
+    /// A structural template's bound key (`*style.width.px="x"`, a microsyntax
+    /// key such as `ngForOf`), split as a `[x]` name: Angular's
+    /// `categorizePropertyAttributes` runs `createBoundElementProperty` on each
+    /// one. Ingest then drops an attribute or animation binding (`*attr.x`,
+    /// `*animate.x`, `*:xlink:href`) as `createTemplateBinding` does, and keeps a
+    /// style or class binding on the template. Returns the binding type, name,
+    /// unit and security context.
+    fn template_binding_key(
+        &self,
+        key: &str,
+    ) -> (BindingType, Ident<'a>, Option<Ident<'a>>, SecurityContext) {
+        let (binding_type, name, unit) = self.split_property_name(key);
+        let security_context = match binding_type {
+            BindingType::Style => SecurityContext::Style,
+            _ => SecurityContext::None,
+        };
+        (
+            binding_type,
+            Ident::from(self.bound_name(binding_type, name)),
+            unit.map(|u| Ident::from(self.allocator.alloc_str(u))),
+            security_context,
+        )
     }
 
     /// Whether a bound property `name` (`[:xlink:href]`, `*:xlink:href`) is an
@@ -5115,7 +5128,6 @@ impl<'a> HtmlToR3Transform<'a> {
         template_attr: TemplateAttrInfo<'a>,
     ) -> R3Node<'a> {
         use crate::ast::expression::TemplateBinding;
-        use crate::ast::r3::SecurityContext;
 
         // Generate i18n metadata if we're inside an i18n block.
         // When inside an i18n block (i18n_depth > 0), each element gets a TagPlaceholder.
@@ -5235,12 +5247,14 @@ impl<'a> HtmlToR3Transform<'a> {
                     )
                 });
 
+                let (binding_type, name, unit, security_context) =
+                    self.template_binding_key(directive_name);
                 inputs.push(R3BoundAttribute {
-                    name: directive_name_atom,
-                    binding_type: self.template_binding_type(directive_name),
-                    security_context: SecurityContext::None,
+                    name,
+                    binding_type,
+                    security_context,
                     value: expr_value,
-                    unit: None,
+                    unit,
                     source_span,
                     key_span,
                     value_span: value_span_opt,
@@ -5300,12 +5314,14 @@ impl<'a> HtmlToR3Transform<'a> {
                             )
                         });
 
+                        let (binding_type, name, unit, security_context) =
+                            self.template_binding_key(full_name);
                         inputs.push(R3BoundAttribute {
-                            name: binding_name_atom,
-                            binding_type: self.template_binding_type(full_name),
-                            security_context: SecurityContext::None,
+                            name,
+                            binding_type,
+                            security_context,
                             value: expr_value,
-                            unit: None,
+                            unit,
                             source_span,
                             key_span: Span::new(expr.key.span.start, expr.key.span.end),
                             value_span: value_span_opt,
@@ -5391,7 +5407,6 @@ impl<'a> HtmlToR3Transform<'a> {
         template_attr: TemplateAttrInfo<'a>,
     ) -> R3Node<'a> {
         use crate::ast::expression::TemplateBinding;
-        use crate::ast::r3::SecurityContext;
 
         // Generate i18n metadata if we're inside an i18n block.
         // When inside an i18n block (i18n_depth > 0), each element gets a TagPlaceholder.
@@ -5492,12 +5507,14 @@ impl<'a> HtmlToR3Transform<'a> {
                     )
                 });
 
+                let (binding_type, name, unit, security_context) =
+                    self.template_binding_key(directive_name);
                 inputs.push(R3BoundAttribute {
-                    name: directive_name_atom,
-                    binding_type: self.template_binding_type(directive_name),
-                    security_context: SecurityContext::None,
+                    name,
+                    binding_type,
+                    security_context,
                     value: expr_value,
-                    unit: None,
+                    unit,
                     source_span,
                     key_span,
                     value_span: value_span_opt,
@@ -5550,12 +5567,14 @@ impl<'a> HtmlToR3Transform<'a> {
                             )
                         });
 
+                        let (binding_type, name, unit, security_context) =
+                            self.template_binding_key(full_name);
                         inputs.push(R3BoundAttribute {
-                            name: binding_name_atom,
-                            binding_type: self.template_binding_type(full_name),
-                            security_context: SecurityContext::None,
+                            name,
+                            binding_type,
+                            security_context,
                             value: expr_value,
-                            unit: None,
+                            unit,
                             source_span,
                             key_span: Span::new(expr.key.span.start, expr.key.span.end),
                             value_span: value_span_opt,
