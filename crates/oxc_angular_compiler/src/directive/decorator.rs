@@ -1565,8 +1565,10 @@ pub fn decorator_io_errors<'a>(
     // surrogate, which oxc can't read.
     let host =
         || host_metadata_error(allocator, config, decorator_name, consts, angular_version).map(at);
-    let host_members =
-        || super::property_decorators::host_member_error(class, consts, angular_version).map(at);
+    let host_members = || {
+        super::property_decorators::host_member_error(allocator, class, consts, angular_version)
+            .map(at)
+    };
 
     io.as_ref()
         .and_then(|io| io.input_error.clone())

@@ -500,6 +500,52 @@ fn host_binding_checks() {
     }
 }
 
+/// The `@HostBinding` name ngtsc checks is its argument as the partial evaluator
+/// reads it, or the member name when there is no argument; members with a
+/// computed key are dropped. ngtsc diagnostics (`@angular/compiler-cli` 22.3.2).
+/// 22.3.0-next.4 reports none of these.
+#[test]
+fn host_binding_argument_is_evaluated() {
+    let directive = |members: &str, before: &str| {
+        format!("{before}@Directive({{selector: '[a]'}})\nexport class A {{ {members} }}\n")
+    };
+    let onx = |text: &str| vec![event("property", "onx", "x", text)];
+    let cases: Vec<(String, Vec<(String, String)>)> = vec![
+        // Argument that is not a literal: its value is checked, not the member name.
+        (directive("@HostBinding(T) onx = 1;", "const T = 'title';\n"), vec![]),
+        (directive("static readonly T = 'title'; @HostBinding(A.T) onx = 1;", ""), vec![]),
+        (directive("@HostBinding('ti' + 'tle') onx = 1;", ""), vec![]),
+        (directive("@HostBinding(`ti${'tle'}`) onx = 1;", ""), vec![]),
+        (directive("@HostBinding(T) title = 1;", "const T = 'onx';\n"), onx("@HostBinding(T)")),
+        (directive("@HostBinding('on' + 'x') title = 1;", ""), onx("@HostBinding('on' + 'x')")),
+        (
+            directive("@HostBinding(N) title = 1;", "const N = 'attr.xlink:onclick';\n"),
+            vec![event("attribute", "xlink:onclick", "click", "@HostBinding(N)")],
+        ),
+        // No argument: the member name.
+        (directive("@HostBinding() onx = 1;", ""), onx("@HostBinding()")),
+        (directive("@HostBinding() 'onx' = 1;", ""), onx("@HostBinding()")),
+        (
+            directive("@HostBinding() 'on-x' = 1;", ""),
+            vec![event("property", "on-x", "-x", "@HostBinding()")],
+        ),
+        // A computed key: not a host binding for ngtsc.
+        (directive("@HostBinding() ['onbar'] = 1;", ""), vec![]),
+        (directive("@HostBinding('onx') ['title'] = 1;", ""), vec![]),
+    ];
+    for (class, latest) in &cases {
+        for v in [None, version("22.3.0-rc.0")] {
+            assert_eq!(&host_errors(class, v), latest, "{v:?}: {class}");
+        }
+        assert_eq!(host_errors(class, version("22.3.0-next.4")), vec![], "{class}");
+    }
+    // ngtsc reports NG1010 "@HostBinding's argument must be a string" (not ported);
+    // it is not an event binding error.
+    let class = directive("@HostBinding(undefined) onq = 1;", "");
+    let errors = host_errors(&class, None);
+    assert!(errors.iter().all(|(msg, _)| !msg.contains("event")), "{errors:?}");
+}
+
 /// Before 22.3.0-rc.0 the namespaced attribute compiles.
 #[test]
 fn namespaced_host_attribute_compiles_before_22_3_rc() {

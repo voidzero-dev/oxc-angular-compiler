@@ -1945,33 +1945,38 @@ pub(crate) fn extract_host_listeners_in<'a>(
 ///   listener, no arguments) it reports what ngtsc reports for an argument it
 ///   can't read.
 /// - from 22.3.0-rc.0, the `verifyHostBindings` errors of each `@HostBinding`'s
-///   host property name (its argument, or the member name), at the decorator
-///   (see [`super::decorator::host_binding_decorator_error`]).
+///   host property name, at the decorator (see
+///   [`super::decorator::host_binding_decorator_error`]). The name is the
+///   argument as ngtsc's evaluator reads it (`const T = 'onx'; @HostBinding(T)`),
+///   or the member name when there is no argument. An argument oxc can't read
+///   to a string, and a computed member key (which ngtsc's reflection drops),
+///   are not checked.
 ///
 /// Upstream's other argument checks aren't ported.
 pub(crate) fn host_member_error<'a>(
+    allocator: &'a Allocator,
     class: &'a Class<'a>,
     consts: &super::StringConsts<'a>,
     angular_version: Option<crate::AngularVersion>,
 ) -> Option<(String, Span)> {
     // The members `extract_host_bindings_in` / `extract_host_listeners_in`
-    // compile, with each of their decorators, its call (if it is one) and the
-    // member name.
+    // compile, with each of their decorators, its call (if it is one), the
+    // member name and whether the key is computed.
     let members = |name: &'static str| {
         class
             .body
             .body
             .iter()
             .filter_map(move |element| {
-                let (decorators, key, is_static) = match element {
+                let (decorators, key, is_static, computed) = match element {
                     ClassElement::PropertyDefinition(prop) => {
-                        (&prop.decorators, &prop.key, prop.r#static)
+                        (&prop.decorators, &prop.key, prop.r#static, prop.key.is_computed())
                     }
                     ClassElement::MethodDefinition(method) => {
-                        (&method.decorators, &method.key, method.r#static)
+                        (&method.decorators, &method.key, method.r#static, method.key.is_computed())
                     }
                     ClassElement::AccessorProperty(prop) => {
-                        (&prop.decorators, &prop.key, prop.r#static)
+                        (&prop.decorators, &prop.key, prop.r#static, prop.key.is_computed())
                     }
                     _ => return None,
                 };
@@ -1988,7 +1993,7 @@ pub(crate) fn host_member_error<'a>(
                         Expression::CallExpression(call) => Some(&**call),
                         _ => None,
                     };
-                    Some((decorator, call, member_name.clone()))
+                    Some((decorator, call, member_name.clone(), computed))
                 }))
             })
             .flatten()
@@ -1996,21 +2001,28 @@ pub(crate) fn host_member_error<'a>(
     let suffix = Value::Dynamic.wrong_type_suffix();
     let is_lone = |arg: &Argument<'_>| arg.as_expression().is_some_and(is_lone_surrogate_literal);
     let verify = angular_version.is_none_or(|v| v.verifies_namespaced_host_bindings());
-    for (decorator, call, member_name) in members("HostBinding") {
+    for (decorator, call, member_name, computed) in members("HostBinding") {
         if call.is_some_and(|call| call.arguments.first().is_some_and(is_lone)) {
             return Some((
                 format!("@HostBinding's argument must be a string{suffix}"),
                 decorator.span,
             ));
         }
-        if verify {
-            let prop = extract_host_binding_name(decorator).unwrap_or(member_name);
-            if let Some(error) = super::decorator::host_binding_decorator_error(prop.as_str()) {
+        if verify && !computed {
+            let prop = match call.and_then(|call| call.arguments.first()) {
+                Some(arg) => arg.as_expression().and_then(|expr| {
+                    super::decorator::evaluate_string_value(allocator, expr, consts)
+                }),
+                None => Some(member_name),
+            };
+            if let Some(prop) = prop
+                && let Some(error) = super::decorator::host_binding_decorator_error(prop.as_str())
+            {
                 return Some((error, decorator.span));
             }
         }
     }
-    for (_, call, _) in members("HostListener") {
+    for (_, call, _, _) in members("HostListener") {
         let Some(call) = call else { continue };
         let Some(event_name) = call.arguments.first() else { continue };
         if is_lone(event_name) {
