@@ -4666,9 +4666,13 @@ fn ingest_host_dom_property<'a>(
     let allocator = job.allocator;
 
     // Determine binding kind, handling special prefixes
-    let (binding_kind, name) = if property.name.starts_with("attr.") {
-        // Handle `attr.` prefix. An animation kind still wins over the strip
-        // (`[@attr.foo]` stays a trigger), as in Angular's `ingestHostBinding` (ingest.ts).
+    // `parse_host_property_name` already took `attr.` off an attribute binding
+    // (`[attr.attr.x]` binds `attr.x`). Angular's `ingestHostBinding` (ingest.ts)
+    // strips it from every name, so an animation name loses it here, and its
+    // kind still wins over the strip (`[@attr.foo]` stays the trigger `foo`).
+    let (binding_kind, name) = if property.binding_type != BindingType::Attribute
+        && property.name.starts_with("attr.")
+    {
         let stripped = &property.name[5..];
         let kind = match property.binding_type {
             BindingType::LegacyAnimation => BindingKind::LegacyAnimation,

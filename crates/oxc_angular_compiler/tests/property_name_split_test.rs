@@ -310,3 +310,56 @@ fn structural_attr_and_animate_keys_are_dropped() {
         assert!(!code.contains("rf&2"), "{code}");
     }
 }
+
+// ---- 6. A name is split once: `[class.class.x]` binds `class.x` ----
+//
+// Templates: `@angular/compiler` 22.3.0 (JIT facade) and ngtsc 22.3.2. Host
+// bindings: the JIT facade of 19.2.25, 21.2.27, 22.2.2 and 22.3.3, and ngtsc
+// 22.3.2 for `@HostBinding`.
+
+#[test]
+fn template_name_is_split_once() {
+    let code = template(r#"<div [class.class.x]="w"></div>"#, None);
+    assert_has(&code, r#"i0.ɵɵclassProp("class.x", ctx.w)"#);
+    let code = template(r#"<div [(class.class.y)]="w"></div>"#, None);
+    assert_has(&code, r#"i0.ɵɵclassProp("class.y", ctx.w)"#);
+    assert_has(&code, r#"consts: [[3, "class.class.yChange"]]"#);
+    let code = template(r#"<div *class.class.x="w"></div>"#, None);
+    assert_has(&code, r#"i0.ɵɵclassProp("class.x", ctx.w)"#);
+    let code = template(r#"<div [style.style.w]="w"></div>"#, None);
+    assert_has(&code, r#"i0.ɵɵstyleProp("style", ctx.w, "w")"#);
+
+    // Every version from 19.2.25: the first `attr.` only.
+    for version in [None, Some("19.2.25"), Some("21.2.27"), Some("22.2.2")] {
+        let code = template(r#"<div [attr.attr.x]="w"></div>"#, version);
+        assert_has(&code, r#"i0.ɵɵattribute("attr.x", ctx.w)"#);
+        let code = template(r#"<div attr.attr.z="{{w}}"></div>"#, version);
+        assert_has(&code, r#""attr.z""#);
+        assert!(!code.contains(r#""z""#), "{code}");
+    }
+
+    // Before 22.2.3 / 22.3.0-next.2, `class.class.x` binds `class`.
+    let code = template(r#"<div [class.class.x]="w"></div>"#, Some("22.2.2"));
+    assert_has(&code, r#"i0.ɵɵclassProp("class", ctx.w)"#);
+}
+
+#[test]
+fn host_name_is_split_once() {
+    for version in [None, Some("19.2.25"), Some("21.2.27"), Some("22.2.2")] {
+        assert_has(&host("attr.attr.h", version), r#"i0.ɵɵattribute("attr.h", ctx.v)"#);
+        assert_has(&host("attr.attr.attr.h", version), r#"i0.ɵɵattribute("attr.attr.h", ctx.v)"#);
+        assert_has(&host("style.style.a.b", version), r#"i0.ɵɵstyleProp("style.a", ctx.v, "b")"#);
+        // The legacy trigger keeps its name without `attr.`.
+        assert_has(&host("@attr.trig", version), r#"i0.ɵɵsyntheticHostProperty("@trig", ctx.v)"#);
+        assert_has(&host_binding("attr.attr.hb", version), r#"i0.ɵɵattribute("attr.hb", ctx.p)"#);
+    }
+    assert_has(&host("class.class.h", None), r#"i0.ɵɵclassProp("class.h", ctx.v)"#);
+    assert_has(&host("class.class.a.b", None), r#"i0.ɵɵclassProp("class.a.b", ctx.v)"#);
+    assert_has(&host("class!class.zz", None), r#"i0.ɵɵclassProp("class.zz", ctx.v)"#);
+    assert_has(&host_binding("class.class.hc", None), r#"i0.ɵɵclassProp("class.hc", ctx.p)"#);
+    for version in ["19.2.25", "21.2.27", "22.2.2"] {
+        let v = Some(version);
+        assert_has(&host("class.class.h", v), r#"i0.ɵɵclassProp("class", ctx.v)"#);
+        assert_has(&host("class.class.a.b", v), r#"i0.ɵɵclassProp("class.a", ctx.v)"#);
+    }
+}
