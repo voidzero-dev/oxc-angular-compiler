@@ -8,7 +8,8 @@ export const fixtures: Fixture[] = [
   {
     name: 'entity-encoded-attribute-interpolation',
     category: 'bindings',
-    description: 'Encoded {{ }} in attribute values, fully and partly encoded, mixed with a plain one',
+    description:
+      'Encoded {{ }} in attribute values, fully and partly encoded, mixed with a plain one',
     className: 'EntityEncodedInterpolationComponent',
     type: 'full-transform',
     sourceCode: `
