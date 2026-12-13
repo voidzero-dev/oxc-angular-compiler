@@ -7398,6 +7398,14 @@ fn imported_type_ends<'a>(
     let mut no_values = rustc_hash::FxHashSet::default();
     for site in crate::util::declared_classes(program) {
         let Some(ctor) = crate::util::find_constructor(site.class) else { continue };
+        // With no decorator on the class or a parameter, nothing reads the
+        // parameter types (ngtsc emits nothing for such a class), so don't
+        // read other files for them.
+        if site.class.decorators.is_empty()
+            && ctor.value.params.items.iter().all(|param| param.decorators.is_empty())
+        {
+            continue;
+        }
         for param in &ctor.value.params.items {
             let Some(type_path) = param
                 .type_annotation

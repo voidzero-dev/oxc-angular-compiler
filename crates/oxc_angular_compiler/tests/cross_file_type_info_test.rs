@@ -943,7 +943,7 @@ fn imported_negative_member_at_statement_start_and_in_extends() {
         let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
         assert_contains(
             &compact,
-            "consta=f();(-2/*D.N*/).toFixed()constb=f();(-2/*D.N*/).toFixed()",
+            "consta=f();(-2/*D.N*/).toFixed()constb=f();;(-2/*D.N*/).toFixed()",
         );
         assert_contains(&compact, "classKextends(-2/*D.N*/){}");
         assert_not_contains(&compact, "./d");
@@ -988,6 +988,31 @@ fn imports_that_cannot_change_the_output_are_not_read() {
         "{:?}",
         result.dependencies
     );
+}
+
+/// A constructor of a class with no decorator, on the class or a parameter,
+/// is not read by ngtsc (22.3.2 output is the same whether `m.ts` exports
+/// `interface M1` or `class M1`, and the import goes), so AOT does not read
+/// `m.ts`. (JIT reads it to drop the import, see the test above.)
+#[test]
+fn undecorated_class_ctor_types_are_not_read() {
+    let files = [
+        ("m.ts", "export interface M1 { a: number }\n"),
+        (
+            "a.ts",
+            "import { Component } from '@angular/core';
+import { M1 } from './m';
+export class Plain { constructor(a: M1) {} }
+@Component({ selector: 'b', template: '' })
+export class B {}",
+        ),
+    ];
+    for mode in MODES {
+        let result = transform(&files, &aot(mode, true));
+        assert!(!result.has_errors(), "{:?}", result.diagnostics);
+        assert!(result.dependencies.is_empty(), "{mode:?}: {:?}", result.dependencies);
+        assert_not_contains(&result.code, "./m");
+    }
 }
 
 /// A `const enum` read is inlined from the file as it is now: an edit to
