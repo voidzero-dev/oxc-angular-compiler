@@ -470,7 +470,8 @@ fn selectorless_errors(
 }
 
 /// Selectorless components and directives, checked against 22.2.7 (selectorless
-/// is gone from 22.3) and 20.3.19 with `enableSelectorless`.
+/// is gone from 22.3; the same in 20.3.20 and 21.2.13) and 20.3.19 with
+/// `enableSelectorless`.
 #[test]
 fn selectorless_components_and_directives() {
     const NOT_SUPPORTED: &str = "Binding is not supported in a directive context";
@@ -517,6 +518,47 @@ fn selectorless_components_and_directives() {
             ],
             vec![],
         ),
+        // `extractDirectives` runs before the children are visited, and
+        // `categorizePropertyAttributes` after them; the "not supported" errors of
+        // Angular's transformer come after those of its binding parser.
+        (
+            r#"<div [attr.onfoo]="y" @Dir([attr.onclick]="x")><b [attr.onbar]="z"></b></div>"#,
+            vec![
+                ev("onclick", "click", r#"[attr.onclick]="x""#),
+                ev("onbar", "bar", r#"[attr.onbar]="z""#),
+                ev("onfoo", "foo", r#"[attr.onfoo]="y""#),
+                ns(r#"[attr.onclick]="x""#),
+            ],
+            vec![ns(r#"[attr.onclick]="x""#)],
+        ),
+        (
+            r#"<MyComp [attr.onclick]="x" @Dir([attr.onfoo]="y")><b [attr.onbar]="z"></b></MyComp>"#,
+            vec![
+                ev("onfoo", "foo", r#"[attr.onfoo]="y""#),
+                ev("onbar", "bar", r#"[attr.onbar]="z""#),
+                ev("onclick", "click", r#"[attr.onclick]="x""#),
+                ns(r#"[attr.onfoo]="y""#),
+            ],
+            vec![ns(r#"[attr.onfoo]="y""#)],
+        ),
+        (
+            r#"<div @Dir([attr.onclick]="x" [attr.onfoo]="y") @Other([attr.onq]="q")><b [attr.onbar]="z"></b></div>"#,
+            vec![
+                ev("onclick", "click", r#"[attr.onclick]="x""#),
+                ev("onfoo", "foo", r#"[attr.onfoo]="y""#),
+                ev("onq", "q", r#"[attr.onq]="q""#),
+                ev("onbar", "bar", r#"[attr.onbar]="z""#),
+                ns(r#"[attr.onclick]="x""#),
+                ns(r#"[attr.onfoo]="y""#),
+                ns(r#"[attr.onq]="q""#),
+            ],
+            vec![ns(r#"[attr.onclick]="x""#), ns(r#"[attr.onfoo]="y""#), ns(r#"[attr.onq]="q""#)],
+        ),
+        (
+            r#"<MyComp ngNonBindable @Dir([attr.onfoo]="y")><b [attr.onbar]="z"></b></MyComp>"#,
+            vec![ev("onfoo", "foo", r#"[attr.onfoo]="y""#), ns(r#"[attr.onfoo]="y""#)],
+            vec![ns(r#"[attr.onfoo]="y""#)],
+        ),
     ];
     for (html, stage1, before) in cases {
         assert_eq!(selectorless_errors(html, version("22.2.7")), stage1, "{html}");
@@ -526,7 +568,7 @@ fn selectorless_components_and_directives() {
 
 /// A template binding is reported at Angular's `binding.sourceSpan`: up to the next
 /// token after the value and its `;` / `,`, or to the end of the last token
-/// (22.3.0 and 22.2.7).
+/// (22.3.0, 22.2.7 and 20.3.20).
 #[test]
 fn template_binding_spans() {
     let onclick = |text: &str, start| ev("onclick", "click", text, start);
@@ -556,8 +598,30 @@ fn template_binding_spans() {
             "<div *attr.onclick=\"x\n; foo: y\"></div>",
             vec![onclick("attr.onclick=\"x\n; ", 6), foo("foo: y", 24)],
         ),
+        // The tokens are those of the decoded value, at the value's start plus their
+        // index in it, so an entity moves the end away from the token in the source.
+        (
+            r#"<div *attr.onclick="a &amp;&amp; b; foo: y"></div>"#,
+            vec![onclick(r#"attr.onclick="a &amp;&"#, 6), foo("amp; b", 28)],
+        ),
+        (
+            r#"<div *attr.onclick="x;&#32;foo: y"></div>"#,
+            vec![onclick(r#"attr.onclick="x;&"#, 6), foo("#32;fo", 23)],
+        ),
+        (
+            r#"<div *attr.onclick="x&#59; foo: y"></div>"#,
+            vec![onclick(r#"attr.onclick="x&#"#, 6), foo("59; fo", 23)],
+        ),
+        (
+            r#"<div *attr.onclick="x; foo: y &amp;&amp; z"></div>"#,
+            vec![onclick(r#"attr.onclick="x; "#, 6), foo("foo: y &amp", 23)],
+        ),
+        (
+            r#"<div *attr.onclick="'&lt;' ; foo: y"></div>"#,
+            vec![onclick(r#"attr.onclick="'&lt;'"#, 6), foo(" ; foo", 26)],
+        ),
     ];
-    for v in [None, version("22.2.7")] {
+    for v in [None, version("22.2.7"), version("20.3.20")] {
         for (template, expected) in &cases {
             assert_eq!(&errors(template, v), expected, "{template} at {v:?}");
         }
