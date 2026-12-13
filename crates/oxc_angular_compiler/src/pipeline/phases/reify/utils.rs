@@ -8,16 +8,6 @@ use crate::output::ast::{
     ReadVarExpr,
 };
 
-/// Strips a prefix from a binding name if present.
-/// For example: "class.active" -> "active", "style.color" -> "color", "attr.aria-label" -> "aria-label"
-pub fn strip_prefix<'a>(name: &Ident<'a>, prefix: &str) -> Ident<'a> {
-    if name.as_str().starts_with(prefix) {
-        Ident::from(&name.as_str()[prefix.len()..])
-    } else {
-        name.clone()
-    }
-}
-
 /// Creates an instruction call statement.
 pub fn create_instruction_call_stmt<'a>(
     allocator: &'a oxc_allocator::Allocator,

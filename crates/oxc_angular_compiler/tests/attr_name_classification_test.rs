@@ -739,55 +739,34 @@ const NO_PLACEHOLDERS: &str = "AssertionError: An i18n attribute binding instruc
 #[test]
 fn entity_encoded_interpolation_in_i18n_attribute_is_rejected() {
     let expected = |n: usize, got: usize| format!("Expected {n} {MORE_EXPRESSIONS} {got}");
-    let cases: &[(&str, &str, String)] = &[
-        (
-            r#"<div i18n-title title="{{x}} &#123;&#123;y&#125;&#125;"></div>"#,
-            r#"title="{{x}} &#123;&#123;y&#125;&#125;""#,
-            expected(2, 1),
-        ),
-        (
-            r#"<div i18n-title title="{{x}}{{x}} &#123;&#123;y&#125;&#125;"></div>"#,
-            r#"title="{{x}}{{x}} &#123;&#123;y&#125;&#125;""#,
-            expected(3, 1),
-        ),
-        (
-            r#"<div i18n-title title="&#123;&#123;x&#125;&#125;"></div>"#,
-            r#"title="&#123;&#123;x&#125;&#125;""#,
-            NO_PLACEHOLDERS.into(),
-        ),
-        (
-            r#"<div i18n-title title="&#123;{x}&#125;"></div>"#,
-            r#"title="&#123;{x}&#125;""#,
-            NO_PLACEHOLDERS.into(),
-        ),
+    let cases: &[(&str, String)] = &[
+        (r#"<div i18n-title title="{{x}} &#123;&#123;y&#125;&#125;"></div>"#, expected(2, 1)),
+        (r#"<div i18n-title title="{{x}}{{x}} &#123;&#123;y&#125;&#125;"></div>"#, expected(3, 1)),
+        (r#"<div i18n-title title="&#123;&#123;x&#125;&#125;"></div>"#, NO_PLACEHOLDERS.into()),
+        (r#"<div i18n-title title="&#123;{x}&#125;"></div>"#, NO_PLACEHOLDERS.into()),
         (
             r#"<ng-template i18n-title title="&#123;&#123;x&#125;&#125;"></ng-template>"#,
-            r#"title="&#123;&#123;x&#125;&#125;""#,
             NO_PLACEHOLDERS.into(),
         ),
         (
             r#"<div *ngIf="c" i18n-title title="&#123;&#123;x&#125;&#125;"></div>"#,
-            r#"title="&#123;&#123;x&#125;&#125;""#,
             NO_PLACEHOLDERS.into(),
         ),
         (
             r#"<div ngNonBindable i18n-title title="&#123;&#123;x&#125;&#125;"></div>"#,
-            r#"title="&#123;&#123;x&#125;&#125;""#,
             NO_PLACEHOLDERS.into(),
         ),
         (
             r#"<div i18n-attr.title attr.title="a&#123;&#123;x&#125;&#125;"></div>"#,
-            r#"attr.title="a&#123;&#123;x&#125;&#125;""#,
             NO_PLACEHOLDERS.into(),
         ),
         (
             r#"<div i18n-style.width style.width="{{y}} &#123;&#123;x&#125;&#125;"></div>"#,
-            r#"style.width="{{y}} &#123;&#123;x&#125;&#125;""#,
             expected(2, 1),
         ),
     ];
     for v in entity_versions() {
-        for (template, _, msg) in cases {
+        for (template, msg) in cases {
             assert_eq!(pipeline_errors(template, v), vec![msg.clone()], "{template} {v:?}");
         }
         // A collapsed `attr.x` or a style binding with no placeholders is not
@@ -819,30 +798,20 @@ fn entity_encoded_interpolation_in_i18n_attribute_is_rejected() {
 /// names differ and all compile.
 #[test]
 fn data_prefix_binding_with_another_attributes_message_is_rejected() {
-    let cases: &[(&str, &str, String)] = &[
-        (
-            r#"<div data-title="{{y}}" title="x" i18n-title="m"></div>"#,
-            r#"data-title="{{y}}""#,
-            NO_PLACEHOLDERS.into(),
-        ),
-        (
-            r#"<div title="x" data-title="{{y}}" i18n-title="m"></div>"#,
-            r#"data-title="{{y}}""#,
-            NO_PLACEHOLDERS.into(),
-        ),
+    let cases: &[(&str, String)] = &[
+        (r#"<div data-title="{{y}}" title="x" i18n-title="m"></div>"#, NO_PLACEHOLDERS.into()),
+        (r#"<div title="x" data-title="{{y}}" i18n-title="m"></div>"#, NO_PLACEHOLDERS.into()),
         (
             r#"<div data-title="{{y}} {{x}}" title="{{x}}" i18n-title="m"></div>"#,
-            r#"data-title="{{y}} {{x}}""#,
             format!("Expected 2 {MORE_EXPRESSIONS} 1"),
         ),
         (
             r#"<div data-attr.title="a{{y}}" attr.title="x" i18n-attr.title="m"></div>"#,
-            r#"data-attr.title="a{{y}}""#,
             NO_PLACEHOLDERS.into(),
         ),
     ];
     for v in ["20.3.19", "21.2.0", "21.2.27"] {
-        for (template, _, msg) in cases {
+        for (template, msg) in cases {
             assert_eq!(pipeline_errors(template, version(v)), vec![msg.clone()], "{template} {v}");
         }
         assert_code(
@@ -859,7 +828,7 @@ fn data_prefix_binding_with_another_attributes_message_is_rejected() {
         );
     }
     for v in keeps() {
-        for (template, _, _) in cases {
+        for (template, _) in cases {
             assert_eq!(compile(template, v).0, vec![], "{template} {v:?}");
         }
     }
