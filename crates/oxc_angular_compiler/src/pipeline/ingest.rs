@@ -2245,6 +2245,19 @@ fn ingest_template<'a>(
     for template_attr in template_attrs {
         match template_attr {
             R3TemplateAttr::Bound(input) => {
+                use crate::ast::expression::BindingType;
+                // `createTemplateBinding` drops a bound attribute or animation binding of a
+                // structural template (`*:xlink:href="x"` from 22.3.0-rc.0).
+                if template_kind == TemplateKind::Structural
+                    && matches!(
+                        input.binding_type,
+                        BindingType::Attribute
+                            | BindingType::Animation
+                            | BindingType::LegacyAnimation
+                    )
+                {
+                    continue;
+                }
                 // Structural template attributes (e.g., ngForOf from *ngFor="let item of items")
                 ingest_binding_owned(job, view_xref, xref, input, true);
             }
@@ -2348,7 +2361,9 @@ fn ingest_template<'a>(
         } else {
             // For explicit <ng-template>, process bindings normally.
             // These are not structural template attributes, so use false.
-            let input = ng_template_binding_as_property(allocator, input);
+            let namespaced =
+                job.angular_version.is_none_or(|v| v.binds_namespaced_names_as_attributes());
+            let input = ng_template_binding_as_property(allocator, input, namespaced);
             ingest_binding_owned(job, view_xref, xref, input, false);
         }
     }
@@ -2506,14 +2521,22 @@ fn ingest_template<'a>(
 /// The name and security context are set the way Angular's binding parser sets them, since a
 /// property binding uses both: an attribute keeps its namespace as `:ns:name`, a style binding
 /// is `STYLE` and a class binding is `NONE`.
+///
+/// With `namespaced` (22.3.0-rc.0+), a `[:ns:name]` binding is an attribute named `:ns:name`
+/// already, which is kept.
 fn ng_template_binding_as_property<'a>(
     allocator: &'a Allocator,
     mut input: R3BoundAttribute<'a>,
+    namespaced: bool,
 ) -> R3BoundAttribute<'a> {
     use crate::ast::expression::BindingType;
     match input.binding_type {
         BindingType::Attribute => {
-            if let Some(idx) = input.name.as_str().find(':') {
+            let is_ns_name = namespaced
+                && crate::parser::html::split_ns_name(input.name.as_str())
+                    .0
+                    .is_some_and(|ns| !ns.is_empty());
+            if let Some(idx) = input.name.as_str().find(':').filter(|_| !is_ns_name) {
                 let name = input.name.as_str();
                 let merged =
                     crate::parser::html::merge_ns_and_name(Some(&name[..idx]), &name[idx + 1..]);

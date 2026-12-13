@@ -636,6 +636,28 @@ impl AngularVersion {
         self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Rc(0))).is_ge()
     }
 
+    /// Check if a template binding to `[:ns:name]` is an attribute binding
+    /// (`[:xlink:href]="x"` is `ɵɵattribute('href', ctx.x, null, 'xlink')`), as
+    /// `createBoundElementProperty` makes it when `splitNsName` finds a namespace.
+    /// Before, it was `ɵɵproperty(':xlink:href', ctx.x)`.
+    ///
+    /// First in 22.3.0-rc.0; not in 22.3.0-next.4, 22.2.7, 21.2.27 or 20.3.36
+    /// (published `@angular/compiler` packages, JIT facade).
+    pub fn binds_namespaced_names_as_attributes(&self) -> bool {
+        self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Rc(0))).is_ge()
+    }
+
+    /// Check if `verifyHostBindings` reads a namespaced host binding name: it
+    /// tests the local name after the last `:` (`[attr.xlink:onclick]`), skips
+    /// `class.` / `style.` names and rejects a name that starts with a colon
+    /// (`[attr.:foo]`, `[:foo]`). ngtsc also runs it for each `@HostBinding`.
+    ///
+    /// First in 22.3.0-rc.0 (`@angular/compiler` and `@angular/compiler-cli`);
+    /// not in 22.3.0-next.4, 22.2.7, 21.2.27 or 20.3.36.
+    pub fn verifies_namespaced_host_bindings(&self) -> bool {
+        self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Rc(0))).is_ge()
+    }
+
     /// Check if the linker verifies a partial declaration's host bindings: its
     /// `toR3DirectiveMeta` runs `verifyHostBindings` and throws a
     /// `FatalLinkerError` (22.3.0-rc.0+; not in 22.3.0-next.5, 22.2.7 or 21.2.26).
