@@ -811,31 +811,23 @@ fn convert_r3_host_metadata_to_input<'a>(
 /// - "@fade" -> (BindingType::LegacyAnimation, "fade", None)
 /// - "animate-fade" -> (BindingType::LegacyAnimation, "fade", None)
 /// - "animate.enter" -> (BindingType::Animation, "animate.enter", None)
-/// - "class.active" -> (BindingType::Class, "active", None)
-/// - "style.color" -> (BindingType::Style, "color", None)
-/// - "style.width.px" -> (BindingType::Style, "width", Some("px"))
+/// - "class.active" -> (BindingType::Property, "class.active", None)
+/// - "style.width.px" -> (BindingType::Property, "style.width.px", None)
 /// - "attr.role" -> (BindingType::Attribute, "role", None)
 /// - "disabled" -> (BindingType::Property, "disabled", None)
 ///
 /// The `animate-` / `@` and `animate.` checks follow `parsePropertyBinding` in
 /// Angular's `template_parser/binding_parser.ts`: the legacy animation prefix is
 /// stripped (reify adds `@` back), and `animate.` keeps the full name.
+///
+/// `style.` and `class.` names stay whole property bindings: as in Angular,
+/// the `parseHostStyleProperties` phase splits them, which differs from a
+/// template (it strips `!important` and takes the unit after the last `.`).
 pub(crate) fn parse_host_property_name(name: &str) -> (BindingType, &str, Option<&str>) {
     if let Some(rest) = name.strip_prefix("animate-").or_else(|| name.strip_prefix('@')) {
         (BindingType::LegacyAnimation, rest, None)
     } else if name.starts_with("animate.") {
         (BindingType::Animation, name, None)
-    } else if let Some(rest) = name.strip_prefix("class.") {
-        (BindingType::Class, rest, None)
-    } else if let Some(rest) = name.strip_prefix("style.") {
-        // Check for unit suffix: style.width.px
-        if let Some(dot_pos) = rest.find('.') {
-            let prop = &rest[..dot_pos];
-            let unit = &rest[dot_pos + 1..];
-            (BindingType::Style, prop, Some(unit))
-        } else {
-            (BindingType::Style, rest, None)
-        }
     } else if let Some(rest) = name.strip_prefix("attr.") {
         (BindingType::Attribute, rest, None)
     } else {

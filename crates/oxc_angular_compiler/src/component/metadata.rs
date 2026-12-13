@@ -401,6 +401,19 @@ impl AngularVersion {
         self.cmp_release(&Self::new(22, 1, 0).with_prerelease(Prerelease::Next(5))).is_ge()
     }
 
+    /// Check if a `class.a.b` binding binds the whole `a.b` (v22.2.3+ /
+    /// v22.3.0-next.2+, checked against the published compilers).
+    ///
+    /// Before, a template binding took only `a` (`parts[1]`) and a host
+    /// binding dropped what follows the last `.` (`class.a.b.c` binds `a.b`).
+    /// 22.1.8, 21.2.27, 20.3.36 and 19.2.25 still split it.
+    pub fn keeps_dotted_class_names(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(22, 2, 3),
+            Self::new(22, 3, 0).with_prerelease(Prerelease::Next(2)),
+        ])
+    }
+
     /// Check if this version namespaces the name of an `@property` rule
     /// (`@property --x` to `@property --%NS%x`; v22.1.6+ / v22.2.0-next.6+,
     /// `angular/angular@9b80d4ce9e`).

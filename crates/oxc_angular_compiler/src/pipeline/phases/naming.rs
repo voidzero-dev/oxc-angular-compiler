@@ -1037,10 +1037,13 @@ fn process_update_ops_in_view<'a>(
                     let hyphenated = hyphenate(style.name.as_str());
                     style.name = Ident::from(allocator.alloc_str(&hyphenated));
                 }
-                if style.name.contains("!important") {
-                    let stripped = style.name.as_str().replace("!important", "");
-                    let stripped = stripped.trim_end();
+                if let Some(stripped) = strip_important(style.name.as_str()) {
                     style.name = Ident::from(allocator.alloc_str(stripped));
+                }
+            }
+            UpdateOp::ClassProp(class) => {
+                if let Some(stripped) = strip_important(class.name.as_str()) {
+                    class.name = Ident::from(allocator.alloc_str(stripped));
                 }
             }
             UpdateOp::Variable(var_op) => {
@@ -1049,6 +1052,12 @@ fn process_update_ops_in_view<'a>(
             _ => {}
         }
     }
+}
+
+/// Cuts a style or class name at its first `!important` (Angular's
+/// `stripImportant`): `width!important` → `width`. `None` if there is none.
+fn strip_important(name: &str) -> Option<&str> {
+    name.find("!important").map(|idx| &name[..idx])
 }
 
 /// Generates a unique variable name based on the variable kind.

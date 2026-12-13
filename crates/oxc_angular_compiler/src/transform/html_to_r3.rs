@@ -102,6 +102,16 @@ fn legacy_animation_property_name(name: &str) -> Option<&str> {
     name.strip_prefix(LEGACY_ANIMATE_PROP_PREFIX).or_else(|| name.strip_prefix('@'))
 }
 
+/// Splits what follows `style.` in a template binding name into the style
+/// name and its unit, as `createBoundElementProperty` does: the name is
+/// `parts[1]` and the unit only `parts[2]`, so `width.px.em` binds `width`
+/// with unit `px`.
+fn split_style_binding_name(rest: &str) -> (&str, Option<&str>) {
+    let mut parts = rest.split('.');
+    let name = parts.next().unwrap_or(rest);
+    (name, parts.next())
+}
+
 /// The binding syntax of an attribute name, as Angular's `parseAttribute` picks
 /// it from `BINDING_DELIMS`: the delimiters come from how the name starts
 /// (`[(`, else `[`, else `(`), and count only when the name ends with the
@@ -797,10 +807,10 @@ impl<'a> HtmlToR3Transform<'a> {
         }
     }
 
-    /// Splits a bound property name (`[name]` or `bind-name`) into its binding
-    /// type, the name it binds and a unit, as Angular's
-    /// `createBoundElementProperty` does: `attr.x`, `class.x`, `style.x`,
-    /// `style.x.unit`, `animate.x`, or a plain property.
+    /// Splits a bound property name (`[name]`, `bind-name`, `[(name)]` or an
+    /// interpolated attribute) into its binding type, the name it binds and a
+    /// unit, as Angular's `createBoundElementProperty` does: `attr.x`,
+    /// `class.x`, `style.x`, `style.x.unit`, `animate.x`, or a plain property.
     fn split_property_name<'s>(
         &self,
         prop_name: &'s str,
@@ -808,19 +818,25 @@ impl<'a> HtmlToR3Transform<'a> {
         if let Some(stripped) = prop_name.strip_prefix("attr.") {
             (BindingType::Attribute, stripped, None)
         } else if let Some(stripped) = prop_name.strip_prefix("class.") {
-            (BindingType::Class, stripped, None)
+            (BindingType::Class, self.class_binding_name(stripped), None)
         } else if let Some(stripped) = prop_name.strip_prefix("style.") {
-            // Check for unit suffix: style.width.px -> property="width", unit="px"
-            if let Some(dot_pos) = stripped.find('.') {
-                (BindingType::Style, &stripped[..dot_pos], Some(&stripped[dot_pos + 1..]))
-            } else {
-                (BindingType::Style, stripped, None)
-            }
+            let (name, unit) = split_style_binding_name(stripped);
+            (BindingType::Style, name, unit)
         } else if prop_name.starts_with("animate.") && self.supports_animate() {
             // [animate.xxx] keeps the full name "animate.xxx"
             (BindingType::Animation, prop_name, None)
         } else {
             (BindingType::Property, prop_name, None)
+        }
+    }
+
+    /// The class a `[class.a.b]` binding binds: `a.b` from v22.2.3 /
+    /// v22.3.0-next.2, only `a` (`parts[1]`) before.
+    fn class_binding_name<'s>(&self, rest: &'s str) -> &'s str {
+        if self.angular_version.is_none_or(|v| v.keeps_dotted_class_names()) {
+            rest
+        } else {
+            rest.split('.').next().unwrap_or(rest)
         }
     }
 
@@ -4714,6 +4730,7 @@ impl<'a> HtmlToR3Transform<'a> {
     /// The input of a two-way binding `[(prop)]` / `bindon-prop`. Angular's
     /// `parsePropertyBinding` checks the legacy animation prefixes (`[(@x)]`) and,
     /// from v20.2, `animate.` (`[(animate.x)]`) before it looks at two-way.
+    /// Checked against Angular 19.2.15 to 22.3.
     fn create_two_way_input(
         &mut self,
         element_name: &str,
@@ -4724,12 +4741,14 @@ impl<'a> HtmlToR3Transform<'a> {
         if let Some(anim_name) = legacy_animation_property_name(prop_name) {
             return self.create_legacy_animation_attribute(element_name, anim_name, attr, key_span);
         }
-        let binding_type = if prop_name.starts_with("animate.") && self.supports_animate() {
-            BindingType::Animation
-        } else {
-            BindingType::TwoWay
+        // `createBoundElementProperty` splits `attr.` / `class.` / `style.` names
+        // as for `[x]`, so `[(style.width.px)]` binds `styleProp('width', .., 'px')`.
+        // Only a plain property is a two-way binding.
+        let (binding_type, name, unit) = match self.split_property_name(prop_name) {
+            (BindingType::Property, name, unit) => (BindingType::TwoWay, name, unit),
+            split => split,
         };
-        self.create_bound_attribute(element_name, prop_name, attr, binding_type, None, key_span)
+        self.create_bound_attribute(element_name, name, attr, binding_type, unit, key_span)
     }
 
     /// Creates a bound event for two-way binding.
@@ -6035,16 +6054,10 @@ impl<'a> HtmlToR3Transform<'a> {
                 let security_context = self.security_context(element_name, stripped);
                 (BindingType::Attribute, stripped, None, security_context)
             } else if let Some(stripped) = name.strip_prefix("class.") {
-                (BindingType::Class, stripped, None, SecurityContext::None)
+                (BindingType::Class, self.class_binding_name(stripped), None, SecurityContext::None)
             } else if let Some(stripped) = name.strip_prefix("style.") {
-                // Check for unit suffix: style.width.px -> property="width", unit="px"
-                if let Some(dot_pos) = stripped.find('.') {
-                    let prop = &stripped[..dot_pos];
-                    let unit_str = &stripped[dot_pos + 1..];
-                    (BindingType::Style, prop, Some(unit_str), SecurityContext::Style)
-                } else {
-                    (BindingType::Style, stripped, None, SecurityContext::Style)
-                }
+                let (prop, unit) = split_style_binding_name(stripped);
+                (BindingType::Style, prop, unit, SecurityContext::Style)
             } else {
                 // Property bindings use the property security context
                 let security_context = self.security_context(element_name, name);
