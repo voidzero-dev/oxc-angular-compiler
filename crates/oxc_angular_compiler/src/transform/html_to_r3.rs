@@ -4121,10 +4121,9 @@ impl<'a> HtmlToR3Transform<'a> {
         let mut variables = Vec::new_in(&self.allocator);
         let mut template_attr_info: Option<TemplateAttrInfo<'a>> = None;
 
-        // First pass: collect i18n-* attribute metadata
-        // Maps attribute name (without i18n- prefix) to its i18n metadata
-        let mut i18n_attrs_meta: std::collections::HashMap<&str, I18nMeta<'a>> =
-            std::collections::HashMap::new();
+        // First pass, Angular's `I18nMetaVisitor`: each `i18n-<name>` sets the meta of
+        // `<name>` (the last one wins).
+        let mut attrs_meta: FxHashMap<&str, &str> = FxHashMap::default();
         for attr in attrs {
             let name = attr.name.as_str();
             if let Some(target_attr) = name.strip_prefix("i18n-") {
@@ -4142,35 +4141,37 @@ impl<'a> HtmlToR3Transform<'a> {
                     );
                     continue;
                 }
-                // Angular's I18nMetaVisitor only gives a message to a plain attribute with that
-                // name and a value, built from the value: `_generateI18nMessage([attr], meta)`.
-                let Some(target) =
-                    attrs.iter().find(|a| a.name.as_str() == target_attr && !a.value.is_empty())
-                else {
-                    continue;
-                };
-                let instance_id = self.allocate_i18n_message_instance_id();
-                let (message_string, nodes, mut legacy_message) =
-                    self.create_attribute_i18n_message(target);
-                let mut meta = parse_i18n_meta_with_message(
-                    self.allocator,
-                    attr.value.as_str(),
-                    instance_id,
-                    &message_string,
-                );
-                if let I18nMeta::Message(message) = &mut meta {
-                    message.nodes = nodes;
-                    legacy_message.meaning = message.meaning.to_string();
-                    legacy_message.custom_id = message.custom_id.to_string();
-                    legacy_message.id = legacy_message.custom_id.clone();
-                    message.legacy_ids = self.legacy_ids(&legacy_message);
-                    message.id = self.message_id(&legacy_message);
-                }
-                i18n_attrs_meta.insert(target_attr, meta);
+                attrs_meta.insert(target_attr, attr.value.as_str());
             }
         }
+        // Then every other attribute with a meta and a value gets its own message, built
+        // from its value: `attr.i18n = _generateI18nMessage([attr], meta)`. A text
+        // attribute keeps its own message. A bound property reads the message of the last
+        // attribute whose raw name is the property name (`prepareAttributes`'s
+        // `i18nAttrsMeta`, read by `categorizePropertyAttributes` as `prop.name`), so
+        // several bindings can share one message.
+        let mut attr_messages: std::vec::Vec<Option<u32>> = vec![None; attrs.len()];
+        let mut messages_by_name: FxHashMap<&str, usize> = FxHashMap::default();
+        if !attrs_meta.is_empty() {
+            for (index, attr) in attrs.iter().enumerate() {
+                let name = attr.name.as_str();
+                if name == "i18n" || name.starts_with("i18n-") {
+                    continue;
+                }
+                if attrs_meta.contains_key(name) && !attr.value.is_empty() {
+                    attr_messages[index] = Some(self.allocate_i18n_message_instance_id());
+                    messages_by_name.insert(name, index);
+                }
+            }
+        }
+        let attr_i18n = |this: &Self, index: usize| {
+            let attr = &attrs[index];
+            let instance_id = attr_messages[index]?;
+            Some(this.attribute_i18n_meta(attr, attrs_meta[attr.name.as_str()], instance_id))
+        };
+        let bound_i18n = |this: &Self, name: &str| attr_i18n(this, *messages_by_name.get(name)?);
 
-        for attr in attrs {
+        for (index, attr) in attrs.iter().enumerate() {
             let raw_name = attr.name.as_str();
             // Angular v22 removed the `data-` prefix normalization: binding syntax
             // (`bind-`, `on-`, `bindon-`, `ref-`, `let-`, `*`, `@`) is matched against
@@ -4195,7 +4196,7 @@ impl<'a> HtmlToR3Transform<'a> {
                     source_span: attr.span,
                     key_span: Some(attr.name_span),
                     value_span: attr.value_span,
-                    i18n: i18n_attrs_meta.remove(name),
+                    i18n: attr_i18n(self, index),
                 });
                 continue;
             }
@@ -4255,7 +4256,7 @@ impl<'a> HtmlToR3Transform<'a> {
                             self.check_property_name(&mut property_name_errors, rest, attr.span);
                             let (binding_type, final_name, unit) = self.split_property_name(rest);
                             // Angular looks i18n meta up by the full name (`attr.title`).
-                            let i18n = i18n_attrs_meta.remove(rest);
+                            let i18n = bound_i18n(self, rest);
                             let mut bound_attr = self.create_bound_attribute(
                                 element_name,
                                 final_name,
@@ -4377,9 +4378,9 @@ impl<'a> HtmlToR3Transform<'a> {
                 }
                 self.check_property_name(&mut property_name_errors, prop_name, attr.span);
                 let (binding_type, final_name, unit) = self.split_property_name(prop_name);
-                // Look up i18n metadata for this property binding (e.g., i18n-heading for [heading])
-                // Ported from Angular's categorizePropertyAttributes in r3_template_transform.ts
-                let i18n = i18n_attrs_meta.remove(final_name);
+                // Angular's `categorizePropertyAttributes` looks i18n meta up by the full
+                // property name (`attr.title` for `[attr.title]`).
+                let i18n = bound_i18n(self, prop_name);
                 let mut bound_attr = self.create_bound_attribute(
                     element_name,
                     final_name,
@@ -4430,7 +4431,7 @@ impl<'a> HtmlToR3Transform<'a> {
             if let Some(expr) = self.parse_attribute_interpolation(attr) {
                 self.check_property_name(&mut property_name_errors, name, attr.span);
                 // Look up i18n metadata for this attribute (e.g., i18n-title for title="{{ name }}")
-                let i18n = i18n_attrs_meta.remove(name);
+                let i18n = bound_i18n(self, name);
                 inputs.push(self.create_interpolated_bound_attribute(
                     element_name,
                     name,
@@ -4441,8 +4442,8 @@ impl<'a> HtmlToR3Transform<'a> {
                 continue;
             }
 
-            // Static attribute - look up i18n metadata
-            let i18n = i18n_attrs_meta.remove(name);
+            // Static attribute: its own message.
+            let i18n = attr_i18n(self, index);
             attributes.push(self.create_text_attribute_with_i18n(attr, i18n));
         }
 
@@ -4455,6 +4456,28 @@ impl<'a> HtmlToR3Transform<'a> {
             template_attr_info,
             property_name_errors,
         )
+    }
+
+    /// The i18n message of a translated attribute, built from its value and the meta of
+    /// its `i18n-<name>` marker.
+    fn attribute_i18n_meta(
+        &self,
+        attr: &HtmlAttribute<'a>,
+        meta_value: &str,
+        instance_id: u32,
+    ) -> I18nMeta<'a> {
+        let (message_string, nodes, mut legacy_message) = self.create_attribute_i18n_message(attr);
+        let mut meta =
+            parse_i18n_meta_with_message(self.allocator, meta_value, instance_id, &message_string);
+        if let I18nMeta::Message(message) = &mut meta {
+            message.nodes = nodes;
+            legacy_message.meaning = message.meaning.to_string();
+            legacy_message.custom_id = message.custom_id.to_string();
+            legacy_message.id = legacy_message.custom_id.clone();
+            message.legacy_ids = self.legacy_ids(&legacy_message);
+            message.id = self.message_id(&legacy_message);
+        }
+        meta
     }
 
     /// Builds the i18n message for a translated attribute from the attribute's value.
