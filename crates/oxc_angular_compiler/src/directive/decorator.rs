@@ -1794,26 +1794,188 @@ pub fn injectable_param_token_error<'a>(
         return None;
     }
     let decorator = super::find_angular_class_decorator(&class.decorators, "Injectable", consts)?;
+    if injectable_requires_valid_ctor(decorator) != Some(true) {
+        return None;
+    }
+    first_missing_token(class, import_map, consts)
+}
+
+/// How ngtsc's `@Injectable` handler reads the decorator: `None` when it
+/// rejects it before reading the constructor, else whether the metadata
+/// needs a valid constructor (`requiresValidCtor`: no `useValue`,
+/// `useExisting`, `useClass` or `useFactory` key).
+fn injectable_requires_valid_ctor(decorator: &Decorator<'_>) -> Option<bool> {
     // `@Injectable` without a call is its own error.
     let Expression::CallExpression(call) = &decorator.expression else { return None };
-    let checked = match call.arguments.as_slice() {
-        [] => true,
+    match call.arguments.as_slice() {
+        [] => Some(true),
         // Anything but an object literal (even in parentheses) is NG1001,
         // thrown before the constructor is read.
-        [Argument::ObjectExpression(config)] => !config.properties.iter().any(|prop| {
+        [Argument::ObjectExpression(config)] => Some(!config.properties.iter().any(|prop| {
             // Like `reflectObjectLiteral`: plain, quoted and shorthand
             // properties only; not methods, accessors, computed keys or spreads.
             let ObjectPropertyKind::ObjectProperty(prop) = prop else { return false };
             ["useValue", "useExisting", "useClass", "useFactory"]
                 .iter()
                 .any(|name| prop.key.is_specific_literal_name(name))
-        }),
-        _ => false,
-    };
-    if !checked {
+        })),
+        _ => None,
+    }
+}
+
+/// NG2016 from ngtsc's `checkInheritanceOfInjectable`, under
+/// `strictInjectionParameters` only.
+///
+/// It reports (annotations/common/src/diagnostics.ts) a concrete class with
+/// no constructor of its own whose decorated base has a constructor
+/// parameter with no DI token. ngtsc checks a `@Component` or
+/// `@Directive` (not `jit: true`), then an `@Injectable` whose metadata
+/// needs a valid constructor; not a `@Pipe` or `@NgModule`. A class with
+/// both a component and an injectable decorator gets both errors.
+/// `injectable_only` checks the `@Injectable` alone (a class oxc keeps as
+/// is). Same logic in @angular/compiler-cli 19.2.15, 20.3.15, 21.2.27 and
+/// 22.3.0.
+///
+/// Only bases declared in this file are followed; an imported base is
+/// skipped. ngtsc's NG2006 (a base with no Angular decorator, or one whose
+/// analysis failed) is not reported.
+pub fn inherited_ctor_errors<'a>(
+    class: &'a Class<'a>,
+    import_map: &crate::component::ImportMap<'a>,
+    consts: &StringConsts<'a>,
+    injectable_only: bool,
+) -> std::vec::Vec<OxcDiagnostic> {
+    let mut errors = std::vec::Vec::new();
+    let Some(id) = class.id.as_ref() else { return errors };
+    if class.r#abstract {
+        return errors;
+    }
+    let mut kinds = std::vec::Vec::new();
+    if !injectable_only {
+        for decorator in &class.decorators {
+            let kind = match super::angular_class_decorator(decorator, consts) {
+                Some("Component") => "component",
+                Some("Directive") => "directive",
+                _ => continue,
+            };
+            // A `jit` key skips the analysis, and a bad argument fails it:
+            // nothing is resolved either way.
+            let Ok(config) = decorator_args(decorator) else { continue };
+            if config.is_some_and(|config| config_property(config, "jit", consts).is_some()) {
+                continue;
+            }
+            kinds.push(kind);
+        }
+    }
+    if super::find_angular_class_decorator(&class.decorators, "Injectable", consts)
+        .is_some_and(|d| injectable_requires_valid_ctor(d) == Some(true))
+    {
+        kinds.push("injectable");
+    }
+    if kinds.is_empty() {
+        return errors;
+    }
+    let Some(base) = inherited_invalid_ctor(class, import_map, consts) else { return errors };
+    let Some(base_id) = base.id.as_ref() else { return errors };
+    let (name, base_name) = (id.name.as_str(), base_id.name.as_str());
+    for kind in kinds {
+        errors.push(
+            OxcDiagnostic::error(format!(
+                "The {kind} {name} inherits its constructor from {base_name}, but the latter has \
+                 a constructor parameter that is not compatible with dependency injection. \
+                 Either add an explicit constructor to {name} or change {base_name}'s \
+                 constructor to use parameters that are valid for DI."
+            ))
+            .with_label(id.span),
+        );
+    }
+    errors
+}
+
+/// ngtsc's `findInheritedCtor` with an invalid result: the first base of
+/// `class` (which has no constructor) that has one, when that constructor
+/// has a parameter with no DI token and ngtsc's `InjectableClassRegistry`
+/// holds the base with `ctorDeps: 'invalid'`.
+fn inherited_invalid_ctor<'a>(
+    class: &'a Class<'a>,
+    import_map: &crate::component::ImportMap<'a>,
+    consts: &StringConsts<'a>,
+) -> Option<&'a Class<'a>> {
+    if crate::util::find_constructor(class).is_some() {
         return None;
     }
-    first_missing_token(class, import_map, consts)
+    let evaluator = Evaluator::new(consts);
+    let mut current = class;
+    // A bound for `class A extends B {} class B extends A {}`.
+    for _ in 0..64 {
+        // `readBaseClass`: anything but a class of this file stops the walk.
+        let Value::Reference { kind: RefKind::Class(base), .. } =
+            evaluator.evaluate(&current.heritage.as_ref()?.expression)
+        else {
+            return None;
+        };
+        if crate::util::find_constructor(base).is_none() {
+            current = base;
+            continue;
+        }
+        // Parameter decorator errors fail the base's analysis.
+        if !param_decorator_errors(base, consts).is_empty() {
+            return None;
+        }
+        let _invalid = first_missing_token(base, import_map, consts)?;
+        return registers_invalid_ctor(base, consts).then_some(base);
+    }
+    None
+}
+
+/// Whether ngtsc registers `class`, whose constructor has a parameter with
+/// no DI token, as an injectable with `ctorDeps: 'invalid'` (with
+/// `strictInjectionParameters` on). A handler that validates the deps (a
+/// `@Component`, `@Pipe`, `@NgModule`, `@Directive` with a selector, or a
+/// concrete `@Injectable` that needs a valid constructor) fails and does
+/// not register it; `jit: true` registers nothing. Otherwise a selectorless
+/// `@Directive` or another `@Injectable` registers it, and
+/// `getInjectableMeta` also takes a class with a static `ɵprov` or `ɵfac`.
+fn registers_invalid_ctor<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>) -> bool {
+    let lenient = class.decorators.iter().any(|decorator| {
+        match super::angular_class_decorator(decorator, consts) {
+            Some("Injectable") => injectable_requires_valid_ctor(decorator)
+                .is_some_and(|requires| class.r#abstract || !requires),
+            Some("Directive") => decorator_args(decorator).is_ok_and(|config| {
+                config.is_none_or(|config| {
+                    config_property(config, "selector", consts).is_none()
+                        && config_property(config, "jit", consts).is_none()
+                })
+            }),
+            _ => false,
+        }
+    });
+    lenient
+        || class.body.body.iter().any(|element| {
+            element.r#static()
+                && element.static_name().is_some_and(|name| name == "ɵprov" || name == "ɵfac")
+        })
+}
+
+/// A class decorator's argument, as `@Directive` and `@Component` read it:
+/// `Ok(None)` for no argument, `Ok(Some(config))` for an object literal (in
+/// `(...)` or `as` too), `Err(())` for anything else or no call.
+fn decorator_args<'b, 'a>(
+    decorator: &'b Decorator<'a>,
+) -> Result<Option<&'b ObjectExpression<'a>>, ()> {
+    let Expression::CallExpression(call) = &decorator.expression else { return Err(()) };
+    let Some(mut arg) = call.arguments.first().map(|a| a.as_expression()) else {
+        return Ok(None);
+    };
+    while let Some(expr) = arg {
+        arg = match expr {
+            Expression::ParenthesizedExpression(e) => Some(&e.expression),
+            Expression::TSAsExpression(e) => Some(&e.expression),
+            Expression::ObjectExpression(config) => return Ok(Some(config)),
+            _ => return Err(()),
+        };
+    }
+    Err(())
 }
 
 /// NG2003 for the first constructor parameter of `class` with no DI token.

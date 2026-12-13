@@ -48,8 +48,9 @@ use crate::directive::collect_string_consts;
 use crate::directive::{
     R3QueryMetadata, create_content_queries_function, create_view_queries_function,
     decorator_io_errors, extract_class_queries, extract_directive_metadata,
-    find_directive_decorator, generate_directive_definitions, injectable_param_token_error,
-    param_decorator_errors, param_token_error, parse_host_property_name, styles_error,
+    find_directive_decorator, generate_directive_definitions, inherited_ctor_errors,
+    injectable_param_token_error, param_decorator_errors, param_token_error,
+    parse_host_property_name, styles_error,
 };
 use crate::dts;
 use crate::injectable::{
@@ -310,8 +311,11 @@ pub struct TransformOptions {
     /// ("No suitable injection token") for a concrete `@Injectable` whose
     /// constructor has a parameter with no DI token, unless its metadata has
     /// a `useValue`, `useExisting`, `useClass` or `useFactory` key. Without
-    /// it the factory is `ɵɵinvalidFactory()`. Components, directives, pipes
-    /// and NgModules are checked either way. Not used in JIT mode.
+    /// it the factory is `ɵɵinvalidFactory()`. It also reports NG2016 for a
+    /// concrete `@Injectable`, `@Component` or `@Directive` with no
+    /// constructor of its own whose decorated base (in this file) has such a
+    /// parameter. A class's own constructor in a component, directive, pipe
+    /// or NgModule is checked either way. Not used in JIT mode.
     ///
     /// Default: `false`, as in ngtsc (the Angular CLI turns it on in new
     /// projects' `tsconfig.json`).
@@ -5040,15 +5044,18 @@ pub fn transform_angular_file(
         };
         // `strictInjectionParameters`: ngtsc's @Injectable handler checks the
         // constructor on its own, whatever the class's other decorators do
-        // (a @Service conflict, `jit: true`, a nested class kept as is).
-        let strict_injectable_error = || {
-            if options.strict_injection_parameters
-                && param_decorator_errors(class, &string_consts).is_empty()
-            {
-                injectable_param_token_error(class, &import_map, &string_consts)
-            } else {
-                None
+        // (a @Service conflict, `jit: true`, a nested class kept as is), and
+        // the component, directive and injectable handlers check an inherited
+        // one (NG2016). `injectable_only` for a class oxc keeps as is.
+        let strict_errors = |injectable_only: bool| {
+            let mut errors = std::vec::Vec::new();
+            if options.strict_injection_parameters {
+                errors = inherited_ctor_errors(class, &import_map, &string_consts, injectable_only);
+                if param_decorator_errors(class, &string_consts).is_empty() {
+                    errors.extend(injectable_param_token_error(class, &import_map, &string_consts));
+                }
             }
+            errors
         };
         if !keeps_decorators {
             if site.namespace.is_some() {
@@ -5073,7 +5080,7 @@ pub fn transform_angular_file(
                          '{}' is also decorated with @{}.",
                         class_name_for_diag, conflict_name
                     )));
-                    result.diagnostics.extend(strict_injectable_error());
+                    result.diagnostics.extend(strict_errors(false));
                     continue;
                 }
             }
@@ -5133,7 +5140,7 @@ pub fn transform_angular_file(
                 // setClassMetadata) alongside the downleveled decorators,
                 // and still checks its constructor under
                 // `strictInjectionParameters`.
-                result.diagnostics.extend(strict_injectable_error());
+                result.diagnostics.extend(strict_errors(false));
                 let mut extra_statics = String::new();
                 let mut after_class_extra = String::new();
                 if let Some(mut injectable_metadata) = extract_injectable_metadata_in(
@@ -5239,7 +5246,7 @@ pub fn transform_angular_file(
                     }
                 }
             }
-            result.diagnostics.extend(strict_injectable_error());
+            result.diagnostics.extend(strict_errors(false));
 
             if let Some(mut metadata) = extract_component_metadata(
                 &allocator,
@@ -6539,7 +6546,7 @@ pub fn transform_angular_file(
                 }
             }
         } else {
-            result.diagnostics.extend(strict_injectable_error());
+            result.diagnostics.extend(strict_errors(true));
         }
     }
 
