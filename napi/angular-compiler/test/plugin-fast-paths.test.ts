@@ -604,6 +604,31 @@ describe('a file without an Angular decorator', () => {
     expect(spies.transformAngularFile).not.toHaveBeenCalled()
   })
 
+  it('has the files the compiler read watched in a build', async () => {
+    // ngtsc 22.3 (no isolatedModules) inlines the read in an undecorated
+    // file too (`signal(1 /* E.A */)`) and elides the import.
+    const dir = join(appDir, 'store-enum')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'e.ts'), 'export const enum E { A = 1 }\n')
+    const plugin = getAngularPlugin()
+    await setupPlugin(plugin, 'build')
+
+    const { code, errors, watched } = await transform(
+      plugin,
+      `
+        import { signal } from '@angular/core';
+        import { E } from './e';
+        export const s = signal(E.A);
+      `,
+      join(dir, 'store.ts'),
+    )
+
+    expect(errors).toEqual([])
+    expect(code).toContain('signal(1 /* E.A */')
+    expect(code).not.toContain("'./e'")
+    expect(watched).toContain(normalizePath(join(dir, 'e.ts')))
+  })
+
   it('is skipped in JIT mode, which names no signals', async () => {
     const plugin = getAngularPlugin({ jit: true, liveReload: true })
     await setupPlugin(plugin)

@@ -1350,6 +1350,14 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             for (const warning of result.warnings) {
               this.warn(describeDiagnostic(warning))
             }
+            // Same as for a component below: in a build, watch the files the
+            // compiler read (an inlined `const enum` read leaves no import).
+            if (!watchMode) {
+              const fileDir = dirname(id)
+              for (const dep of result.dependencies) {
+                this.addWatchFile(isAbsolute(dep) ? dep : resolve(fileDir, dep))
+              }
+            }
             return {
               code: result.code,
               map: result.map ?? null,
