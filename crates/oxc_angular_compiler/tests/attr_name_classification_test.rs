@@ -54,6 +54,17 @@ fn compile(template: &str, angular_version: Option<AngularVersion>) -> (Vec<Erro
     (errors, result.code)
 }
 
+/// The error messages of `template`. Angular's pipeline throws these as plain
+/// errors, with no span, so oxc reports them without a label too.
+fn pipeline_errors(template: &str, angular_version: Option<AngularVersion>) -> Vec<String> {
+    let source =
+        format!("{PREFIX}{template}` }})\nexport class Cut {{ x = 1; y = 2; c = true; }}\n");
+    let allocator = Allocator::default();
+    let options = TransformOptions { angular_version, ..Default::default() };
+    let result = transform_angular_file(&allocator, "/x/cut.ts", &source, Some(&options), None);
+    result.diagnostics.iter().map(|d| d.message.to_string()).collect()
+}
+
 /// Asserts that `template` compiles without errors to code with every `want`
 /// and none of `not`.
 fn assert_code(template: &str, v: Option<AngularVersion>, want: &[&str], not: &[&str]) {
@@ -724,7 +735,7 @@ const NO_PLACEHOLDERS: &str = "AssertionError: An i18n attribute binding instruc
 
 /// The message is built from the value's tokens, where `&#123;&#123;y&#125;&#125;`
 /// is text, so it has fewer placeholders than the binding has expressions. Angular
-/// throws (20.3.19, 21.2.0, 21.2.27, 22.0.0-next.0, 22.3.0); reported at the attribute.
+/// throws (20.3.19, 21.2.0, 21.2.27, 22.0.0-next.0, 22.3.0).
 #[test]
 fn entity_encoded_interpolation_in_i18n_attribute_is_rejected() {
     let expected = |n: usize, got: usize| format!("Expected {n} {MORE_EXPRESSIONS} {got}");
@@ -776,9 +787,8 @@ fn entity_encoded_interpolation_in_i18n_attribute_is_rejected() {
         ),
     ];
     for v in entity_versions() {
-        for (template, text, msg) in cases {
-            let start = template.find(text).unwrap();
-            assert_eq!(compile(template, v).0, vec![err(msg, text, start)], "{template} {v:?}");
+        for (template, _, msg) in cases {
+            assert_eq!(pipeline_errors(template, v), vec![msg.clone()], "{template} {v:?}");
         }
         // A collapsed `attr.x` or a style binding with no placeholders is not
         // checked: Angular compiles them.
@@ -832,13 +842,8 @@ fn data_prefix_binding_with_another_attributes_message_is_rejected() {
         ),
     ];
     for v in ["20.3.19", "21.2.0", "21.2.27"] {
-        for (template, text, msg) in cases {
-            let start = template.find(text).unwrap();
-            assert_eq!(
-                compile(template, version(v)).0,
-                vec![err(msg, text, start)],
-                "{template} {v}"
-            );
+        for (template, _, msg) in cases {
+            assert_eq!(pipeline_errors(template, version(v)), vec![msg.clone()], "{template} {v}");
         }
         assert_code(
             r#"<div data-attr.title="{{y}}" attr.title="x" i18n-attr.title="m"></div>"#,
