@@ -252,6 +252,53 @@ fn interpolation_reading_a_message_without_placeholders_is_an_error() {
     );
 }
 
+/// When the message has placeholders but not one per expression, Angular's
+/// `ir.Interpolation` constructor throws at ingest, before `convertI18nBindings`,
+/// and only once. Errors from `@angular/compiler` 22.3.0 (JIT facade); 19.2.25,
+/// 20.0.0, 21.0.0, 22.0.0 and 22.4.0-next.1 give the same.
+#[test]
+fn interpolation_with_other_placeholder_count_is_an_ingest_error() {
+    let expected_2_got_1 =
+        "Expected 2 placeholders to match interpolation expression count, but got 1";
+    for (template, expected) in [
+        (r#"<span i18n-title title="{{x}} {{x}}"></span>"#, expected_2_got_1),
+        (r#"<ng-template i18n-title title="{{x}} {{x}}"></ng-template>"#, expected_2_got_1),
+        (r#"<div i18n-title title="{{x}} {{x}}" ngNonBindable></div>"#, expected_2_got_1),
+        (
+            r#"<span i18n-title title="{{x}}" title="{{x}} {{y}}"></span>"#,
+            "Expected 1 placeholders to match interpolation expression count, but got 2",
+        ),
+        // Both bindings fail; Angular reports the first.
+        (r#"<span i18n-title title="{{x}} {{y}}" title="{{x}} {{x}}"></span>"#, expected_2_got_1),
+        (
+            r#"<span i18n-title title="{{x}} {{x}}"></span><b i18n-title title="{{y}} {{y}} {{y}}"></b>"#,
+            expected_2_got_1,
+        ),
+        // The ingest error wins over a 0-placeholder binding that comes first.
+        (
+            r#"<span i18n-title title="a {{y}}" title="b" i18n-alt alt="{{x}} {{x}}"></span>"#,
+            expected_2_got_1,
+        ),
+    ] {
+        let (errors, _) = compile_with_errors(template);
+        assert_eq!(errors, [expected], "{template}");
+    }
+}
+
+/// The 0-placeholder check fires once even when several bindings fail it.
+#[test]
+fn zero_placeholder_error_is_reported_once() {
+    let (errors, _) = compile_with_errors(
+        r#"<span i18n-title title="a {{x}}" title="u" i18n-alt alt="b {{y}}" alt="v"></span>"#,
+    );
+    assert_eq!(
+        errors,
+        [
+            "AssertionError: An i18n attribute binding instruction requires the same number of expressions and placeholders, but found 0 placeholders and 1 expressions"
+        ]
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Diagnostics share one source file
 // ---------------------------------------------------------------------------
