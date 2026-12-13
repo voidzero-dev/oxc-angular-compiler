@@ -886,9 +886,11 @@ fn empty_binding_name_is_reported_from_21_2_8_and_22_0_0_next_7() {
 
 /// Only the name inside the brackets is checked, so `[ ]` and `( )` compile
 /// (ngtsc 22.2.4 with `typeCheckHostBindings: false`; its host type-check
-/// reports NG8002 for `' '` otherwise, which oxc doesn't do). The decorators
-/// are not checked by NG5001 either: `@HostListener('')` compiles, and
-/// `@HostBinding('')` only fails ngtsc's type-check.
+/// reports NG8002 for `' '` otherwise, which oxc doesn't do). Up to 22.2.x the
+/// decorators are not checked by NG5001 either: `@HostListener('')` compiles,
+/// and `@HostBinding('')` only fails ngtsc's type-check. From 22.3.0-rc.0 ngtsc
+/// runs `verifyHostBindings` for each `@HostBinding`, so `@HostBinding('')` is
+/// "Property name is missing in binding" (ngtsc 22.3.2).
 #[test]
 fn blank_or_decorator_binding_name_is_not_an_error() {
     let source = source("Directive", "", "{ '[ ]': 't', '( )': 'go()' }");
@@ -897,16 +899,26 @@ fn blank_or_decorator_binding_name_is_not_an_error() {
     assert!(code.contains(r#"i0.ɵɵlistener(" ",function X___HostBindingHandler()"#), "{code}");
     assert!(code.contains(r#"i0.ɵɵdomProperty(" ",ctx.t)"#), "{code}");
 
-    let code = host_part(
-        "import { Directive, HostBinding, HostListener } from '@angular/core';
+    let source = "import { Directive, HostBinding, HostListener } from '@angular/core';
 @Directive({ selector: '[x]' })
-export class X { @HostBinding('') a = 1; @HostListener('') b() {} }",
-    );
+export class X { @HostBinding('') a = 1; @HostListener('') b() {} }";
+    let options = TransformOptions {
+        angular_version: AngularVersion::parse("22.2.7"),
+        ..TransformOptions::default()
+    };
+    let allocator = Allocator::default();
+    let result = transform_angular_file(&allocator, "x.ts", source, Some(&options), None);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    let code: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
         code.contains(r#"i0.ɵɵlistener("",functionX__HostBindingHandler(){returnctx.b();})"#),
         "{code}"
     );
     assert!(code.contains(r#"i0.ɵɵdomProperty("",ctx.a)"#), "{code}");
+
+    let (_, diagnostics) = compile(source);
+    let messages: Vec<String> = diagnostics.iter().map(|d| d.message.to_string()).collect();
+    assert_eq!(messages, ["Property name is missing in binding"]);
 }
 
 /// A method or accessor called `host` in the decorator object is a class

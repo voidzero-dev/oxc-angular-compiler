@@ -2541,8 +2541,9 @@ fn host_errors(
     let input = extract_host_metadata_input(host_obj, None);
     let keys = input.listeners.iter().chain(&input.properties).map(|(key, _)| key.as_str());
     // `parseEvent` / `parsePropertyBinding` report a missing name in every version;
-    // only ngtsc's `parseHostBindings` once kept `()` / `[]` as attributes.
-    let message = crate::directive::host_key_errors(keys, true)?;
+    // only ngtsc's `parseHostBindings` once kept `()` / `[]` as attributes. The
+    // linker check and the namespaced event check both start in 22.3.0-rc.0.
+    let message = crate::directive::host_key_errors(keys, true, true)?;
     let span = get_property_expression(meta, "host").map(GetSpan::span);
     Some(located_error(message, span, source, filename))
 }
