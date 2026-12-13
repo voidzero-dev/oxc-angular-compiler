@@ -337,7 +337,7 @@ fn namespaced_binding_full_mode() {
 
 /// A local name that starts with `attr.` keeps it: the name is split once.
 /// `@angular/compiler` 22.3.0-rc.0 and 22.3.3 (JIT facade); 22.3.0-next.4 for
-/// the property; `[attr.xlink:attr.q]` is the same from 19.2.25 to 22.3.3.
+/// the property; `[attr.xlink:attr.y]` is the same from 19.2.25 to 22.3.3.
 #[test]
 fn namespaced_name_with_attr_prefix() {
     for v in [None, version("22.3.0-rc.0")] {

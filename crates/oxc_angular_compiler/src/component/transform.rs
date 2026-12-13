@@ -2686,6 +2686,12 @@ pub(crate) fn names_lib_type_token(
     if global.first() == Some(&"Iterator") && !consts.iterator_value_known() {
         return false;
     }
+    // TypeScript 5.x (Angular 21 and older, maybe also used with 22) declares
+    // `var Report` / `var ReportBody` in lib.dom, where 6.0 has interfaces
+    // only. The TypeScript version is unknown here, so don't report them.
+    if matches!(global, ["Report" | "ReportBody", ..]) {
+        return false;
+    }
     leading_identifier(name).is_some_and(|id| !binds_with_meaning(scoping, id, path.len() > 1))
         && super::lib_type_names::is_unshadowed_lib_type(decls, &path, consts.iterator_has_value())
 }

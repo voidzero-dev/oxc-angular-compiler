@@ -2269,8 +2269,9 @@ fn requires_valid_ctor_deps<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>)
 /// `Intl.DateTimeFormatOptions`) has none, when nothing where it is written
 /// binds the name as a type. ngtsc also points at the lib declaration, which
 /// is not in this file. Without it (the own constructor of a component,
-/// directive, pipe or NgModule, checked whatever the options) such a type is
-/// taken as a token and names are read at the top level.
+/// directive with a selector, pipe or NgModule, checked whatever the
+/// options) such a type is taken as a token and names are read at the top
+/// level.
 fn missing_token<'a>(
     class: &Class<'a>,
     param: crate::util::CtorParam<'_, 'a>,

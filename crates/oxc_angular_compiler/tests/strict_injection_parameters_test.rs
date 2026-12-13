@@ -390,7 +390,10 @@ fn nested_classes() {
 /// `Partial` is a value, while a local `const` or a parameter named
 /// `Partial` has no type meaning, so the lib type still applies. Not an
 /// `@Inject` token, an imported name, or `globalThis.HTMLElement` (a value).
-/// Checked against @angular/compiler-cli 22.3.0 (lib es2022 + dom).
+/// Checked against @angular/compiler-cli 22.3.0 (lib es2022 + dom), with a
+/// `./r` that exports `class Record<K, V> {}` (G5: an imported value; ngtsc
+/// reports G5 too when `./r` doesn't resolve). `Report` / `ReportBody` are
+/// never reported: they have a value on TypeScript 5.9.
 #[test]
 fn lib_type_globals() {
     let body = "import {Record as R} from './r';
@@ -401,6 +404,7 @@ fn lib_type_globals() {
 @Injectable() export class G1 { constructor(opts: globalThis.HTMLElement) {} }
 @Injectable() export class G2 { constructor(opts: globalThis.Partial<{a: 1}>) {} }
 @Injectable() export class G5 { constructor(opts: R<string, string>) {} }
+@Injectable() export class G6 { constructor(opts: Report, b: ReportBody) {} }
 @Injectable() export class S6 { constructor(opts: HTMLElement) {} }
 @Injectable({providedIn: 'root', useValue: 1}) export class G6 { constructor(opts: Partial<{a: 1}>) {} }
 export function f() {
