@@ -122,6 +122,164 @@ fn binding_delims(name: &str) -> Option<(&'static str, &str)> {
         .then(|| (start, &name[start.len()..name.len() - end.len()]))
 }
 
+/// The error Angular reports for a bound property, by its full name as written
+/// (`attr.onclick`, `attr.onclickFoo` for `*attr.onclick="x; foo: y"`).
+///
+/// `categorizePropertyAttributes` validates the names it calls dangerous:
+/// a binding to an event attribute (`attr.on*`) is rejected, so that a
+/// template cannot set an inline event handler. A plain `[onclick]` is not
+/// checked here, since it may be a directive input.
+///
+/// Before 20.3.20 / 21.2.13 / 22.0.0-next.12 nothing is checked. Up to
+/// 22.3.0-next.4 only `attr.` names whose rest starts with `on` (ignoring
+/// case) are rejected. From 22.3.0-rc.0 the check reads the local name after
+/// the last `:` (`attr.xlink:onclick`, `:xlink:onclick`) and also rejects a
+/// name that starts with a colon (`attr.:foo`, `:foo`).
+/// Reference: r3_template_transform.ts (`categorizePropertyAttributes`),
+/// binding_parser.ts (`createBoundElementProperty`) and
+/// dom_element_schema_registry.ts (`validateAttribute` / `validateProperty`).
+fn bound_property_name_error(name: &str, version: Option<AngularVersion>) -> Option<String> {
+    if version.is_some_and(|v| !v.rejects_template_event_attribute_bindings()) {
+        return None;
+    }
+    let namespaced = version.is_none_or(|v| v.rejects_namespaced_event_attribute_bindings());
+    if let Some(attr_name) = name.strip_prefix("attr.") {
+        if namespaced {
+            return validate_attribute_name(attr_name);
+        }
+        return starts_with_on(attr_name)
+            .then(|| event_attribute_binding_message(attr_name, &attr_name[2..]));
+    }
+    if !namespaced || !name.starts_with(':') {
+        return None;
+    }
+    // `[:ns:name]`: `splitNsName(name, false)` needs a namespace between the colons.
+    match name[1..].find(':') {
+        // Only a local name (after the namespace) that starts with `on` is validated,
+        // as `ns:name`, so `:a:b:onclick` is not an error.
+        Some(index) if index > 0 => {
+            if starts_with_on(&name[index + 2..]) {
+                validate_attribute_name(&name[1..])
+            } else {
+                None
+            }
+        }
+        _ => Some(format!(
+            "Invalid property name '{name}'. Property names cannot start with a colon."
+        )),
+    }
+}
+
+/// `DomElementSchemaRegistry.validateAttribute` from 22.3.0-rc.0: a name that
+/// starts with a colon, or whose local name (after the last `:`) starts with
+/// `on`, is an error.
+fn validate_attribute_name(name: &str) -> Option<String> {
+    if name.starts_with(':') {
+        return Some(format!(
+            "Invalid attribute name '{name}'. Attribute names cannot start with a colon."
+        ));
+    }
+    let local_name = name.rsplit_once(':').map_or(name, |(_, local)| local);
+    starts_with_on(local_name).then(|| event_attribute_binding_message(name, &local_name[2..]))
+}
+
+/// Whether `value` has an interpolation, as Angular's `splitInterpolation` finds
+/// them: a `{{` with a `}}` after it.
+fn has_interpolation(value: &str) -> bool {
+    value.find("{{").is_some_and(|start| {
+        crate::parser::expression::Parser::find_interpolation_end(&value[start + 2..], "}}")
+            .is_some()
+    })
+}
+
+/// Whether `name` starts with `on`, ignoring case (`name.toLowerCase().startsWith('on')`).
+fn starts_with_on(name: &str) -> bool {
+    name.as_bytes().get(..2).is_some_and(|start| start.eq_ignore_ascii_case(b"on"))
+}
+
+/// The message of `validateAttribute`, with the same wording as the host binding
+/// check in `directive/decorator.rs`.
+fn event_attribute_binding_message(name: &str, event: &str) -> String {
+    format!(
+        "Binding to event attribute '{name}' is disallowed for security reasons, \
+         please use ({event})=..."
+    )
+}
+
+/// The span Angular reports a template binding's errors at (`binding.sourceSpan`).
+/// `TemplateBindingParser` ends it where the next token starts, after the value
+/// and its `;` / `,` terminator, or at the end of the last token of the attribute
+/// value. `binding` runs from the key to the value.
+///
+/// The tokens are those of `value`, the attribute value with its entities decoded,
+/// and an offset is `value_start` (in the source) plus an index in `value`, as in
+/// Angular: with an entity in the value, the end is not where the token is in the
+/// source (`*attr.onclick="x&#59; foo: y"` ends the first binding at `&#`).
+/// Angular's index counts UTF-16 units, so it is moved that many UTF-16 units on
+/// from `value_start` in `source` (see [`source_offset_after`]).
+fn template_binding_span(source: &str, value: &str, value_start: u32, binding: Span) -> Span {
+    let bytes = value.as_bytes();
+    let limit = bytes.len();
+    let index = |offset: u32| (offset.saturating_sub(value_start) as usize).min(limit);
+    let skip_whitespace = |mut i: usize| {
+        while i < limit && bytes[i] <= b' ' {
+            i += 1;
+        }
+        i
+    };
+    // The binding parser's span may already take in the whitespace after the value.
+    let start = index(binding.start);
+    let mut end = index(binding.end);
+    while end > start && bytes[end - 1] <= b' ' {
+        end -= 1;
+    }
+    let next = skip_whitespace(end);
+    if next < limit {
+        if matches!(bytes[next], b';' | b',') {
+            end = next + 1;
+            let after = skip_whitespace(end);
+            if after < limit {
+                end = after;
+            }
+        } else {
+            end = next;
+        }
+    }
+    // The first binding starts at the key, before the value.
+    let span_start = if binding.start < value_start {
+        binding.start
+    } else {
+        source_offset_after(source, value, value_start, start)
+    };
+    Span::new(span_start, source_offset_after(source, value, value_start, end))
+}
+
+/// The source offset of Angular's `value_start + index`, where `index` is the
+/// UTF-16 index of the byte `index` of `value`: the offset that many UTF-16 units
+/// after `value_start` in `source`. It stops before a character it would split,
+/// and at the end of `source`.
+fn source_offset_after(source: &str, value: &str, value_start: u32, index: usize) -> u32 {
+    let mut index = index.min(value.len());
+    while !value.is_char_boundary(index) {
+        index -= 1;
+    }
+    let mut units = value[..index].encode_utf16().count();
+    let mut offset = value_start as usize;
+    for ch in source.get(offset..).unwrap_or_default().chars() {
+        if ch.len_utf16() > units {
+            break;
+        }
+        units -= ch.len_utf16();
+        offset += ch.len_utf8();
+    }
+    offset as u32
+}
+
+/// The errors of an element's bound property names, with the span of each
+/// binding. They are reported once the element's children are visited, where
+/// Angular's `categorizePropertyAttributes` runs.
+type PropertyNameErrors = std::vec::Vec<(String, Span)>;
+
 /// Angular's error for a legacy animation attribute with a value (`@fade="x"`).
 /// Reference: binding_parser.ts (`parseLiteralAttr`)
 const LEGACY_ANIMATION_ATTR_VALUE: &str = "Assigning animation triggers via @prop=\"exp\" attributes \
@@ -591,6 +749,54 @@ impl<'a> HtmlToR3Transform<'a> {
         self.angular_version.is_none_or(|v| v.supports_animate_instructions())
     }
 
+    /// Adds the error of a bound property's full name (see
+    /// [`bound_property_name_error`]), if any, to `errors`.
+    fn check_property_name(&self, errors: &mut PropertyNameErrors, name: &str, span: Span) {
+        if let Some(msg) = bound_property_name_error(name, self.angular_version) {
+            errors.push((msg, span));
+        }
+    }
+
+    /// Reports the errors [`Self::check_property_name`] collected.
+    fn report_property_name_errors(&mut self, errors: PropertyNameErrors) {
+        for (msg, span) in errors {
+            self.report_error(&msg, span);
+        }
+    }
+
+    /// Reports the errors [`Self::check_property_name`] collected for an element's
+    /// selectorless directives where Angular's `extractDirectives` reports them:
+    /// before the errors of the element's children, which start at `index`.
+    fn insert_property_name_errors(&mut self, index: usize, errors: PropertyNameErrors) {
+        let count = errors.len();
+        self.report_property_name_errors(errors);
+        self.errors[index..].rotate_right(count);
+    }
+
+    /// Reports the errors of the bound template properties, as Angular's
+    /// `wrapInTemplate` categorizes them: each binding with a value, at the
+    /// binding's span (`*attr.onclick="x; foo: y"` checks `attr.onclick` and
+    /// `attr.onclickFoo`). `value` is the decoded attribute value, which starts at
+    /// `value_start`.
+    fn check_template_binding_names(
+        &mut self,
+        bindings: &[crate::ast::expression::TemplateBinding<'_>],
+        value: &str,
+        value_start: u32,
+    ) {
+        for binding in bindings {
+            if let crate::ast::expression::TemplateBinding::Expression(expr) = binding
+                && expr.value.is_some()
+                && let Some(msg) =
+                    bound_property_name_error(expr.key.source.as_str(), self.angular_version)
+            {
+                let span = Span::new(expr.source_span.start, expr.source_span.end);
+                let span = template_binding_span(self.source_text, value, value_start, span);
+                self.report_error(&msg, span);
+            }
+        }
+    }
+
     /// Splits a bound property name (`[name]` or `bind-name`) into its binding
     /// type, the name it binds and a unit, as Angular's
     /// `createBoundElementProperty` does: `attr.x`, `class.x`, `style.x`,
@@ -862,8 +1068,8 @@ impl<'a> HtmlToR3Transform<'a> {
             if element.is_component { host_tag.as_deref() } else { Some(qualified_name.as_str()) };
 
         // Parse attributes
-        let (attributes, inputs, outputs, references, variables, template_attr) = self
-            .parse_attributes(
+        let (attributes, inputs, outputs, references, variables, template_attr, property_errors) =
+            self.parse_attributes(
                 &element.attrs,
                 &security_name,
                 i18n_element_name,
@@ -986,6 +1192,8 @@ impl<'a> HtmlToR3Transform<'a> {
         self.element_full_names
             .push(self.element_i18n_name(&resolved_name, host_tag.as_deref()).to_string());
         let in_i18n_message = std::mem::replace(&mut self.in_i18n_message, has_i18n);
+        // Angular's `extractDirectives` runs before the children are visited.
+        let errors_before_children = self.errors.len();
         let children = self.visit_children(&element.children);
         self.in_i18n_message = in_i18n_message;
         self.element_full_names.pop();
@@ -1014,23 +1222,40 @@ impl<'a> HtmlToR3Transform<'a> {
             }
         }
 
-        // Transform selectorless directives from HTML AST
-        let directives = self.transform_directives(&element.directives, &security_name);
-
-        // Determine if element is self-closing (explicitly closed with />)
-        let is_self_closing = element.is_self_closing;
-
         // Inside ngNonBindable, `NonBindableVisitor.visitElement` builds every child
         // as a plain `t.Element`: an `<ng-content>` or `<ng-template>` there is not
         // a projection slot or an embedded view.
         let in_non_bindable = self.non_bindable_depth > 0;
 
+        // `preparseElement` lowercases the name and `isNgContent` reads the local
+        // name, so namespaced and capitalised spellings both count.
+        let is_ng_content =
+            !in_non_bindable && split_ns_name(raw_name).1.eq_ignore_ascii_case("ng-content");
+
+        // Angular's `categorizePropertyAttributes` checks the bound property names
+        // after the children are visited, for every element but `<ng-content>`.
+        // They come before the directive errors that Angular's transformer reports
+        // (its binding parser's errors come first).
+        if !is_ng_content {
+            self.report_property_name_errors(property_errors);
+        }
+
+        // Transform selectorless directives from HTML AST
+        let mut directive_name_errors = PropertyNameErrors::new();
+        let directives = self.transform_directives(
+            &element.directives,
+            &security_name,
+            &mut directive_name_errors,
+        );
+        self.insert_property_name_errors(errors_before_children, directive_name_errors);
+
+        // Determine if element is self-closing (explicitly closed with />)
+        let is_self_closing = element.is_self_closing;
+
         // Check for ng-content
         // Reference: r3_template_transform.ts lines 191-204
         // Children are passed directly without extra whitespace filtering
-        // `preparseElement` lowercases the name and `isNgContent` reads the local
-        // name, so namespaced and capitalised spellings both count.
-        if !in_non_bindable && split_ns_name(raw_name).1.eq_ignore_ascii_case("ng-content") {
+        if is_ng_content {
             let selector = self.get_ng_content_selector(element);
             self.ng_content_selectors.push(selector);
 
@@ -1219,7 +1444,7 @@ impl<'a> HtmlToR3Transform<'a> {
         let i18n_element_name = host_tag.as_deref();
         let security_name =
             Self::component_security_name(host_tag.as_deref(), self.angular_version);
-        let (attributes, inputs, outputs, references, _variables, template_attr) =
+        let (attributes, inputs, outputs, references, _variables, template_attr, property_errors) =
             self.parse_attributes(&component.attrs, &security_name, i18n_element_name, false);
 
         // Children inherit the host tag's prefix verbatim (`_getPrefix` uses
@@ -1251,6 +1476,8 @@ impl<'a> HtmlToR3Transform<'a> {
 
         // Visit children
         let in_i18n_message = std::mem::replace(&mut self.in_i18n_message, has_i18n);
+        // Angular's `extractDirectives` runs before the children are visited.
+        let errors_before_children = self.errors.len();
         let children = self.visit_children(&component.children);
         self.in_i18n_message = in_i18n_message;
 
@@ -1266,9 +1493,19 @@ impl<'a> HtmlToR3Transform<'a> {
 
         self.namespace_stack.pop();
 
+        // `categorizePropertyAttributes`, after the children, before the errors of
+        // Angular's transformer.
+        self.report_property_name_errors(property_errors);
+
         // Transform selectorless directives from HTML AST
         // `security_name` is empty when the host tag is `tagName === null`.
-        let directives = self.transform_directives(&component.directives, &security_name);
+        let mut directive_name_errors = PropertyNameErrors::new();
+        let directives = self.transform_directives(
+            &component.directives,
+            &security_name,
+            &mut directive_name_errors,
+        );
+        self.insert_property_name_errors(errors_before_children, directive_name_errors);
 
         // Validate selectorless references
         self.validate_selectorless_references(&references);
@@ -1431,10 +1668,15 @@ impl<'a> HtmlToR3Transform<'a> {
 
     /// Transforms HTML directives to R3 directives.
     /// Implements validation from Angular's `extractDirectives()` and `validateSelectorlessReferences()`.
+    ///
+    /// The errors of the directives' bound property names go to `name_errors`:
+    /// Angular reports them before the element's children (see
+    /// [`Self::insert_property_name_errors`]).
     fn transform_directives(
         &mut self,
         html_directives: &[HtmlDirective<'a>],
         element_name: &str,
+        name_errors: &mut PropertyNameErrors,
     ) -> Vec<'a, R3Directive<'a>> {
         let mut directives = Vec::new_in(&self.allocator);
         let mut seen_directives: FxHashSet<&str> = FxHashSet::default();
@@ -1480,6 +1722,32 @@ impl<'a> HtmlToR3Transform<'a> {
             }
             if invalid {
                 continue;
+            }
+
+            // `extractDirectives` categorizes the directive's bound properties before it
+            // rejects the ones that are not property or two-way bindings. An attribute
+            // with an interpolation is one of them (`parsePropertyInterpolation`).
+            // Inside ngNonBindable, `NonBindableVisitor` extracts no directives, so
+            // nothing is checked (the element that carries ngNonBindable still is:
+            // the depth is back down when its directives are transformed).
+            let attrs_to_check: &[_] =
+                if self.non_bindable_depth == 0 { &html_dir.attrs } else { &[] };
+            for attr in attrs_to_check {
+                let attr_name = attr.name.as_str();
+                let prop_name = match self.parse_binding_prefix(attr_name) {
+                    Some((BindingPrefix::Bind | BindingPrefix::BindOn, rest)) => Some(rest),
+                    Some(_) => None,
+                    None => match binding_delims(attr_name) {
+                        Some((BANANA_BOX_START | "[", name)) => Some(name),
+                        Some(_) => None,
+                        None => (!attr_name.starts_with('#')
+                            && has_interpolation(attr.value.as_str()))
+                        .then_some(attr_name),
+                    },
+                };
+                if let Some(name) = prop_name {
+                    self.check_property_name(name_errors, name, attr.span);
+                }
             }
 
             // Parse directive attributes similar to element attributes
@@ -3828,7 +4096,9 @@ impl<'a> HtmlToR3Transform<'a> {
         Vec<'a, R3Reference<'a>>,      // References
         Vec<'a, R3Variable<'a>>,       // Variables
         Option<TemplateAttrInfo<'a>>,  // Template attribute info
+        PropertyNameErrors,            // Errors of the bound property names
     ) {
+        let mut property_name_errors = PropertyNameErrors::new();
         let mut attributes = Vec::new_in(&self.allocator);
         let mut inputs = Vec::new_in(&self.allocator);
         let mut outputs = Vec::new_in(&self.allocator);
@@ -3967,6 +4237,7 @@ impl<'a> HtmlToR3Transform<'a> {
                         } else {
                             // `bind-style.x` is `[style.x]`: Angular's `parsePropertyBinding`
                             // handles both forms the same way.
+                            self.check_property_name(&mut property_name_errors, rest, attr.span);
                             let (binding_type, final_name, unit) = self.split_property_name(rest);
                             // Angular looks i18n meta up by the full name (`attr.title`).
                             let i18n = i18n_attrs_meta.remove(rest);
@@ -4017,6 +4288,7 @@ impl<'a> HtmlToR3Transform<'a> {
                         });
                     }
                     BindingPrefix::BindOn => {
+                        self.check_property_name(&mut property_name_errors, rest, attr.span);
                         // Two-way binding creates both input and output
                         inputs.push(self.create_two_way_input(
                             element_name,
@@ -4057,6 +4329,7 @@ impl<'a> HtmlToR3Transform<'a> {
                 // Reference: r3_template_transform.ts line 871 (`createKeySpan(srcSpan,
                 // delims.start, identifier)`)
                 let key_span = create_key_span(attr, BANANA_BOX_START, prop_name);
+                self.check_property_name(&mut property_name_errors, prop_name, attr.span);
                 // Two-way binding creates both input and output
                 inputs.push(self.create_two_way_input(
                     element_name,
@@ -4087,6 +4360,7 @@ impl<'a> HtmlToR3Transform<'a> {
                     ));
                     continue;
                 }
+                self.check_property_name(&mut property_name_errors, prop_name, attr.span);
                 let (binding_type, final_name, unit) = self.split_property_name(prop_name);
                 // Look up i18n metadata for this property binding (e.g., i18n-heading for [heading])
                 // Ported from Angular's categorizePropertyAttributes in r3_template_transform.ts
@@ -4139,6 +4413,7 @@ impl<'a> HtmlToR3Transform<'a> {
             // `parsePropertyInterpolation`); without one it stays a text attribute.
             // Note: name is already normalized at the start of the loop
             if let Some(expr) = self.parse_attribute_interpolation(attr) {
+                self.check_property_name(&mut property_name_errors, name, attr.span);
                 // Look up i18n metadata for this attribute (e.g., i18n-title for title="{{ name }}")
                 let i18n = i18n_attrs_meta.remove(name);
                 inputs.push(self.create_interpolated_bound_attribute(
@@ -4156,7 +4431,15 @@ impl<'a> HtmlToR3Transform<'a> {
             attributes.push(self.create_text_attribute_with_i18n(attr, i18n));
         }
 
-        (attributes, inputs, outputs, references, variables, template_attr_info)
+        (
+            attributes,
+            inputs,
+            outputs,
+            references,
+            variables,
+            template_attr_info,
+            property_name_errors,
+        )
     }
 
     /// Builds the i18n message for a translated attribute from the attribute's value.
@@ -4664,6 +4947,8 @@ impl<'a> HtmlToR3Transform<'a> {
                 });
             }
 
+            self.check_template_binding_names(&result.bindings, value_str, value_span.start);
+
             // Track if we should add a TextAttribute (when value is empty/null for directive)
             let mut first_is_text_attr = false;
 
@@ -4950,6 +5235,8 @@ impl<'a> HtmlToR3Transform<'a> {
                     level: crate::util::ParseErrorLevel::Warning,
                 });
             }
+
+            self.check_template_binding_names(&result.bindings, value_str, value_span.start);
 
             let mut first_is_text_attr = false;
             if let Some(first) = result.bindings.first() {
