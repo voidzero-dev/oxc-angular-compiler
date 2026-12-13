@@ -21,6 +21,9 @@
  *   `liveReload: false`), styles and their Sass partials join the module
  *   graph, so Vitest re-runs the tests that use them; in a `test.projects`
  *   entry the root watcher also watches resources.
+ * - In a build, `transform` hands the bundler's watcher the files the
+ *   compiler read (`vite build --watch`): an inlined `const enum` read
+ *   leaves no import of its file. Serve mode keeps them out of the graph.
  */
 import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
@@ -496,6 +499,56 @@ describe('transform skips the resource URL parse when no URL is spelled', () => 
     expect(errors.join('\n')).not.toContain('COMPONENT_RESOURCE_NOT_FOUND')
     expect(spies.transformAngularFile).toHaveBeenCalledTimes(1)
     expect(spies.extractComponentUrls).not.toHaveBeenCalled()
+  })
+})
+
+describe('files the compiler read from other modules', () => {
+  // ngtsc 22.3.2 inlines the read (`v = 1 /* E.A */`) and elides the import.
+  const enumFile = 'export const enum E { A = 1 }\n'
+  const component = `
+    import { Component } from '@angular/core';
+    import { E } from './e';
+    @Component({ selector: 'app-enum', template: '' })
+    export class EnumComponent { v = E.A; }
+  `
+
+  it('are watched in a build, where no import names them any more', async () => {
+    const dir = join(appDir, 'enum-build')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'e.ts'), enumFile)
+    const plugin = getAngularPlugin()
+    await setupPlugin(plugin, 'build')
+
+    const { code, errors, watched } = await transform(
+      plugin,
+      component,
+      join(dir, 'enum.component.ts'),
+    )
+
+    expect(errors).toEqual([])
+    expect(code).toContain('v = 1 /* E.A */')
+    expect(code).not.toContain("'./e'")
+    expect(watched).toContain(normalizePath(join(dir, 'e.ts')))
+  })
+
+  it('stay out of the module graph in serve mode', async () => {
+    const dir = join(appDir, 'enum-serve')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'e.ts'), enumFile)
+    const plugin = getAngularPlugin()
+    const server = await setupPlugin(plugin, 'serve')
+
+    const { code, errors, watched } = await transform(
+      plugin,
+      component,
+      join(dir, 'enum.component.ts'),
+    )
+
+    expect(errors).toEqual([])
+    expect(code).toContain('v = 1 /* E.A */')
+    expect(watched).toEqual([])
+    const added = server.watcher.add.mock.calls.map(([file]) => normalizePath(file))
+    expect(added).toContain(normalizePath(join(dir, 'e.ts')))
   })
 })
 
