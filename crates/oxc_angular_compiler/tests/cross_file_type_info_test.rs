@@ -11,9 +11,10 @@
 //! 2. A read of another file's ambient `const enum` (`declare const enum`, or
 //!    one in a `.d.ts` file) is inlined (`5 /* D.X */`), and its import goes:
 //!    the other module has no runtime `D`. In JIT output, the file's own
-//!    qualified reads (`NS.E.K`, a `declare global` one) are inlined too.
-//! 3. `Iterator` has a value under the `es2025` and `esnext` libs: read from
-//!    the tsconfig's `lib` and `target`.
+//!    qualified reads (`NS.E.K`, a `declare global` one) are inlined too
+//!    (AOT: `ambient_const_enum_reads_test.rs`).
+//! 3. `Iterator` has a value under the `es2025` and `esnext` libs (also
+//!    `esnext.iterator`): read from the tsconfig's `lib` and `target`.
 //!
 //! Without the options, the output stays as before.
 
@@ -540,4 +541,150 @@ fn iterator_has_a_value_under_newer_libs() {
     );
     // The Angular CLI raises a missing `target` to ES2022.
     assert_eq!(iterator_types(Some("{}")), none);
+}
+
+/// TypeScript 6.0.3 maps the `esnext.iterator` lib to
+/// `lib.es2025.iterator.d.ts`: ngtsc 22.3.0 writes `type: Iterator`.
+#[test]
+fn iterator_has_a_value_under_the_esnext_iterator_lib() {
+    let tsconfig =
+        r#"{"compilerOptions":{"target":"ES2022","lib":["es2022","dom","esnext.iterator"]}}"#;
+    assert_eq!(iterator_types(Some(tsconfig)), ["Iterator", "Iterator", "Iterator"]);
+}
+
+// ---------------------------------------------------------------------------
+// More reads of other files' ambient `const enum`s
+// ---------------------------------------------------------------------------
+
+const MORE_ENUMS: &str =
+    "export declare const enum D { X = 5, N = -1, H = 1 / 0, M = -1 / 0, Q = 0 / 0 }\n";
+
+const MORE_READS: &str = "import { Component } from '@angular/core';
+import { D } from './e';
+@Component({ selector: 'c', template: '', providers: [{ provide: 'n', useValue: D.N.toFixed() }] })
+export class Cmp {
+  s = D.X.toFixed(1);
+  w = D.N['toFixed']();
+  o = D.N?.toFixed();
+  a = 3-D.N;
+  inf = [D.H, D.M, D.Q];
+  m() { return D.N.toFixed(); }
+}";
+
+fn more_read_files() -> [(&'static str, &'static str); 2] {
+    [("e.ts", MORE_ENUMS), ("a.ts", MORE_READS)]
+}
+
+/// A read used as an object (`D.N.toFixed()`) is inlined, and `D` goes from
+/// the import. ngtsc 22.3.0 (TypeScript 6.0.3): `5 /* D.X */.toFixed(1)`,
+/// `(-1 /* D.N */)['toFixed']()`, `(-1 /* D.N */)?.toFixed()`,
+/// `(-1 /* D.N */).toFixed()`, `useValue: (-1 /* D.N */).toFixed()`.
+#[test]
+fn enum_read_used_as_an_object_is_inlined() {
+    for mode in MODES {
+        let code = compile(&more_read_files(), &aot(mode, true));
+        assert_contains(&code, "s=5/*D.X*/.toFixed(1);");
+        assert_contains(&code, "w=(-1/*D.N*/)['toFixed']();");
+        assert_contains(&code, "o=(-1/*D.N*/)?.toFixed();");
+        assert_contains(&code, "return(-1/*D.N*/).toFixed();");
+        assert_contains(&code, "useValue:(-1).toFixed()");
+        for read in ["D.N.", "D.N[", "D.N?", "D.X."] {
+            assert_not_contains(&code, read);
+        }
+        assert_not_contains(&code, "./e");
+    }
+    let code = compile(&more_read_files(), &jit(true));
+    assert_contains(&code, "s=5.toFixed(1);");
+    assert_contains(&code, "w=(-1)[\"toFixed\"]();");
+    assert_contains(&code, "o=(-1)?.toFixed();");
+    assert_contains(&code, "return(-1).toFixed();");
+    assert_contains(&code, "useValue:(-1).toFixed()");
+    assert_not_contains(&code, "D.N");
+    assert_not_contains(&code, "./e");
+}
+
+/// ngtsc 22.3.0: `[Infinity /* D.H */, -Infinity /* D.M */, NaN /* D.Q */]`,
+/// with the import dropped.
+#[test]
+fn non_finite_enum_members_are_inlined() {
+    for mode in MODES {
+        let code = compile(&more_read_files(), &aot(mode, true));
+        assert_contains(&code, "inf=[Infinity/*D.H*/,-Infinity/*D.M*/,NaN/*D.Q*/];");
+    }
+    let code = compile(&more_read_files(), &jit(true));
+    assert_contains(&code, "inf=[Infinity,-Infinity,NaN];");
+}
+
+/// ngtsc 22.3.0: `a = 3 - -1 /* D.N */`. The AOT output keeps the source's
+/// spacing, so it needs a space of its own: `3--1` would not parse.
+#[test]
+fn negative_member_after_a_minus_keeps_a_space() {
+    let result = transform(&more_read_files(), &aot(CompilationMode::Full, true));
+    assert!(result.code.contains("a = 3- -1 /* D.N */;"), "{}", result.code);
+    let result = transform(&more_read_files(), &jit(true));
+    assert!(result.code.contains("a = 3 - -1;"), "{}", result.code);
+}
+
+// ---------------------------------------------------------------------------
+// More imported types with no value
+// ---------------------------------------------------------------------------
+
+/// ngtsc 22.3.0 checks for a value declaration before the import clause, so
+/// an `import type` (or `import { type X }`) of an interface or type alias
+/// reports "This type does not have a value", not the type-only import
+/// message.
+#[test]
+fn type_only_import_of_an_interface_reports_no_value() {
+    let source = "import { Directive } from '@angular/core';
+import type { Foo } from './types';
+import { type Bar } from './types';
+@Directive({ selector: '[d]' })
+export class Dir { constructor(a: Foo) {} }
+@Directive({ selector: '[e]' })
+export class Dir2 { constructor(a: Bar) {} }";
+    let files = [("types.ts", TYPES), ("a.ts", source)];
+    let result = transform(&files, &aot(CompilationMode::Full, true));
+    assert_eq!(result.diagnostics.len(), 2, "{:?}", result.diagnostics);
+    for d in &result.diagnostics {
+        let d = format!("{d:?}");
+        assert!(d.contains("This type does not have a value"), "{d}");
+        assert!(!d.contains("type-only import"), "{d}");
+    }
+    // Without the option, oxc can't tell: the type-only import message.
+    let result = transform(&files, &aot(CompilationMode::Full, false));
+    assert!(result.diagnostics.iter().all(|d| format!("{d:?}").contains("type-only import")));
+}
+
+const ALIASES: &str = "export namespace Q {
+  export import Z = Types.Inner;
+  export import C = Types.Cls;
+}
+export namespace R { export import Z = Types.Inner; }
+export import Top = Types.Inner;
+export namespace Types { export interface Inner { a: number } export class Cls {} }
+";
+
+const ALIAS_USES: &str = "import { Directive, Inject } from '@angular/core';
+import { Q, R, Top } from './types';
+@Directive({ selector: '[d]' })
+export class Dir {
+  constructor(@Inject('q') q: Q.Z, @Inject('r') r: R.Z, @Inject('t') t: Top, c: Q.C) {}
+}";
+
+/// `export import Z = Types.Inner` aliases an interface: ngtsc 22.3.0 (full,
+/// partial and JIT) writes `type: undefined` and drops the import of a
+/// name used only so. An alias of a class (`Q.C`) keeps its type.
+#[test]
+fn alias_of_an_interface_has_no_type() {
+    let files = [("types.ts", ALIASES), ("a.ts", ALIAS_USES)];
+    for mode in MODES {
+        let code = compile(&files, &aot(mode, true));
+        assert_eq!(param_types(&code), ["undefined", "undefined", "undefined", "i1.Q.C"]);
+    }
+    let code = compile(&files, &jit(true));
+    assert_eq!(param_types(&code), ["undefined", "undefined", "undefined", "Q.C"]);
+    assert_contains(&code, "import{Q}from\"./types\";");
+    // Without the option: the names as written.
+    let code = compile(&files, &aot(CompilationMode::Full, false));
+    assert_eq!(param_types(&code), ["i1.Q.Z", "i1.R.Z", "i1.Top", "i1.Q.C"]);
 }

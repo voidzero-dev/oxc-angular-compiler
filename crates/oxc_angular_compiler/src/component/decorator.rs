@@ -966,8 +966,14 @@ fn extract_param_dependency<'a>(
                         if let Some(arg) = call.arguments.first() {
                             // `@Inject('TOKEN')`: a string token, as ngtsc compiles it.
                             // The last `@Inject` wins, so the flag is set on every one.
-                            let string_token =
-                                arg.as_expression().and_then(extract_string_inject_token);
+                            let string_token = arg
+                                .as_expression()
+                                .and_then(extract_string_inject_token)
+                                .or_else(|| {
+                                    arg.as_expression().and_then(|expr| {
+                                        inlined_string_token(allocator, expr, consts)
+                                    })
+                                });
                             inject_token_is_string = string_token.is_some();
                             inject_literal_source = arg.as_expression().and_then(|expr| {
                                 crate::output::oxc_converter::literal_as_written(
@@ -1107,6 +1113,26 @@ fn extract_string_inject_token<'a>(expr: &'a Expression<'a>) -> Option<Ident<'a>
             tpl.quasis.first()?.value.cooked.as_ref()?.as_str().map(Ident::from)
         }
         _ => None,
+    }
+}
+
+/// The value of an `@Inject` token that reads an ambient `const enum`
+/// member holding a string (`@Inject(Tokens.A)`): TypeScript inlines the
+/// read (see `ambient_enum_reads`), so ngtsc's token is that string.
+fn inlined_string_token<'a>(
+    allocator: &'a Allocator,
+    expr: &Expression<'a>,
+    consts: &StringConsts<'a>,
+) -> Option<Ident<'a>> {
+    let source = consts.program()?.source_text;
+    match crate::component::signal_debug_name::inlined_const_enum(
+        source,
+        oxc_span::GetSpan::span(expr),
+    )? {
+        oxc_syntax::constant_value::ConstantValue::String(s) => {
+            Some(Ident::from(allocator.alloc_str(s.as_str())))
+        }
+        oxc_syntax::constant_value::ConstantValue::Number(_) => None,
     }
 }
 

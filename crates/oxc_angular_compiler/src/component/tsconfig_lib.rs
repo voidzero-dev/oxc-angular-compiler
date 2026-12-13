@@ -3,8 +3,8 @@
 //!
 //! Of the names [`super::lib_type_names`] lists as type-only, only
 //! `Iterator` has a value in some TypeScript 6.0.3 lib: `es2025.iterator`
-//! declares `abstract class Iterator`, and `es2025`, `es2025.full`, `esnext`
-//! and `esnext.full` reference it. ngtsc then writes `type: Iterator` for a
+//! (also named `esnext.iterator`) declares `abstract class Iterator`, and
+//! `es2025`, `es2025.full`, `esnext` and `esnext.full` reference it. ngtsc then writes `type: Iterator` for a
 //! constructor parameter of that type (full, partial and JIT, checked with
 //! @angular/compiler-cli 22.3.0), and `type: undefined` under the ES2022 lib
 //! the Angular CLI sets up.
@@ -24,9 +24,10 @@ use oxc_ast::ast::{Expression, ObjectExpression, ObjectPropertyKind, PropertyKey
 use oxc_span::SourceType;
 use rustc_hash::FxHashMap;
 
-/// The libs in which `Iterator` has a value (TypeScript 6.0.3).
-const ITERATOR_VALUE_LIBS: [&str; 5] =
-    ["es2025", "es2025.full", "es2025.iterator", "esnext", "esnext.full"];
+/// The libs in which `Iterator` has a value (TypeScript 6.0.3's `libMap`
+/// maps `esnext.iterator` to `lib.es2025.iterator.d.ts`).
+const ITERATOR_VALUE_LIBS: [&str; 6] =
+    ["es2025", "es2025.full", "es2025.iterator", "esnext", "esnext.full", "esnext.iterator"];
 
 /// Bounds the `extends` chain followed.
 const MAX_EXTENDS: usize = 32;

@@ -606,8 +606,8 @@ impl<'a> StringConsts<'a> {
         self
     }
 
-    /// Whether the type name `path`, which starts at an import (not
-    /// `import type`), ends at an interface or type alias in the file the
+    /// Whether the type name `path`, which starts at an import, ends at an
+    /// interface or type alias in the file the
     /// import reads, with no value merged in (only with
     /// `resolve_imported_values`). ngtsc's `typeToValue` gives
     /// `noValueDeclaration` for it.
@@ -1951,6 +1951,12 @@ fn missing_token<'a>(
         return no_value(Some(param.span));
     }
     if let Some(import) = import_map.get(root) {
+        // The declaration is in the other file. `typeToValue` checks for a
+        // value declaration before the import clause, so an `import type` of
+        // an interface, type alias or `const enum` has no value either.
+        if consts.is_imported_const_enum(&path) || consts.is_imported_no_value(&path) {
+            return no_value(None);
+        }
         if import.is_type_only {
             let mut hints = vec![(
                 ty.span(),
@@ -1967,12 +1973,7 @@ fn missing_token<'a>(
                 hints,
             ));
         }
-        // The declaration is in the other file.
-        return if consts.is_imported_const_enum(&path) || consts.is_imported_no_value(&path) {
-            no_value(None)
-        } else {
-            None
-        };
+        return None;
     }
     let decls = consts.local_decls()?;
     if decls.is_type_only_token(&path, class) || decls.is_const_enum(&path) {

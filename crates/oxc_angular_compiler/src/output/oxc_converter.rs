@@ -98,6 +98,26 @@ pub fn literal_as_written<'a>(
     }
 }
 
+/// The receiver of a member access. A negative number there can only be an
+/// inlined `const enum` read (a negative literal in the source is a unary
+/// `-`), and is wrapped as TypeScript prints it: `(-1).toFixed()`.
+fn member_receiver<'a>(
+    allocator: &'a Allocator,
+    object: &Expression<'a>,
+    source_text: Option<&'a str>,
+) -> Option<OutputExpression<'a>> {
+    let receiver = convert_oxc_expression(allocator, object, source_text)?;
+    if !matches!(&receiver, OutputExpression::Literal(lit)
+        if matches!(lit.value, LiteralValue::Number(n) if n < 0.0))
+    {
+        return Some(receiver);
+    }
+    Some(OutputExpression::Parenthesized(Box::new_in(
+        ParenthesizedExpr { expr: Box::new_in(receiver, &allocator), source_span: None },
+        &allocator,
+    )))
+}
+
 /// Convert an OXC Expression to an OutputExpression.
 ///
 /// This handles common expression types used in Angular decorator properties.
@@ -196,7 +216,7 @@ pub fn convert_oxc_expression<'a>(
 
         // Member expressions
         Expression::StaticMemberExpression(member) => {
-            let receiver = convert_oxc_expression(allocator, &member.object, source_text)?;
+            let receiver = member_receiver(allocator, &member.object, source_text)?;
             Some(OutputExpression::ReadProp(Box::new_in(
                 ReadPropExpr {
                     receiver: Box::new_in(receiver, &allocator),
@@ -209,7 +229,7 @@ pub fn convert_oxc_expression<'a>(
         }
 
         Expression::ComputedMemberExpression(member) => {
-            let receiver = convert_oxc_expression(allocator, &member.object, source_text)?;
+            let receiver = member_receiver(allocator, &member.object, source_text)?;
             let index = convert_oxc_expression(allocator, &member.expression, source_text)?;
             Some(OutputExpression::ReadKey(Box::new_in(
                 ReadKeyExpr {

@@ -106,7 +106,6 @@ pub struct SignalDebugNames {
 impl SignalDebugNames {
     /// Replace the read at `span` with `text`, the inlined value of
     /// `value`, in the file and in every slice of it printed elsewhere.
-    #[cfg(feature = "cross_file_elision")]
     pub(crate) fn add_inlined_read(
         &mut self,
         span: Span,

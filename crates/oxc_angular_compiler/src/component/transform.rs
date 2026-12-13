@@ -4731,10 +4731,13 @@ pub fn transform_angular_file(
     // actionable for these passes — we treat the input as best-effort and
     // rely on the host build to surface genuine errors. The JIT path (see
     // `transform_angular_file_jit`) follows the same convention.
+    // Enum evaluation gives the members of the file's ambient `const enum`s,
+    // whose reads are inlined below (`ambient_enum_reads`).
     let semantic = oxc_semantic::SemanticBuilder::new()
         .with_build_nodes(crate::validation::initializer_api_usage_needs_semantic(
             &parser_ret.program,
         ))
+        .with_enum_eval(source.contains("enum"))
         .build(&parser_ret.program)
         .semantic;
 
@@ -4972,16 +4975,24 @@ pub fn transform_angular_file(
     // decorator arguments printed again below (`ɵcmp`, `ɵsetClassMetadata`,
     // a JIT `__decorate`) are named too: their slices of the source take the
     // edits through this scope.
-    #[cfg_attr(not(feature = "cross_file_elision"), expect(unused_mut))]
     let mut debug_names = signal_debug_name::collect_signal_debug_names(
         &parser_ret.program,
         source,
         semantic.scoping(),
         &jit_signal_input_fields(&parser_ret.program, &string_consts),
     );
+    // A read of the file's own ambient `const enum` (`NS.E.K`, `G.A` of a
+    // `declare global` block, `E.K` of a `declare const enum`) is inlined like
+    // TypeScript does (`5 /* NS.E.K */`): nothing defines it at runtime.
+    for site in
+        super::ambient_enum_reads::collect_local_reads(&parser_ret.program, semantic.scoping())
+    {
+        let text = super::ambient_enum_reads::inlined_text(&site, source);
+        debug_names.add_inlined_read(site.span, text, site.value);
+    }
     // With `resolve_imported_values`, a read of another file's ambient
-    // `const enum` (`D.X`) is inlined like TypeScript does (`5 /* D.X */`):
-    // the other module has no `D` at runtime. Its import goes too.
+    // `const enum` (`D.X`) is inlined too: the other module has no `D` at
+    // runtime. Its import goes as well.
     #[cfg(feature = "cross_file_elision")]
     let dropped_enum_imports = match &cross_file_analyzer {
         Some(analyzer) if options.resolve_imported_values => {
@@ -4991,13 +5002,9 @@ pub fn transform_angular_file(
                 analyzer,
                 path,
             );
-            for (span, value) in reads.spans {
-                let written = &source[span.start as usize..span.end as usize];
-                if let Some(text) =
-                    super::ambient_enum_reads::ImportedEnumReads::inlined_text(&value, written)
-                {
-                    debug_names.add_inlined_read(span, text, value);
-                }
+            for site in reads.sites {
+                let text = super::ambient_enum_reads::inlined_text(&site, source);
+                debug_names.add_inlined_read(site.span, text, site.value);
             }
             reads.dropped_imports
         }
@@ -7241,8 +7248,9 @@ fn set_component_scope_statement<'a>(
 /// import and that `analyzer` follows to a `const enum` (`.0`) or to a name
 /// with no value, an interface or type alias (`.1`), as written. Also sets
 /// [`ImportInfo::is_const_enum`] on an import used as the whole type of a
-/// `const enum`. Type-only imports are left alone: their `type:` is
-/// `undefined` anyway.
+/// `const enum`. A type-only import is looked up too: its `type:` is
+/// `undefined` anyway, but NG2003 then says the type has no value, as
+/// ngtsc's `typeToValue` does.
 #[cfg(feature = "cross_file_elision")]
 fn imported_type_ends<'a>(
     program: &Program<'a>,
@@ -7271,9 +7279,6 @@ fn imported_type_ends<'a>(
                 continue;
             }
             let Some(info) = import_map.get_mut(&type_path[0]) else { continue };
-            if info.is_type_only {
-                continue;
-            }
             // The path in the module: from the export name for a named or
             // default import, from the first member for `import * as k`.
             let mut export_path: Vec<&str> = Vec::with_capacity(type_path.len());
@@ -7290,7 +7295,7 @@ fn imported_type_ends<'a>(
                 std::path::Path::new(path),
             ) {
                 PathEnd::ConstEnum => {
-                    if type_path.len() == 1 {
+                    if type_path.len() == 1 && !info.is_type_only {
                         info.is_const_enum = true;
                     }
                     const_enums.insert(type_path);

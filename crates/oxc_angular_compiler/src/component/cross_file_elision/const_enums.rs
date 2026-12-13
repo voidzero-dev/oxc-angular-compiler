@@ -3,8 +3,8 @@
 //! `undefined` when the symbol at the end of the type name is a `ConstEnum`
 //! (#623) or has no value declaration (an interface or type alias), wherever
 //! it is declared: a source file, a `.d.ts` file or a package's typings,
-//! reached through named imports, namespace imports, re-exports and
-//! namespaces (`k.NS.Inner`). The member values of an ambient `const enum`
+//! reached through named imports, namespace imports, re-exports,
+//! namespaces (`k.NS.Inner`) and `import X = NS.Inner` aliases. The member values of an ambient `const enum`
 //! are kept too, so a read of one (`E.A`) can be inlined like TypeScript does.
 //!
 //! Each file read is kept as an [`EnumShape`]: its imports, `const enum`s,
@@ -23,7 +23,7 @@ use std::time::SystemTime;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Declaration, ExportDefaultDeclarationKind, ImportDeclarationSpecifier, Program, Statement,
-    TSEnumDeclaration, TSNamespaceDeclarationBody,
+    TSEnumDeclaration, TSImportEqualsDeclaration, TSModuleReference, TSNamespaceDeclarationBody,
 };
 use oxc_parser::Parser;
 use oxc_semantic::{Scoping, SemanticBuilder};
@@ -57,7 +57,7 @@ pub(crate) type EnumMembers = FxHashMap<String, ConstantValue>;
 
 /// What a name is bound to in a [`Scope`]. One name can be a `const enum`
 /// and a namespace at once: TypeScript merges them.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Binding {
     /// A `const enum` declares the name.
     const_enum: bool,
@@ -70,8 +70,18 @@ struct Binding {
     /// An interface or type alias declares the name.
     type_decl: bool,
     /// A value declares the name: a class, function, variable, plain enum,
-    /// `import X =` alias or a namespace holding more than types.
+    /// `import X = require(...)` or a namespace holding more than types.
     value_decl: bool,
+    /// `import X = A.B`: the name it aliases, until [`resolve_aliases`]
+    /// copies what that name is bound to.
+    alias: Option<Vec<String>>,
+    /// A namespace holding only types, namespaces and `export import X =
+    /// A.B` aliases: it has a value when one of those aliases does (see
+    /// [`settle_namespace_values`]).
+    value_from_aliases: bool,
+    /// A name a namespace declares without exporting it: it can't be read
+    /// through the namespace, but an alias inside it can name it.
+    local_only: bool,
     /// The exported members of the namespaces declared under the name,
     /// across all their blocks.
     members: Option<Scope>,
@@ -92,7 +102,7 @@ pub(crate) enum PathEnd {
     NoValue,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Import {
     /// `import { name as local }`, or `import local` for `"default"`.
     Named { spec: String, name: String },
@@ -109,7 +119,8 @@ enum Export {
     From { spec: String, name: String },
     /// `export * as Y from 'spec'`.
     Namespace { spec: String },
-    /// Anything else (`export default class`, `export import X = ...`).
+    /// Anything else (`export default class`, `export import X =
+    /// require(...)`).
     Other,
 }
 
@@ -346,7 +357,9 @@ impl Binding {
     fn walk(&self, path: &[&str]) -> Option<&Binding> {
         match path.split_first() {
             None => Some(self),
-            Some((name, rest)) => self.members.as_ref()?.get(*name)?.walk(rest),
+            Some((name, rest)) => {
+                self.members.as_ref()?.get(*name).filter(|b| !b.local_only)?.walk(rest)
+            }
         }
     }
 
@@ -369,7 +382,14 @@ impl Binding {
     fn merge_members(&mut self, members: Scope) {
         let mine = self.members.get_or_insert_with(Scope::default);
         for (name, binding) in members {
-            mine.entry(name).or_default().merge(binding);
+            match mine.entry(name) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    entry.get_mut().merge(binding);
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(binding);
+                }
+            }
         }
     }
 
@@ -379,6 +399,11 @@ impl Binding {
         self.enum_members.extend(other.enum_members);
         self.type_decl |= other.type_decl;
         self.value_decl |= other.value_decl;
+        self.value_from_aliases |= other.value_from_aliases;
+        self.local_only &= other.local_only;
+        if other.alias.is_some() {
+            self.alias = other.alias;
+        }
         if let Some(members) = other.members {
             self.merge_members(members);
         }
@@ -480,6 +505,8 @@ fn collect_enum_shape(
             }
         }
     }
+    resolve_aliases(&mut shape.locals);
+    settle_namespace_values(&mut shape.locals);
     shape
 }
 
@@ -496,8 +523,10 @@ fn declare(
     exported: bool,
     scoping: Option<&Scoping>,
 ) {
-    if let Declaration::TSImportEqualsDeclaration(d) = declaration {
-        // `export import X = ...` isn't followed.
+    if let Declaration::TSImportEqualsDeclaration(d) = declaration
+        && (d.import_kind.is_type() || alias_path(d).is_none())
+    {
+        // `export import X = require(...)` isn't followed.
         if exported {
             add_export(shape, &d.id.name, Export::Other);
         }
@@ -538,7 +567,7 @@ fn declare_in(
         Declaration::TSNamespaceDeclaration(ns) => {
             let members = namespace_members(&ns.body, ambient || ns.declare, scoping);
             let binding = bind(scope, names, &ns.id.name);
-            binding.value_decl |= !crate::class_metadata::declares_only_types(&ns.body);
+            set_namespace_value(binding, &ns.body);
             binding.merge_members(members);
         }
         Declaration::ClassDeclaration(class) => {
@@ -561,9 +590,11 @@ fn declare_in(
         Declaration::TSInterfaceDeclaration(d) => bind(scope, names, &d.id.name).type_decl = true,
         Declaration::TSTypeAliasDeclaration(d) => bind(scope, names, &d.id.name).type_decl = true,
         Declaration::TSImportEqualsDeclaration(d) => {
-            let binding = scope.entry(d.id.name.to_string()).or_default();
+            let binding = bind(scope, names, &d.id.name);
             if d.import_kind.is_type() {
                 binding.type_decl = true;
+            } else if let Some(path) = alias_path(d) {
+                binding.alias = Some(path);
             } else {
                 binding.value_decl = true;
             }
@@ -582,25 +613,239 @@ fn namespace_members(
     let mut members = Scope::default();
     match body {
         TSNamespaceDeclarationBody::TSModuleBlock(block) => {
+            let mut hidden = Scope::default();
             for stmt in &block.body {
-                let declaration = match stmt {
-                    Statement::ExportDeclaration(export) => &export.declaration,
-                    _ if ambient => match stmt.as_declaration() {
-                        Some(declaration) => declaration,
+                let (declaration, scope) = match stmt {
+                    Statement::ExportDeclaration(export) => (&export.declaration, &mut members),
+                    _ => match stmt.as_declaration() {
+                        Some(declaration) if ambient => (declaration, &mut members),
+                        Some(declaration) => (declaration, &mut hidden),
                         None => continue,
                     },
-                    _ => continue,
                 };
-                declare_in(&mut members, declaration, ambient, scoping, &mut Vec::new());
+                declare_in(scope, declaration, ambient, scoping, &mut Vec::new());
+            }
+            for (name, mut binding) in hidden {
+                binding.local_only = true;
+                members.entry(name).or_insert(binding);
             }
         }
         // `namespace A.B { ... }`: `B` is a member of `A`.
         TSNamespaceDeclarationBody::TSNamespaceDeclaration(ns) => {
             let nested = namespace_members(&ns.body, ambient || ns.declare, scoping);
             let binding = members.entry(ns.id.name.to_string()).or_default();
-            binding.value_decl |= !crate::class_metadata::declares_only_types(&ns.body);
+            set_namespace_value(binding, &ns.body);
             binding.merge_members(nested);
         }
     }
     members
+}
+
+/// The name `import X = A.B` aliases, `["A", "B"]`. `None` for
+/// `import X = require(...)`.
+fn alias_path(d: &TSImportEqualsDeclaration<'_>) -> Option<Vec<String>> {
+    match &d.module_reference {
+        TSModuleReference::ExternalModuleReference(_) => None,
+        TSModuleReference::IdentifierReference(id) => Some(vec![id.name.to_string()]),
+        TSModuleReference::QualifiedName(name) => {
+            let mut path: Vec<String> = crate::class_metadata::entity_path(&name.left)?
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            path.push(name.right.name.to_string());
+            Some(path)
+        }
+    }
+}
+
+/// Record whether the namespace `body` gives `binding` a value: when it
+/// holds more than types, or (decided by [`settle_namespace_values`]) when
+/// an `export import X = A.B` in it aliases a value, as TypeScript's
+/// module instance state follows the alias.
+fn set_namespace_value(binding: &mut Binding, body: &TSNamespaceDeclarationBody<'_>) {
+    match types_or_aliases(body) {
+        None => binding.value_decl = true,
+        Some(aliases) => binding.value_from_aliases |= aliases,
+    }
+}
+
+/// `None` when the namespace `body` holds more than types, namespaces of
+/// types and `export import X = A.B` aliases (like
+/// `class_metadata::declares_only_types`), else whether it holds such an
+/// alias.
+fn types_or_aliases(body: &TSNamespaceDeclarationBody<'_>) -> Option<bool> {
+    let block = match body {
+        TSNamespaceDeclarationBody::TSModuleBlock(block) => block,
+        TSNamespaceDeclarationBody::TSNamespaceDeclaration(ns) => {
+            return types_or_aliases(&ns.body);
+        }
+    };
+    let mut aliases = false;
+    for stmt in &block.body {
+        match stmt {
+            Statement::TSInterfaceDeclaration(_)
+            | Statement::TSTypeAliasDeclaration(_)
+            | Statement::TSImportEqualsDeclaration(_) => {}
+            Statement::TSNamespaceDeclaration(ns) => {
+                if !crate::class_metadata::declares_only_types(&ns.body) {
+                    return None;
+                }
+            }
+            Statement::ExportDeclaration(export) => match &export.declaration {
+                Declaration::TSInterfaceDeclaration(_) | Declaration::TSTypeAliasDeclaration(_) => {
+                }
+                Declaration::TSNamespaceDeclaration(ns) => aliases |= types_or_aliases(&ns.body)?,
+                Declaration::TSImportEqualsDeclaration(d)
+                    if !d.import_kind.is_type() && alias_path(d).is_some() =>
+                {
+                    aliases = true;
+                }
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+    Some(aliases)
+}
+
+/// What an alias resolves to in one round of [`resolve_aliases`].
+enum AliasTarget {
+    Found(Binding),
+    /// It names another alias not resolved yet.
+    Later,
+    /// It can't be followed (an import, a missing name): a value.
+    Unknown,
+}
+
+/// Bounds the rounds of [`resolve_aliases`] (an alias of an alias...).
+const MAX_ALIAS_ROUNDS: usize = 8;
+
+/// Give each `import X = A.B` binding of `top` (at any depth) what `A.B` is
+/// bound to, as TypeScript resolves the alias: `A` from the innermost
+/// enclosing namespace that declares it, then the file's top level. An
+/// alias that can't be followed counts as a value (today's output).
+fn resolve_aliases(top: &mut Scope) {
+    for _ in 0..MAX_ALIAS_ROUNDS {
+        let mut found = Vec::new();
+        collect_alias_targets(top, &mut Vec::new(), &mut Vec::new(), &mut found);
+        if found.is_empty() {
+            return;
+        }
+        let mut progress = false;
+        for (key, target) in found {
+            let Some(binding) = binding_at_mut(top, &key) else { continue };
+            match target {
+                AliasTarget::Found(target) => {
+                    binding.alias = None;
+                    binding.merge(Binding { local_only: binding.local_only, ..target });
+                    progress = true;
+                }
+                AliasTarget::Unknown => {
+                    binding.alias = None;
+                    binding.value_decl = true;
+                    progress = true;
+                }
+                AliasTarget::Later => {}
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+    // A cycle, or too long a chain.
+    let mut left = Vec::new();
+    collect_alias_targets(top, &mut Vec::new(), &mut Vec::new(), &mut left);
+    for (key, _) in left {
+        if let Some(binding) = binding_at_mut(top, &key) {
+            binding.alias = None;
+            binding.value_decl = true;
+        }
+    }
+}
+
+/// The key (names from the top level) of each alias binding in `scope`,
+/// and its [`AliasTarget`]. `chain` holds the enclosing scopes.
+fn collect_alias_targets<'s>(
+    scope: &'s Scope,
+    chain: &mut Vec<&'s Scope>,
+    key: &mut Vec<String>,
+    found: &mut Vec<(Vec<String>, AliasTarget)>,
+) {
+    chain.push(scope);
+    for (name, binding) in scope {
+        key.push(name.clone());
+        if let Some(alias) = &binding.alias {
+            found.push((key.clone(), alias_target(chain, alias)));
+        }
+        if let Some(members) = &binding.members {
+            collect_alias_targets(members, chain, key, found);
+        }
+        key.pop();
+    }
+    chain.pop();
+}
+
+/// What `alias` names, looked up from the innermost scope of `chain`.
+fn alias_target(chain: &[&Scope], alias: &[String]) -> AliasTarget {
+    let Some((head, rest)) = alias.split_first() else { return AliasTarget::Unknown };
+    let Some(mut binding) = chain.iter().rev().find_map(|scope| scope.get(head)) else {
+        return AliasTarget::Unknown;
+    };
+    for (i, name) in std::iter::once(head).chain(rest).enumerate() {
+        if i > 0 {
+            match binding.members.as_ref().and_then(|m| m.get(name)).filter(|b| !b.local_only) {
+                Some(next) => binding = next,
+                None => return AliasTarget::Unknown,
+            }
+        }
+        if binding.import.is_some() {
+            return AliasTarget::Unknown;
+        }
+        if binding.alias.is_some() {
+            return AliasTarget::Later;
+        }
+    }
+    // A namespace whose value is not settled yet.
+    if binding.value_from_aliases {
+        return AliasTarget::Unknown;
+    }
+    // Its aliases are resolved where they are declared first.
+    if holds_alias(binding) {
+        return AliasTarget::Later;
+    }
+    AliasTarget::Found(binding.clone())
+}
+
+/// Whether a member of `binding`, at any depth, is an unresolved alias.
+fn holds_alias(binding: &Binding) -> bool {
+    binding
+        .members
+        .as_ref()
+        .is_some_and(|members| members.values().any(|m| m.alias.is_some() || holds_alias(m)))
+}
+
+/// The binding at `key` (names from the top level).
+fn binding_at_mut<'s>(top: &'s mut Scope, key: &[String]) -> Option<&'s mut Binding> {
+    let (first, rest) = key.split_first()?;
+    let mut binding = top.get_mut(first)?;
+    for name in rest {
+        binding = binding.members.as_mut()?.get_mut(name)?;
+    }
+    Some(binding)
+}
+
+/// Give each namespace of [`Binding::value_from_aliases`] a value when one
+/// of its exported members has one, inner namespaces first.
+fn settle_namespace_values(scope: &mut Scope) {
+    for binding in scope.values_mut() {
+        if let Some(members) = &mut binding.members {
+            settle_namespace_values(members);
+        }
+        if std::mem::take(&mut binding.value_from_aliases) {
+            binding.value_decl |= binding
+                .members
+                .as_ref()
+                .is_some_and(|members| members.values().any(|m| !m.local_only && m.value_decl));
+        }
+    }
 }

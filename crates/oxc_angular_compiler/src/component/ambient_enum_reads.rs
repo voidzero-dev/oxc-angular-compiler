@@ -1,30 +1,35 @@
-//! Inlining reads of ambient `const enum` members in the whole-file JIT
-//! output, as TypeScript (without `isolatedModules`) does. An ambient
-//! `const enum` (`declare const enum`, one in a `declare namespace` or
-//! `declare global` block, or one in a `.d.ts` file) has no runtime object,
-//! so a read left in the output throws.
+//! Inlining reads of ambient `const enum` members, as TypeScript (without
+//! `isolatedModules`) does. An ambient `const enum` (`declare const enum`,
+//! one in a `declare namespace` or `declare global` block, or one in a
+//! `.d.ts` file) has no runtime object, so a read left in the output throws.
 //!
-//! oxc's transformer already inlines `E.A` for a `declare const enum E` of
-//! the file. This adds the reads it skips:
+//! The reads inlined:
 //!
 //! - a qualified read of the file's own namespaces, `NS.E.K` for
 //!   `namespace NS { export declare const enum E { K = 5 } }` or
 //!   `declare namespace DN { const enum E { K = 5 } }`;
 //! - a read of a `declare global` `const enum`, `G.A`;
+//! - in AOT output only, `E.K` of the file's own `declare const enum E`
+//!   (in JIT output oxc's transformer inlines it);
 //! - with `resolve_imported_values`, a read through an import of another
 //!   file's ambient `const enum` (`D.X`, `ns.D.X`, a re-export), whose import
 //!   is then dropped: the other module exports no `D` at runtime.
 //!
-//! TypeScript writes `5 /* NS.E.K */`; the printer here leaves out the
-//! comment.
+//! The AOT output is edited as text, like TypeScript prints it:
+//! `5 /* NS.E.K */`, `(-1 /* D.N */).toFixed()`, `3 - -1 /* D.N */`. The JIT
+//! output is rewritten in the AST, and its printer leaves out the comment.
 
 use oxc_allocator::TakeIn;
 use oxc_ast::ast::{
-    Declaration, Expression, IdentifierReference, ImportDeclarationSpecifier, ImportOrExportKind,
-    Program, Statement, TSEnumDeclaration, TSNamespaceDeclarationBody, UnaryOperator,
+    ComputedMemberExpression, Declaration, Expression, IdentifierReference,
+    ImportDeclarationSpecifier, ImportOrExportKind, PrivateFieldExpression, Program, Statement,
+    StaticMemberExpression, TSEnumDeclaration, TSNamespaceDeclarationBody, UnaryOperator,
 };
+use oxc_ast_visit::Visit;
 use oxc_semantic::Scoping;
+use oxc_span::{GetSpan, Span};
 use oxc_syntax::constant_value::ConstantValue;
+use oxc_syntax::symbol::SymbolId;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// The member values of a `const enum`, by member name.
@@ -37,9 +42,9 @@ pub(crate) struct ImportedEnumReads {
     /// The value of each read, by its names from the import's local name:
     /// `["D", "X"]` for `D.X`, `["ns", "D", "X"]` for `ns.D.X`.
     pub(crate) reads: FxHashMap<Vec<String>, ConstantValue>,
-    /// The span of each read in the file and its value.
+    /// Each read in the file, to edit in the AOT output.
     #[cfg_attr(not(feature = "cross_file_elision"), expect(dead_code))]
-    pub(crate) spans: Vec<(oxc_span::Span, ConstantValue)>,
+    pub(crate) sites: Vec<ReadSite>,
     /// The local names of the imports to drop: those whose every value use
     /// is an inlined read, and named or default imports, used only in types,
     /// of an ambient `const enum`, interface or type alias (the other module
@@ -47,22 +52,41 @@ pub(crate) struct ImportedEnumReads {
     pub(crate) dropped_imports: FxHashSet<String>,
 }
 
-#[cfg(feature = "cross_file_elision")]
-impl ImportedEnumReads {
-    /// The text TypeScript writes for a read of `value` written `source`:
-    /// `5 /* D.X */`, `"b" /* E[`B`] */`. `None` for `NaN` and infinities.
-    pub(crate) fn inlined_text(value: &ConstantValue, source: &str) -> Option<String> {
-        let literal = match value {
-            ConstantValue::Number(n) if !n.is_finite() => return None,
-            ConstantValue::Number(n) => crate::output::emitter::format_number_like_js(*n),
-            ConstantValue::String(s) => crate::output::emitter::escape_string(s.as_str(), false),
-        };
-        // A `*/` in the source would end the comment early.
-        if source.contains("*/") {
-            return Some(literal);
+/// A read to inline in the AOT output (see [`inlined_text`]).
+#[derive(Debug)]
+pub(crate) struct ReadSite {
+    pub(crate) span: Span,
+    pub(crate) value: ConstantValue,
+    /// The read is the object of a member access (`D.N.toFixed()`).
+    pub(crate) member_object: bool,
+}
+
+/// The text TypeScript writes for the read `site` of `source`:
+/// `5 /* D.X */`, `"b" /* E[`B`] */`, `Infinity /* D.H */`. A negative
+/// number read as an object is wrapped, `(-1 /* D.N */).toFixed()`, and one
+/// right after a `-` gets a space, `3 - -1` (TypeScript writes `--1` for a
+/// unary `-D.N`, which does not parse).
+pub(crate) fn inlined_text(site: &ReadSite, source: &str) -> String {
+    let written = &source[site.span.start as usize..site.span.end as usize];
+    let (literal, number) = match &site.value {
+        ConstantValue::Number(n) => (crate::output::emitter::format_number_like_js(*n), Some(*n)),
+        ConstantValue::String(s) => {
+            (crate::output::emitter::escape_string(s.as_str(), false), None)
         }
-        Some(format!("{literal} /* {source} */"))
+    };
+    // A `*/` in the source would end the comment early.
+    let comment = !written.contains("*/");
+    let text = if comment { format!("{literal} /* {written} */") } else { literal };
+    let negative = number.is_some_and(|n| n < 0.0);
+    // Without the comment, `5.toFixed` would read `5.` as the number.
+    let bare_digits = !comment && number.is_some_and(f64::is_finite);
+    if site.member_object && (negative || bare_digits) {
+        return format!("({text})");
     }
+    if negative && source[..site.span.start as usize].ends_with('-') {
+        return format!(" {text}");
+    }
+    text
 }
 
 /// The names of a member read: `NS.E['K']` gives `NS` and `["E", "K"]`.
@@ -208,36 +232,71 @@ fn enum_members(e: &TSEnumDeclaration<'_>, scoping: &Scoping) -> EnumMembers {
     members
 }
 
-/// Rewrites the reads described in the module docs. Run before the
-/// transformer, with the scoping the transformer gets.
-pub(crate) struct InlineAmbientEnumReads<'s, 'a> {
-    scoping: &'s Scoping,
-    ast: oxc_ast::builder::AstBuilder<'a>,
-    enums: AmbientEnums,
-    imported: Option<&'s ImportedEnumReads>,
-    pub(crate) changed: bool,
+/// The `declare`d `const enum`s of a file (also those in a `declare`
+/// block), by symbol, for an unqualified read (`E.K`).
+fn ambient_enums_by_symbol(
+    program: &Program<'_>,
+    scoping: &Scoping,
+) -> FxHashMap<SymbolId, EnumMembers> {
+    struct Collect<'s> {
+        scoping: &'s Scoping,
+        ambient: u32,
+        found: FxHashMap<SymbolId, EnumMembers>,
+    }
+    impl<'a> Visit<'a> for Collect<'_> {
+        fn visit_ts_enum_declaration(&mut self, it: &TSEnumDeclaration<'a>) {
+            if it.r#const
+                && (it.declare || self.ambient > 0)
+                && let Some(symbol) = it.id.symbol_id.get()
+            {
+                self.found.insert(symbol, enum_members(it, self.scoping));
+            }
+        }
+
+        fn visit_ts_namespace_declaration(
+            &mut self,
+            it: &oxc_ast::ast::TSNamespaceDeclaration<'a>,
+        ) {
+            self.ambient += u32::from(it.declare);
+            oxc_ast_visit::walk::walk_ts_namespace_declaration(self, it);
+            self.ambient -= u32::from(it.declare);
+        }
+
+        fn visit_ts_global_declaration(&mut self, it: &oxc_ast::ast::TSGlobalDeclaration<'a>) {
+            self.ambient += 1;
+            oxc_ast_visit::walk::walk_ts_global_declaration(self, it);
+            self.ambient -= 1;
+        }
+
+        fn visit_ts_external_module_declaration(
+            &mut self,
+            it: &oxc_ast::ast::TSExternalModuleDeclaration<'a>,
+        ) {
+            self.ambient += 1;
+            oxc_ast_visit::walk::walk_ts_external_module_declaration(self, it);
+            self.ambient -= 1;
+        }
+
+        // Expressions hold no enum declarations.
+        fn visit_expression(&mut self, _it: &Expression<'a>) {}
+    }
+    let mut collect = Collect { scoping, ambient: 0, found: FxHashMap::default() };
+    collect.visit_program(program);
+    collect.found
 }
 
-impl<'s, 'a> InlineAmbientEnumReads<'s, 'a> {
-    pub(crate) fn new(
-        program: &Program<'a>,
-        scoping: &'s Scoping,
-        ast: oxc_ast::builder::AstBuilder<'a>,
-        imported: Option<&'s ImportedEnumReads>,
-    ) -> Self {
-        let enums = AmbientEnums::collect(program, scoping);
-        Self { scoping, ast, enums, imported, changed: false }
-    }
+/// Finds the value of a read to inline (see the module docs).
+struct Resolver<'s> {
+    scoping: &'s Scoping,
+    enums: AmbientEnums,
+    imported: Option<&'s ImportedEnumReads>,
+    /// The unqualified reads to inline (AOT only).
+    by_symbol: Option<FxHashMap<SymbolId, EnumMembers>>,
+}
 
-    /// Whether there is nothing to rewrite.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.enums.namespaced.is_empty()
-            && self.enums.global.is_empty()
-            && self.imported.is_none_or(|imported| imported.reads.is_empty())
-    }
-
+impl Resolver<'_> {
     /// The value `expr` reads, when it is one of the reads to inline.
-    fn value_of(&self, expr: &Expression<'a>) -> Option<&ConstantValue> {
+    fn value_of(&self, expr: &Expression<'_>) -> Option<&ConstantValue> {
         let (head, path) = read_path(expr)?;
         let (member, enum_path) = path.split_last()?;
         let symbol = head
@@ -250,18 +309,19 @@ impl<'s, 'a> InlineAmbientEnumReads<'s, 'a> {
             name.extend(enum_path.iter().map(|s| (*s).to_string()));
             return self.enums.global.get(&name)?.get(*member);
         };
-        if self.scoping.symbol_scope_id(symbol) != self.scoping.root_scope_id() {
-            return None;
-        }
+        let at_root = self.scoping.symbol_scope_id(symbol) == self.scoping.root_scope_id();
         let flags = self.scoping.symbol_flags(symbol);
-        if flags.is_import() {
+        if at_root && flags.is_import() {
             let mut name = vec![head.name.to_string()];
             name.extend(path.iter().map(|s| (*s).to_string()));
             return self.imported?.reads.get(&name);
         }
-        // A file-level namespace (`NS.E.K`). A bare `E.K` of a top-level
-        // `declare const enum` is the transformer's.
-        if enum_path.is_empty()
+        // `E.K` of a `declare const enum E`, in any scope.
+        if enum_path.is_empty() {
+            return self.by_symbol.as_ref()?.get(&symbol)?.get(*member);
+        }
+        // A file-level namespace (`NS.E.K`).
+        if !at_root
             || !flags.intersects(
                 oxc_syntax::symbol::SymbolFlags::NamespaceModule
                     | oxc_syntax::symbol::SymbolFlags::ValueModule,
@@ -273,31 +333,124 @@ impl<'s, 'a> InlineAmbientEnumReads<'s, 'a> {
         name.extend(enum_path.iter().map(|s| (*s).to_string()));
         self.enums.namespaced.get(&name)?.get(*member)
     }
+}
 
-    /// `value` as an expression: `5`, `-1`, `"b"`. `None` for `NaN` and
-    /// infinities, left as written.
-    fn literal(&self, value: &ConstantValue, span: oxc_span::Span) -> Option<Expression<'a>> {
-        Some(match value {
-            ConstantValue::Number(n) if !n.is_finite() => return None,
-            ConstantValue::Number(n) if n.is_sign_negative() => Expression::new_unary_expression(
-                span,
-                UnaryOperator::UnaryNegation,
-                Expression::new_numeric_literal(span, -n, None, &self.ast),
-                &self.ast,
-            ),
-            ConstantValue::Number(n) => Expression::new_numeric_literal(span, *n, None, &self.ast),
+/// The reads of the file's own ambient `const enum`s in `program` (see the
+/// module docs), for the AOT output. `scoping` has to be built with enum
+/// evaluation.
+pub(crate) fn collect_local_reads(program: &Program<'_>, scoping: &Scoping) -> Vec<ReadSite> {
+    let by_symbol = ambient_enums_by_symbol(program, scoping);
+    let enums = AmbientEnums::collect(program, scoping);
+    if by_symbol.is_empty() && enums.namespaced.is_empty() && enums.global.is_empty() {
+        return Vec::new();
+    }
+    let resolver = Resolver { scoping, enums, imported: None, by_symbol: Some(by_symbol) };
+    let mut sites = Vec::new();
+    let mut visitor = Sites {
+        member_object: false,
+        on_read: |expr: &Expression<'_>, member_object| {
+            let Some(value) = resolver.value_of(expr) else { return false };
+            sites.push(ReadSite { span: expr.span(), value: value.clone(), member_object });
+            true
+        },
+    };
+    visitor.visit_program(program);
+    sites
+}
+
+/// Walks a program's expressions, calling `on_read` with each and whether
+/// it is the object of a member access. `on_read` returns whether to skip
+/// what the expression holds.
+struct Sites<F> {
+    member_object: bool,
+    on_read: F,
+}
+
+impl<'a, F: FnMut(&Expression<'a>, bool) -> bool> Visit<'a> for Sites<F> {
+    fn visit_expression(&mut self, it: &Expression<'a>) {
+        let member_object = std::mem::take(&mut self.member_object);
+        if (self.on_read)(it, member_object) {
+            return;
+        }
+        oxc_ast_visit::walk::walk_expression(self, it);
+    }
+
+    fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
+        self.member_object = true;
+        self.visit_expression(&it.object);
+    }
+
+    fn visit_computed_member_expression(&mut self, it: &ComputedMemberExpression<'a>) {
+        self.member_object = true;
+        self.visit_expression(&it.object);
+        self.visit_expression(&it.expression);
+    }
+
+    fn visit_private_field_expression(&mut self, it: &PrivateFieldExpression<'a>) {
+        self.member_object = true;
+        self.visit_expression(&it.object);
+    }
+}
+
+/// Rewrites the reads described in the module docs. Run before the
+/// transformer, with the scoping the transformer gets.
+pub(crate) struct InlineAmbientEnumReads<'s, 'a> {
+    resolver: Resolver<'s>,
+    ast: oxc_ast::builder::AstBuilder<'a>,
+    pub(crate) changed: bool,
+}
+
+impl<'s, 'a> InlineAmbientEnumReads<'s, 'a> {
+    pub(crate) fn new(
+        program: &Program<'a>,
+        scoping: &'s Scoping,
+        ast: oxc_ast::builder::AstBuilder<'a>,
+        imported: Option<&'s ImportedEnumReads>,
+    ) -> Self {
+        let enums = AmbientEnums::collect(program, scoping);
+        let resolver = Resolver { scoping, enums, imported, by_symbol: None };
+        Self { resolver, ast, changed: false }
+    }
+
+    /// Whether there is nothing to rewrite.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.resolver.enums.namespaced.is_empty()
+            && self.resolver.enums.global.is_empty()
+            && self.resolver.imported.is_none_or(|imported| imported.reads.is_empty())
+    }
+
+    /// `value` as an expression: `5`, `-1`, `"b"`, `Infinity`, `NaN`.
+    fn literal(&self, value: &ConstantValue, span: Span) -> Expression<'a> {
+        let negate = |expr| {
+            Expression::new_unary_expression(span, UnaryOperator::UnaryNegation, expr, &self.ast)
+        };
+        match value {
+            ConstantValue::Number(n) if n.is_nan() => {
+                Expression::new_identifier(span, "NaN", &self.ast)
+            }
+            ConstantValue::Number(n) if n.is_infinite() => {
+                let infinity = Expression::new_identifier(span, "Infinity", &self.ast);
+                if *n < 0.0 { negate(infinity) } else { infinity }
+            }
+            ConstantValue::Number(n) if *n < 0.0 => {
+                negate(Expression::new_numeric_literal(span, -n, None, &self.ast))
+            }
+            // `-0` prints `0`, as in TypeScript.
+            ConstantValue::Number(n) => {
+                Expression::new_numeric_literal(span, n.abs(), None, &self.ast)
+            }
             ConstantValue::String(s) => {
                 let s: &'a str =
                     oxc_allocator::GetAllocator::allocator(&self.ast).alloc_str(s.as_str());
                 Expression::new_string_literal(span, s, None, &self.ast)
             }
-        })
+        }
     }
 
     /// Drop the imports of [`ImportedEnumReads::dropped_imports`]: each
     /// specifier becomes `type`, which the transformer removes.
     pub(crate) fn drop_imports(&self, program: &mut Program<'a>) {
-        let Some(imported) = self.imported else { return };
+        let Some(imported) = self.resolver.imported else { return };
         if imported.dropped_imports.is_empty() {
             return;
         }
@@ -326,9 +479,8 @@ impl<'s, 'a> InlineAmbientEnumReads<'s, 'a> {
 
 impl<'a> oxc_ast_visit::VisitMut<'a> for InlineAmbientEnumReads<'_, 'a> {
     fn visit_expression(&mut self, it: &mut Expression<'a>) {
-        if let Some(literal) =
-            self.value_of(it).and_then(|value| self.literal(value, oxc_span::GetSpan::span(it)))
-        {
+        if let Some(value) = self.resolver.value_of(it) {
+            let literal = self.literal(value, it.span());
             let _ = it.take_in(&self.ast);
             *it = literal;
             self.changed = true;
@@ -346,34 +498,15 @@ struct Imported<'p> {
     name: Option<&'p str>,
 }
 
-/// Each member read whose head is an import: the head's reference, its
-/// local name and the names read.
+/// A member read whose head is an import: the head's reference, its local
+/// name and the names read.
 #[cfg(feature = "cross_file_elision")]
-struct Reads<'s> {
-    scoping: &'s Scoping,
-    found: Vec<(oxc_syntax::reference::ReferenceId, oxc_span::Span, String, Vec<String>)>,
-}
-
-#[cfg(feature = "cross_file_elision")]
-impl<'a> oxc_ast_visit::Visit<'a> for Reads<'_> {
-    fn visit_expression(&mut self, it: &Expression<'a>) {
-        if let Some((head, path)) = read_path(it)
-            && let Some(reference) = head.reference_id.get()
-            && let Some(symbol) = self.scoping.get_reference(reference).symbol_id()
-            && self.scoping.symbol_scope_id(symbol) == self.scoping.root_scope_id()
-            && self.scoping.symbol_flags(symbol).is_import()
-        {
-            self.found.push((
-                reference,
-                oxc_span::GetSpan::span(it),
-                head.name.to_string(),
-                path.iter().map(|s| (*s).to_string()).collect(),
-            ));
-            // The inner reads (`ns.D` of `ns.D.X`) share the head.
-            return;
-        }
-        oxc_ast_visit::walk::walk_expression(self, it);
-    }
+struct Found {
+    reference: oxc_syntax::reference::ReferenceId,
+    span: Span,
+    member_object: bool,
+    local: String,
+    path: Vec<String>,
 }
 
 /// The reads of other files' ambient `const enum`s in `program`, through
@@ -387,7 +520,6 @@ pub(crate) fn collect_imported_reads(
     analyzer: &super::CrossFileAnalyzer,
     path: &str,
 ) -> ImportedEnumReads {
-    use oxc_ast_visit::Visit;
     use oxc_syntax::reference::ReferenceId;
 
     let mut imports: FxHashMap<&str, Imported<'_>> = FxHashMap::default();
@@ -419,8 +551,30 @@ pub(crate) fn collect_imported_reads(
         return ImportedEnumReads::default();
     }
 
-    let mut reads = Reads { scoping, found: Vec::new() };
-    reads.visit_program(program);
+    // Every member chain from an import, outer ones first: `D.N.toFixed`,
+    // then `D.N`, which is the enum read.
+    let mut found: Vec<Found> = Vec::new();
+    let mut visitor = Sites {
+        member_object: false,
+        on_read: |expr: &Expression<'_>, member_object| {
+            if let Some((head, path)) = read_path(expr)
+                && let Some(reference) = head.reference_id.get()
+                && let Some(symbol) = scoping.get_reference(reference).symbol_id()
+                && scoping.symbol_scope_id(symbol) == scoping.root_scope_id()
+                && scoping.symbol_flags(symbol).is_import()
+            {
+                found.push(Found {
+                    reference,
+                    span: expr.span(),
+                    member_object,
+                    local: head.name.to_string(),
+                    path: path.iter().map(|s| (*s).to_string()).collect(),
+                });
+            }
+            false
+        },
+    };
+    visitor.visit_program(program);
 
     let from = std::path::Path::new(path);
     let mut result = ImportedEnumReads::default();
@@ -429,7 +583,11 @@ pub(crate) fn collect_imported_reads(
     let mut inlined_locals: FxHashSet<String> = FxHashSet::default();
     let mut members_of: FxHashMap<(String, Vec<String>), Option<EnumMembers>> =
         FxHashMap::default();
-    for (reference, span, local, path) in reads.found {
+    for Found { reference, span, member_object, local, path } in found {
+        // Inside a read already inlined.
+        if inlined.contains(&reference) {
+            continue;
+        }
         let Some(imported) = imports.get(local.as_str()) else { continue };
         // The last name is the member, the rest leads to the enum: `ns.NS.E.K`
         // reads `K` of `NS.E` in the module `ns` names.
@@ -446,7 +604,7 @@ pub(crate) fn collect_imported_reads(
         if let Some(value) = members.as_ref().and_then(|members| members.get(member)) {
             inlined.insert(reference);
             inlined_locals.insert(local.clone());
-            result.spans.push((span, value.clone()));
+            result.sites.push(ReadSite { span, value: value.clone(), member_object });
             let mut name = vec![local];
             name.extend(path.iter().cloned());
             result.reads.insert(name, value.clone());
