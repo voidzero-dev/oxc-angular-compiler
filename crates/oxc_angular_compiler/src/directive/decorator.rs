@@ -1565,8 +1565,10 @@ pub fn decorator_io_errors<'a>(
     // surrogate, which oxc can't read.
     let host =
         || host_metadata_error(allocator, config, decorator_name, consts, angular_version).map(at);
-    let host_members =
-        || super::property_decorators::lone_surrogate_host_error(class, consts).map(at);
+    let host_members = || {
+        super::property_decorators::host_member_error(allocator, class, consts, angular_version)
+            .map(at)
+    };
 
     io.as_ref()
         .and_then(|io| io.input_error.clone())
@@ -2290,7 +2292,7 @@ pub(crate) fn evaluate_host_metadata<'a>(
     consts: &StringConsts<'a>,
 ) -> Result<std::vec::Vec<(Ident<'a>, HostValue<'a>)>, String> {
     let entries = parse_host_metadata(allocator, expr, decorator_name, consts)?;
-    match host_binding_errors(&entries, false) {
+    match host_binding_errors(&entries, false, false) {
         Some(error) => Err(error),
         None => Ok(entries),
     }
@@ -2419,12 +2421,15 @@ fn parse_host_metadata_uncached<'a>(
 /// The error ngtsc's `verifyHostBindings` reports for the parsed `host`
 /// `entries`, if any. The checks for a `[]` / `()` key run only when
 /// `check_empty_names` is set (see
-/// [`AngularVersion::reports_empty_host_binding_names`]).
+/// [`AngularVersion::reports_empty_host_binding_names`]), and the event check
+/// reads namespaced names when `namespaced` is set (see
+/// [`AngularVersion::verifies_namespaced_host_bindings`]).
 fn host_binding_errors(
     entries: &[(Ident<'_>, HostValue<'_>)],
     check_empty_names: bool,
+    namespaced: bool,
 ) -> Option<String> {
-    host_key_errors(entries.iter().map(|(key, _)| key.as_str()), check_empty_names)
+    host_key_errors(entries.iter().map(|(key, _)| key.as_str()), check_empty_names, namespaced)
 }
 
 /// [`host_binding_errors`] for the `host:`-style keys `keys` (`(click)`,
@@ -2432,6 +2437,7 @@ fn host_binding_errors(
 pub(crate) fn host_key_errors<'k>(
     keys: impl Iterator<Item = &'k str> + Clone,
     check_empty_names: bool,
+    namespaced: bool,
 ) -> Option<String> {
     // `verifyHostBindings` (compiler.ts) collects every error, in this order,
     // and ngtsc joins their messages with "\n" into one NG5001:
@@ -2465,40 +2471,75 @@ pub(crate) fn host_key_errors<'k>(
     // `createBoundHostProperties` (`parsePropertyBinding`), for each property in key
     // order: `[]` has no name; a legacy animation property (`[@]`, `[animate-]`) has
     // no trigger name.
-    for key in keys.clone() {
-        if !matches!(HostKey::of(key), HostKey::Property) {
-            continue;
-        }
-        let name = &key[1..key.len() - 1];
-        if name.is_empty() {
-            if check_empty_names {
-                errors.push("Property name is missing in binding".to_string());
-            }
-        } else if name == "@" || name == "animate-" {
-            errors.push("Animation trigger is missing".to_string());
-        }
+    let properties = keys.filter(|key| matches!(HostKey::of(key), HostKey::Property));
+    let properties = properties.map(|key| &key[1..key.len() - 1]);
+    errors.extend(
+        properties.clone().filter_map(|prop| host_property_name_error(prop, check_empty_names)),
+    );
+    errors.extend(properties.filter_map(|prop| host_property_event_error(prop, namespaced)));
+    (!errors.is_empty()).then(|| errors.join("\n"))
+}
+
+/// `parsePropertyBinding`'s error for a host property name (`prop` in `[prop]`):
+/// `[]` has no name (only when `check_empty_names` is set); a legacy animation
+/// property (`[@]`, `[animate-]`) has no trigger name.
+fn host_property_name_error(prop: &str, check_empty_names: bool) -> Option<String> {
+    if prop.is_empty() {
+        check_empty_names.then(|| "Property name is missing in binding".to_string())
+    } else if prop == "@" || prop == "animate-" {
+        Some("Animation trigger is missing".to_string())
+    } else {
+        None
     }
-    for key in keys.clone() {
-        let HostKey::Property = HostKey::of(key) else { continue };
-        let prop = &key[1..key.len() - 1];
-        let is_attr = prop.starts_with("attr.");
-        let bound = if is_attr { &prop[5..] } else { prop };
-        if bound.to_lowercase().starts_with("on") {
-            let error_type = if is_attr { "attribute" } else { "property" };
-            let suggestion = format!("({})=...", &bound[2..]);
-            let mut msg = format!(
-                "Binding to event {error_type} '{bound}' is disallowed for security reasons, \
-                 please use {suggestion}"
-            );
-            if !is_attr {
-                msg.push_str(&format!(
-                    "\nIf '{prop}' is a directive input, make sure the directive is imported \
-                     by the current module."
-                ));
-            }
-            errors.push(msg);
-        }
+}
+
+/// `validateNoEventBindings`' error for a host property name (`prop` in
+/// `[prop]`): binding a host property or attribute to an event (`[onclick]`,
+/// `[attr.onload]`) is disallowed.
+///
+/// With `namespaced` (22.3.0-rc.0+), `class.` / `style.` names are skipped, a
+/// name that starts with a colon (`[attr.:foo]`, `[:foo]`) is an error, and the
+/// local name after the last `:` is tested (`[attr.xlink:onclick]`).
+fn host_property_event_error(prop: &str, namespaced: bool) -> Option<String> {
+    if namespaced && ["class.", "style.", "class!", "style!"].iter().any(|p| prop.starts_with(p)) {
+        return None;
     }
+    let is_attr = prop.starts_with("attr.");
+    let bound = if is_attr { &prop[5..] } else { prop };
+    let error_type = if is_attr { "attribute" } else { "property" };
+    if namespaced && bound.starts_with(':') {
+        let title = if is_attr { "Attribute" } else { "Property" };
+        return Some(format!(
+            "Invalid {error_type} name '{bound}'. {title} names cannot start with a colon."
+        ));
+    }
+    let local =
+        if namespaced { bound.rsplit_once(':').map_or(bound, |(_, local)| local) } else { bound };
+    if !local.as_bytes().get(..2).is_some_and(|start| start.eq_ignore_ascii_case(b"on")) {
+        return None;
+    }
+    let mut msg = format!(
+        "Binding to event {error_type} '{bound}' is disallowed for security reasons, \
+         please use ({})=...",
+        &local[2..]
+    );
+    if !is_attr {
+        msg.push_str(&format!(
+            "\nIf '{prop}' is a directive input, make sure the directive is imported \
+             by the current module."
+        ));
+    }
+    Some(msg)
+}
+
+/// The error ngtsc reports for a `@HostBinding` whose host property name is
+/// `prop` (its argument, or the member name): from 22.3.0-rc.0 it runs
+/// `verifyHostBindings` for each one, with `prop` as its only property.
+pub(crate) fn host_binding_decorator_error(prop: &str) -> Option<String> {
+    let errors: std::vec::Vec<String> = host_property_name_error(prop, true)
+        .into_iter()
+        .chain(host_property_event_error(prop, true))
+        .collect();
     (!errors.is_empty()).then(|| errors.join("\n"))
 }
 
@@ -2513,8 +2554,9 @@ fn host_metadata_error<'a>(
 ) -> Option<(String, Span)> {
     let expr = config_property(config?, "host", consts)?;
     let check_empty_names = angular_version.is_none_or(|v| v.reports_empty_host_binding_names());
+    let namespaced = angular_version.is_none_or(|v| v.verifies_namespaced_host_bindings());
     let error = match parse_host_metadata(allocator, expr, decorator_name, consts) {
-        Ok(entries) => host_binding_errors(&entries, check_empty_names)?,
+        Ok(entries) => host_binding_errors(&entries, check_empty_names, namespaced)?,
         Err(error) => error,
     };
     Some((error, expr.span()))

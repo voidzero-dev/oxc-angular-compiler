@@ -1936,63 +1936,94 @@ pub(crate) fn extract_host_listeners_in<'a>(
     listeners
 }
 
-/// ngtsc's error for a `@HostBinding` / `@HostListener` argument that is a
-/// string with a lone surrogate (`'\uD800'`). It has no `&str`, so oxc can't
-/// read it; rather than fall back (to the member name, no listener, no
-/// arguments) it reports what ngtsc reports for an argument it can't read.
-/// Upstream's other argument checks aren't ported. Like `extractHostBindings`,
-/// the `@HostBinding`s come before the `@HostListener`s.
-pub(crate) fn lone_surrogate_host_error<'a>(
+/// ngtsc's error for the `@HostBinding` / `@HostListener` members, in
+/// `extractHostBindings` order (the `@HostBinding`s first, then the
+/// `@HostListener`s; the first error wins):
+///
+/// - an argument that is a string with a lone surrogate (`'\uD800'`). It has no
+///   `&str`, so oxc can't read it; rather than fall back (to the member name, no
+///   listener, no arguments) it reports what ngtsc reports for an argument it
+///   can't read.
+/// - from 22.3.0-rc.0, the `verifyHostBindings` errors of each `@HostBinding`'s
+///   host property name, at the decorator (see
+///   [`super::decorator::host_binding_decorator_error`]). The name is the
+///   argument as ngtsc's evaluator reads it (`const T = 'onx'; @HostBinding(T)`),
+///   or the member name when there is no argument. An argument oxc can't read
+///   to a string, and a computed member key (which ngtsc's reflection drops),
+///   are not checked.
+///
+/// Upstream's other argument checks aren't ported.
+pub(crate) fn host_member_error<'a>(
+    allocator: &'a Allocator,
     class: &'a Class<'a>,
     consts: &super::StringConsts<'a>,
+    angular_version: Option<crate::AngularVersion>,
 ) -> Option<(String, Span)> {
     // The members `extract_host_bindings_in` / `extract_host_listeners_in`
-    // compile, with the call of each of their decorators.
+    // compile, with each of their decorators, its call (if it is one), the
+    // member name and whether the key is computed.
     let members = |name: &'static str| {
         class
             .body
             .body
             .iter()
             .filter_map(move |element| {
-                let (decorators, key, is_static) = match element {
+                let (decorators, key, is_static, computed) = match element {
                     ClassElement::PropertyDefinition(prop) => {
-                        (&prop.decorators, &prop.key, prop.r#static)
+                        (&prop.decorators, &prop.key, prop.r#static, prop.key.is_computed())
                     }
                     ClassElement::MethodDefinition(method) => {
-                        (&method.decorators, &method.key, method.r#static)
+                        (&method.decorators, &method.key, method.r#static, method.key.is_computed())
                     }
                     ClassElement::AccessorProperty(prop) => {
-                        (&prop.decorators, &prop.key, prop.r#static)
+                        (&prop.decorators, &prop.key, prop.r#static, prop.key.is_computed())
                     }
                     _ => return None,
                 };
-                if is_static || get_property_key_name(key).is_none() {
+                if is_static {
                     return None;
                 }
+                let member_name = get_property_key_name(key)?;
                 // Every stacked decorator is compiled, so every one is checked
                 Some(decorators.iter().filter_map(move |decorator| {
                     if angular_member_decorator(decorator, Some(consts)) != Some(name) {
                         return None;
                     }
-                    let Expression::CallExpression(call) = &decorator.expression else {
-                        return None;
+                    let call = match &decorator.expression {
+                        Expression::CallExpression(call) => Some(&**call),
+                        _ => None,
                     };
-                    Some((decorator, call))
+                    Some((decorator, call, member_name.clone(), computed))
                 }))
             })
             .flatten()
     };
     let suffix = Value::Dynamic.wrong_type_suffix();
     let is_lone = |arg: &Argument<'_>| arg.as_expression().is_some_and(is_lone_surrogate_literal);
-    for (decorator, call) in members("HostBinding") {
-        if call.arguments.first().is_some_and(is_lone) {
+    let verify = angular_version.is_none_or(|v| v.verifies_namespaced_host_bindings());
+    for (decorator, call, member_name, computed) in members("HostBinding") {
+        if call.is_some_and(|call| call.arguments.first().is_some_and(is_lone)) {
             return Some((
                 format!("@HostBinding's argument must be a string{suffix}"),
                 decorator.span,
             ));
         }
+        if verify && !computed {
+            let prop = match call.and_then(|call| call.arguments.first()) {
+                Some(arg) => arg.as_expression().and_then(|expr| {
+                    super::decorator::evaluate_string_value(allocator, expr, consts)
+                }),
+                None => Some(member_name),
+            };
+            if let Some(prop) = prop
+                && let Some(error) = super::decorator::host_binding_decorator_error(prop.as_str())
+            {
+                return Some((error, decorator.span));
+            }
+        }
     }
-    for (_, call) in members("HostListener") {
+    for (_, call, _, _) in members("HostListener") {
+        let Some(call) = call else { continue };
         let Some(event_name) = call.arguments.first() else { continue };
         if is_lone(event_name) {
             let message = format!("@HostListener's event name argument must be a string{suffix}");
@@ -2050,7 +2081,7 @@ fn parse_host_listener_config<'a>(
     // Second argument: array of argument strings. One with a lone surrogate
     // (`'\uD800'`) can't be read; leaving out only that one would shift the
     // later ones, so the whole list is left out, as for a second argument
-    // that isn't an array literal ([`lone_surrogate_host_error`] reports it).
+    // that isn't an array literal ([`host_member_error`] reports it).
     if let Some(second_arg) = call.arguments.get(1) {
         if let Argument::ArrayExpression(arr) = second_arg
             && !arr

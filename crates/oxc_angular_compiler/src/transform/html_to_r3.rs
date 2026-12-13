@@ -934,6 +934,9 @@ impl<'a> HtmlToR3Transform<'a> {
         } else if prop_name.starts_with("animate.") && self.supports_animate() {
             // [animate.xxx] keeps the full name "animate.xxx"
             (BindingType::Animation, prop_name, None)
+        } else if self.is_namespaced_attribute(prop_name) {
+            // `[:xlink:href]` keeps its `:ns:name` name, split when it's emitted.
+            (BindingType::Attribute, prop_name, None)
         } else {
             (BindingType::Property, prop_name, None)
         }
@@ -947,6 +950,26 @@ impl<'a> HtmlToR3Transform<'a> {
         } else {
             rest.split('.').next().unwrap_or(rest)
         }
+    }
+
+    /// The binding type of a structural template's bound key: an attribute for
+    /// `*:xlink:href="x"` (see [`Self::is_namespaced_attribute`]), which ingest
+    /// drops as Angular's `createTemplateBinding` does, else a property.
+    fn template_binding_type(&self, key: &str) -> BindingType {
+        if self.is_namespaced_attribute(key) {
+            BindingType::Attribute
+        } else {
+            BindingType::Property
+        }
+    }
+
+    /// Whether a bound property `name` (`[:xlink:href]`, `*:xlink:href`) is an
+    /// attribute binding: from 22.3.0-rc.0 `createBoundElementProperty` makes it
+    /// one when `splitNsName(name, false)` finds a namespace (a name between the
+    /// first two colons). `:foo` and `::foo` have none.
+    fn is_namespaced_attribute(&self, name: &str) -> bool {
+        self.angular_version.is_none_or(|v| v.binds_namespaced_names_as_attributes())
+            && name.strip_prefix(':').and_then(|rest| rest.find(':')).is_some_and(|i| i > 0)
     }
 
     /// The name a binding binds: a `[style.--x]` CSS variable is namespaced
@@ -4715,8 +4738,17 @@ impl<'a> HtmlToR3Transform<'a> {
         let value = self.parse_binding_expression(&attr.value, value_span);
         let name_atom = Ident::from(self.bound_name(binding_type, property_name));
 
-        // Look up security context based on element and property
-        let security_context = self.security_context(element_name, property_name);
+        // Look up security context based on element and property. For `[:xlink:href]`,
+        // 22.3.0-rc.0's `checkSecurityContext` drops the leading colons, so it has the
+        // context of `[attr.xlink:href]`.
+        let security_name = if binding_type == BindingType::Attribute
+            && self.is_namespaced_attribute(property_name)
+        {
+            property_name.trim_start_matches(':')
+        } else {
+            property_name
+        };
+        let security_context = self.security_context(element_name, security_name);
 
         R3BoundAttribute {
             name: name_atom,
@@ -5205,7 +5237,7 @@ impl<'a> HtmlToR3Transform<'a> {
 
                 inputs.push(R3BoundAttribute {
                     name: directive_name_atom,
-                    binding_type: BindingType::Property,
+                    binding_type: self.template_binding_type(directive_name),
                     security_context: SecurityContext::None,
                     value: expr_value,
                     unit: None,
@@ -5270,7 +5302,7 @@ impl<'a> HtmlToR3Transform<'a> {
 
                         inputs.push(R3BoundAttribute {
                             name: binding_name_atom,
-                            binding_type: BindingType::Property,
+                            binding_type: self.template_binding_type(full_name),
                             security_context: SecurityContext::None,
                             value: expr_value,
                             unit: None,
@@ -5481,7 +5513,7 @@ impl<'a> HtmlToR3Transform<'a> {
 
                 inputs.push(R3BoundAttribute {
                     name: directive_name_atom,
-                    binding_type: BindingType::Property,
+                    binding_type: self.template_binding_type(directive_name),
                     security_context: SecurityContext::None,
                     value: expr_value,
                     unit: None,
@@ -5539,7 +5571,7 @@ impl<'a> HtmlToR3Transform<'a> {
 
                         inputs.push(R3BoundAttribute {
                             name: binding_name_atom,
-                            binding_type: BindingType::Property,
+                            binding_type: self.template_binding_type(full_name),
                             security_context: SecurityContext::None,
                             value: expr_value,
                             unit: None,
@@ -6196,6 +6228,13 @@ impl<'a> HtmlToR3Transform<'a> {
             } else if let Some(stripped) = name.strip_prefix("style.") {
                 let (prop, unit) = split_style_binding_name(stripped);
                 (BindingType::Style, prop, unit, SecurityContext::Style)
+            } else if self.is_namespaced_attribute(name) {
+                // `xlink:href="{{x}}"` (named `:xlink:href`) is an attribute binding from
+                // 22.3.0-rc.0, with the security context of `attr.xlink:href`, as for
+                // `[:xlink:href]`.
+                let security_context =
+                    self.security_context(element_name, name.trim_start_matches(':'));
+                (BindingType::Attribute, name, None, security_context)
             } else {
                 // Property bindings use the property security context
                 let security_context = self.security_context(element_name, name);
