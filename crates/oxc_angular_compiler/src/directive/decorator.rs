@@ -1754,9 +1754,9 @@ pub fn param_decorator_errors<'a>(
 /// ngtsc's NG2003 (`createUnsuitableInjectionTokenError` in `di.ts`): the
 /// first constructor parameter with no DI token, for a class whose deps
 /// must be valid. That is a `@Component`, a `@Directive` with a `selector`,
-/// a `@Pipe` or an `@NgModule`. A directive without a selector and an
-/// `@Injectable` keep `ɵɵinvalidFactory()` (ngtsc checks an injectable only
-/// with `strictInjectionParameters`, which oxc has no option for).
+/// a `@Pipe` or an `@NgModule`. A directive without a selector keeps
+/// `ɵɵinvalidFactory()`. An `@Injectable` is checked by
+/// [`injectable_param_token_error`], under `strictInjectionParameters` only.
 ///
 /// A parameter has a token when it has `@Inject(x)` or `@Attribute(x)`, or
 /// when its type has a value (`typeToValue`). Only what this file shows is
@@ -1768,11 +1768,62 @@ pub fn param_token_error<'a>(
     import_map: &crate::component::ImportMap<'a>,
     consts: &StringConsts<'a>,
 ) -> Option<OxcDiagnostic> {
-    // ngtsc does not compile a class without a name.
-    let class_name = class.id.as_ref()?.name;
     if !requires_valid_ctor_deps(class, consts) {
         return None;
     }
+    first_missing_token(class, import_map, consts)
+}
+
+/// NG2003 from ngtsc's `InjectableDecoratorHandler` with
+/// `strictInjectionParameters` (`extractInjectableCtorDeps` in
+/// `injectable.ts`): it checks a concrete class's constructor for
+/// `@Injectable()`, and for `@Injectable({...})` unless the object has a
+/// `useValue`, `useExisting`, `useClass` or `useFactory` key. This is on top
+/// of [`param_token_error`]: a pipe or component that is also an
+/// `@Injectable()` gets the error twice, as in ngtsc. Same logic in
+/// @angular/compiler-cli 17.0.0, 19.2.0 and 22.3.0.
+///
+/// Run it only when [`param_decorator_errors`] found nothing, but whatever
+/// the other decorators' errors: each handler checks on its own.
+pub fn injectable_param_token_error<'a>(
+    class: &'a Class<'a>,
+    import_map: &crate::component::ImportMap<'a>,
+    consts: &StringConsts<'a>,
+) -> Option<OxcDiagnostic> {
+    if class.r#abstract {
+        return None;
+    }
+    let decorator = super::find_angular_class_decorator(&class.decorators, "Injectable", consts)?;
+    // `@Injectable` without a call is its own error.
+    let Expression::CallExpression(call) = &decorator.expression else { return None };
+    let checked = match call.arguments.as_slice() {
+        [] => true,
+        // Anything but an object literal (even in parentheses) is NG1001,
+        // thrown before the constructor is read.
+        [Argument::ObjectExpression(config)] => !config.properties.iter().any(|prop| {
+            // Like `reflectObjectLiteral`: plain, quoted and shorthand
+            // properties only; not methods, accessors, computed keys or spreads.
+            let ObjectPropertyKind::ObjectProperty(prop) = prop else { return false };
+            ["useValue", "useExisting", "useClass", "useFactory"]
+                .iter()
+                .any(|name| prop.key.is_specific_literal_name(name))
+        }),
+        _ => false,
+    };
+    if !checked {
+        return None;
+    }
+    first_missing_token(class, import_map, consts)
+}
+
+/// NG2003 for the first constructor parameter of `class` with no DI token.
+fn first_missing_token<'a>(
+    class: &'a Class<'a>,
+    import_map: &crate::component::ImportMap<'a>,
+    consts: &StringConsts<'a>,
+) -> Option<OxcDiagnostic> {
+    // ngtsc does not compile a class without a name.
+    let class_name = class.id.as_ref()?.name;
     let ctor = crate::util::find_constructor(class)?;
     crate::util::ctor_params(&ctor.value.params).enumerate().find_map(|(index, param)| {
         let (help, hints) = missing_token(class, param, import_map, consts)?;

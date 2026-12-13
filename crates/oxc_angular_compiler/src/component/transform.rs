@@ -48,8 +48,8 @@ use crate::directive::collect_string_consts;
 use crate::directive::{
     R3QueryMetadata, create_content_queries_function, create_view_queries_function,
     decorator_io_errors, extract_class_queries, extract_directive_metadata,
-    find_directive_decorator, generate_directive_definitions, param_decorator_errors,
-    param_token_error, parse_host_property_name, styles_error,
+    find_directive_decorator, generate_directive_definitions, injectable_param_token_error,
+    param_decorator_errors, param_token_error, parse_host_property_name, styles_error,
 };
 use crate::dts;
 use crate::injectable::{
@@ -305,6 +305,17 @@ pub struct TransformOptions {
     /// Default: `true`, which keeps the case (and the only safe value
     /// without a file system to check, as in wasm).
     pub use_case_sensitive_file_names: bool,
+
+    /// Angular's `strictInjectionParameters` compiler option: report NG2003
+    /// ("No suitable injection token") for a concrete `@Injectable` whose
+    /// constructor has a parameter with no DI token, unless its metadata has
+    /// a `useValue`, `useExisting`, `useClass` or `useFactory` key. Without
+    /// it the factory is `ɵɵinvalidFactory()`. Components, directives, pipes
+    /// and NgModules are checked either way. Not used in JIT mode.
+    ///
+    /// Default: `false`, as in ngtsc (the Angular CLI turns it on in new
+    /// projects' `tsconfig.json`).
+    pub strict_injection_parameters: bool,
 }
 
 /// Input for host metadata when passed via TransformOptions.
@@ -367,6 +378,7 @@ impl Default for TransformOptions {
             enable_template_source_locations: false,
             root_dirs: None,
             use_case_sensitive_file_names: true,
+            strict_injection_parameters: false,
         }
     }
 }
@@ -5105,7 +5117,18 @@ pub fn transform_angular_file(
                 // A co-located @Injectable still compiles: upstream's
                 // InjectableHandler runs independently of the jitForced
                 // short-circuit, so the class keeps its ɵfac/ɵprov (and
-                // setClassMetadata) alongside the downleveled decorators.
+                // setClassMetadata) alongside the downleveled decorators,
+                // and still checks its constructor under
+                // `strictInjectionParameters`.
+                if options.strict_injection_parameters
+                    && param_decorator_errors(class, &string_consts).is_empty()
+                {
+                    result.diagnostics.extend(injectable_param_token_error(
+                        class,
+                        &import_map,
+                        &string_consts,
+                    ));
+                }
                 let mut extra_statics = String::new();
                 let mut after_class_extra = String::new();
                 if let Some(mut injectable_metadata) = extract_injectable_metadata_in(
@@ -5210,6 +5233,17 @@ pub fn transform_angular_file(
                         result.diagnostics.extend(styles_error(class, &string_consts));
                     }
                 }
+            }
+            // `strictInjectionParameters`: the @Injectable handler checks the
+            // constructor on its own, whatever the other decorators' errors.
+            if options.strict_injection_parameters
+                && param_decorator_errors(class, &string_consts).is_empty()
+            {
+                result.diagnostics.extend(injectable_param_token_error(
+                    class,
+                    &import_map,
+                    &string_consts,
+                ));
             }
 
             if let Some(mut metadata) = extract_component_metadata(
