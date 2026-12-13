@@ -34,13 +34,23 @@ const MAX_EXTENDS: usize = 32;
 
 /// Tsconfig path -> (when it was last changed, whether `Iterator` has a
 /// value), so each transform doesn't read the chain again.
-type Cache = FxHashMap<PathBuf, (Option<SystemTime>, bool)>;
+type Cache = FxHashMap<PathBuf, (Option<SystemTime>, IteratorValue)>;
+
+/// Whether `Iterator` has a value under a tsconfig.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IteratorValue {
+    /// What the configs read give (`false` when none could be read).
+    pub has_value: bool,
+    /// Whether every config of the chain was read: otherwise `has_value` is
+    /// a guess.
+    pub known: bool,
+}
 
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
 
 /// Whether the global `Iterator` has a value under the tsconfig at `path`.
 /// `false` when it can't be read.
-pub(crate) fn iterator_has_value(path: &Path) -> bool {
+pub(crate) fn iterator_has_value(path: &Path) -> IteratorValue {
     let modified = std::fs::metadata(path).and_then(|meta| meta.modified()).ok();
     if let Some((stamp, value)) =
         CACHE.lock().unwrap_or_else(PoisonError::into_inner).get(path).copied()
@@ -48,12 +58,13 @@ pub(crate) fn iterator_has_value(path: &Path) -> bool {
     {
         return value;
     }
-    let options = read_options(path);
-    let value = match (&options.lib, &options.target) {
+    let (options, known) = read_options(path);
+    let has_value = match (&options.lib, &options.target) {
         (Some(libs), _) => libs.iter().any(|lib| ITERATOR_VALUE_LIBS.contains(&lib.as_str())),
         (None, Some(target)) => matches!(target.as_str(), "es2025" | "esnext"),
         (None, None) => false,
     };
+    let value = IteratorValue { has_value, known };
     CACHE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -70,18 +81,28 @@ struct LibOptions {
 
 /// `lib` and `target` of the tsconfig at `path`, each from the first config
 /// of the chain that sets it: the file itself, then its `extends` (the last
-/// of an array first, as TypeScript applies them in order).
-fn read_options(path: &Path) -> LibOptions {
+/// of an array first, as TypeScript applies them in order). Also whether
+/// every config that could set them was read: `false` when one can't be
+/// read or parsed, or an `extends` entry can't be resolved.
+fn read_options(path: &Path) -> (LibOptions, bool) {
     let mut options = LibOptions::default();
+    let mut complete = true;
     let mut pending = vec![path.to_path_buf()];
     let mut read = 0;
     while let Some(file) = pending.pop() {
-        read += 1;
-        if read > MAX_EXTENDS || options.lib.is_some() && options.target.is_some() {
+        if options.lib.is_some() && options.target.is_some() {
             break;
         }
-        let Ok(text) = std::fs::read_to_string(&file) else { continue };
-        let Some(config) = parse_config(&text) else { continue };
+        read += 1;
+        if read > MAX_EXTENDS {
+            complete = false;
+            break;
+        }
+        let Some(config) = std::fs::read_to_string(&file).ok().and_then(|text| parse_config(&text))
+        else {
+            complete = false;
+            continue;
+        };
         if options.lib.is_none() {
             options.lib = config.lib;
         }
@@ -90,9 +111,14 @@ fn read_options(path: &Path) -> LibOptions {
         }
         let dir = file.parent().unwrap_or_else(|| Path::new(""));
         // Pushed in order, so the last `extends` entry is read first.
-        pending.extend(config.extends.iter().filter_map(|spec| resolve_extends(dir, spec)));
+        for spec in &config.extends {
+            match resolve_extends(dir, spec) {
+                Some(file) => pending.push(file),
+                None => complete = false,
+            }
+        }
     }
-    options
+    (options, complete)
 }
 
 /// What one tsconfig file sets.
@@ -211,15 +237,25 @@ mod tests {
             "tsconfig.json",
             "{ \"extends\": \"./base\", \"compilerOptions\": { \"target\": \"ES2022\" } }",
         );
-        assert!(iterator_has_value(&child));
+        let known = |has_value| IteratorValue { has_value, known: true };
+        assert_eq!(iterator_has_value(&child), known(true));
         let es2022 = write(
             "es2022.json",
             "{ \"extends\": \"./base.json\", \"compilerOptions\": { \"lib\": [\"es2022\"] } }",
         );
-        assert!(!iterator_has_value(&es2022));
+        assert_eq!(iterator_has_value(&es2022), known(false));
         let target = write("target.json", "{ \"compilerOptions\": { \"target\": \"ESNext\" } }");
-        assert!(iterator_has_value(&target));
+        assert_eq!(iterator_has_value(&target), known(true));
         let none = write("none.json", "{}");
-        assert!(!iterator_has_value(&none));
+        assert_eq!(iterator_has_value(&none), known(false));
+        // A config that can't be read, or whose `extends` can't be, gives a
+        // guess.
+        let guess = |has_value| IteratorValue { has_value, known: false };
+        assert_eq!(iterator_has_value(&dir.path().join("missing.json")), guess(false));
+        let broken = write(
+            "broken.json",
+            "{ \"extends\": \"./missing\", \"compilerOptions\": { \"lib\": [\"esnext\"] } }",
+        );
+        assert_eq!(iterator_has_value(&broken), guess(true));
     }
 }

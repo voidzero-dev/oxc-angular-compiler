@@ -33,8 +33,16 @@ struct Ng2003 {
 }
 
 fn diagnostics(source: &str, options: &TransformOptions) -> (Vec<Ng2003>, Vec<String>, String) {
+    diagnostics_at("test.ts", source, options)
+}
+
+fn diagnostics_at(
+    path: &str,
+    source: &str,
+    options: &TransformOptions,
+) -> (Vec<Ng2003>, Vec<String>, String) {
     let allocator = Allocator::default();
-    let result = transform_angular_file(&allocator, "test.ts", source, Some(options), None);
+    let result = transform_angular_file(&allocator, path, source, Some(options), None);
     let mut ng2003 = Vec::new();
     let mut other = Vec::new();
     for d in &result.diagnostics {
@@ -435,4 +443,80 @@ export function h(Partial: any) {
     let (off, other_off, _) = run(body, &TransformOptions::default());
     assert!(off.is_empty(), "{off:?}");
     assert!(other_off.is_empty(), "{other_off:?}");
+}
+
+/// The type's name is resolved where it is written (22.3.0, lib es2022 +
+/// dom). A local class named like a top-level interface is a value (S1). In
+/// a namespace declared in two blocks, TypeScript reads the other block's
+/// exports: `Foo`, `Partial` and `Intl` there are its classes (M1 to M4).
+/// A local `const` has no type meaning, so the top-level type alias still
+/// applies (C1), and a namespace in one block still reads the lib type
+/// (N1).
+#[test]
+fn names_resolved_where_written() {
+    let body = "type Foo = {a: 1};
+interface Bar {}
+export function g() {
+  class Bar {}
+  @Injectable() class S1 { constructor(x: Bar) {} }
+  return S1;
+}
+export namespace NS { export class Foo {} }
+export namespace NS { @Injectable() export class M1 { constructor(x: Foo) {} } }
+export namespace NP { export class Partial {} }
+export namespace NP { @Injectable() export class M2 { constructor(p: Partial) {} } }
+export namespace NT { export namespace Intl { export class DateTimeFormatOptions {} } }
+export namespace NT { @Injectable() export class M3 { constructor(p: Intl.DateTimeFormatOptions) {} } }
+export namespace NQ.Inner { export class Partial {} }
+export namespace NQ { export namespace Inner { @Injectable() export class M4 { constructor(x: Partial) {} } } }
+export namespace NM { @Injectable() export class N1 { constructor(x: Partial<{a: 1}>) {} } }
+export function k() {
+  const Foo = 1;
+  @Injectable() class C1 { constructor(x: Foo) {} }
+  return C1;
+}
+";
+    let (diags, other, _) = run(body, &strict());
+    assert_eq!(classes(&diags), ["N1", "C1"]);
+    assert!(other.is_empty(), "{other:?}");
+    let (off, other_off, _) = run(body, &TransformOptions::default());
+    assert!(off.is_empty(), "{off:?}");
+    assert!(other_off.is_empty(), "{other_off:?}");
+}
+
+/// `Iterator` has a value under the `esnext` and `es2025` libs (22.3.0,
+/// TypeScript 6.0.3: no NG2003 with lib esnext + dom, NG2003 with es2022 +
+/// dom). Without a tsconfig read, the lib is not known: nothing is reported.
+#[test]
+fn iterator_without_a_tsconfig() {
+    let body = "@Injectable() export class IT { constructor(opts: Iterator<number>) {} }\n";
+    let (diags, other, _) = run(body, &strict());
+    assert!(diags.is_empty(), "{diags:?}");
+    assert!(other.is_empty(), "{other:?}");
+}
+
+/// With `resolve_imported_values` and a tsconfig, its `lib` decides.
+#[cfg(feature = "cross_file_elision")]
+#[test]
+fn iterator_with_a_tsconfig() {
+    let body = format!(
+        "{PRELUDE}@Injectable() export class IT {{ constructor(opts: Iterator<number>) {{}} }}\n"
+    );
+    let ng2003_classes = |lib: &str| {
+        let dir = tempfile::TempDir::new().unwrap();
+        let tsconfig = dir.path().join("tsconfig.json");
+        std::fs::write(&tsconfig, format!(r#"{{"compilerOptions":{{"lib":{lib}}}}}"#)).unwrap();
+        let options = TransformOptions {
+            resolve_imported_values: true,
+            tsconfig_path: Some(tsconfig),
+            ..strict()
+        };
+        let path = dir.path().join("a.ts").to_string_lossy().into_owned();
+        std::fs::write(&path, &body).unwrap();
+        let (diags, other, _) = diagnostics_at(&path, &body, &options);
+        assert!(other.is_empty(), "{other:?}");
+        classes(&diags).into_iter().map(str::to_string).collect::<Vec<_>>()
+    };
+    assert_eq!(ng2003_classes(r#"["es2022","dom"]"#), ["IT"]);
+    assert!(ng2003_classes(r#"["esnext","dom"]"#).is_empty());
 }

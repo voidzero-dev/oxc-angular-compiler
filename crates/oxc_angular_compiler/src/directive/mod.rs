@@ -45,7 +45,7 @@ pub use decorator::{
     extract_directive_metadata, find_directive_decorator_span, inherited_ctor_errors,
     injectable_param_token_error, param_decorator_errors, param_token_error,
 };
-pub(crate) use decorator::{merge_by_class_property, parse_decorator_io};
+pub(crate) use decorator::{merge_by_class_property, merged_namespace_scopes, parse_decorator_io};
 pub use definition::{DirectiveDefinitions, generate_directive_definitions};
 pub(crate) use dts_type::{quote as ts_string_literal, quote_literal as quote_string_literal};
 pub use evaluator::input_transform_types;

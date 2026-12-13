@@ -2677,8 +2677,32 @@ pub(crate) fn names_lib_type_token(
 ) -> bool {
     let Some(decls) = consts.local_decls() else { return false };
     let path = path.iter().map(Ident::as_str).collect::<std::vec::Vec<_>>();
+    // Whether `Iterator` has a value depends on the project's lib: unknown
+    // when no tsconfig was read (`lib: ["esnext"]` gives it one).
+    let global = match path.as_slice() {
+        ["globalThis", rest @ ..] if !rest.is_empty() => rest,
+        path => path,
+    };
+    if global.first() == Some(&"Iterator") && !consts.iterator_value_known() {
+        return false;
+    }
     leading_identifier(name).is_some_and(|id| !binds_with_meaning(scoping, id, path.len() > 1))
         && super::lib_type_names::is_unshadowed_lib_type(decls, &path, consts.iterator_has_value())
+}
+
+/// Whether the first name of the type `name` (`ns` in `ns.Args`) resolves to
+/// a binding inside a function, block, class or namespace (with a type
+/// meaning, or a namespace meaning for a dotted name, as in
+/// [`binds_with_meaning`]). The file's top-level declarations do not tell
+/// what such a name is.
+pub(crate) fn type_name_binds_nested(
+    name: &oxc_ast::ast::TSTypeName<'_>,
+    scoping: &oxc_semantic::Scoping,
+) -> bool {
+    let as_namespace = matches!(name, oxc_ast::ast::TSTypeName::QualifiedName(_));
+    leading_identifier(name)
+        .and_then(|id| binding_with_meaning(scoping, id, as_namespace))
+        .is_some_and(|symbol| scoping.symbol_scope_id(symbol) != scoping.root_scope_id())
 }
 
 /// Whether `id`, the first name of a type reference, resolves in the file to
@@ -2690,26 +2714,28 @@ fn binds_with_meaning(
     id: &oxc_ast::ast::IdentifierReference<'_>,
     as_namespace: bool,
 ) -> bool {
+    binding_with_meaning(scoping, id, as_namespace).is_some()
+}
+
+/// The binding [`binds_with_meaning`] finds for `id`.
+fn binding_with_meaning(
+    scoping: &oxc_semantic::Scoping,
+    id: &oxc_ast::ast::IdentifierReference<'_>,
+    as_namespace: bool,
+) -> Option<oxc_syntax::symbol::SymbolId> {
     use oxc_syntax::symbol::SymbolFlags;
-    let Some(mut symbol) =
-        id.reference_id.get().and_then(|reference| scoping.get_reference(reference).symbol_id())
-    else {
-        return false;
-    };
+    let mut symbol =
+        id.reference_id.get().and_then(|reference| scoping.get_reference(reference).symbol_id())?;
     let meaning = SymbolFlags::Import
         | SymbolFlags::TypeImport
         | if as_namespace { SymbolFlags::Namespace } else { SymbolFlags::Type };
     loop {
         if scoping.symbol_flags(symbol).intersects(meaning) {
-            return true;
+            return Some(symbol);
         }
-        let Some(next) = scoping
+        symbol = scoping
             .scope_parent_id(scoping.symbol_scope_id(symbol))
-            .and_then(|scope| scoping.find_binding(scope, id.name))
-        else {
-            return false;
-        };
-        symbol = next;
+            .and_then(|scope| scoping.find_binding(scope, id.name))?;
     }
 }
 
@@ -5189,6 +5215,13 @@ pub fn transform_angular_file(
         } else {
             std::vec::Vec::new()
         };
+    // And skip a class in a namespace declared in more than one block: oxc
+    // does not merge the blocks' bindings, as TypeScript does.
+    let merged_namespaces = if options.strict_injection_parameters {
+        crate::directive::merged_namespace_scopes(&parser_ret.program, semantic.scoping())
+    } else {
+        rustc_hash::FxHashSet::default()
+    };
     // HMR finds a component by `{path}@{name}`, so a name two classes of the
     // file declare (in two functions) names neither: they compile without it.
     let hmr_options = options.hmr.then(|| TransformOptions { hmr: false, ..options.clone() });
@@ -5221,7 +5254,11 @@ pub fn transform_angular_file(
         let strict_errors = |injectable_only: bool| {
             let mut errors = std::vec::Vec::new();
             if options.strict_injection_parameters {
-                let scope = StrictScope { scoping: semantic.scoping(), classes: &class_decls };
+                let scope = StrictScope {
+                    scoping: semantic.scoping(),
+                    classes: &class_decls,
+                    merged_namespaces: &merged_namespaces,
+                };
                 errors = inherited_ctor_errors(
                     class,
                     &import_map,
@@ -7401,12 +7438,15 @@ fn imported_type_ends<'a>(
 
 /// Whether the global `Iterator` has a value under `tsconfig_path`'s `lib`
 /// and `target` (see `tsconfig_lib`). Read only where oxc already reads other
-/// files (`resolve_imported_values` or `cross_file_elision`); `false`
-/// otherwise, as before.
+/// files (`resolve_imported_values` or `cross_file_elision`); otherwise
+/// `false`, as before, but not known.
 #[cfg(feature = "cross_file_elision")]
-fn iterator_has_value(options: &TransformOptions) -> bool {
-    (options.resolve_imported_values || options.cross_file_elision)
-        && options.tsconfig_path.as_deref().is_some_and(super::tsconfig_lib::iterator_has_value)
+fn iterator_has_value(options: &TransformOptions) -> super::tsconfig_lib::IteratorValue {
+    let read = options.resolve_imported_values || options.cross_file_elision;
+    match options.tsconfig_path.as_deref() {
+        Some(path) if read => super::tsconfig_lib::iterator_has_value(path),
+        _ => super::tsconfig_lib::IteratorValue { has_value: false, known: false },
+    }
 }
 
 /// The analyzer behind both cross-file features (`cross_file_elision`'s

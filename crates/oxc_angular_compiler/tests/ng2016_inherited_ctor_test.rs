@@ -332,6 +332,45 @@ export function q() {
     assert!(other.is_empty(), "{other:?}");
 }
 
+/// A nested base's constructor parameter types are resolved where they are
+/// written too (22.3.0): a local class named like a top-level type alias is
+/// a value (A, no NG2016). In a namespace declared in two blocks, TypeScript
+/// reads the other block's exports, so `extends NB` there is `NS.NB`, with
+/// no constructor (N2, no NG2016); oxc follows nothing from such a block. A
+/// base in a top-level block is found (BL). ngtsc also reports H (a function
+/// type parameter has no value); oxc does not resolve it (no error rather
+/// than a wrong one).
+#[test]
+fn nested_names_are_scoped() {
+    let body = "\
+type Foo = {a: 1};
+export function f() {
+  class Foo {}
+  @Injectable() abstract class B { constructor(x: Foo) {} }
+  @Injectable() class A extends B {}
+  return A;
+}
+@Injectable() export abstract class NB { constructor(x: string) {} }
+export namespace NS { export class NB {} }
+export namespace NS { @Injectable() export class N2 extends NB {} }
+{
+  @Injectable() abstract class BB { constructor(x: string) {} }
+  @Injectable() class BL extends BB {}
+}
+export function h<T>() {
+  @Injectable() abstract class HB { constructor(x: T) {} }
+  @Injectable() class H extends HB {}
+  return H;
+}
+";
+    let (found, other) = ng2016(body, &strict());
+    assert_eq!(found, triples(&[("injectable", "BL", "BB")]));
+    assert!(other.is_empty(), "{other:?}");
+    let (off, other_off) = ng2016(body, &TransformOptions::default());
+    assert!(off.is_empty(), "{off:?}");
+    assert!(other_off.is_empty(), "{other_off:?}");
+}
+
 /// Each handler reads only its first decorator, as ngtsc's
 /// `findAngularDecorator` does (22.3.0): two `@Directive`s or `@Component`s
 /// give one NG2016 (D1, C1), and a first `jit: true` copy skips the check

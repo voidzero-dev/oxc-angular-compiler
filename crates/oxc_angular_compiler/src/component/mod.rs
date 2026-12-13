@@ -23,7 +23,7 @@ pub(crate) mod signal_debug_name;
 mod source_locations;
 mod transform;
 #[cfg(feature = "cross_file_elision")]
-mod tsconfig_lib;
+pub(crate) mod tsconfig_lib;
 
 #[cfg(feature = "cross_file_elision")]
 pub use cross_file_elision::CrossFileAnalyzer;
@@ -47,7 +47,6 @@ pub use metadata::{
     TemplateDependency, TemplateDependencyKind, ViewEncapsulation,
 };
 pub use namespace_registry::NamespaceRegistry;
-pub(crate) use transform::names_lib_type_token;
 pub use transform::{
     CompiledComponent, ComponentHmrUpdate, ComponentHmrUpdateInput, ComponentResourceUrls,
     HmrTemplateCompileOutput, HostMetadataInput, ImportInfo, ImportMap, LinkerHostBindingOutput,
@@ -57,3 +56,4 @@ pub use transform::{
     compile_template_for_linker, compile_template_to_js, compile_template_to_js_with_options,
     extract_component_resource_urls, transform_angular_file,
 };
+pub(crate) use transform::{names_lib_type_token, type_name_binds_nested};
