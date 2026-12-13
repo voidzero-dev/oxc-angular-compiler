@@ -608,6 +608,34 @@ impl AngularVersion {
         ])
     }
 
+    /// Check if this version rejects a template binding to an event attribute
+    /// (`[attr.onclick]`, `bind-attr.onclick`, `attr.onclick="{{x}}"`,
+    /// `*attr.onclick="x"`): "Binding to event attribute 'onclick' is disallowed
+    /// for security reasons, please use (click)=...".
+    ///
+    /// First in 20.3.20, 21.2.13 and 22.0.0-next.12; not in 20.3.19, 21.2.12,
+    /// 22.0.0-next.11 or any 19.x, 20.0-20.2 or 21.0-21.1 release (published
+    /// `@angular/compiler` packages, `parseTemplate`).
+    pub fn rejects_template_event_attribute_bindings(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(20, 3, 20),
+            Self::new(21, 2, 13),
+            Self::new(22, 0, 0).with_prerelease(Prerelease::Next(12)),
+        ])
+    }
+
+    /// Check if the template check of
+    /// [`AngularVersion::rejects_template_event_attribute_bindings`] reads a
+    /// namespaced name: it tests the local name after the last `:`
+    /// (`[attr.xlink:onclick]`, `[:xlink:onclick]`) and rejects a name that
+    /// starts with a colon (`[attr.:foo]`, `[:foo]`).
+    ///
+    /// First in 22.3.0-rc.0; not in 22.3.0-next.4, 22.2.7, 21.2.27 or 20.3.36
+    /// (published `@angular/compiler` packages, `parseTemplate`).
+    pub fn rejects_namespaced_event_attribute_bindings(&self) -> bool {
+        self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Rc(0))).is_ge()
+    }
+
     /// Check if the linker verifies a partial declaration's host bindings: its
     /// `toR3DirectiveMeta` runs `verifyHostBindings` and throws a
     /// `FatalLinkerError` (22.3.0-rc.0+; not in 22.3.0-next.5, 22.2.7 or 21.2.26).
