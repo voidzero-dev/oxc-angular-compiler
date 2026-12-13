@@ -1505,22 +1505,28 @@ pub(crate) fn names_top_level_lib_type(
     program: &Program<'_>,
     decls: &crate::class_metadata::LocalDecls<'_>,
     path: &[&str],
+    iterator_has_value: bool,
 ) -> bool {
-    is_unshadowed_lib_type(decls, path) && !binds_at_top_level(program, path[0], path.len() > 1)
+    is_unshadowed_lib_type(decls, path, iterator_has_value)
+        && !binds_at_top_level(program, path[0], path.len() > 1)
 }
 
 /// [`is_lib_type_only`] for `path` (`globalThis.X` reads the global `X`),
-/// unless a `declare global` block of the file gives it a value. Bindings
-/// of the file are left to the caller.
+/// unless a `declare global` block of the file gives it a value, or it is
+/// `Iterator` and the project's lib gives it one (`iterator_has_value`, see
+/// `tsconfig_lib`). Bindings of the file are left to the caller.
 pub(crate) fn is_unshadowed_lib_type(
     decls: &crate::class_metadata::LocalDecls<'_>,
     path: &[&str],
+    iterator_has_value: bool,
 ) -> bool {
     let path = match path {
         ["globalThis", rest @ ..] if !rest.is_empty() => rest,
         _ => path,
     };
-    is_lib_type_only(path) && !decls.declares_global_value(path)
+    !(iterator_has_value && path.first() == Some(&"Iterator"))
+        && is_lib_type_only(path)
+        && !decls.declares_global_value(path)
 }
 
 /// Whether an import or a top-level declaration of `program` binds `name`

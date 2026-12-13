@@ -97,9 +97,30 @@ pub struct SignalDebugNames {
     /// The span of the declaration (variable declarator, `a.b = call()`
     /// statement or field) and the edit to its call.
     edits: Vec<(Span, Edit)>,
+    /// The reads of another file's ambient `const enum` that TypeScript
+    /// inlines (`D.X` -> `5 /* D.X */`), by span, with their value for the
+    /// metadata printed from the AST (see [`inlined_const_enum`]).
+    inlined_reads: rustc_hash::FxHashMap<(u32, u32), oxc_syntax::constant_value::ConstantValue>,
 }
 
 impl SignalDebugNames {
+    /// Replace the read at `span` with `text`, the inlined value of
+    /// `value`, in the file and in every slice of it printed elsewhere.
+    pub(crate) fn add_inlined_read(
+        &mut self,
+        span: Span,
+        text: String,
+        value: oxc_syntax::constant_value::ConstantValue,
+    ) {
+        self.edits.push((span, Edit::replace(span.start, span.end, text)));
+        self.inlined_reads.insert((span.start, span.end), value);
+    }
+
+    /// Remove the top-level statement at `span`.
+    pub(crate) fn add_removed_statement(&mut self, span: Span) {
+        self.edits.push((span, Edit::delete(span.start, span.end)));
+    }
+
     /// The edits of the declarations inside `span`, relative to its start.
     fn edits_within(&self, span: Span) -> Vec<Edit> {
         self.edits
@@ -192,6 +213,21 @@ pub fn source_edits(source: &str, span: Span) -> Vec<Edit> {
     FILE_DEBUG_NAMES.with(|file| match &*file.borrow() {
         Some((key, names)) if *key == source_key(source) => names.edits_within(span),
         _ => Vec::new(),
+    })
+}
+
+/// The value of the inlined `const enum` read at `span` of `source` (see
+/// [`SignalDebugNames::add_inlined_read`]), for an expression printed from
+/// the AST.
+pub(crate) fn inlined_const_enum(
+    source: &str,
+    span: Span,
+) -> Option<oxc_syntax::constant_value::ConstantValue> {
+    FILE_DEBUG_NAMES.with(|file| match &*file.borrow() {
+        Some((key, names)) if *key == source_key(source) => {
+            names.inlined_reads.get(&(span.start, span.end)).cloned()
+        }
+        _ => None,
     })
 }
 

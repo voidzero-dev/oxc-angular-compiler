@@ -6,6 +6,7 @@
 //! - Transform Angular component files for build tool integration
 //! - Support HMR (Hot Module Replacement) workflows
 
+mod ambient_enum_reads;
 #[cfg(feature = "cross_file_elision")]
 mod cross_file_elision;
 mod decorator;
@@ -21,6 +22,8 @@ mod namespace_registry;
 pub(crate) mod signal_debug_name;
 mod source_locations;
 mod transform;
+#[cfg(feature = "cross_file_elision")]
+mod tsconfig_lib;
 
 #[cfg(feature = "cross_file_elision")]
 pub use cross_file_elision::CrossFileAnalyzer;

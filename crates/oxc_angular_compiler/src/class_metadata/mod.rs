@@ -14,6 +14,8 @@ mod builders;
 mod compiler;
 mod metadata;
 
+#[cfg(feature = "cross_file_elision")]
+pub(crate) use builders::declares_only_types;
 pub(crate) use builders::{LocalDecls, entity_path, param_type_reference, type_param_names_of};
 pub use builders::{
     build_ctor_params_metadata, build_ctor_params_metadata_in, build_decorator_metadata_array,

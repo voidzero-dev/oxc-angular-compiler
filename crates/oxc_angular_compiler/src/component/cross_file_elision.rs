@@ -35,6 +35,8 @@ use crate::directive::{ImportValueResolver, StringConsts};
 mod const_enums;
 mod ng_module_scope;
 
+pub(crate) use const_enums::PathEnd;
+
 /// `(file, exported_name, local_name, implicit_standalone)` -> how a
 /// template uses the class (see `Inner::selector_memo`).
 type SelectorMemo = FxHashMap<(String, String, String, bool), Option<ClassUse>>;

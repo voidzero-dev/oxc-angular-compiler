@@ -98,6 +98,26 @@ pub fn literal_as_written<'a>(
     }
 }
 
+/// The receiver of a member access. A negative number there can only be an
+/// inlined `const enum` read (a negative literal in the source is a unary
+/// `-`), and is wrapped as TypeScript prints it: `(-1).toFixed()`.
+fn member_receiver<'a>(
+    allocator: &'a Allocator,
+    object: &Expression<'a>,
+    source_text: Option<&'a str>,
+) -> Option<OutputExpression<'a>> {
+    let receiver = convert_oxc_expression(allocator, object, source_text)?;
+    if !matches!(&receiver, OutputExpression::Literal(lit)
+        if matches!(lit.value, LiteralValue::Number(n) if n < 0.0))
+    {
+        return Some(receiver);
+    }
+    Some(OutputExpression::Parenthesized(Box::new_in(
+        ParenthesizedExpr { expr: Box::new_in(receiver, &allocator), source_span: None },
+        &allocator,
+    )))
+}
+
 /// Convert an OXC Expression to an OutputExpression.
 ///
 /// This handles common expression types used in Angular decorator properties.
@@ -168,9 +188,35 @@ pub fn convert_oxc_expression<'a>(
         // (ngtsc emits them as written, e.g. a `@ViewChild(class Foo {})` predicate)
         Expression::ClassExpression(class) => make_raw_source(allocator, source_text, class.span),
 
+        // A read of another file's ambient `const enum`, inlined like
+        // TypeScript does (see `ambient_enum_reads`).
+        Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_)
+            if let Some(value) = source_text.and_then(|source| {
+                crate::component::signal_debug_name::inlined_const_enum(
+                    source,
+                    oxc_span::GetSpan::span(expr),
+                )
+            }) =>
+        {
+            Some(OutputExpression::Literal(Box::new_in(
+                LiteralExpr {
+                    value: match value {
+                        oxc_syntax::constant_value::ConstantValue::Number(n) => {
+                            LiteralValue::Number(n.into())
+                        }
+                        oxc_syntax::constant_value::ConstantValue::String(s) => {
+                            LiteralValue::String(Ident::from(allocator.alloc_str(s.as_str())))
+                        }
+                    },
+                    source_span: None,
+                },
+                &allocator,
+            )))
+        }
+
         // Member expressions
         Expression::StaticMemberExpression(member) => {
-            let receiver = convert_oxc_expression(allocator, &member.object, source_text)?;
+            let receiver = member_receiver(allocator, &member.object, source_text)?;
             Some(OutputExpression::ReadProp(Box::new_in(
                 ReadPropExpr {
                     receiver: Box::new_in(receiver, &allocator),
@@ -183,7 +229,7 @@ pub fn convert_oxc_expression<'a>(
         }
 
         Expression::ComputedMemberExpression(member) => {
-            let receiver = convert_oxc_expression(allocator, &member.object, source_text)?;
+            let receiver = member_receiver(allocator, &member.object, source_text)?;
             let index = convert_oxc_expression(allocator, &member.expression, source_text)?;
             Some(OutputExpression::ReadKey(Box::new_in(
                 ReadKeyExpr {
