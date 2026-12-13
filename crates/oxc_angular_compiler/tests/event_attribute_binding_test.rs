@@ -566,6 +566,25 @@ fn selectorless_components_and_directives() {
     }
 }
 
+/// Inside ngNonBindable, Angular's `NonBindableVisitor` builds elements with no
+/// directives, so a nested directive's event attribute is not checked.
+#[test]
+fn selectorless_directive_inside_non_bindable_is_not_checked() {
+    for html in [
+        r#"<div ngNonBindable><span @Dir(attr.onclick="{{x}}")></span></div>"#,
+        r#"<div ngNonBindable><span @Dir([attr.onclick]="x")></span></div>"#,
+        r#"<div ngNonBindable><MyComp @Dir(bind-attr.onclick="x")/></div>"#,
+    ] {
+        for v in ["22.2.7", "20.3.20"] {
+            let errors = selectorless_errors(html, version(v));
+            assert!(
+                !errors.iter().any(|e| e.0.contains("disallowed for security reasons")),
+                "{html} {v}: {errors:?}"
+            );
+        }
+    }
+}
+
 /// A selectorless directive's attribute with an interpolation is a bound property
 /// (`parsePropertyInterpolation`), so its name is checked (22.2.7, 21.2.13 and
 /// 20.3.20 with `enableSelectorless`; 20.3.19 has no check). Only the event attribute

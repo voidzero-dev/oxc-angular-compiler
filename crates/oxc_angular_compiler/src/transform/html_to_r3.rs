@@ -1727,7 +1727,12 @@ impl<'a> HtmlToR3Transform<'a> {
             // `extractDirectives` categorizes the directive's bound properties before it
             // rejects the ones that are not property or two-way bindings. An attribute
             // with an interpolation is one of them (`parsePropertyInterpolation`).
-            for attr in &html_dir.attrs {
+            // Inside ngNonBindable, `NonBindableVisitor` extracts no directives, so
+            // nothing is checked (the element that carries ngNonBindable still is:
+            // the depth is back down when its directives are transformed).
+            let attrs_to_check: &[_] =
+                if self.non_bindable_depth == 0 { &html_dir.attrs } else { &[] };
+            for attr in attrs_to_check {
                 let attr_name = attr.name.as_str();
                 let prop_name = match self.parse_binding_prefix(attr_name) {
                     Some((BindingPrefix::Bind | BindingPrefix::BindOn, rest)) => Some(rest),
