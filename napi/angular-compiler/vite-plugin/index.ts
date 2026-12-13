@@ -307,6 +307,8 @@ const SIGNAL_API_NAME_REGEX =
   /\b(?:signal|computed|linkedSignal|input|model|viewChild|viewChildren|contentChild|contentChildren|effect|afterRenderEffect|resource|httpResource)\b/
 const TEMPLATE_REGEX = /\.html?$/
 const DTS_REGEX = /\.d\.[cm]?ts$/
+// A file the compiler can read a value from: TypeScript or JavaScript, `.d.ts` included.
+const SCRIPT_REGEX = /\.[cm]?[jt]sx?$/
 const ANGULAR_COMPONENT_PREFIX = '@ng/component'
 
 // Marks the instance `dtsPlugin` adds to tsdown's cjs declaration pass.
@@ -576,6 +578,63 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   // `styleComponentOwners`: a template shared by several component files must
   // dispatch HMR to every one of them when it changes (issue #445).
   const templateComponentOwners = new Map<string, Set<string>>()
+
+  // Script files the compiler read for a compiled file in serve mode
+  // (`result.dependencies` minus templates and stylesheets): an inlined
+  // `const enum` read, a decorator-metadata value imported from another
+  // file. The read often leaves no import in the output, so Vite's module
+  // graph does not link the file to its reader, and an edit to it would
+  // leave the reader's cached transform stale. `scriptDepReaders` maps each
+  // such file (normalized) to the module ids that read it; `readerScriptDeps`
+  // is the reverse, used to prune a reader's old entries.
+  const scriptDepReaders = new Map<string, Set<string>>()
+  const readerScriptDeps = new Map<string, Set<string>>()
+
+  // Replace what `reader` was last recorded to read with `deps` (absolute).
+  function recordScriptDeps(reader: string, deps: Iterable<string>): void {
+    const fresh = new Set<string>()
+    for (const dep of deps) {
+      const normalizedDep = normalizePath(dep)
+      if (
+        normalizedDep === reader ||
+        !SCRIPT_REGEX.test(normalizedDep) ||
+        directTemplateUrls.has(normalizedDep) ||
+        directStyleUrls.has(normalizedDep)
+      ) {
+        continue
+      }
+      fresh.add(normalizedDep)
+    }
+    for (const oldDep of readerScriptDeps.get(reader) ?? []) {
+      if (fresh.has(oldDep)) continue
+      const readers = scriptDepReaders.get(oldDep)
+      if (readers) {
+        readers.delete(reader)
+        if (readers.size === 0) scriptDepReaders.delete(oldDep)
+      }
+    }
+    if (fresh.size === 0) readerScriptDeps.delete(reader)
+    else readerScriptDeps.set(reader, fresh)
+    for (const dep of fresh) {
+      let readers = scriptDepReaders.get(dep)
+      if (!readers) scriptDepReaders.set(dep, (readers = new Set()))
+      readers.add(reader)
+    }
+  }
+
+  // Drop the cached transform of every file that read `file`, so the next
+  // request (after the reload `handleHotUpdate` or Vite sends) compiles it
+  // again with the new contents. These files are kept out of the module
+  // graph (see `transform`), so Vite only invalidates `file`'s own modules.
+  function invalidateScriptDepReaders(
+    file: string,
+    moduleGraph: ViteDevServer['moduleGraph'],
+  ): void {
+    for (const reader of scriptDepReaders.get(normalizePath(file)) ?? []) {
+      const mod = moduleGraph.getModuleById(reader)
+      if (mod) moduleGraph.invalidateModule(mod)
+    }
+  }
 
   // Record the preprocessor dependencies of a compiled style and rebuild the
   // reverse map (dep -> owning styles). Replaces any previous registration for
@@ -1331,6 +1390,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           // partial library before any component.
           const importsJitCompiler = loadsJitCompiler && !id.startsWith('\0') && !isDtsFile(id)
           if (!hasAngularDecorator && !mayNameSignals) {
+            // Not compiled any more: it reads no other file through us.
+            if (readerScriptDeps.has(id)) recordScriptDeps(id, [])
             if (importsJitCompiler)
               return prependJitCompilerImport(code, identitySourceMap(code, id))
             return
@@ -1345,19 +1406,25 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               transformOptionsFor(id, !!options?.ssr, this as any),
               emptyResources().resources,
             )
+            // Same as for a component below: watch the files the compiler
+            // read (an inlined `const enum` read leaves no import). In serve
+            // mode they stay out of the module graph; `handleHotUpdate`
+            // invalidates this file when one of them changes.
+            const fileDir = dirname(id)
+            const readDeps = result.dependencies.map((dep) =>
+              isAbsolute(dep) ? dep : resolve(fileDir, dep),
+            )
+            if (!watchMode) {
+              for (const dep of readDeps) this.addWatchFile(dep)
+            } else if (viteServer) {
+              recordScriptDeps(id, readDeps)
+              for (const dep of readDeps) watchFile(dep)
+            }
             for (const error of result.errors) {
               this.error(describeDiagnostic(error))
             }
             for (const warning of result.warnings) {
               this.warn(describeDiagnostic(warning))
-            }
-            // Same as for a component below: in a build, watch the files the
-            // compiler read (an inlined `const enum` read leaves no import).
-            if (!watchMode) {
-              const fileDir = dirname(id)
-              for (const dep of result.dependencies) {
-                this.addWatchFile(isAbsolute(dep) ? dep : resolve(fileDir, dep))
-              }
             }
             return {
               code: result.code,
@@ -1456,6 +1523,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           // template we hot-swap ourselves must not be in either state. See
           // `handleHotUpdate` and https://github.com/voidzero-dev/oxc-angular-compiler/issues/443.
           if (watchMode && viteServer) {
+            // Script files the compiler read stay out of the graph (only
+            // templates may join it, see below); `handleHotUpdate`
+            // invalidates this file when one of them changes.
+            recordScriptDeps(id, allDeps)
+
             // Prune stale reverse mappings: if this component previously
             // referenced different resources (e.g., templateUrl was renamed),
             // drop the old entries so `handleHotUpdate` stops treating them
@@ -1662,6 +1734,9 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       },
       async handleHotUpdate(ctx) {
         invalidateCachedFile(ctx.file)
+        // Before any branch, and with `liveReload` off too: whatever reload
+        // follows must compile the files that read this one again.
+        invalidateScriptDepReaders(ctx.file, ctx.server.moduleGraph)
 
         if (!pluginOptions.liveReload) return
 
