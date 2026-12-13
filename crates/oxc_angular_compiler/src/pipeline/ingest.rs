@@ -1767,6 +1767,18 @@ fn ingest_binding_owned<'a>(
                 }
             }
         }
+        // Angular's `ir.Interpolation` constructor throws when the message has placeholders
+        // but not one per expression, e.g. `title="{{x}} {{x}}" i18n-title` (one unique
+        // placeholder, two expressions). Same in 19.2.25 to 22.4.0-next.1. Angular stops at
+        // the first one, so report only the first.
+        if let AngularExpression::Interpolation(interp) = &input.value {
+            let (placeholders, expressions) = (i18n_placeholders.len(), interp.expressions.len());
+            if placeholders != 0 && placeholders != expressions && job.emit_errors.is_empty() {
+                job.emit_errors.push(OxcDiagnostic::error(format!(
+                    "Expected {expressions} placeholders to match interpolation expression count, but got {placeholders}"
+                )));
+            }
+        }
         convert_interpolation_to_ir_with_i18n_placeholders(job, input.value, i18n_placeholders)
     } else {
         convert_ast_to_ir(job, input.value)
