@@ -5038,6 +5038,18 @@ pub fn transform_angular_file(
             }
             declaration
         };
+        // `strictInjectionParameters`: ngtsc's @Injectable handler checks the
+        // constructor on its own, whatever the class's other decorators do
+        // (a @Service conflict, `jit: true`, a nested class kept as is).
+        let strict_injectable_error = || {
+            if options.strict_injection_parameters
+                && param_decorator_errors(class, &string_consts).is_empty()
+            {
+                injectable_param_token_error(class, &import_map, &string_consts)
+            } else {
+                None
+            }
+        };
         if !keeps_decorators {
             if site.namespace.is_some() {
                 namespace_compiled.insert(class.span);
@@ -5061,6 +5073,7 @@ pub fn transform_angular_file(
                          '{}' is also decorated with @{}.",
                         class_name_for_diag, conflict_name
                     )));
+                    result.diagnostics.extend(strict_injectable_error());
                     continue;
                 }
             }
@@ -5120,15 +5133,7 @@ pub fn transform_angular_file(
                 // setClassMetadata) alongside the downleveled decorators,
                 // and still checks its constructor under
                 // `strictInjectionParameters`.
-                if options.strict_injection_parameters
-                    && param_decorator_errors(class, &string_consts).is_empty()
-                {
-                    result.diagnostics.extend(injectable_param_token_error(
-                        class,
-                        &import_map,
-                        &string_consts,
-                    ));
-                }
+                result.diagnostics.extend(strict_injectable_error());
                 let mut extra_statics = String::new();
                 let mut after_class_extra = String::new();
                 if let Some(mut injectable_metadata) = extract_injectable_metadata_in(
@@ -5234,17 +5239,7 @@ pub fn transform_angular_file(
                     }
                 }
             }
-            // `strictInjectionParameters`: the @Injectable handler checks the
-            // constructor on its own, whatever the other decorators' errors.
-            if options.strict_injection_parameters
-                && param_decorator_errors(class, &string_consts).is_empty()
-            {
-                result.diagnostics.extend(injectable_param_token_error(
-                    class,
-                    &import_map,
-                    &string_consts,
-                ));
-            }
+            result.diagnostics.extend(strict_injectable_error());
 
             if let Some(mut metadata) = extract_component_metadata(
                 &allocator,
@@ -6543,6 +6538,8 @@ pub fn transform_angular_file(
                     }
                 }
             }
+        } else {
+            result.diagnostics.extend(strict_injectable_error());
         }
     }
 

@@ -327,3 +327,46 @@ fn other_decorators_unchanged() {
     assert_eq!(classes(&off), ["C1", "D1", "P1", "M1"]);
     assert_eq!(off, on);
 }
+
+/// A class that is both `@Service` and `@Injectable` fails with the conflict
+/// error, and ngtsc's `@Injectable` handler still adds NG2003 under the
+/// option (22.3.0, full and partial). Off: only the conflict error.
+#[test]
+fn service_conflict() {
+    let source = "import {Injectable, Service} from '@angular/core';
+@Service() @Injectable() export class S1 { constructor(x: string) {} }
+@Injectable() @Service() export class S2 { constructor(x: string) {} }
+";
+    let (diags, other, _) = diagnostics(source, &strict());
+    assert_eq!(classes(&diags), ["S1", "S2"]);
+    assert_eq!(other.len(), 2, "{other:?}");
+    assert!(other.iter().all(|m| m.starts_with("Cannot apply more than one Angular decorator")));
+    let (off, other_off, _) = diagnostics(source, &TransformOptions::default());
+    assert!(off.is_empty(), "{off:?}");
+    assert_eq!(other, other_off);
+}
+
+/// A nested class keeps its decorators when it is `jit: true` or names a
+/// binding of the enclosing function; ngtsc still checks its `@Injectable`
+/// (22.3.0, full and partial: NG2003 for N1, N2 and N3).
+#[test]
+fn nested_classes() {
+    let body = "export function f() {
+  const tok = 'root' as const;
+  @Injectable() class N1 { constructor(x: string) {} }
+  @Injectable({providedIn: tok}) class N2 { constructor(x: string) {} }
+  @Component({selector: 'n3', template: '', jit: true}) @Injectable() class N3 { constructor(x: string) {} }
+  return [N1, N2, N3];
+}
+";
+    let (diags, other, _) = run(body, &strict());
+    assert_eq!(classes(&diags), ["N1", "N2", "N3"]);
+    assert_eq!(
+        diags[1],
+        ng2003("x", "N2", INJECT_HELP, &[("x", None), ("string", Some(UNSUPPORTED))])
+    );
+    assert!(other.is_empty(), "{other:?}");
+    let (off, other_off, _) = run(body, &TransformOptions::default());
+    assert!(off.is_empty(), "{off:?}");
+    assert!(other_off.is_empty(), "{other_off:?}");
+}
