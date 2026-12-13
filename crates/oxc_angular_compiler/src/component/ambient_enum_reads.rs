@@ -164,13 +164,14 @@ pub(crate) enum Operand {
 /// after a `-` gets a space, `3 - -1`, `- -1` (TypeScript writes `-1 ** 2`
 /// and `--1`, which do not parse). The edit keeps the source's missing
 /// semicolons, so a text starting with `(` or `-` at the start of a
-/// statement after one with no `;` gets one, `;(-1 /* D.N */).toFixed()`:
-/// it would continue the statement before (TypeScript prints the `;`).
+/// statement after another one gets a `;`, `;(-1 /* D.N */).toFixed()`, or
+/// it could continue the statement before (TypeScript prints the `;`). The
+/// `;` is added even when the source's previous statement ends with one:
+/// the same edit may remove that statement (an inlined `import T2 = T;`, a
+/// dropped enum import), and an extra `;` is only an empty statement.
 pub(crate) fn inlined_text(site: &ReadSite, source: &str) -> String {
     let text = operand_text(site, source);
-    let continues_previous =
-        site.after_statement.is_some_and(|end| !source[..end as usize].ends_with(';'))
-            && text.starts_with(['(', '-']);
+    let continues_previous = site.after_statement.is_some() && text.starts_with(['(', '-']);
     if continues_previous { format!(";{text}") } else { text }
 }
 

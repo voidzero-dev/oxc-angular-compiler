@@ -396,9 +396,11 @@ class K3 extends E.P {}";
 /// would call `f()` otherwise. ngtsc 22.3.0 (full and partial) prints every
 /// `;`: `const a = f(); (-2 /* E.N */).toFixed(); const b = f();
 /// -2 /* E.N */(); const c = g; (-2 /* E.N */) `x`; const e = f();
-/// 3 /* E.P */.toFixed();`. A read after a `;`, a `{` or a non-wrapped one
-/// gets none, and `let h = 1` then `-E.N` stays one statement, as in the
-/// source. After a directive with no `;` it gets one too.
+/// 3 /* E.P */.toFixed();`. A read after a statement that has a `;` gets one
+/// too (only an empty statement): the edit may remove that statement. A read
+/// after a `{` or a non-wrapped one gets none, and `let h = 1` then `-E.N`
+/// stays one statement, as in the source. After a directive with no `;` it
+/// gets one too.
 #[test]
 fn read_starting_a_statement_does_not_continue_the_previous_one() {
     let source = "import { Component } from '@angular/core';
@@ -439,15 +441,36 @@ export class C {
             "constc=g;(-2/*E.N*/)`x`",
             "constd=f();(-2/*E.N*/)**2",
             "conste=f()3/*E.P*/.toFixed()",
-            "constk=f();(-2/*E.N*/).toFixed()",
+            "constk=f();;(-2/*E.N*/).toFixed()",
             "leth=1--2/*E.N*/{(-2/*E.N*/).toFixed()}",
             "'usestrict';(-2/*E.N*/).toFixed()",
         ] {
             assert_contains(&compact, expected);
         }
-        assert!(!compact.contains(";;"), "{code}");
     }
     let code = compile_parsed(source, &TransformOptions { jit: true, ..Default::default() });
     let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
     assert_contains(&compact, "consta=f();(-2).toFixed();constb=f();(-2)();");
+}
+
+/// The statement before the read can be removed by the same edit: here the
+/// inlined `import T2 = T;` goes, and without its own `;` the read would call
+/// `f()`. ngtsc 22.3.0 (full and partial): `f();\n(-2 /* T2.N */).toFixed();`.
+#[test]
+fn read_after_a_removed_statement_does_not_continue_the_one_before() {
+    let source = "import { Component } from '@angular/core';
+declare const enum T { N = -2 }
+declare function f(...a: any[]): any;
+@Component({ selector: 'c', template: '' })
+export class C {}
+f()
+import T2 = T;
+T2.N.toFixed()";
+    for mode in [CompilationMode::Full, CompilationMode::Partial] {
+        let options = TransformOptions { compilation_mode: mode, ..Default::default() };
+        let code = compile_parsed(source, &options);
+        let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+        assert_contains(&compact, "f();(-2/*T2.N*/).toFixed()");
+        assert!(!compact.contains("importT2"), "{code}");
+    }
 }
