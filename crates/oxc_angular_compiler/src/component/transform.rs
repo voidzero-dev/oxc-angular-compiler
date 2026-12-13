@@ -46,7 +46,7 @@ use crate::class_metadata::{
 };
 use crate::directive::collect_string_consts;
 use crate::directive::{
-    R3QueryMetadata, create_content_queries_function, create_view_queries_function,
+    R3QueryMetadata, StrictScope, create_content_queries_function, create_view_queries_function,
     decorator_io_errors, extract_class_queries, extract_directive_metadata,
     find_directive_decorator, generate_directive_definitions, inherited_ctor_errors,
     injectable_param_token_error, param_decorator_errors, param_token_error,
@@ -315,9 +315,13 @@ pub struct TransformOptions {
     /// a `useValue`, `useExisting`, `useClass` or `useFactory` key. Without
     /// it the factory is `ɵɵinvalidFactory()`. It also reports NG2016 for a
     /// concrete `@Injectable`, `@Component` or `@Directive` with no
-    /// constructor of its own whose decorated base (in this file) has such a
-    /// parameter. A class's own constructor in a component, directive, pipe
-    /// or NgModule is checked either way. Not used in JIT mode.
+    /// constructor of its own whose decorated base has such a parameter. The
+    /// NG2016 check only follows base classes declared in the same file: a
+    /// base imported from another file is not checked. A class's own
+    /// constructor in a component, a directive with a `selector`, a pipe or
+    /// an NgModule is checked either way; a directive without a `selector`
+    /// keeps `ɵɵinvalidFactory()` and gets no NG2003, as in ngtsc. Not used
+    /// in JIT mode.
     ///
     /// Default: `false`, as in ngtsc (the Angular CLI turns it on in new
     /// projects' `tsconfig.json`).
@@ -2660,6 +2664,47 @@ fn names_lib_type(
             ))
 }
 
+/// Whether the DI token type `name` (with its dotted `path`) names a global
+/// with no runtime value, resolved where it is written: ngtsc's NG2003
+/// "This type does not have a value". Like [`names_lib_type`], except that
+/// `globalThis.X` counts only when `X` is such a global (ngtsc 22.3.0 finds a
+/// value for `globalThis.HTMLElement`).
+pub(crate) fn names_lib_type_token(
+    name: &oxc_ast::ast::TSTypeName<'_>,
+    path: &[Ident<'_>],
+    consts: &crate::directive::StringConsts<'_>,
+    scoping: &oxc_semantic::Scoping,
+) -> bool {
+    let Some(decls) = consts.local_decls() else { return false };
+    let path = path.iter().map(Ident::as_str).collect::<std::vec::Vec<_>>();
+    // Whether `Iterator` has a value depends on the project's lib: unknown
+    // when no tsconfig was read (`lib: ["esnext"]` gives it one).
+    let global = match path.as_slice() {
+        ["globalThis", rest @ ..] if !rest.is_empty() => rest,
+        path => path,
+    };
+    if global.first() == Some(&"Iterator") && !consts.iterator_value_known() {
+        return false;
+    }
+    leading_identifier(name).is_some_and(|id| !binds_with_meaning(scoping, id, path.len() > 1))
+        && super::lib_type_names::is_unshadowed_lib_type(decls, &path, consts.iterator_has_value())
+}
+
+/// Whether the first name of the type `name` (`ns` in `ns.Args`) resolves to
+/// a binding inside a function, block, class or namespace (with a type
+/// meaning, or a namespace meaning for a dotted name, as in
+/// [`binds_with_meaning`]). The file's top-level declarations do not tell
+/// what such a name is.
+pub(crate) fn type_name_binds_nested(
+    name: &oxc_ast::ast::TSTypeName<'_>,
+    scoping: &oxc_semantic::Scoping,
+) -> bool {
+    let as_namespace = matches!(name, oxc_ast::ast::TSTypeName::QualifiedName(_));
+    leading_identifier(name)
+        .and_then(|id| binding_with_meaning(scoping, id, as_namespace))
+        .is_some_and(|symbol| scoping.symbol_scope_id(symbol) != scoping.root_scope_id())
+}
+
 /// Whether `id`, the first name of a type reference, resolves in the file to
 /// a binding with a type meaning, or a namespace meaning when
 /// `as_namespace`. oxc binds a type reference to a same-named namespace or
@@ -2669,26 +2714,28 @@ fn binds_with_meaning(
     id: &oxc_ast::ast::IdentifierReference<'_>,
     as_namespace: bool,
 ) -> bool {
+    binding_with_meaning(scoping, id, as_namespace).is_some()
+}
+
+/// The binding [`binds_with_meaning`] finds for `id`.
+fn binding_with_meaning(
+    scoping: &oxc_semantic::Scoping,
+    id: &oxc_ast::ast::IdentifierReference<'_>,
+    as_namespace: bool,
+) -> Option<oxc_syntax::symbol::SymbolId> {
     use oxc_syntax::symbol::SymbolFlags;
-    let Some(mut symbol) =
-        id.reference_id.get().and_then(|reference| scoping.get_reference(reference).symbol_id())
-    else {
-        return false;
-    };
+    let mut symbol =
+        id.reference_id.get().and_then(|reference| scoping.get_reference(reference).symbol_id())?;
     let meaning = SymbolFlags::Import
         | SymbolFlags::TypeImport
         | if as_namespace { SymbolFlags::Namespace } else { SymbolFlags::Type };
     loop {
         if scoping.symbol_flags(symbol).intersects(meaning) {
-            return true;
+            return Some(symbol);
         }
-        let Some(next) = scoping
+        symbol = scoping
             .scope_parent_id(scoping.symbol_scope_id(symbol))
-            .and_then(|scope| scoping.find_binding(scope, id.name))
-        else {
-            return false;
-        };
-        symbol = next;
+            .and_then(|scope| scoping.find_binding(scope, id.name))?;
     }
 }
 
@@ -5163,6 +5210,21 @@ pub fn transform_angular_file(
     // definitions stay on the class, and the constants and child template
     // functions its compile declares go to the file top level.
     let declared_classes = crate::util::declared_classes(&parser_ret.program);
+    // The `strictInjectionParameters` checks follow an `extends` clause to a
+    // class declared anywhere in the file.
+    let class_decls: std::vec::Vec<&oxc_ast::ast::Class<'_>> =
+        if options.strict_injection_parameters {
+            declared_classes.iter().map(|site| site.class).collect()
+        } else {
+            std::vec::Vec::new()
+        };
+    // And skip a class in a namespace declared in more than one block: oxc
+    // does not merge the blocks' bindings, as TypeScript does.
+    let merged_namespaces = if options.strict_injection_parameters {
+        crate::directive::merged_namespace_scopes(&parser_ret.program, semantic.scoping())
+    } else {
+        rustc_hash::FxHashSet::default()
+    };
     // HMR finds a component by `{path}@{name}`, so a name two classes of the
     // file declare (in two functions) names neither: they compile without it.
     let hmr_options = options.hmr.then(|| TransformOptions { hmr: false, ..options.clone() });
@@ -5195,9 +5257,25 @@ pub fn transform_angular_file(
         let strict_errors = |injectable_only: bool| {
             let mut errors = std::vec::Vec::new();
             if options.strict_injection_parameters {
-                errors = inherited_ctor_errors(class, &import_map, &string_consts, injectable_only);
+                let scope = StrictScope {
+                    scoping: semantic.scoping(),
+                    classes: &class_decls,
+                    merged_namespaces: &merged_namespaces,
+                };
+                errors = inherited_ctor_errors(
+                    class,
+                    &import_map,
+                    &string_consts,
+                    scope,
+                    injectable_only,
+                );
                 if param_decorator_errors(class, &string_consts).is_empty() {
-                    errors.extend(injectable_param_token_error(class, &import_map, &string_consts));
+                    errors.extend(injectable_param_token_error(
+                        class,
+                        &import_map,
+                        &string_consts,
+                        scope,
+                    ));
                 }
             }
             errors
@@ -7368,12 +7446,15 @@ fn imported_type_ends<'a>(
 
 /// Whether the global `Iterator` has a value under `tsconfig_path`'s `lib`
 /// and `target` (see `tsconfig_lib`). Read only where oxc already reads other
-/// files (`resolve_imported_values` or `cross_file_elision`); `false`
-/// otherwise, as before.
+/// files (`resolve_imported_values` or `cross_file_elision`); otherwise
+/// `false`, as before, but not known.
 #[cfg(feature = "cross_file_elision")]
-fn iterator_has_value(options: &TransformOptions) -> bool {
-    (options.resolve_imported_values || options.cross_file_elision)
-        && options.tsconfig_path.as_deref().is_some_and(super::tsconfig_lib::iterator_has_value)
+fn iterator_has_value(options: &TransformOptions) -> super::tsconfig_lib::IteratorValue {
+    let read = options.resolve_imported_values || options.cross_file_elision;
+    match options.tsconfig_path.as_deref() {
+        Some(path) if read => super::tsconfig_lib::iterator_has_value(path),
+        _ => super::tsconfig_lib::IteratorValue { has_value: false, known: false },
+    }
 }
 
 /// The analyzer behind both cross-file features (`cross_file_elision`'s

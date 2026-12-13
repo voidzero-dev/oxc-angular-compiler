@@ -272,3 +272,140 @@ export function make(v: string) {{
         ])
     );
 }
+
+/// The `extends` name is resolved where it is written (22.3.0): a function
+/// parameter or a local class named like a top-level base is not that base
+/// (A, C, K), a base declared in the same function or namespace is found (H,
+/// N1), and a nested class naming a top-level base reaches it (P). A base
+/// whose parameter type is a global with no value (`Partial`) counts (LI),
+/// unless a local class of that name gives it one (Q). ngtsc also follows a
+/// local `const` alias (M); oxc does not (no error rather than a wrong one).
+#[test]
+fn base_lookup_is_scoped() {
+    let body = "\
+@Injectable() export abstract class Base { constructor(x: Foo) {} }
+type Foo = {a: 1};
+export function f(Base: any) { @Injectable() class A extends Base {} return A; }
+export function g() { class Base { constructor() {} } @Component({selector:'c',template:''}) class C extends Base {} return C; }
+export function h() {
+  @Injectable() abstract class B { constructor(x: string) {} }
+  @Injectable() class H extends B {}
+  return H;
+}
+export namespace NS {
+  @Injectable() export abstract class NB { constructor(x: string) {} }
+  @Injectable() export class N1 extends NB {}
+}
+export function k() {
+  class Base {}
+  @Injectable() class K extends Base {}
+  return K;
+}
+export function m() {
+  const Local = Base;
+  @Injectable() class M extends Local {}
+  return M;
+}
+export function p() {
+  @Injectable() class P extends Base {}
+  return P;
+}
+@Injectable() export abstract class LB { constructor(x: Partial<{a: 1}>) {} }
+@Injectable() export class LI extends LB {}
+export function q() {
+  class Partial {}
+  @Injectable() abstract class QB { constructor(x: Partial) {} }
+  @Injectable() class Q extends QB {}
+  return Q;
+}
+";
+    let (found, other) = ng2016(body, &strict());
+    assert_eq!(
+        found,
+        triples(&[
+            ("injectable", "H", "B"),
+            ("injectable", "N1", "NB"),
+            ("injectable", "P", "Base"),
+            ("injectable", "LI", "LB"),
+        ])
+    );
+    assert!(other.is_empty(), "{other:?}");
+}
+
+/// A nested base's constructor parameter types are resolved where they are
+/// written too (22.3.0): a local class named like a top-level type alias is
+/// a value (A, no NG2016). In a namespace declared in two blocks, TypeScript
+/// reads the other block's exports, so `extends NB` there is `NS.NB`, with
+/// no constructor (N2, no NG2016); oxc follows nothing from such a block. A
+/// base in a top-level block is found (BL). ngtsc also reports H (a function
+/// type parameter has no value); oxc does not resolve it (no error rather
+/// than a wrong one).
+#[test]
+fn nested_names_are_scoped() {
+    let body = "\
+type Foo = {a: 1};
+export function f() {
+  class Foo {}
+  @Injectable() abstract class B { constructor(x: Foo) {} }
+  @Injectable() class A extends B {}
+  return A;
+}
+@Injectable() export abstract class NB { constructor(x: string) {} }
+export namespace NS { export class NB {} }
+export namespace NS { @Injectable() export class N2 extends NB {} }
+{
+  @Injectable() abstract class BB { constructor(x: string) {} }
+  @Injectable() class BL extends BB {}
+}
+export function h<T>() {
+  @Injectable() abstract class HB { constructor(x: T) {} }
+  @Injectable() class H extends HB {}
+  return H;
+}
+";
+    let (found, other) = ng2016(body, &strict());
+    assert_eq!(found, triples(&[("injectable", "BL", "BB")]));
+    assert!(other.is_empty(), "{other:?}");
+    let (off, other_off) = ng2016(body, &TransformOptions::default());
+    assert!(off.is_empty(), "{off:?}");
+    assert!(other_off.is_empty(), "{other_off:?}");
+}
+
+/// Each handler reads only its first decorator, as ngtsc's
+/// `findAngularDecorator` does (22.3.0): two `@Directive`s or `@Component`s
+/// give one NG2016 (D1, C1), and a first `jit: true` copy skips the check
+/// (D2) while a later one does not (D3). For the base, a first
+/// `@Directive` with a selector or a first concrete `@Injectable()` fails
+/// the base's analysis (ngtsc's NG2006 for I1 and I3, not reported by oxc),
+/// while a first selectorless `@Directive` or `useValue` `@Injectable`
+/// registers it (I2, I4).
+#[test]
+fn first_decorator_of_each_kind() {
+    let body = format!(
+        "{ABS_BASE}\
+@Directive({{selector: '[a]'}}) @Directive({{selector: '[b]'}}) export class D1 extends AbsBase {{}}
+@Directive({{selector: '[a]', jit: true}}) @Directive({{selector: '[b]'}}) export class D2 extends AbsBase {{}}
+@Directive({{selector: '[a]'}}) @Directive({{selector: '[b]', jit: true}}) export class D3 extends AbsBase {{}}
+@Directive({{selector: '[s]'}}) @Directive() export class SB {{ constructor(x: string) {{}} }}
+@Injectable() export class I1 extends SB {{}}
+@Directive() @Directive({{selector: '[s2]'}}) export class SB2 {{ constructor(x: string) {{}} }}
+@Injectable() export class I2 extends SB2 {{}}
+@Injectable() @Injectable({{providedIn: 'root', useValue: 1}}) export class IB {{ constructor(x: string) {{}} }}
+@Injectable() export class I3 extends IB {{}}
+@Injectable({{providedIn: 'root', useValue: 1}}) @Injectable() export class IB2 {{ constructor(x: string) {{}} }}
+@Injectable() export class I4 extends IB2 {{}}
+@Component({{selector: 'x', template: ''}}) @Component({{selector: 'y', template: ''}}) export class C1 extends AbsBase {{}}
+"
+    );
+    let (found, _) = ng2016(&body, &strict());
+    assert_eq!(
+        found,
+        triples(&[
+            ("directive", "D1", "AbsBase"),
+            ("directive", "D3", "AbsBase"),
+            ("injectable", "I2", "SB2"),
+            ("injectable", "I4", "IB2"),
+            ("component", "C1", "AbsBase"),
+        ])
+    );
+}
