@@ -837,6 +837,42 @@ impl<'a> HtmlToR3Transform<'a> {
         }
     }
 
+    /// A selectorless directive's `data-*x` attribute before v22: Angular's
+    /// `prepareAttributes` parses it with `parseInlineTemplateBinding` and reports
+    /// a second one on the same directive, then the directive drops the result.
+    /// So only the errors are left (21.2.0, 21.2.27 `parseTemplate`). Inside
+    /// ngNonBindable no directive is extracted, so nothing is reported.
+    fn check_dropped_directive_template_attr(
+        &mut self,
+        attr: &HtmlAttribute<'a>,
+        template_key: &str,
+        has_inline_template: &mut bool,
+    ) {
+        if self.non_bindable_depth > 0 {
+            return;
+        }
+        if *has_inline_template {
+            self.report_error(
+                "Can't have multiple template bindings on one element. Use only one attribute prefixed with *",
+                attr.span,
+            );
+        }
+        *has_inline_template = true;
+        let value = attr.value.as_str();
+        if value.is_empty() {
+            return;
+        }
+        let template_key = self.allocator.alloc_str(template_key);
+        let value_span = attr.value_span.unwrap_or(attr.span);
+        let key_span = Span::new(attr.name_span.start, attr.name_span.start);
+        let result =
+            self.binding_parser.parse_template_bindings(template_key, value, key_span, value_span);
+        // Reported at the whole attribute, as for an element.
+        for error in result.errors {
+            self.report_error(&error, attr.span);
+        }
+    }
+
     /// Reports the errors [`Self::check_property_name`] collected for an element's
     /// selectorless directives where Angular's `extractDirectives` reports them:
     /// before the errors of the element's children, which start at `index`.
@@ -1829,6 +1865,7 @@ impl<'a> HtmlToR3Transform<'a> {
             let mut outputs = Vec::new_in(&self.allocator);
             let mut references = Vec::new_in(&self.allocator);
             let mut seen_reference_names: FxHashSet<&str> = FxHashSet::default();
+            let mut has_inline_template = false;
 
             for attr in &html_dir.attrs {
                 let raw_name = attr.name.as_str();
@@ -1840,9 +1877,14 @@ impl<'a> HtmlToR3Transform<'a> {
                 let attr_value = attr.value.as_str();
 
                 // `data-*x` passes the shorthand check above (it reads the raw name),
-                // then `prepareAttributes` takes it as an inline template, which a
-                // directive drops: no attribute, no binding.
-                if attr_name.starts_with(TEMPLATE_ATTR_PREFIX) {
+                // then `prepareAttributes` parses it as an inline template, which a
+                // directive drops: no attribute, no binding, only the errors.
+                if let Some(template_key) = attr_name.strip_prefix(TEMPLATE_ATTR_PREFIX) {
+                    self.check_dropped_directive_template_attr(
+                        attr,
+                        template_key,
+                        &mut has_inline_template,
+                    );
                     continue;
                 }
 
@@ -4200,6 +4242,8 @@ impl<'a> HtmlToR3Transform<'a> {
         // Maps attribute name (without i18n- prefix) to its i18n metadata
         let mut i18n_attrs_meta: std::collections::HashMap<&str, I18nMeta<'a>> =
             std::collections::HashMap::new();
+        // The number of placeholders of each message, kept when its meta is taken.
+        let mut i18n_placeholder_counts: FxHashMap<&str, usize> = FxHashMap::default();
         for attr in attrs {
             let name = attr.name.as_str();
             if let Some(target_attr) = name.strip_prefix("i18n-") {
@@ -4240,6 +4284,14 @@ impl<'a> HtmlToR3Transform<'a> {
                     legacy_message.id = legacy_message.custom_id.clone();
                     message.legacy_ids = self.legacy_ids(&legacy_message);
                     message.id = self.message_id(&legacy_message);
+                    // `Object.keys(message.placeholders)`: unique names.
+                    let mut names = FxHashSet::default();
+                    for node in &message.nodes {
+                        if let I18nNode::Placeholder(placeholder) = node {
+                            names.insert(placeholder.name.as_str());
+                        }
+                    }
+                    i18n_placeholder_counts.insert(target_attr, names.len());
                 }
                 i18n_attrs_meta.insert(target_attr, meta);
             }
@@ -4515,6 +4567,15 @@ impl<'a> HtmlToR3Transform<'a> {
             // `parsePropertyInterpolation`); without one it stays a text attribute.
             if let Some(expr) = self.parse_attribute_interpolation(attr) {
                 self.check_property_name(&mut property_name_errors, name, attr.span);
+                if let Some(&placeholders) = i18n_placeholder_counts.get(name) {
+                    self.check_i18n_attribute_placeholders(
+                        attr,
+                        name,
+                        name != raw_name,
+                        &expr,
+                        placeholders,
+                    );
+                }
                 // Look up i18n metadata for this attribute (e.g., i18n-title for title="{{ name }}")
                 let i18n = i18n_attrs_meta.remove(name);
                 let key_span = create_key_span(attr, key_prefix(""), name);
@@ -6033,6 +6094,63 @@ impl<'a> HtmlToR3Transform<'a> {
             let tokens = attr.value_tokens.as_ref().map_or(&[][..], |tokens| tokens.as_slice());
             self.parse_interpolation(attr.value.as_str(), value_span, tokens)
         }
+    }
+
+    /// Reports an i18n attribute binding whose interpolation has a different number
+    /// of expressions than its message has placeholders, as Angular's pipeline
+    /// throws (`ir.Interpolation`, then `convertI18nBindings` when there are none).
+    ///
+    /// The message is built from the value's tokens, so this happens when the
+    /// interpolation is found in the decoded value (`&#123;&#123;x&#125;&#125;`),
+    /// or, before v22, when a `data-title` binding gets the message of `title`
+    /// (`renamed`). Same errors on 21.2.27 and 22.3.0. Other mismatches, like
+    /// `title="{{x}} {{x}}"`, are not checked here.
+    fn check_i18n_attribute_placeholders(
+        &mut self,
+        attr: &HtmlAttribute<'a>,
+        name: &str,
+        renamed: bool,
+        expr: &AngularExpression<'a>,
+        placeholders: usize,
+    ) {
+        let AngularExpression::Interpolation(interpolation) = expr else {
+            return;
+        };
+        let expressions = interpolation.expressions.len();
+        let from_tokens = attr.value_tokens.as_ref().map_or(expressions, |tokens| {
+            tokens
+                .iter()
+                .filter(|token| {
+                    token.token_type == InterpolatedTokenType::Interpolation
+                        && token.parts.len() >= 3
+                })
+                .count()
+        });
+        if placeholders == expressions || (!renamed && expressions <= from_tokens) {
+            return;
+        }
+        let msg = if placeholders > 0 {
+            format!(
+                "Expected {expressions} placeholders to match interpolation expression count, but got {placeholders}"
+            )
+        } else {
+            // `convertI18nBindings` reads property and attribute bindings only, after
+            // `attr.x="{{y}}"` is collapsed to a plain value.
+            let collapsed = interpolation.strings.len() == 2
+                && interpolation.strings.iter().all(|s| s.is_empty());
+            let checked = if name.starts_with("attr.") {
+                !collapsed
+            } else {
+                !name.starts_with("class.") && !name.starts_with("style.")
+            };
+            if !checked {
+                return;
+            }
+            format!(
+                "AssertionError: An i18n attribute binding instruction requires the same number of expressions and placeholders, but found 0 placeholders and {expressions} expressions"
+            )
+        };
+        self.report_error(&msg, attr.span);
     }
 
     /// Creates a bound attribute from an attribute with interpolation value.

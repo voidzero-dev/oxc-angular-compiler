@@ -564,6 +564,34 @@ fn data_prefix_selectorless_directive_errors() {
         (vec![format!(r#"Element div D:Dir[T:{text} key=10-29]"#)], vec![])
     );
 
+    // `data-*x` is parsed as an inline template, then dropped: only its errors
+    // are left (21.2.0 and 21.2.27 `parseTemplate`).
+    let multiple = "Can't have multiple template bindings on one element. Use only one attribute prefixed with *";
+    let cases: &[(&str, &[&str])] = &[
+        (
+            r#"<div @Dir(data-*ngIf="x +")></div>"#,
+            &[
+                r#"Unexpected end of expression: x + at the end of the expression [x +] @ data-*ngIf="x +""#,
+            ],
+        ),
+        (r#"<div @Dir(data-*ngIf="y" data-*ngIf="z")></div>"#, &[r#"{multiple} @ data-*ngIf="z""#]),
+        (
+            r#"<div @Dir(data-*ngIf="y" data-*ngFor="let a of b")></div>"#,
+            &[r#"{multiple} @ data-*ngFor="let a of b""#],
+        ),
+        (r#"<div @Dir(data-*ngIf="y") @Dir2(data-*ngIf="z")></div>"#, &[]),
+        (r#"<div @Dir(data-*ngIf)></div>"#, &[]),
+        (r#"<div ngNonBindable><span @Dir(data-*ngIf="x +")></span></div>"#, &[]),
+    ];
+    for (t, want) in cases {
+        let want: Vec<String> = want.iter().map(|w| w.replace("{multiple}", multiple)).collect();
+        for v in ["21.2.0", "21.2.27"] {
+            assert_eq!(r3(t, v).1, want, "{t} {v}");
+        }
+        assert_eq!(r3(t, "22.0.0-next.0").1, Vec::<String>::new(), "{t} 22.0.0-next.0");
+    }
+    assert_eq!(r3(r#"<div @Dir(data-*ngIf="x +")></div>"#, "21.2.27").0, ["Element div D:Dir[]"]);
+
     let t = r#"<div @Dir(data-@fade)></div>"#;
     assert_eq!(
         r3(t, "21.2.0"),
@@ -684,5 +712,150 @@ fn entity_encoded_interpolation_errors() {
                 12,
             )],
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// i18n attribute whose interpolation does not match its message
+// ---------------------------------------------------------------------------
+
+const MORE_EXPRESSIONS: &str = "placeholders to match interpolation expression count, but got";
+const NO_PLACEHOLDERS: &str = "AssertionError: An i18n attribute binding instruction requires the same number of expressions and placeholders, but found 0 placeholders and 1 expressions";
+
+/// The message is built from the value's tokens, where `&#123;&#123;y&#125;&#125;`
+/// is text, so it has fewer placeholders than the binding has expressions. Angular
+/// throws (20.3.19, 21.2.0, 21.2.27, 22.0.0-next.0, 22.3.0); reported at the attribute.
+#[test]
+fn entity_encoded_interpolation_in_i18n_attribute_is_rejected() {
+    let expected = |n: usize, got: usize| format!("Expected {n} {MORE_EXPRESSIONS} {got}");
+    let cases: &[(&str, &str, String)] = &[
+        (
+            r#"<div i18n-title title="{{x}} &#123;&#123;y&#125;&#125;"></div>"#,
+            r#"title="{{x}} &#123;&#123;y&#125;&#125;""#,
+            expected(2, 1),
+        ),
+        (
+            r#"<div i18n-title title="{{x}}{{x}} &#123;&#123;y&#125;&#125;"></div>"#,
+            r#"title="{{x}}{{x}} &#123;&#123;y&#125;&#125;""#,
+            expected(3, 1),
+        ),
+        (
+            r#"<div i18n-title title="&#123;&#123;x&#125;&#125;"></div>"#,
+            r#"title="&#123;&#123;x&#125;&#125;""#,
+            NO_PLACEHOLDERS.into(),
+        ),
+        (
+            r#"<div i18n-title title="&#123;{x}&#125;"></div>"#,
+            r#"title="&#123;{x}&#125;""#,
+            NO_PLACEHOLDERS.into(),
+        ),
+        (
+            r#"<ng-template i18n-title title="&#123;&#123;x&#125;&#125;"></ng-template>"#,
+            r#"title="&#123;&#123;x&#125;&#125;""#,
+            NO_PLACEHOLDERS.into(),
+        ),
+        (
+            r#"<div *ngIf="c" i18n-title title="&#123;&#123;x&#125;&#125;"></div>"#,
+            r#"title="&#123;&#123;x&#125;&#125;""#,
+            NO_PLACEHOLDERS.into(),
+        ),
+        (
+            r#"<div ngNonBindable i18n-title title="&#123;&#123;x&#125;&#125;"></div>"#,
+            r#"title="&#123;&#123;x&#125;&#125;""#,
+            NO_PLACEHOLDERS.into(),
+        ),
+        (
+            r#"<div i18n-attr.title attr.title="a&#123;&#123;x&#125;&#125;"></div>"#,
+            r#"attr.title="a&#123;&#123;x&#125;&#125;""#,
+            NO_PLACEHOLDERS.into(),
+        ),
+        (
+            r#"<div i18n-style.width style.width="{{y}} &#123;&#123;x&#125;&#125;"></div>"#,
+            r#"style.width="{{y}} &#123;&#123;x&#125;&#125;""#,
+            expected(2, 1),
+        ),
+    ];
+    for v in entity_versions() {
+        for (template, text, msg) in cases {
+            let start = template.find(text).unwrap();
+            assert_eq!(compile(template, v).0, vec![err(msg, text, start)], "{template} {v:?}");
+        }
+        // A collapsed `attr.x` or a style binding with no placeholders is not
+        // checked: Angular compiles them.
+        assert_code(
+            r#"<div i18n-attr.title attr.title="&#123;&#123;x&#125;&#125;"></div>"#,
+            v,
+            &[r#"ɵɵattribute("title",ctx.x)"#],
+            &[],
+        );
+        assert_code(
+            r#"<div i18n-style.width style.width="a&#123;&#123;x&#125;&#125;"></div>"#,
+            v,
+            &[r#"ɵɵstyleProp("width",i0.ɵɵinterpolate1("a",ctx.x))"#],
+            &[],
+        );
+        // An entity that is no interpolation keeps the message in line.
+        assert_code(
+            r#"<div i18n-title title="{{x}} &amp; y"></div>"#,
+            v,
+            &["ɵɵi18nAttributes(1,0)", "ɵɵi18nExp(ctx.x)"],
+            &[],
+        );
+    }
+}
+
+/// Before 22 a `data-title` binding gets the message of a plain `title`, built
+/// from another value (21.2.0, 21.2.27 and 20.3.19 throw). From 22.0.0-next.0 the
+/// names differ and all compile.
+#[test]
+fn data_prefix_binding_with_another_attributes_message_is_rejected() {
+    let cases: &[(&str, &str, String)] = &[
+        (
+            r#"<div data-title="{{y}}" title="x" i18n-title="m"></div>"#,
+            r#"data-title="{{y}}""#,
+            NO_PLACEHOLDERS.into(),
+        ),
+        (
+            r#"<div title="x" data-title="{{y}}" i18n-title="m"></div>"#,
+            r#"data-title="{{y}}""#,
+            NO_PLACEHOLDERS.into(),
+        ),
+        (
+            r#"<div data-title="{{y}} {{x}}" title="{{x}}" i18n-title="m"></div>"#,
+            r#"data-title="{{y}} {{x}}""#,
+            format!("Expected 2 {MORE_EXPRESSIONS} 1"),
+        ),
+        (
+            r#"<div data-attr.title="a{{y}}" attr.title="x" i18n-attr.title="m"></div>"#,
+            r#"data-attr.title="a{{y}}""#,
+            NO_PLACEHOLDERS.into(),
+        ),
+    ];
+    for v in ["20.3.19", "21.2.0", "21.2.27"] {
+        for (template, text, msg) in cases {
+            let start = template.find(text).unwrap();
+            assert_eq!(
+                compile(template, version(v)).0,
+                vec![err(msg, text, start)],
+                "{template} {v}"
+            );
+        }
+        assert_code(
+            r#"<div data-attr.title="{{y}}" attr.title="x" i18n-attr.title="m"></div>"#,
+            version(v),
+            &[r#"ɵɵattribute("title",ctx.y)"#],
+            &[],
+        );
+        assert_code(
+            r#"<div data-title="{{y}}" i18n-title="m"></div>"#,
+            version(v),
+            &[r#"ɵɵdomProperty("title",i0.ɵɵinterpolate(ctx.y))"#],
+            &["$localize"],
+        );
+    }
+    for v in keeps() {
+        for (template, _, _) in cases {
+            assert_eq!(compile(template, v).0, vec![], "{template} {v:?}");
+        }
     }
 }
