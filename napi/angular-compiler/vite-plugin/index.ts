@@ -1350,6 +1350,14 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             for (const warning of result.warnings) {
               this.warn(describeDiagnostic(warning))
             }
+            // Same as for a component below: in a build, watch the files the
+            // compiler read (an inlined `const enum` read leaves no import).
+            if (!watchMode) {
+              const fileDir = dirname(id)
+              for (const dep of result.dependencies) {
+                this.addWatchFile(isAbsolute(dep) ? dep : resolve(fileDir, dep))
+              }
+            }
             return {
               code: result.code,
               map: result.map ?? null,
@@ -1522,6 +1530,17 @@ export function angular(options: PluginOptions = {}): Plugin[] {
                 }
               }
             }
+          }
+
+          // A build (`vite build --watch`) has no `handleHotUpdate`: the
+          // bundler's watcher re-runs this transform only for files it was
+          // told about. An import the compiler inlined and elided (a `const
+          // enum` read), or one it read a decorator value from, is no module
+          // edge, so without this an edit to that file leaves this output
+          // stale. Serve mode is left as above: there, `addWatchFile` puts
+          // the file in Vite's module graph, which only templates may join.
+          if (!watchMode) {
+            for (const dep of allDeps) this.addWatchFile(dep)
           }
 
           // Report errors and warnings

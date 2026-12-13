@@ -32,32 +32,50 @@ const ITERATOR_VALUE_LIBS: [&str; 6] =
 /// Bounds the `extends` chain followed.
 const MAX_EXTENDS: usize = 32;
 
-/// Tsconfig path -> (when it was last changed, whether `Iterator` has a
-/// value), so each transform doesn't read the chain again.
-type Cache = FxHashMap<PathBuf, (Option<SystemTime>, bool)>;
+/// When a file was last changed, and its size; `None` when it can't be read.
+type FileStamp = Option<(Option<SystemTime>, u64)>;
+
+fn stamp(path: &Path) -> FileStamp {
+    std::fs::metadata(path).ok().map(|meta| (meta.modified().ok(), meta.len()))
+}
+
+/// What one read of a tsconfig chain found: whether `Iterator` has a value,
+/// and each file it read with its [`FileStamp`] then.
+struct Entry {
+    value: bool,
+    files: Vec<(PathBuf, FileStamp)>,
+}
+
+/// Tsconfig path -> what its chain gave, so each transform doesn't read the
+/// chain again while none of its files changed.
+type Cache = FxHashMap<PathBuf, Entry>;
 
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
 
 /// Whether the global `Iterator` has a value under the tsconfig at `path`.
 /// `false` when it can't be read.
 pub(crate) fn iterator_has_value(path: &Path) -> bool {
-    let modified = std::fs::metadata(path).and_then(|meta| meta.modified()).ok();
-    if let Some((stamp, value)) =
-        CACHE.lock().unwrap_or_else(PoisonError::into_inner).get(path).copied()
-        && stamp == modified
+    if let Some(entry) = CACHE.lock().unwrap_or_else(PoisonError::into_inner).get(path)
+        && entry.files.iter().all(|(file, read_at)| stamp(file) == *read_at)
     {
-        return value;
+        return entry.value;
     }
-    let options = read_options(path);
+    let (options, files) = read_options(path);
     let value = match (&options.lib, &options.target) {
         (Some(libs), _) => libs.iter().any(|lib| ITERATOR_VALUE_LIBS.contains(&lib.as_str())),
         (None, Some(target)) => matches!(target.as_str(), "es2025" | "esnext"),
         (None, None) => false,
     };
-    CACHE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(path.to_path_buf(), (modified, value));
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    match files {
+        Some(files) => {
+            cache.insert(path.to_path_buf(), Entry { value, files });
+        }
+        // An `extends` that names no file yet: read the chain again next time.
+        None => {
+            cache.remove(path);
+        }
+    }
     value
 }
 
@@ -70,9 +88,12 @@ struct LibOptions {
 
 /// `lib` and `target` of the tsconfig at `path`, each from the first config
 /// of the chain that sets it: the file itself, then its `extends` (the last
-/// of an array first, as TypeScript applies them in order).
-fn read_options(path: &Path) -> LibOptions {
+/// of an array first, as TypeScript applies them in order). With them, the
+/// files read and their stamps before reading, or `None` when an `extends`
+/// names no file: no stamp would see that file appear.
+fn read_options(path: &Path) -> (LibOptions, Option<Vec<(PathBuf, FileStamp)>>) {
     let mut options = LibOptions::default();
+    let mut files = Some(Vec::new());
     let mut pending = vec![path.to_path_buf()];
     let mut read = 0;
     while let Some(file) = pending.pop() {
@@ -80,7 +101,13 @@ fn read_options(path: &Path) -> LibOptions {
         if read > MAX_EXTENDS || options.lib.is_some() && options.target.is_some() {
             break;
         }
-        let Ok(text) = std::fs::read_to_string(&file) else { continue };
+        // Stamped before reading: an edit made while reading is seen next time.
+        let read_at = stamp(&file);
+        let text = std::fs::read_to_string(&file);
+        if let Some(files) = &mut files {
+            files.push((file.clone(), read_at));
+        }
+        let Ok(text) = text else { continue };
         let Some(config) = parse_config(&text) else { continue };
         if options.lib.is_none() {
             options.lib = config.lib;
@@ -90,9 +117,14 @@ fn read_options(path: &Path) -> LibOptions {
         }
         let dir = file.parent().unwrap_or_else(|| Path::new(""));
         // Pushed in order, so the last `extends` entry is read first.
-        pending.extend(config.extends.iter().filter_map(|spec| resolve_extends(dir, spec)));
+        for spec in &config.extends {
+            match resolve_extends(dir, spec) {
+                Some(base) => pending.push(base),
+                None => files = None,
+            }
+        }
     }
-    options
+    (options, files)
 }
 
 /// What one tsconfig file sets.
@@ -221,5 +253,28 @@ mod tests {
         assert!(iterator_has_value(&target));
         let none = write("none.json", "{}");
         assert!(!iterator_has_value(&none));
+    }
+
+    /// An edit to a base config is seen, also when the tsconfig itself is
+    /// unchanged, and so is a base config that appears after the first read.
+    #[test]
+    fn rereads_the_chain_when_a_base_changes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let child = write("tsconfig.json", "{ \"extends\": [\"./a.json\", \"./b.json\"] }");
+        write("a.json", "{ \"compilerOptions\": { \"lib\": [\"esnext\"] } }");
+        // `b.json` doesn't exist yet: `a.json` gives the lib.
+        assert!(iterator_has_value(&child));
+        write("b.json", "{ \"compilerOptions\": { \"lib\": [\"es2022\"] } }");
+        assert!(!iterator_has_value(&child));
+        // Same size: a later modification time.
+        let b = write("b.json", "{ \"compilerOptions\": { \"lib\": [\"es2025\"] } }");
+        let later = SystemTime::now() + std::time::Duration::from_secs(10);
+        std::fs::File::options().write(true).open(&b).unwrap().set_modified(later).unwrap();
+        assert!(iterator_has_value(&child));
     }
 }

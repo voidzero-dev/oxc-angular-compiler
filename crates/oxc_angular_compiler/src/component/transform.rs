@@ -4430,12 +4430,15 @@ fn transform_angular_file_jit(
     // enum`s are inlined, and imports with no runtime value dropped.
     #[cfg(feature = "cross_file_elision")]
     let imported_enum_reads = cross_file_analyzer.as_ref().map(|analyzer| {
-        let reads = super::ambient_enum_reads::collect_imported_reads(
+        let mut reads = super::ambient_enum_reads::collect_imported_reads(
             &parser_ret.program,
             semantic.scoping(),
             analyzer,
             path,
         );
+        // The transformer keeps every import it isn't told to drop
+        // (`only_remove_type_imports`): each one with no value use is looked up.
+        reads.drop_valueless(analyzer, path, |_| true);
         result.dependencies.extend(analyzer.take_value_dependencies());
         reads
     });
@@ -5018,21 +5021,21 @@ pub fn transform_angular_file(
     // `const enum` (`D.X`) is inlined too: the other module has no `D` at
     // runtime. Its import goes as well.
     #[cfg(feature = "cross_file_elision")]
-    let dropped_enum_imports = match &cross_file_analyzer {
+    let mut imported_enum_reads = match &cross_file_analyzer {
         Some(analyzer) if options.resolve_imported_values => {
-            let reads = super::ambient_enum_reads::collect_imported_reads(
+            let mut reads = super::ambient_enum_reads::collect_imported_reads(
                 &parser_ret.program,
                 semantic.scoping(),
                 analyzer,
                 path,
             );
-            for site in reads.sites {
+            for site in std::mem::take(&mut reads.sites) {
                 let text = super::ambient_enum_reads::inlined_text(&site, source);
                 debug_names.add_inlined_read(site.span, text, site.value);
             }
-            reads.dropped_imports
+            Some(reads)
         }
-        _ => rustc_hash::FxHashSet::default(),
+        _ => None,
     };
     let debug_names_scope = signal_debug_name::FileDebugNames::enter(source, debug_names);
 
@@ -6763,9 +6766,14 @@ pub fn transform_angular_file(
     // An import whose reads were all inlined, or that names only types with
     // no value: a `jit: true` class's downleveled output does not name it
     // either (`1 /* D.A */`, `type: undefined`).
+    // An import with no value use that the elision removes already is not
+    // looked up: dropping it changes nothing, so its file isn't read.
     #[cfg(feature = "cross_file_elision")]
-    for name in &dropped_enum_imports {
-        import_elision_mut.force_elide(Ident::from_in(name.as_str(), allocator));
+    if let (Some(reads), Some(analyzer)) = (&mut imported_enum_reads, &cross_file_analyzer) {
+        reads.drop_valueless(analyzer, path, |name| !import_elision_mut.should_elide(name));
+        for name in &reads.dropped_imports {
+            import_elision_mut.force_elide(Ident::from_in(name.as_str(), allocator));
+        }
     }
     let elision_edits = import_elision_edits(source, &parser_ret.program, &import_elision_mut);
 
