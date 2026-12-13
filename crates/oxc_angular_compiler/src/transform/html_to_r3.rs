@@ -557,6 +557,9 @@ pub struct HtmlToR3Transform<'a> {
     /// The template as a source file for i18n messages, built on first use and shared by
     /// every message so the template text is copied once.
     i18n_source_file: std::cell::OnceCell<std::sync::Arc<crate::util::ParseSourceFile>>,
+    /// The template as a source file for parse errors, built on first use and shared by
+    /// every error so the template text is copied once, not once per error.
+    error_source_file: std::cell::OnceCell<std::sync::Arc<crate::util::ParseSourceFile>>,
 }
 
 /// Placeholder names taken from an i18n message, keyed by source offset, so that the r3 AST
@@ -692,6 +695,7 @@ impl<'a> HtmlToR3Transform<'a> {
             untrimmed_children: FxHashMap::default(),
             in_i18n_message: false,
             i18n_source_file: std::cell::OnceCell::new(),
+            error_source_file: std::cell::OnceCell::new(),
         }
     }
 
@@ -739,6 +743,17 @@ impl<'a> HtmlToR3Transform<'a> {
         std::sync::Arc::clone(self.i18n_source_file.get_or_init(|| {
             std::sync::Arc::new(crate::util::ParseSourceFile::new(self.source_text, "<template>"))
         }))
+    }
+
+    /// The span of a parse error at `span`, in the shared error source file.
+    fn error_span(&self, span: Span) -> crate::util::ParseSourceSpan {
+        let file = self.error_source_file.get_or_init(|| {
+            std::sync::Arc::new(crate::util::ParseSourceFile::new(self.source_text, "template"))
+        });
+        crate::util::ParseSourceSpan::new(
+            crate::util::ParseLocation::new(std::sync::Arc::clone(file), span.start, 0, 0),
+            crate::util::ParseLocation::new(std::sync::Arc::clone(file), span.end, 0, 0),
+        )
     }
 
     /// Whether `animate.*` names are animation bindings (v20.2.0+, or no version
@@ -4922,26 +4937,7 @@ impl<'a> HtmlToR3Transform<'a> {
             // Forward warnings from template binding parsing
             for warning in result.warnings {
                 self.errors.push(crate::util::ParseError {
-                    span: crate::util::ParseSourceSpan::new(
-                        crate::util::ParseLocation::new(
-                            std::sync::Arc::new(crate::util::ParseSourceFile::new(
-                                self.source_text,
-                                "template",
-                            )),
-                            value_span.start,
-                            0,
-                            0,
-                        ),
-                        crate::util::ParseLocation::new(
-                            std::sync::Arc::new(crate::util::ParseSourceFile::new(
-                                self.source_text,
-                                "template",
-                            )),
-                            value_span.end,
-                            0,
-                            0,
-                        ),
-                    ),
+                    span: self.error_span(value_span),
                     msg: warning,
                     level: crate::util::ParseErrorLevel::Warning,
                 });
@@ -5211,26 +5207,7 @@ impl<'a> HtmlToR3Transform<'a> {
 
             for warning in result.warnings {
                 self.errors.push(crate::util::ParseError {
-                    span: crate::util::ParseSourceSpan::new(
-                        crate::util::ParseLocation::new(
-                            std::sync::Arc::new(crate::util::ParseSourceFile::new(
-                                self.source_text,
-                                "template",
-                            )),
-                            value_span.start,
-                            0,
-                            0,
-                        ),
-                        crate::util::ParseLocation::new(
-                            std::sync::Arc::new(crate::util::ParseSourceFile::new(
-                                self.source_text,
-                                "template",
-                            )),
-                            value_span.end,
-                            0,
-                            0,
-                        ),
-                    ),
+                    span: self.error_span(value_span),
                     msg: warning,
                     level: crate::util::ParseErrorLevel::Warning,
                 });
@@ -6108,26 +6085,7 @@ impl<'a> HtmlToR3Transform<'a> {
     /// Reports a parse error at the given span.
     fn report_error(&mut self, msg: &str, span: Span) {
         self.errors.push(crate::util::ParseError {
-            span: crate::util::ParseSourceSpan::new(
-                crate::util::ParseLocation::new(
-                    std::sync::Arc::new(crate::util::ParseSourceFile::new(
-                        self.source_text,
-                        "template",
-                    )),
-                    span.start,
-                    0,
-                    0,
-                ),
-                crate::util::ParseLocation::new(
-                    std::sync::Arc::new(crate::util::ParseSourceFile::new(
-                        self.source_text,
-                        "template",
-                    )),
-                    span.end,
-                    0,
-                    0,
-                ),
-            ),
+            span: self.error_span(span),
             msg: msg.to_string(),
             level: crate::util::ParseErrorLevel::Error,
         });
