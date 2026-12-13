@@ -506,6 +506,13 @@ pub struct StringConsts<'a> {
     /// `["k", "KeyCodes"]`), whose import the cross-file analysis followed
     /// to a `const enum` (see [`Self::is_imported_const_enum`]).
     imported_const_enums: rustc_hash::FxHashSet<std::vec::Vec<Ident<'a>>>,
+    /// The constructor parameter types, as written, whose import the
+    /// cross-file analysis followed to an interface or type alias (see
+    /// [`Self::is_imported_no_value`]).
+    imported_no_values: rustc_hash::FxHashSet<std::vec::Vec<Ident<'a>>>,
+    /// Whether the project's lib gives the global `Iterator` a value (see
+    /// [`Self::iterator_has_value`]).
+    iterator_has_value: bool,
     /// `host:` expressions already run through [`parse_host_metadata`],
     /// keyed by the expression's address and the decorator's name: the
     /// diagnostic pass (`decorator_io_errors`) and the metadata extraction
@@ -549,6 +556,8 @@ impl<'a> StringConsts<'a> {
             #[cfg(feature = "cross_file_elision")]
             resolver: None,
             imported_const_enums: rustc_hash::FxHashSet::default(),
+            imported_no_values: rustc_hash::FxHashSet::default(),
+            iterator_has_value: false,
             host_values: std::cell::RefCell::new(HashMap::default()),
         }
     }
@@ -582,14 +591,62 @@ impl<'a> StringConsts<'a> {
     /// Whether the type name `path`, which starts at an import, ends at a
     /// `const enum` in the file the import reads (only with
     /// `resolve_imported_values`).
-    pub(crate) fn is_imported_const_enum(&self, path: &[Ident<'a>]) -> bool {
-        self.imported_const_enums.contains(path)
+    pub(crate) fn is_imported_const_enum(&self, path: &[Ident<'_>]) -> bool {
+        contains_path(&self.imported_const_enums, path)
+    }
+
+    /// Record the imported types with no value (see
+    /// [`Self::is_imported_no_value`]).
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn with_imported_no_values(
+        mut self,
+        paths: rustc_hash::FxHashSet<std::vec::Vec<Ident<'a>>>,
+    ) -> Self {
+        self.imported_no_values = paths;
+        self
+    }
+
+    /// Whether the type name `path`, which starts at an import (not
+    /// `import type`), ends at an interface or type alias in the file the
+    /// import reads, with no value merged in (only with
+    /// `resolve_imported_values`). ngtsc's `typeToValue` gives
+    /// `noValueDeclaration` for it.
+    pub(crate) fn is_imported_no_value(&self, path: &[Ident<'_>]) -> bool {
+        contains_path(&self.imported_no_values, path)
+    }
+
+    /// Record whether the project's lib gives `Iterator` a value (see
+    /// [`Self::iterator_has_value`]).
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn with_iterator_value(mut self, iterator_has_value: bool) -> Self {
+        self.iterator_has_value = iterator_has_value;
+        self
+    }
+
+    /// Whether the global `Iterator` has a value, as under the `es2025` and
+    /// `esnext` libs: read from `tsconfig_path` when given, `false` (the
+    /// Angular CLI's ES2022 lib) otherwise.
+    pub(crate) fn iterator_has_value(&self) -> bool {
+        self.iterator_has_value
     }
 
     /// The program these consts were collected from, when available.
     pub(crate) fn program(&self) -> Option<&'a Program<'a>> {
         self.program
     }
+}
+
+/// Whether `paths` holds `path` (the sets are small, and `path` may borrow
+/// from a shorter-lived AST).
+fn contains_path(
+    paths: &rustc_hash::FxHashSet<std::vec::Vec<Ident<'_>>>,
+    path: &[Ident<'_>],
+) -> bool {
+    !paths.is_empty()
+        && paths.iter().any(|candidate| {
+            candidate.len() == path.len()
+                && candidate.iter().zip(path).all(|(a, b)| a.as_str() == b.as_str())
+        })
 }
 
 /// Walk the top-level statements of a program and collect string-valued `const`
@@ -638,6 +695,8 @@ pub fn collect_string_consts<'a>(
         #[cfg(feature = "cross_file_elision")]
         resolver: None,
         imported_const_enums: rustc_hash::FxHashSet::default(),
+        imported_no_values: rustc_hash::FxHashSet::default(),
+        iterator_has_value: false,
         host_values: std::cell::RefCell::new(HashMap::default()),
     };
     loop {
@@ -1909,7 +1968,11 @@ fn missing_token<'a>(
             ));
         }
         // The declaration is in the other file.
-        return if consts.is_imported_const_enum(&path) { no_value(None) } else { None };
+        return if consts.is_imported_const_enum(&path) || consts.is_imported_no_value(&path) {
+            no_value(None)
+        } else {
+            None
+        };
     }
     let decls = consts.local_decls()?;
     if decls.is_type_only_token(&path, class) || decls.is_const_enum(&path) {

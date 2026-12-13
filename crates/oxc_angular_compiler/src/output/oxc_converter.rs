@@ -168,6 +168,32 @@ pub fn convert_oxc_expression<'a>(
         // (ngtsc emits them as written, e.g. a `@ViewChild(class Foo {})` predicate)
         Expression::ClassExpression(class) => make_raw_source(allocator, source_text, class.span),
 
+        // A read of another file's ambient `const enum`, inlined like
+        // TypeScript does (see `ambient_enum_reads`).
+        Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_)
+            if let Some(value) = source_text.and_then(|source| {
+                crate::component::signal_debug_name::inlined_const_enum(
+                    source,
+                    oxc_span::GetSpan::span(expr),
+                )
+            }) =>
+        {
+            Some(OutputExpression::Literal(Box::new_in(
+                LiteralExpr {
+                    value: match value {
+                        oxc_syntax::constant_value::ConstantValue::Number(n) => {
+                            LiteralValue::Number(n.into())
+                        }
+                        oxc_syntax::constant_value::ConstantValue::String(s) => {
+                            LiteralValue::String(Ident::from(allocator.alloc_str(s.as_str())))
+                        }
+                    },
+                    source_span: None,
+                },
+                &allocator,
+            )))
+        }
+
         // Member expressions
         Expression::StaticMemberExpression(member) => {
             let receiver = convert_oxc_expression(allocator, &member.object, source_text)?;

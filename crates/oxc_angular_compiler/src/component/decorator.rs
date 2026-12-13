@@ -1048,6 +1048,14 @@ fn extract_param_dependency<'a>(
                     // factory must collapse to `ɵɵinvalidFactory()` — matching Angular's
                     // `ValueUnavailableKind.TYPE_ONLY_IMPORT`. See issue #288.
                     R3DependencyMetadata::type_only_invalid()
+                } else if !from_inject && {
+                    let path: std::vec::Vec<Ident<'a>> =
+                        std::iter::once(*token_name).chain(member_path.iter().copied()).collect();
+                    consts.is_imported_no_value(&path)
+                } {
+                    // An import the cross-file analysis followed to an interface or
+                    // type alias: ngtsc's `noValueDeclaration`.
+                    R3DependencyMetadata::type_only_invalid()
                 } else {
                     let mut d = R3DependencyMetadata::new(token_name.clone());
                     d.token_source_module = Some(import_info.source_module.clone());

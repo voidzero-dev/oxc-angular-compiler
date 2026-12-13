@@ -366,6 +366,11 @@ impl<'a> ImportElisionAnalyzer<'a> {
                 if token_replaced && top_level && consts.is_imported_const_enum(&path) {
                     continue;
                 }
+                // An imported interface or type alias: `type: undefined` in
+                // the metadata, and no factory token (the factory is invalid).
+                if top_level && consts.is_imported_no_value(&path) {
+                    continue;
+                }
                 if !type_params.contains(leftmost) && default_imports.contains(leftmost.as_str()) {
                     names.insert(*leftmost);
                 }

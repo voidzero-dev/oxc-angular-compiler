@@ -864,6 +864,8 @@ fn resolve_factory_dep_namespaces<'a>(
             .get(index)
             .is_some_and(|param| param.decorators.iter().any(is_inject_with_token));
         let is_member_chain = matches!(token, OutputExpression::ReadProp(_));
+        let no_value =
+            member_chain_path(token).is_some_and(|path| string_consts.is_imported_no_value(&path));
         let root = member_chain_root(token);
         // Only process bare variable references (ReadVar)
         let OutputExpression::ReadVar(var) = root else { continue };
@@ -896,6 +898,13 @@ fn resolve_factory_dep_namespaces<'a>(
             // factory collapses to `ɵɵinvalidFactory()` and avoid registering a
             // namespace that would otherwise add a runtime import for the module.
             // See issue #288.
+            dep.token = None;
+            dep.type_only_invalid = true;
+            continue;
+        }
+        // An import the cross-file analysis followed to an interface or type
+        // alias has no value either (ngtsc's `noValueDeclaration`).
+        if !from_inject && no_value {
             dep.token = None;
             dep.type_only_invalid = true;
             continue;
@@ -2589,6 +2598,10 @@ fn type_ref_has_no_value<'a>(
             && consts.local_decls().is_some_and(|decls| {
                 decls.is_type_only_token(&path, class) || decls.is_const_enum(&path)
             })
+        // An import that the cross-file analysis followed to a `const enum`,
+        // interface or type alias (only with `resolve_imported_values`).
+        || file_scope
+            && (consts.is_imported_const_enum(&path) || consts.is_imported_no_value(&path))
         || match scoping {
             Some(scoping) => resolves_to_no_value(scoping, &type_ref.type_name),
             None => consts.program().is_some_and(|program| is_type_only_import(program, &path[0])),
@@ -2622,7 +2635,11 @@ fn names_lib_type(
     };
     unbound
         && (as_namespace && path[0] == "globalThis"
-            || super::lib_type_names::is_unshadowed_lib_type(decls, &path))
+            || super::lib_type_names::is_unshadowed_lib_type(
+                decls,
+                &path,
+                consts.iterator_has_value(),
+            ))
 }
 
 /// Whether `id`, the first name of a type reference, resolves in the file to
@@ -3108,6 +3125,7 @@ fn strip_typescript(
     code: &str,
     sourcemap: bool,
     namespace_param_placeholder: Option<&str>,
+    imported_enum_reads: Option<&super::ambient_enum_reads::ImportedEnumReads>,
 ) -> (String, Option<String>) {
     let source_type = SourceType::from_path(path).unwrap_or_default();
     let parser_ret = Parser::new(allocator, code, source_type).parse();
@@ -3150,15 +3168,43 @@ fn strip_typescript(
     // with a body keeps its object and its reads, as under `isolatedModules`.
     // Marking those as plain enums limits `optimize_const_enums` to the
     // ambient ones.
-    struct KeepConstEnumObjects;
+    // A `const enum` in a `declare namespace`, `declare global` or
+    // `declare module` block is ambient too.
+    struct KeepConstEnumObjects {
+        ambient: u32,
+    }
     impl<'a> oxc_ast_visit::VisitMut<'a> for KeepConstEnumObjects {
         fn visit_ts_enum_declaration(&mut self, it: &mut oxc_ast::ast::TSEnumDeclaration<'a>) {
-            if !it.declare {
+            if !it.declare && self.ambient == 0 {
                 it.r#const = false;
             }
         }
+
+        fn visit_ts_namespace_declaration(
+            &mut self,
+            it: &mut oxc_ast::ast::TSNamespaceDeclaration<'a>,
+        ) {
+            self.ambient += u32::from(it.declare);
+            oxc_ast_visit::walk_mut::walk_ts_namespace_declaration(self, it);
+            self.ambient -= u32::from(it.declare);
+        }
+
+        fn visit_ts_global_declaration(&mut self, it: &mut oxc_ast::ast::TSGlobalDeclaration<'a>) {
+            self.ambient += 1;
+            oxc_ast_visit::walk_mut::walk_ts_global_declaration(self, it);
+            self.ambient -= 1;
+        }
+
+        fn visit_ts_external_module_declaration(
+            &mut self,
+            it: &mut oxc_ast::ast::TSExternalModuleDeclaration<'a>,
+        ) {
+            self.ambient += 1;
+            oxc_ast_visit::walk_mut::walk_ts_external_module_declaration(self, it);
+            self.ambient -= 1;
+        }
     }
-    oxc_ast_visit::VisitMut::visit_program(&mut KeepConstEnumObjects, &mut program);
+    oxc_ast_visit::VisitMut::visit_program(&mut KeepConstEnumObjects { ambient: 0 }, &mut program);
 
     // The transformer's enum lowering reads the member values that
     // `with_enum_eval` computes; without them it panics on any `enum`.
@@ -3183,6 +3229,22 @@ fn strip_typescript(
     };
     oxc_ast_visit::VisitMut::visit_program(&mut reads, &mut program);
     if reads.changed {
+        scoping = build_scoping(&program);
+    }
+
+    // The ambient `const enum` reads the transformer skips: `NS.E.K`, a
+    // `declare global` one, and other files' (see `ambient_enum_reads`).
+    let mut ambient_reads = super::ambient_enum_reads::InlineAmbientEnumReads::new(
+        &program,
+        &scoping,
+        oxc_ast::builder::AstBuilder::new(allocator),
+        imported_enum_reads,
+    );
+    let has_dropped_imports =
+        imported_enum_reads.is_some_and(|reads| !reads.dropped_imports.is_empty());
+    if !ambient_reads.is_empty() || has_dropped_imports {
+        oxc_ast_visit::VisitMut::visit_program(&mut ambient_reads, &mut program);
+        ambient_reads.drop_imports(&mut program);
         scoping = build_scoping(&program);
     }
 
@@ -4299,6 +4361,8 @@ fn transform_angular_file_jit(
     // identifier and template-literal references in `templateUrl` / `styleUrl`
     // / `styleUrls`, matching the AOT metadata extraction path.
     let string_consts = collect_string_consts(allocator, &parser_ret.program);
+    #[cfg(feature = "cross_file_elision")]
+    let string_consts = string_consts.with_iterator_value(iterator_has_value(options));
 
     // The bindings, to resolve the decorators of nested classes and the
     // validation's calls. Semantic errors are dropped, as in the AOT path.
@@ -4321,8 +4385,43 @@ fn transform_angular_file_jit(
     // Build an import map so `find_angular_decorator` can verify that a bare
     // `@Service()` is actually Angular's, not a same-named decorator from
     // another library.
-    let import_map =
+    #[cfg_attr(not(feature = "cross_file_elision"), expect(unused_mut))]
+    let mut import_map =
         build_import_map(allocator, &parser_ret.program.body, options.resolved_imports.as_ref());
+
+    // With `resolve_imported_values`, a constructor parameter type imported
+    // from a `const enum`, interface or type alias in another file is
+    // `type: undefined` in `ctorParameters`, as ngtsc's downlevel transform
+    // writes it (`symbolIsRuntimeValue` is false for them).
+    #[cfg(feature = "cross_file_elision")]
+    let cross_file_analyzer: Option<CrossFileAnalyzer> =
+        if options.resolve_imported_values { new_cross_file_analyzer(path, options) } else { None };
+    #[cfg(feature = "cross_file_elision")]
+    let string_consts = match &cross_file_analyzer {
+        Some(analyzer) => {
+            let (const_enums, no_values) =
+                imported_type_ends(&parser_ret.program, &mut import_map, analyzer, path);
+            result.dependencies.extend(analyzer.take_value_dependencies());
+            string_consts.with_imported_const_enums(const_enums).with_imported_no_values(no_values)
+        }
+        None => string_consts,
+    };
+
+    // With `resolve_imported_values`, reads of other files' ambient `const
+    // enum`s are inlined, and imports with no runtime value dropped.
+    #[cfg(feature = "cross_file_elision")]
+    let imported_enum_reads = cross_file_analyzer.as_ref().map(|analyzer| {
+        let reads = super::ambient_enum_reads::collect_imported_reads(
+            &parser_ret.program,
+            semantic.scoping(),
+            analyzer,
+            path,
+        );
+        result.dependencies.extend(analyzer.take_value_dependencies());
+        reads
+    });
+    #[cfg(not(feature = "cross_file_elision"))]
+    let imported_enum_reads: Option<super::ambient_enum_reads::ImportedEnumReads> = None;
 
     // How synthesized `propDecorators` reference `@angular/core` (`i0.Input`).
     let (core_namespace, core_namespace_imported) =
@@ -4544,6 +4643,7 @@ fn transform_angular_file_jit(
         &result.code,
         options.sourcemap,
         namespace_param_placeholder.as_deref(),
+        imported_enum_reads.as_ref(),
     );
     if let (Some(edit_map), Some(codegen_map)) = (&result.map, &codegen_map) {
         result.map = Some(compose_sourcemaps(codegen_map, edit_map));
@@ -4811,7 +4911,8 @@ pub fn transform_angular_file(
     let string_consts = collect_string_consts(allocator, &parser_ret.program);
     #[cfg(feature = "cross_file_elision")]
     let string_consts =
-        with_imported_values(string_consts, cross_file_analyzer.as_ref(), path, options);
+        with_imported_values(string_consts, cross_file_analyzer.as_ref(), path, options)
+            .with_iterator_value(iterator_has_value(options));
 
     // ngtsc's source-file rules (validation/): initializer APIs used outside a
     // class member initializer (UNSUPPORTED_INITIALIZER_API_USAGE).
@@ -4840,15 +4941,18 @@ pub fn transform_angular_file(
     }
 
     // A constructor parameter type that starts at an import and ends at a
-    // `const enum` where it is declared: class metadata writes
-    // `type: undefined` for it, like ngtsc's full and partial `typeToValue`.
-    // Gated like the other cross-file reads of `resolve_imported_values`,
-    // and only the types a constructor parameter uses are looked up.
+    // `const enum`, interface or type alias where it is declared: class
+    // metadata writes `type: undefined` for it, like ngtsc's full and partial
+    // `typeToValue`, and an interface or type alias is no DI token (NG2003,
+    // `ɵɵinvalidFactory`). Gated like the other cross-file reads of
+    // `resolve_imported_values`, and only the types a constructor parameter
+    // uses are looked up.
     #[cfg(feature = "cross_file_elision")]
     let string_consts = match &cross_file_analyzer {
         Some(analyzer) if options.resolve_imported_values => {
-            let found = imported_const_enums(&parser_ret.program, &mut import_map, analyzer, path);
-            string_consts.with_imported_const_enums(found)
+            let (const_enums, no_values) =
+                imported_type_ends(&parser_ret.program, &mut import_map, analyzer, path);
+            string_consts.with_imported_const_enums(const_enums).with_imported_no_values(no_values)
         }
         _ => string_consts,
     };
@@ -4868,15 +4972,38 @@ pub fn transform_angular_file(
     // decorator arguments printed again below (`ɵcmp`, `ɵsetClassMetadata`,
     // a JIT `__decorate`) are named too: their slices of the source take the
     // edits through this scope.
-    let debug_names_scope = signal_debug_name::FileDebugNames::enter(
+    #[cfg_attr(not(feature = "cross_file_elision"), expect(unused_mut))]
+    let mut debug_names = signal_debug_name::collect_signal_debug_names(
+        &parser_ret.program,
         source,
-        signal_debug_name::collect_signal_debug_names(
-            &parser_ret.program,
-            source,
-            semantic.scoping(),
-            &jit_signal_input_fields(&parser_ret.program, &string_consts),
-        ),
+        semantic.scoping(),
+        &jit_signal_input_fields(&parser_ret.program, &string_consts),
     );
+    // With `resolve_imported_values`, a read of another file's ambient
+    // `const enum` (`D.X`) is inlined like TypeScript does (`5 /* D.X */`):
+    // the other module has no `D` at runtime. Its import goes too.
+    #[cfg(feature = "cross_file_elision")]
+    let dropped_enum_imports = match &cross_file_analyzer {
+        Some(analyzer) if options.resolve_imported_values => {
+            let reads = super::ambient_enum_reads::collect_imported_reads(
+                &parser_ret.program,
+                semantic.scoping(),
+                analyzer,
+                path,
+            );
+            for (span, value) in reads.spans {
+                let written = &source[span.start as usize..span.end as usize];
+                if let Some(text) =
+                    super::ambient_enum_reads::ImportedEnumReads::inlined_text(&value, written)
+                {
+                    debug_names.add_inlined_read(span, text, value);
+                }
+            }
+            reads.dropped_imports
+        }
+        _ => rustc_hash::FxHashSet::default(),
+    };
+    let debug_names_scope = signal_debug_name::FileDebugNames::enter(source, debug_names);
 
     // The imports a `jit: true` class's downleveled output keeps live, found
     // before any class compiles so `@defer` leaves them alone whichever class
@@ -6580,6 +6707,11 @@ pub fn transform_angular_file(
             import_elision_mut.elide(Ident::from_in(name.as_str(), allocator));
         }
     }
+    // An import of an ambient `const enum` whose reads were all inlined.
+    #[cfg(feature = "cross_file_elision")]
+    for name in &dropped_enum_imports {
+        import_elision_mut.elide(Ident::from_in(name.as_str(), allocator));
+    }
     let elision_edits = import_elision_edits(source, &parser_ret.program, &import_elision_mut);
 
     // 5b. Namespace import insertion
@@ -7106,18 +7238,22 @@ fn set_component_scope_statement<'a>(
 
 /// The constructor parameter types of `program` (`kc: KeyCodes`,
 /// `k.KeyCodes`, `NS.Inner`, after `T | null` narrowing) that start at an
-/// import and that `analyzer` follows to a `const enum`, as written. Also
-/// sets [`ImportInfo::is_const_enum`] on an import used as the whole type.
-/// Type-only imports are left alone: their `type:` is `undefined` anyway.
+/// import and that `analyzer` follows to a `const enum` (`.0`) or to a name
+/// with no value, an interface or type alias (`.1`), as written. Also sets
+/// [`ImportInfo::is_const_enum`] on an import used as the whole type of a
+/// `const enum`. Type-only imports are left alone: their `type:` is
+/// `undefined` anyway.
 #[cfg(feature = "cross_file_elision")]
-fn imported_const_enums<'a>(
+fn imported_type_ends<'a>(
     program: &Program<'a>,
     import_map: &mut ImportMap<'a>,
     analyzer: &CrossFileAnalyzer,
     path: &str,
-) -> rustc_hash::FxHashSet<Vec<Ident<'a>>> {
+) -> (rustc_hash::FxHashSet<Vec<Ident<'a>>>, rustc_hash::FxHashSet<Vec<Ident<'a>>>) {
+    use super::cross_file_elision::PathEnd;
     let mut checked: rustc_hash::FxHashSet<Vec<Ident<'a>>> = rustc_hash::FxHashSet::default();
-    let mut found = rustc_hash::FxHashSet::default();
+    let mut const_enums = rustc_hash::FxHashSet::default();
+    let mut no_values = rustc_hash::FxHashSet::default();
     for site in crate::util::declared_classes(program) {
         let Some(ctor) = crate::util::find_constructor(site.class) else { continue };
         for param in &ctor.value.params.items {
@@ -7145,22 +7281,35 @@ fn imported_const_enums<'a>(
                 export_path.push(info.imported_name.unwrap_or(type_path[0]).as_str());
             }
             export_path.extend(type_path[1..].iter().map(Ident::as_str));
-            if export_path.is_empty()
-                || !analyzer.is_const_enum_path(
-                    info.source_module.as_str(),
-                    &export_path,
-                    std::path::Path::new(path),
-                )
-            {
+            if export_path.is_empty() {
                 continue;
             }
-            if type_path.len() == 1 {
-                info.is_const_enum = true;
+            match analyzer.type_path_end(
+                info.source_module.as_str(),
+                &export_path,
+                std::path::Path::new(path),
+            ) {
+                PathEnd::ConstEnum => {
+                    if type_path.len() == 1 {
+                        info.is_const_enum = true;
+                    }
+                    const_enums.insert(type_path);
+                }
+                PathEnd::NoValue => {
+                    no_values.insert(type_path);
+                }
+                PathEnd::Unknown => {}
             }
-            found.insert(type_path);
         }
     }
-    found
+    (const_enums, no_values)
+}
+
+/// Whether the global `Iterator` has a value under `tsconfig_path`'s `lib`
+/// and `target` (see `tsconfig_lib`); `false` without one.
+#[cfg(feature = "cross_file_elision")]
+fn iterator_has_value(options: &TransformOptions) -> bool {
+    options.tsconfig_path.as_deref().is_some_and(super::tsconfig_lib::iterator_has_value)
 }
 
 /// The analyzer behind both cross-file features (`cross_file_elision`'s
@@ -7405,7 +7554,8 @@ pub fn compile_component_hmr_update(
     let string_consts = collect_string_consts(allocator, program);
     #[cfg(feature = "cross_file_elision")]
     let string_consts =
-        with_imported_values(string_consts, cross_file_analyzer.as_ref(), path, options);
+        with_imported_values(string_consts, cross_file_analyzer.as_ref(), path, options)
+            .with_iterator_value(iterator_has_value(options));
 
     let default_class_names = [class_name];
     let compiled_class_names = input.compiled_class_names.unwrap_or(&default_class_names);
