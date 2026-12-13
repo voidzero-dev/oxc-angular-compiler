@@ -46,7 +46,7 @@ use crate::class_metadata::{
 };
 use crate::directive::collect_string_consts;
 use crate::directive::{
-    R3QueryMetadata, create_content_queries_function, create_view_queries_function,
+    R3QueryMetadata, StrictScope, create_content_queries_function, create_view_queries_function,
     decorator_io_errors, extract_class_queries, extract_directive_metadata,
     find_directive_decorator, generate_directive_definitions, inherited_ctor_errors,
     injectable_param_token_error, param_decorator_errors, param_token_error,
@@ -315,9 +315,13 @@ pub struct TransformOptions {
     /// a `useValue`, `useExisting`, `useClass` or `useFactory` key. Without
     /// it the factory is `ɵɵinvalidFactory()`. It also reports NG2016 for a
     /// concrete `@Injectable`, `@Component` or `@Directive` with no
-    /// constructor of its own whose decorated base (in this file) has such a
-    /// parameter. A class's own constructor in a component, directive, pipe
-    /// or NgModule is checked either way. Not used in JIT mode.
+    /// constructor of its own whose decorated base has such a parameter. The
+    /// NG2016 check only follows base classes declared in the same file: a
+    /// base imported from another file is not checked. A class's own
+    /// constructor in a component, a directive with a `selector`, a pipe or
+    /// an NgModule is checked either way; a directive without a `selector`
+    /// keeps `ɵɵinvalidFactory()` and gets no NG2003, as in ngtsc. Not used
+    /// in JIT mode.
     ///
     /// Default: `false`, as in ngtsc (the Angular CLI turns it on in new
     /// projects' `tsconfig.json`).
@@ -2658,6 +2662,23 @@ fn names_lib_type(
                 &path,
                 consts.iterator_has_value(),
             ))
+}
+
+/// Whether the DI token type `name` (with its dotted `path`) names a global
+/// with no runtime value, resolved where it is written: ngtsc's NG2003
+/// "This type does not have a value". Like [`names_lib_type`], except that
+/// `globalThis.X` counts only when `X` is such a global (ngtsc 22.3.0 finds a
+/// value for `globalThis.HTMLElement`).
+pub(crate) fn names_lib_type_token(
+    name: &oxc_ast::ast::TSTypeName<'_>,
+    path: &[Ident<'_>],
+    consts: &crate::directive::StringConsts<'_>,
+    scoping: &oxc_semantic::Scoping,
+) -> bool {
+    let Some(decls) = consts.local_decls() else { return false };
+    let path = path.iter().map(Ident::as_str).collect::<std::vec::Vec<_>>();
+    leading_identifier(name).is_some_and(|id| !binds_with_meaning(scoping, id, path.len() > 1))
+        && super::lib_type_names::is_unshadowed_lib_type(decls, &path, consts.iterator_has_value())
 }
 
 /// Whether `id`, the first name of a type reference, resolves in the file to
@@ -5160,6 +5181,14 @@ pub fn transform_angular_file(
     // definitions stay on the class, and the constants and child template
     // functions its compile declares go to the file top level.
     let declared_classes = crate::util::declared_classes(&parser_ret.program);
+    // The `strictInjectionParameters` checks follow an `extends` clause to a
+    // class declared anywhere in the file.
+    let class_decls: std::vec::Vec<&oxc_ast::ast::Class<'_>> =
+        if options.strict_injection_parameters {
+            declared_classes.iter().map(|site| site.class).collect()
+        } else {
+            std::vec::Vec::new()
+        };
     // HMR finds a component by `{path}@{name}`, so a name two classes of the
     // file declare (in two functions) names neither: they compile without it.
     let hmr_options = options.hmr.then(|| TransformOptions { hmr: false, ..options.clone() });
@@ -5192,9 +5221,21 @@ pub fn transform_angular_file(
         let strict_errors = |injectable_only: bool| {
             let mut errors = std::vec::Vec::new();
             if options.strict_injection_parameters {
-                errors = inherited_ctor_errors(class, &import_map, &string_consts, injectable_only);
+                let scope = StrictScope { scoping: semantic.scoping(), classes: &class_decls };
+                errors = inherited_ctor_errors(
+                    class,
+                    &import_map,
+                    &string_consts,
+                    scope,
+                    injectable_only,
+                );
                 if param_decorator_errors(class, &string_consts).is_empty() {
-                    errors.extend(injectable_param_token_error(class, &import_map, &string_consts));
+                    errors.extend(injectable_param_token_error(
+                        class,
+                        &import_map,
+                        &string_consts,
+                        scope,
+                    ));
                 }
             }
             errors

@@ -5,9 +5,10 @@
 //! constructor: always for `@Injectable()`, and for `@Injectable({...})`
 //! unless the object has a `useValue`, `useExisting`, `useClass` or
 //! `useFactory` key. Off (ngtsc's default), the factory stays
-//! `ɵɵinvalidFactory()`. A class's own constructor in a component,
-//! directive, pipe or NgModule is checked the same either way (the option's
-//! NG2016 for an inherited constructor is in `ng2016_inherited_ctor_test.rs`).
+//! `ɵɵinvalidFactory()`. A class's own constructor in a component, a
+//! directive with a selector, a pipe or an NgModule is checked the same
+//! either way (the option's NG2016 for an inherited constructor is in
+//! `ng2016_inherited_ctor_test.rs`).
 //! JIT never checks.
 //!
 //! Every expectation was checked against @angular/compiler-cli 22.3.0
@@ -369,6 +370,68 @@ fn nested_classes() {
         ng2003("x", "N2", INJECT_HELP, &[("x", None), ("string", Some(UNSUPPORTED))])
     );
     assert!(other.is_empty(), "{other:?}");
+    let (off, other_off, _) = run(body, &TransformOptions::default());
+    assert!(off.is_empty(), "{off:?}");
+    assert!(other_off.is_empty(), "{other_off:?}");
+}
+
+/// A global with no runtime value (`Partial`, `Record`,
+/// `Intl.DateTimeFormatOptions`, `globalThis.Partial`) is not a DI token:
+/// NG2003 with the type and no declaration label (ngtsc points at the lib
+/// file). The name is resolved where it is written: a local class named
+/// `Partial` is a value, while a local `const` or a parameter named
+/// `Partial` has no type meaning, so the lib type still applies. Not an
+/// `@Inject` token, an imported name, or `globalThis.HTMLElement` (a value).
+/// Checked against @angular/compiler-cli 22.3.0 (lib es2022 + dom).
+#[test]
+fn lib_type_globals() {
+    let body = "import {Record as R} from './r';
+@Injectable() export class S1 { constructor(opts: Partial<{name: string}>) {} }
+@Injectable() export class S2 { constructor(opts: Record<string, string>) {} }
+@Injectable() export class S3 { constructor(opts: Intl.DateTimeFormatOptions) {} }
+@Injectable() export class S4 { constructor(@Inject('x') opts: Partial<{name: string}>) {} }
+@Injectable() export class G1 { constructor(opts: globalThis.HTMLElement) {} }
+@Injectable() export class G2 { constructor(opts: globalThis.Partial<{a: 1}>) {} }
+@Injectable() export class G5 { constructor(opts: R<string, string>) {} }
+@Injectable() export class S6 { constructor(opts: HTMLElement) {} }
+@Injectable({providedIn: 'root', useValue: 1}) export class G6 { constructor(opts: Partial<{a: 1}>) {} }
+export function f() {
+  class Partial {}
+  @Injectable() class S5 { constructor(opts: Partial) {} }
+  return S5;
+}
+export function g() {
+  const Partial = 1;
+  @Injectable() class L1 { constructor(opts: Partial<{a: 1}>) {} }
+  return L1;
+}
+export function h(Partial: any) {
+  @Injectable() class L3 { constructor(opts: Partial<{a: 1}>) {} }
+  return L3;
+}
+";
+    let (diags, other, _) = run(body, &strict());
+    assert_eq!(classes(&diags), ["S1", "S2", "S3", "G2", "L1", "L3"]);
+    assert_eq!(
+        diags[0],
+        ng2003(
+            "opts",
+            "S1",
+            INJECT_HELP,
+            &[("opts", None), ("Partial<{name: string}>", Some(NO_VALUE))]
+        )
+    );
+    assert_eq!(
+        diags[2],
+        ng2003(
+            "opts",
+            "S3",
+            INJECT_HELP,
+            &[("opts", None), ("Intl.DateTimeFormatOptions", Some(NO_VALUE))]
+        )
+    );
+    assert!(other.is_empty(), "{other:?}");
+    // Off: no diagnostic, as before.
     let (off, other_off, _) = run(body, &TransformOptions::default());
     assert!(off.is_empty(), "{off:?}");
     assert!(other_off.is_empty(), "{other_off:?}");

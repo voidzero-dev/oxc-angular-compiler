@@ -47,6 +47,7 @@ pub use metadata::{
     TemplateDependency, TemplateDependencyKind, ViewEncapsulation,
 };
 pub use namespace_registry::NamespaceRegistry;
+pub(crate) use transform::names_lib_type_token;
 pub use transform::{
     CompiledComponent, ComponentHmrUpdate, ComponentHmrUpdateInput, ComponentResourceUrls,
     HmrTemplateCompileOutput, HostMetadataInput, ImportInfo, ImportMap, LinkerHostBindingOutput,

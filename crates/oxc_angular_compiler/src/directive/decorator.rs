@@ -1832,7 +1832,18 @@ pub fn param_token_error<'a>(
     if !requires_valid_ctor_deps(class, consts) {
         return None;
     }
-    first_missing_token(class, import_map, consts)
+    first_missing_token(class, import_map, consts, None)
+}
+
+/// What the `strictInjectionParameters` checks read from the whole file: its
+/// scoping, to resolve a name where it is written, and its class
+/// declarations, top-level and nested.
+#[derive(Clone, Copy)]
+pub struct StrictScope<'s, 'a> {
+    /// The scoping of the program the classes belong to.
+    pub scoping: &'s oxc_semantic::Scoping,
+    /// Every class declaration of the file ([`crate::util::declared_classes`]).
+    pub classes: &'s [&'a Class<'a>],
 }
 
 /// NG2003 from ngtsc's `InjectableDecoratorHandler` with
@@ -1846,10 +1857,15 @@ pub fn param_token_error<'a>(
 ///
 /// Run it only when [`param_decorator_errors`] found nothing, but whatever
 /// the other decorators' errors: each handler checks on its own.
+///
+/// A global with no runtime value (`Partial`, `Intl.DateTimeFormatOptions`,
+/// see `component::lib_type_names`) has no token either, when nothing where
+/// the type is written binds its name as a type (`scope`).
 pub fn injectable_param_token_error<'a>(
     class: &'a Class<'a>,
     import_map: &crate::component::ImportMap<'a>,
     consts: &StringConsts<'a>,
+    scope: StrictScope<'_, 'a>,
 ) -> Option<OxcDiagnostic> {
     if class.r#abstract {
         return None;
@@ -1858,7 +1874,7 @@ pub fn injectable_param_token_error<'a>(
     if injectable_requires_valid_ctor(decorator) != Some(true) {
         return None;
     }
-    first_missing_token(class, import_map, consts)
+    first_missing_token(class, import_map, consts, Some(scope.scoping))
 }
 
 /// How ngtsc's `@Injectable` handler reads the decorator: `None` when it
@@ -1897,6 +1913,9 @@ fn injectable_requires_valid_ctor(decorator: &Decorator<'_>) -> Option<bool> {
 /// is). Same logic in @angular/compiler-cli 19.2.15, 20.3.15, 21.2.27 and
 /// 22.3.0.
 ///
+/// Each handler reads only the first decorator of its kind, as ngtsc's
+/// `findAngularDecorator` does.
+///
 /// Only bases declared in this file are followed; an imported base is
 /// skipped. ngtsc's NG2006 (a base with no Angular decorator, or one whose
 /// analysis failed) is not reported.
@@ -1904,6 +1923,7 @@ pub fn inherited_ctor_errors<'a>(
     class: &'a Class<'a>,
     import_map: &crate::component::ImportMap<'a>,
     consts: &StringConsts<'a>,
+    scope: StrictScope<'_, 'a>,
     injectable_only: bool,
 ) -> std::vec::Vec<OxcDiagnostic> {
     let mut errors = std::vec::Vec::new();
@@ -1913,11 +1933,11 @@ pub fn inherited_ctor_errors<'a>(
     }
     let mut kinds = std::vec::Vec::new();
     if !injectable_only {
-        for decorator in &class.decorators {
-            let kind = match super::angular_class_decorator(decorator, consts) {
-                Some("Component") => "component",
-                Some("Directive") => "directive",
-                _ => continue,
+        for (name, kind) in [("Component", "component"), ("Directive", "directive")] {
+            let Some(decorator) =
+                super::find_angular_class_decorator(&class.decorators, name, consts)
+            else {
+                continue;
             };
             // A `jit` key skips the analysis, and a bad argument fails it:
             // nothing is resolved either way.
@@ -1936,7 +1956,9 @@ pub fn inherited_ctor_errors<'a>(
     if kinds.is_empty() {
         return errors;
     }
-    let Some(base) = inherited_invalid_ctor(class, import_map, consts) else { return errors };
+    let Some(base) = inherited_invalid_ctor(class, import_map, consts, scope) else {
+        return errors;
+    };
     let Some(base_id) = base.id.as_ref() else { return errors };
     let (name, base_name) = (id.name.as_str(), base_id.name.as_str());
     for kind in kinds {
@@ -1961,6 +1983,7 @@ fn inherited_invalid_ctor<'a>(
     class: &'a Class<'a>,
     import_map: &crate::component::ImportMap<'a>,
     consts: &StringConsts<'a>,
+    scope: StrictScope<'_, 'a>,
 ) -> Option<&'a Class<'a>> {
     if crate::util::find_constructor(class).is_some() {
         return None;
@@ -1970,11 +1993,7 @@ fn inherited_invalid_ctor<'a>(
     // A bound for `class A extends B {} class B extends A {}`.
     for _ in 0..64 {
         // `readBaseClass`: anything but a class of this file stops the walk.
-        let Value::Reference { kind: RefKind::Class(base), .. } =
-            evaluator.evaluate(&current.heritage.as_ref()?.expression)
-        else {
-            return None;
-        };
+        let base = base_class(&current.heritage.as_ref()?.expression, &evaluator, scope)?;
         if crate::util::find_constructor(base).is_none() {
             current = base;
             continue;
@@ -1983,10 +2002,61 @@ fn inherited_invalid_ctor<'a>(
         if !param_decorator_errors(base, consts).is_empty() {
             return None;
         }
-        let _invalid = first_missing_token(base, import_map, consts)?;
+        let _invalid = first_missing_token(base, import_map, consts, Some(scope.scoping))?;
         return registers_invalid_ctor(base, consts).then_some(base);
     }
     None
+}
+
+/// The class declaration of this file that the `extends` clause `expr`
+/// names, with names resolved where they are written. A name bound in a
+/// function, block or namespace counts when it is a class declared there;
+/// any other such binding (a parameter, a local `const`) is not followed.
+/// Otherwise the clause only reads top-level or global names, and the
+/// evaluator resolves it (a top-level class, or a top-level `const` alias).
+fn base_class<'a>(
+    expr: &'a Expression<'a>,
+    evaluator: &Evaluator<'_, 'a>,
+    scope: StrictScope<'_, 'a>,
+) -> Option<&'a Class<'a>> {
+    use oxc_ast_visit::Visit;
+    struct NestedRead<'s> {
+        scoping: &'s oxc_semantic::Scoping,
+        found: bool,
+    }
+    impl<'a> Visit<'a> for NestedRead<'_> {
+        fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
+            let scoping = self.scoping;
+            let symbol = it.reference_id.get().and_then(|id| scoping.get_reference(id).symbol_id());
+            if symbol
+                .is_some_and(|symbol| scoping.symbol_scope_id(symbol) != scoping.root_scope_id())
+            {
+                self.found = true;
+            }
+        }
+    }
+
+    let scoping = scope.scoping;
+    if let Expression::Identifier(id) = expr.without_parentheses()
+        && let Some(symbol) =
+            id.reference_id.get().and_then(|id| scoping.get_reference(id).symbol_id())
+        && scoping.symbol_scope_id(symbol) != scoping.root_scope_id()
+    {
+        return scope
+            .classes
+            .iter()
+            .copied()
+            .find(|class| class.id.as_ref().and_then(|id| id.symbol_id.get()) == Some(symbol));
+    }
+    let mut reads = NestedRead { scoping, found: false };
+    reads.visit_expression(expr);
+    if reads.found {
+        return None;
+    }
+    match evaluator.evaluate(expr) {
+        Value::Reference { kind: RefKind::Class(base), .. } => Some(base),
+        _ => None,
+    }
 }
 
 /// Whether ngtsc registers `class`, whose constructor has a parameter with
@@ -1997,21 +2067,24 @@ fn inherited_invalid_ctor<'a>(
 /// not register it; `jit: true` registers nothing. Otherwise a selectorless
 /// `@Directive` or another `@Injectable` registers it, and
 /// `getInjectableMeta` also takes a class with a static `ɵprov` or `ɵfac`.
+///
+/// Each handler reads only the first decorator of its kind.
 fn registers_invalid_ctor<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>) -> bool {
-    let lenient = class.decorators.iter().any(|decorator| {
-        match super::angular_class_decorator(decorator, consts) {
-            Some("Injectable") => injectable_requires_valid_ctor(decorator)
-                .is_some_and(|requires| class.r#abstract || !requires),
-            Some("Directive") => decorator_args(decorator).is_ok_and(|config| {
-                config.is_none_or(|config| {
-                    config_property(config, "selector", consts).is_none()
-                        && config_property(config, "jit", consts).is_none()
-                })
-            }),
-            _ => false,
-        }
+    let first = |name| super::find_angular_class_decorator(&class.decorators, name, consts);
+    let lenient_injectable = first("Injectable").is_some_and(|decorator| {
+        injectable_requires_valid_ctor(decorator)
+            .is_some_and(|requires| class.r#abstract || !requires)
     });
-    lenient
+    let lenient_directive = first("Directive").is_some_and(|decorator| {
+        decorator_args(decorator).is_ok_and(|config| {
+            config.is_none_or(|config| {
+                config_property(config, "selector", consts).is_none()
+                    && config_property(config, "jit", consts).is_none()
+            })
+        })
+    });
+    lenient_injectable
+        || lenient_directive
         || class.body.body.iter().any(|element| {
             element.r#static()
                 && element.static_name().is_some_and(|name| name == "ɵprov" || name == "ɵfac")
@@ -2040,16 +2113,19 @@ fn decorator_args<'b, 'a>(
 }
 
 /// NG2003 for the first constructor parameter of `class` with no DI token.
+/// With the file's scoping (`lib_types`), a global with no runtime value
+/// counts too (see [`missing_token`]).
 fn first_missing_token<'a>(
     class: &'a Class<'a>,
     import_map: &crate::component::ImportMap<'a>,
     consts: &StringConsts<'a>,
+    lib_types: Option<&oxc_semantic::Scoping>,
 ) -> Option<OxcDiagnostic> {
     // ngtsc does not compile a class without a name.
     let class_name = class.id.as_ref()?.name;
     let ctor = crate::util::find_constructor(class)?;
     crate::util::ctor_params(&ctor.value.params).enumerate().find_map(|(index, param)| {
-        let (help, hints) = missing_token(class, param, import_map, consts)?;
+        let (help, hints) = missing_token(class, param, import_map, consts, lib_types)?;
         let (name, name_span) = match param.pattern {
             BindingPattern::BindingIdentifier(id) => (id.name.to_string(), id.span),
             pattern => (index.to_string(), pattern.span()),
@@ -2112,11 +2188,19 @@ fn requires_valid_ctor_deps<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>)
 
 /// Why `param` has no DI token, as ngtsc's chain message and its hints (the
 /// type node, then the declaration or import), or `None` when it has one.
+///
+/// With the file's scoping (`lib_types`), a type naming a global with no
+/// runtime value (`Partial<T>`, `Intl.DateTimeFormatOptions`) has none, when
+/// nothing where it is written binds the name as a type. ngtsc also points
+/// at the lib declaration, which is not in this file. Without it (the own
+/// constructor of a component, directive, pipe or NgModule, checked whatever
+/// the options) such a type is taken as a token.
 fn missing_token<'a>(
     class: &Class<'a>,
     param: crate::util::CtorParam<'_, 'a>,
     import_map: &crate::component::ImportMap<'a>,
     consts: &StringConsts<'a>,
+    lib_types: Option<&oxc_semantic::Scoping>,
 ) -> Option<(&'static str, std::vec::Vec<(Span, &'static str)>)> {
     const INJECT: &str = "Consider using the @Inject decorator to specify an injection token.";
     const UNSUPPORTED: &str = "This type is not supported as injection token.";
@@ -2193,6 +2277,10 @@ fn missing_token<'a>(
     let decls = consts.local_decls()?;
     if decls.is_type_only_token(&path, class) || decls.is_const_enum(&path) {
         no_value(consts.program().and_then(|program| first_declaration(&program.body, &path)))
+    } else if lib_types.is_some_and(|scoping| {
+        crate::component::names_lib_type_token(&reference.type_name, &path, consts, scoping)
+    }) {
+        no_value(None)
     } else {
         None
     }
