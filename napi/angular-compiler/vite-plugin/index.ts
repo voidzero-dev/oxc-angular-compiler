@@ -234,6 +234,18 @@ export interface PluginOptions {
   forbidOrphanComponents?: boolean
 
   /**
+   * Angular's `strictInjectionParameters` compiler option (set it to match
+   * `angularCompilerOptions.strictInjectionParameters` in the tsconfig, which
+   * the plugin does not read): a concrete `@Injectable` whose constructor has a
+   * parameter with no DI token fails the build (NG2003), unless its metadata
+   * sets `useValue`, `useExisting`, `useClass` or `useFactory`. Without it, the
+   * class's factory throws at run time instead. Not used with `jit`.
+   *
+   * Default: `false`, as in ngtsc (`ng new` turns it on in `tsconfig.json`).
+   */
+  strictInjectionParameters?: boolean
+
+  /**
    * Angular's `enableTemplateSourceLocations` compiler option: each template view
    * calls `ɵɵattachSourceLocations`, which puts a `data-ng-source-location`
    * attribute (`path@o:offset,l:line,c:column`) on every element. The call is not
@@ -458,6 +470,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     preserveWhitespaces: options.preserveWhitespaces,
     enableI18nLegacyMessageIdFormat: options.enableI18nLegacyMessageIdFormat ?? false,
     forbidOrphanComponents: options.forbidOrphanComponents ?? false,
+    strictInjectionParameters: options.strictInjectionParameters ?? false,
     enableTemplateSourceLocations: options.enableTemplateSourceLocations ?? false,
     rootDirs: options.rootDirs?.map((dir) => resolve(workspaceRoot, dir)),
     tsconfig: options.tsconfig,
@@ -794,6 +807,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       preserveWhitespaces: pluginOptions.preserveWhitespaces,
       enableI18nLegacyMessageIdFormat: pluginOptions.enableI18nLegacyMessageIdFormat,
       forbidOrphanComponents: pluginOptions.forbidOrphanComponents,
+      strictInjectionParameters: pluginOptions.strictInjectionParameters,
       enableTemplateSourceLocations: pluginOptions.enableTemplateSourceLocations,
       // ngtsc makes output paths relative to its root dirs (`rootDir`, else the
       // working directory); `workspaceRoot` (the working directory by default)

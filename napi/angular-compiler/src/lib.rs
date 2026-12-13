@@ -305,6 +305,16 @@ pub struct TransformOptions {
     /// `true`.
     pub use_case_sensitive_file_names: Option<bool>,
 
+    /// The `strictInjectionParameters` Angular compiler option
+    /// (`angularCompilerOptions.strictInjectionParameters` in `tsconfig.json`).
+    ///
+    /// When `true`, a concrete `@Injectable` whose constructor has a parameter
+    /// with no DI token is an error (NG2003), unless its metadata sets
+    /// `useValue`, `useExisting`, `useClass` or `useFactory`. When `false`, its
+    /// factory throws at run time instead. Not used in JIT mode. Defaults to
+    /// `false`, as in ngtsc (`ng new` turns it on in `tsconfig.json`).
+    pub strict_injection_parameters: Option<bool>,
+
     // Component metadata fields for full compilation testing
     // These mirror Angular's @Component decorator options.
     /// The CSS selector that identifies this component in a template.
@@ -430,6 +440,7 @@ impl From<TransformOptions> for RustTransformOptions {
                 .unwrap_or(false),
             root_dirs: options.root_dirs,
             use_case_sensitive_file_names: options.use_case_sensitive_file_names.unwrap_or(true),
+            strict_injection_parameters: options.strict_injection_parameters.unwrap_or(false),
             // Component metadata overrides
             selector: options.selector,
             standalone: options.standalone,
