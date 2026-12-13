@@ -13,9 +13,10 @@
 //! them the way TypeScript resolves its symbol. Anything that can't be
 //! followed gives [`PathEnd::Unknown`], and the caller keeps today's output.
 //!
-//! The shapes of package files are also kept for the whole process (see
-//! [`PACKAGE_SHAPES`]): each transform call has its own analyzer, and a
-//! package's typings are large (`@angular/core` reads about 670 KB).
+//! The shapes are also kept for the whole process (see [`FILE_SHAPES`]):
+//! each transform call has its own analyzer, a package's typings are large
+//! (`@angular/core` reads about 670 KB), and a dev server or watch build
+//! compiles the files importing one project file again and again.
 
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
@@ -32,15 +33,15 @@ use oxc_span::SourceType;
 use oxc_syntax::constant_value::ConstantValue;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::ng_module_scope::in_node_modules;
 use super::{CrossFileAnalyzer, Inner, MAX_EXPORT_CHAIN};
 
-/// The shapes of the package files (under `node_modules`) any analyzer has
-/// read, by path, with the [`FileStamp`] they were read at. A file whose
-/// stamp changed is read again.
-static PACKAGE_SHAPES: LazyLock<Mutex<PackageShapes>> = LazyLock::new(Mutex::default);
+/// The shapes of the files (package and project files alike) any analyzer
+/// has read, by the path the resolver gives (a real path), with the
+/// [`FileStamp`] they were read at. A file whose stamp changed is read
+/// again, and one that can't be read any more is forgotten.
+static FILE_SHAPES: LazyLock<Mutex<FileShapes>> = LazyLock::new(Mutex::default);
 
-type PackageShapes = FxHashMap<String, (FileStamp, Arc<EnumShape>)>;
+type FileShapes = FxHashMap<String, (FileStamp, Arc<EnumShape>)>;
 
 /// When a file was last changed, and its size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,19 +287,24 @@ impl Inner {
         if let Some(shape) = self.enum_shapes.borrow().get(file) {
             return Some(Arc::clone(shape));
         }
-        let shape =
-            if in_node_modules(file) { package_shape(file)? } else { Arc::new(read_shape(file)?) };
+        let shape = cached_shape(file)?;
         self.enum_shapes.borrow_mut().insert(file.to_string(), Arc::clone(&shape));
         Some(shape)
     }
 }
 
-/// The [`EnumShape`] of the package file `file`, from [`PACKAGE_SHAPES`]
-/// while the file is unchanged.
-fn package_shape(file: &str) -> Option<Arc<EnumShape>> {
-    let meta = std::fs::metadata(file).ok()?;
+/// The [`EnumShape`] of `file`, from [`FILE_SHAPES`] while the file keeps
+/// its modification time and size.
+fn cached_shape(file: &str) -> Option<Arc<EnumShape>> {
+    let forget = || {
+        FILE_SHAPES.lock().unwrap_or_else(PoisonError::into_inner).remove(file);
+    };
+    let Ok(meta) = std::fs::metadata(file) else {
+        forget();
+        return None;
+    };
     let stamp = FileStamp { modified: meta.modified().ok(), len: meta.len() };
-    let cached = PACKAGE_SHAPES
+    let cached = FILE_SHAPES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get(file)
@@ -308,8 +314,12 @@ fn package_shape(file: &str) -> Option<Arc<EnumShape>> {
         return cached;
     }
     // Read without the lock: another thread may read the same file too.
-    let shape = Arc::new(read_shape(file)?);
-    PACKAGE_SHAPES
+    let Some(shape) = read_shape(file) else {
+        forget();
+        return None;
+    };
+    let shape = Arc::new(shape);
+    FILE_SHAPES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(file.to_string(), (stamp, Arc::clone(&shape)));

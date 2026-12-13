@@ -801,3 +801,79 @@ export class S { constructor(a: t.I1, b: u.I1, c: u.Svc) {} }",
     let code = compile(&files, &jit(false));
     assert_contains(&code, "import*astfrom\"./types\";");
 }
+
+// ---------------------------------------------------------------------------
+// What other files are read, and reading them again once they change
+// ---------------------------------------------------------------------------
+
+const TYPE_AND_STATIC: &str = "export interface M1 { a: number }
+export class U { static x() { return 1; } }
+";
+
+const TYPE_AND_STATIC_USES: &str = "import { Component } from '@angular/core';
+import { M1, U } from './m';
+@Component({ selector: 'b', template: '' })
+export class B { f?: M1; g = U.x(); }";
+
+/// ngtsc 22.3.2 (full, partial and JIT): `import { U } from './m'`. A name
+/// used only in a type is elided in AOT output whatever it names, and
+/// `U.x()` is a call, never a `const enum` read: `m.ts` can't change the
+/// AOT output, so it is not read and not reported as a dependency. JIT
+/// output keeps a plain import unless the other file shows it has no
+/// value, so it reads `m.ts`.
+#[test]
+fn imports_that_cannot_change_the_output_are_not_read() {
+    let files = [("m.ts", TYPE_AND_STATIC), ("a.ts", TYPE_AND_STATIC_USES)];
+    for mode in MODES {
+        let result = transform(&files, &aot(mode, true));
+        assert!(!result.has_errors(), "{:?}", result.diagnostics);
+        assert!(result.dependencies.is_empty(), "{mode:?}: {:?}", result.dependencies);
+        let code: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
+        assert_contains(&code, "import{U}from\"./m\";");
+        assert_contains(&code, "g=U.x();");
+    }
+    let result = transform(&files, &jit(true));
+    let code: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
+    assert_contains(&code, "import{U}from\"./m\";");
+    assert!(
+        result.dependencies.iter().any(|dep| dep.ends_with("m.ts")),
+        "{:?}",
+        result.dependencies
+    );
+}
+
+/// A `const enum` read is inlined from the file as it is now: an edit to
+/// `e.ts` between two transforms in one process is seen (also one that
+/// keeps its size), and `e.ts` is reported each time.
+#[test]
+fn edited_const_enum_file_is_read_again() {
+    let dir = TempDir::new().unwrap();
+    let e = write(&dir, "e.ts", "export const enum E { A = 1 }\n");
+    let source = "import { Component } from '@angular/core';
+import { E } from './e';
+@Component({ selector: 'c', template: '' })
+export class Cmp { v = E.A; }";
+    let path = write(&dir, "a.ts", source);
+    let compile_now = || {
+        let allocator = Allocator::default();
+        let options = aot(CompilationMode::Full, true);
+        let result = oxc_angular_compiler::transform_angular_file(
+            &allocator,
+            &path,
+            source,
+            Some(&options),
+            None,
+        );
+        assert!(result.dependencies.iter().any(|dep| dep.ends_with("e.ts")), "{result:?}");
+        result.code.chars().filter(|c| !c.is_whitespace()).collect::<String>()
+    };
+    assert_contains(&compile_now(), "v=1/*E.A*/;");
+    // A longer file.
+    write(&dir, "e.ts", "export const enum E { A = 22 }\n");
+    assert_contains(&compile_now(), "v=22/*E.A*/;");
+    // Same size, later modification time.
+    write(&dir, "e.ts", "export const enum E { A = 33 }\n");
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+    std::fs::File::options().write(true).open(&e).unwrap().set_modified(later).unwrap();
+    assert_contains(&compile_now(), "v=33/*E.A*/;");
+}

@@ -58,7 +58,72 @@ pub(crate) struct ImportedEnumReads {
     /// exports no value for them), and namespace imports used only in
     /// constructor parameter types that have no value (`a: t.I1`). The
     /// output names none of them, also in a `jit: true` class.
+    ///
+    /// The imports with no value use whose drop needs another file read are
+    /// added by [`Self::drop_valueless`].
     pub(crate) dropped_imports: FxHashSet<String>,
+    /// The imports with no value use left and no inlined read: dropped when
+    /// the other file shows no runtime value for them (see
+    /// [`Self::drop_valueless`]).
+    #[cfg(feature = "cross_file_elision")]
+    valueless: Vec<ValuelessImport>,
+}
+
+/// An import with no value use left (see [`ImportedEnumReads::valueless`]).
+#[cfg(feature = "cross_file_elision")]
+#[derive(Debug)]
+struct ValuelessImport {
+    local: String,
+    module: String,
+    /// The name it imports, `None` for `import * as`.
+    name: Option<String>,
+    /// The constructor parameter types that start at it (`["t", "I1"]`).
+    param_paths: Vec<Vec<String>>,
+}
+
+#[cfg(feature = "cross_file_elision")]
+impl ImportedEnumReads {
+    /// Add to [`Self::dropped_imports`] the imports with no value use whose
+    /// other file shows no runtime value for them, of those `may_be_kept`
+    /// says the output could still name: the others are left unread, since
+    /// dropping them changes nothing (an AOT import the output elides
+    /// already). Files read are recorded in the analyzer's dependencies.
+    pub(crate) fn drop_valueless(
+        &mut self,
+        analyzer: &super::CrossFileAnalyzer,
+        path: &str,
+        may_be_kept: impl Fn(&str) -> bool,
+    ) {
+        let from = std::path::Path::new(path);
+        for import in std::mem::take(&mut self.valueless) {
+            if !may_be_kept(&import.local) {
+                continue;
+            }
+            let imported = Imported { module: &import.module, name: import.name.as_deref() };
+            let param_types = param_types_of(&import.param_paths, &imported, analyzer, from);
+            if param_types == ParamTypes::Value {
+                continue;
+            }
+            let no_value = match imported.name {
+                Some(name) => {
+                    let export_path = [name];
+                    match analyzer.type_path_end(imported.module, &export_path, from) {
+                        PathEnd::NoValue => true,
+                        PathEnd::ConstEnum => analyzer
+                            .const_enum_members(imported.module, &export_path, from, true)
+                            .is_some(),
+                        PathEnd::Unknown => false,
+                    }
+                }
+                // `import * as t` used only in types: dropped when constructor
+                // parameter types name it, all with no value (`a: t.I1`).
+                None => param_types == ParamTypes::NoValue,
+            };
+            if no_value {
+                self.dropped_imports.insert(import.local);
+            }
+        }
+    }
 }
 
 /// A read to inline in the AOT output (see [`inlined_text`]).
@@ -742,6 +807,10 @@ pub(crate) fn collect_imported_reads(
         },
     };
     visitor.visit_program(program);
+    // A chain that is called (`U.x()`, `new U.x()`, `` U.x`t` ``) is no
+    // enum member read: a member's value can't be called. Its file is not
+    // read for it. (`D.N.toFixed()` still reads `D.N`, found on its own.)
+    let callees = if found.is_empty() { FxHashSet::default() } else { callee_spans(program) };
 
     let from = std::path::Path::new(path);
     let mut result = ImportedEnumReads::default();
@@ -752,7 +821,7 @@ pub(crate) fn collect_imported_reads(
         FxHashMap::default();
     for Found { reference, span, member_object, local, path } in found {
         // Inside a read already inlined.
-        if inlined.contains(&reference) {
+        if inlined.contains(&reference) || callees.contains(&span) {
             continue;
         }
         let Some(imported) = imports.get(local.as_str()) else { continue };
@@ -779,10 +848,11 @@ pub(crate) fn collect_imported_reads(
     }
 
     // An import with no value use left: dropped when every value use was an
-    // inlined read, or when the other file shows no runtime value for it.
-    // A constructor parameter type that names it and has a value keeps it:
-    // `ctorParameters` (JIT, a `jit: true` class) and the class metadata
-    // write `type: P2.T`.
+    // inlined read, or when the other file shows no runtime value for it
+    // (looked up by [`ImportedEnumReads::drop_valueless`], only where the
+    // output could still name it). A constructor parameter type that names
+    // it and has a value keeps it: `ctorParameters` (JIT, a `jit: true`
+    // class) and the class metadata write `type: P2.T`.
     let param_paths = ctor_param_type_paths(program);
     for (local, imported) in &imports {
         let Some(symbol) = scoping.get_root_binding((*local).into()) else { continue };
@@ -793,34 +863,53 @@ pub(crate) fn collect_imported_reads(
         if value_uses_left {
             continue;
         }
-        let param_types = param_types_of(&param_paths, local, imported, analyzer, from);
-        if param_types == ParamTypes::Value {
-            continue;
-        }
+        let param_paths: Vec<Vec<String>> = param_paths
+            .iter()
+            .filter(|path| path[0].as_str() == *local)
+            .map(|path| path.iter().map(|name| name.as_str().to_string()).collect())
+            .collect();
         if inlined_locals.contains(*local) {
-            result.dropped_imports.insert((*local).to_string());
+            if param_types_of(&param_paths, imported, analyzer, from) != ParamTypes::Value {
+                result.dropped_imports.insert((*local).to_string());
+            }
             continue;
         }
-        let no_value = match imported.name {
-            Some(name) => {
-                let export_path = [name];
-                match analyzer.type_path_end(imported.module, &export_path, from) {
-                    PathEnd::NoValue => true,
-                    PathEnd::ConstEnum => analyzer
-                        .const_enum_members(imported.module, &export_path, from, true)
-                        .is_some(),
-                    PathEnd::Unknown => false,
-                }
-            }
-            // `import * as t` used only in types: dropped when constructor
-            // parameter types name it, all with no value (`a: t.I1`).
-            None => param_types == ParamTypes::NoValue,
-        };
-        if no_value {
-            result.dropped_imports.insert((*local).to_string());
-        }
+        result.valueless.push(ValuelessImport {
+            local: (*local).to_string(),
+            module: imported.module.to_string(),
+            name: imported.name.map(str::to_string),
+            param_paths,
+        });
     }
     result
+}
+
+/// The spans of the callees of the calls, `new` expressions and tagged
+/// templates in `program`, without their parentheses.
+#[cfg(feature = "cross_file_elision")]
+fn callee_spans(program: &Program<'_>) -> FxHashSet<Span> {
+    #[derive(Default)]
+    struct Callees(FxHashSet<Span>);
+    impl<'a> Visit<'a> for Callees {
+        fn visit_call_expression(&mut self, it: &oxc_ast::ast::CallExpression<'a>) {
+            self.0.insert(it.callee.without_parentheses().span());
+            oxc_ast_visit::walk::walk_call_expression(self, it);
+        }
+        fn visit_new_expression(&mut self, it: &oxc_ast::ast::NewExpression<'a>) {
+            self.0.insert(it.callee.without_parentheses().span());
+            oxc_ast_visit::walk::walk_new_expression(self, it);
+        }
+        fn visit_tagged_template_expression(
+            &mut self,
+            it: &oxc_ast::ast::TaggedTemplateExpression<'a>,
+        ) {
+            self.0.insert(it.tag.without_parentheses().span());
+            oxc_ast_visit::walk::walk_tagged_template_expression(self, it);
+        }
+    }
+    let mut callees = Callees::default();
+    callees.visit_program(program);
+    callees.0
 }
 
 /// What the constructor parameter types that name an import end at.
@@ -858,23 +947,19 @@ fn ctor_param_type_paths<'a>(program: &Program<'a>) -> Vec<Vec<oxc_str::Ident<'a
     paths
 }
 
-/// [`ParamTypes`] of the import `local` (`a: t.I1`, `t: P2.T`), from the
-/// [`ctor_param_type_paths`].
+/// [`ParamTypes`] of an import, from the [`ctor_param_type_paths`] that
+/// start at it (`a: t.I1`, `t: P2.T`).
 #[cfg(feature = "cross_file_elision")]
 fn param_types_of(
-    param_paths: &[Vec<oxc_str::Ident<'_>>],
-    local: &str,
+    param_paths: &[Vec<String>],
     imported: &Imported<'_>,
     analyzer: &super::CrossFileAnalyzer,
     from: &std::path::Path,
 ) -> ParamTypes {
     let mut found = ParamTypes::None;
-    for type_path in param_paths.iter().filter(|path| path[0].as_str() == local) {
-        let export_path: Vec<&str> = imported
-            .name
-            .into_iter()
-            .chain(type_path[1..].iter().map(oxc_str::Ident::as_str))
-            .collect();
+    for type_path in param_paths {
+        let export_path: Vec<&str> =
+            imported.name.into_iter().chain(type_path[1..].iter().map(String::as_str)).collect();
         if export_path.is_empty()
             || analyzer.type_path_end(imported.module, &export_path, from) == PathEnd::Unknown
         {
