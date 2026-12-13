@@ -4596,8 +4596,9 @@ impl<'a> HtmlToR3Transform<'a> {
     }
 
     /// Parses a binding prefix (`bind-`, `let-`, `ref-`, `on-`, `bindon-`) from an
-    /// attribute name. Angular v22 matches these against the raw name; a `data-`
-    /// prefix is no longer stripped, so `data-on-x` is not an event binding.
+    /// attribute name. Callers pass the name from [`Self::normalize_attribute_name`],
+    /// so `data-on-x` is an event binding before 22.0.0-next.0 and a plain
+    /// attribute from then on.
     fn parse_binding_prefix<'b>(&self, name: &'b str) -> Option<(BindingPrefix, &'b str)> {
         for (prefix, kind) in BIND_NAME_PREFIXES {
             if let Some(rest) = name.strip_prefix(prefix) {
