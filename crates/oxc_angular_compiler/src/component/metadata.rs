@@ -637,6 +637,16 @@ impl AngularVersion {
         ])
     }
 
+    /// Check if a template attribute name loses a case-insensitive `data-` prefix
+    /// before its binding syntax is read (`normalizeAttributeName`), so
+    /// `data-[title]="x"` is `[title]="x"`.
+    ///
+    /// Removed in 22.0.0-next.0; every published 19.x, 20.x and 21.x compiler
+    /// (21.2.27 too) still strips it (published `@angular/compiler` packages).
+    pub fn strips_data_attribute_prefix(&self) -> bool {
+        self.cmp_release(&Self::new(22, 0, 0).with_prerelease(Prerelease::Next(0))).is_lt()
+    }
+
     /// Check if the template check of
     /// [`AngularVersion::rejects_template_event_attribute_bindings`] reads a
     /// namespaced name: it tests the local name after the last `:`
