@@ -229,11 +229,11 @@ describe('SSR Manifest Generation (Issue #60)', () => {
           }),
         )
         const text = page.replace(/\r\n?/g, '\n')
-        const size = Buffer.byteLength(page, 'utf-8')
+        // Like the Angular CLI, `size` is the UTF-8 byte length of what text() returns.
         expect(pages, page).toEqual({
           names: ['index.csr.html', 'index.server.html'],
-          csr: { size: size + csr.length - text.length, hash: '', text: csr },
-          server: { size, hash: '', text },
+          csr: { size: Buffer.byteLength(csr, 'utf-8'), hash: '', text: csr },
+          server: { size: Buffer.byteLength(text, 'utf-8'), hash: '', text },
         })
         expect(ngcmOffset(page) < 0, page).toBe(csr === text)
       }
@@ -992,9 +992,17 @@ describe('SSR Manifest Generation (Issue #60)', () => {
           indexHtmlContent: PAGE,
         })
         expect(runInNewContext(literal(out))).toBe(runInNewContext(literal(outside)))
-        expect(out).toContain('size: 36,')
-        expect(outside).toContain('size: 36,')
+        // The text has LF where the page has CRLF or CR, so its size is 35, not 36.
+        expect(Buffer.byteLength(PAGE)).toBe(36)
+        expect(out).toContain('size: 35,')
+        expect(outside).toContain('size: 35,')
         expect(await readPages(out)).toEqual(await readPages(outside))
+        expect((await readPages(out)).server.size).toBe(
+          Buffer.byteLength((await readPages(out)).server.text),
+        )
+        expect((await readPages(out)).csr.size).toBe(
+          Buffer.byteLength((await readPages(out)).csr.text),
+        )
         expect((await readPages(out)).csr.text).toBe(
           '<html>\n<body ngcm="">`${x}\\</body>\n</html>\n',
         )

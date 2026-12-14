@@ -52,9 +52,23 @@ export function generateAppManifestCode(options: {
     ssrEntryImport,
     baseHref,
     `\`${escapeUnsafeChars(indexHtmlContent)}\``,
-    String(Buffer.byteLength(indexHtmlContent, 'utf-8')),
+    String(pageSize(indexHtmlContent)),
     String(ngcmOffset(indexHtmlContent)),
   )
+}
+
+/** The text of the page in a template literal, which reads CRLF and CR as LF. */
+function pageText(page: string): string {
+  return page.replace(/\r\n?/g, '\n')
+}
+
+/**
+ * The UTF-8 byte length of the text that `text()` returns, like the Angular
+ * CLI, which subtracts one byte for each CRLF (@angular/build
+ * src/utils/server-rendering/manifest.ts). A lone CR reads as LF, one byte too.
+ */
+function pageSize(page: string): number {
+  return Buffer.byteLength(pageText(page), 'utf-8')
 }
 
 /**
@@ -73,7 +87,7 @@ export function generateAppManifestCode(options: {
  * or MathML is not the tag.
  */
 export function ngcmOffset(page: string): number {
-  const tag = bodyStartTag(page.replace(/\r\n?/g, '\n'))
+  const tag = bodyStartTag(pageText(page))
   return !tag || tag.hasNgcm ? -1 : tag.attrsEnd
 }
 
@@ -671,7 +685,7 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
       const literal = '`' + escapeUnsafeChars(page).replace(/\r\n?|\n/g, '\\n') + '`'
       return {
         code: code
-          .replaceAll(PAGE_SIZE_TOKEN, String(Buffer.byteLength(page, 'utf-8')))
+          .replaceAll(PAGE_SIZE_TOKEN, String(pageSize(page)))
           .replaceAll(PAGE_NGCM_TOKEN, String(ngcmOffset(page)))
           .replaceAll(PAGE_TOKEN, () => literal),
         map: null,
