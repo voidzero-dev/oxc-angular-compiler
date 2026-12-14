@@ -18,9 +18,16 @@ const __dirname = fileURLToPath(new URL('.', import.meta.url))
 const APP_DIR = join(__dirname, '../app')
 const SSR_OUT_DIR = join(APP_DIR, 'dist-ssr')
 
-/** `index.csr.html` and `index.server.html` share one page object (any quotes, minified names). */
-const SHARED_PAGE =
-  /["']index\.csr\.html["']:\s*([\w$]+),\s*["']index\.server\.html["']:\s*\1(?![\w$])/
+/** `index.csr.html` and `index.server.html` are two page objects (any quotes, minified names). */
+const PAGE_ASSETS =
+  /["']index\.csr\.html["']:\s*([\w$]+),\s*["']index\.server\.html["']:\s*(?!\1(?![\w$]))[\w$]+(?![\w$])/
+
+/** Both page assets come from one copy of index.html; index.csr.html adds `ngcm` to its body. */
+function expectPageAssets(content: string): void {
+  expect(content).toMatch(PAGE_ASSETS)
+  expect(content.split('<title>Angular E2E Fixture</title>')).toHaveLength(2)
+  expect(content).toMatch(/ ngcm=\\?"\\?"/)
+}
 
 /**
  * Helper: write a temporary file in the e2e app and track it for cleanup.
@@ -165,7 +172,7 @@ export default defineConfig({
 
     const content = readFileSync(join(SSR_OUT_DIR, 'server/server.js'), 'utf-8')
     expect(content).toContain('index.server.html')
-    expect(content).toMatch(SHARED_PAGE)
+    expectPageAssets(content)
     expect(content).toContain('/assets/index-')
     expect(content).not.toContain('/src/main.ts')
 
@@ -233,7 +240,7 @@ export default defineConfig({
       // Round 1, fresh outDir.
       const first = await settle()
       expect(first.server).toContain('index.server.html')
-      expect(first.server).toMatch(SHARED_PAGE)
+      expectPageAssets(first.server)
       expect(first.server).not.toContain('/src/main.ts')
 
       // A client-only change: the server has no import of main.ts.
@@ -298,8 +305,8 @@ export default defineConfig({
     const serverOut = join(SSR_OUT_DIR, 'server.js')
     const content = readFileSync(serverOut, 'utf-8')
 
-    // One page object, served as both assets of the app manifest
-    expect(content).toMatch(SHARED_PAGE)
+    // Both page assets of the app manifest, from one copy of the page
+    expectPageAssets(content)
   })
 
   test('injected engine manifest includes entryPoints and supportedLocales', () => {
