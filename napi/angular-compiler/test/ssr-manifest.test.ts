@@ -161,6 +161,20 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         ],
         // `<scripts>` is no script element.
         ['<scripts><body></scripts>', '<scripts><body ngcm=""></scripts>'],
+        // Not a `<body` in an attribute value of an earlier tag.
+        [
+          '<link rel="stylesheet" href="/t.css" onload="window.b = \'<body>\'"><body class=a>',
+          '<link rel="stylesheet" href="/t.css" onload="window.b = \'<body>\'"><body class=a ngcm="">',
+        ],
+        [
+          "<meta content='<body x>'><a title=<body>><body>",
+          '<meta content=\'<body x>\'><a title=<body>><body ngcm="">',
+        ],
+        // Short comments, a doctype and a processing instruction.
+        [
+          '<!DOCTYPE html><!--><!---><?x <body>?><body>',
+          '<!DOCTYPE html><!--><!---><?x <body>?><body ngcm="">',
+        ],
       ]
       // A body with ngcm already, no body tag, or one cut off at the end.
       const unchanged = [
