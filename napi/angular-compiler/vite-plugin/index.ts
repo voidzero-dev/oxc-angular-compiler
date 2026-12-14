@@ -636,6 +636,17 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     }
   }
 
+  // With `server.hmr: false` (always under Vitest) Vite never calls
+  // `handleHotUpdate`, so nothing above would invalidate the readers of a
+  // changed file. There the files `reader` reads join the module graph as
+  // its imports instead, as styles and templates do (see `transform`):
+  // Vitest finds the tests to re-run through the edge, and Vite drops the
+  // reader's cached transform. Call after `recordScriptDeps(reader, ...)`.
+  function addScriptDepEdges(reader: string, addWatchFile: (file: string) => void): void {
+    if (resolvedConfig?.server?.hmr !== false) return
+    for (const dep of readerScriptDeps.get(reader) ?? []) addWatchFile(dep)
+  }
+
   // Record the preprocessor dependencies of a compiled style and rebuild the
   // reverse map (dep -> owning styles). Replaces any previous registration for
   // the style, so it is safe to call again whenever the style is (re)compiled
@@ -1408,8 +1419,9 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             )
             // Same as for a component below: watch the files the compiler
             // read (an inlined `const enum` read leaves no import). In serve
-            // mode they stay out of the module graph; `handleHotUpdate`
-            // invalidates this file when one of them changes.
+            // mode they stay out of the module graph, unless `server.hmr` is
+            // false; `handleHotUpdate` invalidates this file when one of them
+            // changes.
             const fileDir = dirname(id)
             const readDeps = result.dependencies.map((dep) =>
               isAbsolute(dep) ? dep : resolve(fileDir, dep),
@@ -1419,6 +1431,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             } else if (viteServer) {
               recordScriptDeps(id, readDeps)
               for (const dep of readDeps) watchFile(dep)
+              addScriptDepEdges(id, (file) => this.addWatchFile(file))
             }
             for (const error of result.errors) {
               this.error(describeDiagnostic(error))
@@ -1524,9 +1537,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           // `handleHotUpdate` and https://github.com/voidzero-dev/oxc-angular-compiler/issues/443.
           if (watchMode && viteServer) {
             // Script files the compiler read stay out of the graph (only
-            // templates may join it, see below); `handleHotUpdate`
-            // invalidates this file when one of them changes.
+            // templates may join it, see below), unless `server.hmr` is
+            // false; `handleHotUpdate` invalidates this file when one of
+            // them changes.
             recordScriptDeps(id, allDeps)
+            addScriptDepEdges(id, (file) => this.addWatchFile(file))
 
             // Prune stale reverse mappings: if this component previously
             // referenced different resources (e.g., templateUrl was renamed),
@@ -1717,6 +1732,14 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       // reads the old template or stylesheet.
       watchChange(id) {
         invalidateCachedFile(id)
+        // Also the readers of a changed script file. Their module-graph
+        // edge to it (see `addScriptDepEdges`) only makes Vite soft-invalidate
+        // a reader whose code still imports the file: it would serve the old
+        // transform with fresh import URLs. Vite runs this hook before it
+        // invalidates the file's modules, which keeps a reader hard-invalidated.
+        if (resolvedConfig?.server?.hmr === false && viteServer) {
+          invalidateScriptDepReaders(id, viteServer.moduleGraph)
+        }
       },
       // In a Vitest `test.projects` entry, the project's server does not
       // watch: only Vitest's root server does, and it does not hold this
@@ -1729,7 +1752,10 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         if (!watcher || vitest.vite === viteServer) return
         vitestRootWatcher = watcher
         for (const event of ['change', 'add', 'unlink']) {
-          watcher.on(event, (file: string) => invalidateCachedFile(file))
+          watcher.on(event, (file: string) => {
+            invalidateCachedFile(file)
+            if (viteServer) invalidateScriptDepReaders(file, viteServer.moduleGraph)
+          })
         }
       },
       async handleHotUpdate(ctx) {
