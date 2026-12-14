@@ -57,7 +57,8 @@ struct Entry {
     files: Vec<(PathBuf, FileStamp)>,
 }
 
-/// `tsconfig_path` as given -> its last load.
+/// `tsconfig_path`, relative to the current directory when it is relative,
+/// -> its last load.
 static CACHE: LazyLock<Mutex<FxHashMap<PathBuf, Entry>>> = LazyLock::new(Mutex::default);
 
 /// The tsconfig `file` is compiled with under the tsconfig at `tsconfig_path`:
@@ -73,6 +74,15 @@ pub(super) fn tsconfig_for(tsconfig_path: &Path, file: &Path) -> Option<Arc<TsCo
 }
 
 fn load(tsconfig_path: &Path) -> Option<Arc<Loaded>> {
+    // A relative path is looked up under the current directory now: after
+    // a `chdir` it names another project's tsconfig.
+    let absolute;
+    let tsconfig_path = if tsconfig_path.is_absolute() {
+        tsconfig_path
+    } else {
+        absolute = std::env::current_dir().ok()?.join(tsconfig_path);
+        &absolute
+    };
     if let Some(entry) = CACHE.lock().unwrap_or_else(PoisonError::into_inner).get(tsconfig_path)
         && entry.files.iter().all(|(file, read_at)| stamp(file) == *read_at)
     {

@@ -230,6 +230,51 @@ fn tsconfig_through_a_symlinked_dir() {
     assert!(reads(&project, "@app/shared/values", Some(&link.join("tsconfig.json"))));
 }
 
+/// A relative `tsconfig_path` names the tsconfig under the current
+/// directory at the time of the transform: after a `chdir`, the same
+/// relative path is another project's tsconfig, and that one is read, not
+/// the one cached for the first project.
+///
+/// The only test here that changes the current directory: the others give
+/// absolute paths, so it can run beside them.
+#[test]
+fn relative_tsconfig_path_follows_the_current_directory() {
+    struct RestoreDir(PathBuf);
+    impl Drop for RestoreDir {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
+    let _restore = RestoreDir(std::env::current_dir().unwrap());
+    let selector = |root: &Path| {
+        let source = component("@lib/values");
+        let file = write(root, "src/app/x.ts", &source);
+        let code: String = compile(&file, &source, Some(Path::new("tsconfig.json")))
+            .code
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        code.split_once("selectors:[[\"")
+            .map(|(_, rest)| rest.split('"').next().unwrap().to_string())
+    };
+    let project = |name: &str| {
+        let (dir, root) = real_dir();
+        write(&root, &format!("{name}/values.ts"), &VALUES.replace("app-x", name));
+        write(
+            &root,
+            "tsconfig.json",
+            &format!(r#"{{ "compilerOptions": {{ "paths": {{ "@lib/*": ["./{name}/*"] }} }} }}"#),
+        );
+        (dir, root)
+    };
+    let (_a, a) = project("app-a");
+    let (_b, b) = project("app-b");
+    std::env::set_current_dir(&a).unwrap();
+    assert_eq!(selector(&a).as_deref(), Some("app-a"));
+    std::env::set_current_dir(&b).unwrap();
+    assert_eq!(selector(&b).as_deref(), Some("app-b"));
+}
+
 #[test]
 fn unparsable_tsconfig_is_not_used() {
     let (_dir, root) = real_dir();
