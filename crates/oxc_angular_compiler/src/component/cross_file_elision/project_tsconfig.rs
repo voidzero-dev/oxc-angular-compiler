@@ -3,7 +3,8 @@
 //! files changes.
 //!
 //! ```text
-//! tsconfig_path ──▶ CACHE hit, every file's stamp unchanged? ── yes ─▶ Loaded
+//! tsconfig_path ──▶ CACHE hit, same real path, every file's stamp
+//!                   unchanged? ── yes ─▶ Loaded
 //!                        │ no
 //!                        ▼
 //!                  oxc_resolver loads it: `extends` chain, `references`
@@ -53,6 +54,9 @@ struct Loaded {
 
 /// What one load of a tsconfig gave, and each file it read with its stamp.
 struct Entry {
+    /// The real path of `tsconfig_path` when it was read: once a link on
+    /// the way points elsewhere, it names a file never stamped.
+    config_file: PathBuf,
     loaded: Option<Arc<Loaded>>,
     files: Vec<(PathBuf, FileStamp)>,
 }
@@ -83,14 +87,15 @@ fn load(tsconfig_path: &Path) -> Option<Arc<Loaded>> {
         absolute = std::env::current_dir().ok()?.join(tsconfig_path);
         &absolute
     };
+    // By its real path, as bundlers hand over module ids: a project's
+    // directory is then a prefix of the files it owns.
+    let config_file = PathBuf::from(super::real_path(tsconfig_path));
     if let Some(entry) = CACHE.lock().unwrap_or_else(PoisonError::into_inner).get(tsconfig_path)
+        && entry.config_file == config_file
         && entry.files.iter().all(|(file, read_at)| stamp(file) == *read_at)
     {
         return entry.loaded.clone();
     }
-    // By its real path, as bundlers hand over module ids: a project's
-    // directory is then a prefix of the files it owns.
-    let config_file = PathBuf::from(super::real_path(tsconfig_path));
     // Stamped before reading: an edit made while reading is seen next time.
     let mut files = vec![(config_file.clone(), stamp(&config_file))];
     let resolver = Resolver::new(ResolveOptions {
@@ -113,7 +118,10 @@ fn load(tsconfig_path: &Path) -> Option<Arc<Loaded>> {
     };
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     if keep {
-        cache.insert(tsconfig_path.to_path_buf(), Entry { loaded: loaded.clone(), files });
+        cache.insert(
+            tsconfig_path.to_path_buf(),
+            Entry { config_file, loaded: loaded.clone(), files },
+        );
     } else {
         cache.remove(tsconfig_path);
     }
@@ -219,6 +227,28 @@ mod tests {
             last = next;
         }
         assert_eq!(last.tsconfig.diagnostics(), []);
+    }
+
+    /// A tsconfig named through a link is read again once the link points
+    /// at another file, though the file it pointed at is unchanged.
+    #[cfg(unix)]
+    #[test]
+    fn repointed_link_is_read_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("a.json"), r#"{ "compilerOptions": { "baseUrl": "./a" } }"#)
+            .unwrap();
+        std::fs::write(root.join("b.json"), r#"{ "compilerOptions": { "baseUrl": "./b" } }"#)
+            .unwrap();
+        let tsconfig = root.join("tsconfig.json");
+        std::os::unix::fs::symlink(root.join("a.json"), &tsconfig).unwrap();
+        let first = load(&tsconfig).unwrap();
+        assert_eq!(first.tsconfig.path(), root.join("a.json"));
+        std::fs::remove_file(&tsconfig).unwrap();
+        std::os::unix::fs::symlink(root.join("b.json"), &tsconfig).unwrap();
+        let next = load(&tsconfig).unwrap();
+        assert_eq!(next.tsconfig.path(), root.join("b.json"));
+        assert!(Arc::ptr_eq(&next, &load(&tsconfig).unwrap()));
     }
 
     /// An `extends` of a package that is not installed names no file a
