@@ -247,7 +247,10 @@ export default defineConfig({
       writeFileSync(mainPath, `${mainSource}\nconsole.log('oxc-705')\n`)
       const second = await settle(first.entry)
       expect(second.server).not.toContain(first.entry)
-      expect(log).not.toContain('vite-ssr-manifest')
+      // The fixture has no @angular/ssr, so critical CSS warns once that it is not found.
+      const ssrNotFound = /^.*could not read @angular\/ssr\/package\.json.*$/gm
+      expect(log.match(ssrNotFound)).toHaveLength(1)
+      expect(log.replaceAll(ssrNotFound, '')).not.toContain('vite-ssr-manifest')
     } finally {
       child.kill()
       writeFileSync(mainPath, mainSource)

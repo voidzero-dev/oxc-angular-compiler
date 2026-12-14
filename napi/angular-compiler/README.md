@@ -251,6 +251,10 @@ interface PluginOptions {
 
   // SSR
   ssrEntry?: string
+  // Give @angular/ssr the client CSS in the SSR manifest, so it inlines the
+  // critical CSS of each server-rendered page (default: true, like the
+  // Angular CLI's production builds; see below)
+  inlineCriticalCss?: boolean
 
   // Template hook, applied during both the initial build and HMR
   templateTransform?: (content: string, filePath: string) => string
@@ -292,6 +296,30 @@ interface PluginOptions {
 - `"auto"` or `undefined`: follow the resolved Vite minification settings
 
 For `"auto"`, the plugin uses `build.cssMinify` when it is set, otherwise it falls back to `build.minify`. In dev, `"auto"` defaults to `false`.
+
+### Critical CSS in SSR
+
+Like the Angular CLI, the SSR manifest gives `@angular/ssr` the CSS files of
+the client build, so each server-rendered page gets the CSS it uses in a
+`<style>`, and loads the stylesheets without blocking rendering. The manifest
+follows the `@angular/ssr` installed for the server entry:
+
+| `@angular/ssr`              | The manifest has                                                                                                 |
+| --------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| 22.2+ (depends on beasties) | `criticalCssPlans`, compiled with the beasties `@angular/ssr` depends on, and the page's `ngCspNonce` as `nonce` |
+| 19 to 22.1                  | the CSS files as server assets, by file name, with relative `url()`s made relative to the page                   |
+
+- With `vite build --app`, all CSS files of the client build are given, as the
+  CLI gives them. A server built in a separate run reads the CSS files that the
+  built client `index.html` links.
+- Before 22.2, `@angular/ssr` finds a stylesheet by its file name only, so two
+  CSS files of the same name (in different directories) warn.
+- `index.csr.html` (served as is for `RenderMode.Client`) gets no critical CSS:
+  unlike the CLI, the plugin does not inline it at build time.
+- When the build cannot find `@angular/ssr` from the server entry, it lists the
+  CSS files as for 19 to 22.1; when it cannot load the beasties of a 22.2+, it
+  gives no critical CSS. Both warn.
+- `inlineCriticalCss: false` turns it off.
 
 ### zone.js and `async`/`await`
 

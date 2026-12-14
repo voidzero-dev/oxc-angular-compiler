@@ -1,7 +1,18 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 
 import { createBuilder, type InlineConfig } from 'vite'
@@ -22,7 +33,9 @@ import {
   generateAppManifestCode,
   generateAppEngineManifestCode,
   ngcmOffset,
+  type SsrManifestPluginOptions,
 } from '../vite-plugin/angular-ssr-manifest-plugin.js'
+import { findNonce, rebaseCssUrls, stylesheetHrefs } from '../vite-plugin/critical-css.js'
 
 const manifestQuery = '?oxc-angular-ssr-manifest'
 
@@ -46,15 +59,77 @@ const fakeSsrPackage = (name: string, dir = 'node_modules') => ({
 })
 
 /**
- * Runs manifest code with a stub `@angular/ssr` and reads the two page assets
- * of its app manifest, like AngularServerApp does.
+ * Writes `node_modules/@angular/ssr/package.json` in `root` with `dependencies`.
+ * `compiler` is the code of a `beasties/compiler` next to it, or the dir of a
+ * real beasties package to link there.
  */
-async function readPages(code: string) {
+function writeSsrPackage(
+  root: string,
+  dependencies: Record<string, string>,
+  compiler?: string | { link: string },
+) {
+  const ssr = join(root, 'node_modules/@angular/ssr')
+  mkdirSync(ssr, { recursive: true })
+  writeFileSync(
+    join(ssr, 'package.json'),
+    JSON.stringify({
+      name: '@angular/ssr',
+      type: 'module',
+      dependencies,
+      exports: { './package.json': { default: './package.json' }, '.': './index.mjs' },
+    }),
+  )
+  if (compiler === undefined) return
+  const beasties = join(ssr, 'node_modules/beasties')
+  mkdirSync(dirname(beasties), { recursive: true })
+  if (typeof compiler !== 'string') {
+    symlinkSync(compiler.link, beasties, 'junction')
+    return
+  }
+  mkdirSync(beasties)
+  writeFileSync(
+    join(beasties, 'package.json'),
+    '{ "name": "beasties", "type": "module", "exports": { "./compiler": "./compiler.mjs" } }',
+  )
+  writeFileSync(join(beasties, 'compiler.mjs'), compiler)
+}
+
+/** A beasties compiler whose plan of a sheet is `['plan', href, css]`. */
+const FAKE_COMPILER = `
+  export const compileSheet = (css, { href }) => ({ css, href })
+  export const encodePlan = (sheet) => ['plan', sheet.href, sheet.css]
+`
+
+/**
+ * The real beasties package that the playground's @angular/build depends on,
+ * the same version as @angular/ssr 22.3's, if installed.
+ */
+const REAL_BEASTIES = (() => {
+  try {
+    const playground = fileURLToPath(new URL('../../playground/package.json', import.meta.url))
+    const build = createRequire(playground).resolve('@angular/build/package.json')
+    return dirname(dirname(createRequire(build).resolve('beasties/compiler')))
+  } catch {
+    return undefined
+  }
+})()
+
+/** Runs manifest code with a stub `@angular/ssr` and returns its app manifest. */
+function readApp(code: string): any {
   let app: any
   runInNewContext(code.replace(/import[^;]*? from '@angular\/ssr';/g, ''), {
     __oxc_setAppManifest: (manifest: unknown) => (app = manifest),
     __oxc_setEngineManifest: () => {},
   })
+  return app
+}
+
+/**
+ * Runs manifest code with a stub `@angular/ssr` and reads the two page assets
+ * of its app manifest, like AngularServerApp does.
+ */
+async function readPages(code: string) {
+  const app = readApp(code)
   const read = async (name: string) => {
     const asset = app.assets[name]
     return { size: asset.size, hash: asset.hash, text: await asset.text() }
@@ -573,7 +648,7 @@ describe('SSR Manifest Generation (Issue #60)', () => {
       expect((await readPages(code)).server.text).toBe(`\\${page}`)
     })
 
-    it('should not inject the manifests twice', () => {
+    it('should not inject the manifests twice', async () => {
       // A server environment can bundle another one's output (Nitro).
       const plugin = ssrManifestPlugin({})
       ;(plugin.configResolved as Function)({ root: '/app', base: '/' })
@@ -584,14 +659,15 @@ describe('SSR Manifest Generation (Issue #60)', () => {
           '/app/.nitro/vite/services/ssr/index.mjs',
         )
 
-      const ctx = { environment: { config: { consumer: 'server' } } }
+      const ctx = { environment: { config: { consumer: 'server' } }, warn: () => {} }
       const entry = '/app/src/server.ts'
       const { id } = (plugin.resolveId as any).handler.call(
         ctx,
         `./server.ts${manifestQuery}`,
         entry,
       )
-      const bundled = (plugin.load as Function).call(ctx, id) + 'new AngularNodeAppEngine();'
+      const bundled =
+        (await (plugin.load as Function).call(ctx, id)) + 'new AngularNodeAppEngine();'
       expect(transform(bundled)).toBeUndefined()
 
       // Nor into code that already imports them.
@@ -626,11 +702,15 @@ describe('SSR Manifest Generation (Issue #60)', () => {
       [...roots, ...stamps].forEach((path) => rmSync(path, { recursive: true, force: true })),
     )
 
-    /** A root with the source index.html and, when given, a built `dist/client/index.html`. */
+    /**
+     * A root with the source index.html, an @angular/ssr before 22.2 (no
+     * beasties) and, when given, a built `dist/client/index.html`.
+     */
     function tempRoot(built?: string): string {
       const root = mkdtempSync(join(tmpdir(), 'oxc-angular-ssr-manifest-'))
       roots.push(root)
       writeFileSync(join(root, 'index.html'), SOURCE)
+      writeSsrPackage(root, {})
       if (built) {
         mkdirSync(join(root, 'dist/client'), { recursive: true })
         writeFileSync(join(root, 'dist/client/index.html'), built)
@@ -653,10 +733,18 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         builder,
         watch,
         order = ['client', 'ssr'],
-      }: { builder?: boolean; watch?: boolean | string[]; order?: string[] } = {},
+        options = {},
+        base = '/',
+      }: {
+        builder?: boolean
+        watch?: boolean | string[]
+        order?: string[]
+        options?: SsrManifestPluginOptions
+        base?: string
+      } = {},
     ) {
-      const plugin = ssrManifestPlugin({}) as any
-      plugin.configResolved({ root, base: '/' })
+      const plugin = ssrManifestPlugin(options) as any
+      plugin.configResolved({ root, base })
       const environments = Object.fromEntries(
         order.map((name) => [name, name === 'client' ? { build: { outDir: 'dist/client' } } : {}]),
       )
@@ -699,14 +787,19 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         async server(...modules: string[]): Promise<(string | undefined)[]> {
           await plugin.buildStart.handler.call(context('ssr'))
           const ctx = context('ssr')
-          return modules.map((code, i) => {
+          const codes: (string | undefined)[] = []
+          for (const [i, code] of modules.entries()) {
             const id = join(root, `src/server${i}.ts`)
             const result = plugin.transform.call(ctx, code, id)
-            if (!result) return
+            if (!result) {
+              codes.push(undefined)
+              continue
+            }
             const [, specifier] = result.code.match(/import "(.+)";\n$/)
             const manifest = plugin.resolveId.handler.call(ctx, specifier, id)
-            return plugin.load.call(ctx, manifest.id)
-          })
+            codes.push(await plugin.load.call(ctx, manifest.id))
+          }
+          return codes
         },
         /** The server's renderChunk of a chunk with `code`. */
         async render(code: string): Promise<string | undefined> {
@@ -1182,6 +1275,345 @@ describe('SSR Manifest Generation (Issue #60)', () => {
       const ssrFirst = await serverBuild(root2, { builder: true, order: ['ssr', 'client'] })
       expect(ssrFirst.warnings).toHaveLength(1)
       expect(ssrFirst.warnings[0]).toMatch(/client-rendered pages stay blank\. List `client` first/)
+    })
+
+    describe('critical CSS', () => {
+      // A page whose CSS file is linked as Vite links it, and the CSS the
+      // client bundle has for it: a font next to it (base './'), a backslash
+      // escape, and URLs that must stay.
+      const CSS_PAGE =
+        '<html><head><link rel="stylesheet" crossorigin href="./assets/index-abc.css"></head>' +
+        '<body><app-root></app-root></body></html>'
+      const CSS =
+        '@font-face{src:url(./font-X.woff2)}.hero{background:url("../img/a.png?v=1#h")}' +
+        '.icon:before{content:"\\f101"}.d{background:url(data:image/png;base64,AA)}' +
+        '.e{background:url(/abs.png)}.f{background:url(https://cdn.test/f.png)}.g{fill:url(#grad)}'
+      const REBASED =
+        '@font-face{src:url(assets/font-X.woff2)}.hero{background:url("img/a.png?v=1#h")}' +
+        '.icon:before{content:"\\f101"}.d{background:url(data:image/png;base64,AA)}' +
+        '.e{background:url(/abs.png)}.f{background:url(https://cdn.test/f.png)}.g{fill:url(#grad)}'
+      const cssAsset = (fileName: string, source: string | Uint8Array) => ({
+        [fileName]: { type: 'asset', fileName, source },
+      })
+      /** A root with an @angular/ssr of 22.2+ (with beasties) and a compiler, unless null. */
+      const newRoot = (compiler: string | { link: string } | null = FAKE_COMPILER) => {
+        const root = tempRoot()
+        writeSsrPackage(root, { beasties: '0.5.5' }, compiler ?? undefined)
+        return root
+      }
+      /** The app manifest of a server built after a client bundle, outside watch mode. */
+      async function manifest(
+        root: string,
+        bundle: Record<string, unknown>,
+        options: SsrManifestPluginOptions = {},
+      ) {
+        const build = app(root, { builder: true, options })
+        await build.clientStart()
+        await build.clientBundle(bundle)
+        const [code] = await build.server(ENGINE)
+        return { app: readApp(code!), code: code!, warnings: build.warnings }
+      }
+
+      it('lists the CSS files by bare name for @angular/ssr before 22.2', async () => {
+        const { app, code, warnings } = await manifest(tempRoot(), {
+          ...page(CSS_PAGE),
+          ...cssAsset('assets/index-abc.css', new TextEncoder().encode(CSS)),
+        })
+        expect(warnings).toEqual([])
+        expect(app.inlineCriticalCss).toBe(true)
+        expect(app).not.toHaveProperty('criticalCssPlans')
+        expect(app).not.toHaveProperty('nonce')
+        // The runtime reads `getServerAsset(path.split('/').pop())`: as an
+        // object (19.0.3+) and as a Map (19.0.0-19.0.2).
+        expect(Object.keys(app.assets)).toEqual([
+          'index.csr.html',
+          'index.server.html',
+          'index-abc.css',
+        ])
+        expect(await app.assets['index-abc.css'].text()).toBe(REBASED)
+        expect(await app.assets.get('index-abc.css').text()).toBe(REBASED)
+        expect(app.assets.has('assets/index-abc.css')).toBe(false)
+        expect(app.assets['index-abc.css']).toMatchObject({
+          size: Buffer.byteLength(REBASED),
+          hash: '',
+        })
+        // The CSS is in the code once, as a JSON string.
+        expect(code.split('content:\\"\\\\f101\\"')).toHaveLength(2)
+      })
+
+      it('gives @angular/ssr 22.2+ the plans of its own beasties, and the nonce', async () => {
+        const NONCE_PAGE = CSS_PAGE.replace('<app-root>', '<app-root ngCspNonce="r4nd0m">')
+        const { app, warnings } = await manifest(newRoot(), {
+          ...page(NONCE_PAGE),
+          ...cssAsset('assets/index-abc.css', CSS),
+          ...cssAsset('assets/lazy-def.css', '.lazy{color:red}'),
+        })
+        expect(warnings).toEqual([])
+        // Like the CLI: `href` is the file's path, and its url()s are left to the compiler.
+        expect(app.criticalCssPlans).toEqual([
+          ['plan', 'assets/index-abc.css', CSS],
+          ['plan', 'assets/lazy-def.css', '.lazy{color:red}'],
+        ])
+        expect(app.nonce).toBe('r4nd0m')
+        expect(app.inlineCriticalCss).toBe(true)
+        expect(Object.keys(app.assets)).toEqual(['index.csr.html', 'index.server.html'])
+
+        // No nonce in the page, none in the manifest; no CSS, no plans.
+        const plain = await manifest(newRoot(), page(CSS_PAGE))
+        expect(plain.app).not.toHaveProperty('nonce')
+        expect(plain.app).not.toHaveProperty('criticalCssPlans')
+      })
+
+      it.skipIf(!REAL_BEASTIES)('compiles plans with the real beasties', async () => {
+        const { app } = await manifest(newRoot({ link: REAL_BEASTIES! }), {
+          ...page(CSS_PAGE),
+          ...cssAsset('assets/index-abc.css', CSS),
+        })
+        const [plan] = app.criticalCssPlans
+        expect(plan[1]).toBe('assets/index-abc.css')
+        // The 22.2+ compiler rebases url()s against `href` itself.
+        expect(JSON.stringify(plan)).toContain('url(assets/font-X.woff2)')
+        expect(JSON.stringify(plan)).toContain('url(\\"img/a.png?v=1#h\\")')
+      })
+
+      it('warns once and inlines nothing when the beasties of @angular/ssr 22.2+ is missing', async () => {
+        const root = newRoot(null)
+        const build = app(root, { builder: true })
+        await build.clientStart()
+        await build.clientBundle({ ...page(CSS_PAGE), ...cssAsset('assets/index-abc.css', CSS) })
+        const [first, second] = await build.server(ENGINE, ENGINE)
+        for (const code of [first, second]) {
+          const manifest = readApp(code!)
+          expect(manifest.inlineCriticalCss).toBe(false)
+          expect(manifest).not.toHaveProperty('criticalCssPlans')
+          expect(Object.keys(manifest.assets)).toEqual(['index.csr.html', 'index.server.html'])
+        }
+        await build.server(ENGINE)
+        expect(build.warnings).toHaveLength(1)
+        expect(build.warnings[0]).toContain(
+          `could not load beasties/compiler next to ${join(realpathSync(root), 'node_modules/@angular/ssr/package.json')} (Error: beasties not found)`,
+        )
+        expect(build.warnings[0]).toContain('rendered pages get no critical CSS')
+      })
+
+      it('lists the CSS files with a warning when @angular/ssr is not found at build time', async () => {
+        const root = tempRoot()
+        rmSync(join(root, 'node_modules'), { recursive: true })
+        const build = app(root, { builder: true })
+        await build.clientStart()
+        await build.clientBundle({ ...page(CSS_PAGE), ...cssAsset('assets/index-abc.css', CSS) })
+        const [code] = await build.server(ENGINE, ENGINE)
+        await build.server(ENGINE)
+        const manifest = readApp(code!)
+        expect(manifest.inlineCriticalCss).toBe(true)
+        expect(await manifest.assets['index-abc.css'].text()).toBe(REBASED)
+        expect(build.warnings).toHaveLength(1)
+        expect(build.warnings[0]).toMatch(/^could not read @angular\/ssr\/package\.json from /)
+      })
+
+      it('turns inlining off with inlineCriticalCss: false', async () => {
+        // Without @angular/ssr too: nothing is resolved, so nothing warns.
+        const noSsr = tempRoot()
+        rmSync(join(noSsr, 'node_modules'), { recursive: true })
+        for (const root of [tempRoot(), newRoot(), noSsr]) {
+          const { app, warnings } = await manifest(
+            root,
+            {
+              ...page(CSS_PAGE.replace('<app-root>', '<app-root ngCspNonce="n">')),
+              ...cssAsset('assets/index-abc.css', CSS),
+            },
+            { inlineCriticalCss: false },
+          )
+          expect(warnings).toEqual([])
+          expect(app.inlineCriticalCss).toBe(false)
+          expect(app).not.toHaveProperty('criticalCssPlans')
+          expect(app).not.toHaveProperty('nonce')
+          expect(Object.keys(app.assets)).toEqual(['index.csr.html', 'index.server.html'])
+        }
+      })
+
+      it('warns when two CSS files have the same name before 22.2', async () => {
+        const { app, warnings } = await manifest(tempRoot(), {
+          ...page(CSS_PAGE),
+          ...cssAsset('assets/a.css', '.one{}'),
+          ...cssAsset('other/a.css', '.two{}'),
+        })
+        expect(await app.assets['a.css'].text()).toBe('.one{}')
+        expect(warnings).toEqual([
+          'other/a.css and assets/a.css have the same file name, and @angular/ssr before 22.2 ' +
+            'reads critical CSS by file name, so pages that link other/a.css inline assets/a.css.',
+        ])
+      })
+
+      it('keeps CSS text that looks like a placeholder or a template literal', async () => {
+        const text = '.x:before{content:"__oxc_angular_index_html_ `${a}` \\\\"}'
+        for (const root of [tempRoot(), newRoot()]) {
+          const { app, code } = await manifest(root, {
+            ...page(CSS_PAGE),
+            ...cssAsset('assets/index-abc.css', text),
+          })
+          expect(code).not.toContain('__oxc_angular_index_html_ ')
+          if (app.criticalCssPlans) expect(app.criticalCssPlans[0][2]).toBe(text)
+          else expect(await app.assets['index-abc.css'].text()).toBe(text)
+        }
+      })
+
+      it('reads only the CSS files that the built page links when the client built earlier', async () => {
+        for (const [base, href] of [
+          ['./', './assets/index-abc.css'],
+          ['/', '/assets/index-abc.css'],
+          ['/app/', '/app/assets/index-abc.css?v=1'],
+          ['https://cdn.test/app/', 'https://cdn.test/app/assets/index-abc.css'],
+        ]) {
+          const built =
+            `<html><head><link rel="stylesheet" href="${href}">` +
+            '<link rel="stylesheet" href="https://fonts.test/a.css">' +
+            '<link rel="preload" href="./assets/preload.css">' +
+            '<!-- <link rel="stylesheet" href="./assets/old.css"> --></head>' +
+            '<body><app-root></app-root></body></html>'
+          const root = tempRoot(built)
+          mkdirSync(join(root, 'dist/client/assets'))
+          writeFileSync(join(root, 'dist/client/assets/index-abc.css'), CSS)
+          // A stale file of an earlier build (`emptyOutDir: false`).
+          writeFileSync(join(root, 'dist/client/assets/old.css'), '.old{}')
+          writeFileSync(join(root, 'dist/client/assets/preload.css'), '.preload{}')
+          const build = app(root, { base })
+          const [code] = await build.server(ENGINE)
+          const manifest = readApp(code!)
+          expect(Object.keys(manifest.assets)).toEqual([
+            'index.csr.html',
+            'index.server.html',
+            'index-abc.css',
+          ])
+          expect(await manifest.assets['index-abc.css'].text()).toBe(REBASED)
+          expect(build.warnings).toEqual([])
+        }
+      })
+
+      it('fills in the CSS of each watch round, whose file count may change', async () => {
+        for (const [root, plans] of [
+          [tempRoot(), false],
+          [newRoot(), true],
+        ] as const) {
+          const build = app(root, { builder: true, watch: true })
+          await build.clientStart()
+          const [code] = await build.server(ENGINE)
+          expect(code).toMatch(/\.\.\.__oxc_angular_index_html_css_fields_[0-9a-f]{16}__,/)
+          expect(code).toMatch(/\.\.\.__oxc_angular_index_html_css_assets_[0-9a-f]{16}__,/)
+          const first = build.render(code!)
+          await build.clientBundle({ ...page(CSS_PAGE), ...cssAsset('assets/index-abc.css', CSS) })
+          const one = readApp((await first)!)
+
+          await build.clientStart()
+          const [again] = await build.server(ENGINE)
+          const second = build.render(again!)
+          const NONCE_PAGE = CSS_PAGE.replace('<app-root>', '<app-root ngCspNonce="n2">')
+          await build.clientBundle({
+            ...page(NONCE_PAGE),
+            ...cssAsset('assets/index-abc.css', CSS),
+            ...cssAsset('assets/lazy-def.css', '.lazy{}'),
+          })
+          const out = (await second)!
+          expect(out).not.toContain('__oxc_angular')
+          const two = readApp(out)
+          if (plans) {
+            expect(one.criticalCssPlans).toHaveLength(1)
+            expect(one).not.toHaveProperty('nonce')
+            expect(two.criticalCssPlans.map((plan: string[]) => plan[1])).toEqual([
+              'assets/index-abc.css',
+              'assets/lazy-def.css',
+            ])
+            expect(two.nonce).toBe('n2')
+          } else {
+            expect(Object.keys(one.assets)).toEqual([
+              'index.csr.html',
+              'index.server.html',
+              'index-abc.css',
+            ])
+            expect(Object.keys(two.assets)).toEqual([
+              'index.csr.html',
+              'index.server.html',
+              'index-abc.css',
+              'lazy-def.css',
+            ])
+            expect(await two.assets.get('lazy-def.css').text()).toBe('.lazy{}')
+          }
+          expect(build.warnings).toEqual([])
+        }
+      })
+
+      it('rebuilds a watched server when only the CSS changes', async () => {
+        const build = app(tempRoot(), { builder: true, watch: true })
+        await startWatch(build)
+        await build.clientStart()
+        const [code] = await build.server(ENGINE)
+        const rendered = build.render(code!)
+        await build.clientBundle({ ...page(CSS_PAGE), ...cssAsset('assets/index-abc.css', CSS) })
+        await rendered
+        const [stamp] = build.watched
+        expect(readFileSync(stamp, 'utf-8')).toBe('')
+        // The same page (a CSS file name without a hash), another CSS text.
+        await build.clientStart()
+        await build.clientBundle({ ...page(CSS_PAGE), ...cssAsset('assets/index-abc.css', '.b{}') })
+        expect(readFileSync(stamp, 'utf-8')).not.toBe('')
+      })
+
+      it("finds the nonce as the Angular CLI's findNonce does", () => {
+        // @angular/build src/utils/index-file/nonce.ts: the first start tag whose
+        // first attribute matching /ngCspNonce/i has a value, as parse5 tokenizes
+        // the page (checked against @angular/build 22.3.1 with these cases).
+        const cases: [string, string | undefined][] = [
+          ['<html><body><app-root ngCspNonce="abc"></app-root></body></html>', 'abc'],
+          ['<app-root NGCSPNONCE="abc">', 'abc'],
+          ['<x data-ngCspNonce="d">', 'd'],
+          ['<!-- <a ngCspNonce="c"> --><b ngCspNonce="b">', 'b'],
+          [`<script>"<a ngCspNonce='s'>"</script><b ngCspNonce="b">`, 'b'],
+          ['<title><a ngCspNonce="t"></title><b ngCspNonce="b">', 'b'],
+          ['<style>a{} <a ngCspNonce="t"></style><b ngCspNonce="b">', 'b'],
+          ['<svg><style><a ngCspNonce="svg"></style></svg>', 'svg'],
+          [`<a title='ngCspNonce="v"'><b ngCspNonce=x>`, 'x'],
+          ['<a ngCspNonce><b ngCspNonce="b">', 'b'],
+          ['<a ngcspnonce="" data-ngcspnonce="z"><b ngCspNonce="b">', 'b'],
+          ['<a ngCspNonce="" ngCspNonce="dup"><b ngCspNonce="b">', 'b'],
+          ['<a ngCspNonce="a&amp;b&#43;&#x2F;">', 'a&b+/'],
+          ['</a ngCspNonce="e"><b ngCspNonce="b">', 'b'],
+          ['<script><!--<script></script><a ngCspNonce="esc"></script><b ngCspNonce=b>', 'b'],
+          ['<a ngCspNonce="unterminated', undefined],
+          ['no nonce here', undefined],
+        ]
+        for (const [html, nonce] of cases) expect(findNonce(html), html).toBe(nonce)
+      })
+
+      it('finds the stylesheets the page links', () => {
+        expect(
+          stylesheetHrefs(
+            '<link rel="Preload StyleSheet" href="a.css"><link rel=stylesheet href=b.css?x&amp;y>' +
+              '<link rel="preload" href="c.css"><link rel="stylesheet">' +
+              '<!-- <link rel="stylesheet" href="d.css"> --><script>"<link rel=stylesheet href=e.css>"</script>',
+          ),
+        ).toEqual(['a.css', 'b.css?x&y'])
+      })
+
+      it('rebases relative url()s as the compiler of @angular/ssr 22.2+ does', () => {
+        expect(rebaseCssUrls(CSS, 'assets/index-abc.css')).toBe(REBASED)
+        // Byte for byte as beasties 0.5.5, a space before a quote included.
+        expect(rebaseCssUrls("a{b:URL('x.png')}", 'a/b/c.css')).toBe("a{b:url('a/b/x.png')}")
+        expect(rebaseCssUrls("a{b:url( 'x.png' )}", 'a/b/c.css')).toBe("a{b:url(a/b/'x.png')}")
+        expect(rebaseCssUrls('a{b:url(x.png)}', 'index.css')).toBe('a{b:url(x.png)}')
+        expect(rebaseCssUrls('a{b:url(  )}', 'assets/i.css')).toBe('a{b:url(  )}')
+      })
+
+      /** Runs the plugin's buildApp and starts the client watcher. */
+      async function startWatch(build: ReturnType<typeof app>) {
+        const builder = {
+          environments: { client: { isBuilt: false } },
+          build: async () => ({ on: () => {} }),
+        }
+        await build.plugin.buildApp.handler.call({}, builder)
+        await (builder.build as (environment: { name: string }) => Promise<unknown>)({
+          name: 'client',
+        })
+      }
     })
   })
 })
