@@ -120,9 +120,6 @@ struct Inner {
     /// The tsconfig of the compiled file, loaded once per process (see
     /// [`project_tsconfig`]); `None` without one, or when it can't be read.
     tsconfig: Option<Arc<TsConfig>>,
-    /// `tsconfig`'s `baseUrl`, without its `paths`, when it has both: maps a
-    /// specifier through `baseUrl` alone (see [`Self::alias_targets`]).
-    base_url: Option<TsConfig>,
     /// Cache of file path -> export analysis
     cache: RefCell<FxHashMap<String, FxHashMap<String, ExportInfo>>>,
     /// Files currently being analyzed (for circular import detection)
@@ -495,28 +492,12 @@ impl CrossFileAnalyzer {
             std::iter::once("import".to_string()).chain(custom_conditions).collect();
         let dts_resolver =
             resolver.clone_with_options(ResolveOptions { condition_names, ..options });
-        // `TsConfig::resolve_path_alias_or_base_url` maps through `baseUrl`
-        // only when no `paths` pattern matches; a tsconfig with only the
-        // `baseUrl` (anchored where it is declared) maps through it always.
-        let base_url = tsconfig
-            .as_ref()
-            .filter(|tsconfig| {
-                let options = &tsconfig.compiler_options;
-                options.base_url.is_some() && options.paths.is_some()
-            })
-            .map(|tsconfig| {
-                let mut base_url = TsConfig::default();
-                base_url.compiler_options = tsconfig.compiler_options.clone();
-                base_url.compiler_options.paths = None;
-                base_url
-            });
 
         Self {
             inner: Rc::new_cyclic(|this| Inner {
                 resolver,
                 dts_resolver,
                 tsconfig,
-                base_url,
                 cache: RefCell::new(FxHashMap::default()),
                 analyzing: RefCell::new(FxHashSet::default()),
                 parsed: RefCell::new(FxHashMap::default()),
@@ -706,23 +687,16 @@ impl Inner {
     }
 
     /// Where the tsconfig's `paths` map the non-relative `spec`, in order,
-    /// then where its `baseUrl` does: each is looked up as a file or
+    /// else where its `baseUrl` does: each is looked up as a file or
     /// directory before `spec` is looked up as a package, as TypeScript
-    /// does (`tryLoadModuleUsingBaseUrl` once no `paths` target loads).
+    /// does.
     fn alias_targets(&self, spec: &str) -> Vec<String> {
         let Some(tsconfig) = &self.tsconfig else { return Vec::new() };
         if spec.starts_with('.') || Path::new(spec).is_absolute() {
             return Vec::new();
         }
-        let mut targets = tsconfig.resolve_path_alias_or_base_url(spec);
-        if let Some(base_url) = &self.base_url {
-            for target in base_url.resolve_path_alias_or_base_url(spec) {
-                if !targets.contains(&target) {
-                    targets.push(target);
-                }
-            }
-        }
-        targets
+        tsconfig
+            .resolve_path_alias_or_base_url(spec)
             .into_iter()
             .filter_map(|target| target.into_os_string().into_string().ok())
             .collect()

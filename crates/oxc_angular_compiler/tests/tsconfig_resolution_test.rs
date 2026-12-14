@@ -100,12 +100,12 @@ fn paths_with_base_url() {
     assert!(reads(&root, "app/shared/values", Some(&tsconfig)));
 }
 
-/// A `paths` pattern whose targets don't exist does not hide `baseUrl`:
-/// TypeScript tries `baseUrl` after them (`tryLoadModuleUsingBaseUrl`
-/// after `tryLoadModuleUsingPathsIfEligible`), for `.ts` and `.d.ts`
-/// lookups alike.
+/// Once a `paths` pattern matches, `baseUrl` is not tried, even when none
+/// of its targets exist: TypeScript's `tryLoadModuleUsingPaths` returns
+/// `{ value: undefined }` and `tryLoadModuleUsingOptionalResolutionSettings`
+/// returns that without calling `tryLoadModuleUsingBaseUrl`.
 #[test]
-fn base_url_after_paths_that_do_not_resolve() {
+fn no_base_url_after_a_matching_paths_pattern() {
     let (_dir, root) = real_dir();
     write(&root, "src/app/shared/values.ts", VALUES);
     // A wildcard pattern matches every specifier.
@@ -114,7 +114,7 @@ fn base_url_after_paths_that_do_not_resolve() {
         "tsconfig.json",
         r#"{ "compilerOptions": { "baseUrl": "./src", "paths": { "*": ["generated/*"] } } }"#,
     );
-    assert!(reads(&root, "app/shared/values", Some(&tsconfig)));
+    assert!(!reads(&root, "app/shared/values", Some(&tsconfig)));
 
     // A pattern for this very specifier.
     let (_dir, root) = real_dir();
@@ -124,7 +124,7 @@ fn base_url_after_paths_that_do_not_resolve() {
         "tsconfig.json",
         r#"{ "compilerOptions": { "baseUrl": "./src", "paths": { "app/shared/values": ["./nowhere/values"] } } }"#,
     );
-    assert!(reads(&root, "app/shared/values", Some(&tsconfig)));
+    assert!(!reads(&root, "app/shared/values", Some(&tsconfig)));
 }
 
 /// A `paths` target that exists wins over `baseUrl`.
