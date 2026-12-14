@@ -100,6 +100,47 @@ fn paths_with_base_url() {
     assert!(reads(&root, "app/shared/values", Some(&tsconfig)));
 }
 
+/// A `paths` pattern whose targets don't exist does not hide `baseUrl`:
+/// TypeScript tries `baseUrl` after them (`tryLoadModuleUsingBaseUrl`
+/// after `tryLoadModuleUsingPathsIfEligible`), for `.ts` and `.d.ts`
+/// lookups alike.
+#[test]
+fn base_url_after_paths_that_do_not_resolve() {
+    let (_dir, root) = real_dir();
+    write(&root, "src/app/shared/values.ts", VALUES);
+    // A wildcard pattern matches every specifier.
+    let tsconfig = write(
+        &root,
+        "tsconfig.json",
+        r#"{ "compilerOptions": { "baseUrl": "./src", "paths": { "*": ["generated/*"] } } }"#,
+    );
+    assert!(reads(&root, "app/shared/values", Some(&tsconfig)));
+
+    // A pattern for this very specifier.
+    let (_dir, root) = real_dir();
+    write(&root, "src/app/shared/values.ts", VALUES);
+    let tsconfig = write(
+        &root,
+        "tsconfig.json",
+        r#"{ "compilerOptions": { "baseUrl": "./src", "paths": { "app/shared/values": ["./nowhere/values"] } } }"#,
+    );
+    assert!(reads(&root, "app/shared/values", Some(&tsconfig)));
+}
+
+/// A `paths` target that exists wins over `baseUrl`.
+#[test]
+fn paths_target_wins_over_base_url() {
+    let (_dir, root) = real_dir();
+    write(&root, "src/app/shared/values.ts", &VALUES.replace("app-x", "app-base-url"));
+    write(&root, "src/generated/app/shared/values.ts", VALUES);
+    let tsconfig = write(
+        &root,
+        "tsconfig.json",
+        r#"{ "compilerOptions": { "baseUrl": "./src", "paths": { "*": ["generated/*"] } } }"#,
+    );
+    assert!(reads(&root, "app/shared/values", Some(&tsconfig)));
+}
+
 #[test]
 fn paths_from_an_extended_config() {
     let (_dir, root) = real_dir();
