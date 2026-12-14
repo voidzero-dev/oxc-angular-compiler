@@ -13,7 +13,7 @@
  */
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, relative } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 
 import { normalizePath, resolveConfig, type InlineConfig, type Plugin } from 'vite'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -187,7 +187,9 @@ describe('the tsconfig the compiler reads', () => {
     const root = tempRoot(ALL)
     expect((await resolvedPlugin(root, {})).viteTsconfig).toBeUndefined()
     const app = join(root, 'tsconfig.app.json')
-    expect((await resolvedPlugin(root, { tsconfig: app })).viteTsconfig).toBe(app)
+    // Vite keeps it with `/` separators, also on Windows.
+    const viteTsconfig = (await resolvedPlugin(root, { tsconfig: app })).viteTsconfig
+    expect(resolve(String(viteTsconfig))).toBe(app)
   })
 })
 
