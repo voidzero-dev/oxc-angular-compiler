@@ -188,7 +188,9 @@ fn base_files_are_dependencies() {
         assert_eq!(found, triples(&[("component", "C", "Base")]));
         for name in ["base.ts", "index.ts"] {
             assert!(
-                result.dependencies.iter().any(|dep| dep.ends_with(&format!("/{name}"))),
+                result.dependencies.iter().any(|dep| {
+                    std::path::Path::new(dep).file_name().is_some_and(|file| file == name)
+                }),
                 "{name} not in {:?}",
                 result.dependencies
             );
