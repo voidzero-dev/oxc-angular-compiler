@@ -13,9 +13,11 @@
 //!   can't be resolved or read statically resolves to `None`, and the caller
 //!   falls back to the opaque import reference — unchanged behavior.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -23,9 +25,7 @@ use oxc_ast::ast::{
     ImportDeclarationSpecifier, Program, Statement, TSNamespaceDeclarationBody,
 };
 use oxc_parser::Parser;
-use oxc_resolver::{
-    Resolution, ResolveOptions, Resolver, TsconfigDiscovery, TsconfigOptions, TsconfigReferences,
-};
+use oxc_resolver::{Resolution, ResolveError, ResolveOptions, Resolver, TsConfig};
 use oxc_span::SourceType;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -35,8 +35,18 @@ use crate::directive::{ImportValueResolver, StringConsts};
 mod const_enums;
 mod inherited_ctor;
 mod ng_module_scope;
+mod project_tsconfig;
 
 pub(crate) use const_enums::PathEnd;
+
+/// The tsconfig file `file` is compiled with under the tsconfig at
+/// `tsconfig_path` (the referenced project that includes it, else the
+/// tsconfig itself, see [`project_tsconfig`]). `None` when the tsconfig
+/// can't be found, read or parsed.
+pub(crate) fn project_tsconfig_file(tsconfig_path: &Path, file: &Path) -> Option<PathBuf> {
+    project_tsconfig::tsconfig_for(tsconfig_path, file)
+        .map(|tsconfig| tsconfig.path().to_path_buf())
+}
 
 /// `(file, exported_name, local_name, implicit_standalone)` -> how a
 /// template uses the class (see `Inner::selector_memo`).
@@ -68,17 +78,34 @@ pub struct ExportInfo {
 /// `file` as the resolver writes a real path: `/tmp` is a link on macOS,
 /// and on Windows without the `\\?\` prefix `canonicalize` adds.
 fn real_path(file: &Path) -> String {
-    let path = std::fs::canonicalize(file)
-        .unwrap_or_else(|_| file.to_path_buf())
-        .to_string_lossy()
-        .into_owned();
+    let path = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    without_verbatim_prefix(&path.to_string_lossy()).into_owned()
+}
+
+/// `path` without the `\\?\` prefix of a Windows verbatim path
+/// (`\\?\C:\a` -> `C:\a`, `\\?\UNC\server\share` -> `\\server\share`), the
+/// way [`real_path`] writes it. Any other path is left as it is.
+fn without_verbatim_prefix(path: &str) -> Cow<'_, str> {
     if let Some(share) = path.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{share}")
+        Cow::Owned(format!(r"\\{share}"))
     } else if let Some(local) = path.strip_prefix(r"\\?\") {
-        local.to_string()
+        Cow::Borrowed(local)
     } else {
-        path
+        Cow::Borrowed(path)
     }
+}
+
+/// `target` as `resolve_dts` can take it: a file in `target`'s own
+/// directory to resolve from, and `./<last name>` with a `#` escaped. An
+/// absolute path is not always a specifier (`C:\lib` reads as the URL
+/// scheme `C:`, `\\server\share` as a package, and a `#` starts a
+/// fragment), and a relative one does not exist across drives. Only the
+/// last name is read as a specifier, so a `?` there still starts a query.
+fn dts_lookup(target: &Path) -> Option<(PathBuf, String)> {
+    let parent = target.parent()?;
+    // oxc_resolver's escape for a `#` that is no fragment.
+    let name = target.file_name()?.to_str()?.replace('#', "\0#");
+    Some((parent.join("_"), format!("./{name}")))
 }
 
 /// Bounds a re-export chain (`export { X } from ...`, `export *`) followed
@@ -100,12 +127,17 @@ pub struct CrossFileAnalyzer {
 }
 
 struct Inner {
+    /// Resolves modules, with `tsconfig`'s aliases: see [`Self::resolve`].
     resolver: Resolver,
     /// Resolves modules as TypeScript does (`Resolver::resolve_dts`, i.e.
     /// `ts.resolveModuleName` with `moduleResolution: "bundler"`): a module
     /// that resolves to a `.d.ts` is compiled, and the selector of a class it
     /// exports is read from the `.d.ts`, as ngtsc's `DtsMetadataReader` does.
+    /// With `tsconfig`'s aliases: see [`Self::resolve_dts`].
     dts_resolver: Resolver,
+    /// The tsconfig of the compiled file, loaded once per process (see
+    /// [`project_tsconfig`]); `None` without one, or when it can't be read.
+    tsconfig: Option<Arc<TsConfig>>,
     /// Cache of file path -> export analysis
     cache: RefCell<FxHashMap<String, FxHashMap<String, ExportInfo>>>,
     /// Files currently being analyzed (for circular import detection)
@@ -444,30 +476,46 @@ impl CrossFileAnalyzer {
     /// * `tsconfig_path` - Optional path to tsconfig.json for path aliases
     /// * `_values_enabled` - Unused: files are parsed on demand either way. Was: enable exported-value resolution (the
     ///   `resolve_imported_values` transform option)
-    pub fn new(_base_dir: &Path, tsconfig_path: Option<&Path>, _values_enabled: bool) -> Self {
+    pub fn new(base_dir: &Path, tsconfig_path: Option<&Path>, _values_enabled: bool) -> Self {
+        Self::for_file(base_dir, tsconfig_path)
+    }
+
+    /// A cross-file analyzer for compiling `file`, with the aliases of the
+    /// project `file` belongs to under `tsconfig_path` (the tsconfig itself,
+    /// or the project it references whose `include` lists `file`, as for
+    /// the solution-style `tsconfig.json` of `ng new`). A tsconfig that can't
+    /// be found, read or parsed is not used.
+    pub fn for_file(file: &Path, tsconfig_path: Option<&Path>) -> Self {
+        let tsconfig = tsconfig_path.and_then(|path| project_tsconfig::tsconfig_for(path, file));
+        // The tsconfig's `customConditions`, which TypeScript adds to the
+        // conditions of a package's `exports`.
+        let custom_conditions: Vec<String> = tsconfig
+            .as_ref()
+            .and_then(|tsconfig| tsconfig.compiler_options.custom_conditions.clone())
+            .unwrap_or_default();
+        // No tsconfig in the options: the resolver would read it from disk
+        // again for each transform. [`Inner::resolve`] and
+        // [`Inner::resolve_dts`] map its aliases instead.
         let options = ResolveOptions {
             extensions: vec![".ts".into(), ".tsx".into(), ".js".into(), ".jsx".into()],
-            tsconfig: tsconfig_path.map(|p| {
-                TsconfigDiscovery::Manual(TsconfigOptions {
-                    config_file: p.to_path_buf(),
-                    references: TsconfigReferences::Auto,
-                })
-            }),
+            condition_names: custom_conditions.clone(),
             ..Default::default()
         };
 
         let resolver = Resolver::new(options.clone());
-        // `resolve_dts` adds `types` (and the tsconfig's `customConditions`)
-        // to these, as `moduleResolution: "bundler"` does for an `import`.
-        let dts_resolver = resolver.clone_with_options(ResolveOptions {
-            condition_names: vec!["import".into()],
-            ..options
-        });
+        // `resolve_dts` adds `types` to these, as `moduleResolution:
+        // "bundler"` does for an `import`. No tsconfig either, so it shares
+        // `resolver`'s cache.
+        let condition_names =
+            std::iter::once("import".to_string()).chain(custom_conditions).collect();
+        let dts_resolver =
+            resolver.clone_with_options(ResolveOptions { condition_names, ..options });
 
         Self {
             inner: Rc::new_cyclic(|this| Inner {
                 resolver,
                 dts_resolver,
+                tsconfig,
                 cache: RefCell::new(FxHashMap::default()),
                 analyzing: RefCell::new(FxHashSet::default()),
                 parsed: RefCell::new(FxHashMap::default()),
@@ -628,6 +676,53 @@ impl Inner {
             .unwrap_or_else(|| path.to_path_buf())
     }
 
+    /// Resolve `spec` from `dir`, with the tsconfig's `paths` and `baseUrl`
+    /// (not for an import in `node_modules`).
+    fn resolve(&self, dir: &Path, spec: &str) -> Result<Resolution, ResolveError> {
+        if !dir.components().any(|c| c.as_os_str() == "node_modules") {
+            for candidate in self.alias_targets(spec) {
+                if let Ok(resolution) = self.resolver.resolve(dir, &candidate) {
+                    return Ok(resolution);
+                }
+            }
+        }
+        self.resolver.resolve(dir, spec)
+    }
+
+    /// `resolver.resolve_dts`, with the tsconfig's `paths` and `baseUrl`.
+    fn resolve_dts(
+        &self,
+        resolver: &Resolver,
+        containing_file: &Path,
+        spec: &str,
+    ) -> Result<Resolution, ResolveError> {
+        for candidate in self.alias_targets(spec) {
+            // The dts resolver has no tsconfig, so the file it resolves from
+            // only gives the directory.
+            let Some((from, specifier)) = dts_lookup(Path::new(&candidate)) else { continue };
+            if let Ok(resolution) = resolver.resolve_dts(&from, &specifier) {
+                return Ok(resolution);
+            }
+        }
+        resolver.resolve_dts(containing_file, spec)
+    }
+
+    /// Where the tsconfig's `paths` map the non-relative `spec`, in order,
+    /// else where its `baseUrl` does: each is looked up as a file or
+    /// directory before `spec` is looked up as a package, as TypeScript
+    /// does.
+    fn alias_targets(&self, spec: &str) -> Vec<String> {
+        let Some(tsconfig) = &self.tsconfig else { return Vec::new() };
+        if spec.starts_with('.') || Path::new(spec).is_absolute() {
+            return Vec::new();
+        }
+        tsconfig
+            .resolve_path_alias_or_base_url(spec)
+            .into_iter()
+            .filter_map(|target| target.into_os_string().into_string().ok())
+            .collect()
+    }
+
     /// The file `resolution` names, replaced, with its `?query#fragment`.
     fn resolved_path(&self, resolution: &Resolution) -> PathBuf {
         let mut path = self.replace(resolution.path()).into_os_string();
@@ -658,7 +753,7 @@ impl Inner {
     ) -> bool {
         // Resolve the import path to a file
         let resolved = match from_file.parent() {
-            Some(parent) => match self.resolver.resolve(parent, import_source) {
+            Some(parent) => match self.resolve(parent, import_source) {
                 Ok(resolution) => {
                     let full_path = self.resolved_path(&resolution);
                     // Skip node_modules - pre-compiled packages don't have interface
@@ -718,7 +813,7 @@ impl Inner {
 
         // Resolve the initial import path to a file
         let resolved = from_file.parent().and_then(|parent| {
-            self.resolver.resolve(parent, import_source).ok().map(|r| self.resolved_path(&r))
+            self.resolve(parent, import_source).ok().map(|r| self.resolved_path(&r))
         })?;
 
         // Ensure the file is analyzed
@@ -754,7 +849,7 @@ impl Inner {
         // Pre-compiled packages and files without a parent directory stay
         // opaque, like `is_type_only_import`.
         let parent = from_file.parent()?;
-        let resolved = self.resolver.resolve(parent, import_source).ok()?;
+        let resolved = self.resolve(parent, import_source).ok()?;
         let resolved_path = self.resolved_path(&resolved);
         if resolved_path.components().any(|c| c.as_os_str() == "node_modules") {
             return None;
@@ -827,7 +922,7 @@ impl Inner {
     /// resolves it and replaced (`file_replacements`): `None` unless that is
     /// a declaration file.
     fn resolve_declaration(&self, containing_file: &Path, spec: &str) -> Option<String> {
-        let resolved = self.dts_resolver.resolve_dts(containing_file, spec).ok()?;
+        let resolved = self.resolve_dts(&self.dts_resolver, containing_file, spec).ok()?;
         let path = self.replace(resolved.path());
         is_declaration_file(&path).then(|| path.to_string_lossy().into_owned())
     }
@@ -922,7 +1017,7 @@ impl Inner {
         from_file: &Path,
     ) -> Option<Vec<(String, Option<crate::directive::StaticValue>)>> {
         let parent = from_file.parent()?;
-        let resolved = self.resolver.resolve(parent, import_source).ok()?;
+        let resolved = self.resolve(parent, import_source).ok()?;
         let resolved_path = self.resolved_path(&resolved);
         if resolved_path.components().any(|c| c.as_os_str() == "node_modules") {
             return None;
@@ -1147,8 +1242,7 @@ impl Inner {
         if Path::new(spec).is_absolute() {
             return Some(self.replace(Path::new(spec)).to_string_lossy().into_owned());
         }
-        self.resolver
-            .resolve(parent, spec)
+        self.resolve(parent, spec)
             .ok()
             .map(|r| self.resolved_path(&r).to_string_lossy().to_string())
     }
@@ -1244,7 +1338,7 @@ impl Inner {
             // Resolve the star export source. `re_export_source` keeps the path
             // before its replacement: consumers pass it to `resolve_module_spec`,
             // which replaces it, and a replaced path must not be replaced again.
-            let (resolved, unreplaced) = match self.resolver.resolve(file_parent, &source) {
+            let (resolved, unreplaced) = match self.resolve(file_parent, &source) {
                 Ok(r) => (
                     self.resolved_path(&r).to_string_lossy().to_string(),
                     r.full_path().to_string_lossy().to_string(),
@@ -1691,6 +1785,56 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    /// A Windows verbatim path loses its prefix, as [`real_path`] writes the
+    /// tsconfig's path; any other path is kept as it is.
+    #[test]
+    fn verbatim_prefix_is_removed() {
+        for (path, expected) in [
+            (r"\\?\C:\app\src\x.ts", r"C:\app\src\x.ts"),
+            (r"\\?\C:/app/src/x.ts", "C:/app/src/x.ts"),
+            (r"\\?\UNC\server\share\src\x.ts", r"\\server\share\src\x.ts"),
+            (r"C:\app\src\x.ts", r"C:\app\src\x.ts"),
+            ("C:/app/src/x.ts", "C:/app/src/x.ts"),
+            (r"\\server\share\x.ts", r"\\server\share\x.ts"),
+            ("/app/src/x.ts", "/app/src/x.ts"),
+        ] {
+            assert_eq!(without_verbatim_prefix(path), expected, "{path}");
+        }
+        assert!(matches!(without_verbatim_prefix(r"\\?\C:\x.ts"), Cow::Borrowed(_)));
+    }
+
+    /// A `paths` target reaches `resolve_dts` as its last name, from its own
+    /// directory, never as an absolute path, which a Windows drive (`C:`),
+    /// a UNC root or a `#` breaks.
+    #[test]
+    fn alias_target_as_last_name() {
+        let root = std::env::temp_dir().join("repo");
+        let lookup = |target: &Path| dts_lookup(target).unwrap();
+        assert_eq!(
+            lookup(&root.join("dist").join("my-lib")),
+            (root.join("dist").join("_"), "./my-lib".to_string())
+        );
+        assert_eq!(
+            lookup(&root.join("c#").join("my#lib")),
+            (root.join("c#").join("_"), "./my\0#lib".to_string())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn alias_target_on_windows() {
+        for (target, from) in [
+            (r"C:\repo\dist\my-lib", r"C:\repo\dist\_"),
+            (r"D:\shared\my-lib", r"D:\shared\_"),
+            (r"\\server\share\repo\dist\my-lib", r"\\server\share\repo\dist\_"),
+        ] {
+            assert_eq!(
+                dts_lookup(Path::new(target)),
+                Some((PathBuf::from(from), "./my-lib".to_string()))
+            );
+        }
+    }
 
     fn create_test_file(dir: &Path, name: &str, content: &str) -> std::path::PathBuf {
         let file_path = dir.join(name);

@@ -8,7 +8,7 @@
  * - Hot Module Replacement (HMR)
  */
 
-import { readFileSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
 import { ServerResponse } from 'node:http'
 import { createRequire } from 'node:module'
@@ -65,6 +65,14 @@ export interface PluginOptions {
    * TypeScript with its compiler options (Vite's `tsconfig`, unless the config
    * sets one), so `useDefineForClassFields: false` there lowers class fields as
    * `tsc` does.
+   *
+   * The compiler reads values from other files (decorator metadata, `const
+   * enum` members, base classes) through the tsconfig's `paths`, `baseUrl`
+   * and `customConditions`, from the project that includes the file when the
+   * tsconfig only lists `references` (as the `tsconfig.json` of `ng new`).
+   * Without this option it uses Vite's `tsconfig`, else the `tsconfig.json`
+   * in Vite's root when there is one. Only this option changes Vite's own
+   * `tsconfig`; the fallbacks leave it as it is.
    */
   tsconfig?: string
 
@@ -488,7 +496,6 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     strictInjectionParameters: options.strictInjectionParameters ?? false,
     enableTemplateSourceLocations: options.enableTemplateSourceLocations ?? false,
     rootDirs: options.rootDirs?.map((dir) => resolve(workspaceRoot, dir)),
-    tsconfig: options.tsconfig,
   }
 
   // JIT apps load the runtime compiler first (see `jit`). Library builds
@@ -920,7 +927,9 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       // `result.dependencies`, tracked by `transform`.
       resolveImportedValues: true,
       baseDir: dirname(id),
-      tsconfigPath: pluginOptions.tsconfig,
+      // For `paths` aliases, `baseUrl`, `customConditions` and the
+      // `Iterator` lib: also without the plugin's `tsconfig` option.
+      tsconfigPath: compilerTsconfigPath(),
       // What `resolveId` replaces, so values the compiler reads from other
       // files come from the same files as the bundled code.
       fileReplacements: replacementsPlugin?.compilerReplacements(),
@@ -1042,15 +1051,33 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   }
 
   /**
-   * The tsconfig whose `angularCompilerOptions` the build is compared with:
-   * the plugin's `tsconfig`, else Vite's, else the `tsconfig.json` in Vite's
-   * root (the one Vite strips TypeScript with there).
+   * The app's tsconfig, as an absolute path: the plugin's `tsconfig`, else
+   * Vite's `tsconfig` (Vite 8.3+, from Vite's root), else the
+   * `tsconfig.json` in Vite's root (the one Vite strips TypeScript with
+   * there) when that file exists. The compiler reads module aliases from it
+   * and `strictInjectionParameters` is compared with it. Without a resolved
+   * Vite config (plain Rolldown, tsdown), the root is `workspaceRoot`.
    */
-  function appTsconfigPath(config: ResolvedConfig): string {
-    const root = config.root ?? workspaceRoot
+  function appTsconfigPath(config: ResolvedConfig | undefined): string | undefined {
     if (options.tsconfig) return resolve(options.tsconfig)
-    if (typeof config.tsconfig === 'string') return resolve(root, config.tsconfig)
-    return join(root, 'tsconfig.json')
+    // Tests hand the hooks a partial config.
+    const root = config?.root ?? workspaceRoot
+    if (typeof config?.tsconfig === 'string') return resolve(root, config.tsconfig)
+    const rootTsconfig = join(root, 'tsconfig.json')
+    return statSync(rootTsconfig, { throwIfNoEntry: false })?.isFile() ? rootTsconfig : undefined
+  }
+
+  // `appTsconfigPath` for the config it was last found with: once per
+  // build or dev server start, not once per transform. Not kept when none
+  // was found: a root `tsconfig.json` created later is used from the next
+  // transform (until then, one stat per transform).
+  let compilerTsconfig: { config: ResolvedConfig | undefined; path: string } | undefined
+  function compilerTsconfigPath(): string | undefined {
+    if (!compilerTsconfig || compilerTsconfig.config !== resolvedConfig) {
+      const path = appTsconfigPath(resolvedConfig)
+      compilerTsconfig = path === undefined ? undefined : { config: resolvedConfig, path }
+    }
+    return compilerTsconfig?.path
   }
 
   /**
@@ -1064,6 +1091,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   function warnStrictInjectionParametersMismatch(config: ResolvedConfig): void {
     if (pluginOptions.jit || previewOnly) return
     const tsconfig = appTsconfigPath(config)
+    if (tsconfig === undefined) return
     const fromTsconfig = readAngularCompilerOptions(tsconfig)?.strictInjectionParameters
     const used = pluginOptions.strictInjectionParameters
     if (typeof fromTsconfig !== 'boolean' || fromTsconfig === used) return
