@@ -316,8 +316,15 @@ pub struct TransformOptions {
     /// it the factory is `ɵɵinvalidFactory()`. It also reports NG2016 for a
     /// concrete `@Injectable`, `@Component` or `@Directive` with no
     /// constructor of its own whose decorated base has such a parameter. The
-    /// NG2016 check only follows base classes declared in the same file: a
-    /// base imported from another file is not checked. A class's own
+    /// NG2016 check follows base classes declared in the same file, and, with
+    /// `resolve_imported_values` (feature `cross_file_elision`), base classes
+    /// imported from another file too, read where they are declared: through
+    /// re-exports, `export *`, `export * as ns`, default and namespace
+    /// imports, `const` aliases and `tsconfig_path` aliases, along chains of
+    /// bases across files. The files read are listed in
+    /// [`TransformResult::dependencies`]. A base in a `.d.ts` file or in
+    /// `node_modules` is not checked (ngtsc reports nothing for a compiled
+    /// one), nor is one oxc can't resolve. A class's own
     /// constructor in a component, a directive with a `selector`, a pipe or
     /// an NgModule is checked either way; a directive without a `selector`
     /// keeps `ɵɵinvalidFactory()` and gets no NG2003, as in ngtsc. Not used
@@ -5255,6 +5262,24 @@ pub fn transform_angular_file(
             }
             declaration
         };
+        // NG2016 for a base imported from another file: followed where it is
+        // declared, like ngtsc's program-wide `findInheritedCtor`, only where
+        // oxc reads other files (`resolve_imported_values`). Otherwise such a
+        // base is not checked.
+        let imported_invalid_ctor = |base: crate::directive::ImportedBase| {
+            #[cfg(feature = "cross_file_elision")]
+            if options.resolve_imported_values
+                && let Some(analyzer) = &cross_file_analyzer
+            {
+                return analyzer.imported_invalid_ctor(
+                    std::path::Path::new(path),
+                    &base,
+                    iterator_has_value(options),
+                );
+            }
+            let _ = base;
+            None
+        };
         // `strictInjectionParameters`: ngtsc's @Injectable handler checks the
         // constructor on its own, whatever the class's other decorators do
         // (a @Service conflict, `jit: true`, a nested class kept as is), and
@@ -5274,6 +5299,7 @@ pub fn transform_angular_file(
                     &string_consts,
                     scope,
                     injectable_only,
+                    &imported_invalid_ctor,
                 );
                 if param_decorator_errors(class, &string_consts).is_empty() {
                     errors.extend(injectable_param_token_error(
@@ -7392,7 +7418,7 @@ fn set_component_scope_statement<'a>(
 /// `undefined` anyway, but NG2003 then says the type has no value, as
 /// ngtsc's `typeToValue` does.
 #[cfg(feature = "cross_file_elision")]
-fn imported_type_ends<'a>(
+pub(crate) fn imported_type_ends<'a>(
     program: &Program<'a>,
     import_map: &mut ImportMap<'a>,
     analyzer: &CrossFileAnalyzer,

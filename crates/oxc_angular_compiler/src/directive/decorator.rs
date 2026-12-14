@@ -1981,15 +1981,18 @@ fn injectable_requires_valid_ctor(decorator: &Decorator<'_>) -> Option<bool> {
 /// Each handler reads only the first decorator of its kind, as ngtsc's
 /// `findAngularDecorator` does.
 ///
-/// Only bases declared in this file are followed; an imported base is
-/// skipped. ngtsc's NG2006 (a base with no Angular decorator, or one whose
-/// analysis failed) is not reported.
+/// A base declared in this file is followed here. A base imported from
+/// another module is handed to `imported`, which answers with the name of
+/// the base whose constructor is invalid, or `None` (see [`ImportedBase`]).
+/// ngtsc's NG2006 (a base with no Angular decorator, or one whose analysis
+/// failed) is not reported.
 pub fn inherited_ctor_errors<'a>(
     class: &'a Class<'a>,
     import_map: &crate::component::ImportMap<'a>,
     consts: &StringConsts<'a>,
     scope: StrictScope<'_, 'a>,
     injectable_only: bool,
+    imported: &dyn Fn(ImportedBase) -> Option<std::string::String>,
 ) -> std::vec::Vec<OxcDiagnostic> {
     let mut errors = std::vec::Vec::new();
     let Some(id) = class.id.as_ref() else { return errors };
@@ -2018,14 +2021,15 @@ pub fn inherited_ctor_errors<'a>(
     {
         kinds.push("injectable");
     }
-    if kinds.is_empty() {
+    if kinds.is_empty() || crate::util::find_constructor(class).is_some() {
         return errors;
     }
-    let Some(base) = inherited_invalid_ctor(class, import_map, consts, scope) else {
+    let Some(base_name) =
+        invalid_ctor_from(class, import_map, consts, scope, imported, MAX_BASE_STEPS)
+    else {
         return errors;
     };
-    let Some(base_id) = base.id.as_ref() else { return errors };
-    let (name, base_name) = (id.name.as_str(), base_id.name.as_str());
+    let name = id.name.as_str();
     for kind in kinds {
         errors.push(
             OxcDiagnostic::error(format!(
@@ -2040,52 +2044,87 @@ pub fn inherited_ctor_errors<'a>(
     errors
 }
 
-/// ngtsc's `findInheritedCtor` with an invalid result: the first base of
-/// `class` (which has no constructor) that has one, when that constructor
-/// has a parameter with no DI token and ngtsc's `InjectableClassRegistry`
-/// holds the base with `ctorDeps: 'invalid'`.
-fn inherited_invalid_ctor<'a>(
-    class: &'a Class<'a>,
+/// How many `extends` clauses the NG2016 walk reads, across all files: a
+/// bound for `class A extends B {} class B extends A {}`.
+const MAX_BASE_STEPS: u32 = 64;
+
+/// A base class that an `extends` clause reads from another module, for the
+/// NG2016 walk to go on in the file that declares it.
+#[derive(Debug, Clone)]
+pub struct ImportedBase {
+    /// The module specifier, as the file with the `extends` clause writes it.
+    pub module: std::string::String,
+    /// The export of the module (`"default"` for a default import), then
+    /// the members read off it: `["Base"]` for `import {Base}` and for
+    /// `ns.Base` of `import * as ns`, `["nsx", "Base"]` for `nsx.Base` of
+    /// `import {nsx}` (an `export * as nsx`).
+    pub path: std::vec::Vec<std::string::String>,
+    /// The `extends` clauses the walk may still read (see [`MAX_BASE_STEPS`]).
+    pub steps_left: u32,
+}
+
+/// ngtsc's `findInheritedCtor` from `start`, with an invalid result: the
+/// name of the first class from `start` up its bases that has a
+/// constructor, when that constructor has a parameter with no DI token and
+/// ngtsc's `InjectableClassRegistry` holds the class with `ctorDeps:
+/// 'invalid'`. `start` itself counts: the walk starts at a class with no
+/// constructor for NG2016, and at the imported base when it goes on in the
+/// base's file. A base imported from another module is handed to
+/// `imported`. At most `steps` `extends` clauses are read.
+pub(crate) fn invalid_ctor_from<'a>(
+    start: &'a Class<'a>,
     import_map: &crate::component::ImportMap<'a>,
     consts: &StringConsts<'a>,
     scope: StrictScope<'_, 'a>,
-) -> Option<&'a Class<'a>> {
-    if crate::util::find_constructor(class).is_some() {
+    imported: &dyn Fn(ImportedBase) -> Option<std::string::String>,
+    steps: u32,
+) -> Option<std::string::String> {
+    let evaluator = Evaluator::new(consts);
+    let mut current = start;
+    let mut steps_left = steps;
+    while crate::util::find_constructor(current).is_none() {
+        steps_left = steps_left.checked_sub(1)?;
+        // `readBaseClass`: anything but a class stops the walk.
+        match base_class(current, &evaluator, consts, scope)? {
+            BaseClass::Local(base) => current = base,
+            BaseClass::Imported { module, path } => {
+                return imported(ImportedBase { module, path, steps_left });
+            }
+        }
+    }
+    // Parameter decorator errors fail the class's analysis.
+    if !param_decorator_errors(current, consts).is_empty() {
         return None;
     }
-    let evaluator = Evaluator::new(consts);
-    let mut current = class;
-    // A bound for `class A extends B {} class B extends A {}`.
-    for _ in 0..64 {
-        // `readBaseClass`: anything but a class of this file stops the walk.
-        let base = base_class(current, &evaluator, scope)?;
-        if crate::util::find_constructor(base).is_none() {
-            current = base;
-            continue;
-        }
-        // Parameter decorator errors fail the base's analysis.
-        if !param_decorator_errors(base, consts).is_empty() {
-            return None;
-        }
-        let _invalid = first_missing_token(base, import_map, consts, Some(scope))?;
-        return registers_invalid_ctor(base, consts).then_some(base);
-    }
-    None
+    let _invalid = first_missing_token(current, import_map, consts, Some(scope))?;
+    registers_invalid_ctor(current, consts)
+        .then(|| current.id.as_ref().map(|id| id.name.to_string()))
+        .flatten()
+}
+
+/// What an `extends` clause names (see [`base_class`]).
+enum BaseClass<'a> {
+    /// A class declared in this file.
+    Local(&'a Class<'a>),
+    /// A binding imported from another module (see [`ImportedBase`]).
+    Imported { module: std::string::String, path: std::vec::Vec<std::string::String> },
 }
 
 /// The class declaration of this file that the `extends` clause of `class`
-/// names, with names resolved where they are written. A name bound in a
-/// function, block or namespace counts when it is a class declared there;
-/// any other such binding (a parameter, a local `const`) is not followed.
-/// Otherwise the clause only reads top-level or global names, and the
-/// evaluator resolves it (a top-level class, or a top-level `const` alias).
+/// names, with names resolved where they are written, or the import it
+/// reads. A name bound in a function, block or namespace counts when it is
+/// a class declared there; any other such binding (a parameter, a local
+/// `const`) is not followed. Otherwise the clause only reads top-level or
+/// global names, and the evaluator resolves it (a top-level class, a
+/// top-level `const` alias, an import or a member of a namespace import).
 /// Nothing is followed from a namespace declared in more than one block
 /// (see [`StrictScope::in_merged_namespace`]).
 fn base_class<'a>(
     class: &'a Class<'a>,
     evaluator: &Evaluator<'_, 'a>,
+    consts: &StringConsts<'a>,
     scope: StrictScope<'_, 'a>,
-) -> Option<&'a Class<'a>> {
+) -> Option<BaseClass<'a>> {
     use oxc_ast_visit::Visit;
     struct NestedRead<'s> {
         scoping: &'s oxc_semantic::Scoping,
@@ -2117,17 +2156,100 @@ fn base_class<'a>(
             .classes
             .iter()
             .copied()
-            .find(|class| class.id.as_ref().and_then(|id| id.symbol_id.get()) == Some(symbol));
+            .find(|class| class.id.as_ref().and_then(|id| id.symbol_id.get()) == Some(symbol))
+            .map(BaseClass::Local);
     }
     let mut reads = NestedRead { scoping, found: false };
     reads.visit_expression(expr);
     if reads.found {
         return None;
     }
-    match evaluator.evaluate(expr) {
-        Value::Reference { kind: RefKind::Class(base), .. } => Some(base),
+    base_of_value(evaluator.evaluate(expr), Some(expr), consts.scope())
+}
+
+/// What a base class reference evaluates to (see [`base_class`]): a class of
+/// this file, or an import. `expr` is the expression evaluated, read for a
+/// member of an import.
+fn base_of_value<'a>(
+    value: Value<'a>,
+    expr: Option<&Expression<'_>>,
+    file: &FileScope<'a>,
+) -> Option<BaseClass<'a>> {
+    match value {
+        Value::Reference { kind: RefKind::Class(base), .. } => Some(BaseClass::Local(base)),
+        // `Base` of `import {Base}` (or `import Base`), also through a
+        // `const` alias.
+        Value::Reference {
+            kind: RefKind::Import { local: Some(local), namespace: None, .. },
+            ..
+        } => {
+            let import = file.import(local)?;
+            Some(BaseClass::Imported {
+                module: import.module.to_string(),
+                path: vec![import.imported?.to_string()],
+            })
+        }
+        // `ns.Base` of `import * as ns`.
+        Value::Reference {
+            name,
+            kind: RefKind::Import { local: None, namespace: Some(namespace), .. },
+        } => Some(BaseClass::Imported {
+            module: file.import(namespace)?.module.to_string(),
+            path: vec![name],
+        }),
+        // A member read off an import (`nsx.Base` of `import {nsx}`,
+        // `m.nsx.Base` of `import * as m`), as written in the clause.
+        value if value.is_import() => imported_member_path(expr?, file),
         _ => None,
     }
+}
+
+/// [`invalid_ctor_from`] for the class the top-level variable `name` of the
+/// file is an alias of: a class of the file (`const Alias = Base`) or an
+/// import. Reading the alias takes a step. The walk goes on here in the file
+/// that exports an imported base under such a name.
+#[cfg(feature = "cross_file_elision")]
+pub(crate) fn invalid_ctor_of_alias<'a>(
+    name: &'a str,
+    import_map: &crate::component::ImportMap<'a>,
+    consts: &StringConsts<'a>,
+    scope: StrictScope<'_, 'a>,
+    imported: &dyn Fn(ImportedBase) -> Option<std::string::String>,
+    steps: u32,
+) -> Option<std::string::String> {
+    let steps_left = steps.checked_sub(1)?;
+    match base_of_value(Evaluator::new(consts).evaluate_name(name), None, consts.scope())? {
+        BaseClass::Local(class) => {
+            invalid_ctor_from(class, import_map, consts, scope, imported, steps_left)
+        }
+        BaseClass::Imported { module, path } => imported(ImportedBase { module, path, steps_left }),
+    }
+}
+
+/// The import and member path of `expr`, a chain of static member reads
+/// (`a.b.c`) off a top-level import binding `a`: for `import {a}` (or a
+/// default import), the export then the members; for `import * as a`, the
+/// members.
+fn imported_member_path<'a>(expr: &Expression<'_>, file: &FileScope<'a>) -> Option<BaseClass<'a>> {
+    let mut members = std::vec::Vec::new();
+    let mut current = expr.without_parentheses();
+    let root = loop {
+        match current {
+            Expression::StaticMemberExpression(member) if !member.optional => {
+                members.push(member.property.name.to_string());
+                current = member.object.without_parentheses();
+            }
+            Expression::Identifier(id) => break id.name.as_str(),
+            _ => return None,
+        }
+    };
+    if members.is_empty() {
+        return None;
+    }
+    let import = file.import(root)?;
+    members.extend(import.imported.map(str::to_string));
+    members.reverse();
+    Some(BaseClass::Imported { module: import.module.to_string(), path: members })
 }
 
 /// Whether ngtsc registers `class`, whose constructor has a parameter with

@@ -155,6 +155,8 @@ struct FileExports {
     named: FxHashMap<String, Export>,
     /// The specifiers of `export * from`.
     stars: Vec<String>,
+    /// `export * as ns from 'spec'`: `ns` -> `spec`.
+    namespaces: FxHashMap<String, String>,
     locals: FxHashMap<String, Local>,
     /// The specifiers of its imports, in source order.
     import_specs: Vec<String>,
@@ -620,6 +622,57 @@ impl Inner {
         let found = self.search_export(file, name, 0, &mut FxHashSet::default());
         self.scope.found_exports.borrow_mut().insert(key, found.clone());
         found
+    }
+
+    /// The declaration (file and top-level name) that `path` names in the
+    /// module `file`: `path[0]` is an export of it; each name before the
+    /// last is a namespace export (`export * as ns`, or an `import * as`
+    /// binding the file exports), which the next name is read off. As
+    /// TypeScript resolves `ns.Base`, `m.ns.Base`.
+    pub(super) fn find_export_path(&self, file: &str, path: &[String]) -> Option<(String, String)> {
+        let (last, namespaces) = path.split_last()?;
+        let mut module = file.to_string();
+        for name in namespaces {
+            module = self.namespace_export(&module, name, 0, &mut FxHashSet::default())?;
+        }
+        self.find_export(&module, last).map(|decl| (decl.file, decl.name))
+    }
+
+    /// The module that `file` exports as the namespace `name`, following
+    /// named re-exports and `export *` like [`Self::search_export`].
+    fn namespace_export(
+        &self,
+        file: &str,
+        name: &str,
+        depth: u16,
+        seen: &mut FxHashSet<(String, String)>,
+    ) -> Option<String> {
+        if depth > MAX_EXPORT_CHAIN || !seen.insert((file.to_string(), name.to_string())) {
+            return None;
+        }
+        let exports = self.file_exports(file)?;
+        if let Some(spec) = exports.namespaces.get(name) {
+            return self.resolve_types(file, spec);
+        }
+        match exports.named.get(name) {
+            Some(Export::Local(local)) => match exports.locals.get(local)? {
+                Local::Declared => None,
+                Local::Import { spec, imported: None } => self.resolve_types(file, spec),
+                Local::Import { spec, imported: Some(imported) } => self.namespace_export(
+                    &self.resolve_types(file, spec)?,
+                    imported,
+                    depth + 1,
+                    seen,
+                ),
+            },
+            Some(Export::From { spec, name }) => {
+                self.namespace_export(&self.resolve_types(file, spec)?, name, depth + 1, seen)
+            }
+            None if name == "default" => None,
+            None => exports.stars.iter().find_map(|spec| {
+                self.namespace_export(&self.resolve_types(file, spec)?, name, depth + 1, seen)
+            }),
+        }
     }
 
     /// [`Self::find_export`], looking at each `(file, name)` once, as
@@ -1237,9 +1290,15 @@ fn collect_file_exports(program: &Program<'_>) -> FileExports {
                 if let Some(source) = decl.source.value.as_str() {
                     exports.loads.push(source.to_string());
                     // `export * as ns` names a namespace, which no scope
-                    // reads a class through.
-                    if decl.exported.is_none() {
-                        exports.stars.push(source.to_string());
+                    // reads a class through (the NG2016 walk does).
+                    match &decl.exported {
+                        None => exports.stars.push(source.to_string()),
+                        Some(name) => {
+                            exports
+                                .namespaces
+                                .entry(name.name().to_string())
+                                .or_insert_with(|| source.to_string());
+                        }
                     }
                 }
             }
@@ -1267,7 +1326,7 @@ fn collect_file_exports(program: &Program<'_>) -> FileExports {
 
 /// The top-level class `program` declares as `name` (`"default"` for an
 /// anonymous `export default class`).
-fn find_class<'p, 'a>(program: &'p Program<'a>, name: &str) -> Option<&'p Class<'a>> {
+pub(super) fn find_class<'p, 'a>(program: &'p Program<'a>, name: &str) -> Option<&'p Class<'a>> {
     program.body.iter().find_map(|stmt| {
         let class = match stmt {
             Statement::ClassDeclaration(class) => class,

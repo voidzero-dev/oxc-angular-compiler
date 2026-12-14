@@ -188,8 +188,8 @@ interface TransformOptions {
   enableTemplateSourceLocations?: boolean // needs rootDirs; full mode only
   // NG2003 for an @Injectable whose constructor has a parameter with no DI token,
   // NG2016 for an @Injectable/@Component/@Directive inheriting such a constructor
-  // from a base class declared in the same file (a base in another file is not
-  // checked)
+  // from a base class in the same file, or in another file with
+  // resolveImportedValues (not from a .d.ts or node_modules)
   strictInjectionParameters?: boolean
   // Roots that ɵsetClassDebugInfo's filePath and source locations are relative to
   rootDirs?: string[]
@@ -257,7 +257,7 @@ interface PluginOptions {
   enableTemplateSourceLocations?: boolean
   // NG2003 for an @Injectable whose constructor has a parameter with no DI
   // token, NG2016 for an @Injectable/@Component/@Directive inheriting one
-  // from a base class in the same file (a base in another file is not checked);
+  // from a base class in this or another file (not from a .d.ts or node_modules);
   // the plugin does not read angularCompilerOptions, so set it to match
   strictInjectionParameters?: boolean
   // Roots for ɵsetClassDebugInfo's filePath and source locations,

@@ -313,9 +313,12 @@ pub struct TransformOptions {
     /// `useValue`, `useExisting`, `useClass` or `useFactory`. When `false`, its
     /// factory throws at run time instead. It also makes a concrete
     /// `@Injectable`, `@Component` or `@Directive` that inherits such a
-    /// constructor from a decorated base an error (NG2016); only a base class
-    /// declared in the same file is checked, not one imported from another
-    /// file. Not used in JIT mode. Defaults to `false`, as in ngtsc (`ng new`
+    /// constructor from a decorated base an error (NG2016). A base class
+    /// declared in the same file is checked; one imported from another file
+    /// is checked too when `resolveImportedValues` is on (followed through
+    /// re-exports, barrels, default and namespace imports and `tsconfigPath`
+    /// aliases, and its file is listed in `dependencies`), except a base in a
+    /// `.d.ts` file or in `node_modules`. Not used in JIT mode. Defaults to `false`, as in ngtsc (`ng new`
     /// turns it on in `tsconfig.json`).
     pub strict_injection_parameters: Option<bool>,
 
