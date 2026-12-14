@@ -245,6 +245,27 @@ describe('with only the root tsconfig.json', () => {
     },
   )
 
+  // ngtsc compiles src/app with tsconfig.app.json: its `lib` gives the global
+  // `Iterator` a value, so the parameter has a token (no NG2003), although
+  // the root tsconfig.json (target ES2022, no lib) gives it none.
+  it('reads lib from the referenced project that includes the file', async () => {
+    const files = ngNewProject('tsconfig.json')
+    const app = JSON.parse(files['tsconfig.app.json'])
+    app.compilerOptions.lib = ['es2025', 'dom']
+    files['tsconfig.app.json'] = JSON.stringify(app)
+    const root = tempRoot(files)
+    const { plugin } = await resolvedPlugin(root, { strictInjectionParameters: true })
+    const source = `import { Injectable } from '@angular/core'
+@Injectable({ providedIn: 'root' })
+export class Svc { constructor(it: Iterator<number>) {} }
+`
+    const { code, errors } = await transform(plugin, join(root, 'src/app/svc.ts'), source)
+
+    // As ngtsc emits it with tsconfig.app.json.
+    expect(errors).toEqual([])
+    expect(code).toContain('i0.ɵɵinject(Iterator)')
+  })
+
   it('reads nothing through the alias without it', async () => {
     const files = ngNewProject('tsconfig.json')
     delete (files as Record<string, string | undefined>)['tsconfig.json']

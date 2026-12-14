@@ -323,3 +323,98 @@ fn each_file_takes_the_paths_of_its_project() {
     assert_eq!(selector("src/app/x.ts").as_deref(), Some("app-x"));
     assert_eq!(selector("src/app/x.spec.ts").as_deref(), Some("app-test"));
 }
+
+/// The errors of compiling `source` as `src/app/svc.ts` under `root` with
+/// `strictInjectionParameters`.
+fn strict_errors(root: &Path, source: &str, tsconfig: &Path) -> Vec<String> {
+    let file = write(root, "src/app/svc.ts", source);
+    let options = TransformOptions {
+        resolve_imported_values: true,
+        strict_injection_parameters: true,
+        tsconfig_path: Some(tsconfig.to_path_buf()),
+        ..Default::default()
+    };
+    let allocator = Allocator::default();
+    let result =
+        transform_angular_file(&allocator, file.to_str().unwrap(), source, Some(&options), None);
+    result.diagnostics.iter().map(ToString::to_string).collect()
+}
+
+/// `lib` / `target` (whether the global `Iterator` has a value) come from the
+/// referenced project that includes the file, as for `paths`: ngtsc compiles
+/// `src/app` with `tsconfig.app.json`, not with the solution-style root.
+#[test]
+fn iterator_lib_comes_from_the_project_of_the_file() {
+    let (_dir, root) = real_dir();
+    let source = "import { Injectable } from '@angular/core';\n\
+                  @Injectable({ providedIn: 'root' })\n\
+                  export class Svc { constructor(it: Iterator<number>) {} }\n";
+    let tsconfig = write(
+        &root,
+        "tsconfig.json",
+        r#"{ "files": [], "references": [{ "path": "./tsconfig.app.json" }] }"#,
+    );
+    // The app project's ES2025 lib gives `Iterator` a value: no NG2003.
+    write(
+        &root,
+        "tsconfig.app.json",
+        r#"{ "compilerOptions": { "target": "ES2022", "lib": ["es2025", "dom"] }, "include": ["src/**/*.ts"] }"#,
+    );
+    assert_eq!(strict_errors(&root, source, &tsconfig), Vec::<String>::new());
+
+    // Root lib ESNext, app project lib ES2022 (from `extends`, as `ng new`
+    // writes it): no value, so NG2003 as in ngtsc.
+    write(
+        &root,
+        "tsconfig.json",
+        r#"{ "compilerOptions": { "lib": ["esnext"] }, "files": [], "references": [{ "path": "./tsconfig.app.json" }] }"#,
+    );
+    write(&root, "tsconfig.base.json", r#"{ "compilerOptions": { "lib": ["es2022", "dom"] } }"#);
+    write(
+        &root,
+        "tsconfig.app.json",
+        r#"{ "extends": "./tsconfig.base.json", "include": ["src/**/*.ts"] }"#,
+    );
+    let errors = strict_errors(&root, source, &tsconfig);
+    assert!(
+        errors.len() == 1 && errors[0].contains("No suitable injection token for parameter 'it'"),
+        "{errors:?}"
+    );
+}
+
+/// A reference to a tsconfig that does not exist (`ng new`'s
+/// `tsconfig.spec.json` deleted) leaves the tsconfig cached, and is read
+/// once it appears.
+#[test]
+fn missing_reference_is_read_once_it_appears() {
+    let (_dir, root) = real_dir();
+    write(&root, "src/app/shared/values.ts", VALUES);
+    let tsconfig = write(
+        &root,
+        "tsconfig.json",
+        r#"{ "files": [], "references": [{ "path": "./tsconfig.app.json" }, { "path": "./tsconfig.spec.json" }] }"#,
+    );
+    write(
+        &root,
+        "tsconfig.app.json",
+        r#"{ "compilerOptions": { "paths": { "@app/*": ["./src/app/*"] } }, "include": ["src/**/*.ts"], "exclude": ["src/**/*.spec.ts"] }"#,
+    );
+    assert!(reads(&root, "@app/shared/values", Some(&tsconfig)));
+    let spec_source = component("@spec/shared/values");
+    let spec = write(&root, "src/app/x.spec.ts", &spec_source);
+    let spec_reads = || {
+        let code: String = compile(&spec, &spec_source, Some(&tsconfig))
+            .code
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        code.contains(r#"selectors:[["app-x"]]"#)
+    };
+    assert!(!spec_reads());
+    write(
+        &root,
+        "tsconfig.spec.json",
+        r#"{ "compilerOptions": { "paths": { "@spec/*": ["./src/app/*"] } }, "include": ["src/**/*.spec.ts"] }"#,
+    );
+    assert!(spec_reads());
+}

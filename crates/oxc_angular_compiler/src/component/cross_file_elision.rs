@@ -38,6 +38,15 @@ mod project_tsconfig;
 
 pub(crate) use const_enums::PathEnd;
 
+/// The tsconfig file `file` is compiled with under the tsconfig at
+/// `tsconfig_path` (the referenced project that includes it, else the
+/// tsconfig itself, see [`project_tsconfig`]). `None` when the tsconfig
+/// can't be found, read or parsed.
+pub(crate) fn project_tsconfig_file(tsconfig_path: &Path, file: &Path) -> Option<PathBuf> {
+    project_tsconfig::tsconfig_for(tsconfig_path, file)
+        .map(|tsconfig| tsconfig.path().to_path_buf())
+}
+
 /// `(file, exported_name, local_name, implicit_standalone)` -> how a
 /// template uses the class (see `Inner::selector_memo`).
 type SelectorMemo = FxHashMap<(String, String, String, bool), Option<ClassUse>>;

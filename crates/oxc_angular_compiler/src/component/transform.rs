@@ -4445,7 +4445,7 @@ fn transform_angular_file_jit(
     // / `styleUrls`, matching the AOT metadata extraction path.
     let string_consts = collect_string_consts(allocator, &parser_ret.program);
     #[cfg(feature = "cross_file_elision")]
-    let string_consts = string_consts.with_iterator_value(iterator_has_value(options));
+    let string_consts = string_consts.with_iterator_value(iterator_has_value(options, path));
 
     // The bindings, to resolve the decorators of nested classes and the
     // validation's calls. Semantic errors are dropped, as in the AOT path.
@@ -4999,9 +4999,11 @@ pub fn transform_angular_file(
     // to read imported bindings the way ngtsc's checker does.
     let string_consts = collect_string_consts(allocator, &parser_ret.program);
     #[cfg(feature = "cross_file_elision")]
+    let iterator_value = iterator_has_value(options, path);
+    #[cfg(feature = "cross_file_elision")]
     let string_consts =
         with_imported_values(string_consts, cross_file_analyzer.as_ref(), path, options)
-            .with_iterator_value(iterator_has_value(options));
+            .with_iterator_value(iterator_value);
 
     // ngtsc's source-file rules (validation/): initializer APIs used outside a
     // class member initializer (UNSUPPORTED_INITIALIZER_API_USAGE).
@@ -5278,7 +5280,7 @@ pub fn transform_angular_file(
                 return analyzer.imported_invalid_ctor(
                     std::path::Path::new(path),
                     &base,
-                    iterator_has_value(options),
+                    iterator_value,
                 );
             }
             let _ = base;
@@ -7488,17 +7490,41 @@ pub(crate) fn imported_type_ends<'a>(
     (const_enums, no_values)
 }
 
-/// Whether the global `Iterator` has a value under `tsconfig_path`'s `lib`
-/// and `target` (see `tsconfig_lib`). Read only where oxc already reads other
-/// files (`resolve_imported_values` or `cross_file_elision`); otherwise
-/// `false`, as before, but not known.
+/// Whether the global `Iterator` has a value under the `lib` and `target`
+/// of the project that compiles `path` (see `tsconfig_lib`): the project
+/// among `tsconfig_path` and its references that includes the file, as for
+/// `paths` (`tsconfig.app.json` under the solution-style `tsconfig.json` of
+/// `ng new`). Read only where oxc already reads other files
+/// (`resolve_imported_values` or `cross_file_elision`); otherwise `false`,
+/// as before, but not known.
 #[cfg(feature = "cross_file_elision")]
-fn iterator_has_value(options: &TransformOptions) -> super::tsconfig_lib::IteratorValue {
+fn iterator_has_value(
+    options: &TransformOptions,
+    path: &str,
+) -> super::tsconfig_lib::IteratorValue {
     let read = options.resolve_imported_values || options.cross_file_elision;
     match options.tsconfig_path.as_deref() {
-        Some(path) if read => super::tsconfig_lib::iterator_has_value(path),
+        Some(tsconfig) if read => {
+            let project = project_file(path, options)
+                .and_then(|file| super::cross_file_elision::project_tsconfig_file(tsconfig, &file));
+            super::tsconfig_lib::iterator_has_value(project.as_deref().unwrap_or(tsconfig))
+        }
         _ => super::tsconfig_lib::IteratorValue { has_value: false, known: false },
     }
+}
+
+/// The compiled file a project's `files` / `include` are matched against:
+/// `path`, or its name in `base_dir` when `path` is relative. `None` without
+/// a directory to resolve from.
+#[cfg(feature = "cross_file_elision")]
+fn project_file(path: &str, options: &TransformOptions) -> Option<std::path::PathBuf> {
+    let file_path = std::path::Path::new(path);
+    let base_dir = options.base_dir.as_deref().or_else(|| file_path.parent())?;
+    Some(if file_path.is_absolute() {
+        file_path.to_path_buf()
+    } else {
+        base_dir.join(file_path.file_name().unwrap_or_default())
+    })
 }
 
 /// The analyzer behind both cross-file features (`cross_file_elision`'s
@@ -7508,15 +7534,8 @@ fn iterator_has_value(options: &TransformOptions) -> super::tsconfig_lib::Iterat
 /// replace.
 #[cfg(feature = "cross_file_elision")]
 fn new_cross_file_analyzer(path: &str, options: &TransformOptions) -> Option<CrossFileAnalyzer> {
-    let file_path = std::path::Path::new(path);
-    let base_dir = options.base_dir.as_deref().or_else(|| file_path.parent());
-    base_dir.map(|base| {
-        // The file picks its project among the tsconfig's references.
-        let file = if file_path.is_absolute() {
-            file_path.to_path_buf()
-        } else {
-            base.join(file_path.file_name().unwrap_or_default())
-        };
+    // The file picks its project among the tsconfig's references.
+    project_file(path, options).map(|file| {
         let analyzer = CrossFileAnalyzer::for_file(&file, options.tsconfig_path.as_deref());
         match &options.file_replacements {
             Some(replacements) => analyzer.with_file_replacements(replacements),
@@ -7746,7 +7765,7 @@ pub fn compile_component_hmr_update(
     #[cfg(feature = "cross_file_elision")]
     let string_consts =
         with_imported_values(string_consts, cross_file_analyzer.as_ref(), path, options)
-            .with_iterator_value(iterator_has_value(options));
+            .with_iterator_value(iterator_has_value(options, path));
 
     let default_class_names = [class_name];
     let compiled_class_names = input.compiled_class_names.unwrap_or(&default_class_names);

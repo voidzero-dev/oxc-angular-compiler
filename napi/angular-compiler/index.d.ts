@@ -1275,8 +1275,9 @@ export interface TransformOptions {
    *
    * Used when `cross_file_elision` or `resolveImportedValues` is enabled
    * to resolve `paths` aliases and `baseUrl` (and `customConditions`),
-   * following `extends`; under a tsconfig that lists `references`, the
-   * referenced project that includes the file is used. A tsconfig that
+   * and to read `lib` / `target` (whether the global `Iterator` has a
+   * value), following `extends`; under a tsconfig that lists `references`,
+   * the referenced project that includes the file is used. A tsconfig that
    * can't be found, read or parsed is ignored. Read once per process and
    * again when one of its files changes.
    */
