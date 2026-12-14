@@ -12,7 +12,7 @@ import { readFileSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
 import { ServerResponse } from 'node:http'
 import { createRequire } from 'node:module'
-import { dirname, isAbsolute, posix, relative, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 import { createDebug } from 'obug'
@@ -54,6 +54,7 @@ import {
   type DtsClassDeclaration,
 } from './utils/dts.js'
 import { identitySourceMap, prependJitCompilerImport } from './utils/jit-compiler-import.js'
+import { readAngularCompilerOptions } from './utils/tsconfig.js'
 
 /**
  * Plugin options for the Angular Vite plugin.
@@ -234,15 +235,22 @@ export interface PluginOptions {
   forbidOrphanComponents?: boolean
 
   /**
-   * Angular's `strictInjectionParameters` compiler option (set it to match
-   * `angularCompilerOptions.strictInjectionParameters` in the tsconfig, which
-   * the plugin does not read): a concrete `@Injectable` whose constructor has a
+   * Angular's `strictInjectionParameters` compiler option: a concrete
+   * `@Injectable` whose constructor has a
    * parameter with no DI token fails the build (NG2003), unless its metadata
    * sets `useValue`, `useExisting`, `useClass` or `useFactory`. Without it, the
    * class's factory throws at run time instead. A concrete `@Injectable`,
    * `@Component` or `@Directive` that inherits such a constructor from a
    * decorated base also fails (NG2016); only a base class declared in the same
    * file is checked, not one imported from another file. Not used with `jit`.
+   *
+   * This option is the value used, not
+   * `angularCompilerOptions.strictInjectionParameters` in the tsconfig. When
+   * the tsconfig sets it to another value, the plugin warns once per build or
+   * dev server start; set this option to match. The tsconfig is the plugin's
+   * `tsconfig`, else Vite's `tsconfig`, else `tsconfig.json` in Vite's root,
+   * with the `angularCompilerOptions` of the configs it `extends`, as ngtsc
+   * reads them.
    *
    * Default: `false`, as in ngtsc (`ng new` turns it on in `tsconfig.json`).
    */
@@ -1015,6 +1023,44 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   }
 
   /**
+   * The tsconfig whose `angularCompilerOptions` the build is compared with:
+   * the plugin's `tsconfig`, else Vite's, else the `tsconfig.json` in Vite's
+   * root (the one Vite strips TypeScript with there).
+   */
+  function appTsconfigPath(config: ResolvedConfig): string {
+    const root = config.root ?? workspaceRoot
+    if (options.tsconfig) return resolve(options.tsconfig)
+    if (typeof config.tsconfig === 'string') return resolve(root, config.tsconfig)
+    return join(root, 'tsconfig.json')
+  }
+
+  /**
+   * Warn once when the tsconfig's `angularCompilerOptions` set
+   * `strictInjectionParameters` to another value than the plugin compiles
+   * with: the plugin does not apply the tsconfig's value, so the build would
+   * accept (or reject) constructors that `ng build` rejects (or accepts).
+   * Not in JIT mode, which does not use the option.
+   */
+  function warnStrictInjectionParametersMismatch(config: ResolvedConfig): void {
+    if (pluginOptions.jit) return
+    const tsconfig = appTsconfigPath(config)
+    const fromTsconfig = readAngularCompilerOptions(tsconfig)?.strictInjectionParameters
+    const used = pluginOptions.strictInjectionParameters
+    if (typeof fromTsconfig !== 'boolean' || fromTsconfig === used) return
+    const name = relative(process.cwd(), tsconfig) || tsconfig
+    // Tests hand the hook a partial config.
+    const logger = config.logger ?? console
+    logger.warn(
+      `[@oxc-angular/vite] ${name} sets angularCompilerOptions.strictInjectionParameters ` +
+        `to ${fromTsconfig}, but the plugin's strictInjectionParameters option is ${used}` +
+        `${options.strictInjectionParameters === undefined ? ' (its default)' : ''}. ` +
+        `The plugin does not apply the tsconfig's value: this build uses ${used}. ` +
+        `To align them, pass \`strictInjectionParameters: ${fromTsconfig}\` to angular() ` +
+        `(or change the tsconfig).`,
+    )
+  }
+
+  /**
    * Main Angular plugin for file transformation.
    */
   function angularPlugin(): Plugin & VitestPluginHooks {
@@ -1067,6 +1113,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       configResolved(config) {
         resolvedConfig = config
         pluginOptions.angularVersion = angularVersionFor(config.root ?? workspaceRoot)
+        warnStrictInjectionParametersMismatch(config)
       },
       outputOptions(options) {
         outputMinify = options.minify
