@@ -22,6 +22,8 @@ import { basename, dirname, join, relative, resolve } from 'node:path'
 import type { Plugin, ResolvedConfig, Rolldown, ViteBuilder } from 'vite'
 import { normalizePath } from 'vite'
 
+import { bodyStartTag } from './html-body-tag.js'
+
 /**
  * Unsafe characters that need escaping in template literals.
  */
@@ -65,74 +67,15 @@ export function generateAppManifestCode(options: {
  * body has `ngcm`. No `<body>` start tag, or one cut off at the end, adds nothing.
  *
  * The offset is in the text of the embedded template literal, which reads CRLF
- * and CR as LF. The page is read tag by tag, as the HTML tokenizer reads it, so
- * a `<body` inside a comment, an attribute value or the text of an element such
- * as `<script>` or `<title>` is not the tag.
+ * and CR as LF. The page is read as parse5, which the CLI uses, tokenizes it
+ * (see bodyStartTag), so a `<body` inside a comment, an attribute value, the
+ * text of an element such as `<script>` or `<title>`, or a CDATA section in SVG
+ * or MathML is not the tag.
  */
 export function ngcmOffset(page: string): number {
-  const html = page.replace(/\r\n?/g, '\n')
-  let i = 0
-  while ((i = html.indexOf('<', i)) !== -1) {
-    // A comment, or a doctype, CDATA or processing instruction (`<!`, `<?`).
-    if (html.startsWith('<!--', i)) {
-      const comment = /<!--(?:>|->|[\s\S]*?-->)/y
-      comment.lastIndex = i
-      if (!comment.test(html)) return -1
-      i = comment.lastIndex
-      continue
-    }
-    if (html[i + 1] === '!' || html[i + 1] === '?') {
-      const close = html.indexOf('>', i)
-      if (close === -1) return -1
-      i = close + 1
-      continue
-    }
-    TAG_NAME.lastIndex = i + 1
-    const tag = TAG_NAME.exec(html)
-    if (!tag) {
-      i++ // A `<` in text.
-      continue
-    }
-    const name = tag[2].toLowerCase()
-    const start = !tag[1]
-    let end = TAG_NAME.lastIndex
-    ATTRIBUTE.lastIndex = end
-    for (let match; (match = ATTRIBUTE.exec(html)); end = ATTRIBUTE.lastIndex) {
-      if (start && name === 'body' && match[1].toLowerCase() === 'ngcm') return -1
-    }
-    TAG_END.lastIndex = end
-    if (!TAG_END.test(html)) return -1 // Cut off at the end.
-    if (start && name === 'body') return end
-    i = TAG_END.lastIndex
-    if (start && TEXT_ELEMENTS.has(name)) {
-      // Its content is text up to its end tag.
-      const endTag = new RegExp(`</${name}(?=[\\s/>])`, 'ig')
-      endTag.lastIndex = i
-      if (!endTag.exec(html)) return -1
-      i = endTag.lastIndex - name.length - 2
-    }
-  }
-  return -1
+  const tag = bodyStartTag(page.replace(/\r\n?/g, '\n'))
+  return !tag || tag.hasNgcm ? -1 : tag.attrsEnd
 }
-
-// The name of a start or end tag after its `<`.
-const TAG_NAME = /(\/?)([a-zA-Z][^\s/>]*)/y
-// One attribute of a tag, as the HTML tokenizer reads it.
-const ATTRIBUTE = /[\s/]*([^\s/>][^\s/>=]*)(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]*))?/y
-// What ends a tag after its attributes.
-const TAG_END = /[\s/]*>/y
-// Elements whose content the HTML tokenizer reads as text.
-const TEXT_ELEMENTS = new Set([
-  'script',
-  'style',
-  'title',
-  'textarea',
-  'xmp',
-  'iframe',
-  'noembed',
-  'noframes',
-  'noscript',
-])
 
 /**
  * The app manifest, with the page, its size and its ngcmOffset as JavaScript

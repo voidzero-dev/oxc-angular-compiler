@@ -175,6 +175,32 @@ describe('SSR Manifest Generation (Issue #60)', () => {
           '<!DOCTYPE html><!--><!---><?x <body>?><body>',
           '<!DOCTYPE html><!--><!---><?x <body>?><body ngcm="">',
         ],
+        // `<!--<script>` in a script: its `</script>` is text, not the end tag.
+        [
+          '<script>window.t = "<!--<script></script><body>-->";</script><body>',
+          '<script>window.t = "<!--<script></script><body>-->";</script><body ngcm="">',
+        ],
+        [
+          '<script><!--<script>--></script><body>',
+          '<script><!--<script>--></script><body ngcm="">',
+        ],
+        // Text ends at the end tag of its element only, here with a `/`.
+        ['<title></titlex><body></title><body>', '<title></titlex><body></title><body ngcm="">'],
+        ['<textarea></TEXTAREA/><body>', '<textarea></TEXTAREA/><body ngcm="">'],
+        // CDATA is a section in SVG or MathML, a comment up to `>` elsewhere.
+        [
+          '<svg><![CDATA[a>b<body>]]></svg><body>',
+          '<svg><![CDATA[a>b<body>]]></svg><body ngcm="">',
+        ],
+        ['<p><![CDATA[a>b<body>]]><body>', '<p><![CDATA[a>b<body ngcm="">]]><body>'],
+        // A style is text in HTML, also in an integration point, not in SVG.
+        ['<svg><style><body></style>', '<svg><style><body ngcm=""></style>'],
+        [
+          '<math><annotation-xml encoding="text/html"><style><body></style></annotation-xml></math><body>',
+          '<math><annotation-xml encoding="text/html"><style><body></style></annotation-xml></math><body ngcm="">',
+        ],
+        // An attribute after `a=` would be its value, so ngcm goes first.
+        ['<body a=>', '<body ngcm="" a=>'],
       ]
       // A body with ngcm already, no body tag, or one cut off at the end.
       const unchanged = [
@@ -186,6 +212,9 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         // Only in an unclosed comment or script, which runs to the end.
         '<!-- <body>',
         '<script>"<body>"',
+        '<svg><![CDATA[<body>',
+        // Plaintext runs to the end.
+        '<plaintext><body>',
         '',
       ]
       for (const [page, csr] of [
