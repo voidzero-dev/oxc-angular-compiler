@@ -13,6 +13,7 @@
 //!   can't be resolved or read statically resolves to `None`, and the caller
 //!   falls back to the opaque import reference — unchanged behavior.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
@@ -77,16 +78,20 @@ pub struct ExportInfo {
 /// `file` as the resolver writes a real path: `/tmp` is a link on macOS,
 /// and on Windows without the `\\?\` prefix `canonicalize` adds.
 fn real_path(file: &Path) -> String {
-    let path = std::fs::canonicalize(file)
-        .unwrap_or_else(|_| file.to_path_buf())
-        .to_string_lossy()
-        .into_owned();
+    let path = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    without_verbatim_prefix(&path.to_string_lossy()).into_owned()
+}
+
+/// `path` without the `\\?\` prefix of a Windows verbatim path
+/// (`\\?\C:\a` -> `C:\a`, `\\?\UNC\server\share` -> `\\server\share`), the
+/// way [`real_path`] writes it. Any other path is left as it is.
+fn without_verbatim_prefix(path: &str) -> Cow<'_, str> {
     if let Some(share) = path.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{share}")
+        Cow::Owned(format!(r"\\{share}"))
     } else if let Some(local) = path.strip_prefix(r"\\?\") {
-        local.to_string()
+        Cow::Borrowed(local)
     } else {
-        path
+        Cow::Borrowed(path)
     }
 }
 
@@ -1780,6 +1785,24 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    /// A Windows verbatim path loses its prefix, as [`real_path`] writes the
+    /// tsconfig's path; any other path is kept as it is.
+    #[test]
+    fn verbatim_prefix_is_removed() {
+        for (path, expected) in [
+            (r"\\?\C:\app\src\x.ts", r"C:\app\src\x.ts"),
+            (r"\\?\C:/app/src/x.ts", "C:/app/src/x.ts"),
+            (r"\\?\UNC\server\share\src\x.ts", r"\\server\share\src\x.ts"),
+            (r"C:\app\src\x.ts", r"C:\app\src\x.ts"),
+            ("C:/app/src/x.ts", "C:/app/src/x.ts"),
+            (r"\\server\share\x.ts", r"\\server\share\x.ts"),
+            ("/app/src/x.ts", "/app/src/x.ts"),
+        ] {
+            assert_eq!(without_verbatim_prefix(path), expected, "{path}");
+        }
+        assert!(matches!(without_verbatim_prefix(r"\\?\C:\x.ts"), Cow::Borrowed(_)));
+    }
 
     /// A `paths` target reaches `resolve_dts` as its last name, from its own
     /// directory, never as an absolute path, which a Windows drive (`C:`),

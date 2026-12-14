@@ -72,8 +72,17 @@ static CACHE: LazyLock<Mutex<FxHashMap<PathBuf, Entry>>> = LazyLock::new(Mutex::
 /// itself. `None` when the tsconfig can't be found, read or parsed.
 pub(super) fn tsconfig_for(tsconfig_path: &Path, file: &Path) -> Option<Arc<TsConfig>> {
     let loaded = load(tsconfig_path)?;
-    let owner =
-        if file.is_absolute() { loaded.resolver.find_tsconfig(file).ok().flatten() } else { None };
+    let owner = if file.is_absolute() {
+        // Written as the tsconfig's own path is (see `load`): oxc_resolver
+        // matches `files` / `include` / `exclude` as strings with `/`
+        // separators, where `\\?\C:\app\src\x.ts` reads `//?/C:/app/...`
+        // and misses `C:/app/src/**/*.ts`. `\` and `/` both match.
+        let file = file.to_string_lossy();
+        let file = super::without_verbatim_prefix(&file);
+        loaded.resolver.find_tsconfig(Path::new(file.as_ref())).ok().flatten()
+    } else {
+        None
+    };
     Some(owner.unwrap_or_else(|| Arc::clone(&loaded.tsconfig)))
 }
 

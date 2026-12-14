@@ -32,10 +32,16 @@ fn write(root: &Path, name: &str, content: &str) -> PathBuf {
 }
 
 /// A temporary directory by its real path (macOS `/var` -> `/private/var`),
-/// as Vite hands over module ids.
+/// as Vite hands over module ids: on Windows without the `\\?\` prefix
+/// `canonicalize` adds (`windows_path_forms_pick_the_same_project` compiles
+/// with it).
 fn real_dir() -> (TempDir, PathBuf) {
     let dir = TempDir::new().unwrap();
     let root = std::fs::canonicalize(dir.path()).unwrap();
+    let root = match root.to_str().and_then(|root| root.strip_prefix(r"\\?\")) {
+        Some(local) if !local.starts_with(r"UNC\") => PathBuf::from(local),
+        _ => root,
+    };
     (dir, root)
 }
 
@@ -451,10 +457,90 @@ fn each_file_takes_the_paths_of_its_project() {
     assert_eq!(selector("src/app/x.spec.ts").as_deref(), Some("app-test"));
 }
 
+/// On Windows, a file and its tsconfig take the same project whichever way
+/// their paths are written: verbatim (`\\?\C:\...`, what `canonicalize`
+/// gives), with `\` (Node's `path`), with `/` (Vite's module ids), or mixed.
+#[cfg(windows)]
+#[test]
+fn windows_path_forms_pick_the_same_project() {
+    let (_dir, root) = real_dir();
+    let plain = root.to_str().unwrap().to_string();
+    assert!(!plain.starts_with(r"\\"), "{plain}");
+    let forms = |relative: &str| {
+        let backslash = format!(r"{plain}\{}", relative.replace('/', r"\"));
+        let forward = backslash.replace('\\', "/");
+        let mixed = format!("{plain}/{relative}");
+        [format!(r"\\?\{backslash}"), backslash, forward, mixed]
+    };
+    write(&root, "src/app/shared/values.ts", VALUES);
+    write(&root, "src/testing/values.ts", &VALUES.replace("app-x", "app-test"));
+    write(
+        &root,
+        "tsconfig.app.json",
+        r#"{ "compilerOptions": { "paths": { "@x/*": ["./src/app/shared/*"] } }, "include": ["src/**/*.ts"], "exclude": ["src/**/*.spec.ts"] }"#,
+    );
+    write(
+        &root,
+        "tsconfig.spec.json",
+        r#"{ "compilerOptions": { "paths": { "@x/*": ["./src/testing/*"] } }, "include": ["src/**/*.spec.ts"] }"#,
+    );
+    write(
+        &root,
+        "tsconfig.json",
+        r#"{ "files": [], "references": [{ "path": "./tsconfig.app.json" }, { "path": "./tsconfig.spec.json" }] }"#,
+    );
+    let source = component("@x/values");
+    write(&root, "src/app/x.ts", &source);
+    write(&root, "src/app/x.spec.ts", &source);
+    for tsconfig in forms("tsconfig.json") {
+        for (name, expected) in [("src/app/x.ts", "app-x"), ("src/app/x.spec.ts", "app-test")] {
+            for file in forms(name) {
+                let code: String = compile(Path::new(&file), &source, Some(Path::new(&tsconfig)))
+                    .code
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                let selector = code
+                    .split_once("selectors:[[\"")
+                    .map(|(_, rest)| rest.split('"').next().unwrap().to_string());
+                assert_eq!(selector.as_deref(), Some(expected), "{file} under {tsconfig}");
+            }
+        }
+    }
+
+    // `lib` from the project of the file too: the app project's ES2025 lib
+    // gives `Iterator` a value, the root's ES2022 does not.
+    write(
+        &root,
+        "tsconfig.json",
+        r#"{ "compilerOptions": { "lib": ["es2022", "dom"] }, "files": [], "references": [{ "path": "./tsconfig.app.json" }] }"#,
+    );
+    write(
+        &root,
+        "tsconfig.app.json",
+        r#"{ "compilerOptions": { "lib": ["es2025", "dom"] }, "include": ["src/**/*.ts"] }"#,
+    );
+    let source = "import { Injectable } from '@angular/core';\n\
+                  @Injectable({ providedIn: 'root' })\n\
+                  export class Svc { constructor(it: Iterator<number>) {} }\n";
+    write(&root, "src/app/svc.ts", source);
+    for tsconfig in forms("tsconfig.json") {
+        for file in forms("src/app/svc.ts") {
+            let errors = strict_errors_at(&file, source, Path::new(&tsconfig));
+            assert_eq!(errors, Vec::<String>::new(), "{file} under {tsconfig}");
+        }
+    }
+}
+
 /// The errors of compiling `source` as `src/app/svc.ts` under `root` with
 /// `strictInjectionParameters`.
 fn strict_errors(root: &Path, source: &str, tsconfig: &Path) -> Vec<String> {
     let file = write(root, "src/app/svc.ts", source);
+    strict_errors_at(file.to_str().unwrap(), source, tsconfig)
+}
+
+/// The errors of compiling `source` as `file` with `strictInjectionParameters`.
+fn strict_errors_at(file: &str, source: &str, tsconfig: &Path) -> Vec<String> {
     let options = TransformOptions {
         resolve_imported_values: true,
         strict_injection_parameters: true,
@@ -462,8 +548,7 @@ fn strict_errors(root: &Path, source: &str, tsconfig: &Path) -> Vec<String> {
         ..Default::default()
     };
     let allocator = Allocator::default();
-    let result =
-        transform_angular_file(&allocator, file.to_str().unwrap(), source, Some(&options), None);
+    let result = transform_angular_file(&allocator, file, source, Some(&options), None);
     result.diagnostics.iter().map(ToString::to_string).collect()
 }
 
