@@ -307,6 +307,13 @@ export default defineConfig({
 
     // Both page assets of the app manifest, from one copy of the page
     expectPageAssets(content)
+    // `assets` and `entryPoints` are Maps with the same own properties, for
+    // @angular/ssr 19.0.0-19.0.2 (Maps) and later versions (objects).
+    expect(
+      content.match(
+        /Object\.assign\(\s*new Map\(\s*Object\.entries\(\s*([\w$]+)\s*\)\s*\),\s*\1\s*\)/g,
+      ),
+    ).toHaveLength(2)
   })
 
   test('injected engine manifest includes entryPoints and supportedLocales', () => {

@@ -32,7 +32,7 @@ const fakeSsr = (name: string) => `
   const record = (event) => (globalThis.events ??= []).push(event)
   record('${name}')
   export function ɵsetAngularAppManifest(manifest) { state.app = manifest; record('app manifest') }
-  export function ɵsetAngularAppEngineManifest() { record('engine manifest') }
+  export function ɵsetAngularAppEngineManifest(manifest) { state.engine = manifest; record('engine manifest') }
   export function ɵgetOrCreateAngularServerApp() {}
   export function ɵdestroyAngularServerApp() {}
   export function ɵextractRoutesAndCreateRouteTree() {}
@@ -474,6 +474,65 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         names: ['index.csr.html', 'index.server.html'],
         csr: { size: size + 8, hash: '', text: page.replace('<body>', '<body ngcm="">') },
         server: { size, hash: '', text: page },
+      })
+    })
+
+    it('serves the manifests as Maps to @angular/ssr 19.0.0-19.0.2, as objects to later versions', async () => {
+      // 19.0.0-19.0.2 read `assets` and `entryPoints` as Maps (ServerAssets:
+      // `assets.get(path)`, `assets.has(path)`; AngularAppEngine:
+      // `entryPoints.size === 1`, `entryPoints.get(locale)`). 19.0.3+ read them
+      // as objects (`assets[path]`, `Object.keys(entryPoints).length`,
+      // `entryPoints[locale]`) and `Object.keys(supportedLocales)`.
+      const page = '<html><body><app-root></app-root></body></html>'
+      const result = await buildAndRun(
+        {
+          ...fakeSsrPackage('ssr'),
+          'index.html': page,
+          'main.server.ts': 'export default () => {}',
+          'server.js': `
+            import { state } from '@angular/ssr'
+            class AngularNodeAppEngine {}
+            const { assets } = state.app
+            const { entryPoints, supportedLocales } = state.engine
+            console.log(JSON.stringify({
+              map: {
+                server: await assets.get('index.server.html').text(),
+                csr: await assets.get('index.csr.html').text(),
+                has: [assets.has('index.server.html'), assets.has('a/index.html')],
+                entryPoints: entryPoints.size,
+                entry: Object.keys(await entryPoints.get('')()),
+              },
+              object: {
+                server: await assets['index.server.html'].text(),
+                csr: await assets['index.csr.html'].text(),
+                has: [!!assets['index.server.html'], !!assets['a/index.html']],
+                assets: Object.keys(assets),
+                entryPoints: Object.keys(entryPoints).length,
+                entry: Object.keys(await entryPoints['']()),
+                locales: Object.keys(supportedLocales),
+              },
+            }))
+          `,
+        },
+        { input: 'server.js', ssrEntry: 'main.server.ts' },
+      )
+      const csr = page.replace('<body>', '<body ngcm="">')
+      const entry = [
+        'ɵgetOrCreateAngularServerApp',
+        'ɵdestroyAngularServerApp',
+        'ɵextractRoutesAndCreateRouteTree',
+      ]
+      expect(result).toEqual({
+        map: { server: page, csr, has: [true, false], entryPoints: 1, entry },
+        object: {
+          server: page,
+          csr,
+          has: [true, false],
+          assets: ['index.csr.html', 'index.server.html'],
+          entryPoints: 1,
+          entry,
+          locales: [''],
+        },
       })
     })
 

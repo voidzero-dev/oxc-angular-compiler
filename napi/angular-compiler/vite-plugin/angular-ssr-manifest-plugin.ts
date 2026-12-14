@@ -47,6 +47,21 @@ function pageLiteralBody(page: string): string {
 }
 
 /**
+ * A Map of the object's entries that also has them as its own properties.
+ *
+ * @angular/ssr 19.0.0-19.0.2 read the app manifest's `assets` and the engine
+ * manifest's `entryPoints` as Maps (`get`, `has`, `size`); 19.0.3+ read them as
+ * objects (`assets[path]`, `Object.keys(entryPoints)`, `entryPoints[locale]`).
+ * The installed @angular/ssr is resolved from the entry, maybe only at run
+ * time, and its version need not match @angular/core's, so the manifest
+ * serves both. Asset paths end in `index.html`, so a lookup never hits a
+ * Map or Object method.
+ */
+function mapAndObject(object: string): string {
+  return `((o) => Object.assign(new Map(Object.entries(o)), o))(${object})`
+}
+
+/**
  * Generate the code that calls ɵsetAngularAppManifest.
  *
  * This sets up the app-level manifest with bootstrap function and server assets.
@@ -150,10 +165,10 @@ __oxc_setAppManifest({
   locale: undefined,
   routes: undefined,
   entryPointToBrowserMapping: undefined,
-  assets: {
+  assets: ${mapAndObject(`{
     'index.csr.html': __oxc_indexCsrHtml,
     'index.server.html': __oxc_indexHtml,
-  },
+  }`)},
 });
 `
 }
@@ -183,13 +198,13 @@ __oxc_setEngineManifest({
   basePath: '${basePath}',
   allowedHosts: [],
   supportedLocales: { '': '' },
-  entryPoints: {
+  entryPoints: ${mapAndObject(`{
     '': () => Promise.resolve({
       ɵgetOrCreateAngularServerApp: __oxc_getOrCreateAngularServerApp,
       ɵdestroyAngularServerApp: __oxc_destroyAngularServerApp,
       ɵextractRoutesAndCreateRouteTree: __oxc_extractRoutesAndCreateRouteTree,
     }),
-  },
+  }`)},
 });
 `
 }
