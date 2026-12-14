@@ -12,7 +12,7 @@ import { readFileSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
 import { ServerResponse } from 'node:http'
 import { createRequire } from 'node:module'
-import { dirname, isAbsolute, posix, relative, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 import { createDebug } from 'obug'
@@ -54,6 +54,7 @@ import {
   type DtsClassDeclaration,
 } from './utils/dts.js'
 import { identitySourceMap, prependJitCompilerImport } from './utils/jit-compiler-import.js'
+import { readAngularCompilerOptions } from './utils/tsconfig.js'
 
 /**
  * Plugin options for the Angular Vite plugin.
@@ -234,15 +235,22 @@ export interface PluginOptions {
   forbidOrphanComponents?: boolean
 
   /**
-   * Angular's `strictInjectionParameters` compiler option (set it to match
-   * `angularCompilerOptions.strictInjectionParameters` in the tsconfig, which
-   * the plugin does not read): a concrete `@Injectable` whose constructor has a
+   * Angular's `strictInjectionParameters` compiler option: a concrete
+   * `@Injectable` whose constructor has a
    * parameter with no DI token fails the build (NG2003), unless its metadata
    * sets `useValue`, `useExisting`, `useClass` or `useFactory`. Without it, the
    * class's factory throws at run time instead. A concrete `@Injectable`,
    * `@Component` or `@Directive` that inherits such a constructor from a
    * decorated base also fails (NG2016); only a base class declared in the same
    * file is checked, not one imported from another file. Not used with `jit`.
+   *
+   * This option is the value used, not
+   * `angularCompilerOptions.strictInjectionParameters` in the tsconfig. When
+   * the tsconfig sets it to another value, the plugin warns once per build or
+   * dev server start; set this option to match. The tsconfig is the plugin's
+   * `tsconfig`, else Vite's `tsconfig`, else `tsconfig.json` in Vite's root,
+   * with the `angularCompilerOptions` of the configs it `extends`, as ngtsc
+   * reads them.
    *
    * Default: `false`, as in ngtsc (`ng new` turns it on in `tsconfig.json`).
    */
@@ -514,6 +522,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   }
 
   let resolvedConfig: ResolvedConfig
+  // `vite preview` serves a finished build and compiles nothing.
+  let previewOnly = false
   let viteServer: ViteDevServer | undefined
   // Vitest's root server watcher, set only in a `test.projects` entry, where
   // the project's own server does not watch (see `configureVitest`).
@@ -634,6 +644,17 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       const mod = moduleGraph.getModuleById(reader)
       if (mod) moduleGraph.invalidateModule(mod)
     }
+  }
+
+  // With `server.hmr: false` (always under Vitest) Vite never calls
+  // `handleHotUpdate`, so nothing above would invalidate the readers of a
+  // changed file. There the files `reader` reads join the module graph as
+  // its imports instead, as styles and templates do (see `transform`):
+  // Vitest finds the tests to re-run through the edge, and Vite drops the
+  // reader's cached transform. Call after `recordScriptDeps(reader, ...)`.
+  function addScriptDepEdges(reader: string, addWatchFile: (file: string) => void): void {
+    if (resolvedConfig?.server?.hmr !== false) return
+    for (const dep of readerScriptDeps.get(reader) ?? []) addWatchFile(dep)
   }
 
   // Record the preprocessor dependencies of a compiled style and rebuild the
@@ -1004,13 +1025,53 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   }
 
   /**
+   * The tsconfig whose `angularCompilerOptions` the build is compared with:
+   * the plugin's `tsconfig`, else Vite's, else the `tsconfig.json` in Vite's
+   * root (the one Vite strips TypeScript with there).
+   */
+  function appTsconfigPath(config: ResolvedConfig): string {
+    const root = config.root ?? workspaceRoot
+    if (options.tsconfig) return resolve(options.tsconfig)
+    if (typeof config.tsconfig === 'string') return resolve(root, config.tsconfig)
+    return join(root, 'tsconfig.json')
+  }
+
+  /**
+   * Warn once when the tsconfig's `angularCompilerOptions` set
+   * `strictInjectionParameters` to another value than the plugin compiles
+   * with: the plugin does not apply the tsconfig's value, so the build would
+   * accept (or reject) constructors that `ng build` rejects (or accepts).
+   * Not in JIT mode, which does not use the option, nor for `vite preview`,
+   * which compiles nothing.
+   */
+  function warnStrictInjectionParametersMismatch(config: ResolvedConfig): void {
+    if (pluginOptions.jit || previewOnly) return
+    const tsconfig = appTsconfigPath(config)
+    const fromTsconfig = readAngularCompilerOptions(tsconfig)?.strictInjectionParameters
+    const used = pluginOptions.strictInjectionParameters
+    if (typeof fromTsconfig !== 'boolean' || fromTsconfig === used) return
+    const name = relative(process.cwd(), tsconfig) || tsconfig
+    // Tests hand the hook a partial config.
+    const logger = config.logger ?? console
+    logger.warn(
+      `[@oxc-angular/vite] ${name} sets angularCompilerOptions.strictInjectionParameters ` +
+        `to ${fromTsconfig}, but the plugin's strictInjectionParameters option is ${used}` +
+        `${options.strictInjectionParameters === undefined ? ' (its default)' : ''}. ` +
+        `The plugin does not apply the tsconfig's value: this build uses ${used}. ` +
+        `To align them, pass \`strictInjectionParameters: ${fromTsconfig}\` to angular() ` +
+        `(or change the tsconfig).`,
+    )
+  }
+
+  /**
    * Main Angular plugin for file transformation.
    */
   function angularPlugin(): Plugin & VitestPluginHooks {
     return {
       name: '@oxc-angular/vite',
-      async config(config, { command }) {
+      async config(config, { command, isPreview }) {
         watchMode = command === 'serve'
+        previewOnly = isPreview === true
         inlineBuild = config.build
           ? {
               cssMinify: config.build.cssMinify,
@@ -1056,6 +1117,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       configResolved(config) {
         resolvedConfig = config
         pluginOptions.angularVersion = angularVersionFor(config.root ?? workspaceRoot)
+        warnStrictInjectionParametersMismatch(config)
       },
       outputOptions(options) {
         outputMinify = options.minify
@@ -1408,8 +1470,9 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             )
             // Same as for a component below: watch the files the compiler
             // read (an inlined `const enum` read leaves no import). In serve
-            // mode they stay out of the module graph; `handleHotUpdate`
-            // invalidates this file when one of them changes.
+            // mode they stay out of the module graph, unless `server.hmr` is
+            // false; `handleHotUpdate` invalidates this file when one of them
+            // changes.
             const fileDir = dirname(id)
             const readDeps = result.dependencies.map((dep) =>
               isAbsolute(dep) ? dep : resolve(fileDir, dep),
@@ -1419,6 +1482,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             } else if (viteServer) {
               recordScriptDeps(id, readDeps)
               for (const dep of readDeps) watchFile(dep)
+              addScriptDepEdges(id, (file) => this.addWatchFile(file))
             }
             for (const error of result.errors) {
               this.error(describeDiagnostic(error))
@@ -1524,9 +1588,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           // `handleHotUpdate` and https://github.com/voidzero-dev/oxc-angular-compiler/issues/443.
           if (watchMode && viteServer) {
             // Script files the compiler read stay out of the graph (only
-            // templates may join it, see below); `handleHotUpdate`
-            // invalidates this file when one of them changes.
+            // templates may join it, see below), unless `server.hmr` is
+            // false; `handleHotUpdate` invalidates this file when one of
+            // them changes.
             recordScriptDeps(id, allDeps)
+            addScriptDepEdges(id, (file) => this.addWatchFile(file))
 
             // Prune stale reverse mappings: if this component previously
             // referenced different resources (e.g., templateUrl was renamed),
@@ -1717,6 +1783,14 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       // reads the old template or stylesheet.
       watchChange(id) {
         invalidateCachedFile(id)
+        // Also the readers of a changed script file. Their module-graph
+        // edge to it (see `addScriptDepEdges`) only makes Vite soft-invalidate
+        // a reader whose code still imports the file: it would serve the old
+        // transform with fresh import URLs. Vite runs this hook before it
+        // invalidates the file's modules, which keeps a reader hard-invalidated.
+        if (resolvedConfig?.server?.hmr === false && viteServer) {
+          invalidateScriptDepReaders(id, viteServer.moduleGraph)
+        }
       },
       // In a Vitest `test.projects` entry, the project's server does not
       // watch: only Vitest's root server does, and it does not hold this
@@ -1729,7 +1803,10 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         if (!watcher || vitest.vite === viteServer) return
         vitestRootWatcher = watcher
         for (const event of ['change', 'add', 'unlink']) {
-          watcher.on(event, (file: string) => invalidateCachedFile(file))
+          watcher.on(event, (file: string) => {
+            invalidateCachedFile(file)
+            if (viteServer) invalidateScriptDepReaders(file, viteServer.moduleGraph)
+          })
         }
       },
       async handleHotUpdate(ctx) {
