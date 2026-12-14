@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, statSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 
 /** A tsconfig's `angularCompilerOptions`, as written (no validation). */
@@ -518,7 +519,13 @@ function isFile(path: string): boolean {
   }
 }
 
-/** `file` parsed as JSON with comments and trailing commas, as tsconfigs are written. */
+/**
+ * `file` parsed as JSON with comments and trailing commas, as tsconfigs are
+ * written. With the project's TypeScript installed, its config parser is used,
+ * as ngtsc reads the file with it (it also accepts what `JSON.parse` rejects,
+ * such as a tab inside a string, `\'` or `0x1`); otherwise `JSON.parse` on the
+ * text without its comments and trailing commas.
+ */
 function readJsonc(file: string): unknown {
   let text: string
   try {
@@ -526,8 +533,49 @@ function readJsonc(file: string): unknown {
   } catch {
     return undefined
   }
+  const ts = typescriptFor(file)
+  if (ts) {
+    try {
+      const { config, error } = ts.parseConfigFileTextToJson(file, text)
+      return error ? undefined : config
+    } catch {
+      // Fall back to the plain parser below.
+    }
+  }
   try {
     return JSON.parse(stripJsonc(text))
+  } catch {
+    return undefined
+  }
+}
+
+type TsConfigParser = {
+  parseConfigFileTextToJson(file: string, text: string): { config?: unknown; error?: unknown }
+}
+
+// TypeScript per directory it was looked up from (`null`: not installed).
+const typescriptCache = new Map<string, TsConfigParser | null>()
+
+/**
+ * The TypeScript the project at `file` resolves, else the one next to this
+ * plugin (an optional peer dependency), if either is installed.
+ */
+function typescriptFor(file: string): TsConfigParser | undefined {
+  const dir = dirname(file)
+  let ts = typescriptCache.get(dir)
+  if (ts === undefined) {
+    ts = loadTypescript(join(dir, 'noop.js')) ?? loadTypescript(import.meta.url) ?? null
+    typescriptCache.set(dir, ts)
+  }
+  return ts ?? undefined
+}
+
+function loadTypescript(from: string): TsConfigParser | undefined {
+  try {
+    const loaded = createRequire(from)('typescript') as Partial<TsConfigParser>
+    return typeof loaded.parseConfigFileTextToJson === 'function'
+      ? (loaded as TsConfigParser)
+      : undefined
   } catch {
     return undefined
   }

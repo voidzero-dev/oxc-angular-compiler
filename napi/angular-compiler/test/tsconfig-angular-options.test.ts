@@ -122,6 +122,23 @@ describe('readAngularCompilerOptions', () => {
     expect(await option(tsconfig, 'i18nNote')).toBe('a // in a string, /* too */')
   })
 
+  it('reads what TypeScript accepts but JSON.parse rejects', async () => {
+    const root = tempRoot({
+      // A tab inside a string, an escaped single quote and a hex number:
+      // TypeScript's config parser (which ngtsc uses) reads them, JSON.parse
+      // does not.
+      'a.json': '{ "files": [], "angularCompilerOptions": { "strictInjectionParameters": true } }',
+      'b.json':
+        '{ "files": [], "compilerOptions": { "baseUrl": "./src\t" }, ' +
+        '"angularCompilerOptions": { "strictInjectionParameters": false, "x": "a\\\'b", "n": 0x1 } }',
+      'tsconfig.json': '{ "files": [], "extends": ["./a.json", "./b.json"] }',
+    })
+    const tsconfig = join(root, 'tsconfig.json')
+    expect(await option(tsconfig)).toBe(false)
+    expect(await option(tsconfig, 'x')).toBe("a'b")
+    expect(await option(tsconfig, 'n')).toBe(1)
+  })
+
   it('returns undefined for a missing or unparsable tsconfig', () => {
     const root = tempRoot({ 'broken.json': '{ "angularCompilerOptions": ' })
     expect(readAngularCompilerOptions(join(root, 'missing.json'))).toBeUndefined()

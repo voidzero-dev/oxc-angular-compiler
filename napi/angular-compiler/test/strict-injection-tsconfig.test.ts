@@ -125,6 +125,27 @@ describe('strictInjectionParameters in the tsconfig', () => {
     expect(await warnings(root, {})).toEqual([])
   })
 
+  it('does not warn for vite preview, which compiles nothing', async () => {
+    const root = tempRoot(NG_NEW)
+    const logger = createLogger('silent')
+    const warn = vi.spyOn(logger, 'warn')
+    await resolveConfig(
+      {
+        root,
+        configFile: false,
+        customLogger: logger,
+        plugins: [angular({ workspaceRoot: root })],
+      },
+      'serve',
+      'production',
+      'production',
+      true,
+    )
+    expect(warn.mock.calls.filter(([m]) => m.includes('strictInjectionParameters'))).toEqual([])
+    // The same config without preview warns.
+    expect(await warnings(root, {})).toHaveLength(1)
+  })
+
   it('does not warn in JIT mode, which does not use it', async () => {
     const root = tempRoot(NG_NEW)
     expect(await warnings(root, { tsconfig: join(root, 'tsconfig.app.json'), jit: true })).toEqual(

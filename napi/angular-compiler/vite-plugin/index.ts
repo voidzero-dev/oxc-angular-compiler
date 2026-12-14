@@ -522,6 +522,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   }
 
   let resolvedConfig: ResolvedConfig
+  // `vite preview` serves a finished build and compiles nothing.
+  let previewOnly = false
   let viteServer: ViteDevServer | undefined
   // Vitest's root server watcher, set only in a `test.projects` entry, where
   // the project's own server does not watch (see `configureVitest`).
@@ -1039,10 +1041,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
    * `strictInjectionParameters` to another value than the plugin compiles
    * with: the plugin does not apply the tsconfig's value, so the build would
    * accept (or reject) constructors that `ng build` rejects (or accepts).
-   * Not in JIT mode, which does not use the option.
+   * Not in JIT mode, which does not use the option, nor for `vite preview`,
+   * which compiles nothing.
    */
   function warnStrictInjectionParametersMismatch(config: ResolvedConfig): void {
-    if (pluginOptions.jit) return
+    if (pluginOptions.jit || previewOnly) return
     const tsconfig = appTsconfigPath(config)
     const fromTsconfig = readAngularCompilerOptions(tsconfig)?.strictInjectionParameters
     const used = pluginOptions.strictInjectionParameters
@@ -1066,8 +1069,9 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   function angularPlugin(): Plugin & VitestPluginHooks {
     return {
       name: '@oxc-angular/vite',
-      async config(config, { command }) {
+      async config(config, { command, isPreview }) {
         watchMode = command === 'serve'
+        previewOnly = isPreview === true
         inlineBuild = config.build
           ? {
               cssMinify: config.build.cssMinify,
