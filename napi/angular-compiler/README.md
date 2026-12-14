@@ -319,7 +319,7 @@ follows the `@angular/ssr` installed for the server file that creates the
   CSS of a file that the page links only with `media` (e.g. `media="print"`)
   is given inside `@media <that media>`. Some `media` values `@angular/ssr`
   would turn into `media="all"` when it defers the link (22.2+: any character
-  but letters, digits, spaces and `-(),:.`, e.g. `(width >= 600px)`; before
+  but letters, digits, `_`, spaces and `-(),:.`, e.g. `(width >= 600px)`; before
   22.2: also features other than `width`, `height`, `aspect-ratio`, `color`,
   `resolution`..., e.g. `(prefers-color-scheme: dark)`). Such a file gets no
   critical CSS and the build warns; 22.2+ then logs "Unable to locate

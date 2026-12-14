@@ -162,7 +162,8 @@ export interface PluginOptions {
    * inline it at build time.
    *
    * As with the CLI, the critical CSS is an inline `<style>`, and the stylesheets load with an inline
-   * script (22.2+) or inline `onload` handlers (before 22.2). Under a CSP that blocks
+   * script (22.2+) or, before 22.2, inline `onload` handlers (a script with the nonce when the
+   * page has `ngCspNonce`). Under a CSP that blocks
    * inline scripts and styles, put `ngCspNonce` on the app root (22.2+: the plugin passes the nonce
    * of the built `index.html` as `nonce`; before 22.2, `@angular/ssr` reads it from each rendered
    * page), or set this to `false`; otherwise the stylesheets stay `media="print"`.
