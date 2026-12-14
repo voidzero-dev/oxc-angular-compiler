@@ -381,17 +381,24 @@ fn custom_conditions_pick_the_declaration_file() {
 #[test]
 fn paths_alias_to_a_declaration_file() {
     let (_dir, real) = real_dir();
-    for root in [real.join("app"), real.join("c#app")] {
-        write(&root, "dist/my-lib/index.d.ts", "export declare const enum E { A = 7 }\n");
+    // A `#` in the project's directory, in the target's directory only, and
+    // in the target's own name.
+    for (root, lib) in [
+        (real.join("app"), "dist/my-lib"),
+        (real.join("c#app"), "dist/my-lib"),
+        (real.join("app2"), "c#dist/my-lib"),
+        (real.join("app3"), "dist/my#lib"),
+    ] {
+        write(&root, &format!("{lib}/index.d.ts"), "export declare const enum E { A = 7 }\n");
         write(
             &root,
-            "dist/my-lib/package.json",
+            &format!("{lib}/package.json"),
             r#"{ "name": "my-lib", "types": "./index.d.ts" }"#,
         );
         let tsconfig = write(
             &root,
             "tsconfig.json",
-            r#"{ "compilerOptions": { "paths": { "my-lib": ["./dist/my-lib"] } } }"#,
+            &format!(r#"{{ "compilerOptions": {{ "paths": {{ "my-lib": ["./{lib}"] }} }} }}"#),
         );
         let source = "import { Component } from '@angular/core';\n\
                       import { E } from 'my-lib';\n\
