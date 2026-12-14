@@ -241,8 +241,10 @@ export interface PluginOptions {
    * sets `useValue`, `useExisting`, `useClass` or `useFactory`. Without it, the
    * class's factory throws at run time instead. A concrete `@Injectable`,
    * `@Component` or `@Directive` that inherits such a constructor from a
-   * decorated base also fails (NG2016); only a base class declared in the same
-   * file is checked, not one imported from another file. Not used with `jit`.
+   * decorated base also fails (NG2016), whether the base class is declared in
+   * the same file or imported from another one (the class is compiled again
+   * when that file changes); a base in a `.d.ts` file or in `node_modules` is
+   * not checked. Not used with `jit`.
    *
    * This option is the value used, not
    * `angularCompilerOptions.strictInjectionParameters` in the tsconfig. When

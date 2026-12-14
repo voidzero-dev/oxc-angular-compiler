@@ -33,6 +33,7 @@ use super::defer_resolver::{ClassUse, declared_class_selector, decorated_class_s
 use crate::directive::{ImportValueResolver, StringConsts};
 
 mod const_enums;
+mod inherited_ctor;
 mod ng_module_scope;
 
 pub(crate) use const_enums::PathEnd;
@@ -130,6 +131,8 @@ struct Inner {
     this: Weak<Inner>,
     /// Memoized NgModule scope reads (see [`ng_module_scope`]).
     scope: ng_module_scope::ScopeState,
+    /// Memoized NG2016 verdicts of imported bases (see [`inherited_ctor`]).
+    ctor: inherited_ctor::CtorState,
     /// File path -> what the `const enum` lookups read of it (see
     /// [`const_enums`]).
     enum_shapes: RefCell<FxHashMap<String, std::sync::Arc<const_enums::EnumShape>>>,
@@ -474,6 +477,7 @@ impl CrossFileAnalyzer {
                 value_dependencies: RefCell::new(FxHashSet::default()),
                 this: this.clone(),
                 scope: ng_module_scope::ScopeState::default(),
+                ctor: inherited_ctor::CtorState::default(),
                 enum_shapes: RefCell::new(FxHashMap::default()),
                 replacements: RefCell::new(FxHashMap::default()),
             }),

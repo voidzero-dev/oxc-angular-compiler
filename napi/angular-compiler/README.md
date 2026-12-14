@@ -188,8 +188,8 @@ interface TransformOptions {
   enableTemplateSourceLocations?: boolean // needs rootDirs; full mode only
   // NG2003 for an @Injectable whose constructor has a parameter with no DI token,
   // NG2016 for an @Injectable/@Component/@Directive inheriting such a constructor
-  // from a base class declared in the same file (a base in another file is not
-  // checked)
+  // from a base class in the same file, or in another file with
+  // resolveImportedValues (not from a .d.ts or node_modules)
   strictInjectionParameters?: boolean
   // Roots that ɵsetClassDebugInfo's filePath and source locations are relative to
   rootDirs?: string[]
@@ -258,7 +258,7 @@ interface PluginOptions {
   enableTemplateSourceLocations?: boolean
   // NG2003 for an @Injectable whose constructor has a parameter with no DI
   // token, NG2016 for an @Injectable/@Component/@Directive inheriting one
-  // from a base class in the same file (a base in another file is not checked).
+  // from a base class in this or another file (not from a .d.ts or node_modules).
   // This value is used, not the tsconfig's: when angularCompilerOptions (also
   // from the configs it extends) set another value, the plugin warns once per
   // build or dev server start; set it to match. The tsconfig read: `tsconfig`,
