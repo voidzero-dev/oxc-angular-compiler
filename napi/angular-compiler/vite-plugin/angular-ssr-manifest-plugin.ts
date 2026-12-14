@@ -22,6 +22,8 @@ import { basename, dirname, join, relative, resolve } from 'node:path'
 import type { Plugin, ResolvedConfig, Rolldown, ViteBuilder } from 'vite'
 import { normalizePath } from 'vite'
 
+import { bodyStartTag } from './html-body-tag.js'
+
 /**
  * Unsafe characters that need escaping in template literals.
  */
@@ -46,11 +48,77 @@ export function generateAppManifestCode(options: {
   indexHtmlContent: string
 }): string {
   const { ssrEntryImport, baseHref, indexHtmlContent } = options
-  const escapedHtml = escapeUnsafeChars(indexHtmlContent)
-  const htmlSize = Buffer.byteLength(indexHtmlContent, 'utf-8')
+  return appManifestCode(
+    ssrEntryImport,
+    baseHref,
+    `\`${escapeUnsafeChars(indexHtmlContent)}\``,
+    String(Buffer.byteLength(indexHtmlContent, 'utf-8')),
+    String(ngcmOffset(indexHtmlContent)),
+  )
+}
 
+/**
+ * Where index.csr.html adds ` ngcm=""` to the page, or -1 to add nothing.
+ *
+ * Like the Angular CLI's addNgcmAttribute (@angular/build
+ * src/utils/index-file/ngcm-attribute.ts), the attribute goes after the
+ * attributes of the first `<body>` start tag, unless that tag has `ngcm`
+ * already. @angular/core skips its hydration warning (NG0505) on a page whose
+ * body has `ngcm`. No `<body>` start tag, or one cut off at the end, adds nothing.
+ *
+ * The offset is in the text of the embedded template literal, which reads CRLF
+ * and CR as LF. The page is read as parse5, which the CLI uses, tokenizes it
+ * (see bodyStartTag), so a `<body` inside a comment, an attribute value, the
+ * text of an element such as `<script>` or `<title>`, or a CDATA section in SVG
+ * or MathML is not the tag.
+ */
+export function ngcmOffset(page: string): number {
+  const tag = bodyStartTag(page.replace(/\r\n?/g, '\n'))
+  return !tag || tag.hasNgcm ? -1 : tag.attrsEnd
+}
+
+/**
+ * The app manifest, with the page, its size and its ngcmOffset as JavaScript
+ * expressions.
+ */
+function appManifestCode(
+  ssrEntryImport: string,
+  baseHref: string,
+  page: string,
+  size: string,
+  ngcmAt: string,
+): string {
+  // Like the Angular CLI in server output mode, ship the page as both assets.
+  // `index.server.html` is rendered on the server. `index.csr.html` is served
+  // as is: for `RenderMode.Client` routes, and by
+  // `AngularServerApp.serveClientSidePage` (19.2.21+, 20.3.17+, 21.1.5+, 21.2;
+  // gone in 22) when a request fails header validation with no `allowedHosts`
+  // (as here); later patches also fail any untrusted X-Forwarded-* header.
+  // The page is embedded once; index.csr.html adds the CLI's `ngcm` attribute
+  // to its <body> (see ngcmOffset). @angular/ssr only calls `text()` of these
+  // two assets, never reads `size` or `hash`.
+  // The CLI also inlines critical CSS into index.csr.html at build time, and
+  // lists the CSS files as server assets (critical CSS plans in 22.2+) to
+  // inline it into rendered pages. The plugin does neither, so no page gets
+  // critical CSS from this manifest, even with `inlineCriticalCss`.
   return `
 import { ɵsetAngularAppManifest as __oxc_setAppManifest } from '@angular/ssr';
+
+const __oxc_indexHtml = {
+  size: ${size},
+  hash: '',
+  text: () => Promise.resolve(${page}),
+};
+
+const __oxc_ngcmAt = ${ngcmAt};
+const __oxc_indexCsrHtml = {
+  size: __oxc_indexHtml.size + (__oxc_ngcmAt < 0 ? 0 : 8),
+  hash: '',
+  text: () =>
+    __oxc_indexHtml.text().then((html) =>
+      __oxc_ngcmAt < 0 ? html : html.slice(0, __oxc_ngcmAt) + ' ngcm=""' + html.slice(__oxc_ngcmAt),
+    ),
+};
 
 __oxc_setAppManifest({
   bootstrap: () => import('${ssrEntryImport}').then(m => m.default),
@@ -60,11 +128,8 @@ __oxc_setAppManifest({
   routes: undefined,
   entryPointToBrowserMapping: undefined,
   assets: {
-    'index.server.html': {
-      size: ${htmlSize},
-      hash: '',
-      text: () => Promise.resolve(\`${escapedHtml}\`),
-    },
+    'index.csr.html': __oxc_indexCsrHtml,
+    'index.server.html': __oxc_indexHtml,
   },
 });
 `
@@ -113,8 +178,9 @@ export interface SsrManifestPluginOptions {
 
 // In `vite build --app --watch`, the server's manifest holds these free
 // identifiers until its renderChunk fills in the page of the client round.
-const PAGE_TOKEN = '__oxc_angular_index_server_html__'
-const PAGE_SIZE_TOKEN = '__oxc_angular_index_server_html_size__'
+const PAGE_TOKEN = '__oxc_angular_index_html__'
+const PAGE_SIZE_TOKEN = '__oxc_angular_index_html_size__'
+const PAGE_NGCM_TOKEN = '__oxc_angular_index_html_ngcm__'
 
 // The entry imports its manifest module as `./<entry file>?oxc-angular-ssr-manifest`,
 // which resolves to `<entry path>?oxc-angular-ssr-manifest`. Neither looks like a
@@ -252,15 +318,25 @@ async function fallbackPage(
       page,
       warning:
         `built client index.html not found${builtPath ? ` at ${builtPath}` : ''}; ` +
-        `embedding the source ${sourcePath}, so SSR pages will load the source entry.` +
+        `embedding the source ${sourcePath}, so server- and client-rendered pages will load the source entry.` +
         (builder
           ? advice
           : ' Build the client first (`vite build --app`) or set ' +
             '`environments.client.build.outDir`.'),
     }
   } catch {
-    // index.html not found, provide a minimal fallback
-    return { page: MINIMAL_PAGE }
+    // No index.html at all: a page with only the root element.
+    return {
+      page: MINIMAL_PAGE,
+      warning:
+        `no index.html found at ${builtPath ? `${builtPath} or ` : ''}${sourcePath}; ` +
+        'embedding a minimal page with no app scripts, so server-rendered pages do not hydrate ' +
+        'and client-rendered pages stay blank.' +
+        (builder
+          ? advice
+          : ' Build the client first (`vite build --app`), add an index.html, or set ' +
+            '`environments.client.build.outDir`.'),
+    }
   }
 }
 
@@ -467,8 +543,8 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
 
         // Like the Angular CLI, serve the built browser page, which loads the
         // hashed bundles, not the source one (@angular/build
-        // src/utils/index-file/index-html-generator.ts builds index.server.html
-        // from the augmented page).
+        // src/utils/index-file/index-html-generator.ts builds index.csr.html and
+        // index.server.html from the augmented page).
         if (clientIndexHtml) {
           indexHtmlContent = sourceText(clientIndexHtml.source)
           return
@@ -536,9 +612,7 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
 
       // In `vite build --app --watch`, renderChunk fills in the page.
       const appManifest = isAppWatchServer(this.environment, this.meta)
-        ? generateAppManifestCode({ ssrEntryImport, baseHref, indexHtmlContent: '' })
-            .replace('size: 0,', `size: ${PAGE_SIZE_TOKEN},`)
-            .replace('Promise.resolve(``)', `Promise.resolve(${PAGE_TOKEN})`)
+        ? appManifestCode(ssrEntryImport, baseHref, PAGE_TOKEN, PAGE_SIZE_TOKEN, PAGE_NGCM_TOKEN)
         : generateAppManifestCode({
             ssrEntryImport,
             baseHref,
@@ -582,7 +656,8 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
         ;({ page, warning } = await fallbackPage(environment.config, true, ''))
       } else if (round?.failed) {
         warning =
-          'the client build failed, so the SSR page comes from its previous build and may be stale.'
+          'the client build failed, so the embedded index.html (served as index.server.html and ' +
+          'index.csr.html) comes from the previous client build and may be stale.'
       }
       server.page = page
       if (warning && !server.warned) {
@@ -597,6 +672,7 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
       return {
         code: code
           .replaceAll(PAGE_SIZE_TOKEN, String(Buffer.byteLength(page, 'utf-8')))
+          .replaceAll(PAGE_NGCM_TOKEN, String(ngcmOffset(page)))
           .replaceAll(PAGE_TOKEN, () => literal),
         map: null,
       }

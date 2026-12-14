@@ -21,6 +21,7 @@ import {
   ssrManifestPlugin,
   generateAppManifestCode,
   generateAppEngineManifestCode,
+  ngcmOffset,
 } from '../vite-plugin/angular-ssr-manifest-plugin.js'
 
 const manifestQuery = '?oxc-angular-ssr-manifest'
@@ -43,6 +44,27 @@ const fakeSsrPackage = (name: string, dir = 'node_modules') => ({
     '{ "name": "@angular/ssr", "type": "module", "exports": "./index.mjs" }',
   [`${dir}/@angular/ssr/index.mjs`]: fakeSsr(name),
 })
+
+/**
+ * Runs manifest code with a stub `@angular/ssr` and reads the two page assets
+ * of its app manifest, like AngularServerApp does.
+ */
+async function readPages(code: string) {
+  let app: any
+  runInNewContext(code.replace(/import[^;]*? from '@angular\/ssr';/g, ''), {
+    __oxc_setAppManifest: (manifest: unknown) => (app = manifest),
+    __oxc_setEngineManifest: () => {},
+  })
+  const read = async (name: string) => {
+    const asset = app.assets[name]
+    return { size: asset.size, hash: asset.hash, text: await asset.text() }
+  }
+  return {
+    names: Object.keys(app.assets),
+    csr: await read('index.csr.html'),
+    server: await read('index.server.html'),
+  }
+}
 
 /**
  * Builds the SSR entry `input` of a temp project made of `files`, runs the
@@ -99,8 +121,122 @@ describe('SSR Manifest Generation (Issue #60)', () => {
       expect(code).toContain('./src/main.server')
       expect(code).toContain('bootstrap')
       expect(code).toContain('inlineCriticalCss')
-      expect(code).toContain('index.server.html')
-      expect(code).toContain('<html><body><app-root></app-root></body></html>')
+      expect(code).toContain("'index.csr.html': __oxc_indexCsrHtml,")
+      expect(code).toContain("'index.server.html': __oxc_indexHtml,")
+      // One copy of the page, for both assets.
+      expect(code.split('<html><body><app-root></app-root></body></html>')).toHaveLength(2)
+    })
+
+    it('adds ngcm to the <body> of index.csr.html only, like the Angular CLI', async () => {
+      // @angular/build src/utils/index-file/ngcm-attribute.ts: `ngcm=""` after
+      // the attributes of the body start tag, unless it has one already.
+      const cases: [string, string][] = [
+        [
+          '<html><body><app-root></app-root></body></html>',
+          '<html><body ngcm=""><app-root></app-root></body></html>',
+        ],
+        [
+          '<html><body class="a>b" data-x=1 hidden><app-root></app-root></body></html>',
+          '<html><body class="a>b" data-x=1 hidden ngcm=""><app-root></app-root></body></html>',
+        ],
+        [
+          "<HTML><BODY CLASS='x' >ü`${x}`\\</BODY></HTML>",
+          '<HTML><BODY CLASS=\'x\' ngcm="" >ü`${x}`\\</BODY></HTML>',
+        ],
+        ['<html><body/></html>', '<html><body ngcm=""/></html>'],
+        // Only a real body tag, the first one.
+        ['<bodyx></bodyx><body\n>a<body>', '<bodyx></bodyx><body ngcm=""\n>a<body>'],
+        // `ngcm` as a value is not the attribute.
+        ['<body class="ngcm" title=ngcm>', '<body class="ngcm" title=ngcm ngcm="">'],
+        // CRLF reads as LF in the embedded page.
+        ['<html>\r\n<body\r\nclass=a>\r</html>', '<html>\n<body\nclass=a ngcm="">\n</html>'],
+        // Not a `<body` in a comment or in the text of a script, style or title.
+        [
+          '<head><script>window.t = "<body>";</script><title><body></title></head><body>',
+          '<head><script>window.t = "<body>";</script><title><body></title></head><body ngcm="">',
+        ],
+        [
+          '<!-- <body> --><STYLE>/* <body x> */</style ><SCRIPT type=module>`<body>`</SCRIPT><body>',
+          '<!-- <body> --><STYLE>/* <body x> */</style ><SCRIPT type=module>`<body>`</SCRIPT><body ngcm="">',
+        ],
+        // `<scripts>` is no script element.
+        ['<scripts><body></scripts>', '<scripts><body ngcm=""></scripts>'],
+        // Not a `<body` in an attribute value of an earlier tag.
+        [
+          '<link rel="stylesheet" href="/t.css" onload="window.b = \'<body>\'"><body class=a>',
+          '<link rel="stylesheet" href="/t.css" onload="window.b = \'<body>\'"><body class=a ngcm="">',
+        ],
+        [
+          "<meta content='<body x>'><a title=<body>><body>",
+          '<meta content=\'<body x>\'><a title=<body>><body ngcm="">',
+        ],
+        // Short comments, a doctype and a processing instruction.
+        [
+          '<!DOCTYPE html><!--><!---><?x <body>?><body>',
+          '<!DOCTYPE html><!--><!---><?x <body>?><body ngcm="">',
+        ],
+        // `<!--<script>` in a script: its `</script>` is text, not the end tag.
+        [
+          '<script>window.t = "<!--<script></script><body>-->";</script><body>',
+          '<script>window.t = "<!--<script></script><body>-->";</script><body ngcm="">',
+        ],
+        [
+          '<script><!--<script>--></script><body>',
+          '<script><!--<script>--></script><body ngcm="">',
+        ],
+        // Text ends at the end tag of its element only, here with a `/`.
+        ['<title></titlex><body></title><body>', '<title></titlex><body></title><body ngcm="">'],
+        ['<textarea></TEXTAREA/><body>', '<textarea></TEXTAREA/><body ngcm="">'],
+        // CDATA is a section in SVG or MathML, a comment up to `>` elsewhere.
+        [
+          '<svg><![CDATA[a>b<body>]]></svg><body>',
+          '<svg><![CDATA[a>b<body>]]></svg><body ngcm="">',
+        ],
+        ['<p><![CDATA[a>b<body>]]><body>', '<p><![CDATA[a>b<body ngcm="">]]><body>'],
+        // A style is text in HTML, also in an integration point, not in SVG.
+        ['<svg><style><body></style>', '<svg><style><body ngcm=""></style>'],
+        [
+          '<math><annotation-xml encoding="text/html"><style><body></style></annotation-xml></math><body>',
+          '<math><annotation-xml encoding="text/html"><style><body></style></annotation-xml></math><body ngcm="">',
+        ],
+        // An attribute after `a=` would be its value, so ngcm goes first.
+        ['<body a=>', '<body ngcm="" a=>'],
+      ]
+      // A body with ngcm already, no body tag, or one cut off at the end.
+      const unchanged = [
+        '<html><body class="x" NGCM><app-root></app-root></body></html>',
+        '<html><body/ngcm></html>',
+        '<html><app-root></app-root></html>',
+        '<html><bodyx></bodyx></html>',
+        '<html><body class="x',
+        // Only in an unclosed comment or script, which runs to the end.
+        '<!-- <body>',
+        '<script>"<body>"',
+        '<svg><![CDATA[<body>',
+        // Plaintext runs to the end.
+        '<plaintext><body>',
+        '',
+      ]
+      for (const [page, csr] of [
+        ...cases,
+        ...unchanged.map((page): [string, string] => [page, page]),
+      ]) {
+        const pages = await readPages(
+          generateAppManifestCode({
+            ssrEntryImport: './main.server',
+            baseHref: '/',
+            indexHtmlContent: page,
+          }),
+        )
+        const text = page.replace(/\r\n?/g, '\n')
+        const size = Buffer.byteLength(page, 'utf-8')
+        expect(pages, page).toEqual({
+          names: ['index.csr.html', 'index.server.html'],
+          csr: { size: size + csr.length - text.length, hash: '', text: csr },
+          server: { size, hash: '', text },
+        })
+        expect(ngcmOffset(page) < 0, page).toBe(csr === text)
+      }
     })
 
     it('should escape template literal characters in HTML', () => {
@@ -305,6 +441,39 @@ describe('SSR Manifest Generation (Issue #60)', () => {
       expect(result).toEqual({
         events: ['src ssr', 'app manifest', 'engine manifest'],
         bootstrap: 'src bootstrap',
+      })
+    })
+
+    it('serves the page as index.csr.html and index.server.html, like the Angular CLI', async () => {
+      // AngularServerApp reads index.csr.html for RenderMode.Client routes and
+      // for serveClientSidePage (the fallback of a rejected Host header).
+      const page = '<html><body><mp-root></mp-root>ü`${x}`\\</body></html>'
+      const result = await buildAndRun(
+        {
+          ...fakeSsrPackage('ssr'),
+          'index.html': page,
+          'main.server.ts': 'export default () => {}',
+          'server.js': `
+            import { state } from '@angular/ssr'
+            class AngularNodeAppEngine {}
+            const read = async (name) => {
+              const asset = state.app.assets[name]
+              return asset && { size: asset.size, hash: asset.hash, text: await asset.text() }
+            }
+            console.log(JSON.stringify({
+              names: Object.keys(state.app.assets),
+              csr: await read('index.csr.html'),
+              server: await read('index.server.html'),
+            }))
+          `,
+        },
+        { input: 'server.js', ssrEntry: 'main.server.ts' },
+      )
+      const size = Buffer.byteLength(page, 'utf-8')
+      expect(result).toEqual({
+        names: ['index.csr.html', 'index.server.html'],
+        csr: { size: size + 8, hash: '', text: page.replace('<body>', '<body ngcm="">') },
+        server: { size, hash: '', text: page },
       })
     })
 
@@ -589,8 +758,8 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         // Round 1: the server renders while the client round runs.
         await build.clientStart()
         const [code] = await build.server(ENGINE)
-        expect(code).toContain('size: __oxc_angular_index_server_html_size__,')
-        expect(code).toContain('text: () => Promise.resolve(__oxc_angular_index_server_html__),')
+        expect(code).toContain('size: __oxc_angular_index_html_size__,')
+        expect(code).toContain('text: () => Promise.resolve(__oxc_angular_index_html__),')
         expect(code).not.toContain('/src/main.ts')
         const first = build.render(code!)
         build.clientEnd()
@@ -600,6 +769,14 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         expect(out).toContain('size: 130,')
         expect(out).toContain(filled(BUILT))
         expect(out).not.toContain('__oxc_angular')
+        // One copy of the page, for both assets; index.csr.html adds ngcm.
+        expect(out!.split(BUILT)).toHaveLength(2)
+        expect(out).toContain(`const __oxc_ngcmAt = ${BUILT.indexOf('<body>') + 5};`)
+        expect(await readPages(out!)).toEqual({
+          names: ['index.csr.html', 'index.server.html'],
+          csr: { size: 138, hash: '', text: BUILT.replace('<body>', '<body ngcm="">') },
+          server: { size: 130, hash: '', text: BUILT },
+        })
         // The server waited for this page, so the client does not rebuild it.
         expect(build.watched).toHaveLength(1)
         expect(readFileSync(build.watched[0], 'utf-8')).toBe('')
@@ -647,7 +824,7 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         expect(await build.render(code!)).toContain('/src/main.ts')
         expect(build.warnings).toEqual([
           `built client index.html not found at ${join(root, 'dist/client/index.html')}; ` +
-            `embedding the source ${join(root, 'index.html')}, so SSR pages will load the source entry.`,
+            `embedding the source ${join(root, 'index.html')}, so server- and client-rendered pages will load the source entry.`,
         ])
 
         const built = tempRoot(BUILT)
@@ -676,7 +853,8 @@ describe('SSR Manifest Generation (Issue #60)', () => {
           else emit('ERROR')
           expect(await rendered).toContain(filled(BUILT))
           expect(build.warnings).toEqual([
-            'the client build failed, so the SSR page comes from its previous build and may be stale.',
+            'the client build failed, so the embedded index.html (served as index.server.html and ' +
+              'index.csr.html) comes from the previous client build and may be stale.',
           ])
         }
       })
@@ -806,10 +984,7 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         const out = (await rendered)!
 
         const literal = (c: string) =>
-          c.slice(
-            c.indexOf('Promise.resolve(') + 'Promise.resolve('.length,
-            c.indexOf('),\n    },\n  },'),
-          )
+          c.slice(c.indexOf('Promise.resolve(') + 'Promise.resolve('.length, c.indexOf('),\n};'))
         expect(literal(out)).toBe('`<html>\\n<body>\\`\\${x}\\\\</body>\\n</html>\\n`')
         const outside = generateAppManifestCode({
           ssrEntryImport: './main.server',
@@ -819,6 +994,25 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         expect(runInNewContext(literal(out))).toBe(runInNewContext(literal(outside)))
         expect(out).toContain('size: 36,')
         expect(outside).toContain('size: 36,')
+        expect(await readPages(out)).toEqual(await readPages(outside))
+        expect((await readPages(out)).csr.text).toBe(
+          '<html>\n<body ngcm="">`${x}\\</body>\n</html>\n',
+        )
+      })
+
+      it('warns that the minimal page has no app scripts', async () => {
+        const root = tempRoot()
+        rmSync(join(root, 'index.html'))
+        const build = watchApp(root)
+        const [code] = await build.server(ENGINE)
+        const out = (await build.render(code!))!
+        expect(out).toContain('<app-root></app-root>')
+        expect(build.warnings).toEqual([
+          `no index.html found at ${join(root, 'dist/client/index.html')} or ${join(root, 'index.html')}; ` +
+            'embedding a minimal page with no app scripts, so server-rendered pages do not hydrate ' +
+            'and client-rendered pages stay blank.',
+        ])
+        expect((await readPages(out)).csr.text).toContain('<body ngcm="">')
       })
     })
 
@@ -837,7 +1031,19 @@ describe('SSR Manifest Generation (Issue #60)', () => {
       rmSync(join(root, 'index.html'))
       const { code, warnings } = await serverBuild(root)
       expect(code).toContain('<app-root></app-root>')
-      expect(warnings).toEqual([])
+      expect(warnings).toEqual([
+        `no index.html found at ${join(root, 'dist/client/index.html')} or ${join(root, 'index.html')}; ` +
+          'embedding a minimal page with no app scripts, so server-rendered pages do not hydrate ' +
+          'and client-rendered pages stay blank. Build the client first (`vite build --app`), ' +
+          'add an index.html, or set `environments.client.build.outDir`.',
+      ])
+
+      // With --app and the server first, the advice is to list the client first.
+      const root2 = tempRoot()
+      rmSync(join(root2, 'index.html'))
+      const ssrFirst = await serverBuild(root2, { builder: true, order: ['ssr', 'client'] })
+      expect(ssrFirst.warnings).toHaveLength(1)
+      expect(ssrFirst.warnings[0]).toMatch(/client-rendered pages stay blank\. List `client` first/)
     })
   })
 })
