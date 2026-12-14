@@ -25,6 +25,8 @@
  *   compiler read (`vite build --watch`): an inlined `const enum` read
  *   leaves no import of its file. Serve mode keeps them out of the graph,
  *   and `handleHotUpdate` invalidates every file that read an edited one.
+ *   With `server.hmr: false` they join the graph as imports of their
+ *   readers, and the watcher event invalidates the readers.
  */
 import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
@@ -550,6 +552,143 @@ describe('files the compiler read from other modules', () => {
     expect(watched).toEqual([])
     const added = server.watcher.add.mock.calls.map(([file]) => normalizePath(file))
     expect(added).toContain(normalizePath(join(dir, 'e.ts')))
+  })
+
+  describe('with server.hmr false (Vitest)', () => {
+    // `handleHotUpdate` never runs there: Vitest and Vite reach the readers
+    // through the module graph.
+    const store = `
+      import { signal } from '@angular/core';
+      import { E } from './e';
+      export const s = signal(E.A);
+    `
+
+    it.each([
+      ['a component', 'enum.component.ts', component],
+      ['an undecorated signal file', 'store.ts', store],
+    ])('join the module graph as imports of %s', async (_, name, source) => {
+      const dir = join(appDir, `enum-hmr-off-${name.split('.')[0]}`)
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(join(dir, 'e.ts'), enumFile)
+      const plugin = getAngularPlugin()
+      await setupPlugin(plugin, 'serve', false)
+
+      const { errors, watched } = await transform(plugin, source, join(dir, name))
+
+      expect(errors).toEqual([])
+      expect(watched).toEqual([normalizePath(join(dir, 'e.ts'))])
+    })
+
+    it('leave a file that reads itself out', async () => {
+      const dir = join(appDir, 'enum-hmr-off-self')
+      mkdirSync(dir, { recursive: true })
+      const ownerPath = join(dir, 'owner.component.ts')
+      const owner = `
+        import { Component } from '@angular/core';
+        export const enum E { A = 1 }
+        @Component({ selector: 'app-owner', template: '' })
+        export class OwnerComponent { v = E.A; }
+      `
+      writeFileSync(ownerPath, owner)
+      const plugin = getAngularPlugin()
+      await setupPlugin(plugin, 'serve', false)
+
+      expect((await transform(plugin, owner, ownerPath)).watched).toEqual([])
+    })
+
+    it.each([
+      ['watchChange', false],
+      ['the root watcher of a `test.projects` entry', true],
+    ])('invalidate the readers of an edited file from %s', async (_, inProject) => {
+      const dir = join(appDir, `enum-hmr-off-event-${inProject}`)
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(join(dir, 'e.ts'), enumFile)
+      const componentPath = normalizePath(join(dir, 'enum.component.ts'))
+      const plugin = getAngularPlugin()
+      const server = await setupPlugin(plugin, 'serve', false)
+      const rootWatcher = Object.assign(new EventEmitter(), { add: vi.fn() })
+      if (inProject) {
+        await callPluginHook((plugin as any).configureVitest, {
+          vitest: { vite: { watcher: rootWatcher } },
+        })
+      }
+      const node = { id: componentPath }
+      server.moduleGraph.getModuleById = vi.fn((id: string) =>
+        id === componentPath ? node : null,
+      ) as any
+      await transform(plugin, component, componentPath)
+
+      const file = normalizePath(join(dir, 'e.ts'))
+      if (inProject) rootWatcher.emit('change', file)
+      else await callPluginHook(plugin.watchChange, file, { event: 'update' })
+
+      expect(server.moduleGraph.invalidateModule).toHaveBeenCalledWith(node)
+    })
+  })
+
+  it('invalidate readers in every environment, not only client and SSR', async () => {
+    const dir = join(appDir, 'enum-named-environment')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'e.ts'), enumFile)
+    const componentPath = normalizePath(join(dir, 'enum.component.ts'))
+    const plugin = getAngularPlugin()
+    const server = await setupPlugin(plugin, 'serve')
+    const graph = () => ({
+      getModuleById: vi.fn((id: string) => (id === componentPath ? { id } : null)),
+      invalidateModule: vi.fn(),
+    })
+    const environments = { client: { moduleGraph: graph() }, edge: { moduleGraph: graph() } }
+    Object.assign(server, { environments })
+    await transform(plugin, component, componentPath)
+
+    const file = normalizePath(join(dir, 'e.ts'))
+    await callPluginHook(plugin.handleHotUpdate, {
+      file,
+      modules: [],
+      server,
+      read: () => '',
+      timestamp: Date.now(),
+    })
+
+    for (const { moduleGraph } of Object.values(environments)) {
+      expect(moduleGraph.invalidateModule).toHaveBeenCalledWith({ id: componentPath })
+    }
+  })
+
+  it('stay out of the module graph with HMR on, also for an undecorated file', async () => {
+    const dir = join(appDir, 'enum-hmr-on-store')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'e.ts'), enumFile)
+    const plugin = getAngularPlugin()
+    await setupPlugin(plugin, 'serve')
+
+    const { watched } = await transform(
+      plugin,
+      `
+        import { signal } from '@angular/core';
+        import { E } from './e';
+        export const s = signal(E.A);
+      `,
+      join(dir, 'store.ts'),
+    )
+
+    expect(watched).toEqual([])
+  })
+
+  it('leave watcher events to `handleHotUpdate` with HMR on', async () => {
+    const dir = join(appDir, 'enum-hmr-on-watch')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'e.ts'), enumFile)
+    const plugin = getAngularPlugin()
+    const server = await setupPlugin(plugin, 'serve')
+    server.moduleGraph.getModuleById = vi.fn((id: string) => ({ id })) as any
+    await transform(plugin, component, join(dir, 'enum.component.ts'))
+
+    await callPluginHook(plugin.watchChange, normalizePath(join(dir, 'e.ts')), {
+      event: 'update',
+    })
+
+    expect(server.moduleGraph.invalidateModule).not.toHaveBeenCalled()
   })
 
   describe('in serve mode, when such a file changes', () => {
