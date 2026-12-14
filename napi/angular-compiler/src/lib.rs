@@ -376,7 +376,12 @@ pub struct TransformOptions {
 
     /// Path to tsconfig.json for path aliases.
     ///
-    /// Used when `cross_file_elision` is enabled to resolve path aliases.
+    /// Used when `cross_file_elision` or `resolveImportedValues` is enabled
+    /// to resolve `paths` aliases and `baseUrl` (and `customConditions`),
+    /// following `extends`; under a tsconfig that lists `references`, the
+    /// referenced project that includes the file is used. A tsconfig that
+    /// can't be found, read or parsed is ignored. Read once per process and
+    /// again when one of its files changes.
     pub tsconfig_path: Option<String>,
 
     /// `fileReplacements`, as in `angular.json`: absolute path of a replaced

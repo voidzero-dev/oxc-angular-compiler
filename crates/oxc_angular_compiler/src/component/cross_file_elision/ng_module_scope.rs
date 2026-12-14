@@ -542,14 +542,16 @@ impl Inner {
     /// files for packages, `.ts` for `./x.js`.
     pub(super) fn resolve_types(&self, from_file: &str, spec: &str) -> Option<String> {
         let resolver = self.scope.resolver.get_or_init(|| {
-            // A package's `types` export, as `tsc` reads it.
-            let options = oxc_resolver::ResolveOptions {
-                condition_names: vec!["types".into(), "import".into()],
-                ..self.resolver.options().clone()
-            };
-            self.resolver.clone_with_options(options)
+            // A package's `types` export, as `tsc` reads it (and the
+            // tsconfig's `customConditions`, which `dts_resolver` has).
+            let options = self.dts_resolver.options().clone();
+            let condition_names = std::iter::once("types".to_string())
+                .chain(options.condition_names.iter().cloned())
+                .collect();
+            self.dts_resolver
+                .clone_with_options(oxc_resolver::ResolveOptions { condition_names, ..options })
         });
-        let resolved = resolver.resolve_dts(from_file, spec).ok()?;
+        let resolved = self.resolve_dts(resolver, Path::new(from_file), spec).ok()?;
         let file = self.replace(resolved.path()).to_string_lossy().into_owned();
         // A package is no file the build watches.
         if !in_node_modules(&file) {

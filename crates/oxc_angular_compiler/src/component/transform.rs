@@ -194,9 +194,13 @@ pub struct TransformOptions {
     /// Path to tsconfig.json for path aliases.
     ///
     /// Used when `cross_file_elision` is enabled to resolve path aliases
-    /// defined in tsconfig.json (e.g., `@app/*` -> `src/app/*`). With
-    /// `cross_file_elision` or `resolve_imported_values`, its `lib` and
-    /// `target` also tell whether `Iterator` has a value (es2025, esnext).
+    /// defined in tsconfig.json (e.g., `@app/*` -> `src/app/*`), and its
+    /// `baseUrl` and `customConditions`, following `extends`. Under a
+    /// tsconfig that lists `references`, the referenced project that
+    /// includes the file is used. A tsconfig that can't be found, read or
+    /// parsed is ignored. With `cross_file_elision` or
+    /// `resolve_imported_values`, its `lib` and `target` also tell whether
+    /// `Iterator` has a value (es2025, esnext).
     #[cfg(feature = "cross_file_elision")]
     pub tsconfig_path: Option<std::path::PathBuf>,
 
@@ -7507,11 +7511,13 @@ fn new_cross_file_analyzer(path: &str, options: &TransformOptions) -> Option<Cro
     let file_path = std::path::Path::new(path);
     let base_dir = options.base_dir.as_deref().or_else(|| file_path.parent());
     base_dir.map(|base| {
-        let analyzer = CrossFileAnalyzer::new(
-            base,
-            options.tsconfig_path.as_deref(),
-            options.resolve_imported_values,
-        );
+        // The file picks its project among the tsconfig's references.
+        let file = if file_path.is_absolute() {
+            file_path.to_path_buf()
+        } else {
+            base.join(file_path.file_name().unwrap_or_default())
+        };
+        let analyzer = CrossFileAnalyzer::for_file(&file, options.tsconfig_path.as_deref());
         match &options.file_replacements {
             Some(replacements) => analyzer.with_file_replacements(replacements),
             None => analyzer,
