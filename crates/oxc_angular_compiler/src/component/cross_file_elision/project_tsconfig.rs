@@ -21,8 +21,11 @@
 //! A tsconfig that can't be found, read or parsed gives `None`: the analyzer
 //! then resolves without one, so relative imports are still read. Like
 //! TypeScript, a tsconfig still loads when something it `extends` or
-//! references is missing or broken; such a tsconfig is not kept, since no
-//! stamp would see the missing file appear.
+//! references is missing or broken. It is kept when the missing or broken
+//! file has a path (a reference to a deleted `tsconfig.spec.json`): that
+//! path is stamped, so the tsconfig is read again once the file appears. It
+//! is not kept when no stamp would see the file appear (an `extends` of a
+//! package that is not installed).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
@@ -108,8 +111,10 @@ fn load(tsconfig_path: &Path) -> Option<Arc<Loaded>> {
 }
 
 /// Add to `files` each file `tsconfig` was read from (itself, what it
-/// `extends`, what it references, transitively), with its stamp now.
-/// Returns whether every one of them loaded.
+/// `extends`, what it references, transitively), and each file it tried to
+/// read but could not, with its stamp now. Returns whether a change to the
+/// files stamped shows every change that would load differently: `false`
+/// when something it names could not be loaded from a known path.
 fn collect_files(tsconfig: &Arc<TsConfig>, files: &mut Vec<(PathBuf, FileStamp)>) -> bool {
     let mut seen: FxHashSet<PathBuf> = files.iter().map(|(file, _)| file.clone()).collect();
     let mut complete = true;
@@ -119,12 +124,33 @@ fn collect_files(tsconfig: &Arc<TsConfig>, files: &mut Vec<(PathBuf, FileStamp)>
         if !visited.insert(tsconfig.path().to_path_buf()) {
             continue;
         }
-        complete &= tsconfig.diagnostics().is_empty();
+        let mut missing = Vec::new();
+        for diagnostic in tsconfig.diagnostics() {
+            match &diagnostic.error {
+                // A missing `extends` path or reference: oxc_resolver reads
+                // `<path>`, `<path>/tsconfig.json` (a directory) or
+                // `<path>.json`, so each is stamped. A bare `extends`
+                // package names no path.
+                ResolveError::TsconfigNotFound(path) if path.is_absolute() => {
+                    let mut with_json = path.clone().into_os_string();
+                    with_json.push(".json");
+                    missing.push(path.clone());
+                    missing.push(path.join("tsconfig.json"));
+                    missing.push(PathBuf::from(with_json));
+                }
+                // A file that exists but does not parse, or a tsconfig that
+                // references itself: the file is stamped.
+                ResolveError::TsconfigLoadFailed { path, .. }
+                | ResolveError::TsconfigSelfReference(path) => missing.push(path.clone()),
+                _ => complete = false,
+            }
+        }
         let referenced =
             tsconfig.references.iter().map(|reference| tsconfig.directory().join(&reference.path));
         let read = std::iter::once(tsconfig.path().to_path_buf())
             .chain(tsconfig.extended_paths().iter().cloned())
-            .chain(referenced);
+            .chain(referenced)
+            .chain(missing);
         for file in read {
             if seen.insert(file.clone()) {
                 let read_at = stamp(&file);
@@ -134,4 +160,67 @@ fn collect_files(tsconfig: &Arc<TsConfig>, files: &mut Vec<(PathBuf, FileStamp)>
         pending.extend(tsconfig.references_resolved.iter().cloned());
     }
     complete
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cached(tsconfig: &Path) -> Option<Arc<Loaded>> {
+        let cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.get(tsconfig).and_then(|entry| entry.loaded.clone())
+    }
+
+    /// A reference to a tsconfig that does not exist (`ng new`'s
+    /// `tsconfig.spec.json` deleted) keeps the tsconfig cached, so each
+    /// transform doesn't read it again; it is read again once the file
+    /// appears, as a file, as `<path>.json` or as a directory.
+    #[test]
+    fn missing_reference_stays_cached_until_it_appears() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let tsconfig = root.join("tsconfig.json");
+        std::fs::write(
+            &tsconfig,
+            r#"{ "files": [], "references": [{ "path": "./tsconfig.spec.json" }, { "path": "./lib" }, { "path": "./e2e" }] }"#,
+        )
+        .unwrap();
+        let first = load(&tsconfig).unwrap();
+        assert_eq!(first.tsconfig.diagnostics().len(), 3);
+        let again = load(&tsconfig).unwrap();
+        assert!(Arc::ptr_eq(&first, &again), "read again with nothing changed");
+        assert!(cached(&tsconfig).is_some());
+
+        let mut last = again;
+        let appear: [&dyn Fn(); 3] = [
+            &|| std::fs::write(root.join("tsconfig.spec.json"), "{}").unwrap(),
+            &|| std::fs::write(root.join("lib.json"), "{}").unwrap(),
+            &|| {
+                std::fs::create_dir(root.join("e2e")).unwrap();
+                std::fs::write(root.join("e2e/tsconfig.json"), "{}").unwrap();
+            },
+        ];
+        for (index, appear) in appear.iter().enumerate() {
+            appear();
+            let next = load(&tsconfig).unwrap();
+            assert!(!Arc::ptr_eq(&last, &next), "file {index} appeared, not read again");
+            assert_eq!(next.tsconfig.references_resolved.len(), index + 1);
+            assert!(Arc::ptr_eq(&next, &load(&tsconfig).unwrap()));
+            last = next;
+        }
+        assert_eq!(last.tsconfig.diagnostics(), []);
+    }
+
+    /// An `extends` of a package that is not installed names no file a
+    /// stamp could watch: the tsconfig is read again each time.
+    #[test]
+    fn missing_extends_package_is_not_cached() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let tsconfig = root.join("tsconfig.json");
+        std::fs::write(&tsconfig, r#"{ "extends": "@tsconfig/not-installed/tsconfig.json" }"#)
+            .unwrap();
+        assert!(load(&tsconfig).is_some());
+        assert!(!CACHE.lock().unwrap_or_else(PoisonError::into_inner).contains_key(&tsconfig));
+    }
 }
