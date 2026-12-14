@@ -477,6 +477,43 @@ describe('SSR Manifest Generation (Issue #60)', () => {
       })
     })
 
+    it('keeps the text of the watch placeholders in the page and in user code', async () => {
+      // The placeholders of `vite build --app --watch`, as text in a normal build.
+      const tokens =
+        '__oxc_angular_index_html__ __oxc_angular_index_html_size__ __oxc_angular_index_html_ngcm__'
+      const page = `<html><body><p>${tokens}</p></body></html>`
+      const result = await buildAndRun(
+        {
+          ...fakeSsrPackage('ssr'),
+          'index.html': page,
+          'main.server.ts': 'export default () => {}',
+          'server.js': `
+            import { state } from '@angular/ssr'
+            class AngularNodeAppEngine {}
+            console.log(JSON.stringify({
+              csr: await state.app.assets['index.csr.html'].text(),
+              server: await state.app.assets['index.server.html'].text(),
+              user: ${JSON.stringify(tokens)},
+            }))
+          `,
+        },
+        { input: 'server.js', ssrEntry: 'main.server.ts' },
+      )
+      expect(result).toEqual({
+        csr: page.replace('<body>', '<body ngcm="">'),
+        server: page,
+        user: tokens,
+      })
+      // The embedded page holds no placeholder text: `\x5f` reads as `_`.
+      const code = generateAppManifestCode({
+        ssrEntryImport: './main.server',
+        baseHref: '/',
+        indexHtmlContent: `\\${page}`,
+      })
+      expect(code).not.toContain('__oxc_angular_index_html')
+      expect((await readPages(code)).server.text).toBe(`\\${page}`)
+    })
+
     it('should not inject the manifests twice', () => {
       // A server environment can bundle another one's output (Nitro).
       const plugin = ssrManifestPlugin({})
@@ -758,8 +795,12 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         // Round 1: the server renders while the client round runs.
         await build.clientStart()
         const [code] = await build.server(ENGINE)
-        expect(code).toContain('size: __oxc_angular_index_html_size__,')
-        expect(code).toContain('text: () => Promise.resolve(__oxc_angular_index_html__),')
+        // Placeholders with a random part of this plugin instance.
+        expect(code).toMatch(/size: __oxc_angular_index_html_size_[0-9a-f]{16}__,/)
+        expect(code).toMatch(
+          /text: \(\) => Promise\.resolve\(__oxc_angular_index_html_[0-9a-f]{16}__\),/,
+        )
+        expect(code).toMatch(/const __oxc_ngcmAt = __oxc_angular_index_html_ngcm_[0-9a-f]{16}__;/)
         expect(code).not.toContain('/src/main.ts')
         const first = build.render(code!)
         build.clientEnd()
@@ -1006,6 +1047,36 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         expect((await readPages(out)).csr.text).toBe(
           '<html>\n<body ngcm="">`${x}\\</body>\n</html>\n',
         )
+      })
+
+      it('fills in only its own placeholders, not their text in the page or user code', async () => {
+        const tokens =
+          '__oxc_angular_index_html__ __oxc_angular_index_html_size__ __oxc_angular_index_html_ngcm__'
+        const PAGE = `<html><body><p>${tokens}</p></body></html>`
+        const build = watchApp()
+        await build.clientStart()
+        const [code] = await build.server(ENGINE)
+        const user = `\nconst user = ${JSON.stringify(tokens)};\n`
+        const rendered = build.render(code! + user)
+        await build.clientBundle(page(PAGE))
+        const out = (await rendered)!
+        expect(out.endsWith(user)).toBe(true)
+        // The page reads the same, but its code holds no placeholder text (`\x5f` is `_`).
+        expect(out.slice(0, -user.length)).not.toContain('__oxc_angular_index_html')
+        expect(out).toContain('\\x5f_oxc_angular_index_html__ \\x5f_oxc_angular_index_html_size__')
+        expect(await readPages(out)).toEqual({
+          names: ['index.csr.html', 'index.server.html'],
+          csr: {
+            size: Buffer.byteLength(PAGE) + 8,
+            hash: '',
+            text: PAGE.replace('<body>', '<body ngcm="">'),
+          },
+          server: { size: Buffer.byteLength(PAGE), hash: '', text: PAGE },
+        })
+
+        // A server build that is not `--app --watch` emits no placeholders, so it fills in none.
+        const once = app(tempRoot(), { builder: true })
+        expect(await once.render(`const s = ${JSON.stringify(tokens)};`)).toBeUndefined()
       })
 
       it('warns that the minimal page has no app scripts', async () => {

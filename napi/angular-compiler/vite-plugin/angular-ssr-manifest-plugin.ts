@@ -14,6 +14,7 @@
  * @see https://github.com/voidzero-dev/oxc-angular-compiler/issues/60
  */
 
+import { randomBytes } from 'node:crypto'
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -38,6 +39,14 @@ function escapeUnsafeChars(str: string): string {
 }
 
 /**
+ * The page as the body of a template literal. Its text never holds the prefix
+ * of the watch placeholders (see PAGE_PREFIX): `\x5f` reads as the same `_`.
+ */
+function pageLiteralBody(page: string): string {
+  return escapeUnsafeChars(page).replaceAll(PAGE_PREFIX, '\\x5f' + PAGE_PREFIX.slice(1))
+}
+
+/**
  * Generate the code that calls ɵsetAngularAppManifest.
  *
  * This sets up the app-level manifest with bootstrap function and server assets.
@@ -51,7 +60,7 @@ export function generateAppManifestCode(options: {
   return appManifestCode(
     ssrEntryImport,
     baseHref,
-    `\`${escapeUnsafeChars(indexHtmlContent)}\``,
+    `\`${pageLiteralBody(indexHtmlContent)}\``,
     String(pageSize(indexHtmlContent)),
     String(ngcmOffset(indexHtmlContent)),
   )
@@ -190,11 +199,11 @@ export interface SsrManifestPluginOptions {
   ssrEntry?: string
 }
 
-// In `vite build --app --watch`, the server's manifest holds these free
-// identifiers until its renderChunk fills in the page of the client round.
-const PAGE_TOKEN = '__oxc_angular_index_html__'
-const PAGE_SIZE_TOKEN = '__oxc_angular_index_html_size__'
-const PAGE_NGCM_TOKEN = '__oxc_angular_index_html_ngcm__'
+// In `vite build --app --watch`, the server's manifest holds free identifiers
+// that start with this until its renderChunk fills in the page of the client
+// round. Each plugin instance adds a random part (see ssrManifestPlugin), so
+// user code cannot hold them, and an embedded page never holds the prefix.
+const PAGE_PREFIX = '__oxc_angular_index_html'
 
 // The entry imports its manifest module as `./<entry file>?oxc-angular-ssr-manifest`,
 // which resolves to `<entry path>?oxc-angular-ssr-manifest`. Neither looks like a
@@ -358,6 +367,11 @@ async function fallbackPage(
  * Vite plugin that generates Angular SSR manifests for AngularNodeAppEngine.
  */
 export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
+  const nonce = randomBytes(8).toString('hex')
+  const PAGE_TOKEN = `${PAGE_PREFIX}_${nonce}__`
+  const PAGE_SIZE_TOKEN = `${PAGE_PREFIX}_size_${nonce}__`
+  const PAGE_NGCM_TOKEN = `${PAGE_PREFIX}_ngcm_${nonce}__`
+
   let resolvedConfig: ResolvedConfig
   let ssrEntryPath: string
   let indexHtmlContent: string | undefined
@@ -642,7 +656,10 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
 
     async renderChunk(code) {
       const environment = this.environment
-      if (environment?.config.consumer !== 'server' || !code.includes(PAGE_TOKEN)) return null
+      // Only the builds whose load emitted the placeholders.
+      if (!environment || !isAppWatchServer(environment, this.meta) || !code.includes(PAGE_TOKEN)) {
+        return null
+      }
       const server = serverState(environment.name)
 
       // Wait for the client round in progress, or for the first one when the
@@ -682,7 +699,7 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
       // One line, so the code after it keeps its line in the source map. A
       // template literal reads CRLF and CR as LF, so the text is the same as
       // the multi-line literal outside watch mode.
-      const literal = '`' + escapeUnsafeChars(page).replace(/\r\n?|\n/g, '\\n') + '`'
+      const literal = '`' + pageLiteralBody(page).replace(/\r\n?|\n/g, '\\n') + '`'
       return {
         code: code
           .replaceAll(PAGE_SIZE_TOKEN, String(pageSize(page)))
