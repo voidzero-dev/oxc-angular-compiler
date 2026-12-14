@@ -302,7 +302,8 @@ For `"auto"`, the plugin uses `build.cssMinify` when it is set, otherwise it fal
 Like the Angular CLI, the SSR manifest gives `@angular/ssr` the CSS files of
 the client build, so each server-rendered page gets the CSS it uses in a
 `<style>`, and loads the stylesheets without blocking rendering. The manifest
-follows the `@angular/ssr` installed for the server entry:
+follows the `@angular/ssr` installed for the server file that creates the
+`AngularAppEngine` / `AngularNodeAppEngine` (e.g. `src/server.ts`):
 
 | `@angular/ssr`              | The manifest has                                                                                                 |
 | --------------------------- | ---------------------------------------------------------------------------------------------------------------- |
@@ -316,7 +317,7 @@ follows the `@angular/ssr` installed for the server entry:
   CSS files of the same name (in different directories) warn.
 - `index.csr.html` (served as is for `RenderMode.Client`) gets no critical CSS:
   unlike the CLI, the plugin does not inline it at build time.
-- When the build cannot find `@angular/ssr` from the server entry, it lists the
+- When the build cannot find `@angular/ssr` from that file, it lists the
   CSS files as for 19 to 22.1; when it cannot load the beasties of a 22.2+, it
   gives no critical CSS. Both warn.
 - `inlineCriticalCss: false` turns it off.
