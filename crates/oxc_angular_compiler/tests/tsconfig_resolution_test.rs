@@ -9,6 +9,7 @@
 //!   referenced project whose `include` / `exclude` list it, as TypeScript
 //!   picks a file's project;
 //! - `customConditions` for the `.d.ts` a `const enum` is read from;
+//! - a `paths` alias to a `.d.ts`, wherever the project is;
 //! - a tsconfig that can't be read or parsed, or that does not exist, is not
 //!   used: relative imports are still read, and nothing fails or panics;
 //! - a tsconfig reached through a symlinked directory works like its real
@@ -371,6 +372,39 @@ fn custom_conditions_pick_the_declaration_file() {
     );
     assert_eq!(inlined(Some(&tsconfig)).as_deref(), Some("7"));
     assert_eq!(inlined(None).as_deref(), Some("1"));
+}
+
+/// A `paths` alias to a `.d.ts` (a library built to `dist`, as `ng g
+/// library` maps it) is read for its `const enum`, also in a directory whose
+/// name has a `#`: the mapped path is a path, not a specifier with a
+/// fragment (nor, on Windows, one with the URL scheme `C:`).
+#[test]
+fn paths_alias_to_a_declaration_file() {
+    let (_dir, real) = real_dir();
+    for root in [real.join("app"), real.join("c#app")] {
+        write(&root, "dist/my-lib/index.d.ts", "export declare const enum E { A = 7 }\n");
+        write(
+            &root,
+            "dist/my-lib/package.json",
+            r#"{ "name": "my-lib", "types": "./index.d.ts" }"#,
+        );
+        let tsconfig = write(
+            &root,
+            "tsconfig.json",
+            r#"{ "compilerOptions": { "paths": { "my-lib": ["./dist/my-lib"] } } }"#,
+        );
+        let source = "import { Component } from '@angular/core';\n\
+                      import { E } from 'my-lib';\n\
+                      @Component({ selector: 'x', template: '' })\n\
+                      export class X { e = E.A; }\n";
+        let file = write(&root, "src/app/x.ts", source);
+        let code: String = compile(&file, source, Some(&tsconfig))
+            .code
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(code.contains("e=7"), "{}\n{code}", root.display());
+    }
 }
 
 /// Each file takes the `paths` of the referenced project that includes it:

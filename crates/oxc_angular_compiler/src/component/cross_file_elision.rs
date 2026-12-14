@@ -90,6 +90,29 @@ fn real_path(file: &Path) -> String {
     }
 }
 
+/// `target` as a relative specifier from `dir` (`./../lib/index`), with
+/// `/` separators and each `#` escaped, so a resolver reads it as the path
+/// it is. `None` when no relative path leads there (another drive).
+/// A `?` has no such escape and still starts a query, so a target below a
+/// directory whose name has one is not found.
+fn relative_specifier(target: &Path, dir: &Path) -> Option<String> {
+    let relative = pathdiff::diff_paths(target, dir)?;
+    let mut specifier = String::from(".");
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(name) => {
+                specifier.push('/');
+                // oxc_resolver's escape for a `#` that is no fragment.
+                specifier.push_str(&name.to_str()?.replace('#', "\0#"));
+            }
+            std::path::Component::ParentDir => specifier.push_str("/.."),
+            std::path::Component::CurDir => {}
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => return None,
+        }
+    }
+    Some(specifier)
+}
+
 /// Bounds a re-export chain (`export { X } from ...`, `export *`) followed
 /// while resolving a value; deeper chains stay opaque.
 const MAX_EXPORT_CHAIN: u16 = 64;
@@ -678,8 +701,15 @@ impl Inner {
         containing_file: &Path,
         spec: &str,
     ) -> Result<Resolution, ResolveError> {
+        let dir = containing_file.parent().unwrap_or(containing_file);
         for candidate in self.alias_targets(spec) {
-            if let Ok(resolution) = resolver.resolve_dts(containing_file, &candidate) {
+            // `resolve_dts` takes a specifier, which an absolute path is not
+            // always: `C:\lib` reads as the URL scheme `C:`, and `#` starts
+            // a fragment.
+            let specifier = relative_specifier(Path::new(&candidate), dir);
+            if let Ok(resolution) =
+                resolver.resolve_dts(containing_file, specifier.as_deref().unwrap_or(&candidate))
+            {
                 return Ok(resolution);
             }
         }
@@ -1764,6 +1794,30 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    /// A `paths` target reaches `resolve_dts` as a relative specifier, never
+    /// as an absolute path, which a Windows drive (`C:`) or a `#` breaks.
+    #[test]
+    fn alias_target_as_relative_specifier() {
+        let root = std::env::temp_dir().join("repo");
+        let dir = root.join("src").join("app");
+        let specifier = |target: &Path| relative_specifier(target, &dir).unwrap();
+        assert_eq!(specifier(&root.join("dist").join("my-lib")), "./../../dist/my-lib");
+        assert_eq!(specifier(&dir.join("shared").join("values")), "./shared/values");
+        assert_eq!(specifier(&dir), ".");
+        assert_eq!(specifier(&root.join("c#").join("lib")), "./../../c\0#/lib");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn alias_target_on_windows() {
+        let dir = Path::new(r"C:\repo\src\app");
+        assert_eq!(
+            relative_specifier(Path::new(r"C:\repo\dist\my-lib"), dir).as_deref(),
+            Some("./../../dist/my-lib")
+        );
+        assert_eq!(relative_specifier(Path::new(r"D:\lib"), dir), None);
+    }
 
     fn create_test_file(dir: &Path, name: &str, content: &str) -> std::path::PathBuf {
         let file_path = dir.join(name);
