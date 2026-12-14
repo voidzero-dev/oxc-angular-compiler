@@ -214,7 +214,13 @@ interface PluginOptions {
   // The app's tsconfig (relative to the working directory), also used by
   // Vite to strip TypeScript (its `tsconfig` option, Vite 8.3+), so
   // `useDefineForClassFields: false` applies. Its angularCompilerOptions are
-  // not applied; see strictInjectionParameters below
+  // not applied; see strictInjectionParameters below.
+  // The compiler reads values from other files (decorator metadata, const
+  // enum members, base classes) through its `paths`, `baseUrl` and
+  // `customConditions`, from the referenced project that includes the file
+  // when it only lists `references` (as ng new's tsconfig.json). Without
+  // this option: Vite's `tsconfig`, else tsconfig.json in Vite's root when
+  // it exists (Vite's own tsconfig is then left as it is)
   tsconfig?: string
   workspaceRoot?: string
   // Application's Angular version, used for app code and linked libraries
