@@ -401,6 +401,19 @@ impl AngularVersion {
         self.cmp_release(&Self::new(22, 1, 0).with_prerelease(Prerelease::Next(5))).is_ge()
     }
 
+    /// Check if a `class.a.b` binding binds the whole `a.b` (v22.2.3+ /
+    /// v22.3.0-next.2+, checked against the published compilers).
+    ///
+    /// Before, a template binding took only `a` (`parts[1]`) and a host
+    /// binding dropped what follows the last `.` (`class.a.b.c` binds `a.b`).
+    /// 22.1.8, 21.2.27, 20.3.36 and 19.2.25 still split it.
+    pub fn keeps_dotted_class_names(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(22, 2, 3),
+            Self::new(22, 3, 0).with_prerelease(Prerelease::Next(2)),
+        ])
+    }
+
     /// Check if this version namespaces the name of an `@property` rule
     /// (`@property --x` to `@property --%NS%x`; v22.1.6+ / v22.2.0-next.6+,
     /// `angular/angular@9b80d4ce9e`).
@@ -624,6 +637,16 @@ impl AngularVersion {
         ])
     }
 
+    /// Check if a template attribute name loses a case-insensitive `data-` prefix
+    /// before its binding syntax is read (`normalizeAttributeName`), so
+    /// `data-[title]="x"` is `[title]="x"`.
+    ///
+    /// Removed in 22.0.0-next.0; every published 19.x, 20.x and 21.x compiler
+    /// (21.2.27 too) still strips it (published `@angular/compiler` packages).
+    pub fn strips_data_attribute_prefix(&self) -> bool {
+        self.cmp_release(&Self::new(22, 0, 0).with_prerelease(Prerelease::Next(0))).is_lt()
+    }
+
     /// Check if the template check of
     /// [`AngularVersion::rejects_template_event_attribute_bindings`] reads a
     /// namespaced name: it tests the local name after the last `:`
@@ -633,6 +656,28 @@ impl AngularVersion {
     /// First in 22.3.0-rc.0; not in 22.3.0-next.4, 22.2.7, 21.2.27 or 20.3.36
     /// (published `@angular/compiler` packages, `parseTemplate`).
     pub fn rejects_namespaced_event_attribute_bindings(&self) -> bool {
+        self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Rc(0))).is_ge()
+    }
+
+    /// Check if a template binding to `[:ns:name]` is an attribute binding
+    /// (`[:xlink:href]="x"` is `ɵɵattribute('href', ctx.x, null, 'xlink')`), as
+    /// `createBoundElementProperty` makes it when `splitNsName` finds a namespace.
+    /// Before, it was `ɵɵproperty(':xlink:href', ctx.x)`.
+    ///
+    /// First in 22.3.0-rc.0; not in 22.3.0-next.4, 22.2.7, 21.2.27 or 20.3.36
+    /// (published `@angular/compiler` packages, JIT facade).
+    pub fn binds_namespaced_names_as_attributes(&self) -> bool {
+        self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Rc(0))).is_ge()
+    }
+
+    /// Check if `verifyHostBindings` reads a namespaced host binding name: it
+    /// tests the local name after the last `:` (`[attr.xlink:onclick]`), skips
+    /// `class.` / `style.` names and rejects a name that starts with a colon
+    /// (`[attr.:foo]`, `[:foo]`). ngtsc also runs it for each `@HostBinding`.
+    ///
+    /// First in 22.3.0-rc.0 (`@angular/compiler` and `@angular/compiler-cli`);
+    /// not in 22.3.0-next.4, 22.2.7, 21.2.27 or 20.3.36.
+    pub fn verifies_namespaced_host_bindings(&self) -> bool {
         self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Rc(0))).is_ge()
     }
 

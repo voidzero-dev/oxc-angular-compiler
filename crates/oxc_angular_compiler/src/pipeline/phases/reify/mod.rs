@@ -43,7 +43,6 @@ use crate::r3::Identifiers;
 use angular_expression::convert_angular_expression;
 use ir_expression::convert_ir_expression;
 use statements::*;
-use utils::strip_prefix;
 
 use crate::output::ast::ExpressionStatement;
 
@@ -1316,8 +1315,10 @@ fn reify_update_op<'a>(
             Some(create_binding_stmt_with_expr(allocator, core_namespace, &binding.name, expr))
         }
         UpdateOp::StyleProp(style) => {
-            // Strip "style." prefix if present
-            let name = strip_prefix(&style.name, "style.");
+            // The name was split in html_to_r3 or the host style phase:
+            // `[style.style.w]` binds `style` (unit `w`), host
+            // `[style.style.a.b]` binds `style.a`.
+            let name = style.name;
             let is_interpolation = matches!(*style.expression, IrExpression::Interpolation(_));
 
             if is_interpolation && !supports_value_interpolation {
@@ -1365,13 +1366,13 @@ fn reify_update_op<'a>(
                 expressions,
                 root_xref,
             );
-            // Strip "class." prefix if present
-            let name = strip_prefix(&class.name, "class.");
+            // Already split: `[class.class.x]` binds `class.x`.
+            let name = class.name;
             Some(create_class_prop_stmt_with_expr(allocator, core_namespace, &name, expr))
         }
         UpdateOp::Attribute(attr) => {
-            // Strip "attr." prefix if present
-            let name = strip_prefix(&attr.name, "attr.");
+            // Already split: `[attr.attr.x]` binds `attr.x`.
+            let name = attr.name;
             let is_interpolation = matches!(*attr.expression, IrExpression::Interpolation(_));
 
             if is_interpolation && !supports_value_interpolation {

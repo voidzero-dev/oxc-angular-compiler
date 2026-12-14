@@ -91,6 +91,11 @@ pub struct R3DependencyMetadata<'a> {
     /// included, when it holds text outside ASCII. ngtsc prints such a literal as
     /// written, not escaped (see `string_literal_as_written`).
     pub literal_source: Option<Ident<'a>>,
+
+    /// The number an `@Inject(E.K)` token reads from a `const enum` whose
+    /// reads are inlined (see `ambient_enum_reads`): the token is that number
+    /// (ngtsc: `ɵɵdirectiveInject(5 /* E.K */)`), and `token` holds its text.
+    pub token_number: Option<f64>,
 }
 
 impl<'a> R3DependencyMetadata<'a> {
@@ -111,6 +116,7 @@ impl<'a> R3DependencyMetadata<'a> {
             type_only_invalid: false,
             token_is_string: false,
             literal_source: None,
+            token_number: None,
         }
     }
 
@@ -131,6 +137,7 @@ impl<'a> R3DependencyMetadata<'a> {
             type_only_invalid: false,
             token_is_string: false,
             literal_source: None,
+            token_number: None,
         }
     }
 
@@ -154,6 +161,7 @@ impl<'a> R3DependencyMetadata<'a> {
             type_only_invalid: true,
             token_is_string: false,
             literal_source: None,
+            token_number: None,
         }
     }
 
@@ -209,6 +217,7 @@ impl<'a> R3DependencyMetadata<'a> {
             type_only_invalid: false,
             token_is_string: false,
             literal_source: None,
+            token_number: None,
         }
     }
 
@@ -420,6 +429,12 @@ pub fn create_token_expression<'a>(
     token_name: &Ident<'a>,
     namespace_registry: &mut NamespaceRegistry<'a>,
 ) -> OutputExpression<'a> {
+    if let Some(number) = dep.token_number {
+        return OutputExpression::Literal(Box::new_in(
+            LiteralExpr { value: LiteralValue::Number(number), source_span: None },
+            &allocator,
+        ));
+    }
     if dep.token_is_string || dep.attribute_name.is_some() {
         // `@Inject('TOKEN')` injects the string itself; an `@Attribute('name')`
         // token is the attribute name (ngtsc: `{ token: 'name', attribute: true }`).

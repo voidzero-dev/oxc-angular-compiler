@@ -196,14 +196,12 @@ fn process_view_attributes<'a>(
                     //   if (op.i18nMessage !== null && op.templateKind === null)
                     //     bindingKind = ir.BindingKind.I18n;
                     //
-                    // The I18n binding kind applies only to interpolated attributes
-                    // with i18n markers (e.g., heading="Join {{ name }}" i18n-heading).
-                    // Pure property bindings ([attr]="expr" i18n-attr) keep Property
-                    // kind because the runtime uses domProperty, not i18nAttributes.
+                    // A property binding has a message when it reads the message of a
+                    // plain attribute with its name (`title="t" [title]="x" i18n-title`);
+                    // `[title]="x" i18n-title` alone has none.
                     let binding_kind = if prop_op.i18n_message.is_some()
                         && prop_op.binding_kind != BindingKind::Template
                         && !template_xrefs.contains(&prop_op.target)
-                        && matches!(*prop_op.expression, IrExpression::Interpolation(_))
                     {
                         BindingKind::I18n
                     } else {

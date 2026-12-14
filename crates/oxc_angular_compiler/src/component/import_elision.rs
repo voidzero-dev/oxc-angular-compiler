@@ -366,6 +366,11 @@ impl<'a> ImportElisionAnalyzer<'a> {
                 if token_replaced && top_level && consts.is_imported_const_enum(&path) {
                     continue;
                 }
+                // An imported interface or type alias: `type: undefined` in
+                // the metadata, and no factory token (the factory is invalid).
+                if top_level && consts.is_imported_no_value(&path) {
+                    continue;
+                }
                 if !type_params.contains(leftmost) && default_imports.contains(leftmost.as_str()) {
                     names.insert(*leftmost);
                 }
@@ -701,6 +706,15 @@ impl<'a> ImportElisionAnalyzer<'a> {
         if !self.kept_by_output.contains(&name) {
             self.type_only_specifiers.insert(name);
         }
+    }
+
+    /// Remove `name`'s import even where [`Self::preserve`] kept it: the
+    /// compiled output names it nowhere, such as an import whose every read
+    /// was inlined (`ambient_enum_reads`).
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn force_elide(&mut self, name: Ident<'a>) {
+        self.kept_by_output.remove(&name);
+        self.type_only_specifiers.insert(name);
     }
 
     /// Check if a specifier name should be elided (removed).

@@ -234,6 +234,21 @@ export interface PluginOptions {
   forbidOrphanComponents?: boolean
 
   /**
+   * Angular's `strictInjectionParameters` compiler option (set it to match
+   * `angularCompilerOptions.strictInjectionParameters` in the tsconfig, which
+   * the plugin does not read): a concrete `@Injectable` whose constructor has a
+   * parameter with no DI token fails the build (NG2003), unless its metadata
+   * sets `useValue`, `useExisting`, `useClass` or `useFactory`. Without it, the
+   * class's factory throws at run time instead. A concrete `@Injectable`,
+   * `@Component` or `@Directive` that inherits such a constructor from a
+   * decorated base also fails (NG2016); only a base class declared in the same
+   * file is checked, not one imported from another file. Not used with `jit`.
+   *
+   * Default: `false`, as in ngtsc (`ng new` turns it on in `tsconfig.json`).
+   */
+  strictInjectionParameters?: boolean
+
+  /**
    * Angular's `enableTemplateSourceLocations` compiler option: each template view
    * calls `ɵɵattachSourceLocations`, which puts a `data-ng-source-location`
    * attribute (`path@o:offset,l:line,c:column`) on every element. The call is not
@@ -292,6 +307,8 @@ const SIGNAL_API_NAME_REGEX =
   /\b(?:signal|computed|linkedSignal|input|model|viewChild|viewChildren|contentChild|contentChildren|effect|afterRenderEffect|resource|httpResource)\b/
 const TEMPLATE_REGEX = /\.html?$/
 const DTS_REGEX = /\.d\.[cm]?ts$/
+// A file the compiler can read a value from: TypeScript or JavaScript, `.d.ts` included.
+const SCRIPT_REGEX = /\.[cm]?[jt]sx?$/
 const ANGULAR_COMPONENT_PREFIX = '@ng/component'
 
 // Marks the instance `dtsPlugin` adds to tsdown's cjs declaration pass.
@@ -458,6 +475,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     preserveWhitespaces: options.preserveWhitespaces,
     enableI18nLegacyMessageIdFormat: options.enableI18nLegacyMessageIdFormat ?? false,
     forbidOrphanComponents: options.forbidOrphanComponents ?? false,
+    strictInjectionParameters: options.strictInjectionParameters ?? false,
     enableTemplateSourceLocations: options.enableTemplateSourceLocations ?? false,
     rootDirs: options.rootDirs?.map((dir) => resolve(workspaceRoot, dir)),
     tsconfig: options.tsconfig,
@@ -560,6 +578,63 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   // `styleComponentOwners`: a template shared by several component files must
   // dispatch HMR to every one of them when it changes (issue #445).
   const templateComponentOwners = new Map<string, Set<string>>()
+
+  // Script files the compiler read for a compiled file in serve mode
+  // (`result.dependencies` minus templates and stylesheets): an inlined
+  // `const enum` read, a decorator-metadata value imported from another
+  // file. The read often leaves no import in the output, so Vite's module
+  // graph does not link the file to its reader, and an edit to it would
+  // leave the reader's cached transform stale. `scriptDepReaders` maps each
+  // such file (normalized) to the module ids that read it; `readerScriptDeps`
+  // is the reverse, used to prune a reader's old entries.
+  const scriptDepReaders = new Map<string, Set<string>>()
+  const readerScriptDeps = new Map<string, Set<string>>()
+
+  // Replace what `reader` was last recorded to read with `deps` (absolute).
+  function recordScriptDeps(reader: string, deps: Iterable<string>): void {
+    const fresh = new Set<string>()
+    for (const dep of deps) {
+      const normalizedDep = normalizePath(dep)
+      if (
+        normalizedDep === reader ||
+        !SCRIPT_REGEX.test(normalizedDep) ||
+        directTemplateUrls.has(normalizedDep) ||
+        directStyleUrls.has(normalizedDep)
+      ) {
+        continue
+      }
+      fresh.add(normalizedDep)
+    }
+    for (const oldDep of readerScriptDeps.get(reader) ?? []) {
+      if (fresh.has(oldDep)) continue
+      const readers = scriptDepReaders.get(oldDep)
+      if (readers) {
+        readers.delete(reader)
+        if (readers.size === 0) scriptDepReaders.delete(oldDep)
+      }
+    }
+    if (fresh.size === 0) readerScriptDeps.delete(reader)
+    else readerScriptDeps.set(reader, fresh)
+    for (const dep of fresh) {
+      let readers = scriptDepReaders.get(dep)
+      if (!readers) scriptDepReaders.set(dep, (readers = new Set()))
+      readers.add(reader)
+    }
+  }
+
+  // Drop the cached transform of every file that read `file`, so the next
+  // request (after the reload `handleHotUpdate` or Vite sends) compiles it
+  // again with the new contents. These files are kept out of the module
+  // graph (see `transform`), so Vite only invalidates `file`'s own modules.
+  function invalidateScriptDepReaders(
+    file: string,
+    moduleGraph: ViteDevServer['moduleGraph'],
+  ): void {
+    for (const reader of scriptDepReaders.get(normalizePath(file)) ?? []) {
+      const mod = moduleGraph.getModuleById(reader)
+      if (mod) moduleGraph.invalidateModule(mod)
+    }
+  }
 
   // Record the preprocessor dependencies of a compiled style and rebuild the
   // reverse map (dep -> owning styles). Replaces any previous registration for
@@ -794,6 +869,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       preserveWhitespaces: pluginOptions.preserveWhitespaces,
       enableI18nLegacyMessageIdFormat: pluginOptions.enableI18nLegacyMessageIdFormat,
       forbidOrphanComponents: pluginOptions.forbidOrphanComponents,
+      strictInjectionParameters: pluginOptions.strictInjectionParameters,
       enableTemplateSourceLocations: pluginOptions.enableTemplateSourceLocations,
       // ngtsc makes output paths relative to its root dirs (`rootDir`, else the
       // working directory); `workspaceRoot` (the working directory by default)
@@ -1314,6 +1390,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           // partial library before any component.
           const importsJitCompiler = loadsJitCompiler && !id.startsWith('\0') && !isDtsFile(id)
           if (!hasAngularDecorator && !mayNameSignals) {
+            // Not compiled any more: it reads no other file through us.
+            if (readerScriptDeps.has(id)) recordScriptDeps(id, [])
             if (importsJitCompiler)
               return prependJitCompilerImport(code, identitySourceMap(code, id))
             return
@@ -1328,6 +1406,20 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               transformOptionsFor(id, !!options?.ssr, this as any),
               emptyResources().resources,
             )
+            // Same as for a component below: watch the files the compiler
+            // read (an inlined `const enum` read leaves no import). In serve
+            // mode they stay out of the module graph; `handleHotUpdate`
+            // invalidates this file when one of them changes.
+            const fileDir = dirname(id)
+            const readDeps = result.dependencies.map((dep) =>
+              isAbsolute(dep) ? dep : resolve(fileDir, dep),
+            )
+            if (!watchMode) {
+              for (const dep of readDeps) this.addWatchFile(dep)
+            } else if (viteServer) {
+              recordScriptDeps(id, readDeps)
+              for (const dep of readDeps) watchFile(dep)
+            }
             for (const error of result.errors) {
               this.error(describeDiagnostic(error))
             }
@@ -1431,6 +1523,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           // template we hot-swap ourselves must not be in either state. See
           // `handleHotUpdate` and https://github.com/voidzero-dev/oxc-angular-compiler/issues/443.
           if (watchMode && viteServer) {
+            // Script files the compiler read stay out of the graph (only
+            // templates may join it, see below); `handleHotUpdate`
+            // invalidates this file when one of them changes.
+            recordScriptDeps(id, allDeps)
+
             // Prune stale reverse mappings: if this component previously
             // referenced different resources (e.g., templateUrl was renamed),
             // drop the old entries so `handleHotUpdate` stops treating them
@@ -1506,6 +1603,17 @@ export function angular(options: PluginOptions = {}): Plugin[] {
                 }
               }
             }
+          }
+
+          // A build (`vite build --watch`) has no `handleHotUpdate`: the
+          // bundler's watcher re-runs this transform only for files it was
+          // told about. An import the compiler inlined and elided (a `const
+          // enum` read), or one it read a decorator value from, is no module
+          // edge, so without this an edit to that file leaves this output
+          // stale. Serve mode is left as above: there, `addWatchFile` puts
+          // the file in Vite's module graph, which only templates may join.
+          if (!watchMode) {
+            for (const dep of allDeps) this.addWatchFile(dep)
           }
 
           // Report errors and warnings
@@ -1626,6 +1734,9 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       },
       async handleHotUpdate(ctx) {
         invalidateCachedFile(ctx.file)
+        // Before any branch, and with `liveReload` off too: whatever reload
+        // follows must compile the files that read this one again.
+        invalidateScriptDepReaders(ctx.file, ctx.server.moduleGraph)
 
         if (!pluginOptions.liveReload) return
 

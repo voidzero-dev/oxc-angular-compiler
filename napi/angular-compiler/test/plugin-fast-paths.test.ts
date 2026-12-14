@@ -21,6 +21,10 @@
  *   `liveReload: false`), styles and their Sass partials join the module
  *   graph, so Vitest re-runs the tests that use them; in a `test.projects`
  *   entry the root watcher also watches resources.
+ * - In a build, `transform` hands the bundler's watcher the files the
+ *   compiler read (`vite build --watch`): an inlined `const enum` read
+ *   leaves no import of its file. Serve mode keeps them out of the graph,
+ *   and `handleHotUpdate` invalidates every file that read an edited one.
  */
 import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
@@ -499,6 +503,189 @@ describe('transform skips the resource URL parse when no URL is spelled', () => 
   })
 })
 
+describe('files the compiler read from other modules', () => {
+  // ngtsc 22.3.2 inlines the read (`v = 1 /* E.A */`) and elides the import.
+  const enumFile = 'export const enum E { A = 1 }\n'
+  const component = `
+    import { Component } from '@angular/core';
+    import { E } from './e';
+    @Component({ selector: 'app-enum', template: '' })
+    export class EnumComponent { v = E.A; }
+  `
+
+  it('are watched in a build, where no import names them any more', async () => {
+    const dir = join(appDir, 'enum-build')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'e.ts'), enumFile)
+    const plugin = getAngularPlugin()
+    await setupPlugin(plugin, 'build')
+
+    const { code, errors, watched } = await transform(
+      plugin,
+      component,
+      join(dir, 'enum.component.ts'),
+    )
+
+    expect(errors).toEqual([])
+    expect(code).toContain('v = 1 /* E.A */')
+    expect(code).not.toContain("'./e'")
+    expect(watched).toContain(normalizePath(join(dir, 'e.ts')))
+  })
+
+  it('stay out of the module graph in serve mode', async () => {
+    const dir = join(appDir, 'enum-serve')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'e.ts'), enumFile)
+    const plugin = getAngularPlugin()
+    const server = await setupPlugin(plugin, 'serve')
+
+    const { code, errors, watched } = await transform(
+      plugin,
+      component,
+      join(dir, 'enum.component.ts'),
+    )
+
+    expect(errors).toEqual([])
+    expect(code).toContain('v = 1 /* E.A */')
+    expect(watched).toEqual([])
+    const added = server.watcher.add.mock.calls.map(([file]) => normalizePath(file))
+    expect(added).toContain(normalizePath(join(dir, 'e.ts')))
+  })
+
+  describe('in serve mode, when such a file changes', () => {
+    const store = `
+      import { signal } from '@angular/core';
+      import { E } from './e';
+      export const s = signal(E.A);
+    `
+
+    // A server whose module graph holds one node per module id, so a test
+    // can tell which modules the plugin invalidated.
+    async function setupServe(options?: Parameters<typeof angular>[0]) {
+      const plugin = getAngularPlugin(options)
+      const server = await setupPlugin(plugin, 'serve')
+      const nodes = new Map<string, { id: string }>()
+      server.moduleGraph.getModuleById = vi.fn((id: string) => {
+        let node = nodes.get(id)
+        if (!node) nodes.set(id, (node = { id }))
+        return node
+      }) as any
+      return { plugin, server }
+    }
+
+    function invalidatedIds(server: any): string[] {
+      return server.moduleGraph.invalidateModule.mock.calls.map(([mod]: [{ id: string }]) => mod.id)
+    }
+
+    function enumDir(name: string) {
+      const dir = join(appDir, name)
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(join(dir, 'e.ts'), enumFile)
+      return dir
+    }
+
+    it('invalidates the component that read it, then reloads', async () => {
+      const dir = enumDir('enum-hmr-component')
+      const componentPath = normalizePath(join(dir, 'enum.component.ts'))
+      const { plugin, server } = await setupServe()
+      expect((await transform(plugin, component, componentPath)).code).toContain('1 /* E.A */')
+
+      writeFileSync(join(dir, 'e.ts'), 'export const enum E { A = 2 }\n')
+      server.moduleGraph.invalidateModule.mockClear()
+      const result = await hotUpdate(plugin, join(dir, 'e.ts'), server)
+
+      expect(invalidatedIds(server)).toContain(componentPath)
+      expect(result).toEqual([])
+      expect(server._wsMessages).toContainEqual(expect.objectContaining({ type: 'full-reload' }))
+    })
+
+    it('invalidates an undecorated signal file that read it', async () => {
+      const dir = enumDir('enum-hmr-store')
+      const storePath = normalizePath(join(dir, 'store.ts'))
+      const { plugin, server } = await setupServe()
+      expect((await transform(plugin, store, storePath)).code).toContain('signal(1 /* E.A */')
+      const added = server.watcher.add.mock.calls.map(([file]) => normalizePath(file))
+      expect(added).toContain(normalizePath(join(dir, 'e.ts')))
+
+      server.moduleGraph.invalidateModule.mockClear()
+      await hotUpdate(plugin, join(dir, 'e.ts'), server)
+
+      expect(invalidatedIds(server)).toContain(storePath)
+    })
+
+    it('invalidates every file that read it', async () => {
+      const dir = enumDir('enum-hmr-two')
+      const componentPath = normalizePath(join(dir, 'enum.component.ts'))
+      const storePath = normalizePath(join(dir, 'store.ts'))
+      const { plugin, server } = await setupServe()
+      await transform(plugin, component, componentPath)
+      await transform(plugin, store, storePath)
+
+      server.moduleGraph.invalidateModule.mockClear()
+      await hotUpdate(plugin, join(dir, 'e.ts'), server)
+
+      expect(invalidatedIds(server)).toEqual(expect.arrayContaining([componentPath, storePath]))
+    })
+
+    it('forgets a file that no longer reads it', async () => {
+      const dir = enumDir('enum-hmr-prune')
+      const componentPath = normalizePath(join(dir, 'enum.component.ts'))
+      const storePath = normalizePath(join(dir, 'store.ts'))
+      const { plugin, server } = await setupServe()
+      await transform(plugin, component, componentPath)
+      await transform(plugin, store, storePath)
+
+      // The component stops reading the enum; the store stops being compiled.
+      await transform(plugin, component.replace('v = E.A', 'v = 1'), componentPath)
+      await transform(plugin, `export const s = 1;\n`, storePath)
+      server.moduleGraph.invalidateModule.mockClear()
+      await hotUpdate(plugin, join(dir, 'e.ts'), server)
+
+      expect(invalidatedIds(server)).not.toContain(componentPath)
+      expect(invalidatedIds(server)).not.toContain(storePath)
+    })
+
+    it('invalidates its readers with liveReload off too', async () => {
+      const dir = enumDir('enum-hmr-no-live-reload')
+      const componentPath = normalizePath(join(dir, 'enum.component.ts'))
+      const { plugin, server } = await setupServe({ liveReload: false })
+      await transform(plugin, component, componentPath)
+
+      server.moduleGraph.invalidateModule.mockClear()
+      await hotUpdate(plugin, join(dir, 'e.ts'), server)
+
+      expect(invalidatedIds(server)).toContain(componentPath)
+      expect(server._wsMessages).toEqual([])
+    })
+
+    it('invalidates the readers of a component file', async () => {
+      // The enum lives in a component file, which takes the component branch.
+      const dir = join(appDir, 'enum-hmr-in-component')
+      mkdirSync(dir, { recursive: true })
+      const ownerPath = normalizePath(join(dir, 'owner.component.ts'))
+      const owner = `
+        import { Component } from '@angular/core';
+        export const enum E { A = 1 }
+        @Component({ selector: 'app-owner', template: '' })
+        export class OwnerComponent {}
+      `
+      writeFileSync(ownerPath, owner)
+      const readerPath = normalizePath(join(dir, 'reader.component.ts'))
+      const reader = component.replace("'./e'", "'./owner.component'")
+      const { plugin, server } = await setupServe()
+      await transform(plugin, owner, ownerPath)
+      expect((await transform(plugin, reader, readerPath)).code).toContain('1 /* E.A */')
+
+      writeFileSync(ownerPath, owner.replace('A = 1', 'A = 2'))
+      server.moduleGraph.invalidateModule.mockClear()
+      await hotUpdate(plugin, ownerPath, server)
+
+      expect(invalidatedIds(server)).toEqual(expect.arrayContaining([ownerPath, readerPath]))
+      expect(server._wsMessages).toContainEqual(expect.objectContaining({ type: 'full-reload' }))
+    })
+  })
+})
+
 describe('a file without an Angular decorator', () => {
   const store = `
     import { signal } from '@angular/core';
@@ -549,6 +736,31 @@ describe('a file without an Angular decorator', () => {
     )
 
     expect(spies.transformAngularFile).not.toHaveBeenCalled()
+  })
+
+  it('has the files the compiler read watched in a build', async () => {
+    // ngtsc 22.3 (no isolatedModules) inlines the read in an undecorated
+    // file too (`signal(1 /* E.A */)`) and elides the import.
+    const dir = join(appDir, 'store-enum')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'e.ts'), 'export const enum E { A = 1 }\n')
+    const plugin = getAngularPlugin()
+    await setupPlugin(plugin, 'build')
+
+    const { code, errors, watched } = await transform(
+      plugin,
+      `
+        import { signal } from '@angular/core';
+        import { E } from './e';
+        export const s = signal(E.A);
+      `,
+      join(dir, 'store.ts'),
+    )
+
+    expect(errors).toEqual([])
+    expect(code).toContain('signal(1 /* E.A */')
+    expect(code).not.toContain("'./e'")
+    expect(watched).toContain(normalizePath(join(dir, 'e.ts')))
   })
 
   it('is skipped in JIT mode, which names no signals', async () => {

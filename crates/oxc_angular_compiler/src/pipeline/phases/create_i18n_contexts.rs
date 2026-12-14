@@ -141,26 +141,36 @@ pub fn create_i18n_contexts(job: &mut ComponentCompilationJob<'_>) {
             };
 
             if let Some(view) = view {
+                // Match the op by target, name and message: two attributes of one
+                // element can share a name (`title="t" title="u"`) but not a message.
+                let message = Some(info.message_instance_id);
                 if info.is_create_op {
-                    // Update the specific ExtractedAttribute op (match by target and name)
                     for op in view.create.iter_mut() {
                         if let CreateOp::ExtractedAttribute(attr_op) = op {
-                            if attr_op.target == info.target && attr_op.name == info.name {
+                            if attr_op.target == info.target
+                                && attr_op.name == info.name
+                                && attr_op.i18n_message == message
+                            {
                                 attr_op.i18n_context = Some(context_xref);
                             }
                         }
                     }
                 } else {
-                    // Update the specific Property or Attribute op (match by target and name)
                     for op in view.update.iter_mut() {
                         match op {
                             UpdateOp::Property(prop_op) => {
-                                if prop_op.target == info.target && prop_op.name == info.name {
+                                if prop_op.target == info.target
+                                    && prop_op.name == info.name
+                                    && prop_op.i18n_message == message
+                                {
                                     prop_op.i18n_context = Some(context_xref);
                                 }
                             }
                             UpdateOp::Attribute(attr_op) => {
-                                if attr_op.target == info.target && attr_op.name == info.name {
+                                if attr_op.target == info.target
+                                    && attr_op.name == info.name
+                                    && attr_op.i18n_message == message
+                                {
                                     attr_op.i18n_context = Some(context_xref);
                                 }
                             }

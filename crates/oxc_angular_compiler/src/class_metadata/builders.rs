@@ -1014,9 +1014,12 @@ fn build_param_type_expression<'a>(
         // An imported `const enum` (`import { KeyCodes }`, `k.KeyCodes`,
         // `NS.Inner`): no value in full or partial `typeToValue`, so no `i1`
         // import either. An enum member (`k.KeyCodes.A`) keeps its reference.
+        // An import that ends at an interface or type alias has no value
+        // either (`noValueDeclaration`).
         if let Some(consts) = const_enum_scope
             && (path.len() == 1 && import_info.is_const_enum
-                || consts.is_imported_const_enum(&path))
+                || consts.is_imported_const_enum(&path)
+                || consts.is_imported_no_value(&path))
         {
             return None;
         }
@@ -1076,6 +1079,7 @@ fn build_param_type_expression<'a>(
             program,
             decls,
             &path.iter().map(Ident::as_str).collect::<std::vec::Vec<_>>(),
+            consts.iterator_has_value(),
         )
     {
         return None;
@@ -1197,7 +1201,7 @@ pub fn type_param_names_of<'a>(class: &Class<'a>) -> FxHashSet<Ident<'a>> {
 /// local `import X = A.B` aliases and namespaces like it (TypeScript's
 /// `NonInstantiated` module state). Anything else counts as instantiated,
 /// a nested `const enum` and an empty statement too.
-fn declares_only_types(body: &TSNamespaceDeclarationBody<'_>) -> bool {
+pub(crate) fn declares_only_types(body: &TSNamespaceDeclarationBody<'_>) -> bool {
     match body {
         TSNamespaceDeclarationBody::TSModuleBlock(block) => {
             block.body.iter().all(|stmt| match stmt {

@@ -506,6 +506,16 @@ pub struct StringConsts<'a> {
     /// `["k", "KeyCodes"]`), whose import the cross-file analysis followed
     /// to a `const enum` (see [`Self::is_imported_const_enum`]).
     imported_const_enums: rustc_hash::FxHashSet<std::vec::Vec<Ident<'a>>>,
+    /// The constructor parameter types, as written, whose import the
+    /// cross-file analysis followed to an interface or type alias (see
+    /// [`Self::is_imported_no_value`]).
+    imported_no_values: rustc_hash::FxHashSet<std::vec::Vec<Ident<'a>>>,
+    /// Whether the project's lib gives the global `Iterator` a value (see
+    /// [`Self::iterator_has_value`]).
+    iterator_has_value: bool,
+    /// Whether the project's lib was read (see
+    /// [`Self::iterator_value_known`]).
+    iterator_value_known: bool,
     /// `host:` expressions already run through [`parse_host_metadata`],
     /// keyed by the expression's address and the decorator's name: the
     /// diagnostic pass (`decorator_io_errors`) and the metadata extraction
@@ -549,6 +559,9 @@ impl<'a> StringConsts<'a> {
             #[cfg(feature = "cross_file_elision")]
             resolver: None,
             imported_const_enums: rustc_hash::FxHashSet::default(),
+            imported_no_values: rustc_hash::FxHashSet::default(),
+            iterator_has_value: false,
+            iterator_value_known: false,
             host_values: std::cell::RefCell::new(HashMap::default()),
         }
     }
@@ -582,14 +595,73 @@ impl<'a> StringConsts<'a> {
     /// Whether the type name `path`, which starts at an import, ends at a
     /// `const enum` in the file the import reads (only with
     /// `resolve_imported_values`).
-    pub(crate) fn is_imported_const_enum(&self, path: &[Ident<'a>]) -> bool {
-        self.imported_const_enums.contains(path)
+    pub(crate) fn is_imported_const_enum(&self, path: &[Ident<'_>]) -> bool {
+        contains_path(&self.imported_const_enums, path)
+    }
+
+    /// Record the imported types with no value (see
+    /// [`Self::is_imported_no_value`]).
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn with_imported_no_values(
+        mut self,
+        paths: rustc_hash::FxHashSet<std::vec::Vec<Ident<'a>>>,
+    ) -> Self {
+        self.imported_no_values = paths;
+        self
+    }
+
+    /// Whether the type name `path`, which starts at an import, ends at an
+    /// interface or type alias in the file the
+    /// import reads, with no value merged in (only with
+    /// `resolve_imported_values`). ngtsc's `typeToValue` gives
+    /// `noValueDeclaration` for it.
+    pub(crate) fn is_imported_no_value(&self, path: &[Ident<'_>]) -> bool {
+        contains_path(&self.imported_no_values, path)
+    }
+
+    /// Record whether the project's lib gives `Iterator` a value (see
+    /// [`Self::iterator_has_value`]) and whether that was read.
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn with_iterator_value(
+        mut self,
+        value: crate::component::tsconfig_lib::IteratorValue,
+    ) -> Self {
+        self.iterator_has_value = value.has_value;
+        self.iterator_value_known = value.known;
+        self
+    }
+
+    /// Whether the global `Iterator` has a value, as under the `es2025` and
+    /// `esnext` libs: read from `tsconfig_path` when given, `false` (the
+    /// Angular CLI's ES2022 lib) otherwise.
+    pub(crate) fn iterator_has_value(&self) -> bool {
+        self.iterator_has_value
+    }
+
+    /// Whether [`Self::iterator_has_value`] comes from the project's tsconfig
+    /// rather than a guess. A diagnostic must not rest on the guess: under
+    /// the `esnext` lib `Iterator` is a value.
+    pub(crate) fn iterator_value_known(&self) -> bool {
+        self.iterator_value_known
     }
 
     /// The program these consts were collected from, when available.
     pub(crate) fn program(&self) -> Option<&'a Program<'a>> {
         self.program
     }
+}
+
+/// Whether `paths` holds `path` (the sets are small, and `path` may borrow
+/// from a shorter-lived AST).
+fn contains_path(
+    paths: &rustc_hash::FxHashSet<std::vec::Vec<Ident<'_>>>,
+    path: &[Ident<'_>],
+) -> bool {
+    !paths.is_empty()
+        && paths.iter().any(|candidate| {
+            candidate.len() == path.len()
+                && candidate.iter().zip(path).all(|(a, b)| a.as_str() == b.as_str())
+        })
 }
 
 /// Walk the top-level statements of a program and collect string-valued `const`
@@ -638,6 +710,9 @@ pub fn collect_string_consts<'a>(
         #[cfg(feature = "cross_file_elision")]
         resolver: None,
         imported_const_enums: rustc_hash::FxHashSet::default(),
+        imported_no_values: rustc_hash::FxHashSet::default(),
+        iterator_has_value: false,
+        iterator_value_known: false,
         host_values: std::cell::RefCell::new(HashMap::default()),
     };
     loop {
@@ -1565,8 +1640,10 @@ pub fn decorator_io_errors<'a>(
     // surrogate, which oxc can't read.
     let host =
         || host_metadata_error(allocator, config, decorator_name, consts, angular_version).map(at);
-    let host_members =
-        || super::property_decorators::lone_surrogate_host_error(class, consts).map(at);
+    let host_members = || {
+        super::property_decorators::host_member_error(allocator, class, consts, angular_version)
+            .map(at)
+    };
 
     io.as_ref()
         .and_then(|io| io.input_error.clone())
@@ -1754,9 +1831,9 @@ pub fn param_decorator_errors<'a>(
 /// ngtsc's NG2003 (`createUnsuitableInjectionTokenError` in `di.ts`): the
 /// first constructor parameter with no DI token, for a class whose deps
 /// must be valid. That is a `@Component`, a `@Directive` with a `selector`,
-/// a `@Pipe` or an `@NgModule`. A directive without a selector and an
-/// `@Injectable` keep `ɵɵinvalidFactory()` (ngtsc checks an injectable only
-/// with `strictInjectionParameters`, which oxc has no option for).
+/// a `@Pipe` or an `@NgModule`. A directive without a selector keeps
+/// `ɵɵinvalidFactory()`. An `@Injectable` is checked by
+/// [`injectable_param_token_error`], under `strictInjectionParameters` only.
 ///
 /// A parameter has a token when it has `@Inject(x)` or `@Attribute(x)`, or
 /// when its type has a value (`typeToValue`). Only what this file shows is
@@ -1768,14 +1845,359 @@ pub fn param_token_error<'a>(
     import_map: &crate::component::ImportMap<'a>,
     consts: &StringConsts<'a>,
 ) -> Option<OxcDiagnostic> {
-    // ngtsc does not compile a class without a name.
-    let class_name = class.id.as_ref()?.name;
     if !requires_valid_ctor_deps(class, consts) {
         return None;
     }
+    first_missing_token(class, import_map, consts, None)
+}
+
+/// What the `strictInjectionParameters` checks read from the whole file: its
+/// scoping, to resolve a name where it is written, and its class
+/// declarations, top-level and nested.
+#[derive(Clone, Copy)]
+pub struct StrictScope<'s, 'a> {
+    /// The scoping of the program the classes belong to.
+    pub scoping: &'s oxc_semantic::Scoping,
+    /// Every class declaration of the file ([`crate::util::declared_classes`]).
+    pub classes: &'s [&'a Class<'a>],
+    /// The body scopes of the namespaces declared in more than one block
+    /// ([`merged_namespace_scopes`]).
+    pub merged_namespaces: &'s rustc_hash::FxHashSet<oxc_syntax::scope::ScopeId>,
+}
+
+impl StrictScope<'_, '_> {
+    /// Whether `class` is inside a namespace declared in more than one block.
+    /// TypeScript merges the blocks: a name one block exports is in scope in
+    /// the others (after `namespace NS { export class Partial {} }`,
+    /// `Partial` in a second `namespace NS {}` is that class). oxc's scoping
+    /// binds each block on its own, so no name read there can be resolved
+    /// with confidence.
+    fn in_merged_namespace(&self, class: &Class<'_>) -> bool {
+        !self.merged_namespaces.is_empty()
+            && class.scope_id.get().is_some_and(|scope| {
+                self.scoping.scope_ancestors(scope).any(|s| self.merged_namespaces.contains(&s))
+            })
+    }
+}
+
+/// The body scopes of the namespaces of `program` whose name another
+/// namespace declaration in the same scope also declares (`namespace NS {}`
+/// twice, or `namespace NS.A {}` and `namespace NS {}`).
+pub(crate) fn merged_namespace_scopes(
+    program: &Program<'_>,
+    scoping: &oxc_semantic::Scoping,
+) -> rustc_hash::FxHashSet<oxc_syntax::scope::ScopeId> {
+    use oxc_ast_visit::Visit;
+    use oxc_syntax::scope::ScopeId;
+    struct Collect<'s, 'a> {
+        scoping: &'s oxc_semantic::Scoping,
+        /// `(declaring scope, name)` -> the body scopes.
+        found: rustc_hash::FxHashMap<(Option<ScopeId>, &'a str), std::vec::Vec<ScopeId>>,
+    }
+    impl<'a> Visit<'a> for Collect<'_, 'a> {
+        fn visit_ts_namespace_declaration(
+            &mut self,
+            it: &oxc_ast::ast::TSNamespaceDeclaration<'a>,
+        ) {
+            if let Some(body) = it.scope_id.get() {
+                let parent = self.scoping.scope_parent_id(body);
+                self.found.entry((parent, it.id.name.as_str())).or_default().push(body);
+            }
+            oxc_ast_visit::walk::walk_ts_namespace_declaration(self, it);
+        }
+    }
+    let mut collect = Collect { scoping, found: rustc_hash::FxHashMap::default() };
+    collect.visit_program(program);
+    collect.found.into_values().filter(|bodies| bodies.len() > 1).flatten().collect()
+}
+
+/// NG2003 from ngtsc's `InjectableDecoratorHandler` with
+/// `strictInjectionParameters` (`extractInjectableCtorDeps` in
+/// `injectable.ts`): it checks a concrete class's constructor for
+/// `@Injectable()`, and for `@Injectable({...})` unless the object has a
+/// `useValue`, `useExisting`, `useClass` or `useFactory` key. This is on top
+/// of [`param_token_error`]: a pipe or component that is also an
+/// `@Injectable()` gets the error twice, as in ngtsc. Same logic in
+/// @angular/compiler-cli 17.0.0, 19.2.0 and 22.3.0.
+///
+/// Run it only when [`param_decorator_errors`] found nothing, but whatever
+/// the other decorators' errors: each handler checks on its own.
+///
+/// A global with no runtime value (`Partial`, `Intl.DateTimeFormatOptions`,
+/// see `component::lib_type_names`) has no token either, when nothing where
+/// the type is written binds its name as a type (`scope`).
+pub fn injectable_param_token_error<'a>(
+    class: &'a Class<'a>,
+    import_map: &crate::component::ImportMap<'a>,
+    consts: &StringConsts<'a>,
+    scope: StrictScope<'_, 'a>,
+) -> Option<OxcDiagnostic> {
+    if class.r#abstract {
+        return None;
+    }
+    let decorator = super::find_angular_class_decorator(&class.decorators, "Injectable", consts)?;
+    if injectable_requires_valid_ctor(decorator) != Some(true) {
+        return None;
+    }
+    first_missing_token(class, import_map, consts, Some(scope))
+}
+
+/// How ngtsc's `@Injectable` handler reads the decorator: `None` when it
+/// rejects it before reading the constructor, else whether the metadata
+/// needs a valid constructor (`requiresValidCtor`: no `useValue`,
+/// `useExisting`, `useClass` or `useFactory` key).
+fn injectable_requires_valid_ctor(decorator: &Decorator<'_>) -> Option<bool> {
+    // `@Injectable` without a call is its own error.
+    let Expression::CallExpression(call) = &decorator.expression else { return None };
+    match call.arguments.as_slice() {
+        [] => Some(true),
+        // Anything but an object literal (even in parentheses) is NG1001,
+        // thrown before the constructor is read.
+        [Argument::ObjectExpression(config)] => Some(!config.properties.iter().any(|prop| {
+            // Like `reflectObjectLiteral`: plain, quoted and shorthand
+            // properties only; not methods, accessors, computed keys or spreads.
+            let ObjectPropertyKind::ObjectProperty(prop) = prop else { return false };
+            ["useValue", "useExisting", "useClass", "useFactory"]
+                .iter()
+                .any(|name| prop.key.is_specific_literal_name(name))
+        })),
+        _ => None,
+    }
+}
+
+/// NG2016 from ngtsc's `checkInheritanceOfInjectable`, under
+/// `strictInjectionParameters` only.
+///
+/// It reports (annotations/common/src/diagnostics.ts) a concrete class with
+/// no constructor of its own whose decorated base has a constructor
+/// parameter with no DI token. ngtsc checks a `@Component` or
+/// `@Directive` (not `jit: true`), then an `@Injectable` whose metadata
+/// needs a valid constructor; not a `@Pipe` or `@NgModule`. A class with
+/// both a component and an injectable decorator gets both errors.
+/// `injectable_only` checks the `@Injectable` alone (a class oxc keeps as
+/// is). Same logic in @angular/compiler-cli 19.2.15, 20.3.15, 21.2.27 and
+/// 22.3.0.
+///
+/// Each handler reads only the first decorator of its kind, as ngtsc's
+/// `findAngularDecorator` does.
+///
+/// Only bases declared in this file are followed; an imported base is
+/// skipped. ngtsc's NG2006 (a base with no Angular decorator, or one whose
+/// analysis failed) is not reported.
+pub fn inherited_ctor_errors<'a>(
+    class: &'a Class<'a>,
+    import_map: &crate::component::ImportMap<'a>,
+    consts: &StringConsts<'a>,
+    scope: StrictScope<'_, 'a>,
+    injectable_only: bool,
+) -> std::vec::Vec<OxcDiagnostic> {
+    let mut errors = std::vec::Vec::new();
+    let Some(id) = class.id.as_ref() else { return errors };
+    if class.r#abstract {
+        return errors;
+    }
+    let mut kinds = std::vec::Vec::new();
+    if !injectable_only {
+        for (name, kind) in [("Component", "component"), ("Directive", "directive")] {
+            let Some(decorator) =
+                super::find_angular_class_decorator(&class.decorators, name, consts)
+            else {
+                continue;
+            };
+            // A `jit` key skips the analysis, and a bad argument fails it:
+            // nothing is resolved either way.
+            let Ok(config) = decorator_args(decorator) else { continue };
+            if config.is_some_and(|config| config_property(config, "jit", consts).is_some()) {
+                continue;
+            }
+            kinds.push(kind);
+        }
+    }
+    if super::find_angular_class_decorator(&class.decorators, "Injectable", consts)
+        .is_some_and(|d| injectable_requires_valid_ctor(d) == Some(true))
+    {
+        kinds.push("injectable");
+    }
+    if kinds.is_empty() {
+        return errors;
+    }
+    let Some(base) = inherited_invalid_ctor(class, import_map, consts, scope) else {
+        return errors;
+    };
+    let Some(base_id) = base.id.as_ref() else { return errors };
+    let (name, base_name) = (id.name.as_str(), base_id.name.as_str());
+    for kind in kinds {
+        errors.push(
+            OxcDiagnostic::error(format!(
+                "The {kind} {name} inherits its constructor from {base_name}, but the latter has \
+                 a constructor parameter that is not compatible with dependency injection. \
+                 Either add an explicit constructor to {name} or change {base_name}'s \
+                 constructor to use parameters that are valid for DI."
+            ))
+            .with_label(id.span),
+        );
+    }
+    errors
+}
+
+/// ngtsc's `findInheritedCtor` with an invalid result: the first base of
+/// `class` (which has no constructor) that has one, when that constructor
+/// has a parameter with no DI token and ngtsc's `InjectableClassRegistry`
+/// holds the base with `ctorDeps: 'invalid'`.
+fn inherited_invalid_ctor<'a>(
+    class: &'a Class<'a>,
+    import_map: &crate::component::ImportMap<'a>,
+    consts: &StringConsts<'a>,
+    scope: StrictScope<'_, 'a>,
+) -> Option<&'a Class<'a>> {
+    if crate::util::find_constructor(class).is_some() {
+        return None;
+    }
+    let evaluator = Evaluator::new(consts);
+    let mut current = class;
+    // A bound for `class A extends B {} class B extends A {}`.
+    for _ in 0..64 {
+        // `readBaseClass`: anything but a class of this file stops the walk.
+        let base = base_class(current, &evaluator, scope)?;
+        if crate::util::find_constructor(base).is_none() {
+            current = base;
+            continue;
+        }
+        // Parameter decorator errors fail the base's analysis.
+        if !param_decorator_errors(base, consts).is_empty() {
+            return None;
+        }
+        let _invalid = first_missing_token(base, import_map, consts, Some(scope))?;
+        return registers_invalid_ctor(base, consts).then_some(base);
+    }
+    None
+}
+
+/// The class declaration of this file that the `extends` clause of `class`
+/// names, with names resolved where they are written. A name bound in a
+/// function, block or namespace counts when it is a class declared there;
+/// any other such binding (a parameter, a local `const`) is not followed.
+/// Otherwise the clause only reads top-level or global names, and the
+/// evaluator resolves it (a top-level class, or a top-level `const` alias).
+/// Nothing is followed from a namespace declared in more than one block
+/// (see [`StrictScope::in_merged_namespace`]).
+fn base_class<'a>(
+    class: &'a Class<'a>,
+    evaluator: &Evaluator<'_, 'a>,
+    scope: StrictScope<'_, 'a>,
+) -> Option<&'a Class<'a>> {
+    use oxc_ast_visit::Visit;
+    struct NestedRead<'s> {
+        scoping: &'s oxc_semantic::Scoping,
+        found: bool,
+    }
+    impl<'a> Visit<'a> for NestedRead<'_> {
+        fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
+            let scoping = self.scoping;
+            let symbol = it.reference_id.get().and_then(|id| scoping.get_reference(id).symbol_id());
+            if symbol
+                .is_some_and(|symbol| scoping.symbol_scope_id(symbol) != scoping.root_scope_id())
+            {
+                self.found = true;
+            }
+        }
+    }
+
+    let expr = &class.heritage.as_ref()?.expression;
+    if scope.in_merged_namespace(class) {
+        return None;
+    }
+    let scoping = scope.scoping;
+    if let Expression::Identifier(id) = expr.without_parentheses()
+        && let Some(symbol) =
+            id.reference_id.get().and_then(|id| scoping.get_reference(id).symbol_id())
+        && scoping.symbol_scope_id(symbol) != scoping.root_scope_id()
+    {
+        return scope
+            .classes
+            .iter()
+            .copied()
+            .find(|class| class.id.as_ref().and_then(|id| id.symbol_id.get()) == Some(symbol));
+    }
+    let mut reads = NestedRead { scoping, found: false };
+    reads.visit_expression(expr);
+    if reads.found {
+        return None;
+    }
+    match evaluator.evaluate(expr) {
+        Value::Reference { kind: RefKind::Class(base), .. } => Some(base),
+        _ => None,
+    }
+}
+
+/// Whether ngtsc registers `class`, whose constructor has a parameter with
+/// no DI token, as an injectable with `ctorDeps: 'invalid'` (with
+/// `strictInjectionParameters` on). A handler that validates the deps (a
+/// `@Component`, `@Pipe`, `@NgModule`, `@Directive` with a selector, or a
+/// concrete `@Injectable` that needs a valid constructor) fails and does
+/// not register it; `jit: true` registers nothing. Otherwise a selectorless
+/// `@Directive` or another `@Injectable` registers it, and
+/// `getInjectableMeta` also takes a class with a static `ɵprov` or `ɵfac`.
+///
+/// Each handler reads only the first decorator of its kind.
+fn registers_invalid_ctor<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>) -> bool {
+    let first = |name| super::find_angular_class_decorator(&class.decorators, name, consts);
+    let lenient_injectable = first("Injectable").is_some_and(|decorator| {
+        injectable_requires_valid_ctor(decorator)
+            .is_some_and(|requires| class.r#abstract || !requires)
+    });
+    let lenient_directive = first("Directive").is_some_and(|decorator| {
+        decorator_args(decorator).is_ok_and(|config| {
+            config.is_none_or(|config| {
+                config_property(config, "selector", consts).is_none()
+                    && config_property(config, "jit", consts).is_none()
+            })
+        })
+    });
+    lenient_injectable
+        || lenient_directive
+        || class.body.body.iter().any(|element| {
+            element.r#static()
+                && element.static_name().is_some_and(|name| name == "ɵprov" || name == "ɵfac")
+        })
+}
+
+/// A class decorator's argument, as `@Directive` and `@Component` read it:
+/// `Ok(None)` for no argument, `Ok(Some(config))` for an object literal (in
+/// `(...)` or `as` too), `Err(())` for anything else or no call.
+fn decorator_args<'b, 'a>(
+    decorator: &'b Decorator<'a>,
+) -> Result<Option<&'b ObjectExpression<'a>>, ()> {
+    let Expression::CallExpression(call) = &decorator.expression else { return Err(()) };
+    let Some(mut arg) = call.arguments.first().map(|a| a.as_expression()) else {
+        return Ok(None);
+    };
+    while let Some(expr) = arg {
+        arg = match expr {
+            Expression::ParenthesizedExpression(e) => Some(&e.expression),
+            Expression::TSAsExpression(e) => Some(&e.expression),
+            Expression::ObjectExpression(config) => return Ok(Some(config)),
+            _ => return Err(()),
+        };
+    }
+    Err(())
+}
+
+/// NG2003 for the first constructor parameter of `class` with no DI token.
+/// With the file's scoping (`scope`), names are resolved where they are
+/// written and a global with no runtime value counts too (see
+/// [`missing_token`]).
+fn first_missing_token<'a>(
+    class: &'a Class<'a>,
+    import_map: &crate::component::ImportMap<'a>,
+    consts: &StringConsts<'a>,
+    scope: Option<StrictScope<'_, 'a>>,
+) -> Option<OxcDiagnostic> {
+    // ngtsc does not compile a class without a name.
+    let class_name = class.id.as_ref()?.name;
     let ctor = crate::util::find_constructor(class)?;
     crate::util::ctor_params(&ctor.value.params).enumerate().find_map(|(index, param)| {
-        let (help, hints) = missing_token(class, param, import_map, consts)?;
+        let (help, hints) = missing_token(class, param, import_map, consts, scope)?;
         let (name, name_span) = match param.pattern {
             BindingPattern::BindingIdentifier(id) => (id.name.to_string(), id.span),
             pattern => (index.to_string(), pattern.span()),
@@ -1838,11 +2260,24 @@ fn requires_valid_ctor_deps<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>)
 
 /// Why `param` has no DI token, as ngtsc's chain message and its hints (the
 /// type node, then the declaration or import), or `None` when it has one.
+///
+/// With the file's scoping (`scope`), the type's name is resolved where it
+/// is written. A name bound in a function, block or namespace, or read in a
+/// namespace declared in more than one block, is taken as a token: the
+/// file's top-level declarations and imports do not tell what it is. A type
+/// naming a global with no runtime value (`Partial<T>`,
+/// `Intl.DateTimeFormatOptions`) has none, when nothing where it is written
+/// binds the name as a type. ngtsc also points at the lib declaration, which
+/// is not in this file. Without it (the own constructor of a component,
+/// directive with a selector, pipe or NgModule, checked whatever the
+/// options) such a type is taken as a token and names are read at the top
+/// level.
 fn missing_token<'a>(
     class: &Class<'a>,
     param: crate::util::CtorParam<'_, 'a>,
     import_map: &crate::component::ImportMap<'a>,
     consts: &StringConsts<'a>,
+    scope: Option<StrictScope<'_, 'a>>,
 ) -> Option<(&'static str, std::vec::Vec<(Span, &'static str)>)> {
     const INJECT: &str = "Consider using the @Inject decorator to specify an injection token.";
     const UNSUPPORTED: &str = "This type is not supported as injection token.";
@@ -1891,7 +2326,19 @@ fn missing_token<'a>(
     {
         return no_value(Some(param.span));
     }
+    if let Some(scope) = scope
+        && (scope.in_merged_namespace(class)
+            || crate::component::type_name_binds_nested(&reference.type_name, scope.scoping))
+    {
+        return None;
+    }
     if let Some(import) = import_map.get(root) {
+        // The declaration is in the other file. `typeToValue` checks for a
+        // value declaration before the import clause, so an `import type` of
+        // an interface, type alias or `const enum` has no value either.
+        if consts.is_imported_const_enum(&path) || consts.is_imported_no_value(&path) {
+            return no_value(None);
+        }
         if import.is_type_only {
             let mut hints = vec![(
                 ty.span(),
@@ -1908,12 +2355,15 @@ fn missing_token<'a>(
                 hints,
             ));
         }
-        // The declaration is in the other file.
-        return if consts.is_imported_const_enum(&path) { no_value(None) } else { None };
+        return None;
     }
     let decls = consts.local_decls()?;
     if decls.is_type_only_token(&path, class) || decls.is_const_enum(&path) {
         no_value(consts.program().and_then(|program| first_declaration(&program.body, &path)))
+    } else if scope.is_some_and(|scope| {
+        crate::component::names_lib_type_token(&reference.type_name, &path, consts, scope.scoping)
+    }) {
+        no_value(None)
     } else {
         None
     }
@@ -2290,7 +2740,7 @@ pub(crate) fn evaluate_host_metadata<'a>(
     consts: &StringConsts<'a>,
 ) -> Result<std::vec::Vec<(Ident<'a>, HostValue<'a>)>, String> {
     let entries = parse_host_metadata(allocator, expr, decorator_name, consts)?;
-    match host_binding_errors(&entries, false) {
+    match host_binding_errors(&entries, false, false) {
         Some(error) => Err(error),
         None => Ok(entries),
     }
@@ -2419,12 +2869,15 @@ fn parse_host_metadata_uncached<'a>(
 /// The error ngtsc's `verifyHostBindings` reports for the parsed `host`
 /// `entries`, if any. The checks for a `[]` / `()` key run only when
 /// `check_empty_names` is set (see
-/// [`AngularVersion::reports_empty_host_binding_names`]).
+/// [`AngularVersion::reports_empty_host_binding_names`]), and the event check
+/// reads namespaced names when `namespaced` is set (see
+/// [`AngularVersion::verifies_namespaced_host_bindings`]).
 fn host_binding_errors(
     entries: &[(Ident<'_>, HostValue<'_>)],
     check_empty_names: bool,
+    namespaced: bool,
 ) -> Option<String> {
-    host_key_errors(entries.iter().map(|(key, _)| key.as_str()), check_empty_names)
+    host_key_errors(entries.iter().map(|(key, _)| key.as_str()), check_empty_names, namespaced)
 }
 
 /// [`host_binding_errors`] for the `host:`-style keys `keys` (`(click)`,
@@ -2432,6 +2885,7 @@ fn host_binding_errors(
 pub(crate) fn host_key_errors<'k>(
     keys: impl Iterator<Item = &'k str> + Clone,
     check_empty_names: bool,
+    namespaced: bool,
 ) -> Option<String> {
     // `verifyHostBindings` (compiler.ts) collects every error, in this order,
     // and ngtsc joins their messages with "\n" into one NG5001:
@@ -2465,40 +2919,75 @@ pub(crate) fn host_key_errors<'k>(
     // `createBoundHostProperties` (`parsePropertyBinding`), for each property in key
     // order: `[]` has no name; a legacy animation property (`[@]`, `[animate-]`) has
     // no trigger name.
-    for key in keys.clone() {
-        if !matches!(HostKey::of(key), HostKey::Property) {
-            continue;
-        }
-        let name = &key[1..key.len() - 1];
-        if name.is_empty() {
-            if check_empty_names {
-                errors.push("Property name is missing in binding".to_string());
-            }
-        } else if name == "@" || name == "animate-" {
-            errors.push("Animation trigger is missing".to_string());
-        }
+    let properties = keys.filter(|key| matches!(HostKey::of(key), HostKey::Property));
+    let properties = properties.map(|key| &key[1..key.len() - 1]);
+    errors.extend(
+        properties.clone().filter_map(|prop| host_property_name_error(prop, check_empty_names)),
+    );
+    errors.extend(properties.filter_map(|prop| host_property_event_error(prop, namespaced)));
+    (!errors.is_empty()).then(|| errors.join("\n"))
+}
+
+/// `parsePropertyBinding`'s error for a host property name (`prop` in `[prop]`):
+/// `[]` has no name (only when `check_empty_names` is set); a legacy animation
+/// property (`[@]`, `[animate-]`) has no trigger name.
+fn host_property_name_error(prop: &str, check_empty_names: bool) -> Option<String> {
+    if prop.is_empty() {
+        check_empty_names.then(|| "Property name is missing in binding".to_string())
+    } else if prop == "@" || prop == "animate-" {
+        Some("Animation trigger is missing".to_string())
+    } else {
+        None
     }
-    for key in keys.clone() {
-        let HostKey::Property = HostKey::of(key) else { continue };
-        let prop = &key[1..key.len() - 1];
-        let is_attr = prop.starts_with("attr.");
-        let bound = if is_attr { &prop[5..] } else { prop };
-        if bound.to_lowercase().starts_with("on") {
-            let error_type = if is_attr { "attribute" } else { "property" };
-            let suggestion = format!("({})=...", &bound[2..]);
-            let mut msg = format!(
-                "Binding to event {error_type} '{bound}' is disallowed for security reasons, \
-                 please use {suggestion}"
-            );
-            if !is_attr {
-                msg.push_str(&format!(
-                    "\nIf '{prop}' is a directive input, make sure the directive is imported \
-                     by the current module."
-                ));
-            }
-            errors.push(msg);
-        }
+}
+
+/// `validateNoEventBindings`' error for a host property name (`prop` in
+/// `[prop]`): binding a host property or attribute to an event (`[onclick]`,
+/// `[attr.onload]`) is disallowed.
+///
+/// With `namespaced` (22.3.0-rc.0+), `class.` / `style.` names are skipped, a
+/// name that starts with a colon (`[attr.:foo]`, `[:foo]`) is an error, and the
+/// local name after the last `:` is tested (`[attr.xlink:onclick]`).
+fn host_property_event_error(prop: &str, namespaced: bool) -> Option<String> {
+    if namespaced && ["class.", "style.", "class!", "style!"].iter().any(|p| prop.starts_with(p)) {
+        return None;
     }
+    let is_attr = prop.starts_with("attr.");
+    let bound = if is_attr { &prop[5..] } else { prop };
+    let error_type = if is_attr { "attribute" } else { "property" };
+    if namespaced && bound.starts_with(':') {
+        let title = if is_attr { "Attribute" } else { "Property" };
+        return Some(format!(
+            "Invalid {error_type} name '{bound}'. {title} names cannot start with a colon."
+        ));
+    }
+    let local =
+        if namespaced { bound.rsplit_once(':').map_or(bound, |(_, local)| local) } else { bound };
+    if !local.as_bytes().get(..2).is_some_and(|start| start.eq_ignore_ascii_case(b"on")) {
+        return None;
+    }
+    let mut msg = format!(
+        "Binding to event {error_type} '{bound}' is disallowed for security reasons, \
+         please use ({})=...",
+        &local[2..]
+    );
+    if !is_attr {
+        msg.push_str(&format!(
+            "\nIf '{prop}' is a directive input, make sure the directive is imported \
+             by the current module."
+        ));
+    }
+    Some(msg)
+}
+
+/// The error ngtsc reports for a `@HostBinding` whose host property name is
+/// `prop` (its argument, or the member name): from 22.3.0-rc.0 it runs
+/// `verifyHostBindings` for each one, with `prop` as its only property.
+pub(crate) fn host_binding_decorator_error(prop: &str) -> Option<String> {
+    let errors: std::vec::Vec<String> = host_property_name_error(prop, true)
+        .into_iter()
+        .chain(host_property_event_error(prop, true))
+        .collect();
     (!errors.is_empty()).then(|| errors.join("\n"))
 }
 
@@ -2513,8 +3002,9 @@ fn host_metadata_error<'a>(
 ) -> Option<(String, Span)> {
     let expr = config_property(config?, "host", consts)?;
     let check_empty_names = angular_version.is_none_or(|v| v.reports_empty_host_binding_names());
+    let namespaced = angular_version.is_none_or(|v| v.verifies_namespaced_host_bindings());
     let error = match parse_host_metadata(allocator, expr, decorator_name, consts) {
-        Ok(entries) => host_binding_errors(&entries, check_empty_names)?,
+        Ok(entries) => host_binding_errors(&entries, check_empty_names, namespaced)?,
         Err(error) => error,
     };
     Some((error, expr.span()))
