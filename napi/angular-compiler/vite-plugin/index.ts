@@ -638,13 +638,28 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   // request (after the reload `handleHotUpdate` or Vite sends) compiles it
   // again with the new contents. These files are kept out of the module
   // graph (see `transform`), so Vite only invalidates `file`'s own modules.
-  function invalidateScriptDepReaders(
-    file: string,
-    moduleGraph: ViteDevServer['moduleGraph'],
-  ): void {
-    for (const reader of scriptDepReaders.get(normalizePath(file)) ?? []) {
-      const mod = moduleGraph.getModuleById(reader)
-      if (mod) moduleGraph.invalidateModule(mod)
+  // In every environment's module graph: `server.moduleGraph` only covers
+  // the client and SSR ones, and a reader in another environment that still
+  // imports the file would only be soft-invalidated and keep its old output.
+  function invalidateScriptDepReaders(file: string, server: ViteDevServer): void {
+    const readers = scriptDepReaders.get(normalizePath(file))
+    if (!readers) return
+    // A Vite 8 server always has `environments`; the fallback keeps a server
+    // object with only `moduleGraph` working.
+    // Method syntax: the client/SSR graph and an environment's graph take
+    // different node types.
+    type Graph = {
+      getModuleById(id: string): object | undefined
+      invalidateModule(mod: never): void
+    }
+    const graphs: Graph[] = server.environments
+      ? Object.values(server.environments).map((environment) => environment.moduleGraph)
+      : [server.moduleGraph]
+    for (const moduleGraph of graphs) {
+      for (const reader of readers) {
+        const mod = moduleGraph.getModuleById(reader)
+        if (mod) moduleGraph.invalidateModule(mod as never)
+      }
     }
   }
 
@@ -1791,7 +1806,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         // transform with fresh import URLs. Vite runs this hook before it
         // invalidates the file's modules, which keeps a reader hard-invalidated.
         if (resolvedConfig?.server?.hmr === false && viteServer) {
-          invalidateScriptDepReaders(id, viteServer.moduleGraph)
+          invalidateScriptDepReaders(id, viteServer)
         }
       },
       // In a Vitest `test.projects` entry, the project's server does not
@@ -1807,7 +1822,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         for (const event of ['change', 'add', 'unlink']) {
           watcher.on(event, (file: string) => {
             invalidateCachedFile(file)
-            if (viteServer) invalidateScriptDepReaders(file, viteServer.moduleGraph)
+            if (viteServer) invalidateScriptDepReaders(file, viteServer)
           })
         }
       },
@@ -1815,7 +1830,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         invalidateCachedFile(ctx.file)
         // Before any branch, and with `liveReload` off too: whatever reload
         // follows must compile the files that read this one again.
-        invalidateScriptDepReaders(ctx.file, ctx.server.moduleGraph)
+        invalidateScriptDepReaders(ctx.file, ctx.server)
 
         if (!pluginOptions.liveReload) return
 

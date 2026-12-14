@@ -626,6 +626,35 @@ describe('files the compiler read from other modules', () => {
     })
   })
 
+  it('invalidate readers in every environment, not only client and SSR', async () => {
+    const dir = join(appDir, 'enum-named-environment')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'e.ts'), enumFile)
+    const componentPath = normalizePath(join(dir, 'enum.component.ts'))
+    const plugin = getAngularPlugin()
+    const server = await setupPlugin(plugin, 'serve')
+    const graph = () => ({
+      getModuleById: vi.fn((id: string) => (id === componentPath ? { id } : null)),
+      invalidateModule: vi.fn(),
+    })
+    const environments = { client: { moduleGraph: graph() }, edge: { moduleGraph: graph() } }
+    Object.assign(server, { environments })
+    await transform(plugin, component, componentPath)
+
+    const file = normalizePath(join(dir, 'e.ts'))
+    await callPluginHook(plugin.handleHotUpdate, {
+      file,
+      modules: [],
+      server,
+      read: () => '',
+      timestamp: Date.now(),
+    })
+
+    for (const { moduleGraph } of Object.values(environments)) {
+      expect(moduleGraph.invalidateModule).toHaveBeenCalledWith({ id: componentPath })
+    }
+  })
+
   it('stay out of the module graph with HMR on, also for an undecorated file', async () => {
     const dir = join(appDir, 'enum-hmr-on-store')
     mkdirSync(dir, { recursive: true })
