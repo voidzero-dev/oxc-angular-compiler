@@ -113,8 +113,10 @@ function findPackageJson(name: string, fromDir: string): string | undefined {
   }
 }
 
-// beasties src/urls.ts, as the compiler of @angular/ssr 22.2+ rewrites them.
-const URL_RE_G = /url\((?:'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)"|([^()]*))\)/gis
+// beasties src/urls.ts, as the compiler of @angular/ssr 22.2+ rewrites them,
+// except that a quoted URL may have spaces around it (`url( 'x.png' )`), as CSS
+// allows: beasties reads that as the bare URL `'x.png'`.
+const URL_RE_G = /url\(\s*(?:'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)")\s*\)|url\(([^()]*)\)/gis
 const ABSOLUTE_URL_RE = /^(?:[a-z][\w+.-]*:|\/\/|\/|#)/i
 
 /**

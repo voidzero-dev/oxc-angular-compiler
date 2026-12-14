@@ -1788,9 +1788,11 @@ describe('SSR Manifest Generation (Issue #60)', () => {
 
       it('rebases relative url()s as the compiler of @angular/ssr 22.2+ does', () => {
         expect(rebaseCssUrls(CSS, 'assets/index-abc.css')).toBe(REBASED)
-        // Byte for byte as beasties 0.5.5, a space before a quote included.
         expect(rebaseCssUrls("a{b:URL('x.png')}", 'a/b/c.css')).toBe("a{b:url('a/b/x.png')}")
-        expect(rebaseCssUrls("a{b:url( 'x.png' )}", 'a/b/c.css')).toBe("a{b:url(a/b/'x.png')}")
+        // Spaces around a quoted URL are allowed in CSS; the quotes stay quotes.
+        expect(rebaseCssUrls("a{b:url( 'x.png' )}", 'a/b/c.css')).toBe("a{b:url('a/b/x.png')}")
+        expect(rebaseCssUrls('a{b:url(\n  "x y.png"\t)}', 'a/c.css')).toBe('a{b:url("a/x y.png")}')
+        expect(rebaseCssUrls('a{b:url( x.png )}', 'a/c.css')).toBe('a{b:url(a/x.png)}')
         expect(rebaseCssUrls('a{b:url(x.png)}', 'index.css')).toBe('a{b:url(x.png)}')
         expect(rebaseCssUrls('a{b:url(  )}', 'assets/i.css')).toBe('a{b:url(  )}')
       })
