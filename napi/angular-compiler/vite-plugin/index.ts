@@ -71,7 +71,8 @@ export interface PluginOptions {
    * and `customConditions`, from the project that includes the file when the
    * tsconfig only lists `references` (as the `tsconfig.json` of `ng new`).
    * Without this option it uses Vite's `tsconfig`, else the `tsconfig.json`
-   * in Vite's root when there is one; this option alone sets Vite's.
+   * in Vite's root when there is one. Only this option changes Vite's own
+   * `tsconfig`; the fallbacks leave it as it is.
    */
   tsconfig?: string
 
