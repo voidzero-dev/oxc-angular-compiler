@@ -29,10 +29,21 @@ function tempRoot(files: Record<string, string | object>): string {
   return root
 }
 
-/** What ngtsc reads for `option` from `tsconfig`. */
+/**
+ * What ngtsc reads for `option` from `tsconfig`, which it must accept: a
+ * config ngtsc reports errors for fails the build whatever the value.
+ */
 async function ngtscOption(tsconfig: string, option: string): Promise<unknown> {
   const { readConfiguration } = await import('@angular/compiler-cli')
-  return (readConfiguration(tsconfig).options as Record<string, unknown>)[option]
+  const { options, errors } = readConfiguration(tsconfig)
+  // TS18002: the test configs list no files.
+  const messages = errors
+    .filter((error) => error.code !== 18002)
+    .map((error) =>
+      typeof error.messageText === 'string' ? error.messageText : error.messageText.messageText,
+    )
+  expect(messages, `ngtsc accepts ${tsconfig}`).toEqual([])
+  return (options as Record<string, unknown>)[option]
 }
 
 /** Our value of `option`, checked against ngtsc's. */
@@ -117,7 +128,8 @@ describe('readAngularCompilerOptions', () => {
     expect(readAngularCompilerOptions(join(root, 'broken.json'))).toBeUndefined()
   })
 
-  it('skips a base that is missing or unparsable, as ngtsc does', async () => {
+  it('skips a base that is missing or unparsable', () => {
+    // ngtsc skips them too, but reports errors and fails the build.
     const root = tempRoot({
       'broken.json': '{ "angularCompilerOptions": ',
       'tsconfig.json': {
@@ -126,9 +138,9 @@ describe('readAngularCompilerOptions', () => {
         angularCompilerOptions: { strictTemplates: true },
       },
     })
-    const tsconfig = join(root, 'tsconfig.json')
-    expect(readAngularCompilerOptions(tsconfig)).toEqual({ strictTemplates: true })
-    expect(await option(tsconfig, 'strictTemplates')).toBe(true)
+    expect(readAngularCompilerOptions(join(root, 'tsconfig.json'))).toEqual({
+      strictTemplates: true,
+    })
   })
 
   it('does not loop on a config that extends itself', () => {
@@ -145,20 +157,12 @@ describe('readAngularCompilerOptions', () => {
     const root = tempRoot({
       'node_modules/@org/tsconfig/package.json': { name: '@org/tsconfig' },
       'node_modules/@org/tsconfig/angular.json': sip(true),
-      'node_modules/main/package.json': { name: 'main', main: 'configs/base.json' },
-      'node_modules/main/configs/base.json': sip(true),
       'with-ext.json': { extends: '@org/tsconfig/angular.json', files: [] },
       'without-ext.json': { extends: '@org/tsconfig/angular', files: [] },
-      'main.json': { extends: 'main', files: [] },
       // From a `node_modules` above the config's directory.
       'apps/web/tsconfig.json': { extends: '@org/tsconfig/angular', files: [] },
     })
-    for (const name of [
-      'with-ext.json',
-      'without-ext.json',
-      'main.json',
-      'apps/web/tsconfig.json',
-    ]) {
+    for (const name of ['with-ext.json', 'without-ext.json', 'apps/web/tsconfig.json']) {
       expect(await option(join(root, name))).toBe(true)
     }
   })
@@ -192,6 +196,71 @@ describe('readAngularCompilerOptions', () => {
     })
     expect(await option(join(root, 'field.json'))).toBeUndefined()
     expect(await option(join(root, 'plain.json'))).toBeUndefined()
+  })
+
+  it('takes a .js module over a .json file of the same name, like ngtsc', async () => {
+    // ngtsc resolves `mypkg/sub` as a module and finds sub.js, which it
+    // cannot parse, so it skips the base.
+    const root = tempRoot({
+      'node_modules/mypkg/package.json': { name: 'mypkg' },
+      'node_modules/mypkg/sub.js': 'module.exports = {}',
+      'node_modules/mypkg/sub.json': sip(true),
+      'tsconfig.json': { extends: 'mypkg/sub', files: [] },
+    })
+    expect(await option(join(root, 'tsconfig.json'))).toBeUndefined()
+  })
+
+  it("resolves a base's own extends the way TypeScript does", async () => {
+    // ngtsc reuses TypeScript's resolution of each base's `extends`, which
+    // reads `exports`, the package.json `tsconfig` field and
+    // `<pkg>/tsconfig.json`.
+    const root = tempRoot({
+      'node_modules/@org/cfg/package.json': {
+        name: '@org/cfg',
+        exports: {
+          './strict': './configs/strict.json',
+          './loose/*': { import: './esm/*.json', require: './configs/loose-*.json' },
+        },
+      },
+      'node_modules/@org/cfg/configs/strict.json': sip(true),
+      'node_modules/@org/cfg/configs/loose-app.json': sip(false),
+      'node_modules/field/package.json': { name: 'field', tsconfig: './base.json' },
+      'node_modules/field/base.json': sip(true),
+      'node_modules/plain/package.json': { name: 'plain' },
+      'node_modules/plain/tsconfig.json': sip(true),
+      'bases/exports.json': { extends: '@org/cfg/strict' },
+      'bases/pattern.json': { extends: '@org/cfg/loose/app' },
+      'bases/field.json': { extends: 'field' },
+      'bases/plain.json': { extends: 'plain' },
+      'exports.json': { extends: './bases/exports.json', files: [] },
+      'pattern.json': { extends: './bases/pattern', files: [] },
+      'field.json': { extends: './bases/field.json', files: [] },
+      'plain.json': { extends: './bases/plain.json', files: [] },
+      // Deeper: TypeScript resolves every base it reaches.
+      'deep.json': { extends: './bases/deep.json', files: [] },
+      'bases/deep.json': { extends: 'field' },
+    })
+    expect(await option(join(root, 'exports.json'))).toBe(true)
+    expect(await option(join(root, 'pattern.json'))).toBe(false)
+    expect(await option(join(root, 'field.json'))).toBe(true)
+    expect(await option(join(root, 'plain.json'))).toBe(true)
+    expect(await option(join(root, 'deep.json'))).toBe(true)
+  })
+
+  it('resolves the bases of a package config the way TypeScript does', async () => {
+    // The tsconfig's own `extends` goes through ngtsc's resolver (no
+    // `exports`), the package config's through TypeScript's.
+    const root = tempRoot({
+      'node_modules/@org/cfg/package.json': { name: '@org/cfg' },
+      'node_modules/@org/cfg/strict.json': { extends: '@org/base/strict' },
+      'node_modules/@org/base/package.json': {
+        name: '@org/base',
+        exports: { './strict': './configs/strict.json' },
+      },
+      'node_modules/@org/base/configs/strict.json': sip(true),
+      'tsconfig.json': { extends: '@org/cfg/strict.json', files: [] },
+    })
+    expect(await option(join(root, 'tsconfig.json'))).toBe(true)
   })
 
   it('reads the tsconfig.json of a directory', async () => {

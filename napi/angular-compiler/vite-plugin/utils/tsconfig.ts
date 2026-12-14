@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, statSync } from 'node:fs'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 
 /** A tsconfig's `angularCompilerOptions`, as written (no validation). */
 export type AngularCompilerOptions = Record<string, unknown>
@@ -11,6 +11,16 @@ export type AngularCompilerOptions = Record<string, unknown>
  * for an `extends` array, each one's options over the earlier ones', then
  * the config's own options over all of them. Each object is merged
  * shallowly, key by key.
+ *
+ * Which file an `extends` names depends on where the config sits, as in
+ * ngtsc. `readConfiguration` first lets TypeScript parse the tsconfig, which
+ * resolves the `extends` of every base it reaches with its own config lookup
+ * (package `exports`, the package.json `tsconfig` field, `<pkg>/tsconfig.json`)
+ * and caches that. For a base in that cache, ngtsc reuses TypeScript's
+ * resolution. For the tsconfig itself, and for a base TypeScript did not
+ * reach or could not resolve, ngtsc resolves `extends` itself, as a module
+ * (`getExtendedConfigPath`), which reads no `exports` and may land on a
+ * `.ts`/`.js` file it then cannot parse.
  *
  * A base that cannot be found or read is skipped, as ngtsc skips it.
  * Returns `undefined` when `tsconfigPath` itself cannot be read or parsed
@@ -26,15 +36,17 @@ export function readAngularCompilerOptions(
   } catch {
     return undefined
   }
-  return readOptions(file, new Set())
-}
-
-function readOptions(file: string, chain: Set<string>): AngularCompilerOptions | undefined {
-  // A config that extends itself: TypeScript reports the cycle.
-  if (chain.has(file)) return undefined
   const config = readJsonc(file)
   if (!isObject(config)) return undefined
+  return readOptions(file, config, tscExtendsCache(file, config), new Set())
+}
 
+function readOptions(
+  file: string,
+  config: Record<string, unknown>,
+  tscCache: Map<string, string[] | undefined>,
+  chain: Set<string>,
+): AngularCompilerOptions {
   // ngtsc also reads them from `bazelOptions` (Google's layout).
   const own =
     (isObject(config.angularCompilerOptions) && config.angularCompilerOptions) ||
@@ -42,68 +54,460 @@ function readOptions(file: string, chain: Set<string>): AngularCompilerOptions |
       isObject(config.bazelOptions.angularCompilerOptions) &&
       config.bazelOptions.angularCompilerOptions) ||
     {}
+  if (!config.extends) return { ...own }
 
-  const extendsValues =
-    typeof config.extends === 'string'
-      ? [config.extends]
-      : Array.isArray(config.extends)
-        ? config.extends.filter((value): value is string => typeof value === 'string')
-        : []
-  if (extendsValues.length === 0) return { ...own }
-
+  const bases =
+    tscCache.get(file) ?? extendsValues(config).map((value) => ngtscExtendsPath(file, value))
   const nextChain = new Set(chain).add(file)
   let inherited: AngularCompilerOptions = {}
-  for (const value of extendsValues) {
-    const base = extendedConfigPath(file, value)
-    if (base === null) continue
-    const options = readOptions(base, nextChain)
-    if (options) inherited = { ...inherited, ...options }
+  for (const base of bases) {
+    // A config that extends itself: TypeScript reports the cycle.
+    if (base === undefined || nextChain.has(base)) continue
+    const baseConfig = readJsonc(base)
+    if (!isObject(baseConfig)) continue
+    inherited = { ...inherited, ...readOptions(base, baseConfig, tscCache, nextChain) }
   }
   return { ...inherited, ...own }
 }
 
+/** The string values of a config's `extends`. */
+function extendsValues(config: Record<string, unknown>): string[] {
+  return typeof config.extends === 'string'
+    ? [config.extends]
+    : Array.isArray(config.extends)
+      ? config.extends.filter((value): value is string => typeof value === 'string')
+      : []
+}
+
 /**
- * Where `extends: value` in `configFile` points, as ngtsc's
- * `getExtendedConfigPath` finds it: `value`, then `value.json`, from the
- * config's directory when relative or absolute, else in a `node_modules`
- * directory at or above it (`@scope/pkg/tsconfig.json`, `@scope/pkg/base`
- * for `base.json`).
- *
- * ngtsc resolves a package path with TypeScript's Node10 resolver, which
- * does not read the package's `exports`, and (unlike `tsc`) not its
- * package.json `tsconfig` field either: a bare package name only finds a
- * config that the package's `types`/`typings`/`main` names.
+ * The bases TypeScript reaches from the tsconfig `file` (its
+ * `extendedConfigCache` after `parseJsonConfigFileContent`), each mapped to
+ * the paths TypeScript resolved its `extends` to: `undefined` when it has
+ * none (no `extends`, a single one TypeScript cannot find, a base it cannot
+ * parse, a cycle), else the ones found, in order.
  */
-function extendedConfigPath(configFile: string, value: string): string | null {
+function tscExtendsCache(
+  file: string,
+  config: Record<string, unknown>,
+): Map<string, string[] | undefined> {
+  const cache = new Map<string, string[] | undefined>()
+  const walk = (file: string, config: Record<string, unknown>, stack: string[]) => {
+    for (const base of tscExtendsPaths(file, config) ?? []) {
+      if (cache.has(base)) continue
+      const baseConfig = stack.includes(base) ? undefined : readJsonc(base)
+      if (!isObject(baseConfig)) {
+        cache.set(base, undefined)
+        continue
+      }
+      cache.set(base, tscExtendsPaths(base, baseConfig))
+      walk(base, baseConfig, [...stack, base])
+    }
+  }
+  walk(file, config, [file])
+  return cache
+}
+
+/** Where TypeScript resolves the `extends` of `config` (at `file`) to. */
+function tscExtendsPaths(file: string, config: Record<string, unknown>): string[] | undefined {
+  if (typeof config.extends === 'string') {
+    const path = tscExtendsPath(file, config.extends)
+    return path === undefined ? undefined : [path]
+  }
+  if (!Array.isArray(config.extends)) return undefined
+  return extendsValues(config)
+    .map((value) => tscExtendsPath(file, value))
+    .filter((path): path is string => path !== undefined)
+}
+
+/**
+ * Where `extends: value` in `configFile` points for TypeScript
+ * (`getExtendsConfigPath`): a relative or absolute path, with `.json` added
+ * when the file is missing, else a module resolved as a config
+ * (`nodeNextJsonConfigResolver`).
+ */
+function tscExtendsPath(configFile: string, value: string): string | undefined {
+  value = value.replace(/\\/g, '/')
+  if (isAbsolute(value) || value.startsWith('./') || value.startsWith('../')) {
+    const path = resolve(dirname(configFile), value)
+    if (isFile(path) || path.endsWith('.json')) return path
+    return isFile(`${path}.json`) ? `${path}.json` : undefined
+  }
+  return resolveModule(value, dirname(configFile), TSC_CONFIG_LOOKUP)
+}
+
+/**
+ * Where `extends: value` in `configFile` points for ngtsc
+ * (`getExtendedConfigPath`): `value`, then `value.json`, as a path (any
+ * existing entry) when it starts with `.` or is absolute, else as a module.
+ * The first module found wins, even a `.ts` or `.js` file, which ngtsc then
+ * fails to parse and skips.
+ */
+function ngtscExtendsPath(configFile: string, value: string): string | undefined {
   for (const candidate of [value, `${value}.json`]) {
     if (candidate.startsWith('.') || isAbsolute(candidate)) {
       const path = resolve(dirname(configFile), candidate)
       if (existsSync(path)) return path
-      continue
+    } else {
+      const path = resolveModule(candidate, dirname(configFile), NGTSC_LOOKUP)
+      if (path !== undefined) return path
     }
-    for (let dir = dirname(configFile); ; dir = dirname(dir)) {
-      const path = packageConfigPath(join(dir, 'node_modules', candidate))
-      if (path !== null) return path
+  }
+  return undefined
+}
+
+// A port of the parts of TypeScript's module resolution
+// (`compiler/moduleNameResolver.ts`) these two lookups use. Left out:
+// `typesVersions`, self-name references, `#imports`, `typeRoots` other than
+// `node_modules/@types`, and `moduleSuffixes`; config packages do not use
+// them.
+
+const TS = 1
+const JS = 2
+const DTS = 4
+const JSON_EXT = 8
+
+interface Lookup {
+  extensions: number
+  /** Resolving a config: adds `.json`, reads `tsconfig`, not `index`. */
+  configLookup: boolean
+  /** Reads package.json `exports`. */
+  exports: boolean
+}
+
+/** ngtsc's `ts.nodeModuleNameResolver` call (no features, `resolveJsonModule`). */
+const NGTSC_LOOKUP: Lookup = {
+  extensions: TS | JS | DTS | JSON_EXT,
+  configLookup: false,
+  exports: false,
+}
+
+/** TypeScript's `nodeNextJsonConfigResolver`. */
+const TSC_CONFIG_LOOKUP: Lookup = { extensions: JSON_EXT, configLookup: true, exports: true }
+
+/** Conditions for `exports` (NodeNext, CommonJS mode); `default` always matches. */
+const EXPORT_CONDITIONS = ['require', 'types', 'node']
+
+interface PackageJson {
+  dir: string
+  json: Record<string, unknown>
+}
+
+function resolveModule(name: string, fromDir: string, lookup: Lookup): string | undefined {
+  if (name.includes(':')) return undefined
+  // TypeScript and declaration files first, in every `node_modules` up the
+  // tree, then the rest.
+  const priority = lookup.extensions & (TS | DTS)
+  const secondary = lookup.extensions & ~(TS | DTS)
+  for (const extensions of [priority, secondary]) {
+    if (!extensions) continue
+    for (let dir = fromDir; ; dir = dirname(dir)) {
+      if (basename(dir) !== 'node_modules') {
+        const nodeModules = join(dir, 'node_modules')
+        const found =
+          fromNodeModules(extensions, name, nodeModules, lookup) ??
+          (extensions & DTS
+            ? fromNodeModules(DTS, mangleScopedName(name), join(nodeModules, '@types'), lookup)
+            : undefined)
+        if (found !== undefined) return found
+      }
       if (dirname(dir) === dir) break
     }
   }
-  return null
+  return undefined
 }
 
-/** The JSON file that the module path `path` (in `node_modules`) resolves to. */
-function packageConfigPath(path: string): string | null {
-  for (const file of [path, `${path}.json`]) {
-    if (file.endsWith('.json') && isFile(file)) return file
+/** `@scope/name` as `@types` names it: `scope__name`. */
+function mangleScopedName(name: string): string {
+  if (!name.startsWith('@')) return name
+  const mangled = name.replace('/', '__')
+  return mangled === name ? name : mangled.slice(1)
+}
+
+function fromNodeModules(
+  extensions: number,
+  name: string,
+  nodeModules: string,
+  lookup: Lookup,
+): string | undefined {
+  const candidate = join(nodeModules, name)
+  const slash = name.indexOf('/', name.startsWith('@') ? name.indexOf('/') + 1 : 0)
+  const packageName = slash === -1 ? name : name.slice(0, slash)
+  const rest = slash === -1 ? '' : name.slice(slash + 1)
+  const packageDir = join(nodeModules, packageName)
+
+  let packageJson = readPackageJson(candidate)
+  let rootPackageJson: PackageJson | undefined
+  if (
+    rest !== '' &&
+    packageJson &&
+    (!lookup.exports ||
+      !Object.hasOwn((rootPackageJson = readPackageJson(packageDir))?.json ?? {}, 'exports'))
+  ) {
+    return (
+      fromFile(extensions, candidate, lookup) ??
+      fromDirectory(extensions, candidate, lookup, packageJson)
+    )
   }
-  const manifest = readJsonc(join(path, 'package.json'))
-  if (!isObject(manifest)) return null
-  for (const field of ['typings', 'types', 'main']) {
-    const entry = manifest[field]
-    if (typeof entry !== 'string') continue
-    const file = resolve(path, entry)
-    if (file.endsWith('.json') && isFile(file)) return file
+  if (rest !== '') packageJson = rootPackageJson ?? readPackageJson(packageDir)
+  if (packageJson && packageJson.json.exports && lookup.exports) {
+    return fromExports(packageJson, extensions, rest ? `./${rest}` : '.', lookup)
   }
-  return null
+  return (
+    fromFile(extensions, candidate, lookup) ??
+    fromDirectory(extensions, candidate, lookup, packageJson)
+  )
+}
+
+function readPackageJson(dir: string): PackageJson | undefined {
+  const json = readJsonc(join(dir, 'package.json'))
+  return isObject(json) ? { dir, json } : undefined
+}
+
+/** `loadModuleFromFile`: the extension replaced, then added. */
+function fromFile(extensions: number, candidate: string, lookup: Lookup): string | undefined {
+  return (
+    fromFileReplacingExtension(extensions, candidate, lookup) ??
+    addExtension(candidate, extensions, '', lookup)
+  )
+}
+
+const KNOWN_EXTENSIONS = [
+  '.d.ts',
+  '.d.mts',
+  '.d.cts',
+  '.mjs',
+  '.mts',
+  '.cjs',
+  '.cts',
+  '.ts',
+  '.js',
+  '.tsx',
+  '.jsx',
+  '.json',
+]
+
+function fromFileReplacingExtension(
+  extensions: number,
+  candidate: string,
+  lookup: Lookup,
+): string | undefined {
+  if (!basename(candidate).includes('.')) return undefined
+  const known = KNOWN_EXTENSIONS.find((extension) => candidate.endsWith(extension))
+  const stem = known
+    ? candidate.slice(0, -known.length)
+    : candidate.slice(0, candidate.lastIndexOf('.'))
+  return addExtension(stem, extensions, candidate.slice(stem.length), lookup)
+}
+
+/** `tryAddingExtensions`: the files `stem` may stand for, given the extension it had. */
+function addExtension(
+  stem: string,
+  extensions: number,
+  original: string,
+  lookup: Lookup,
+): string | undefined {
+  const tryExt = (extension: string) => (isFile(stem + extension) ? stem + extension : undefined)
+  const ts = (...exts: string[]) => (extensions & TS ? first(exts, tryExt) : undefined)
+  const dts = (ext: string) => (extensions & DTS ? tryExt(ext) : undefined)
+  const js = (...exts: string[]) => (extensions & JS ? first(exts, tryExt) : undefined)
+  switch (original) {
+    case '.mjs':
+    case '.mts':
+    case '.d.mts':
+      return ts('.mts') ?? dts('.d.mts') ?? js('.mjs')
+    case '.cjs':
+    case '.cts':
+    case '.d.cts':
+      return ts('.cts') ?? dts('.d.cts') ?? js('.cjs')
+    case '.json':
+      return dts('.d.json.ts') ?? (extensions & JSON_EXT ? tryExt('.json') : undefined)
+    case '.tsx':
+    case '.jsx':
+      return ts('.tsx', '.ts') ?? dts('.d.ts') ?? js('.jsx', '.js')
+    case '.ts':
+    case '.d.ts':
+    case '.js':
+    case '':
+      return (
+        ts('.ts', '.tsx') ??
+        dts('.d.ts') ??
+        js('.js', '.jsx') ??
+        (lookup.configLookup ? tryExt('.json') : undefined)
+      )
+    default:
+      return isDeclarationFile(stem + original) ? undefined : dts(`.d${original}.ts`)
+  }
+}
+
+function isDeclarationFile(path: string): boolean {
+  return /\.d\.[cm]?ts$/.test(path) || (path.endsWith('.ts') && basename(path).includes('.d.'))
+}
+
+function first(values: string[], fn: (value: string) => string | undefined) {
+  for (const value of values) {
+    const result = fn(value)
+    if (result !== undefined) return result
+  }
+  return undefined
+}
+
+/** `loadNodeModuleFromDirectoryWorker`: package.json fields, then `index`/`tsconfig`. */
+function fromDirectory(
+  extensions: number,
+  candidate: string,
+  lookup: Lookup,
+  packageJson: PackageJson | undefined,
+): string | undefined {
+  let packageFile: string | undefined
+  if (packageJson && packageJson.dir === candidate) {
+    const field = (name: string) => {
+      const value = packageJson.json[name]
+      return typeof value === 'string' && value ? resolve(packageJson.dir, value) : undefined
+    }
+    packageFile = lookup.configLookup
+      ? field('tsconfig')
+      : ((extensions & DTS ? (field('typings') ?? field('types')) : undefined) ??
+        (extensions & (TS | JS | DTS) ? field('main') : undefined))
+  }
+  if (packageFile !== undefined) {
+    const found =
+      fromPackageJsonField(extensions, packageFile, lookup) ??
+      fromRelativeName(extensions === DTS ? TS | DTS : extensions, packageFile, lookup)
+    if (found !== undefined) return found
+  }
+  return fromFile(extensions, join(candidate, lookup.configLookup ? 'tsconfig' : 'index'), lookup)
+}
+
+/** `nodeLoadModuleByRelativeName` without package.json: a file, then a directory's index. */
+function fromRelativeName(extensions: number, candidate: string, lookup: Lookup) {
+  return (
+    fromFile(extensions, candidate, lookup) ??
+    fromDirectory(extensions, candidate, lookup, undefined)
+  )
+}
+
+/** `loadFileNameFromPackageJsonField`: the file a package.json path names. */
+function fromPackageJsonField(
+  extensions: number,
+  candidate: string,
+  lookup: Lookup,
+): string | undefined {
+  if (
+    (extensions & TS && /\.[cm]?tsx?$/.test(candidate)) ||
+    (extensions & DTS && /\.d\.[cm]?ts$/.test(candidate))
+  ) {
+    return isFile(candidate) ? candidate : undefined
+  }
+  if (lookup.configLookup && extensions === JSON_EXT && candidate.endsWith('.json')) {
+    return isFile(candidate) ? candidate : undefined
+  }
+  return fromFileReplacingExtension(extensions, candidate, lookup)
+}
+
+/** `loadModuleFromExports`: the file `subpath` (`.` or `./x`) maps to. */
+function fromExports(
+  scope: PackageJson,
+  extensions: number,
+  subpath: string,
+  lookup: Lookup,
+): string | undefined {
+  const exports = scope.json.exports
+  const target = (value: unknown, sub: string, pattern: boolean) =>
+    exportTarget(scope, extensions, lookup, value, sub, pattern)
+  if (subpath === '.') {
+    const main =
+      typeof exports === 'string' ||
+      Array.isArray(exports) ||
+      (isObject(exports) && Object.keys(exports).every((key) => !key.startsWith('.')))
+        ? exports
+        : isObject(exports) && Object.hasOwn(exports, '.')
+          ? exports['.']
+          : undefined
+    return main ? target(main, '', false)?.value : undefined
+  }
+  if (!isObject(exports) || !Object.keys(exports).every((key) => key.startsWith('.'))) {
+    return undefined
+  }
+  if (!subpath.endsWith('/') && !subpath.includes('*') && Object.hasOwn(exports, subpath)) {
+    return target(exports[subpath], '', false)?.value
+  }
+  const keys = Object.keys(exports)
+    .filter((key) => {
+      const star = key.indexOf('*')
+      return (star !== -1 && star === key.lastIndexOf('*')) || key.endsWith('/')
+    })
+    .sort(comparePatternKeys)
+  for (const key of keys) {
+    const star = key.indexOf('*')
+    if (
+      star !== -1 &&
+      !key.endsWith('*') &&
+      subpath.startsWith(key.slice(0, star)) &&
+      subpath.endsWith(key.slice(star + 1))
+    ) {
+      const sub = subpath.slice(star, subpath.length - (key.length - 1 - star))
+      return target(exports[key], sub, true)?.value
+    }
+    if (key.endsWith('*') && subpath.startsWith(key.slice(0, -1))) {
+      return target(exports[key], subpath.slice(key.length - 1), true)?.value
+    }
+    if (subpath.startsWith(key)) {
+      return target(exports[key], subpath.slice(key.length), false)?.value
+    }
+  }
+  return undefined
+}
+
+function comparePatternKeys(a: string, b: string): number {
+  const aStar = a.indexOf('*')
+  const bStar = b.indexOf('*')
+  const aBase = aStar === -1 ? a.length : aStar + 1
+  const bBase = bStar === -1 ? b.length : bStar + 1
+  if (aBase !== bBase) return bBase - aBase
+  if (aStar === -1) return 1
+  if (bStar === -1) return -1
+  return b.length - a.length
+}
+
+/**
+ * `loadModuleFromTargetExportOrImport`: `undefined` to try the next
+ * candidate, `{ value: undefined }` to stop (a `null` target).
+ */
+function exportTarget(
+  scope: PackageJson,
+  extensions: number,
+  lookup: Lookup,
+  target: unknown,
+  subpath: string,
+  pattern: boolean,
+): { value: string | undefined } | undefined {
+  if (typeof target === 'string') {
+    if (!pattern && subpath.length > 0 && !target.endsWith('/')) return undefined
+    if (!target.startsWith('./')) return undefined
+    const invalid = (parts: string[]) =>
+      parts.some((part) => part === '..' || part === '.' || part === 'node_modules')
+    if (invalid(target.split('/').slice(1)) || invalid(subpath.split('/'))) return undefined
+    const resolved = join(scope.dir, target)
+    const finalPath = pattern ? resolved.replace(/\*/g, subpath) : resolved + subpath
+    const found = fromPackageJsonField(extensions, finalPath, lookup)
+    return found === undefined ? undefined : { value: found }
+  }
+  if (Array.isArray(target)) {
+    for (const element of target) {
+      const result = exportTarget(scope, extensions, lookup, element, subpath, pattern)
+      if (result) return result
+    }
+    return undefined
+  }
+  if (isObject(target)) {
+    for (const [condition, value] of Object.entries(target)) {
+      if (condition !== 'default' && !EXPORT_CONDITIONS.includes(condition)) continue
+      const result = exportTarget(scope, extensions, lookup, value, subpath, pattern)
+      if (result) return result
+    }
+    return undefined
+  }
+  return target === null ? { value: undefined } : undefined
 }
 
 function isFile(path: string): boolean {
