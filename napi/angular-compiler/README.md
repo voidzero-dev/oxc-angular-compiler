@@ -324,6 +324,14 @@ follows the `@angular/ssr` installed for the server file that creates the
   `resolution`..., e.g. `(prefers-color-scheme: dark)`). Such a file gets no
   critical CSS and the build warns; 22.2+ then logs "Unable to locate
   stylesheet" for its link on each render.
+- As with the CLI, the critical CSS is an inline `<style>`, and the
+  stylesheets load with an inline script (22.2+) or inline `onload` handlers
+  (before 22.2, without a nonce). Under a Content Security Policy that blocks
+  inline scripts and styles, put `ngCspNonce` on the app root (22.2+: the
+  plugin passes the nonce of the built `index.html` as `nonce`; before 22.2,
+  `@angular/ssr` reads it from each rendered page), and both get it. Or set
+  `inlineCriticalCss: false`. Otherwise the CSP blocks them, and the
+  stylesheets stay `media="print"`: the page renders unstyled.
 - `index.csr.html` (served as is for `RenderMode.Client`) gets no critical CSS:
   unlike the CLI, the plugin does not inline it at build time.
 - When the build cannot find `@angular/ssr` from that file, it lists the
