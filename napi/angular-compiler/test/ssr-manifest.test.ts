@@ -150,6 +150,17 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         ['<body class="ngcm" title=ngcm>', '<body class="ngcm" title=ngcm ngcm="">'],
         // CRLF reads as LF in the embedded page.
         ['<html>\r\n<body\r\nclass=a>\r</html>', '<html>\n<body\nclass=a ngcm="">\n</html>'],
+        // Not a `<body` in a comment or in the text of a script, style or title.
+        [
+          '<head><script>window.t = "<body>";</script><title><body></title></head><body>',
+          '<head><script>window.t = "<body>";</script><title><body></title></head><body ngcm="">',
+        ],
+        [
+          '<!-- <body> --><STYLE>/* <body x> */</style ><SCRIPT type=module>`<body>`</SCRIPT><body>',
+          '<!-- <body> --><STYLE>/* <body x> */</style ><SCRIPT type=module>`<body>`</SCRIPT><body ngcm="">',
+        ],
+        // `<scripts>` is no script element.
+        ['<scripts><body></scripts>', '<scripts><body ngcm=""></scripts>'],
       ]
       // A body with ngcm already, no body tag, or one cut off at the end.
       const unchanged = [
@@ -158,6 +169,9 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         '<html><app-root></app-root></html>',
         '<html><bodyx></bodyx></html>',
         '<html><body class="x',
+        // Only in an unclosed comment or script, which runs to the end.
+        '<!-- <body>',
+        '<script>"<body>"',
         '',
       ]
       for (const [page, csr] of [

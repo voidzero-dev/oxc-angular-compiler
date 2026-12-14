@@ -65,12 +65,12 @@ export function generateAppManifestCode(options: {
  * body has `ngcm`. No `<body>` start tag, or one cut off at the end, adds nothing.
  *
  * The offset is in the text of the embedded template literal, which reads CRLF
- * and CR as LF. Unlike the CLI's HTML parser, this takes a `<body` inside an
- * earlier comment or raw text (`<script>`, `<title>`) as the tag.
+ * and CR as LF. Like the HTML tokenizer, a `<body` inside a comment or in the
+ * text of an element such as `<script>` or `<title>` is not the tag.
  */
 export function ngcmOffset(page: string): number {
   const html = page.replace(/\r\n?/g, '\n')
-  const body = /<body(?=[\s/>])/i.exec(html)
+  const body = firstBodyTag(html)
   if (!body) return -1
   // One attribute of a start tag, as the HTML tokenizer reads it.
   const attribute = /[\s/]*([^\s/>][^\s/>=]*)(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]*))?/y
@@ -82,6 +82,20 @@ export function ngcmOffset(page: string): number {
   const close = /[\s/]*>/y
   close.lastIndex = end
   return close.test(html) ? end : -1
+}
+
+// A comment, an element whose content the HTML tokenizer reads as text (up
+// to its end tag), or a body start tag. An unclosed one runs to the end.
+const TEXT_OR_BODY =
+  /<!--[\s\S]*?(?:-->|$)|<(script|style|title|textarea|xmp|iframe|noembed|noframes|noscript)(?=[\s/>])[\s\S]*?(?:<\/\1(?=[\s/>])|$)|<body(?=[\s/>])/gi
+
+/** The first `<body` start tag in `html` outside comments and text. */
+function firstBodyTag(html: string): RegExpExecArray | undefined {
+  TEXT_OR_BODY.lastIndex = 0
+  for (let match; (match = TEXT_OR_BODY.exec(html));) {
+    if (/^<body/i.test(match[0])) return match
+  }
+  return undefined
 }
 
 /**
