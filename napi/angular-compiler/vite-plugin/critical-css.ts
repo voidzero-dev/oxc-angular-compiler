@@ -162,12 +162,20 @@ export function findNonce(html: string): string | undefined {
   return nonce
 }
 
+/** A `<link rel="stylesheet">` of a page. */
+export interface StylesheetLink {
+  /** Its `href`, with character references decoded. */
+  href: string
+  /** Its `media` as written, which is what @angular/ssr reads. */
+  media?: string
+}
+
 /**
- * The `href` of each `<link rel="stylesheet">` of the page, in order.
+ * The `<link rel="stylesheet">`s of the page that have an `href`, in order.
  * `html` has CR and CRLF read as LF.
  */
-export function stylesheetHrefs(html: string): string[] {
-  const hrefs: string[] = []
+export function stylesheetLinks(html: string): StylesheetLink[] {
+  const links: StylesheetLink[] = []
   forEachStartTag(html, (tag) => {
     if (tag.name !== 'link') return
     const rel = tag.attrs.get('rel')
@@ -176,9 +184,114 @@ export function stylesheetHrefs(html: string): string[] {
     const rels = decodeAttributeValue(rel)
       .toLowerCase()
       .split(/[\t\n\f\r ]+/)
-    if (rels.includes('stylesheet')) hrefs.push(decodeAttributeValue(href))
+    if (rels.includes('stylesheet')) {
+      links.push({ href: decodeAttributeValue(href), media: tag.attrs.get('media') })
+    }
   })
-  return hrefs
+  return links
+}
+
+/**
+ * The media of each CSS file that the page links, by its path in the client
+ * outDir: undefined when a link applies it to all media (no `media`, empty or
+ * `all`), else the `media` of each link as written. Files the page does not
+ * link are not in it.
+ */
+export function linkedCssMedia(html: string, base: string): Map<string, string[] | undefined> {
+  const media = new Map<string, string[] | undefined>()
+  for (const link of stylesheetLinks(html)) {
+    const fileName = outDirFileName(link.href, base)
+    if (fileName === undefined) continue
+    const all =
+      link.media === undefined || /^\s*(?:all\s*)?$/i.test(decodeAttributeValue(link.media))
+    const known = media.get(fileName)
+    if (all) media.set(fileName, undefined)
+    else if (!media.has(fileName)) media.set(fileName, [link.media!])
+    else if (known && !known.includes(link.media!)) known.push(link.media!)
+  }
+  return media
+}
+
+/**
+ * The media that @angular/ssr 22.2+ keeps on a stylesheet link it defers: its
+ * beasties runtime loads one whose `media` fails this as `media="all"`
+ * (`isSafeMediaValue` of beasties 0.5.4 and 0.5.5).
+ */
+export const PLANS_KEEP_MEDIA = /^[\w\s\-(),:.]+$/
+
+const OLD_MEDIA_TYPE = '(?:all|print|screen|speech)'
+const OLD_MEDIA_FEATURE =
+  '(?:(?:min-|max-)?(?:width|aspect-ratio|color|color-index|grid|height|monochrome|orientation|resolution|scan))'
+const OLD_MEDIA_EXPR = `\\(\\s*${OLD_MEDIA_FEATURE}\\s*(?::\\s*[\\w.\\-]+(?:\\s*/\\s*[\\w.\\-]+)?\\s*)?\\)`
+const OLD_MEDIA_QUERY =
+  `\\s*(?:(?:not\\s+)?${OLD_MEDIA_TYPE}(?:\\s+and\\s+${OLD_MEDIA_EXPR})*` +
+  `|${OLD_MEDIA_EXPR}(?:\\s+and\\s+${OLD_MEDIA_EXPR})*)\\s*`
+
+/**
+ * Media that @angular/ssr 19.0 to 22.2.0-next.6 keep on a stylesheet link
+ * they defer: their beasties loads one whose `media` fails its
+ * `validateMediaQuery` (media types `all`, `print`, `screen`, `speech`, the
+ * keywords `and`, `not`, and the features `width`, `height`, `aspect-ratio`,
+ * `color`, `color-index`, `grid`, `monochrome`, `orientation`, `resolution`,
+ * `scan` and their `min-`/`max-`) as `media="all"`. A part of what it
+ * accepts: `only`, ranges (`width >= 600px`) and other features fail both.
+ */
+export const ASSETS_KEEP_MEDIA = new RegExp(`^${OLD_MEDIA_QUERY}(?:,${OLD_MEDIA_QUERY})*$`)
+
+/**
+ * The CSS of a file to inline for the media of its links (see
+ * linkedCssMedia): as is for all media, else inside `@media <the links'
+ * media>`, so that a stylesheet linked with `media="print"` never adds rules
+ * on screen. @angular/ssr inlines the CSS of a sheet in one `<style>`
+ * without the link's `media`. `reason` says why the file cannot be inlined:
+ * a link whose `media` the runtime does not keep (`keeps`) loads as
+ * `media="all"` once deferred, and CSS whose blocks, strings or comments do
+ * not close would end the `@media` early or take the CSS after it.
+ */
+export function cssForLinkMedia(
+  css: string,
+  media: readonly string[] | undefined,
+  keeps: RegExp,
+): { css: string; reason?: undefined } | { reason: string } {
+  if (media === undefined) return { css }
+  const dropped = media.find((value) => !keeps.test(value))
+  if (dropped !== undefined) {
+    return {
+      reason: `the page links it with media="${dropped}", which @angular/ssr would load as "all" once it defers the link`,
+    }
+  }
+  const text = css.replace(/^\uFEFF/, '')
+  if (!closesAll(text)) {
+    return {
+      reason: `the page links it with media="${media.join(', ')}", and its blocks, strings or comments do not close, so it cannot be put in @media`,
+    }
+  }
+  return { css: `@media ${media.join(', ')}{${text}}` }
+}
+
+/** Whether every block, string and comment of the CSS closes, in order. */
+function closesAll(css: string): boolean {
+  const open: string[] = []
+  for (let i = 0; i < css.length; i++) {
+    const c = css[i]
+    if (c === '\\') {
+      i++
+    } else if (c === '/' && css[i + 1] === '*') {
+      i = css.indexOf('*/', i + 2)
+      if (i === -1) return false
+      i++
+    } else if (c === '"' || c === "'") {
+      for (i++; css[i] !== c; i++) {
+        if (i >= css.length || /[\n\r\f]/.test(css[i])) return false
+        if (css[i] === '\\') i++
+      }
+    } else if (c === '{' || c === '(' || c === '[') {
+      open.push(c === '{' ? '}' : c === '(' ? ')' : ']')
+    } else if (c === '}' || c === ')' || c === ']') {
+      if (open.pop() !== c) return false
+    }
+  }
+  return open.length === 0
 }
 
 /**
@@ -193,7 +306,7 @@ export async function linkedCssFiles(
 ): Promise<CssFile[]> {
   const files: CssFile[] = []
   const seen = new Set<string>()
-  for (const href of stylesheetHrefs(html)) {
+  for (const { href } of stylesheetLinks(html)) {
     const fileName = outDirFileName(href, base)
     if (fileName === undefined || seen.has(fileName)) continue
     const path = resolve(outDir, fileName)

@@ -315,6 +315,15 @@ follows the `@angular/ssr` installed for the server file that creates the
   built client `index.html` links.
 - Before 22.2, `@angular/ssr` finds a stylesheet by its file name only, so two
   CSS files of the same name (in different directories) warn.
+- `@angular/ssr` inlines a stylesheet without the `media` of its link, so the
+  CSS of a file that the page links only with `media` (e.g. `media="print"`)
+  is given inside `@media <that media>`. Some `media` values `@angular/ssr`
+  would turn into `media="all"` when it defers the link (22.2+: any character
+  but letters, digits, spaces and `-(),:.`, e.g. `(width >= 600px)`; before
+  22.2: also features other than `width`, `height`, `aspect-ratio`, `color`,
+  `resolution`..., e.g. `(prefers-color-scheme: dark)`). Such a file gets no
+  critical CSS and the build warns; 22.2+ then logs "Unable to locate
+  stylesheet" for its link on each render.
 - `index.csr.html` (served as is for `RenderMode.Client`) gets no critical CSS:
   unlike the CLI, the plugin does not inline it at build time.
 - When the build cannot find `@angular/ssr` from that file, it lists the

@@ -25,11 +25,15 @@ import type { Plugin, ResolvedConfig, Rolldown, ViteBuilder } from 'vite'
 import { normalizePath } from 'vite'
 
 import {
+  ASSETS_KEEP_MEDIA,
   type CriticalCssSupport,
   type CssFile,
+  cssForLinkMedia,
   detectCriticalCss,
   findNonce,
   linkedCssFiles,
+  linkedCssMedia,
+  PLANS_KEEP_MEDIA,
   rebaseCssUrls,
 } from './critical-css.js'
 import { bodyStartTag } from './html-body-tag.js'
@@ -116,16 +120,24 @@ const NO_CRITICAL_CSS: CriticalCssCode = { fields: '{ inlineCriticalCss: false }
 /**
  * The critical CSS parts of the app manifest for the page and the client CSS,
  * as the Angular CLI writes them for the installed @angular/ssr (see
- * critical-css.ts). `support` undefined turns inlining off. `warn` gets what
- * the runtime cannot inline.
+ * critical-css.ts). `support` undefined turns inlining off. `base` is Vite's
+ * `base`, to find the CSS files that the page links. `warn` gets what the
+ * runtime cannot inline.
  */
 export function criticalCssCode(
   support: CriticalCssSupport | undefined,
   page: string,
   css: readonly CssFile[],
+  base: string,
   warn: (message: string) => void,
 ): CriticalCssCode {
   if (!support || support.shape === 'none') return NO_CRITICAL_CSS
+
+  // The runtime inlines a sheet without the `media` of its link, so the CSS of
+  // a file the page links only with `media` goes in `@media` (see
+  // cssForLinkMedia). The CLI links its CSS without `media`; Vite keeps the
+  // `media` of a link in index.html.
+  const media = linkedCssMedia(pageText(page), base)
 
   if (support.shape === 'plans') {
     // Like the CLI: a plan per CSS file, with the file's path as `href`. The
@@ -135,8 +147,18 @@ export function criticalCssCode(
     // CSP would block without it.
     const plans: unknown[] = []
     for (const file of css) {
+      const scoped = cssForLinkMedia(file.text, media.get(file.fileName), PLANS_KEEP_MEDIA)
+      if (scoped.reason !== undefined) {
+        // No plan, so the runtime leaves the link as it is (and logs that it
+        // cannot find the sheet) instead of loading it for all media.
+        warn(
+          `${file.fileName} gets no critical CSS: ${scoped.reason}. @angular/ssr logs ` +
+            '"Unable to locate stylesheet" for it on each render.',
+        )
+        continue
+      }
       try {
-        plans.push(support.compile(file.text, file.fileName))
+        plans.push(support.compile(scoped.css, file.fileName))
       } catch (error) {
         warn(`could not compile ${file.fileName} for critical CSS: ${String(error)}`)
       }
@@ -163,7 +185,11 @@ export function criticalCssCode(
       continue
     }
     names.set(name, file.fileName)
-    const text = rebaseCssUrls(file.text, file.fileName)
+    const scoped = cssForLinkMedia(file.text, media.get(file.fileName), ASSETS_KEEP_MEDIA)
+    // An empty asset, which the runtime leaves the link as it is for.
+    if (scoped.reason !== undefined)
+      warn(`${file.fileName} gets no critical CSS: ${scoped.reason}.`)
+    const text = scoped.reason === undefined ? rebaseCssUrls(scoped.css, file.fileName) : ''
     assets.push(
       `${guardedJson(name)}: { size: ${Buffer.byteLength(text, 'utf-8')}, hash: '', ` +
         `text: () => Promise.resolve(${guardedJson(text)}) }`,
@@ -849,7 +875,13 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
           ssrEntryImport,
           baseHref,
           indexHtmlContent: page,
-          criticalCss: criticalCssCode(await detectSupport(entry, warn), page, indexCss, warn),
+          criticalCss: criticalCssCode(
+            await detectSupport(entry, warn),
+            page,
+            indexCss,
+            resolvedConfig.base,
+            warn,
+          ),
         })
       }
 
@@ -912,7 +944,7 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
       const entry = watchEntries.get(environment.name)
       const support = entry === undefined ? undefined : await detectSupport(entry, warn)
       // One line each (see CriticalCssCode), and the CSS file count may change between rounds.
-      const criticalCss = criticalCssCode(support, page, css, warn)
+      const criticalCss = criticalCssCode(support, page, css, resolvedConfig.base, warn)
 
       // One line, so the code after it keeps its line in the source map. A
       // template literal reads CRLF and CR as LF, so the text is the same as

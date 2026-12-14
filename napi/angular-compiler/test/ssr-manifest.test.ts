@@ -12,7 +12,7 @@ import {
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { runInNewContext } from 'node:vm'
 
 import { createBuilder, type InlineConfig } from 'vite'
@@ -35,7 +35,14 @@ import {
   ngcmOffset,
   type SsrManifestPluginOptions,
 } from '../vite-plugin/angular-ssr-manifest-plugin.js'
-import { findNonce, rebaseCssUrls, stylesheetHrefs } from '../vite-plugin/critical-css.js'
+import {
+  ASSETS_KEEP_MEDIA,
+  cssForLinkMedia,
+  findNonce,
+  PLANS_KEEP_MEDIA,
+  rebaseCssUrls,
+  stylesheetLinks,
+} from '../vite-plugin/critical-css.js'
 
 const manifestQuery = '?oxc-angular-ssr-manifest'
 
@@ -1586,12 +1593,197 @@ describe('SSR Manifest Generation (Issue #60)', () => {
 
       it('finds the stylesheets the page links', () => {
         expect(
-          stylesheetHrefs(
-            '<link rel="Preload StyleSheet" href="a.css"><link rel=stylesheet href=b.css?x&amp;y>' +
+          stylesheetLinks(
+            '<link rel="Preload StyleSheet" href="a.css"><link rel=stylesheet href=b.css?x&amp;y media=print>' +
               '<link rel="preload" href="c.css"><link rel="stylesheet">' +
+              '<link rel="stylesheet" href="f.css" media="(width &gt;= 1px)">' +
               '<!-- <link rel="stylesheet" href="d.css"> --><script>"<link rel=stylesheet href=e.css>"</script>',
           ),
-        ).toEqual(['a.css', 'b.css?x&y'])
+        ).toEqual([
+          { href: 'a.css', media: undefined },
+          { href: 'b.css?x&y', media: 'print' },
+          // As written, as @angular/ssr reads it.
+          { href: 'f.css', media: '(width &gt;= 1px)' },
+        ])
+      })
+
+      describe('stylesheets linked with media', () => {
+        // print.css only for print, wide.css for two media, both.css also for
+        // all media, lazy.css not linked (CSS of a lazy chunk).
+        const MEDIA_PAGE =
+          '<html><head><link rel="stylesheet" media="print" href="./assets/print.css">' +
+          '<link rel="stylesheet" media="screen and (min-width: 1px)" href="./assets/wide.css">' +
+          "<link rel=stylesheet media='print' href=assets/wide.css?v=2>" +
+          '<link rel="stylesheet" media="print" href="./assets/both.css">' +
+          '<link rel="stylesheet" media=" ALL " href="./assets/both.css">' +
+          '</head><body><main>x</main><app-root></app-root></body></html>'
+        const MEDIA_BUNDLE = {
+          ...page(MEDIA_PAGE),
+          ...cssAsset('assets/print.css', 'main{display:none}'),
+          ...cssAsset('assets/wide.css', '\uFEFFmain{color:red}'),
+          ...cssAsset('assets/both.css', 'main{color:blue}'),
+          ...cssAsset('assets/lazy.css', '.lazy{}'),
+        }
+        const WRAPPED = {
+          'assets/print.css': '@media print{main{display:none}}',
+          'assets/wide.css': '@media screen and (min-width: 1px), print{main{color:red}}',
+          'assets/both.css': 'main{color:blue}',
+          'assets/lazy.css': '.lazy{}',
+        }
+
+        it('puts the CSS of a file linked only with media in @media', async () => {
+          const plans = await manifest(newRoot(), MEDIA_BUNDLE)
+          expect(plans.warnings).toEqual([])
+          expect(plans.app.criticalCssPlans).toEqual(
+            Object.entries(WRAPPED).map(([href, css]) => ['plan', href, css]),
+          )
+
+          const assets = await manifest(tempRoot(), MEDIA_BUNDLE)
+          expect(assets.warnings).toEqual([])
+          for (const [fileName, css] of Object.entries(WRAPPED)) {
+            expect(await assets.app.assets[basename(fileName)].text()).toBe(css)
+          }
+        })
+
+        it('reads the media of the links of the built page when the client built earlier', async () => {
+          const root = tempRoot(MEDIA_PAGE)
+          writeSsrPackage(root, { beasties: '0.5.5' }, FAKE_COMPILER)
+          mkdirSync(join(root, 'dist/client/assets'))
+          for (const [fileName, { source }] of Object.entries(MEDIA_BUNDLE)) {
+            if (fileName.endsWith('.css'))
+              writeFileSync(join(root, 'dist/client', fileName), source)
+          }
+          const build = app(root)
+          const [code] = await build.server(ENGINE)
+          expect(build.warnings).toEqual([])
+          // Only the linked files.
+          expect(readApp(code!).criticalCssPlans).toEqual(
+            Object.entries(WRAPPED)
+              .filter(([href]) => href !== 'assets/lazy.css')
+              .map(([href, css]) => ['plan', href, css]),
+          )
+        })
+
+        it('gives no critical CSS for a link whose media the runtime would load as all', async () => {
+          // 22.2+ keeps `(prefers-color-scheme: dark)`, not a range; before 22.2 neither.
+          const bundle = {
+            ...page(
+              '<html><head><link rel="stylesheet" media="(prefers-color-scheme: dark)" href="/assets/dark.css">' +
+                '<link rel="stylesheet" media="(width >= 600px)" href="/assets/range.css">' +
+                '<link rel="stylesheet" media="print" href="/assets/open.css"></head>' +
+                '<body><main>x</main></body></html>',
+            ),
+            ...cssAsset('assets/dark.css', 'main{color:white}'),
+            ...cssAsset('assets/range.css', 'main{display:none}'),
+            ...cssAsset('assets/open.css', 'main{content:"}'),
+          }
+          const plans = await manifest(newRoot(), bundle)
+          // No plan: the runtime leaves the link as it is.
+          expect(plans.app.criticalCssPlans).toEqual([
+            ['plan', 'assets/dark.css', '@media (prefers-color-scheme: dark){main{color:white}}'],
+          ])
+          expect(plans.warnings).toEqual([
+            'assets/range.css gets no critical CSS: the page links it with media="(width >= 600px)", ' +
+              'which @angular/ssr would load as "all" once it defers the link. @angular/ssr logs ' +
+              '"Unable to locate stylesheet" for it on each render.',
+            'assets/open.css gets no critical CSS: the page links it with media="print", and its ' +
+              'blocks, strings or comments do not close, so it cannot be put in @media. @angular/ssr ' +
+              'logs "Unable to locate stylesheet" for it on each render.',
+          ])
+
+          const assets = await manifest(tempRoot(), bundle)
+          // An empty asset: the runtime leaves the link as it is, and logs nothing.
+          for (const name of ['dark.css', 'range.css', 'open.css']) {
+            expect(await assets.app.assets[name].text()).toBe('')
+          }
+          expect(assets.warnings).toHaveLength(3)
+          expect(assets.warnings[0]).toBe(
+            'assets/dark.css gets no critical CSS: the page links it with media="(prefers-color-scheme: dark)", ' +
+              'which @angular/ssr would load as "all" once it defers the link.',
+          )
+        })
+
+        it('wraps CSS in @media only when every block, string and comment closes', () => {
+          const wrap = (css: string) => cssForLinkMedia(css, ['print'], PLANS_KEEP_MEDIA)
+          for (const css of [
+            'a{b:url(x.png)}',
+            'a{content:"}\\""}b{content:\'{\'}',
+            '/* } */a{}',
+            'a\\}{}',
+            '@import url(x.css);@layer a, b;',
+            '',
+          ]) {
+            expect(wrap(css), css).toEqual({ css: `@media print{${css}}` })
+          }
+          for (const css of [
+            'a{}}b{}',
+            'a{',
+            'a{b:f(}',
+            '/* a{}',
+            'a{content:"}',
+            'a{content:"\n"}',
+            'a[b{}',
+          ]) {
+            expect(wrap(css).reason, css).toContain('do not close')
+          }
+          expect(cssForLinkMedia('a{', undefined, PLANS_KEEP_MEDIA)).toEqual({ css: 'a{' })
+        })
+
+        it('keeps the media that each @angular/ssr keeps on the link it defers', () => {
+          // Checked against the beasties of @angular/ssr 21.2.33 (validateMediaQuery)
+          // and 0.5.5's isSafeMediaValue: [media, before 22.2, 22.2+].
+          const cases: [string, boolean, boolean][] = [
+            ['print', true, true],
+            ['not print', true, true],
+            [' print , screen and (max-width: 600px)', true, true],
+            ['screen and (min-width:1px)', true, true],
+            ['(min-width: 768px) and (max-width: 1024px)', true, true],
+            ['not all and (monochrome)', true, true],
+            ['(min-resolution: 1.5dppx)', true, true],
+            ['(min-aspect-ratio: 16/9)', true, false],
+            ['(prefers-color-scheme: dark)', false, true],
+            ['screen and (hover: hover)', false, true],
+            ['only screen', false, true],
+            ['Print', false, true],
+            ['screen and (MIN-WIDTH: 1px)', false, true],
+            ['(width >= 600px)', false, false],
+            ['(width &gt;= 600px)', false, false],
+            ["x');alert(1);('", false, false],
+            ['print{}', false, false],
+          ]
+          for (const [media, before, plans] of cases) {
+            expect([media, ASSETS_KEEP_MEDIA.test(media), PLANS_KEEP_MEDIA.test(media)]).toEqual([
+              media,
+              before,
+              plans,
+            ])
+          }
+        })
+
+        it.skipIf(!REAL_BEASTIES)(
+          'inlines only for the media of the link with the real beasties',
+          async () => {
+            const { app } = await manifest(newRoot({ link: REAL_BEASTIES! }), MEDIA_BUNDLE)
+            const { createProcessor } = await import(
+              pathToFileURL(join(REAL_BEASTIES!, 'dist/runtime.mjs')).href
+            )
+            const warnings: string[] = []
+            const html = createProcessor(app.criticalCssPlans, {
+              preload: 'media-script',
+              logger: { warn: (message: string) => warnings.push(message) },
+            }).process(MEDIA_PAGE.replace('<app-root></app-root>', ''))
+            const [, style] = html.match(/<style>(.*?)<\/style>/)!
+            // The runtime inlines a sheet once per link.
+            const wide = '@media screen and (min-width: 1px), print{main{color:red}}'
+            expect(style).toBe(
+              `@media print{main{display:none}}${wide}${wide}main{color:blue}main{color:blue}`,
+            )
+            expect(html).toContain(
+              'media="print" href="./assets/wide.css" data-beasties-media="screen and (min-width: 1px)"',
+            )
+            expect(warnings).toEqual([])
+          },
+        )
       })
 
       it('rebases relative url()s as the compiler of @angular/ssr 22.2+ does', () => {
