@@ -636,6 +636,66 @@ fn namespace_re_exports() {
     );
 }
 
+/// A `const` alias of a member read off a namespace re-export, in the
+/// derived file (`const A = nsx.Base`, `const N = nsx` then `N.Base`) or in
+/// the file the base is imported from (`export const Re = m.nsx.Base`).
+#[test]
+fn const_aliases_of_namespace_members() {
+    assert_ng2016(
+        &[
+            ("base.ts", DIRECTIVE_BASE),
+            ("barrel.ts", "export * as nsx from './base';"),
+            ("re.ts", "import * as m from './barrel';\nexport const Re = m.nsx.Base;"),
+            (
+                "main.ts",
+                "import {Component} from '@angular/core';
+                 import {nsx} from './barrel';
+                 import {Re} from './re';
+                 const A = nsx.Base;
+                 const N = nsx;
+                 @Component({selector: 'a', template: ''}) export class C1 extends A {}
+                 @Component({selector: 'b', template: ''}) export class C2 extends Re {}
+                 @Component({selector: 'c', template: ''}) export class C3 extends N.Base {}",
+            ),
+        ],
+        &[("component", "C1", "Base"), ("component", "C2", "Base"), ("component", "C3", "Base")],
+    );
+}
+
+/// An anonymous `export default class` is no class to ngtsc's
+/// `readBaseClass` (`isNamedClassDeclaration`): the walk stops there, both
+/// when it has the constructor and when its own base does.
+#[test]
+fn anonymous_default_class_bases() {
+    assert_ng2016(
+        &[
+            (
+                "root.ts",
+                "import {Directive} from '@angular/core';
+                 @Directive() export abstract class Root { constructor(x: string) {} }",
+            ),
+            (
+                "anon.ts",
+                "import {Root} from './root';\nexport default abstract class extends Root {}",
+            ),
+            (
+                "anon2.ts",
+                "import {Directive} from '@angular/core';
+                 @Directive() export default abstract class { constructor(x: string) {} }",
+            ),
+            (
+                "main.ts",
+                "import {Component} from '@angular/core';
+                 import Anon from './anon';
+                 import Anon2 from './anon2';
+                 @Component({selector: 'a', template: ''}) export class C5 extends Anon {}
+                 @Component({selector: 'b', template: ''}) export class C6 extends Anon2 {}",
+            ),
+        ],
+        &[],
+    );
+}
+
 /// Files that import each other: a base file importing the derived file
 /// (c40), and an `extends` cycle across files, which ends with no error.
 #[test]

@@ -2164,15 +2164,24 @@ fn base_class<'a>(
     if reads.found {
         return None;
     }
-    base_of_value(evaluator.evaluate(expr), Some(expr), consts.scope())
+    base_of_value(evaluator.evaluate(expr), BaseRef::Expr(expr), consts.scope())
+}
+
+/// A base class reference as written: the expression of an `extends`
+/// clause, or a top-level variable of the file.
+#[derive(Clone, Copy)]
+enum BaseRef<'a> {
+    Expr(&'a Expression<'a>),
+    #[cfg(feature = "cross_file_elision")]
+    Name(&'a str),
 }
 
 /// What a base class reference evaluates to (see [`base_class`]): a class of
-/// this file, or an import. `expr` is the expression evaluated, read for a
-/// member of an import.
+/// this file, or an import. `written` is the reference evaluated, read for
+/// a member of an import.
 fn base_of_value<'a>(
     value: Value<'a>,
-    expr: Option<&Expression<'_>>,
+    written: BaseRef<'a>,
     file: &FileScope<'a>,
 ) -> Option<BaseClass<'a>> {
     match value {
@@ -2198,8 +2207,8 @@ fn base_of_value<'a>(
             path: vec![name],
         }),
         // A member read off an import (`nsx.Base` of `import {nsx}`,
-        // `m.nsx.Base` of `import * as m`), as written in the clause.
-        value if value.is_import() => imported_member_path(expr?, file),
+        // `m.nsx.Base` of `import * as m`), also through `const` aliases.
+        value if value.is_import() => imported_member_path(written, file),
         _ => None,
     }
 }
@@ -2218,7 +2227,11 @@ pub(crate) fn invalid_ctor_of_alias<'a>(
     steps: u32,
 ) -> Option<std::string::String> {
     let steps_left = steps.checked_sub(1)?;
-    match base_of_value(Evaluator::new(consts).evaluate_name(name), None, consts.scope())? {
+    match base_of_value(
+        Evaluator::new(consts).evaluate_name(name),
+        BaseRef::Name(name),
+        consts.scope(),
+    )? {
         BaseClass::Local(class) => {
             invalid_ctor_from(class, import_map, consts, scope, imported, steps_left)
         }
@@ -2226,30 +2239,44 @@ pub(crate) fn invalid_ctor_of_alias<'a>(
     }
 }
 
-/// The import and member path of `expr`, a chain of static member reads
+/// The import and member path of `written`, a chain of static member reads
 /// (`a.b.c`) off a top-level import binding `a`: for `import {a}` (or a
 /// default import), the export then the members; for `import * as a`, the
-/// members.
-fn imported_member_path<'a>(expr: &Expression<'_>, file: &FileScope<'a>) -> Option<BaseClass<'a>> {
+/// members. A top-level variable on the way stands for its initializer, as
+/// the evaluator reads it: `const A = nsx.Base` then `A`, `const N = nsx`
+/// then `N.Base`.
+fn imported_member_path<'a>(written: BaseRef<'a>, file: &FileScope<'a>) -> Option<BaseClass<'a>> {
     let mut members = std::vec::Vec::new();
-    let mut current = expr.without_parentheses();
-    let root = loop {
-        match current {
+    let mut current = match written {
+        BaseRef::Expr(expr) => expr,
+        #[cfg(feature = "cross_file_elision")]
+        BaseRef::Name(name) => file.initializer(name)?,
+    };
+    // A bound for `const A = B.x, B = A.y`.
+    for _ in 0..MAX_BASE_STEPS {
+        match current.without_parentheses() {
             Expression::StaticMemberExpression(member) if !member.optional => {
                 members.push(member.property.name.to_string());
-                current = member.object.without_parentheses();
+                current = &member.object;
             }
-            Expression::Identifier(id) => break id.name.as_str(),
+            Expression::Identifier(id) => match file.import(&id.name) {
+                Some(import) => {
+                    members.extend(import.imported.map(str::to_string));
+                    if members.is_empty() {
+                        return None;
+                    }
+                    members.reverse();
+                    return Some(BaseClass::Imported {
+                        module: import.module.to_string(),
+                        path: members,
+                    });
+                }
+                None => current = file.initializer(&id.name)?,
+            },
             _ => return None,
         }
-    };
-    if members.is_empty() {
-        return None;
     }
-    let import = file.import(root)?;
-    members.extend(import.imported.map(str::to_string));
-    members.reverse();
-    Some(BaseClass::Imported { module: import.module.to_string(), path: members })
+    None
 }
 
 /// Whether ngtsc registers `class`, whose constructor has a parameter with

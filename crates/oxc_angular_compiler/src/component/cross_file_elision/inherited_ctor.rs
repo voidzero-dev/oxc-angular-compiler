@@ -133,6 +133,10 @@ impl CrossFileAnalyzer {
         let from_file = Path::new(file);
         let imported = |next: ImportedBase| self.imported_invalid_ctor(from_file, &next, iterator);
         match find_class(program, name) {
+            // ngtsc's `readBaseClass` takes only a named class
+            // (`isNamedClassDeclaration`): an anonymous `export default
+            // class` stops the walk, whatever its constructor or base.
+            Some(class) if class.id.is_none() => None,
             Some(class) => invalid_ctor_from(class, &import_map, &consts, scope, &imported, steps),
             None => invalid_ctor_of_alias(
                 allocator.alloc_str(name),

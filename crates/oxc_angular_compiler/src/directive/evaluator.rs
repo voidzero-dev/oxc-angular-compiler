@@ -968,7 +968,7 @@ impl<'a> FileScope<'a> {
     /// The expression the top-level variable `name` is initialized with: its
     /// initializer or, destructured from an object or array literal, the part
     /// it binds (`transform` in `const { transform } = { transform: f }` is `f`).
-    fn initializer(&self, name: &str) -> Option<&'a Expression<'a>> {
+    pub(crate) fn initializer(&self, name: &str) -> Option<&'a Expression<'a>> {
         let Variable::Init(init, path) = self.variables.get(name)? else { return None };
         let mut init: &'a Expression<'a> = init;
         for key in path {
