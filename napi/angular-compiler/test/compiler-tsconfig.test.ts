@@ -166,6 +166,23 @@ describe('the tsconfig the compiler reads', () => {
     expect(await compiledWith(root, {})).toEqual([undefined, undefined])
   })
 
+  // A root tsconfig.json created after the first transform (while the dev
+  // server runs) is used from the next transform: no tsconfig found is not
+  // kept for the build.
+  it('is the root tsconfig.json once it is created', async () => {
+    const root = tempRoot({ 'x.html': '<p>x</p>' })
+    const { plugin } = await resolvedPlugin(root, {})
+    expect((await transform(plugin, join(root, 'x.ts'), COMPONENT)).errors).toEqual([])
+    expect(tsconfigPaths()).toEqual([undefined, undefined])
+
+    spies.transformAngularFile.mockClear()
+    spies.extractComponentUrls.mockClear()
+    const expected = join(root, 'tsconfig.json')
+    writeFileSync(expected, JSON.stringify({ compilerOptions: {} }))
+    expect((await transform(plugin, join(root, 'x.ts'), COMPONENT)).errors).toEqual([])
+    expect(tsconfigPaths()).toEqual([expected, expected])
+  })
+
   it("does not set Vite's tsconfig without the plugin option", async () => {
     const root = tempRoot(ALL)
     expect((await resolvedPlugin(root, {})).viteTsconfig).toBeUndefined()

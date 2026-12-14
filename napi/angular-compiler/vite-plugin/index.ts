@@ -1066,14 +1066,17 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     return statSync(rootTsconfig, { throwIfNoEntry: false })?.isFile() ? rootTsconfig : undefined
   }
 
-  // `appTsconfigPath` for the config it was last looked up with: once per
-  // build or dev server start, not once per transform.
-  let compilerTsconfig: { config: ResolvedConfig | undefined; path: string | undefined } | undefined
+  // `appTsconfigPath` for the config it was last found with: once per
+  // build or dev server start, not once per transform. Not kept when none
+  // was found: a root `tsconfig.json` created later is used from the next
+  // transform (until then, one stat per transform).
+  let compilerTsconfig: { config: ResolvedConfig | undefined; path: string } | undefined
   function compilerTsconfigPath(): string | undefined {
     if (!compilerTsconfig || compilerTsconfig.config !== resolvedConfig) {
-      compilerTsconfig = { config: resolvedConfig, path: appTsconfigPath(resolvedConfig) }
+      const path = appTsconfigPath(resolvedConfig)
+      compilerTsconfig = path === undefined ? undefined : { config: resolvedConfig, path }
     }
-    return compilerTsconfig.path
+    return compilerTsconfig?.path
   }
 
   /**
