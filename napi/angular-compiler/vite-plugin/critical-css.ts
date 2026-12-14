@@ -113,31 +113,71 @@ function findPackageJson(name: string, fromDir: string): string | undefined {
   }
 }
 
-// beasties src/urls.ts, as the compiler of @angular/ssr 22.2+ rewrites them,
-// except that a quoted URL may have spaces around it (`url( 'x.png' )`), as CSS
-// allows: beasties reads that as the bare URL `'x.png'`.
-const URL_RE_G = /url\(\s*(?:'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)")\s*\)|url\(([^()]*)\)/gis
+// A `url()` at its start, as beasties src/urls.ts reads it, except that a
+// quoted URL may have spaces around it (`url( 'x.png' )`), as CSS allows:
+// beasties reads that as the bare URL `'x.png'`.
+const URL_RE_Y = /url\(\s*(?:'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)")\s*\)|url\(([^()]*)\)/iy
 const ABSOLUTE_URL_RE = /^(?:[a-z][\w+.-]*:|\/\/|\/|#)/i
+// What may come before `url(` for it to be the function, not the end of a name.
+const NAME_CHAR_RE = /[\w\-\u0080-￿\\]/
 
 /**
  * The CSS with each relative `url()` made relative to the page instead of the
  * file, as beasties' compiler does with `href` (its `rewriteCssUrls`): with
  * Vite's `base: './'` a font in `assets/index.css` is `url(./font.woff2)`,
  * which inlined into the page must read `url(assets/font.woff2)`. URLs with a
- * scheme, `//`, `/` or `#` stay.
+ * scheme, `//`, `/` or `#` stay. Unlike beasties, a `url(` in a comment, in a
+ * string (`content: "url(x)"`) or at the end of a longer name is left as is.
  */
 export function rebaseCssUrls(css: string, fileName: string): string {
   const dir = posix.dirname(fileName)
   if (dir === '.' || dir === '') return css
-  return css.replace(
-    URL_RE_G,
-    (match, singleQuoted?: string, doubleQuoted?: string, bare?: string) => {
+  let out = ''
+  let copied = 0
+  let i = 0
+  while (i < css.length) {
+    const char = css[i]
+    if (char === '/' && css[i + 1] === '*') {
+      const end = css.indexOf('*/', i + 2)
+      i = end === -1 ? css.length : end + 2
+    } else if (char === '"' || char === "'") {
+      i = stringEnd(css, i)
+    } else if (char === '\\') {
+      i += 2
+    } else if ((char === 'u' || char === 'U') && !NAME_CHAR_RE.test(css[i - 1] ?? ' ')) {
+      URL_RE_Y.lastIndex = i
+      const match = URL_RE_Y.exec(css)
+      if (!match) {
+        i++
+        continue
+      }
+      const [, singleQuoted, doubleQuoted, bare] = match
       const quote = singleQuoted !== undefined ? "'" : doubleQuoted !== undefined ? '"' : ''
       const url = singleQuoted ?? doubleQuoted ?? bare?.trim() ?? ''
-      if (!url || ABSOLUTE_URL_RE.test(url)) return match
-      return `url(${quote}${posix.join(dir, url)}${quote})`
-    },
-  )
+      if (url && !ABSOLUTE_URL_RE.test(url)) {
+        out += css.slice(copied, i) + `url(${quote}${posix.join(dir, url)}${quote})`
+        copied = URL_RE_Y.lastIndex
+      }
+      i = URL_RE_Y.lastIndex
+    } else {
+      i++
+    }
+  }
+  return out + css.slice(copied)
+}
+
+/** Where the CSS string starting at `start` ends: after its closing quote, or at a newline. */
+function stringEnd(css: string, start: number): number {
+  const quote = css[start]
+  let i = start + 1
+  while (i < css.length) {
+    const char = css[i]
+    if (char === '\\') i += 2
+    else if (char === quote) return i + 1
+    else if (char === '\n') return i
+    else i++
+  }
+  return i
 }
 
 /** The pattern of the Angular CLI's findNonce (@angular/build src/utils/index-file/nonce.ts). */

@@ -1793,6 +1793,18 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         expect(rebaseCssUrls("a{b:url( 'x.png' )}", 'a/b/c.css')).toBe("a{b:url('a/b/x.png')}")
         expect(rebaseCssUrls('a{b:url(\n  "x y.png"\t)}', 'a/c.css')).toBe('a{b:url("a/x y.png")}')
         expect(rebaseCssUrls('a{b:url( x.png )}', 'a/c.css')).toBe('a{b:url(a/x.png)}')
+        // Only url() functions: not in a string, a comment or at the end of a longer name.
+        const untouched =
+          ".e::before{content:\"url(icon.svg)\"}.f::after{content:'a\\' url(x)'}" +
+          '/* url(x.png) */.g{--my-url(x):1}[data-u="url(y)"]{b:myurl(z)}'
+        expect(rebaseCssUrls(untouched, 'assets/m.css')).toBe(untouched)
+        expect(rebaseCssUrls('.e{content:"url(x)";background:url(y.png)}', 'assets/m.css')).toBe(
+          '.e{content:"url(x)";background:url(assets/y.png)}',
+        )
+        // An unclosed comment or string runs on; a string also ends at a newline.
+        expect(rebaseCssUrls('a{b:"x\nc:url(y.png)}/* url(z)', 'a/m.css')).toBe(
+          'a{b:"x\nc:url(a/y.png)}/* url(z)',
+        )
         expect(rebaseCssUrls('a{b:url(x.png)}', 'index.css')).toBe('a{b:url(x.png)}')
         expect(rebaseCssUrls('a{b:url(  )}', 'assets/i.css')).toBe('a{b:url(  )}')
       })
