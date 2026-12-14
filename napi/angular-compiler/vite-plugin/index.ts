@@ -152,6 +152,25 @@ export interface PluginOptions {
   ssrEntry?: string
 
   /**
+   * Give `@angular/ssr` the client CSS in the SSR manifest, so it inlines the critical CSS of each
+   * server-rendered page and loads the stylesheets without blocking rendering, like the Angular
+   * CLI's `optimization.styles.inlineCritical` (default: true, as in its production builds).
+   *
+   * For `@angular/ssr` 22.2+, the manifest has the critical CSS plans of the `beasties` that
+   * `@angular/ssr` depends on, and the page's `ngCspNonce` as `nonce`; before 22.2, the CSS files
+   * as server assets. `index.csr.html` gets no critical CSS: unlike the CLI, the plugin does not
+   * inline it at build time.
+   *
+   * As with the CLI, the critical CSS is an inline `<style>`, and the stylesheets load with an inline
+   * script (22.2+) or, before 22.2, inline `onload` handlers (a script with the nonce when the
+   * page has `ngCspNonce`). Under a CSP that blocks
+   * inline scripts and styles, put `ngCspNonce` on the app root (22.2+: the plugin passes the nonce
+   * of the built `index.html` as `nonce`; before 22.2, `@angular/ssr` reads it from each rendered
+   * page), or set this to `false`; otherwise the stylesheets stay `media="print"`.
+   */
+  inlineCriticalCss?: boolean
+
+  /**
    * Angular version to target.
    *
    * Controls which runtime instructions are emitted. For example, Angular 19
@@ -2403,6 +2422,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     }),
     ssrManifestPlugin({
       ssrEntry: options.ssrEntry,
+      inlineCriticalCss: options.inlineCriticalCss,
     }),
     asyncDownlevelPlugin({
       zoneless: options.zoneless,

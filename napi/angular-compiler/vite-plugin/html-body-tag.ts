@@ -1,17 +1,19 @@
 /**
- * Finds the first `<body>` start tag of an HTML page, as parse5 finds it.
+ * Finds the start tags of an HTML page as parse5 finds them, such as the first
+ * `<body>` start tag.
  *
- * The Angular CLI adds `ngcm` to the body with parse5-html-rewriting-stream, so
- * this ports the parts of parse5 8 that decide where a tag is:
+ * The Angular CLI adds `ngcm` to the body with parse5-html-rewriting-stream, and
+ * finds the `ngCspNonce` attribute with it, so this ports the parts of parse5 8
+ * that decide where a tag is:
  *
  * - the tokenizer states (parse5 src/tokenizer/index.ts), with their names,
  * - the parser feedback that puts the tokenizer in a text state after
  *   `<script>`, `<style>`, `<title>`... outside SVG and MathML, and tracks those
  *   namespaces (parse5-sax-parser src/parser-feedback-simulator.ts).
  *
- * It builds no tokens: only tag names, the attributes the feedback reads, and
- * offsets. Character references never start or end a tag, so they are only
- * decoded in the one value the feedback compares (see `isIntegrationPoint`).
+ * It builds no tokens: only tag names, attributes and offsets. Character
+ * references never start or end a tag, so attribute values are as written,
+ * except in the one value the feedback compares (see `isIntegrationPoint`).
  * A tag ends only at a `>`, so the end of the page ends the search in any state.
  */
 
@@ -26,12 +28,40 @@ export interface BodyStartTag {
   hasNgcm: boolean
 }
 
+/** A start tag, as parse5 emits it. */
+export interface StartTag {
+  /** The lowercase tag name. */
+  name: string
+  /**
+   * The attributes by lowercase name, in the order of the tag, with values as
+   * written (character references not decoded). A duplicate is dropped, as
+   * parse5 drops it.
+   */
+  attrs: ReadonlyMap<string, string>
+  /** Where an attribute added to the tag goes (see BodyStartTag). */
+  attrsEnd: number
+}
+
 /**
  * The first `<body>` start tag of `html`, or undefined when there is none or it
  * is cut off at the end. `html` has CR and CRLF read as LF, as the parse5
  * preprocessor reads them.
  */
 export function bodyStartTag(html: string): BodyStartTag | undefined {
+  let body: BodyStartTag | undefined
+  forEachStartTag(html, (tag) => {
+    if (tag.name !== 'body') return false
+    body = { attrsEnd: tag.attrsEnd, hasNgcm: tag.attrs.has('ngcm') }
+    return true
+  })
+  return body
+}
+
+/**
+ * Calls `visit` with each start tag of `html` in order, until it returns true.
+ * A tag cut off at the end is not visited. `html` has CR and CRLF read as LF.
+ */
+export function forEachStartTag(html: string, visit: (tag: StartTag) => boolean | void): void {
   const feedback = new ParserFeedback()
   let state: State = 'DATA'
   let lastStartTagName = ''
@@ -110,7 +140,7 @@ export function bodyStartTag(html: string): BodyStartTag | undefined {
         break
       case 'PLAINTEXT':
         // Text to the end of the page.
-        return undefined
+        return
 
       case 'TAG_OPEN':
         if (isAsciiLetter(c)) {
@@ -533,15 +563,13 @@ export function bodyStartTag(html: string): BodyStartTag | undefined {
       state = 'DATA'
       if (!isStartTag) {
         feedback.onEndTag(tagName)
-      } else if (tagName === 'body') {
-        return { attrsEnd: missingValue ? nameEnd : attrsEnd, hasNgcm: attrs.has('ngcm') }
       } else {
+        if (visit({ name: tagName, attrs, attrsEnd: missingValue ? nameEnd : attrsEnd })) return
         lastStartTagName = tagName
         state = feedback.onStartTag(tagName, attrs, selfClosing) ?? state
       }
     }
   }
-  return undefined
 }
 
 type State =

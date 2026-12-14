@@ -10,10 +10,12 @@
  *    includes the `ssr` environment `vite build --ssr` builds)
  * 2. Appends an import of the manifest setup to files that use AngularNodeAppEngine/AngularAppEngine
  * 3. Provides the client's built index.html as a server asset for SSR rendering
+ * 4. Gives @angular/ssr the client's CSS for critical CSS inlining (see critical-css.ts)
  *
  * @see https://github.com/voidzero-dev/oxc-angular-compiler/issues/60
  */
 
+import { randomBytes } from 'node:crypto'
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -22,6 +24,18 @@ import { basename, dirname, join, relative, resolve } from 'node:path'
 import type { Plugin, ResolvedConfig, Rolldown, ViteBuilder } from 'vite'
 import { normalizePath } from 'vite'
 
+import {
+  ASSETS_KEEP_MEDIA,
+  type CriticalCssSupport,
+  type CssFile,
+  cssForLinkMedia,
+  detectCriticalCss,
+  findNonce,
+  linkedCssFiles,
+  linkedCssMedia,
+  PLANS_KEEP_MEDIA,
+  rebaseCssUrls,
+} from './critical-css.js'
 import { bodyStartTag } from './html-body-tag.js'
 
 /**
@@ -38,6 +52,38 @@ function escapeUnsafeChars(str: string): string {
 }
 
 /**
+ * The page as the body of a template literal. Its text never holds the prefix
+ * of the watch placeholders (see PAGE_PREFIX): `\x5f` reads as the same `_`.
+ */
+function pageLiteralBody(page: string): string {
+  return escapeUnsafeChars(page).replaceAll(PAGE_PREFIX, '\\x5f' + PAGE_PREFIX.slice(1))
+}
+
+/**
+ * A value as JSON, which never holds the prefix of the watch placeholders: in
+ * JSON a letter or `_` is only in a string, where `\u005f` reads as the same `_`.
+ */
+function guardedJson(value: unknown): string {
+  return JSON.stringify(value).replaceAll(PAGE_PREFIX, '\\u005f' + PAGE_PREFIX.slice(1))
+}
+
+/**
+ * A Map of the object's entries that also has them as its own properties.
+ *
+ * @angular/ssr 19.0.0-19.0.2 read the app manifest's `assets` and the engine
+ * manifest's `entryPoints` as Maps (`get`, `has`, `size`); 19.0.3+ read them as
+ * objects (`assets[path]`, `Object.keys(entryPoints)`, `entryPoints[locale]`).
+ * The installed @angular/ssr is resolved from the entry, maybe only at run
+ * time, and its version need not match @angular/core's, so the manifest
+ * serves both. Asset keys end in `.html` or `.css` (critical CSS files, see
+ * critical-css.ts), so neither a lookup nor `Object.assign` hits a Map or
+ * Object method or `__proto__`.
+ */
+function mapAndObject(object: string): string {
+  return `((o) => Object.assign(new Map(Object.entries(o)), o))(${object})`
+}
+
+/**
  * Generate the code that calls ɵsetAngularAppManifest.
  *
  * This sets up the app-level manifest with bootstrap function and server assets.
@@ -46,15 +92,127 @@ export function generateAppManifestCode(options: {
   ssrEntryImport: string
   baseHref: string
   indexHtmlContent: string
+  /** The manifest's critical CSS fields and CSS assets (see criticalCssCode); default: none. */
+  criticalCss?: CriticalCssCode
 }): string {
-  const { ssrEntryImport, baseHref, indexHtmlContent } = options
+  const { ssrEntryImport, baseHref, indexHtmlContent, criticalCss = NO_CRITICAL_CSS } = options
   return appManifestCode(
     ssrEntryImport,
     baseHref,
-    `\`${escapeUnsafeChars(indexHtmlContent)}\``,
-    String(Buffer.byteLength(indexHtmlContent, 'utf-8')),
+    `\`${pageLiteralBody(indexHtmlContent)}\``,
+    String(pageSize(indexHtmlContent)),
     String(ngcmOffset(indexHtmlContent)),
+    criticalCss.fields,
+    criticalCss.assets,
   )
+}
+
+/** The critical CSS parts of the app manifest, as object literals of one line. */
+export interface CriticalCssCode {
+  /** `inlineCriticalCss`, and `criticalCssPlans` and `nonce` for @angular/ssr 22.2+. */
+  fields: string
+  /** The CSS files as server assets for @angular/ssr before 22.2, by bare file name. */
+  assets: string
+}
+
+const NO_CRITICAL_CSS: CriticalCssCode = { fields: '{ inlineCriticalCss: false }', assets: '{}' }
+
+/**
+ * The critical CSS parts of the app manifest for the page and the client CSS,
+ * as the Angular CLI writes them for the installed @angular/ssr (see
+ * critical-css.ts). `support` undefined turns inlining off. `base` is Vite's
+ * `base`, to find the CSS files that the page links. `warn` gets what the
+ * runtime cannot inline.
+ */
+export function criticalCssCode(
+  support: CriticalCssSupport | undefined,
+  page: string,
+  css: readonly CssFile[],
+  base: string,
+  warn: (message: string) => void,
+): CriticalCssCode {
+  if (!support || support.shape === 'none') return NO_CRITICAL_CSS
+
+  // The runtime inlines a sheet without the `media` of its link, so the CSS of
+  // a file the page links only with `media` goes in `@media` (see
+  // cssForLinkMedia). The CLI links its CSS without `media`; Vite keeps the
+  // `media` of a link in index.html.
+  const media = linkedCssMedia(pageText(page), base)
+
+  if (support.shape === 'plans') {
+    // Like the CLI: a plan per CSS file, with the file's path as `href`. The
+    // runtime matches a link whose href, without `./`, `/`, query and hash,
+    // is that path or ends in `/` and it, so any Vite `base` works. The nonce
+    // goes on the inlined <style> and the script that swaps `media`, which a
+    // CSP would block without it.
+    const plans: unknown[] = []
+    for (const file of css) {
+      const scoped = cssForLinkMedia(file.text, media.get(file.fileName), PLANS_KEEP_MEDIA)
+      if (scoped.reason !== undefined) {
+        // No plan, so the runtime leaves the link as it is (and logs that it
+        // cannot find the sheet) instead of loading it for all media.
+        warn(
+          `${file.fileName} gets no critical CSS: ${scoped.reason}. @angular/ssr logs ` +
+            '"Unable to locate stylesheet" for it on each render.',
+        )
+        continue
+      }
+      try {
+        plans.push(support.compile(scoped.css, file.fileName))
+      } catch (error) {
+        warn(`could not compile ${file.fileName} for critical CSS: ${String(error)}`)
+      }
+    }
+    const nonce = findNonce(pageText(page))
+    const fields = ['inlineCriticalCss: true']
+    if (plans.length) fields.push(`criticalCssPlans: ${guardedJson(plans)}`)
+    if (nonce) fields.push(`nonce: ${guardedJson(nonce)}`)
+    return { fields: `{ ${fields.join(', ')} }`, assets: '{}' }
+  }
+
+  // Before 22.2 the runtime reads a linked stylesheet as the asset named by
+  // its last path segment, so two files of the same name cannot both be read.
+  const assets: string[] = []
+  const names = new Map<string, string>()
+  for (const file of css) {
+    const name = file.fileName.slice(file.fileName.lastIndexOf('/') + 1)
+    const first = names.get(name)
+    if (first !== undefined) {
+      warn(
+        `${file.fileName} and ${first} have the same file name, and @angular/ssr before 22.2 ` +
+          `reads critical CSS by file name, so pages that link ${file.fileName} inline ${first}.`,
+      )
+      continue
+    }
+    names.set(name, file.fileName)
+    const scoped = cssForLinkMedia(file.text, media.get(file.fileName), ASSETS_KEEP_MEDIA)
+    // An empty asset, which the runtime leaves the link as it is for.
+    if (scoped.reason !== undefined)
+      warn(`${file.fileName} gets no critical CSS: ${scoped.reason}.`)
+    const text = scoped.reason === undefined ? rebaseCssUrls(scoped.css, file.fileName) : ''
+    assets.push(
+      `${guardedJson(name)}: { size: ${Buffer.byteLength(text, 'utf-8')}, hash: '', ` +
+        `text: () => Promise.resolve(${guardedJson(text)}) }`,
+    )
+  }
+  return {
+    fields: '{ inlineCriticalCss: true }',
+    assets: assets.length ? `{ ${assets.join(', ')} }` : '{}',
+  }
+}
+
+/** The text of the page in a template literal, which reads CRLF and CR as LF. */
+function pageText(page: string): string {
+  return page.replace(/\r\n?/g, '\n')
+}
+
+/**
+ * The UTF-8 byte length of the text that `text()` returns, like the Angular
+ * CLI, which subtracts one byte for each CRLF (@angular/build
+ * src/utils/server-rendering/manifest.ts). A lone CR reads as LF, one byte too.
+ */
+function pageSize(page: string): number {
+  return Buffer.byteLength(pageText(page), 'utf-8')
 }
 
 /**
@@ -73,7 +231,7 @@ export function generateAppManifestCode(options: {
  * or MathML is not the tag.
  */
 export function ngcmOffset(page: string): number {
-  const tag = bodyStartTag(page.replace(/\r\n?/g, '\n'))
+  const tag = bodyStartTag(pageText(page))
   return !tag || tag.hasNgcm ? -1 : tag.attrsEnd
 }
 
@@ -87,6 +245,8 @@ function appManifestCode(
   page: string,
   size: string,
   ngcmAt: string,
+  criticalCssFields: string,
+  criticalCssAssets: string,
 ): string {
   // Like the Angular CLI in server output mode, ship the page as both assets.
   // `index.server.html` is rendered on the server. `index.csr.html` is served
@@ -97,10 +257,11 @@ function appManifestCode(
   // The page is embedded once; index.csr.html adds the CLI's `ngcm` attribute
   // to its <body> (see ngcmOffset). @angular/ssr only calls `text()` of these
   // two assets, never reads `size` or `hash`.
-  // The CLI also inlines critical CSS into index.csr.html at build time, and
-  // lists the CSS files as server assets (critical CSS plans in 22.2+) to
-  // inline it into rendered pages. The plugin does neither, so no page gets
-  // critical CSS from this manifest, even with `inlineCriticalCss`.
+  // Like the CLI, the manifest gives @angular/ssr the client CSS, so rendered
+  // pages get critical CSS: CSS server assets and `inlineCriticalCss` before
+  // 22.2, `criticalCssPlans` and `nonce` in 22.2+ (see criticalCssCode). The
+  // CLI also inlines critical CSS into index.csr.html at build time; the
+  // plugin does not, so index.csr.html (served as is) has none.
   return `
 import { ɵsetAngularAppManifest as __oxc_setAppManifest } from '@angular/ssr';
 
@@ -122,15 +283,16 @@ const __oxc_indexCsrHtml = {
 
 __oxc_setAppManifest({
   bootstrap: () => import('${ssrEntryImport}').then(m => m.default),
-  inlineCriticalCss: true,
+  ...${criticalCssFields},
   baseHref: '${baseHref}',
   locale: undefined,
   routes: undefined,
   entryPointToBrowserMapping: undefined,
-  assets: {
+  assets: ${mapAndObject(`{
     'index.csr.html': __oxc_indexCsrHtml,
     'index.server.html': __oxc_indexHtml,
-  },
+    ...${criticalCssAssets},
+  }`)},
 });
 `
 }
@@ -160,13 +322,13 @@ __oxc_setEngineManifest({
   basePath: '${basePath}',
   allowedHosts: [],
   supportedLocales: { '': '' },
-  entryPoints: {
+  entryPoints: ${mapAndObject(`{
     '': () => Promise.resolve({
       ɵgetOrCreateAngularServerApp: __oxc_getOrCreateAngularServerApp,
       ɵdestroyAngularServerApp: __oxc_destroyAngularServerApp,
       ɵextractRoutesAndCreateRouteTree: __oxc_extractRoutesAndCreateRouteTree,
     }),
-  },
+  }`)},
 });
 `
 }
@@ -174,13 +336,18 @@ __oxc_setEngineManifest({
 export interface SsrManifestPluginOptions {
   /** Path to main.server.ts (the Angular SSR bootstrap file). Auto-detected if not specified. */
   ssrEntry?: string
+  /**
+   * Give @angular/ssr the client CSS, so it inlines the critical CSS of each
+   * rendered page (default: true, as the Angular CLI's production builds).
+   */
+  inlineCriticalCss?: boolean
 }
 
-// In `vite build --app --watch`, the server's manifest holds these free
-// identifiers until its renderChunk fills in the page of the client round.
-const PAGE_TOKEN = '__oxc_angular_index_html__'
-const PAGE_SIZE_TOKEN = '__oxc_angular_index_html_size__'
-const PAGE_NGCM_TOKEN = '__oxc_angular_index_html_ngcm__'
+// In `vite build --app --watch`, the server's manifest holds free identifiers
+// that start with this until its renderChunk fills in the page of the client
+// round. Each plugin instance adds a random part (see ssrManifestPlugin), so
+// user code cannot hold them, and an embedded page never holds the prefix.
+const PAGE_PREFIX = '__oxc_angular_index_html'
 
 // The entry imports its manifest module as `./<entry file>?oxc-angular-ssr-manifest`,
 // which resolves to `<entry path>?oxc-angular-ssr-manifest`. Neither looks like a
@@ -202,7 +369,7 @@ interface ClientRound {
 
 /** What a watched server environment embedded, to know when it must rebuild. */
 interface ServerState {
-  /** The page its last round embedded. */
+  /** The page and CSS its last round embedded (see clientKey). */
   page?: string
   /** Its renderChunk calls that wait for a client round. */
   waiting: number
@@ -251,6 +418,22 @@ function sourceText(source: string | Uint8Array): string {
   return typeof source === 'string' ? source : Buffer.from(source).toString()
 }
 
+/** All CSS files of a client bundle, as the Angular CLI takes all of its CSS output files. */
+function bundleCss(bundle: Rolldown.OutputBundle): CssFile[] {
+  const files: CssFile[] = []
+  for (const output of Object.values(bundle)) {
+    if (output.type === 'asset' && output.fileName.endsWith('.css')) {
+      files.push({ fileName: output.fileName, text: sourceText(output.source) })
+    }
+  }
+  return files
+}
+
+/** What a server embeds from a client round, to compare rounds. */
+function clientKey(page: string, css: readonly CssFile[]): string {
+  return JSON.stringify([page, css])
+}
+
 function isBuilder(environment: Environment): boolean {
   return !!environment.getTopLevelConfig?.().builder
 }
@@ -287,27 +470,34 @@ function isAppClient(environment: Environment): boolean {
 /**
  * The page to embed when the client built none in this run: the client
  * outDir's index.html from an earlier run, the source index.html, or a
- * minimal page. `warning` says why the page may be wrong.
+ * minimal page. `warning` says why the page may be wrong. `css` (with `base`,
+ * Vite's `base`) also reads the CSS files that the built page links; the
+ * other pages link no built CSS.
  */
 async function fallbackPage(
   config: EnvironmentConfig,
   builder: boolean,
   advice: string,
-): Promise<{ page: string; warning?: string }> {
+  css?: { base: string },
+): Promise<{ page: string; warning?: string; css: CssFile[] }> {
   // A client built by an earlier run. buildStart runs before Vite empties outDir.
   const clientOutDir = config.environments?.client?.build?.outDir
   const builtPath = clientOutDir && resolve(config.root, clientOutDir, 'index.html')
   if (builtPath) {
+    let page: string | undefined
     try {
-      const page = await readFile(builtPath, 'utf-8')
+      page = await readFile(builtPath, 'utf-8')
+    } catch {
+      // Not built yet.
+    }
+    if (page !== undefined) {
       return {
         page,
         warning: builder
           ? `${builtPath} comes from an earlier client build and may be stale.` + advice
           : undefined,
+        css: css ? await linkedCssFiles(pageText(page), dirname(builtPath), css.base) : [],
       }
-    } catch {
-      // Not built yet.
     }
   }
 
@@ -316,6 +506,7 @@ async function fallbackPage(
     const page = await readFile(sourcePath, 'utf-8')
     return {
       page,
+      css: [],
       warning:
         `built client index.html not found${builtPath ? ` at ${builtPath}` : ''}; ` +
         `embedding the source ${sourcePath}, so server- and client-rendered pages will load the source entry.` +
@@ -328,6 +519,7 @@ async function fallbackPage(
     // No index.html at all: a page with only the root element.
     return {
       page: MINIMAL_PAGE,
+      css: [],
       warning:
         `no index.html found at ${builtPath ? `${builtPath} or ` : ''}${sourcePath}; ` +
         'embedding a minimal page with no app scripts, so server-rendered pages do not hydrate ' +
@@ -344,11 +536,24 @@ async function fallbackPage(
  * Vite plugin that generates Angular SSR manifests for AngularNodeAppEngine.
  */
 export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
+  const nonce = randomBytes(8).toString('hex')
+  const PAGE_TOKEN = `${PAGE_PREFIX}_${nonce}__`
+  const PAGE_SIZE_TOKEN = `${PAGE_PREFIX}_size_${nonce}__`
+  const PAGE_NGCM_TOKEN = `${PAGE_PREFIX}_ngcm_${nonce}__`
+  // Object literals of the critical CSS fields and the CSS assets (see criticalCssCode).
+  const CSS_FIELDS_TOKEN = `${PAGE_PREFIX}_css_fields_${nonce}__`
+  const CSS_ASSETS_TOKEN = `${PAGE_PREFIX}_css_assets_${nonce}__`
+  const inlineCriticalCss = options.inlineCriticalCss !== false
+
   let resolvedConfig: ResolvedConfig
   let ssrEntryPath: string
   let indexHtmlContent: string | undefined
+  // The client CSS for critical CSS, from the same build as indexHtmlContent.
+  let indexCss: CssFile[] = []
   // The client environment's built index.html, when it was built first in this run.
   let clientIndexHtml: Rolldown.OutputAsset | undefined
+  // The CSS files of that client bundle.
+  let clientIndexCss: CssFile[] = []
   // The fallback warning of each server environment, emitted once it injects the manifest.
   const fallbackWarnings = new Map<string | undefined, string>()
 
@@ -356,8 +561,9 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
   // must embed the page of the same client round, but the two environments
   // build at the same time. So the server waits for that round in renderChunk.
 
-  // The page the `client` environment built last in this run.
+  // The page the `client` environment built last in this run, and its CSS files.
   let clientPage: string | undefined
+  let clientPageCss: CssFile[] = []
   // The client round in progress.
   let clientRound: ClientRound | undefined
   // The first client round ended (with or without a page).
@@ -372,6 +578,27 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
   // Making the file failed once, so do not try (and warn) again.
   let stampFailed = false
   const servers = new Map<string, ServerState>()
+
+  // How the @angular/ssr of each server entry inlines critical CSS, and the
+  // entry of each watched server environment (its renderChunk needs it).
+  const criticalCssSupport = new Map<string, Promise<CriticalCssSupport>>()
+  const watchEntries = new Map<string, string>()
+  const warnedCriticalCss = new Set<string>()
+  const detectSupport = async (
+    entry: string,
+    warn: (message: string) => void,
+  ): Promise<CriticalCssSupport | undefined> => {
+    if (!inlineCriticalCss) return undefined
+    let support = criticalCssSupport.get(entry)
+    if (!support) criticalCssSupport.set(entry, (support = detectCriticalCss(entry)))
+    const result = await support
+    // Once per plugin instance, also across entries and watch rounds.
+    if (result.warning && !warnedCriticalCss.has(result.shape)) {
+      warnedCriticalCss.add(result.shape)
+      warn(result.warning)
+    }
+    return result
+  }
 
   const serverState = (name: string): ServerState => {
     let state = servers.get(name)
@@ -444,21 +671,28 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
         }
         if (environment?.config.consumer !== 'client') return
         const asset = bundle['index.html']
-        if (asset?.type === 'asset') clientIndexHtml = asset
+        const css = asset?.type === 'asset' && inlineCriticalCss ? bundleCss(bundle) : []
+        if (asset?.type === 'asset') {
+          clientIndexHtml = asset
+          clientIndexCss = css
+        }
         if (!isAppClient(environment)) return
 
-        if (asset?.type === 'asset') clientPage = sourceText(asset.source)
-        // A watched server that embedded another page, and is not building
+        if (asset?.type === 'asset') {
+          clientPage = sourceText(asset.source)
+          clientPageCss = css
+        }
+        // A watched server that embedded another page or CSS, and is not building
         // now (a build in progress takes this page in renderChunk), must rebuild.
-        const page = clientPage
+        const key = clientPage === undefined ? undefined : clientKey(clientPage, clientPageCss)
         const rebuild =
-          page !== undefined &&
+          key !== undefined &&
           [...servers.values()].some(
             (server) =>
               server.page !== undefined &&
               !server.building &&
               server.waiting === 0 &&
-              server.page !== page,
+              server.page !== key,
           )
         endClientRound(false)
         if (rebuild && stampPath) {
@@ -507,7 +741,10 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
         if (config.consumer === 'client') {
           if (isAppClient(this.environment) && !clientRound) clientRound = newClientRound()
           // A watch round must not reuse the page of the previous round.
-          if (isWatch(this.environment, this.meta)) clientIndexHtml = undefined
+          if (isWatch(this.environment, this.meta)) {
+            clientIndexHtml = undefined
+            clientIndexCss = []
+          }
           return
         }
         if (config.consumer !== 'server') return
@@ -547,11 +784,18 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
         // index.server.html from the augmented page).
         if (clientIndexHtml) {
           indexHtmlContent = sourceText(clientIndexHtml.source)
+          indexCss = clientIndexCss
           return
         }
 
-        const fallback = await fallbackPage(config, builder, advice)
+        const fallback = await fallbackPage(
+          config,
+          builder,
+          advice,
+          inlineCriticalCss ? { base: resolvedConfig.base } : undefined,
+        )
         indexHtmlContent = fallback.page
+        indexCss = fallback.css
         if (fallback.warning) fallbackWarnings.set(name, fallback.warning)
       },
     },
@@ -599,9 +843,10 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
       },
     },
 
-    load(id) {
+    async load(id) {
       if (!id.endsWith(MANIFEST_QUERY) || this.environment?.config.consumer !== 'server') return
       const baseHref = resolvedConfig.base || '/'
+      const entry = id.slice(0, -MANIFEST_QUERY.length)
 
       // Import main.server.ts relative to the entry, the directory of this module.
       const fileDir = dirname(id)
@@ -610,14 +855,35 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
         ssrEntryImport = './' + ssrEntryImport
       }
 
-      // In `vite build --app --watch`, renderChunk fills in the page.
-      const appManifest = isAppWatchServer(this.environment, this.meta)
-        ? appManifestCode(ssrEntryImport, baseHref, PAGE_TOKEN, PAGE_SIZE_TOKEN, PAGE_NGCM_TOKEN)
-        : generateAppManifestCode({
-            ssrEntryImport,
-            baseHref,
-            indexHtmlContent: indexHtmlContent || '',
-          })
+      // In `vite build --app --watch`, renderChunk fills in the page and its CSS.
+      let appManifest: string
+      if (isAppWatchServer(this.environment, this.meta)) {
+        watchEntries.set(this.environment.name, entry)
+        appManifest = appManifestCode(
+          ssrEntryImport,
+          baseHref,
+          PAGE_TOKEN,
+          PAGE_SIZE_TOKEN,
+          PAGE_NGCM_TOKEN,
+          CSS_FIELDS_TOKEN,
+          CSS_ASSETS_TOKEN,
+        )
+      } else {
+        const page = indexHtmlContent || ''
+        const warn = (message: string) => this.warn(message)
+        appManifest = generateAppManifestCode({
+          ssrEntryImport,
+          baseHref,
+          indexHtmlContent: page,
+          criticalCss: criticalCssCode(
+            await detectSupport(entry, warn),
+            page,
+            indexCss,
+            resolvedConfig.base,
+            warn,
+          ),
+        })
+      }
 
       const engineManifest = generateAppEngineManifestCode({
         basePath: baseHref,
@@ -628,7 +894,10 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
 
     async renderChunk(code) {
       const environment = this.environment
-      if (environment?.config.consumer !== 'server' || !code.includes(PAGE_TOKEN)) return null
+      // Only the builds whose load emitted the placeholders.
+      if (!environment || !isAppWatchServer(environment, this.meta) || !code.includes(PAGE_TOKEN)) {
+        return null
+      }
       const server = serverState(environment.name)
 
       // Wait for the client round in progress, or for the first one when the
@@ -651,28 +920,42 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
 
       server.building = false
       let page = clientPage
+      let css = clientPageCss
       let warning: string | undefined
       if (page === undefined) {
-        ;({ page, warning } = await fallbackPage(environment.config, true, ''))
+        ;({ page, warning, css } = await fallbackPage(
+          environment.config,
+          true,
+          '',
+          inlineCriticalCss ? { base: resolvedConfig.base } : undefined,
+        ))
       } else if (round?.failed) {
         warning =
           'the client build failed, so the embedded index.html (served as index.server.html and ' +
           'index.csr.html) comes from the previous client build and may be stale.'
       }
-      server.page = page
+      server.page = clientKey(page, css)
       if (warning && !server.warned) {
         server.warned = true
         this.warn(warning)
       }
 
+      const warn = (message: string) => this.warn(message)
+      const entry = watchEntries.get(environment.name)
+      const support = entry === undefined ? undefined : await detectSupport(entry, warn)
+      // One line each (see CriticalCssCode), and the CSS file count may change between rounds.
+      const criticalCss = criticalCssCode(support, page, css, resolvedConfig.base, warn)
+
       // One line, so the code after it keeps its line in the source map. A
       // template literal reads CRLF and CR as LF, so the text is the same as
       // the multi-line literal outside watch mode.
-      const literal = '`' + escapeUnsafeChars(page).replace(/\r\n?|\n/g, '\\n') + '`'
+      const literal = '`' + pageLiteralBody(page).replace(/\r\n?|\n/g, '\\n') + '`'
       return {
         code: code
-          .replaceAll(PAGE_SIZE_TOKEN, String(Buffer.byteLength(page, 'utf-8')))
+          .replaceAll(PAGE_SIZE_TOKEN, String(pageSize(page)))
           .replaceAll(PAGE_NGCM_TOKEN, String(ngcmOffset(page)))
+          .replaceAll(CSS_FIELDS_TOKEN, () => criticalCss.fields)
+          .replaceAll(CSS_ASSETS_TOKEN, () => criticalCss.assets)
           .replaceAll(PAGE_TOKEN, () => literal),
         map: null,
       }

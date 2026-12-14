@@ -247,7 +247,10 @@ export default defineConfig({
       writeFileSync(mainPath, `${mainSource}\nconsole.log('oxc-705')\n`)
       const second = await settle(first.entry)
       expect(second.server).not.toContain(first.entry)
-      expect(log).not.toContain('vite-ssr-manifest')
+      // The fixture has no @angular/ssr, so critical CSS warns once that it is not found.
+      const ssrNotFound = /^.*could not read @angular\/ssr\/package\.json.*$/gm
+      expect(log.match(ssrNotFound)).toHaveLength(1)
+      expect(log.replaceAll(ssrNotFound, '')).not.toContain('vite-ssr-manifest')
     } finally {
       child.kill()
       writeFileSync(mainPath, mainSource)
@@ -307,6 +310,13 @@ export default defineConfig({
 
     // Both page assets of the app manifest, from one copy of the page
     expectPageAssets(content)
+    // `assets` and `entryPoints` are Maps with the same own properties, for
+    // @angular/ssr 19.0.0-19.0.2 (Maps) and later versions (objects).
+    expect(
+      content.match(
+        /Object\.assign\(\s*new Map\(\s*Object\.entries\(\s*([\w$]+)\s*\)\s*\),\s*\1\s*\)/g,
+      ),
+    ).toHaveLength(2)
   })
 
   test('injected engine manifest includes entryPoints and supportedLocales', () => {
