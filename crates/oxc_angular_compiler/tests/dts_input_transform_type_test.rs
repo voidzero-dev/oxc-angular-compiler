@@ -130,8 +130,6 @@ const COMMENTS_KEPT: &[(&str, &str)] = &[
     // comments.
     ("string | /* c */ number", "string | /* c */ number"),
     ("[`${string}`, /** x */ number]", "[`${string}`, /** x */ number]"),
-    // `isWhiteSpaceSingleLine` covers U+200B: the JSDoc stays `number`'s.
-    ("string | /** doc */\u{200B} number", "string | /** doc */ number"),
     // An elision is zero-width right after its preceding comma: comments
     // before the comma stay with the previous element, comments after it
     // are the elision's intervening trivia.
@@ -161,13 +159,36 @@ const COMMENTS_KEPT: &[(&str, &str)] = &[
     ("`${string}t${ /** k */ number}z`", "`${string}t${ /** k */number}z`"),
     // A `typeof` name's parts are emitted separately.
     ("typeof val.a.\n/** j */\nb", "typeof val.a.\n    /** j */\n    b"),
-    // NEL (U+0085) is whitespace in TypeScript's trivia scans.
-    ("(/* a */\u{85}/** b */ x: string) => void", "(/* a */ /** b */ x: string) => void"),
 ];
 
 #[test]
 fn comments_kept() {
     check(COMMENTS_KEPT);
+}
+
+/// U+200B and U+0085 between tokens: TypeScript 6.0 (the version Angular 22
+/// needs) reads them as whitespace, so ngtsc 22.1.7 writes
+/// `string | /** doc */ number` and `(/* a */ /** b */ x: string) => void`.
+/// Since oxc 0.163 the parser follows TypeScript 7 and ECMAScript instead and
+/// rejects both characters, so the file is an error rather than compiled.
+#[test]
+fn zero_width_space_and_next_line_between_tokens_are_errors() {
+    for ty in ["string | /** doc */\u{200B} number", "(/* a */\u{85}/** b */ x: string) => void"] {
+        let source = SOURCE.replace("%TYPE%", ty);
+        let allocator = Allocator::default();
+        let result = transform_angular_file(
+            &allocator,
+            "t.ts",
+            &source,
+            Some(&TransformOptions::default()),
+            None,
+        );
+        assert!(
+            result.diagnostics.iter().any(|d| d.to_string().contains("Invalid Character")),
+            "expected an invalid character error for {ty:?}, got {:?}",
+            result.diagnostics.iter().map(ToString::to_string).collect::<Vec<_>>()
+        );
+    }
 }
 
 /// ngtsc adds `import * as i1 from './other'` and writes `i1.Other`; oxc
