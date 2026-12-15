@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.0.48 - 2026-12-15
+
+- Added critical CSS for server-rendered pages (`inlineCriticalCss`, on by default like the Angular CLI) for `@angular/ssr` 19 to 22.3, and shipped the SSR page as `index.csr.html` too, so `RenderMode.Client` routes work.
+- Fixed the SSR manifest: asset sizes, placeholder text in your own files, and `@angular/ssr` 19.0.0–19.0.2.
+- Passed Vite's `tsconfig`, else the root `tsconfig.json`, to the compiler, using the referenced project that includes each file (as `ng new` sets up).
+- Namespaced CSS variables like Angular 22.1 (`--x`, `--global--x`).
+- Reported NG2016 for base classes in other files, and added the `strictInjectionParameters` option (NG2003 for `@Injectable`) with a warning when it differs from the tsconfig.
+- Matched ngtsc for constructors: `() => []` for an empty constructor, rest params, and JIT `ctorParameters` for every class (nested ones too), with no panic on enums.
+- Matched Angular's templates: control instructions for static `formControlName` and `ngModel`, `ngNonBindable` with `<ng-template>`, `<ng-content>` and `i18n-*`, `[attr.x]` on `<ng-template>`, `<ng-template>` inside `<svg>`, errors for bindings to event attributes (`[attr.onclick]`), the `data-` prefix, HTML-escaped `{{ }}`, and Angular 19/20 output.
+- Updated Oxc to 0.163 and other dependencies. Since this Oxc, U+200B and U+0085 between tokens are a parse error (TypeScript 6 accepts them).
+
 ## 0.0.47 - 2026-12-10
 
 - Deferred standalone components, directives and pipes from packages and workspace libraries when they are used only in `@defer`, reading their `.d.ts` like ngtsc.
