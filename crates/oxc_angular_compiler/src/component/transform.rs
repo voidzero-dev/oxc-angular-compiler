@@ -8428,7 +8428,8 @@ fn resolve_implicit_defer<'a>(
                     !classes.next().copied().flatten().is_some_and(|(name, _)| is_removed(&name))
                 });
                 // Nothing left to resolve at runtime: like a standalone
-                // component without `imports`, it gets no `dependencies`.
+                // component without `imports`, it lists at most itself
+                // (`add_standalone_self_dependency`).
                 if raw_imports.entries.is_empty()
                     && defer_block_dependencies.is_some()
                     && metadata.standalone
@@ -8445,6 +8446,42 @@ fn resolve_implicit_defer<'a>(
         }
     }
     (defer_block_dependencies, implicitly_deferred_imports)
+}
+
+/// A standalone component's template scope holds the component itself
+/// (`StandaloneComponentScopeReader` in ngtsc's `standalone.ts`), so a
+/// template that uses its own selector, or `ng-component` without one, gets
+/// `dependencies: [Cmp]`. With `imports`, `ɵɵgetComponentDepsFactory` adds the
+/// component at runtime. Without them (absent, `[]`, or all moved into
+/// `@defer` blocks) the emitted list is static and must name it here.
+fn add_standalone_self_dependency<'a>(
+    allocator: &'a Allocator,
+    metadata: &mut ComponentMetadata<'a>,
+    nodes: &[crate::ast::r3::R3Node<'a>],
+) {
+    if !metadata.standalone
+        || metadata.declaration_list_emit_mode != super::metadata::DeclarationListEmitMode::Direct
+        || metadata.declarations.iter().any(|dep| dep.type_name == metadata.class_name)
+    {
+        return;
+    }
+    let selector = metadata.selector.as_ref().map_or("ng-component", |s| s.as_str());
+    if !super::defer_resolver::template_may_match_selectors(
+        nodes,
+        &crate::pipeline::selector::CssSelector::parse(selector),
+    ) {
+        return;
+    }
+    // First, like the scope, which holds the component before its imports.
+    metadata.declarations.insert(
+        0,
+        TemplateDependency::directive(
+            allocator,
+            metadata.class_name,
+            Ident::from(allocator.alloc_str(selector)),
+            true,
+        ),
+    );
 }
 
 /// ngtsc's checks of `@Component.deferredImports` against the target Angular
@@ -8693,6 +8730,7 @@ fn compile_component_full<'a>(
                 can_defer,
             ),
         };
+        add_standalone_self_dependency(allocator, metadata, &r3_result.nodes);
         // A `deferredImports` array (before v22.2) gives every block all its
         // classes. Without `deferBlockDependencies`, the linker would leave
         // the blocks no dependency function to load them (#654).
@@ -8883,6 +8921,7 @@ fn compile_component_full<'a>(
             resolve_implicit_defer(metadata, &r3_result.nodes, options, import_selector, can_defer)
         }
     };
+    add_standalone_self_dependency(allocator, metadata, &r3_result.nodes);
 
     // Build the deferrable-dependencies resolver from
     // `@Component.deferredImports`.

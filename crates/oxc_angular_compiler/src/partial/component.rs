@@ -280,7 +280,8 @@ pub fn compile_declare_component_from_metadata<'a>(
 
     // Standalone components with imports: OXC's analyzer sets
     // `declaration_list_emit_mode = RuntimeResolved` when
-    // `metadata.raw_imports.is_some()` (decorator.rs:281) and does NOT
+    // `metadata.raw_imports.is_some()` (end of `extract_component_metadata`
+    // in decorator.rs; a literal `imports: []` leaves it `None`) and does NOT
     // populate `meta.declarations` — full mode emits
     // `ɵɵgetComponentDepsFactory(MyComponent, [imports])` at runtime
     // instead. Partial mode can't do that (the linker re-emits a static
