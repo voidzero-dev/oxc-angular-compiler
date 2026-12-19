@@ -698,3 +698,27 @@ export class C {
         linked.code
     );
 }
+
+/// ngtsc's partial declaration of a recursive standalone component lists the
+/// component itself, since its scope holds it (`StandaloneComponentScopeReader`).
+/// The linker then emits `dependencies: [Tree]`.
+#[test]
+fn recursive_standalone_component_lists_itself_in_partial_mode() {
+    let allocator = Allocator::default();
+    let source = "import { Component } from '@angular/core';
+
+@Component({ selector: 'app-tree', imports: [], template: '<app-tree/>' })
+export class Tree {}
+";
+    let code = compile_partial(&allocator, "tree.component.ts", source);
+    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        compact.contains(r#"dependencies:[{kind:"component",type:Tree,selector:"app-tree"}]"#),
+        "{code}"
+    );
+
+    let linked = link(&allocator, &code, "tree.component.mjs");
+    assert!(linked.linked, "{code}");
+    let linked_compact: String = linked.code.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(linked_compact.contains("dependencies:[Tree]"), "{}", linked.code);
+}

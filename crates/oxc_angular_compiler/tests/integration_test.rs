@@ -747,6 +747,110 @@ export class B {}
     assert!(!collapsed.contains("ɵɵgetComponentDepsFactory(B"), "{code}");
 }
 
+/// The `ɵɵdefineComponent` call of `class_name`, without whitespace.
+fn component_def(code: &str, class_name: &str) -> String {
+    let collapsed: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    let start = collapsed
+        .find(&format!("ɵɵdefineComponent({{type:{class_name},"))
+        .unwrap_or_else(|| panic!("no ɵcmp for {class_name}:\n{code}"));
+    // The call ends at its balancing `)`. This assumes the parentheses inside
+    // its string literals balance too.
+    let mut depth = 0;
+    let end = collapsed[start..]
+        .char_indices()
+        .find_map(|(index, c)| {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            (depth == 0 && c == ')').then_some(start + index)
+        })
+        .expect("end of ɵcmp");
+    collapsed[start..=end].to_string()
+}
+
+/// With `imports: []` and a template that doesn't use the component's own
+/// selector, ngtsc's scope matches nothing and it emits no `dependencies`, the
+/// same as for a component without `imports`. A runtime
+/// `ɵɵgetComponentDepsFactory(Cmp, [])` call would resolve nothing.
+#[test]
+fn test_standalone_empty_imports_emits_no_dependencies() {
+    let allocator = Allocator::default();
+    let source = r"
+import { Component } from '@angular/core';
+
+@Component({ selector: 'app-a', imports: [], template: '<p>a</p>' })
+export class A {}
+
+@Component({ selector: 'app-b', standalone: true, imports: [ /* none */ ], template: '<p>b</p>' })
+export class B {}
+";
+
+    let result = transform_angular_file(&allocator, "empty.component.ts", source, None, None);
+    assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
+
+    let code = &result.code;
+    assert!(!code.contains("ɵɵgetComponentDepsFactory"), "{code}");
+    for class_name in ["A", "B"] {
+        assert!(!component_def(code, class_name).contains("dependencies:"), "{code}");
+    }
+}
+
+/// A standalone component's scope holds the component itself
+/// (`StandaloneComponentScopeReader`), so a recursive template gets
+/// `dependencies: [Cmp]` from ngtsc whether `imports` is absent or `[]`.
+#[test]
+fn test_standalone_recursive_component_depends_on_itself() {
+    let allocator = Allocator::default();
+    let source = r#"
+import { Component, input } from '@angular/core';
+
+@Component({ selector: 'app-tree', template: '@if (depth() > 0) { <app-tree [depth]="depth() - 1"/> }' })
+export class Tree { depth = input(0); }
+
+@Component({ selector: 'app-list', imports: [], template: '<button (click)="n = 1"></button><app-list/>' })
+export class List { n = 0; }
+
+@Component({ selector: 'app-leaf', imports: [], template: '<app-tree/>' })
+export class Leaf {}
+"#;
+
+    let result = transform_angular_file(&allocator, "tree.component.ts", source, None, None);
+    assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
+
+    let code = &result.code;
+    assert!(!code.contains("ɵɵgetComponentDepsFactory"), "{code}");
+    assert!(component_def(code, "Tree").contains("dependencies:[Tree]"), "{code}");
+    assert!(component_def(code, "List").contains("dependencies:[List]"), "{code}");
+    // `<app-tree>` isn't in Leaf's scope (ngtsc's type check reports NG8001
+    // unless a schema allows it), and Leaf doesn't list itself.
+    assert!(!component_def(code, "Leaf").contains("dependencies:"), "{code}");
+}
+
+/// When every `imports` entry moves into `@defer` blocks, the component
+/// still lists itself for a recursive use outside them.
+#[test]
+fn test_recursive_component_keeps_itself_when_imports_move_into_defer() {
+    let allocator = Allocator::default();
+    let source = r"
+import { Component } from '@angular/core';
+
+@Component({ selector: 'app-dep', template: 'dep' })
+export class Dep {}
+
+@Component({ selector: 'app-tree', imports: [Dep], template: '@defer { <app-dep/> } <app-tree/>' })
+export class Tree {}
+";
+
+    let result = transform_angular_file(&allocator, "tree.component.ts", source, None, None);
+    assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
+
+    let code = &result.code;
+    assert!(!code.contains("ɵɵgetComponentDepsFactory(Tree"), "{code}");
+    assert!(component_def(code, "Tree").contains("dependencies:[Tree]"), "{code}");
+}
+
 /// Aliased imports must use the original exported name in `m.X`, not the
 /// local alias.
 #[test]

@@ -23,6 +23,7 @@ use crate::directive::{
     extract_input_metadata_in, extract_output_metadata_in, merge_by_class_property,
     merge_host_bindings, parse_decorator_io, try_unwrap_forward_ref,
 };
+use crate::output::ast::OutputExpression;
 use crate::output::oxc_converter::convert_oxc_expression;
 
 /// Extract component metadata from a class with decorators.
@@ -327,6 +328,17 @@ pub fn extract_component_metadata<'a>(
     // - Standalone components with raw imports also use RuntimeResolved
     // - Standalone components without raw imports use Direct
     // See: packages/compiler-cli/src/ngtsc/annotations/component/src/handler.ts:1249-1252
+    //
+    // A literal `imports: []` counts as no `imports`: its scope holds only the
+    // component itself, as in ngtsc's full compilation, so it needs no runtime
+    // `ɵɵgetComponentDepsFactory(Cmp, [])` call. The template compiler adds
+    // the component to `dependencies` when the template uses its own
+    // selector (`add_standalone_self_dependency` in transform.rs).
+    if metadata.standalone
+        && matches!(&metadata.raw_imports, Some(OutputExpression::LiteralArray(array)) if array.entries.is_empty())
+    {
+        metadata.raw_imports = None;
+    }
     if !metadata.standalone || metadata.raw_imports.is_some() {
         metadata.declaration_list_emit_mode =
             super::metadata::DeclarationListEmitMode::RuntimeResolved;
@@ -3225,6 +3237,28 @@ mod tests {
             assert_eq!(meta.declaration_list_emit_mode, DeclarationListEmitMode::RuntimeResolved);
             // And raw_imports should be populated with the array expression
             assert!(meta.raw_imports.is_some());
+        });
+    }
+
+    #[test]
+    fn test_standalone_with_empty_imports_uses_direct_mode() {
+        use super::super::metadata::DeclarationListEmitMode;
+
+        let code = "
+            import {Component} from '@angular/core';
+
+            @Component({
+                selector: 'app-test',
+                imports: [],
+                template: ''
+            })
+            class TestComponent {}
+        ";
+        assert_metadata(code, |meta| {
+            assert!(meta.standalone);
+            // `imports: []` leaves nothing for `ɵɵgetComponentDepsFactory`.
+            assert_eq!(meta.declaration_list_emit_mode, DeclarationListEmitMode::Direct);
+            assert!(meta.raw_imports.is_none());
         });
     }
 
