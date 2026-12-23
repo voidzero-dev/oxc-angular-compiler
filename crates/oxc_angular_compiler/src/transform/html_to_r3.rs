@@ -1017,7 +1017,16 @@ impl<'a> HtmlToR3Transform<'a> {
     /// component with no host tag (`tagName === null`), which is not a sink. `isTrustedTypesSink`
     /// lowercases the parser's full name and does not strip a namespace prefix.
     fn is_translatable(&self, element_name: Option<&str>, attr: &str) -> bool {
-        !element_name.is_some_and(|name| is_trusted_types_sink_at(name, attr, self.angular_version))
+        let is_sink = element_name
+            .is_some_and(|name| is_trusted_types_sink_at(name, attr, self.angular_version));
+        // Angular's `isPossibleEventHandler`.
+        let is_event_handler = || {
+            attr.len() > 2
+                && attr.as_bytes()[..2].eq_ignore_ascii_case(b"on")
+                && !attr.eq_ignore_ascii_case("only")
+                && self.angular_version.is_none_or(|v| v.rejects_i18n_event_attributes())
+        };
+        !is_sink && !is_event_handler()
     }
 
     /// Visits a list of sibling nodes, handling connected blocks.

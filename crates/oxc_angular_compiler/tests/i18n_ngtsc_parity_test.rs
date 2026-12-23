@@ -267,3 +267,22 @@ fn an_attribute_binding_on_ng_container_is_an_error_since_20_3_3() {
     }
     check_errors(LATEST, r#"<svg><ng-container [attr.x]="y"><g/></ng-container></svg>"#, &[]);
 }
+
+#[test]
+fn an_event_attribute_cannot_be_translated() {
+    let error = "Translating attribute 'onclick' is disallowed for security reasons.";
+    let template = r#"<div i18n-onclick onclick="foo">a</div>"#;
+    for version in ["20.3.27", "21.2.19", "22.0.2", LATEST] {
+        check_errors(version, template, &[error]);
+    }
+    // Read in the published packages: these do not check it yet.
+    for version in ["19.2.25", "20.3.26", "21.2.18", "22.0.1", "22.1.0-next.0"] {
+        check_errors(version, template, &[]);
+    }
+    check_errors(
+        LATEST,
+        "<div i18n-ONfoo>a</div>",
+        &["Translating attribute 'ONfoo' is disallowed for security reasons."],
+    );
+    check_errors(LATEST, r#"<div i18n-only only="a" i18n-on on="b">a</div>"#, &[]);
+}

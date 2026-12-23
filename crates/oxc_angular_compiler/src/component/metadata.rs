@@ -524,6 +524,17 @@ impl AngularVersion {
         ])
     }
 
+    /// Check if `i18n-on*` is an error, as the attribute may be an event handler (v20.3.27+ /
+    /// v21.2.19+ / v22.0.2+ / v22.1.0-next.1+; not in the 19.x line).
+    pub fn rejects_i18n_event_attributes(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(20, 3, 27),
+            Self::new(21, 2, 19),
+            Self::new(22, 0, 2),
+            Self::new(22, 1, 0).with_prerelease(Prerelease::Next(1)),
+        ])
+    }
+
     /// Check if this version sanitizes two-way property bindings
     /// (`[(innerHTML)]`, `[(href)]`, ...).
     ///
