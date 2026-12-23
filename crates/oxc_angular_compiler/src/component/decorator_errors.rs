@@ -12,7 +12,7 @@ use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::{GetSpan, Span};
 
 use super::class_errors::{
-    LocalImport, is_certain, reference_origin, schemas_error, written_elements,
+    LocalImport, is_certain, reference_origin, schemas_error, source_elements, written_elements,
 };
 use crate::diagnostics::{ErrorCode, FatalError, ng_error, ng_warning};
 use crate::directive::{
@@ -385,12 +385,18 @@ impl<'a> ReadList<'_, 'a> {
         &mut self,
         values: &[Value<'a>],
         written: Option<&'a Expression<'a>>,
+        source: Option<&'a Expression<'a>>,
     ) -> Result<(), FatalError> {
         let written = written
             .map(|written| written_elements(written, self.evaluator))
             .filter(|written| written.len() == values.len());
+        let sources = source
+            .filter(|_| values.iter().any(|value| value.is_dynamic() || value.is_array()))
+            .map(|source| source_elements(source, self.evaluator, self.consts))
+            .filter(|sources| sources.len() == values.len());
         for (index, value) in values.iter().enumerate() {
             let mut written = written.as_ref().and_then(|written| written[index]);
+            let source = sources.as_ref().and_then(|sources| sources[index]);
             let mut value = value;
             // A `ModuleWithProviders` of this file.
             if let Some(module) = value.prop("ngModule") {
@@ -405,7 +411,7 @@ impl<'a> ReadList<'_, 'a> {
             }
             match value {
                 Value::Array(values) => {
-                    self.read(values, written)?;
+                    self.read(values, written, source)?;
                     continue;
                 }
                 Value::Reference { kind: RefKind::Class(class), .. } => {
@@ -413,7 +419,7 @@ impl<'a> ReadList<'_, 'a> {
                     let origin = origin.unwrap_or_else(|| self.expr.span());
                     self.list.classes.push(LocalImport { class, origin });
                 }
-                value if !is_certain(value, written) => {
+                value if !is_certain(value, source, self.consts) => {
                     self.list.has_others |= !is_from_angular(value, self.consts);
                 }
                 Value::Reference { .. } => {
@@ -485,8 +491,8 @@ pub(super) fn ng_module_errors<'a>(
         let mut read =
             ReadList { consts, evaluator: &evaluator, expr, name, class_name, index: 0, list };
         match evaluator.evaluate(expr) {
-            Value::Array(values) => read.read(&values, Some(expr))?,
-            value if is_certain(&value, Some(expr)) => {
+            Value::Array(values) => read.read(&values, Some(expr), Some(expr))?,
+            value if is_certain(&value, Some(expr), consts) => {
                 let message =
                     format!("Expected array when reading the NgModule.{name} of {class_name}");
                 return Err(value.wrong_type_error(&message, expr.span(), consts.scope()));

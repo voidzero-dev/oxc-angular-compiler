@@ -2181,6 +2181,218 @@
           "message": "Plain must be a standalone directive to be used as a host directive"
         }
       ]
+    },
+    {
+      "name": "lists_of_constants",
+      "files": {
+        "lists_of_constants.ts": "import { Component, Directive, NgModule } from '@angular/core';\n@Directive({ selector: '[d]' }) export class Dir {}\nconst FUNCTION = () => {};\nconst ALIAS = FUNCTION;\nconst TUPLE = [() => {}] as const;\nconst LIST = [Dir, FUNCTION];\nconst NESTED = [Dir, [FUNCTION, TUPLE]];\nconst CREATED = [Dir, new Dir()];\nconst { bound } = { bound: [() => 1] };\nlet variable = [/a/];\nconst CLASSES = [Dir, [Dir]];\n// What ngtsc can't evaluate, through constants.\n@Component({ template: '', imports: [TUPLE] }) export class A1 {}\n@Component({ template: '', imports: [FUNCTION, Dir] }) export class A2 {}\n@Component({ template: '', imports: [ALIAS] }) export class A3 {}\n@Component({ template: '', imports: LIST }) export class A4 {}\n@Component({ template: '', imports: FUNCTION }) export class A5 {}\n@Component({ template: '', imports: [...TUPLE] }) export class A6 {}\n@Component({ template: '', imports: [...LIST] }) export class A7 {}\n@Component({ template: '', imports: [...[() => {}, Dir]] }) export class A8 {}\n@Component({ template: '', imports: [...[FUNCTION, Dir], 'a'] }) export class A9 {}\n@Component({ template: '', imports: [NESTED] }) export class A10 {}\n@Component({ template: '', imports: NESTED }) export class A11 {}\n@Component({ template: '', imports: [CREATED, variable, bound] }) export class A12 {}\n@Component({ template: '', imports: [[TUPLE], Dir] }) export class A13 {}\n@Component({ template: '', imports: [Dir, ...LIST] }) export class A14 {}\n// `deferredImports` and `schemas`.\n@Component({ template: '@defer {<b></b>}', deferredImports: { a: [TUPLE], b: LIST, c: FUNCTION } }) export class B1 {}\n@Component({ template: '', schemas: TUPLE }) export class B2 {}\n@Component({ template: '', schemas: [FUNCTION] }) export class B3 {}\n@Component({ template: '', schemas: FUNCTION }) export class B4 {}\n// An NgModule's lists.\n@NgModule({ imports: [TUPLE] }) export class C1 {}\n@NgModule({ exports: [Dir, ALIAS] }) export class C2 {}\n@NgModule({ imports: LIST }) export class C3 {}\n@NgModule({ imports: FUNCTION }) export class C4 {}\n@NgModule({ exports: [...TUPLE] }) export class C5 {}\n@NgModule({ imports: [Dir, ...LIST, 'a'] }) export class C6 {}\n@NgModule({ exports: [Dir, NESTED] }) export class C7 {}\n@NgModule({ schemas: TUPLE }) export class C8 {}\n// Fine ones.\n@Component({ template: '', imports: [CLASSES, ...CLASSES] }) export class D1 {}\n@NgModule({ imports: [CLASSES], exports: CLASSES }) export class D2 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG1010",
+          "at": "13:38+5",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "14:38+8",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": ["3:18+8 This syntax is not supported"]
+        },
+        {
+          "code": "NG1010",
+          "at": "15:38+5",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "4:15+8 Unable to evaluate this expression statically",
+            "3:18+8 This syntax is not supported"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "16:37+4",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[Dir, (not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "17:37+8",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": ["3:18+8 This syntax is not supported"]
+        },
+        {
+          "code": "NG1010",
+          "at": "18:38+8",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": ["5:16+8 This syntax is not supported"]
+        },
+        {
+          "code": "NG1010",
+          "at": "19:37+9",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[Dir, (not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "20:42+8",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": ["20:42+8 This syntax is not supported"]
+        },
+        {
+          "code": "NG1010",
+          "at": "21:37+25",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable), Dir, string]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "21:42+8",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": ["3:18+8 This syntax is not supported"]
+        },
+        {
+          "code": "NG1010",
+          "at": "22:38+6",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable), Array]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "22:38+6",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "23:37+6",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable), Array]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "23:37+6",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "24:38+7",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[Dir, (not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "24:47+8",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "24:57+5",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "25:39+5",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "26:37+14",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[Dir, Dir, (not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "28:67+5",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "28:78+4",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[Dir, (not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "28:87+8",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": ["3:18+8 This syntax is not supported"]
+        },
+        {
+          "code": "NG1010",
+          "at": "29:37+5",
+          "message": "Component.schemas must be an array of schemas Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "30:37+10",
+          "message": "Component.schemas must be an array of schemas Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "31:37+8",
+          "message": "Component.schemas must be an array Value could not be determined statically",
+          "related": ["3:18+8 This syntax is not supported"]
+        },
+        {
+          "code": "NG1010",
+          "at": "33:22+7",
+          "message": "Value at position 0 in the NgModule.imports of C1 is not a reference Value could not be determined statically",
+          "related": ["5:16+8 This syntax is not supported"]
+        },
+        {
+          "code": "NG1010",
+          "at": "34:22+12",
+          "message": "Value at position 1 in the NgModule.exports of C2 is not a reference Value could not be determined statically",
+          "related": [
+            "34:28+5 Unable to evaluate this expression statically",
+            "4:15+8 Unable to evaluate this expression statically",
+            "3:18+8 This syntax is not supported"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "35:22+4",
+          "message": "Value at position 1 in the NgModule.imports of C3 is not a reference Value could not be determined statically",
+          "related": [
+            "6:20+8 Unable to evaluate this expression statically",
+            "3:18+8 This syntax is not supported"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "36:22+8",
+          "message": "Expected array when reading the NgModule.imports of C4 Value could not be determined statically",
+          "related": ["3:18+8 This syntax is not supported"]
+        },
+        {
+          "code": "NG1010",
+          "at": "37:22+10",
+          "message": "Value at position 0 in the NgModule.exports of C5 is not a reference Value could not be determined statically",
+          "related": ["5:16+8 This syntax is not supported"]
+        },
+        {
+          "code": "NG1010",
+          "at": "38:22+19",
+          "message": "Value at position 2 in the NgModule.imports of C6 is not a reference Value could not be determined statically",
+          "related": [
+            "6:20+8 Unable to evaluate this expression statically",
+            "3:18+8 This syntax is not supported"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "39:22+13",
+          "message": "Value at position 2 in the NgModule.exports of C7 is not a reference Value could not be determined statically",
+          "related": [
+            "7:23+8 Unable to evaluate this expression statically",
+            "3:18+8 This syntax is not supported"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "40:22+5",
+          "message": "NgModule.schemas must be an array of schemas Value is of type '[(not statically analyzable)]'"
+        }
+      ]
+    },
+    {
+      "name": "lists_with_values_of_other_files",
+      "files": {
+        "lists_with_values_of_other_files.ts": "import { Component, Directive, NgModule } from '@angular/core';\nimport * as lib from './lib';\nimport { LIST, make } from './lib';\n@Directive({ selector: '[d]' }) export class Dir {}\nconst VALUES = [LIST, [make()], ...LIST, lib.LIST, lib.make(), lib.Other];\n@Component({ template: '', imports: [VALUES, Dir] }) export class A1 {}\n@NgModule({ imports: [VALUES], exports: [...VALUES] }) export class A2 {}\n",
+        "lib.ts": "import { Directive } from '@angular/core';\n@Directive({ selector: '[o]' }) export class Other {}\nexport const LIST = [Other];\nexport function make() { return Other; }\n"
+      },
+      "errors": []
     }
   ]
 }

@@ -1415,10 +1415,9 @@
   {
     "id": "imports-diagnostics",
     "category": "DIVERGENCE",
-    "reason": "No error for an entry of `imports` that is no class but that Oxc cannot read: a function in an array, or a constant of a `.d.ts` file (NG1010); a `ModuleWithProviders` from a function of another file (NG2012).",
+    "reason": "No error for an entry of `imports` that is no class, but in a `.d.ts` file: a constant (NG1010); a `ModuleWithProviders` from a function of another file (NG2012).",
     "specs": {
       "ngtsc/ngtsc": [
-        "ngtsc behavioral tests should report diagnostic on the exact element in the `imports` array",
         "ngtsc behavioral tests should report imports diagnostic for declaration file in original expression"
       ],
       "ngtsc/scope": [

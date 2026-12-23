@@ -1824,6 +1824,10 @@ impl<'a> Value<'a> {
         )
     }
 
+    pub(crate) fn is_array(&self) -> bool {
+        matches!(self, Value::Array(_))
+    }
+
     /// ngtsc's `describeResolvedType`, one level deep like its diagnostics.
     pub(crate) fn describe(&self) -> String {
         self.describe_to(1)

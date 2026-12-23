@@ -10,7 +10,8 @@
 //! Messages are compared without the link to a guide, with runs of whitespace
 //! (`"\n  Value is of type"`) as one space, and without the `Parser Error: `
 //! prefix and ` in file@line:column` suffix of an expression's error, which oxc
-//! doesn't write.
+//! doesn't write. Nor does it write why a value can't be evaluated
+//! ([`TRACE`]).
 
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::{AngularVersion, TransformOptions, transform_angular_file};
@@ -18,6 +19,10 @@ use oxc_diagnostics::Severity;
 use serde_json::Value;
 
 const FIXTURES: &str = include_str!("fixtures/ngtsc_diagnostics.json");
+
+/// The related information of ngtsc's `traceDynamicValue`.
+const TRACE: [&str; 2] =
+    ["Unable to evaluate this expression statically", "This syntax is not supported"];
 
 /// `line:column+length` of the UTF-8 span, in UTF-16 units as TypeScript counts.
 fn position(source: &str, start: usize, length: usize) -> String {
@@ -72,9 +77,11 @@ fn reports_the_errors_of_ngtsc() {
                 .filter(|error| !several || error["file"] == file.as_str())
                 .map(|error| {
                     let text = |key: &str| error[key].as_str().unwrap();
-                    let related: Vec<_> =
-                        error["related"].as_array().into_iter().flatten().collect();
-                    let related = related.iter().map(|r| format!("\n    {}", r.as_str().unwrap()));
+                    let related = error["related"].as_array().into_iter().flatten();
+                    let related = related
+                        .map(|r| r.as_str().unwrap())
+                        .filter(|r| !TRACE.iter().any(|trace| r.ends_with(trace)))
+                        .map(|r| format!("\n    {r}"));
                     let kind = if error["warning"] == true { " (warning)" } else { "" };
                     let (at, code, message) = (text("at"), text("code"), text("message"));
                     format!("{at} {code}{kind} {message}{}", related.collect::<String>())
