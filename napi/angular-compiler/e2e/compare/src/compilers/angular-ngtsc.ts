@@ -416,12 +416,16 @@ function createHybridResolveHost(
  * @param tsconfigPath - Path to the tsconfig.json file
  * @returns Cached or newly created program configuration
  */
-function getOrCreateCachedConfig(tsconfigPath: string, mode: NgtscMode): CachedProgramEntry {
+function getOrCreateCachedConfig(
+  tsconfigPath: string,
+  mode: NgtscMode,
+  experimentalDecorators: boolean,
+): CachedProgramEntry {
   // Run cleanup periodically
   cleanupCache()
 
-  // Full and local compilations need separate options, hosts and old programs.
-  const cacheKey = `${tsconfigPath}#${mode}`
+  // Compilations with other options need separate hosts and old programs.
+  const cacheKey = `${tsconfigPath}#${mode}#${experimentalDecorators}`
 
   // Check if we have a valid cached entry
   const cached = programConfigCache.get(cacheKey)
@@ -457,9 +461,7 @@ function getOrCreateCachedConfig(tsconfigPath: string, mode: NgtscMode): CachedP
     // Force ESNext target to eliminate ES transform differences (__awaiter, etc.)
     target: ts.ScriptTarget.ESNext,
     emitDecoratorMetadata: false,
-    // As in every Angular project. Without it TypeScript rejects parameter decorators (TS1206)
-    // and drops the `Inject` import that `setClassMetadata` reads.
-    experimentalDecorators: true,
+    experimentalDecorators,
     // Disable importHelpers to prevent tslib imports for decorator helpers
     importHelpers: false,
   } as CompilerOptions
@@ -535,6 +537,13 @@ export interface NgtscOptions {
   tsconfigPath?: string
   /** ngtsc compilation mode (default: 'local') */
   mode?: NgtscMode
+  /**
+   * TypeScript's `experimentalDecorators`, read with `tsconfigPath` (default: true, as in every
+   * Angular project). Without it TypeScript rejects parameter decorators (TS1206) and drops the
+   * `Inject` import that `setClassMetadata` reads. With it TypeScript lowers a custom decorator to
+   * `__decorate`, which Oxc leaves to the next transform.
+   */
+  experimentalDecorators?: boolean
 }
 
 /**
@@ -561,7 +570,7 @@ function createCompilerOptions(rootDir: string): ts.CompilerOptions {
     lib: ['lib.es2022.d.ts', 'lib.dom.d.ts'],
     declaration: false,
     emitDecoratorMetadata: false,
-    // See `getOrCreateCachedConfig`.
+    // See `NgtscOptions.experimentalDecorators`.
     experimentalDecorators: true,
     importHelpers: false,
     strict: true,
@@ -692,7 +701,11 @@ export async function compileWithNgtsc(
 
   if (options?.tsconfigPath) {
     // Real project mode: use cached tsconfig and host
-    cachedConfig = getOrCreateCachedConfig(options.tsconfigPath, mode)
+    cachedConfig = getOrCreateCachedConfig(
+      options.tsconfigPath,
+      mode,
+      options.experimentalDecorators ?? true,
+    )
 
     // Use the actual file path directly (it should already be absolute)
     absolutePath = path.isAbsolute(filePath)
