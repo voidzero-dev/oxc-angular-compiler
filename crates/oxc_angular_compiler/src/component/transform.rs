@@ -3544,6 +3544,11 @@ fn strip_typescript(
         scoping = build_scoping(&program);
     }
 
+    let ast = oxc_ast::builder::AstBuilder::new(allocator);
+    if super::merged_namespaces::read_through_namespaces(&mut program, &scoping, ast) {
+        scoping = build_scoping(&program);
+    }
+
     let ts_options = oxc_transformer::TypeScriptOptions {
         only_remove_type_imports: true,
         optimize_const_enums: true,
@@ -5408,6 +5413,17 @@ fn transform_angular_file_aot(
         }
         _ => None,
     };
+    // 2. Walk AST to find @Component decorated classes and extract metadata.
+    // ngtsc also compiles a class declared in a function body or block: its
+    // definitions stay on the class, and the constants and child template
+    // functions its compile declares go to the file top level.
+    let declared_classes = crate::util::declared_classes(&parser_ret.program);
+    super::merged_namespaces::add_namespaced_reads(
+        &parser_ret.program,
+        &declared_classes,
+        semantic.scoping(),
+        &mut debug_names,
+    );
     let debug_names_scope = signal_debug_name::FileDebugNames::enter(source, debug_names);
 
     // The imports a `jit: true` class's downleveled output keeps live, found
@@ -5529,11 +5545,6 @@ fn transform_angular_file_aot(
     let deferrable_marks: std::cell::RefCell<FxHashMap<Span, std::vec::Vec<Ident<'_>>>> =
         std::cell::RefCell::default();
 
-    // 2. Walk AST to find @Component decorated classes and extract metadata.
-    // ngtsc also compiles a class declared in a function body or block: its
-    // definitions stay on the class, and the constants and child template
-    // functions its compile declares go to the file top level.
-    let declared_classes = crate::util::declared_classes(&parser_ret.program);
     // The checks of a constructor follow an `extends` clause to a class
     // declared anywhere in the file.
     let class_decls: std::cell::OnceCell<std::vec::Vec<&oxc_ast::ast::Class<'_>>> =

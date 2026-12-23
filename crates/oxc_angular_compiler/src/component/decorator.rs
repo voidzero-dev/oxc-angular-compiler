@@ -6,7 +6,8 @@
 use oxc_allocator::{Allocator, Vec};
 use oxc_ast::ast::{
     ArrayExpressionElement, BindingPattern, Class, ClassElement, Declaration, Decorator,
-    Expression, MethodDefinitionKind, ObjectExpression, ObjectPropertyKind, PropertyKey, Statement,
+    Expression, IdentifierReference, MethodDefinitionKind, ObjectExpression, ObjectPropertyKind,
+    PropertyKey, Statement,
 };
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::{GetSpan, Span};
@@ -1172,7 +1173,7 @@ fn extract_param_dependency<'a>(
     let from_decorator = decorators.token.is_some();
     let token_name = match decorators.token {
         Some(token) => extract_token_name(allocator, token, source_text),
-        None => extract_param_token(allocator, param),
+        None => extract_param_token(allocator, param, source_text),
     };
     let token_expr = match (&token_name, decorators.token) {
         (None, Some(token)) => convert_oxc_expression(allocator, token, source_text)
@@ -1259,7 +1260,27 @@ fn extract_token_name<'a>(
     }
     let Expression::Identifier(id) = expr else { return None };
     members.reverse();
-    Some((id.name, allocator.alloc_slice_copy(&members)))
+    Some(token_path(allocator, id, &members, source_text))
+}
+
+/// `id` with the `members` read off it, as a name and members: `Svc` is
+/// `(NS, [Svc])` when another body of the namespace `NS` exports it (see
+/// `merged_namespaces`).
+fn token_path<'a>(
+    allocator: &'a Allocator,
+    id: &IdentifierReference<'a>,
+    members: &[Ident<'a>],
+    source_text: Option<&str>,
+) -> (Ident<'a>, &'a [Ident<'a>]) {
+    let namespace = source_text
+        .and_then(|source| crate::component::signal_debug_name::namespace_of_read(source, id.span));
+    match namespace {
+        Some(namespace) => (
+            Ident::from(allocator.alloc_str(&namespace)),
+            allocator.alloc_slice_copy(&[&[id.name], members].concat()),
+        ),
+        None => (id.name, allocator.alloc_slice_copy(members)),
+    }
 }
 
 /// Extract the injection token from a parameter's type annotation: its
@@ -1267,14 +1288,15 @@ fn extract_token_name<'a>(
 fn extract_param_token<'a>(
     allocator: &'a Allocator,
     param: crate::util::CtorParam<'a, 'a>,
+    source_text: Option<&str>,
 ) -> Option<(Ident<'a>, &'a [Ident<'a>])> {
     // `SomeClass`, or a qualified `ns.SomeClass`. Any other type (a primitive, `this`,
     // `(SomeClass)`) gives no token: an invalid dependency.
     let type_ref =
         crate::class_metadata::param_type_reference(&param.type_annotation?.type_annotation)?;
     let path = crate::class_metadata::entity_path(&type_ref.type_name)?;
-    let (root, members) = path.split_first()?;
-    Some((*root, allocator.alloc_slice_copy(members)))
+    let root = type_ref.type_name.get_identifier_reference()?;
+    Some(token_path(allocator, root, &path[1..], source_text))
 }
 
 // =============================================================================

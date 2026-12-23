@@ -1099,14 +1099,8 @@ fn build_param_type_expression<'a>(
     {
         return None;
     }
-    Some(read_prop_path(
-        allocator,
-        OutputExpression::ReadVar(Box::new_in(
-            ReadVarExpr { name: leftmost, source_span: None },
-            &allocator,
-        )),
-        &path[1..],
-    ))
+    let source_text = consts.and_then(StringConsts::program).map(|program| program.source_text);
+    crate::util::type_name_to_value_expr(allocator, &type_ref.type_name, source_text)
 }
 
 /// Whether `class` is declared in `program`'s body, not in a function, block

@@ -175,10 +175,9 @@ pub fn convert_oxc_expression<'a>(
         Expression::StringLiteral(lit) => Some(string_literal_expr(allocator, lit)),
 
         // Identifiers
-        Expression::Identifier(id) => Some(OutputExpression::ReadVar(Box::new_in(
-            ReadVarExpr { name: id.name.clone().into(), source_span: None },
-            &allocator,
-        ))),
+        Expression::Identifier(id) => {
+            Some(crate::util::identifier_value(allocator, id, source_text))
+        }
 
         // Array expressions
         Expression::ArrayExpression(arr) => convert_array_expression(allocator, arr, source_text),

@@ -115,7 +115,9 @@ pub(crate) fn extract_constructor_deps<'a>(
             None => param
                 .type_annotation
                 .and_then(|ty| crate::class_metadata::param_type_reference(&ty.type_annotation))
-                .and_then(|ty| crate::util::type_name_to_value_expr(allocator, &ty.type_name)),
+                .and_then(|ty| {
+                    crate::util::type_name_to_value_expr(allocator, &ty.type_name, source_text)
+                }),
         };
         R3DependencyMetadata {
             token,
