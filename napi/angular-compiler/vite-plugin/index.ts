@@ -343,6 +343,12 @@ const ANGULAR_TS_REGEX = /\.tsx?$/
 // (`signal?.(0)`, `signal /* c */ (0)`, `input.required(`, `computed<T>(`, ...).
 const SIGNAL_API_NAME_REGEX =
   /\b(?:signal|computed|linkedSignal|input|model|viewChild|viewChildren|contentChild|contentChildren|effect|afterRenderEffect|resource|httpResource)\b/
+// What a class without a decorator can't have: a lifecycle hook, or a member with one of these
+// decorators of `@angular/core`.
+const LIFECYCLE_HOOK_REGEX =
+  /\bng(?:OnChanges|OnInit|OnDestroy|DoCheck|After(?:View|Content)(?:Init|Checked))\b/
+const MEMBER_DECORATOR_REGEX =
+  /\b(?:Input|Output|HostBinding|HostListener|(?:View|Content)Child(?:ren)?)\b/
 const TEMPLATE_REGEX = /\.html?$/
 const DTS_REGEX = /\.d\.[cm]?ts$/
 // A file the compiler can read a value from: TypeScript or JavaScript, `.d.ts` included.
@@ -1511,11 +1517,18 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             !pluginOptions.jit &&
             (code.includes('@angular/core') || code.includes('@angular/common')) &&
             SIGNAL_API_NAME_REGEX.test(code)
+          // It also reports a class that uses Angular features without a
+          // decorator (NG2007).
+          const mayMissDecorator =
+            !hasAngularDecorator &&
+            !pluginOptions.jit &&
+            (LIFECYCLE_HOOK_REGEX.test(code) ||
+              (code.includes('@angular/core') && MEMBER_DECORATOR_REGEX.test(code)))
           // JIT: every app module imports the runtime compiler first (see
           // `jit`), compiled or not: `main.ts` or `app.config.ts` may import a
           // partial library before any component.
           const importsJitCompiler = loadsJitCompiler && !id.startsWith('\0') && !isDtsFile(id)
-          if (!hasAngularDecorator && !mayNameSignals) {
+          if (!hasAngularDecorator && !mayNameSignals && !mayMissDecorator) {
             // Not compiled any more: it reads no other file through us.
             if (readerScriptDeps.has(id)) recordScriptDeps(id, [])
             if (importsJitCompiler)
@@ -1524,7 +1537,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           }
 
           // Such a file has no component: nothing to resolve or register for HMR.
-          if (mayNameSignals) {
+          if (!hasAngularDecorator) {
             if (tsdownCjsDtsPass) return
             const result = await transformAngularFile(
               code,

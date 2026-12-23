@@ -5,7 +5,9 @@
 //! `@Pipe`, `@NgModule`, `@Injectable` and `@Service`. The fields of
 //! `@Component` and `@Directive` have their own checks.
 
-use oxc_ast::ast::{Argument, Class, ClassElement, Decorator, Expression, ObjectExpression};
+use oxc_ast::ast::{
+    Argument, Class, ClassElement, Decorator, Expression, MethodDefinitionKind, ObjectExpression,
+};
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::{GetSpan, Span};
 
@@ -15,8 +17,8 @@ use super::class_errors::{
 use crate::diagnostics::{ErrorCode, FatalError, ng_error, ng_warning};
 use crate::directive::{
     CtorKind, Evaluator, InheritedCtor, RefKind, StringConsts, Value, angular_class_decorator,
-    angular_core_decorator, class_decorator_config, config_property, decorator_written_name,
-    evaluate_boolean, unwrap_expression, value_error, value_node_span,
+    angular_core_decorator, angular_member_decorator, class_decorator_config, config_property,
+    decorator_written_name, evaluate_boolean, unwrap_expression, value_error, value_node_span,
 };
 
 /// The decorator that decides what ngtsc compiles `class` to, with its name:
@@ -43,6 +45,52 @@ pub(super) fn primary_decorator<'a>(
         }
     }
     Ok(primary)
+}
+
+const LIFECYCLE_HOOKS: &[&str] = &[
+    "ngOnChanges",
+    "ngOnInit",
+    "ngOnDestroy",
+    "ngDoCheck",
+    "ngAfterViewInit",
+    "ngAfterViewChecked",
+    "ngAfterContentInit",
+    "ngAfterContentChecked",
+];
+
+/// NG2007 for a class without any decorator that has a lifecycle hook or a
+/// member with one of Angular's decorators
+/// (`DirectiveDecoratorHandler.findClassFieldWithAngularFeatures`).
+pub(super) fn undecorated_class_error<'a>(
+    class: &'a Class<'a>,
+    consts: &StringConsts<'a>,
+) -> Option<OxcDiagnostic> {
+    let id = class.id.as_ref()?;
+    if !class.decorators.is_empty() {
+        return None;
+    }
+    let uses_angular = class.body.body.iter().any(|member| {
+        let is_hook = matches!(member, ClassElement::MethodDefinition(method)
+            if !method.r#static && method.kind == MethodDefinitionKind::Method)
+            && member
+                .static_name()
+                .is_some_and(|name| LIFECYCLE_HOOKS.iter().any(|hook| name == *hook));
+        let decorators = match member {
+            ClassElement::MethodDefinition(member) => &member.decorators,
+            ClassElement::PropertyDefinition(member) => &member.decorators,
+            ClassElement::AccessorProperty(member) => &member.decorators,
+            _ => return false,
+        };
+        is_hook || decorators.iter().any(|d| angular_member_decorator(d, Some(consts)).is_some())
+    });
+    uses_angular.then(|| {
+        ng_error(
+            ErrorCode::UndecoratedClassUsingAngularFeatures,
+            "Class is using Angular features but is not decorated. Please add an explicit Angular \
+             decorator.",
+        )
+        .with_label(id.span)
+    })
 }
 
 /// The arguments of a decorator, `None` when it isn't called.

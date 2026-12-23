@@ -34,7 +34,7 @@ use super::decorator::{
 };
 use super::decorator_errors::{
     directive_argument_error, find_service_decorator, injectable_error, ng_module_errors,
-    pipe_error, primary_decorator, service_error,
+    pipe_error, primary_decorator, service_error, undecorated_class_error,
 };
 use super::definition::{const_value_to_expression, generate_component_definitions};
 use super::hoist::{collect_hoist_edits, program_has_angular_decorated_class};
@@ -5361,6 +5361,8 @@ fn transform_angular_file_aot(
             if site.namespace.is_some() {
                 namespace_compiled.insert(class.span);
             }
+
+            result.diagnostics.extend(undecorated_class_error(class, string_consts));
 
             // ngtsc compiles a class with two of `@Component`, `@Directive`,
             // `@Pipe` and `@NgModule` to nothing, whatever they say.

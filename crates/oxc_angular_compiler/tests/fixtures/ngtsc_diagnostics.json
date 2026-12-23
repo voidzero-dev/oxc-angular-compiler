@@ -1229,6 +1229,104 @@
           "message": "The component A8 inherits its constructor from Jit, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Jit's constructor. Either add a @Directive decorator to Jit, or add an explicit constructor to A8"
         }
       ]
+    },
+    {
+      "name": "undecorated_class",
+      "files": {
+        "undecorated_class.ts": "import { ContentChildren, HostBinding, HostListener, Input as In, Injectable, Output, Pipe, ViewChild, input } from '@angular/core';\nimport * as core from '@angular/core';\ndeclare const Other: any;\nexport class A1 { @In() x: any; }\nexport class A2 { @Output() x: any; }\nexport class A3 { @HostBinding() x: any; }\nexport class A4 { @HostListener('a') x() {} }\nexport class A5 { @ViewChild('a') x: any; }\nexport class A6 { ngOnChanges() {} }\nexport class A7 { ngOnInit() {} }\nexport class A8 { ngOnDestroy() {} }\nexport class A9 { 'ngAfterViewInit'() {} }\nexport class A10 { @In() static x: any; }\nexport class A11 { @ContentChildren('a') get x(): any { return 1; } }\nexport abstract class A12 { abstract ngDoCheck(): void; }\nexport class A13 { @core.Input() x: any; }\nexport function make() { class A14 { ngAfterContentInit() {} } return A14; }\nclass A15 { ngAfterViewChecked() {} ngAfterContentChecked() {} }\nexport namespace N { export class A16 { ngOnInit() {} } }\ndeclare class A17 { ngOnInit(): void; }\n// Fine ones.\n@Injectable() export class V1 { @In() x: any; ngOnInit() {} }\n@Pipe({ name: 'p' }) export class V2 { @In() x: any; transform() {} }\nexport class V3 { x = input(1); }\nexport class V4 { static ngOnInit() {} }\nexport class V5 { ngOnInit = () => {}; }\nexport class V6 { get ngOnInit() { return () => {}; } }\nexport class V7 { @Other() x: any; @Other.Input() y: any; }\n@Other() export class V8 { @In() x: any; }\nexport const V9 = class { ngOnInit() {} };\nexport interface V10 { ngOnInit(): void; }\nexport const V11 = { ngOnInit() {} };\nexport class V12 { ngOnInitialize() {} }\n"
+      },
+      "errors": [
+        {
+          "code": "NG2007",
+          "at": "4:14+2",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "5:14+2",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "6:14+2",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "7:14+2",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "8:14+2",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "9:14+2",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "10:14+2",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "11:14+2",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "12:14+2",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "13:14+3",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "14:14+3",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "15:23+3",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "16:14+3",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "17:32+3",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "18:7+3",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "19:35+3",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "20:15+3",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG8110",
+          "at": "24:23+8",
+          "message": "Unsupported call to the input function. This function can only be used as the initializer of a property on a @Component or @Directive class"
+        }
+      ]
     }
   ]
 }
