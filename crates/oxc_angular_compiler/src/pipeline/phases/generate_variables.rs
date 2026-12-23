@@ -156,6 +156,9 @@ fn recursively_process_view<'a, 'b>(
                     recursively_process_view(job, empty, Some(&scope));
                 }
                 // Then handle track_by_ops if present (matches Angular lines 62-64)
+                // A name of an outer view (`track ref`) stays a read of the component. ngtsc of
+                // 22.1.0-next.6 to 22.2 declares it in the create block of the view, and the track
+                // function outside of that reads `ref_r1`: a ReferenceError, which is not copied.
                 if has_track_by_ops {
                     let track_vars =
                         generate_variables_in_scope_for_view(job, view_xref, &scope, false);

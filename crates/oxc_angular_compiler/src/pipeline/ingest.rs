@@ -2700,6 +2700,9 @@ fn ingest_content<'a>(
             expression: Box::new_in(value_expr, &allocator),
             unit: None,
             security_context,
+            // ngtsc passes the message of `i18n-title` here and writes `["title", i18n_0]`, but
+            // `i18n_0` is a variable of the function of `consts`: a ReferenceError when the file is
+            // loaded. The attribute keeps its text instead.
             i18n_message: None,
             is_text_attribute: true, // Static attributes are always text attributes
         });

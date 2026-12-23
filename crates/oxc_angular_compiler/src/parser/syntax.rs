@@ -49,6 +49,10 @@ pub struct TemplateSyntax {
 
     /// An error in one `{{ }}` of a text is reported at it and prints its expression (v20.1.0-rc.0+).
     /// Before, it was reported at the whole text, and printed all of it.
+    ///
+    /// The parser before v20.1.0-next.0 also has one list of errors for all expressions, so
+    /// `[a]="[,]" [b]="c"` reports the error of `a` a second time at `b`, and at every expression
+    /// after it. That is not copied: each error is reported once, at its own expression.
     pub interpolation_error_spans: bool,
 
     /// An `@` that starts no known block or `@let` is text (v20.1.1+ / v20.2.0-next.1+). Before,
