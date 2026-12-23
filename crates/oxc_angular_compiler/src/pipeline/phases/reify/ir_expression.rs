@@ -1441,15 +1441,33 @@ fn is_settable_property_target(target: &IrExpression<'_>) -> bool {
 }
 
 /// Creates an assignment expression (target = value).
+///
+/// A `?.` in the chain of the target, which JavaScript does not let assign to, becomes a `.`. The
+/// template has an error then. Those in its keys stay: `obj[a?.b] = $event`.
 fn create_assignment<'a>(
     allocator: &'a oxc_allocator::Allocator,
     target: &OutputExpression<'a>,
     value: &OutputExpression<'a>,
 ) -> OutputExpression<'a> {
+    let mut target = target.clone_in(allocator);
+    let mut link = &mut target;
+    loop {
+        link = match link {
+            OutputExpression::ReadProp(read) => {
+                read.optional = false;
+                &mut read.receiver
+            }
+            OutputExpression::ReadKey(read) => {
+                read.optional = false;
+                &mut read.receiver
+            }
+            _ => break,
+        };
+    }
     OutputExpression::BinaryOperator(Box::new_in(
         BinaryOperatorExpr {
             operator: BinaryOperator::Assign,
-            lhs: Box::new_in(target.clone_in(allocator), &allocator),
+            lhs: Box::new_in(target, &allocator),
             rhs: Box::new_in(value.clone_in(allocator), &allocator),
             source_span: None,
         },
