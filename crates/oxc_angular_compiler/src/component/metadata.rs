@@ -544,6 +544,12 @@ impl AngularVersion {
         ])
     }
 
+    /// Check if the parser drops the leading colon of a tag or attribute name (before
+    /// v22.3.0-rc.0): `<b :foo>` has the attribute `foo`. Later versions keep and reject it.
+    pub fn drops_leading_colon_of_names(&self) -> bool {
+        !self.rejects_namespaced_event_attribute_bindings()
+    }
+
     /// Check if this version sanitizes two-way property bindings
     /// (`[(innerHTML)]`, `[(href)]`, ...).
     ///

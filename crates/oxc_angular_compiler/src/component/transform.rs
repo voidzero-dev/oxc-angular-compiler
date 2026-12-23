@@ -8377,6 +8377,9 @@ fn component_deferrable_marks<'a>(
         enable_block_syntax: true,
         enable_let_syntax: true,
         tokenize_expansion_forms: true,
+        drops_leading_colon: options
+            .angular_version
+            .is_some_and(|v| v.drops_leading_colon_of_names()),
         ..Default::default()
     };
     let html_result = HtmlParser::with_options(allocator, template, path, &parse_options).parse();
@@ -8649,6 +8652,9 @@ fn compile_component_full<'a>(
         enable_let_syntax: true,
         // Always enable ICU expansion forms - Angular forces this in template.ts:152
         tokenize_expansion_forms: true,
+        drops_leading_colon: options
+            .angular_version
+            .is_some_and(|v| v.drops_leading_colon_of_names()),
         ..Default::default()
     };
     let parser = HtmlParser::with_options(allocator, template, file_path, &parse_options);
@@ -9731,6 +9737,9 @@ pub fn compile_template_to_js_with_options<'a>(
         enable_let_syntax: true,
         // Always enable ICU expansion forms - Angular forces this in template.ts:152
         tokenize_expansion_forms: true,
+        drops_leading_colon: options
+            .angular_version
+            .is_some_and(|v| v.drops_leading_colon_of_names()),
         ..Default::default()
     };
     let parser = HtmlParser::with_options(allocator, template, file_path, &parse_options);
@@ -9953,6 +9962,9 @@ pub fn compile_template_for_hmr<'a>(
         enable_block_syntax: true,
         enable_let_syntax: true,
         tokenize_expansion_forms: true,
+        drops_leading_colon: options
+            .angular_version
+            .is_some_and(|v| v.drops_leading_colon_of_names()),
         ..Default::default()
     };
     let parser = HtmlParser::with_options(allocator, template, file_path, &parse_options);
@@ -10651,6 +10663,7 @@ pub fn compile_template_for_linker<'a>(
         enable_block_syntax: true,
         enable_let_syntax: true,
         tokenize_expansion_forms: true,
+        drops_leading_colon: angular_version.is_some_and(|v| v.drops_leading_colon_of_names()),
         ..Default::default()
     };
     let parser = HtmlParser::with_options(allocator, template, file_path, &parse_options);

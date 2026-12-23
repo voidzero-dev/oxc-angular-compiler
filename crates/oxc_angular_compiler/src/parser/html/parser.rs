@@ -103,17 +103,17 @@ pub struct HtmlParser<'a> {
 impl<'a> HtmlParser<'a> {
     /// Creates a new parser.
     pub fn new(allocator: &'a Allocator, source: &'a str, url: &str) -> Self {
-        Self::new_internal(allocator, source, url, false, false, None, true, true, None)
+        Self::new_internal(allocator, source, url, false, false, None, true, true, false, None)
     }
 
     /// Creates a new parser with selectorless mode enabled.
     pub fn with_selectorless(allocator: &'a Allocator, source: &'a str, url: &str) -> Self {
-        Self::new_internal(allocator, source, url, true, false, None, true, true, None)
+        Self::new_internal(allocator, source, url, true, false, None, true, true, false, None)
     }
 
     /// Creates a new parser with expansion forms (ICU messages) enabled.
     pub fn with_expansion_forms(allocator: &'a Allocator, source: &'a str, url: &str) -> Self {
-        Self::new_internal(allocator, source, url, false, true, None, true, true, None)
+        Self::new_internal(allocator, source, url, false, true, None, true, true, false, None)
     }
 
     /// Creates a new parser with expansion forms and leading trivia chars enabled.
@@ -132,6 +132,7 @@ impl<'a> HtmlParser<'a> {
             Some(leading_trivia_chars),
             true,
             true,
+            false,
             None,
         )
     }
@@ -155,6 +156,7 @@ impl<'a> HtmlParser<'a> {
             options.leading_trivia_chars.clone(),
             options.enable_block_syntax,
             options.enable_let_syntax,
+            options.drops_leading_colon,
             options.interpolation.as_ref().map(|(s, e)| (s.as_str(), e.as_str())),
         )
     }
@@ -169,13 +171,15 @@ impl<'a> HtmlParser<'a> {
         leading_trivia_chars: Option<std::vec::Vec<char>>,
         tokenize_blocks: bool,
         tokenize_let: bool,
+        drops_leading_colon: bool,
         interpolation: Option<(&str, &str)>,
     ) -> Self {
         let mut lexer = HtmlLexer::new(source)
             .with_selectorless(selectorless)
             .with_expansion_forms(expansion_forms)
             .with_blocks(tokenize_blocks)
-            .with_let(tokenize_let);
+            .with_let(tokenize_let)
+            .with_dropped_leading_colon(drops_leading_colon);
 
         if let Some(chars) = leading_trivia_chars {
             lexer = lexer.with_leading_trivia_chars(chars);

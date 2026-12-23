@@ -418,3 +418,16 @@ fn an_attribute_binding_of_a_host_has_no_namespace() {
         result.code
     );
 }
+
+#[test]
+fn a_leading_colon_of_a_static_attribute_is_dropped_before_22_3() {
+    let template = r#"<b :xml:lang="q" :title="{{x}}" :class="c"></b>"#;
+    for version in ["19.2.14", "21.2.10", "22.2.4"] {
+        check(version, template, &[r#"consts:[["xml:lang","q",1,"c",3,"title"]]"#]);
+    }
+    check_errors(
+        LATEST,
+        r#"<b :xml:lang="q"></b>"#,
+        &["Invalid attribute name ':xml:lang'. Attribute names cannot start with a colon."],
+    );
+}

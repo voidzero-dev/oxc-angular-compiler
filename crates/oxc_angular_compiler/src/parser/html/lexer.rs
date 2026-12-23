@@ -550,6 +550,8 @@ pub struct HtmlLexer<'a> {
     /// Enable @let tokenization (default: true).
     /// When disabled, @let is treated as text or incomplete block.
     tokenize_let: bool,
+    /// Whether the name of a tag or attribute loses a leading colon (`:foo`), as before v22.3.0-rc.0.
+    drops_leading_colon: bool,
     /// Characters to consider as leading trivia (for source map optimization).
     leading_trivia_chars: Option<Vec<char>>,
     /// Range start position (for processing a sub-range of input).
@@ -590,6 +592,7 @@ impl<'a> HtmlLexer<'a> {
             escaped_string: false,
             tokenize_blocks: true, // default to true like Angular
             tokenize_let: true,    // default to true like Angular
+            drops_leading_colon: false,
             leading_trivia_chars: None,
             range_start_pos: 0,
             range_end_pos: length,
@@ -634,6 +637,12 @@ impl<'a> HtmlLexer<'a> {
     /// Enables or disables @let tokenization.
     pub fn with_let(mut self, enabled: bool) -> Self {
         self.tokenize_let = enabled;
+        self
+    }
+
+    /// Drops the leading colon of a tag or attribute name, as Angular before v22.3.0-rc.0 does.
+    pub fn with_dropped_leading_colon(mut self, enabled: bool) -> Self {
+        self.drops_leading_colon = enabled;
         self
     }
 
@@ -2533,7 +2542,7 @@ impl<'a> HtmlLexer<'a> {
         let mut pos = start;
         while pos < end {
             let ch = self.cursor_char_at(pos);
-            if ch == ':' && pos > start {
+            if ch == ':' && (pos > start || self.drops_leading_colon) {
                 return (
                     &self.input[start..pos],
                     &self.input[self.next_cursor_pos(pos).min(end)..end],

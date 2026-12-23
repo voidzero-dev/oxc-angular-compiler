@@ -141,6 +141,10 @@ pub struct ParseTemplateOptions {
     /// Whether to tokenize ICU expansion forms.
     pub tokenize_expansion_forms: bool,
 
+    /// Whether the name of a tag or attribute loses a leading colon (`:foo`), as before
+    /// v22.3.0-rc.0 (see `AngularVersion::drops_leading_colon_of_names`).
+    pub drops_leading_colon: bool,
+
     /// Include HTML Comment nodes in output.
     pub collect_comment_nodes: bool,
 
