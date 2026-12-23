@@ -1000,6 +1000,9 @@ impl JsEmitter {
                     ctx.print(",");
                 }
             }
+            if let Some((before, _)) = &entry.comments {
+                ctx.print(before);
+            }
             if entry.is_spread {
                 ctx.print("...");
                 self.visit_expression(&entry.value, ctx);
@@ -1019,6 +1022,9 @@ impl JsEmitter {
                 }
                 ctx.print(":");
                 self.visit_expression(&entry.value, ctx);
+            }
+            if let Some((_, after)) = &entry.comments {
+                ctx.print(after);
             }
         }
         if incremented_indent {

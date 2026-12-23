@@ -1176,6 +1176,7 @@ fn convert_pure_function_body<'a>(
                     is_spread,
                     key_as_written: false,
                     shorthand: false,
+                    comments: None,
                 });
             }
             OutputExpression::LiteralMap(Box::new_in(
@@ -1222,6 +1223,7 @@ fn convert_pure_function_body<'a>(
                     is_spread,
                     key_as_written: false,
                     shorthand: false,
+                    comments: None,
                 });
             }
             OutputExpression::LiteralMap(Box::new_in(

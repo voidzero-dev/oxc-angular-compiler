@@ -520,11 +520,22 @@ pub struct LiteralMapEntry<'a> {
     /// A shorthand property (`{ value }`) of the source, which ngtsc copies as written. It is
     /// printed as one only while `value` is still the variable of that name.
     pub shorthand: bool,
+    /// The comments of the source before the key and after the value, each followed by what
+    /// separates it from the next token. ngtsc copies them with the object.
+    pub comments: Option<(Ident<'a>, Ident<'a>)>,
 }
 
 impl<'a> LiteralMapEntry<'a> {
     pub fn new(key: Ident<'a>, value: OutputExpression<'a>, quoted: bool) -> Self {
-        Self { key, value, quoted, is_spread: false, key_as_written: false, shorthand: false }
+        Self {
+            key,
+            value,
+            quoted,
+            is_spread: false,
+            key_as_written: false,
+            shorthand: false,
+            comments: None,
+        }
     }
 
     pub fn spread(value: OutputExpression<'a>) -> Self {
@@ -1230,6 +1241,7 @@ impl<'a> OutputExpression<'a> {
                         is_spread: entry.is_spread,
                         key_as_written: entry.key_as_written,
                         shorthand: entry.shorthand,
+                        comments: entry.comments,
                     });
                 }
                 OutputExpression::LiteralMap(Box::new_in(

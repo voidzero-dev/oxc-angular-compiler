@@ -2514,22 +2514,6 @@
     }
   },
   {
-    "id": "class-metadata-comments",
-    "category": "DIVERGENCE",
-    "reason": "The comments inside the decorator are missing from `ɵɵngDeclareClassMetadata`.",
-    "specs": {
-      "compliance/partial": [
-        "partial compile [r3_compiler_compliance/components_and_directives/signals] should properly compile a signal component",
-        "partial compile [r3_compiler_compliance/components_and_directives/signals] should properly compile a signal directive",
-        "partial compile [r3_compiler_compliance/components_and_directives/standalone] should support recursivity in templates",
-        "partial compile [r3_view_compiler_i18n/line_ending_normalization] should compute normalized legacy ids for messages in inline templates where i18nNormalizeLineEndingsInICUs is false",
-        "partial compile [r3_view_compiler_i18n/line_ending_normalization] should compute normalized legacy ids for messages in inline templates where i18nNormalizeLineEndingsInICUs is true",
-        "partial compile [r3_view_compiler_i18n/line_ending_normalization] should normalize line breaks for non-legacy messages in 'inline templates' where i18nNormalizeLineEndingsInICUs is false",
-        "partial compile [r3_view_compiler_i18n/line_ending_normalization] should normalize line breaks for non-legacy messages in 'inline templates' where i18nNormalizeLineEndingsInICUs is true"
-      ]
-    }
-  },
-  {
     "id": "experimental-local-compilation",
     "category": "DIVERGENCE",
     "reason": "`compilationMode: \"experimental-local\"` is not supported; full mode without looking at other files is the closest. It has other output, and other errors (NG11001, NG11003, NG1005).",

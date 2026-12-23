@@ -1022,6 +1022,7 @@ pub fn convert_ir_expression<'a>(
                     is_spread,
                     key_as_written: false,
                     shorthand: false,
+                    comments: None,
                 });
             }
             OutputExpression::LiteralMap(Box::new_in(
@@ -1068,6 +1069,7 @@ pub fn convert_ir_expression<'a>(
                     is_spread,
                     key_as_written: false,
                     shorthand: false,
+                    comments: None,
                 });
             }
             OutputExpression::LiteralMap(Box::new_in(

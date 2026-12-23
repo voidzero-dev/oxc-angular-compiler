@@ -147,6 +147,12 @@ pub fn build_decorator_metadata_array<'a>(
                 _ => convert_oxc_expression(allocator, obj, source_text),
             };
             if let Some(converted) = &mut converted {
+                // They are new properties there, without the comments of the source.
+                if let OutputExpression::LiteralMap(map) = converted {
+                    for entry in &mut map.entries {
+                        entry.comments = None;
+                    }
+                }
                 inline_component_resources(&allocator, converted, inlined_template, inlined_styles);
                 // Drop config fields whose value is a template literal with an
                 // unresolvable `${…}` interpolation, matching the AOT `ɵcmp` path
