@@ -280,3 +280,31 @@ fn i18n_expressions_are_applied_before_the_next_slot_consumer() {
         ],
     );
 }
+
+#[test]
+fn a_placeholder_trigger_targets_its_only_element() {
+    let hover = "i0.ɵɵdeferOnHover(0,-1);";
+    let children = [
+        "@if (a) {<b></b>}",
+        "<ng-template><i></i></ng-template>",
+        "@for (i of a; track i) {<i></i>}",
+        "<ng-container></ng-container>",
+    ];
+    for child in children {
+        check(LATEST, &format!("@defer (on hover) {{x}} @placeholder {{{child}}}"), &[hover]);
+    }
+}
+
+#[test]
+fn a_trigger_reference_can_be_on_a_template() {
+    check(
+        LATEST,
+        "@defer (on interaction(r)) {x}<ng-template #r></ng-template>",
+        &["i0.ɵɵdeferOnInteraction(3);"],
+    );
+    check(
+        LATEST,
+        "@defer (on viewport(nope)) {x} @placeholder {<b></b>}",
+        &["i0.ɵɵdeferOnViewport(null,null);"],
+    );
+}

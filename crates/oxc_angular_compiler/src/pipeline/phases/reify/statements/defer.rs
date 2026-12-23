@@ -186,6 +186,15 @@ pub fn create_defer_stmt<'a>(
     create_instruction_call_stmt(allocator, core_namespace, Identifiers::DEFER, args)
 }
 
+/// The number of views between a trigger and its target, or `null` if there is no target.
+fn create_view_steps_literal<'a>(
+    allocator: &'a oxc_allocator::Allocator,
+    view_steps: Option<i32>,
+) -> OutputExpression<'a> {
+    let value = view_steps.map_or(LiteralValue::Null, |steps| LiteralValue::Number(steps as f64));
+    OutputExpression::Literal(Box::new_in(LiteralExpr { value, source_span: None }, &allocator))
+}
+
 /// Creates an ɵɵdeferOn*() call statement based on trigger kind.
 ///
 /// Arguments vary by trigger kind:
@@ -242,15 +251,10 @@ pub fn create_defer_on_stmt<'a>(
                     )),
                 });
 
-                let view_steps = target_slot_view_steps.unwrap_or(0);
-                if view_steps != 0 {
-                    args.push(OutputExpression::Literal(Box::new_in(
-                        LiteralExpr {
-                            value: LiteralValue::Number(view_steps as f64),
-                            source_span: None,
-                        },
-                        &allocator,
-                    )));
+                // The steps are `null` too if the target was not found
+                // (`targetSlotViewSteps !== 0` in Angular's reify.ts).
+                if target_slot_view_steps != Some(0) {
+                    args.push(create_view_steps_literal(allocator, target_slot_view_steps));
                 } else if options.is_some() {
                     // Need to push null placeholder if options follow
                     args.push(OutputExpression::Literal(Box::new_in(
@@ -280,15 +284,8 @@ pub fn create_defer_on_stmt<'a>(
                     )),
                 });
 
-                let view_steps = target_slot_view_steps.unwrap_or(0);
-                if view_steps != 0 {
-                    args.push(OutputExpression::Literal(Box::new_in(
-                        LiteralExpr {
-                            value: LiteralValue::Number(view_steps as f64),
-                            source_span: None,
-                        },
-                        &allocator,
-                    )));
+                if target_slot_view_steps != Some(0) {
+                    args.push(create_view_steps_literal(allocator, target_slot_view_steps));
                 }
             }
         }
