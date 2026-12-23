@@ -18,13 +18,16 @@ use support::compare;
 use support::golden::{self, BindingFile};
 
 /// The golden files, with their number of cases.
-const FILES: [(&str, usize); 8] = [
+const FILES: [(&str, usize); 11] = [
     ("basic", 3),
     ("binding", 72),
+    ("cases", 23),
     ("components", 33),
     ("diagnostics", 713),
     ("gen400", 5),
     ("host_bindings", 39),
+    ("recovery", 15),
+    ("selectorless", 6),
     ("signals", 108),
     ("type_check_block", 212),
 ];

@@ -1,0 +1,8 @@
+{
+  "extends": "./tsconfig.cases.json",
+  "angularCompilerOptions": {
+    "strictTemplates": false,
+    "fullTemplateTypeCheck": false,
+    "annotateForClosureCompiler": true
+  }
+}
