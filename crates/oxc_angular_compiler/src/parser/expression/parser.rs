@@ -172,7 +172,7 @@ impl<'a> Parser<'a> {
         // Strip comments from the source before tokenizing. The stripped source is a prefix
         // of `source`, so it is borrowed rather than copied.
         // The lexer's errors are error tokens, reported when the parser reaches them.
-        let lexer = Lexer::with_syntax(allocator, strip_comments(source).stripped, syntax);
+        let lexer = Lexer::with_syntax(allocator, strip_comments(source, syntax).stripped, syntax);
         Self::with_tokens(allocator, lexer.tokenize(), source, offset, syntax)
     }
 

@@ -40,6 +40,9 @@ pub struct TemplateSyntax {
     /// A `${` of a template literal must close after its expression (v22.2.4+ /
     /// v22.3.0-next.3+). Before, `` `${a b}` `` read as `` `${a}` ``.
     pub checks_template_literal_expressions: bool,
+    /// A backslash before a quote or slash is no part of a `//` comment or of the string before
+    /// it (v22.2.4+ / v22.3.0-next.3+). Before, `'\'' // c` had no comment, and `/[/]\//` had one.
+    pub escapes_before_comments: bool,
     /// `(a` is "Missing closing parentheses" (v20.0.1+ / v20.1.0-next.0+), not
     /// "Missing expected )".
     pub reports_missing_parentheses: bool,
@@ -103,6 +106,7 @@ impl TemplateSyntax {
         arrow_functions_and_instanceof: true,
         increment_and_decrement: true,
         checks_template_literal_expressions: true,
+        escapes_before_comments: true,
         reports_missing_parentheses: true,
         interpolation_error_spans: true,
         text_at_signs: true,
@@ -151,6 +155,7 @@ impl TemplateSyntax {
                 AngularVersion::new(22, 2, 4),
                 next(22, 3, 3),
             ]),
+            escapes_before_comments: since(&[AngularVersion::new(22, 2, 4), next(22, 3, 3)]),
             reports_missing_parentheses: since(&[AngularVersion::new(20, 0, 1), next(20, 1, 0)]),
             interpolation_error_spans: since(&[rc(20, 1, 0)]),
             text_at_signs: since(&[AngularVersion::new(20, 1, 1), next(20, 2, 1)]),
