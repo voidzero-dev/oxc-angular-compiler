@@ -27,7 +27,6 @@ doctest = false
 [dependencies]
 oxc_allocator = { workspace = true }
 oxc_angular_compiler = { workspace = true }
-oxc_angular_typecheck = { path = "../../crates/oxc_angular_typecheck", optional = true }
 oxc_ast = { workspace = true }
 oxc_diagnostics = { workspace = true }
 oxc_napi = { workspace = true }
@@ -61,5 +60,3 @@ napi-build = { workspace = true }
 default = []
 allocator = ["dep:mimalloc-safe"]
 cross_file_elision = ["oxc_angular_compiler/cross_file_elision"]
-# Spike: template type checking on tsrs (`src/typecheck.rs`).
-typecheck = ["dep:oxc_angular_typecheck"]
