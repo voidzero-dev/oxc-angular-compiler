@@ -2684,7 +2684,9 @@ fn synthesize_signal_api_decorators(
     if api == OUTPUT_API || api == OUTPUT_FROM_OBSERVABLE_API {
         return Ok(std::vec::Vec::from([decorator("Output", format!("\"{alias}\""))]));
     }
-    let transform = if angular_version.is_some_and(|v| v.jit_signal_inputs_have_transform()) {
+    let transform = if api == INPUT_API
+        && angular_version.is_some_and(|v| v.jit_signal_inputs_have_transform())
+    {
         ", transform: undefined"
     } else {
         ""
