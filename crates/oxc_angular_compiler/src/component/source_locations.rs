@@ -267,7 +267,7 @@ fn typescript_line_and_character(source: &str, offset: usize) -> (u32, u32) {
 ///
 /// `None` for text that is not valid JavaScript: an escape with bad hex
 /// digits, or a backslash at the end.
-pub(crate) fn cook_literal(
+pub fn cook_literal(
     raw: &str,
     base: u32,
     is_template_literal: bool,

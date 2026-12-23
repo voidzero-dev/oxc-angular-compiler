@@ -21,7 +21,7 @@ mod metadata;
 mod namespace_registry;
 pub(crate) mod signal_debug_name;
 mod source_locations;
-pub(crate) use source_locations::cook_literal;
+pub use source_locations::cook_literal;
 mod transform;
 #[cfg(feature = "cross_file_elision")]
 pub(crate) mod tsconfig_lib;
