@@ -209,9 +209,9 @@ A.ɵprov = i0.ɵɵngDeclareInjectable({ minVersion: '12.0.0', version: '22.3.0',
       // And these throw.
       expect(() => extractComponentMetadataSync(source, '/x/cut.ts')).toThrow(RANGE_ERROR)
       expect(() => extractAngularComponentByAst(deep, 'Cut')).toThrow(RANGE_ERROR)
-      await expect(
-        compileClassMetadata(source, '/x/cut.ts', 'Cut', 'Component'),
-      ).rejects.toThrow(RANGE_ERROR)
+      await expect(compileClassMetadata(source, '/x/cut.ts', 'Cut', 'Component')).rejects.toThrow(
+        RANGE_ERROR,
+      )
     }, 60_000)
   }
 })
