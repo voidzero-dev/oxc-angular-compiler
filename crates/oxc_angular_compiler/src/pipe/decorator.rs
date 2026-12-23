@@ -4,7 +4,7 @@
 //! on TypeScript class declarations.
 
 use oxc_allocator::{Allocator, Box, Vec};
-use oxc_ast::ast::{Argument, Class, Decorator, Expression, PropertyKey};
+use oxc_ast::ast::{Argument, Class, Decorator, Expression};
 use oxc_span::Span;
 use oxc_str::Ident;
 

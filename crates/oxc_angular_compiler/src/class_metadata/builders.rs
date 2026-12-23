@@ -1236,7 +1236,7 @@ pub(crate) fn declares_only_types(body: &TSNamespaceDeclarationBody<'_>) -> bool
 /// aliases; `namespaces` records namespace bodies recursively, needed for
 /// `ns.Interface` lookups and for the merged `interface I` + `namespace I`
 /// case — the merged symbol's valueDeclaration is the namespace, so it emits.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct LocalDecls<'a> {
     type_decls: FxHashSet<&'a str>,
     /// Names with a runtime declaration — classes, enums, functions, vars,
@@ -1288,6 +1288,50 @@ impl<'a> LocalDecls<'a> {
             decls.global_decls = Some(std::boxed::Box::new(global_decls));
         }
         decls
+    }
+
+    /// The declarations of a function or block: interfaces, type aliases and
+    /// type parameters in `types` (classes and enums may be there too), and
+    /// `values`, `const_enums` among them.
+    pub(crate) fn of_names(
+        types: impl Iterator<Item = &'a str>,
+        values: impl Iterator<Item = &'a str>,
+        const_enums: impl Iterator<Item = &'a str>,
+    ) -> Self {
+        let value_decls: FxHashSet<_> = values.collect();
+        LocalDecls {
+            type_decls: types.filter(|name| !value_decls.contains(name)).collect(),
+            value_decls,
+            const_enums: const_enums.collect(),
+            ..LocalDecls::default()
+        }
+    }
+
+    /// Adds the declarations of a scope inside this one, whose names hide
+    /// this one's.
+    pub(crate) fn shadow(&mut self, inner: LocalDecls<'a>) {
+        let names =
+            inner.type_decls.iter().chain(&inner.value_decls).chain(inner.namespaces.keys());
+        for name in names {
+            self.type_decls.remove(name);
+            self.value_decls.remove(name);
+            self.namespaces.remove(name);
+            self.global_names.remove(name);
+            self.const_enums.remove(name);
+            self.instantiated_namespaces.remove(name);
+        }
+        self.type_decls.extend(inner.type_decls);
+        self.value_decls.extend(inner.value_decls);
+        self.namespaces.extend(inner.namespaces);
+        self.const_enums.extend(inner.const_enums);
+        self.instantiated_namespaces.extend(inner.instantiated_namespaces);
+    }
+
+    /// [`Self::shadow`] with the declarations of the namespace `name`.
+    pub(crate) fn enter_namespace(&mut self, name: &str) {
+        if let Some(namespace) = self.namespaces.get(name).cloned() {
+            self.shadow(namespace);
+        }
     }
 
     fn insert_all(

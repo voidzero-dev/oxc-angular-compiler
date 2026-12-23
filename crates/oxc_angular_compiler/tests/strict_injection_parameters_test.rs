@@ -361,9 +361,9 @@ fn service_conflict() {
     assert_eq!(other, other_off);
 }
 
-/// A nested class keeps its decorators when it is `jit: true` or names a
-/// binding of the enclosing function; ngtsc still checks its `@Injectable`
-/// (22.3.0, full and partial: NG2003 for N1, N2 and N3).
+/// A nested class keeps its decorators when it is `jit: true`; ngtsc still
+/// checks its `@Injectable` (22.3.0, full and partial: NG2003 for N1, N2,
+/// which reads a binding of the enclosing function, and N3).
 #[test]
 fn nested_classes() {
     let body = "export function f() {

@@ -564,6 +564,49 @@ impl<'a> StringConsts<'a> {
         }
     }
 
+    /// These consts for `class`, which is nested in functions, blocks or
+    /// namespaces: their names hide the file's.
+    pub(crate) fn nested(
+        &self,
+        allocator: &'a Allocator,
+        class: &Class<'_>,
+        bindings: &super::EnclosingBindings<'a>,
+        scoping: &'a oxc_semantic::Scoping,
+    ) -> Self {
+        let mut scope = self.program.map(FileScope::collect).unwrap_or_default();
+        scope.nest(class.span, bindings.scopes_around(class, scoping));
+        let decls = self
+            .program
+            .map(|program| crate::class_metadata::LocalDecls::collect(&program.body))
+            .map(|decls| scope.home_decls(decls));
+        let mut strings = self.strings.clone();
+        strings.retain(|name, _| !scope.shadows(name));
+        let mut nested = Self {
+            strings,
+            program: self.program,
+            scope: scope.into(),
+            local_decls: decls.map(Into::into).unwrap_or_default(),
+            #[cfg(feature = "cross_file_elision")]
+            resolver: self.resolver.clone(),
+            imported_const_enums: self.imported_const_enums.clone(),
+            imported_no_values: self.imported_no_values.clone(),
+            iterator_has_value: self.iterator_has_value,
+            iterator_value_known: self.iterator_value_known,
+            host_values: std::cell::RefCell::default(),
+        };
+        let evaluator = Evaluator::new(&nested);
+        let strings: std::vec::Vec<_> = nested
+            .scope()
+            .home_variables()
+            .filter_map(|name| match evaluator.evaluate_name(name) {
+                Value::String(value) => Some((name, Ident::from(allocator.alloc_str(&value)))),
+                _ => None,
+            })
+            .collect();
+        nested.strings.extend(strings);
+        nested
+    }
+
     /// The file's top-level declarations, for the partial evaluator.
     pub(crate) fn scope(&self) -> &FileScope<'a> {
         self.scope.get_or_init(|| self.program.map(FileScope::collect).unwrap_or_default())
@@ -1006,7 +1049,7 @@ fn is_out_of_scope(transform: &Prop<'_>, consts: &StringConsts<'_>) -> bool {
 fn reference_identity<'p>(transform: &'p Prop<'_>, consts: &StringConsts<'_>) -> Option<&'p str> {
     match &transform.value {
         Value::Reference { name, kind: RefKind::Function(function, _) }
-            if consts.scope().is_top_level_function(name, function) =>
+            if consts.scope().is_named_function(name, function) =>
         {
             Some(name)
         }
@@ -2527,7 +2570,8 @@ fn missing_token<'a>(
     }
     if let Some(scope) = scope
         && (scope.in_merged_namespace(class)
-            || crate::component::type_name_binds_nested(&reference.type_name, scope.scoping))
+            || (!consts.scope().is_nested()
+                && crate::component::type_name_binds_nested(&reference.type_name, scope.scoping)))
     {
         return None;
     }
@@ -2558,7 +2602,9 @@ fn missing_token<'a>(
     }
     let decls = consts.local_decls()?;
     if decls.is_type_only_token(&path, class) || decls.is_const_enum(&path) {
-        no_value(consts.program().and_then(|program| first_declaration(&program.body, &path)))
+        no_value(consts.scope().home_type(root).filter(|_| path.len() == 1).or_else(|| {
+            consts.program().and_then(|program| first_declaration(&program.body, &path))
+        }))
     } else if scope.is_some_and(|scope| {
         crate::component::names_lib_type_token(&reference.type_name, &path, consts, scope.scoping)
     }) {

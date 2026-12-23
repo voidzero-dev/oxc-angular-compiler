@@ -35,6 +35,8 @@ use oxc_str::JSStr;
 use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
 use oxc_syntax::scope::ScopeFlags;
 
+use super::enclosing::{LocalBinding, LocalDeclaration, LocalScope};
+use crate::class_metadata::LocalDecls;
 use crate::diagnostics::{ErrorCode, FatalError};
 use crate::output::emitter::format_number_like_js;
 use crate::r3::CORE;
@@ -95,9 +97,14 @@ pub(crate) struct FileScope<'a> {
     /// which makes the namespace a value too. TypeScript gives the others no
     /// value (`M` in `namespace M { type T = 1; }` isn't one).
     instantiated: HashSet<usize>,
+    /// The block the metadata being compiled is written in (`None`: the top
+    /// level), for a class nested in a function, block or namespace (see
+    /// [`Self::nest`]). Its names are in scope where the definitions go.
+    home: Option<usize>,
 }
 
-/// The body of a namespace declaration (`namespace NS { ... }`).
+/// The body of a namespace declaration (`namespace NS { ... }`), or a
+/// function or block around the class being compiled (see [`FileScope::nest`]).
 #[derive(Default)]
 struct NamespaceBlock<'a> {
     /// The namespace it belongs to. TypeScript merges namespaces declared with
@@ -294,6 +301,8 @@ enum Variable<'a> {
     Declared(Option<&'a TSType<'a>>),
     /// `let x;`: `undefined`.
     Uninitialized,
+    /// A name ngtsc finds no value for (in a destructured parameter).
+    Unknown,
 }
 
 /// A step into a destructured initializer, as ngtsc's `visitBindingElement` reads it.
@@ -476,15 +485,7 @@ impl<'a> FileScope<'a> {
                 Declaration::FunctionDeclaration(f) => {
                     self.declared_in.insert(std::ptr::from_ref::<Function>(f) as usize, index);
                 }
-                Declaration::ClassDeclaration(class) => {
-                    self.declared_in.insert(std::ptr::from_ref::<Class>(class) as usize, index);
-                    for element in &class.body.body {
-                        if let ClassElement::MethodDefinition(m) = element {
-                            let method = std::ptr::from_ref::<Function>(&m.value) as usize;
-                            self.declared_in.insert(method, index);
-                        }
-                    }
-                }
+                Declaration::ClassDeclaration(class) => self.declare_class_in(class, index),
                 Declaration::TSNamespaceDeclaration(inner) => {
                     nested.push((&**inner, exported, span));
                 }
@@ -494,6 +495,160 @@ impl<'a> FileScope<'a> {
         self.blocks[index].scope = scope;
         for (inner, exported, span) in nested {
             self.namespace(inner, Some(index), exported, ambient, span);
+        }
+    }
+
+    /// Makes the names of a class nested in functions, blocks and namespaces
+    /// resolve from where it's declared: `scopes` are the functions and
+    /// blocks around it, outermost first.
+    pub(crate) fn nest(&mut self, class: Span, scopes: std::vec::Vec<LocalScope<'a>>) {
+        let mut parent = self.block_at(class);
+        for LocalScope { span, bindings } in scopes {
+            let index = self.blocks.len();
+            let mut scope = FileScope::default();
+            for LocalBinding { name, declaration, span } in bindings {
+                let variable = match declaration {
+                    LocalDeclaration::Variable(var) => {
+                        let mut names = std::vec::Vec::new();
+                        collect_bindings(&var.id, &mut std::vec::Vec::new(), &mut names);
+                        let path = names.into_iter().find(|(id, _)| *id == name);
+                        match (&var.init, path) {
+                            (Some(init), Some((_, path))) => Variable::Init(init, path),
+                            (None, Some((_, path))) if path.is_empty() => Variable::Uninitialized,
+                            _ => Variable::Unknown,
+                        }
+                    }
+                    LocalDeclaration::Parameter => Variable::Declared(None),
+                    LocalDeclaration::Caught => Variable::Uninitialized,
+                    LocalDeclaration::Unknown => Variable::Unknown,
+                    LocalDeclaration::Function(function) => {
+                        self.declared_in
+                            .insert(std::ptr::from_ref::<Function>(function) as usize, index);
+                        scope.function(function, false, span);
+                        continue;
+                    }
+                    LocalDeclaration::Class(class) => {
+                        self.declare_class_in(class, index);
+                        scope.class(class, false, span);
+                        continue;
+                    }
+                    LocalDeclaration::Enum(e) => {
+                        scope.enums.entry(name).or_insert(e);
+                        scope.enum_declarations.entry(name).or_default().push(e);
+                        scope.types.entry(name).or_insert((false, span));
+                        continue;
+                    }
+                    LocalDeclaration::Type => {
+                        scope.types.entry(name).or_insert((false, span));
+                        continue;
+                    }
+                    // ngtsc never asks for a type parameter to be exported.
+                    LocalDeclaration::TypeParameter => {
+                        scope.types.entry(name).or_insert((true, span));
+                        continue;
+                    }
+                };
+                scope.variables.entry(name).or_insert(variable);
+                scope.declaration_spans.entry(name).or_insert(span);
+            }
+            // An id no namespace has.
+            let namespace = self.namespace_names.len();
+            self.namespace_names.push("");
+            self.blocks.push(NamespaceBlock {
+                namespace,
+                parent,
+                scope,
+                span,
+                ..NamespaceBlock::default()
+            });
+            parent = Some(index);
+        }
+        self.home = parent;
+    }
+
+    /// The blocks around the class being compiled, innermost first.
+    fn home_chain(&self) -> impl Iterator<Item = &NamespaceBlock<'a>> {
+        std::iter::successors(self.home.map(|b| &self.blocks[b]), |block| {
+            block.parent.map(|b| &self.blocks[b])
+        })
+    }
+
+    /// Whether the class being compiled is nested in a function, block or
+    /// namespace whose names are known here.
+    pub(crate) fn is_nested(&self) -> bool {
+        self.home.is_some()
+    }
+
+    /// Whether a function, block or namespace around the class being compiled
+    /// binds `name`, so it isn't the file's.
+    pub(crate) fn shadows(&self, name: &str) -> bool {
+        self.home_chain().any(|block| {
+            let scope = &block.scope;
+            scope.types.contains_key(name)
+                || scope.variables.contains_key(name)
+                || scope.functions.contains_key(name)
+                || scope.aliases.contains_key(name)
+                || block.namespaces.contains_key(name)
+        }) || self.home.is_some_and(|home| self.declaring_block(home, name).is_some())
+    }
+
+    /// The `const`s with an initializer the class being compiled sees in the
+    /// functions, blocks and namespaces around it.
+    pub(crate) fn home_variables(&self) -> impl Iterator<Item = &'a str> {
+        self.home_chain().flat_map(|block| {
+            let initialized = |(name, variable): (&&'a str, &Variable<'a>)| {
+                matches!(variable, Variable::Init(..)).then_some(*name)
+            };
+            block.scope.variables.iter().filter_map(initialized)
+        })
+    }
+
+    /// The block whose declaration `name` refers to where the metadata being
+    /// compiled is written (`None`: the top level).
+    fn home_block(&self, name: &str) -> Option<usize> {
+        self.home.and_then(|home| self.declaring_block(home, name))
+    }
+
+    /// Where the type `name` is declared in the functions, blocks and
+    /// namespaces around the class being compiled.
+    pub(crate) fn home_type(&self, name: &str) -> Option<Span> {
+        self.home_chain().find_map(|block| block.scope.types.get(name)).map(|(_, span)| *span)
+    }
+
+    /// The type and value declarations the class being compiled sees: the
+    /// file's `decls`, with those around the class before them.
+    pub(crate) fn home_decls(&self, mut decls: LocalDecls<'a>) -> LocalDecls<'a> {
+        let blocks: std::vec::Vec<_> = self.home_chain().collect();
+        for block in blocks.into_iter().rev() {
+            // A namespace's name is its path from the top level.
+            if !block.name.is_empty() {
+                decls.enter_namespace(block.name.rsplit('.').next().unwrap_or(&block.name));
+                continue;
+            }
+            let scope = &block.scope;
+            let values = (scope.variables.keys())
+                .chain(scope.functions.keys())
+                .chain(scope.classes.keys())
+                .chain(scope.enums.keys())
+                .copied();
+            let const_enums = scope
+                .enum_declarations
+                .iter()
+                .filter(|(_, decls)| decls.iter().any(|e| e.r#const))
+                .map(|(name, _)| *name);
+            decls.shadow(LocalDecls::of_names(scope.types.keys().copied(), values, const_enums));
+        }
+        decls
+    }
+
+    /// Records that `class` and its static methods are declared in `block`.
+    fn declare_class_in(&mut self, class: &Class<'_>, block: usize) {
+        self.declared_in.insert(std::ptr::from_ref::<Class>(class) as usize, block);
+        for element in &class.body.body {
+            if let ClassElement::MethodDefinition(m) = element {
+                let method = std::ptr::from_ref::<Function>(&m.value) as usize;
+                self.declared_in.insert(method, block);
+            }
         }
     }
 
@@ -859,10 +1014,15 @@ impl<'a> FileScope<'a> {
         None
     }
 
-    /// Whether `function` is the top-level function declaration called `name`
-    /// (whose name is in scope where the metadata is compiled), rather than a
-    /// static method.
-    pub(crate) fn is_top_level_function(&self, name: &str, function: &Function<'_>) -> bool {
+    /// Whether `function` is the function declaration that `name` is in scope
+    /// for where the metadata is compiled, rather than a static method.
+    pub(crate) fn is_named_function(&self, name: &str, function: &Function<'_>) -> bool {
+        self.declarations(self.home_block(name)).is_top_level_function(name, function)
+    }
+
+    /// Whether `function` is the function declaration called `name` of this
+    /// scope, rather than a static method.
+    fn is_top_level_function(&self, name: &str, function: &Function<'_>) -> bool {
         self.functions.get(name).is_some_and(|(f, _)| std::ptr::eq(*f, function))
     }
 
@@ -940,31 +1100,41 @@ impl<'a> FileScope<'a> {
         Some(if has_value { self.exported.contains(name) } else { exported_itself })
     }
 
+    /// The import `name` is bound by, unless something around the class being
+    /// compiled shadows it.
     pub(crate) fn import(&self, name: &str) -> Option<Import<'a>> {
-        self.imports.get(name).copied()
+        self.imports.get(name).filter(|_| self.home.is_none() || !self.shadows(name)).copied()
     }
 
-    /// Whether `expr`, written at the top level, names an import itself: the
+    /// Whether `expr`, written in the metadata, names an import itself: the
     /// binding (`X`), a member of a namespace import (`ns.X`), or a variable
     /// initialized with one (`const R = X`). ngtsc resolves those to a
     /// `Reference`, not to the `DynamicValue` of a value computed from an import
     /// (`X.y`, `f()`).
     pub(crate) fn names_import(&self, expr: &Expression<'_>) -> bool {
         let mut expr = expr.get_inner_expression();
+        let mut block = self.home;
+        let import = |block: Option<usize>, name: &str| {
+            let declared = block.and_then(|from| self.declaring_block(from, name));
+            if declared.is_some() { None } else { self.imports.get(name) }
+        };
         // A chain of variables, each initialized with the next.
         for _ in 0..64 {
             match expr {
                 Expression::Identifier(id) => {
-                    if let Some(import) = self.import(&id.name) {
+                    if let Some(import) = import(block, &id.name) {
                         // A namespace import itself is the module, not a reference.
                         return import.imported.is_some();
                     }
-                    let Some(init) = self.initializer(&id.name) else { return false };
+                    block = block.and_then(|from| self.declaring_block(from, &id.name));
+                    let Some(init) = self.declarations(block).own_initializer(&id.name) else {
+                        return false;
+                    };
                     expr = init.get_inner_expression();
                 }
                 Expression::StaticMemberExpression(m) => {
                     return matches!(m.object.get_inner_expression(), Expression::Identifier(ns)
-                        if self.import(&ns.name).is_some_and(|import| import.imported.is_none()));
+                        if import(block, &ns.name).is_some_and(|import| import.imported.is_none()));
                 }
                 _ => return false,
             }
@@ -972,10 +1142,16 @@ impl<'a> FileScope<'a> {
         false
     }
 
-    /// The expression the top-level variable `name` is initialized with: its
+    /// [`Self::own_initializer`] of the variable `name` refers to where the
+    /// metadata is written.
+    pub(crate) fn initializer(&self, name: &str) -> Option<&'a Expression<'a>> {
+        self.declarations(self.home_block(name)).own_initializer(name)
+    }
+
+    /// The expression this scope's variable `name` is initialized with: its
     /// initializer or, destructured from an object or array literal, the part
     /// it binds (`transform` in `const { transform } = { transform: f }` is `f`).
-    pub(crate) fn initializer(&self, name: &str) -> Option<&'a Expression<'a>> {
+    fn own_initializer(&self, name: &str) -> Option<&'a Expression<'a>> {
         let Variable::Init(init, path) = self.variables.get(name)? else { return None };
         let mut init: &'a Expression<'a> = init;
         for key in path {
@@ -1534,13 +1710,16 @@ impl<'a> Value<'a> {
             }
             RefKind::Class(class) => Some(class.id.as_ref().map_or(class.span, |id| id.span)),
             RefKind::StaticMember(_, name) | RefKind::Namespace(_, name) => Some(*name),
-            RefKind::Other => match scope.variables.get(name.as_str()) {
-                Some(Variable::Declared(_)) => scope
-                    .declaration_spans
-                    .get(name.as_str())
-                    .map(|declarator| Span::sized(declarator.start, name.len() as u32)),
-                _ => None,
-            },
+            RefKind::Other => {
+                match scope.declarations(scope.home_block(name)).variables.get(name.as_str()) {
+                    Some(Variable::Declared(_)) => scope
+                        .declarations(scope.home_block(name))
+                        .declaration_spans
+                        .get(name.as_str())
+                        .map(|declarator| Span::sized(declarator.start, name.len() as u32)),
+                    _ => None,
+                }
+            }
             RefKind::Import { .. } | RefKind::Global | RefKind::Ambient => None,
         }
     }
@@ -1809,14 +1988,18 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     }
 
     pub(crate) fn evaluate(&self, expr: &'a Expression<'a>) -> Value<'a> {
-        self.eval(expr, 0, &Frame::default())
+        self.eval(expr, 0, &self.home())
     }
 
-    /// The value a top-level `name` resolves to where the metadata is read.
-    /// Used by cross-file value resolution to read an export by its name.
-    #[cfg(feature = "cross_file_elision")]
+    /// The value `name` resolves to where the metadata is read. Used by
+    /// cross-file value resolution to read an export by its name.
     pub(crate) fn evaluate_name(&self, name: &'a str) -> Value<'a> {
-        self.identifier(name, 0, &Frame::default())
+        self.identifier(name, 0, &self.home())
+    }
+
+    /// The frame for code written in the metadata.
+    fn home(&self) -> Frame<'a> {
+        Frame::at(self.consts.scope().home)
     }
 
     /// `expr` (evaluated in `frame`) as it can be written where the metadata is
@@ -1830,7 +2013,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     /// if it doesn't use the namespace's declarations, which aren't in scope
     /// at the top level either.
     fn origin(&self, expr: &'a Expression<'a>, frame: &Frame<'a>) -> Option<&'a Expression<'a>> {
-        if !frame.in_call && frame.block.is_none() {
+        if !frame.in_call && (frame.block.is_none() || frame.block == self.consts.scope().home) {
             return Some(expr);
         }
         if let Expression::Identifier(id) = expr
@@ -1911,19 +2094,20 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                     return match &binding.elements {
                         Some(elements) => Some(elements.clone()),
                         // An origin is written where the metadata is compiled.
-                        None => self.element_origins_at(binding.origin?, &Frame::default(), depth),
+                        None => self.element_origins_at(binding.origin?, &self.home(), depth),
                     };
                 }
                 let scope = self.consts.scope();
                 // A namespace's declarations are written where they don't
                 // resolve at the top level.
-                if frame.block.and_then(|from| scope.declaring_block(from, name)).is_some() {
+                let block = frame.block.and_then(|from| scope.declaring_block(from, name));
+                if block.is_some() && block != scope.home_block(name) {
                     return None;
                 }
-                match scope.variables.get(name)? {
+                match scope.declarations(block).variables.get(name)? {
                     // Top-level declarations don't see the caller's parameters.
                     Variable::Init(init, path) if path.is_empty() => {
-                        self.element_origins_at(init, &Frame::default(), depth)
+                        self.element_origins_at(init, &Frame::at(block), depth)
                     }
                     _ => None,
                 }
@@ -2063,7 +2247,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                         && !frame.bindings.contains_key(id.name.as_str())
                         && let Some((block, name)) = self.slot(frame.block, id.name.as_str())
                         && let Some(init) =
-                            self.consts.scope().declarations(block).initializer(name)
+                            self.consts.scope().declarations(block).own_initializer(name)
                         && matches!(value, Value::Function(_) | Value::Dynamic)
                     {
                         expr = init;
@@ -2475,7 +2659,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             // `identifier`), but a shorthand property doesn't (see `object`).
             Variable::Init(init, path) => {
                 let scope = self.consts.scope().declarations(block);
-                if let Some(function) = scope.initializer(name).and_then(function_value) {
+                if let Some(function) = scope.own_initializer(name).and_then(function_value) {
                     return function;
                 }
                 let mut value = self.eval(init, depth, &Frame::at(block));
@@ -2506,6 +2690,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                 _ => Value::Reference { name: name.into(), kind: RefKind::Other },
             },
             Variable::Uninitialized => Value::Undefined,
+            Variable::Unknown => Value::Dynamic,
         }
     }
 
@@ -3098,7 +3283,7 @@ pub(crate) fn transform_error<'a>(
 /// The node of ngtsc's `value.node` for a transform: a function expression,
 /// the declaration a reference resolves to, or else the expression written.
 fn value_node_span(value: &Value<'_>, expr_span: Span, scope: &FileScope<'_>) -> Span {
-    let declared = |name: &str| scope.declaration_spans.get(name).copied();
+    let visible = |name: &str| scope.declarations(scope.home_block(name));
     let span = match value {
         Value::Function(def) => Some(def.span()),
         // Declared at the top level or in a namespace.
@@ -3119,9 +3304,12 @@ fn value_node_span(value: &Value<'_>, expr_span: Span, scope: &FileScope<'_>) ->
             ..
         } => Some(*span),
         Value::Reference { name, kind: RefKind::Other }
-            if matches!(scope.variables.get(name.as_str()), Some(Variable::Declared(_))) =>
+            if matches!(
+                visible(name).variables.get(name.as_str()),
+                Some(Variable::Declared(_))
+            ) =>
         {
-            declared(name)
+            visible(name).declaration_spans.get(name.as_str()).copied()
         }
         _ => None,
     };
@@ -3402,8 +3590,11 @@ fn body_names(body: &FunctionBody<'_>, out: &mut std::vec::Vec<String>) {
 impl<'a> Visit<'a> for UsesFrame<'_, 'a> {
     fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
         let name = id.name.as_str();
-        let in_namespace =
-            || self.frame.block.and_then(|from| self.scope.declaring_block(from, name)).is_some();
+        // One the class is in too is in scope where its metadata is compiled.
+        let in_namespace = || {
+            let block = self.frame.block.and_then(|from| self.scope.declaring_block(from, name));
+            block.is_some() && block != self.scope.home_block(name)
+        };
         self.found |= if name == "arguments" && self.frame.in_call {
             self.own_arguments == 0 && !self.declared(name)
         } else {

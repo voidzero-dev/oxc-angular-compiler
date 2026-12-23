@@ -696,6 +696,14 @@ fn top_level_const_init<'a>(consts: &StringConsts<'a>, name: &str) -> Option<&'a
     let mut name = name;
     // `const A = B; const B = A;` never ends.
     for _ in 0..16 {
+        // A variable of a function or block around the class comes first.
+        if consts.scope().shadows(name) {
+            match consts.scope().initializer(name)?.get_inner_expression() {
+                Expression::Identifier(id) => name = id.name.as_str(),
+                init => return Some(init),
+            }
+            continue;
+        }
         let init = consts.program()?.body.iter().find_map(|stmt| {
             let decl = match stmt {
                 Statement::VariableDeclaration(decl) => decl,

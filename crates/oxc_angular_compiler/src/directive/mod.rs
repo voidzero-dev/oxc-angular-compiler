@@ -16,6 +16,7 @@ pub(crate) mod compiler;
 mod decorator;
 mod definition;
 mod dts_type;
+mod enclosing;
 mod evaluator;
 mod metadata;
 mod property_decorators;
@@ -54,6 +55,7 @@ pub(crate) use decorator::{
 pub(crate) use decorator::{invalid_ctor_from, invalid_ctor_of_alias};
 pub use definition::{DirectiveDefinitions, generate_directive_definitions};
 pub(crate) use dts_type::{quote as ts_string_literal, quote_literal as quote_string_literal};
+pub(crate) use enclosing::EnclosingBindings;
 pub use evaluator::input_transform_types;
 pub(crate) use evaluator::{Evaluator, Value, evaluate_boolean, evaluate_core_enum};
 #[cfg(feature = "cross_file_elision")]
