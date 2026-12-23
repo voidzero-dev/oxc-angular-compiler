@@ -142,3 +142,15 @@ fn a_script_is_dropped_in_every_namespace() {
         assert_eq!(script, expected, "`{template}`: {}", result.code);
     }
 }
+
+#[test]
+fn a_link_in_svg_is_an_element() {
+    check(
+        LATEST,
+        r#"<svg><link rel="stylesheet" href="a.css"/></svg>"#,
+        &[
+            r#"consts:[["rel","stylesheet","href",i0.ɵɵtrustConstantResourceUrl`a.css`]]"#,
+            r#"i0.ɵɵnamespaceSVG();i0.ɵɵdomElementStart(0,"svg");i0.ɵɵdomElement(1,"link",0);"#,
+        ],
+    );
+}

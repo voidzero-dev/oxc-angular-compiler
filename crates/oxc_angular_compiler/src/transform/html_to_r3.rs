@@ -1161,7 +1161,8 @@ impl<'a> HtmlToR3Transform<'a> {
             }
             // Like `script` and `style` above, the preparser lowercases the name before
             // it looks for `link` and `ng-content` (`preparseElement`).
-            if raw_name.eq_ignore_ascii_case("link") {
+            // `:svg:link` is no stylesheet.
+            if qualified_name == "link" {
                 // A stylesheet `<link>` with a resolvable URL is compiled into
                 // `styles` and dropped from the tree (`r3_template_transform.ts`
                 // returns `null`). Inside ngNonBindable the preparser still drops
