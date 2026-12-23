@@ -135,6 +135,8 @@ debug = false
 
 [profile.test]
 debug = false
+# Each file in `tests` is a program of up to 90 MB, which together can fill the disk of a CI runner.
+strip = "symbols"
 
 [profile.dev.package]
 insta.opt-level = 3
