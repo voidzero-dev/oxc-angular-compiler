@@ -612,6 +612,9 @@ pub struct HtmlToR3Transform<'a> {
     non_bindable_depth: u32,
     /// Depth counter for i18n context. When > 0, ICU expansions are emitted.
     i18n_depth: u32,
+    /// Angular's `inI18nBlock`: whether an element with a message is open. A `<script>`,
+    /// `<style>` or stylesheet `<link>` with one never closes it.
+    in_i18n_block: bool,
     /// Counter for generating unique block placeholder names (for i18n).
     block_placeholder_counter: u32,
     /// Placeholder registry for generating unique tag placeholder names within i18n blocks.
@@ -686,6 +689,7 @@ impl<'a> HtmlToR3Transform<'a> {
             processed_nodes: FxHashSet::default(),
             non_bindable_depth: 0,
             i18n_depth: 0,
+            in_i18n_block: false,
             block_placeholder_counter: 0,
             i18n_placeholder_registry: PlaceholderRegistry::new(),
             i18n_message_instance_counter: 0,
@@ -1116,6 +1120,45 @@ impl<'a> HtmlToR3Transform<'a> {
         }
     }
 
+    /// Reports what Angular does for the i18n attributes of an element that it then leaves out,
+    /// such as a `<script>`.
+    fn check_dropped_element(&mut self, element: &HtmlElement<'a>, name: Option<&str>) {
+        for attr in &element.attrs {
+            if attr.name == "i18n" {
+                if self.non_bindable_depth == 0 && self.has_message_content(&element.children) {
+                    self.enter_i18n_block(element);
+                }
+            } else if let Some(target) = attr.name.strip_prefix("i18n-")
+                && !self.is_translatable(name, target)
+            {
+                self.has_i18n_error = true;
+            }
+        }
+    }
+
+    /// Whether an i18n message of `nodes` has any content.
+    fn has_message_content(&self, nodes: &[HtmlNode<'a>]) -> bool {
+        !nodes.is_empty()
+            && !I18nMessageFactory::new(false, true)
+                .create_message(nodes, None, None, None, None, self.i18n_source_file())
+                .nodes
+                .is_empty()
+    }
+
+    /// Opens an element with a message, which cannot be inside of another one.
+    fn enter_i18n_block(&mut self, element: &HtmlElement<'a>) {
+        if self.in_i18n_block {
+            let kind = if element.is_component { "a component" } else { "an element" };
+            self.report_error(
+                &format!(
+                    "Cannot mark {kind} as translatable inside of a translatable section. Please remove the nested i18n marker."
+                ),
+                element.span,
+            );
+        }
+        self.in_i18n_block = true;
+    }
+
     /// Visits an HTML element.
     fn visit_element(&mut self, element: &HtmlElement<'a>) -> Option<R3Node<'a>> {
         let raw_name = element.name.as_str();
@@ -1146,6 +1189,7 @@ impl<'a> HtmlToR3Transform<'a> {
             if let Some(tag) = host_tag.as_deref()
                 && UNSUPPORTED_SELECTORLESS_TAGS.contains(&tag)
             {
+                self.check_dropped_element(element, Some(tag));
                 self.report_error(
                     &format!("Tag name \"{tag}\" cannot be used as a component tag"),
                     element.start_span,
@@ -1154,6 +1198,7 @@ impl<'a> HtmlToR3Transform<'a> {
             }
         } else {
             if is_stripped_script(&qualified_name, self.angular_version) {
+                self.check_dropped_element(element, Some(&qualified_name));
                 return None;
             }
             // The preparser classified `:svg:style` as a style element only on
@@ -1163,6 +1208,7 @@ impl<'a> HtmlToR3Transform<'a> {
                 || (strips_namespaced_svg_style(self.angular_version)
                     && qualified_name == ":svg:style")
             {
+                self.check_dropped_element(element, Some(&qualified_name));
                 // `NonBindableVisitor` drops the element without reading it.
                 if self.non_bindable_depth == 0
                     && let Some(content) = self.get_text_content(element)
@@ -1181,6 +1227,7 @@ impl<'a> HtmlToR3Transform<'a> {
                 // stylesheet links (`NonBindableVisitor`), but the URL is discarded
                 // because that visitor never reaches `styleUrls`.
                 if let Some(href) = self.get_stylesheet_href(element) {
+                    self.check_dropped_element(element, Some(&qualified_name));
                     if self.non_bindable_depth == 0 {
                         self.style_urls.push(href);
                     }
@@ -1190,6 +1237,7 @@ impl<'a> HtmlToR3Transform<'a> {
                 // its URL is unresolvable or missing — `NonBindableVisitor` checks
                 // only `type === STYLESHEET`, not `isStyleUrlResolvable`.
                 if self.non_bindable_depth > 0 && self.is_stylesheet_link(element) {
+                    self.check_dropped_element(element, Some(&qualified_name));
                     return None;
                 }
                 // Every other `<link>` stays an element.
@@ -1200,6 +1248,7 @@ impl<'a> HtmlToR3Transform<'a> {
             if element.is_component { host_tag.as_deref() } else { Some(qualified_name.as_str()) };
 
         // Parse attributes
+        let before_attributes = self.error_mark();
         let (attributes, inputs, outputs, references, variables, template_attr, property_errors) =
             self.parse_attributes(
                 &element.attrs,
@@ -1267,6 +1316,14 @@ impl<'a> HtmlToR3Transform<'a> {
             (String::new(), Vec::new_in(&self.allocator), Ident::from(""))
         };
         let has_i18n = i18n_attr.is_some();
+        // `NonBindableVisitor` does not check it.
+        let is_i18n_root = has_i18n && self.non_bindable_depth == 0;
+        if is_i18n_root {
+            // The first thing `visitElement` and `visitComponent` do.
+            let after_attributes = self.error_mark();
+            self.enter_i18n_block(element);
+            self.move_errors(after_attributes, before_attributes);
+        }
 
         // Now create the i18n metadata with the generated message string. An element
         // inside an ngNonBindable element has none: Angular's `NonBindableVisitor`
@@ -1335,6 +1392,9 @@ impl<'a> HtmlToR3Transform<'a> {
         // Decrement i18n depth if we incremented it
         if has_i18n {
             self.i18n_depth -= 1;
+        }
+        if is_i18n_root {
+            self.in_i18n_block = false;
         }
 
         // Angular's `visitElement` and `visitComponent` collect the comments of the start tag after those of the

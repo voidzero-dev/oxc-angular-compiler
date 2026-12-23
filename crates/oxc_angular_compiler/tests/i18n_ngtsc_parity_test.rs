@@ -303,3 +303,37 @@ fn a_message_without_content_is_ignored() {
         &["i18n_0=$localize`a`", "decls:3,vars:0,consts:", "return[i18n_0];"],
     );
 }
+
+#[test]
+fn a_message_inside_of_another_one_is_an_error() {
+    const ERROR: &str = "Cannot mark an element as translatable inside of a translatable section. Please remove the nested i18n marker.";
+    for version in ["19.2.14", LATEST] {
+        check_errors(version, "<div i18n>a <span i18n>b</span></div>", &[ERROR]);
+        check_errors(version, "<div i18n>@if (x) {<b i18n>c</b>}</div>", &[ERROR]);
+        // The error comes before that of the attributes of the element.
+        check_errors(
+            version,
+            "<div i18n>a <b i18n #r #r>b</b></div>",
+            &[ERROR, r##"Reference "#r" is defined more than once"##],
+        );
+        // An element that is left out never closes its message.
+        check_errors(version, "<script i18n>x</script><div i18n>a</div><p i18n>b</p>", &[ERROR]);
+        check_errors(version, "<style i18n>x</style><div i18n>a</div>", &[ERROR]);
+    }
+    // Only the content of an element is a section.
+    check_errors(LATEST, r#"<div i18n>a <span i18n-title title="t">b</span></div>"#, &[]);
+}
+
+#[test]
+fn the_translated_attributes_of_a_dropped_element_are_checked() {
+    check_errors(
+        LATEST,
+        r#"<style i18n-innerHTML innerHTML="x"></style>"#,
+        &["Translating attribute 'innerHTML' is disallowed for security reasons."],
+    );
+    check_errors(
+        LATEST,
+        r#"<script i18n-onload onload="x"></script>"#,
+        &["Translating attribute 'onload' is disallowed for security reasons."],
+    );
+}
