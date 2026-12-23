@@ -909,7 +909,7 @@ fn test_link_shares_constants_across_a_module() {
         };
         last += at + expected.len();
     }
-    assert!(!code.contains("(() =>"), "no IIFE:\n{code}");
+    assert!(!code.contains("(function ()"), "no IIFE:\n{code}");
 }
 
 /// A long style is inline on its first use and shared from its second, across the
@@ -991,8 +991,8 @@ fn test_link_constant_scopes() {
         "classB{}B.ɵcmp=/*@__PURE__*/i0.ɵɵdefineComponent(",
         "i0.ɵɵpureFunction0(1,_c0)",
         "constf=function(i0){const_c0=()=>[1,2];classF{}F.ɵcmp=/*@__PURE__*/i0.ɵɵdefineComponent(",
-        "constg=(i0)=>{classG{}G.ɵcmp=/*@__PURE__*/(()=>{const_c0=()=>[1,2];",
-        "classE{m(i0){classM{}M.ɵcmp=/*@__PURE__*/(()=>{const_c0=()=>[1,2];",
+        "constg=(i0)=>{classG{}G.ɵcmp=/*@__PURE__*/(function(){const_c0=()=>[1,2];",
+        "classE{m(i0){classM{}M.ɵcmp=/*@__PURE__*/(function(){const_c0=()=>[1,2];",
     ] {
         let Some(at) = linked[last..].find(expected) else {
             panic!("missing `{expected}` after byte {last} in\n{code}");
@@ -1054,7 +1054,7 @@ B.ɵcmp = i0.ɵɵngDeclareComponent({ minVersion: "17.0.0", version: "22.2.2", t
     let mut last = 0;
     for expected in [
         r#"import*asi0from"@angular/core";constB_Defer_1_DepsFn=()=>[import("./c").then(m=>m.C)];"#,
-        "exportfunctionmake(){classChild{}classA{}A.ɵcmp=/*@__PURE__*/(()=>{constA_Defer_2_DepsFn=()=>[Child];",
+        "exportfunctionmake(){classChild{}classA{}A.ɵcmp=/*@__PURE__*/(function(){constA_Defer_2_DepsFn=()=>[Child];",
         "i0.ɵɵdefer(2,0,A_Defer_2_DepsFn,null,1);",
         "exportclassB{}B.ɵcmp=/*@__PURE__*/i0.ɵɵdefineComponent(",
         "i0.ɵɵdefer(1,0,B_Defer_1_DepsFn);",
