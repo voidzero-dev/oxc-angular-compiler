@@ -46,9 +46,7 @@ async function warnings(
     },
     command,
   )
-  return warn.mock.calls
-    .map(([message]) => message)
-    .filter((message) => message.includes(option))
+  return warn.mock.calls.map(([message]) => message).filter((message) => message.includes(option))
 }
 
 // As `ng new` writes them: the app config extends the workspace one.
