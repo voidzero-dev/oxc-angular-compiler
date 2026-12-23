@@ -25,6 +25,7 @@ import {
   RESULTS_DIR,
   RUNFILES_DIR,
   SPECS_DIR,
+  WORK_DIR,
 } from './paths.ts'
 import { prepare } from './prepare.ts'
 import { SUITES, type Backend, type Suite } from './suites.ts'
@@ -210,7 +211,26 @@ function check(backend: Backend, results: SpecResult[]): boolean {
   return regressions.length + unexpectedPasses.length + stale.length + untriaged.length === 0
 }
 
+/** Makes sure no other run uses the work directory, which every run prepares again. */
+function lockWorkDir(): void {
+  const lock = join(WORK_DIR, 'running')
+  if (existsSync(lock)) {
+    const pid = Number(readFileSync(lock, 'utf8'))
+    let isRunning = true
+    try {
+      process.kill(pid, 0)
+    } catch {
+      isRunning = false
+    }
+    if (isRunning) throw new Error(`Process ${pid} already runs the specs in ${WORK_DIR}`)
+    rmSync(lock, { force: true })
+  }
+  writeFileSync(lock, String(process.pid), { flag: 'wx' })
+  process.on('exit', () => rmSync(lock, { force: true }))
+}
+
 mkdirSync(RESULTS_DIR, { recursive: true })
+lockWorkDir()
 await prepare(suites)
 let ok = true
 for (const backend of backends) {
