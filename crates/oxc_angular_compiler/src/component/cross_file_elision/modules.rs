@@ -29,8 +29,8 @@ use oxc_span::SourceType;
 use rustc_hash::FxHashMap;
 
 use super::const_enums::{EnumShape, enum_shape_of};
-use super::ng_module_scope::{FileExports, collect_file_exports, in_node_modules};
-use super::{ExportInfo, dts_lookup, exports_of, real_path};
+use super::ng_module_scope::{ExportNames, FileExports, collect_file_exports, in_node_modules};
+use super::{CrossFileAnalyzer, ExportInfo, dts_lookup, exports_of, real_path};
 
 /// The facts of the files (package and project files alike) any analyzer
 /// has read, by the path the resolver gives (a real path), with the
@@ -110,6 +110,7 @@ struct File {
     real: OnceLock<FileId>,
     /// The files that loading it loads (see `FileExports::loads`).
     loads: OnceLock<Option<Arc<[FileId]>>>,
+    export_names: OnceLock<Arc<ExportNames>>,
 }
 
 /// A map read far more often than it is written to.
@@ -349,6 +350,7 @@ impl Modules {
             facts: OnceLock::new(),
             real: OnceLock::new(),
             loads: OnceLock::new(),
+            export_names: OnceLock::new(),
         });
         let mut ids = self.ids.write().unwrap_or_else(PoisonError::into_inner);
         // Another thread may have added it.
@@ -377,18 +379,23 @@ impl Modules {
     /// imports or re-exports it, directly or through other workspace files.
     /// `loads` gives the files a file loads: those of the file being
     /// compiled may differ from what is on disk. The workspace files looked
-    /// at are added to `read`.
+    /// at are added to `read`. `known` holds what earlier calls for `target`
+    /// found; the files they looked at are in `read` already.
     pub(super) fn loads(
         &self,
         from: FileId,
         target: FileId,
         loads: &dyn Fn(FileId) -> Option<Arc<[FileId]>>,
+        known: &mut Loading,
         read: &mut FileSet,
     ) -> bool {
+        if known.loading.contains(from) {
+            return true;
+        }
         let mut seen = FileSet::default();
         let mut pending = vec![from];
         while let Some(id) = pending.pop() {
-            if !seen.insert(id) {
+            if known.not_loading.contains(id) || !seen.insert(id) {
                 continue;
             }
             let file = self.file(id);
@@ -398,6 +405,7 @@ impl Modules {
             // A path through a tsconfig alias can be spelled differently
             // (a Windows short name, a link).
             if id == target || self.real(id, &file) == target {
+                known.loading.insert(from);
                 return true;
             }
             let Some(loads) = loads(id) else { continue };
@@ -406,6 +414,7 @@ impl Modules {
             }
             pending.extend_from_slice(&loads);
         }
+        known.not_loading.extend(&seen);
         false
     }
 
@@ -423,6 +432,23 @@ impl Modules {
     /// The files the specifiers `bindings` loads name from `file`.
     pub(super) fn resolve_loads(&self, file: FileId, bindings: &FileExports) -> Arc<[FileId]> {
         bindings.loads.iter().filter_map(|spec| self.types_from(file, spec)).collect()
+    }
+
+    /// The names the module `file` exports, as it is on disk.
+    pub(super) fn export_names(self: &Arc<Self>, id: FileId) -> Arc<ExportNames> {
+        let file = self.file(id);
+        let read = || {
+            // An analyzer of its own records the files looked at.
+            let analyzer = CrossFileAnalyzer::over(Arc::clone(self));
+            Arc::new(analyzer.inner.export_names_on_disk(&file.path))
+        };
+        Arc::clone(file.export_names.get_or_init(read))
+    }
+
+    /// [`real_path`] of `path`.
+    pub(super) fn real_path(&self, path: &str) -> String {
+        let id = self.id(path);
+        self.path(self.real(id, &self.file(id)))
     }
 
     fn real(&self, id: FileId, file: &File) -> FileId {
@@ -445,6 +471,13 @@ impl Modules {
             .collect::<Vec<_>>()
             .into_iter()
     }
+}
+
+/// What [`Modules::loads`] found for one target.
+#[derive(Debug, Default)]
+pub(super) struct Loading {
+    loading: FileSet,
+    not_loading: FileSet,
 }
 
 /// Where modules lead and what the files they lead to hold, shared by the
@@ -521,6 +554,19 @@ impl FileSet {
         let new = self.0[word] & bit == 0;
         self.0[word] |= bit;
         new
+    }
+
+    pub(super) fn contains(&self, file: FileId) -> bool {
+        self.0.get((file.0 / 64) as usize).is_some_and(|word| word & (1 << (file.0 % 64)) != 0)
+    }
+
+    pub(super) fn extend(&mut self, other: &Self) {
+        if self.0.len() < other.0.len() {
+            self.0.resize(other.0.len(), 0);
+        }
+        for (word, more) in self.0.iter_mut().zip(&other.0) {
+            *word |= more;
+        }
     }
 
     fn iter(&self) -> impl Iterator<Item = FileId> {
