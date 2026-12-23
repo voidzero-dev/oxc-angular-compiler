@@ -51,7 +51,7 @@ use crate::directive::{
     decorator_io_errors, extract_class_queries, extract_directive_metadata,
     find_directive_decorator, generate_directive_definitions, inherited_ctor_errors,
     injectable_param_token_error, param_decorator_errors, param_token_error,
-    parse_host_property_name, style_urls_error, styles_error,
+    parse_host_property_name, standalone_error, style_urls_error, styles_error,
 };
 use crate::dts;
 use crate::injectable::{
@@ -352,6 +352,12 @@ pub struct TransformOptions {
     /// Default: `false`, as in ngtsc (the Angular CLI turns it on in new
     /// projects' `tsconfig.json`).
     pub strict_injection_parameters: bool,
+
+    /// The `strictStandalone` compiler option: a component, directive or pipe with
+    /// `standalone: false` is an error (NG2023).
+    ///
+    /// Default: `false`, as in ngtsc.
+    pub strict_standalone: bool,
 }
 
 /// Input for host metadata when passed via TransformOptions.
@@ -417,6 +423,7 @@ impl Default for TransformOptions {
             root_dirs: None,
             use_case_sensitive_file_names: true,
             strict_injection_parameters: false,
+            strict_standalone: false,
         }
     }
 }
@@ -5660,7 +5667,12 @@ fn transform_angular_file_aot(
                         // checks above — has passed.
                         let styles_error = style_urls_error(class, &string_consts)
                             .or_else(|| styles_error(class, &string_consts));
-                        result.diagnostics.extend(styles_error);
+                        // Those are thrown, so ngtsc has no NG2023 then.
+                        if styles_error.is_some() {
+                            result.diagnostics.extend(styles_error);
+                        } else if options.strict_standalone {
+                            result.diagnostics.extend(standalone_error(class, &string_consts));
+                        }
                     }
                 }
             }

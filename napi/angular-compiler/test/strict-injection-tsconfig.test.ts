@@ -2,7 +2,8 @@
  * The plugin compiles with its own `strictInjectionParameters` option, not
  * with `angularCompilerOptions.strictInjectionParameters` from the tsconfig.
  * When the two differ, it warns once as the config is resolved, naming both
- * values, the one used, and how to align them.
+ * values, the one used, and how to align them. The same for the other compiler
+ * options that are plugin options.
  */
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -32,6 +33,7 @@ async function warnings(
   options: PluginOptions,
   command: 'build' | 'serve' = 'serve',
   config: InlineConfig = {},
+  about = 'strictInjectionParameters',
 ): Promise<string[]> {
   const logger = createLogger('silent')
   const warn = vi.spyOn(logger, 'warn')
@@ -45,9 +47,7 @@ async function warnings(
     },
     command,
   )
-  return warn.mock.calls
-    .map(([message]) => message)
-    .filter((message) => message.includes('strictInjectionParameters'))
+  return warn.mock.calls.map(([message]) => message).filter((message) => message.includes(about))
 }
 
 // As `ng new` writes them: the app config extends the workspace one.
@@ -178,5 +178,88 @@ describe('strictInjectionParameters in the tsconfig', () => {
     })
     expect(logged).toHaveLength(1)
     expect(logged[0]).toContain('tsconfig.app.json')
+  })
+})
+
+describe('other compiler options in the tsconfig', () => {
+  const ALL = {
+    preserveWhitespaces: true,
+    enableI18nLegacyMessageIdFormat: true,
+    forbidOrphanComponents: true,
+    strictStandalone: true,
+    enableTemplateSourceLocations: true,
+    legacyOptionalChaining: true,
+  }
+  const V22 = { major: 22, minor: 3, patch: 0 }
+  const about = (root: string, options: PluginOptions, command: 'build' | 'serve' = 'build') =>
+    warnings(root, options, command, {}, 'angularCompilerOptions')
+  const project = (angularCompilerOptions: object) =>
+    tempRoot({ 'tsconfig.json': { files: [], angularCompilerOptions } })
+
+  it('warns for each that differs', async () => {
+    const root = project(ALL)
+    const logged = await about(root, { angularVersion: V22 })
+    expect(logged.map((message) => /`(.*?)`/.exec(message)?.[1])).toEqual(
+      ['preserveWhitespaces', 'enableI18nLegacyMessageIdFormat', 'forbidOrphanComponents']
+        .concat(['strictStandalone', 'enableTemplateSourceLocations', 'legacyOptionalChaining'])
+        .map((option) => `${option}: true`),
+    )
+    expect(await about(root, { angularVersion: V22, ...ALL })).toEqual([])
+  })
+
+  it('knows the default of legacyOptionalChaining', async () => {
+    const v21 = { major: 21, minor: 0, patch: 0 }
+    const legacy = project({ legacyOptionalChaining: true })
+    const modern = project({ legacyOptionalChaining: false })
+    expect(await about(legacy, { angularVersion: v21 })).toEqual([])
+    expect(await about(modern, { angularVersion: V22 })).toEqual([])
+    expect(await about(legacy, { angularVersion: V22 })).toHaveLength(1)
+    expect(await about(modern, { angularVersion: v21 })).toHaveLength(1)
+  })
+
+  it('warns for partial compilation in a build', async () => {
+    const root = project({ compilationMode: 'partial' })
+    const [message, ...rest] = await about(root, {})
+    expect(rest).toEqual([])
+    expect(message).toContain("pass `compilationMode: 'partial'` to angular()")
+    expect(await about(root, {}, 'serve')).toEqual([])
+    expect(await about(root, { compilationMode: 'partial' })).toEqual([])
+  })
+
+  it('names an option the plugin does not have', async () => {
+    const root = project({ i18nNormalizeLineEndingsInICUs: true })
+    expect(await about(root, {})).toEqual([
+      expect.stringContaining('i18nNormalizeLineEndingsInICUs to true, which the plugin does not'),
+    ])
+  })
+
+  it('compiles with the plugin options', async () => {
+    const compile = async (options: PluginOptions) => {
+      const plugin = angular({ angularVersion: V22, ...options }).find(
+        (candidate) => candidate.name === '@oxc-angular/vite',
+      )!
+      const { handler } = plugin.transform as { handler: Function }
+      const result = await handler.call(
+        {
+          error: ({ message }: { message: string }) => {
+            throw new Error(message)
+          },
+          warn() {},
+          addWatchFile() {},
+        },
+        `import { Component } from '@angular/core';
+@Component({ selector: 'a', standalone: false, template: '{{ a?.b }}' })
+export class A { a?: { b: string } }`,
+        '/app/a.ts',
+      )
+      return result.code as string
+    }
+    expect(await compile({})).toContain('ctx.a?.b')
+    expect(await compile({ legacyOptionalChaining: true })).toContain(
+      '(ctx.a == null)? null: ctx.a.b',
+    )
+    await expect(compile({ strictStandalone: true })).rejects.toThrow(
+      "Only standalone components/directives are allowed when 'strictStandalone' is enabled.",
+    )
   })
 })

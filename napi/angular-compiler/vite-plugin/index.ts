@@ -300,6 +300,20 @@ export interface PluginOptions {
   strictInjectionParameters?: boolean
 
   /**
+   * Angular's `strictStandalone` compiler option: a component, directive or
+   * pipe with `standalone: false` is an error (NG2023). Default: `false`, as in
+   * ngtsc.
+   */
+  strictStandalone?: boolean
+
+  /**
+   * Angular's `legacyOptionalChaining` compiler option: `a?.b` in a template
+   * gives `null` for a missing `a`, not `undefined`. Default: as in ngtsc, `true`
+   * before Angular 22 and `false` since.
+   */
+  legacyOptionalChaining?: boolean
+
+  /**
    * Angular's `enableTemplateSourceLocations` compiler option: each template view
    * calls `ɵɵattachSourceLocations`, which puts a `data-ng-source-location`
    * attribute (`path@o:offset,l:line,c:column`) on every element. The call is not
@@ -362,6 +376,18 @@ const DTS_REGEX = /\.d\.[cm]?ts$/
 // A file the compiler can read a value from: TypeScript or JavaScript, `.d.ts` included.
 const SCRIPT_REGEX = /\.[cm]?[jt]sx?$/
 const ANGULAR_COMPONENT_PREFIX = '@ng/component'
+
+// The `angularCompilerOptions` that are plugin options, too, and change what is compiled.
+const TSCONFIG_OPTIONS = [
+  'preserveWhitespaces',
+  'enableI18nLegacyMessageIdFormat',
+  'forbidOrphanComponents',
+  'strictInjectionParameters',
+  'strictStandalone',
+  'enableTemplateSourceLocations',
+  'legacyOptionalChaining',
+  'compilationMode',
+] as const
 
 // Marks the instance `dtsPlugin` adds to tsdown's cjs declaration pass.
 const TSDOWN_CJS_DTS = Symbol('oxc-angular:tsdown-cjs-dts')
@@ -546,6 +572,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     enableI18nLegacyMessageIdFormat: options.enableI18nLegacyMessageIdFormat ?? false,
     forbidOrphanComponents: options.forbidOrphanComponents ?? false,
     strictInjectionParameters: options.strictInjectionParameters ?? false,
+    strictStandalone: options.strictStandalone ?? false,
+    legacyOptionalChaining: options.legacyOptionalChaining,
     enableTemplateSourceLocations: options.enableTemplateSourceLocations ?? false,
     rootDirs: options.rootDirs?.map((dir) => resolve(workspaceRoot, dir)),
   }
@@ -1052,6 +1080,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       enableI18nLegacyMessageIdFormat: pluginOptions.enableI18nLegacyMessageIdFormat,
       forbidOrphanComponents: pluginOptions.forbidOrphanComponents,
       strictInjectionParameters: pluginOptions.strictInjectionParameters,
+      strictStandalone: pluginOptions.strictStandalone,
+      legacyOptionalChaining: pluginOptions.legacyOptionalChaining,
       enableTemplateSourceLocations: pluginOptions.enableTemplateSourceLocations,
       // ngtsc makes output paths relative to its root dirs (`rootDir`, else the
       // working directory); `workspaceRoot` (the working directory by default)
@@ -1268,31 +1298,59 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   }
 
   /**
-   * Warn once when the tsconfig's `angularCompilerOptions` set
-   * `strictInjectionParameters` to another value than the plugin compiles
-   * with: the plugin does not apply the tsconfig's value, so the build would
-   * accept (or reject) constructors that `ng build` rejects (or accepts).
-   * Not in JIT mode, which does not use the option, nor for `vite preview`,
+   * Warn when the tsconfig sets an Angular compiler option to another value
+   * than the plugin compiles with: the plugin does not apply the tsconfig's
+   * values, so its output (or its errors) would differ from `ng build`'s.
+   * Not in JIT mode, which does not use the options, nor for `vite preview`,
    * which compiles nothing.
    */
-  function warnStrictInjectionParametersMismatch(config: ResolvedConfig): void {
+  function warnTsconfigMismatch(config: ResolvedConfig): void {
     if (pluginOptions.jit || previewOnly) return
     const tsconfig = appTsconfigPath(config)
     if (tsconfig === undefined) return
-    const fromTsconfig = readAngularCompilerOptions(tsconfig)?.strictInjectionParameters
-    const used = pluginOptions.strictInjectionParameters
-    if (typeof fromTsconfig !== 'boolean' || fromTsconfig === used) return
+    const fromTsconfig = readAngularCompilerOptions(tsconfig)
+    if (!fromTsconfig) return
     const name = relative(process.cwd(), tsconfig) || tsconfig
     // Tests hand the hook a partial config.
     const logger = config.logger ?? console
-    logger.warn(
-      `[@oxc-angular/vite] ${name} sets angularCompilerOptions.strictInjectionParameters ` +
-        `to ${fromTsconfig}, but the plugin's strictInjectionParameters option is ${used}` +
-        `${options.strictInjectionParameters === undefined ? ' (its default)' : ''}. ` +
-        `The plugin does not apply the tsconfig's value: this build uses ${used}. ` +
-        `To align them, pass \`strictInjectionParameters: ${fromTsconfig}\` to angular() ` +
-        `(or change the tsconfig).`,
-    )
+
+    const used: Record<(typeof TSCONFIG_OPTIONS)[number], boolean | string> = {
+      preserveWhitespaces: pluginOptions.preserveWhitespaces ?? false,
+      enableI18nLegacyMessageIdFormat: pluginOptions.enableI18nLegacyMessageIdFormat,
+      forbidOrphanComponents: pluginOptions.forbidOrphanComponents,
+      strictInjectionParameters: pluginOptions.strictInjectionParameters,
+      strictStandalone: pluginOptions.strictStandalone,
+      enableTemplateSourceLocations: pluginOptions.enableTemplateSourceLocations,
+      legacyOptionalChaining:
+        pluginOptions.legacyOptionalChaining ?? (pluginOptions.angularVersion?.major ?? 0) < 22,
+      compilationMode: pluginOptions.compilationMode,
+    }
+    for (const option of TSCONFIG_OPTIONS) {
+      const value = fromTsconfig[option]
+      if (option === 'compilationMode') {
+        // Tests and the dev server of a library compile it in full mode.
+        if (value !== 'partial' || config.command === 'serve') continue
+      } else if (typeof value !== 'boolean') {
+        continue
+      }
+      if (value === used[option]) continue
+      const suggested = typeof value === 'string' ? `'${value}'` : value
+      logger.warn(
+        `[@oxc-angular/vite] ${name} sets angularCompilerOptions.${option} ` +
+          `to ${value}, but the plugin's ${option} option is ${used[option]}` +
+          `${options[option] === undefined ? ' (its default)' : ''}. ` +
+          `The plugin does not apply the tsconfig's value: this build uses ${used[option]}. ` +
+          `To align them, pass \`${option}: ${suggested}\` to angular() ` +
+          `(or change the tsconfig).`,
+      )
+    }
+    if (fromTsconfig.i18nNormalizeLineEndingsInICUs === true) {
+      logger.warn(
+        `[@oxc-angular/vite] ${name} sets angularCompilerOptions.i18nNormalizeLineEndingsInICUs ` +
+          `to true, which the plugin does not support: a CRLF line ending in the ` +
+          `expression of an ICU stays in the message.`,
+      )
+    }
   }
 
   /**
@@ -1349,7 +1407,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       configResolved(config) {
         resolvedConfig = config
         pluginOptions.angularVersion = angularVersionFor(config.root ?? workspaceRoot)
-        warnStrictInjectionParametersMismatch(config)
+        warnTsconfigMismatch(config)
       },
       outputOptions(options) {
         outputMinify = options.minify

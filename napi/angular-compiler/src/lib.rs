@@ -355,6 +355,11 @@ pub struct TransformOptions {
     /// turns it on in `tsconfig.json`).
     pub strict_injection_parameters: Option<bool>,
 
+    /// The `strictStandalone` Angular compiler option: a component, directive
+    /// or pipe with `standalone: false` is an error (NG2023). Not used in JIT
+    /// mode. Defaults to `false`, as in ngtsc.
+    pub strict_standalone: Option<bool>,
+
     // Component metadata fields for full compilation testing
     // These mirror Angular's @Component decorator options.
     /// The CSS selector that identifies this component in a template.
@@ -494,6 +499,7 @@ impl From<TransformOptions> for RustTransformOptions {
             root_dirs: options.root_dirs,
             use_case_sensitive_file_names: options.use_case_sensitive_file_names.unwrap_or(true),
             strict_injection_parameters: options.strict_injection_parameters.unwrap_or(false),
+            strict_standalone: options.strict_standalone.unwrap_or(false),
             // Component metadata overrides
             selector: options.selector,
             standalone: options.standalone,

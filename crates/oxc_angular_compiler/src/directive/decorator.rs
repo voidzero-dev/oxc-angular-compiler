@@ -1726,6 +1726,31 @@ pub fn styles_error<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>) -> Opti
         .map(|message| OxcDiagnostic::error(message).with_label(expr.span()))
 }
 
+/// The error of the `strictStandalone` option for a `@Component`, `@Directive`
+/// or `@Pipe` with `standalone: false`.
+#[cold]
+pub fn standalone_error<'a>(
+    class: &'a Class<'a>,
+    consts: &StringConsts<'a>,
+) -> Option<OxcDiagnostic> {
+    let (config, kind) = if let Some((config, _)) = angular_decorator_config(class, consts) {
+        (config?, "components/directives")
+    } else {
+        let pipe = crate::pipe::find_pipe_decorator(&class.decorators, Some(consts))?;
+        let Expression::CallExpression(call) = &pipe.expression else { return None };
+        let Some(Argument::ObjectExpression(config)) = call.arguments.first() else { return None };
+        (&**config, "pipes")
+    };
+    let expr = config_property(config, "standalone", consts)?;
+    matches!(Evaluator::new(consts).evaluate(expr), Value::Bool(false)).then(|| {
+        ng_error(
+            ErrorCode::NonStandaloneNotAllowed,
+            format!("Only standalone {kind} are allowed when 'strictStandalone' is enabled."),
+        )
+        .with_label(expr.span())
+    })
+}
+
 /// The error of ngtsc's `extractComponentStyleUrls` for the `styleUrls` and
 /// `styleUrl` of a `@Component`. The component handler reads them before
 /// `styles`, see [`styles_error`].

@@ -1281,6 +1281,12 @@ export interface TransformOptions {
    * turns it on in `tsconfig.json`).
    */
   strictInjectionParameters?: boolean
+  /**
+   * The `strictStandalone` Angular compiler option: a component, directive
+   * or pipe with `standalone: false` is an error (NG2023). Not used in JIT
+   * mode. Defaults to `false`, as in ngtsc.
+   */
+  strictStandalone?: boolean
   /** The CSS selector that identifies this component in a template. */
   selector?: string
   /**

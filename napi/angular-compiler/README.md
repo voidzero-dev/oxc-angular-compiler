@@ -267,17 +267,22 @@ interface PluginOptions {
   // a component's own `preserveWhitespaces` wins (default: false)
   preserveWhitespaces?: boolean
 
-  // Angular compiler options of the same name (default: false)
+  // Angular compiler options of the same name (default: false). These values
+  // are used, not the tsconfig's: when angularCompilerOptions (also from the
+  // configs it extends) set another one, the plugin warns once per build or
+  // dev server start; set the plugin option to match. The tsconfig read:
+  // `tsconfig`, else Vite's `tsconfig`, else tsconfig.json in Vite's root
   forbidOrphanComponents?: boolean
   enableTemplateSourceLocations?: boolean
+  // NG2023 for a component, directive or pipe with `standalone: false`
+  strictStandalone?: boolean
   // NG2003 for an @Injectable whose constructor has a parameter with no DI
   // token, NG2016 for an @Injectable/@Component/@Directive inheriting one
-  // from a base class in this or another file (not from a .d.ts or node_modules).
-  // This value is used, not the tsconfig's: when angularCompilerOptions (also
-  // from the configs it extends) set another value, the plugin warns once per
-  // build or dev server start; set it to match. The tsconfig read: `tsconfig`,
-  // else Vite's `tsconfig`, else tsconfig.json in Vite's root
+  // from a base class in this or another file (not from a .d.ts or node_modules)
   strictInjectionParameters?: boolean
+  // `a?.b` in a template gives null for a missing `a`, not undefined
+  // (default: true before Angular 22, false since)
+  legacyOptionalChaining?: boolean
   // Roots for ɵsetClassDebugInfo's filePath and source locations,
   // resolved against workspaceRoot (default: [workspaceRoot], like ngtsc)
   rootDirs?: string[]
