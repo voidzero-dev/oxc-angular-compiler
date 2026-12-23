@@ -492,3 +492,23 @@ fn an_error_of_the_pipeline_is_reported() {
         Err(vec!["defer on trigger with no target name must have a placeholder block".to_string()])
     );
 }
+
+#[test]
+fn builtin_functions_have_one_argument() {
+    let any = "The $any builtin function expects exactly one argument.";
+    let migration = "The $safeNavigationMigration builtin function expects exactly one argument.";
+    for (template, message) in [
+        ("{{ $any(a, b) }}", any),
+        (r#"<b (click)="$any()"></b>"#, any),
+        ("{{ $safeNavigationMigration() }}", migration),
+    ] {
+        assert_eq!(compile(LATEST, template, ""), Err(vec![message.to_string()]), "{template}");
+    }
+    assert_eq!(compile(LATEST, "x", "host: {'[title]': '$any(a, b)'}"), Err(vec![any.to_string()]));
+    // Before v22 the second one is a method of the component.
+    check(
+        "21.2.0",
+        "{{ $safeNavigationMigration() }}",
+        &["ɵɵtextInterpolate(ctx.$safeNavigationMigration())"],
+    );
+}
