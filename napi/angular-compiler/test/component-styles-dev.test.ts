@@ -69,7 +69,7 @@ async function start(
       server.watcher.emit('change', normalizePath(join(root, file)))
       await new Promise((done) => setTimeout(done, 100))
       return sent.mock.calls.map(([message]) => {
-        const { type, event } = message as { type: string; event?: string }
+        const { type, event } = message as unknown as { type: string; event?: string }
         return event ?? type
       })
     },

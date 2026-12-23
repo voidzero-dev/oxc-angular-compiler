@@ -562,7 +562,9 @@ describe('files the compiler read from other modules', () => {
 
     it('and compiles again what a change overtook', async () => {
       const { compile, edit, watchChange } = await setup('overtaken', 'serve')
-      const compileFile = spies.transformAngularFile.getMockImplementation()!
+      const compileFile = spies.transformAngularFile.getMockImplementation() as (
+        ...args: unknown[]
+      ) => Promise<unknown>
       spies.transformAngularFile.mockImplementationOnce(async (...args: unknown[]) => {
         const result = await compileFile(...args)
         edit(22)
