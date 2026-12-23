@@ -147,19 +147,29 @@ fn binding_delims(name: &str) -> Option<(&'static str, &str)> {
 /// template cannot set an inline event handler. A plain `[onclick]` is not
 /// checked here, since it may be a directive input.
 ///
-/// Before 20.3.20 / 21.2.13 / 22.0.0-next.12 nothing is checked. Up to
-/// 22.3.0-next.4 only `attr.` names whose rest starts with `on` (ignoring
-/// case) are rejected. From 22.3.0-rc.0 the check reads the local name after
-/// the last `:` (`attr.xlink:onclick`, `:xlink:onclick`) and also rejects a
-/// name that starts with a colon (`attr.:foo`, `:foo`).
+/// Before 20.3.20 / 21.2.13 / 22.0.0-next.12 no event attribute is checked. Up to
+/// 22.3.0-next.4 only `attr.` names whose rest starts with `on` (ignoring case) are
+/// rejected, and Angular throws where it splits a name of one leading colon (`:foo`,
+/// `attr.::foo`) into its namespace and local name. From 22.3.0-rc.0 the check reads
+/// the local name after the last `:` (`attr.xlink:onclick`, `:xlink:onclick`) and also
+/// rejects a name that starts with a colon (`attr.:foo`, `:foo`).
 /// Reference: r3_template_transform.ts (`categorizePropertyAttributes`),
 /// binding_parser.ts (`createBoundElementProperty`) and
 /// dom_element_schema_registry.ts (`validateAttribute` / `validateProperty`).
 fn bound_property_name_error(name: &str, version: Option<AngularVersion>) -> Option<String> {
+    let namespaced = version.is_none_or(|v| v.rejects_namespaced_event_attribute_bindings());
+    if !namespaced {
+        // The first colon of an attribute's name ends its namespace, here an empty one.
+        let split = name.strip_prefix("attr.:").unwrap_or(name);
+        if split.starts_with(':') && !split[1..].contains(':') {
+            return Some(format!(
+                "Unsupported format \"{split}\" expecting \":namespace:name\""
+            ));
+        }
+    }
     if version.is_some_and(|v| !v.rejects_template_event_attribute_bindings()) {
         return None;
     }
-    let namespaced = version.is_none_or(|v| v.rejects_namespaced_event_attribute_bindings());
     if let Some(attr_name) = name.strip_prefix("attr.") {
         if namespaced {
             return validate_attribute_name(attr_name);

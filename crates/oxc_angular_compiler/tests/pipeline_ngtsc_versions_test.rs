@@ -850,3 +850,37 @@ fn void_in_a_literal_is_supported_since_22_3() {
     }
     check(LATEST, "{{ [void 1] }}{{ [void 2] }}", &["=>[void1]", "=>[void2]"]);
 }
+
+#[test]
+fn a_property_name_of_one_leading_colon_is_an_error() {
+    for (template, name) in [
+        (r#"<b [:foo]="x"></b>"#, ":foo"),
+        (r#"<b [(:foo)]="x"></b>"#, ":foo"),
+        (r#"<b bind-:foo="x"></b>"#, ":foo"),
+        (r#"<b *:foo="x"></b>"#, ":foo"),
+        (r#"<ng-template [:foo]="x"></ng-template>"#, ":foo"),
+        (r#"<b [:onclick]="x"></b>"#, ":onclick"),
+        (r#"<b [attr.::foo]="x"></b>"#, ":foo"),
+        (r#"<b attr.::foo="{{x}}"></b>"#, ":foo"),
+    ] {
+        let error = format!(r#"Unsupported format "{name}" expecting ":namespace:name""#);
+        for version in ["19.2.14", "20.3.7", "21.2.10", "22.2.4"] {
+            assert_eq!(
+                compile(version, template, ""),
+                Err(vec![error.clone()]),
+                "{version} {template}"
+            );
+        }
+    }
+    for template in [
+        r#"<b [:a:foo]="x"></b>"#,
+        r#"<b [::foo]="x"></b>"#,
+        r#"<b [attr.:foo]="x"></b>"#,
+        r#"<b [attr.:::foo]="x"></b>"#,
+        r#"<b [class.:foo]="x"></b>"#,
+        r#"<b (:foo)="x"></b>"#,
+        r#"<ng-content [:foo]="x" />"#,
+    ] {
+        check("22.2.4", template, &[]);
+    }
+}
