@@ -32,6 +32,10 @@ use crate::pipeline::phases::parse_extracted_styles::hyphenate;
 /// Unicode letters/digits and would diverge for non-ASCII trigger names).
 fn sanitize_identifier(name: &str) -> String {
     use crate::util::lone_surrogate::{Piece, pieces};
+    // Most names are a class name with tag names.
+    if name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') {
+        return name.to_string();
+    }
     // A stored lone surrogate (`util::lone_surrogate`) is the one code unit
     // Angular's `/\W/g` replaces.
     pieces(name)
