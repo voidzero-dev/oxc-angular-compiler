@@ -18,6 +18,7 @@
 use std::cell::{OnceCell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use oxc_ast::ast::{
     ArrayExpressionElement, Class, ClassElement, Declaration, ExportDefaultDeclarationKind,
@@ -27,6 +28,7 @@ use oxc_ast::ast::{
 use oxc_span::GetSpan;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::modules::{FileFacts, FileId};
 use super::{CrossFileAnalyzer, Inner, MAX_EXPORT_CHAIN, real_path};
 use crate::component::metadata::{ComponentScope, ImportedName, ScopeEntry, ScopeKind};
 use crate::directive::{Evaluator, StringConsts, find_angular_class_decorator};
@@ -149,7 +151,7 @@ enum Local {
 
 /// A file's exports and top-level bindings.
 #[derive(Debug, Default)]
-struct FileExports {
+pub(super) struct FileExports {
     /// Export names, in source order.
     names: Vec<String>,
     named: FxHashMap<String, Export>,
@@ -162,18 +164,44 @@ struct FileExports {
     import_specs: Vec<String>,
     /// The specifiers of the imports and re-exports that load a module at
     /// runtime: not those of types only.
-    loads: Vec<String>,
+    pub(super) loads: Vec<String>,
+}
+
+/// The [`FileExports`] of a file.
+enum Bindings {
+    /// Of the file being compiled.
+    Compiled(Arc<FileExports>),
+    OnDisk(Arc<FileFacts>),
+}
+
+impl std::ops::Deref for Bindings {
+    type Target = FileExports;
+
+    fn deref(&self) -> &FileExports {
+        match self {
+            Self::Compiled(bindings) => bindings,
+            Self::OnDisk(facts) => &facts.bindings,
+        }
+    }
 }
 
 /// Per NgModule, and the module it was imported through, its exported scope.
 type ExportedScopes = FxHashMap<(Decl, Option<String>), Option<Rc<[ScopeItem]>>>;
 
+/// The file being compiled, as the scope queries read it.
+struct Compiled {
+    file: FileId,
+    bindings: Arc<FileExports>,
+    /// The files it loads.
+    loads: OnceCell<Arc<[FileId]>>,
+}
+
 /// Memoized reads of [`Inner`]'s scope queries.
 #[derive(Default)]
 pub(super) struct ScopeState {
-    /// The analyzer's resolver, reading the `types` of packages.
-    resolver: OnceCell<oxc_resolver::Resolver>,
-    files: RefCell<FxHashMap<String, Rc<FileExports>>>,
+    /// The file being compiled, once a query named it, by the key it is
+    /// read by: its text can differ from what is on disk.
+    compiled: RefCell<Option<Compiled>>,
     declared: RefCell<FxHashMap<Decl, Option<Rc<Declared>>>>,
     exported: RefCell<ExportedScopes>,
     /// Modules whose exported scope is being read: a cycle gives `None`.
@@ -532,8 +560,10 @@ impl Inner {
             .map(|parsed| parsed.with(|_, p, _| p.source_text == source));
         if current != Some(true) {
             let parsed = Rc::new(self.parse_file(&key, source));
+            let bindings = Arc::new(parsed.with(|_, program, _| collect_file_exports(program)));
             self.parsed.borrow_mut().insert(key.clone(), parsed);
-            self.scope.files.borrow_mut().remove(&key);
+            *self.scope.compiled.borrow_mut() =
+                Some(Compiled { file: self.modules.id(&key), bindings, loads: OnceCell::new() });
         }
         key
     }
@@ -541,23 +571,9 @@ impl Inner {
     /// Resolve `spec` the way TypeScript does from `from_file`: `.d.ts`
     /// files for packages, `.ts` for `./x.js`.
     pub(super) fn resolve_types(&self, from_file: &str, spec: &str) -> Option<String> {
-        let resolver = self.scope.resolver.get_or_init(|| {
-            // A package's `types` export, as `tsc` reads it (and the
-            // tsconfig's `customConditions`, which `dts_resolver` has).
-            let options = self.dts_resolver.options().clone();
-            let condition_names = std::iter::once("types".to_string())
-                .chain(options.condition_names.iter().cloned())
-                .collect();
-            self.dts_resolver
-                .clone_with_options(oxc_resolver::ResolveOptions { condition_names, ..options })
-        });
-        let resolved = self.resolve_dts(resolver, Path::new(from_file), spec).ok()?;
-        let file = self.replace(resolved.path()).to_string_lossy().into_owned();
-        // A package is no file the build watches.
-        if !in_node_modules(&file) {
-            self.value_dependencies.borrow_mut().insert(file.clone());
-        }
-        Some(file)
+        let file = self.modules.types_from(self.modules.id(from_file), spec)?;
+        self.resolved_files.borrow_mut().insert(file);
+        Some(self.modules.path(file))
     }
 
     /// Whether the class `decl`, which `file` refers to as `name`, can be
@@ -585,34 +601,27 @@ impl Inner {
     /// Whether loading the workspace file `from` loads `target`: whether it
     /// imports or re-exports it, directly or through other workspace files.
     fn imports_file(&self, from: &str, target: &str) -> bool {
-        let mut seen = FxHashSet::default();
-        let mut pending = vec![from.to_string()];
-        while let Some(file) = pending.pop() {
-            if in_node_modules(&file) || !seen.insert(file.clone()) {
-                continue;
+        let modules = &self.modules;
+        let loads = |file: FileId| match &*self.scope.compiled.borrow() {
+            Some(compiled) if compiled.file == file => {
+                let loads = || modules.resolve_loads(file, &compiled.bindings);
+                Some(Arc::clone(compiled.loads.get_or_init(loads)))
             }
-            // A path through a tsconfig alias can be spelled differently
-            // (a Windows short name, a link).
-            if file == target || real_path(Path::new(&file)) == target {
-                return true;
-            }
-            let Some(exports) = self.file_exports(&file) else { continue };
-            for spec in &exports.loads {
-                pending.extend(self.resolve_types(&file, spec));
-            }
-        }
-        false
+            _ => modules.loads_of(file),
+        };
+        let mut read = self.resolved_files.borrow_mut();
+        modules.loads(modules.id(from), modules.id(target), &loads, &mut read)
     }
 
     /// The exports and top-level bindings of `file`.
-    fn file_exports(&self, file: &str) -> Option<Rc<FileExports>> {
-        if let Some(exports) = self.scope.files.borrow().get(file) {
-            return Some(Rc::clone(exports));
+    fn file_exports(&self, file: &str) -> Option<Bindings> {
+        let id = self.modules.id(file);
+        if let Some(compiled) = &*self.scope.compiled.borrow()
+            && compiled.file == id
+        {
+            return Some(Bindings::Compiled(Arc::clone(&compiled.bindings)));
         }
-        let parsed = self.parsed_file(file)?;
-        let exports = Rc::new(parsed.with(|_, program, _| collect_file_exports(program)));
-        self.scope.files.borrow_mut().insert(file.to_string(), Rc::clone(&exports));
-        Some(exports)
+        self.modules.facts(id).map(Bindings::OnDisk)
     }
 
     /// The declaration `file` exports as `name`, following re-exports.
@@ -1197,7 +1206,7 @@ impl Inner {
 
 /// The exports and top-level bindings of `program`. Type-only ones are left
 /// out: no scope names an interface.
-fn collect_file_exports(program: &Program<'_>) -> FileExports {
+pub(super) fn collect_file_exports(program: &Program<'_>) -> FileExports {
     let mut exports = FileExports::default();
     let export = |exports: &mut FileExports, name: &str, how: Export| {
         if !exports.named.contains_key(name) {

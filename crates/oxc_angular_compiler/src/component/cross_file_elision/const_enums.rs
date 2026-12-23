@@ -13,42 +13,23 @@
 //! them the way TypeScript resolves its symbol. Anything that can't be
 //! followed gives [`PathEnd::Unknown`], and the caller keeps today's output.
 //!
-//! The shapes are also kept for the whole process (see [`FILE_SHAPES`]):
-//! each transform call has its own analyzer, a package's typings are large
+//! The shapes are kept for the whole process (see [`super::modules`]): each
+//! transform call has its own analyzer, a package's typings are large
 //! (`@angular/core` reads about 670 KB), and a dev server or watch build
 //! compiles the files importing one project file again and again.
 
 use std::path::Path;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
-use std::time::SystemTime;
 
-use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Declaration, ExportDefaultDeclarationKind, ImportDeclarationSpecifier, Program, Statement,
     TSEnumDeclaration, TSImportEqualsDeclaration, TSModuleReference, TSNamespaceDeclarationBody,
 };
-use oxc_parser::Parser;
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::SourceType;
 use oxc_syntax::constant_value::ConstantValue;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{CrossFileAnalyzer, Inner, MAX_EXPORT_CHAIN};
-
-/// The shapes of the files (package and project files alike) any analyzer
-/// has read, by the path the resolver gives (a real path), with the
-/// [`FileStamp`] they were read at. A file whose stamp changed is read
-/// again, and one that can't be read any more is forgotten.
-static FILE_SHAPES: LazyLock<Mutex<FileShapes>> = LazyLock::new(Mutex::default);
-
-type FileShapes = FxHashMap<String, (FileStamp, Arc<EnumShape>)>;
-
-/// When a file was last changed, and its size.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
-    modified: Option<SystemTime>,
-    len: u64,
-}
 
 /// Names in one scope: a file's top level, or the exported members of the
 /// namespaces of one name.
@@ -210,13 +191,16 @@ impl Inner {
         if depth > MAX_EXPORT_CHAIN {
             return Some(T::default());
         }
-        let Some(shape) = self.enum_shape(file) else { return Some(T::default()) };
+        let Some(facts) = self.modules.facts(self.modules.id(file)) else {
+            return Some(T::default());
+        };
+        let Some(shape) = &facts.shape else { return Some(T::default()) };
         if shape.opaque {
             return Some(T::default());
         }
         match shape.exports.get(*name) {
             Some(Export::Local(local)) => {
-                Some(self.local_path(file, &shape, local, rest, depth, seen, at_end))
+                Some(self.local_path(file, shape, local, rest, depth, seen, at_end))
             }
             Some(Export::From { spec, name }) => {
                 let path: Vec<&str> =
@@ -280,67 +264,15 @@ impl Inner {
             None => binding.walk(rest).map(at_end).unwrap_or_default(),
         }
     }
-
-    /// The [`EnumShape`] of `file`, read on first use. `None` when it can't
-    /// be read or parsed.
-    fn enum_shape(&self, file: &str) -> Option<Arc<EnumShape>> {
-        if let Some(shape) = self.enum_shapes.borrow().get(file) {
-            return Some(Arc::clone(shape));
-        }
-        let shape = cached_shape(file)?;
-        self.enum_shapes.borrow_mut().insert(file.to_string(), Arc::clone(&shape));
-        Some(shape)
-    }
 }
 
-/// The [`EnumShape`] of `file`, from [`FILE_SHAPES`] while the file keeps
-/// its modification time and size.
-fn cached_shape(file: &str) -> Option<Arc<EnumShape>> {
-    let forget = || {
-        FILE_SHAPES.lock().unwrap_or_else(PoisonError::into_inner).remove(file);
-    };
-    let Ok(meta) = std::fs::metadata(file) else {
-        forget();
-        return None;
-    };
-    let stamp = FileStamp { modified: meta.modified().ok(), len: meta.len() };
-    let cached = FILE_SHAPES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(file)
-        .filter(|(read_at, _)| *read_at == stamp)
-        .map(|(_, shape)| Arc::clone(shape));
-    if cached.is_some() {
-        return cached;
-    }
-    // Read without the lock: another thread may read the same file too.
-    let Some(shape) = read_shape(file) else {
-        forget();
-        return None;
-    };
-    let shape = Arc::new(shape);
-    FILE_SHAPES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(file.to_string(), (stamp, Arc::clone(&shape)));
-    Some(shape)
-}
-
-/// Read and parse `file` into its [`EnumShape`].
-fn read_shape(file: &str) -> Option<EnumShape> {
-    let source = std::fs::read_to_string(file).ok()?;
-    let allocator = Allocator::default();
-    let source_type = SourceType::from_path(file).unwrap_or_default();
-    let parsed = Parser::new(&allocator, &source, source_type).parse();
-    if parsed.fatal_error {
-        return None;
-    }
+/// The [`EnumShape`] of `program`, a file of `source_type`.
+pub(super) fn enum_shape_of(program: &Program<'_>, source_type: SourceType) -> EnumShape {
     // The member values: only a file with a `const enum` needs them.
-    let scoping = source.contains("enum").then(|| {
-        SemanticBuilder::new().with_enum_eval(true).build(&parsed.program).semantic.into_scoping()
+    let scoping = program.source_text.contains("enum").then(|| {
+        SemanticBuilder::new().with_enum_eval(true).build(program).semantic.into_scoping()
     });
-    let declaration_file = source_type.is_typescript_definition();
-    Some(collect_enum_shape(&parsed.program, declaration_file, scoping.as_ref()))
+    collect_enum_shape(program, source_type.is_typescript_definition(), scoping.as_ref())
 }
 
 /// The members of the `const enum` `e` that `scoping` evaluated.

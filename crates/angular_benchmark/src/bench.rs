@@ -68,7 +68,7 @@ impl Output {
                     result.missing_link_urls,
                     result.component_count,
                 )
-.expect("a String takes it");
+                .expect("a String takes it");
                 for declaration in &result.dts_declarations {
                     let mut imports: Vec<_> = declaration.namespace_imports.iter().collect();
                     imports.sort_unstable();
