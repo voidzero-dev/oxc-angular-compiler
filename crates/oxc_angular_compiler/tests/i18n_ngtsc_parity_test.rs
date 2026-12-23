@@ -337,3 +337,42 @@ fn the_translated_attributes_of_a_dropped_element_are_checked() {
         &["Translating attribute 'onload' is disallowed for security reasons."],
     );
 }
+
+#[test]
+fn a_template_on_which_angular_throws_while_emitting_is_an_error() {
+    const EMPTY: &str = "AssertionError: Unsupported reification of ir.Expression kind: EmptyExpr";
+    const TARGET: &str = "All attributes should have an element-like target.";
+    const PROJECT_AS: &str = "ngProjectAs must have a string literal value";
+    for (template, error) in [
+        ("@defer (when ) { a }", EMPTY),
+        ("@defer (hydrate when ) { a }", EMPTY),
+        ("<b>{, plural, =1 {a}}</b>", EMPTY),
+        (r#"<b [animate.enter]=""></b>"#, EMPTY),
+        (r#"<b animate.enter="{{x}}"></b>"#, "Unhandled expression kind: Interpolation"),
+        (r#"<b class.b="{{x}}"></b>"#, "Unexpected interpolation in ClassName binding"),
+        (r#"<b ngProjectAs="{{x}}"></b>"#, PROJECT_AS),
+        (r#"<b [ngProjectAs]="'q'"></b>"#, PROJECT_AS),
+        (r#"<b (ngProjectAs)="x"></b>"#, PROJECT_AS),
+        (r#"<b ngProjectAs="q" i18n-ngProjectAs></b>"#, PROJECT_AS),
+        (r#"<ng-content animate.enter="a" />"#, TARGET),
+        ("<ng-content ngNonBindable />", TARGET),
+        ("<ng-content i18n>a</ng-content>", "Unhandled i18n metadata type for element: Message"),
+    ] {
+        check_errors(LATEST, template, &[error]);
+    }
+}
+
+#[test]
+fn an_empty_ng_project_as_has_an_undefined_selector() {
+    check(LATEST, "<b ngProjectAs></b>", &[r#"consts:[["ngProjectAs","",5,undefined]]"#]);
+    check(LATEST, "<ng-content ngProjectAs />", &[r#"=["ngProjectAs","",5,undefined];"#]);
+}
+
+#[test]
+fn a_pipe_of_an_animation_has_variables_but_no_slot() {
+    check(
+        LATEST,
+        r#"<b [animate.enter]="x | p"></b>"#,
+        &["decls:1,vars:2,", "returni0.ɵɵpipeBind1(null,0,ctx.x);"],
+    );
+}

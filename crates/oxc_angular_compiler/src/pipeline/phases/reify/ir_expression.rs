@@ -192,10 +192,14 @@ pub fn convert_ir_expression<'a>(
         IrExpression::PipeBinding(pipe) => {
             // i0.ɵɵpipeBind1/2/3/4/V(slot, varOffset, args...)
             let mut args = OxcVec::new_in(&allocator);
-            // Add pipe slot (targetSlot.slot - must always be present after slot allocation)
-            let slot_value = pipe.target_slot.slot.map_or(0, |s| s.0);
+            // Add pipe slot. Only the pipe of an `[animate.enter]` has none, as Angular creates no
+            // `ɵɵpipe` for it.
+            let slot = pipe
+                .target_slot
+                .slot
+                .map_or(LiteralValue::Null, |slot| LiteralValue::Number(slot.0 as f64));
             args.push(OutputExpression::Literal(Box::new_in(
-                LiteralExpr { value: LiteralValue::Number(slot_value as f64), source_span: None },
+                LiteralExpr { value: slot, source_span: None },
                 &allocator,
             )));
             // Add var offset (assigned by var_counting phase)

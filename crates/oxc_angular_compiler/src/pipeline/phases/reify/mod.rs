@@ -200,6 +200,28 @@ struct ReifyContext<'a> {
     emit_error: RefCell<Option<OxcDiagnostic>>,
 }
 
+impl ReifyContext<'_> {
+    /// Records the error of Angular's `reifyIrExpression` for an expression without content, as
+    /// in `@defer (when )`.
+    fn reject_empty(&self, expr: &IrExpression<'_>, expressions: &ExpressionStore<'_>) {
+        let is_empty = match expr {
+            IrExpression::Empty(_) => true,
+            IrExpression::Ast(ast) => matches!(**ast, AngularExpression::Empty(_)),
+            IrExpression::ExpressionRef(id) => {
+                matches!(expressions.get(*id), AngularExpression::Empty(_))
+            }
+            _ => false,
+        };
+        if is_empty {
+            self.emit_error.borrow_mut().get_or_insert_with(|| {
+                OxcDiagnostic::error(
+                    "AssertionError: Unsupported reification of ir.Expression kind: EmptyExpr",
+                )
+            });
+        }
+    }
+}
+
 /// Reifies IR expressions to Output AST.
 ///
 /// This phase converts all IR operations into output statements containing
@@ -474,6 +496,11 @@ fn reify_view_to_stmts<'a>(
     {
         let reifier = arrow_reifier(allocator, expressions, root_xref, ctx, pool, diagnostics);
         for op in view.update.iter_mut() {
+            match op {
+                UpdateOp::DeferWhen(op) => ctx.reject_empty(&op.condition, expressions),
+                UpdateOp::I18nExpression(op) => ctx.reject_empty(&op.expression, expressions),
+                _ => {}
+            }
             transform_expressions_in_update_op(
                 op,
                 &|expr, _flags| reifier.reify(expr),
@@ -1032,6 +1059,12 @@ fn reify_create_op<'a>(
             // The handler_ops contain a return statement with the expression
             let mut handler_stmts = OxcVec::new_in(&allocator);
             for handler_op in anim.handler_ops.iter() {
+                if let UpdateOp::Statement(op) = handler_op
+                    && let OutputStatement::Return(statement) = &op.statement
+                    && let OutputExpression::WrappedIrNode(expr) = &statement.value
+                {
+                    ctx.reject_empty(&expr.node, expressions);
+                }
                 if let Some(stmt) = reify_update_op(
                     &allocator,
                     core_namespace,

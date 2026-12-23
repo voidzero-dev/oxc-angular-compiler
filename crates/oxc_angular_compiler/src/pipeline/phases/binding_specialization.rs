@@ -22,7 +22,7 @@
 
 use oxc_allocator::Box;
 use oxc_str::Ident;
-use rustc_hash::FxHashMap;
+use rustc_hash::FxHashSet;
 
 use crate::ast::expression::{AbsoluteSourceSpan, AngularExpression, EmptyExpr, ParseSpan};
 use crate::ir::enums::{AnimationBindingKind, BindingKind};
@@ -94,54 +94,32 @@ pub fn specialize_bindings(job: &mut ComponentCompilationJob<'_>) {
     // v21.0.0-next.5. Before, they stay properties (reify decides).
     let aria_attributes = job.angular_version.is_none_or(|v| v.specializes_host_aria_attributes());
 
-    // First pass: Build element map from create operations
-    let mut elements: FxHashMap<XrefId, ElementInfo> = FxHashMap::default();
-
-    // Process root view create ops
-    for op in job.root.create.iter() {
-        if let Some((xref, info)) = get_element_info(op) {
-            elements.insert(xref, info);
-        }
-    }
-
-    // Process embedded view create ops
-    for view in job.views.values() {
-        for op in view.create.iter() {
-            if let Some((xref, info)) = get_element_info(op) {
-                elements.insert(xref, info);
-            }
-        }
-    }
-
-    // Second pass: Specialize bindings and collect non-bindable xrefs
+    // First pass: Specialize bindings and collect non-bindable xrefs
     let mut all_non_bindable: Vec<XrefId> = Vec::new();
 
     // Process root view
-    let root_non_bindable = specialize_in_view(
-        &mut job.root.update,
-        &allocator,
-        &elements,
-        mode,
-        animate,
-        aria_attributes,
-    );
+    let root_non_bindable =
+        specialize_in_view(&mut job.root.update, &allocator, mode, animate, aria_attributes);
     all_non_bindable.extend(root_non_bindable);
 
     // Process embedded views
     for view in job.views.values_mut() {
-        let view_non_bindable = specialize_in_view(
-            &mut view.update,
-            &allocator,
-            &elements,
-            mode,
-            animate,
-            aria_attributes,
-        );
+        let view_non_bindable =
+            specialize_in_view(&mut view.update, &allocator, mode, animate, aria_attributes);
         all_non_bindable.extend(view_non_bindable);
     }
 
-    // Third pass: Set non_bindable flag on elements
+    // Second pass: Set non_bindable flag on elements
     if !all_non_bindable.is_empty() {
+        let elements: FxHashSet<XrefId> = job
+            .all_views()
+            .flat_map(|view| view.create.iter())
+            .filter_map(CreateOp::element_or_container_xref)
+            .collect();
+        // Such as an `<ng-content>`.
+        if all_non_bindable.iter().any(|xref| !elements.contains(xref)) {
+            job.emit_error("All attributes should have an element-like target.");
+        }
         set_non_bindable_flags(&mut job.root.create, &all_non_bindable);
         for view in job.views.values_mut() {
             set_non_bindable_flags(&mut view.create, &all_non_bindable);
@@ -170,22 +148,6 @@ fn set_non_bindable_flags(create_ops: &mut crate::ir::list::CreateOpList<'_>, xr
     }
 }
 
-/// Information about an element for binding specialization.
-#[derive(Debug, Clone, Default)]
-struct ElementInfo {}
-
-/// Extracts element info from a create operation.
-fn get_element_info(op: &CreateOp<'_>) -> Option<(XrefId, ElementInfo)> {
-    match op {
-        CreateOp::ElementStart(elem) => Some((elem.xref, ElementInfo {})),
-        CreateOp::Element(elem) => Some((elem.xref, ElementInfo {})),
-        CreateOp::ContainerStart(container) => Some((container.xref, ElementInfo {})),
-        CreateOp::Container(container) => Some((container.xref, ElementInfo {})),
-        CreateOp::Template(tmpl) => Some((tmpl.xref, ElementInfo {})),
-        _ => None,
-    }
-}
-
 /// Creates a placeholder expression.
 pub fn create_placeholder_expression<'a>(
     allocator: &'a oxc_allocator::Allocator,
@@ -202,7 +164,6 @@ pub fn create_placeholder_expression<'a>(
 fn specialize_in_view<'a>(
     update_ops: &mut crate::ir::list::UpdateOpList<'a>,
     allocator: &'a oxc_allocator::Allocator,
-    _elements: &FxHashMap<XrefId, ElementInfo>,
     mode: TemplateCompilationMode,
     animate: bool,
     aria_attributes: bool,

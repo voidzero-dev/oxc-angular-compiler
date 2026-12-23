@@ -244,6 +244,14 @@ pub struct ComponentCompilationJob<'a> {
 }
 
 impl<'a> ComponentCompilationJob<'a> {
+    /// Records an error that Angular throws while it compiles the template. Only the first one
+    /// is kept, as Angular stops there.
+    pub(crate) fn emit_error(&mut self, message: impl Into<std::borrow::Cow<'static, str>>) {
+        if self.emit_errors.is_empty() {
+            self.emit_errors.push(OxcDiagnostic::error(message));
+        }
+    }
+
     /// Creates a new compilation job.
     pub fn new(allocator: &'a Allocator, component_name: Ident<'a>) -> Self {
         Self::with_pool_starting_index(allocator, component_name, 0)

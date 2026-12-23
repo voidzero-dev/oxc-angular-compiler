@@ -1162,11 +1162,10 @@ fn parse_when_trigger<'a>(
 
     // When no condition follows the keyword (`when ` with only whitespace after it),
     // Angular slices from index -1 and parses the trailing whitespace into an empty
-    // `when` trigger, which ngtsc then fails to compile ("Unsupported reification of
-    // ir.Expression kind: EmptyExpr"). Accept it without a trigger instead.
-    let Some(start) = get_trigger_parameters_start(param.expression, when_index + 1) else {
-        return;
-    };
+    // `when` trigger, which it then fails to compile ("Unsupported reification of
+    // ir.Expression kind: EmptyExpr").
+    let start = get_trigger_parameters_start(param.expression, when_index + 1)
+        .unwrap_or(param.expression.len());
     let condition = &param.expression[start..];
     let parsed = binding_parser
         .parse_binding(condition, Span::new(param.span.start + start as u32, param.span.end));

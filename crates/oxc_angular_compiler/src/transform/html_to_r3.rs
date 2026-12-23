@@ -5308,6 +5308,8 @@ impl<'a> HtmlToR3Transform<'a> {
             } else if let Some(stripped) = name.strip_prefix("style.") {
                 let (prop, unit) = split_style_binding_name(stripped);
                 (BindingType::Style, prop, unit, SecurityContext::Style)
+            } else if name.starts_with("animate.") && self.supports_animate() {
+                (BindingType::Animation, name, None, SecurityContext::None)
             } else if self.is_namespaced_attribute(name) {
                 // `xlink:href="{{x}}"` (named `:xlink:href`) is an attribute binding from
                 // 22.3.0-rc.0, with the security context of `attr.xlink:href`, as for

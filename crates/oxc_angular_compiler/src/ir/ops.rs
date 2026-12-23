@@ -212,6 +212,25 @@ pub enum CreateOp<'a> {
     Statement(CreateStatementOp<'a>),
 }
 
+impl CreateOp<'_> {
+    /// The xref of an op that creates an element or a container (Angular's
+    /// `isElementOrContainerOp`), which attributes can target.
+    pub fn element_or_container_xref(&self) -> Option<XrefId> {
+        match self {
+            CreateOp::Element(op) => Some(op.xref),
+            CreateOp::ElementStart(op) => Some(op.xref),
+            CreateOp::Container(op) => Some(op.xref),
+            CreateOp::ContainerStart(op) => Some(op.xref),
+            CreateOp::Template(op) => Some(op.xref),
+            CreateOp::RepeaterCreate(op) => Some(op.xref),
+            CreateOp::Conditional(op) => Some(op.xref),
+            CreateOp::ConditionalBranch(op) => Some(op.xref),
+            CreateOp::BoundaryCreate(op) => Some(op.xref),
+            _ => None,
+        }
+    }
+}
+
 impl<'a> Op for CreateOp<'a> {
     fn kind(&self) -> OpKind {
         match self {

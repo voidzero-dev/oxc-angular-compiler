@@ -1060,12 +1060,8 @@ fn ingest_bound_text<'a>(
 
     // Angular throws here for the text of `<textarea>{{ x }}</textarea>` in an i18n block: the
     // message holds it as a text, not as placeholders.
-    if matches!(&bound_text.i18n, Some(I18nMeta::Node(I18nNode::Text(_))))
-        && job.emit_errors.is_empty()
-    {
-        job.emit_errors.push(OxcDiagnostic::error(
-            "Unhandled i18n metadata type for text interpolation: Text",
-        ));
+    if matches!(&bound_text.i18n, Some(I18nMeta::Node(I18nNode::Text(_)))) {
+        job.emit_error("Unhandled i18n metadata type for text interpolation: Text");
     }
 
     // Extract i18n placeholders from the bound text's i18n metadata
@@ -2607,6 +2603,10 @@ fn ingest_content<'a>(
     content: R3Content<'a>,
 ) {
     let allocator = job.allocator;
+
+    if matches!(&content.i18n, Some(I18nMeta::Message(_))) {
+        job.emit_error("Unhandled i18n metadata type for element: Message");
+    }
 
     // Handle fallback content if ng-content has meaningful children.
     // Ported from Angular's ingestContent (lines 408-422 in ingest.ts):
