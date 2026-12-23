@@ -319,6 +319,8 @@ pub enum BlockType {
     Loading,
     /// A @boundary block.
     Boundary,
+    /// A @content block.
+    Content,
     /// An @error block (inside @defer or @boundary).
     Error,
     /// A block with any other name (`@ifx`), which Angular reports as unrecognized.

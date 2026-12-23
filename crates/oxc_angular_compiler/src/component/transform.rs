@@ -38,7 +38,9 @@ use super::metadata::{
 };
 use super::namespace_registry::NamespaceRegistry;
 use super::signal_debug_name;
-use crate::ast::r3::{R3BoundAttribute, R3BoundEvent, SecurityContext};
+use crate::ast::r3::{
+    R3BoundAttribute, R3BoundEvent, R3ContentBlock, R3Node, R3Visitor, SecurityContext, visit_all,
+};
 use crate::class_metadata::{
     R3ClassMetadata, R3DeferPerComponentDependency, build_ctor_params_metadata_in,
     build_decorator_metadata_array, build_prop_decorators_metadata_in, compile_class_metadata,
@@ -8152,6 +8154,32 @@ fn emit_error_diagnostics(
     })
 }
 
+/// Angular's `analyzeForeignComponentFeatures`, for a component without foreign components: no
+/// `@content` block has a valid parent.
+fn misplaced_content_block_diagnostics(
+    nodes: &[R3Node<'_>],
+    template: &str,
+    origin: &TemplateOrigin<'_>,
+    diagnostics: &mut Vec<OxcDiagnostic>,
+) {
+    struct Finder(Vec<Span>);
+    impl<'a> R3Visitor<'a> for Finder {
+        fn visit_content_block(&mut self, block: &R3ContentBlock<'a>) {
+            self.0.push(block.source_span);
+            visit_all(self, &block.children);
+        }
+    }
+    let mut finder = Finder(Vec::new());
+    visit_all(&mut finder, nodes);
+    diagnostics.extend(finder.0.into_iter().map(|span| {
+        let diagnostic = ng_error(
+            ErrorCode::InvalidContentPlacement,
+            "@content blocks are only valid as direct children of foreign components.",
+        );
+        located_in_template(diagnostic, template, span, origin)
+    }));
+}
+
 /// `diagnostic` at `span`, a span in `template`.
 fn located_in_template(
     diagnostic: OxcDiagnostic,
@@ -8732,9 +8760,21 @@ fn compile_component_full<'a>(
         ));
     let r3_result = transformer.transform(nodes);
 
-    if !r3_result.errors.is_empty() {
+    if !r3_result.errors.is_empty() || r3_result.has_content_blocks {
         let template_origin =
             TemplateOrigin::of_component(metadata, template, file_path, source, resolved_resources);
+        if r3_result.has_content_blocks {
+            misplaced_content_block_diagnostics(
+                &r3_result.nodes,
+                template,
+                &template_origin,
+                &mut diagnostics,
+            );
+            // Angular does not type-check such a component, which reports the other errors.
+            if !diagnostics.is_empty() {
+                return Err(diagnostics);
+            }
+        }
         for error in &r3_result.errors {
             diagnostics.push(html_parse_error_diagnostic(error, &template_origin));
         }

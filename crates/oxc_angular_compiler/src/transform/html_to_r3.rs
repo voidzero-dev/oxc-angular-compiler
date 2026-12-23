@@ -23,10 +23,10 @@ use crate::ast::html::{
 use crate::ast::r3::{
     I18nBlockPlaceholder, I18nContainer, I18nIcu, I18nIcuPlaceholder, I18nMessage, I18nMeta,
     I18nNode, I18nPlaceholder, I18nTagPlaceholder, I18nText, R3BoundAttribute, R3BoundEvent,
-    R3BoundText, R3Comment, R3Component, R3Content, R3DeferredBlock, R3Directive, R3Element,
-    R3ForLoopBlock, R3Icu, R3IcuPlaceholder, R3IfBlock, R3IfBlockBranch, R3LetDeclaration, R3Node,
-    R3ParseResult, R3Reference, R3SwitchBlock, R3Template, R3TemplateAttr, R3Text, R3TextAttribute,
-    R3Variable, SecurityContext,
+    R3BoundText, R3Comment, R3Component, R3Content, R3ContentBlock, R3DeferredBlock, R3Directive,
+    R3Element, R3ForLoopBlock, R3Icu, R3IcuPlaceholder, R3IfBlock, R3IfBlockBranch,
+    R3LetDeclaration, R3Node, R3ParseResult, R3Reference, R3SwitchBlock, R3Template,
+    R3TemplateAttr, R3Text, R3TextAttribute, R3Variable, SecurityContext,
 };
 use crate::directive::parse_event_target;
 use crate::i18n::parser::I18nMessageFactory;
@@ -43,6 +43,7 @@ use crate::schema::{
     element_security_context_for, is_known_element, is_stripped_script, is_trusted_types_sink_at,
     strips_namespaced_svg_style, uses_namespaced_schema,
 };
+use crate::transform::content_blocks::parse_content_block_parameters;
 use crate::transform::control_flow::{
     parse_conditional_params, parse_defer_triggers, parse_loading_parameters,
     parse_placeholder_parameters,
@@ -613,6 +614,7 @@ pub struct HtmlToR3Transform<'a> {
     style_urls: Vec<'a, Ident<'a>>,
     ng_content_selectors: Vec<'a, Ident<'a>>,
     comment_nodes: Option<Vec<'a, R3Comment<'a>>>,
+    has_content_blocks: bool,
     processed_nodes: FxHashSet<usize>,
     /// Depth counter for ngNonBindable. When > 0, bindings are suppressed.
     non_bindable_depth: u32,
@@ -716,6 +718,7 @@ impl<'a> HtmlToR3Transform<'a> {
             style_urls: Vec::new_in(&allocator),
             ng_content_selectors: Vec::new_in(&allocator),
             comment_nodes,
+            has_content_blocks: false,
             processed_nodes: FxHashSet::default(),
             non_bindable_depth: 0,
             i18n_depth: 0,
@@ -1083,6 +1086,7 @@ impl<'a> HtmlToR3Transform<'a> {
             style_urls: self.style_urls,
             ng_content_selectors: self.ng_content_selectors,
             comment_nodes: self.comment_nodes,
+            has_content_blocks: self.has_content_blocks,
         }
     }
 
@@ -2864,6 +2868,7 @@ impl<'a> HtmlToR3Transform<'a> {
                     .collect();
                 self.visit_boundary_block(block, &connected)
             }
+            BlockType::Content => self.visit_content_block(block),
             BlockType::Placeholder | BlockType::Loading | BlockType::Error => {
                 // Standalone @placeholder/@loading/@error without a preceding @defer - emit error and create UnknownBlock
                 // Reference: r3_template_transform.ts:539-544
@@ -3589,6 +3594,36 @@ impl<'a> HtmlToR3Transform<'a> {
             return None;
         }
         Some(R3Node::SwitchBlock(Box::new_in(switch_block, &self.allocator)))
+    }
+
+    /// Visits a @content block (Angular's `createContentBlock` in `r3_content_blocks.ts`).
+    fn visit_content_block(&mut self, block: &HtmlBlock<'a>) -> Option<R3Node<'a>> {
+        let mut errors = BlockErrors::new();
+        let parameters = parse_content_block_parameters(self.allocator, block, &mut errors);
+        let node = parameters.map(|(name, variables)| {
+            self.has_content_blocks = true;
+            let children = self.visit_children(&block.children);
+            let i18n = self.create_block_placeholder(
+                "content",
+                &[],
+                block.span,
+                block.start_span,
+                block.end_span,
+            );
+            let content = R3ContentBlock {
+                name,
+                variables,
+                children,
+                name_span: block.name_span,
+                source_span: block.span,
+                start_source_span: block.start_span,
+                end_source_span: block.end_span,
+                i18n,
+            };
+            R3Node::ContentBlock(Box::new_in(content, &self.allocator))
+        });
+        self.report_block_errors(errors);
+        node
     }
 
     /// Visits a @defer block with connected @placeholder, @loading, @error blocks.

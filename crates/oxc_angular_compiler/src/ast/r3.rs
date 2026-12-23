@@ -398,6 +398,8 @@ pub enum R3Node<'a> {
     BoundaryBlock(Box<'a, R3BoundaryBlock<'a>>),
     /// An error block of a boundary (`@error` after `@boundary`).
     BoundaryErrorBlock(Box<'a, R3BoundaryErrorBlock<'a>>),
+    /// The content of a property of a foreign component (`@content`).
+    ContentBlock(Box<'a, R3ContentBlock<'a>>),
     /// An unknown block (for error recovery).
     UnknownBlock(Box<'a, R3UnknownBlock<'a>>),
     /// A let declaration (`@let`).
@@ -435,6 +437,7 @@ impl<'a> R3Node<'a> {
             Self::IfBlockBranch(n) => n.source_span,
             Self::BoundaryBlock(n) => n.source_span,
             Self::BoundaryErrorBlock(n) => n.source_span,
+            Self::ContentBlock(n) => n.source_span,
             Self::UnknownBlock(n) => n.source_span,
             Self::LetDeclaration(n) => n.source_span,
             Self::Component(n) => n.source_span,
@@ -467,6 +470,7 @@ impl<'a> R3Node<'a> {
             Self::IfBlockBranch(n) => visitor.visit_if_block_branch(n),
             Self::BoundaryBlock(n) => visitor.visit_boundary_block(n),
             Self::BoundaryErrorBlock(n) => visitor.visit_boundary_error_block(n),
+            Self::ContentBlock(n) => visitor.visit_content_block(n),
             Self::UnknownBlock(n) => visitor.visit_unknown_block(n),
             Self::LetDeclaration(n) => visitor.visit_let_declaration(n),
             Self::Component(n) => visitor.visit_component(n),
@@ -943,6 +947,27 @@ pub struct R3BoundaryErrorBlock<'a> {
     pub source_span: Span,
     /// Name span.
     pub name_span: Span,
+    /// Start span.
+    pub start_source_span: Span,
+    /// End span.
+    pub end_source_span: Option<Span>,
+    /// i18n metadata.
+    pub i18n: Option<I18nMeta<'a>>,
+}
+
+/// The content of a property of a foreign component (`@content (header) {…}`).
+#[derive(Debug)]
+pub struct R3ContentBlock<'a> {
+    /// Name of the property.
+    pub name: Ident<'a>,
+    /// The parameters of the content (`let item, index`). They have no value.
+    pub variables: Vec<'a, R3Variable<'a>>,
+    /// Child nodes.
+    pub children: Vec<'a, R3Node<'a>>,
+    /// Name span.
+    pub name_span: Span,
+    /// Source span.
+    pub source_span: Span,
     /// Start span.
     pub start_source_span: Span,
     /// End span.
@@ -1570,6 +1595,13 @@ pub trait R3Visitor<'a> {
         }
     }
 
+    /// Visit a content block.
+    fn visit_content_block(&mut self, block: &R3ContentBlock<'a>) {
+        for child in &block.children {
+            child.visit(self);
+        }
+    }
+
     /// Visit an unknown block.
     fn visit_unknown_block(&mut self, _block: &R3UnknownBlock<'a>) {}
 
@@ -1623,6 +1655,8 @@ pub struct R3ParseResult<'a> {
     pub ng_content_selectors: Vec<'a, Ident<'a>>,
     /// Comment nodes (if collected).
     pub comment_nodes: Option<Vec<'a, R3Comment<'a>>>,
+    /// Whether the nodes can have a `@content` block.
+    pub has_content_blocks: bool,
 }
 
 #[cfg(test)]

@@ -1826,6 +1826,7 @@ impl<'a> HtmlParser<'a> {
             "loading" => BlockType::Loading,
             "boundary" if self.syntax.boundary_blocks => BlockType::Boundary,
             "error" => BlockType::Error,
+            "content" if self.syntax.content_blocks => BlockType::Content,
             _ => BlockType::Unknown,
         };
 

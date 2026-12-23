@@ -124,6 +124,11 @@ enum R3NodeRef {
         context_variables: Vec<(String, String)>,
         children: Vec<R3NodeRef>,
     },
+    ContentBlock {
+        name: String,
+        variables: Vec<(String, String)>,
+        children: Vec<R3NodeRef>,
+    },
     UnknownBlock {
         name: String,
     },
@@ -324,6 +329,15 @@ fn convert_node(node: &R3Node<'_>) -> R3NodeRef {
             error_blocks: b.error_blocks.iter().map(convert_boundary_error_block).collect(),
         },
         R3Node::BoundaryErrorBlock(e) => convert_boundary_error_block(e),
+        R3Node::ContentBlock(b) => R3NodeRef::ContentBlock {
+            name: b.name.to_string(),
+            variables: b
+                .variables
+                .iter()
+                .map(|v| (v.name.to_string(), v.value.to_string()))
+                .collect(),
+            children: b.children.iter().map(convert_node).collect(),
+        },
         R3Node::UnknownBlock(b) => R3NodeRef::UnknownBlock { name: b.name.to_string() },
         R3Node::Variable(v) => {
             R3NodeRef::Variable { name: v.name.to_string(), value: v.value.to_string() }
@@ -690,6 +704,15 @@ impl R3AstHumanizer {
                 let expression = expression.as_deref().map_or(HumanValue::Null, HumanValue::from);
                 self.result.push(vec![HumanValue::from("BoundaryErrorBlock"), expression]);
                 for (name, value) in context_variables {
+                    self.result.push(h!["Variable", name.as_str(), value.as_str()]);
+                }
+                for child in children {
+                    self.visit_node(child);
+                }
+            }
+            R3NodeRef::ContentBlock { name, variables, children } => {
+                self.result.push(h!["ContentBlock", name.as_str()]);
+                for (name, value) in variables {
                     self.result.push(h!["Variable", name.as_str(), value.as_str()]);
                 }
                 for child in children {
@@ -3368,5 +3391,58 @@ mod boundary_blocks {
             errors,
             vec!["@error block can only be used after an @defer or @boundary block.".to_string()]
         );
+    }
+}
+
+/// Reference: r3_template_transform_spec.ts "@content blocks".
+mod content_blocks {
+    use super::*;
+
+    #[test]
+    fn should_parse_a_content_block() {
+        assert_eq!(
+            humanize("@content(icon) {<span>Icon content</span>}"),
+            vec![h!["ContentBlock", "icon"], h!["Element", "span"], h!["Text", "Icon content"],]
+        );
+    }
+
+    #[test]
+    fn should_parse_a_content_block_with_variables() {
+        assert_eq!(
+            humanize("@content(icon; let a, b) {<span>Icon content</span>}"),
+            vec![
+                h!["ContentBlock", "icon"],
+                h!["Variable", "a", ""],
+                h!["Variable", "b", ""],
+                h!["Element", "span"],
+                h!["Text", "Icon content"],
+            ]
+        );
+    }
+
+    #[test]
+    fn should_report_invalid_parameters() {
+        const COUNT: &str = r#"@content block must have one or two parameters, e.g. "@content(header)" or "@content(items; let item, index)""#;
+        let assigned = "@content block variables cannot be assigned a value";
+        let invalid = r#"Variable name "inv-alid" must be a valid JavaScript identifier"#;
+        for (template, expected) in [
+            ("@content {}", &[COUNT][..]),
+            ("@content(a; let b; let c) {}", &[COUNT]),
+            ("@content(icon, text) {}", &["@content block must have exactly one name parameter"]),
+            ("@content(inv-alid) {}", &["@content name must be a valid JavaScript identifier"]),
+            (
+                "@content(icon; a) {}",
+                &[r#"@content block variables must start with "let", e.g. "let item, index""#],
+            ),
+            ("@content(icon; let a = 123) {}", &[assigned]),
+            ("@content(icon; let a, b = something) {}", &[assigned]),
+            ("@content(icon; let inv-alid) {}", &[invalid]),
+            ("@content(icon; let a, inv-alid) {}", &[invalid]),
+            ("@content(icon; let inv-alid = 1) {}", &[assigned, invalid]),
+            ("@content(icon; let a,, b) {}", &["Invalid variable name in @content block"]),
+            ("@content(icon; let a, a) {}", &[r#"Duplicate variable name "a" in @content block"#]),
+        ] {
+            assert_eq!(get_transform_errors(template), expected, "{template}");
+        }
     }
 }

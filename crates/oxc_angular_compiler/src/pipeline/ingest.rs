@@ -986,6 +986,13 @@ fn ingest_node<'a>(job: &mut ComponentCompilationJob<'a>, view_xref: XrefId, nod
         R3Node::BoundaryErrorBlock(_) => {
             // Error blocks are handled by the parent boundary block
         }
+        R3Node::ContentBlock(block) => {
+            // Only a foreign component can have one.
+            job.diagnostics.push(
+                OxcDiagnostic::error("Unsupported template node: ContentBlock")
+                    .with_label(block.source_span),
+            );
+        }
         R3Node::Component(component) => {
             // Only a selectorless parse produces these, and the pipeline cannot compile
             // them. Angular's ingest skips them without a word; reporting the node keeps
