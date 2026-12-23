@@ -1155,7 +1155,11 @@ impl<'a> Parser<'a> {
             // Angular reports a lexer error it skips, located by a quirk at the token
             // whose index is the error's column.
             if let Some(token) = self.peek().filter(|token| token.is_error()) {
-                let location = token.error_column();
+                let location = if self.syntax.misplaces_skipped_lexer_errors {
+                    token.error_column()
+                } else {
+                    self.index
+                };
                 self.push_lexer_error(self.index, location);
             }
 

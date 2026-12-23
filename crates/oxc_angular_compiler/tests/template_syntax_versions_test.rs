@@ -205,6 +205,25 @@ fn an_error_before_a_template_literal() {
     }
 }
 
+/// Where a lexer error is located when it is skipped after another error. Expected values from
+/// ngtsc of the versions named here.
+#[test]
+fn a_skipped_lexer_error() {
+    const TOKEN: &str = "Unexpected token 'b' at column 3";
+    const QUOTE: &str = "Lexer Error: Unterminated quote at column 6 in expression [a b 'y]";
+    let template = r#"<b [a]="a b 'y"></b>"#;
+    for version in ["19.2.17", "20.0.7"] {
+        assert_errors(template, version, &[TOKEN, &format!("{QUOTE} at column 7")]);
+    }
+    for version in ["20.3.0", "20.3.36", "22.3.4"] {
+        assert_errors(
+            template,
+            version,
+            &[TOKEN, &format!("{QUOTE} at the end of the expression")],
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // HTML
 // ---------------------------------------------------------------------------
