@@ -171,6 +171,13 @@ impl AngularVersion {
         self.major == 20 && (self.minor == 2 || (self.minor == 3 && self.patch == 0))
     }
 
+    /// Check if `@Pipe()` and `@Pipe(null!)` compile, to a pipe named after its
+    /// class (v20.1.0-next.0+). Before, compiler-cli reports "@Pipe must have
+    /// exactly one argument" and `@angular/compiler` has no fallback name.
+    pub fn supports_pipe_without_metadata(&self) -> bool {
+        self.cmp_release(&Self::new(20, 1, 0).with_prerelease(Prerelease::Next(0))).is_ge()
+    }
+
     /// Check if this version supports the `@Service` decorator (v22.0.0+).
     ///
     /// Angular v22 introduced the `@Service` decorator as a lighter alternative to

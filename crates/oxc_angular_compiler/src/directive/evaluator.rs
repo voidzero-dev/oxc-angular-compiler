@@ -1497,6 +1497,11 @@ impl<'a> Value<'a> {
         }
     }
 
+    /// Whether the value is truthy, when ngtsc can tell (a reference is).
+    pub(crate) fn known_truthy(&self) -> Option<bool> {
+        (!self.is_dynamic() && !self.is_import()).then(|| self.truthy())
+    }
+
     /// A rough size, to charge for copying the value.
     fn weight(&self) -> u32 {
         match self {

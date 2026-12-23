@@ -2147,10 +2147,11 @@ fn registers_invalid_ctor<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>) -
         })
 }
 
-/// A class decorator's argument, as `@Directive` and `@Component` read it:
-/// `Ok(None)` for no argument, `Ok(Some(config))` for an object literal (in
-/// `(...)` or `as` too), `Err(())` for anything else or no call.
-fn decorator_args<'b, 'a>(
+/// A class decorator's argument, as `@Directive`, `@Component`, `@Pipe` and
+/// `@NgModule` read it (ngtsc's `unwrapExpression`): `Ok(None)` for no
+/// argument, `Ok(Some(config))` for an object literal (in `(...)` or `as`
+/// too), `Err(())` for anything else or no call.
+pub(crate) fn decorator_args<'b, 'a>(
     decorator: &'b Decorator<'a>,
 ) -> Result<Option<&'b ObjectExpression<'a>>, ()> {
     let Expression::CallExpression(call) = &decorator.expression else { return Err(()) };

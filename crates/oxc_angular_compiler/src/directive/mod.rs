@@ -33,8 +33,8 @@ pub(crate) use decorator::evaluate_host_directives;
 pub(crate) use decorator::find_directive_decorator;
 pub(crate) use decorator::host_key_errors;
 pub(crate) use decorator::{
-    HostKey, HostValue, angular_decorator_config, evaluate_host_metadata, evaluate_string_value,
-    evaluate_style_urls, evaluate_styles, extract_string_value, styles_error,
+    HostKey, HostValue, angular_decorator_config, decorator_args, evaluate_host_metadata,
+    evaluate_string_value, evaluate_style_urls, evaluate_styles, styles_error,
 };
 pub(crate) use decorator::{
     INPUT_API, InitializerApi, MODEL_API, OUTPUT_API, OUTPUT_FROM_OBSERVABLE_API, QUERY_APIS,
@@ -51,8 +51,9 @@ pub(crate) use decorator::{merge_by_class_property, merged_namespace_scopes, par
 pub use definition::{DirectiveDefinitions, generate_directive_definitions};
 pub(crate) use dts_type::{quote as ts_string_literal, quote_literal as quote_string_literal};
 pub use evaluator::input_transform_types;
+pub(crate) use evaluator::{Evaluator, RefKind, Value};
 #[cfg(feature = "cross_file_elision")]
-pub(crate) use evaluator::{Evaluator, ImportValueResolver, StaticValue};
+pub(crate) use evaluator::{ImportValueResolver, StaticValue};
 pub(crate) use metadata::{
     MemberHostBindings, has_animate_leave_host_binding, merge_host_bindings, strip_host_key,
     template_uses_animate_leave,

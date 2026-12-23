@@ -4,12 +4,12 @@
 //! on TypeScript class declarations.
 
 use oxc_allocator::{Allocator, Box, Vec};
-use oxc_ast::ast::{Argument, Class, Decorator, Expression, ObjectPropertyKind, PropertyKey};
+use oxc_ast::ast::{Argument, Class, Decorator, Expression};
 use oxc_span::Span;
 use oxc_str::Ident;
 
 use super::metadata::{R3DependencyMetadata as PipeDependencyMetadata, R3PipeMetadata};
-use crate::directive::StringConsts;
+use crate::directive::{Evaluator, StringConsts, Value, evaluate_string_value, metadata_field};
 use crate::factory::{R3DependencyMetadata, extract_constructor_deps};
 use crate::output::ast::{OutputExpression, ReadVarExpr};
 
@@ -143,13 +143,19 @@ pub fn extract_pipe_metadata<'a>(
 
 /// [`extract_pipe_metadata`] for a class in the file `consts` was collected
 /// from: only Angular's `@Pipe` (imported from `@angular/core`, see
-/// [`crate::directive::find_angular_class_decorator`]) counts.
+/// [`crate::directive::find_angular_class_decorator`]) counts, and `name`,
+/// `pure` and `standalone` are evaluated like ngtsc's
+/// `PipeDecoratorHandler.analyze` does (`name: NAME`, `pure: !true`).
+///
+/// `@Pipe()` and `@Pipe(null!)` give a pipe without a name. Angular only
+/// compiles them from 20.1.0-next.0 on (see
+/// `AngularVersion::supports_pipe_without_metadata`); callers check that.
 pub fn extract_pipe_metadata_in<'a>(
     allocator: &'a Allocator,
     class: &'a Class<'a>,
     implicit_standalone: bool,
     source_text: Option<&'a str>,
-    consts: Option<&StringConsts<'_>>,
+    consts: Option<&StringConsts<'a>>,
 ) -> Option<PipeMetadata<'a>> {
     // Get the class name
     let class_name: Ident<'a> = class.id.as_ref()?.name.clone().into();
@@ -158,47 +164,35 @@ pub fn extract_pipe_metadata_in<'a>(
     // Find the @Pipe decorator
     let pipe_decorator = find_pipe_decorator(&class.decorators, consts)?;
 
-    // Get the decorator call arguments
-    let call_expr = match &pipe_decorator.expression {
-        Expression::CallExpression(call) => call,
-        _ => return None,
-    };
-
-    // Get the first argument (the config object)
-    let config_arg = call_expr.arguments.first()?;
-    let config_obj = match config_arg {
-        Argument::ObjectExpression(obj) => obj,
-        _ => return None,
+    let config = if has_no_metadata(pipe_decorator) {
+        None
+    } else {
+        Some(crate::directive::decorator_args(pipe_decorator).ok()??)
     };
 
     // Create metadata with defaults
     let mut metadata = PipeMetadata::new(allocator, class_name, class_span, implicit_standalone);
 
-    // Parse each property in the config object
-    for prop in &config_obj.properties {
-        if let ObjectPropertyKind::ObjectProperty(prop) = prop {
-            let Some(key_name) = get_property_key_name(&prop.key) else {
-                continue;
-            };
-
-            match key_name.as_str() {
-                "name" => {
-                    metadata.pipe_name = extract_string_value(&prop.value);
-                }
-                "pure" => {
-                    if let Some(value) = extract_boolean_value(&prop.value) {
-                        metadata.pure = value;
-                    }
-                }
-                "standalone" => {
-                    if let Some(value) = extract_boolean_value(&prop.value) {
-                        metadata.standalone = value;
-                    }
-                }
-                _ => {
-                    // Unknown property - ignore
-                }
+    if let Some(config) = config {
+        metadata.pipe_name = metadata_field(config, "name").and_then(|name| match consts {
+            Some(consts) => evaluate_string_value(allocator, name, consts),
+            None => extract_string_value(name),
+        });
+        let boolean = |name: &str| {
+            let value = metadata_field(config, name)?;
+            match consts {
+                Some(consts) => match Evaluator::new(consts).evaluate(value) {
+                    Value::Bool(value) => Some(value),
+                    _ => None,
+                },
+                None => extract_boolean_value(value),
             }
+        };
+        if let Some(value) = boolean("pure") {
+            metadata.pure = value;
+        }
+        if let Some(value) = boolean("standalone") {
+            metadata.standalone = value;
         }
     }
 
@@ -247,14 +241,16 @@ fn is_pipe_call(callee: &Expression<'_>) -> bool {
     }
 }
 
-/// Get the name of a property key as a string.
-fn get_property_key_name<'a>(key: &PropertyKey<'a>) -> Option<Ident<'a>> {
-    match key {
-        PropertyKey::StaticIdentifier(id) => Some(id.name.clone().into()),
-        PropertyKey::StaticStringLiteral(lit) | PropertyKey::StringLiteral(lit) => {
-            lit.value.as_str().map(Ident::from)
+/// Whether a `@Pipe` decorator is `@Pipe()` or `@Pipe(null!)`, which ngtsc
+/// reads as no metadata.
+pub(crate) fn has_no_metadata(decorator: &Decorator<'_>) -> bool {
+    let Expression::CallExpression(call) = &decorator.expression else { return false };
+    match call.arguments.first() {
+        None => true,
+        Some(Argument::TSNonNullExpression(e)) => {
+            matches!(e.expression, Expression::NullLiteral(_))
         }
-        _ => None,
+        Some(_) => false,
     }
 }
 
