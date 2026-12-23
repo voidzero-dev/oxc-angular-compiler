@@ -961,6 +961,38 @@ export class AppModule {}
     }
 
     #[test]
+    fn a_function_can_return_the_module_itself() {
+        // ngtsc 22.3.3 partial: `imports: [i1.DepModule, i1.DepModule, i1.DepModule]`.
+        let dir = TempDir::new().unwrap();
+        write(
+            &dir,
+            "dep.ts",
+            &format!(
+                "{DEP}
+export function first() {{ return DepModule; }}
+export class Holder {{ static self() {{ return DepModule; }} }}
+"
+            ),
+        );
+        let code = compile(
+            &dir,
+            "app.ts",
+            r"
+import { NgModule } from '@angular/core';
+import { first, Holder } from './dep';
+import * as dep from './dep';
+@NgModule({ imports: [first(), dep.first(), Holder.self()] })
+export class AppModule {}
+",
+            CompilationMode::Partial,
+        );
+        assert!(
+            code.contains("type:AppModule,imports:[i1.DepModule,i1.DepModule,i1.DepModule]}"),
+            "{code}"
+        );
+    }
+
+    #[test]
     fn an_unreadable_entry_keeps_its_old_output() {
         // No return type and a body ngtsc can't evaluate, and a method that
         // names a class which is no NgModule.

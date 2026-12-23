@@ -45,7 +45,8 @@ use super::decorator::{find_ng_module_decorator, list_entry};
 
 /// Where the NgModule of a `ModuleWithProviders` is written.
 pub enum MwpModule<'b, 'a> {
-    /// The `ngModule` value of a returned object literal.
+    /// The `ngModule` value of a returned object literal, or a returned name
+    /// (`return X`), which is the module itself.
     Value(&'b Expression<'a>),
     /// `T` of a `ModuleWithProviders<T>` return type.
     Type(&'b TSTypeName<'a>),
@@ -93,8 +94,8 @@ impl<T> MwpRead<T> {
 /// The NgModule the static method `method` of `class` returns a
 /// `ModuleWithProviders` of, read in ngtsc's order. Its evaluator first
 /// runs a body that is a single `return` (`visitFunctionBody`): an object
-/// literal with `ngModule` there is the answer, and a call is evaluated the
-/// same way. When that gives a dynamic value (any other body, `satisfies`,
+/// literal with `ngModule` or a class there is the answer, and a call is
+/// evaluated the same way. When that gives a dynamic value (any other body, `satisfies`,
 /// a getter in the object...), `createModuleWithProvidersResolver` reads
 /// the `ModuleWithProviders<T>` return type. `None` when unsure: a
 /// parameter or type parameter in place of the module, or a value ngtsc
@@ -164,6 +165,9 @@ fn returned_ng_module<'b, 'a>(
                     return None;
                 }
                 return Some(MwpModule::Call { namespace, class, method, fallback: return_type() });
+            }
+            value @ (Expression::Identifier(_) | Expression::StaticMemberExpression(_)) => {
+                return (!is_param(value)).then_some(MwpModule::Value(value));
             }
             Expression::TSSatisfiesExpression(_)
             | Expression::TSTypeAssertion(_)
