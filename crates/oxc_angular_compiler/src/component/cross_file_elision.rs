@@ -15,6 +15,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -30,6 +31,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::defer_resolver::{ClassUse, declared_class_selector, decorated_class_selector};
 use crate::directive::{ImportValueResolver, StringConsts};
+pub use modules::ModuleCache;
 use modules::{FileFacts, FileSet, Modules};
 
 mod const_enums;
@@ -39,6 +41,21 @@ mod ng_module_scope;
 mod project_tsconfig;
 
 pub(crate) use const_enums::PathEnd;
+
+/// `replacements` as [`Modules`] looks them up: with the real path of each
+/// file, and the replaced ones also as given.
+fn replacement_map<K: AsRef<Path>, V: AsRef<Path>>(
+    replacements: impl IntoIterator<Item = (K, V)>,
+) -> FxHashMap<PathBuf, PathBuf> {
+    let mut map = FxHashMap::default();
+    for (from, to) in replacements {
+        let (from, to) = (from.as_ref(), to.as_ref());
+        let to = PathBuf::from(real_path(to));
+        map.insert(PathBuf::from(real_path(from)), to.clone());
+        map.insert(from.to_path_buf(), to);
+    }
+    map
+}
 
 /// The tsconfig file `file` is compiled with under the tsconfig at
 /// `tsconfig_path` (the referenced project that includes it, else the
@@ -482,6 +499,20 @@ impl CrossFileAnalyzer {
         Self::over(Arc::new(Modules::new(tsconfig, FxHashMap::default())))
     }
 
+    /// [`Self::for_file`] with [`Self::with_file_replacements`], sharing what
+    /// it finds with the other analyzers of `cache`.
+    pub(crate) fn with_module_cache(
+        file: &Path,
+        tsconfig_path: Option<&Path>,
+        replacements: Option<&HashMap<PathBuf, PathBuf>>,
+        cache: &ModuleCache,
+    ) -> Self {
+        let tsconfig = tsconfig_path.and_then(|path| project_tsconfig::tsconfig_for(path, file));
+        Self::over(cache.modules(tsconfig.as_ref(), replacements, || {
+            Modules::new(tsconfig.clone(), replacements.map(replacement_map).unwrap_or_default())
+        }))
+    }
+
     fn over(modules: Arc<Modules>) -> Self {
         Self {
             inner: Rc::new_cyclic(|this| Inner {
@@ -514,13 +545,7 @@ impl CrossFileAnalyzer {
         self,
         replacements: impl IntoIterator<Item = (K, V)>,
     ) -> Self {
-        let mut map = FxHashMap::default();
-        for (from, to) in replacements {
-            let (from, to) = (from.as_ref(), to.as_ref());
-            let to = PathBuf::from(real_path(to));
-            map.insert(PathBuf::from(real_path(from)), to.clone());
-            map.insert(from.to_path_buf(), to);
-        }
+        let map = replacement_map(replacements);
         Self::over(Arc::new(Modules::new(self.inner.modules.tsconfig().cloned(), map)))
     }
 

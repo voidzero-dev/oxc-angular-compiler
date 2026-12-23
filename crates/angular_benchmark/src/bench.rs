@@ -9,7 +9,7 @@ use oxc_angular_compiler::browser::{BrowserTransformOptions, transform_for_brows
 use oxc_angular_compiler::styles::finalize_component_style;
 use oxc_angular_compiler::{
     AngularVersion, CompilationMode, ComponentHmrUpdateInput, DtsInjectDeclaration, LinkOptions,
-    OptimizeOptions, TransformOptions, TransformResult, compile_component_hmr_update,
+    ModuleCache, OptimizeOptions, TransformOptions, TransformResult, compile_component_hmr_update,
     component_hmr_fingerprint, extract_component_resource_urls, inject_dts_declarations_with_map,
     link_with_options, optimize, transform_angular_file,
 };
@@ -180,6 +180,14 @@ pub fn project(label: &str, root: &std::path::Path, inputs: &Arc<[Input]>) -> Ve
     );
     add("transform+jit", transform_with(same(TransformOptions { jit: true, ..plain_options() })));
     add("vite-build", transform_with(cross_file(plugin_options(root, false), tsconfig.clone())));
+    let modules = ModuleCache::default();
+    add(
+        "vite-build+shared-modules",
+        transform_with(cross_file(
+            TransformOptions { module_cache: Some(modules), ..plugin_options(root, false) },
+            tsconfig.clone(),
+        )),
+    );
     add("vite-serve", transform_with(cross_file(plugin_options(root, true), tsconfig.clone())));
 
     let options = cross_file(plugin_options(root, true), tsconfig.clone());

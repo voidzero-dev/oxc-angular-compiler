@@ -217,6 +217,15 @@ pub struct TransformOptions {
     #[cfg(feature = "cross_file_elision")]
     pub file_replacements: Option<HashMap<std::path::PathBuf, std::path::PathBuf>>,
 
+    /// Share what the cross-file analysis (`resolve_imported_values`,
+    /// `cross_file_elision`) finds with the other files compiled with the
+    /// same cache: the files modules lead to, and what they hold.
+    ///
+    /// Without one, each file finds it again, and sees every change on disk.
+    /// With one, the caller clears it when a file changes.
+    #[cfg(feature = "cross_file_elision")]
+    pub module_cache: Option<super::cross_file_elision::ModuleCache>,
+
     /// Resolved import paths for host directives and other imports.
     ///
     /// Maps local identifier name (e.g., "AriaDisableDirective") to the resolved
@@ -387,6 +396,8 @@ impl Default for TransformOptions {
             tsconfig_path: None,
             #[cfg(feature = "cross_file_elision")]
             file_replacements: None,
+            #[cfg(feature = "cross_file_elision")]
+            module_cache: None,
             // Resolved imports for host directives
             resolved_imports: None,
             // Class metadata for TestBed support — matches ngc, which always emits
@@ -4523,6 +4534,10 @@ fn transform_angular_file_jit(
         // (`only_remove_type_imports`): each one with no value use is looked up.
         reads.drop_valueless(analyzer, path, |_| true);
         result.dependencies.extend(analyzer.take_value_dependencies());
+        // Else their order depends on which file was compiled first.
+        if options.module_cache.is_some() {
+            result.dependencies.sort_unstable();
+        }
         reads
     });
     #[cfg(not(feature = "cross_file_elision"))]
@@ -7140,6 +7155,10 @@ pub fn transform_angular_file(
         && let Some(analyzer) = &cross_file_analyzer
     {
         result.dependencies.extend(analyzer.take_value_dependencies());
+        // Else their order depends on which file was compiled first.
+        if options.module_cache.is_some() {
+            result.dependencies.sort_unstable();
+        }
     }
 
     // Taken from this parse, for exactly the classes compiled above, so it
@@ -7555,7 +7574,12 @@ fn project_file(path: &str, options: &TransformOptions) -> Option<std::path::Pat
 fn new_cross_file_analyzer(path: &str, options: &TransformOptions) -> Option<CrossFileAnalyzer> {
     // The file picks its project among the tsconfig's references.
     project_file(path, options).map(|file| {
-        let analyzer = CrossFileAnalyzer::for_file(&file, options.tsconfig_path.as_deref());
+        let tsconfig_path = options.tsconfig_path.as_deref();
+        if let Some(cache) = &options.module_cache {
+            let replacements = options.file_replacements.as_ref();
+            return CrossFileAnalyzer::with_module_cache(&file, tsconfig_path, replacements, cache);
+        }
+        let analyzer = CrossFileAnalyzer::for_file(&file, tsconfig_path);
         match &options.file_replacements {
             Some(replacements) => analyzer.with_file_replacements(replacements),
             None => analyzer,

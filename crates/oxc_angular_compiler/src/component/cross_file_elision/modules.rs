@@ -16,6 +16,7 @@
 //! that knows when files change can share one between the files of a build
 //! (see [`ModuleCache`]).
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock};
@@ -443,6 +444,66 @@ impl Modules {
             })
             .collect::<Vec<_>>()
             .into_iter()
+    }
+}
+
+/// Where modules lead and what the files they lead to hold, shared by the
+/// files of one build (`TransformOptions::module_cache`).
+///
+/// Without one, each compiled file resolves its modules and checks the files
+/// they lead to again. With one, what one file looked up is known to the
+/// next, on any thread. It is believed until [`Self::clear`], so the caller
+/// has to call that when a file changes, appears or goes away (a tsconfig is
+/// the exception: it is checked for each file).
+#[derive(Clone, Default)]
+pub struct ModuleCache(Arc<Mutex<Vec<CachedModules>>>);
+
+struct CachedModules {
+    /// `TransformOptions::file_replacements`, as given.
+    replacements: Option<HashMap<PathBuf, PathBuf>>,
+    /// With the tsconfig these modules are for.
+    modules: Arc<Modules>,
+}
+
+impl ModuleCache {
+    /// Forget everything. A file being compiled keeps what it uses.
+    pub fn clear(&self) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    }
+
+    /// The modules under `tsconfig` and `replacements`, from `new()` the
+    /// first time. A build has one of these for each of its projects.
+    pub(super) fn modules(
+        &self,
+        tsconfig: Option<&Arc<TsConfig>>,
+        replacements: Option<&HashMap<PathBuf, PathBuf>>,
+        new: impl FnOnce() -> Modules,
+    ) -> Arc<Modules> {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = all.iter().find(|cached| {
+            let same_tsconfig = match (cached.modules.tsconfig(), tsconfig) {
+                // One is loaded again when its file changes.
+                (Some(cached), Some(tsconfig)) => Arc::ptr_eq(cached, tsconfig),
+                (None, None) => true,
+                _ => false,
+            };
+            same_tsconfig && cached.replacements.as_ref() == replacements
+        });
+        if let Some(known) = known {
+            return Arc::clone(&known.modules);
+        }
+        let modules = Arc::new(new());
+        all.push(CachedModules {
+            replacements: replacements.cloned(),
+            modules: Arc::clone(&modules),
+        });
+        modules
+    }
+}
+
+impl std::fmt::Debug for ModuleCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModuleCache").finish_non_exhaustive()
     }
 }
 

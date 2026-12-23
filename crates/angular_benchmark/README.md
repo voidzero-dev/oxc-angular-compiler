@@ -33,6 +33,7 @@ inputs that take longest.
 | `transform`                  | `transform_angular_file` on its own                               |
 | `transform+...`              | with one more option each                                         |
 | `vite-build`, `vite-serve`   | with the options the Vite plugin passes for a build and for `dev` |
+| `vite-build+shared-modules`  | the same, with one `ModuleCache` for all files, as the plugin has |
 | `extract-urls`               | `extract_component_resource_urls`                                 |
 | `hmr-fingerprint`            | the fingerprint of the code outside components                    |
 | `hmr-update`                 | the update module of a component's template                       |
