@@ -5,9 +5,8 @@
 
 use oxc_allocator::{Allocator, Vec};
 use oxc_ast::ast::{
-    ArrayExpressionElement, BindingPattern, Class, ClassElement, Declaration, Decorator,
-    Expression, IdentifierReference, MethodDefinitionKind, ObjectExpression, ObjectPropertyKind,
-    PropertyKey, Statement,
+    ArrayExpressionElement, Class, ClassElement, Decorator, Expression, IdentifierReference,
+    MethodDefinitionKind, ObjectExpression, ObjectPropertyKind, PropertyKey,
 };
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::{GetSpan, Span};
@@ -689,7 +688,7 @@ fn collect_import_refs<'a>(
                 collect_import_refs(allocator, element, consts, refs, depth + 1);
             }
         }
-        Expression::Identifier(id) => match top_level_const_init(consts, &id.name) {
+        Expression::Identifier(id) => match variable_init(consts, &id.name) {
             Some(init @ Expression::ArrayExpression(_)) => {
                 collect_import_refs(allocator, init, consts, refs, depth + 1);
             }
@@ -717,39 +716,17 @@ fn collect_import_refs<'a>(
     }
 }
 
-/// The initializer of the top-level variable (`const`, `let` or `var`,
-/// exported or not) that binds `name` in the file `consts` were collected
-/// from. Like ngtsc's partial evaluator, it reads through `as const` and
-/// through a variable that names another one (`const IMPORTS = BASE`).
-fn top_level_const_init<'a>(consts: &StringConsts<'a>, name: &str) -> Option<&'a Expression<'a>> {
+/// The initializer of the variable (`const`, `let` or `var`, exported or not)
+/// that binds `name` in the file `consts` were collected from, or the part of
+/// it that `name` is destructured from. Like ngtsc's partial evaluator, it
+/// reads through `as const` and through a variable that names another one
+/// (`const IMPORTS = BASE`).
+fn variable_init<'a>(consts: &StringConsts<'a>, name: &str) -> Option<&'a Expression<'a>> {
     let mut name = name;
     // `const A = B; const B = A;` never ends.
     for _ in 0..16 {
         // A variable of a function or block around the class comes first.
-        if consts.scope().shadows(name) {
-            match consts.scope().initializer(name)?.get_inner_expression() {
-                Expression::Identifier(id) => name = id.name.as_str(),
-                init => return Some(init),
-            }
-            continue;
-        }
-        let init = consts.program()?.body.iter().find_map(|stmt| {
-            let decl = match stmt {
-                Statement::VariableDeclaration(decl) => decl,
-                Statement::ExportDeclaration(export) => match &export.declaration {
-                    Declaration::VariableDeclaration(decl) => decl,
-                    _ => return None,
-                },
-                _ => return None,
-            };
-            decl.declarations.iter().find_map(|declarator| match &declarator.id {
-                BindingPattern::BindingIdentifier(id) if id.name == name => {
-                    declarator.init.as_ref()
-                }
-                _ => None,
-            })
-        })?;
-        match init.get_inner_expression() {
+        match consts.scope().initializer(name)?.get_inner_expression() {
             Expression::Identifier(id) => name = id.name.as_str(),
             init => return Some(init),
         }

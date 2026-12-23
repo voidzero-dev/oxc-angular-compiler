@@ -1112,21 +1112,22 @@ fn build_param_type_expression<'a>(
 /// Whether `class` is declared in `program`'s body, not in a function, block
 /// or namespace.
 fn is_top_level_class(program: &Program<'_>, class: &Class<'_>) -> bool {
-    program.body.iter().any(|stmt| {
-        let top = match stmt {
-            Statement::ClassDeclaration(top) => top,
-            Statement::ExportDeclaration(export) => match &export.declaration {
-                Declaration::ClassDeclaration(top) => top,
-                _ => return false,
-            },
-            Statement::ExportDefaultDeclaration(export) => match &export.declaration {
-                oxc_ast::ast::ExportDefaultDeclarationKind::ClassDeclaration(top) => top,
-                _ => return false,
-            },
+    // The statement around the class, if any
+    let body = class.body.span.start;
+    let index = program.body.partition_point(|stmt| stmt.span().end <= body);
+    let top = match program.body.get(index) {
+        Some(Statement::ClassDeclaration(top)) => top,
+        Some(Statement::ExportDeclaration(export)) => match &export.declaration {
+            Declaration::ClassDeclaration(top) => top,
             _ => return false,
-        };
-        std::ptr::eq(top.as_ref(), class)
-    })
+        },
+        Some(Statement::ExportDefaultDeclaration(export)) => match &export.declaration {
+            oxc_ast::ast::ExportDefaultDeclarationKind::ClassDeclaration(top) => top,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    std::ptr::eq(top.as_ref(), class)
 }
 
 /// The `TSTypeReference` a ctor-param annotation narrows to, mirroring

@@ -1909,13 +1909,14 @@ export class C {}
 
 #[test]
 fn deps_fns_read_an_imports_array_through_let_an_alias_and_as_const() {
-    // ngc's partial evaluator reads any top-level variable, through `as const`
-    // and through a variable naming another one.
+    // ngc's partial evaluator reads any top-level variable, through `as const`,
+    // through a variable naming another one and through a destructuring.
     let dir = TempDir::new().unwrap();
     for declaration in [
         "let IMPORTS = [Dep, Dep2];",
         "const BASE = [Dep, Dep2];\nconst IMPORTS = BASE;",
         "const IMPORTS = [Dep, Dep2] as const;",
+        "const [IMPORTS] = [[Dep, Dep2]];",
     ] {
         let source = format!(
             r"
