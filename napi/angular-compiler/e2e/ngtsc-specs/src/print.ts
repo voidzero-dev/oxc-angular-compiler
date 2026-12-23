@@ -99,6 +99,13 @@ function isUnaryBase(node: ts.ParenthesizedExpression): boolean {
   )
 }
 
+/** Oxc writes none around a name itself, so these come from the input, as in ngtsc's output. */
+function wrapsName(node: ts.ParenthesizedExpression): boolean {
+  let { expression } = node
+  while (ts.isParenthesizedExpression(expression)) expression = expression.expression
+  return ts.isIdentifier(expression)
+}
+
 /**
  * Rebuilds generated code without positions.
  *
@@ -125,6 +132,7 @@ export function withoutPositions<T extends ts.Node>(
       ts.isParenthesizedExpression(node) &&
       !ts.isSpreadElement(node.parent) &&
       !ts.isSpreadAssignment(node.parent) &&
+      !wrapsName(node) &&
       !mixesNullishCoalescing(node) &&
       !isUnaryBase(node)
     ) {
