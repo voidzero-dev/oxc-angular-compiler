@@ -20,7 +20,7 @@ use crate::ast::r3::I18nMessage;
 use crate::ir::enums::CompatibilityMode;
 use crate::ir::list::{CreateOpList, UpdateOpList};
 use crate::ir::ops::XrefId;
-use crate::output::ast::{OutputExpression, OutputStatement};
+use crate::output::ast::{OutputExpression, OutputStatement, hash_equivalent_number};
 
 use super::constant_pool::ConstantPool;
 use super::expression_store::ExpressionStore;
@@ -644,16 +644,10 @@ impl<'a> ConstValue<'a> {
         std::mem::discriminant(self).hash(hasher);
         match self {
             ConstValue::String(value) => value.as_str().hash(hasher),
-            // `0` and `-0` are equivalent, and so is `NaN` to itself
-            ConstValue::Number(value) => {
-                let value = if value.is_nan() { f64::NAN } else { value + 0.0 };
-                value.to_bits().hash(hasher);
-            }
+            ConstValue::Number(value) => hash_equivalent_number(*value, hasher),
             ConstValue::Boolean(value) => value.hash(hasher),
-            ConstValue::Expression(OutputExpression::ReadVar(variable)) => {
-                variable.name.as_str().hash(hasher);
-            }
-            ConstValue::Null | ConstValue::Expression(_) => {}
+            ConstValue::Expression(value) => value.hash_equivalent(hasher),
+            ConstValue::Null => {}
             ConstValue::Array(values) => {
                 values.len().hash(hasher);
                 for value in values {

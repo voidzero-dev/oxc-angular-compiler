@@ -264,7 +264,7 @@ fn collect_declaration_edits<'a>(
 
 /// The state of a constant pool carried from one declaration to the next, and
 /// between the steps of one declaration.
-#[derive(Default, Clone)]
+#[derive(Default)]
 struct LinkPool<'a> {
     /// The next `_c` constant index.
     next_index: u32,
@@ -278,6 +278,11 @@ impl<'a> LinkPool<'a> {
         let mut pool = ConstantPool::with_starting_index(allocator, self.next_index);
         pool.inherit_shared(std::mem::take(&mut self.shared));
         pool
+    }
+
+    /// The state to go back to if the next declaration fails to link.
+    fn save(&mut self) -> Self {
+        Self { next_index: self.next_index, shared: self.shared.share() }
     }
 
     /// Carries what `pool` pooled on to the next one.
@@ -459,7 +464,7 @@ impl<'a> DeclarationCollector<'_, 'a> {
             statements_js: String::new(),
             origins: Vec::new(),
         });
-        let saved = emit_scope.pool.clone();
+        let saved = emit_scope.pool.save();
         let (definition, statements) = link_declaration(
             name,
             meta,

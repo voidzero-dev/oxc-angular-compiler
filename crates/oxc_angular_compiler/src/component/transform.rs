@@ -10419,7 +10419,7 @@ fn compile_component_full<'a>(
     // Reuse the literals the file's earlier classes pooled, and avoid the names
     // they claimed: ngtsc compiles the whole file with one constant pool. They are handed on only once this
     // component compiled, as a failed one does not move `shared_pool_index`.
-    job.pool.inherit_shared(shared_pool.clone());
+    job.pool.inherit_shared(shared_pool.share());
 
     // BEFORE template compilation: Pool query predicates, then the host
     // bindings' constants, then the selector attrs, as Angular's

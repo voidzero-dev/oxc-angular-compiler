@@ -5,6 +5,8 @@
 //!
 //! Ported from Angular's `output/output_ast.ts`.
 
+use std::hash::{Hash, Hasher};
+
 use oxc_allocator::{Box, Vec};
 use oxc_span::Span;
 use oxc_str::Ident;
@@ -629,6 +631,13 @@ impl TemplateLiteralExpr<'_> {
                 .zip(other.expressions.iter())
                 .all(|(x, y)| x.is_equivalent(y))
     }
+
+    fn hash_equivalent(&self, hasher: &mut impl Hasher) {
+        for element in &self.elements {
+            element.text.as_str().hash(hasher);
+        }
+        hash_equivalent_all(&self.expressions, hasher);
+    }
 }
 
 /// Read variable expression.
@@ -1212,6 +1221,94 @@ impl<'a> OutputExpression<'a> {
         }
     }
 
+    /// Hashes the expression so that equivalent ones ([`OutputExpression::is_equivalent`]) have
+    /// the same hash.
+    pub(crate) fn hash_equivalent(&self, hasher: &mut impl Hasher) {
+        std::mem::discriminant(self).hash(hasher);
+        match self {
+            OutputExpression::Literal(e) => match &e.value {
+                LiteralValue::Null | LiteralValue::Undefined => {}
+                LiteralValue::Boolean(value) => value.hash(hasher),
+                LiteralValue::Number(value) => hash_equivalent_number(*value, hasher),
+                LiteralValue::String(value) => value.as_str().hash(hasher),
+            },
+            OutputExpression::LiteralArray(e) => hash_equivalent_all(&e.entries, hasher),
+            OutputExpression::LiteralMap(e) => {
+                e.entries.len().hash(hasher);
+                for entry in &e.entries {
+                    entry.key.as_str().hash(hasher);
+                    entry.value.hash_equivalent(hasher);
+                }
+            }
+            OutputExpression::RegularExpressionLiteral(e) => e.body.as_str().hash(hasher),
+            OutputExpression::TemplateLiteral(e) => e.hash_equivalent(hasher),
+            OutputExpression::TaggedTemplateLiteral(e) => {
+                e.tag.hash_equivalent(hasher);
+                e.template.hash_equivalent(hasher);
+            }
+            OutputExpression::ReadVar(e) => e.name.as_str().hash(hasher),
+            OutputExpression::ReadProp(e) => {
+                e.name.as_str().hash(hasher);
+                e.receiver.hash_equivalent(hasher);
+            }
+            OutputExpression::ReadKey(e) => {
+                e.receiver.hash_equivalent(hasher);
+                e.index.hash_equivalent(hasher);
+            }
+            OutputExpression::BinaryOperator(e) => {
+                std::mem::discriminant(&e.operator).hash(hasher);
+                e.lhs.hash_equivalent(hasher);
+                e.rhs.hash_equivalent(hasher);
+            }
+            OutputExpression::UnaryOperator(e) => {
+                std::mem::discriminant(&e.operator).hash(hasher);
+                e.expr.hash_equivalent(hasher);
+            }
+            OutputExpression::Conditional(e) => {
+                e.condition.hash_equivalent(hasher);
+                e.true_case.hash_equivalent(hasher);
+                if let Some(false_case) = &e.false_case {
+                    false_case.hash_equivalent(hasher);
+                }
+            }
+            OutputExpression::Not(e) => e.condition.hash_equivalent(hasher),
+            OutputExpression::Typeof(e) => e.expr.hash_equivalent(hasher),
+            OutputExpression::Void(e) => e.expr.hash_equivalent(hasher),
+            OutputExpression::Parenthesized(e) => e.expr.hash_equivalent(hasher),
+            OutputExpression::Comma(e) => hash_equivalent_all(&e.parts, hasher),
+            OutputExpression::Function(e) => {
+                hash_equivalent_function(&e.params, &e.statements, hasher);
+            }
+            OutputExpression::ArrowFunction(e) => match &e.body {
+                ArrowFunctionBody::Expression(body) => {
+                    hash_equivalent_function(&e.params, &[], hasher);
+                    body.hash_equivalent(hasher);
+                }
+                ArrowFunctionBody::Statements(statements) => {
+                    hash_equivalent_function(&e.params, statements, hasher);
+                }
+            },
+            OutputExpression::InvokeFunction(e) => {
+                e.fn_expr.hash_equivalent(hasher);
+                hash_equivalent_all(&e.args, hasher);
+            }
+            OutputExpression::Instantiate(e) => {
+                e.class_expr.hash_equivalent(hasher);
+                hash_equivalent_all(&e.args, hasher);
+            }
+            OutputExpression::DynamicImport(e) => match &e.url {
+                DynamicImportUrl::String(url) => url.as_str().hash(hasher),
+                DynamicImportUrl::Expression(url) => url.hash_equivalent(hasher),
+            },
+            OutputExpression::External(e) => e.value.name.as_deref().hash(hasher),
+            OutputExpression::WrappedNode(e) => e.node_id.as_str().hash(hasher),
+            OutputExpression::SpreadElement(e) => e.expr.hash_equivalent(hasher),
+            OutputExpression::RawSource(e) => e.source.as_str().hash(hasher),
+            // Compared by identity, and never equivalent.
+            OutputExpression::WrappedIrNode(_) | OutputExpression::LocalizedString(_) => {}
+        }
+    }
+
     /// Clones this expression into a new allocator.
     pub fn clone_in(&self, allocator: &'a oxc_allocator::Allocator) -> Self {
         match self {
@@ -1579,6 +1676,60 @@ fn literal_value_equivalent(a: &LiteralValue<'_>, b: &LiteralValue<'_>) -> bool 
         }
         (LiteralValue::String(a), LiteralValue::String(b)) => a == b,
         _ => false,
+    }
+}
+
+fn hash_equivalent_all(expressions: &[OutputExpression<'_>], hasher: &mut impl Hasher) {
+    expressions.len().hash(hasher);
+    for expression in expressions {
+        expression.hash_equivalent(hasher);
+    }
+}
+
+/// Hashes a number: `0` and `-0` are equivalent, and so is `NaN` to itself.
+pub(crate) fn hash_equivalent_number(value: f64, hasher: &mut impl Hasher) {
+    let value = if value.is_nan() { f64::NAN } else { value + 0.0 };
+    value.to_bits().hash(hasher);
+}
+
+/// Hashes what decides whether two functions are equivalent, apart from their names.
+pub(crate) fn hash_equivalent_function(
+    params: &[FnParam<'_>],
+    statements: &[OutputStatement<'_>],
+    hasher: &mut impl Hasher,
+) {
+    params.len().hash(hasher);
+    for param in params {
+        param.name.as_str().hash(hasher);
+    }
+    hash_equivalent_statements(statements, hasher);
+}
+
+/// Hashes statements so that equivalent ones ([`statement_is_equivalent`]) have the same hash.
+fn hash_equivalent_statements(statements: &[OutputStatement<'_>], hasher: &mut impl Hasher) {
+    statements.len().hash(hasher);
+    for statement in statements {
+        std::mem::discriminant(statement).hash(hasher);
+        match statement {
+            OutputStatement::DeclareVar(e) => {
+                e.name.as_str().hash(hasher);
+                if let Some(value) = &e.value {
+                    value.hash_equivalent(hasher);
+                }
+            }
+            OutputStatement::DeclareFunction(e) => {
+                e.name.as_str().hash(hasher);
+                hash_equivalent_function(&e.params, &e.statements, hasher);
+            }
+            OutputStatement::Expression(e) => e.expr.hash_equivalent(hasher),
+            OutputStatement::Return(e) => e.value.hash_equivalent(hasher),
+            OutputStatement::If(e) => {
+                e.condition.hash_equivalent(hasher);
+                hash_equivalent_statements(&e.true_case, hasher);
+                hash_equivalent_statements(&e.false_case, hasher);
+            }
+            OutputStatement::TsIgnore => {}
+        }
     }
 }
 
