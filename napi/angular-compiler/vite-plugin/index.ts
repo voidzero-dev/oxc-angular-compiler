@@ -1879,12 +1879,15 @@ export function angular(options: PluginOptions = {}): Plugin[] {
 
             // Cache the whole-file fingerprint for cheaply checking whether
             // anything besides template/styles changed. The transform takes
-            // it from its own parse when `hmr` is on; otherwise (SSR, build)
-            // no class was compiled for HMR and nothing is left out.
-            componentFingerprintCache.set(
-              id,
-              result.hmrFingerprint ?? fingerprintOf(code, id, classNamesInFile),
-            )
+            // it from its own parse when `hmr` is on; otherwise (SSR) no class
+            // was compiled for HMR and nothing is left out. A build has no
+            // updates to check, so it is spared the parse.
+            if (watchMode) {
+              componentFingerprintCache.set(
+                id,
+                result.hmrFingerprint ?? fingerprintOf(code, id, classNamesInFile),
+              )
+            }
           }
 
           // tsdown's cjs declaration pass: keep the source, so the declaration
