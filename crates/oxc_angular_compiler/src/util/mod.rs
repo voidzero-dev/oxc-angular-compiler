@@ -128,6 +128,17 @@ pub struct DeclaredClass<'p, 'a> {
     /// block or the file, so this one gets no class metadata, debug info or
     /// HMR code. It is in the `.d.ts`.
     pub namespace: Option<std::string::String>,
+    /// Declared directly in a `case` or `default` clause. ngtsc adds no
+    /// statements there either.
+    pub in_switch_case: bool,
+}
+
+impl DeclaredClass<'_, '_> {
+    /// Whether ngtsc adds statements next to the class: class metadata, debug
+    /// info, HMR code.
+    pub fn takes_statements(&self) -> bool {
+        self.namespace.is_none() && !self.in_switch_case
+    }
 }
 
 /// Every class declaration of `program`, top-level and nested alike, in the
@@ -143,20 +154,31 @@ pub fn declared_classes<'p, 'a>(
 
     #[derive(Default)]
     struct Nested<'a> {
-        classes: std::vec::Vec<(*const Class<'a>, Option<std::string::String>)>,
+        classes: std::vec::Vec<(*const Class<'a>, Option<std::string::String>, bool)>,
         // The classes declared directly in a `namespace` body, with its
         // dotted name.
         namespace_members: rustc_hash::FxHashMap<*const Class<'a>, std::string::String>,
         // The names of the namespaces being walked, outermost first.
         namespaces: std::vec::Vec<&'a str>,
+        // The classes declared directly in a `case` clause.
+        switch_case_members: rustc_hash::FxHashSet<*const Class<'a>>,
     }
     impl<'a> Visit<'a> for Nested<'a> {
         fn visit_class(&mut self, class: &Class<'a>) {
             oxc_ast_visit::walk::walk_class(self, class);
             if class.is_declaration() && !class.declare {
                 let namespace = self.namespace_members.remove(&std::ptr::from_ref(class));
-                self.classes.push((class, namespace));
+                let in_switch_case = self.switch_case_members.remove(&std::ptr::from_ref(class));
+                self.classes.push((class, namespace, in_switch_case));
             }
+        }
+        fn visit_switch_case(&mut self, case: &oxc_ast::ast::SwitchCase<'a>) {
+            for stmt in &case.consequent {
+                if let Statement::ClassDeclaration(class) = stmt {
+                    self.switch_case_members.insert(std::ptr::from_ref(&**class));
+                }
+            }
+            oxc_ast_visit::walk::walk_switch_case(self, case);
         }
         fn visit_ts_namespace_declaration(
             &mut self,
@@ -210,14 +232,26 @@ pub fn declared_classes<'p, 'a>(
             Some(class) => oxc_ast_visit::walk::walk_class(&mut nested, class),
             None => nested.visit_statement(stmt),
         }
-        for (class, namespace) in nested.classes {
+        for (class, namespace, in_switch_case) in nested.classes {
             // SAFETY: the visitor saw `class` while walking `stmt`, which is
             // borrowed from `program` for `'p` and not mutated meanwhile.
             let class = unsafe { &*class };
-            classes.push(DeclaredClass { class, top_level: stmt, nested: true, namespace });
+            classes.push(DeclaredClass {
+                class,
+                top_level: stmt,
+                nested: true,
+                namespace,
+                in_switch_case,
+            });
         }
         if let Some(class) = class {
-            classes.push(DeclaredClass { class, top_level: stmt, nested: false, namespace: None });
+            classes.push(DeclaredClass {
+                class,
+                top_level: stmt,
+                nested: false,
+                namespace: None,
+                in_switch_case: false,
+            });
         }
     }
     classes

@@ -5132,9 +5132,9 @@ fn transform_angular_file_aot(
     // declares exists.
     #[cfg_attr(not(feature = "cross_file_elision"), allow(unused_mut))]
     let mut decls_at_end = String::new();
-    // The compiled classes of a `namespace` body: ngtsc adds no statement
-    // after them there.
-    let mut namespace_compiled: rustc_hash::FxHashSet<Span> = rustc_hash::FxHashSet::default();
+    // The compiled classes of a `namespace` body or `case` clause: ngtsc adds
+    // no statement after them there.
+    let mut without_statements: rustc_hash::FxHashSet<Span> = rustc_hash::FxHashSet::default();
 
     // Classes that opted out of AOT via `jit: true` in their decorator
     // metadata: downleveled like JIT-mode classes (no Ivy definitions) while
@@ -5655,8 +5655,8 @@ fn transform_angular_file_aot(
             errors
         };
         if !keeps_decorators {
-            if site.namespace.is_some() {
-                namespace_compiled.insert(class.span);
+            if !site.takes_statements() {
+                without_statements.insert(class.span);
             }
 
             result.diagnostics.extend(undecorated_class_error(class, string_consts));
@@ -6170,10 +6170,11 @@ fn transform_angular_file_aot(
                     #[cfg(not(feature = "cross_file_elision"))]
                     let ng_module_exports: Option<NgModuleExports<'_>> = None;
 
-                    // A `namespace` member has nowhere to put its HMR code.
+                    // A member of a `namespace` or `case` clause has nowhere to put its
+                    // HMR code.
                     let options = match &hmr_options {
                         Some(no_hmr)
-                            if site.namespace.is_some()
+                            if !site.takes_statements()
                                 || nested_scope.is_some()
                                 || ambiguous_names.contains(class_name.as_str()) =>
                         {
@@ -7525,7 +7526,7 @@ fn transform_angular_file_aot(
             }
 
             // Debug info/class metadata/HMR after the class
-            if !decls_after_class.is_empty() && !namespace_compiled.contains(class_span) {
+            if !decls_after_class.is_empty() && !without_statements.contains(class_span) {
                 edits.push(Edit::insert(*class_body_end, format!("\n{}", decls_after_class)));
             }
         }

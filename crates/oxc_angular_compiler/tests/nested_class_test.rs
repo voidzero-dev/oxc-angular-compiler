@@ -849,3 +849,34 @@ fn keeps_hmr_for_a_component_a_namespace_member_shadows() {
     assert!(result.code.contains("App_HmrLoad"), "{}", result.code);
     assert_eq!(result.template_updates.keys().collect::<Vec<_>>(), ["test.ts@App"]);
 }
+
+#[test]
+fn compiles_a_class_of_a_case_clause_without_statements_after_it() {
+    // ngtsc adds statements to a block or the file only. The class in the
+    // braces is in a block.
+    let source = r"
+import { Component, Injectable } from '@angular/core';
+export function f(x: number) {
+  switch (x) {
+    case 1:
+      @Component({ selector: 'a', template: '<b></b>' }) class C {}
+      return C;
+    case 2: {
+      @Injectable() class InBlock {}
+      return InBlock;
+    }
+    default:
+      @Injectable() class S {}
+      return S;
+  }
+}
+";
+    let options = TransformOptions { hmr: true, ..TransformOptions::default() };
+    for options in [&TransformOptions::default(), &options] {
+        let code = transform_with(source, options).code;
+        assert_contains_all(&code, &["C_Factory", "InBlock_Factory", "S_Factory", "type:C,"]);
+        assert_eq!(code.matches("ɵsetClassMetadata(").count(), 1, "{code}");
+        assert!(code.contains("ɵsetClassMetadata(InBlock,"), "{code}");
+        assert!(!code.contains("ɵsetClassDebugInfo(") && !code.contains("HmrLoad"), "{code}");
+    }
+}
