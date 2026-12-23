@@ -609,3 +609,17 @@ fn template_literals_as_query_selectors() {
     assert_contains(&code, "i0.ɵɵcontentQuerySignal(dirIndex,ctx.b,_c0,4);");
     assert_contains(&code, "i0.ɵɵviewQuerySignal(ctx.a,_c1,5)(ctx.c,`a${1}`,5)(ctx.d,`b`,5);");
 }
+
+/// `temporaryAllocator` declares `_t` where it is first needed, after the
+/// `ɵɵqueryAdvance` of leading signal queries.
+#[test]
+fn query_temporary_is_declared_at_its_first_use() {
+    let code = compile(
+        "import { Component, ViewChild, ViewChildren, viewChild } from '@angular/core';
+@Component({ selector: 'a-a', template: '' }) export class A { s = viewChild('x'); t = viewChild('x'); @ViewChild('x') x: any; @ViewChildren('x') y: any; }",
+    );
+    assert_contains(
+        &code,
+        "if((rf&2)){i0.ɵɵqueryAdvance(2);let_t;(i0.ɵɵqueryRefresh((_t=i0.ɵɵloadQuery()))&&(ctx.x=_t.first));",
+    );
+}
