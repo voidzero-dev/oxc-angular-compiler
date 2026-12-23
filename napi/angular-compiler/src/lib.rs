@@ -740,7 +740,7 @@ impl LineExtract {
 
         let mut text = "\n".repeat(line.saturating_sub(1));
         // The start of a line around it.
-        let mut push_context = |text: &mut String, line: usize| {
+        let push_context = |text: &mut String, line: usize| {
             let Some((start, end)) = line_range(line) else { return };
             text.push_str(&source[start..floor_char_boundary(source, end.min(start + LONG_LINE))]);
         };
