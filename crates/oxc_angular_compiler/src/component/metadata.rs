@@ -756,6 +756,8 @@ pub enum ViewEncapsulation {
     None,
     /// Native Shadow DOM encapsulation.
     ShadowDom,
+    /// Shadow DOM without the document's global styles. Angular v21+.
+    ExperimentalIsolatedShadowDom,
 }
 
 /// Change detection strategy for the component.

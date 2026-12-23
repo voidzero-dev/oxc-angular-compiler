@@ -557,7 +557,10 @@ export interface ExtractedComponentMetadata {
   styleUrls: Array<string>
   /** Whether this is a standalone component. */
   standalone: boolean
-  /** View encapsulation mode: "Emulated" | "None" | "ShadowDom". */
+  /**
+   * View encapsulation mode: "Emulated" | "None" | "ShadowDom" |
+   * "ExperimentalIsolatedShadowDom".
+   */
   encapsulation: string
   /** Change detection strategy: "Default" | "OnPush". */
   changeDetection: string
@@ -1221,7 +1224,8 @@ export interface TransformOptions {
    */
   standalone?: boolean
   /**
-   * View encapsulation mode: "Emulated" | "None" | "ShadowDom".
+   * View encapsulation mode: "Emulated" | "None" | "ShadowDom" |
+   * "ExperimentalIsolatedShadowDom".
    * Defaults to "Emulated" if not specified.
    */
   encapsulation?: string

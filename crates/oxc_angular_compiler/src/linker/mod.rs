@@ -2903,15 +2903,15 @@ fn link_component<'a>(
 
     // 19-20. styles + encapsulation (interdependent)
     // Determine encapsulation mode: Emulated is the default
-    let is_emulated = match get_property_source(meta, "encapsulation", source) {
-        Some(encap) if encap.contains("None") => false,
-        Some(encap) if encap.contains("ShadowDom") => false,
-        _ => true, // Emulated is the default
+    let encapsulation = match get_property_source(meta, "encapsulation", source)
+        .and_then(|encapsulation| encapsulation.rsplit('.').next())
+    {
+        Some("None") => 2,
+        Some("ShadowDom") => 3,
+        Some("ExperimentalIsolatedShadowDom") => 4,
+        _ => 0, // Emulated is the default
     };
-    let is_shadow_dom = matches!(
-        get_property_source(meta, "encapsulation", source),
-        Some(encap) if encap.contains("ShadowDom")
-    );
+    let is_emulated = encapsulation == 0;
 
     // Process styles: apply CSS scoping for Emulated encapsulation
     let mut has_styles = false;
@@ -2998,11 +2998,8 @@ fn link_component<'a>(
 
     // Encapsulation: downgrade Emulated → None when no styles
     // (per Angular compiler.ts: "If there is no style, don't generate css selectors on elements")
-    if is_shadow_dom {
-        parts.push("encapsulation: 3".to_string());
-    } else if !is_emulated {
-        // Explicitly set to None
-        parts.push("encapsulation: 2".to_string());
+    if !is_emulated {
+        parts.push(format!("encapsulation: {encapsulation}"));
     } else if !has_styles {
         // Emulated with no styles → downgrade to None
         parts.push("encapsulation: 2".to_string());

@@ -331,7 +331,8 @@ pub struct TransformOptions {
     /// When not set, defaults based on Angular version (true for v19+, false for v18-).
     pub standalone: Option<bool>,
 
-    /// View encapsulation mode: "Emulated" | "None" | "ShadowDom".
+    /// View encapsulation mode: "Emulated" | "None" | "ShadowDom" |
+    /// "ExperimentalIsolatedShadowDom".
     /// Defaults to "Emulated" if not specified.
     pub encapsulation: Option<String>,
 
@@ -655,12 +656,15 @@ fn parse_compilation_mode(s: &str) -> Option<oxc_angular_compiler::CompilationMo
 
 /// Parse a ViewEncapsulation string to the Rust enum.
 ///
-/// Valid values: "Emulated", "None", "ShadowDom"
+/// Valid values: "Emulated", "None", "ShadowDom", "ExperimentalIsolatedShadowDom"
 fn parse_view_encapsulation(s: &str) -> Option<RustViewEncapsulation> {
     match s {
         "Emulated" => Some(RustViewEncapsulation::Emulated),
         "None" => Some(RustViewEncapsulation::None),
         "ShadowDom" => Some(RustViewEncapsulation::ShadowDom),
+        "ExperimentalIsolatedShadowDom" => {
+            Some(RustViewEncapsulation::ExperimentalIsolatedShadowDom)
+        }
         _ => None,
     }
 }
@@ -2320,7 +2324,8 @@ pub struct ExtractedComponentMetadata {
     pub style_urls: Vec<String>,
     /// Whether this is a standalone component.
     pub standalone: bool,
-    /// View encapsulation mode: "Emulated" | "None" | "ShadowDom".
+    /// View encapsulation mode: "Emulated" | "None" | "ShadowDom" |
+    /// "ExperimentalIsolatedShadowDom".
     pub encapsulation: String,
     /// Change detection strategy: "Default" | "OnPush".
     pub change_detection: String,
@@ -2427,6 +2432,9 @@ pub fn extract_component_metadata_sync(
                     RustViewEncapsulation::Emulated => "Emulated",
                     RustViewEncapsulation::None => "None",
                     RustViewEncapsulation::ShadowDom => "ShadowDom",
+                    RustViewEncapsulation::ExperimentalIsolatedShadowDom => {
+                        "ExperimentalIsolatedShadowDom"
+                    }
                 }
                 .to_string();
 

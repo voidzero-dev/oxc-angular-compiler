@@ -811,6 +811,7 @@ fn extract_encapsulation(expr: &Expression<'_>) -> ViewEncapsulation {
         Expression::StaticMemberExpression(member) => match member.property.name.as_str() {
             "None" => ViewEncapsulation::None,
             "ShadowDom" => ViewEncapsulation::ShadowDom,
+            "ExperimentalIsolatedShadowDom" => ViewEncapsulation::ExperimentalIsolatedShadowDom,
             "Emulated" => ViewEncapsulation::Emulated,
             _ => ViewEncapsulation::default(),
         },

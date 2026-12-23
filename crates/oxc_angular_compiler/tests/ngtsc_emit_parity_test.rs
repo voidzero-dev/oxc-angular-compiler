@@ -505,3 +505,24 @@ fn inject_token_is_kept_as_written() {
         }
     }
 }
+
+/// `ViewEncapsulation.ExperimentalIsolatedShadowDom` (4), in every mode.
+#[test]
+fn isolated_shadow_dom() {
+    let source = "import { Component, ViewEncapsulation } from '@angular/core';
+@Component({ selector: 'a-a', template: '<b></b>', styles: 'b{}', encapsulation: ViewEncapsulation.ExperimentalIsolatedShadowDom }) export class A { }";
+    let linked = r#"styles:["b{}"],encapsulation:4}"#;
+    assert_contains(&compile(source), linked);
+    let partial = compile_partial(source);
+    assert_contains(
+        &partial,
+        r#"isInline:true,styles:["b{}"],encapsulation:i0.ViewEncapsulation.ExperimentalIsolatedShadowDom}"#,
+    );
+    let allocator = Allocator::default();
+    let options =
+        TransformOptions { compilation_mode: CompilationMode::Partial, ..Default::default() };
+    let library = transform_angular_file(&allocator, "test.ts", source, Some(&options), None).code;
+    let result = oxc_angular_compiler::linker::link(&allocator, &library, "test.mjs");
+    let code: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
+    assert_contains(&code, linked);
+}

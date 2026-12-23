@@ -477,6 +477,7 @@ fn generate_cmp_definition<'a>(
             ViewEncapsulation::Emulated => 0, // Should not reach here
             ViewEncapsulation::None => 2,
             ViewEncapsulation::ShadowDom => 3,
+            ViewEncapsulation::ExperimentalIsolatedShadowDom => 4,
         };
         entries.push(LiteralMapEntry::new(
             Ident::from("encapsulation"),
