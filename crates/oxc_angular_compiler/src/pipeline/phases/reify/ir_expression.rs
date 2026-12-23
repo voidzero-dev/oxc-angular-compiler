@@ -1426,66 +1426,12 @@ fn create_assignment<'a>(
     OutputExpression::BinaryOperator(Box::new_in(
         BinaryOperatorExpr {
             operator: BinaryOperator::Assign,
-            lhs: Box::new_in(clone_output_expression(allocator, target), &allocator),
-            rhs: Box::new_in(clone_output_expression(allocator, value), &allocator),
+            lhs: Box::new_in(target.clone_in(allocator), &allocator),
+            rhs: Box::new_in(value.clone_in(allocator), &allocator),
             source_span: None,
         },
         &allocator,
     ))
-}
-
-/// Clones an output expression (shallow clone for use in multiple places).
-fn clone_output_expression<'a>(
-    allocator: &'a oxc_allocator::Allocator,
-    expr: &OutputExpression<'a>,
-) -> OutputExpression<'a> {
-    match expr {
-        OutputExpression::ReadVar(rv) => OutputExpression::ReadVar(Box::new_in(
-            ReadVarExpr { name: rv.name.clone(), source_span: rv.source_span },
-            &allocator,
-        )),
-        OutputExpression::ReadProp(rp) => OutputExpression::ReadProp(Box::new_in(
-            ReadPropExpr {
-                receiver: Box::new_in(clone_output_expression(allocator, &rp.receiver), &allocator),
-                name: rp.name.clone(),
-                // Intentionally non-optional: `clone_output_expression` is only used to
-                // build the write-back assignment `target = value` for two-way bindings
-                // (see `create_assignment`), and an optional chain (`a?.b`) is not a legal
-                // assignment target — emitting `a?.b = $event` would be a JS SyntaxError.
-                optional: false,
-                source_span: rp.source_span,
-            },
-            &allocator,
-        )),
-        OutputExpression::ReadKey(rk) => OutputExpression::ReadKey(Box::new_in(
-            ReadKeyExpr {
-                receiver: Box::new_in(clone_output_expression(allocator, &rk.receiver), &allocator),
-                index: Box::new_in(clone_output_expression(allocator, &rk.index), &allocator),
-                // Non-optional for the same reason as the `ReadProp` arm above: this
-                // clone only ever forms a two-way write-back assignment target.
-                optional: false,
-                source_span: rk.source_span,
-            },
-            &allocator,
-        )),
-        OutputExpression::Literal(lit) => OutputExpression::Literal(Box::new_in(
-            LiteralExpr { value: clone_literal_value(&lit.value), source_span: lit.source_span },
-            &allocator,
-        )),
-        // For all other types, use the built-in clone_in
-        other => other.clone_in(allocator),
-    }
-}
-
-/// Clones a literal value.
-fn clone_literal_value<'a>(value: &LiteralValue<'a>) -> LiteralValue<'a> {
-    match value {
-        LiteralValue::Null => LiteralValue::Null,
-        LiteralValue::Undefined => LiteralValue::Undefined,
-        LiteralValue::Boolean(b) => LiteralValue::Boolean(*b),
-        LiteralValue::Number(n) => LiteralValue::Number(*n),
-        LiteralValue::String(s) => LiteralValue::String(s.clone()),
-    }
 }
 
 /// Converts an IR binary operator to an output binary operator.

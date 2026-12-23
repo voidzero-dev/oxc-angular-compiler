@@ -434,6 +434,22 @@ fn a_property_behind_a_safe_read_is_assigned_before_v22() {
 }
 
 #[test]
+fn a_two_way_binding_keeps_the_safe_reads_in_its_key() {
+    for (target, expected) in [
+        ("obj[a?.b]", "ctx.obj[ctx.a?.b]"),
+        ("obj[a?.[b]]", "ctx.obj[ctx.a?.[ctx.b]]"),
+        ("obj[a?.b?.c].d", "ctx.obj[ctx.a?.b?.c].d"),
+        ("f(a?.b).c", "ctx.f(ctx.a?.b).c"),
+    ] {
+        check(
+            LATEST,
+            &format!(r#"<b [(x)]="{target}"></b>"#),
+            &[&format!("(i0.ɵɵtwoWayBindingSet({expected},$event)||({expected}=$event));")],
+        );
+    }
+}
+
+#[test]
 fn a_statement_keeps_the_parentheses_it_requires() {
     check(
         LATEST,
