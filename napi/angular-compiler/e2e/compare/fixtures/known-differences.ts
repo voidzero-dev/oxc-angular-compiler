@@ -49,6 +49,9 @@ const NG_MODULE_SCOPE =
 const INJECTOR_EXPORTS =
   'ɵinj leaves out an `exports` entry that `declarations` also lists, as a full ngtsc build does (a declaration is a component, directive or pipe, which gives no providers); ngtsc local mode keeps it'
 
+const ESCAPED_ICU_MARKUP =
+  "the markup in an ICU is the text of the template, where ngtsc takes it from the file: in a string literal with escapes it keeps their backslashes, and the element's title is \\'yes\\' instead of yes (upstream bug)"
+
 /**
  * Differences every fixture may have, matched against the labels `KnownDifference` uses. A
  * fixture whose differences are all documented here or in its own entry is reported as a known
@@ -158,6 +161,10 @@ export const KNOWN_DIFFERENCES: Record<string, KnownDifference> = {
   'host-directives/host-directives-with-change-detection': {
     fields: ['HostDirectivesOnPushComponent.ɵcmp'],
     reasons: [DOM_ONLY, COMPONENT_DEPS],
+  },
+  'i18n/i18n-icu-markup-in-escaped-literal': {
+    fields: ['I18nIcuEscapedMarkupComponent.ɵcmp'],
+    reasons: [ESCAPED_ICU_MARKUP],
   },
   'regressions/formfield-alias-repro': {
     fields: ['AppComponent.ɵcmp'],
