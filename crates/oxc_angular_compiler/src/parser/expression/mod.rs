@@ -136,6 +136,8 @@ pub struct BindingParser<'a> {
     allocator: &'a Allocator,
     syntax: TemplateSyntax,
     direct_pipe_references: bool,
+    /// The template, or a part of it, and where that starts.
+    template: (&'a str, u32),
 }
 
 impl<'a> BindingParser<'a> {
@@ -146,7 +148,7 @@ impl<'a> BindingParser<'a> {
 
     /// Creates a new binding parser for the given syntax.
     pub fn with_syntax(allocator: &'a Allocator, syntax: TemplateSyntax) -> Self {
-        Self { allocator, syntax, direct_pipe_references: false }
+        Self { allocator, syntax, direct_pipe_references: false, template: ("", 0) }
     }
 
     /// Reads a pipe with a capitalized name as a reference to its class, as Angular does in a
@@ -157,6 +159,29 @@ impl<'a> BindingParser<'a> {
         self
     }
 
+    /// Sets the template that the texts are from: their spans are positions in it. A text can
+    /// have characters where the template has HTML entities. Without it, a text is taken to be in
+    /// the source as it is.
+    #[must_use]
+    pub fn with_template(self, template: &'a str) -> Self {
+        self.with_template_at(template, 0)
+    }
+
+    /// The same for a part of the source that starts at `start`, such as a string: a text can also
+    /// have characters where the source has escape sequences.
+    #[must_use]
+    pub fn with_template_at(mut self, template: &'a str, start: u32) -> Self {
+        self.template = (template, start);
+        self
+    }
+
+    /// The template from an offset on.
+    fn template_from(&self, offset: u32) -> &'a str {
+        let (template, start) = self.template;
+        let index = offset.checked_sub(start);
+        index.and_then(|index| template.get(index as usize..)).unwrap_or_default()
+    }
+
     /// The syntax this parser reads.
     pub(crate) fn syntax(&self) -> TemplateSyntax {
         self.syntax
@@ -164,6 +189,7 @@ impl<'a> BindingParser<'a> {
 
     fn parser(&self, value: &'a str, span: Span) -> Parser<'a> {
         Parser::with_syntax(self.allocator, value, span.start, self.syntax)
+            .with_template(self.template_from(span.start))
             .with_direct_pipe_references(self.direct_pipe_references)
     }
 
@@ -187,20 +213,24 @@ impl<'a> BindingParser<'a> {
         self.parser(value, span).parse_interpolation_expression()
     }
 
-    /// Parses one expression of an interpolation as `parse_binding` does, with Angular's
-    /// `offset` of the expression in the template text (the UTF-16 index just past its
-    /// `{{`), which some error locations use. Errors print `error_input`, if any,
-    /// instead of `value`.
+    /// Parses one expression of an interpolation as `parse_binding` does. The text with the
+    /// interpolation is at `text_start`, and the expression `interpolation_start` bytes after it
+    /// (just past the `{{`). `interpolation_offset` is the same in UTF-16 units: Angular's
+    /// `offset`, which some error locations use. If the interpolation has no token, `error_input`
+    /// is the whole text, which errors print instead of `value`, and its length: that of the text
+    /// in the template which has as many UTF-16 units from the start of the expression.
     pub fn parse_interpolation_part(
         &self,
         value: &'a str,
-        span: Span,
+        text_start: u32,
+        interpolation_start: u32,
         interpolation_offset: usize,
-        error_input: Option<&'a str>,
+        error_input: Option<(&'a str, u32)>,
     ) -> ParseResult<'a> {
-        self.parser(value, span)
+        let text = self.template_from(text_start);
+        self.parser(value, Span::empty(text_start + interpolation_start))
             .with_error_input(error_input)
-            .with_interpolation_offset(interpolation_offset)
+            .with_interpolation_offset(text, interpolation_start, interpolation_offset)
             .parse_simple_binding()
     }
 
@@ -307,6 +337,7 @@ impl<'a> BindingParser<'a> {
             value_span.start,
             self.syntax,
         )
+        .with_template(self.template_from(value_span.start))
         .with_direct_pipe_references(self.direct_pipe_references);
         let key_identifier = TemplateBindingIdentifier {
             source: Ident::from(template_key),

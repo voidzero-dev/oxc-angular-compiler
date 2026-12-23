@@ -52,6 +52,22 @@ fn capitalize_first(s: &str) -> String {
     }
 }
 
+/// The index one before the expression, where [`Parser::is_past_end`] says that Angular ends.
+const BEFORE_START: u32 = u32::MAX;
+
+/// The index in bytes of the UTF-16 unit `index` of `text`. An index past the end is as far past the
+/// end in bytes.
+fn utf16_index_to_byte(text: &str, index: usize) -> usize {
+    let mut units = 0;
+    for (byte, c) in text.char_indices() {
+        if units >= index {
+            return byte;
+        }
+        units += c.len_utf16();
+    }
+    text.len() + index.saturating_sub(units)
+}
+
 /// Result of parsing an expression.
 pub struct ParseResult<'a> {
     /// The parsed expression.
@@ -116,6 +132,9 @@ pub struct Parser<'a> {
     errors: std::vec::Vec<ParseError>,
     /// Absolute offset in the template.
     absolute_offset: u32,
+    /// Where each byte of `source` and its end are in the template, from `absolute_offset` on.
+    /// `None` if that is their index. See `with_template`.
+    template_offsets: Option<std::boxed::Box<[u32]>>,
     /// Count of expected right parentheses for error recovery.
     rparens_expected: u32,
     /// Count of expected right brackets for error recovery.
@@ -133,11 +152,13 @@ pub struct Parser<'a> {
     /// text: Angular's `offset`, which its "Expected identifier for property access"
     /// location adds to a span end. 0 elsewhere.
     interpolation_offset: usize,
-    /// The same in bytes. See `absolute_span_of_token`.
+    /// The same in bytes, and the template from the start of that text on. See
+    /// `absolute_offset_of_token`.
     interpolation_start: u32,
+    interpolation_text: &'a str,
     /// The input that error messages print, when it is not `source`: for an expression
     /// of an interpolation without a token, Angular prints the whole text.
-    error_input: Option<&'a str>,
+    error_input: Option<(&'a str, u32)>,
     /// How deep an expression may nest: `MAX_EXPRESSION_DEPTH`, or the lower limit
     /// of `with_depth_limits`.
     max_depth: usize,
@@ -215,6 +236,7 @@ impl<'a> Parser<'a> {
             direct_pipe_references: false,
             errors: std::vec::Vec::new(),
             absolute_offset: offset,
+            template_offsets: None,
             rparens_expected: 0,
             rbrackets_expected: 0,
             rbraces_expected: 0,
@@ -223,6 +245,7 @@ impl<'a> Parser<'a> {
             interpolation_spans: std::vec::Vec::new(),
             interpolation_offset: 0,
             interpolation_start: 0,
+            interpolation_text: "",
             error_input: None,
             max_depth: depth_limits().expression,
             nesting: 0,
@@ -242,14 +265,24 @@ impl<'a> Parser<'a> {
 
     /// Sets the input that error messages print, with columns still counted in `source`.
     #[must_use]
-    pub fn with_error_input(mut self, input: Option<&'a str>) -> Self {
+    pub fn with_error_input(mut self, input: Option<(&'a str, u32)>) -> Self {
         self.error_input = input;
         self
     }
 
     /// The input error messages print.
     fn error_input(&self) -> &'a str {
-        self.error_input.unwrap_or(self.source)
+        self.error_input.map_or(self.source, |(input, _)| input)
+    }
+
+    /// The length of what Angular's parser has as its input. That is the whole text also for an
+    /// interpolation in it, if its token is not known. What is past `source` counts as in the
+    /// template, see `absolute`.
+    fn input_len(&self) -> u32 {
+        let source_len = self.source.len() as u32;
+        self.error_input.map_or(source_len, |(_, length)| {
+            source_len + length.saturating_sub(self.absolute(source_len) - self.absolute_offset)
+        })
     }
 
     /// Reports an input that starts with an interpolation (`{{ }}`), which is not allowed
@@ -285,8 +318,7 @@ impl<'a> Parser<'a> {
     /// value): a chain, with no check for `{{ }}` in it, as an interpolation without text.
     pub fn parse_interpolation_expression(mut self) -> ParseResult<'a> {
         let chain = self.parse_chain();
-        let span = ParseSpan::new(0, self.source.len() as u32);
-        let source_span = span.to_absolute(self.absolute_offset);
+        let (span, source_span) = self.spans(0, self.source.len() as u32);
         let interpolation = Interpolation {
             span,
             source_span,
@@ -326,6 +358,33 @@ impl<'a> Parser<'a> {
         ParseResult { ast, errors: vec![error] }
     }
 
+    /// Sets the template from where the source is in it, which can have HTML entities where the
+    /// source has characters. Angular adds the index in the source to the offset of the text all
+    /// the same, in UTF-16 units. If a character is not ASCII, that is not its index in bytes, and
+    /// not where it is in the template.
+    #[must_use]
+    pub fn with_template(mut self, template: &str) -> Self {
+        if template.is_empty() || self.source.is_ascii() || template.starts_with(self.source) {
+            return self;
+        }
+        let mut offsets = std::vec::Vec::with_capacity(self.source.len() + 1);
+        let mut template = template.chars().peekable();
+        let mut offset = 0;
+        // How many units the template is behind: it stops before a character of two for one.
+        let mut units = 0;
+        for c in self.source.chars() {
+            offsets.extend(std::iter::repeat_n(offset, c.len_utf8()));
+            units += c.len_utf16();
+            while let Some(c) = template.next_if(|c| c.len_utf16() <= units) {
+                units -= c.len_utf16();
+                offset += c.len_utf8() as u32;
+            }
+        }
+        offsets.push(offset);
+        self.template_offsets = Some(offsets.into_boxed_slice());
+        self
+    }
+
     /// See `BindingParser::with_direct_pipe_references`.
     #[must_use]
     pub(super) fn with_direct_pipe_references(mut self, enabled: bool) -> Self {
@@ -333,14 +392,15 @@ impl<'a> Parser<'a> {
         self
     }
 
-    /// Sets Angular's `offset` of an interpolation's expression (the UTF-16 index just
-    /// past its `{{` in the template text), which the "Expected identifier for property
-    /// access" location adds to a span end.
+    /// Sets where an interpolation's expression starts in its text (just past the `{{`), in
+    /// bytes and in UTF-16 units. The latter is Angular's `offset`, which the "Expected
+    /// identifier for property access" location adds to a span end. `text` is the template from
+    /// the start of that text on.
     #[must_use]
-    pub fn with_interpolation_offset(mut self, offset: usize) -> Self {
+    pub fn with_interpolation_offset(mut self, text: &'a str, start: u32, offset: usize) -> Self {
+        self.interpolation_text = text;
+        self.interpolation_start = start;
         self.interpolation_offset = offset;
-        // A little off behind characters outside ASCII, where the callers count UTF-16 units.
-        self.interpolation_start = offset as u32;
         self
     }
 
@@ -383,6 +443,7 @@ impl<'a> Parser<'a> {
             source: input.map(|s| Ident::from_in(s, &self.allocator)),
             location: Ident::from_in(location, &self.allocator),
             absolute_offset,
+            source_span,
         }
     }
 
@@ -609,7 +670,7 @@ impl<'a> Parser<'a> {
     /// joined by `-` (`some-key`). A token that is none is reported, and adds nothing to
     /// the key.
     fn expect_template_binding_key(&mut self) -> TemplateBindingIdentifier<'a> {
-        let start = self.absolute_offset + self.input_index();
+        let start = self.input_index();
         let part = self.expect_identifier_or_keyword_or_string();
         let mut source = part.map_or_else(|| Ident::from(""), |token| token.str_value);
         if self.peek().is_some_and(|token| token.is_operator("-")) {
@@ -622,21 +683,25 @@ impl<'a> Parser<'a> {
             }
             source = Ident::from_in(joined, &self.allocator);
         }
-        let span = AbsoluteSourceSpan::new(start, start + source.len() as u32);
+        // Angular adds the length of the name to where it starts, also if it has quotes.
+        let length = crate::util::lone_surrogate::utf16_len(&source);
+        let rest = self.source.get(start as usize..).unwrap_or_default();
+        let end = start + utf16_index_to_byte(rest, length) as u32;
+        let span = AbsoluteSourceSpan::new(self.absolute(start), self.absolute(end));
         TemplateBindingIdentifier { source, span }
     }
 
     /// Parses a `let` binding: `let item` or `let i = index`. A `let item` has no value
     /// (it is `$implicit`).
     fn parse_let_binding(&mut self) -> Option<TemplateBinding<'a>> {
-        let start = self.absolute_offset + self.input_index();
+        let start = self.current_absolute_offset();
         if !self.optional_keyword("let") {
             return None;
         }
         let key = self.expect_template_binding_key();
         let value = self.optional_operator("=").then(|| self.expect_template_binding_key());
         self.consume_statement_terminator();
-        let source_span = AbsoluteSourceSpan::new(start, self.absolute_offset + self.input_index());
+        let source_span = AbsoluteSourceSpan::new(start, self.current_absolute_offset());
         Some(TemplateBinding::Variable(VariableBinding { source_span, key, value }))
     }
 
@@ -650,11 +715,11 @@ impl<'a> Parser<'a> {
     ) {
         self.optional_character(':');
         let value = self.directive_bound_target();
-        let mut end = self.absolute_offset + self.input_index();
+        let mut end = self.current_absolute_offset();
         let as_binding = self.parse_as_binding(&key);
         if as_binding.is_none() {
             self.consume_statement_terminator();
-            end = self.absolute_offset + self.input_index();
+            end = self.current_absolute_offset();
         }
         let source_span = AbsoluteSourceSpan::new(key.span.start, end);
         bindings.push(TemplateBinding::Expression(ExpressionBinding { source_span, key, value }));
@@ -670,14 +735,23 @@ impl<'a> Parser<'a> {
         }
         let start = self.input_index();
         let ast = self.parse_pipe();
-        // A value that fails to parse ends before it starts: Angular's `substring` swaps the two.
-        let end = self.current_end_index();
-        let source = &self.source[start.min(end) as usize..start.max(end) as usize];
+        // A value that fails to parse ends before it starts: Angular's `span` swaps the two.
+        let (span, source_span) = self.spans_from(start);
+        // An error can be past the end.
+        let index = |offset: u32| offset.min(self.source.len() as u32);
+        let source = &self.source[index(span.start) as usize..index(span.end) as usize];
+        // Angular adds the length of the text to the start of the span.
+        let end = if self.is_past_end() {
+            source_span.end.saturating_sub(1)
+        } else {
+            self.absolute(index(span.end)).max(source_span.start)
+        };
         Some(ASTWithSource {
             ast,
             source: Some(Ident::from(source)),
             location: Ident::from(""),
-            absolute_offset: self.absolute_offset + start,
+            absolute_offset: source_span.start,
+            source_span: AbsoluteSourceSpan::new(source_span.start, end),
         })
     }
 
@@ -691,7 +765,7 @@ impl<'a> Parser<'a> {
         }
         let key = self.expect_template_binding_key();
         self.consume_statement_terminator();
-        let end = self.absolute_offset + self.input_index();
+        let end = self.current_absolute_offset();
         let source_span = AbsoluteSourceSpan::new(value.span.start, end);
         let value = Some(value.clone());
         Some(TemplateBinding::Variable(VariableBinding { source_span, key, value }))
@@ -742,6 +816,7 @@ impl<'a> Parser<'a> {
 
         let mut strings = Vec::new_in(&self.allocator);
         let mut expressions = Vec::new_in(&self.allocator);
+        let mut count = 0;
 
         let mut current_pos = 0;
         // Angular's `splitInterpolation` finds the blank `{{ }}`s before any expression
@@ -773,9 +848,11 @@ impl<'a> Parser<'a> {
                             blank_interpolation_error(self.utf16_index(abs_start), self.source),
                         ));
                     }
+                    current_pos = expr_start + end_idx + end_len;
+                    count += 1;
+
                     // Angular reports an expression that is only a comment at the whole
-                    // input. It skips the expression; ours still parses it (to an empty
-                    // expression), so the later expressions keep their spans.
+                    // input, and skips it: there are fewer expressions than strings then.
                     // (Before v20.1.4 its compiler crashed on it instead.)
                     if is_comment_only(expr_text) {
                         self.errors.push(ParseError::new(
@@ -785,6 +862,7 @@ impl<'a> Parser<'a> {
                                 self.source,
                             ),
                         ));
+                        continue;
                     }
 
                     // Parse the expression
@@ -803,9 +881,10 @@ impl<'a> Parser<'a> {
                     utf16_cursor.0 = expr_start;
                     expr_parser.interpolation_offset = utf16_cursor.1;
                     expr_parser.interpolation_start = expr_start as u32;
-                    let interpolation_span = self.interpolation_spans.get(expressions.len());
+                    expr_parser.interpolation_text = self.source;
+                    let interpolation_span = self.interpolation_spans.get(count - 1);
                     if interpolation_span.is_none() {
-                        expr_parser.error_input = Some(self.source);
+                        expr_parser.error_input = Some((self.source, self.source.len() as u32));
                     }
                     let result = expr_parser.parse_simple_binding();
                     // Angular reports a parse that overflows the stack at the whole
@@ -825,8 +904,6 @@ impl<'a> Parser<'a> {
                     }
                     self.errors.extend(errors);
                     expressions.push(result.ast);
-
-                    current_pos = expr_start + end_idx + end_len;
                 } else {
                     // No end delimiter found for this {{
                     // Treat the {{ and everything after as literal text
@@ -845,20 +922,19 @@ impl<'a> Parser<'a> {
 
         // If the loop exited because current_pos >= source.len() (i.e., we consumed
         // all input including the last "}}"), we still need to add the trailing string.
-        // This ensures strings.len() == expressions.len() + 1 for proper interleaving.
-        if !expressions.is_empty() && strings.len() == expressions.len() {
+        // There is a string before each interpolation, and one after the last.
+        if count > 0 && strings.len() == count {
             strings.push(Ident::from_in("", &self.allocator));
         }
 
-        if expressions.is_empty() {
+        if count == 0 {
             return None;
         }
 
         blank_errors.append(&mut self.errors);
         self.errors = blank_errors;
 
-        let span = ParseSpan::new(0, self.source.len() as u32);
-        let source_span = span.to_absolute(self.absolute_offset);
+        let (span, source_span) = self.spans(0, self.source.len() as u32);
         let interpolation = Interpolation { span, source_span, strings, expressions };
         let ast = AngularExpression::Interpolation(Box::new_in(interpolation, &self.allocator));
 
@@ -889,41 +965,72 @@ impl<'a> Parser<'a> {
     /// Returns the end position of the previous token (like Angular's currentEndIndex).
     /// This is used for calculating spans - it represents the end of what has been consumed.
     fn current_end_index(&self) -> u32 {
-        if self.index > 0 {
+        if self.is_past_end() {
+            BEFORE_START
+        } else if self.index > 0 {
             self.tokens[self.index - 1].end
         } else {
             // No tokens have been processed yet; return the next token's start or the length of the input
-            self.peek().map(|t| t.index).unwrap_or(self.source.len() as u32)
+            self.peek().map(|t| t.index).unwrap_or_else(|| self.input_len())
         }
     }
 
-    /// Creates a span, swapping start and end if necessary (like Angular's span workaround).
-    /// This handles cases where an empty expression is created after advancing past tokens.
-    fn make_span(&self, mut start: u32, mut end: u32) -> ParseSpan {
-        if start > end {
-            std::mem::swap(&mut start, &mut end);
+    /// Angular's `span(start)` and `sourceSpan(start)`: from `start` to the end of the last token,
+    /// or the other way round if that is before `start` (an expression that could not be read).
+    fn spans_from(&self, start: u32) -> (ParseSpan, AbsoluteSourceSpan) {
+        if self.is_past_end() {
+            let end = self.current_absolute_offset();
+            let (start, absolute_start) =
+                if start == BEFORE_START { (0, end) } else { (start, self.absolute(start)) };
+            return (ParseSpan::new(0, start), AbsoluteSourceSpan::new(end, absolute_start));
         }
-        ParseSpan::new(start, end)
+        let end = self.current_end_index();
+        self.spans(start.min(end), start.max(end))
     }
 
-    /// The source span from `token` to `end` as Angular has it for parameters of arrow functions
-    /// and regular expressions: it takes `token.index`, which leaves out where the expression of
-    /// an interpolation is in its text. The span then starts too early, by at least the `{{`.
-    fn absolute_span_of_token(&self, token: &Token<'a>, end: u32) -> AbsoluteSourceSpan {
-        AbsoluteSourceSpan::new(
-            (self.absolute_offset + token.index).saturating_sub(self.interpolation_start),
-            self.absolute_offset + end,
-        )
+    /// The spans of the bytes `start..end` of the source: in the text with the interpolation that
+    /// it may be a part of, and in the template.
+    fn spans(&self, start: u32, end: u32) -> (ParseSpan, AbsoluteSourceSpan) {
+        let offset = self.interpolation_start;
+        let source_span = AbsoluteSourceSpan::new(self.absolute(start), self.absolute(end));
+        (ParseSpan::new(offset + start, offset + end), source_span)
     }
 
-    /// Creates absolute span and source_span together.
-    /// The spans use absolute positions (with absolute_offset added).
-    fn make_absolute_spans(&self, start: u32, end: u32) -> (ParseSpan, AbsoluteSourceSpan) {
-        let abs_start = self.absolute_offset + start;
-        let abs_end = self.absolute_offset + end;
-        let span = ParseSpan::new(abs_start, abs_end);
-        let source_span = AbsoluteSourceSpan::new(abs_start, abs_end);
-        (span, source_span)
+    /// The `EmptyExpr` that Angular gives for an expression that could not be read, from `start`
+    /// to the end of the last token. The error must be reported before: what it skips is a part
+    /// of the span.
+    fn empty_expression(&self, start: u32) -> AngularExpression<'a> {
+        let (span, source_span) = self.spans_from(start);
+        AngularExpression::Empty(Box::new_in(EmptyExpr { span, source_span }, &self.allocator))
+    }
+
+    /// Where `token` starts according to Angular for parameters of arrow functions, regular
+    /// expressions and missing names of pipes: it takes `token.index`, which leaves out where the
+    /// expression of an interpolation is in its text. That is too early, by at least the `{{`.
+    fn absolute_offset_of_token(&self, token: &Token<'a>) -> u32 {
+        let text_start = self.absolute_offset - self.interpolation_start;
+        let is_ascii =
+            |text: &str| text.as_bytes()[..text.len().min(token.index as usize)].is_ascii();
+        if self.interpolation_text.is_empty() {
+            return self.absolute(token.index);
+        }
+        if is_ascii(self.interpolation_text) && is_ascii(self.source) {
+            return text_start + token.index;
+        }
+        let units = self.token_utf16_index(token);
+        text_start + utf16_index_to_byte(self.interpolation_text, units) as u32
+    }
+
+    /// The offset in the template of a byte of the source.
+    fn absolute(&self, index: u32) -> u32 {
+        let index = match &self.template_offsets {
+            Some(offsets) => {
+                let source_len = self.source.len() as u32;
+                offsets[index.min(source_len) as usize] + index.saturating_sub(source_len)
+            }
+            None => index,
+        };
+        self.absolute_offset + index
     }
 
     /// Expects a character token, as Angular's `expectCharacter`: a missing one is
@@ -1043,7 +1150,10 @@ impl<'a> Parser<'a> {
     /// template, which its `input` leaves out when the expression has a token: the text is
     /// then the one that many UTF-16 units later (`? b ` in `{{ a ? b }}`).
     fn error_input_substring(&self, start: u32, end: u32) -> String {
-        let index = |byte: u32| self.utf16_index(byte as usize) + self.interpolation_offset;
+        let index = |byte: u32| match byte {
+            BEFORE_START => self.interpolation_offset.saturating_sub(1),
+            byte => self.utf16_index(byte as usize) + self.interpolation_offset,
+        };
         let (start, end) = (index(start), index(end));
         let units = crate::util::lone_surrogate::encode_utf16(self.error_input());
         let units: std::vec::Vec<u16> =
@@ -1051,16 +1161,28 @@ impl<'a> Parser<'a> {
         String::from_utf16_lossy(&units)
     }
 
-    /// Where the next token starts, or the length of the source at the end.
-    fn next_index_or_len(&self) -> u32 {
-        self.peek()
-            .map_or_else(|| u32::try_from(self.source.len()).unwrap_or(u32::MAX), |t| t.index)
-    }
-
     /// Angular's `inputIndex`: where the next token starts, or the end of the last
     /// token at the end of the input.
     fn input_index(&self) -> u32 {
+        if self.is_past_end() {
+            return BEFORE_START;
+        }
         self.peek().map_or_else(|| self.current_end_index(), |t| t.index)
+    }
+
+    /// Whether `parse_exponentiation` read a token after the last. The end of Angular's token for
+    /// the end of the input is -1, so all that ends there does so one before the expression.
+    fn is_past_end(&self) -> bool {
+        self.index > self.tokens.len()
+    }
+
+    /// Angular's `currentAbsoluteOffset`.
+    fn current_absolute_offset(&self) -> u32 {
+        if self.is_past_end() {
+            self.absolute_offset.saturating_sub(1)
+        } else {
+            self.absolute(self.input_index())
+        }
     }
 
     /// The text of a token in a message ([`Token::message_text`]).
@@ -1091,7 +1213,7 @@ impl<'a> Parser<'a> {
             Some(token)
                 if token.is_identifier()
                     || token.is_keyword()
-                    || (allow_string && token.is_string()) =>
+                    || (allow_string && (token.is_string() || token.is_template())) =>
             {
                 self.advance();
                 Some(token)
@@ -1213,11 +1335,15 @@ impl<'a> Parser<'a> {
 
     /// Parses a chain of expressions.
     fn parse_chain(&mut self) -> AngularExpression<'a> {
-        let mut expressions = Vec::new_in(&self.allocator);
-        let start = self.peek().map(|t| t.index).unwrap_or(0);
+        // Without a token, Angular's empty expression spans the whole input.
+        if self.tokens.is_empty() {
+            return self.empty_expression(0);
+        }
 
-        // Angular's `parseChain`. Unlike Angular, an input with no tokens still
-        // parses one (empty) expression, which has the same span.
+        let mut expressions = Vec::new_in(&self.allocator);
+        let start = self.input_index();
+
+        // Angular's `parseChain`.
         loop {
             // Use parse_pipe to allow pipes at top level
             let expr = self.parse_pipe();
@@ -1253,17 +1379,10 @@ impl<'a> Parser<'a> {
                 return expr;
             }
             // Fallback: should never happen, but return an Empty expression
-            let span = ParseSpan::new(start, self.peek().map(|t| t.end).unwrap_or(start));
-            let source_span = span.to_absolute(self.absolute_offset);
-            return AngularExpression::Empty(Box::new_in(
-                EmptyExpr { span, source_span },
-                &self.allocator,
-            ));
+            return self.empty_expression(start);
         }
 
-        let end = self.current_end_index();
-        let span = ParseSpan::new(start, end);
-        let source_span = span.to_absolute(self.absolute_offset);
+        let (span, source_span) = self.spans_from(start);
         let chain = Chain { span, source_span, expressions };
         AngularExpression::Chain(Box::new_in(chain, &self.allocator))
     }
@@ -1275,7 +1394,7 @@ impl<'a> Parser<'a> {
 
     /// Parses a conditional expression.
     fn parse_conditional(&mut self) -> AngularExpression<'a> {
-        let start = self.peek().map(|t| t.index).unwrap_or(0);
+        let start = self.input_index();
         let condition = self.parse_logical_or();
 
         if self.optional_character('?') {
@@ -1293,17 +1412,10 @@ impl<'a> Parser<'a> {
                         "Conditional expression {expression} requires all 3 expressions"
                     ));
                 }
-                let empty_span = ParseSpan::new(end, end);
-                let empty_source_span = empty_span.to_absolute(self.absolute_offset);
-                AngularExpression::Empty(Box::new_in(
-                    EmptyExpr { span: empty_span, source_span: empty_source_span },
-                    &self.allocator,
-                ))
+                self.empty_expression(start)
             };
 
-            let end = self.current_end_index();
-            let span = ParseSpan::new(start, end);
-            let source_span = span.to_absolute(self.absolute_offset);
+            let (span, source_span) = self.spans_from(start);
             let cond = Conditional { span, source_span, condition, true_exp, false_exp };
             return AngularExpression::Conditional(Box::new_in(cond, &self.allocator));
         }
@@ -1313,14 +1425,12 @@ impl<'a> Parser<'a> {
 
     /// Parses nullish coalescing (??) expression.
     fn parse_nullish_coalescing(&mut self) -> AngularExpression<'a> {
-        let start = self.peek().map(|t| t.index).unwrap_or(0);
+        let start = self.input_index();
         let mut left = self.parse_equality();
 
         while self.optional_operator("??") {
             let right = self.parse_equality();
-            let end = self.current_end_index();
-            let span = ParseSpan::new(start, end);
-            let source_span = span.to_absolute(self.absolute_offset);
+            let (span, source_span) = self.spans_from(start);
             let binary = Binary {
                 span,
                 source_span,
@@ -1336,14 +1446,12 @@ impl<'a> Parser<'a> {
 
     /// Parses logical OR (||) expression.
     fn parse_logical_or(&mut self) -> AngularExpression<'a> {
-        let start = self.peek().map(|t| t.index).unwrap_or(0);
+        let start = self.input_index();
         let mut left = self.parse_logical_and();
 
         while self.optional_operator("||") {
             let right = self.parse_logical_and();
-            let end = self.current_end_index();
-            let span = ParseSpan::new(start, end);
-            let source_span = span.to_absolute(self.absolute_offset);
+            let (span, source_span) = self.spans_from(start);
             let binary = Binary { span, source_span, operation: BinaryOperator::Or, left, right };
             left = AngularExpression::Binary(Box::new_in(binary, &self.allocator));
         }
@@ -1353,14 +1461,12 @@ impl<'a> Parser<'a> {
 
     /// Parses logical AND (&&) expression.
     fn parse_logical_and(&mut self) -> AngularExpression<'a> {
-        let start = self.peek().map(|t| t.index).unwrap_or(0);
+        let start = self.input_index();
         let mut left = self.parse_nullish_coalescing();
 
         while self.optional_operator("&&") {
             let right = self.parse_nullish_coalescing();
-            let end = self.current_end_index();
-            let span = ParseSpan::new(start, end);
-            let source_span = span.to_absolute(self.absolute_offset);
+            let (span, source_span) = self.spans_from(start);
             let binary = Binary { span, source_span, operation: BinaryOperator::And, left, right };
             left = AngularExpression::Binary(Box::new_in(binary, &self.allocator));
         }
@@ -1370,7 +1476,7 @@ impl<'a> Parser<'a> {
 
     /// Parses equality expressions.
     fn parse_equality(&mut self) -> AngularExpression<'a> {
-        let start = self.peek().map(|t| t.index).unwrap_or(0);
+        let start = self.input_index();
         let mut left = self.parse_relational();
 
         loop {
@@ -1388,9 +1494,7 @@ impl<'a> Parser<'a> {
 
             if let Some(operation) = op {
                 let right = self.parse_relational();
-                let end = self.current_end_index();
-                let span = ParseSpan::new(start, end);
-                let source_span = span.to_absolute(self.absolute_offset);
+                let (span, source_span) = self.spans_from(start);
                 let binary = Binary { span, source_span, operation, left, right };
                 left = AngularExpression::Binary(Box::new_in(binary, &self.allocator));
             } else {
@@ -1403,7 +1507,7 @@ impl<'a> Parser<'a> {
 
     /// Parses relational expressions.
     fn parse_relational(&mut self) -> AngularExpression<'a> {
-        let start = self.peek().map(|t| t.index).unwrap_or(0);
+        let start = self.input_index();
         let mut left = self.parse_additive();
 
         loop {
@@ -1425,9 +1529,7 @@ impl<'a> Parser<'a> {
 
             if let Some(operation) = op {
                 let right = self.parse_additive();
-                let end = self.current_end_index();
-                let span = ParseSpan::new(start, end);
-                let source_span = span.to_absolute(self.absolute_offset);
+                let (span, source_span) = self.spans_from(start);
                 let binary = Binary { span, source_span, operation, left, right };
                 left = AngularExpression::Binary(Box::new_in(binary, &self.allocator));
             } else {
@@ -1440,7 +1542,7 @@ impl<'a> Parser<'a> {
 
     /// Parses additive expressions.
     fn parse_additive(&mut self) -> AngularExpression<'a> {
-        let start = self.peek().map(|t| t.index).unwrap_or(0);
+        let start = self.input_index();
         let mut left = self.parse_multiplicative();
 
         loop {
@@ -1455,9 +1557,7 @@ impl<'a> Parser<'a> {
             if let Some(operation) = op {
                 // A missing right operand is reported by `parse_primary`.
                 let right = self.parse_multiplicative();
-                let end = self.current_end_index();
-                let span = ParseSpan::new(start, end);
-                let source_span = span.to_absolute(self.absolute_offset);
+                let (span, source_span) = self.spans_from(start);
                 let binary = Binary { span, source_span, operation, left, right };
                 left = AngularExpression::Binary(Box::new_in(binary, &self.allocator));
             } else {
@@ -1470,7 +1570,7 @@ impl<'a> Parser<'a> {
 
     /// Parses multiplicative expressions.
     fn parse_multiplicative(&mut self) -> AngularExpression<'a> {
-        let start = self.peek().map(|t| t.index).unwrap_or(0);
+        let start = self.input_index();
         let mut left = self.parse_exponentiation();
 
         loop {
@@ -1486,9 +1586,7 @@ impl<'a> Parser<'a> {
 
             if let Some(operation) = op {
                 let right = self.parse_exponentiation();
-                let end = self.current_end_index();
-                let span = ParseSpan::new(start, end);
-                let source_span = span.to_absolute(self.absolute_offset);
+                let (span, source_span) = self.spans_from(start);
                 let binary = Binary { span, source_span, operation, left, right };
                 left = AngularExpression::Binary(Box::new_in(binary, &self.allocator));
             } else {
@@ -1504,7 +1602,7 @@ impl<'a> Parser<'a> {
     /// Exponentiation is right-associative: `2 ** 3 ** 2` = `2 ** (3 ** 2)` = 512.
     /// JavaScript requires unary operators before exponentiation to be parenthesized.
     fn parse_exponentiation(&mut self) -> AngularExpression<'a> {
-        let start = self.peek().map(|t| t.index).unwrap_or(0);
+        let start = self.input_index();
         let mut result = self.parse_prefix();
 
         while self.optional_operator("**") {
@@ -1527,15 +1625,13 @@ impl<'a> Parser<'a> {
                     self.index - 1,
                 );
                 // Angular advances past the `**` after `error` skipped, so one token
-                // more is passed over (`(-a ** 2) + 1` loses the `)`).
-                self.advance();
+                // more is passed over (`(-a ** 2) + 1` loses the `)`), also after the last.
+                self.index += 1;
             }
 
             // Right-associative: recursively parse the right side
             let right = self.nested(Self::parse_exponentiation);
-            let end = self.current_end_index();
-            let span = ParseSpan::new(start, end);
-            let source_span = span.to_absolute(self.absolute_offset);
+            let (span, source_span) = self.spans_from(start);
             let binary =
                 Binary { span, source_span, operation: BinaryOperator::Power, left: result, right };
             result = AngularExpression::Binary(Box::new_in(binary, &self.allocator));
@@ -1559,13 +1655,7 @@ impl<'a> Parser<'a> {
             depth_limit_reached();
             self.too_deep = true;
             self.index = self.tokens.len();
-            let end = self.current_end_index();
-            let span = ParseSpan::new(end, end);
-            let source_span = span.to_absolute(self.absolute_offset);
-            return AngularExpression::Empty(Box::new_in(
-                EmptyExpr { span, source_span },
-                &self.allocator,
-            ));
+            return self.empty_expression(self.input_index());
         }
         self.nesting += 1;
         let expr = parse(self);
@@ -1574,7 +1664,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_prefix_operand(&mut self) -> AngularExpression<'a> {
-        let start = self.peek().map(|t| t.index).unwrap_or(0);
+        let start = self.input_index();
 
         if let Some(operator) = self.peek_update_operator() {
             self.advance();
@@ -1584,9 +1674,7 @@ impl<'a> Parser<'a> {
 
         if self.optional_operator("+") {
             let expr = self.parse_prefix();
-            let end = self.current_end_index();
-            let span = ParseSpan::new(start, end);
-            let source_span = span.to_absolute(self.absolute_offset);
+            let (span, source_span) = self.spans_from(start);
             let unary =
                 Unary { span, source_span, operator: UnaryOperator::Plus, expr, is_prefix: true };
             return AngularExpression::Unary(Box::new_in(unary, &self.allocator));
@@ -1594,9 +1682,7 @@ impl<'a> Parser<'a> {
 
         if self.optional_operator("-") {
             let expr = self.parse_prefix();
-            let end = self.current_end_index();
-            let span = ParseSpan::new(start, end);
-            let source_span = span.to_absolute(self.absolute_offset);
+            let (span, source_span) = self.spans_from(start);
             let unary =
                 Unary { span, source_span, operator: UnaryOperator::Minus, expr, is_prefix: true };
             return AngularExpression::Unary(Box::new_in(unary, &self.allocator));
@@ -1604,9 +1690,7 @@ impl<'a> Parser<'a> {
 
         if self.optional_operator("!") {
             let expression = self.parse_prefix();
-            let end = self.current_end_index();
-            let span = ParseSpan::new(start, end);
-            let source_span = span.to_absolute(self.absolute_offset);
+            let (span, source_span) = self.spans_from(start);
             let prefix_not = PrefixNot { span, source_span, expression };
             return AngularExpression::PrefixNot(Box::new_in(prefix_not, &self.allocator));
         }
@@ -1614,9 +1698,7 @@ impl<'a> Parser<'a> {
         // Handle typeof keyword
         if self.optional_keyword("typeof") {
             let expression = self.parse_prefix();
-            let end = self.current_end_index();
-            let span = ParseSpan::new(start, end);
-            let source_span = span.to_absolute(self.absolute_offset);
+            let (span, source_span) = self.spans_from(start);
             let typeof_expr = TypeofExpression { span, source_span, expression };
             return AngularExpression::TypeofExpression(Box::new_in(typeof_expr, &self.allocator));
         }
@@ -1624,9 +1706,7 @@ impl<'a> Parser<'a> {
         // Handle void keyword
         if self.optional_keyword("void") {
             let expression = self.parse_prefix();
-            let end = self.current_end_index();
-            let span = ParseSpan::new(start, end);
-            let source_span = span.to_absolute(self.absolute_offset);
+            let (span, source_span) = self.spans_from(start);
             let void_expr = VoidExpression { span, source_span, expression };
             return AngularExpression::VoidExpression(Box::new_in(void_expr, &self.allocator));
         }
@@ -1638,7 +1718,7 @@ impl<'a> Parser<'a> {
     fn parse_call_chain(&mut self) -> AngularExpression<'a> {
         // Capture start BEFORE parse_primary() to match Angular's behavior
         // This ensures the span covers the entire chain from the first token
-        let start = self.peek().map(|t| t.index).unwrap_or(0);
+        let start = self.input_index();
         let mut result = self.parse_primary();
 
         loop {
@@ -1659,19 +1739,21 @@ impl<'a> Parser<'a> {
                 result = self.parse_call(result, start, false);
             } else if self.optional_operator("!") {
                 // Postfix non-null assertion: expr!
-                let end = self.current_end_index();
-                let span = ParseSpan::new(start, end);
-                let source_span = span.to_absolute(self.absolute_offset);
+                let (span, source_span) = self.spans_from(start);
                 let assert = NonNullAssert { span, source_span, expression: result };
                 result = AngularExpression::NonNullAssert(Box::new_in(assert, &self.allocator));
             } else if let Some(token) = self.peek() {
                 // Handle tagged template literals: tag`template`
                 // Only NoSubstitutionTemplate and TemplateHead can start a tagged template
                 // TemplateMiddle and TemplateTail are continuation tokens within template literals
-                if self.syntax.tagged_templates
-                    && (token.is_no_substitution_template() || token.is_template_head())
-                {
-                    result = self.parse_tagged_template_literal(result, start);
+                if self.syntax.tagged_templates && token.is_template() {
+                    let template = self.parse_template_literal(self.input_index());
+                    let (span, source_span) = self.spans_from(start);
+                    let tagged = TaggedTemplateLiteral { span, source_span, tag: result, template };
+                    result = AngularExpression::TaggedTemplateLiteral(Box::new_in(
+                        tagged,
+                        &self.allocator,
+                    ));
                 } else {
                     break;
                 }
@@ -1704,12 +1786,7 @@ impl<'a> Parser<'a> {
                             // error reported (skipping the value) and the write dropped.
                             self.advance();
                             self.error("Bindings cannot contain assignments");
-                            let span = self.make_span(start, self.current_end_index());
-                            let source_span = span.to_absolute(self.absolute_offset);
-                            return AngularExpression::Empty(Box::new_in(
-                                EmptyExpr { span, source_span },
-                                &self.allocator,
-                            ));
+                            return self.empty_expression(start);
                         }
                         // A keyed write, which Angular does not report in a binding:
                         // ours does, at the `=`, and parses the value.
@@ -1724,9 +1801,7 @@ impl<'a> Parser<'a> {
                     let right = self.parse_conditional();
 
                     // Create Binary expression for assignment
-                    let end = self.current_end_index();
-                    let assign_span = ParseSpan::new(start, end);
-                    let assign_source_span = assign_span.to_absolute(self.absolute_offset);
+                    let (assign_span, assign_source_span) = self.spans_from(start);
                     let binary_op = self.string_to_binary_operator(&operation);
                     let binary = Binary {
                         span: assign_span,
@@ -1762,9 +1837,7 @@ impl<'a> Parser<'a> {
         is_prefix: bool,
     ) -> AngularExpression<'a> {
         let valid = self.validate_increment_decrement_target(&expr);
-        let end = self.current_end_index();
-        let span = self.make_span(start, end);
-        let source_span = span.to_absolute(self.absolute_offset);
+        let (span, source_span) = self.spans_from(start);
         if !valid {
             return AngularExpression::Empty(Box::new_in(
                 EmptyExpr { span, source_span },
@@ -1815,6 +1888,7 @@ impl<'a> Parser<'a> {
         let receiver_end_byte =
             self.index.checked_sub(2).and_then(|i| self.tokens.get(i)).map(|t| t.end as usize);
 
+        let name_start = self.input_index();
         // Set WRITABLE context so skip() will stop at assignment operators
         self.context |= ParseContextFlags::WRITABLE;
         let name_token = self.expect_identifier_or_keyword();
@@ -1825,7 +1899,7 @@ impl<'a> Parser<'a> {
         }
         self.context ^= ParseContextFlags::WRITABLE;
 
-        let (name, name_span) = if let Some(token) = name_token {
+        let name = if let Some(token) = name_token {
             // Check for method call
             if self.optional_character('(') {
                 return self.parse_call_after_access(
@@ -1837,20 +1911,14 @@ impl<'a> Parser<'a> {
                     safe,
                 );
             }
-            let name_span = AbsoluteSourceSpan::new(
-                self.absolute_offset + token.index,
-                self.absolute_offset + token.end,
-            );
-            (token.str_value, Some(name_span))
+            token.str_value
         } else {
-            (Ident::from_in("", self.allocator), None)
+            Ident::from_in("", self.allocator)
         };
 
-        let end = self.current_end_index();
-        let span = ParseSpan::new(start, end);
-        let source_span = span.to_absolute(self.absolute_offset);
-        // A missing name spans the whole access.
-        let name_span = name_span.unwrap_or(source_span);
+        let (span, source_span) = self.spans_from(start);
+        // A missing name is what was skipped, or what is between the dot and the next token.
+        let (_, name_span) = self.spans_from(name_start);
 
         let assignment =
             self.peek().filter(|t| self.is_assignment_operator(t)).map(|t| t.str_value);
@@ -1860,10 +1928,7 @@ impl<'a> Parser<'a> {
             if assignment.is_some() {
                 self.advance();
                 self.error("The '?.' operator cannot be used in the assignment");
-                return AngularExpression::Empty(Box::new_in(
-                    EmptyExpr { span, source_span },
-                    &self.allocator,
-                ));
+                return self.empty_expression(start);
             }
             let read = SafePropertyRead { span, source_span, name_span, receiver, name };
             return AngularExpression::SafePropertyRead(Box::new_in(read, &self.allocator));
@@ -1875,12 +1940,7 @@ impl<'a> Parser<'a> {
                 // write dropped.
                 self.advance();
                 self.error("Bindings cannot contain assignments");
-                let span = self.make_span(start, self.current_end_index());
-                let source_span = span.to_absolute(self.absolute_offset);
-                return AngularExpression::Empty(Box::new_in(
-                    EmptyExpr { span, source_span },
-                    &self.allocator,
-                ));
+                return self.empty_expression(start);
             }
 
             // Create PropertyRead as the assignment target
@@ -1894,9 +1954,7 @@ impl<'a> Parser<'a> {
             let right = self.parse_conditional();
 
             // Create Binary expression for assignment
-            let end = self.current_end_index();
-            let assign_span = ParseSpan::new(start, end);
-            let assign_source_span = assign_span.to_absolute(self.absolute_offset);
+            let (assign_span, assign_source_span) = self.spans_from(start);
             let binary_op = self.string_to_binary_operator(&operation);
             let binary = Binary {
                 span: assign_span,
@@ -1951,9 +2009,7 @@ impl<'a> Parser<'a> {
         self.rbrackets_expected -= 1;
         self.expect_character(']');
 
-        let end = self.current_end_index();
-        let span = ParseSpan::new(start, end);
-        let source_span = span.to_absolute(self.absolute_offset);
+        let (span, source_span) = self.spans_from(start);
 
         // Check for assignment operator after keyed access
         if let Some(next_token) = self.peek() {
@@ -1963,10 +2019,7 @@ impl<'a> Parser<'a> {
 
                 if safe {
                     self.error("The '?.' operator cannot be used in the assignment");
-                    return AngularExpression::Empty(Box::new_in(
-                        EmptyExpr { span, source_span },
-                        &self.allocator,
-                    ));
+                    return self.empty_expression(start);
                 }
 
                 // Create KeyedRead as the assignment target
@@ -1977,9 +2030,7 @@ impl<'a> Parser<'a> {
                 let right = self.parse_conditional();
 
                 // Create Binary expression for assignment
-                let end = self.current_end_index();
-                let assign_span = ParseSpan::new(start, end);
-                let assign_source_span = assign_span.to_absolute(self.absolute_offset);
+                let (assign_span, assign_source_span) = self.spans_from(start);
                 let binary_op = self.string_to_binary_operator(&operation);
                 let binary = Binary {
                     span: assign_span,
@@ -2008,16 +2059,8 @@ impl<'a> Parser<'a> {
         start: u32,
         safe: bool,
     ) -> AngularExpression<'a> {
-        let arg_start = self.peek().map(|t| t.index).unwrap_or(0);
-        let (args, arg_end) = self.parse_call_arguments();
-        let end = self.current_end_index();
-
-        let span = ParseSpan::new(start, end);
-        let source_span = span.to_absolute(self.absolute_offset);
-        let argument_span = AbsoluteSourceSpan::new(
-            self.absolute_offset + arg_start,
-            self.absolute_offset + arg_end,
-        );
+        let (args, argument_span) = self.parse_call_arguments();
+        let (span, source_span) = self.spans_from(start);
 
         if safe {
             let call = SafeCall { span, source_span, receiver, args, argument_span };
@@ -2040,12 +2083,8 @@ impl<'a> Parser<'a> {
     ) -> AngularExpression<'a> {
         // Create the property read for the method receiver (e.g., "foo.bar" in "foo.bar()")
         // The span covers from start to name_end (before the "(")
-        let span = ParseSpan::new(start, name_end);
-        let source_span = span.to_absolute(self.absolute_offset);
-        let name_span = AbsoluteSourceSpan::new(
-            self.absolute_offset + name_start,
-            self.absolute_offset + name_end,
-        );
+        let (span, source_span) = self.spans(start, name_end);
+        let (_, name_span) = self.spans(name_start, name_end);
 
         let method = if safe {
             let read = SafePropertyRead { span, source_span, name_span, receiver, name };
@@ -2059,9 +2098,10 @@ impl<'a> Parser<'a> {
         self.parse_call(method, start, false)
     }
 
-    /// Parses call arguments and returns the end position (before the closing paren).
-    /// Note: The opening `(` was already consumed before calling this.
-    fn parse_call_arguments(&mut self) -> (Vec<'a, AngularExpression<'a>>, u32) {
+    /// Parses the arguments of a call, and returns them with their span (up to the closing
+    /// paren). Note: The opening `(` was already consumed before calling this.
+    fn parse_call_arguments(&mut self) -> (Vec<'a, AngularExpression<'a>>, AbsoluteSourceSpan) {
+        let start = self.input_index();
         self.rparens_expected += 1;
         let mut args = Vec::new_in(&self.allocator);
 
@@ -2081,12 +2121,15 @@ impl<'a> Parser<'a> {
             }
         }
 
-        // Capture the position before consuming ")"
-        let arg_end = self.peek().map(|t| t.index).unwrap_or(self.source.len() as u32);
+        // Up to the next token, which is the ")" if it is there.
+        let span = match self.peek() {
+            Some(next) => self.spans(start.min(next.index), start.max(next.index)).1,
+            None => self.spans_from(start).1,
+        };
 
         self.expect_character(')');
         self.rparens_expected -= 1;
-        (args, arg_end)
+        (args, span)
     }
 
     /// Checks if the current position is the start of an arrow function.
@@ -2165,12 +2208,7 @@ impl<'a> Parser<'a> {
         if self.peek().is_some_and(|t| t.is_character('{')) {
             // Multi-line arrow function body with braces
             self.error("Multi-line arrow functions are not supported. If you meant to return an object literal, wrap it with parentheses.");
-            let span = ParseSpan::new(start, self.current_end_index());
-            let source_span = span.to_absolute(self.absolute_offset);
-            body = AngularExpression::Empty(Box::new_in(
-                EmptyExpr { span, source_span },
-                &self.allocator,
-            ));
+            body = self.empty_expression(start);
         } else {
             // Arrow function can contain assignments even in a binding context
             let prev_action_mode = self.action_mode;
@@ -2179,9 +2217,7 @@ impl<'a> Parser<'a> {
             self.action_mode = prev_action_mode;
         }
 
-        let end = self.current_end_index();
-        let span = ParseSpan::new(start, end);
-        let source_span = span.to_absolute(self.absolute_offset);
+        let (span, source_span) = self.spans_from(start);
         let arrow_fn = ArrowFunction { span, source_span, parameters: params, body };
         AngularExpression::ArrowFunction(Box::new_in(arrow_fn, &self.allocator))
     }
@@ -2217,14 +2253,14 @@ impl<'a> Parser<'a> {
 
     /// Creates an arrow function parameter from an identifier token.
     fn get_arrow_function_identifier_arg(&self, token: &Token<'a>) -> ArrowFunctionParameter<'a> {
-        let span = ParseSpan::new(token.index, token.end);
-        let source_span = self.absolute_span_of_token(token, token.end);
+        let (span, mut source_span) = self.spans(token.index, token.end);
+        source_span.start = self.absolute_offset_of_token(token);
         ArrowFunctionParameter { name: token.str_value.clone(), span, source_span }
     }
 
     /// Parses a primary expression.
     fn parse_primary(&mut self) -> AngularExpression<'a> {
-        let start = self.peek().map(|t| t.index).unwrap_or(0);
+        let start = self.input_index();
 
         // Check for arrow function first (before parenthesized expression)
         if self.is_arrow_function() {
@@ -2249,9 +2285,7 @@ impl<'a> Parser<'a> {
                 self.rparens_expected -= 1;
                 self.expect_character(')');
             }
-            let end = self.current_end_index();
-            let span = ParseSpan::new(start, end);
-            let source_span = span.to_absolute(self.absolute_offset);
+            let (span, source_span) = self.spans_from(start);
             let paren = ParenthesizedExpression { span, source_span, expression };
             return AngularExpression::ParenthesizedExpression(Box::new_in(paren, &self.allocator));
         }
@@ -2271,8 +2305,7 @@ impl<'a> Parser<'a> {
             // Number literal
             if token.is_number() {
                 self.advance();
-                let span = ParseSpan::new(token.index, token.end);
-                let source_span = span.to_absolute(self.absolute_offset);
+                let (span, source_span) = self.spans(token.index, token.end);
                 let lit = LiteralPrimitive {
                     span,
                     source_span,
@@ -2284,8 +2317,7 @@ impl<'a> Parser<'a> {
             // String literal
             if token.is_string() {
                 self.advance();
-                let span = ParseSpan::new(token.index, token.end);
-                let source_span = span.to_absolute(self.absolute_offset);
+                let (span, source_span) = self.spans(token.index, token.end);
                 let lit = LiteralPrimitive {
                     span,
                     source_span,
@@ -2294,29 +2326,10 @@ impl<'a> Parser<'a> {
                 return AngularExpression::LiteralPrimitive(Box::new_in(lit, &self.allocator));
             }
 
-            // Template literal (no substitutions)
-            if token.is_no_substitution_template() {
-                self.advance();
-                let span = ParseSpan::new(token.index, token.end);
-                let source_span = span.to_absolute(self.absolute_offset);
-                let mut elements = Vec::new_in(&self.allocator);
-                elements.push(TemplateLiteralElement {
-                    span,
-                    source_span,
-                    text: token.str_value.clone(),
-                });
-                let tpl = TemplateLiteral {
-                    span,
-                    source_span,
-                    elements,
-                    expressions: Vec::new_in(&self.allocator),
-                };
-                return AngularExpression::TemplateLiteral(Box::new_in(tpl, &self.allocator));
-            }
-
-            // Template literal (with substitutions)
-            if token.is_template_head() {
-                return self.parse_template_literal(start, token.clone());
+            // A template literal can start with any of its parts, behind what an error skipped.
+            if token.is_template() {
+                let template = self.parse_template_literal(start);
+                return AngularExpression::TemplateLiteral(Box::new_in(template, &self.allocator));
             }
 
             // Regex literal (starts with RegExpBody token)
@@ -2333,8 +2346,7 @@ impl<'a> Parser<'a> {
                 )
             {
                 self.advance();
-                let span = ParseSpan::new(token.index, token.end);
-                let source_span = span.to_absolute(self.absolute_offset);
+                let (span, source_span) = self.spans(token.index, token.end);
 
                 match token.str_value.as_str() {
                     "true" => {
@@ -2386,7 +2398,7 @@ impl<'a> Parser<'a> {
 
             if self.syntax.in_reads_as_string && token.is_keyword_value("in") {
                 self.advance();
-                let (span, source_span) = self.make_absolute_spans(token.index, token.end);
+                let (span, source_span) = self.spans(token.index, token.end);
                 let value = LiteralValue::String(token.str_value);
                 let lit = LiteralPrimitive { span, source_span, value };
                 return AngularExpression::LiteralPrimitive(Box::new_in(lit, &self.allocator));
@@ -2399,10 +2411,7 @@ impl<'a> Parser<'a> {
                 self.error(&format!(
                     "Private identifiers are not supported. Unexpected private identifier: {name}"
                 ));
-                let span = self.make_span(start, self.current_end_index());
-                let source_span = span.to_absolute(self.absolute_offset);
-                let empty = EmptyExpr { span, source_span };
-                return AngularExpression::Empty(Box::new_in(empty, &self.allocator));
+                return self.empty_expression(start);
             }
 
             // Identifier
@@ -2414,13 +2423,11 @@ impl<'a> Parser<'a> {
                 // around it too: after the `b` in `a[b = ) = c]`, an `=` is no recovery point.
                 self.context |= ParseContextFlags::WRITABLE;
                 self.context ^= ParseContextFlags::WRITABLE;
-                let (span, source_span) = self.make_absolute_spans(token.index, token.end);
+                let (span, source_span) = self.spans(token.index, token.end);
                 // ImplicitReceiver spans from previous token end to current token start
                 // This covers any whitespace between tokens (Angular behavior)
-                let (implicit_span, implicit_source_span) =
-                    self.make_absolute_spans(prev_end, token.index);
-                let implicit =
-                    ImplicitReceiver { span: implicit_span, source_span: implicit_source_span };
+                let receiver = self.spans(prev_end, token.index);
+                let implicit = ImplicitReceiver { span: receiver.0, source_span: receiver.1 };
                 let receiver =
                     AngularExpression::ImplicitReceiver(Box::new_in(implicit, &self.allocator));
                 let name_span = source_span;
@@ -2447,12 +2454,7 @@ impl<'a> Parser<'a> {
             self.error(&format!("Unexpected end of expression: {}", self.error_input()));
         }
 
-        // Empty expression - use make_span to handle the case where start > current_end_index
-        // This matches Angular's workaround for empty expressions after commas, etc.
-        let span = self.make_span(start, self.current_end_index());
-        let source_span = span.to_absolute(self.absolute_offset);
-        let empty = EmptyExpr { span, source_span };
-        AngularExpression::Empty(Box::new_in(empty, &self.allocator))
+        self.empty_expression(start)
     }
 
     /// Parses an array literal.
@@ -2477,134 +2479,51 @@ impl<'a> Parser<'a> {
 
         self.rbrackets_expected -= 1;
         self.expect_character(']');
-        let end = self.current_end_index();
-        let span = ParseSpan::new(start, end);
-        let source_span = span.to_absolute(self.absolute_offset);
+        let (span, source_span) = self.spans_from(start);
         let arr = LiteralArray { span, source_span, expressions };
         AngularExpression::LiteralArray(Box::new_in(arr, &self.allocator))
     }
 
-    /// Parses a template literal with substitutions.
-    fn parse_template_literal(&mut self, start: u32, head: Token<'a>) -> AngularExpression<'a> {
-        let tpl = self.parse_template_literal_parts(start, head);
-        AngularExpression::TemplateLiteral(Box::new_in(tpl, &self.allocator))
-    }
-
-    /// Parses the parts of a template literal that starts with `head` (a TemplateHead
-    /// token), as Angular's `parseTemplateLiteral`: each `${...}` is parsed with `}` as a
-    /// recovery point and then `}` is expected; tokens up to the next template part are
-    /// skipped.
-    fn parse_template_literal_parts(&mut self, start: u32, head: Token<'a>) -> TemplateLiteral<'a> {
-        self.advance(); // Consume the TemplateHead token
-
+    /// Parses a template literal, whose first part is the next token, as Angular's
+    /// `parseTemplateLiteral`: each `${...}` is parsed with `}` as a recovery point and then `}`
+    /// is expected; tokens up to the next template part are skipped.
+    fn parse_template_literal(&mut self, start: u32) -> TemplateLiteral<'a> {
         let mut elements = Vec::new_in(&self.allocator);
         let mut expressions = Vec::new_in(&self.allocator);
 
-        // Add the first element from TemplateHead
-        let head_span = ParseSpan::new(head.index, head.end);
-        let head_source_span = head_span.to_absolute(self.absolute_offset);
-        elements.push(TemplateLiteralElement {
-            span: head_span,
-            source_span: head_source_span,
-            text: head.str_value.clone(),
-        });
-
-        // Parse expressions and template parts
-        'parts: loop {
-            // The lexer emits ${ as an operator token - skip it
-            self.optional_operator("${");
-
-            // `}` is a recovery point until it is expected
-            self.rbraces_expected += 1;
-
-            // Parse the expression inside ${...}
-            // Use parse_pipe to allow pipes inside template interpolations
-            let expr = self.parse_pipe();
-
-            if matches!(expr, AngularExpression::Empty(_)) {
-                self.error("Template literal interpolation cannot be empty");
-            }
-
-            expressions.push(expr);
-
-            if self.syntax.checks_template_literal_expressions {
-                self.expect_character('}');
-            }
-            self.rbraces_expected -= 1;
-
-            // Skip ahead to the next template part, as Angular does after an error,
-            // reporting the lexer errors on the way.
-            while let Some(token) = self.peek().cloned() {
+        while let Some(token) = self.peek().cloned() {
+            let is_end = token.is_template_tail() || token.is_no_substitution_template();
+            if is_end || token.is_template_head() || token.is_template_middle() {
+                self.advance();
+                let (span, source_span) = self.spans_from(token.index);
+                let text = token.str_value;
+                elements.push(TemplateLiteralElement { span, source_span, text });
+                if is_end {
+                    break;
+                }
+            } else if self.optional_operator("${") {
+                self.rbraces_expected += 1;
+                // Pipes are allowed inside template interpolations.
+                let expression = self.parse_pipe();
+                if matches!(expression, AngularExpression::Empty(_)) {
+                    self.error("Template literal interpolation cannot be empty");
+                }
+                expressions.push(expression);
+                if self.syntax.checks_template_literal_expressions {
+                    self.expect_character('}');
+                }
+                self.rbraces_expected -= 1;
+            } else {
+                // Left over after an error.
                 if token.is_error() && self.syntax.checks_template_literal_expressions {
                     self.push_lexer_error(self.index, self.index);
-                } else if token.is_template_middle() || token.is_template_tail() {
-                    self.advance();
-                    let part_span = ParseSpan::new(token.index, token.end);
-                    let part_source_span = part_span.to_absolute(self.absolute_offset);
-                    elements.push(TemplateLiteralElement {
-                        span: part_span,
-                        source_span: part_source_span,
-                        text: token.str_value.clone(),
-                    });
-                    if token.is_template_middle() {
-                        continue 'parts;
-                    }
-                    break 'parts;
                 }
                 self.advance();
             }
-            break;
         }
 
-        let end = self.current_end_index();
-        let span = ParseSpan::new(start, end);
-        let source_span = span.to_absolute(self.absolute_offset);
+        let (span, source_span) = self.spans_from(start);
         TemplateLiteral { span, source_span, elements, expressions }
-    }
-
-    /// Parses a tagged template literal with an explicit start position for span calculation.
-    fn parse_tagged_template_literal(
-        &mut self,
-        tag: AngularExpression<'a>,
-        start: u32,
-    ) -> AngularExpression<'a> {
-        // Get the template token
-        if let Some(token) = self.peek().cloned() {
-            // Parse the template part
-            let template_expr = if token.is_no_substitution_template() {
-                // Simple template without interpolations
-                self.advance();
-                let span = ParseSpan::new(token.index, token.end);
-                let source_span = span.to_absolute(self.absolute_offset);
-
-                let mut elements = Vec::new_in(&self.allocator);
-                elements.push(TemplateLiteralElement {
-                    span,
-                    source_span,
-                    text: token.str_value.clone(),
-                });
-
-                let expressions = Vec::new_in(&self.allocator);
-                TemplateLiteral { span, source_span, elements, expressions }
-            } else if token.is_template_head() {
-                // Template with interpolations, parsed as an untagged one
-                self.parse_template_literal_parts(token.index, token)
-            } else {
-                // This shouldn't happen since we checked is_template() in the caller
-                self.error("Expected template literal after tag");
-                return tag;
-            };
-
-            let end = self.current_end_index();
-            let span = ParseSpan::new(start, end);
-            let source_span = span.to_absolute(self.absolute_offset);
-
-            let tagged = TaggedTemplateLiteral { span, source_span, tag, template: template_expr };
-            return AngularExpression::TaggedTemplateLiteral(Box::new_in(tagged, &self.allocator));
-        }
-
-        // No template token found, just return the tag
-        tag
     }
 
     /// Parses a regex literal.
@@ -2615,17 +2534,18 @@ impl<'a> Parser<'a> {
         self.advance();
 
         // Check for optional flags token
-        let (flags, end) = match self.peek().cloned() {
+        let flags = match self.peek().cloned() {
             Some(t) if t.is_regexp_flags() => {
                 self.advance();
                 self.check_regex_flags(&t);
-                (Some(t.str_value), t.end)
+                Some(t.str_value)
             }
-            _ => (None, token.end),
+            _ => None,
         };
 
-        let span = ParseSpan::new(start, end);
-        let source_span = self.absolute_span_of_token(&token, end);
+        // What an error in the flags skipped is a part of it too.
+        let (span, mut source_span) = self.spans_from(start);
+        source_span.start = self.absolute_offset_of_token(&token);
 
         let regex = RegularExpressionLiteral { span, source_span, body, flags };
         AngularExpression::RegularExpressionLiteral(Box::new_in(regex, &self.allocator))
@@ -2682,9 +2602,7 @@ impl<'a> Parser<'a> {
             self.expect_character('}');
         }
 
-        let end = self.current_end_index();
-        let span = ParseSpan::new(start, end);
-        let source_span = span.to_absolute(self.absolute_offset);
+        let (span, source_span) = self.spans_from(start);
         let obj = LiteralMap { span, source_span, keys, values };
         AngularExpression::LiteralMap(Box::new_in(obj, &self.allocator))
     }
@@ -2693,127 +2611,78 @@ impl<'a> Parser<'a> {
     fn parse_object_property(&mut self) -> (LiteralMapKey<'a>, AngularExpression<'a>) {
         // Check for spread: `...expr`
         if self.peek().map(|t| t.is_operator("...")).unwrap_or(false) {
-            let key_start = self.peek().map(|t| t.index).unwrap_or(0);
+            let key_start = self.input_index();
             self.advance(); // consume '...'
-            let key_end = self.current_end_index();
-            let span = ParseSpan::new(key_start, key_end);
-            let source_span = span.to_absolute(self.absolute_offset);
+            let (span, source_span) = self.spans_from(key_start);
             let key = LiteralMapKey::Spread(LiteralMapSpreadKey { span, source_span });
             let value = self.parse_pipe();
             return (key, value);
         }
 
-        if let Some(token) = self.peek().cloned() {
-            let span = ParseSpan::new(token.index, token.end);
-            let source_span = span.to_absolute(self.absolute_offset);
-            // String key
-            if token.is_string() {
-                self.advance();
-                let key = LiteralMapKey::Property(LiteralMapPropertyKey {
-                    span,
-                    source_span,
-                    key: token.str_value.clone(),
-                    quoted: true,
-                    is_shorthand_initialized: false,
-                });
-                self.expect_character(':');
-                let value = self.parse_pipe();
-                return (key, value);
-            }
-
-            // Identifier key
-            if token.is_identifier() || token.is_keyword() {
-                self.advance();
-                let key_name = token.str_value.clone();
-
-                // Check for shorthand
-                if !self.peek().map(|t| t.is_character(':')).unwrap_or(false) {
-                    let key = LiteralMapKey::Property(LiteralMapPropertyKey {
-                        span,
-                        source_span,
-                        key: key_name.clone(),
-                        quoted: false,
-                        is_shorthand_initialized: true,
-                    });
-                    // Create property read for shorthand. Angular gives its receiver the span of
-                    // the key.
-                    let implicit = ImplicitReceiver { span, source_span };
-                    let receiver =
-                        AngularExpression::ImplicitReceiver(Box::new_in(implicit, &self.allocator));
-                    let name_span = source_span;
-                    let read =
-                        PropertyRead { span, source_span, name_span, receiver, name: key_name };
-                    let value = AngularExpression::PropertyRead(Box::new_in(read, &self.allocator));
-                    return (key, value);
-                }
-
-                let key = LiteralMapKey::Property(LiteralMapPropertyKey {
-                    span,
-                    source_span,
-                    key: key_name,
-                    quoted: false,
-                    is_shorthand_initialized: false,
-                });
-                self.expect_character(':');
-                let value = self.parse_pipe();
-                return (key, value);
-            }
-        }
-
-        // No key: Angular's `expectIdentifierOrKeywordOrString` reports the token (a
-        // private identifier too) and skips ahead; the key is `''` and a value
-        // follows only after a `:`.
+        // Angular's `isString` includes the parts of a template literal. For a missing key it
+        // reports the token (a private identifier too) and skips ahead; the key is `''`.
+        let quoted = self.peek().is_some_and(|t| t.is_string() || t.is_template());
         let key_start = self.input_index();
-        self.expect_identifier_or_keyword_or_string();
-        let span = self.make_span(key_start, self.current_end_index());
-        let source_span = span.to_absolute(self.absolute_offset);
+        let name = self
+            .expect_identifier_or_keyword_or_string()
+            .map_or_else(|| Ident::from_in("", &self.allocator), |token| token.str_value);
+        let (span, source_span) = self.spans_from(key_start);
+        // A quoted key cannot be a shorthand property.
+        let has_value = if quoted {
+            self.expect_character(':');
+            true
+        } else {
+            self.optional_character(':')
+        };
         let key = LiteralMapKey::Property(LiteralMapPropertyKey {
             span,
             source_span,
-            key: Ident::from_in("", &self.allocator),
-            quoted: false,
-            is_shorthand_initialized: false,
+            key: name.clone(),
+            quoted,
+            is_shorthand_initialized: !has_value,
         });
-        if self.optional_character(':') {
+        if has_value {
             return (key, self.parse_pipe());
         }
-        let empty = EmptyExpr { span, source_span };
-        (key, AngularExpression::Empty(Box::new_in(empty, &self.allocator)))
+        // Angular gives the receiver the span of the key.
+        let implicit = ImplicitReceiver { span, source_span };
+        let receiver = AngularExpression::ImplicitReceiver(Box::new_in(implicit, &self.allocator));
+        let read = PropertyRead { span, source_span, name_span: source_span, receiver, name };
+        (key, AngularExpression::PropertyRead(Box::new_in(read, &self.allocator)))
     }
 
     /// Parses a spread element: `...expr`.
     fn parse_spread_element(&mut self) -> AngularExpression<'a> {
-        let spread_start = self.peek().map(|t| t.index).unwrap_or(0);
+        let spread_start = self.input_index();
 
         if !self.optional_operator("...") {
             self.error("Spread element must start with '...' operator");
         }
 
         let expression = self.parse_pipe();
-        let end = self.current_end_index();
-        let span = ParseSpan::new(spread_start, end);
-        let source_span = span.to_absolute(self.absolute_offset);
+        let (span, source_span) = self.spans_from(spread_start);
         let spread = SpreadElement { span, source_span, expression };
         AngularExpression::SpreadElement(Box::new_in(spread, &self.allocator))
     }
 
-    /// Parses the name after a pipe `|`. A missing name reports an error and gives
-    /// `''`, with `full_span_end` set to where the pipe's span ends.
-    /// Returns `(name, name_start, name_end, full_span_end)`.
-    fn parse_pipe_name(&mut self) -> (Ident<'a>, u32, u32, Option<u32>) {
-        let name_start = self.next_index_or_len();
+    /// Parses the name after a pipe `|`, and returns it with its span. A missing name reports an
+    /// error and gives `''`, at the end of the white space after the `|`: where the next token
+    /// starts (see [`Self::absolute_offset_of_token`]), or the input ends.
+    fn parse_pipe_name(&mut self) -> (Ident<'a>, AbsoluteSourceSpan) {
+        let start = self.input_index();
         if let Some(token) = self.expect_identifier_or_keyword() {
-            return (token.str_value, name_start, token.end, None);
+            return (token.str_value, self.spans_from(start).1);
         }
-        // No valid identifier was found (the error skipped ahead), so we'll assume an
-        // empty pipe name (''). The fullSpanEnd tracks whitespace after the pipe.
-        let full_span_end = self.next_index_or_len();
-        (Ident::from_in("", self.allocator), name_start, full_span_end, Some(full_span_end))
+        let end = match self.peek() {
+            Some(token) => self.absolute_offset_of_token(token),
+            None => self.absolute(self.input_len()),
+        };
+        (Ident::from_in("", self.allocator), AbsoluteSourceSpan::new(end, end))
     }
 
     /// Parses a pipe expression.
     fn parse_pipe(&mut self) -> AngularExpression<'a> {
-        let start = self.peek().map(|t| t.index).unwrap_or(0);
+        let start = self.input_index();
         // A missing operand or argument (`| a`, `a | b:`) is reported by `parse_primary`.
         let mut result = self.parse_expression();
 
@@ -2827,7 +2696,7 @@ impl<'a> Parser<'a> {
         }
 
         loop {
-            let (name, name_start, name_end, full_span_end) = self.parse_pipe_name();
+            let (name, name_span) = self.parse_pipe_name();
 
             // Parse pipe arguments
             let mut args = Vec::new_in(&self.allocator);
@@ -2835,14 +2704,9 @@ impl<'a> Parser<'a> {
                 args.push(self.parse_expression());
             }
 
-            // Calculate spans
-            let end = full_span_end.unwrap_or_else(|| self.current_end_index());
-            let span = ParseSpan::new(start, end);
-            let source_span = span.to_absolute(self.absolute_offset);
-            let name_span = AbsoluteSourceSpan::new(
-                self.absolute_offset + name_start,
-                self.absolute_offset + name_end,
-            );
+            // The white space before a missing name is a part of the pipe.
+            let (span, mut source_span) = self.spans_from(start);
+            source_span.end = source_span.end.max(name_span.end);
             let pipe_type = if self.direct_pipe_references
                 && name.starts_with(|c| matches!(c, '_' | 'A'..='Z'))
             {

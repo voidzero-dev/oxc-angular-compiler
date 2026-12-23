@@ -1051,9 +1051,12 @@ impl<'a> Lexer<'a> {
     /// Angular's message.
     fn error(&self, message: &str, offset: i32) -> Token<'a> {
         let utf16 = self.utf16.saturating_add_signed(offset);
-        let index = self.index.saturating_add_signed(offset).min(self.length);
+        // An escape at the end of the input (`'\`) moves Angular's index past it.
+        let length = crate::util::lone_surrogate::utf16_len(self.input);
+        let past_end = self.utf16.saturating_sub(u32::try_from(length).unwrap_or(u32::MAX));
+        let end = self.index + past_end;
         let message = self.error_message(message, utf16);
-        self.error_token(index, self.index, utf16, &message)
+        self.error_token(end.saturating_add_signed(offset), end, utf16, &message)
     }
 
     /// Angular's lexer error message for an error at UTF-16 index `column`.

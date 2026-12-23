@@ -11,7 +11,7 @@ use oxc_allocator::{Allocator, Vec};
 use oxc_span::Span;
 use oxc_str::Ident;
 
-use crate::ast::expression::{ASTWithSource, AngularExpression};
+use crate::ast::expression::{ASTWithSource, AbsoluteSourceSpan, AngularExpression};
 use crate::ast::html::HtmlBlockParameter;
 use crate::ast::r3::R3Variable;
 use crate::parser::expression::BindingParser;
@@ -651,7 +651,7 @@ fn create_empty_variable<'a>(_allocator: &'a Allocator, span: Span) -> R3Variabl
 
 /// Creates an empty ASTWithSource for error recovery.
 fn create_empty_ast_with_source<'a>(allocator: &'a Allocator, span: Span) -> ASTWithSource<'a> {
-    use crate::ast::expression::{AbsoluteSourceSpan, EmptyExpr, ParseSpan};
+    use crate::ast::expression::{EmptyExpr, ParseSpan};
 
     ASTWithSource {
         ast: AngularExpression::Empty(oxc_allocator::Box::new_in(
@@ -664,6 +664,7 @@ fn create_empty_ast_with_source<'a>(allocator: &'a Allocator, span: Span) -> AST
         source: None,
         location: Ident::from(""),
         absolute_offset: span.start,
+        source_span: AbsoluteSourceSpan::new(span.start, span.start),
     }
 }
 
@@ -685,11 +686,13 @@ fn parse_expression_to_ast_with_source<'a>(
     let result = binding_parser.parse_binding(expr_str, expr_span);
     errors.extend(result.errors.into_iter().map(|error| BlockParamError::new(span, error.msg)));
 
+    let start = expr_span.start;
     ASTWithSource {
         ast: result.ast,
         source: Some(Ident::from(expr_str)),
         location: Ident::from(""),
-        absolute_offset: span.start + expression_start_offset,
+        absolute_offset: start,
+        source_span: AbsoluteSourceSpan::new(start, start + expr_str.len() as u32),
     }
 }
 

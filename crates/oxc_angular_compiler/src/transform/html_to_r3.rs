@@ -14,7 +14,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::AngularVersion;
 use crate::ast::expression::{
-    AbsoluteSourceSpan, AngularExpression, BindingType, ParseSpan, ParsedEventType, TemplateBinding,
+    AbsoluteSourceSpan, AngularExpression, BindingType, LiteralPrimitive, LiteralValue, ParseSpan,
+    ParsedEventType, TemplateBinding,
 };
 use crate::ast::html::{
     BlockType, HtmlAttribute, HtmlBlock, HtmlBlockParameter, HtmlComponent, HtmlDirective,
@@ -35,8 +36,7 @@ use crate::parser::expression::{
     BindingParser, blank_interpolation_error, comment_only_interpolation_error, is_comment_only,
 };
 use crate::parser::html::{
-    decode_entities_in_string, merge_ns_and_name, split_ns_name, trim_icu_whitespace,
-    trim_message_whitespace,
+    merge_ns_and_name, split_ns_name, trim_icu_whitespace, trim_message_whitespace,
 };
 use crate::parser::{MAX_CALL_STACK_ERROR, TemplateSyntax, depth_limit_reached, depth_limits};
 use crate::schema::{
@@ -221,75 +221,6 @@ fn event_attribute_binding_message(name: &str, event: &str) -> String {
     )
 }
 
-/// The span Angular reports a template binding's errors at (`binding.sourceSpan`).
-/// `TemplateBindingParser` ends it where the next token starts, after the value
-/// and its `;` / `,` terminator, or at the end of the last token of the attribute
-/// value. `binding` runs from the key to the value.
-///
-/// The tokens are those of `value`, the attribute value with its entities decoded,
-/// and an offset is `value_start` (in the source) plus an index in `value`, as in
-/// Angular: with an entity in the value, the end is not where the token is in the
-/// source (`*attr.onclick="x&#59; foo: y"` ends the first binding at `&#`).
-/// Angular's index counts UTF-16 units, so it is moved that many UTF-16 units on
-/// from `value_start` in `source` (see [`source_offset_after`]).
-fn template_binding_span(source: &str, value: &str, value_start: u32, binding: Span) -> Span {
-    let bytes = value.as_bytes();
-    let limit = bytes.len();
-    let index = |offset: u32| (offset.saturating_sub(value_start) as usize).min(limit);
-    let skip_whitespace = |mut i: usize| {
-        while i < limit && bytes[i] <= b' ' {
-            i += 1;
-        }
-        i
-    };
-    // The binding parser's span may already take in the whitespace after the value.
-    let start = index(binding.start);
-    let mut end = index(binding.end);
-    while end > start && bytes[end - 1] <= b' ' {
-        end -= 1;
-    }
-    let next = skip_whitespace(end);
-    if next < limit {
-        if matches!(bytes[next], b';' | b',') {
-            end = next + 1;
-            let after = skip_whitespace(end);
-            if after < limit {
-                end = after;
-            }
-        } else {
-            end = next;
-        }
-    }
-    // The first binding starts at the key, before the value.
-    let span_start = if binding.start < value_start {
-        binding.start
-    } else {
-        source_offset_after(source, value, value_start, start)
-    };
-    Span::new(span_start, source_offset_after(source, value, value_start, end))
-}
-
-/// The source offset of Angular's `value_start + index`, where `index` is the
-/// UTF-16 index of the byte `index` of `value`: the offset that many UTF-16 units
-/// after `value_start` in `source`. It stops before a character it would split,
-/// and at the end of `source`.
-fn source_offset_after(source: &str, value: &str, value_start: u32, index: usize) -> u32 {
-    let mut index = index.min(value.len());
-    while !value.is_char_boundary(index) {
-        index -= 1;
-    }
-    let mut units = value[..index].encode_utf16().count();
-    let mut offset = value_start as usize;
-    for ch in source.get(offset..).unwrap_or_default().chars() {
-        if ch.len_utf16() > units {
-            break;
-        }
-        units -= ch.len_utf16();
-        offset += ch.len_utf8();
-    }
-    offset as u32
-}
-
 /// The errors of an element's bound property names, with the span of each
 /// binding. They are reported once the element's children are visited, where
 /// Angular's `categorizePropertyAttributes` runs.
@@ -442,84 +373,54 @@ impl TemplateIndexMap {
     }
 }
 
-/// The template span of an interpolation token's expression, inside its markers.
-fn interpolation_token_expression_span(token: &InterpolatedToken<'_>) -> Span {
-    let start = token.span.start + token.parts[0].len() as u32;
-    let end = token.span.end.saturating_sub(token.parts[2].len() as u32);
-    Span::new(start, end.max(start))
+/// Whether an interpolation of a text or an attribute value has spans that
+/// `parse_interpolation_with_tokens` has to compute: there is an HTML entity before it.
+/// An entity *in* an interpolation only matters before a character that is not ASCII, as spans
+/// are bytes and Angular's are UTF-16 units. An interpolation that has no token (in a `<textarea>`
+/// or an ICU) needs it for the length of the value, which is in its span if it is blank.
+fn needs_tokens(tokens: &[InterpolatedToken<'_>], value: &str) -> bool {
+    let mut has_interpolation = false;
+    let mut has_entity = false;
+    for token in tokens {
+        match token.token_type {
+            InterpolatedTokenType::EncodedEntity => return true,
+            InterpolatedTokenType::Interpolation => {
+                has_interpolation = true;
+                has_entity |= token.parts.iter().any(|part| part.contains('&'));
+            }
+            InterpolatedTokenType::Text => {}
+        }
+    }
+    if has_interpolation { has_entity && !value.is_ascii() } else { value.contains("{{") }
 }
 
-/// Maps byte offsets of a decoded attribute value to the template, through the
-/// value's tokens. An offset inside an HTML entity (or inside an interpolation token
-/// whose text has one) maps to the token's start.
-struct DecodedSpanMap<'t, 'a> {
-    tokens: &'t [InterpolatedToken<'a>],
-    /// `(decoded start, decoded length, maps byte for byte)` of each token.
-    ranges: std::vec::Vec<(usize, usize, bool)>,
-    /// Where the value ends in the template.
-    end: u32,
+/// Finds the byte offsets of UTF-16 indices in a text of the template.
+struct Utf16Cursor<'s> {
+    text: &'s str,
+    /// The byte offset and the UTF-16 index that were found last.
+    found: (usize, usize),
 }
 
-impl<'t, 'a> DecodedSpanMap<'t, 'a> {
-    fn new(tokens: &'t [InterpolatedToken<'a>], value_span: Span) -> Self {
-        let mut decoded = 0;
-        let mut ranges = std::vec::Vec::with_capacity(tokens.len());
-        // The last token with a text, and its text.
-        let mut previous = (0, "");
-        for (i, token) in tokens.iter().enumerate() {
-            let part = token.parts.first().map_or("", |p| p.as_str());
-            let (mut len, mut exact) = match token.token_type {
-                InterpolatedTokenType::EncodedEntity => (part.len(), false),
-                InterpolatedTokenType::Text => (part.len(), true),
-                // The parser decodes the entities of an interpolation token's text.
-                InterpolatedTokenType::Interpolation => {
-                    let raw: String = token.parts.iter().map(|p| p.as_str()).collect();
-                    let len = decode_entities_in_string(&raw).len();
-                    (len, len == raw.len())
-                }
-            };
-            // The halves of a character, which the parser joined (`&#xD83D;&#xDE00;`): it is in this token's range.
-            if lone_surrogate::is_joined(previous.1, part)
-                && let Some((_, previous_len, _)) = ranges.get_mut(previous.0)
-            {
-                *previous_len -= lone_surrogate::STORED_LEN;
-                decoded -= lone_surrogate::STORED_LEN;
-                len -= lone_surrogate::STORED_LEN - 4;
-                exact = false;
-            }
-            if !part.is_empty() {
-                previous = (i, part);
-            }
-            ranges.push((decoded, len, exact));
-            decoded += len;
-        }
-        let end = tokens.last().map_or(value_span.end, |token| token.span.end);
-        Self { tokens, ranges, end }
+impl<'s> Utf16Cursor<'s> {
+    fn new(text: &'s str) -> Self {
+        Self { text, found: (0, 0) }
     }
 
-    fn template_offset(&self, offset: usize) -> u32 {
-        for (token, &(start, len, exact)) in self.tokens.iter().zip(&self.ranges) {
-            if offset < start + len || (offset == start && len == 0) {
-                let inside = if exact { (offset - start) as u32 } else { 0 };
-                return token.span.start + inside;
+    fn byte_offset(&mut self, index: usize) -> u32 {
+        if index < self.found.1 {
+            self.found = (0, 0);
+        }
+        let (mut byte, mut at) = self.found;
+        for c in self.text[byte..].chars() {
+            if at >= index {
+                break;
             }
+            byte += c.len_utf8();
+            at += c.len_utf16();
         }
-        self.end
-    }
-
-    /// The span of the expression at `expr_start..expr_end`, whose `{{` is at
-    /// `full_start`: the expression of the interpolation token there, if any.
-    fn expression_span(&self, full_start: usize, expr_start: usize, expr_end: usize) -> Span {
-        let token = self.tokens.iter().zip(&self.ranges).find(|(token, range)| {
-            token.token_type == InterpolatedTokenType::Interpolation
-                && token.parts.len() >= 3
-                && range.0 == full_start
-        });
-        if let Some((token, _)) = token {
-            return interpolation_token_expression_span(token);
-        }
-        let start = self.template_offset(expr_start);
-        Span::new(start, self.template_offset(expr_end).max(start))
+        self.found = (byte, at);
+        // Behind the end only what is past it is missing.
+        (byte + index.saturating_sub(at)) as u32
     }
 }
 
@@ -707,7 +608,8 @@ impl<'a> HtmlToR3Transform<'a> {
             binding_parser: BindingParser::with_syntax(
                 allocator,
                 TemplateSyntax::of(options.angular_version),
-            ),
+            )
+            .with_template(source_text),
             has_i18n_error: false,
             binding_errors: std::vec::Vec::new(),
             errors: std::vec::Vec::new(),
@@ -933,23 +835,15 @@ impl<'a> HtmlToR3Transform<'a> {
     /// Reports the errors of the bound template properties, as Angular's
     /// `wrapInTemplate` categorizes them: each binding with a value, at the
     /// binding's span (`*attr.onclick="x; foo: y"` checks `attr.onclick` and
-    /// `attr.onclickFoo`). `value` is the decoded attribute value, which starts at
-    /// `value_start`.
-    fn check_template_binding_names(
-        &mut self,
-        bindings: &[TemplateBinding<'_>],
-        value: &str,
-        value_start: u32,
-    ) {
+    /// `attr.onclickFoo`).
+    fn check_template_binding_names(&mut self, bindings: &[TemplateBinding<'_>]) {
         for binding in bindings {
             if let TemplateBinding::Expression(expr) = binding
                 && expr.value.is_some()
                 && let Some(msg) =
                     bound_property_name_error(expr.key.source.as_str(), self.angular_version)
             {
-                let span = Span::new(expr.source_span.start, expr.source_span.end);
-                let span = template_binding_span(self.source_text, value, value_start, span);
-                self.report_binding_error(&msg, span);
+                self.report_binding_error(&msg, expr.source_span.to_span());
             }
         }
     }
@@ -2514,24 +2408,15 @@ impl<'a> HtmlToR3Transform<'a> {
         // Like Angular's `_visitTextWithInterpolation`, always run the interpolation parser
         // (outside ngNonBindable) and keep the text static when it finds no interpolation.
         if self.non_bindable_depth == 0 {
-            // Check if there are HTML entities that could affect span calculations.
-            // If so, use the tokens which have correct source spans.
-            let has_entities = text
-                .tokens
-                .iter()
-                .any(|t| matches!(t.token_type, InterpolatedTokenType::EncodedEntity));
-
-            let expr = if has_entities {
-                // Use tokens to parse interpolations with correct source spans
-                self.parse_interpolation_from_tokens(text)
+            let interpolation_text = if has_ngsp {
+                let replaced = value_str.replace(NGSP_UNICODE, " ");
+                self.allocator.alloc_str(&replaced)
             } else {
-                // No entities - use the simple path with decoded text
-                let interpolation_text = if has_ngsp {
-                    let replaced = value_str.replace(NGSP_UNICODE, " ");
-                    self.allocator.alloc_str(&replaced)
-                } else {
-                    value_str
-                };
+                value_str
+            };
+            let expr = if needs_tokens(&text.tokens, value_str) {
+                self.parse_interpolation_with_tokens(interpolation_text, &text.tokens, text.span)
+            } else {
                 self.parse_interpolation(interpolation_text, text.span, &text.tokens)
             };
 
@@ -4427,7 +4312,6 @@ impl<'a> HtmlToR3Transform<'a> {
                 attributes.push(Self::template_binding_literal_attr(expr.key.source, key_span));
                 continue;
             };
-            let value_len = value.source.as_ref().map_or(0, |s| s.len() as u32);
             let (binding_type, name, unit, security_context) =
                 self.template_binding_key(&expr.key.source);
             inputs.push(R3BoundAttribute {
@@ -4438,10 +4322,9 @@ impl<'a> HtmlToR3Transform<'a> {
                 unit,
                 source_span: Span::new(expr.source_span.start, expr.source_span.end),
                 key_span,
-                value_span: Some(Span::new(
-                    value.absolute_offset,
-                    value.absolute_offset + value_len,
-                )),
+                // Upstream has the span of the AST, which is longer if the name of the last pipe is
+                // missing.
+                value_span: Some(value.source_span.to_span()),
                 i18n: None,
             });
         }
@@ -4465,9 +4348,13 @@ impl<'a> HtmlToR3Transform<'a> {
         let value_span = attr.value_span.unwrap_or(attr.span);
         // For legacy animation triggers, parse "undefined" when there's no expression.
         // This matches TypeScript's behavior: `expression || 'undefined'`
-        let value_str = if attr.value.is_empty() { "undefined" } else { attr.value.as_str() };
-        let result = self.binding_parser.parse_binding(value_str, value_span);
-        self.report_expression_errors(result.errors, value_span);
+        let value = if attr.value.is_empty() {
+            self.placeholder_literal(LiteralValue::Undefined, "undefined".len(), value_span)
+        } else {
+            let result = self.binding_parser.parse_binding(attr.value.as_str(), value_span);
+            self.report_expression_errors(result.errors, value_span);
+            result.ast
+        };
 
         let name_atom = Ident::from(self.allocator.alloc_str(property_name));
 
@@ -4475,7 +4362,7 @@ impl<'a> HtmlToR3Transform<'a> {
             name: name_atom,
             binding_type: BindingType::LegacyAnimation,
             security_context: crate::ast::r3::SecurityContext::None,
-            value: result.ast,
+            value,
             unit: None,
             source_span: attr.span,
             key_span,
@@ -4670,21 +4557,22 @@ impl<'a> HtmlToR3Transform<'a> {
     }
 
     /// Parses an event handler expression. A handler with no expression is an error, also after
-    /// a parse error, as in Angular's `_parseAction`.
+    /// a parse error, and stands in the tree as the string `"ERROR"`, as in Angular's
+    /// `_parseAction`.
     fn parse_event_expression(&mut self, value: &Ident<'a>, span: Span) -> AngularExpression<'a> {
         let value_str = value.as_str();
         if value_str.is_empty() {
             self.report_binding_error(EMPTY_EXPRESSION, span);
-            return self.create_empty_expression(span);
-        }
-
-        let result = self.binding_parser.parse_event(value_str, span);
-        self.report_expression_errors(result.errors, span);
-        if matches!(result.ast, AngularExpression::Empty(_)) {
+        } else {
+            let result = self.binding_parser.parse_event(value_str, span);
+            self.report_expression_errors(result.errors, span);
+            if !matches!(result.ast, AngularExpression::Empty(_)) {
+                return result.ast;
+            }
             self.report_binding_error(EMPTY_EXPRESSION, self.without_leading_trivia(span));
         }
 
-        result.ast
+        self.placeholder_literal(LiteralValue::String(Ident::from("ERROR")), "ERROR".len(), span)
     }
 
     /// Creates a variable with validation.
@@ -4794,9 +4682,7 @@ impl<'a> HtmlToR3Transform<'a> {
                 let key_span = Span::new(attr.name_span.start + 1, attr.name_span.end);
                 attributes.push(Self::template_binding_literal_attr(name, key_span));
             } else if let Some(bindings) = results.pop() {
-                let value_span = attr.value_span.unwrap_or(attr.span);
-                let value = attr.value.as_str();
-                self.check_template_binding_names(&bindings, value, value_span.start);
+                self.check_template_binding_names(&bindings);
                 self.add_template_bindings(bindings, &mut attributes, &mut inputs, &mut variables);
             }
         }
@@ -5231,63 +5117,18 @@ impl<'a> HtmlToR3Transform<'a> {
         }
     }
 
-    /// Parses the interpolations of a text with an HTML entity, as Angular's
-    /// `parseInterpolation(text.value, ...)`: the strings and expressions come from the
-    /// text's value (entities decoded, and whitespace folded unless it was preserved),
-    /// while the tokens give each expression's template span and offset.
-    fn parse_interpolation_from_tokens(
-        &mut self,
-        text: &HtmlText<'a>,
-    ) -> Option<AngularExpression<'a>> {
-        use crate::parser::html::NGSP_UNICODE;
-
-        let value = text.value.as_str();
-        let input: &'a str = if value.contains(NGSP_UNICODE) {
-            self.allocator.alloc_str(&value.replace(NGSP_UNICODE, " "))
-        } else {
-            value
-        };
-        // The interpolation tokens, in order: the `n`th gives the `n`th expression's span.
-        // (A folded value no longer lines up with the tokens.)
-        let mut interpolation_tokens = text.tokens.iter().filter(|token| {
-            token.token_type == InterpolatedTokenType::Interpolation && token.parts.len() >= 3
-        });
-        self.parse_interpolation_with_tokens(input, &text.tokens, text.span, |_, _, _| {
-            interpolation_tokens.next().map_or(text.span, interpolation_token_expression_span)
-        })
-    }
-
-    /// Parses the interpolations of an attribute value with an HTML entity, as
-    /// Angular's `parseInterpolation(value, ...)`: they are found in the decoded value,
-    /// so `&#123;&#123;x&#125;&#125;` is one. Unlike a text, the value keeps U+E500
-    /// (`&ngsp;`) and lines up with its tokens, which give the expressions' spans.
-    fn parse_interpolation_from_attr_tokens(
-        &mut self,
-        attr: &HtmlAttribute<'a>,
-        value_span: Span,
-    ) -> Option<AngularExpression<'a>> {
-        let tokens = attr.value_tokens.as_ref()?;
-        let map = DecodedSpanMap::new(tokens, value_span);
-        self.parse_interpolation_with_tokens(
-            attr.value.as_str(),
-            tokens,
-            value_span,
-            |full_start, expr_start, expr_end| {
-                map.expression_span(full_start, expr_start, expr_end)
-            },
-        )
-    }
-
-    /// Angular's `splitInterpolation` and `parseInterpolation` over a decoded `input`
-    /// whose tokens are `tokens`. `expr_span(full_start, expr_start, expr_end)` gives
-    /// the template span of the expression at those byte offsets of `input` (`{{`,
-    /// the expression and its `}}`).
+    /// Angular's `splitInterpolation` and `parseInterpolation` over the text or attribute
+    /// value at `span` with an HTML entity: `input` is its value (entities decoded, and the
+    /// whitespace of a text folded unless it was preserved) and `tokens` its tokens.
+    ///
+    /// The expressions have the spans of Angular, which are not always right: it adds the
+    /// index in the value to the start of the text if no token ends there. So after
+    /// `{{ a &lt; b }}` they are three units too early, by the entity.
     fn parse_interpolation_with_tokens(
         &mut self,
         input: &'a str,
         tokens: &[InterpolatedToken<'a>],
         span: Span,
-        mut expr_span: impl FnMut(usize, usize, usize) -> Span,
     ) -> Option<AngularExpression<'a>> {
         use crate::ast::expression::Interpolation;
         use crate::parser::expression::Parser;
@@ -5295,8 +5136,11 @@ impl<'a> HtmlToR3Transform<'a> {
         const START: &str = "{{";
         const END: &str = "}}";
 
+        let source: &'a str = self.source_text;
+        let mut template = Utf16Cursor::new(source.get(span.start as usize..).unwrap_or_default());
         let mut strings = Vec::new_in(&self.allocator);
         let mut expressions = Vec::new_in(&self.allocator);
+        let mut count = 0;
         let mut index_map: Option<TemplateIndexMap> = None;
         // `(byte offset, UTF-16 index)` in `input` of the last `{{` counted, so the
         // columns are counted on from the previous one (linear in the text length).
@@ -5324,7 +5168,7 @@ impl<'a> HtmlToR3Transform<'a> {
 
             let expr_text = &input[expr_start..expr_end];
             // Angular's `splitInterpolation` reports `{{ }}` and still parses it;
-            // `parseInterpolation` reports an expression that is only a comment.
+            // `parseInterpolation` reports an expression that is only a comment, and skips it.
             // Both are reported at the whole value.
             if js_trim(expr_text).is_empty() {
                 blank_errors.push(ParseError::new(
@@ -5332,6 +5176,8 @@ impl<'a> HtmlToR3Transform<'a> {
                     blank_interpolation_error(column, input),
                 ));
             }
+            let at = interpolation_error_span(tokens, count);
+            count += 1;
             if is_comment_only(expr_text) {
                 errors.push((
                     vec![ParseError::new(
@@ -5340,16 +5186,22 @@ impl<'a> HtmlToR3Transform<'a> {
                     )],
                     span,
                 ));
+                continue;
             }
 
             let offset = index_map.get_or_insert_with(|| TemplateIndexMap::new(tokens)).get(column)
                 + START.len();
-            let at = interpolation_error_span(tokens, expressions.len());
+            let start = template.byte_offset(offset);
+            let error_input = at.is_none().then(|| {
+                let end = template.byte_offset(offset + lone_surrogate::utf16_len(input));
+                (input, end - start)
+            });
             let parse_result = self.binding_parser.parse_interpolation_part(
                 expr_text,
-                expr_span(full_start, expr_start, expr_end),
+                span.start,
+                start,
                 offset,
-                at.is_none().then_some(input),
+                error_input,
             );
             errors.push((parse_result.errors, at.unwrap_or(span)));
             expressions.push(parse_result.ast);
@@ -5360,7 +5212,7 @@ impl<'a> HtmlToR3Transform<'a> {
             self.report_expression_errors(errors, at);
         }
 
-        if expressions.is_empty() {
+        if count == 0 {
             return None;
         }
 
@@ -5368,8 +5220,9 @@ impl<'a> HtmlToR3Transform<'a> {
         strings.push(Ident::from_in(&input[pos..], self.allocator));
 
         // Create the Interpolation expression
-        let parse_span = ParseSpan::new(0, span.end - span.start);
-        let source_span = AbsoluteSourceSpan { start: span.start, end: span.end };
+        let length = template.byte_offset(lone_surrogate::utf16_len(input));
+        let parse_span = ParseSpan::new(0, length);
+        let source_span = AbsoluteSourceSpan { start: span.start, end: span.start + length };
         let interpolation = Interpolation { span: parse_span, source_span, strings, expressions };
         Some(AngularExpression::Interpolation(Box::new_in(interpolation, &self.allocator)))
     }
@@ -5382,22 +5235,16 @@ impl<'a> HtmlToR3Transform<'a> {
     ) -> Option<AngularExpression<'a>> {
         let value_span = attr.value_span.unwrap_or(attr.span);
 
-        // Check if there are HTML entities in the attribute value that could affect span calculations.
-        // If so, use the tokens which have correct source spans.
-        let has_entities = attr.value_tokens.as_ref().is_some_and(|tokens| {
-            tokens.iter().any(|t| matches!(t.token_type, InterpolatedTokenType::EncodedEntity))
-        });
-
-        if has_entities {
-            // Use tokens to parse interpolations with correct source spans
-            self.parse_interpolation_from_attr_tokens(attr, value_span)
+        // Use attr.value which has HTML entities already decoded by the HTML parser.
+        // This matches Angular's behavior where the ml_parser decodes entities in interpolation
+        // expressions for backward compatibility.
+        // See: Angular's parser.ts _consumeAttr which decodes entities in ATTR_VALUE_INTERPOLATION.
+        let value = attr.value.as_str();
+        let tokens = attr.value_tokens.as_ref().map_or(&[][..], |tokens| tokens.as_slice());
+        if needs_tokens(tokens, value) {
+            self.parse_interpolation_with_tokens(value, tokens, value_span)
         } else {
-            // Use attr.value which has HTML entities already decoded by the HTML parser.
-            // This matches Angular's behavior where the ml_parser decodes entities in interpolation
-            // expressions for backward compatibility.
-            // See: Angular's parser.ts _consumeAttr which decodes entities in ATTR_VALUE_INTERPOLATION.
-            let tokens = attr.value_tokens.as_ref().map_or(&[][..], |tokens| tokens.as_slice());
-            self.parse_interpolation(attr.value.as_str(), value_span, tokens)
+            self.parse_interpolation(value, value_span, tokens)
         }
     }
 
@@ -5454,6 +5301,25 @@ impl<'a> HtmlToR3Transform<'a> {
             value_span: attr.value_span,
             i18n,
         }
+    }
+
+    /// Creates a literal that is not in the template, but `length` UTF-16 units long and at the
+    /// start of `span`.
+    fn placeholder_literal(
+        &self,
+        value: LiteralValue<'a>,
+        length: usize,
+        span: Span,
+    ) -> AngularExpression<'a> {
+        let source: &'a str = self.source_text;
+        let template = source.get(span.start as usize..).unwrap_or_default();
+        let length = Utf16Cursor::new(template).byte_offset(length);
+        let literal = LiteralPrimitive {
+            span: ParseSpan::new(0, length),
+            source_span: AbsoluteSourceSpan::new(span.start, span.start + length),
+            value,
+        };
+        AngularExpression::LiteralPrimitive(Box::new_in(literal, &self.allocator))
     }
 
     /// Creates the expression of an empty text at the start of `span`: an attribute without a value has none, and `span`

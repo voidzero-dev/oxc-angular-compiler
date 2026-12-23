@@ -1261,6 +1261,8 @@ pub struct ASTWithSource<'a> {
     pub location: Ident<'a>,
     /// The absolute offset in the template.
     pub absolute_offset: u32,
+    /// Where the source is in the template: from the offset on, as many UTF-16 units.
+    pub source_span: AbsoluteSourceSpan,
     // Note: Errors are collected separately in the parser/transformer context
     // rather than inline in AST nodes, to keep AST types arena-allocatable.
 }
