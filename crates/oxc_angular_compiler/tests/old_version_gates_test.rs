@@ -584,7 +584,8 @@ fn custom_interpolation_markers_before_21() {
     for (config, message) in [
         (
             "template: '<p [title]=\"[[a]]\"></p>', interpolation: ['[[', ']]']",
-            "Got interpolation ([[]]) where expression was expected at column 0 in [[[a]]]",
+            "Parser Error: Got interpolation ([[]]) where expression was expected at column 0 in \
+             [[[a]]] in /x/c.ts@1:51",
         ),
         (
             "template: 'a', interpolation: ['<', '>']",
