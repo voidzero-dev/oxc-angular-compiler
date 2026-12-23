@@ -130,7 +130,8 @@ fn generates_the_text_of_upstream() {
             comparison.case(name, &case.name, &expected, || {
                 let host = case.target.host.as_ref().map(|host| {
                     let file = HostFile::new(host);
-                    (file.element(host, &allocator), file.offsets)
+                    let element = file.element(host, &allocator);
+                    (element.expect("upstream made an element"), file.offsets)
                 });
                 let (host, host_offsets) = host.unzip();
                 let host_offsets = host_offsets.unwrap_or_default();

@@ -4,10 +4,12 @@
  * files.
  *
  *     node crates/oxc_angular_tcb/tools/oracle/main.cjs specs
+ *     node crates/oxc_angular_tcb/tools/oracle/main.cjs hosts
  *     node crates/oxc_angular_tcb/tools/oracle/main.cjs project <tsconfig> [options]
  *
- * `specs` records Angular's specs of the binder and of template type checking. `project` compiles
- * a project as `ngc --noEmit` does and records its components. Options:
+ * `specs` records Angular's specs of the binder and of template type checking. `hosts` records the
+ * nodes that host bindings are made to. `project` compiles a project as `ngc --noEmit` does and
+ * records its components. Options:
  *
  *     --out <dir>    write `<dir>/binder/<name>.json` and `<dir>/tcb/<name>.json`, not the golden
  *                    files of the two crates. Set `ORACLE_GOLDEN=<dir>` to run the Rust tests on
@@ -37,7 +39,8 @@ const os = require('node:os')
 const path = require('node:path')
 const { parseArgs } = require('node:util')
 
-const { writeBindings, writeBlocks } = require('./golden.cjs')
+const { writeBindings, writeBlocks, writeHosts } = require('./golden.cjs')
+const { recordHosts } = require('./hosts.cjs')
 const { runSpecs } = require('./jasmine.cjs')
 const { Recorder } = require('./record.cjs')
 const { fromCompare, REPO, ts } = require('./upstream.cjs')
@@ -217,5 +220,10 @@ const { positionals, values } = parseArgs({
 })
 globalThis.ngDevMode = false
 if (positionals[0] === 'specs') void recordSpecs(values.out)
-else if (positionals[0] === 'project' && positionals[1]) recordProject(positionals[1], values)
-else throw new Error('Expected `specs` or `project <tsconfig>`; see the head of main.cjs')
+else if (positionals[0] === 'hosts') {
+  writeHosts(
+    path.join(REPO, 'crates/oxc_angular_tcb/tests/golden/upstream/hosts.json'),
+    recordHosts(new Recorder(path.join(CACHE, 'sources'))),
+  )
+} else if (positionals[0] === 'project' && positionals[1]) recordProject(positionals[1], values)
+else throw new Error('Expected `specs`, `hosts` or `project <tsconfig>`; see the head of main.cjs')

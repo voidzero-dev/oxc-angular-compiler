@@ -36,6 +36,13 @@ function patch(file, text) {
     (globalThis as any).oracle.convert(dir, env, () => convertDirective(dir));
   const originalBoundTarget = `,
       )
+    case 'compiler-cli/src/ngtsc/annotations/directive/src/shared.ts':
+      return replaceOnce(
+        file,
+        text,
+        '\nfunction sourceNodeFromTs(',
+        '\nexport function sourceNodeFromTs(',
+      )
     case 'compiler-cli/src/ngtsc/testing/src/ngp_test_driver.ts':
       // The tests can also run on Angular's own Rust preprocessor, which is not built here.
       return 'export const isNgpTestMode = () => false;'
@@ -152,7 +159,11 @@ class Recorder {
 
   host(node) {
     const args = this.hostElements.get(node)
-    if (args === undefined) return undefined
+    return args && this.hostArguments(args, node.tagNames)
+  }
+
+  /** The arguments of `createHostElement`. */
+  hostArguments(args, tagNames) {
     const [type, selector, nameSpan, literals, bindings, listeners] = args
     const source = (node) =>
       node && {
@@ -165,7 +176,7 @@ class Recorder {
       type,
       selector,
       // Part of the result; the binder's tests make a node without bindings from it.
-      tagNames: node.tagNames,
+      tagNames,
       nameSpan: parseSpan(nameSpan),
       literals: literals.map(({ key, value, sourceSpan }) => ({
         key: source(key),

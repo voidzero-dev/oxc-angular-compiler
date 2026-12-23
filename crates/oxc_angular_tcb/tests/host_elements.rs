@@ -1,5 +1,7 @@
 //! Checks the nodes made from host bindings.
 
+use std::path::{Path, PathBuf};
+
 use oxc_allocator::Allocator;
 use oxc_angular_binder::offsets::{OffsetMap, SourceRange};
 use oxc_angular_compiler::ast::r3::{R3BoundAttribute, R3HostElement};
@@ -8,9 +10,10 @@ use oxc_angular_tcb::host_bindings::{
     SourceNode, StaticSourceKind, StaticSourceNode, create_host_element,
 };
 use oxc_span::Span;
+use serde::Deserialize;
 
 use crate::golden::GOLDEN;
-use crate::support::compare::Comparison;
+use crate::support::compare::{self, Comparison};
 use crate::support::{describe, golden};
 
 /// The file of a class with host bindings, of which only the recorded strings and names are known.
@@ -45,7 +48,8 @@ impl HostFile {
             .chain(host.listeners.iter().flat_map(|it| [it.member_span, it.decorator_span]))
             .chain([host.name_span]);
         let end = spans.map(|(_, end)| end).max().unwrap_or_default();
-        let mut units = vec![u16::from(b' '); end as usize];
+        // Some more, as the node for an empty handler ends behind it.
+        let mut units = vec![u16::from(b' '); end as usize + "ERROR".len()];
         for node in nodes {
             // The span of a string is without its quotes.
             let source = match node.kind.as_str() {
@@ -94,7 +98,11 @@ impl HostFile {
     }
 
     /// Makes the element from the recorded arguments of `createHostElement`.
-    pub fn element<'a>(&self, host: &golden::Host, allocator: &'a Allocator) -> R3HostElement<'a> {
+    pub fn element<'a>(
+        &self,
+        host: &golden::Host,
+        allocator: &'a Allocator,
+    ) -> Option<R3HostElement<'a>> {
         let literals: Vec<_> = host
             .literals
             .iter()
@@ -133,7 +141,6 @@ impl HostFile {
         let selector = host.selector.as_deref();
         let name_span = self.span(host.name_span);
         create_host_element(allocator, kind, selector, name_span, &literals, &bindings, &listeners)
-            .expect("upstream made an element")
     }
 
     /// The span of a value (`value.sourceSpan` in upstream), which the AST here does not have. No
@@ -157,6 +164,23 @@ impl HostFile {
     }
 }
 
+/// The nodes of the element for a host. There are none if there is no element.
+fn tree(host: &golden::Host, allocator: &Allocator) -> String {
+    let host_file = HostFile::new(host);
+    let Some(element) = host_file.element(host, allocator) else { return String::new() };
+    let mut tree = describe::tree(&[], Some(&element), &host_file.offsets).0;
+    for (line, binding) in tree.iter_mut().skip(1).zip(&element.bindings) {
+        let printed = host_file.offsets.value_text_span(binding);
+        let expected = host_file.value_source_span(host, binding);
+        *line = line.replacen(
+            &format!("<{}-{}>", printed.start, printed.end),
+            &format!("<{}-{}>", expected.start, expected.end),
+            1,
+        );
+    }
+    tree.join("\n")
+}
+
 #[test]
 fn makes_the_nodes_of_upstream() {
     let mut comparison = Comparison::default();
@@ -165,22 +189,45 @@ fn makes_the_nodes_of_upstream() {
         for case in &golden.cases {
             let Some(host) = &case.target.host else { continue };
             allocator.reset();
-            comparison.case(file, &case.name, &case.host_tree.join("\n"), || {
-                let host_file = HostFile::new(host);
-                let element = host_file.element(host, &allocator);
-                let mut tree = describe::tree(&[], Some(&element), &host_file.offsets).0;
-                for (line, binding) in tree.iter_mut().skip(1).zip(&element.bindings) {
-                    let printed = host_file.offsets.value_text_span(binding);
-                    let expected = host_file.value_source_span(host, binding);
-                    *line = line.replacen(
-                        &format!("<{}-{}>", printed.start, printed.end),
-                        &format!("<{}-{}>", expected.start, expected.end),
-                        1,
-                    );
-                }
-                tree.join("\n")
-            });
+            comparison
+                .case(file, &case.name, &case.host_tree.join("\n"), || tree(host, &allocator));
         }
     }
     comparison.finish("host elements");
+}
+
+/// The golden file of `main.cjs hosts`: classes that no compilation makes an element for.
+#[derive(Deserialize)]
+struct HostsFile {
+    count: usize,
+    cases: Vec<HostCase>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostCase {
+    name: String,
+    host: golden::Host,
+    #[serde(default)]
+    host_tree: Vec<String>,
+}
+
+#[test]
+fn makes_the_nodes_of_upstream_from_any_binding() {
+    // `ORACLE_HOSTS` is another file of them.
+    let other = std::env::var_os("ORACLE_HOSTS").map(PathBuf::from);
+    let expected = if other.is_some() { None } else { Some(23) };
+    let path = other.unwrap_or_else(|| {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/upstream/hosts.json")
+    });
+    let file: HostsFile = golden::read(&path);
+    compare::check_count("hosts", expected, file.count, file.cases.len());
+    let mut comparison = Comparison::default();
+    let mut allocator = Allocator::default();
+    for case in &file.cases {
+        allocator.reset();
+        comparison
+            .case("hosts", &case.name, &case.host_tree.join("\n"), || tree(&case.host, &allocator));
+    }
+    comparison.finish("hosts");
 }

@@ -173,4 +173,14 @@ function writeBlocks(file, header, records, { sample }) {
   )
 }
 
-module.exports = { writeBindings, writeBlocks }
+/** Writes the golden file of `createHostElement`. */
+function writeHosts(file, records) {
+  write(
+    file,
+    {},
+    {},
+    records.map((record) => JSON.stringify(compact(record))),
+  )
+}
+
+module.exports = { writeBindings, writeBlocks, writeHosts }

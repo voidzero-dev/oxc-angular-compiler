@@ -135,7 +135,7 @@ pub fn create_host_element<'a>(
     host_binding_decorators: &[HostBindingDecorator<'_>],
     host_listener_decorators: &[HostListenerDecorator<'_>],
 ) -> Option<R3HostElement<'a>> {
-    let nodes = NodeBuilder { allocator, parser: BindingParser::new(allocator) };
+    let nodes = NodeBuilder { allocator };
     let mut bindings = ArenaVec::new_in(&allocator);
     let mut listeners = ArenaVec::new_in(&allocator);
 
@@ -172,7 +172,6 @@ pub fn create_host_element<'a>(
 /// Creates the nodes of the bindings.
 struct NodeBuilder<'a> {
     allocator: &'a Allocator,
-    parser: BindingParser<'a>,
 }
 
 /// The span of the nodes that are not made by the parser: it isn't used for type checking, and
@@ -182,6 +181,17 @@ const DUMMY_SPAN: ParseSpan = ParseSpan { start: NO_OFFSET, end: NO_OFFSET };
 impl<'a> NodeBuilder<'a> {
     fn ident(&self, text: &str) -> Ident<'a> {
         Ident::from(self.allocator.alloc_str(text))
+    }
+
+    /// The parser for the text of a string. An offset in the text is one from the start of the
+    /// string in the source as well, although that has escape sequences.
+    fn parser(&self, node: &StaticSourceNode<'_>) -> BindingParser<'a> {
+        let parser = BindingParser::new(self.allocator);
+        if node.text.is_ascii() || !node.source.contains('\\') {
+            return parser;
+        }
+        let source = node.source.get(1..).unwrap_or_default();
+        parser.with_template_at(self.allocator.alloc_str(source), node.source_span.start)
     }
 
     /// If possible, creates and tracks the relevant AST node for a binding declared through a
@@ -201,7 +211,7 @@ impl<'a> NodeBuilder<'a> {
         if let Some(name) = key.text.strip_prefix('[').and_then(|text| text.strip_suffix(']')) {
             let (name, binding_type) = infer_bound_attribute(name);
             let text = self.allocator.alloc_str(value.text);
-            let mut result = self.parser.parse_binding(text, value.source_span);
+            let mut result = self.parser(value).parse_binding(text, value.source_span);
             if !result.errors.is_empty() || !SimpleExpressionChecker::check(&result.ast).is_empty()
             {
                 return;
@@ -222,12 +232,12 @@ impl<'a> NodeBuilder<'a> {
             key.text.strip_prefix('(').and_then(|text| text.strip_suffix(')'))
         {
             let text = self.allocator.alloc_str(value.text);
-            let mut result = self.parser.parse_event(text, value.source_span);
+            let mut result = self.parser(value).parse_event(text, value.source_span);
             // `BindingParser.parseEvent` reports an empty handler, and replaces it by a node that
             // has no errors.
             if matches!(result.ast, AngularExpression::Empty(_)) {
                 result.errors.clear();
-                result.ast = self.error_literal(value.source_span.start);
+                result.ast = self.error_literal(value);
             }
             if !result.errors.is_empty() {
                 return;
@@ -259,9 +269,19 @@ impl<'a> NodeBuilder<'a> {
     }
 
     /// `Parser.wrapLiteralPrimitive('ERROR', ...)`.
-    fn error_literal(&self, offset: u32) -> AngularExpression<'a> {
-        let span = ParseSpan::new(0, 5);
-        let source_span = span.to_absolute(offset);
+    fn error_literal(&self, node: &StaticSourceNode<'_>) -> AngularExpression<'a> {
+        // It is as long as its text, which can be longer than the string and its quote.
+        let mut units = 5;
+        let mut end = 0;
+        for c in node.source.chars().skip(1) {
+            if units < c.len_utf16() {
+                break;
+            }
+            units -= c.len_utf16();
+            end += c.len_utf8();
+        }
+        let span = ParseSpan::new(0, offset(end + units));
+        let source_span = span.to_absolute(node.source_span.start);
         let value = LiteralValue::String(Ident::from("ERROR"));
         AngularExpression::LiteralPrimitive(Box::new_in(
             LiteralPrimitive { span, source_span, value },
@@ -403,7 +423,7 @@ impl<'a> NodeBuilder<'a> {
     fn listener_argument(&self, argument: &SourceNode<'_>) -> AngularExpression<'a> {
         if let Some(string) = argument.as_string() {
             let text = self.allocator.alloc_str(string.text);
-            let mut ast = self.parser.parse_binding(text, string.source_span).ast;
+            let mut ast = self.parser(string).parse_binding(text, string.source_span).ast;
             fixup_spans(&mut ast, string);
             return ast;
         }
