@@ -159,12 +159,12 @@ fn get_create_op_target(op: &CreateOp<'_>) -> Option<XrefId> {
 pub fn order_ops(job: &mut ComponentCompilationJob<'_>) {
     // Process root view
     order_create_ops(&mut job.root.create);
-    order_update_ops(&mut job.root.update);
+    order_update_ops(&mut job.root.update, update_op_priority);
 
     // Process embedded views
     for view in job.views.values_mut() {
         order_create_ops(&mut view.create);
-        order_update_ops(&mut view.update);
+        order_update_ops(&mut view.update, update_op_priority);
     }
 }
 
@@ -279,7 +279,9 @@ fn reorder_create_ops<'a>(ops: &[NonNull<CreateOp<'a>>]) -> Vec<NonNull<CreateOp
 /// 2. For handled ops: add to collection and remove from list
 /// 3. When encountering an unhandled op OR a target change: insert collected ops BEFORE current op
 /// 4. At the end: push any remaining collected ops to the end of the list
-fn order_update_ops(list: &mut UpdateOpList<'_>) {
+///
+/// `priority` gives the position of an op's group; templates and host bindings differ there.
+fn order_update_ops(list: &mut UpdateOpList<'_>, priority: fn(&UpdateOp<'_>) -> u32) {
     if list.is_empty() {
         return;
     }
@@ -318,12 +320,12 @@ fn order_update_ops(list: &mut UpdateOpList<'_>) {
 
         if should_flush && !ops_to_order.is_empty() {
             // Reorder the collected ops
-            let reordered = reorder_update_ops(&ops_to_order);
+            let reordered = reorder_update_ops(&ops_to_order, priority);
 
-            // Remove all ops from their current positions
-            for reordered_ptr in &reordered {
+            // Remove all collected ops, also those that keepLast drops
+            for collected_ptr in &ops_to_order {
                 // SAFETY: pointer is valid
-                unsafe { list.remove(*reordered_ptr) };
+                unsafe { list.remove(*collected_ptr) };
             }
 
             // Insert them before the current op
@@ -347,10 +349,10 @@ fn order_update_ops(list: &mut UpdateOpList<'_>) {
 
     // Handle remaining ops at end of list
     if !ops_to_order.is_empty() {
-        let reordered = reorder_update_ops(&ops_to_order);
+        let reordered = reorder_update_ops(&ops_to_order, priority);
 
-        // Remove all ops from their current positions
-        for ptr in &reordered {
+        // Remove all collected ops, also those that keepLast drops
+        for ptr in &ops_to_order {
             // SAFETY: pointer is valid
             unsafe { list.remove(*ptr) };
         }
@@ -365,13 +367,16 @@ fn order_update_ops(list: &mut UpdateOpList<'_>) {
 }
 
 /// Reorders update ops by priority and applies keepLast transform.
-fn reorder_update_ops<'a>(ops: &[NonNull<UpdateOp<'a>>]) -> Vec<NonNull<UpdateOp<'a>>> {
+fn reorder_update_ops<'a>(
+    ops: &[NonNull<UpdateOp<'a>>],
+    priority: fn(&UpdateOp<'_>) -> u32,
+) -> Vec<NonNull<UpdateOp<'a>>> {
     let mut sorted: Vec<_> = ops
         .iter()
         .map(|&ptr| {
             // SAFETY: pointer is valid
             let op = unsafe { ptr.as_ref() };
-            (ptr, update_op_priority(op), op.kind())
+            (ptr, priority(op), op.kind())
         })
         .collect();
 
@@ -400,134 +405,6 @@ fn reorder_update_ops<'a>(ops: &[NonNull<UpdateOp<'a>>]) -> Vec<NonNull<UpdateOp
         })
         .map(|(_, (ptr, _, _))| ptr)
         .collect()
-}
-
-/// Reorders update ops by priority for host bindings and applies keepLast transform.
-fn reorder_update_ops_host<'a>(ops: &[NonNull<UpdateOp<'a>>]) -> Vec<NonNull<UpdateOp<'a>>> {
-    let mut sorted: Vec<_> = ops
-        .iter()
-        .map(|&ptr| {
-            // SAFETY: pointer is valid
-            let op = unsafe { ptr.as_ref() };
-            (ptr, update_op_priority_host(op), op.kind())
-        })
-        .collect();
-
-    // Stable sort by priority
-    sorted.sort_by_key(|(_, priority, _)| *priority);
-
-    // Apply keepLast transform: only keep last StyleMap and last ClassMap
-    let mut last_style_map_idx: Option<usize> = None;
-    let mut last_class_map_idx: Option<usize> = None;
-
-    for (i, (_, _, kind)) in sorted.iter().enumerate() {
-        match kind {
-            OpKind::StyleMap => last_style_map_idx = Some(i),
-            OpKind::ClassMap => last_class_map_idx = Some(i),
-            _ => {}
-        }
-    }
-
-    sorted
-        .into_iter()
-        .enumerate()
-        .filter(|(i, (_, _, kind))| match kind {
-            OpKind::StyleMap => last_style_map_idx == Some(*i),
-            OpKind::ClassMap => last_class_map_idx == Some(*i),
-            _ => true,
-        })
-        .map(|(_, (ptr, _, _))| ptr)
-        .collect()
-}
-
-/// Orders update operations within a list for host bindings.
-///
-/// Uses host-specific ordering: DomProperty < Attribute < StyleMap < ClassMap < StyleProp < ClassProp
-///
-/// This matches Angular's ordering algorithm exactly (same as order_update_ops but with host-specific priority).
-fn order_update_ops_host(list: &mut UpdateOpList<'_>) {
-    if list.is_empty() {
-        return;
-    }
-
-    // Collect ops that need reordering, grouped by target
-    let mut ops_to_order: Vec<NonNull<UpdateOp<'_>>> = Vec::new();
-    let mut first_target_in_group: Option<XrefId> = None;
-
-    // First pass: collect all ops with their info so we can iterate safely
-    let mut all_ops: Vec<(NonNull<UpdateOp<'_>>, Option<XrefId>, bool)> = Vec::new();
-
-    let mut cursor = list.cursor_front();
-    loop {
-        if let Some(ptr) = cursor.current_ptr() {
-            // SAFETY: pointer is valid from cursor
-            let op = unsafe { ptr.as_ref() };
-            let kind = op.kind();
-            let is_handled = is_handled_update_op_kind(kind);
-            let current_target = if is_handled { get_update_op_target(op) } else { None };
-            all_ops.push((ptr, current_target, is_handled));
-        }
-        if !cursor.move_next() {
-            break;
-        }
-    }
-
-    // Second pass: process ops following Angular's algorithm exactly
-    for (ptr, current_target, is_handled) in &all_ops {
-        // Check if we should flush the current group:
-        // 1. Current op is NOT handled, OR
-        // 2. Current op has a different target than the first op in the group
-        let should_flush = !is_handled
-            || (current_target.is_some()
-                && first_target_in_group.is_some()
-                && *current_target != first_target_in_group);
-
-        if should_flush && !ops_to_order.is_empty() {
-            // Reorder the collected ops using host-specific priority
-            let reordered = reorder_update_ops_host(&ops_to_order);
-
-            // Remove all ops from their current positions
-            for reordered_ptr in &reordered {
-                // SAFETY: pointer is valid
-                unsafe { list.remove(*reordered_ptr) };
-            }
-
-            // Insert them before the current op
-            for reordered_ptr in reordered {
-                // SAFETY: pointer is valid
-                let op = unsafe { std::ptr::read(reordered_ptr.as_ptr()) };
-                unsafe { list.insert_before(*ptr, op) };
-            }
-
-            ops_to_order.clear();
-            first_target_in_group = None;
-        }
-
-        if *is_handled {
-            ops_to_order.push(*ptr);
-            if first_target_in_group.is_none() {
-                first_target_in_group = *current_target;
-            }
-        }
-    }
-
-    // Handle remaining ops at end of list
-    if !ops_to_order.is_empty() {
-        let reordered = reorder_update_ops_host(&ops_to_order);
-
-        // Remove all ops from their current positions
-        for ptr in &reordered {
-            // SAFETY: pointer is valid
-            unsafe { list.remove(*ptr) };
-        }
-
-        // Push to end of list
-        for ptr in reordered {
-            // SAFETY: pointer is valid
-            let op = unsafe { std::ptr::read(ptr.as_ptr()) };
-            list.push(op);
-        }
-    }
 }
 
 /// Orders operations for host binding compilation.
@@ -536,7 +413,7 @@ fn order_update_ops_host(list: &mut UpdateOpList<'_>) {
 /// Uses host-specific ordering for update ops.
 pub fn order_ops_for_host(job: &mut HostBindingCompilationJob<'_>) {
     order_create_ops(&mut job.root.create);
-    order_update_ops_host(&mut job.root.update);
+    order_update_ops(&mut job.root.update, update_op_priority_host);
 }
 
 #[cfg(test)]

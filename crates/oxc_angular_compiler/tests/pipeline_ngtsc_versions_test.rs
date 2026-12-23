@@ -177,3 +177,26 @@ fn more_than_eight_interpolations_are_passed_as_an_array() {
     check(LATEST, value, &[&format!("ɵɵtextInterpolateV({open})")]);
     check("19.0.0", value, &[&format!("ɵɵtextInterpolateV({})", args(r#","""#))]);
 }
+
+#[test]
+fn only_the_last_class_map_and_style_map_is_kept() {
+    let only = |instruction: &str| format!("if((rf&2)){{i0.ɵɵ{instruction};}}}}");
+    check(
+        LATEST,
+        r#"<b class="a {{x}}" [class]="y"></b>"#,
+        &["decls:1,vars:2,", &only("classMap(ctx.y)")],
+    );
+    check(
+        LATEST,
+        r#"<b [style]="y" style="{{x}}"></b>"#,
+        &["decls:1,vars:2,", &only("styleMap(ctx.x)")],
+    );
+    check(
+        LATEST,
+        r#"<b [class.q]="q" class="a {{x}}" [class]="y" [title]="t"></b>"#,
+        &[
+            "decls:1,vars:5,",
+            r#"if((rf&2)){i0.ɵɵclassMap(ctx.y);i0.ɵɵclassProp("q",ctx.q);i0.ɵɵdomProperty("title",ctx.t);}"#,
+        ],
+    );
+}
