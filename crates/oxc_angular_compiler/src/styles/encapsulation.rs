@@ -294,12 +294,10 @@ pub fn shim_css_text_for_version(
     // Step 3: Replace `:host-context(...)` and `:host` with polyfill markers,
     // then expand them like `_scopeCssText`: `:host` first, then
     // `:host-context()`. The markers become attributes during scoping.
-    result = insert_polyfill_host(&result);
-    result = convert_colon_host(
-        &result,
-        angular_version.is_some_and(|v| v.expands_host_selector_lists()),
-    );
-    result = convert_colon_host_context(&result);
+    let before_v22 = angular_version.is_some_and(|v| v.expands_host_selector_lists());
+    result = insert_polyfill_host(&result, before_v22);
+    result = convert_colon_host(&result, before_v22);
+    result = convert_colon_host_context(&result, before_v22);
 
     // Step 5: Handle ::shadow and ::content (removed in v22)
     if legacy_polyfills {
@@ -1313,14 +1311,17 @@ fn split_on_top_level_commas(text: &str, return_on_closing_paren: bool) -> Vec<&
 /// Port of `_insertPolyfillHostInCssText`: `:host-context` followed by a
 /// non-empty argument list becomes `-shadowcsscontext`, then every other
 /// `:host` becomes `-shadowcsshost`, ignoring case. A bare or empty
-/// `:host-context` is left literal and scoped like any pseudo-class.
-fn insert_polyfill_host(css: &str) -> String {
-    // `/:host-context(?=\(\s*[^)\s])/gim`
+/// `:host-context` is left literal and scoped like any pseudo-class, except
+/// `before_v22` (v22.0.0-rc.0, like [`AngularVersion::expands_host_selector_lists`]),
+/// where it is the host.
+fn insert_polyfill_host(css: &str, before_v22: bool) -> String {
+    // `/:host-context(?=\(\s*[^)\s])/gim`, and `/:host-context/gim` before
     let css = replace_ignore_ascii_case(css, ":host-context", POLYFILL_HOST_CONTEXT, |after| {
-        after
-            .strip_prefix('(')
-            .and_then(|arg| arg.trim_start_matches(is_js_space).chars().next())
-            .is_some_and(|c| c != ')')
+        before_v22
+            || after
+                .strip_prefix('(')
+                .and_then(|arg| arg.trim_start_matches(is_js_space).chars().next())
+                .is_some_and(|c| c != ')')
     });
     // `/:host(?!\-context)/gim`
     replace_ignore_ascii_case(&css, ":host", POLYFILL_HOST, |after| {
@@ -1388,18 +1389,18 @@ fn convert_colon_host(css: &str, expand_lists: bool) -> String {
 ///
 /// Like Angular, the whole stylesheet is split on top-level commas and each
 /// piece is rewritten on its own; the rewrite of a piece stops at the next `{`.
-fn convert_colon_host_context(css: &str) -> String {
+fn convert_colon_host_context(css: &str, before_v22: bool) -> String {
     split_on_top_level_commas(css, false)
         .into_iter()
-        .map(convert_colon_host_context_in_selector_part)
+        .map(|part| convert_colon_host_context_in_selector_part(part, before_v22))
         .collect::<Vec<_>>()
         .join(",")
 }
 
 /// Port of `_convertColonHostContextInSelectorPart`: replace every match of
 /// `_cssColonHostContextReGlobal`, `(:(where|is)\()?(-shadowcsscontext<parens>([^{]*))`
-/// (case-insensitive), with its expansion.
-fn convert_colon_host_context_in_selector_part(css: &str) -> String {
+/// (case-insensitive), with its expansion. The `<parens>` are optional `before_v22`.
+fn convert_colon_host_context_in_selector_part(css: &str, before_v22: bool) -> String {
     let bytes = css.as_bytes();
     let mut result = String::with_capacity(css.len());
     let mut copied = 0;
@@ -1413,9 +1414,9 @@ fn convert_colon_host_context_in_selector_part(css: &str) -> String {
             0
         };
         let context_at = at + prefix_len;
-        let context = host_context_call_end(css, context_at)
+        let context = host_context_call_end(css, context_at, before_v22)
             .map(|args_end| (context_at, args_end))
-            .or_else(|| host_context_call_end(css, at).map(|args_end| (at, args_end)));
+            .or_else(|| host_context_call_end(css, at, before_v22).map(|args_end| (at, args_end)));
         let Some((context_at, args_end)) = context else {
             at += 1;
             continue;
@@ -1432,11 +1433,14 @@ fn convert_colon_host_context_in_selector_part(css: &str) -> String {
 }
 
 /// Where the closing parenthesis of a `-shadowcsscontext(...)` (with valid `_parenSuffix`
-/// parentheses) that starts at byte `at` is, ignoring case.
-fn host_context_call_end(css: &str, at: usize) -> Option<usize> {
-    starts_with_ignore_ascii_case(css, at, POLYFILL_HOST_CONTEXT)
-        .then(|| match_paren_suffix(css, at + POLYFILL_HOST_CONTEXT.len()))
-        .flatten()
+/// parentheses) that starts at byte `at` is, ignoring case. With `optional_args`, the end of the
+/// name when it has none.
+fn host_context_call_end(css: &str, at: usize, optional_args: bool) -> Option<usize> {
+    if !starts_with_ignore_ascii_case(css, at, POLYFILL_HOST_CONTEXT) {
+        return None;
+    }
+    let name_end = at + POLYFILL_HOST_CONTEXT.len();
+    match_paren_suffix(css, name_end).or(optional_args.then_some(name_end))
 }
 
 /// The replacement callback of `_convertColonHostContextInSelectorPart`.
@@ -4360,6 +4364,27 @@ mod tests {
         assert_eq!(unescape_quotes(r"a\\\'", true), r"a\\'");
         assert_eq!(unescape_quotes(r"\\'", true), r"\\'");
         assert_eq!(unescape_quotes(r"a\'b", false), r"a\'b");
+    }
+
+    /// Expected values from ngtsc 21.2.28 and 22.0.0.
+    #[test]
+    fn test_host_context_without_arguments() {
+        for (css, before, now) in [
+            (":host-context{a:b}", "[h]{a:b}", "[c]:host-context{a:b}"),
+            (":host-context(){a:b}", "[h]{a:b}", "[c]:host-context(){a:b}"),
+            (":host-context b{c:d}", "[h]   b[c]{c:d}", "[c]:host-context   b[c]{c:d}"),
+            (":host-context.x,b{a:b}", ".x[h], b[c]{a:b}", "[c]:host-context.x, b[c]{a:b}"),
+            (
+                ":host-context:host-context(.a) b{c:d}",
+                ".a[h]   b[c], .a   [h]   b[c]{c:d}",
+                ":host-context.a[h]   b[c], .a   [h]   b[c]{c:d}",
+            ),
+        ] {
+            for (version, expected) in [("21.2.28", before), ("22.0.0", now)] {
+                let version = AngularVersion::parse(version);
+                assert_eq!(shim_css_text_for_version(css, "c", "h", version), expected, "{css}");
+            }
+        }
     }
 
     /// Expected values from ngtsc 21.2.28 and 22.3.4.
