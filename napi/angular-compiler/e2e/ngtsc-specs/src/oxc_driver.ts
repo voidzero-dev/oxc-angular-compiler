@@ -97,6 +97,16 @@ function toTransformOptions(
 /** What the message of a COMPONENT_RESOURCE_NOT_FOUND error (NG2008) names. */
 const MISSING_RESOURCE = /^Could not find (template|stylesheet) file '(.+)'/
 
+/**
+ * Where the text that ngtsc chains to a message starts. Oxc has it in one string: after a space for
+ * VALUE_HAS_WRONG_TYPE (NG1010), whose chained text is always one of three sentences, and after a
+ * line break for INITIALIZER_API_DISALLOWED_MEMBER_VISIBILITY (NG1053).
+ */
+const CHAINED_TEXT: Record<string, RegExp> = {
+  NG1010: / (?=Value (?:is of type '|is a reference to '|could not be determined statically\.))/,
+  NG1053: /\n/,
+}
+
 interface OxcCompilation {
   source: ts.SourceFile
   result: TransformResult
@@ -295,11 +305,19 @@ class OxcProgram {
         : error.severity === 'Warning'
           ? ts.DiagnosticCategory.Warning
           : ts.DiagnosticCategory.Message
-    const name = /^NG(\d+)$/.exec(error.code?.name ?? '')
-    const code = name === null ? 0 : ngErrorCode(Number(name[1]))
-    const messageText = this.fromDisk(error.message)
-    // ngtsc puts its advice in a chained message, and other places in related information.
-    const advice = position === null ? error.helpMessage : null
+    // Errors that only Oxc has, about other files for example, have no code.
+    const name = error.code?.name ?? ''
+    const code = name === '' ? 0 : ngErrorCode(Number(name.slice('NG'.length)))
+    const message = this.fromDisk(error.message)
+    const chainedAt = CHAINED_TEXT[name]?.exec(message)
+    const messageText = message.slice(0, chainedAt?.index)
+    // ngtsc puts its advice in a chained message too, and other places in related information.
+    const advice =
+      chainedAt != null
+        ? message.slice(chainedAt.index + 1)
+        : position === null
+          ? error.helpMessage
+          : null
     return {
       source: 'ngtsc',
       category,

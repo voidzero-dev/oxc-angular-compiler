@@ -4016,11 +4016,6 @@
       "ngtsc/declaration_only_emission": [
         "declaration-only emission should show correct error message when using custom decorators"
       ],
-      "ngtsc/host_directives": [
-        "ngtsc host directives compilation validations should produce a diagnostic if a host directive is not a reference",
-        "ngtsc host directives compilation validations should produce a diagnostic if a host directive is not a reference to a class",
-        "ngtsc host directives compilation validations should produce a diagnostic if hostDirectives is not an array"
-      ],
       "ngtsc/local_compilation": [
         "local compilation custom decorator should produce diagnostic for each custom decorator"
       ],
