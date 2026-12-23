@@ -42,7 +42,8 @@ INPUT:
 WHAT TO DO:
     (default)           Time each benchmark and count its allocations
     --scale             Time the synthetic inputs at growing sizes, and give the exponent
-    --once              Run each benchmark once, in `measured_region` (for callgrind)
+    --once              Run each benchmark once, in `measured_region` (for callgrind); with
+                        --scale, each synthetic input at 1/N of its largest size (--sample N)
     --snapshot <FILE>   Write a hash of each output to FILE, to compare two versions
     --dump              Print each output (with --filter and --file)
 
@@ -299,6 +300,18 @@ fn parallel(bench: &Bench, threads: usize) -> Duration {
 /// Times each synthetic input at five sizes, each twice the last, and prints
 /// the exponent the last doubling suggests: 1 is linear, 2 quadratic.
 fn scale(args: &Args) {
+    if args.once {
+        for shape in synthetic::shapes() {
+            if args.filter.as_ref().is_none_or(|filter| shape.name.contains(filter.as_str())) {
+                measured_region(&Bench {
+                    name: shape.name.to_string(),
+                    inputs: [shape.input(shape.largest / args.sample.max(1))].into(),
+                    run: runner(shape.through),
+                });
+            }
+        }
+        return;
+    }
     println!("{:<30} {:>9}  milliseconds at n/16, n/8, n/4, n/2, n", "input", "exponent");
     for shape in synthetic::shapes() {
         if args.filter.as_ref().is_some_and(|filter| !shape.name.contains(filter.as_str())) {
