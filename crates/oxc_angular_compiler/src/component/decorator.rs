@@ -10,7 +10,6 @@ use oxc_ast::ast::{
 };
 use oxc_span::Span;
 use oxc_str::Ident;
-use oxc_syntax::constant_value::ConstantValue;
 
 use super::dependency::R3DependencyMetadata;
 use super::metadata::{
@@ -23,6 +22,7 @@ use crate::directive::{
     extract_input_metadata_in, extract_output_metadata_in, merge_by_class_property,
     merge_host_bindings, parse_decorator_io, try_unwrap_forward_ref,
 };
+use crate::factory::ParamDecorators;
 use crate::output::oxc_converter::convert_oxc_expression;
 
 /// Extract component metadata from a class with decorators.
@@ -945,219 +945,92 @@ fn extract_param_dependency<'a>(
     import_map: &ImportMap<'a>,
     consts: &StringConsts<'a>,
 ) -> R3DependencyMetadata<'a> {
-    // Extract flags and @Inject token from decorators
-    let mut optional = false;
-    let mut skip_self = false;
-    let mut self_ = false;
-    let mut host = false;
-    let mut inject_token: Option<(Ident<'a>, &'a [Ident<'a>])> = None;
-    let mut inject_token_is_string = false;
-    let mut inject_token_number: Option<f64> = None;
-    let mut attribute_name: Option<Ident<'a>> = None;
-    // The string token or attribute name as written, when ngtsc keeps it
-    // (see `string_literal_as_written`).
-    let mut inject_literal_source: Option<Ident<'a>> = None;
-    let mut attribute_source: Option<Ident<'a>> = None;
+    let decorators = ParamDecorators::read(param.decorators, Some(consts));
+    let source_text = consts.program().map(|program| program.source_text);
 
-    for decorator in param.decorators {
-        if let Some(name) = crate::directive::angular_param_decorator(decorator, Some(consts)) {
-            match name {
-                "Inject" => {
-                    // @Inject(TOKEN) - extract the token
-                    if let Expression::CallExpression(call) = &decorator.expression {
-                        if let Some(arg) = call.arguments.first() {
-                            // `@Inject('TOKEN')`: a string token, as ngtsc compiles it.
-                            // The last `@Inject` wins, so the flags are set on every one.
-                            let inlined =
-                                arg.as_expression().and_then(|expr| inlined_token(expr, consts));
-                            let string_token = arg
-                                .as_expression()
-                                .and_then(extract_string_inject_token)
-                                .or_else(|| match &inlined {
-                                    Some(ConstantValue::String(s)) => {
-                                        Some(Ident::from(allocator.alloc_str(s.as_str())))
-                                    }
-                                    _ => None,
-                                });
-                            inject_token_is_string = string_token.is_some();
-                            inject_token_number = match inlined {
-                                Some(ConstantValue::Number(n)) if !inject_token_is_string => {
-                                    Some(n)
-                                }
-                                _ => None,
-                            };
-                            inject_literal_source = arg.as_expression().and_then(|expr| {
-                                crate::output::oxc_converter::literal_as_written(
-                                    allocator,
-                                    expr.get_inner_expression(),
-                                )
-                            });
-                            inject_token = string_token
-                                .map(|token| (token, &[][..]))
-                                .or_else(|| extract_inject_token(allocator, arg));
-                        }
-                    }
-                }
-                "Optional" => optional = true,
-                "SkipSelf" => skip_self = true,
-                "Self" => self_ = true,
-                "Host" => host = true,
-                "Attribute" => {
-                    // @Attribute('attrName') - extract the attribute name
-                    if let Expression::CallExpression(call) = &decorator.expression {
-                        if let Some(Argument::StringLiteral(s)) = call.arguments.first()
-                            && let Some(name) = s.value.as_str()
-                        {
-                            attribute_name = Some(name.into());
-                            attribute_source =
-                                crate::output::oxc_converter::string_literal_as_written(s);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
+    // `@Inject(token)` / `@Attribute(name)`: the token is the expression as written. A name
+    // (`TOKEN`, `ns.TOKEN`) goes on below, to be looked up in the imports.
+    let from_decorator = decorators.token.is_some();
+    let token_name = match decorators.token {
+        Some(token) => extract_token_name(allocator, token, source_text),
+        None => extract_param_token(allocator, param),
+    };
+    let token_expr = match (&token_name, decorators.token) {
+        (None, Some(token)) => convert_oxc_expression(allocator, token, source_text)
+            .map(|expr| &*allocator.alloc(expr)),
+        _ => None,
+    };
+    let (token, member_path) = token_name.map_or((None, &[][..]), |(t, m)| (Some(t), m));
 
-    // Determine the token:
-    // 1. If @Inject(TOKEN) is present, use TOKEN
-    // 2. Otherwise, use the type annotation
-    let from_inject = inject_token.is_some();
-    let (token, member_path) = inject_token
-        .or_else(|| extract_param_token(allocator, param))
-        .map_or((None, &[][..]), |(t, m)| (Some(t), m));
-
-    // Handle @Attribute decorator
-    if let Some(attr_name) = attribute_name {
-        let mut dep = R3DependencyMetadata::attribute(attr_name);
-        dep.literal_source = attribute_source;
-        return dep;
-    }
-
-    if let Some(number) = inject_token_number {
-        let text = crate::output::emitter::format_number_like_js(number);
-        let mut dep = R3DependencyMetadata::new(Ident::from(allocator.alloc_str(&text)));
-        dep.token_number = Some(number);
-        dep.optional = optional;
-        dep.skip_self = skip_self;
-        dep.self_ = self_;
-        dep.host = host;
-        return dep;
-    }
-
-    if inject_token_is_string && let Some(value) = token {
-        let mut dep = R3DependencyMetadata::new(value);
-        dep.token_is_string = true;
-        dep.literal_source = inject_literal_source;
-        dep.optional = optional;
-        dep.skip_self = skip_self;
-        dep.self_ = self_;
-        dep.host = host;
-        return dep;
-    }
+    // A type names no value when it is a class type parameter (even one named like an
+    // import), an interface, a type alias or a `const enum`, of this file or of one the
+    // cross-file analysis followed, or a type-only import (ngtsc's `typeToValue` in
+    // reflection/src/type_to_value.ts).
+    let import_info = token.as_ref().and_then(|name| import_map.get(name));
+    let names_no_value = !from_decorator
+        && token.is_some_and(|name| {
+            let path: std::vec::Vec<Ident<'a>> =
+                std::iter::once(name).chain(member_path.iter().copied()).collect();
+            path.len() == 1 && crate::class_metadata::type_param_names_of(class).contains(&name)
+                || consts.type_names_no_value(&path, class, import_info.is_some())
+        });
 
     // Build the dependency metadata
-    let mut dep = match &token {
-        // A class type parameter has no value (`typeToValue` in
-        // reflection/src/type_to_value.ts), even one named like an import.
-        Some(token_name)
-            if !from_inject
-                && member_path.is_empty()
-                && crate::class_metadata::type_param_names_of(class).contains(token_name) =>
-        {
+    let mut dep = match (&token, import_info) {
+        (None, _) => R3DependencyMetadata { token_expr, ..R3DependencyMetadata::invalid() },
+        // Type-only imports (`import type { X }` / `import { type X }`) are erased at
+        // runtime and cannot be used as DI tokens either. The whole factory must collapse
+        // to `ɵɵinvalidFactory()`. See issue #288.
+        (Some(_), info) if names_no_value || info.is_some_and(|info| info.is_type_only) => {
             R3DependencyMetadata::type_only_invalid()
         }
-        Some(token_name) => {
-            // Look up the token in the import map to find its source module and import type
-            if let Some(import_info) = import_map.get(token_name) {
-                if import_info.is_type_only {
-                    // Type-only imports (`import type { X }` / `import { type X }`)
-                    // are erased at runtime and cannot be used as DI tokens. The whole
-                    // factory must collapse to `ɵɵinvalidFactory()` — matching Angular's
-                    // `ValueUnavailableKind.TYPE_ONLY_IMPORT`. See issue #288.
-                    R3DependencyMetadata::type_only_invalid()
-                } else if !from_inject && {
-                    let path: std::vec::Vec<Ident<'a>> =
-                        std::iter::once(*token_name).chain(member_path.iter().copied()).collect();
-                    consts.is_imported_no_value(&path)
-                } {
-                    // An import the cross-file analysis followed to an interface or
-                    // type alias: ngtsc's `noValueDeclaration`.
-                    R3DependencyMetadata::type_only_invalid()
-                } else {
-                    let mut d = R3DependencyMetadata::new(token_name.clone());
-                    d.token_source_module = Some(import_info.source_module.clone());
-                    d.token_member_path = member_path;
-                    d.token_is_namespace_import =
-                        !member_path.is_empty() && !import_info.is_named_import;
-                    // Carry the exported name so namespaced refs (`i1.X`) use the export
-                    // name, not the local alias, for aliased imports.
-                    d.token_imported_name = import_info.imported_name.clone();
-                    // Type-annotation tokens use namespace imports (`i1.X`). Like ngtsc,
-                    // an `@Inject(TOKEN)` token keeps the expression as written and a
-                    // default import keeps its local name; import elision keeps both.
-                    d.has_named_import = from_inject || import_info.is_default_import;
-                    d
-                }
-            } else if !from_inject
-                && consts.local_decls().is_some_and(|decls| {
-                    let path: std::vec::Vec<Ident<'a>> =
-                        std::iter::once(*token_name).chain(member_path.iter().copied()).collect();
-                    decls.is_type_only_token(&path, class)
-                })
-            {
-                // An interface or type alias declared in the file is erased like
-                // a type-only import. See issue #653.
-                R3DependencyMetadata::type_only_invalid()
-            } else {
-                let mut d = R3DependencyMetadata::new(*token_name);
-                d.token_member_path = member_path;
-                d
-            }
+        (Some(token_name), None) => {
+            let mut d = R3DependencyMetadata::new(*token_name);
+            d.token_member_path = member_path;
+            d
         }
-        None => R3DependencyMetadata::invalid(),
+        (Some(token_name), Some(import_info)) => {
+            let mut d = R3DependencyMetadata::new(*token_name);
+            d.token_source_module = Some(import_info.source_module);
+            d.token_member_path = member_path;
+            d.token_is_namespace_import = !member_path.is_empty() && !import_info.is_named_import;
+            // Carry the exported name so namespaced refs (`i1.X`) use the export
+            // name, not the local alias, for aliased imports.
+            d.token_imported_name = import_info.imported_name;
+            // Type-annotation tokens use namespace imports (`i1.X`). Like ngtsc,
+            // an `@Inject(TOKEN)` token keeps the expression as written and a
+            // default import keeps its local name; import elision keeps both.
+            d.has_named_import = from_decorator || import_info.is_default_import;
+            d
+        }
     };
 
-    dep.optional = optional;
-    dep.skip_self = skip_self;
-    dep.self_ = self_;
-    dep.host = host;
+    dep.is_attribute = decorators.attribute.is_some();
+    dep.attribute_name = decorators.attribute_name();
+    dep.optional = decorators.optional;
+    dep.skip_self = decorators.skip_self;
+    dep.self_ = decorators.self_;
+    dep.host = decorators.host;
 
     dep
 }
 
-/// The value of a string `@Inject` token: a string literal, or a template literal with no
-/// substitutions, also inside parentheses or a TypeScript cast.
-fn extract_string_inject_token<'a>(expr: &'a Expression<'a>) -> Option<Ident<'a>> {
-    match expr.get_inner_expression() {
-        Expression::StringLiteral(lit) => lit.value.as_str().map(Ident::from),
-        Expression::TemplateLiteral(tpl) if tpl.expressions.is_empty() => {
-            tpl.quasis.first()?.value.cooked.as_ref()?.as_str().map(Ident::from)
-        }
-        _ => None,
-    }
-}
-
-/// The value of an `@Inject` token that reads a `const enum` member whose
-/// reads are inlined (`@Inject(Tokens.A)`, also in parentheses or a cast):
-/// TypeScript inlines the read (see `ambient_enum_reads`), so ngtsc's token
-/// is that string or number.
-fn inlined_token(expr: &Expression<'_>, consts: &StringConsts<'_>) -> Option<ConstantValue> {
-    let source = consts.program()?.source_text;
-    crate::component::signal_debug_name::inlined_const_enum(
-        source,
-        oxc_span::GetSpan::span(expr.get_inner_expression()),
-    )
-}
-
-/// Extract the injection token from an @Inject decorator argument: its leftmost
-/// name and the members read off it (`TOKEN.a.b` → `TOKEN`, `[a, b]`).
-fn extract_inject_token<'a>(
+/// The name an `@Inject` or `@Attribute` argument is, and the members read off
+/// it (`TOKEN.a.b` → `TOKEN`, `[a, b]`). `None` for any other expression, and
+/// for a read of an ambient `const enum`, which TypeScript inlines (see
+/// `ambient_enum_reads`).
+fn extract_token_name<'a>(
     allocator: &'a Allocator,
-    arg: &'a Argument<'a>,
+    mut expr: &'a Expression<'a>,
+    source_text: Option<&str>,
 ) -> Option<(Ident<'a>, &'a [Ident<'a>])> {
+    let span = oxc_span::GetSpan::span(expr);
+    if source_text.is_some_and(|source| {
+        crate::component::signal_debug_name::inlined_const_enum(source, span).is_some()
+    }) {
+        return None;
+    }
     let mut members = std::vec::Vec::new();
-    let mut expr = arg.as_expression()?;
     while let Expression::StaticMemberExpression(member) = expr {
         members.push(member.property.name);
         expr = &member.object;
@@ -1173,13 +1046,10 @@ fn extract_param_token<'a>(
     allocator: &'a Allocator,
     param: crate::util::CtorParam<'a, 'a>,
 ) -> Option<(Ident<'a>, &'a [Ident<'a>])> {
-    let type_annotation = param.type_annotation?;
-    // Narrow `T | null` unions to `T` to match the reference compiler.
-    let ts_type = crate::util::resolve_di_token_type(&type_annotation.type_annotation)?;
-
-    // Handle TSTypeReference: `SomeClass`, or a qualified `ns.SomeClass`.
-    // For primitive types, `this` or other patterns, return None (invalid dependency).
-    let oxc_ast::ast::TSType::TSTypeReference(type_ref) = ts_type else { return None };
+    // `SomeClass`, or a qualified `ns.SomeClass`. Any other type (a primitive, `this`,
+    // `(SomeClass)`) gives no token: an invalid dependency.
+    let type_ref =
+        crate::class_metadata::param_type_reference(&param.type_annotation?.type_annotation)?;
     let path = crate::class_metadata::entity_path(&type_ref.type_name)?;
     let (root, members) = path.split_first()?;
     Some((*root, allocator.alloc_slice_copy(members)))
@@ -2966,54 +2836,22 @@ mod tests {
         });
     }
 
+    /// `typeToValue` takes a type reference only, not one in parentheses:
+    /// ngtsc reports NG2003 for both forms.
     #[test]
-    fn test_component_parenthesized_nullable_type() {
-        // Parenthesized nullable union: `(MyService | null)`.
-        // oxc preserves `TSParenthesizedType` in the AST, so the resolver must
-        // unwrap it before checking for unions, or the dependency falls through
-        // to `ɵɵinvalidFactoryDep` (issue #285 follow-up).
-        let code = r#"
-            import {Component} from '@angular/core';
-            @Component({
-                selector: 'app-test',
-                template: ''
-            })
-            class TestComponent {
-                constructor(
-                    @Optional() private svc: (MyService | null),
-                ) {}
-            }
-        "#;
-        assert_metadata(code, |meta| {
-            let deps = meta.constructor_deps.as_ref().unwrap();
-            let dep = &deps[0];
-            assert_eq!(
-                dep.token.as_ref().expect("token should resolve to MyService").as_str(),
-                "MyService",
+    fn test_component_parenthesized_type_is_no_token() {
+        for written in ["(MyService | null)", "(MyService) | null"] {
+            let code = format!(
+                "import {{Component, Optional}} from '@angular/core';
+                @Component({{ selector: 'app-test', template: '' }})
+                class TestComponent {{ constructor(@Optional() private svc: {written}) {{}} }}"
             );
-        });
-    }
-
-    #[test]
-    fn test_component_paren_around_inner_type_in_union() {
-        // Parens around just the non-null side: `(MyService) | null`.
-        let code = r#"
-            import {Component} from '@angular/core';
-            @Component({
-                selector: 'app-test',
-                template: ''
-            })
-            class TestComponent {
-                constructor(
-                    @Optional() private svc: (MyService) | null,
-                ) {}
-            }
-        "#;
-        assert_metadata(code, |meta| {
-            let deps = meta.constructor_deps.as_ref().unwrap();
-            let dep = &deps[0];
-            assert_eq!(dep.token.as_ref().unwrap().as_str(), "MyService");
-        });
+            assert_metadata(&code, |meta| {
+                let deps = meta.constructor_deps.as_ref().unwrap();
+                assert!(deps[0].token.is_none(), "{written}");
+                assert!(deps[0].is_invalid(), "{written}");
+            });
+        }
     }
 
     #[test]

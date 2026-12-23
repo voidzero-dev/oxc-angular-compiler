@@ -864,14 +864,12 @@ fn module_export_name_to_str<'a>(name: &ModuleExportName<'a>) -> Option<&'a str>
 /// This ensures the factory works correctly even after import elision.
 ///
 /// Only type-annotation tokens are rewritten. Like ngtsc's `getConstructorDependencies`
-/// (`annotations/common/src/di.ts`), an `@Inject(TOKEN)` token is the expression as
-/// written, and a default import (`import Foo from './foo'`) stays `Foo`
+/// (`annotations/common/src/di.ts`), an `@Inject(TOKEN)` or `@Attribute(NAME)` token is
+/// the expression as written, and a default import (`import Foo from './foo'`) stays `Foo`
 /// (`typeToValue`'s LOCAL reference with a `defaultImportStatement`). Import elision
 /// keeps both imports.
 ///
-/// A token that is not imported but names an interface or type alias declared in the
-/// file has no value either, so the dep is invalid, as for a type-only import (#653).
-/// So does a class type parameter.
+/// A type that names no value gives no token, so the dep is invalid.
 fn resolve_factory_dep_namespaces<'a>(
     allocator: &'a Allocator,
     deps: &mut oxc_allocator::Vec<'a, crate::factory::R3DependencyMetadata<'a>>,
@@ -885,65 +883,37 @@ fn resolve_factory_dep_namespaces<'a>(
         .map(|ctor| crate::util::ctor_params(&ctor.value.params).collect())
         .unwrap_or_default();
     let type_params = crate::class_metadata::type_param_names_of(class);
-    let is_inject_with_token = |decorator: &oxc_ast::ast::Decorator<'a>| {
-        crate::directive::angular_param_decorator(decorator, Some(string_consts)) == Some("Inject")
-            && matches!(
-                &decorator.expression,
-                Expression::CallExpression(call) if !call.arguments.is_empty()
-            )
-    };
     for (index, dep) in deps.iter_mut().enumerate() {
         let Some(token) = dep.token.as_mut() else { continue };
-        let from_inject = params
-            .get(index)
-            .is_some_and(|param| param.decorators.iter().any(is_inject_with_token));
+        let from_decorator = params.get(index).is_some_and(|param| {
+            crate::factory::ParamDecorators::read(param.decorators, Some(string_consts))
+                .token
+                .is_some()
+        });
         let is_member_chain = matches!(token, OutputExpression::ReadProp(_));
-        let no_value =
-            member_chain_path(token).is_some_and(|path| string_consts.is_imported_no_value(&path));
-        let root = member_chain_root(token);
-        // Only process bare variable references (ReadVar)
-        let OutputExpression::ReadVar(var) = root else { continue };
+        let path = member_chain_path(token);
+        // Only a name, or a member chain on one, can be an import.
+        let OutputExpression::ReadVar(var) = member_chain_root(token) else { continue };
         let name = var.name;
-        // A class type parameter has no value (`typeToValue` in
-        // reflection/src/type_to_value.ts), even one named like an import.
-        if !from_inject && !is_member_chain && type_params.contains(&name) {
+        let import_info = import_map.get(&name);
+        // A type names no value when it is a class type parameter (even one named like an
+        // import), an interface, a type alias or a `const enum` (#653).
+        let names_no_value = !from_decorator
+            && (!is_member_chain && type_params.contains(&name)
+                || path.is_some_and(|path| {
+                    string_consts.type_names_no_value(&path, class, import_info.is_some())
+                }));
+        // Type-only imports (`import type { X }` / `import { type X }`) are erased at runtime,
+        // so they cannot be used as DI tokens either (#288). Flag the dep so the factory
+        // collapses to `ɵɵinvalidFactory()` and avoid registering a namespace that would
+        // otherwise add a runtime import for the module.
+        if names_no_value || import_info.is_some_and(|info| info.is_type_only) {
             dep.token = None;
             dep.type_only_invalid = true;
             continue;
         }
-        // Look up this identifier in the import map
-        let Some(import_info) = import_map.get(&name) else {
-            // An interface or type alias declared in the file is erased too, so
-            // ngtsc has no value for it either (`interface Foo` → `ɵɵinvalidFactory()`).
-            // See issue #653.
-            if !from_inject
-                && let Some(decls) = string_consts.local_decls()
-                && let Some(path) = dep.token.as_ref().and_then(member_chain_path)
-                && decls.is_type_only_token(&path, class)
-            {
-                dep.token = None;
-                dep.type_only_invalid = true;
-            }
-            continue;
-        };
-        if import_info.is_type_only {
-            // Type-only imports (`import type { X }` / `import { type X }`) are erased
-            // at runtime, so they cannot be used as DI tokens. Flag the dep so the
-            // factory collapses to `ɵɵinvalidFactory()` and avoid registering a
-            // namespace that would otherwise add a runtime import for the module.
-            // See issue #288.
-            dep.token = None;
-            dep.type_only_invalid = true;
-            continue;
-        }
-        // An import the cross-file analysis followed to an interface or type
-        // alias has no value either (ngtsc's `noValueDeclaration`).
-        if !from_inject && no_value {
-            dep.token = None;
-            dep.type_only_invalid = true;
-            continue;
-        }
-        if from_inject || import_info.is_default_import {
+        let Some(import_info) = import_info else { continue };
+        if from_decorator || import_info.is_default_import {
             continue;
         }
         // Replace with namespace-prefixed reference: i1.Store instead of Store
@@ -954,7 +924,7 @@ fn resolve_factory_dep_namespaces<'a>(
             },
             &allocator,
         ));
-        *root = if is_member_chain && !import_info.is_named_import {
+        *member_chain_root(token) = if is_member_chain && !import_info.is_named_import {
             // `ns.X` for `import * as ns`: the emitted namespace import is `ns` itself.
             namespace
         } else {

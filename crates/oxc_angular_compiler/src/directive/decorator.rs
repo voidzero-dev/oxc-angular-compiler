@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use oxc_allocator::{Allocator, Box, Vec};
+use oxc_allocator::{Allocator, Vec};
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, BindingPattern, CallExpression, Class, ClassElement,
     Declaration, Decorator, Expression, MethodDefinitionKind, ObjectExpression, ObjectPropertyKind,
@@ -22,7 +22,7 @@ use super::metadata::{
 };
 use super::property_decorators::try_unwrap_forward_ref;
 use crate::component::AngularVersion;
-use crate::factory::R3DependencyMetadata;
+use crate::factory::extract_constructor_deps;
 use crate::output::ast::{OutputAstBuilder, OutputExpression};
 use crate::output::oxc_converter::{convert_oxc_expression, make_raw_source};
 use crate::r3::CORE;
@@ -237,8 +237,7 @@ pub fn extract_directive_metadata<'a>(
     // Extract constructor dependencies for factory generation
     // This enables proper DI for directive constructors
     // See: packages/compiler-cli/src/ngtsc/annotations/common/src/di.ts
-    let constructor_deps =
-        extract_constructor_deps(allocator, class, has_superclass, source_text, consts);
+    let constructor_deps = extract_constructor_deps(allocator, class, source_text, Some(consts));
     if let Some(deps) = constructor_deps {
         builder = builder.deps(deps);
     }
@@ -268,188 +267,6 @@ pub fn extract_directive_metadata<'a>(
     }
 
     Some(metadata)
-}
-
-// =============================================================================
-// Constructor Dependency Extraction
-// =============================================================================
-
-/// Extract constructor dependencies from a directive class.
-///
-/// This function analyzes the constructor parameters to determine what
-/// dependencies Angular's DI system needs to inject when creating the directive.
-///
-/// # Arguments
-///
-/// * `allocator` - Memory allocator for creating new nodes
-/// * `class` - The class AST node to extract constructor deps from
-/// * `has_superclass` - Whether the class extends another class
-///
-/// # Returns
-///
-/// - `Some(Vec)` if the class has a constructor (may be empty if no params)
-/// - `Some(empty Vec)` if no constructor but no superclass (implicit no-arg constructor)
-/// - `None` if no constructor and has superclass (use inherited factory pattern)
-///
-/// # Example
-///
-/// ```typescript
-/// @Directive({ selector: '[bitRow]' })
-/// export class BitRowDefDirective<T> extends CdkRowDef<T> {
-///   constructor(template: TemplateRef<any>) {
-///     super(template);
-///   }
-/// }
-/// ```
-///
-/// Returns: Some([R3DependencyMetadata { token: TemplateRef, ... }])
-fn extract_constructor_deps<'a>(
-    allocator: &'a Allocator,
-    class: &'a Class<'a>,
-    has_superclass: bool,
-    source_text: Option<&'a str>,
-    consts: &StringConsts<'a>,
-) -> Option<Vec<'a, R3DependencyMetadata<'a>>> {
-    // Find the constructor method
-    let constructor = crate::util::find_constructor(class);
-
-    match constructor {
-        Some(ctor) => {
-            // Constructor found - extract parameters (may be empty)
-            let params = &ctor.value.params;
-            let mut deps = Vec::with_capacity_in(params.items.len(), &allocator);
-
-            for param in crate::util::ctor_params(params) {
-                let dep = extract_param_dependency(allocator, param, source_text, consts);
-                deps.push(dep);
-            }
-
-            Some(deps)
-        }
-        None => {
-            // No constructor found
-            // If class has a superclass, use inherited factory pattern (return None)
-            // If class has no superclass, use simple factory with empty deps (return Some([]))
-            // See: packages/compiler-cli/src/ngtsc/annotations/common/src/di.ts:47-52
-            if has_superclass { None } else { Some(Vec::new_in(&allocator)) }
-        }
-    }
-}
-
-/// Extract dependency metadata from a single constructor parameter. Only
-/// Angular's parameter decorators count, imported from `@angular/core` (see
-/// [`super::angular_param_decorator`]).
-fn extract_param_dependency<'a>(
-    allocator: &'a Allocator,
-    param: crate::util::CtorParam<'_, 'a>,
-    source_text: Option<&'a str>,
-    consts: &StringConsts<'a>,
-) -> R3DependencyMetadata<'a> {
-    // Extract flags and @Inject token from decorators
-    let mut optional = false;
-    let mut skip_self = false;
-    let mut self_ = false;
-    let mut host = false;
-    let mut inject_token: Option<OutputExpression<'a>> = None;
-    let mut attribute_name: Option<Ident<'a>> = None;
-    // The attribute name as written, when ngtsc keeps it (see `string_literal_as_written`).
-    let mut attribute_source: Option<Ident<'a>> = None;
-
-    for decorator in param.decorators {
-        if let Some(name) = super::angular_param_decorator(decorator, Some(consts)) {
-            match name {
-                "Inject" => {
-                    // @Inject(TOKEN) - extract the token
-                    if let Expression::CallExpression(call) = &decorator.expression {
-                        if let Some(arg) = call.arguments.first() {
-                            inject_token =
-                                convert_oxc_expression(allocator, arg.to_expression(), source_text);
-                        }
-                    }
-                }
-                "Optional" => optional = true,
-                "SkipSelf" => skip_self = true,
-                "Self" => self_ = true,
-                "Host" => host = true,
-                "Attribute" => {
-                    // @Attribute('attrName') - extract the attribute name
-                    if let Expression::CallExpression(call) = &decorator.expression {
-                        if let Some(Argument::StringLiteral(s)) = call.arguments.first()
-                            && let Some(name) = s.value.as_str()
-                        {
-                            attribute_name = Some(name.into());
-                            attribute_source =
-                                crate::output::oxc_converter::string_literal_as_written(s);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    // Determine the token:
-    // 1. If @Inject(TOKEN) is present, use TOKEN
-    // 2. Otherwise, use the type annotation
-    let token = inject_token.or_else(|| extract_param_token(allocator, param));
-
-    // Handle @Attribute decorator
-    if let Some(attr_name) = attribute_name {
-        let name = OutputExpression::Literal(Box::new_in(
-            crate::output::ast::LiteralExpr {
-                value: crate::output::ast::LiteralValue::String(attr_name),
-                source_span: None,
-            },
-            &allocator,
-        ));
-        // ngtsc's `attributeNameType` is the attribute name itself (di.ts), so it is
-        // set whatever the parameter's type and compiles to `ɵɵinjectAttribute`.
-        return R3DependencyMetadata {
-            token: Some(match attribute_source {
-                Some(source) => crate::output::oxc_converter::raw_source(allocator, source),
-                None => name.clone_in(allocator),
-            }),
-            attribute_name_type: Some(name),
-            host,
-            optional,
-            self_,
-            skip_self,
-            type_only_invalid: false,
-        };
-    }
-
-    R3DependencyMetadata {
-        token,
-        attribute_name_type: None,
-        host,
-        optional,
-        self_,
-        skip_self,
-        type_only_invalid: false,
-    }
-}
-
-/// Extract the injection token from a parameter's type annotation.
-///
-/// Returns a bare `ReadVar` expression with the type name. The caller
-/// (`resolve_factory_dep_namespaces` in `transform.rs`) is responsible for
-/// looking up the correct namespace based on the import map and converting
-/// it to a namespace-prefixed `ReadProp` (e.g., `i1.Store`).
-fn extract_param_token<'a>(
-    allocator: &'a Allocator,
-    param: crate::util::CtorParam<'_, 'a>,
-) -> Option<OutputExpression<'a>> {
-    let type_annotation = param.type_annotation?;
-    // Narrow `T | null` unions to `T` to match the reference compiler.
-    let ts_type = crate::util::resolve_di_token_type(&type_annotation.type_annotation)?;
-
-    // Handle TSTypeReference: `SomeClass`, or a qualified `ns.SomeClass`.
-    if let oxc_ast::ast::TSType::TSTypeReference(type_ref) = ts_type {
-        return crate::util::type_name_to_value_expr(allocator, &type_ref.type_name);
-    }
-
-    // For primitive types or other patterns, return None (invalid dependency)
-    None
 }
 
 /// Check if a class has an `ngOnChanges` method (non-static).
@@ -617,6 +434,25 @@ impl<'a> StringConsts<'a> {
     /// `noValueDeclaration` for it.
     pub(crate) fn is_imported_no_value(&self, path: &[Ident<'_>]) -> bool {
         contains_path(&self.imported_no_values, path)
+    }
+
+    /// Whether the type `path` (`["ns", .., "Name"]`) of a parameter of `class`'s constructor
+    /// names an interface, a type alias or a `const enum`, so that it has no value to inject
+    /// (`noValueDeclaration` in ngtsc's `typeToValue`). An `imported` one is known only when
+    /// the cross-file analysis followed the import.
+    pub(crate) fn type_names_no_value(
+        &self,
+        path: &[Ident<'_>],
+        class: &Class<'_>,
+        imported: bool,
+    ) -> bool {
+        if imported {
+            self.is_imported_const_enum(path) || self.is_imported_no_value(path)
+        } else {
+            self.local_decls().is_some_and(|decls| {
+                decls.is_type_only_token(path, class) || decls.is_const_enum(path)
+            })
+        }
     }
 
     /// Record whether the project's lib gives `Iterator` a value (see

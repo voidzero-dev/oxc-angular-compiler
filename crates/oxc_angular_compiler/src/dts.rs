@@ -565,10 +565,11 @@ fn generate_ctor_deps_type_from_component_deps(deps: Option<&[R3DependencyMetada
     match deps {
         None => "never".to_string(),
         Some(deps) => generate_ctor_deps_type(deps.iter().map(|d| {
-            let attribute_entry = d
-                .attribute_name
-                .as_ref()
-                .map(|name| format!("attribute: \"{}\"", escape_dts_string(name.as_str())));
+            // As ngtsc's `createCtorDepType`: the attribute name's literal type.
+            let attribute_entry = d.is_attribute.then(|| match &d.attribute_name {
+                Some(name) => format!("attribute: \"{}\"", escape_dts_string(name.as_str())),
+                None => "attribute: unknown".to_string(),
+            });
             (attribute_entry, d.optional, d.host, d.self_, d.skip_self)
         })),
     }

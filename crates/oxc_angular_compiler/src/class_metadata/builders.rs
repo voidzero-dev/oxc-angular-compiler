@@ -1116,11 +1116,11 @@ fn is_top_level_class(program: &Program<'_>, class: &Class<'_>) -> bool {
 
 /// The `TSTypeReference` a ctor-param annotation narrows to, mirroring
 /// `getConstructorParameters` (`typescript.ts`): `T | null` unions keep the
-/// single non-`null` member. Unlike `resolve_di_token_type` (DI tokens), this
-/// does NOT unwrap `TSParenthesizedType` — `typeToValue` sees the parenthesized
-/// node and rejects it, so `(X | null)` and `(X) | null` are `UNAVAILABLE`.
-/// Also `pub(crate)` for import elision, which needs the same narrowing to
-/// keep default imports that metadata `type:` emits by local name.
+/// single non-`null` member. It does NOT unwrap `TSParenthesizedType` —
+/// `typeToValue` sees the parenthesized node and rejects it, so `(X | null)`
+/// and `(X) | null` are `UNAVAILABLE`. The DI token of the parameter is read
+/// from it too, and import elision needs the same narrowing to keep default
+/// imports that metadata `type:` emits by local name.
 pub fn param_type_reference<'t, 'a>(
     ts_type: &'t TSType<'a>,
 ) -> Option<&'t oxc_ast::ast::TSTypeReference<'a>> {

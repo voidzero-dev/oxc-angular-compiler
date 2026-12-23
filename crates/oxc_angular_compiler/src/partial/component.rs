@@ -911,18 +911,11 @@ fn clone_factory_deps<'a>(
         Some(deps) => {
             let mut out = Vec::with_capacity_in(deps.len(), &allocator);
             for dep in deps {
-                let token_expr = dep.token.as_ref().map(|t| {
-                    crate::component::create_token_expression(allocator, dep, t, namespace_registry)
-                });
-                let attr_expr = dep.attribute_name.as_ref().map(|a| {
-                    OutputExpression::Literal(Box::new_in(
-                        LiteralExpr { value: LiteralValue::String(a.clone()), source_span: None },
-                        &allocator,
-                    ))
-                });
                 out.push(R3DependencyMetadata {
-                    token: token_expr,
-                    attribute_name_type: attr_expr,
+                    token: dep.token_expression(allocator, namespace_registry),
+                    attribute_name_type: dep.is_attribute.then(|| {
+                        crate::factory::attribute_name_type(allocator, dep.attribute_name)
+                    }),
                     host: dep.host,
                     optional: dep.optional,
                     self_: dep.self_,
