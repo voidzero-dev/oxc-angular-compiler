@@ -81,6 +81,7 @@ pub fn compile_directive<'a>(
         pool_starting_index,
         &mut SharedPool::default(),
         angular_version,
+        None,
     )
 }
 
@@ -88,6 +89,7 @@ pub fn compile_directive<'a>(
 ///
 /// `shared_pool` holds what the earlier classes of the file pooled. The directive's query
 /// predicates reuse those literals and add to them, as ngtsc has one pool per file.
+/// `legacy_optional_chaining` is ngtsc's option of that name, for the host bindings.
 pub fn compile_directive_from_metadata<'a>(
     allocator: &'a Allocator,
     core_namespace: &'a str,
@@ -95,6 +97,7 @@ pub fn compile_directive_from_metadata<'a>(
     pool_starting_index: u32,
     shared_pool: &mut SharedPool<'a>,
     angular_version: Option<crate::AngularVersion>,
+    legacy_optional_chaining: Option<bool>,
 ) -> DirectiveCompileResult<'a> {
     // Build the base directive fields, passing pool_starting_index for host bindings
     let (definition_map, next_pool_index, host_declarations, errors) = build_base_directive_fields(
@@ -104,6 +107,7 @@ pub fn compile_directive_from_metadata<'a>(
         pool_starting_index,
         shared_pool,
         angular_version,
+        legacy_optional_chaining,
     );
 
     // Add features
@@ -137,6 +141,7 @@ fn build_base_directive_fields<'a>(
     pool_starting_index: u32,
     shared_pool: &mut SharedPool<'a>,
     angular_version: Option<crate::AngularVersion>,
+    legacy_optional_chaining: Option<bool>,
 ) -> (
     Vec<'a, LiteralMapEntry<'a>>,
     u32,
@@ -228,6 +233,7 @@ fn build_base_directive_fields<'a>(
             next_pool_index,
             shared_pool,
             angular_version,
+            legacy_optional_chaining,
         ) {
             next_pool_index = new_pool_index;
             errors = result.errors;
@@ -691,6 +697,7 @@ fn compile_directive_host_bindings<'a>(
     pool_starting_index: u32,
     shared_pool: &mut SharedPool<'a>,
     angular_version: Option<crate::AngularVersion>,
+    legacy_optional_chaining: Option<bool>,
 ) -> Option<(HostBindingCompilationResult<'a>, u32)> {
     let host = &metadata.host;
 
@@ -719,7 +726,7 @@ fn compile_directive_host_bindings<'a>(
         input,
         pool_starting_index,
         angular_version,
-        None,
+        legacy_optional_chaining,
     );
     job.core_namespace = Ident::from(core_namespace);
     job.pool.inherit_shared(std::mem::take(shared_pool));

@@ -88,6 +88,7 @@ pub fn generate_directive_definitions<'a>(
     shared_pool: &mut SharedPool<'a>,
     compilation_mode: CompilationMode,
     angular_version: Option<crate::AngularVersion>,
+    legacy_optional_chaining: Option<bool>,
 ) -> DirectiveDefinitions<'a> {
     // IMPORTANT: Generate ɵfac BEFORE ɵdir to match Angular's namespace index assignment order.
     // Angular processes results in order [fac, def, ...] during the transform phase
@@ -104,6 +105,7 @@ pub fn generate_directive_definitions<'a>(
                 pool_starting_index,
                 shared_pool,
                 angular_version,
+                legacy_optional_chaining,
             );
             DirectiveDefinitions {
                 dir_definition: dir.expression,
@@ -160,6 +162,7 @@ fn generate_dir_definition<'a>(
     pool_starting_index: u32,
     shared_pool: &mut SharedPool<'a>,
     angular_version: Option<crate::AngularVersion>,
+    legacy_optional_chaining: Option<bool>,
 ) -> DirectiveCompileResult<'a> {
     compile_directive_from_metadata(
         allocator,
@@ -168,6 +171,7 @@ fn generate_dir_definition<'a>(
         pool_starting_index,
         shared_pool,
         angular_version,
+        legacy_optional_chaining,
     )
 }
 
@@ -299,6 +303,7 @@ mod tests {
             0,
             &mut SharedPool::default(),
             CompilationMode::Full,
+            None,
             None,
         );
 
@@ -480,6 +485,7 @@ mod tests {
             0,
             &mut SharedPool::default(),
             None,
+            None,
         )
         .expression;
 
@@ -540,6 +546,7 @@ mod tests {
             &mut SharedPool::default(),
             CompilationMode::Full,
             None,
+            None,
         );
         let next_index = definitions1.next_pool_index;
 
@@ -585,6 +592,7 @@ mod tests {
             next_index,
             &mut SharedPool::default(),
             CompilationMode::Full,
+            None,
             None,
         );
 

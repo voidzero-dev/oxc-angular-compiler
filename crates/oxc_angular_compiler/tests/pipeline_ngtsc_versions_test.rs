@@ -734,3 +734,30 @@ fn the_linker_reports_a_host_binding_without_a_value() {
         }
     }
 }
+
+#[test]
+fn legacy_optional_chaining_applies_to_host_bindings() {
+    for class in ["Component({template: '', ", "Directive({"] {
+        let source = format!(
+            "import {{Component, Directive}} from '@angular/core';\n@{class}selector: '[x]', host: {{'[id]': 'getData()?.id'}}}})\nexport class X {{ getData: any; }}\n"
+        );
+        for (legacy_optional_chaining, expected) in [
+            (None, r#"ɵɵdomProperty("id",ctx.getData()?.id)"#),
+            (Some(false), r#"ɵɵdomProperty("id",ctx.getData()?.id)"#),
+            (
+                Some(true),
+                r#"ɵɵdomProperty("id",(((tmp_0_0=ctx.getData())==null)?null:tmp_0_0.id))"#,
+            ),
+        ] {
+            let allocator = Allocator::default();
+            let options = TransformOptions {
+                angular_version: AngularVersion::parse(LATEST),
+                legacy_optional_chaining,
+                ..Default::default()
+            };
+            let result = transform_angular_file(&allocator, "x.ts", &source, Some(&options), None);
+            let code: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
+            assert!(code.contains(expected), "{class}: {code}");
+        }
+    }
+}

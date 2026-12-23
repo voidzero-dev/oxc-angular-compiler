@@ -6686,6 +6686,7 @@ fn transform_angular_file_aot(
                         &mut shared_pool,
                         options.compilation_mode,
                         options.angular_version,
+                        options.legacy_optional_chaining,
                     );
 
                     // Update shared_pool_index for the next compilation
