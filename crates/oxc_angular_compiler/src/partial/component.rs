@@ -104,6 +104,7 @@ pub struct PartialComponentInputs<'a, 'm> {
 pub struct LocalImport<'a> {
     /// The name `imports` or the NgModule knows it by.
     pub name: Ident<'a>,
+    /// Its kind, and what matches it in a template.
     pub dependency: TemplateDependency<'a>,
     /// Whether the declaration lists it: the template uses it, and no `@defer`
     /// block loads it.

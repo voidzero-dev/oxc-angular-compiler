@@ -29,8 +29,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    ClassBody, ClassElement, Declaration, Expression, ImportDeclarationSpecifier, Program,
-    PropertyKey, Statement, TSNamespaceDeclarationBody, TSQualifiedName, TSTypeName,
+    ClassBody, ClassElement, Declaration, ImportDeclarationSpecifier, Program, PropertyKey,
+    Statement, TSNamespaceDeclarationBody, TSQualifiedName, TSTypeName,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;

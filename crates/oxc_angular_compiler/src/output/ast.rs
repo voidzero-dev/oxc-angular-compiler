@@ -511,9 +511,13 @@ pub struct LiteralArrayExpr<'a> {
 /// Object literal entry.
 #[derive(Debug)]
 pub struct LiteralMapEntry<'a> {
+    /// The key; empty for a spread.
     pub key: Ident<'a>,
+    /// The value, or what is spread.
     pub value: OutputExpression<'a>,
+    /// Whether the key is printed in quotes.
     pub quoted: bool,
+    /// Whether it is a spread (`...value`).
     pub is_spread: bool,
     /// The key is source text, quotes included, printed as is. ngtsc copies an
     /// object from the source as written, so a quoted key with text outside ASCII
@@ -528,6 +532,7 @@ pub struct LiteralMapEntry<'a> {
 }
 
 impl<'a> LiteralMapEntry<'a> {
+    /// `key: value`.
     pub fn new(key: Ident<'a>, value: OutputExpression<'a>, quoted: bool) -> Self {
         Self {
             key,
@@ -540,6 +545,7 @@ impl<'a> LiteralMapEntry<'a> {
         }
     }
 
+    /// `...value`.
     pub fn spread(value: OutputExpression<'a>) -> Self {
         Self { is_spread: true, ..Self::new(Ident::from(""), value, false) }
     }

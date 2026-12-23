@@ -2113,6 +2113,7 @@ const MAX_BASE_STEPS: u32 = 64;
 /// A base class that an `extends` clause reads from another module, for the
 /// walk of [`inherited_ctor`] to go on in the file that declares it.
 #[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "cross_file_elision"), expect(dead_code))]
 pub(crate) struct ImportedBase {
     /// The module specifier, as the file with the `extends` clause writes it.
     pub module: std::string::String,

@@ -109,6 +109,7 @@ pub(crate) fn depth_limit_reached() {
 
 /// Whether this thread's input nests deeper than a limit of [`depth_limits`], as far as it was
 /// read.
+#[cfg(feature = "cross_file_elision")]
 pub(crate) fn is_depth_limit_reached() -> bool {
     DEPTH_LIMIT_REACHED.get()
 }
@@ -146,6 +147,7 @@ pub fn source_fits(source: &str) -> bool {
 
 /// What `read` makes of a parse of `source`, on this thread or, if it nests deeper than the
 /// limit here, on one with a large stack. `None` when the source cannot be parsed there either.
+#[cfg(feature = "cross_file_elision")]
 pub(crate) fn read_source<T: Send>(source: &str, read: impl FnOnce() -> T + Send) -> Option<T> {
     if source_depth::nests_at_most(source, depth_limits().source) {
         return Some(read());

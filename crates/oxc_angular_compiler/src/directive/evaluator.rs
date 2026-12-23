@@ -3496,6 +3496,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TransformFunction {
     /// Not a function: a class.
+    #[cfg(feature = "cross_file_elision")]
     No,
     Generic,
     Overloaded,
@@ -3536,6 +3537,7 @@ impl TransformFunction {
     /// the class of the input.
     fn error(self) -> Option<(&'static str, bool)> {
         Some(match self {
+            #[cfg(feature = "cross_file_elision")]
             Self::No => ("Input transform must be a function", true),
             Self::Generic => ("Input transform function cannot be generic", true),
             Self::Overloaded => ("Input transform function cannot have multiple signatures", true),

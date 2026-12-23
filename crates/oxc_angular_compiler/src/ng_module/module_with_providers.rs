@@ -280,6 +280,7 @@ fn object_ng_module<'b, 'a>(
 }
 
 /// How a constant's initializer gives a `ModuleWithProviders`.
+#[cfg(feature = "cross_file_elision")]
 pub enum MwpInit<'b, 'a> {
     /// `Class.method(...)` or `ns.Class.method(...)`.
     Call { namespace: Option<&'b str>, class: &'b str, method: &'b str },
@@ -289,6 +290,7 @@ pub enum MwpInit<'b, 'a> {
 
 /// How `init` gives a `ModuleWithProviders`, if it is one of the shapes
 /// ngtsc can evaluate to one.
+#[cfg(feature = "cross_file_elision")]
 pub fn module_with_providers_init<'b, 'a>(init: &'b Expression<'a>) -> Option<MwpInit<'b, 'a>> {
     match evaluated(init) {
         Expression::CallExpression(call) => {
