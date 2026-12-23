@@ -7,14 +7,14 @@
 //!
 //! ## Source Map Support
 //!
-//! The emitter supports source map generation via the `ParseSourceSpan` type.
-//! Each emitted code part can be associated with a source span, which is used
-//! to generate V3 source maps for debugging.
+//! On request, the emitter records which parts of the code come from where, as
+//! [`Mark`]s: at the start and the end of the nodes that ngtsc's translator gives a
+//! source map range.
 //!
-//! See: `packages/compiler/src/output/abstract_emitter.ts:126-184`
+//! See: `packages/compiler-cli/src/ngtsc/translator/src/translator.ts`
 
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::rc::Rc;
 
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::Span;
@@ -22,11 +22,11 @@ use oxc_str::Ident;
 
 use super::ast::{
     ArrowFunctionBody, BinaryOperator, DeclareVarStmt, DynamicImportUrl, FnParam, LeadingComment,
-    LiteralValue, OutputExpression, OutputStatement, UnaryOperator,
+    LiteralArrayExpr, LiteralValue, OutputExpression, OutputStatement, UnaryOperator,
 };
+use super::source_map::{ClassNames, EmittedCode, Mark, is_file_node};
 use crate::AngularVersion;
 use crate::util::lone_surrogate::{Piece, has_lone_surrogate, pieces, split_first_piece};
-use crate::util::{ParseSourceFile, ParseSourceSpan};
 
 // ============================================================================
 // Constants
@@ -34,12 +34,13 @@ use crate::util::{ParseSourceFile, ParseSourceSpan};
 
 const INDENT_WITH: &str = "  ";
 const LINE_LENGTH_LIMIT: usize = 80;
+const PURE_COMMENT: &str = "/*@__PURE__*/ ";
 
 // ============================================================================
 // Emitter Context
 // ============================================================================
 
-/// A single emitted line with source span tracking.
+/// A single emitted line.
 ///
 /// See: `packages/compiler/src/output/abstract_emitter.ts:18-23`
 #[derive(Debug)]
@@ -51,11 +52,12 @@ struct EmittedLine {
     start: usize,
     /// Length of its text in characters.
     parts_length: usize,
+    /// The index of its first mark in [`EmitterContext::marks`].
+    first_mark: usize,
 }
 
 /// Context for emitting code, managing indentation and lines.
 ///
-/// Tracks source spans for source map generation.
 /// See: `packages/compiler/src/output/abstract_emitter.ts:45-126`
 #[derive(Debug)]
 pub struct EmitterContext {
@@ -66,14 +68,11 @@ pub struct EmitterContext {
     text: String,
     /// All emitted lines.
     lines: Vec<EmittedLine>,
-    /// The parts of [`Self::text`] with a source span, by where they start.
-    /// Kept only with a source file.
-    src_spans: Vec<(usize, ParseSourceSpan)>,
+    /// Where the parts of [`Self::text`] come from, by their offsets in it. `None` when
+    /// nothing needs them.
+    marks: Option<Vec<Mark>>,
     /// Diagnostics collected during emission.
     pub diagnostics: std::vec::Vec<OxcDiagnostic>,
-    /// Source file for source map generation.
-    /// Stores the URL, content, and provides byte offset to line/column conversion.
-    source_file: Option<Arc<ParseSourceFile>>,
 }
 
 impl EmitterContext {
@@ -82,27 +81,23 @@ impl EmitterContext {
         Self {
             indent: 0,
             text: String::new(),
-            lines: vec![EmittedLine { indent: 0, start: 0, parts_length: 0 }],
-            src_spans: Vec::new(),
+            lines: vec![EmittedLine { indent: 0, start: 0, parts_length: 0, first_mark: 0 }],
+            marks: None,
             diagnostics: std::vec::Vec::new(),
-            source_file: None,
         }
     }
 
-    /// Create a new context with source file information for source maps.
-    ///
-    /// The `ParseSourceFile` provides both the source URL and content,
-    /// plus efficient byte offset to line/column conversion.
-    pub fn with_source_file(source_file: Arc<ParseSourceFile>) -> Self {
-        Self { source_file: Some(source_file), ..Self::new() }
+    /// Create a new context that records where the code comes from.
+    pub fn with_marks() -> Self {
+        Self { marks: Some(Vec::new()), ..Self::new() }
     }
 
-    /// Convert an `oxc_span::Span` (byte offsets) to a `ParseSourceSpan` (line/column).
-    ///
-    /// Returns `None` if no source file is available.
-    pub fn span_to_source_span(&self, span: Span) -> Option<ParseSourceSpan> {
-        let file = self.source_file.as_ref()?;
-        Some(ParseSourceSpan::from_offsets(file, span.start, span.end, None, None))
+    /// Records that the text from here on comes from `position`, after `skip` more bytes.
+    #[expect(clippy::cast_possible_truncation, reason = "the code of a file is under 4 GiB")]
+    fn mark(&mut self, skip: usize, position: u32) {
+        if let Some(marks) = &mut self.marks {
+            marks.push(Mark { offset: (self.text.len() + skip) as u32, position });
+        }
     }
 
     /// Get the current line.
@@ -128,36 +123,47 @@ impl EmitterContext {
         &mut self.lines[len - 1]
     }
 
-    /// Print a string to the current line without source mapping.
-    pub fn print(&mut self, part: &str) {
-        self.print_with_span(part, None);
+    /// Records that a node from `span` starts here.
+    fn mark_start(&mut self, span: Option<Span>) {
+        if let Some(span) = span {
+            self.mark(0, span.start);
+        }
     }
 
-    /// Print a string with an optional source span for source mapping.
+    /// Marks the words of `text`, the next to print, which was copied from `span`.
+    fn mark_copy(&mut self, text: &str, span: Option<Span>) {
+        if let (Some(marks), Some(span)) = (&mut self.marks, span) {
+            let offset = self.text.len() as u32;
+            marks.extend(word_starts(text).map(|start| Mark {
+                offset: offset + start as u32,
+                position: span.start + start as u32,
+            }));
+        }
+    }
+
+    /// Records that a node from `span` ends here.
+    fn mark_end(&mut self, span: Option<Span>) {
+        if let Some(span) = span {
+            self.mark(0, span.end);
+        }
+    }
+
+    /// Print a string to the current line.
     ///
-    /// This is the core print method that tracks source spans.
     /// See: `packages/compiler/src/output/abstract_emitter.ts:89-98`
-    pub fn print_with_span(&mut self, part: &str, source_span: Option<ParseSourceSpan>) {
+    pub fn print(&mut self, part: &str) {
         if !part.is_empty() {
             // Count Unicode characters, not bytes.
             // This matches Angular's JavaScript behavior where "ɵɵ" counts as 2 chars.
             let chars = if part.is_ascii() { part.len() } else { part.chars().count() };
             self.current_line_mut().parts_length += chars;
-            if let Some(span) = source_span.filter(|_| self.source_file.is_some()) {
-                self.src_spans.push((self.text.len(), span));
-            }
             self.text.push_str(part);
         }
     }
 
     /// Print a string and start a new line.
     pub fn println(&mut self, part: &str) {
-        self.println_with_span(part, None);
-    }
-
-    /// Print a string with source span and start a new line.
-    pub fn println_with_span(&mut self, part: &str, source_span: Option<ParseSourceSpan>) {
-        self.print_with_span(part, source_span);
+        self.print(part);
         self.newline();
     }
 
@@ -167,6 +173,7 @@ impl EmitterContext {
             indent: self.indent,
             start: self.text.len(),
             parts_length: 0,
+            first_mark: self.marks.as_ref().map_or(0, Vec::len),
         });
     }
 
@@ -233,84 +240,25 @@ impl EmitterContext {
         source
     }
 
-    /// Generate a source map from the accumulated source spans.
-    ///
-    /// Returns `None` if no source file information was provided or no mappings exist.
-    ///
-    /// See: `packages/compiler/src/output/abstract_emitter.ts:126-184`
-    pub fn to_source_map(
-        &self,
-        generated_file: Option<&str>,
-    ) -> Option<oxc_sourcemap::OwnedSourceMap> {
-        // Need source file to generate a source map
-        let source_file = self.source_file.as_ref()?;
-        let source_url = &source_file.url;
-        let source_content = Some(source_file.content.as_ref());
-
-        let mut builder = oxc_sourcemap::SourceMapBuilder::default();
-
-        // Set the generated file name if provided
-        if let Some(file) = generated_file {
-            builder.set_file(file);
-        }
-
-        // Register the source file with content
-        let source_id =
-            builder.set_source_and_content(source_url.as_ref(), source_content.unwrap_or(" "));
-
-        let mut has_mappings = false;
-        let mut src_spans = self.src_spans.iter().peekable();
-
-        // Iterate through each line
-        for (generated_line, (line, text)) in self.source_lines().enumerate() {
-            let indent_len = line.indent * INDENT_WITH.len();
-
-            // Track which spans we've seen to deduplicate consecutive mappings
-            let mut last_span: Option<&ParseSourceSpan> = None;
-
-            while let Some((start, span)) =
-                src_spans.next_if(|(start, _)| *start < line.start + text.len())
-            {
-                // Only emit a mapping if the span is different from the last one
-                let should_emit = match last_span {
-                    None => true,
-                    Some(last) => {
-                        span.start.offset != last.start.offset
-                            || span.start.line != last.start.line
-                            || span.start.col != last.start.col
-                    }
-                };
-
-                if should_emit {
-                    // Calculate column position within the generated line
-                    let generated_col = indent_len + start - line.start;
-                    #[expect(clippy::cast_possible_truncation)]
-                    builder.add_token(
-                        generated_line as u32,
-                        generated_col as u32,
-                        span.start.line,
-                        span.start.col,
-                        Some(source_id),
-                        None,
-                    );
-                    has_mappings = true;
-                    last_span = Some(span);
-                }
+    /// Convert the context to its source, with the marks if they were recorded.
+    pub fn into_code(self) -> EmittedCode {
+        let code = self.to_source();
+        let Some(mut marks) = self.marks else { return code.into() };
+        // The marks move by the indentation and the line breaks up to their line.
+        let mut inserted = 0;
+        for (index, line) in self.lines.iter().enumerate() {
+            let next = self.lines.get(index + 1);
+            let end = next.map_or(self.text.len(), |next| next.start);
+            if line.start < end {
+                inserted += line.indent * INDENT_WITH.len();
             }
+            let end_mark = next.map_or(marks.len(), |next| next.first_mark);
+            for mark in &mut marks[line.first_mark..end_mark] {
+                mark.offset += inserted as u32;
+            }
+            inserted += 1;
         }
-
-        if has_mappings { Some(builder.into_owned_sourcemap()) } else { None }
-    }
-
-    /// Generate source and source map together.
-    ///
-    /// Returns a tuple of (source_code, source_map).
-    /// The source map may be `None` if no source file information was provided.
-    pub fn to_source_with_map(
-        &self,
-        generated_file: Option<&str>,
-    ) -> (String, Option<oxc_sourcemap::OwnedSourceMap>) {
-        (self.to_source(), self.to_source_map(generated_file))
+        EmittedCode { code, marks }
     }
 }
 
@@ -323,44 +271,6 @@ impl Default for EmitterContext {
 // ============================================================================
 // JavaScript Emitter
 // ============================================================================
-
-// ============================================================================
-// Source Span Helpers
-// ============================================================================
-
-/// Get the source span from an `OutputExpression`.
-fn get_source_span(expr: &OutputExpression<'_>) -> Option<Span> {
-    match expr {
-        OutputExpression::Literal(e) => e.source_span,
-        OutputExpression::LiteralArray(e) => e.source_span,
-        OutputExpression::LiteralMap(e) => e.source_span,
-        OutputExpression::RegularExpressionLiteral(e) => e.source_span,
-        OutputExpression::TemplateLiteral(e) => e.source_span,
-        OutputExpression::TaggedTemplateLiteral(e) => e.source_span,
-        OutputExpression::ReadVar(e) => e.source_span,
-        OutputExpression::ReadProp(e) => e.source_span,
-        OutputExpression::ReadKey(e) => e.source_span,
-        OutputExpression::BinaryOperator(e) => e.source_span,
-        OutputExpression::UnaryOperator(e) => e.source_span,
-        OutputExpression::Conditional(e) => e.source_span,
-        OutputExpression::Not(e) => e.source_span,
-        OutputExpression::Typeof(e) => e.source_span,
-        OutputExpression::Void(e) => e.source_span,
-        OutputExpression::Parenthesized(e) => e.source_span,
-        OutputExpression::Comma(e) => e.source_span,
-        OutputExpression::Function(e) => e.source_span,
-        OutputExpression::ArrowFunction(e) => e.source_span,
-        OutputExpression::InvokeFunction(e) => e.source_span,
-        OutputExpression::Instantiate(e) => e.source_span,
-        OutputExpression::DynamicImport(e) => e.source_span,
-        OutputExpression::External(e) => e.source_span,
-        OutputExpression::LocalizedString(e) => e.source_span,
-        OutputExpression::WrappedNode(e) => e.source_span,
-        OutputExpression::WrappedIrNode(e) => e.source_span,
-        OutputExpression::SpreadElement(e) => e.source_span,
-        OutputExpression::RawSource(e) => e.source_span,
-    }
-}
 
 // ============================================================================
 // JavaScript Emitter
@@ -378,6 +288,10 @@ pub struct JsEmitter {
     non_ascii: NonAscii,
     /// What to print before code that may have type errors ([`ts_ignore_comment`]).
     ts_ignore: &'static str,
+    /// Whether to record where the code comes from.
+    marks: bool,
+    /// Where a class that the code mentions is declared.
+    class_names: Option<Rc<ClassNames>>,
 }
 
 const TS_IGNORE: &str = "/* @ts-ignore */ ";
@@ -397,6 +311,8 @@ impl JsEmitter {
             core_namespace: None,
             non_ascii: NonAscii::Escape,
             ts_ignore: TS_IGNORE,
+            marks: false,
+            class_names: None,
         }
     }
 
@@ -419,6 +335,47 @@ impl JsEmitter {
     pub fn for_version(mut self, version: Option<AngularVersion>) -> Self {
         self.ts_ignore = ts_ignore_comment(version);
         self
+    }
+
+    /// This emitter, with whether [`Self::emit_expression_code`] and
+    /// [`Self::emit_statement_code`] record where the code comes from.
+    #[must_use]
+    pub fn with_marks(mut self, marks: bool) -> Self {
+        self.marks = marks;
+        self
+    }
+
+    /// This emitter, with where the classes that the code mentions are declared.
+    #[must_use]
+    pub fn with_class_names(mut self, class_names: Option<&Rc<ClassNames>>) -> Self {
+        self.class_names = class_names.cloned();
+        self
+    }
+
+    /// The context for code with marks, if the emitter records them.
+    fn code_context(&self) -> EmitterContext {
+        if self.marks { EmitterContext::with_marks() } else { EmitterContext::new() }
+    }
+
+    /// Emit an expression, with its marks if [asked for](Self::with_marks).
+    pub fn emit_expression_code(&self, expr: &OutputExpression<'_>) -> EmittedCode {
+        let mut ctx = self.code_context();
+        self.visit_expression(expr, &mut ctx);
+        ctx.into_code()
+    }
+
+    /// Emit a statement, with its marks if [asked for](Self::with_marks).
+    pub fn emit_statement_code(&self, stmt: &OutputStatement<'_>) -> EmittedCode {
+        let mut ctx = self.code_context();
+        self.visit_statement(stmt, &mut ctx);
+        ctx.into_code()
+    }
+
+    /// Emit multiple statements, with their marks if [asked for](Self::with_marks).
+    pub fn emit_statements_code(&self, stmts: &[OutputStatement<'_>]) -> EmittedCode {
+        let mut ctx = self.code_context();
+        self.visit_all_statements(stmts, &mut ctx);
+        ctx.into_code()
     }
 
     /// `s` as a quoted string literal, in this emitter's style.
@@ -445,36 +402,6 @@ impl JsEmitter {
         let mut ctx = EmitterContext::new();
         self.visit_all_statements(stmts, &mut ctx);
         ctx.to_source()
-    }
-
-    /// Emit an expression with source map support.
-    ///
-    /// Returns a tuple of (source_code, source_map).
-    /// The source map will be present if source spans are available in the expression.
-    pub fn emit_expression_with_source_map<'a>(
-        &self,
-        expr: &OutputExpression<'a>,
-        source_file: Arc<ParseSourceFile>,
-        generated_file: Option<&str>,
-    ) -> (String, Option<oxc_sourcemap::OwnedSourceMap>) {
-        let mut ctx = EmitterContext::with_source_file(source_file);
-        self.visit_expression(expr, &mut ctx);
-        ctx.to_source_with_map(generated_file)
-    }
-
-    /// Emit multiple statements with source map support.
-    ///
-    /// Returns a tuple of (source_code, source_map).
-    /// The source map will be present if source spans are available in the statements.
-    pub fn emit_statements_with_source_map<'a>(
-        &self,
-        stmts: &[OutputStatement<'a>],
-        source_file: Arc<ParseSourceFile>,
-        generated_file: Option<&str>,
-    ) -> (String, Option<oxc_sourcemap::OwnedSourceMap>) {
-        let mut ctx = EmitterContext::with_source_file(source_file);
-        self.visit_all_statements(stmts, &mut ctx);
-        ctx.to_source_with_map(generated_file)
     }
 
     // ========================================================================
@@ -678,16 +605,61 @@ impl JsEmitter {
     // Expression Visitors
     // ========================================================================
 
-    fn visit_expression<'a>(&self, expr: &OutputExpression<'a>, ctx: &mut EmitterContext) {
-        // Get the source span for this expression (if available)
-        let source_span = get_source_span(expr).and_then(|span| ctx.span_to_source_span(span));
+    fn visit_expression(&self, expr: &OutputExpression<'_>, ctx: &mut EmitterContext) {
+        if ctx.marks.is_some() {
+            let span = match expr {
+                OutputExpression::ReadVar(name) if name.source_span.is_none() => self
+                    .class_names
+                    .as_ref()
+                    .and_then(|names| names.get(name.name.as_str()).copied()),
+                _ => mapped_span(expr),
+            };
+            self.visit_expression_at(expr, span, ctx);
+        } else {
+            self.print_expression(expr, ctx);
+        }
+    }
 
+    /// Visits an expression that comes from `span` if there is one, wherever it says it does.
+    fn visit_expression_or_at(
+        &self,
+        expr: &OutputExpression<'_>,
+        span: Option<Span>,
+        ctx: &mut EmitterContext,
+    ) {
+        if span.is_some() && ctx.marks.is_some() {
+            self.visit_expression_at(expr, span, ctx);
+        } else {
+            self.visit_expression(expr, ctx);
+        }
+    }
+
+    /// Visits an expression that comes from `span`, marking its start and its end, as
+    /// TypeScript's emitter maps those of a node with a source map range.
+    fn visit_expression_at(
+        &self,
+        expr: &OutputExpression<'_>,
+        span: Option<Span>,
+        ctx: &mut EmitterContext,
+    ) {
+        let Some(span) = span else { return self.print_expression(expr, ctx) };
+        // The node starts after its comment.
+        let comment = match expr {
+            OutputExpression::InvokeFunction(call) if call.pure => PURE_COMMENT.len(),
+            _ => 0,
+        };
+        ctx.mark(comment, span.start);
+        self.print_expression(expr, ctx);
+        ctx.mark(0, span.end);
+    }
+
+    fn print_expression<'a>(&self, expr: &OutputExpression<'a>, ctx: &mut EmitterContext) {
         match expr {
-            OutputExpression::Literal(e) => self.visit_literal(&e.value, source_span, ctx),
-            OutputExpression::LiteralArray(e) => self.visit_literal_array(&e.entries, ctx),
+            OutputExpression::Literal(e) => self.visit_literal(&e.value, ctx),
+            OutputExpression::LiteralArray(e) => self.visit_literal_array(e, ctx),
             OutputExpression::LiteralMap(e) => self.visit_literal_map(&e.entries, ctx),
             OutputExpression::RegularExpressionLiteral(e) => {
-                ctx.print_with_span("/", source_span);
+                ctx.print("/");
                 ctx.print(&e.body);
                 ctx.print("/");
                 if let Some(ref flags) = e.flags {
@@ -699,24 +671,20 @@ impl JsEmitter {
                 self.visit_tagged_template_literal(e, ctx);
             }
             OutputExpression::ReadVar(e) => {
-                // Variable references are key for source mapping - map the variable name
-                let var_span = e.source_span.and_then(|span| ctx.span_to_source_span(span));
                 let name = match &self.core_namespace {
                     Some(ns) if e.name == crate::r3::CORE_ALIAS => ns.as_str(),
                     _ => e.name.as_str(),
                 };
-                ctx.print_with_span(name, var_span);
+                ctx.print(name);
             }
             OutputExpression::ReadProp(e) => {
                 self.visit_receiver(&e.receiver, ctx);
-                // Map the property name to its source location
-                let prop_span = e.source_span.and_then(|span| ctx.span_to_source_span(span));
                 // A name with a stored lone surrogate (`'q\uD800'`) can only be
                 // written as a key (ngtsc prints it raw, as U+FFFD).
                 if has_lone_surrogate(&e.name) {
                     ctx.print(if e.optional { "?.[" } else { "[" });
                     let key = self.quote(&e.name);
-                    ctx.print_with_span(&key, prop_span);
+                    ctx.print(&key);
                     ctx.print("]");
                 } else {
                     // The first dot after an integer belongs to the number: `1..toFixed()`.
@@ -724,7 +692,11 @@ impl JsEmitter {
                         ctx.print(".");
                     }
                     ctx.print(if e.optional { "?." } else { "." });
-                    ctx.print_with_span(&e.name, prop_span);
+                    // The name is a node of its own, at the end.
+                    if let Some(span) = e.source_span.filter(|span| is_file_node(*span)) {
+                        ctx.mark(0, span.end - e.name.len() as u32);
+                    }
+                    ctx.print(&e.name);
                 }
             }
             OutputExpression::ReadKey(e) => {
@@ -765,7 +737,7 @@ impl JsEmitter {
                 }
                 let op = unary_operator_to_str(e.operator);
                 if e.is_prefix {
-                    ctx.print_with_span(op, source_span);
+                    ctx.print(op);
                     // `- --a` must not print as `---a`, which parses as `--(-a)`.
                     if starts_with_operator_char(&e.expr, op.as_bytes()[0]) {
                         ctx.print(" ");
@@ -773,7 +745,7 @@ impl JsEmitter {
                     self.visit_operand(&e.expr, ctx);
                 } else {
                     self.visit_operand(&e.expr, ctx);
-                    ctx.print_with_span(op, source_span);
+                    ctx.print(op);
                 }
                 if e.parens {
                     ctx.print(")");
@@ -795,15 +767,15 @@ impl JsEmitter {
                 ctx.print(")");
             }
             OutputExpression::Not(e) => {
-                ctx.print_with_span("!", source_span);
+                ctx.print("!");
                 self.visit_operand(&e.condition, ctx);
             }
             OutputExpression::Typeof(e) => {
-                ctx.print_with_span("typeof ", source_span);
+                ctx.print("typeof ");
                 self.visit_operand(&e.expr, ctx);
             }
             OutputExpression::Void(e) => {
-                ctx.print_with_span("void ", source_span);
+                ctx.print("void ");
                 self.visit_operand(&e.expr, ctx);
             }
             OutputExpression::Parenthesized(e) => {
@@ -838,7 +810,7 @@ impl JsEmitter {
                 ctx.print(")");
             }
             OutputExpression::Function(e) => {
-                ctx.print_with_span("function", source_span);
+                ctx.print("function");
                 if let Some(ref name) = e.name {
                     ctx.print(" ");
                     ctx.print(name);
@@ -854,7 +826,7 @@ impl JsEmitter {
                 ctx.print("}");
             }
             OutputExpression::ArrowFunction(e) => {
-                ctx.print_with_span("(", source_span);
+                ctx.print("(");
                 self.visit_params(&e.params, ctx);
                 ctx.print(") =>");
                 match &e.body {
@@ -882,21 +854,20 @@ impl JsEmitter {
             OutputExpression::InvokeFunction(e) => {
                 // Emit /*@__PURE__*/ annotation if this is a pure call
                 if e.pure {
-                    ctx.print("/*@__PURE__*/ ");
+                    ctx.print(PURE_COMMENT);
                 }
                 self.visit_receiver(&e.fn_expr, ctx);
-                // Map the function call to its source location
                 // Use optional chaining syntax if this is an optional call
                 if e.optional {
-                    ctx.print_with_span("?.(", source_span);
+                    ctx.print("?.(");
                 } else {
-                    ctx.print_with_span("(", source_span);
+                    ctx.print("(");
                 }
                 self.visit_all_expressions(&e.args, ctx, ",");
                 ctx.print(")");
             }
             OutputExpression::Instantiate(e) => {
-                ctx.print_with_span("new ", source_span);
+                ctx.print("new ");
                 // A user `useClass` like `makeClass()` must not take the
                 // constructor arguments: ngtsc emits `new (makeClass())(dep)`.
                 let should_parenthesize = new_callee_needs_parens(&e.class_expr);
@@ -939,8 +910,7 @@ impl JsEmitter {
             OutputExpression::WrappedNode(e) => {
                 // A wrapped node of the class's file is emitted as written, as
                 // ngtsc's `ExpressionTranslatorVisitor.visitWrappedNodeExpr`
-                // does. Its span is in that file, not in the template the
-                // source map points to, so it isn't mapped.
+                // does.
                 ctx.print(&e.node_id);
             }
             OutputExpression::WrappedIrNode(_) => {
@@ -957,30 +927,22 @@ impl JsEmitter {
                 self.visit_expression(&e.expr, ctx);
             }
             OutputExpression::RawSource(e) => {
+                if e.is_copy {
+                    ctx.mark_copy(&e.source, e.source_span);
+                }
                 ctx.print(&e.source);
             }
         }
     }
 
-    fn visit_literal(
-        &self,
-        value: &LiteralValue<'_>,
-        source_span: Option<ParseSourceSpan>,
-        ctx: &mut EmitterContext,
-    ) {
+    fn visit_literal(&self, value: &LiteralValue<'_>, ctx: &mut EmitterContext) {
         match value {
-            LiteralValue::Null => ctx.print_with_span("null", source_span),
-            LiteralValue::Undefined => ctx.print_with_span("undefined", source_span),
-            LiteralValue::Boolean(b) => {
-                ctx.print_with_span(if *b { "true" } else { "false" }, source_span);
-            }
-            LiteralValue::Number(n) => {
-                // Use JS-compatible formatting to match Angular's template literal coercion
-                ctx.print_with_span(&format_number_like_js(*n), source_span);
-            }
-            LiteralValue::String(s) => {
-                ctx.print_with_span(&self.quote(s), source_span);
-            }
+            LiteralValue::Null => ctx.print("null"),
+            LiteralValue::Undefined => ctx.print("undefined"),
+            LiteralValue::Boolean(b) => ctx.print(if *b { "true" } else { "false" }),
+            // Use JS-compatible formatting to match Angular's template literal coercion
+            LiteralValue::Number(n) => ctx.print(&format_number_like_js(*n)),
+            LiteralValue::String(s) => ctx.print(&self.quote(s)),
         }
     }
 
@@ -997,9 +959,11 @@ impl JsEmitter {
     ///     element4,
     ///     element5]
     /// ```
-    fn visit_literal_array<'a>(&self, entries: &[OutputExpression<'a>], ctx: &mut EmitterContext) {
+    fn visit_literal_array(&self, array: &LiteralArrayExpr<'_>, ctx: &mut EmitterContext) {
+        // ngtsc's translator maps each entry, not the array, to the span of the array.
+        let entry_span = array.source_span.filter(|span| !is_file_node(*span));
         ctx.print("[");
-        self.visit_all_expressions(entries, ctx, ",");
+        self.visit_all_expressions_at(&array.entries, entry_span, ctx, ",");
         ctx.print("]");
     }
 
@@ -1036,11 +1000,14 @@ impl JsEmitter {
                 ctx.print(before);
             }
             if entry.is_spread {
+                ctx.mark_start(entry.key_span);
                 ctx.print("...");
                 self.visit_expression(&entry.value, ctx);
+                ctx.mark_end(entry.key_span);
             } else if entry.is_shorthand() {
                 self.visit_expression(&entry.value, ctx);
             } else {
+                ctx.mark_start(entry.key_span);
                 if entry.key_as_written {
                     ctx.print(&entry.key);
                 } else {
@@ -1052,6 +1019,7 @@ impl JsEmitter {
                     );
                     ctx.print(&key);
                 }
+                ctx.mark_end(entry.key_span);
                 ctx.print(":");
                 self.visit_expression(&entry.value, ctx);
             }
@@ -1073,14 +1041,22 @@ impl JsEmitter {
     ) {
         ctx.print("`");
         for (i, element) in expr.elements.iter().enumerate() {
-            ctx.print(&template_part_text(&element.raw_text));
-            if i < expr.expressions.len() {
-                ctx.print("${");
-                self.visit_expression(&expr.expressions[i], ctx);
+            // The braces belong to the elements, as they do in TypeScript's AST. ngtsc's
+            // translator maps the first element together with the literal.
+            let span = element.source_span.or(expr.source_span);
+            let span = span.filter(|span| i > 0 || is_file_node(*span));
+            ctx.mark_start(span);
+            if i > 0 {
                 ctx.print("}");
             }
+            ctx.print(&template_part_text(&element.raw_text));
+            let expression = expr.expressions.get(i);
+            ctx.print(if expression.is_some() { "${" } else { "`" });
+            ctx.mark_end(span);
+            if let Some(expression) = expression {
+                self.visit_expression(expression, ctx);
+            }
         }
-        ctx.print("`");
     }
 
     /// Visits `expr`, inside parentheses when `parenthesize` is set.
@@ -1122,7 +1098,14 @@ impl JsEmitter {
         // Nor can a unary operator: `(a++)\`t\``, as TypeScript's printer re-inserts it.
         let parenthesize = is_optional_chain(&expr.tag) || !is_left_hand_side(&expr.tag);
         self.visit_parenthesized_if(parenthesize, &expr.tag, ctx);
+        let first_element = expr.template.elements.first().and_then(|first| first.source_span);
+        let span = match expr.template.source_span {
+            Some(span) if is_file_node(span) => Some(span),
+            span => first_element.or(span),
+        };
+        ctx.mark_start(span);
         self.visit_template_literal(&expr.template, ctx);
+        ctx.mark_end(span);
     }
 
     fn visit_localized_string(
@@ -1133,18 +1116,28 @@ impl JsEmitter {
         // Emitted natively, as Angular's `AbstractEmitterVisitor.visitLocalizedString` and
         // ngtsc (for ES2015+ targets) do: $localize `raw0${expr0}raw1...`. Only the raw
         // strings are printed; the engine derives the cooked strings from them.
-        ctx.print("$localize `");
+        ctx.print("$localize ");
+        let part_span =
+            |i: usize| expr.message_part_spans.get(i).copied().flatten().or(expr.source_span);
+        // ngtsc's translator maps the first part together with the literal.
+        ctx.mark_start(part_span(0));
+        ctx.print("`");
         for (i, raw) in expr.raw_message_parts.iter().enumerate() {
+            let span = part_span(i).filter(|_| i > 0);
+            ctx.mark_start(span);
             if i > 0 {
-                ctx.print("${");
-                if let Some(expression) = expr.expressions.get(i - 1) {
-                    self.visit_expression(expression, ctx);
-                }
                 ctx.print("}");
             }
             ctx.print(&template_raw_text(raw));
+            let is_last = i + 1 == expr.raw_message_parts.len();
+            ctx.print(if is_last { "`" } else { "${" });
+            ctx.mark_end(span);
+            if !is_last && let Some(expression) = expr.expressions.get(i) {
+                let placeholder = expr.placeholder_spans.get(i).copied().flatten();
+                self.visit_expression_or_at(expression, placeholder.or(expr.source_span), ctx);
+            }
         }
-        ctx.print("`");
+        ctx.mark_end(part_span(0));
     }
 
     fn visit_params(&self, params: &[FnParam<'_>], ctx: &mut EmitterContext) {
@@ -1170,9 +1163,20 @@ impl JsEmitter {
         }
     }
 
-    fn visit_all_expressions<'a>(
+    fn visit_all_expressions(
         &self,
-        expressions: &[OutputExpression<'a>],
+        expressions: &[OutputExpression<'_>],
+        ctx: &mut EmitterContext,
+        separator: &str,
+    ) {
+        self.visit_all_expressions_at(expressions, None, ctx, separator);
+    }
+
+    /// Visits expressions that come from `span` if there is one, wherever they say they do.
+    fn visit_all_expressions_at(
+        &self,
+        expressions: &[OutputExpression<'_>],
+        span: Option<Span>,
         ctx: &mut EmitterContext,
         separator: &str,
     ) {
@@ -1191,7 +1195,7 @@ impl JsEmitter {
                     ctx.print(separator);
                 }
             }
-            self.visit_expression(expr, ctx);
+            self.visit_expression_or_at(expr, span, ctx);
         }
         if incremented_indent {
             ctx.dec_indent();
@@ -1254,6 +1258,53 @@ impl Default for JsEmitter {
 // ============================================================================
 // Helper Functions
 // ============================================================================
+
+/// Where the words and the punctuation characters of `text` start.
+fn word_starts(text: &str) -> impl Iterator<Item = usize> {
+    let mut in_word = false;
+    text.char_indices().filter_map(move |(start, c)| {
+        let was_in_word = in_word;
+        in_word = c.is_alphanumeric() || matches!(c, '_' | '$');
+        (!c.is_whitespace() && !(in_word && was_in_word)).then_some(start)
+    })
+}
+
+/// The span to map `expr` to. For a node from the template, that is what ngtsc's translator gives
+/// a source map range (`setSourceMapRange` in its `translator.ts`). A node from the class's file
+/// is a TypeScript node there, and TypeScript's emitter maps every one of those.
+fn mapped_span(expr: &OutputExpression<'_>) -> Option<Span> {
+    let span = match expr {
+        OutputExpression::Literal(e) => return e.source_span,
+        OutputExpression::LiteralMap(e) => return e.source_span,
+        OutputExpression::RegularExpressionLiteral(e) => return e.source_span,
+        OutputExpression::TemplateLiteral(e) => return e.source_span,
+        OutputExpression::TaggedTemplateLiteral(e) => return e.source_span,
+        OutputExpression::ReadVar(e) => return e.source_span,
+        OutputExpression::InvokeFunction(e) => return e.source_span,
+        OutputExpression::LocalizedString(e) => return e.source_span,
+        OutputExpression::SpreadElement(e) => return e.source_span,
+        OutputExpression::LiteralArray(e) => e.source_span,
+        OutputExpression::ReadProp(e) => e.source_span,
+        OutputExpression::ReadKey(e) => e.source_span,
+        OutputExpression::BinaryOperator(e) => e.source_span,
+        OutputExpression::UnaryOperator(e) => e.source_span,
+        OutputExpression::Conditional(e) => e.source_span,
+        OutputExpression::Not(e) => e.source_span,
+        OutputExpression::Typeof(e) => e.source_span,
+        OutputExpression::Void(e) => e.source_span,
+        OutputExpression::Parenthesized(e) => e.source_span,
+        OutputExpression::Comma(e) => e.source_span,
+        OutputExpression::Function(e) => e.source_span,
+        OutputExpression::ArrowFunction(e) => e.source_span,
+        OutputExpression::Instantiate(e) => e.source_span,
+        OutputExpression::DynamicImport(e) => e.source_span,
+        OutputExpression::External(e) => e.source_span,
+        OutputExpression::WrappedNode(e) => e.source_span,
+        OutputExpression::WrappedIrNode(e) => e.source_span,
+        OutputExpression::RawSource(e) => e.source_span,
+    };
+    span.filter(|span| is_file_node(*span))
+}
 
 /// Convert a binary operator to its JavaScript string representation.
 /// Whether the emitted text of `expr` begins with `{` — the JavaScript
@@ -1892,6 +1943,7 @@ mod tests {
             let raw = OutputExpression::RawSource(Box::new_in(
                 crate::output::ast::RawSourceExpr {
                     source: Ident::from(alloc.alloc_str(source)),
+                    is_copy: false,
                     source_span: None,
                 },
                 &&alloc,
@@ -2007,172 +2059,98 @@ mod tests {
     // Source Map Tests
     // ========================================================================
 
-    use crate::util::{ParseLocation, ParseSourceFile};
-    use std::sync::Arc;
-
-    fn make_source_file(content: &str) -> Arc<ParseSourceFile> {
-        Arc::new(ParseSourceFile::new(content, "test.ts"))
+    /// The tokens of the map of `ctx`'s code, whose spans are offsets in `source`:
+    /// (generated line, generated column, source line, source column).
+    fn map_tokens(ctx: EmitterContext, source: &str) -> Vec<(u32, u32, u32, u32)> {
+        let (_, map) = ctx.into_code().into_code_and_map("test.ts", source, Some("test.js"));
+        let map = map.expect("should generate source map");
+        assert!(map.get_sources().any(|s| s == Some("test.ts")));
+        map.get_tokens()
+            .map(|t| (t.get_dst_line(), t.get_dst_col(), t.get_src_line(), t.get_src_col()))
+            .collect()
     }
 
-    fn make_span(file: &Arc<ParseSourceFile>, line: u32, col: u32, offset: u32) -> ParseSourceSpan {
-        let loc = ParseLocation::new(file.clone(), offset, line, col);
-        ParseSourceSpan::new(loc.clone(), loc)
+    fn print_with_span(ctx: &mut EmitterContext, text: &str, span: Span) {
+        ctx.mark_start(Some(span));
+        ctx.print(text);
+        ctx.mark_end(Some(span));
     }
 
     #[test]
-    fn test_source_map_no_source_returns_none() {
-        let ctx = EmitterContext::new();
-        assert!(ctx.to_source_map(None).is_none());
+    fn test_source_map_not_requested_records_nothing() {
+        let mut ctx = EmitterContext::new();
+        print_with_span(&mut ctx, "let x = 1;", Span::new(0, 10));
+        let code = ctx.into_code();
+        assert!(code.marks.is_empty());
+        assert!(code.into_code_and_map("test.ts", "let x = 1;", None).1.is_none());
     }
 
     #[test]
     fn test_source_map_with_source_but_no_mappings() {
-        let file = make_source_file("let x = 1;");
-        let ctx = EmitterContext::with_source_file(file);
-        assert!(ctx.to_source_map(None).is_none());
+        let mut ctx = EmitterContext::with_marks();
+        ctx.print("let x = 1;");
+        assert!(ctx.into_code().into_code_and_map("test.ts", "let x = 1;", None).1.is_none());
     }
 
     #[test]
     fn test_source_map_basic_mapping() {
-        let file = make_source_file("let x = 1;");
-        let mut ctx = EmitterContext::with_source_file(file.clone());
-
-        let span = make_span(&file, 0, 0, 0);
-        ctx.print_with_span("let x = 1;", Some(span));
-
-        let map = ctx.to_source_map(Some("test.js")).expect("should generate source map");
-
-        // Verify the source map has the expected structure
-        assert!(map.get_sources().any(|s| s == Some("test.ts")));
-        assert!(map.get_tokens().count() > 0);
+        let mut ctx = EmitterContext::with_marks();
+        print_with_span(&mut ctx, "let x = 1;", Span::new(0, 10));
+        assert_eq!(map_tokens(ctx, "let x = 1;"), [(0, 0, 0, 0), (0, 10, 0, 10)]);
     }
 
     #[test]
     fn test_source_map_multiple_lines() {
-        let file = make_source_file("let x = 1;\nlet y = 2;");
-        let mut ctx = EmitterContext::with_source_file(file.clone());
-
-        let span1 = make_span(&file, 0, 0, 0);
-        let span2 = make_span(&file, 1, 0, 11);
-
-        ctx.print_with_span("let x = 1;", Some(span1));
+        let mut ctx = EmitterContext::with_marks();
+        print_with_span(&mut ctx, "let x = 1;", Span::new(0, 10));
         ctx.println("");
-        ctx.print_with_span("let y = 2;", Some(span2));
+        print_with_span(&mut ctx, "let y = 2;", Span::new(11, 21));
 
-        let map = ctx.to_source_map(Some("test.js")).expect("should generate source map");
-
-        // Should have 2 tokens (one for each statement)
-        assert_eq!(map.get_tokens().count(), 2);
+        // The spans of the second line are offsets after its line break.
+        assert_eq!(
+            map_tokens(ctx, "let x = 1;\nlet y = 2;"),
+            [(0, 0, 0, 0), (0, 10, 0, 10), (1, 0, 1, 0), (1, 10, 1, 10)]
+        );
     }
 
     #[test]
     fn test_source_map_deduplicates_consecutive_same_spans() {
-        let file = make_source_file("let x = 1;");
-        let mut ctx = EmitterContext::with_source_file(file.clone());
-
-        // Same span printed multiple times in a row
-        let span = make_span(&file, 0, 0, 0);
-        ctx.print_with_span("let", Some(span.clone()));
-        ctx.print_with_span(" ", Some(span.clone()));
-        ctx.print_with_span("x", Some(span.clone()));
-        ctx.print_with_span(" = ", Some(span.clone()));
-        ctx.print_with_span("1", Some(span));
-
-        let map = ctx.to_source_map(Some("test.js")).expect("should generate source map");
-
-        // Should only have 1 token since all spans are the same
-        assert_eq!(map.get_tokens().count(), 1);
+        let mut ctx = EmitterContext::with_marks();
+        // Two nodes, one in the other, that start and end at the same places.
+        let span = Span::new(0, 10);
+        ctx.mark_start(Some(span));
+        print_with_span(&mut ctx, "let x = 1;", span);
+        ctx.mark_end(Some(span));
+        assert_eq!(map_tokens(ctx, "let x = 1;"), [(0, 0, 0, 0), (0, 10, 0, 10)]);
     }
 
     #[test]
     fn test_source_map_different_spans_creates_multiple_tokens() {
-        let file = make_source_file("let x = y + z;");
-        let mut ctx = EmitterContext::with_source_file(file.clone());
-
-        let span1 = make_span(&file, 0, 8, 8); // 'y'
-        let span2 = make_span(&file, 0, 12, 12); // 'z'
-
+        let mut ctx = EmitterContext::with_marks();
         ctx.print("let x = ");
-        ctx.print_with_span("y", Some(span1));
+        print_with_span(&mut ctx, "yy", Span::new(8, 9)); // 'y'
         ctx.print(" + ");
-        ctx.print_with_span("z", Some(span2));
-
-        let map = ctx.to_source_map(Some("test.js")).expect("should generate source map");
-
-        // Should have 2 tokens for y and z
-        assert_eq!(map.get_tokens().count(), 2);
-    }
-
-    #[test]
-    fn test_source_and_map_together() {
-        let file = make_source_file("let x = 1;");
-        let mut ctx = EmitterContext::with_source_file(file.clone());
-
-        let span = make_span(&file, 0, 0, 0);
-        ctx.print_with_span("let x = 1;", Some(span));
-
-        let (source, map) = ctx.to_source_with_map(Some("test.js"));
-
-        assert_eq!(source, "let x = 1;");
-        assert!(map.is_some());
+        print_with_span(&mut ctx, "zz", Span::new(12, 13)); // 'z'
+        assert_eq!(
+            map_tokens(ctx, "let x = y + z;"),
+            [(0, 8, 0, 8), (0, 10, 0, 9), (0, 13, 0, 12), (0, 15, 0, 13)]
+        );
     }
 
     #[test]
     fn test_source_map_with_indentation() {
-        let file = make_source_file("function foo() {\n  return 1;\n}");
-        let mut ctx = EmitterContext::with_source_file(file.clone());
-
+        let mut ctx = EmitterContext::with_marks();
         ctx.print("function foo() {");
         ctx.println("");
         ctx.inc_indent();
-        let span = make_span(&file, 1, 2, 19); // 'return 1;'
-        ctx.print_with_span("return 1;", Some(span));
+        print_with_span(&mut ctx, "return 1;", Span::new(19, 28)); // 'return 1;'
         ctx.println("");
         ctx.dec_indent();
         ctx.print("}");
 
-        let (source, map) = ctx.to_source_with_map(Some("test.js"));
-
-        assert!(source.contains("  return 1;")); // indented with 2 spaces
-        assert!(map.is_some());
-    }
-
-    #[test]
-    fn test_span_to_source_span_conversion() {
-        let file = make_source_file("let x = 1;\nlet y = 2;");
-        let ctx = EmitterContext::with_source_file(file);
-
-        // Test converting byte offsets to line/column
-        let span = Span::new(0, 10); // "let x = 1;"
-        let source_span = ctx.span_to_source_span(span).expect("should convert span");
-
-        assert_eq!(source_span.start.line, 0);
-        assert_eq!(source_span.start.col, 0);
-        assert_eq!(source_span.start.offset, 0);
-        assert_eq!(source_span.end.offset, 10);
-    }
-
-    #[test]
-    fn test_span_to_source_span_second_line() {
-        let file = make_source_file("let x = 1;\nlet y = 2;");
-        let ctx = EmitterContext::with_source_file(file);
-
-        // Test span on second line (after newline at offset 10)
-        let span = Span::new(11, 21); // "let y = 2;"
-        let source_span = ctx.span_to_source_span(span).expect("should convert span");
-
-        assert_eq!(source_span.start.line, 1);
-        assert_eq!(source_span.start.col, 0);
-        assert_eq!(source_span.start.offset, 11);
-    }
-
-    #[test]
-    fn test_span_to_source_span_no_source_file() {
-        let ctx = EmitterContext::new();
-
-        // Without a source file, span conversion should return None
-        let span = Span::new(0, 10);
-        assert!(ctx.span_to_source_span(span).is_none());
+        assert!(ctx.to_source().contains("  return 1;")); // indented with 2 spaces
+        let tokens = map_tokens(ctx, "function foo() {\n  return 1;\n}");
+        assert_eq!(tokens, [(1, 2, 1, 2), (1, 11, 1, 11)]);
     }
 
     #[test]
@@ -2883,7 +2861,9 @@ mod tests {
                     raw
                 },
                 message_parts,
+                message_part_spans: oxc_allocator::Vec::new_in(&&alloc),
                 placeholder_names,
+                placeholder_spans: oxc_allocator::Vec::new_in(&&alloc),
                 expressions,
                 source_span: None,
             },
@@ -2927,7 +2907,9 @@ mod tests {
                     raw
                 },
                 message_parts,
+                message_part_spans: oxc_allocator::Vec::new_in(&&alloc),
                 placeholder_names,
+                placeholder_spans: oxc_allocator::Vec::new_in(&&alloc),
                 expressions,
                 source_span: None,
             },
@@ -2960,7 +2942,9 @@ mod tests {
                 custom_id: None,
                 message_parts,
                 raw_message_parts,
+                message_part_spans: oxc_allocator::Vec::new_in(&&alloc),
                 placeholder_names: oxc_allocator::Vec::new_in(&&alloc),
+                placeholder_spans: oxc_allocator::Vec::new_in(&&alloc),
                 expressions: oxc_allocator::Vec::new_in(&&alloc),
                 source_span: None,
             },

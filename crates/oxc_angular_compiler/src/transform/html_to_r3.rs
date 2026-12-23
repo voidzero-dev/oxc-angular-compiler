@@ -588,6 +588,8 @@ pub struct TransformOptions {
     /// Angular's `i18nPreserveWhitespaceForLegacyExtraction: false`: message ids and legacy ids
     /// ignore insignificant whitespace.
     pub i18n_trims_message_ids: bool,
+    /// Whether a source map will need where the pieces of each i18n message are.
+    pub i18n_message_spans: bool,
 }
 
 /// Inserts or updates a var entry in an ordered Vec, preserving first-insertion order.
@@ -660,6 +662,8 @@ pub struct HtmlToR3Transform<'a> {
     /// Whether message ids ignore insignificant whitespace
     /// (`i18nPreserveWhitespaceForLegacyExtraction: false`).
     trims_message_ids: bool,
+    /// Whether to keep the spans of messages (see [`TransformOptions::i18n_message_spans`]).
+    i18n_message_spans: bool,
     /// The children of each element as parsed, before whitespace removal, keyed by the
     /// element's start offset. Angular computes message ids and legacy ids on the untrimmed
     /// template.
@@ -743,6 +747,7 @@ impl<'a> HtmlToR3Transform<'a> {
             message_names: MessagePlaceholderNames::default(),
             legacy_message_ids: options.enable_i18n_legacy_message_id_format,
             trims_message_ids: options.i18n_trims_message_ids,
+            i18n_message_spans: options.i18n_message_spans,
             untrimmed_children: FxHashMap::default(),
             untrimmed_nodes: None,
             removed_whitespace: false,
@@ -855,6 +860,15 @@ impl<'a> HtmlToR3Transform<'a> {
             sources.push((name, Ident::from(source)));
         }
         sources
+    }
+
+    /// The spans of `message` and its pieces, if the source map needs them.
+    fn message_spans(&self, message: &crate::i18n::ast::Message) -> Vec<'a, Span> {
+        let mut spans = Vec::new_in(&self.allocator);
+        if self.i18n_message_spans {
+            spans.extend(crate::i18n::ast::localize_spans(&message.nodes));
+        }
+        spans
     }
 
     /// Returns the template source file that i18n messages point into.
@@ -1424,6 +1438,7 @@ impl<'a> HtmlToR3Transform<'a> {
         // This is needed because the message text comes from the original HTML content.
         // Ported from Angular's I18nMetaVisitor._generateI18nMessage in i18n/meta.ts.
         let mut placeholder_sources = Vec::new_in(&self.allocator);
+        let mut spans = Vec::new_in(&self.allocator);
         let (i18n_message_string, legacy_ids, message_id) = if let Some(attr) = i18n_attr {
             if element.children.is_empty() {
                 i18n_attr = None;
@@ -1451,6 +1466,7 @@ impl<'a> HtmlToR3Transform<'a> {
                 }
                 collect_placeholder_names(&message.nodes, &mut self.message_names);
                 placeholder_sources = self.placeholder_sources(&message);
+                spans = self.message_spans(&message);
                 // The message id and legacy ids are computed before whitespace removal.
                 let first_pass = match self.untrimmed_children.get(&element.span.start) {
                     Some(children)
@@ -1502,6 +1518,7 @@ impl<'a> HtmlToR3Transform<'a> {
                 message.legacy_ids = legacy_ids;
                 message.id = message_id;
                 message.placeholder_sources = placeholder_sources;
+                message.spans = spans;
             }
             Some(meta)
         } else if self.i18n_depth > 0 && !has_i18n_attr {
@@ -2436,6 +2453,7 @@ impl<'a> HtmlToR3Transform<'a> {
         i18n_message.legacy_ids = legacy_ids;
         i18n_message.id = message_id;
         i18n_message.placeholder_sources = self.placeholder_sources(&icu_message);
+        i18n_message.spans = self.message_spans(&icu_message);
 
         // The pipeline identifies the ICU by a message holding a single IcuPlaceholder.
         let expression_placeholder = match icu_message.nodes.first() {
@@ -4322,6 +4340,7 @@ impl<'a> HtmlToR3Transform<'a> {
     ) -> I18nMeta<'a> {
         let (message_string, nodes, mut legacy_message) = self.create_attribute_i18n_message(attr);
         let placeholder_sources = self.placeholder_sources(&legacy_message);
+        let spans = self.message_spans(&legacy_message);
         if self.trims_message_ids {
             legacy_message =
                 self.first_pass_factory().create_attribute_message(attr, self.i18n_source_file());
@@ -4334,6 +4353,7 @@ impl<'a> HtmlToR3Transform<'a> {
             legacy_message.custom_id = message.custom_id.to_string();
             legacy_message.id = legacy_message.custom_id.clone();
             message.placeholder_sources = placeholder_sources;
+            message.spans = spans;
             message.legacy_ids = self.legacy_ids(&legacy_message);
             message.id = self.message_id(&legacy_message);
         }
@@ -5890,6 +5910,7 @@ fn parse_i18n_meta_with_message<'a>(
         message_string: Ident::from_in(message_string, allocator),
         placeholder_sources: Vec::new_in(&allocator),
         associated_message_id: Ident::from(""),
+        spans: Vec::new_in(&allocator),
     })
 }
 

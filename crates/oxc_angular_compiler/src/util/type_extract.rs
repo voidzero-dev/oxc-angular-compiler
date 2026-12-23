@@ -31,6 +31,8 @@ pub fn identifier_value<'a>(
 /// The value a DI token's type name refers to, as written: `Foo` → `Foo`,
 /// `ns.one.One` → `ns.one.One`. `this` has no value: `None`.
 ///
+/// It has no source span: ngtsc clones the name, and TypeScript maps no clone.
+///
 /// Mirrors `entityNameToValue` in
 /// `packages/compiler-cli/src/ngtsc/reflection/src/type_to_value.ts`.
 pub fn type_name_to_value_expr<'a>(

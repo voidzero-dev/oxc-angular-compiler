@@ -9,6 +9,7 @@ use std::ptr::NonNull;
 
 use oxc_allocator::Vec as ArenaVec;
 use oxc_diagnostics::OxcDiagnostic;
+use oxc_span::Span;
 use oxc_str::Ident;
 use rustc_hash::FxHashMap;
 
@@ -113,6 +114,7 @@ pub fn collect_i18n_consts(job: &mut ComponentCompilationJob<'_>) {
                                 .associated_message_id
                                 .as_ref()
                                 .map(ToString::to_string),
+                            spans: msg_op.spans.iter().copied().collect(),
                             legacy_ids: msg_op.legacy_ids.iter().map(ToString::to_string).collect(),
                             needs_postprocessing: msg_op.needs_postprocessing,
                             sub_messages: msg_op.sub_messages.iter().copied().collect(),
@@ -451,6 +453,7 @@ struct MessageInfo<'a> {
     message_string: Option<String>,
     placeholder_sources: Vec<(Ident<'a>, Ident<'a>)>,
     associated_message_id: Option<String>,
+    spans: Vec<Span>,
     legacy_ids: Vec<String>,
     needs_postprocessing: bool,
     sub_messages: Vec<XrefId>,
@@ -573,6 +576,7 @@ fn collect_message<'a>(
         msg_info.custom_id.clone(),
         &msg_info.legacy_ids,
         &associated_message_ids,
+        &msg_info.spans,
         errors,
     );
 
@@ -730,6 +734,7 @@ fn create_localize_expression<'a>(
     custom_id: Option<String>,
     legacy_ids: &[String],
     associated_message_ids: &FxHashMap<String, String>,
+    spans: &[Span],
     errors: &mut std::vec::Vec<OxcDiagnostic>,
 ) -> OutputExpression<'a> {
     // Parse message_string to extract text parts and placeholder names in order
@@ -778,6 +783,16 @@ fn create_localize_expression<'a>(
         push_part(create_cooked_raw_string(&meta_block, text_part));
     }
 
+    // The spans of the pieces come in turns: text, placeholder, text, and so on.
+    let mut message_part_spans = ArenaVec::new_in(&allocator);
+    let mut placeholder_spans = ArenaVec::new_in(&allocator);
+    let (source_span, piece_spans) = match spans.split_first() {
+        Some((whole, pieces)) => (Some(*whole), pieces),
+        None => (None, &[][..]),
+    };
+    message_part_spans.extend(piece_spans.iter().step_by(2).copied().map(Some));
+    placeholder_spans.extend(piece_spans.iter().skip(1).step_by(2).copied().map(Some));
+
     // Store metadata for potential future use (JSDoc generation in emitter)
     let desc_atom = description.map(|d| {
         let s = allocator.alloc_str(&d);
@@ -799,9 +814,11 @@ fn create_localize_expression<'a>(
             custom_id: custom_id_atom,
             message_parts,
             raw_message_parts,
+            message_part_spans,
             placeholder_names,
+            placeholder_spans,
             expressions,
-            source_span: None,
+            source_span,
         },
         &allocator,
     ))

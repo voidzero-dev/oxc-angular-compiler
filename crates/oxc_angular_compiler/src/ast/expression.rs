@@ -45,6 +45,10 @@ pub struct AbsoluteSourceSpan {
 }
 
 impl AbsoluteSourceSpan {
+    /// The span of an expression that the source map says nothing about. No text is empty, so it
+    /// is not the span of any expression of a template.
+    pub const UNMAPPED: Self = Self { start: 0, end: 0 };
+
     /// Creates a new `AbsoluteSourceSpan`.
     pub fn new(start: u32, end: u32) -> Self {
         Self { start, end }
@@ -53,6 +57,11 @@ impl AbsoluteSourceSpan {
     /// Converts to an `oxc_span::Span`.
     pub fn to_span(&self) -> Span {
         Span::new(self.start, self.end)
+    }
+
+    /// The span, unless it is [`Self::UNMAPPED`].
+    pub fn to_mapped_span(&self) -> Option<Span> {
+        (self.start != self.end).then(|| self.to_span())
     }
 }
 

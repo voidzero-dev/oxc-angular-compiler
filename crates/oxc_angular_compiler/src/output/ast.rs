@@ -523,6 +523,9 @@ pub struct LiteralMapEntry<'a> {
     /// The comments of the source before the key and after the value, each followed by what
     /// separates it from the next token. ngtsc copies them with the object.
     pub comments: Option<(Ident<'a>, Ident<'a>)>,
+    /// Where the key is in the class's file, or the whole entry for a spread
+    /// (see [`crate::output::source_map::file_span`]). `None` for generated code.
+    pub key_span: Option<Span>,
 }
 
 impl<'a> LiteralMapEntry<'a> {
@@ -535,6 +538,7 @@ impl<'a> LiteralMapEntry<'a> {
             key_as_written: false,
             shorthand: false,
             comments: None,
+            key_span: None,
         }
     }
 
@@ -870,8 +874,12 @@ pub struct LocalizedStringExpr<'a> {
     /// Raw strings of the message parts, with the escapes `$localize` reads to find the end of
     /// each metadata block (Angular's `createCookedRawString`).
     pub raw_message_parts: Vec<'a, Ident<'a>>,
+    /// Where each message part comes from.
+    pub message_part_spans: Vec<'a, Option<Span>>,
     /// Placeholder names.
     pub placeholder_names: Vec<'a, Ident<'a>>,
+    /// Where each placeholder comes from.
+    pub placeholder_spans: Vec<'a, Option<Span>>,
     /// Interpolated expressions.
     pub expressions: Vec<'a, OutputExpression<'a>>,
     /// Source span.
@@ -921,6 +929,8 @@ pub struct SpreadElementExpr<'a> {
 pub struct RawSourceExpr<'a> {
     /// The raw source text of the expression.
     pub source: Ident<'a>,
+    /// Whether `source` is the text at `source_span`, unchanged.
+    pub is_copy: bool,
     /// Source span.
     pub source_span: Option<Span>,
 }
@@ -1042,6 +1052,41 @@ impl<'a> OutputExpression<'a> {
             OutputExpression::RegularExpressionLiteral(_) => true,
             _ => false,
         }
+    }
+
+    /// Sets where the expression comes from, unless it has a source span already.
+    pub fn set_missing_source_span(&mut self, span: Span) {
+        let source_span = match self {
+            OutputExpression::Literal(e) => &mut e.source_span,
+            OutputExpression::LiteralArray(e) => &mut e.source_span,
+            OutputExpression::LiteralMap(e) => &mut e.source_span,
+            OutputExpression::RegularExpressionLiteral(e) => &mut e.source_span,
+            OutputExpression::TemplateLiteral(e) => &mut e.source_span,
+            OutputExpression::TaggedTemplateLiteral(e) => &mut e.source_span,
+            OutputExpression::ReadVar(e) => &mut e.source_span,
+            OutputExpression::ReadProp(e) => &mut e.source_span,
+            OutputExpression::ReadKey(e) => &mut e.source_span,
+            OutputExpression::BinaryOperator(e) => &mut e.source_span,
+            OutputExpression::UnaryOperator(e) => &mut e.source_span,
+            OutputExpression::Conditional(e) => &mut e.source_span,
+            OutputExpression::Not(e) => &mut e.source_span,
+            OutputExpression::Typeof(e) => &mut e.source_span,
+            OutputExpression::Void(e) => &mut e.source_span,
+            OutputExpression::Parenthesized(e) => &mut e.source_span,
+            OutputExpression::Comma(e) => &mut e.source_span,
+            OutputExpression::Function(e) => &mut e.source_span,
+            OutputExpression::ArrowFunction(e) => &mut e.source_span,
+            OutputExpression::InvokeFunction(e) => &mut e.source_span,
+            OutputExpression::Instantiate(e) => &mut e.source_span,
+            OutputExpression::DynamicImport(e) => &mut e.source_span,
+            OutputExpression::External(e) => &mut e.source_span,
+            OutputExpression::LocalizedString(e) => &mut e.source_span,
+            OutputExpression::WrappedNode(e) => &mut e.source_span,
+            OutputExpression::WrappedIrNode(e) => &mut e.source_span,
+            OutputExpression::SpreadElement(e) => &mut e.source_span,
+            OutputExpression::RawSource(e) => &mut e.source_span,
+        };
+        source_span.get_or_insert(span);
     }
 
     /// Checks if two output expressions are structurally equivalent.
@@ -1243,6 +1288,7 @@ impl<'a> OutputExpression<'a> {
                         key_as_written: entry.key_as_written,
                         shorthand: entry.shorthand,
                         comments: entry.comments,
+                        key_span: entry.key_span,
                     });
                 }
                 OutputExpression::LiteralMap(Box::new_in(
@@ -1504,6 +1550,12 @@ impl<'a> OutputExpression<'a> {
                 let mut raw_message_parts =
                     Vec::with_capacity_in(e.raw_message_parts.len(), &allocator);
                 raw_message_parts.extend(e.raw_message_parts.iter().copied());
+                let mut message_part_spans =
+                    Vec::with_capacity_in(e.message_part_spans.len(), &allocator);
+                message_part_spans.extend(e.message_part_spans.iter().copied());
+                let mut placeholder_spans =
+                    Vec::with_capacity_in(e.placeholder_spans.len(), &allocator);
+                placeholder_spans.extend(e.placeholder_spans.iter().copied());
                 let mut placeholder_names =
                     Vec::with_capacity_in(e.placeholder_names.len(), &allocator);
                 for name in e.placeholder_names.iter() {
@@ -1520,7 +1572,9 @@ impl<'a> OutputExpression<'a> {
                         custom_id: e.custom_id.clone(),
                         message_parts,
                         raw_message_parts,
+                        message_part_spans,
                         placeholder_names,
+                        placeholder_spans,
                         expressions,
                         source_span: e.source_span,
                     },
@@ -1546,7 +1600,11 @@ impl<'a> OutputExpression<'a> {
                 &allocator,
             )),
             OutputExpression::RawSource(e) => OutputExpression::RawSource(Box::new_in(
-                RawSourceExpr { source: e.source.clone(), source_span: e.source_span },
+                RawSourceExpr {
+                    source: e.source.clone(),
+                    is_copy: e.is_copy,
+                    source_span: e.source_span,
+                },
                 &allocator,
             )),
         }

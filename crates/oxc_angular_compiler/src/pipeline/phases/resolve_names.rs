@@ -617,7 +617,10 @@ fn resolve_angular_expression_with_params<'a>(
                     if names.borrow().contains(name) {
                         return Some(IrExpression::OutputExpr(Box::new_in(
                             crate::output::ast::OutputExpression::ReadVar(Box::new_in(
-                                crate::output::ast::ReadVarExpr { name: name.clone(), source_span },
+                                crate::output::ast::ReadVarExpr {
+                                    name: name.clone(),
+                                    source_span: None,
+                                },
                                 &allocator,
                             )),
                             &allocator,
@@ -628,7 +631,10 @@ fn resolve_angular_expression_with_params<'a>(
                 if scope.has_event_param && name.as_str() == "$event" {
                     return Some(IrExpression::OutputExpr(Box::new_in(
                         crate::output::ast::OutputExpression::ReadVar(Box::new_in(
-                            crate::output::ast::ReadVarExpr { name: name.clone(), source_span },
+                            crate::output::ast::ReadVarExpr {
+                                name: name.clone(),
+                                source_span: None,
+                            },
                             &allocator,
                         )),
                         &allocator,

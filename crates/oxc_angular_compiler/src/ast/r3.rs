@@ -62,6 +62,9 @@ pub struct I18nMessage<'a> {
     /// `computeMsgId(message.messageString, message.meaning)`), written on the parent message's
     /// ICU placeholder. Empty otherwise.
     pub associated_message_id: Ident<'a>,
+    /// The span of the message in the template and those of its pieces, as
+    /// [`crate::i18n::ast::localize_spans`] has them. Empty without a source map.
+    pub spans: Vec<'a, Span>,
 }
 
 /// i18n AST node.
@@ -213,6 +216,8 @@ impl<'a> I18nMessage<'a> {
         }
         let mut placeholder_sources = Vec::new_in(&allocator);
         placeholder_sources.extend(self.placeholder_sources.iter().copied());
+        let mut spans = Vec::new_in(&allocator);
+        spans.extend(self.spans.iter().copied());
         I18nMessage {
             instance_id: self.instance_id,
             nodes,
@@ -224,6 +229,7 @@ impl<'a> I18nMessage<'a> {
             message_string: self.message_string.clone(),
             placeholder_sources,
             associated_message_id: self.associated_message_id,
+            spans,
         }
     }
 }

@@ -26,11 +26,30 @@ pub fn plain_run(text: &[u8]) -> usize {
     start + text[start..].iter().take_while(|byte| is_plain(**byte)).count()
 }
 
+/// Whether `ch`, followed by `next`, ends a line. Lines end where a JS engine ends
+/// them (ECMAScript `LineTerminatorSequence`): at `\n`, `\r`, U+2028 and U+2029, with
+/// `\r\n` ending one line, at its `\n`.
+pub fn is_line_break(ch: char, next: Option<char>) -> bool {
+    match ch {
+        '\n' | '\u{2028}' | '\u{2029}' => true,
+        '\r' => next != Some('\n'),
+        _ => false,
+    }
+}
+
 /// The 1-based line and column of a byte offset in `text`, as TypeScript's
 /// `getLineAndCharacterOfPosition` (which `ngc` reports) and Babel count them: a
 /// column counts UTF-16 code units, and a line ends at LF, CR, CRLF, U+2028 or U+2029.
 pub fn line_and_column(text: &str, offset: u32) -> (usize, usize) {
-    line_index::count(text, 0, (offset as usize).min(text.len()), (1, 1))
+    let (mut line, mut column) = (1, 1);
+    for (start, ch) in text[..(offset as usize).min(text.len())].char_indices() {
+        if is_line_break(ch, text[start + ch.len_utf8()..].chars().next()) {
+            (line, column) = (line + 1, 1);
+        } else {
+            column += ch.len_utf16();
+        }
+    }
+    (line, column)
 }
 
 /// [`line_and_column`] of a byte offset in the text of a whole file, which may start

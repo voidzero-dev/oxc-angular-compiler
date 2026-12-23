@@ -1,29 +1,49 @@
 //! The line and column of many offsets in one text.
 
-/// The bytes between two positions the index remembers.
-const STEP: usize = 1024;
+use super::{is_line_break, plain_run};
 
-/// Answers [`line_and_column`](super::line_and_column) for many offsets of the same text, each by reading at most
-/// about [`STEP`] bytes of it.
+/// Answers [`line_and_column`](super::line_and_column) for many offsets of the same text, which it
+/// reads once.
 pub struct LineIndex<'t> {
     text: &'t str,
     /// Where counting starts: past the BOM of a file.
     start: usize,
-    /// The offset, line and column of a character in each `STEP` bytes, in order. None before
-    /// the first long lookup.
-    marks: Vec<(usize, usize, usize)>,
+    /// Where each line starts.
+    line_starts: Vec<usize>,
+    /// The end of each character with more UTF-8 bytes than UTF-16 code units, and how many more
+    /// the text up to there has.
+    wide: Vec<(usize, usize)>,
 }
 
 impl<'t> LineIndex<'t> {
     /// An index for [`line_and_column`](super::line_and_column).
     pub fn of_text(text: &'t str) -> Self {
-        Self { text, start: 0, marks: Vec::new() }
+        Self::new(text, 0)
     }
 
     /// An index for [`file_line_and_column`](super::file_line_and_column).
     pub fn of_file(text: &'t str) -> Self {
-        let start = if text.starts_with('\u{FEFF}') { 3 } else { 0 };
-        Self { text, start, marks: Vec::new() }
+        Self::new(text, if text.starts_with('\u{FEFF}') { 3 } else { 0 })
+    }
+
+    fn new(text: &'t str, start: usize) -> Self {
+        let mut index = Self { text, start, line_starts: vec![start], wide: Vec::new() };
+        let mut offset = start;
+        let mut surplus = 0;
+        loop {
+            // Most characters are one column wide and end no line.
+            offset += plain_run(&text.as_bytes()[offset..]);
+            let mut chars = text[offset..].chars();
+            let Some(ch) = chars.next() else { return index };
+            offset += ch.len_utf8();
+            if ch.len_utf8() > ch.len_utf16() {
+                surplus += ch.len_utf8() - ch.len_utf16();
+                index.wide.push((offset, surplus));
+            }
+            if is_line_break(ch, chars.next()) {
+                index.line_starts.push(offset);
+            }
+        }
     }
 
     /// Whether this is an index of `text`.
@@ -32,62 +52,44 @@ impl<'t> LineIndex<'t> {
     }
 
     /// The 1-based line and column of a byte offset in the text.
-    pub fn line_and_column(&mut self, offset: u32) -> (usize, usize) {
-        let mut end = (offset as usize).min(self.text.len());
-        while !self.text.is_char_boundary(end) {
-            end -= 1;
+    pub fn line_and_column(&self, offset: u32) -> (usize, usize) {
+        let mut offset = (offset as usize).min(self.text.len());
+        while !self.text.is_char_boundary(offset) {
+            offset -= 1;
         }
-        let end = end.max(self.start);
-        if end - self.start <= STEP {
-            return count(self.text, self.start, end, (1, 1));
-        }
-        if self.marks.is_empty() {
-            self.add_marks();
-        }
-        let after = self.marks.partition_point(|(mark, ..)| *mark <= end);
-        let (mark, line, column) = self.marks[after - 1];
-        count(self.text, mark, end, (line, column))
+        let offset = offset.max(self.start);
+        let line = self.line_starts.partition_point(|start| *start <= offset);
+        (line, self.units(offset) - self.units(self.line_starts[line - 1]) + 1)
     }
 
-    fn add_marks(&mut self) {
-        let (mut at, mut position) = (self.start, (1, 1));
-        loop {
-            self.marks.push((at, position.0, position.1));
-            let mut next = at + STEP;
-            if next >= self.text.len() {
-                return;
-            }
-            while !self.text.is_char_boundary(next) {
-                next += 1;
-            }
-            position = count(self.text, at, next, position);
-            at = next;
-        }
+    /// The UTF-16 code units before `offset`.
+    fn units(&self, offset: usize) -> usize {
+        let wide = self.wide.partition_point(|(end, _)| *end <= offset);
+        offset - wide.checked_sub(1).map_or(0, |last| self.wide[last].1)
     }
-}
-
-/// The line and column of `end`, counted from `start`, which is at `position`.
-pub(super) fn count(
-    text: &str,
-    start: usize,
-    end: usize,
-    (mut line, mut column): (usize, usize),
-) -> (usize, usize) {
-    for (i, ch) in text[start..end].char_indices() {
-        match ch {
-            // The LF of a CRLF ends the line.
-            '\r' if text[start + i + 1..].starts_with('\n') => column += 1,
-            '\n' | '\r' | '\u{2028}' | '\u{2029}' => (line, column) = (line + 1, 1),
-            _ => column += ch.len_utf16(),
-        }
-    }
-    (line, column)
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::{file_line_and_column, line_and_column};
     use super::*;
+
+    #[test]
+    fn finds_lines_and_utf16_columns() {
+        let text = "aɵb\r\n😀c\u{2028}d\re\n";
+        let index = LineIndex::of_text(text);
+        let at = |needle: &str| {
+            index.line_and_column(u32::try_from(text.find(needle).unwrap()).unwrap())
+        };
+        assert_eq!(at("a"), (1, 1));
+        assert_eq!(at("b"), (1, 3));
+        assert_eq!(at("\n"), (1, 5), "the CR of a CRLF ends no line");
+        assert_eq!(at("😀"), (2, 1));
+        assert_eq!(at("c"), (2, 3), "a surrogate pair is two columns wide");
+        assert_eq!(at("d"), (3, 1));
+        assert_eq!(at("e"), (4, 1));
+        assert_eq!(index.line_and_column(u32::MAX), (5, 1));
+    }
 
     #[test]
     fn an_index_counts_like_a_scan_from_the_start() {
@@ -99,7 +101,7 @@ mod tests {
             line.repeat(700),
             format!("\u{FEFF}{}{long_line}\r\n{}", line.repeat(90), line.repeat(90)),
         ] {
-            let (mut of_text, mut of_file) = (LineIndex::of_text(&text), LineIndex::of_file(&text));
+            let (of_text, of_file) = (LineIndex::of_text(&text), LineIndex::of_file(&text));
             // In an order that is not ascending.
             for offset in (0..=text.len() + 2).map(|i| i * 7919 % (text.len() + 3)) {
                 let at = u32::try_from(offset).unwrap();

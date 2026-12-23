@@ -55,7 +55,8 @@ use elide_metadata::is_metadata_call;
 use mark_top_level_pure::{is_markable_call, is_side_effect_free_constructor};
 use purity::has_pure_comment;
 
-use crate::util::plain_run;
+use crate::output::source_map::{EmittedCode, MapFiles, Mark, MarkTokens};
+use crate::util::{is_line_break, plain_run};
 
 /// The pure annotation string.
 const PURE_ANNOTATION: &str = "/* @__PURE__ */ ";
@@ -303,36 +304,39 @@ pub struct Edit {
     pub replacement: String,
     /// Priority for ordering edits at the same position (higher = earlier in the output)
     pub priority: i32,
-    /// Where the replacement comes from, for the source map: from a byte offset in it on, each
-    /// line maps to a source position. In ascending order. Unmapped if empty.
-    pub origins: Vec<(usize, u32)>,
+    /// Where the replacement comes from, for the source map. Unmapped if empty.
+    pub marks: Vec<Mark>,
 }
 
 impl Edit {
     /// Create a deletion edit.
     pub fn delete(start: u32, end: u32) -> Self {
-        Self { start, end, replacement: String::new(), priority: 0, origins: Vec::new() }
+        Self::replace(start, end, String::new())
     }
 
     /// Create a replacement edit.
     pub fn replace(start: u32, end: u32, replacement: String) -> Self {
-        Self { start, end, replacement, priority: 0, origins: Vec::new() }
+        Self { start, end, replacement, priority: 0, marks: Vec::new() }
     }
 
     /// Create an insertion edit (at a position, replacing nothing).
     pub fn insert(position: u32, text: String) -> Self {
-        Self { start: position, end: position, replacement: text, priority: 0, origins: Vec::new() }
+        Self::replace(position, position, text)
+    }
+
+    /// Create a replacement edit of generated code.
+    pub fn replace_with_code(start: u32, end: u32, code: EmittedCode) -> Self {
+        Self { marks: code.marks, ..Self::replace(start, end, code.code) }
+    }
+
+    /// Create an insertion edit of generated code.
+    pub fn insert_code(position: u32, code: EmittedCode) -> Self {
+        Self::replace_with_code(position, position, code)
     }
 
     /// Set the priority for this edit.
     pub fn with_priority(mut self, priority: i32) -> Self {
         self.priority = priority;
-        self
-    }
-
-    /// Set the [`Edit::origins`].
-    pub fn with_origins(mut self, origins: Vec<(usize, u32)>) -> Self {
-        self.origins = origins;
         self
     }
 }
@@ -385,9 +389,19 @@ pub fn apply_edits_with_sourcemap(
     edits: Vec<Edit>,
     filename: &str,
 ) -> (String, Option<String>) {
+    apply_edits_with_map_files(code, edits, filename, &MapFiles::default())
+}
+
+/// [`apply_edits_with_sourcemap`] with marks that point into `files`, too.
+pub fn apply_edits_with_map_files(
+    code: &str,
+    edits: Vec<Edit>,
+    filename: &str,
+    files: &MapFiles,
+) -> (String, Option<String>) {
     let edits = resolve_edits(code, edits);
     let output = apply_resolved_edits(code, &edits);
-    let map = generate_sourcemap_from_edits(code, &output, &edits, filename);
+    let map = generate_sourcemap_from_edits(code, &output, &edits, filename, files);
     (output, Some(map))
 }
 
@@ -398,16 +412,21 @@ fn generate_sourcemap_from_edits(
     output: &str,
     edits: &[Edit],
     filename: &str,
+    files: &MapFiles,
 ) -> String {
     let mut builder = oxc_sourcemap::SourceMapBuilder::default();
     builder.set_source_and_content(filename, source);
+    let mark_positions = edits
+        .iter()
+        .any(|edit| !edit.marks.is_empty())
+        .then(|| files.register(&mut builder, source));
 
-    // Both positions only move forward, so both cursors scan their string once.
+    // Both positions only move forward, so both cursors scan their string at most once.
     let mut src_cursor = LineColCursor::new(source);
     let mut out_cursor = LineColCursor::new(output);
-    let mut origin_cursor = None;
     let mut src_start = 0;
     let mut out_start = 0;
+    let mut tokens = MarkTokens::default();
     for index in 0..=edits.len() {
         let src_end = edits.get(index).map_or(source.len(), |edit| edit.start as usize);
         let segment = &source[src_start..src_end];
@@ -415,19 +434,20 @@ fn generate_sourcemap_from_edits(
         if !segment.is_empty() || edits.is_empty() {
             let src_pos = src_cursor.line_col(src_start);
             let out_pos = out_cursor.line_col(out_start);
+            tokens.finish_before(&mut builder, out_pos);
             // What follows the segment can differ between the two sides, and decides
             // whether a `\r` that ends the segment ends a line.
             let src_after = source[src_end..].chars().next();
             let out_after = output[out_end..].chars().next();
             // Text that replaces other text maps to the start of what it replaced, also when it
-            // starts a line, unless it has origins of its own.
+            // starts a line, unless it has marks of its own.
             let map_trailing_line_start = edits[index..]
                 .iter()
                 .take_while(|edit| edit.start as usize == src_end)
                 .any(|edit| {
-                    edit.start < edit.end && !edit.replacement.is_empty() && edit.origins.is_empty()
+                    edit.start < edit.end && !edit.replacement.is_empty() && edit.marks.is_empty()
                 });
-            add_line_mappings_for_segment(
+            let (out_pos, src_pos) = add_line_mappings_for_segment(
                 &mut builder,
                 segment,
                 out_pos,
@@ -436,57 +456,23 @@ fn generate_sourcemap_from_edits(
                 src_after,
                 map_trailing_line_start,
             );
+            out_cursor.skip_to(out_end, out_pos);
+            src_cursor.skip_to(src_end, src_pos);
         }
         if let Some(edit) = edits.get(index) {
-            if !edit.origins.is_empty() {
-                let cursor = origin_cursor.get_or_insert_with(|| LineColCursor::new(source));
-                add_origin_mappings(&mut builder, edit, out_end, &mut out_cursor, cursor);
+            if let Some(positions) = &mark_positions {
+                for mark in &edit.marks {
+                    let generated = out_cursor.line_col(out_end + mark.offset as usize);
+                    tokens.add(&mut builder, generated, positions.find(mark.position));
+                }
             }
             src_start = edit.end as usize;
             out_start = out_end + edit.replacement.len();
         }
     }
+    tokens.finish(&mut builder);
 
     builder.into_sourcemap().to_json_string()
-}
-
-/// Map each line of an edit's replacement, which starts at `out_start`, to its
-/// [origin](Edit::origins).
-fn add_origin_mappings(
-    builder: &mut oxc_sourcemap::SourceMapBuilder,
-    edit: &Edit,
-    out_start: usize,
-    out_cursor: &mut LineColCursor<'_>,
-    origin_cursor: &mut LineColCursor<'_>,
-) {
-    let ends = edit.origins.iter().skip(1).map(|(offset, _)| *offset);
-    for (&(start, origin), end) in edit.origins.iter().zip(ends.chain([edit.replacement.len()])) {
-        let (src_line, src_col) = origin_cursor.line_col(origin as usize);
-        let (mut out_line, mut out_col) = out_cursor.line_col(out_start + start);
-        let mut chars = edit.replacement[start..end].chars().peekable();
-        let mut at_start = true;
-        while let Some(ch) = chars.next() {
-            if at_start {
-                builder.add_token(out_line, out_col, src_line, src_col, Some(0), None);
-            }
-            at_start = is_line_break(ch, chars.peek().copied());
-            if at_start {
-                out_line += 1;
-                out_col = 0;
-            }
-        }
-    }
-}
-
-/// Whether `ch`, followed by `next`, ends a line. Lines end where a JS engine ends
-/// them (ECMAScript `LineTerminatorSequence`): at `\n`, `\r`, U+2028 and U+2029, with
-/// `\r\n` ending one line, at its `\n`.
-fn is_line_break(ch: char, next: Option<char>) -> bool {
-    match ch {
-        '\n' | '\u{2028}' | '\u{2029}' => true,
-        '\r' => next != Some('\n'),
-        _ => false,
-    }
 }
 
 /// Computes line and column (UTF-16 code units) for byte offsets in a string.
@@ -511,6 +497,11 @@ struct LineColCursor<'a> {
 impl<'a> LineColCursor<'a> {
     fn new(text: &'a str) -> Self {
         Self { text, offset: 0, line: 0, col: 0 }
+    }
+
+    /// Moves to `offset`, whose line and column are known, without a scan.
+    fn skip_to(&mut self, offset: usize, (line, col): (u32, u32)) {
+        (self.offset, self.line, self.col) = (offset, line, col);
     }
 
     /// Line and column after every character that starts before `offset`.
@@ -559,6 +550,8 @@ impl<'a> LineColCursor<'a> {
 /// its own start mapping. The exception is `map_trailing_line_start`, set when the next thing
 /// is replacement text: it then maps to the start of the text it replaced, as it would in the
 /// middle of a line.
+///
+/// Returns the output and source positions of the end of the segment.
 fn add_line_mappings_for_segment(
     builder: &mut oxc_sourcemap::SourceMapBuilder,
     segment: &str,
@@ -567,7 +560,7 @@ fn add_line_mappings_for_segment(
     out_after: Option<char>,
     src_after: Option<char>,
     map_trailing_line_start: bool,
-) {
+) -> ((u32, u32), (u32, u32)) {
     // Add mapping at the start of this segment
     builder.add_token(out_line, out_col, src_line, src_col, Some(0), None);
     // Whether the current position already has a mapping, so it is not added twice.
@@ -636,6 +629,7 @@ fn add_line_mappings_for_segment(
         out_col += width;
         src_col += width;
     }
+    ((out_line, out_col), (src_line, src_col))
 }
 
 #[cfg(test)]

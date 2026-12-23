@@ -413,7 +413,7 @@ class OxcProgram {
       before.push(
         rebuildGeneratedCode(
           source,
-          new CopiedCode(file, map.mappings),
+          new CopiedCode(source, file, map.mappings),
           Boolean(sourceMap || inlineSourceMap),
         ),
       )
@@ -423,11 +423,11 @@ class OxcProgram {
       (fileName, text, ...rest) => {
         const path = resolve('/', fileName)
         if (map !== undefined && path.endsWith('.map')) {
-          text = JSON.stringify(this.composeMap(JSON.parse(text), map, path))
+          text = JSON.stringify(this.composeMap(JSON.parse(text), map, path, compilation!))
         } else if (map !== undefined && inlineSourceMap) {
           text = text.replace(INLINE_SOURCE_MAP, (_, prefix: string, data: string) => {
             const outer = JSON.parse(Buffer.from(data, 'base64').toString())
-            const composed = JSON.stringify(this.composeMap(outer, map, path))
+            const composed = JSON.stringify(this.composeMap(outer, map, path, compilation!))
             return prefix + Buffer.from(composed).toString('base64')
           })
         }
@@ -442,16 +442,24 @@ class OxcProgram {
     )
   }
 
-  private composeMap(outer: RawSourceMap, inner: RawSourceMap, mapPath: string): RawSourceMap {
+  private composeMap(
+    outer: RawSourceMap,
+    inner: RawSourceMap,
+    mapPath: string,
+    { source, resources }: OxcCompilation,
+  ): RawSourceMap {
+    // Oxc names a template after where its URL leads from the source. Its caller reads the file,
+    // so only that knows when it was in another root directory.
+    const templates = new Map(
+      [...resources].map(([url, path]) => [resolve(dirname(source.fileName), url), path]),
+    )
     return composeSourceMaps(
       outer,
       inner,
-      inner.sources.map((source) =>
-        relative(
-          join(dirname(mapPath), outer.sourceRoot ?? ''),
-          resolve('/', this.disk.fromDisk(source)),
-        ),
-      ),
+      inner.sources.map((innerSource) => {
+        const path = resolve('/', this.disk.fromDisk(innerSource))
+        return relative(join(dirname(mapPath), outer.sourceRoot ?? ''), templates.get(path) ?? path)
+      }),
     )
   }
 

@@ -649,7 +649,7 @@ fn js_errors(
     if diagnostics.is_empty() {
         return Vec::new();
     }
-    let (source, mut lines) = match source {
+    let (source, lines) = match source {
         Source::File(text) => (text, LineIndex::of_file(text)),
         Source::Template(text) => (text, LineIndex::of_text(text)),
     };
@@ -676,7 +676,7 @@ fn js_errors(
             None => renderer_offset(source, &line_starts, &label_starts, line, column),
         };
         error.codeframe = Some(if frame.contains(",-[") {
-            fix_codeframe_headers(&frame, filename, offset_of, &mut lines)
+            fix_codeframe_headers(&frame, filename, offset_of, &lines)
         } else {
             frame
         });
@@ -859,7 +859,7 @@ fn fix_codeframe_headers(
     frame: &str,
     filename: &str,
     offset_of: impl Fn(usize, usize) -> Option<u32>,
-    lines: &mut LineIndex<'_>,
+    lines: &LineIndex<'_>,
 ) -> String {
     let mut out = String::with_capacity(frame.len());
     for line in frame.split_inclusive('\n') {

@@ -107,6 +107,9 @@ pub struct I18nMessageMetadata<'a> {
     /// For an ICU sub-message, its `$localize` id, written on the parent message's ICU
     /// placeholder (`:ICU@@<id>:`).
     pub associated_message_id: Option<Ident<'a>>,
+    /// The span of the message in the template and those of its pieces, as
+    /// [`crate::i18n::ast::localize_spans`] has them. Empty without a source map.
+    pub spans: Vec<'a, Span>,
 }
 
 impl<'a> I18nMessageMetadata<'a> {
@@ -117,6 +120,8 @@ impl<'a> I18nMessageMetadata<'a> {
         legacy_ids.extend(message.legacy_ids.iter().copied());
         let mut placeholder_sources = Vec::new_in(&allocator);
         placeholder_sources.extend(message.placeholder_sources.iter().copied());
+        let mut spans = Vec::new_in(&allocator);
+        spans.extend(message.spans.iter().copied());
         Self {
             message_id: non_empty(&message.id),
             custom_id: non_empty(&message.custom_id),
@@ -126,6 +131,7 @@ impl<'a> I18nMessageMetadata<'a> {
             message_string: non_empty(&message.message_string),
             placeholder_sources,
             associated_message_id: non_empty(&message.associated_message_id),
+            spans,
         }
     }
 }
@@ -202,6 +208,8 @@ pub struct ComponentCompilationJob<'a> {
     /// Required when `enable_debug_locations` is true.
     pub template_source:
         Option<crate::pipeline::phases::attach_source_locations::TemplateSource<'a>>,
+    /// The template, when a source map is wanted.
+    pub mapped_template: Option<&'a str>,
     /// Defer block metadata.
     ///
     /// Controls how defer block dependencies are emitted (per-block or per-component).
@@ -302,6 +310,7 @@ impl<'a> ComponentCompilationJob<'a> {
             enable_debug_locations: false,
             relative_template_path: None,
             template_source: None,
+            mapped_template: None,
             defer_meta: DeferMetadata::PerBlock { blocks: FxHashMap::default() },
             all_deferrable_deps_fn: None,
             content_selectors: None,
@@ -369,6 +378,17 @@ impl<'a> ComponentCompilationJob<'a> {
         self.legacy_optional_chaining.unwrap_or_else(|| {
             self.angular_version.map_or(true, |v| !v.supports_modern_optional_chaining())
         })
+    }
+
+    /// `span` without the white space it starts with, for the source map: ngtsc's lexer starts the
+    /// span of a text after it (`LEADING_TRIVIA_CHARS`).
+    pub fn skip_leading_trivia(&self, span: Span) -> Span {
+        let text = self
+            .mapped_template
+            .and_then(|template| template.get(span.start as usize..span.end as usize));
+        let Some(text) = text else { return span };
+        let trivia = text.bytes().take_while(|b| matches!(b, b' ' | b'\n' | b'\r' | b'\t')).count();
+        Span::new(span.start + trivia as u32, span.end)
     }
 
     /// Allocates a new cross-reference ID.

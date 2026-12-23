@@ -485,7 +485,7 @@ mod tests {
     fn source<'a>(allocator: &'a Allocator, text: &'a str) -> OutputExpression<'a> {
         let source = Ident::from(text);
         OutputExpression::RawSource(Box::new_in(
-            RawSourceExpr { source, source_span: None },
+            RawSourceExpr { source, is_copy: false, source_span: None },
             &allocator,
         ))
     }

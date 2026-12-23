@@ -124,7 +124,7 @@ fn resolve_dollar_event_in_expr<'a>(
                 crate::output::ast::OutputExpression::ReadVar(oxc_allocator::Box::new_in(
                     crate::output::ast::ReadVarExpr {
                         name: lexical.name.clone(),
-                        source_span: lexical.source_span,
+                        source_span: None,
                     },
                     &allocator,
                 )),

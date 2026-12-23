@@ -10,6 +10,8 @@
 import { decode, type SourceMapMappings } from '@jridgewell/sourcemap-codec'
 import ts from 'typescript'
 
+import { GENERATED } from './compose_source_maps.ts'
+
 const { factory, SyntaxKind } = ts
 
 /** With the parameters TypeScript keeps to itself: visitors for lists and for tokens. */
@@ -29,16 +31,26 @@ export class CopiedCode {
   private readonly mappings: SourceMapMappings
 
   constructor(
-    private readonly file: ts.SourceFile,
+    private readonly input: ts.SourceFile,
+    private readonly output: ts.SourceFile,
     mappings: string,
   ) {
     this.mappings = decode(mappings)
   }
 
-  /** Whether the node starts where Oxc's source map has a mapping: it maps only copied code. */
+  /** Whether Oxc's source map leads from the start of the node to the same text in the input. */
   has(node: ts.Node): boolean {
-    const { line, character } = this.file.getLineAndCharacterOfPosition(node.getStart(this.file))
-    return (this.mappings[line] ?? []).some((segment) => segment[0] === character)
+    const { input, output } = this
+    const start = node.getStart(output)
+    const { line, character } = output.getLineAndCharacterOfPosition(start)
+    // Up to the end of its first word.
+    const [text] = /^\w*\W?/.exec(output.text.slice(start, node.end))!
+    return (this.mappings[line] ?? []).some(
+      (segment) =>
+        segment[0] === character &&
+        segment[1] === 0 &&
+        input.text.startsWith(text, input.getPositionOfLineAndCharacter(segment[2]!, segment[3]!)),
+    )
   }
 }
 
@@ -269,9 +281,16 @@ export function rebuildGeneratedCode(
   const parenthesized = parenthesizedParameters(input)
   const selfReferring = selfReferringClasses(input)
   return (context) => (output) => {
+    // Its positions are after the space in front of a node already.
+    const generated = ts.createSourceMapSource(GENERATED, output.text, (pos) => pos)
     const onNode = (rebuilt: ts.Node, node: ts.Node): void => {
-      if (keepPositions) {
-        ts.setSourceMapRange(rebuilt, { pos: node.getStart(output), end: node.end })
+      // ngtsc maps no statements and members. The code after one can start where it ends.
+      if (keepPositions && !ts.isStatement(node) && !ts.isClassElement(node)) {
+        ts.setSourceMapRange(rebuilt, {
+          pos: node.getStart(output),
+          end: node.end,
+          source: generated,
+        })
       }
       if (
         ts.isParameter(rebuilt) &&

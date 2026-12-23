@@ -716,6 +716,7 @@ fn compile_directive_host_bindings<'a>(
         host,
         directive_name,
         directive_selector,
+        metadata.type_span,
         TemplateSyntax::of(angular_version),
     );
 
@@ -748,17 +749,20 @@ fn compile_directive_host_bindings<'a>(
 ///
 /// This function parses the property and listener strings and passes through
 /// the already-compiled attribute expressions.
+///
+/// The bindings are at `type_span`, where the directive has its name, as in Angular's
+/// `createHostBindingsFunction`.
 fn convert_r3_host_metadata_to_input<'a>(
     allocator: &'a Allocator,
     host: &R3HostMetadata<'a>,
     directive_name: Ident<'a>,
     directive_selector: Ident<'a>,
+    type_span: Span,
     syntax: TemplateSyntax,
 ) -> HostBindingInput<'a> {
     use oxc_allocator::FromIn;
 
     let binding_parser = BindingParser::with_syntax(allocator, syntax);
-    let empty_span = Span::empty(0);
 
     // Convert property bindings: "[class.active]" -> R3BoundAttribute
     let mut properties: Vec<'a, R3BoundAttribute<'a>> = Vec::new_in(&allocator);
@@ -777,7 +781,7 @@ fn convert_r3_host_metadata_to_input<'a>(
 
         // Parse the value expression
         let value_str = allocator.alloc_str(host_property_expression(binding_type, value.as_str()));
-        let parse_result = binding_parser.parse_binding(value_str, empty_span);
+        let parse_result = binding_parser.parse_binding(value_str, type_span);
 
         properties.push(R3BoundAttribute {
             name: Ident::from_in(final_name, &allocator),
@@ -785,9 +789,9 @@ fn convert_r3_host_metadata_to_input<'a>(
             security_context: SecurityContext::None,
             value: parse_result.ast,
             unit: unit.map(|u| Ident::from_in(u, &allocator)),
-            source_span: empty_span,
-            key_span: empty_span,
-            value_span: Some(empty_span),
+            source_span: type_span,
+            key_span: type_span,
+            value_span: Some(type_span),
             i18n: None,
         });
     }
@@ -808,7 +812,7 @@ fn convert_r3_host_metadata_to_input<'a>(
 
         // Parse the handler expression
         let value_str = allocator.alloc_str(value.as_str());
-        let parse_result = binding_parser.parse_event(value_str, empty_span);
+        let parse_result = binding_parser.parse_event(value_str, type_span);
 
         events.push(R3BoundEvent {
             name: Ident::from_in(effective_name, &allocator),
@@ -816,9 +820,9 @@ fn convert_r3_host_metadata_to_input<'a>(
             handler: parse_result.ast,
             target: target.map(|t| Ident::from_in(t, &allocator)),
             phase: phase.map(|p| Ident::from_in(p.as_str(), &allocator)),
-            source_span: empty_span,
-            handler_span: empty_span,
-            key_span: empty_span,
+            source_span: type_span,
+            handler_span: type_span,
+            key_span: type_span,
         });
     }
 
@@ -1100,6 +1104,7 @@ mod tests {
         let metadata = R3DirectiveMetadata {
             name: Ident::from("MyDirective"),
             r#type: type_expr,
+            type_span: oxc_span::Span::empty(0),
             type_argument_count: 0,
             deps: None,
             selector: Some(Ident::from("[myDir]")),
@@ -1145,6 +1150,7 @@ mod tests {
         let metadata = R3DirectiveMetadata {
             name: Ident::from("TestDirective"),
             r#type: type_expr,
+            type_span: oxc_span::Span::empty(0),
             type_argument_count: 0,
             deps: None,
             selector: Some(Ident::from("[test]")),
@@ -1399,6 +1405,7 @@ mod tests {
         let metadata = R3DirectiveMetadata {
             name: Ident::from("FeatureDirective"),
             r#type: type_expr,
+            type_span: oxc_span::Span::empty(0),
             type_argument_count: 0,
             deps: None,
             selector: Some(Ident::from("[feature]")),
@@ -1442,6 +1449,7 @@ mod tests {
         let metadata = R3DirectiveMetadata {
             name: Ident::from("ExportDirective"),
             r#type: type_expr,
+            type_span: oxc_span::Span::empty(0),
             type_argument_count: 0,
             deps: None,
             selector: Some(Ident::from("[export]")),
@@ -1483,6 +1491,7 @@ mod tests {
         let metadata = R3DirectiveMetadata {
             name: Ident::from("BodyTemplateDirective"),
             r#type: type_expr,
+            type_span: oxc_span::Span::empty(0),
             type_argument_count: 0,
             deps: None,
             selector: Some(Ident::from("ng-template[body]")),
@@ -1539,6 +1548,7 @@ mod tests {
         let metadata = R3DirectiveMetadata {
             name: Ident::from("PrimaryButtonDirective"),
             r#type: type_expr,
+            type_span: oxc_span::Span::empty(0),
             type_argument_count: 0,
             deps: None,
             selector: Some(Ident::from("button.primary")),
@@ -1602,6 +1612,7 @@ mod tests {
         let metadata = R3DirectiveMetadata {
             name: Ident::from("TooltipTrigger"),
             r#type: type_expr,
+            type_span: oxc_span::Span::empty(0),
             type_argument_count: 0,
             deps: None,
             selector: Some(Ident::from("[uTooltip]")),
@@ -1669,6 +1680,7 @@ mod tests {
         let metadata = R3DirectiveMetadata {
             name: Ident::from("MyDirective"),
             r#type: type_expr,
+            type_span: oxc_span::Span::empty(0),
             type_argument_count: 0,
             deps: None,
             selector: Some(Ident::from("[myDir]")),

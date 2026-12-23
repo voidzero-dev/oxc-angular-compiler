@@ -210,6 +210,7 @@ fn host_directive_with_forward_ref_wraps_directive() {
     let manual_meta = R3DirectiveMetadata {
         name: Ident::from("HostingDir"),
         r#type: read_var(&allocator, "HostingDir"),
+        type_span: oxc_span::Span::empty(0),
         type_argument_count: 0,
         deps: None::<Vec<'_, FacDep<'_>>>,
         selector: Some(Ident::from("[hostingDir]")),
@@ -262,6 +263,7 @@ fn outputs_emitted_as_object_map() {
     let meta = R3DirectiveMetadata {
         name: Ident::from("MyDir"),
         r#type: read_var(&allocator, "MyDir"),
+        type_span: oxc_span::Span::empty(0),
         type_argument_count: 0,
         deps: None::<Vec<'_, FacDep<'_>>>,
         selector: Some(Ident::from("[myDir]")),
@@ -308,6 +310,7 @@ fn directive_uses_inheritance_and_on_changes() {
     let manual = R3DirectiveMetadata {
         name: Ident::from("InheritingDir"),
         r#type: read_var(&allocator, "InheritingDir"),
+        type_span: oxc_span::Span::empty(0),
         type_argument_count: 0,
         deps: None::<Vec<'_, FacDep<'_>>>,
         selector: Some(Ident::from("[inheritingDir]")),
@@ -343,6 +346,7 @@ fn directive_export_as_emitted_as_string_array() {
     let meta = R3DirectiveMetadata {
         name: Ident::from("MyDir"),
         r#type: read_var(&allocator, "MyDir"),
+        type_span: oxc_span::Span::empty(0),
         type_argument_count: 0,
         deps: None::<Vec<'_, FacDep<'_>>>,
         selector: Some(Ident::from("[myDir]")),

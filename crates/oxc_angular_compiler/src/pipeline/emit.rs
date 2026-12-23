@@ -1177,6 +1177,7 @@ fn convert_pure_function_body<'a>(
                     key_as_written: false,
                     shorthand: false,
                     comments: None,
+                    key_span: None,
                 });
             }
             OutputExpression::LiteralMap(Box::new_in(
@@ -1224,6 +1225,7 @@ fn convert_pure_function_body<'a>(
                     key_as_written: false,
                     shorthand: false,
                     comments: None,
+                    key_span: None,
                 });
             }
             OutputExpression::LiteralMap(Box::new_in(
@@ -1449,7 +1451,7 @@ fn convert_ast_for_pure_function_body<'a>(
                 crate::ast::expression::LiteralValue::Undefined => LiteralValue::Undefined,
             };
             OutputExpression::Literal(Box::new_in(
-                LiteralExpr { value, source_span: None },
+                LiteralExpr { value, source_span: lit.source_span.to_mapped_span() },
                 &allocator,
             ))
         }
@@ -1505,7 +1507,7 @@ fn convert_ast_for_pure_function_body<'a>(
                 crate::output::ast::RegularExpressionLiteralExpr {
                     body: regex.body,
                     flags: regex.flags,
-                    source_span: None,
+                    source_span: regex.source_span.to_mapped_span(),
                 },
                 &allocator,
             ))

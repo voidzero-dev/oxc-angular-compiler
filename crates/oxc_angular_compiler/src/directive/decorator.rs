@@ -29,6 +29,7 @@ use crate::diagnostics::{ErrorCode, FatalError, PARSER_ERROR, ng_error, with_par
 use crate::factory::extract_constructor_deps;
 use crate::output::ast::{ExternalExpr, ExternalReference, OutputAstBuilder, OutputExpression};
 use crate::output::oxc_converter::{convert_oxc_expression, make_raw_source};
+use crate::output::source_map::host_bindings_span;
 use crate::parser::TemplateSyntax;
 use crate::parser::expression::{BindingParser, SimpleExpressionChecker, is_keyword};
 use crate::pipeline::selector::CssSelector;
@@ -115,7 +116,8 @@ pub fn extract_directive_metadata<'a>(
     consts: &StringConsts<'a>,
 ) -> Option<R3DirectiveMetadata<'a>> {
     // Get the class name
-    let class_name: Ident<'a> = class.id.as_ref()?.name.clone().into();
+    let class_id = class.id.as_ref()?;
+    let class_name: Ident<'a> = class_id.name.clone().into();
 
     // Find Angular's @Directive decorator
     let directive_decorator = find_directive_decorator(&class.decorators, Some(consts))?;
@@ -124,6 +126,7 @@ pub fn extract_directive_metadata<'a>(
     let mut builder = R3DirectiveMetadataBuilder::new(allocator)
         .name(class_name.clone())
         .r#type(OutputAstBuilder::variable(allocator, class_name))
+        .type_span(host_bindings_span(class_id.span))
         .is_standalone(implicit_standalone);
 
     // The config object - may be absent for `@Directive()` and `@Directive`

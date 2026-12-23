@@ -1,6 +1,7 @@
 //! Shared utilities for the reify phase.
 
 use oxc_allocator::{Box, Vec as OxcVec};
+use oxc_span::Span;
 use oxc_str::Ident;
 
 use crate::output::ast::{
@@ -47,6 +48,17 @@ pub fn create_instruction_call_stmt<'a>(
         ExpressionStatement { expr: invoke, source_span: None },
         &allocator,
     ))
+}
+
+/// The instruction `call`, which the source map has at `source_span` of the template.
+pub fn with_source_span(
+    mut call: OutputExpression<'_>,
+    source_span: Option<Span>,
+) -> OutputExpression<'_> {
+    if let OutputExpression::InvokeFunction(invoke) = &mut call {
+        invoke.source_span = source_span;
+    }
+    call
 }
 
 /// Creates an instruction call expression (not statement).
