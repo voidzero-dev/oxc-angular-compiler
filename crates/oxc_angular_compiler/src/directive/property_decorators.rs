@@ -13,19 +13,20 @@
 
 use oxc_allocator::{Allocator, Vec};
 use oxc_ast::ast::{
-    Argument, ArrayExpressionElement, CallExpression, Class, ClassElement, Decorator, Expression,
-    MethodDefinitionKind, ObjectPropertyKind, PropertyKey, TSAccessibility,
+    Argument, CallExpression, Class, ClassElement, Decorator, Expression, MethodDefinitionKind,
+    ObjectPropertyKind, PropertyKey, TSAccessibility,
 };
 use oxc_span::{GetSpan, Span};
 use oxc_str::Ident;
 
+use super::decorator::value_error;
 use super::evaluator::{Evaluator, Value};
 use super::metadata::{QueryPredicate, R3InputMetadata, R3QueryMetadata};
 use crate::diagnostics::{ErrorCode, FatalError};
 use crate::output::ast::OutputExpression;
 use crate::output::oxc_converter::{convert_oxc_expression, make_raw_source};
 use crate::r3::CORE;
-use crate::util::lone_surrogate::{js_str_to_ident, js_str_to_str};
+use crate::util::lone_surrogate::{has_lone_surrogate, js_str_to_ident, js_str_to_str};
 
 // ============================================================================
 // Helper Functions
@@ -1801,24 +1802,26 @@ pub(crate) fn extract_host_bindings_in<'a>(
     consts: Option<&super::StringConsts<'a>>,
 ) -> Vec<'a, (Ident<'a>, Ident<'a>)> {
     let mut bindings = Vec::new_in(&allocator);
+    let no_file = super::StringConsts::default();
+    let values = consts.unwrap_or(&no_file);
 
     for element in &class.body.body {
         let (decorators, property_name, is_static) = match element {
             ClassElement::PropertyDefinition(prop) => {
-                (&prop.decorators, get_property_key_name(&prop.key), prop.r#static)
+                (&prop.decorators, host_member_name(&prop.key), prop.r#static)
             }
             ClassElement::MethodDefinition(method) => {
-                (&method.decorators, get_property_key_name(&method.key), method.r#static)
+                (&method.decorators, host_member_name(&method.key), method.r#static)
             }
             ClassElement::AccessorProperty(prop) => {
-                (&prop.decorators, get_property_key_name(&prop.key), prop.r#static)
+                (&prop.decorators, host_member_name(&prop.key), prop.r#static)
             }
             _ => continue,
         };
 
         // ngtsc's `filterToMembersWithDecorator` ignores static members: a
         // `@HostBinding()` on one is not a host binding. Private (`#x`) members
-        // can't carry decorators, and `get_property_key_name` skips them anyway.
+        // can't carry decorators, and `host_member_name` skips them anyway.
         if is_static {
             continue;
         }
@@ -1832,33 +1835,64 @@ pub(crate) fn extract_host_bindings_in<'a>(
         for decorator in
             decorators.iter().filter(|d| angular_member_decorator(d, consts) == Some("HostBinding"))
         {
-            // Extract the host property name from the decorator argument
+            // An argument that isn't a string is an error `host_member_error` reports.
             let host_property_name =
-                extract_host_binding_name(decorator).unwrap_or_else(|| class_property_name.clone());
+                host_binding_name(allocator, decorator, &class_property_name, values)
+                    .unwrap_or(class_property_name);
 
-            bindings.push((host_property_name, class_property_name.clone()));
+            bindings.push((host_property_name, class_property_name));
         }
     }
 
     bindings
 }
 
-/// Extract the binding name from a @HostBinding decorator.
-///
-/// Returns the string argument if present, None otherwise.
-fn extract_host_binding_name<'a>(decorator: &'a Decorator<'a>) -> Option<Ident<'a>> {
-    let Expression::CallExpression(call) = &decorator.expression else {
-        return None;
-    };
+/// The name of a `@HostBinding` / `@HostListener` member: an identifier or a
+/// string key. A computed one (`['x']`) isn't a member ngtsc reflects.
+fn host_member_name<'a>(key: &PropertyKey<'a>) -> Option<Ident<'a>> {
+    if key.is_computed() { None } else { get_property_key_name(key) }
+}
 
-    let first_arg = call.arguments.first()?;
+/// The host property a `@HostBinding` binds: its argument, evaluated, or the
+/// member's name without one. The error is ngtsc's `extractHostBindings` one.
+fn host_binding_name<'a>(
+    allocator: &'a Allocator,
+    decorator: &'a Decorator<'a>,
+    member_name: &Ident<'a>,
+    consts: &super::StringConsts<'a>,
+) -> Result<Ident<'a>, FatalError> {
+    let args = decorator_call_arguments(decorator);
+    let Some(arg) = args.first() else { return Ok(*member_name) };
+    if args.len() != 1 {
+        let message =
+            format!("@HostBinding can have at most one argument, got {} argument(s)", args.len());
+        return Err(FatalError::new(ErrorCode::DecoratorArityWrong, message, decorator.span));
+    }
+    let message = || "@HostBinding's argument must be a string".to_string();
+    host_string(allocator, evaluate_argument(arg, consts))
+        .map_err(|value| value_error("@HostBinding", message, &value, decorator.span, consts))
+}
 
-    match first_arg {
-        Argument::StringLiteral(lit) => lit.value.as_str().map(Ident::from),
-        _ => {
-            let expr = first_arg.to_expression();
-            extract_string_value(expr)
-        }
+/// The arguments of a member decorator, none for a bare `@HostListener`.
+fn decorator_call_arguments<'a>(decorator: &'a Decorator<'a>) -> &'a [Argument<'a>] {
+    match &decorator.expression {
+        Expression::CallExpression(call) => &call.arguments,
+        _ => &[],
+    }
+}
+
+/// An argument's value; a spread one has none.
+fn evaluate_argument<'a>(arg: &'a Argument<'a>, consts: &super::StringConsts<'a>) -> Value<'a> {
+    arg.as_expression().map_or(Value::Dynamic, |expr| Evaluator::new(consts).evaluate(expr))
+}
+
+/// A string in host metadata. One with a lone surrogate (`'\uD800'`) has no
+/// form in the output AST, so it's a value oxc can't read.
+fn host_string<'a>(allocator: &'a Allocator, value: Value<'a>) -> Result<Ident<'a>, Value<'a>> {
+    match value {
+        Value::String(text) if has_lone_surrogate(&text) => Err(Value::Dynamic),
+        Value::String(text) => Ok(Ident::from(allocator.alloc_str(&text))),
+        value => Err(value),
     }
 }
 
@@ -1892,6 +1926,8 @@ pub(crate) fn extract_host_listeners_in<'a>(
     consts: Option<&super::StringConsts<'a>>,
 ) -> Vec<'a, (Ident<'a>, Ident<'a>, Vec<'a, Ident<'a>>)> {
     let mut listeners = Vec::new_in(&allocator);
+    let no_file = super::StringConsts::default();
+    let values = consts.unwrap_or(&no_file);
 
     for element in &class.body.body {
         // Handle MethodDefinition, PropertyDefinition (for arrow function
@@ -1900,13 +1936,13 @@ pub(crate) fn extract_host_listeners_in<'a>(
         // `filterToMembersWithDecorator` sees @HostListener on one.
         let (decorators, property_name, is_static) = match element {
             ClassElement::MethodDefinition(method) => {
-                (&method.decorators, get_property_key_name(&method.key), method.r#static)
+                (&method.decorators, host_member_name(&method.key), method.r#static)
             }
             ClassElement::PropertyDefinition(prop) => {
-                (&prop.decorators, get_property_key_name(&prop.key), prop.r#static)
+                (&prop.decorators, host_member_name(&prop.key), prop.r#static)
             }
             ClassElement::AccessorProperty(prop) => {
-                (&prop.decorators, get_property_key_name(&prop.key), prop.r#static)
+                (&prop.decorators, host_member_name(&prop.key), prop.r#static)
             }
             _ => continue,
         };
@@ -1927,13 +1963,12 @@ pub(crate) fn extract_host_listeners_in<'a>(
             .iter()
             .filter(|d| angular_member_decorator(d, consts) == Some("HostListener"))
         {
-            let (event_name, args) = parse_host_listener_config(allocator, decorator);
-
-            let Some(event_name) = event_name else {
-                continue;
-            };
-
-            listeners.push((event_name, method_name.clone(), args));
+            // Arguments ngtsc rejects are an error `host_member_error` reports.
+            if let Ok((event_name, args)) =
+                host_listener_config(allocator, decorator, &method_name, values)
+            {
+                listeners.push((event_name, method_name, args));
+            }
         }
     }
 
@@ -1942,178 +1977,103 @@ pub(crate) fn extract_host_listeners_in<'a>(
 
 /// ngtsc's error for the `@HostBinding` / `@HostListener` members, in
 /// `extractHostBindings` order (the `@HostBinding`s first, then the
-/// `@HostListener`s; the first error wins):
-///
-/// - an argument that is a string with a lone surrogate (`'\uD800'`). It has no
-///   `&str`, so oxc can't read it; rather than fall back (to the member name, no
-///   listener, no arguments) it reports what ngtsc reports for an argument it
-///   can't read.
-/// - from 22.3.0-rc.0, the `verifyHostBindings` errors of each `@HostBinding`'s
-///   host property name, at the decorator (see
-///   [`super::decorator::host_binding_decorator_error`]). The name is the
-///   argument as ngtsc's evaluator reads it (`const T = 'onx'; @HostBinding(T)`),
-///   or the member name when there is no argument. An argument oxc can't read
-///   to a string, and a computed member key (which ngtsc's reflection drops),
-///   are not checked.
-///
-/// Upstream's other argument checks aren't ported.
+/// `@HostListener`s; the first error wins): one for the arguments
+/// ([`host_binding_name`], [`host_listener_config`]), or, from 22.3.0-rc.0, a
+/// `verifyHostBindings` error of a `@HostBinding`'s host property name, at the
+/// decorator (see [`super::decorator::host_binding_decorator_error`]).
 pub(crate) fn host_member_error<'a>(
     allocator: &'a Allocator,
     class: &'a Class<'a>,
     consts: &super::StringConsts<'a>,
     angular_version: Option<crate::AngularVersion>,
 ) -> Option<FatalError> {
-    // The members `extract_host_bindings_in` / `extract_host_listeners_in`
-    // compile, with each of their decorators, its call (if it is one), the
-    // member name and whether the key is computed.
+    // The decorators `extract_host_bindings_in` / `extract_host_listeners_in`
+    // compile, with the member name.
     let members = |name: &'static str| {
         class
             .body
             .body
             .iter()
             .filter_map(move |element| {
-                let (decorators, key, is_static, computed) = match element {
+                let (decorators, key, is_static) = match element {
                     ClassElement::PropertyDefinition(prop) => {
-                        (&prop.decorators, &prop.key, prop.r#static, prop.key.is_computed())
+                        (&prop.decorators, &prop.key, prop.r#static)
                     }
                     ClassElement::MethodDefinition(method) => {
-                        (&method.decorators, &method.key, method.r#static, method.key.is_computed())
+                        (&method.decorators, &method.key, method.r#static)
                     }
                     ClassElement::AccessorProperty(prop) => {
-                        (&prop.decorators, &prop.key, prop.r#static, prop.key.is_computed())
+                        (&prop.decorators, &prop.key, prop.r#static)
                     }
                     _ => return None,
                 };
-                if is_static {
+                if is_static || decorators.is_empty() {
                     return None;
                 }
-                let member_name = get_property_key_name(key)?;
+                let member_name = host_member_name(key)?;
                 // Every stacked decorator is compiled, so every one is checked
                 Some(decorators.iter().filter_map(move |decorator| {
-                    if angular_member_decorator(decorator, Some(consts)) != Some(name) {
-                        return None;
-                    }
-                    let call = match &decorator.expression {
-                        Expression::CallExpression(call) => Some(&**call),
-                        _ => None,
-                    };
-                    Some((decorator, call, member_name.clone(), computed))
+                    (angular_member_decorator(decorator, Some(consts)) == Some(name))
+                        .then_some((decorator, member_name))
                 }))
             })
             .flatten()
     };
-    let not_a_string =
-        |message: &str, span| Some(Value::Dynamic.wrong_type_error(message, span, consts.scope()));
-    let is_lone = |arg: &Argument<'_>| arg.as_expression().is_some_and(is_lone_surrogate_literal);
     let verify = angular_version.is_none_or(|v| v.verifies_namespaced_host_bindings());
-    for (decorator, call, member_name, computed) in members("HostBinding") {
-        if call.is_some_and(|call| call.arguments.first().is_some_and(is_lone)) {
-            return not_a_string("@HostBinding's argument must be a string", decorator.span);
-        }
-        if verify && !computed {
-            let prop = match call.and_then(|call| call.arguments.first()) {
-                Some(arg) => arg.as_expression().and_then(|expr| {
-                    super::decorator::evaluate_string_value(allocator, expr, consts)
-                }),
-                None => Some(member_name),
-            };
-            if let Some(prop) = prop
-                && let Some(error) = super::decorator::host_binding_decorator_error(prop.as_str())
-            {
-                return Some(FatalError::new(
-                    ErrorCode::HostBindingParseError,
-                    error,
-                    decorator.span,
-                ));
-            }
-        }
-    }
-    for (_, call, _, _) in members("HostListener") {
-        let Some(call) = call else { continue };
-        let Some(event_name) = call.arguments.first() else { continue };
-        if is_lone(event_name) {
-            let message = "@HostListener's event name argument must be a string";
-            return not_a_string(message, event_name.span());
-        }
-        if let Some(Argument::ArrayExpression(args)) = call.arguments.get(1)
-            && let Some(position) = args
-                .elements
-                .iter()
-                .position(|elem| elem.as_expression().is_some_and(is_lone_surrogate_literal))
+    for (decorator, member_name) in members("HostBinding") {
+        let name = match host_binding_name(allocator, decorator, &member_name, consts) {
+            Ok(name) => name,
+            Err(error) => return Some(error),
+        };
+        if verify && let Some(error) = super::decorator::host_binding_decorator_error(name.as_str())
         {
-            let message =
-                format!("Failed to resolve @HostListener.args at position {position} to a string");
-            return not_a_string(&message, args.span);
+            return Some(FatalError::new(ErrorCode::HostBindingParseError, error, decorator.span));
         }
     }
-    None
+    members("HostListener").find_map(|(decorator, member_name)| {
+        host_listener_config(allocator, decorator, &member_name, consts).err()
+    })
 }
 
-/// A string literal, or a template literal without substitutions, holding a
-/// lone surrogate (`'\uD800'`).
-fn is_lone_surrogate_literal(expr: &Expression<'_>) -> bool {
-    match expr {
-        Expression::StringLiteral(lit) => lit.value.has_lone_surrogate(),
-        Expression::TemplateLiteral(tpl) if tpl.expressions.is_empty() => {
-            tpl.quasis.first().and_then(|q| q.value.cooked).is_some_and(|c| c.has_lone_surrogate())
-        }
-        _ => false,
-    }
-}
-
-/// Parse the configuration from a @HostListener decorator.
-///
-/// Returns the event name and list of argument expressions.
-fn parse_host_listener_config<'a>(
+/// The event and handler arguments of a `@HostListener`, evaluated: the event
+/// is the member's name without an argument. The error is ngtsc's
+/// `extractHostBindings` one.
+fn host_listener_config<'a>(
     allocator: &'a Allocator,
     decorator: &'a Decorator<'a>,
-) -> (Option<Ident<'a>>, Vec<'a, Ident<'a>>) {
-    let mut args = Vec::new_in(&allocator);
-
-    let Expression::CallExpression(call) = &decorator.expression else {
-        return (None, args);
-    };
-
-    // First argument: event name
-    let event_name = call.arguments.first().and_then(|arg| match arg {
-        Argument::StringLiteral(lit) => lit.value.as_str().map(Ident::from),
-        _ => {
-            let expr = arg.to_expression();
-            extract_string_value(expr)
-        }
-    });
-
-    // Second argument: array of argument strings. One with a lone surrogate
-    // (`'\uD800'`) can't be read; leaving out only that one would shift the
-    // later ones, so the whole list is left out, as for a second argument
-    // that isn't an array literal ([`host_member_error`] reports it).
-    if let Some(second_arg) = call.arguments.get(1) {
-        if let Argument::ArrayExpression(arr) = second_arg
-            && !arr
-                .elements
-                .iter()
-                .any(|elem| elem.as_expression().is_some_and(is_lone_surrogate_literal))
-        {
-            for elem in &arr.elements {
-                match elem {
-                    ArrayExpressionElement::StringLiteral(lit) => {
-                        if let Some(arg) = lit.value.as_str() {
-                            args.push(arg.into());
-                        }
-                    }
-                    ArrayExpressionElement::Elision(_) => {}
-                    _ => {
-                        let expr = elem.to_expression();
-                        if let Some(s) = extract_string_value(expr) {
-                            args.push(s);
-                        }
-                    }
-                }
-            }
+    member_name: &Ident<'a>,
+    consts: &super::StringConsts<'a>,
+) -> Result<(Ident<'a>, Vec<'a, Ident<'a>>), FatalError> {
+    const SUBJECT: &str = "@HostListener";
+    let mut handler_args = Vec::new_in(&allocator);
+    let args = decorator_call_arguments(decorator);
+    let Some(event) = args.first() else { return Ok((*member_name, handler_args)) };
+    if let Some(third) = args.get(2) {
+        return Err(FatalError::new(
+            ErrorCode::DecoratorArityWrong,
+            "@HostListener can have at most two arguments",
+            third.span(),
+        ));
+    }
+    let message = || "@HostListener's event name argument must be a string".to_string();
+    let event_name = host_string(allocator, evaluate_argument(event, consts))
+        .map_err(|value| value_error(SUBJECT, message, &value, event.span(), consts))?;
+    if let Some(arg) = args.get(1) {
+        let Value::Array(items) = evaluate_argument(arg, consts) else {
+            let value = evaluate_argument(arg, consts);
+            let message = || "@HostListener's second argument must be a string array".to_string();
+            return Err(value_error(SUBJECT, message, &value, arg.span(), consts));
+        };
+        for (position, item) in items.into_iter().enumerate() {
+            let message = || {
+                format!("Failed to resolve @HostListener.args at position {position} to a string")
+            };
+            let item = host_string(allocator, item)
+                .map_err(|value| value_error(SUBJECT, message, &value, arg.span(), consts))?;
+            handler_args.push(item);
         }
     }
-
-    (event_name, args)
+    Ok((event_name, handler_args))
 }
 
 // ============================================================================
