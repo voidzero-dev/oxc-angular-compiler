@@ -93,7 +93,9 @@ Cut.ɵcmp = i0.ɵɵngDeclareComponent({ minVersion: '14.0.0', version: '22.3.0',
         expect(linked.errors).toHaveLength(1)
         expect(linked.errors[0].message).toContain(RANGE_ERROR)
       }
-    }, 60_000)
+      // The slowest takes 23 s with a debug build of the compiler, and a
+      // multiple of that on a busy machine.
+    }, 300_000)
   }
 
   // ngc 22.3.0 reports these errors, and nothing else: it stops at them, before the
