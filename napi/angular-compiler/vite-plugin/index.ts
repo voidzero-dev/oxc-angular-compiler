@@ -78,6 +78,7 @@ import {
 import { identitySourceMap, prependJitCompilerImport } from './utils/jit-compiler-import.js'
 import { readModifiedFile } from './utils/read-file.js'
 import { styleError } from './utils/style-error.js'
+import { renewStyleImports } from './utils/style-imports.js'
 import { dataUrl, devUrl, rebaseImportedUrls, StyleAssets } from './utils/style-urls.js'
 import { readAngularCompilerOptions } from './utils/tsconfig.js'
 
@@ -956,10 +957,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   // template edit must still rebuild the styles the endpoint serves, as it
   // always has.
   const compiledStyles = new Map<string, CompiledStyle>()
-  // The config component styles are compiled with. For each config object, Vite
-  // remembers the Sass and CSS imports that it did not find: for a file that
-  // was created since, `fileEventsPlugin` replaces it by a copy.
-  let styleConfig: ResolvedConfig | undefined
+  // Called when a file was created or deleted, see `renewStyleImports`.
+  let renewImports: (() => void) | undefined
   // Bumped with every clear, so a compile that started in an earlier cycle
   // cannot store its (possibly stale) output in the new one.
   let styleCycle = 0
@@ -1051,7 +1050,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     const cached = compiledStyles.get(key)
     if (cached && cached.source === source) return cached
     const cycle = styleCycle
-    const config = styleConfig as ResolvedConfig
+    const config = resolvedConfig as ResolvedConfig
     const { code, deps } = await preprocessCSS(source, stylePath, config)
     const compiled: CompiledStyle = {
       source,
@@ -1971,7 +1970,9 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       },
       configResolved(config) {
         resolvedConfig = config
-        styleConfig = config
+        if (config.command === 'serve' || config.build?.watch) {
+          renewImports = renewStyleImports(config)
+        }
         pluginOptions.angularVersion = angularVersionFor(config.root ?? workspaceRoot)
         checkTsconfigOptions(config)
       },
@@ -2723,6 +2724,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       // reads the old template or stylesheet.
       watchChange(id, change) {
         invalidateCachedFile(id)
+        if (change?.event !== 'update') renewImports?.()
         // Also the files compiled from the changed one. `handleHotUpdate` only
         // does that for an edit, not for a new or a deleted file. The
         // module-graph edge of a reader to it (see `addScriptDepEdges`) only
@@ -2801,7 +2803,6 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         // Once, not in each environment.
         if (type === 'update' || this.environment.name !== 'client') return
         const mayFixError = type === 'create' && failedFiles.size > 0
-        if (mayFixError) styleConfig = { ...styleConfig! }
         const readers = readersOf(file)
         if (!pluginOptions.liveReload) {
           modules = modulesWithoutReload(file, modules)

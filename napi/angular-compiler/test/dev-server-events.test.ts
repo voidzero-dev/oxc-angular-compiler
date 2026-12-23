@@ -57,7 +57,8 @@ async function start(
       middlewareMode: true,
       ws: false,
       preTransformRequests: false,
-      watch: null,
+      // Vite remembers what its resolvers find if it watches files. The events come from `report`.
+      watch: { ignored: ['**'] },
       async hotUpdateEnvironments(server, hmr) {
         await Promise.all(Object.values(server.environments).map((environment) => hmr(environment)))
         handled()
