@@ -2790,15 +2790,21 @@ pub(crate) fn is_initializer_api_call(
 }
 
 /// The call to one of `apis` that `value` is, looking through `as` and
-/// parentheses: the API, whether it's the `.required` form, and the call.
+/// parentheses: the API, whether it's the `.required` form, and the call, which
+/// may be an optional one (`input?.(1)`).
 /// See [`initializer_api`] for the callees that count.
 pub(crate) fn initializer_api_call<'b, 'a>(
     value: &'b Expression<'a>,
     consts: Option<&StringConsts<'_>>,
     apis: &[InitializerApi],
 ) -> Option<(InitializerApi, bool, &'b CallExpression<'a>)> {
-    let Expression::CallExpression(call) = super::unwrap_initializer_api_expr(value) else {
-        return None;
+    let call = match super::unwrap_initializer_api_expr(value) {
+        Expression::CallExpression(call) => call,
+        Expression::ChainExpression(chain) => match &chain.expression {
+            ChainElement::CallExpression(call) => call,
+            _ => return None,
+        },
+        _ => return None,
     };
     let (api, required) = initializer_api(&call.callee, consts, apis)?;
     Some((api, required, call))

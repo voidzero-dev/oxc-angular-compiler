@@ -11,6 +11,7 @@ use oxc_ast::ast_kind::AstKind;
 use oxc_ast_visit::Visit;
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_semantic::{AstNode, Semantic};
+use oxc_span::GetSpan;
 
 use crate::diagnostics::{ErrorCode, ng_error};
 use crate::directive::{
@@ -161,7 +162,11 @@ impl<'a> InitializerApiUsage<'_, 'a> {
         // or an `as` cast, upstream's `node` stops being a call expression
         // and the rule reports nothing — `x = (input(0))` and
         // `x = input(0) as any` never error. `!`/`satisfies` don't count.
-        let Some(parent) = self.ancestors.last() else { return };
+        // TypeScript has no node around an optional chain (`x = input?.(0)`).
+        let mut parents = self.ancestors.iter().rev();
+        let Some(parent) = parents.find(|kind| !matches!(kind, AstKind::ChainExpression(_))) else {
+            return;
+        };
         if matches!(parent, AstKind::ParenthesizedExpression(_) | AstKind::TSAsExpression(_)) {
             return;
         }
@@ -186,7 +191,7 @@ impl<'a> InitializerApiUsage<'_, 'a> {
             _ => None,
         };
         if let Some(prop) = prop
-            && matches!(prop, Expression::CallExpression(c) if std::ptr::eq(&raw const **c, call))
+            && prop.span() == call.span
         {
             let class = self.ancestors.iter().rev().find_map(|kind| match kind {
                 AstKind::Class(class) if class.r#type == ClassType::ClassDeclaration => {

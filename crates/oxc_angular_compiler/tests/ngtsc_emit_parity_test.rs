@@ -584,3 +584,15 @@ fn signal_inputs_and_outputs_on_accessors() {
         r#"null,{x:[{type:i0.Input,args:[{isSignal:true,alias:"x",required:false}]}],y:[{type:i0.Input,args:[{isSignal:true,alias:"y",required:false}]},{type:i0.Output,args:["yChange"]}],z:[{type:i0.Output,args:["z"]}]}"#,
     );
 }
+
+/// `input?.(1)` is a call like `input(1)`.
+#[test]
+fn optional_calls_of_initializer_functions() {
+    let code = compile(
+        "import { Directive, contentChild, input, model, output } from '@angular/core';
+@Directive({ selector: '[a]' }) export class A { x = input?.(1); y = output?.(); z = contentChild?.('q'); m = model?.<number>(); }",
+    );
+    assert_contains(&code, "i0.ɵɵcontentQuerySignal(dirIndex,ctx.z,_c0,5);");
+    assert_contains(&code, r#"inputs:{x:[1,"x"],m:[1,"m"]},outputs:{y:"y",m:"mChange"}"#);
+    assert_contains(&code, r#"x=input?.(1,/*@ts-ignore*/...(ngDevMode?[{debugName:"x"}]:"#);
+}
