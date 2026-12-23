@@ -731,6 +731,27 @@ const ANGULAR_ERRORS: &[Case] = &[
     ),
     // A keyed write is allowed in a binding (only `ngc` reports an unknown property).
     ("<p [x]=\"a[0] = 1\"></p>", &[]),
+    // `Got interpolation` is only reported when the input starts with `{{`.
+    (
+        "<p [x]=\"a + {{b}}\"></p>",
+        &[
+            (
+                "Unexpected token {, expected identifier, keyword, or string at column 6 in [a + {{b}}]",
+                "1:9",
+            ),
+            ("Unexpected token '}' at column 9 in [a + {{b}}]", "1:9"),
+        ],
+    ),
+    (
+        "<p [x]=\" {{b}}\"></p>",
+        &[
+            (
+                "Unexpected token {, expected identifier, keyword, or string at column 3 in [ {{b}}]",
+                "1:10",
+            ),
+            ("Unexpected token '}' at column 6 in [ {{b}}]", "1:10"),
+        ],
+    ),
 ];
 
 /// Templates where ours knowingly differs from Angular 22.3.0, with what ours reports.
@@ -775,36 +796,6 @@ const KNOWN_DIFFERENCES: &[Case] = &[
             "Conditional expression a ? b requires all 3 expressions at the end of the expression [ a ? b ]",
             "1:2",
         )],
-        // Angular reports `Got interpolation` only when the input starts with `{{`; ours
-        // also reports a later one.
-    ),
-    (
-        "<p [x]=\"a + {{b}}\"></p>",
-        &[
-            (
-                "Got interpolation ({{}}) where expression was expected at column 4 in [a + {{b}}]",
-                "1:9",
-            ),
-            (
-                "Unexpected token {, expected identifier, keyword, or string at column 6 in [a + {{b}}]",
-                "1:9",
-            ),
-            ("Unexpected token '}' at column 9 in [a + {{b}}]", "1:9"),
-        ],
-    ),
-    (
-        "<p [x]=\" {{b}}\"></p>",
-        &[
-            (
-                "Got interpolation ({{}}) where expression was expected at column 1 in [ {{b}}]",
-                "1:10",
-            ),
-            (
-                "Unexpected token {, expected identifier, keyword, or string at column 3 in [ {{b}}]",
-                "1:10",
-            ),
-            ("Unexpected token '}' at column 6 in [ {{b}}]", "1:10"),
-        ],
     ),
 ];
 

@@ -220,67 +220,19 @@ impl<'a> Parser<'a> {
         self.error_input.unwrap_or(self.source)
     }
 
-    /// Checks for interpolation syntax (`{{` and `}}`) in the input.
-    ///
-    /// If found, adds an error: "Got interpolation ({{}}) where expression was expected".
-    /// This is called for binding expressions where interpolation is not allowed.
+    /// Reports an input that starts with an interpolation (`{{ }}`), which is not allowed
+    /// in the expression of a binding, as Angular's `_checkNoInterpolation`.
     fn check_no_interpolation(&mut self) {
-        let bytes = self.source.as_bytes();
-        let mut outer_quote: Option<u8> = None;
-        let mut start_index: Option<usize> = None;
-        let mut escape_count = 0;
-
-        for i in 0..self.source.len() {
-            let ch = bytes[i];
-
-            // Track escape sequences
-            if ch == b'\\' {
-                escape_count += 1;
-                continue;
-            }
-
-            // Track quote state (respecting escapes)
-            if (ch == b'\'' || ch == b'"' || ch == b'`')
-                && (outer_quote.is_none() || outer_quote == Some(ch))
-                && escape_count % 2 == 0
-            {
-                if outer_quote == Some(ch) {
-                    outer_quote = None;
-                } else {
-                    outer_quote = Some(ch);
-                }
-                escape_count = 0;
-                continue;
-            }
-
-            escape_count = 0;
-
-            // Only check for {{ and }} outside of quotes
-            if outer_quote.is_some() {
-                continue;
-            }
-
-            if start_index.is_none() {
-                // Look for {{
-                if i + 1 < self.source.len() && ch == b'{' && bytes[i + 1] == b'{' {
-                    start_index = Some(i);
-                }
-            } else if let Some(idx) = start_index {
-                // Look for }}
-                if i + 1 < self.source.len() && ch == b'}' && bytes[i + 1] == b'}' {
-                    // Found complete interpolation
-                    // Note: {{{{ and }}}} are needed to produce literal {{ and }} in format!
-                    // Angular reports this only for an input that starts with `{{`
-                    // (so always at column 0); ours also reports a later `{{ }}`.
-                    let error_msg = format!(
-                        "Got interpolation ({{{{}}}}) where expression was expected at column {} in [{}]",
-                        self.utf16_index(idx),
-                        self.source
-                    );
-                    self.errors.push(ParseError::new(Default::default(), error_msg));
-                    return;
-                }
-            }
+        // It looks for the `}}` from the second character on.
+        if self.source.starts_with("{{")
+            && Self::find_interpolation_end(&self.source[1..], "}}").is_some()
+        {
+            // `{{{{` and `}}}}` give `{{` and `}}`.
+            let error_msg = format!(
+                "Got interpolation ({{{{}}}}) where expression was expected at column 0 in [{}]",
+                self.source
+            );
+            self.errors.push(ParseError::new(Default::default(), error_msg));
         }
     }
 

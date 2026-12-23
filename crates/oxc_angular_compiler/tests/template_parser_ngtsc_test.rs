@@ -519,3 +519,59 @@ fn no_comments_in_structural_directives() {
         ),
     ]);
 }
+
+/// An interpolation is reported as one only where the expression starts with it.
+#[test]
+fn interpolation_in_a_binding() {
+    assert_errors(&[
+        (
+            "<b [title]=\"{{ b }}\"></b>",
+            &[
+                (
+                    12,
+                    "Got interpolation ({{}}) where expression was expected at column 0 in [{{ b }}]",
+                ),
+                (
+                    12,
+                    "Unexpected token {, expected identifier, keyword, or string at column 2 in [{{ b }}]",
+                ),
+                (12, "Unexpected token '}' at column 7 in [{{ b }}]"),
+            ],
+        ),
+        (
+            "<b [title]=\"a {{ b }}\"></b>",
+            &[(12, "Unexpected token '{' at column 3 in [a {{ b }}]")],
+        ),
+        (
+            "<b [title]=\" {{ b }}\"></b>",
+            &[
+                (
+                    13,
+                    "Unexpected token {, expected identifier, keyword, or string at column 3 in [ {{ b }}]",
+                ),
+                (13, "Unexpected token '}' at column 8 in [ {{ b }}]"),
+            ],
+        ),
+        (
+            "<b (click)=\"a({{ b }})\"></b>",
+            &[
+                (
+                    12,
+                    "Unexpected token {, expected identifier, keyword, or string at column 4 in [a({{ b }})]",
+                ),
+                (12, "Missing expected ) at column 9 in [a({{ b }})]"),
+                (12, "Unexpected token ')' at column 10 in [a({{ b }})]"),
+            ],
+        ),
+        (
+            "<b [title]=\"{{ b\"></b>",
+            &[
+                (
+                    12,
+                    "Unexpected token {, expected identifier, keyword, or string at column 2 in [{{ b]",
+                ),
+                (12, "Missing expected } at the end of the expression [{{ b]"),
+            ],
+        ),
+    ]);
+}
