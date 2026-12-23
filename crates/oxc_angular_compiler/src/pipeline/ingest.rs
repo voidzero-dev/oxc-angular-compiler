@@ -2400,9 +2400,7 @@ fn ingest_template<'a>(
         } else {
             // For explicit <ng-template>, process bindings normally.
             // These are not structural template attributes, so use false.
-            let namespaced =
-                job.angular_version.is_none_or(|v| v.binds_namespaced_names_as_attributes());
-            let input = ng_template_binding_as_property(allocator, input, namespaced);
+            let input = ng_template_binding_as_property(input);
             ingest_binding_owned(job, view_xref, xref, input, false);
         }
     }
@@ -2557,31 +2555,12 @@ fn ingest_template<'a>(
 /// Angular's `createTemplateBinding` turns a dynamic attribute, class or style binding on a
 /// plain `<ng-template>` into a property binding.
 ///
-/// The name and security context are set the way Angular's binding parser sets them, since a
-/// property binding uses both: an attribute keeps its namespace as `:ns:name`, a style binding
-/// is `STYLE` and a class binding is `NONE`.
-///
-/// With `namespaced` (22.3.0-rc.0+), a `[:ns:name]` binding is an attribute named `:ns:name`
-/// already, which is kept.
-fn ng_template_binding_as_property<'a>(
-    allocator: &'a Allocator,
-    mut input: R3BoundAttribute<'a>,
-    namespaced: bool,
-) -> R3BoundAttribute<'a> {
+/// The security context is set the way Angular's binding parser sets it, since a property
+/// binding uses it: a style binding is `STYLE` and a class binding is `NONE`.
+fn ng_template_binding_as_property(mut input: R3BoundAttribute<'_>) -> R3BoundAttribute<'_> {
     use crate::ast::expression::BindingType;
     match input.binding_type {
-        BindingType::Attribute => {
-            let is_ns_name = namespaced
-                && crate::parser::html::split_ns_name(input.name.as_str())
-                    .0
-                    .is_some_and(|ns| !ns.is_empty());
-            if let Some(idx) = input.name.as_str().find(':').filter(|_| !is_ns_name) {
-                let name = input.name.as_str();
-                let merged =
-                    crate::parser::html::merge_ns_and_name(Some(&name[..idx]), &name[idx + 1..]);
-                input.name = Ident::from(allocator.alloc_str(&merged));
-            }
-        }
+        BindingType::Attribute => {}
         BindingType::Class => input.security_context = SecurityContext::None,
         BindingType::Style => input.security_context = SecurityContext::Style,
         _ => return input,

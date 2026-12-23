@@ -31,6 +31,7 @@ use crate::ir::ops::{
     AnimationBindingOp, AttributeOp, CreateOp, DomPropertyOp, PropertyOp, TwoWayPropertyOp,
     UpdateOp, UpdateOpBase, XrefId,
 };
+use crate::parser::html::split_ns_name;
 use crate::pipeline::compilation::{
     ComponentCompilationJob, HostBindingCompilationJob, TemplateCompilationMode,
 };
@@ -44,40 +45,6 @@ const ARIA_PREFIX: &str = "aria-";
 /// For example, "aria-label" and "aria-hidden" are ARIA attributes.
 fn is_aria_attribute(name: &str) -> bool {
     name.starts_with(ARIA_PREFIX) && name.len() > ARIA_PREFIX.len()
-}
-
-/// Known XML/SVG namespace prefixes.
-/// These are standard namespace prefixes that should be separated from the local name.
-const KNOWN_NS_PREFIXES: &[&str] = &["xlink", "xml", "xmlns"];
-
-/// Splits a namespaced name into (namespace, local_name).
-///
-/// Handles two formats:
-/// - `:namespace:name` → (Some("namespace"), "name") - Angular's internal format
-/// - `namespace:name` → (Some("namespace"), "name") - for known namespaces like xlink, xml, xmlns
-/// - `name` → (None, "name") - no namespace
-fn split_ns_name(name: &str) -> (Option<&str>, &str) {
-    // Check Angular's internal format first: `:namespace:name`
-    if name.starts_with(':') {
-        if let Some(colon_index) = name[1..].find(':') {
-            let namespace = &name[1..colon_index + 1];
-            let local_name = &name[colon_index + 2..];
-            return (Some(namespace), local_name);
-        }
-        // Malformed `:` prefix - fall through
-    }
-
-    // Check for known namespace prefixes: `namespace:name`
-    if let Some(colon_index) = name.find(':') {
-        let prefix = &name[..colon_index];
-        if KNOWN_NS_PREFIXES.contains(&prefix) {
-            let local_name = &name[colon_index + 1..];
-            return (Some(prefix), local_name);
-        }
-    }
-
-    // No namespace
-    (None, name)
 }
 
 /// Specializes generic bindings to specific binding operations.

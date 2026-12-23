@@ -585,5 +585,5 @@ fn namespaced_host_attribute_compiles_before_22_3_rc() {
     );
     let (errors, code) = compile_source(&source, version("22.3.0-next.4"));
     assert!(errors.is_empty(), "{errors:?}");
-    assert!(code.contains(r#"i0.ɵɵattribute("onclick",ctx.x,null,"xlink")"#), "{code}");
+    assert!(code.contains(r#"i0.ɵɵattribute("xlink:onclick",ctx.x)"#), "{code}");
 }

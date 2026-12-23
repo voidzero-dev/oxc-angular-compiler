@@ -388,3 +388,33 @@ fn the_attributes_of_ng_content_are_pooled_since_21_2_16() {
         check(version, template, &[r#"i0.ɵɵprojection(0,0,["title","x"]);"#]);
     }
 }
+
+#[test]
+fn the_namespace_of_an_attribute_binding_ends_at_the_first_colon() {
+    check(
+        LATEST,
+        r#"<b [attr.foo:bar]="x" [attr.xlink:href]="x"></b>"#,
+        &[r#"i0.ɵɵattribute("bar",ctx.x,null,"foo")("href",ctx.x,null,"xlink");"#],
+    );
+    // 22.3 reports a name that starts with a colon.
+    for version in ["19.2.14", "22.2.4"] {
+        check(
+            version,
+            r#"<b [attr.:foo]="x" [attr.:xlink:href]="x"></b>"#,
+            &[r#"i0.ɵɵattribute("foo",ctx.x)("xlink:href",ctx.x);"#],
+        );
+    }
+}
+
+#[test]
+fn an_attribute_binding_of_a_host_has_no_namespace() {
+    let source = "import { Directive } from '@angular/core';\n@Directive({ selector: 'x', host: { '[attr.xlink:href]': 'x' } })\nexport class X { x: any; }\n";
+    let allocator = Allocator::default();
+    let result = transform_angular_file(&allocator, "x.ts", source, None, None);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert!(
+        result.code.contains(r#"i0.ɵɵattribute("xlink:href",ctx.x,i0.ɵɵsanitizeUrlOrResourceUrl)"#),
+        "{}",
+        result.code
+    );
+}

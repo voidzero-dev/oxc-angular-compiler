@@ -34,7 +34,7 @@ use crate::i18n::placeholder::PlaceholderRegistry;
 use crate::parser::expression::{
     BindingParser, blank_interpolation_error, comment_only_interpolation_error, is_comment_only,
 };
-use crate::parser::html::{decode_entities_in_string, split_ns_name};
+use crate::parser::html::{decode_entities_in_string, merge_ns_and_name, split_ns_name};
 use crate::parser::{MAX_CALL_STACK_ERROR, depth_limit_reached, depth_limits};
 use crate::schema::{
     element_security_context_for, is_known_element, is_stripped_script, is_trusted_types_sink_at,
@@ -926,14 +926,23 @@ impl<'a> HtmlToR3Transform<'a> {
             && name.strip_prefix(':').and_then(|rest| rest.find(':')).is_some_and(|i| i > 0)
     }
 
-    /// The name a binding binds: a `[style.--x]` CSS variable is namespaced
-    /// (`namespaceCssVariable` in Angular's `createBoundElementProperty`).
+    /// The name a binding binds, as Angular's `createBoundElementProperty` has it: a
+    /// `[style.--x]` CSS variable is namespaced (`namespaceCssVariable`), and
+    /// `[attr.xlink:href]` is `:xlink:href` (`mergeNsAndName` at the first colon).
     fn bound_name(&self, binding_type: BindingType, name: &str) -> &'a str {
-        if binding_type == BindingType::Style {
-            self.allocator
-                .alloc_str(&crate::styles::namespace_style_binding_name(name, self.angular_version))
-        } else {
-            self.allocator.alloc_str(name)
+        match binding_type {
+            BindingType::Style => self.allocator.alloc_str(
+                &crate::styles::namespace_style_binding_name(name, self.angular_version),
+            ),
+            BindingType::Attribute if !self.is_namespaced_attribute(name) => {
+                match name.split_once(':') {
+                    Some((prefix, name)) => {
+                        self.allocator.alloc_str(&merge_ns_and_name(Some(prefix), name))
+                    }
+                    None => self.allocator.alloc_str(name),
+                }
+            }
+            _ => self.allocator.alloc_str(name),
         }
     }
 
