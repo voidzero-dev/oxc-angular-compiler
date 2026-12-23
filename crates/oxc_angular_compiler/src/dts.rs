@@ -540,7 +540,7 @@ fn type_with_parameters(class_name: &str, count: u32) -> String {
 
 /// Shared helper: given an iterator of per-dependency info tuples, produce the
 /// constructor deps type string (`never` or a tuple type like
-/// `[null, {attribute: "title", optional: true}, null]`).
+/// `[null, { attribute: "title"; optional: true; }, null]`).
 ///
 /// Each tuple element is `(attribute_entry, optional, host, self_, skip_self)`.
 /// `attribute_entry` is the pre-formatted `attribute: …` string fragment when
@@ -567,7 +567,7 @@ fn generate_ctor_deps_type(
             if skip_self {
                 entries.push("skipSelf: true".to_string());
             }
-            if entries.is_empty() { None } else { Some(format!("{{ {} }}", entries.join(", "))) }
+            if entries.is_empty() { None } else { Some(format!("{{ {}; }}", entries.join("; "))) }
         })
         .collect();
 
@@ -584,7 +584,7 @@ fn generate_ctor_deps_type(
 /// Generate the constructor deps type parameter for `ɵɵFactoryDeclaration`.
 ///
 /// Returns `never` if no dependency has any special flags (attribute, optional, host, self, skipSelf).
-/// Otherwise returns a tuple type like `[null, {attribute: "title", optional: true}, null]`.
+/// Otherwise returns a tuple type like `[null, { attribute: "title"; optional: true; }, null]`.
 fn generate_ctor_deps_type_from_component_deps(deps: Option<&[R3DependencyMetadata]>) -> String {
     match deps {
         None => "never".to_string(),
@@ -605,7 +605,7 @@ fn generate_ctor_deps_type_from_component_deps(deps: Option<&[R3DependencyMetada
 /// pipes, NgModules, and injectables.
 ///
 /// Returns `never` if no dependency has any special flags (attribute, optional, host, self, skipSelf).
-/// Otherwise returns a tuple type like `[null, {attribute: "title", optional: true}, null]`.
+/// Otherwise returns a tuple type like `[null, { attribute: "title"; optional: true; }, null]`.
 fn generate_ctor_deps_type_from_factory_deps(
     deps: Option<&[crate::factory::R3DependencyMetadata]>,
 ) -> String {

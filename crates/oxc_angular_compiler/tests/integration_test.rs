@@ -12282,7 +12282,7 @@ export class TestComponent {
     // When any dep has @Attribute, should emit a tuple with object types
     // First dep has no flags -> null, second has attribute -> {attribute: "title"}
     assert!(
-        decl.members.contains("[null, { attribute: \"title\" }]"),
+        decl.members.contains("[null, { attribute: \"title\"; }]"),
         "Should emit tuple with attribute object type. Got:\n{}",
         decl.members
     );
@@ -12314,7 +12314,7 @@ export class TestComponent {
     // @Optional without @Attribute -> dep has optional flag but no attribute
     // Since optional is a flag, it should appear in the object type
     assert!(
-        decl.members.contains("[{ optional: true }]"),
+        decl.members.contains("[{ optional: true; }]"),
         "Should emit tuple with optional object type. Got:\n{}",
         decl.members
     );
@@ -12375,7 +12375,7 @@ export class TestDirective {
     let decl = &result.dts_declarations[0];
     // First dep has optional + host, second has no flags -> null
     assert!(
-        decl.members.contains("[{ optional: true, host: true }, null]"),
+        decl.members.contains("[{ optional: true; host: true; }, null]"),
         "Should emit tuple with optional+host object type and null. Got:\n{}",
         decl.members
     );

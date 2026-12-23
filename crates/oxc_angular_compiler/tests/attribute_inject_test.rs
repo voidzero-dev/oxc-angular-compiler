@@ -116,7 +116,7 @@ export class M { constructor(@Attribute('title') t: string) {} }
         line.trim().to_string()
     };
     assert!(
-        factory_type("D").contains(r#"[{ attribute: "title", optional: true }]"#),
+        factory_type("D").contains(r#"[{ attribute: "title"; optional: true; }]"#),
         "{}",
         factory_type("D")
     );
@@ -127,7 +127,7 @@ export class M { constructor(@Attribute('title') t: string) {} }
     );
     for class in ["S", "M"] {
         assert!(
-            factory_type(class).contains(r#"[{ attribute: "title" }]"#),
+            factory_type(class).contains(r#"[{ attribute: "title"; }]"#),
             "{}",
             factory_type(class)
         );
