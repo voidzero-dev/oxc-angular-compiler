@@ -1829,6 +1829,7 @@ mod tests {
 
         // No unit defaults to ms
         assert_eq!(parse_deferred_time("500"), Some(500.0));
+        assert_eq!(parse_deferred_time("1.5"), Some(1.5));
 
         // Angular's `TIME_PATTERN` allows no whitespace (a parameter is the text of its
         // tokens, so it only has some after a lexer error, as in `timer(~ 1)`)
@@ -1838,5 +1839,6 @@ mod tests {
         // Invalid
         assert_eq!(parse_deferred_time("abc"), None);
         assert_eq!(parse_deferred_time(""), None);
+        assert_eq!(parse_deferred_time(".5s"), None);
     }
 }

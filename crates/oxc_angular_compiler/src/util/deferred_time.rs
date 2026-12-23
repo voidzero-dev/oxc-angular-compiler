@@ -8,15 +8,6 @@
 /// Parses a time value like `500ms` or `1.5s` to milliseconds, which are not rounded.
 /// Returns `None` if it cannot be parsed.
 ///
-/// # Examples
-/// ```
-/// use oxc_angular_compiler::util::parse_deferred_time;
-/// assert_eq!(parse_deferred_time("500ms"), Some(500.0));
-/// assert_eq!(parse_deferred_time("1.5s"), Some(1500.0));
-/// assert_eq!(parse_deferred_time("1.5"), Some(1.5)); // default to ms
-/// assert_eq!(parse_deferred_time(".5s"), None);
-/// ```
-///
 /// As Angular's `TIME_PATTERN` (`/^\d+\.?\d*(ms|s)?$/`), whitespace around the
 /// value does not match: `@placeholder (minimum 1s )` is an error.
 pub fn parse_deferred_time(value: &str) -> Option<f64> {
