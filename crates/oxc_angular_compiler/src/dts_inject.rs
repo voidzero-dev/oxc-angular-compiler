@@ -25,6 +25,8 @@
 //! alias per module identity, collision-free against every identifier in
 //! the emitted file.
 
+use std::borrow::Cow;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use oxc_allocator::Allocator;
@@ -85,12 +87,12 @@ struct MemberHead {
 
 /// `i0`, `i0_1`, `i0_2`, … — the first name not colliding with `names`.
 /// Matches `check_unique_identifier_name` in ngtsc's ImportManager.
-fn uniquify_identifier(base: &str, names: &FxHashSet<String>) -> String {
+fn uniquify_identifier(base: &str, names: &FxHashSet<Cow<'_, str>>) -> String {
     if !names.contains(base) {
         return base.to_string();
     }
     let mut counter = 1;
-    while names.contains(&format!("{base}_{counter}")) {
+    while names.contains(format!("{base}_{counter}").as_str()) {
         counter += 1;
     }
     format!("{base}_{counter}")
@@ -120,36 +122,35 @@ fn namespace_imports_of(program: &Program<'_>) -> FxHashMap<String, String> {
 /// visitor collected (`IdentifierName`, `IdentifierReference`,
 /// `BindingIdentifier`, `LabelIdentifier`).
 struct IdentifierCollector<'a> {
-    names: &'a mut FxHashSet<String>,
+    names: FxHashSet<Cow<'a, str>>,
 }
 
-impl<'a> Visit<'a> for IdentifierCollector<'_> {
+impl<'a> Visit<'a> for IdentifierCollector<'a> {
     fn visit_identifier_name(&mut self, it: &oxc_ast::ast::IdentifierName<'a>) {
-        self.names.insert(it.name.to_string());
+        self.names.insert(it.name.as_str().into());
         walk::walk_identifier_name(self, it);
     }
 
     fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
-        self.names.insert(it.name.to_string());
+        self.names.insert(it.name.as_str().into());
         walk::walk_identifier_reference(self, it);
     }
 
     fn visit_binding_identifier(&mut self, it: &oxc_ast::ast::BindingIdentifier<'a>) {
-        self.names.insert(it.name.to_string());
+        self.names.insert(it.name.as_str().into());
         walk::walk_binding_identifier(self, it);
     }
 
     fn visit_label_identifier(&mut self, it: &oxc_ast::ast::LabelIdentifier<'a>) {
-        self.names.insert(it.name.to_string());
+        self.names.insert(it.name.as_str().into());
         walk::walk_label_identifier(self, it);
     }
 }
 
-fn collect_identifiers(program: &Program<'_>) -> FxHashSet<String> {
-    let mut names = FxHashSet::default();
-    let mut collector = IdentifierCollector { names: &mut names };
+fn collect_identifiers<'a>(program: &Program<'a>) -> FxHashSet<Cow<'a, str>> {
+    let mut collector = IdentifierCollector { names: FxHashSet::default() };
     collector.visit_program(program);
-    names
+    collector.names
 }
 
 /// The `ClassBody` of the class named `class_name`, searching through
@@ -677,7 +678,7 @@ fn plan_splices(source: &str, declarations: &[DtsInjectDeclaration]) -> Vec<(usi
             _ => uniquify_identifier(preferred, &file_names),
         };
         canonical.insert(head.resolved.clone(), (head.module.clone(), alias.clone()));
-        file_names.insert(alias.clone());
+        file_names.insert(alias.clone().into());
         alias
     };
 
@@ -872,7 +873,7 @@ fn shift_mappings(source: &str, splices: &[(usize, String)], mappings: &str) -> 
         let gap = &source[scanned..*pos];
         match gap.rfind('\n') {
             Some(last) => {
-                line += gap.bytes().filter(|&b| b == b'\n').count();
+                line += memchr::memchr_iter(b'\n', gap.as_bytes()).count();
                 col = utf16_len(&gap[last + 1..]);
             }
             None => col += utf16_len(gap),
