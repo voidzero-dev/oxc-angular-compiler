@@ -225,3 +225,51 @@ fn only_a_written_first_line_feed_is_dropped() {
         ("<b><![CDATA[]]></b>", "if(rf&1){element(0,\"b\");}"),
     ]);
 }
+
+/// The text after a self-closed `<style/>`, `<script/>`, `<title/>` or `<textarea/>` is raw text up
+/// to the next end tag of that name.
+#[test]
+fn self_closed_raw_text_elements_read_raw_text() {
+    assert_output(&[(
+        "<svg:title/><b>x</b>",
+        "if(rf&1){namespaceSVG();element(0,\"title\");namespaceHTML();elementStart(1,\"b\");text(2,\"x\");elementEnd();}",
+    )]);
+    assert_errors(&[
+        ("<svg><style/><path d=\"M0 0\"/></svg>", &[(35, "Unexpected character \"EOF\"")]),
+        (
+            "<textarea/>abc",
+            &[
+                (14, "Unexpected character \"EOF\""),
+                (0, "Only void, custom and foreign elements can be self closed \"textarea\""),
+            ],
+        ),
+        (
+            "<script/>a",
+            &[
+                (10, "Unexpected character \"EOF\""),
+                (0, "Only void, custom and foreign elements can be self closed \"script\""),
+            ],
+        ),
+        ("<svg><title/><g/></svg>", &[(23, "Unexpected character \"EOF\"")]),
+        ("<svg><style/>a</style></svg>", &[(14, "Unexpected closing tag \":svg:style\"....")]),
+    ]);
+}
+
+/// Between the cases of an ICU, `{{` starts a case with an empty value, and a `<` that starts no
+/// tag is a text.
+#[test]
+fn a_brace_or_less_than_between_icu_cases() {
+    assert_errors(&[
+        (
+            "{a, plural, {{b}} {y}}",
+            &[
+                (
+                    22,
+                    "Unexpected character \"EOF\" (Do you have an unescaped \"{\" in your template? Use \"{{ '{' }}\") to escape it.)",
+                ),
+                (12, "Invalid ICU message. Missing '}'."),
+            ],
+        ),
+        ("{a, plural, < {x}}", &[(12, "Invalid ICU message. Missing '}'.")]),
+    ]);
+}

@@ -1349,8 +1349,10 @@ impl<'a> HtmlLexer<'a> {
             return;
         }
 
-        // Check for interpolation
-        if self.starts_with(self.interpolation_start) {
+        // Check for interpolation. Between the cases of an ICU there is none: Angular's `_tokenizeExpansionForm`
+        // reads a `{{` there as a case with an empty value.
+        let in_expansion_form = self.tokenize_icu && self.is_in_expansion_form();
+        if !in_expansion_form && self.starts_with(self.interpolation_start) {
             // Emit empty Text token before interpolation, as Angular's `_consumeWithInterpolation` starts one
             // This ensures interpolations are always surrounded by Text tokens for proper parsing
             // (Angular's lexer behavior - empty tokens get filtered at parser level)
@@ -1386,6 +1388,12 @@ impl<'a> HtmlLexer<'a> {
                 || (next == '_' && self.selectorless_enabled)
             {
                 self.scan_tag(start);
+                return;
+            }
+            // Between the cases of an ICU, it is a text of its own (Angular's `_consumeTagOpen` ends there).
+            if in_expansion_form {
+                self.advance();
+                self.tokens.push(HtmlToken::with_part(HtmlTokenType::Text, "<", start, self.index));
                 return;
             }
             // Otherwise, treat `<` as start of text
@@ -2043,6 +2051,7 @@ impl<'a> HtmlLexer<'a> {
                 close_start,
                 self.index,
             ));
+            self.scan_tag_content(&prefix, &name);
         } else if self.peek() == '>' {
             let close_start = self.index;
             self.advance();
@@ -2052,24 +2061,7 @@ impl<'a> HtmlLexer<'a> {
                 return;
             }
             self.tokens.push(HtmlToken::empty(HtmlTokenType::TagOpenEnd, close_start, self.index));
-
-            // Check if this tag has raw or escapable raw text content
-            // Use get_html_tag_definition().get_content_type(prefix) to handle
-            // namespace-aware content types (e.g., svg:title is parsable, html:title is escapable raw)
-            let lower_name = name.to_lowercase();
-            let ns_prefix = if prefix.is_empty() { None } else { Some(prefix.as_str()) };
-            let content_type = get_html_tag_definition(&lower_name).get_content_type(ns_prefix);
-            match content_type {
-                TagContentType::RawText => {
-                    self.scan_raw_text_with_tag_close(&prefix, &name, false);
-                }
-                TagContentType::EscapableRawText => {
-                    self.scan_raw_text_with_tag_close(&prefix, &name, true);
-                }
-                TagContentType::Parsable => {
-                    // Normal parsable content, no special handling needed
-                }
-            }
+            self.scan_tag_content(&prefix, &name);
         } else if self.peek() == '/' {
             // `/` without `>` following - Angular consumes the `/` and fails on `>`
             // which marks the tag as incomplete
@@ -2089,6 +2081,21 @@ impl<'a> HtmlLexer<'a> {
                     break;
                 }
             }
+        }
+    }
+
+    /// Scans the raw text after an open tag whose content is raw or escapable raw text. As Angular's
+    /// `_consumeTagOpen`, that is after a self-closed one (`<style/>`) too: its text runs to the next end tag of that
+    /// name.
+    fn scan_tag_content(&mut self, prefix: &str, name: &str) {
+        // The content type depends on the written prefix: `<svg:title>` is parsable, `<title>` is not.
+        let ns_prefix = if prefix.is_empty() { None } else { Some(prefix) };
+        match get_html_tag_definition(name).get_content_type(ns_prefix) {
+            TagContentType::RawText => self.scan_raw_text_with_tag_close(prefix, name, false),
+            TagContentType::EscapableRawText => {
+                self.scan_raw_text_with_tag_close(prefix, name, true);
+            }
+            TagContentType::Parsable => {}
         }
     }
 
@@ -2301,6 +2308,7 @@ impl<'a> HtmlLexer<'a> {
                 close_start,
                 self.index,
             ));
+            self.scan_component_content(&component_name, &prefix, &tag_name);
         } else if self.peek() == '>' {
             let close_start = self.index;
             self.advance();
@@ -2309,26 +2317,7 @@ impl<'a> HtmlLexer<'a> {
                 close_start,
                 self.index,
             ));
-
-            // Check if the tag suffix indicates raw or escapable raw text
-            // For component tags like <MyComp:script> or <MyComp:title>
-            // But NOT when there's a namespace prefix like svg: or math:
-            // Use get_html_tag_definition().get_content_type(prefix) to handle
-            // namespace-aware content types (e.g., svg:title is parsable, html:title is escapable raw)
-            let lower_tag = tag_name.to_lowercase();
-            let ns_prefix = if prefix.is_empty() { None } else { Some(prefix.as_str()) };
-            let content_type = get_html_tag_definition(&lower_tag).get_content_type(ns_prefix);
-            match content_type {
-                TagContentType::RawText => {
-                    self.scan_component_raw_text(&component_name, &prefix, &tag_name, false);
-                }
-                TagContentType::EscapableRawText => {
-                    self.scan_component_raw_text(&component_name, &prefix, &tag_name, true);
-                }
-                TagContentType::Parsable => {
-                    // Normal parsable content, no special handling needed
-                }
-            }
+            self.scan_component_content(&component_name, &prefix, &tag_name);
         } else if self.peek() == '<' || self.peek() == chars::EOF {
             // Incomplete component - find the most recent COMPONENT_OPEN_START token
             for token in self.tokens.iter_mut().rev() {
@@ -2337,6 +2326,21 @@ impl<'a> HtmlLexer<'a> {
                     break;
                 }
             }
+        }
+    }
+
+    /// Scans the raw text after a component tag whose host tag has raw or escapable raw text
+    /// (`<MyComp:script>`, `<MyComp:title/>`, but not `<MyComp:svg:title>`), as for an element.
+    fn scan_component_content(&mut self, component_name: &str, prefix: &str, tag_name: &str) {
+        let ns_prefix = if prefix.is_empty() { None } else { Some(prefix) };
+        match get_html_tag_definition(tag_name).get_content_type(ns_prefix) {
+            TagContentType::RawText => {
+                self.scan_component_raw_text(component_name, prefix, tag_name, false);
+            }
+            TagContentType::EscapableRawText => {
+                self.scan_component_raw_text(component_name, prefix, tag_name, true);
+            }
+            TagContentType::Parsable => {}
         }
     }
 
