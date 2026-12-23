@@ -26,6 +26,7 @@ use oxc_str::Ident;
 use crate::ast::expression::{
     AbsoluteSourceSpan, AngularExpression, TemplateBinding, TemplateBindingIdentifier,
 };
+use crate::parser::TemplateSyntax;
 
 /// Result of parsing template bindings (microsyntax).
 pub struct TemplateBindingParseResult<'a> {
@@ -133,12 +134,27 @@ pub struct SplitInterpolation {
 /// and template microsyntax.
 pub struct BindingParser<'a> {
     allocator: &'a Allocator,
+    syntax: TemplateSyntax,
 }
 
 impl<'a> BindingParser<'a> {
-    /// Creates a new binding parser.
+    /// Creates a new binding parser, for the syntax of the latest Angular version.
     pub fn new(allocator: &'a Allocator) -> Self {
-        Self { allocator }
+        Self::with_syntax(allocator, TemplateSyntax::LATEST)
+    }
+
+    /// Creates a new binding parser for the given syntax.
+    pub fn with_syntax(allocator: &'a Allocator, syntax: TemplateSyntax) -> Self {
+        Self { allocator, syntax }
+    }
+
+    /// The syntax this parser reads.
+    pub(crate) fn syntax(&self) -> TemplateSyntax {
+        self.syntax
+    }
+
+    fn parser(&self, value: &'a str, span: Span) -> Parser<'a> {
+        Parser::with_syntax(self.allocator, value, span.start, self.syntax)
     }
 
     /// Parses a property binding expression.
@@ -152,14 +168,13 @@ impl<'a> BindingParser<'a> {
     /// # Returns
     /// The parsed expression and any errors.
     pub fn parse_binding(&self, value: &'a str, span: Span) -> ParseResult<'a> {
-        let parser = Parser::with_offset(self.allocator, value, span.start);
-        parser.parse_simple_binding()
+        self.parser(value, span).parse_simple_binding()
     }
 
     /// Parses an ICU's switch value as Angular's `parseInterpolationExpression`: unlike
     /// `parse_binding`, `{{ }}` in it is not reported.
     pub fn parse_interpolation_expression(&self, value: &'a str, span: Span) -> ParseResult<'a> {
-        Parser::with_offset(self.allocator, value, span.start).parse_interpolation_expression()
+        self.parser(value, span).parse_interpolation_expression()
     }
 
     /// Parses one expression of an interpolation as `parse_binding` does, with Angular's
@@ -173,7 +188,7 @@ impl<'a> BindingParser<'a> {
         interpolation_offset: usize,
         error_input: Option<&'a str>,
     ) -> ParseResult<'a> {
-        Parser::with_offset(self.allocator, value, span.start)
+        self.parser(value, span)
             .with_error_input(error_input)
             .with_interpolation_offset(interpolation_offset)
             .parse_simple_binding()
@@ -191,8 +206,7 @@ impl<'a> BindingParser<'a> {
     /// # Returns
     /// The parsed expression and any errors.
     pub fn parse_event(&self, value: &'a str, span: Span) -> ParseResult<'a> {
-        let parser = Parser::with_offset(self.allocator, value, span.start);
-        parser.parse_action()
+        self.parser(value, span).parse_action()
     }
 
     /// Parses an interpolation expression.
@@ -219,7 +233,7 @@ impl<'a> BindingParser<'a> {
     ) -> Option<ParseResult<'a>> {
         // Use for_interpolation to avoid tokenizing the full input including
         // literal text like "/ " before interpolations.
-        let parser = Parser::for_interpolation(self.allocator, value, span.start)
+        let parser = Parser::for_interpolation(self.allocator, value, span.start, self.syntax)
             .with_interpolation_spans(interpolation_spans);
         parser.parse_interpolation(start_delimiter, end_delimiter)
     }
@@ -276,8 +290,12 @@ impl<'a> BindingParser<'a> {
         key_span: Span,
         value_span: Span,
     ) -> TemplateBindingParseResult<'a> {
-        let parser =
-            Parser::for_template_bindings(self.allocator, template_value, value_span.start);
+        let parser = Parser::for_template_bindings(
+            self.allocator,
+            template_value,
+            value_span.start,
+            self.syntax,
+        );
         let key_identifier = TemplateBindingIdentifier {
             source: Ident::from(template_key),
             span: AbsoluteSourceSpan::new(key_span.start, key_span.end),

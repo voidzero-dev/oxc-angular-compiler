@@ -750,7 +750,7 @@ impl AngularVersion {
     /// A version on a listed `major.minor` line compares against that line's
     /// cutoff; a version newer than every listed line has the fix; a version
     /// on any other line does not.
-    fn fixed_since(&self, cutoffs: &[AngularVersion]) -> bool {
+    pub(crate) fn fixed_since(&self, cutoffs: &[AngularVersion]) -> bool {
         if let Some(cutoff) =
             cutoffs.iter().find(|c| c.major == self.major && c.minor == self.minor)
         {

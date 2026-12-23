@@ -1212,6 +1212,7 @@ mod parse_template_bindings {
     use oxc_angular_compiler::ast::expression::{
         ASTWithSource, TemplateBinding, TemplateBindingIdentifier,
     };
+    use oxc_angular_compiler::parser::TemplateSyntax;
     use oxc_angular_compiler::parser::expression::Parser;
 
     /// Helper to extract key source from ASTWithSource if present.
@@ -1253,7 +1254,7 @@ mod parse_template_bindings {
         };
 
         let allocator = Box::leak(Box::new(Allocator::default()));
-        let parser = Parser::for_template_bindings(allocator, value, 0);
+        let parser = Parser::for_template_bindings(allocator, value, 0, TemplateSyntax::default());
         let template_key = TemplateBindingIdentifier {
             source: oxc_str::Ident::from(key),
             span: oxc_angular_compiler::ast::expression::AbsoluteSourceSpan::new(
@@ -1274,7 +1275,8 @@ mod parse_template_bindings {
                 span: oxc_angular_compiler::ast::expression::AbsoluteSourceSpan::new(0, 1),
             };
             let result =
-                Parser::for_template_bindings(&allocator, value, 0).parse_template_bindings(key);
+                Parser::for_template_bindings(&allocator, value, 0, TemplateSyntax::default())
+                    .parse_template_bindings(key);
             assert!(!result.errors.is_empty(), "{value}");
         }
     }
@@ -1293,7 +1295,8 @@ mod parse_template_bindings {
                 span: oxc_angular_compiler::ast::expression::AbsoluteSourceSpan::new(0, 1),
             };
             let result =
-                Parser::for_template_bindings(&allocator, value, 0).parse_template_bindings(key);
+                Parser::for_template_bindings(&allocator, value, 0, TemplateSyntax::default())
+                    .parse_template_bindings(key);
             let messages: Vec<_> = result.errors.iter().map(String::as_str).collect();
             assert!(
                 messages.iter().any(|m| m.starts_with(&format!("Unexpected token {token} "))),
@@ -1393,8 +1396,9 @@ mod parse_template_bindings {
                     key.len() as u32,
                 ),
             };
-            let result = Parser::for_template_bindings(&allocator, value, 0)
-                .parse_template_bindings(template_key);
+            let result =
+                Parser::for_template_bindings(&allocator, value, 0, TemplateSyntax::default())
+                    .parse_template_bindings(template_key);
             assert!(result.errors.is_empty(), "{attr}: {:?}", result.errors);
             assert_eq!(humanize(&result.bindings), expected, "{attr}");
         }
@@ -2855,6 +2859,7 @@ mod angular_error_text {
 mod interpolation_comment_and_no_tokens {
     use oxc_allocator::Allocator;
     use oxc_angular_compiler::ast::expression::AngularExpression;
+    use oxc_angular_compiler::parser::TemplateSyntax;
     use oxc_angular_compiler::parser::expression::{BindingParser, Parser, is_comment_only};
     use oxc_span::Span;
 
@@ -2862,7 +2867,7 @@ mod interpolation_comment_and_no_tokens {
         let allocator = Allocator::default();
         // As in a template, each interpolation has a token.
         let spans = vec![Span::empty(0); text.matches("{{").count()];
-        let result = Parser::for_interpolation(&allocator, text, 0)
+        let result = Parser::for_interpolation(&allocator, text, 0, TemplateSyntax::default())
             .with_interpolation_spans(spans)
             .parse_interpolation("{{", "}}")
             .expect("an interpolation");

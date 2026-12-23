@@ -6,6 +6,8 @@
 
 use super::entities::{decode_code_point, decode_entity, get_named_entities};
 use super::tags::{TagContentType, get_html_tag_definition};
+use crate::parser::TemplateSyntax;
+use crate::transform::control_flow::{is_else_if_pattern, is_two_word_block_name};
 use crate::util::chars::{self, is_js_whitespace, js_trim};
 
 /// Supported block keywords for Angular control flow.
@@ -23,8 +25,6 @@ const SUPPORTED_BLOCKS: &[&str] = &[
     "loading",
     "boundary",
     "error",
-    // Lexed as Angular does; the parser has no `@content` block yet, so it is an
-    // unknown block ("Unrecognized block @content.").
     "content",
 ];
 
@@ -550,8 +550,8 @@ pub struct HtmlLexer<'a> {
     /// Enable @let tokenization (default: true).
     /// When disabled, @let is treated as text or incomplete block.
     tokenize_let: bool,
-    /// Whether the name of a tag or attribute loses a leading colon (`:foo`), as before v22.3.0-rc.0.
-    drops_leading_colon: bool,
+    /// The syntax to read.
+    syntax: TemplateSyntax,
     /// Characters to consider as leading trivia (for source map optimization).
     leading_trivia_chars: Option<Vec<char>>,
     /// Range start position (for processing a sub-range of input).
@@ -592,7 +592,7 @@ impl<'a> HtmlLexer<'a> {
             escaped_string: false,
             tokenize_blocks: true, // default to true like Angular
             tokenize_let: true,    // default to true like Angular
-            drops_leading_colon: false,
+            syntax: TemplateSyntax::LATEST,
             leading_trivia_chars: None,
             range_start_pos: 0,
             range_end_pos: length,
@@ -640,9 +640,9 @@ impl<'a> HtmlLexer<'a> {
         self
     }
 
-    /// Drops the leading colon of a tag or attribute name, as Angular before v22.3.0-rc.0 does.
-    pub fn with_dropped_leading_colon(mut self, enabled: bool) -> Self {
-        self.drops_leading_colon = enabled;
+    /// Sets the syntax to read (default: that of the latest Angular version).
+    pub fn with_syntax(mut self, syntax: TemplateSyntax) -> Self {
+        self.syntax = syntax;
         self
     }
 
@@ -1288,12 +1288,25 @@ impl<'a> HtmlLexer<'a> {
     /// Checks if the current position is the start of a supported block.
     /// A block starts with `@` followed by a supported block keyword.
     fn is_block_start(&self) -> bool {
+        if self.peek() != '@' {
+            return false;
+        }
         // A plain prefix match, as Angular's `_isBlockStart` (`_peekStr`): `@iffy`
         // starts a block named `iffy`, which the parser reports as incomplete.
-        self.peek() == '@'
-            && SUPPORTED_BLOCKS
-                .iter()
-                .any(|name| name.chars().zip(1..).all(|(ch, i)| self.peek_at(i) == ch))
+        !self.syntax.text_at_signs
+            || SUPPORTED_BLOCKS.iter().any(|&name| {
+                name.chars().zip(1..).all(|(ch, i)| self.peek_at(i) == ch)
+                    && match name {
+                        "content" => self.syntax.content_blocks,
+                        "boundary" => self.syntax.boundary_blocks,
+                        _ => true,
+                    }
+            })
+    }
+
+    /// Whether the character after a `<` makes it a processing instruction (`<?`).
+    fn starts_processing_instruction(&self, next: char) -> bool {
+        next == '?' && self.syntax.processing_instructions
     }
 
     /// Scans a single token.
@@ -1381,7 +1394,7 @@ impl<'a> HtmlLexer<'a> {
             // An underscore starts a name only for a selectorless component.
             if next == '/'
                 || next == '!'
-                || next == '?'
+                || self.starts_processing_instruction(next)
                 || next.is_ascii_alphabetic()
                 || (next == '_' && self.selectorless_enabled)
             {
@@ -1430,28 +1443,17 @@ impl<'a> HtmlLexer<'a> {
             }
         }
 
-        // Normalize whitespace: collapse multiple spaces/tabs into single space.
-        // Upstream `_getBlockName` only `.trim()`s, so a name like `else  if`
-        // keeps its double space in the "Incomplete block" message, `else\nif`
-        // fails its `/^else[^\S\r\n]+if/` else-if pattern (no newline allowed),
-        // and `default  never` fails the strict `=== 'default never'` check
-        // that accepts `@default never;`. Here they normalize to
-        // `else if`/`default never` and are accepted.
-        let raw = self.input[name_start as usize..self.index as usize].trim();
-        let mut result = String::with_capacity(raw.len());
-        let mut prev_was_whitespace = false;
-        for ch in raw.chars() {
-            if ch.is_whitespace() {
-                if !prev_was_whitespace {
-                    result.push(' ');
-                    prev_was_whitespace = true;
-                }
-            } else {
-                result.push(ch);
-                prev_was_whitespace = false;
+        // The other names keep their whitespace: `else\nif` is an unknown block.
+        let name = js_trim(&self.input[name_start as usize..self.index as usize]);
+        if self.syntax.normalized_block_names {
+            if is_else_if_pattern(name) {
+                return "else if".to_string();
+            }
+            if is_two_word_block_name(name, "default", "never") {
+                return "default never".to_string();
             }
         }
-        result
+        name.to_string()
     }
 
     /// Scans a block (@if, @for, etc.).
@@ -1475,7 +1477,8 @@ impl<'a> HtmlLexer<'a> {
 
         // Check for parameters
         let mut params_unclosed = false;
-        if self.peek() == '(' {
+        let has_parameters = self.peek() == '(';
+        if has_parameters {
             self.advance(); // consume (
             if !self.scan_block_parameters() {
                 // As Angular, the block start stays a block start without parameters.
@@ -1498,7 +1501,16 @@ impl<'a> HtmlLexer<'a> {
         // v22: `@default never;` (optionally `@default never(expr);`) is a switch
         // exhaustive check terminated by `;` rather than a `{ ... }` body. Emit
         // BlockOpenEnd + BlockClose so it parses as an empty, self-closed block.
-        if !params_unclosed && name == "default never" && self.peek() == ';' {
+        let default_never_allowed = if has_parameters {
+            self.syntax.default_never_expression
+        } else {
+            self.syntax.default_never
+        };
+        if default_never_allowed
+            && !params_unclosed
+            && name == "default never"
+            && self.peek() == ';'
+        {
             let semi = self.index;
             self.advance(); // consume ;
             self.tokens.push(HtmlToken::empty(HtmlTokenType::BlockOpenEnd, semi, self.index));
@@ -1516,7 +1528,10 @@ impl<'a> HtmlLexer<'a> {
                 self.index,
             ));
             self.block_depth += 1;
-        } else if !params_unclosed && self.is_block_start() && (name == "case" || name == "default")
+        } else if !params_unclosed
+            && self.syntax.consecutive_cases
+            && self.is_block_start()
+            && (name == "case" || name == "default")
         {
             // Special handling for consecutive @case/@default blocks without braces.
             // Angular allows `@case ('foo') @case ('bar') { ... }` where the first
@@ -1831,7 +1846,10 @@ impl<'a> HtmlLexer<'a> {
         if self.peek() == '<' {
             let next = self.peek_at(1);
             // If the next character is alphabetic, !, / or ? then it is a tag start
-            next.is_ascii_alphabetic() || next == '/' || next == '!' || next == '?'
+            next.is_ascii_alphabetic()
+                || next == '/'
+                || next == '!'
+                || self.starts_processing_instruction(next)
         } else {
             false
         }
@@ -2542,7 +2560,7 @@ impl<'a> HtmlLexer<'a> {
         let mut pos = start;
         while pos < end {
             let ch = self.cursor_char_at(pos);
-            if ch == ':' && (pos > start || self.drops_leading_colon) {
+            if ch == ':' && (pos > start || self.syntax.drops_leading_colon) {
                 return (
                     &self.input[start..pos],
                     &self.input[self.next_cursor_pos(pos).min(end)..end],
@@ -2713,7 +2731,10 @@ impl<'a> HtmlLexer<'a> {
             self.skip_whitespace();
 
             // As Angular's `_consumeTagOpen`, a `//` or `/*` here starts a comment, before any attribute ends the tag.
-            if self.peek() == '/' && matches!(self.peek_at(1), '/' | '*') {
+            if self.syntax.tag_comments
+                && self.peek() == '/'
+                && matches!(self.peek_at(1), '/' | '*')
+            {
                 self.scan_in_element_comment();
                 if self.tag_stopped {
                     return;
@@ -2752,7 +2773,7 @@ impl<'a> HtmlLexer<'a> {
 
             // Scan attribute name - Angular's permissive bracket parsing for Tailwind-style classes
             let attr_start = self.index;
-            let starts_with_bracket = self.peek() == '[';
+            let starts_with_bracket = self.syntax.bracketed_attribute_names && self.peek() == '[';
             let mut open_brackets: i32 = 0;
 
             while self.index < self.length {
@@ -3632,7 +3653,11 @@ impl<'a> HtmlLexer<'a> {
                 // Upstream `_isTagStart` has no `_` case, so mid-text `<_C` stays
                 // text even in selectorless mode; a component only tokenizes at a
                 // token boundary (the dispatch check in `scan_next_token`).
-                if next == '/' || next == '!' || next == '?' || next.is_ascii_alphabetic() {
+                if next == '/'
+                    || next == '!'
+                    || self.starts_processing_instruction(next)
+                    || next.is_ascii_alphabetic()
+                {
                     break;
                 }
                 // Otherwise, `<` is just text, continue

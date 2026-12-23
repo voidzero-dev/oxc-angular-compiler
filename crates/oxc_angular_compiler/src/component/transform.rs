@@ -67,9 +67,9 @@ use crate::output::ast::{
     ReadVarExpr, StmtModifier,
 };
 use crate::output::emitter::JsEmitter;
-use crate::parser::ParseTemplateOptions;
 use crate::parser::expression::BindingParser;
 use crate::parser::html::{HtmlParser, remove_whitespaces};
+use crate::parser::{ParseTemplateOptions, TemplateSyntax};
 use crate::pipe::{
     extract_pipe_metadata_in, find_pipe_decorator, generate_full_pipe_definition_from_decorator,
 };
@@ -8411,9 +8411,7 @@ fn component_deferrable_marks<'a>(
         enable_block_syntax: true,
         enable_let_syntax: true,
         tokenize_expansion_forms: true,
-        drops_leading_colon: options
-            .angular_version
-            .is_some_and(|v| v.drops_leading_colon_of_names()),
+        syntax: TemplateSyntax::of(options.angular_version),
         ..Default::default()
     };
     let html_result = HtmlParser::with_options(allocator, template, path, &parse_options).parse();
@@ -8687,9 +8685,7 @@ fn compile_component_full<'a>(
         enable_let_syntax: true,
         // Always enable ICU expansion forms - Angular forces this in template.ts:152
         tokenize_expansion_forms: true,
-        drops_leading_colon: options
-            .angular_version
-            .is_some_and(|v| v.drops_leading_colon_of_names()),
+        syntax: TemplateSyntax::of(options.angular_version),
         ..Default::default()
     };
     let parser = HtmlParser::with_options(allocator, template, file_path, &parse_options);
@@ -9788,9 +9784,7 @@ pub fn compile_template_to_js_with_options<'a>(
         enable_let_syntax: true,
         // Always enable ICU expansion forms - Angular forces this in template.ts:152
         tokenize_expansion_forms: true,
-        drops_leading_colon: options
-            .angular_version
-            .is_some_and(|v| v.drops_leading_colon_of_names()),
+        syntax: TemplateSyntax::of(options.angular_version),
         ..Default::default()
     };
     let parser = HtmlParser::with_options(allocator, template, file_path, &parse_options);
@@ -10014,9 +10008,7 @@ pub fn compile_template_for_hmr<'a>(
         enable_block_syntax: true,
         enable_let_syntax: true,
         tokenize_expansion_forms: true,
-        drops_leading_colon: options
-            .angular_version
-            .is_some_and(|v| v.drops_leading_colon_of_names()),
+        syntax: TemplateSyntax::of(options.angular_version),
         ..Default::default()
     };
     let parser = HtmlParser::with_options(allocator, template, file_path, &parse_options);
@@ -10296,7 +10288,13 @@ fn compile_component_host_bindings<'a>(
     let component_selector = metadata.selector.clone().unwrap_or_else(|| Ident::from(""));
 
     // Convert HostMetadata to HostBindingInput
-    let input = convert_host_metadata_to_input(allocator, host, component_name, component_selector);
+    let input = convert_host_metadata_to_input(
+        allocator,
+        host,
+        component_name,
+        component_selector,
+        TemplateSyntax::of(angular_version),
+    );
 
     // Ingest and compile the host bindings with the pool starting index
     // This ensures constant names continue from where the queries left off
@@ -10327,10 +10325,11 @@ fn convert_host_metadata_to_input<'a>(
     host: &HostMetadata<'a>,
     component_name: Ident<'a>,
     component_selector: Ident<'a>,
+    syntax: TemplateSyntax,
 ) -> HostBindingInput<'a> {
     use oxc_allocator::FromIn;
 
-    let binding_parser = BindingParser::new(allocator);
+    let binding_parser = BindingParser::with_syntax(allocator, syntax);
     let empty_span = Span::empty(0);
 
     // Convert property bindings: "[class.active]" -> R3BoundAttribute
@@ -10556,8 +10555,13 @@ fn compile_host_bindings_from_input<'a>(
         selector.map(|s| Ident::from_in(s, &allocator)).unwrap_or_else(|| Ident::from(""));
 
     // Convert to HostBindingInput and compile
-    let input =
-        convert_host_metadata_to_input(allocator, &host, component_name_atom, component_selector);
+    let input = convert_host_metadata_to_input(
+        allocator,
+        &host,
+        component_name_atom,
+        component_selector,
+        TemplateSyntax::of(angular_version),
+    );
     let mut job = ingest_host_binding_with_version(
         &allocator,
         input,
@@ -10716,7 +10720,7 @@ pub fn compile_template_for_linker<'a>(
         enable_block_syntax: true,
         enable_let_syntax: true,
         tokenize_expansion_forms: true,
-        drops_leading_colon: angular_version.is_some_and(|v| v.drops_leading_colon_of_names()),
+        syntax: TemplateSyntax::of(angular_version),
         ..Default::default()
     };
     let parser = HtmlParser::with_options(allocator, template, file_path, &parse_options);

@@ -48,16 +48,15 @@ fn parse_as_alias(s: &str) -> Option<&str> {
 /// and then "if" is treated as an else-if block. This means names like
 /// "else ifx" also match, which is intentional to mirror Angular's behavior.
 pub fn is_else_if_pattern(s: &str) -> bool {
-    if !s.starts_with("else") {
-        return false;
-    }
-    let after_else = &s[4..];
-    // `trim_start` skips newlines too, so `else\nif` matches here where the
-    // upstream regex rejects it — `get_block_name` already collapsed the
-    // newline to a space, so callers never see it (documented divergence).
-    let trimmed = after_else.trim_start_matches(is_js_whitespace);
-    // Must have whitespace between "else" and "if"
-    trimmed.len() < after_else.len() && trimmed.starts_with("if")
+    is_two_word_block_name(s, "else", "if")
+}
+
+/// Whether `s` matches `/^first[^\S\r\n]+second/`.
+pub(crate) fn is_two_word_block_name(s: &str, first: &str, second: &str) -> bool {
+    s.strip_prefix(first).is_some_and(|rest| {
+        let word = rest.trim_start_matches(|c| is_js_whitespace(c) && !matches!(c, '\r' | '\n'));
+        word.len() < rest.len() && word.starts_with(second)
+    })
 }
 
 /// Check if string is a valid JavaScript identifier: `^[a-zA-Z_$][a-zA-Z0-9_$]*$`
@@ -224,10 +223,15 @@ pub fn parse_conditional_params<'a>(
         // Check for "as" pattern: ^as\s+(.*)
         if let Some(alias_value) = parse_as_alias(param_str) {
             // Validate that "as" is only allowed on @if and @else if blocks
-            if block_name != "if" && !is_else_if_pattern(block_name) {
+            let syntax = binding_parser.syntax();
+            if block_name != "if" && !(syntax.else_if_alias && is_else_if_pattern(block_name)) {
                 errors.push(BlockParamError::new(
                     param.span,
-                    "\"as\" expression is only allowed on `@if` and `@else if` blocks",
+                    if syntax.else_if_alias {
+                        "\"as\" expression is only allowed on `@if` and `@else if` blocks"
+                    } else {
+                        "\"as\" expression is only allowed on the primary @if block"
+                    },
                 ));
                 continue;
             }
@@ -785,9 +789,10 @@ pub fn contains_pipe(expr: &AngularExpression<'_>) -> bool {
 // ============================================================================
 
 use crate::ast::r3::{
-    R3BoundDeferredTrigger, R3DeferredBlockTriggers, R3HoverDeferredTrigger, R3IdleDeferredTrigger,
-    R3ImmediateDeferredTrigger, R3InteractionDeferredTrigger, R3NeverDeferredTrigger,
-    R3TimerDeferredTrigger, R3ViewportDeferredTrigger,
+    R3BoundDeferredTrigger, R3DeferredBlockPlaceholder, R3DeferredBlockTriggers,
+    R3HoverDeferredTrigger, R3IdleDeferredTrigger, R3ImmediateDeferredTrigger,
+    R3InteractionDeferredTrigger, R3NeverDeferredTrigger, R3Node, R3TimerDeferredTrigger,
+    R3ViewportDeferredTrigger,
 };
 use crate::parser::expression::{Lexer, Token, TokenType};
 
@@ -934,6 +939,8 @@ fn set_deferred_time(
 /// `idle(<time>)` (v22+); before that `idle` takes no parameters.
 /// `supports_name` is whether it accepts a `name` parameter (v22.2+); before
 /// that it is an unknown trigger.
+/// `placeholder` is the block's `@placeholder`, the root element of which a trigger without
+/// parameters refers to.
 pub fn parse_defer_triggers<'a>(
     allocator: &'a Allocator,
     parameters: &[HtmlBlockParameter<'a>],
@@ -941,7 +948,13 @@ pub fn parse_defer_triggers<'a>(
     block_start_span: Span,
     supports_idle_timeout: bool,
     supports_name: bool,
+    placeholder: Option<&R3DeferredBlockPlaceholder<'a>>,
 ) -> DeferTriggerParseResult<'a> {
+    let missing_placeholder = if binding_parser.syntax().triggers_without_placeholder {
+        None
+    } else {
+        missing_placeholder_message(placeholder)
+    };
     let mut defined_name = None;
     let mut triggers = R3DeferredBlockTriggers::default();
     let mut prefetch_triggers = R3DeferredBlockTriggers::default();
@@ -961,6 +974,7 @@ pub fn parse_defer_triggers<'a>(
                 errors,
                 expression_errors,
                 supports_idle_timeout,
+                missing_placeholder,
             );
         };
 
@@ -1192,6 +1206,7 @@ fn parse_on_trigger<'a>(
     errors: &mut std::vec::Vec<DeferTriggerError>,
     expression_errors: &mut std::vec::Vec<DeferTriggerError>,
     supports_idle_timeout: bool,
+    missing_placeholder: Option<&'static str>,
 ) {
     // This is here just to be safe, we shouldn't enter this function
     // in the first place if a block doesn't have the "on" keyword.
@@ -1216,18 +1231,32 @@ fn parse_on_trigger<'a>(
         expression: param.expression,
         start,
         span: param.span,
-        tokens: Lexer::new(allocator, &param.expression[start..]).tokenize(),
+        tokens: Lexer::with_syntax(allocator, &param.expression[start..], binding_parser.syntax())
+            .tokenize(),
         index: 0,
         triggers,
         errors,
         expression_errors,
         is_hydration_trigger,
         supports_idle_timeout,
+        missing_placeholder,
         prefetch_span: param.prefetch_span(),
         on_source_span: param.span_at(on_index, "on".len()),
         hydrate_span: param.hydrate_span(),
     };
     parser.parse();
+}
+
+/// The end of the error of a trigger without parameters (`"hover" trigger with no parameters
+/// can only be placed on an @defer that has a …`), unless `placeholder` has one root element.
+fn missing_placeholder_message(
+    placeholder: Option<&R3DeferredBlockPlaceholder<'_>>,
+) -> Option<&'static str> {
+    match placeholder.map(|placeholder| placeholder.children.as_slice()) {
+        None => Some("@placeholder block"),
+        Some([R3Node::Element(_)]) => None,
+        Some(_) => Some("@placeholder block with exactly one root element node"),
+    }
 }
 
 /// Reference and options of a `viewport` trigger.
@@ -1262,6 +1291,8 @@ struct OnTriggerParser<'p, 'a> {
     is_hydration_trigger: bool,
     /// Whether `idle` accepts a timeout parameter (Angular v22+).
     supports_idle_timeout: bool,
+    /// Why no trigger can go without parameters, if so (see [`missing_placeholder_message`]).
+    missing_placeholder: Option<&'static str>,
     prefetch_span: Option<Span>,
     on_source_span: Span,
     hydrate_span: Option<Span>,
@@ -1552,7 +1583,7 @@ impl<'a> OnTriggerParser<'_, 'a> {
         parameters: &[ParsedParameter<'_>],
     ) -> Result<(), String> {
         if self.is_hydration_trigger {
-            if name == "viewport" {
+            if name == "viewport" && self.binding_parser.syntax().viewport_options {
                 if parameters.len() > 1 {
                     return Err(format!(
                         "Hydration trigger \"{name}\" cannot have more than one parameter"
@@ -1563,6 +1594,12 @@ impl<'a> OnTriggerParser<'_, 'a> {
             }
         } else if parameters.len() > 1 {
             return Err(format!("\"{name}\" trigger can only have zero or one parameters"));
+        } else if let Some(missing) = self.missing_placeholder
+            && parameters.is_empty()
+        {
+            return Err(format!(
+                "\"{name}\" trigger with no parameters can only be placed on an @defer that has a {missing}"
+            ));
         }
         Ok(())
     }
@@ -1579,7 +1616,10 @@ impl<'a> OnTriggerParser<'_, 'a> {
 
         let (reference, options) = match parameters.first() {
             None => (None, None),
-            Some(param) if !param.expression.starts_with('{') => {
+            Some(param)
+                if !param.expression.starts_with('{')
+                    || !self.binding_parser.syntax().viewport_options =>
+            {
                 (Some(Ident::from(param.expression)), None)
             }
             Some(param) => {

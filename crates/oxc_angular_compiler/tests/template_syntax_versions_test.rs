@@ -1,0 +1,398 @@
+//! Template syntax that not every supported Angular version has.
+//!
+//! An older compiler rejects it (or reads it as something else), and its runtime lacks the
+//! instructions of the newer output. Every expectation comes from the published
+//! `@angular/compiler` of the version it names (JIT facade).
+
+use oxc_allocator::Allocator;
+use oxc_angular_compiler::{AngularVersion, TransformOptions, transform_angular_file};
+
+/// The code of a component with this template without white space, or the errors.
+fn compile(template: &str, version: &str) -> Result<String, Vec<String>> {
+    let allocator = Allocator::default();
+    let source = format!(
+        "import {{ Component }} from '@angular/core';
+import {{ Foo }} from './foo';
+@Component({{ selector: 'c', imports: [Foo], template: {template:?} }})
+export class C {{}}"
+    );
+    let options =
+        TransformOptions { angular_version: AngularVersion::parse(version), ..Default::default() };
+    let result = transform_angular_file(&allocator, "/x/c.ts", &source, Some(&options), None);
+    if result.diagnostics.is_empty() {
+        Ok(result.code.chars().filter(|c| !c.is_whitespace()).collect())
+    } else {
+        Err(result.diagnostics.iter().map(|d| d.message.to_string()).collect())
+    }
+}
+
+/// `template` compiles for `version`, to code with `needle`.
+#[track_caller]
+fn assert_code(template: &str, version: &str, needle: &str) {
+    match compile(template, version) {
+        Ok(code) => assert!(code.contains(needle), "{version}: no `{needle}` in:\n{code}"),
+        Err(errors) => panic!("{version}: {errors:?}"),
+    }
+}
+
+/// The errors of `template` for `version` are those with these texts, in order.
+#[track_caller]
+fn assert_errors(template: &str, version: &str, expected: &[&str]) {
+    let errors = match compile(template, version) {
+        Ok(code) => panic!("{version}: no error in:\n{code}"),
+        Err(errors) => errors,
+    };
+    assert!(
+        errors.len() == expected.len()
+            && errors.iter().zip(expected).all(|(error, text)| error.contains(text)),
+        "{version}: {errors:#?}"
+    );
+}
+
+/// `template` has `errors` for the version `before`, and code with `needle` for `since`.
+struct Added {
+    template: &'static str,
+    before: &'static [&'static str],
+    errors: &'static [&'static str],
+    since: &'static [&'static str],
+    needle: &'static str,
+}
+
+#[track_caller]
+fn assert_added(cases: &[Added]) {
+    for Added { template, before, errors, since, needle } in cases {
+        for version in *before {
+            assert_errors(template, version, errors);
+        }
+        for version in *since {
+            assert_code(template, version, needle);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn operators_are_errors_before_the_version_that_added_them() {
+    const LAST_19: &str = "19.2.25";
+    assert_added(&[
+        Added {
+            template: "{{ a ** b }}",
+            before: &["19.0.0", LAST_19],
+            errors: &["Unexpected token *"],
+            since: &["20.0.0-next.0", "22.3.4"],
+            needle: "ctx.a**ctx.b",
+        },
+        Added {
+            template: "{{ void a }}",
+            before: &["19.0.0", LAST_19],
+            errors: &["Unexpected token 'a'"],
+            since: &["20.0.0-next.0", "22.3.4"],
+            needle: "voidctx.a",
+        },
+        Added {
+            template: "{{ 'a' in b }}",
+            before: &[LAST_19, "20.0.0-next.7"],
+            errors: &["Unexpected token 'in'"],
+            since: &["20.0.0-next.8", "22.3.4"],
+            needle: r#""a"inctx.b"#,
+        },
+        Added {
+            template: "{{ a instanceof b }}",
+            before: &[LAST_19, "20.3.0", "21.1.6"],
+            errors: &["Unexpected token 'instanceof'"],
+            since: &["21.2.0-next.0", "22.3.4"],
+            needle: "ctx.ainstanceofctx.b",
+        },
+        Added {
+            template: r#"<b (click)="a += 1"></b>"#,
+            before: &[LAST_19, "20.0.7"],
+            errors: &["Unexpected token ="],
+            since: &["20.1.0-next.3", "22.3.4"],
+            needle: "ctx.a+=1",
+        },
+        Added {
+            template: r#"<b (click)="a ??= 1"></b>"#,
+            before: &[LAST_19, "20.0.7"],
+            errors: &["Unexpected token ="],
+            since: &["20.1.0-next.3", "22.3.4"],
+            needle: "ctx.a??=1",
+        },
+        Added {
+            template: r#"<b (click)="a++"></b>"#,
+            before: &["21.0.0", "22.2.5"],
+            errors: &["Unexpected end of expression: a++"],
+            since: &["22.3.0-next.0", "22.3.4"],
+            needle: "ctx.a++",
+        },
+    ]);
+}
+
+#[test]
+fn literals_are_errors_before_the_version_that_added_them() {
+    assert_added(&[
+        Added {
+            template: "{{ `a` }}",
+            before: &["19.0.0", "19.1.8"],
+            errors: &["Lexer Error: Unexpected character [`]"; 3],
+            since: &["19.2.0-next.0", "22.3.4"],
+            needle: "`a`",
+        },
+        Added {
+            template: "{{ tag`a` }}",
+            before: &["19.2.25", "20.0.0-next.0"],
+            errors: &["Unexpected token 'a'"],
+            since: &["20.0.0-next.1", "22.3.4"],
+            needle: "ctx.tag`a`",
+        },
+        Added {
+            template: "{{ [...a] }}",
+            before: &["20.0.7", "21.1.0-next.4"],
+            errors: &["Unexpected token ."],
+            since: &["21.1.0-rc.0", "22.3.4"],
+            needle: "[...a0]",
+        },
+        Added {
+            template: r#"<b [x]="a.map(b => b)"></b>"#,
+            before: &["19.2.25", "20.3.0", "21.1.6"],
+            errors: &["Bindings cannot contain assignments"],
+            since: &["21.2.0-next.0", "22.3.4"],
+            needle: "b=>b",
+        },
+    ]);
+    assert_errors("{{ /a/.test(b) }}", "20.3.0", &["Unexpected token /"]);
+    assert_code("{{ /a/.test(b) }}", "21.0.0-next.5", "/a/");
+}
+
+/// A name that a later version made a keyword.
+#[test]
+fn keywords_are_names_before_the_version_that_added_them() {
+    for (name, before, since, error) in [
+        ("void", "19.2.25", "20.0.0-next.0", "Unexpected end of expression"),
+        // `{{ in }}` was read as the string `'in'` then.
+        ("instanceof", "21.1.6", "21.2.0-next.0", "Unexpected token instanceof"),
+    ] {
+        let template = format!("{{{{ {name} }}}}");
+        assert_code(&template, before, &format!("(ctx.{name})"));
+        assert_errors(&template, since, &[error]);
+    }
+    assert_code("{{ in }}", "19.2.25", "(ctx.in)");
+    assert_code("{{ in }}", "20.0.0", r#"("in")"#);
+    assert_code("{{ in }}", "21.2.0", r#"("in")"#);
+    assert_errors("{{ in }}", "22.0.0-next.0", &["Unexpected token in"]);
+}
+
+// ---------------------------------------------------------------------------
+// HTML
+// ---------------------------------------------------------------------------
+
+/// Before 20.1.1 / 20.2.0-next.1 every `@` started a block.
+#[test]
+fn an_unknown_block_name_is_an_error_before_20_1_1() {
+    for version in ["19.0.0", "19.2.25", "20.0.0", "20.1.0", "20.2.0-next.0"] {
+        assert_errors(
+            "me@example.com",
+            version,
+            &[
+                r#"Incomplete block "example". If you meant to write the @ character, you should use the "&#64;" HTML entity instead."#,
+            ],
+        );
+        assert_errors("@foo {a}", version, &["Unrecognized block @foo."]);
+        assert_errors(
+            "@boundary {a} @error {b}",
+            version,
+            &[
+                "Unrecognized block @boundary.",
+                "@error block can only be used after an @defer block.",
+            ],
+        );
+        assert_code("@let x = 1; {{ x }}", version, "constx_r1=1;");
+        assert_code(r#"<b title="a@b.c"></b>"#, version, "a@b.c");
+    }
+    for version in ["20.1.1", "20.2.0-next.1", "21.0.0", "22.3.4"] {
+        assert_code("me@example.com", version, r#""me@example.com""#);
+        assert_code("@foo {{ a }}", version, r#"("@foo",ctx.a)"#);
+    }
+}
+
+/// `@boundary` was text between 20.1.1 and 22.2.0-next.6.
+#[test]
+fn boundary_blocks_are_text_before_22_2() {
+    for version in ["20.1.1", "21.2.0", "22.1.0", "22.2.0-next.5"] {
+        assert_code("@boundary x", version, r#""@boundaryx""#);
+        assert_errors("@error {a}", version, &["can only be used after an @defer block."]);
+        assert_errors(
+            "@boundary {a}",
+            version,
+            &["Unexpected character \"EOF\"", "Invalid ICU message. Missing '}'."],
+        );
+    }
+    for version in ["22.2.0-next.6", "22.3.4"] {
+        assert_code("@boundary {a} @error {b}", version, "ɵɵboundaryCreate");
+        assert_errors(
+            "@error {a}",
+            version,
+            &["@error block can only be used after an @defer or @boundary block."],
+        );
+    }
+}
+
+/// Before 21.2.0-rc.0 the error did not name the element left open.
+#[test]
+fn unexpected_closing_block_error_per_version() {
+    let template = "@if (a) {<div>}";
+    let end = r#"character, you should use the "&#125;" HTML entity instead."#;
+    let start = "Unexpected closing block. The block may have been closed earlier.";
+    for (version, middle) in [
+        ("19.2.25", "If you meant to write the }"),
+        ("21.2.0-next.3", "If you meant to write the }"),
+        ("21.2.0-rc.0", "Did you forget to close the <div> element? If you meant to write the `}`"),
+    ] {
+        assert_errors(template, version, &[&format!("{start} {middle} {end}")]);
+    }
+}
+
+#[test]
+fn cases_without_a_body_since_21_1() {
+    let template = "@switch (a) { @case (1) @case (2) {x} @default {y} }";
+    for version in ["19.2.25", "20.3.0", "21.1.0-next.4"] {
+        assert_errors(template, version, &[r#"Incomplete block "case"."#]);
+    }
+    for version in ["21.1.0-rc.0", "22.3.4"] {
+        assert_code(template, version, "===1");
+    }
+}
+
+#[test]
+fn default_never_since_21_2() {
+    let plain = "@switch (a) { @case (1) {x} @default never; }";
+    let expression = "@switch (a) { @case (1) {x} @default never(a); }";
+    let spaces = "@switch (a) { @case (1) {x} @default  never; }";
+    let incomplete = &[r#"Incomplete block "default never"."#][..];
+    assert_errors(plain, "21.1.6", incomplete);
+    assert_errors(plain, "21.2.0-next.3", incomplete);
+    assert_code(plain, "21.2.0-rc.0", "ɵɵconditional(");
+    assert_errors(expression, "21.2.0", incomplete);
+    assert_errors(expression, "22.0.0-next.4", incomplete);
+    assert_code(expression, "22.0.0-next.5", "ɵɵconditional(");
+    // Any white space between the words, except for a line break.
+    assert_errors(spaces, "22.1.0-next.3", &[r#"Incomplete block "default  never"."#]);
+    assert_code(spaces, "22.1.0-next.4", "ɵɵconditional(");
+    assert_errors(
+        "@switch (a) { @case (1) {x} @default\nnever; }",
+        "22.3.4",
+        &["Incomplete block \"default\nnever\"."],
+    );
+}
+
+/// `ELSE_IF_PATTERN` (`/^else[^\S\r\n]+if/`) matches no line break.
+#[test]
+fn else_if_on_two_lines_is_an_unknown_block() {
+    for version in ["19.2.25", "22.0.0", "22.3.4"] {
+        assert_code("@if (a) {b} @else \t if (c) {d}", version, "(ctx.a?0:(ctx.c?1:-1))");
+        assert_errors("@if (a) {b} @else\nif (c) {d}", version, &["Unrecognized block @else\nif."]);
+    }
+}
+
+#[test]
+fn comments_in_tags_since_22() {
+    for (template, since) in [
+        ("<b // x\n a=\"1\"></b>", r#"consts:[["a","1"]]"#),
+        ("<b /* x */ a=\"1\"></b>", r#"consts:[["a","1"]]"#),
+    ] {
+        for version in ["19.2.25", "21.2.0", "22.0.0-next.4"] {
+            assert_errors(
+                template,
+                version,
+                &[r#"Opening tag "b" not terminated."#, r#"Unexpected closing tag "b"."#],
+            );
+        }
+        for version in ["22.0.0-next.5", "22.3.4"] {
+            assert_code(template, version, since);
+        }
+    }
+}
+
+/// `<?` was text before 22.0.7 / 22.1.0-next.6.
+#[test]
+fn processing_instructions_since_22_0_7() {
+    for version in ["19.2.25", "22.0.6", "22.1.0-next.5"] {
+        assert_code("a <?x?> b", version, r#""a<?x?>b""#);
+    }
+    for version in ["22.0.7", "22.1.0-next.6", "22.3.4"] {
+        assert_code("a <?x?> b", version, r#"ɵɵtext(0,"a");i0.ɵɵtext(1,"b");"#);
+    }
+}
+
+#[test]
+fn spaces_in_bracketed_class_names_since_20_2() {
+    let template = r#"<b [class.a[b c]]="d"></b>"#;
+    assert_code(template, "20.2.0-next.1", r#"consts:[["[class.a[b","","c]]","d"]]"#);
+    assert_code(template, "20.2.0-next.2", r#"ɵɵclassProp("a[bc]",ctx.d)"#);
+}
+
+// ---------------------------------------------------------------------------
+// Blocks
+// ---------------------------------------------------------------------------
+
+#[test]
+fn alias_of_else_if_since_20_2() {
+    let template = "@if (a) {b} @else if (c; as x) {{{ x }}}";
+    for version in ["19.2.25", "20.1.0", "20.2.0-next.6"] {
+        assert_errors(
+            template,
+            version,
+            &[r#""as" expression is only allowed on the primary @if block"#],
+        );
+    }
+    for version in ["20.2.0-rc.0", "22.3.4"] {
+        assert_code(template, version, "(tmp_");
+    }
+}
+
+/// Before 21.0.0-next.8 the parameter of a trigger was the name of an element, which is not
+/// found here.
+#[test]
+fn viewport_options_since_21() {
+    let template = r#"@defer (on viewport({rootMargin: "1px"})) {a} @placeholder {<b></b>}"#;
+    for version in ["20.1.0", "20.3.0", "21.0.0-next.7"] {
+        assert_code(template, version, "ɵɵdeferOnViewport(null");
+    }
+    for version in ["21.0.0-next.8", "22.3.4"] {
+        assert_code(template, version, r#"ɵɵdeferOnViewport(0,-1,{rootMargin:"1px"})"#);
+    }
+    let hydrate = r#"@defer (hydrate on viewport({rootMargin: "1px"})) {a}"#;
+    assert_errors(hydrate, "20.3.0", &[r#"Hydration trigger "viewport" cannot have parameters"#]);
+    assert_code(hydrate, "21.0.0", r#"ɵɵdeferHydrateOnViewport({rootMargin:"1px"})"#);
+}
+
+/// Before 20.0.1 / 20.1.0-next.0 the parser looked for the element of a trigger without
+/// parameters.
+#[test]
+fn trigger_without_placeholder_is_an_error_before_20_0_1() {
+    let error =
+        "trigger with no parameters can only be placed on an @defer that has a @placeholder block";
+    for version in ["19.0.0", "19.2.25", "20.0.0"] {
+        for (template, name, end) in [
+            ("@defer (on hover) {a}", "hover", ""),
+            (
+                "@defer (on viewport) {a} @placeholder {b}",
+                "viewport",
+                " with exactly one root element node",
+            ),
+            (
+                "@defer (prefetch on interaction) {a} @placeholder {<b></b><i></i>}",
+                "interaction",
+                " with exactly one root element node",
+            ),
+        ] {
+            assert_errors(template, version, &[&format!(r#""{name}" {error}{end}"#)]);
+        }
+        let template = "@defer (on hover) {a} @placeholder { <b></b> }";
+        assert_code(template, version, "ɵɵdeferOnHover(0,-1)");
+    }
+    let template = "@defer (on hover) {a} @placeholder {b}";
+    assert_code(template, "20.0.1", "ɵɵdeferOnHover(null");
+}

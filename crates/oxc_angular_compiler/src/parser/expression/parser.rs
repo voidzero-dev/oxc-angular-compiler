@@ -23,7 +23,7 @@ use crate::util::chars::js_trim;
 
 use super::lexer::{Lexer, Token};
 use super::{TemplateBindingParseResult, is_comment_only, strip_comments};
-use crate::parser::{MAX_CALL_STACK_ERROR, depth_limit_reached, depth_limits};
+use crate::parser::{MAX_CALL_STACK_ERROR, TemplateSyntax, depth_limit_reached, depth_limits};
 
 /// Angular's error for an interpolation with a blank expression (`{{ }}`), raised by
 /// `splitInterpolation`; `column` is the offset of the `{{` in `input`.
@@ -108,6 +108,8 @@ pub struct Parser<'a> {
     index: usize,
     /// The source text (original, before comment stripping).
     source: &'a str,
+    /// The syntax to read.
+    syntax: TemplateSyntax,
     /// Parsing errors.
     errors: std::vec::Vec<ParseError>,
     /// Absolute offset in the template.
@@ -148,19 +150,35 @@ impl<'a> Parser<'a> {
         Self::with_offset(allocator, source, 0)
     }
 
-    /// Creates a new parser with absolute offset.
+    /// Creates a new parser with absolute offset, for the syntax of the latest Angular version.
     pub fn with_offset(allocator: &'a Allocator, source: &'a str, offset: u32) -> Self {
+        Self::with_syntax(allocator, source, offset, TemplateSyntax::LATEST)
+    }
+
+    /// Creates a new parser with absolute offset for the given syntax.
+    pub fn with_syntax(
+        allocator: &'a Allocator,
+        source: &'a str,
+        offset: u32,
+        syntax: TemplateSyntax,
+    ) -> Self {
         // Strip comments from the source before tokenizing. The stripped source is a prefix
         // of `source`, so it is borrowed rather than copied.
         // The lexer's errors are error tokens, reported when the parser reaches them.
-        let lexer = Lexer::new(allocator, strip_comments(source).stripped);
-        Self::with_tokens(allocator, lexer.tokenize(), source, offset)
+        let lexer = Lexer::with_syntax(allocator, strip_comments(source).stripped, syntax);
+        Self::with_tokens(allocator, lexer.tokenize(), source, offset, syntax)
     }
 
     /// Creates a parser for `parse_template_bindings`. Angular strips no comments from the
     /// value of a structural directive: a `//` in it starts a regular expression.
-    pub fn for_template_bindings(allocator: &'a Allocator, source: &'a str, offset: u32) -> Self {
-        Self::with_tokens(allocator, Lexer::new(allocator, source).tokenize(), source, offset)
+    pub fn for_template_bindings(
+        allocator: &'a Allocator,
+        source: &'a str,
+        offset: u32,
+        syntax: TemplateSyntax,
+    ) -> Self {
+        let tokens = Lexer::with_syntax(allocator, source, syntax).tokenize();
+        Self::with_tokens(allocator, tokens, source, offset, syntax)
     }
 
     /// Creates a parser for interpolation parsing without tokenizing.
@@ -168,8 +186,13 @@ impl<'a> Parser<'a> {
     /// Interpolation parsing doesn't need tokenization of the full input because
     /// it manually splits the text to find `{{` and `}}` boundaries, then creates
     /// sub-parsers for each expression part.
-    pub fn for_interpolation(allocator: &'a Allocator, source: &'a str, offset: u32) -> Self {
-        Self::with_tokens(allocator, std::vec::Vec::new(), source, offset)
+    pub fn for_interpolation(
+        allocator: &'a Allocator,
+        source: &'a str,
+        offset: u32,
+        syntax: TemplateSyntax,
+    ) -> Self {
+        Self::with_tokens(allocator, std::vec::Vec::new(), source, offset, syntax)
     }
 
     fn with_tokens(
@@ -177,12 +200,14 @@ impl<'a> Parser<'a> {
         tokens: std::vec::Vec<Token<'a>>,
         source: &'a str,
         offset: u32,
+        syntax: TemplateSyntax,
     ) -> Self {
         Self {
             allocator,
             tokens,
             index: 0,
             source,
+            syntax,
             errors: std::vec::Vec::new(),
             absolute_offset: offset,
             rparens_expected: 0,
@@ -727,6 +752,7 @@ impl<'a> Parser<'a> {
                     // Angular reports an expression that is only a comment at the whole
                     // input. It skips the expression; ours still parses it (to an empty
                     // expression), so the later expressions keep their spans.
+                    // (Before v20.1.4 its compiler crashed on it instead.)
                     if is_comment_only(expr_text) {
                         self.errors.push(ParseError::new(
                             crate::util::ParseSourceSpan::default(),
@@ -738,10 +764,11 @@ impl<'a> Parser<'a> {
                     }
 
                     // Parse the expression
-                    let mut expr_parser = Parser::with_offset(
+                    let mut expr_parser = Parser::with_syntax(
                         &self.allocator,
                         expr_text,
                         self.absolute_offset + expr_start as u32,
+                        self.syntax,
                     );
                     // Counted on from the previous interpolation, not from the start
                     // of the text, so many interpolations stay linear.
@@ -1612,7 +1639,9 @@ impl<'a> Parser<'a> {
                 // Handle tagged template literals: tag`template`
                 // Only NoSubstitutionTemplate and TemplateHead can start a tagged template
                 // TemplateMiddle and TemplateTail are continuation tokens within template literals
-                if token.is_no_substitution_template() || token.is_template_head() {
+                if self.syntax.tagged_templates
+                    && (token.is_no_substitution_template() || token.is_template_head())
+                {
                     result = self.parse_tagged_template_literal(result, start);
                 } else {
                     break;
@@ -2178,14 +2207,19 @@ impl<'a> Parser<'a> {
             self.rparens_expected += 1;
             // Parse pipes inside parenthesized expressions (e.g., `(a | b)`)
             let expression = self.parse_pipe();
-            if !self.optional_character(')') {
-                // Use "Missing closing parentheses" (not "expected )")
-                // to match Angular's error message format
-                self.error("Missing closing parentheses");
-                // Try to consume the closing paren if error recovery found one
-                self.optional_character(')');
+            if self.syntax.reports_missing_parentheses {
+                if !self.optional_character(')') {
+                    // Use "Missing closing parentheses" (not "expected )")
+                    // to match Angular's error message format
+                    self.error("Missing closing parentheses");
+                    // Try to consume the closing paren if error recovery found one
+                    self.optional_character(')');
+                }
+                self.rparens_expected -= 1;
+            } else {
+                self.rparens_expected -= 1;
+                self.expect_character(')');
             }
-            self.rparens_expected -= 1;
             let end = self.current_end_index();
             let span = ParseSpan::new(start, end);
             let source_span = span.to_absolute(self.absolute_offset);
@@ -2319,6 +2353,14 @@ impl<'a> Parser<'a> {
                         ));
                     }
                 }
+            }
+
+            if self.syntax.in_reads_as_string && token.is_keyword_value("in") {
+                self.advance();
+                let (span, source_span) = self.make_absolute_spans(token.index, token.end);
+                let value = LiteralValue::String(token.str_value);
+                let lit = LiteralPrimitive { span, source_span, value };
+                return AngularExpression::LiteralPrimitive(Box::new_in(lit, &self.allocator));
             }
 
             // Private identifier - not supported in Angular expressions. The error
@@ -2456,13 +2498,15 @@ impl<'a> Parser<'a> {
 
             expressions.push(expr);
 
-            self.expect_character('}');
+            if self.syntax.checks_template_literal_expressions {
+                self.expect_character('}');
+            }
             self.rbraces_expected -= 1;
 
             // Skip ahead to the next template part, as Angular does after an error,
             // reporting the lexer errors on the way.
             while let Some(token) = self.peek().cloned() {
-                if token.is_error() {
+                if token.is_error() && self.syntax.checks_template_literal_expressions {
                     self.push_lexer_error(self.index, self.index);
                 } else if token.is_template_middle() || token.is_template_tail() {
                     self.advance();
@@ -2968,7 +3012,8 @@ mod tests {
     fn test_parse_template_bindings_simple_ngif() {
         // *ngIf="condition"
         let allocator = Allocator::default();
-        let parser = Parser::for_template_bindings(&allocator, "condition", 0);
+        let parser =
+            Parser::for_template_bindings(&allocator, "condition", 0, TemplateSyntax::default());
         let key = TemplateBindingIdentifier {
             source: Ident::from("ngIf"),
             span: AbsoluteSourceSpan::new(0, 4),
@@ -2992,7 +3037,12 @@ mod tests {
     fn test_parse_template_bindings_ngfor_let() {
         // *ngFor="let item of items"
         let allocator = Allocator::default();
-        let parser = Parser::for_template_bindings(&allocator, "let item of items", 0);
+        let parser = Parser::for_template_bindings(
+            &allocator,
+            "let item of items",
+            0,
+            TemplateSyntax::default(),
+        );
         let key = TemplateBindingIdentifier {
             source: Ident::from("ngFor"),
             span: AbsoluteSourceSpan::new(0, 5),
@@ -3034,8 +3084,12 @@ mod tests {
     fn test_parse_template_bindings_ngfor_with_index() {
         // *ngFor="let item of items; let i = index"
         let allocator = Allocator::default();
-        let parser =
-            Parser::for_template_bindings(&allocator, "let item of items; let i = index", 0);
+        let parser = Parser::for_template_bindings(
+            &allocator,
+            "let item of items; let i = index",
+            0,
+            TemplateSyntax::default(),
+        );
         let key = TemplateBindingIdentifier {
             source: Ident::from("ngFor"),
             span: AbsoluteSourceSpan::new(0, 5),
@@ -3085,8 +3139,12 @@ mod tests {
     fn test_parse_template_bindings_ngfor_with_trackby() {
         // *ngFor="let item of items; trackBy: trackByFn"
         let allocator = Allocator::default();
-        let parser =
-            Parser::for_template_bindings(&allocator, "let item of items; trackBy: trackByFn", 0);
+        let parser = Parser::for_template_bindings(
+            &allocator,
+            "let item of items; trackBy: trackByFn",
+            0,
+            TemplateSyntax::default(),
+        );
         let key = TemplateBindingIdentifier {
             source: Ident::from("ngFor"),
             span: AbsoluteSourceSpan::new(0, 5),
@@ -3110,7 +3168,12 @@ mod tests {
     fn test_parse_template_bindings_ngif_with_as() {
         // *ngIf="obs$ | async as result"
         let allocator = Allocator::default();
-        let parser = Parser::for_template_bindings(&allocator, "obs$ | async as result", 0);
+        let parser = Parser::for_template_bindings(
+            &allocator,
+            "obs$ | async as result",
+            0,
+            TemplateSyntax::default(),
+        );
         let key = TemplateBindingIdentifier {
             source: Ident::from("ngIf"),
             span: AbsoluteSourceSpan::new(0, 4),
@@ -3156,7 +3219,12 @@ mod tests {
         // Note: We do NOT produce an ngForIndex expression binding - the `as` pattern
         // directly produces a variable binding with the original keyword as value.
         let allocator = Allocator::default();
-        let parser = Parser::for_template_bindings(&allocator, "let item of items; index as i", 0);
+        let parser = Parser::for_template_bindings(
+            &allocator,
+            "let item of items; index as i",
+            0,
+            TemplateSyntax::default(),
+        );
         let key = TemplateBindingIdentifier {
             source: Ident::from("ngFor"),
             span: AbsoluteSourceSpan::new(0, 5),

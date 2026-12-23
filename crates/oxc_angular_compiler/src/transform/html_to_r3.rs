@@ -38,7 +38,7 @@ use crate::parser::html::{
     decode_entities_in_string, merge_ns_and_name, split_ns_name, trim_icu_whitespace,
     trim_message_whitespace,
 };
-use crate::parser::{MAX_CALL_STACK_ERROR, depth_limit_reached, depth_limits};
+use crate::parser::{MAX_CALL_STACK_ERROR, TemplateSyntax, depth_limit_reached, depth_limits};
 use crate::schema::{
     element_security_context_for, is_known_element, is_stripped_script, is_trusted_types_sink_at,
     strips_namespaced_svg_style, uses_namespaced_schema,
@@ -704,7 +704,10 @@ impl<'a> HtmlToR3Transform<'a> {
         Self {
             allocator,
             source_text,
-            binding_parser: BindingParser::new(allocator),
+            binding_parser: BindingParser::with_syntax(
+                allocator,
+                TemplateSyntax::of(options.angular_version),
+            ),
             has_i18n_error: false,
             binding_errors: std::vec::Vec::new(),
             errors: std::vec::Vec::new(),
@@ -2864,7 +2867,9 @@ impl<'a> HtmlToR3Transform<'a> {
             BlockType::Placeholder | BlockType::Loading | BlockType::Error => {
                 // Standalone @placeholder/@loading/@error without a preceding @defer - emit error and create UnknownBlock
                 // Reference: r3_template_transform.ts:539-544
-                let msg = if block.block_type == BlockType::Error {
+                let msg = if block.block_type == BlockType::Error
+                    && self.binding_parser.syntax().boundary_blocks
+                {
                     "@error block can only be used after an @defer or @boundary block.".to_string()
                 } else {
                     format!("@{} block can only be used after an @defer block.", block.name)
@@ -3358,6 +3363,11 @@ impl<'a> HtmlToR3Transform<'a> {
         parsed.ast
     }
 
+    /// Whether the block is a `@default never;`, which older Angular versions do not know.
+    fn is_default_never(&self, block: &HtmlBlock<'_>) -> bool {
+        block.name == "default never" && self.binding_parser.syntax().default_never
+    }
+
     /// The errors of Angular's `validateSwitchBlock`, which runs before the block is created.
     fn switch_block_errors(&self, block: &HtmlBlock<'_>) -> BlockErrors {
         let mut errors = BlockErrors::new();
@@ -3373,7 +3383,7 @@ impl<'a> HtmlToR3Transform<'a> {
                 HtmlNode::Comment(_) => continue,
                 HtmlNode::Text(text) if js_trim(&text.value).is_empty() => continue,
                 HtmlNode::Block(child)
-                    if child.block_type == BlockType::Default || child.name == "default never" =>
+                    if child.block_type == BlockType::Default || self.is_default_never(child) =>
                 {
                     if std::mem::replace(&mut has_default, true) {
                         ("@switch block can only have one @default block", child.start_span)
@@ -3445,7 +3455,7 @@ impl<'a> HtmlToR3Transform<'a> {
             let is_case = child_block.block_type == BlockType::Case;
             // `@default never;` is an exhaustive check, not a case. Its block name is the
             // literal "default never".
-            let is_check = child_block.name.as_str() == "default never";
+            let is_check = self.is_default_never(child_block);
             if !is_check
                 && child_block.block_type != BlockType::Default
                 && (!is_case || child_block.parameters.is_empty())
@@ -3811,6 +3821,7 @@ impl<'a> HtmlToR3Transform<'a> {
             block.start_span,
             self.angular_version.is_none_or(|v| v.major >= 22),
             self.angular_version.is_none_or(|v| v.supports_named_deferred_imports()),
+            placeholder.as_ref(),
         );
 
         for error in trigger_result.expression_errors {

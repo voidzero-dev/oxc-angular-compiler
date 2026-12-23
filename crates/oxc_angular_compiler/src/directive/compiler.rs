@@ -28,6 +28,7 @@ use crate::output::ast::{
     LiteralMapEntry, LiteralMapExpr, LiteralValue, OutputExpression, OutputStatement, ReadPropExpr,
     ReadVarExpr, StmtModifier,
 };
+use crate::parser::TemplateSyntax;
 use crate::parser::expression::BindingParser;
 use crate::pipeline::constant_pool::{ConstantPool, SharedPool};
 use crate::pipeline::emit::{
@@ -669,8 +670,13 @@ fn compile_directive_host_bindings<'a>(
     let directive_selector = metadata.selector.clone().unwrap_or_else(|| Ident::from(""));
 
     // Convert R3HostMetadata to HostBindingInput
-    let input =
-        convert_r3_host_metadata_to_input(allocator, host, directive_name, directive_selector);
+    let input = convert_r3_host_metadata_to_input(
+        allocator,
+        host,
+        directive_name,
+        directive_selector,
+        TemplateSyntax::of(angular_version),
+    );
 
     // Ingest and compile the host bindings using the IR pipeline
     // Use the provided pool_starting_index to continue from where previous compilations left off
@@ -706,10 +712,11 @@ fn convert_r3_host_metadata_to_input<'a>(
     host: &R3HostMetadata<'a>,
     directive_name: Ident<'a>,
     directive_selector: Ident<'a>,
+    syntax: TemplateSyntax,
 ) -> HostBindingInput<'a> {
     use oxc_allocator::FromIn;
 
-    let binding_parser = BindingParser::new(allocator);
+    let binding_parser = BindingParser::with_syntax(allocator, syntax);
     let empty_span = Span::empty(0);
 
     // Convert property bindings: "[class.active]" -> R3BoundAttribute

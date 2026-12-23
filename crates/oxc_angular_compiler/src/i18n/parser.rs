@@ -21,6 +21,7 @@ use crate::i18n::ast::{
     MessagePlaceholders, Node, Placeholder, TagPlaceholder, Text, set_js_property,
 };
 use crate::i18n::placeholder::PlaceholderRegistry;
+use crate::parser::TemplateSyntax;
 use crate::parser::expression::{BindingParser, serialize_expression};
 use crate::util::lone_surrogate::push_joined;
 use crate::util::{ParseSourceFile, ParseSourceSpan};
@@ -822,7 +823,7 @@ pub fn create_i18n_message_factory(
 /// ids stable when only the whitespace of the expression changes.
 fn normalize_expression(expression: &str, angular_version: Option<AngularVersion>) -> String {
     let allocator = Allocator::default();
-    let parsed = BindingParser::new(&allocator)
+    let parsed = BindingParser::with_syntax(&allocator, TemplateSyntax::of(angular_version))
         .parse_binding(allocator.alloc_str(expression), Span::default());
     serialize_expression(&parsed.ast, angular_version)
 }

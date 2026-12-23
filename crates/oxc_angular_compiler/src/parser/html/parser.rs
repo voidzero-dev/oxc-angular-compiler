@@ -17,7 +17,7 @@ use crate::ast::html::{
     HtmlStartTagComment, HtmlText, InterpolatedToken, InterpolatedTokenType,
 };
 use crate::parser::expression::BindingParser;
-use crate::parser::{MAX_CALL_STACK_ERROR, depth_limit_reached, depth_limits};
+use crate::parser::{MAX_CALL_STACK_ERROR, TemplateSyntax, depth_limit_reached, depth_limits};
 use crate::transform::control_flow::is_else_if_pattern;
 use crate::util::lone_surrogate::push_joined;
 use crate::util::{ParseError, ParseLocation, ParseSourceFile, ParseSourceSpan};
@@ -62,6 +62,8 @@ pub struct HtmlParser<'a> {
     allocator: &'a Allocator,
     /// The source file for error reporting.
     source_file: Arc<ParseSourceFile>,
+    /// The syntax to read.
+    syntax: TemplateSyntax,
     /// The tokens.
     tokens: std::vec::Vec<HtmlToken>,
     /// Current token index.
@@ -103,17 +105,50 @@ pub struct HtmlParser<'a> {
 impl<'a> HtmlParser<'a> {
     /// Creates a new parser.
     pub fn new(allocator: &'a Allocator, source: &'a str, url: &str) -> Self {
-        Self::new_internal(allocator, source, url, false, false, None, true, true, false, None)
+        Self::new_internal(
+            allocator,
+            source,
+            url,
+            false,
+            false,
+            None,
+            true,
+            true,
+            TemplateSyntax::LATEST,
+            None,
+        )
     }
 
     /// Creates a new parser with selectorless mode enabled.
     pub fn with_selectorless(allocator: &'a Allocator, source: &'a str, url: &str) -> Self {
-        Self::new_internal(allocator, source, url, true, false, None, true, true, false, None)
+        Self::new_internal(
+            allocator,
+            source,
+            url,
+            true,
+            false,
+            None,
+            true,
+            true,
+            TemplateSyntax::LATEST,
+            None,
+        )
     }
 
     /// Creates a new parser with expansion forms (ICU messages) enabled.
     pub fn with_expansion_forms(allocator: &'a Allocator, source: &'a str, url: &str) -> Self {
-        Self::new_internal(allocator, source, url, false, true, None, true, true, false, None)
+        Self::new_internal(
+            allocator,
+            source,
+            url,
+            false,
+            true,
+            None,
+            true,
+            true,
+            TemplateSyntax::LATEST,
+            None,
+        )
     }
 
     /// Creates a new parser with expansion forms and leading trivia chars enabled.
@@ -132,7 +167,7 @@ impl<'a> HtmlParser<'a> {
             Some(leading_trivia_chars),
             true,
             true,
-            false,
+            TemplateSyntax::LATEST,
             None,
         )
     }
@@ -156,7 +191,7 @@ impl<'a> HtmlParser<'a> {
             options.leading_trivia_chars.clone(),
             options.enable_block_syntax,
             options.enable_let_syntax,
-            options.drops_leading_colon,
+            options.syntax,
             options.interpolation.as_ref().map(|(s, e)| (s.as_str(), e.as_str())),
         )
     }
@@ -171,7 +206,7 @@ impl<'a> HtmlParser<'a> {
         leading_trivia_chars: Option<std::vec::Vec<char>>,
         tokenize_blocks: bool,
         tokenize_let: bool,
-        drops_leading_colon: bool,
+        syntax: TemplateSyntax,
         interpolation: Option<(&str, &str)>,
     ) -> Self {
         let mut lexer = HtmlLexer::new(source)
@@ -179,7 +214,7 @@ impl<'a> HtmlParser<'a> {
             .with_expansion_forms(expansion_forms)
             .with_blocks(tokenize_blocks)
             .with_let(tokenize_let)
-            .with_dropped_leading_colon(drops_leading_colon);
+            .with_syntax(syntax);
 
         if let Some(chars) = leading_trivia_chars {
             lexer = lexer.with_leading_trivia_chars(chars);
@@ -211,6 +246,7 @@ impl<'a> HtmlParser<'a> {
         Self {
             allocator,
             source_file,
+            syntax,
             tokens: result.tokens,
             index: 0,
             errors,
@@ -1461,7 +1497,7 @@ impl<'a> HtmlParser<'a> {
         let span = self.make_span(start, end);
 
         // Parse the value expression using the expression parser
-        let expr_parser = BindingParser::new(self.allocator);
+        let expr_parser = BindingParser::with_syntax(self.allocator, self.syntax);
         let value_str = self.allocator.alloc_str(&value_text);
         let parse_result = expr_parser.parse_binding(value_str, value_span);
 
@@ -1503,7 +1539,9 @@ impl<'a> HtmlParser<'a> {
         let name_offset = token_text.rfind(name.as_str()).unwrap_or(0);
         let name_start = start + u32::try_from(name_offset).unwrap_or(0);
         let value_span = self.make_span(start, start);
-        let value = BindingParser::new(self.allocator).parse_binding("", value_span).ast;
+        let value = BindingParser::with_syntax(self.allocator, self.syntax)
+            .parse_binding("", value_span)
+            .ast;
 
         let let_decl = HtmlLetDeclaration {
             name: Ident::from_in(name, self.allocator),
@@ -1786,7 +1824,7 @@ impl<'a> HtmlParser<'a> {
             "defer" => BlockType::Defer,
             "placeholder" => BlockType::Placeholder,
             "loading" => BlockType::Loading,
-            "boundary" => BlockType::Boundary,
+            "boundary" if self.syntax.boundary_blocks => BlockType::Boundary,
             "error" => BlockType::Error,
             _ => BlockType::Unknown,
         };
@@ -2000,7 +2038,8 @@ impl<'a> HtmlParser<'a> {
         // Pop the block from the stack and add it to the parent
         let (node, unexpected_close) = self.pop_block_container(Some(end_span));
         let found = node.is_some();
-        let forgotten = if unexpected_close { top_element } else { None };
+        let names_element = unexpected_close && self.syntax.names_element_in_closing_block_error;
+        let forgotten = if names_element { top_element } else { None };
         if let Some(node) = node {
             self.add_to_parent(node);
         }
@@ -2008,12 +2047,13 @@ impl<'a> HtmlParser<'a> {
             let hint = forgotten
                 .map(|name| format!("Did you forget to close the <{name}> element? "))
                 .unwrap_or_default();
+            let brace = if self.syntax.names_element_in_closing_block_error { "`}`" } else { "}" };
             let err = self.make_span_error(
                 start,
                 end,
                 format!(
                     "Unexpected closing block. The block may have been closed earlier. \
-                     {hint}If you meant to write the `}}` character, you should use the \
+                     {hint}If you meant to write the {brace} character, you should use the \
                      \"&#125;\" HTML entity instead."
                 ),
             );
