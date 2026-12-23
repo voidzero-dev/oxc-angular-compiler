@@ -86,7 +86,7 @@ async function transform(plugin: Plugin, file: string, code: string) {
   const errors: string[] = []
   const result = (await handler.handler.call(
     {
-      error: (message: string) => errors.push(message),
+      error: ({ message }: { message: string }) => errors.push(message),
       warn: () => {},
       addWatchFile: () => {},
     } as any,

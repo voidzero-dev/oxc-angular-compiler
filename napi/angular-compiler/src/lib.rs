@@ -527,6 +527,8 @@ impl From<TransformOptions> for RustTransformOptions {
             emit_class_metadata: options.emit_class_metadata.unwrap_or(true),
             minify_component_styles: options.minify_component_styles.unwrap_or(false),
             component_style_targets: options.component_style_targets.map(Into::into),
+            // In `resolvedResources` (see `convert_resources`)
+            processed_styles: None,
             compilation_mode: options
                 .compilation_mode
                 .as_deref()
@@ -805,6 +807,10 @@ pub struct TransformResult {
     /// one also has a COMPONENT_RESOURCE_NOT_FOUND entry in `errors` (one per
     /// component that links it).
     pub missing_link_urls: Vec<String>,
+
+    /// The inline styles that `resolvedResources.processedStyles` does not
+    /// have. They are compiled as written. Empty without that option.
+    pub unprocessed_styles: Vec<InlineStyle>,
 
     /// `.d.ts` type declarations for Angular classes.
     ///
@@ -1331,6 +1337,10 @@ pub struct ComponentHmrUpdateResult {
     /// resources. Read the ones that can be read and call again.
     pub missing_style_urls: Vec<String>,
 
+    /// The inline styles that `resolvedResources.processedStyles` does not
+    /// have. Process them and call again.
+    pub unprocessed_styles: Vec<InlineStyle>,
+
     /// The HMR fingerprint of the source for `compiledClassNames` (as
     /// `componentHmrFingerprint` computes it), or `null` when it did not
     /// parse.
@@ -1356,16 +1366,10 @@ impl Task for CompileComponentHmrUpdateTask {
     type Output = ComponentHmrUpdateResult;
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
-        use oxc_angular_compiler::{
-            ComponentHmrUpdateInput, ResolvedResources as RustResolvedResources,
-            compile_component_hmr_update,
-        };
+        use oxc_angular_compiler::{ComponentHmrUpdateInput, compile_component_hmr_update};
 
-        let rust_options: RustTransformOptions = self.options.take().unwrap_or_default().into();
-        let rust_resources = self
-            .resolved_resources
-            .take()
-            .map(|r| RustResolvedResources { templates: r.templates, styles: r.styles });
+        let mut rust_options: RustTransformOptions = self.options.take().unwrap_or_default().into();
+        let rust_resources = convert_resources(self.resolved_resources.take(), &mut rust_options);
         let hmr_options = self.hmr_options.take().unwrap_or_default();
         let compiled_class_names: Option<Vec<&str>> = hmr_options
             .compiled_class_names
@@ -1408,6 +1412,7 @@ impl Task for CompileComponentHmrUpdateTask {
             template_style_urls: update.template_style_urls,
             missing_template_url: update.missing_template_url,
             missing_style_urls: update.missing_style_urls,
+            unprocessed_styles: js_inline_styles(update.unprocessed_styles),
             fingerprint: update.fingerprint,
             errors: js_errors(&self.filename, Source::File(&self.source), update.diagnostics),
         })
@@ -1918,6 +1923,69 @@ pub struct ResolvedResources {
     /// Pass as a plain object: `{ './styles.scss': ['compiled css'] }`, not `new Map()`.
     #[napi(ts_type = "Record<string, string[]>")]
     pub styles: HashMap<String, Vec<String>>,
+
+    /// The CSS of inline styles, for a build tool that preprocesses those too.
+    ///
+    /// Only the compiler sees all of them (constants, `<style>` elements in
+    /// templates). Pass `[]` to get the ones to process in the result's
+    /// `unprocessedStyles`, then call again with their CSS. Without it,
+    /// inline styles are plain CSS.
+    pub processed_styles: Option<Vec<ProcessedStyle>>,
+}
+
+/// A style written in a component: in `styles`, or in a `<style>` element of
+/// its template.
+#[derive(Default)]
+#[napi(object)]
+pub struct InlineStyle {
+    /// The text, as the compiler reads it.
+    pub source: String,
+
+    /// The `templateUrl`, as written, of the template with the `<style>`
+    /// element. Not set for a style in the component's file.
+    pub template_url: Option<String>,
+}
+
+/// An inline style and the CSS to use for it.
+#[derive(Default)]
+#[napi(object)]
+pub struct ProcessedStyle {
+    /// `InlineStyle.source`.
+    pub source: String,
+
+    /// `InlineStyle.templateUrl`.
+    pub template_url: Option<String>,
+
+    /// The CSS.
+    pub css: String,
+}
+
+/// Converts resolved resources to Rust types. The inline styles are an option there.
+fn convert_resources(
+    resources: Option<ResolvedResources>,
+    options: &mut RustTransformOptions,
+) -> Option<oxc_angular_compiler::ResolvedResources> {
+    let ResolvedResources { templates, styles, processed_styles } = resources?;
+    options.processed_styles = processed_styles.map(|styles| {
+        styles
+            .into_iter()
+            .map(|style| oxc_angular_compiler::ProcessedStyle {
+                style: oxc_angular_compiler::InlineStyle {
+                    source: style.source,
+                    template_url: style.template_url,
+                },
+                css: style.css,
+            })
+            .collect()
+    });
+    Some(oxc_angular_compiler::ResolvedResources { templates, styles })
+}
+
+fn js_inline_styles(styles: Vec<oxc_angular_compiler::InlineStyle>) -> Vec<InlineStyle> {
+    styles
+        .into_iter()
+        .map(|style| InlineStyle { source: style.source, template_url: style.template_url })
+        .collect()
 }
 
 /// Async task for full Angular file transformation.
@@ -1934,17 +2002,10 @@ impl Task for TransformAngularFileTask {
     type Output = TransformResult;
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
-        use oxc_angular_compiler::{
-            ResolvedResources as RustResolvedResources, transform_angular_file,
-        };
+        use oxc_angular_compiler::transform_angular_file;
 
-        let rust_options: RustTransformOptions = self.options.take().unwrap_or_default().into();
-
-        // Convert resolved resources to Rust types
-        let rust_resources = self
-            .resolved_resources
-            .take()
-            .map(|r| RustResolvedResources { templates: r.templates, styles: r.styles });
+        let mut rust_options: RustTransformOptions = self.options.take().unwrap_or_default().into();
+        let rust_resources = convert_resources(self.resolved_resources.take(), &mut rust_options);
 
         let result = compile_guarded(|| {
             transform_angular_file(
@@ -1985,6 +2046,7 @@ impl Task for TransformAngularFileTask {
             errors,
             warnings: vec![],
             missing_link_urls: result.missing_link_urls,
+            unprocessed_styles: js_inline_styles(result.unprocessed_styles),
             dts_declarations: result
                 .dts_declarations
                 .into_iter()

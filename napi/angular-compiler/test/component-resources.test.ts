@@ -93,7 +93,7 @@ async function transform(plugin: Plugin, source: string, path: string) {
   const errors: string[] = []
   const result = (await plugin.transform.handler.call(
     {
-      error(message: string) {
+      error({ message }: { message: string }) {
         errors.push(message)
       },
       warn() {},

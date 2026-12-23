@@ -285,6 +285,11 @@ export interface ComponentHmrUpdateResult {
    */
   missingStyleUrls: Array<string>
   /**
+   * The inline styles that `resolvedResources.processedStyles` does not
+   * have. Process them and call again.
+   */
+  unprocessedStyles: Array<InlineStyle>
+  /**
    * The HMR fingerprint of the source for `compiledClassNames` (as
    * `componentHmrFingerprint` computes it), or `null` when it did not
    * parse.
@@ -834,6 +839,20 @@ export declare function injectDtsDeclarationsWithMap(
 ): DtsInjectResult
 
 /**
+ * A style written in a component: in `styles`, or in a `<style>` element of
+ * its template.
+ */
+export interface InlineStyle {
+  /** The text, as the compiler reads it. */
+  source: string
+  /**
+   * The `templateUrl`, as written, of the template with the `<style>`
+   * element. Not set for a style in the component's file.
+   */
+  templateUrl?: string
+}
+
+/**
  * Input for compiling an injector.
  *
  * Injectors are generated from `@NgModule` metadata, not from a decorator.
@@ -1025,6 +1044,16 @@ export interface PipeCompileResult {
   errors: Array<OxcError>
 }
 
+/** An inline style and the CSS to use for it. */
+export interface ProcessedStyle {
+  /** `InlineStyle.source`. */
+  source: string
+  /** `InlineStyle.templateUrl`. */
+  templateUrl?: string
+  /** The CSS. */
+  css: string
+}
+
 /**
  * Pre-resolved external resources for file transformation.
  *
@@ -1042,6 +1071,15 @@ export interface ResolvedResources {
    * Pass as a plain object: `{ './styles.scss': ['compiled css'] }`, not `new Map()`.
    */
   styles: Record<string, string[]>
+  /**
+   * The CSS of inline styles, for a build tool that preprocesses those too.
+   *
+   * Only the compiler sees all of them (constants, `<style>` elements in
+   * templates). Pass `[]` to get the ones to process in the result's
+   * `unprocessedStyles`, then call again with their CSS. Without it,
+   * inline styles are plain CSS.
+   */
+  processedStyles?: Array<ProcessedStyle>
 }
 
 /**
@@ -1417,6 +1455,11 @@ export interface TransformResult {
    * component that links it).
    */
   missingLinkUrls: Array<string>
+  /**
+   * The inline styles that `resolvedResources.processedStyles` does not
+   * have. They are compiled as written. Empty without that option.
+   */
+  unprocessedStyles: Array<InlineStyle>
   /**
    * `.d.ts` type declarations for Angular classes.
    *

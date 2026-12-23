@@ -16,7 +16,7 @@ import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:p
 import { pathToFileURL } from 'node:url'
 
 import { createDebug } from 'obug'
-import type { Plugin, ResolvedConfig, ViteDevServer, Connect, ModuleNode } from 'vite'
+import type { Plugin, ResolvedConfig, ViteDevServer, Connect, ModuleNode, Rolldown } from 'vite'
 import { preprocessCSS, normalizePath } from 'vite'
 
 // Debug loggers - enable with DEBUG=vite:oxc-angular:*
@@ -28,6 +28,8 @@ import {
   extractComponentUrls,
   compileComponentHmrUpdate,
   componentHmrFingerprint,
+  type InlineStyle,
+  type ProcessedStyle,
   type TransformOptions,
   type ResolvedResources,
   type AngularVersion,
@@ -42,7 +44,12 @@ import { ssrManifestPlugin } from './angular-ssr-manifest-plugin.js'
 import { installedAngularVersion } from './utils/angular-version.js'
 import { isFileSystemCaseSensitive } from './utils/case-sensitive.js'
 import { styleTargets } from './utils/css-target.js'
-import { describeDiagnostic } from './utils/diagnostic.js'
+import {
+  combineErrors,
+  describeDiagnostic,
+  reportedDiagnostic,
+  type ReportedError,
+} from './utils/diagnostic.js'
 import {
   dtsMapSource,
   dtsSourceCandidates,
@@ -55,6 +62,8 @@ import {
   type DtsClassDeclaration,
 } from './utils/dts.js'
 import { identitySourceMap, prependJitCompilerImport } from './utils/jit-compiler-import.js'
+import { styleError } from './utils/style-error.js'
+import { dataUrl, devUrl, StyleAssets } from './utils/style-urls.js'
 import { readAngularCompilerOptions } from './utils/tsconfig.js'
 
 /**
@@ -80,7 +89,11 @@ export interface PluginOptions {
   /** Workspace root directory. */
   workspaceRoot?: string
 
-  /** Extension for inline styles (css, scss, etc.). */
+  /**
+   * The language of inline styles, as a file extension (`scss`, ...): of a
+   * component's `styles` and of `<style>` elements in its inline `template`.
+   * Default: `css`. The Angular CLI's `inlineStyleLanguage`.
+   */
   inlineStylesExtension?: string
 
   /**
@@ -361,10 +374,28 @@ const TSDOWN_WRAPPED = Symbol.for('oxc-angular:tsdown-input-options')
 interface PlainResources {
   templates: Record<string, string>
   styles: Record<string, string[]>
+  processedStyles?: ProcessedStyle[]
+}
+
+/** What the styles of one module share while they are compiled. */
+interface StyleContext {
+  /** Styles that failed to compile. */
+  errors: ReportedError[]
+  /** Files the styles refer to. Unset without a Vite config (plain Rolldown, tsdown). */
+  assets?: StyleAssets
 }
 
 function plainResources(resources: ResolvedResources): PlainResources {
   return resources as unknown as PlainResources
+}
+
+/**
+ * The file a component's `templateUrl` or `styleUrl` names. As in the Angular
+ * CLI (`resourceNameToFileName`), it is relative to the component's directory,
+ * also with a leading `/`.
+ */
+function resourcePath(componentDir: string, url: string): string {
+  return join(componentDir, url)
 }
 
 /**
@@ -573,6 +604,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   // inside it. A file can legally have multiple @Component classes — Angular
   // emits per-component HMR updates and we mirror that here.
   const componentsByFile = new Map<string, Set<string>>()
+
+  // Files whose last transform reported an error. The page has no module for
+  // them, so nothing in it can take an HMR update: an edit of a template or
+  // style that may fix the error reloads the page.
+  const failedComponentFiles = new Set<string>()
 
   // Reverse mapping: resource file path → component file path. Single-valued:
   // the last transform to reference a resource owns the slot. Multiple
@@ -797,6 +833,81 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     return compiled
   }
 
+  /**
+   * What the styles of a module are compiled with. `plugin` is the context of
+   * the hook that compiles it, if there is one. `imports` makes the module
+   * import the URLs of assets in dev, too.
+   */
+  function styleContextFor(
+    plugin?: Pick<Rolldown.PluginContext, 'resolve' | 'warn'>,
+    imports = false,
+  ): StyleContext {
+    const errors: ReportedError[] = []
+    if (!resolvedConfig) return { errors }
+    const { root = workspaceRoot, base = '/', server } = resolvedConfig
+    return {
+      errors,
+      assets: new StyleAssets({
+        async resolve(url, importer) {
+          const resolved = viteServer?.pluginContainer
+            ? await viteServer.pluginContainer.resolveId(url, importer)
+            : await plugin?.resolve?.(url, importer, { skipSelf: true })
+          return resolved && !resolved.external ? resolved.id : undefined
+        },
+        urlOf:
+          watchMode && !imports
+            ? (file) => devUrl(file, { root, base, origin: server?.origin })
+            : // The linker reads the styles of a library as string literals.
+              pluginOptions.compilationMode === 'partial'
+              ? dataUrl
+              : undefined,
+        warn: watchMode ? undefined : (message) => plugin?.warn(message),
+      }),
+    }
+  }
+
+  /**
+   * Compiles inline styles of the component file `id` like stylesheets next to
+   * it. Like the Angular CLI, `<style>` elements of an external template are
+   * always CSS. The CSS of one that fails is empty, and `context` has its error.
+   */
+  async function processInlineStyles(
+    id: string,
+    styles: InlineStyle[],
+    context: StyleContext,
+  ): Promise<{ processed: ProcessedStyle[]; changed: boolean; deps: Set<string> }> {
+    const processed: ProcessedStyle[] = []
+    const deps = new Set<string>()
+    let changed = false
+    for (const { source, templateUrl } of styles) {
+      // The same style can be in several components.
+      if (processed.some((done) => done.source === source && done.templateUrl === templateUrl)) {
+        continue
+      }
+      const file = templateUrl ? resourcePath(dirname(id), templateUrl) : id
+      const stylePath = `${file}.${templateUrl ? 'css' : pluginOptions.inlineStylesExtension}`
+      let css = ''
+      try {
+        const compiled = await compileStyle(stylePath, source)
+        for (const dep of compiled.deps ?? []) deps.add(dep)
+        css = (await context.assets?.rewrite(compiled.code, stylePath)) ?? compiled.code
+      } catch (e) {
+        const error = styleError(e, stylePath, file)
+        if (error.loc) deps.add(error.loc.file)
+        context.errors.push(error)
+      }
+      if (css !== source) changed = true
+      processed.push({ source, templateUrl, css })
+    }
+    return { processed, changed, deps }
+  }
+
+  /**
+   * The name the preprocessor dependencies of the inline styles of a component
+   * file are registered under, in place of a stylesheet's path.
+   */
+  const inlineStylesKey = (id: string) => `${normalizePath(id)}?inline-styles`
+
   // Re-read and re-preprocess a style file so its dependency registration in
   // `styleDepsCache`/`styleDepOwners` reflects the current `@use`/`@import`
   // set. Without this, a partial added or switched via HMR would never be
@@ -836,7 +947,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   async function registerLinkStyles(owner: string, dir: string, urls: string[]): Promise<void> {
     if (!watchMode || !viteServer) return
     for (const url of new Set(urls)) {
-      const stylePath = resolve(dir, url)
+      const stylePath = resourcePath(dir, url)
       const normalizedStylePath = normalizePath(stylePath)
       directStyleUrls.add(normalizedStylePath)
       resourceToComponent.set(normalizedStylePath, owner)
@@ -972,6 +1083,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     code: string,
     id: string,
     transformOptions: TransformOptions,
+    context: StyleContext,
   ): Promise<{ resources: ResolvedResources; dependencies: string[] }> {
     const { templateUrls, styleUrls } = await extractComponentUrls(code, id, transformOptions)
     const dir = dirname(id)
@@ -980,7 +1092,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
 
     // Resolve templates
     for (const templateUrl of templateUrls) {
-      const templatePath = resolve(dir, templateUrl)
+      const templatePath = resourcePath(dir, templateUrl)
       dependencies.push(templatePath)
 
       const normalizedTemplatePath = normalizePath(templatePath)
@@ -1005,7 +1117,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
 
     // Resolve styles
     for (const styleUrl of styleUrls) {
-      await resolveStyle(dir, styleUrl, styles, dependencies)
+      await resolveStyle(dir, styleUrl, styles, dependencies, context)
     }
 
     return { resources, dependencies }
@@ -1016,15 +1128,17 @@ export function angular(options: PluginOptions = {}): Plugin[] {
    * resolving `styleUrl` against `dir` (the component file's directory).
    * Serves decorator `styleUrl(s)` and template stylesheet `<link>`s alike:
    * both are direct styles of the component, for the cache, the watcher and
-   * HMR. Returns whether the stylesheet could be read.
+   * HMR. Returns whether the stylesheet could be read. One that fails to
+   * compile is empty, and `context` has its error.
    */
   async function resolveStyle(
     dir: string,
     styleUrl: string,
     styles: Record<string, string[]>,
     dependencies: string[],
+    context: StyleContext,
   ): Promise<boolean> {
-    const stylePath = resolve(dir, styleUrl)
+    const stylePath = resourcePath(dir, styleUrl)
     const normalizedStylePath = normalizePath(stylePath)
     // Register as a direct style regardless of preprocessing outcome, so the
     // HMR refresh still runs for styles that initially failed to compile.
@@ -1042,7 +1156,15 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             content = processed.code
             registerStyleDeps(stylePath, processed.deps)
           } catch (e) {
-            console.warn(`Failed to preprocess style: ${stylePath}`, e)
+            // Not cached. The partial with the error may have never compiled:
+            // watch it, too, so that fixing it compiles the component again.
+            const error = styleError(e, stylePath)
+            context.errors.push(error)
+            const known = styleDepsCache.get(normalizedStylePath) ?? []
+            registerStyleDeps(stylePath, error.loc ? [...known, error.loc.file] : known)
+            if (watchMode && error.loc) watchFile(error.loc.file)
+            styles[styleUrl] = ['']
+            return true
           }
         }
         resourceCache.set(normalizedStylePath, content)
@@ -1062,8 +1184,42 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       if (watchMode && viteServer) watchFile(dep)
     }
 
-    styles[styleUrl] = [content]
+    styles[styleUrl] = [(await context.assets?.rewrite(content, stylePath)) ?? content]
     return true
+  }
+
+  /**
+   * The module of a component stylesheet in JIT mode: `stylePath`, or an
+   * inline style that is compiled as if it were in that file.
+   */
+  async function loadJitStyle(
+    plugin: Rolldown.PluginContext,
+    stylePath: string,
+    inline: { source: string; file: string } | undefined,
+  ): Promise<string> {
+    let source = inline?.source
+    const context = styleContextFor(plugin, true)
+    if (source === undefined) {
+      plugin.addWatchFile(stylePath)
+      source = await readFile(stylePath, 'utf-8').catch(() =>
+        plugin.error(`Failed to read style: ${stylePath}`),
+      )
+    }
+    let css = source
+    if (resolvedConfig) {
+      try {
+        const compiled = await compileStyle(stylePath, source)
+        for (const dep of compiled.deps ?? []) plugin.addWatchFile(dep)
+        css = compiled.code
+      } catch (e) {
+        const error = styleError(e, stylePath, inline?.file)
+        if (error.loc) plugin.addWatchFile(error.loc.file)
+        plugin.error(combineErrors([error])!)
+      }
+    }
+    css = (await context.assets?.rewrite(css, stylePath)) ?? css
+    const code = `export default ${JSON.stringify(css)};`
+    return context.assets?.apply(code) ?? code
   }
 
   /**
@@ -1071,7 +1227,12 @@ export function angular(options: PluginOptions = {}): Plugin[] {
    * stylesheet.
    */
   function emptyResources(): { resources: ResolvedResources; dependencies: string[] } {
-    const plain: PlainResources = { templates: {}, styles: {} }
+    const plain: PlainResources = {
+      templates: {},
+      styles: {},
+      // Asks for the inline styles, to compile them.
+      processedStyles: resolvedConfig && !pluginOptions.jit ? [] : undefined,
+    }
     return { resources: plain as unknown as ResolvedResources, dependencies: [] }
   }
 
@@ -1334,10 +1495,15 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               // nor will it for a disk source that is not the one `transform`
               // compiled (another plugin's `load` / `transform`): the
               // fingerprints differ then.
-              const resources: PlainResources = { templates: {}, styles: {} }
+              const resources: PlainResources = {
+                templates: {},
+                styles: {},
+                processedStyles: resolvedConfig && [],
+              }
+              const styleContext = styleContextFor()
               const attempted = new Set<string>()
               const readTemplate = async (url: string) => {
-                const templatePath = resolve(dir, url)
+                const templatePath = resourcePath(dir, url)
                 let content = await readFile(templatePath, 'utf-8')
                 if (options.templateTransform) {
                   content = options.templateTransform(content, templatePath)
@@ -1345,12 +1511,13 @@ export function angular(options: PluginOptions = {}): Plugin[] {
                 resources.templates[url] = content
               }
               const readStyle = async (url: string) => {
-                const stylePath = resolve(dir, url)
+                const stylePath = resourcePath(dir, url)
                 try {
                   let content = await readFile(stylePath, 'utf-8')
                   if (resolvedConfig) {
                     content = (await compileStyle(stylePath, content)).code
                   }
+                  content = (await styleContext.assets?.rewrite(content, stylePath)) ?? content
                   resources.styles[url] = [content]
                 } catch {
                   // Missing, unreadable, or failed to preprocess: unknown.
@@ -1377,6 +1544,24 @@ export function angular(options: PluginOptions = {}): Plugin[] {
                     compiledClassNames,
                   },
                 )
+              // The class's inline styles, new ones or with a changed import.
+              // A failed one reloads the page, which then shows the error.
+              const compileInlineStyles = async (inline: InlineStyle[]) => {
+                if (inline.length === 0) return false
+                const { processed, changed, deps } = await processInlineStyles(
+                  fileId,
+                  inline,
+                  styleContext,
+                )
+                const error = combineErrors(styleContext.errors)
+                if (error) throw new Error(error.message)
+                resources.processedStyles!.push(...processed)
+                const key = inlineStylesKey(fileId)
+                registerStyleDeps(key, new Set([...(styleDepsCache.get(key) ?? []), ...deps]))
+                styleComponentOwners.set(key, new Set([fileId]))
+                for (const dep of deps) watchFile(dep)
+                return changed
+              }
               let result = await compile()
               for (;;) {
                 const templateUrl = result.missingTemplateUrl
@@ -1384,7 +1569,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
                   (url) => !attempted.has(`s:${url}`),
                 )
                 const readsTemplate = templateUrl != null && !attempted.has(`t:${templateUrl}`)
-                if (!readsTemplate && styleUrls.length === 0) break
+                const stylesChanged = await compileInlineStyles(result.unprocessedStyles)
+                if (!readsTemplate && styleUrls.length === 0 && !stylesChanged) break
                 // A template that cannot be read throws: the update fails
                 // and the page reloads (the catch below).
                 if (readsTemplate) {
@@ -1554,11 +1740,10 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               for (const dep of readDeps) watchFile(dep)
               addScriptDepEdges(id, (file) => this.addWatchFile(file))
             }
-            for (const error of result.errors) {
-              this.error(describeDiagnostic(error))
-            }
+            const error = combineErrors(result.errors.map((e) => reportedDiagnostic(e, id)))
+            if (error) this.error(error)
             for (const warning of result.warnings) {
-              this.warn(describeDiagnostic(warning))
+              this.warn(combineErrors([reportedDiagnostic(warning, id)])!)
             }
             return {
               code: result.code,
@@ -1583,8 +1768,10 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           // options, so it evaluates the URLs exactly as the transform does.
           const transformOptions = transformOptionsFor(id, !!options?.ssr, this as any)
 
+          const styleContext = styleContextFor(this)
+
           let { resources, dependencies } = mayHaveResourceUrls
-            ? await resolveResources(code, id, transformOptions)
+            ? await resolveResources(code, id, transformOptions, styleContext)
             : emptyResources()
 
           let result = await transformAngularFile(code, id, transformOptions, resources)
@@ -1606,7 +1793,12 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             !mayHaveResourceUrls &&
             result.errors.filter(isResourceNotFound).length > result.missingLinkUrls.length
           ) {
-            ;({ resources, dependencies } = await resolveResources(code, id, transformOptions))
+            ;({ resources, dependencies } = await resolveResources(
+              code,
+              id,
+              transformOptions,
+              styleContext,
+            ))
             result = await transformAngularFile(code, id, transformOptions, resources)
           }
 
@@ -1618,18 +1810,27 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           // (and are direct styles for HMR), and the file is compiled once
           // more. Hrefs that still cannot be read stay
           // COMPONENT_RESOURCE_NOT_FOUND.
-          if (!pluginOptions.jit && result.missingLinkUrls.length > 0) {
+          //
+          // Inline styles are the same: the compiler lists the ones it finds,
+          // and the file is compiled again if preprocessing changes one.
+          let stylesChanged = false
+          for (const linkUrl of new Set(result.missingLinkUrls)) {
             const { styles } = plainResources(resources)
-            let resolvedAny = false
-            for (const linkUrl of new Set(result.missingLinkUrls)) {
-              if (await resolveStyle(dirname(id), linkUrl, styles, dependencies)) {
-                resolvedAny = true
-              }
-            }
-            if (resolvedAny) {
-              result = await transformAngularFile(code, id, transformOptions, resources)
+            if (await resolveStyle(dirname(id), linkUrl, styles, dependencies, styleContext)) {
+              stylesChanged = true
             }
           }
+          let inlineStyleDeps: Set<string> | undefined
+          if (result.unprocessedStyles.length > 0) {
+            const inline = await processInlineStyles(id, result.unprocessedStyles, styleContext)
+            inlineStyleDeps = inline.deps
+            plainResources(resources).processedStyles = inline.processed
+            stylesChanged ||= inline.changed
+          }
+          if (stylesChanged) {
+            result = await transformAngularFile(code, id, transformOptions, resources)
+          }
+          registerStyleDeps(inlineStylesKey(id), inlineStyleDeps)
 
           // Resource deps (templates/styles) plus files the compiler read to
           // resolve imported decorator-metadata values (`result.dependencies`).
@@ -1639,9 +1840,14 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           // also carries raw `templateUrl`/`styleUrl` strings — they can be
           // relative, so absolutize them against the component's directory.
           const componentDir = dirname(id)
-          const allDeps = dependencies
-            .concat(result.dependencies)
-            .map((dep) => (isAbsolute(dep) ? dep : resolve(componentDir, dep)))
+          const { templates, styles } = plainResources(resources)
+          const allDeps = dependencies.concat(
+            result.dependencies.map((dep) =>
+              isAbsolute(dep) && !(dep in templates) && !(dep in styles)
+                ? dep
+                : resourcePath(componentDir, dep),
+            ),
+          )
 
           // Track dependencies for resource cache invalidation and HMR.
           // `handleHotUpdate` below dispatches based on `resourceToComponent`
@@ -1684,6 +1890,15 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               if (owners.has(id) && !newDeps.has(template)) {
                 owners.delete(id)
                 if (owners.size === 0) templateComponentOwners.delete(template)
+              }
+            }
+
+            if (inlineStyleDeps?.size) {
+              const key = inlineStylesKey(id)
+              styleComponentOwners.set(key, new Set([id]))
+              for (const dep of inlineStyleDeps) {
+                watchFile(dep)
+                if (resolvedConfig?.server?.hmr === false) this.addWatchFile(dep)
               }
             }
 
@@ -1748,16 +1963,31 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           // edge, so without this an edit to that file leaves this output
           // stale. Serve mode is left as above: there, `addWatchFile` puts
           // the file in Vite's module graph, which only templates may join.
+          //
+          // A partial of a stylesheet is no dependency of the compiler. Its
+          // owners' CSS is dropped by `watchChange`, once it is watched.
           if (!watchMode) {
-            for (const dep of allDeps) this.addWatchFile(dep)
+            const watched = new Set(allDeps)
+            for (const dep of allDeps) {
+              for (const partial of styleDepsCache.get(normalizePath(dep)) ?? []) {
+                watched.add(partial)
+              }
+            }
+            for (const dep of [...watched, ...(inlineStyleDeps ?? [])]) this.addWatchFile(dep)
           }
 
           // Report errors and warnings
-          for (const error of result.errors) {
-            this.error(describeDiagnostic(error))
+          const error = combineErrors([
+            ...styleContext.errors,
+            ...result.errors.map((e) => reportedDiagnostic(e, id)),
+          ])
+          if (error) {
+            failedComponentFiles.add(id)
+            this.error(error)
           }
+          failedComponentFiles.delete(id)
           for (const warning of result.warnings) {
-            this.warn(describeDiagnostic(warning))
+            this.warn(combineErrors([reportedDiagnostic(warning, id)])!)
           }
 
           // Library builds: stash the Ivy `.d.ts` member declarations for this
@@ -1842,7 +2072,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
 
           if (importsJitCompiler) return prependJitCompilerImport(result.code, result.map)
           return {
-            code: result.code,
+            code: styleContext.assets?.apply(result.code) ?? result.code,
             map: result.map ?? null,
           }
         },
@@ -1976,6 +2206,12 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           const dispatchOwner = (owner: string): boolean => {
             if (dispatchedOwners.has(owner)) return false
             dispatchedOwners.add(owner)
+            if (failedComponentFiles.has(owner)) {
+              debugHmr('%s failed to compile, triggering full reload', owner)
+              ctx.server.ws.send({ type: 'full-reload', path: '*' })
+              handled = true
+              return true
+            }
             if (!dispatchAllComponentsInFile(owner)) return false
             handled = true
             return true
@@ -2420,6 +2656,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     pluginOptions.jit &&
       jitPlugin({
         inlineStylesExtension: pluginOptions.inlineStylesExtension,
+        loadStyle: loadJitStyle,
       }),
     loadsJitCompiler && jitCompilerPlugin(workspaceRoot),
     buildOptimizerPlugin({

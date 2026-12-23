@@ -1,0 +1,189 @@
+/**
+ * Component styles in Vite's dev server: preprocessing errors, dependencies of inline styles, JIT
+ * mode and `url()`s.
+ */
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer as createHttpServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+
+import { createServer, normalizePath, type InlineConfig } from 'vite'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import { angular, type PluginOptions } from '../vite-plugin/index.js'
+
+const cleanups: (() => unknown)[] = []
+
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
+})
+
+/** Starts a dev server for a new project of `files` that reads its modules from `root`. */
+async function start(
+  files: Record<string, string>,
+  options: PluginOptions = {},
+  config: InlineConfig = {},
+) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'component-styles-dev-')))
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }))
+  for (const [file, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, file)), { recursive: true })
+    writeFileSync(join(root, file), content)
+  }
+  const server = await createServer({
+    root: join(root, 'app'),
+    configFile: false,
+    logLevel: 'silent',
+    server: { middlewareMode: true, ws: false, preTransformRequests: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+    ...config,
+    plugins: [
+      {
+        // Nothing to resolve packages from in the temp root.
+        name: 'external-packages',
+        resolveId: (source) =>
+          /^@angular\/|^tslib$/.test(source) ? { id: source, external: true } : null,
+      },
+      angular({ workspaceRoot: join(root, 'app'), zoneless: true, ...options }),
+    ],
+  })
+  cleanups.push(() => server.close())
+  const http = createHttpServer(server.middlewares).listen(0, '127.0.0.1')
+  await new Promise((done) => http.once('listening', done))
+  cleanups.push(() => http.close())
+  const { port } = http.address() as AddressInfo
+  const load = async (url: string) => (await fetch(`http://127.0.0.1:${port}${url}`)).text()
+  const sent = vi.spyOn(server.environments.client.hot, 'send')
+
+  return {
+    root,
+    /** The code of the module at `url`, or its error. */
+    async code(url: string): Promise<string> {
+      return (await server.transformRequest(url))!.code
+    },
+    /** Edits `file` as the watcher reports it and returns what the page is told. */
+    async edit(file: string, content: string): Promise<string[]> {
+      sent.mockClear()
+      writeFileSync(join(root, file), content)
+      server.watcher.emit('change', normalizePath(join(root, file)))
+      await new Promise((done) => setTimeout(done, 100))
+      return sent.mock.calls.map(([message]) => {
+        const { type, event } = message as { type: string; event?: string }
+        return event ?? type
+      })
+    },
+    /** The response of the server for `url`. */
+    load,
+    /** The HMR module of the component `id`. */
+    update: (id: string) =>
+      load(`/@ng/component?c=${encodeURIComponent(normalizePath(join(root, id)))}&t=${Date.now()}`),
+  }
+}
+
+const component = (metadata: string) => `import { Component } from '@angular/core';
+@Component({ selector: 'a', template: '<b></b>', ${metadata} })
+export class A {}
+`
+
+describe('a stylesheet that fails to compile', () => {
+  it('is an error of the component until it is fixed', async () => {
+    const { code, edit } = await start({
+      'app/a.ts': component("styleUrl: './a.scss'"),
+      'app/a.scss': '@use "./partial";',
+      'app/_partial.scss': '.a { color: $nope }',
+    })
+    await expect(code('/a.ts')).rejects.toThrow('Undefined variable.')
+    // Not cached.
+    await expect(code('/a.ts')).rejects.toThrow('Undefined variable.')
+
+    expect(await edit('app/_partial.scss', '.a { color: red }')).toContain('full-reload')
+    expect(await code('/a.ts')).toContain('color: red')
+  })
+
+  it('reloads a page that shows the component', async () => {
+    const { code, edit, update } = await start({
+      'app/a.ts': component("styleUrl: './a.scss'"),
+      'app/a.scss': '.a { color: red }',
+    })
+    expect(await code('/a.ts')).toContain('color: red')
+
+    // The styles on the page stay.
+    expect(await edit('app/a.scss', '.a { color: $nope }')).toEqual(['angular:component-update'])
+    const module = await update('app/a.ts@A')
+    expect(module).toContain('ɵcmp')
+    expect(module).not.toContain('styles:')
+    await expect(code('/a.ts')).rejects.toThrow('Undefined variable.')
+
+    expect(await edit('app/a.scss', '.a { color: blue }')).toContain('full-reload')
+    expect(await code('/a.ts')).toContain('color: blue')
+  })
+})
+
+describe('inline styles', () => {
+  it('update with the files they import', async () => {
+    const { code, edit, update } = await start(
+      {
+        'app/a.ts': component(`styles: '@use "./partial"; .a { .b { color: partial.$c } }'`),
+        'app/_partial.scss': '$c: red;',
+      },
+      { inlineStylesExtension: 'scss' },
+    )
+    expect(await code('/a.ts')).toContain('.b[_ngcontent-%COMP%] {\\n  color: red;')
+
+    expect(await edit('app/_partial.scss', '$c: blue;')).toEqual(['angular:component-update'])
+    expect(await update('app/a.ts@A')).toContain('.b[_ngcontent-%COMP%] {\\n  color: blue;')
+    expect(await code('/a.ts')).toContain('color: blue')
+
+    const source = component("styles: '.a { .c { color: green } }'")
+    expect(await edit('app/a.ts', source)).toEqual(['angular:component-update'])
+    expect(await update('app/a.ts@A')).toContain('.c[_ngcontent-%COMP%] {\\n  color: green;')
+  })
+})
+
+describe('JIT mode', () => {
+  it('compiles styles, and again after an edit', async () => {
+    const { code, edit, load } = await start(
+      {
+        'app/a.ts': component("styleUrl: './a.scss', styles: ['.i { .j { top: 0 } }']"),
+        'app/a.scss': '@use "./partial"; .a { .b { color: partial.$c } }',
+        'app/_partial.scss': '$c: red;',
+      },
+      { jit: true, inlineStylesExtension: 'scss' },
+    )
+    const styleModules = async () => {
+      const imports = (await code('/a.ts')).matchAll(/from "(\/@id\/[^"]*angular:jit:[^"]*)"/g)
+      return Promise.all([...imports].map(([, url]) => load(url!)))
+    }
+    const styles = (await styleModules()).join()
+    expect(styles).toContain('.a .b {\\n  color: red;')
+    expect(styles).toContain('.i .j {\\n  top: 0;')
+    expect(await edit('app/_partial.scss', '$c: blue;')).toContain('full-reload')
+    expect((await styleModules()).join()).toContain('color: blue;')
+    expect(await edit('app/a.scss', '.a { color: green }')).toContain('full-reload')
+    expect((await styleModules()).join()).toContain('color: green')
+  })
+})
+
+describe('url()', () => {
+  it('is the URL the dev server serves the file at', async () => {
+    const { root, code, edit, update } = await start(
+      {
+        'app/c/a.ts': component("styleUrl: './css/a.css'"),
+        'app/c/css/a.css': '.a { background: url(./a.svg#id), url("../../../lib/b.png") }',
+        'app/c/css/a.svg': '<svg/>',
+        'lib/b.png': 'png',
+      },
+      {},
+      { base: '/base/' },
+    )
+    const urls = [
+      'url("/base/c/css/a.svg#id")',
+      `url("/base/@fs${encodeURI(normalizePath(join(root, 'lib/b.png'))).replace(/^(?!\/)/, '/')}")`,
+    ].map((url) => JSON.stringify(url).slice(1, -1))
+    for (const url of urls) expect(await code('/c/a.ts')).toContain(url)
+
+    await edit('app/c/css/a.css', '.a { top: 0; background: url(./a.svg#id) }')
+    expect(await update('app/c/a.ts@A')).toContain(urls[0])
+  })
+})

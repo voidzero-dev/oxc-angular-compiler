@@ -1,54 +1,79 @@
-import { dirname, join, resolve } from 'node:path'
+import { createHash } from 'node:crypto'
+import { dirname, join } from 'node:path'
 
-import { normalizePath, type Plugin, preprocessCSS, type ResolvedConfig, type Rolldown } from 'vite'
+import { normalizePath, type Plugin, type Rolldown } from 'vite'
 
 import { JIT_COMPILER_MODULE, RESOLVED_JIT_COMPILER_MODULE } from './utils/jit-compiler-import.js'
 
-export function jitPlugin({ inlineStylesExtension }: { inlineStylesExtension: string }): Plugin {
-  let config: ResolvedConfig
+/** The specifier of a resource in JIT output, as the Angular CLI's (its `parseJitUri`). */
+const JIT_RESOURCE_REGEX = /^angular:jit:(template|style):(file|inline);(.*)$/s
+
+/**
+ * The id of a style's module: the path of the stylesheet, or a hash for an inline style. It must
+ * not end like the file: Vite would take the module for CSS.
+ */
+const JIT_STYLE_REGEX = /^\0angular:jit:style:(file|inline);(.*);$/
+
+interface InlineStyle {
+  source: string
+  file: string
+}
+
+export interface JitPluginOptions {
+  /** The language of inline styles, as a file extension. */
+  inlineStylesExtension: string
+  /**
+   * The module of the stylesheet `stylePath`, or of a style of the component file `inline.file`
+   * as if it were in the file `stylePath`.
+   */
+  loadStyle(
+    plugin: Rolldown.PluginContext,
+    stylePath: string,
+    inline: InlineStyle | undefined,
+  ): Promise<string>
+}
+
+/**
+ * Serves the templates and styles that components import in JIT mode. Styles, inline ones too,
+ * are compiled as in AOT mode (in the Angular CLI, `setupJitPluginCallbacks`).
+ */
+export function jitPlugin({ inlineStylesExtension, loadStyle }: JitPluginOptions): Plugin {
+  // Not in the id, which is part of a URL in dev: too long for a large style.
+  const inlineStyles = new Map<string, InlineStyle>()
 
   return {
     name: '@oxc-angular/vite-jit',
-    configResolved(_config) {
-      config = _config
-    },
     resolveId: {
       filter: {
-        id: /^(virtual:angular|angular:jit:)/,
+        id: /^angular:jit:/,
       },
       handler(id, importer) {
-        if (id.startsWith('angular:jit:')) {
-          const path = id.split(';')[1]
-          return `${normalizePath(resolve(dirname(importer as string), path))}?raw`
+        const [, type, origin, specifier = ''] = JIT_RESOURCE_REGEX.exec(id) ?? []
+        if (!type || !importer) return
+        if (origin === 'inline') {
+          const file = normalizePath(importer)
+          const hash = createHash('sha256').update(`${file};${specifier}`).digest('hex')
+          inlineStyles.set(hash, { file, source: Buffer.from(specifier, 'base64').toString() })
+          return `\0angular:jit:style:inline;${hash};`
         }
-
-        // Otherwise starts with virtual:angular
-        return `\0${id}`
+        const path = normalizePath(join(dirname(importer), specifier))
+        return type === 'style' ? `\0angular:jit:style:file;${path};` : `${path}?raw`
       },
     },
     load: {
       filter: {
-        id: /virtual:angular:jit:style:inline;/,
+        id: JIT_STYLE_REGEX,
       },
       async handler(id: string) {
-        const styleId = id.split('style:inline;')[1]
-
-        const decodedStyles = Buffer.from(decodeURIComponent(styleId), 'base64').toString()
-
-        let styles: string | undefined = ''
-
-        try {
-          const compiled = await preprocessCSS(
-            decodedStyles,
-            `${styleId}.${inlineStylesExtension}?direct`,
-            config,
-          )
-          styles = compiled?.code
-        } catch (e) {
-          console.error(e)
+        const [, origin, name = ''] = JIT_STYLE_REGEX.exec(id) ?? []
+        const inline = inlineStyles.get(name)
+        if (origin === 'inline' && !inline) return
+        const stylePath = inline ? `${inline.file}.${inlineStylesExtension}` : name
+        return {
+          code: await loadStyle(this, stylePath, inline),
+          map: { mappings: '' },
+          moduleType: 'js',
         }
-
-        return `export default \`${styles}\``
       },
     },
   }

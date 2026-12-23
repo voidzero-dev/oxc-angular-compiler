@@ -240,6 +240,8 @@ interface PluginOptions {
   sourceMap?: boolean | { scripts?: boolean; vendor?: boolean }
 
   // Style processing
+  // The language of inline `styles` and of `<style>` in inline templates
+  // (default: 'css'), like the Angular CLI's inlineStyleLanguage
   inlineStylesExtension?: string
   minifyComponentStyles?: boolean | 'auto'
 
@@ -300,6 +302,8 @@ interface PluginOptions {
 For `"auto"`, the plugin uses `build.cssMinify` when it is set, otherwise it falls back to `build.minify`. In dev, `"auto"` defaults to `false`.
 
 Minified component styles only use syntax the browsers of `build.cssTarget` support, like the CSS that Vite minifies.
+
+Files that component styles refer to with a relative `url()` are emitted or inlined like Vite's other assets. In `compilationMode: 'partial'` they are always inlined, as ng-packagr does.
 
 ### Critical CSS in SSR
 

@@ -1,11 +1,19 @@
 /**
  * Component styles in real Vite builds.
  */
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
-import { build, type InlineConfig, type Rolldown } from 'vite'
+import { build, normalizePath, type InlineConfig, type Plugin, type Rolldown } from 'vite'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
@@ -43,7 +51,7 @@ function config(root: string, options: PluginOptions = {}): InlineConfig {
     ],
     build: {
       write: false,
-      rolldownOptions: { input: join(root, 'main.ts'), external: [/^@angular\//] },
+      rolldownOptions: { input: join(root, 'main.ts'), external: [/^@angular\//, 'tslib'] },
     },
   }
 }
@@ -102,5 +110,330 @@ describe('component styles: minifier targets', () => {
     expect(componentStyles(output)).toEqual([
       '@media (max-width:600px){.a[_ngcontent-%COMP%]{color:#00000080;inset:0}}.b[_ngcontent-%COMP%]{height:100vh;height:100dvh}.c[_ngcontent-%COMP%] .d[_ngcontent-%COMP%]{color:red;-webkit-user-select:none;user-select:none}',
     ])
+  })
+})
+
+describe('component styles: preprocessing', () => {
+  const partial = { 'styles/_theme.scss': '$c: rgb(1, 2, 3);' }
+
+  it('compiles inline styles in the inline style language', async () => {
+    const root = createProject({
+      ...partial,
+      'main.ts': `import { Component } from '@angular/core';
+@Component({
+  selector: 'a',
+  template: '<style>.t { .u { top: 0 } }</style><b class="t"></b>',
+  styles: ['@use "./styles/theme"; .a { .b { color: theme.$c } }'],
+})
+export class A {}
+(globalThis as any).a = A;
+`,
+    })
+    const inline = config(root, { inlineStylesExtension: 'scss', minifyComponentStyles: true })
+    expect(componentStyles(await buildOutput(inline))).toEqual([
+      '.a[_ngcontent-%COMP%] .b[_ngcontent-%COMP%]{color:#010203}',
+      '.t[_ngcontent-%COMP%] .u[_ngcontent-%COMP%]{top:0}',
+    ])
+  })
+
+  // `resourceNameToFileName` of the Angular CLI joins it to the component's directory.
+  it.each([false, true])(
+    'reads a URL with a leading slash next to the component, jit: %j',
+    async (jit) => {
+      const root = createProject({
+        'main.ts': `export * from './sub/a';`,
+        'sub/a.ts': component("styleUrl: '/a.css'").replace(
+          "template: ''",
+          "templateUrl: '/a.html'",
+        ),
+        'sub/a.html': '<b>template</b>',
+        'sub/a.css': '.a { top: 0 }',
+      })
+      const output = await buildOutput(config(root, { jit }))
+      const { code } = output.find((file) => file.type === 'chunk')!
+      expect(code).toContain('template')
+      expect(code).toContain('.a')
+    },
+  )
+
+  // `getResourceLanguage` of the Angular CLI's plugin: the containing file ends with `.html`.
+  it('reads style elements of an external template as CSS', async () => {
+    const root = createProject({
+      'main.ts': component("styles: '.a { top: 0 }'").replace(
+        "template: ''",
+        "templateUrl: './t/a.html'",
+      ),
+      't/a.html': '<style>@import "./b.css"; .t { .u { top: 0 } }</style>',
+      't/b.css': '.b { top: 0 }',
+    })
+    const inline = config(root, { inlineStylesExtension: 'scss' })
+    const output = await buildOutput({ ...inline, build: { ...inline.build, minify: false } })
+    expect(componentStyles(output).map((style) => style.replace(/\s+/g, ' ').trim())).toEqual([
+      '.a[_ngcontent-%COMP%] { top: 0; }',
+      '.b[_ngcontent-%COMP%] { top: 0 } .t[_ngcontent-%COMP%] { .u[_ngcontent-%COMP%] { top: 0 } }',
+    ])
+  })
+
+  it.each([
+    ['a stylesheet', "styleUrl: './a.scss'", 'a.scss'],
+    ['a partial', "styleUrl: './b.scss'", '_bad.scss'],
+    ['a partial of an inline style', `styles: '@use "./bad";'`, '_bad.scss'],
+  ])('fails the build for an error in %s', async (_, metadata, file) => {
+    const root = createProject({
+      'main.ts': component(metadata),
+      'a.scss': '\n.a { color: $nope }',
+      'b.scss': '@use "./bad";',
+      '_bad.scss': '\n.a { color: $nope }',
+    })
+    const error = await buildOutput(config(root, { inlineStylesExtension: 'scss' })).then(
+      () => undefined,
+      (e: { errors: Rolldown.RollupError[] }) => e.errors[0]!,
+    )
+    expect(error?.message).toContain('Undefined variable.')
+    expect(error?.loc).toEqual({ file: join(root, file), line: 2, column: 12 })
+  })
+
+  it('fails the build for an error in an inline style', async () => {
+    const root = createProject({ 'main.ts': component("styles: ['.a { color: $nope }']") })
+    await expect(buildOutput(config(root, { inlineStylesExtension: 'scss' }))).rejects.toThrow(
+      `Failed to preprocess an inline style: ${join(root, 'main.ts')}\n[sass] Error: Undefined variable.`,
+    )
+  })
+
+  it('reports every error of a file, at the first', async () => {
+    const root = createProject({
+      'main.ts': component("styleUrl: './a.scss'").replace("template: ''", "template: '{{ a b }}'"),
+      'a.scss': '.a { color: $nope }',
+    })
+    const error = await buildOutput(config(root)).catch((e) => e.errors[0])
+    expect(error.message).toContain('Undefined variable.')
+    expect(error.message).toContain("Unexpected token 'b' at column 4 in [ a b ]")
+    expect(error.loc).toEqual({ file: join(root, 'a.scss'), line: 1, column: 12 })
+  })
+
+  it('rebuilds in watch mode when a partial changes', async () => {
+    const root = createProject({
+      ...partial,
+      'styles/_inline.scss': '$c: rgb(1, 2, 3);',
+      'main.ts': component(
+        `styleUrl: './a.scss', styles: '@use "./styles/inline"; .i { color: inline.$c }'`,
+      ),
+      'a.scss': '@use "./styles/theme"; .a { color: theme.$c }',
+    })
+    const inline = config(root, { inlineStylesExtension: 'scss', minifyComponentStyles: true })
+    const watcher = (await build({
+      ...inline,
+      build: { ...inline.build, write: true, outDir: join(root, 'out'), watch: {} },
+    })) as Rolldown.RolldownWatcher
+    const ended = () =>
+      new Promise<void>((done, fail) => {
+        const listener = (event: Rolldown.RolldownWatcherEvent) => {
+          if (event.code !== 'END' && event.code !== 'ERROR') return
+          watcher.off('event', listener)
+          if (event.code === 'ERROR') fail(event.error)
+          else done()
+        }
+        watcher.on('event', listener)
+      })
+    const styles = () => {
+      const [file] = readdirSync(join(root, 'out/assets'))
+      return componentStyles([
+        { type: 'chunk', code: readFileSync(join(root, 'out/assets', file!), 'utf-8') },
+      ] as never)
+    }
+    try {
+      await ended()
+      expect(styles()).toEqual([
+        '.i[_ngcontent-%COMP%]{color:#010203}',
+        '.a[_ngcontent-%COMP%]{color:#010203}',
+      ])
+      for (const [file, expected] of [
+        ['_theme', ['.i[_ngcontent-%COMP%]{color:#010203}', '.a[_ngcontent-%COMP%]{color:red}']],
+        ['_inline', ['.i[_ngcontent-%COMP%]{color:red}', '.a[_ngcontent-%COMP%]{color:red}']],
+      ] as const) {
+        const rebuilt = ended()
+        writeFileSync(join(root, `styles/${file}.scss`), '$c: red;')
+        await rebuilt
+        expect(styles()).toEqual(expected)
+      }
+    } finally {
+      await watcher.close()
+    }
+  }, 30_000)
+
+  it('compiles styles in JIT mode', async () => {
+    const root = createProject({
+      ...partial,
+      'main.ts': component("styleUrl: './a.scss', styles: ['.i { .j { content: \"`${x}\" } }']"),
+      'a.scss': '@use "./styles/theme"; .a { .b { color: theme.$c; } }',
+    })
+    const inline = config(root, { jit: true, inlineStylesExtension: 'scss' })
+    const output = await buildOutput({ ...inline, build: { ...inline.build, minify: false } })
+    const { code } = output.find((file) => file.type === 'chunk')!
+    expect(code).toContain(JSON.stringify('.a .b {\n  color: rgb(1, 2, 3);\n}'))
+    expect(code).toContain(JSON.stringify('.i .j {\n  content: "`${x}";\n}'))
+  })
+
+  it('fails a JIT build for an error in a style', async () => {
+    for (const [metadata, name] of [
+      ["styleUrl: './a.scss'", 'style: %/a.scss'],
+      ["styles: '.a { color: $nope }'", 'an inline style: %/main.ts'],
+    ]) {
+      const root = createProject({
+        'main.ts': component(metadata!),
+        'a.scss': '.a { color: $nope }',
+      })
+      await expect(
+        buildOutput(config(root, { jit: true, inlineStylesExtension: 'scss' })),
+      ).rejects.toThrow(`Failed to preprocess ${name!.replace('%', normalizePath(root))}\n[sass]`)
+    }
+  })
+})
+
+describe('component styles: url()', () => {
+  const LARGE = 'x'.repeat(5000)
+  const SVG = `<svg xmlns="http://www.w3.org/2000/svg"><!--${LARGE}--></svg>`
+
+  /** The emitted files by content, and the styles with their URLs evaluated. */
+  async function buildUrls(
+    files: Record<string, string>,
+    options: PluginOptions = {},
+    overrides: InlineConfig | ((root: string) => InlineConfig) = {},
+  ) {
+    const root = createProject(files)
+    const inline = config(root, options)
+    const extra = typeof overrides === 'function' ? overrides(root) : overrides
+    const output = await buildOutput({
+      ...inline,
+      ...extra,
+      plugins: [inline.plugins, extra.plugins],
+      build: { ...inline.build, ...extra.build },
+    })
+    const chunk = output.find((file) => file.type === 'chunk')!
+    const assets = output.filter((file) => file.type === 'asset').map((file) => file.fileName)
+    return { code: chunk.code, assets }
+  }
+
+  it('emits the files next to the stylesheet that has the url()', async () => {
+    const { code, assets } = await buildUrls({
+      'main.ts': component(
+        `styleUrl: './css/a.scss', styles: ['.i { background: url(img/i.png) }']`,
+      ),
+      'css/a.scss': '@use "./p/partial"; .a { background: url("./a b.png?v=1") }',
+      'css/p/_partial.scss': ".p { background: url('./p.png') }",
+      'css/a b.png': `1${LARGE}`,
+      'css/p/p.png': `2${LARGE}`,
+      'img/i.png': `3${LARGE}`,
+    })
+    expect(assets.map((file) => file.replace(/-[\w-]{8}\./, '.')).sort()).toEqual([
+      'assets/a b.png',
+      'assets/i.png',
+      'assets/p.png',
+    ])
+    for (const file of assets) expect(code).toContain(`/${encodeURI(file)}`)
+    expect(code).not.toContain('__OXC')
+  })
+
+  it('inlines small files', async () => {
+    const { code, assets } = await buildUrls({
+      'main.ts': component("styleUrl: './a.css'"),
+      'a.css': '.a { background: url(./a.png) }',
+      'a.png': 'small',
+    })
+    expect(assets).toEqual([])
+    expect(code).toContain('data:image/png;base64,c21hbGw=')
+  })
+
+  it('keeps the fragment of a URL', async () => {
+    const { code, assets } = await buildUrls(
+      {
+        'main.ts': component("styleUrl: './a.css'"),
+        'a.css':
+          '.a { mask: url(./a.svg#icon); } @font-face { font-family: f; src: url("f.eot?#iefix") }',
+        'a.svg': '<svg xmlns="http://www.w3.org/2000/svg"/>',
+        'f.eot': LARGE,
+      },
+      {},
+      { build: { minify: false } },
+    )
+    expect(assets).toHaveLength(2)
+    expect(code).toMatch(/url\(\\"" \+ \w+ \+ "#icon\\"\)/)
+    expect(code).toMatch(/url\(\\"" \+ \w+ \+ "\?#iefix\\"\)/)
+  })
+
+  it('leaves other URLs as they are', async () => {
+    const urls = [
+      'url(/public.png)',
+      'url(//cdn.test/a.png)',
+      'url(https://cdn.test/a.png)',
+      'url(data:image/png;base64,AAAA)',
+      'url(#id)',
+    ]
+    const css = `/* url(./comment.png) */ .a { content: "url(./string.png)"; background: ${urls.join()} }`
+    const { code } = await buildUrls(
+      { 'main.ts': component("styleUrl: './a.css'"), 'a.css': css },
+      { minifyComponentStyles: false },
+    )
+    for (const url of ['url(./string.png)', ...urls]) expect(code).toContain(url)
+  })
+
+  it('warns about a file that does not exist', async () => {
+    const warnings: string[] = []
+    const collect: Plugin = {
+      name: 'collect-warnings',
+      options: (options) => ({ ...options, onLog: (_, log) => void warnings.push(log.message) }),
+    }
+    const { code } = await buildUrls(
+      {
+        'main.ts': component("styleUrl: './a.css'"),
+        'a.css': '.a { background: url(./nope.png) }',
+      },
+      { minifyComponentStyles: false },
+      { plugins: [collect] },
+    )
+    expect(code).toContain('url(./nope.png)')
+    expect(warnings.join('\n')).toContain('./nope.png referenced in')
+  })
+
+  it('resolves an alias', async () => {
+    const { assets } = await buildUrls(
+      {
+        'main.ts': component("styleUrl: './css/a.css'"),
+        'css/a.css': '.a { background: url(@img/a.svg) }',
+        'img/a.svg': SVG,
+      },
+      {},
+      (root) => ({ resolve: { alias: { '@img': join(root, 'img') } } }),
+    )
+    expect(assets).toEqual([expect.stringMatching(/^assets\/a-.*\.svg$/)])
+  })
+
+  it('works with class metadata, a relative base and in JIT mode', async () => {
+    const files = {
+      'main.ts': component("styleUrl: './a.css'"),
+      'a.css': ".a { background: url(./a.svg) } .b { content: '\"' }",
+      'a.svg': SVG,
+    }
+    for (const options of [{ emitClassMetadata: true }, { jit: true }]) {
+      const { code, assets } = await buildUrls(files, options, { base: './' })
+      expect(assets).toHaveLength(1)
+      expect(code).toContain(assets[0]!.replace('assets/', ''))
+      expect(code).toContain('import.meta.url')
+      expect(code).not.toContain('__OXC')
+    }
+  })
+
+  // ng-packagr does, too: the linker reads the styles of a library as strings.
+  it('inlines the files of a library', async () => {
+    const { code, assets } = await buildUrls(
+      {
+        'main.ts': component("styleUrl: './a.css'"),
+        'a.css': '.a { background: url(./a.svg) }',
+        'a.svg': SVG,
+      },
+      { compilationMode: 'partial' },
+    )
+    expect(assets).toEqual([])
+    expect(code).toContain(`data:image/svg+xml;base64,${Buffer.from(SVG).toString('base64')}`)
   })
 })

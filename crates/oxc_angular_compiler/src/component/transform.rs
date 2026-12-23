@@ -258,6 +258,15 @@ pub struct TransformOptions {
     /// Default: `None`, the latest browsers.
     pub component_style_targets: Option<crate::styles::StyleTargets>,
 
+    /// The build tool preprocesses inline styles, too: what it made of those it knows.
+    ///
+    /// Only the compiler sees all inline styles (constants, `<style>` elements in templates), so
+    /// it lists the ones it finds and that are not here, in
+    /// [`TransformResult::unprocessed_styles`]. The tool can process those and compile again.
+    ///
+    /// Default: `None`, inline styles are plain CSS.
+    pub processed_styles: Option<Vec<ProcessedStyle>>,
+
     /// Selects between full Ivy emit (`ɵɵdefine*`) and partial-declaration
     /// emit (`ɵɵngDeclare*`).
     ///
@@ -400,6 +409,7 @@ impl Default for TransformOptions {
             emit_class_metadata: true,
             minify_component_styles: false,
             component_style_targets: None,
+            processed_styles: None,
             compilation_mode: crate::CompilationMode::Full,
             enable_i18n_legacy_message_id_format: false,
             forbid_orphan_components: false,
@@ -433,6 +443,60 @@ pub struct ResolvedResources {
 
     /// Map from styleUrl path to resolved (preprocessed) style content.
     pub styles: HashMap<String, Vec<String>>,
+}
+
+/// A style written in a component: in `styles`, or in a `<style>` element of its template.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InlineStyle {
+    /// The text, as the compiler reads it.
+    pub source: String,
+
+    /// The `templateUrl`, as written, of the template with the `<style>` element. `None` for a
+    /// style in the component's file.
+    pub template_url: Option<String>,
+}
+
+/// An [`InlineStyle`] and the CSS to use for it.
+#[derive(Debug, Clone, Default)]
+pub struct ProcessedStyle {
+    /// The style as written.
+    pub style: InlineStyle,
+
+    /// The CSS.
+    pub css: String,
+}
+
+/// Replaces the inline styles in `styles` with what `options.processed_styles` has for them.
+/// Returns the ones it does not have, as [`TransformResult::unprocessed_styles`].
+fn use_processed_styles<'a>(
+    allocator: &'a Allocator,
+    styles: &mut [Ident<'a>],
+    template_url: Option<&str>,
+    options: &TransformOptions,
+) -> Vec<InlineStyle> {
+    use oxc_allocator::FromIn;
+
+    let Some(processed) = &options.processed_styles else { return Vec::new() };
+    let mut unprocessed = Vec::new();
+    for style in styles {
+        // An empty style is none, whatever its language.
+        if style.trim().is_empty() {
+            continue;
+        }
+        let known = processed.iter().find(|known| {
+            known.style.source == style.as_str()
+                && known.style.template_url.as_deref() == template_url
+        });
+        if let Some(known) = known {
+            *style = Ident::from_in(known.css.as_str(), &allocator);
+        } else {
+            unprocessed.push(InlineStyle {
+                source: style.to_string(),
+                template_url: template_url.map(str::to_string),
+            });
+        }
+    }
+    unprocessed
 }
 
 /// Result of transforming an Angular file.
@@ -487,6 +551,10 @@ pub struct TransformResult {
     /// component that links it), and only resources that were passed are
     /// checked.
     pub missing_link_urls: Vec<String>,
+
+    /// Inline styles [`TransformOptions::processed_styles`] does not have. They are compiled as
+    /// written. Empty without that option.
+    pub unprocessed_styles: Vec<InlineStyle>,
 
     /// Number of components found in the file.
     pub component_count: usize,
@@ -2911,10 +2979,11 @@ fn build_ctor_parameters_text(params: Option<&[JitCtorParam]>) -> Option<String>
 
 /// Build the modified decorator expression text for JIT __decorate call.
 ///
-/// For @Component decorators, replaces:
+/// For @Component decorators, replaces, like the Angular CLI's JIT resource transformer:
 /// - `templateUrl: './path'` → `template: __NG_CLI_RESOURCE__N`
-/// - `styleUrl: './path'` → `styles: [__NG_CLI_RESOURCE__N]`
-/// - `styleUrls: ['./a', './b']` → `styles: [__NG_CLI_RESOURCE__N, __NG_CLI_RESOURCE__M]`
+/// - `styles`, `styleUrl` and `styleUrls` → one `styles: [__NG_CLI_RESOURCE__N, ...]` at the end,
+///   the inline styles first. Each string is an import, so that a build tool can preprocess it;
+///   other elements stay as written.
 ///
 /// `consts` and `allocator` enable folding the same identifier and template-
 /// literal interpolation shapes as the AOT metadata extraction path (e.g.
@@ -2968,7 +3037,17 @@ fn build_jit_decorator_text<'a>(
     };
 
     // Collect the resource edits within the expression text
-    for prop in &config_obj.properties {
+    let mut import_resource = |specifier: String| {
+        let import_name = format!("__NG_CLI_RESOURCE__{}", *resource_counter);
+        *resource_counter += 1;
+        resource_imports.push((import_name.clone(), specifier));
+        import_name
+    };
+    let mut inline_styles = std::vec::Vec::new();
+    let mut external_styles = std::vec::Vec::new();
+    // Indices of the properties that go into the one `styles`
+    let mut style_properties = std::vec::Vec::new();
+    for (index, prop) in config_obj.properties.iter().enumerate() {
         if let ObjectPropertyKind::ObjectProperty(prop) = prop {
             let key_name = match &prop.key {
                 PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
@@ -2984,37 +3063,47 @@ fn build_jit_decorator_text<'a>(
                     // const folder, then the partial evaluator) so JIT and AOT
                     // accept the same metadata shapes.
                     if let Some(url) = resolve(&prop.value) {
-                        let import_name = format!("__NG_CLI_RESOURCE__{}", *resource_counter);
-                        let specifier = format!("angular:jit:template:file;{}", url.as_str());
-                        resource_imports.push((import_name.clone(), specifier));
+                        let import_name =
+                            import_resource(format!("angular:jit:template:file;{}", url.as_str()));
 
                         // Replace the entire property: `templateUrl: './app.html'` → `template: __NG_CLI_RESOURCE__0`
                         let prop_start = prop.span.start as usize - expr_start;
                         let prop_end = prop.span.end as usize - expr_start;
                         edits.push((prop_start, prop_end, format!("template: {}", import_name)));
-
-                        *resource_counter += 1;
+                    }
+                }
+                Some("styles") => {
+                    if let Some(css) = string_literal_value(&prop.value) {
+                        inline_styles.push(import_resource(jit_inline_style(css)));
+                        style_properties.push(index);
+                    } else if let Expression::ArrayExpression(arr) = &prop.value {
+                        for elem in &arr.elements {
+                            match elem.as_expression().and_then(string_literal_value) {
+                                // Like no style at all
+                                Some("") => {}
+                                Some(css) => {
+                                    inline_styles.push(import_resource(jit_inline_style(css)));
+                                }
+                                None => inline_styles.push(elem.span().source_text(source).into()),
+                            }
+                        }
+                        style_properties.push(index);
                     }
                 }
                 Some("styleUrl") => {
                     // Single style URL
                     if let Some(url) = resolve(&prop.value) {
-                        let import_name = format!("__NG_CLI_RESOURCE__{}", *resource_counter);
-                        let specifier = format!("angular:jit:style:file;{}", url.as_str());
-                        resource_imports.push((import_name.clone(), specifier));
-
-                        let prop_start = prop.span.start as usize - expr_start;
-                        let prop_end = prop.span.end as usize - expr_start;
-                        edits.push((prop_start, prop_end, format!("styles: [{}]", import_name)));
-
-                        *resource_counter += 1;
+                        external_styles.push(import_resource(format!(
+                            "angular:jit:style:file;{}",
+                            url.as_str()
+                        )));
+                        style_properties.push(index);
                     }
                 }
                 Some("styleUrls") => {
                     // Array of style URLs — fold each element through the same
                     // resolver so `${DIR}/a.css`-style entries are accepted.
                     if let Expression::ArrayExpression(arr) = &prop.value {
-                        let mut style_refs = std::vec::Vec::new();
                         for elem in &arr.elements {
                             // ArrayExpressionElement variants that can hold a
                             // value expression all carry one — funnel them
@@ -3022,22 +3111,13 @@ fn build_jit_decorator_text<'a>(
                             // decide which shapes fold.
                             let Some(elem_expr) = elem.as_expression() else { continue };
                             if let Some(url) = resolve(elem_expr) {
-                                let import_name =
-                                    format!("__NG_CLI_RESOURCE__{}", *resource_counter);
-                                let specifier = format!("angular:jit:style:file;{}", url.as_str());
-                                resource_imports.push((import_name.clone(), specifier));
-                                style_refs.push(import_name);
-                                *resource_counter += 1;
+                                external_styles.push(import_resource(format!(
+                                    "angular:jit:style:file;{}",
+                                    url.as_str()
+                                )));
                             }
                         }
-
-                        let prop_start = prop.span.start as usize - expr_start;
-                        let prop_end = prop.span.end as usize - expr_start;
-                        edits.push((
-                            prop_start,
-                            prop_end,
-                            format!("styles: [{}]", style_refs.join(", ")),
-                        ));
+                        style_properties.push(index);
                     }
                 }
                 _ => {}
@@ -3045,7 +3125,62 @@ fn build_jit_decorator_text<'a>(
         }
     }
 
+    // Leave out the style properties, and end the object with the one `styles`. At the end it
+    // also wins over the `styles` of a spread, as in the CLI's output.
+    if !style_properties.is_empty() {
+        let last = config_obj.properties.len() - 1;
+        let start_of = |index: usize| config_obj.properties[index].span().start as usize;
+        // A signal `debugName` edit inside a property that goes would edit what is not there.
+        for &index in &style_properties {
+            let span = config_obj.properties[index].span();
+            let range = span.start as usize - expr_start..span.end as usize - expr_start;
+            edits.retain(|(start, ..)| !range.contains(start));
+            if index != last {
+                edits.push((range.start, start_of(index + 1) - expr_start, String::new()));
+            }
+        }
+        inline_styles.append(&mut external_styles);
+        let styles = format!("styles: [{}]", inline_styles.join(", "));
+        let last_end = config_obj.properties[last].span().end as usize - expr_start;
+        if style_properties.last() == Some(&last) {
+            edits.push((start_of(last) - expr_start, last_end, styles));
+        } else {
+            edits.push((last_end, last_end, format!(", {styles}")));
+        }
+    }
+
     apply_jit_decorator_text_edits(expr_text, edits)
+}
+
+/// The text of a string literal or a template literal without expressions, TypeScript's
+/// `isStringLiteralLike`.
+fn string_literal_value<'a>(expression: &'a Expression<'a>) -> Option<&'a str> {
+    match expression {
+        Expression::StringLiteral(literal) => literal.value.as_str(),
+        Expression::TemplateLiteral(literal) if literal.expressions.is_empty() => {
+            literal.quasis.first()?.value.cooked?.as_str()
+        }
+        _ => None,
+    }
+}
+
+/// The CLI's `generateJitInlineUri`: the CSS in base64, so that it is one specifier.
+fn jit_inline_style(css: &str) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut specifier = String::from("angular:jit:style:inline;");
+    specifier.reserve(css.len().div_ceil(3) * 4);
+    for chunk in css.as_bytes().chunks(3) {
+        let bits = chunk.iter().fold(0u32, |bits, byte| bits << 8 | u32::from(*byte))
+            << (8 * (3 - chunk.len()));
+        for index in 0..4 {
+            specifier.push(if index <= chunk.len() {
+                ALPHABET[(bits >> (18 - 6 * index) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    specifier
 }
 
 /// The import line for a JIT resource (`angular:jit:template:file;./a.html`).
@@ -5547,6 +5682,13 @@ fn transform_angular_file_aot(
                     result.dependencies.push(style_url.to_string());
                 }
 
+                result.unprocessed_styles.extend(use_processed_styles(
+                    allocator,
+                    &mut metadata.styles,
+                    None,
+                    options,
+                ));
+
                 // 3. Resolve external styles and merge into metadata
                 let missing_style_urls =
                     resolve_styles(allocator, &mut metadata, resolved_resources);
@@ -5741,6 +5883,9 @@ fn transform_angular_file_aot(
                             result
                                 .missing_link_urls
                                 .extend(compilation_result.missing_link_urls.iter().cloned());
+                            result
+                                .unprocessed_styles
+                                .extend_from_slice(&compilation_result.unprocessed_styles);
 
                             let component_id = format!("{}@{}", path, class_name);
 
@@ -7224,6 +7369,9 @@ struct FullCompilationResult<'a> {
     /// COMPONENT_RESOURCE_NOT_FOUND in the result diagnostics.
     missing_link_urls: Vec<String>,
 
+    /// The template's `<style>` elements `options.processed_styles` does not have.
+    unprocessed_styles: Vec<InlineStyle>,
+
     /// The template fields of the ɵcmp, for an HMR update compile only.
     hmr_update: Option<HmrUpdateParts>,
 
@@ -7709,6 +7857,10 @@ pub struct ComponentHmrUpdate {
     /// Read the ones that can be read and call again.
     pub missing_style_urls: Vec<String>,
 
+    /// Inline styles `options.processed_styles` does not have, as
+    /// [`TransformResult::unprocessed_styles`].
+    pub unprocessed_styles: Vec<InlineStyle>,
+
     /// The HMR fingerprint of `source` for `compiled_class_names`, as
     /// [`super::component_hmr_fingerprint`] computes it. `None` when the
     /// source did not parse.
@@ -7834,6 +7986,8 @@ pub fn compile_component_hmr_update(
     update.template_url = metadata.template_url.as_ref().map(ToString::to_string);
     update.style_urls = metadata.style_urls.iter().map(ToString::to_string).collect();
     let styles_known = metadata.styles_resolved;
+    update.unprocessed_styles =
+        use_processed_styles(allocator, &mut metadata.styles, None, options);
     update.missing_style_urls = resolve_styles(allocator, &mut metadata, Some(resources));
     let (template, missing_template_url) = resolve_template(&metadata, Some(resources));
     if missing_template_url.is_some() {
@@ -7879,6 +8033,7 @@ pub fn compile_component_hmr_update(
     };
     update.template_style_urls = compiled.template_style_urls;
     update.missing_style_urls.extend(compiled.missing_link_urls);
+    update.unprocessed_styles.extend(compiled.unprocessed_styles);
     // `compile_component_full` returns Err for anything that breaks the
     // output, so what is left does not stop the update.
     let Some(parts) = compiled.hmr_update else {
@@ -8001,6 +8156,7 @@ fn compile_component_partial<'a>(
         // linker collects link URLs at consumer build time.
         template_style_urls: Vec::new(),
         missing_link_urls: Vec::new(),
+        unprocessed_styles: Vec::new(),
         hmr_update: None,
         cmp_definition: None,
         inherited_fixups: Vec::new(),
@@ -8839,9 +8995,17 @@ fn compile_component_full<'a>(
 
     // Merge inline template styles into component metadata
     // These are styles from <style> tags directly in the template HTML
+    let first_template_style = metadata.styles.len();
     for style in r3_result.styles.iter() {
         metadata.styles.push(style.clone());
     }
+    let template_url = metadata.template_url.filter(|_| resolved_resources.is_some());
+    let unprocessed_styles = use_processed_styles(
+        allocator,
+        &mut metadata.styles[first_template_style..],
+        template_url.as_ref().map(Ident::as_str),
+        options,
+    );
 
     // Stage 3-5: Ingest and compile
     // Build ingest options from metadata and transform options
@@ -9347,6 +9511,7 @@ fn compile_component_full<'a>(
         explicitly_deferred_imports,
         template_style_urls,
         missing_link_urls,
+        unprocessed_styles,
         hmr_update,
         cmp_definition,
         inherited_fixups,

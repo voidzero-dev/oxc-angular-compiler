@@ -1,4 +1,4 @@
-import type { Plugin } from 'vite'
+import { resolveConfig, type Plugin, type Rolldown } from 'vite'
 import { describe, expect, it } from 'vitest'
 
 import { angular } from '../vite-plugin/index.js'
@@ -58,6 +58,7 @@ async function transformWithAutoMinify(
   await callPluginHook(
     plugin.configResolved as Plugin['configResolved'],
     {
+      ...(await resolveConfig({ configFile: false }, 'build')),
       build: resolvedBuild,
       isProduction: true,
     } as any,
@@ -69,7 +70,7 @@ async function transformWithAutoMinify(
 
   const result = await plugin.transform.handler.call(
     {
-      error(message: string) {
+      error({ message }: { message: string }) {
         throw new Error(message)
       },
       warn() {},
@@ -102,7 +103,7 @@ async function transformWithAutoMinifyFromTransformContext(resolvedBuild: {
           build: resolvedBuild,
         },
       },
-      error(message: string) {
+      error({ message }: { message: string }) {
         throw new Error(message)
       },
       warn() {},
@@ -142,7 +143,7 @@ async function transformWithAutoMinifyFromOutputOptions(
           build: resolvedBuild,
         },
       },
-      error(message: string) {
+      error({ message }: { message: string }) {
         throw new Error(message)
       },
       warn() {},
@@ -210,7 +211,7 @@ describe('@oxc-angular/vite decorator pre-check', () => {
     }
     const result = await plugin.transform.handler.call(
       {
-        error(message: string) {
+        error({ message }: { message: string }) {
           throw new Error(message)
         },
         warn() {},
@@ -261,11 +262,11 @@ export class AppComponent {
   on() { return true; }
 }`
 
-    const reported: string[] = []
+    const reported: Rolldown.RollupError[] = []
     await plugin.transform.handler.call(
       {
-        error(message: string) {
-          reported.push(message)
+        error(error: Rolldown.RollupError) {
+          reported.push(error)
         },
         warn() {},
       } as any,
@@ -274,7 +275,12 @@ export class AppComponent {
     )
 
     expect(reported).toEqual([
-      'Incomplete block "if". If you meant to write the @ character, you should use the "&#64;" HTML entity instead.\napp.component.ts:6:5',
+      {
+        message:
+          'Incomplete block "if". If you meant to write the @ character, you should use the "&#64;" HTML entity instead.\napp.component.ts:6:5',
+        id: 'app.component.ts',
+        loc: { file: 'app.component.ts', line: 6, column: 4 },
+      },
     ])
   })
 })
