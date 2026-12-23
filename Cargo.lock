@@ -1170,6 +1170,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxc_angular_tcb"
+version = "0.0.0"
+dependencies = [
+ "oxc_allocator",
+ "oxc_angular_binder",
+ "oxc_angular_compiler",
+ "oxc_span",
+ "oxc_str",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "similar 3.3.0",
+]
+
+[[package]]
 name = "oxc_angular_typecheck"
 version = "0.0.0"
 dependencies = [

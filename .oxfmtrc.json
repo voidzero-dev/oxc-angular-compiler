@@ -3,7 +3,8 @@
   "ignorePatterns": [
     "/crates/oxc_angular_compiler/angular",
     "/crates/angular_conformance/snapshots/angular.snap.md",
-    "/crates/oxc_angular_binder/tests/golden"
+    "/crates/oxc_angular_binder/tests/golden",
+    "/crates/oxc_angular_tcb/tests/golden"
   ],
   "singleQuote": true,
   "experimentalSortPackageJson": true,

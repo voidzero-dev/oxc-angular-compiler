@@ -8,6 +8,7 @@ extend-exclude = [
   "napi/angular-compiler/e2e/",
   # Recorded from Angular's specs, which misspell names on purpose
   "crates/oxc_angular_binder/tests/golden/",
+  "crates/oxc_angular_tcb/tests/golden/",
 ]
 
 [default.extend-words]

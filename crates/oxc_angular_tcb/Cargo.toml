@@ -1,0 +1,36 @@
+[package]
+name = "oxc_angular_tcb"
+version = "0.0.0"
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+license.workspace = true
+publish = false
+autotests = false
+repository.workspace = true
+rust-version.workspace = true
+description = "Type-check blocks of Angular templates: the TypeScript code whose types ngtsc checks"
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false
+
+[[test]]
+name = "main"
+path = "tests/main.rs"
+
+[dependencies]
+oxc_allocator = { workspace = true }
+oxc_angular_binder = { path = "../oxc_angular_binder" }
+oxc_angular_compiler = { workspace = true }
+oxc_span = { workspace = true }
+rustc-hash = { workspace = true }
+
+[dev-dependencies]
+oxc_str = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+similar = { workspace = true }
