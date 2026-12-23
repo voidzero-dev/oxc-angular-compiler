@@ -24,7 +24,9 @@ no longer exists.
   mock file system to a temporary directory, compiles every source file with
   `transformAngularFileSync`, removes the types with TypeScript, adds the declarations with
   `injectDtsDeclarations` and turns errors into `ts.Diagnostic`s. Diagnostics are gathered in
-  ngtsc's order, and TypeScript's own errors come from the untouched sources.
+  ngtsc's order, and TypeScript's own errors come from the untouched sources. A diagnostic has the
+  code, position, text and other places that Oxc's error has. The driver only moves the text that
+  ngtsc chains to a message (`CHAINED_TEXT`), and gives an error without a code the code 0.
 
 Upstream also relaxes assertions for its preprocessor in a few files. The harness turns that off
 (`RELAXES_ASSERTIONS` in `src/prepare.ts`), so Oxc is held to what ngtsc does.

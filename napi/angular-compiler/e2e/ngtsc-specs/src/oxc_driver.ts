@@ -573,7 +573,10 @@ export function performNgpCompilationSync(params: {
     const writeFile = params.writeFileCallback ?? host.writeFile.bind(host)
     diagnostics.push(
       ...program.emit((fileName, ...rest) => {
-        emittedFiles.push(fs.resolve(fileName))
+        const path = fs.resolve(fileName)
+        // TypeScript writes a source map before its file, but lists it after.
+        const isMapped = emittedFiles.at(-1) === `${path}.map`
+        emittedFiles.splice(isMapped ? -1 : emittedFiles.length, 0, path)
         writeFile(fileName, ...rest)
       }, params.customTransformers),
     )
