@@ -296,7 +296,9 @@ pub struct TransformOptions {
     ///
     /// When set, `ɵsetClassDebugInfo`'s `filePath` is the component file
     /// relative to the first root that contains it (left out when none
-    /// does), and `ɵɵattachSourceLocations` can name its template.
+    /// does), and `ɵɵattachSourceLocations` can name its template. The names of
+    /// `goog.getMsg` messages (`MSG_EXTERNAL_<id>$$SRC_APP_TS_0`) contain the
+    /// shortest path relative to a root.
     ///
     /// Default: `None`, which keeps `filePath` as the path given to the
     /// transform. ngtsc instead falls back to `rootDir`, then the working
@@ -9054,7 +9056,15 @@ fn compile_component_full<'a>(
     let enable_debug_locations = template_source.is_some();
     let (relative_template_path, template_source) = template_source.unzip();
 
-    let relative_context_file_path = Some(Ident::from_in(file_path, &allocator));
+    // The names of `goog.getMsg` messages contain it. With no root dirs, keep the path as given.
+    let relative_context_file_path = options
+        .root_dirs
+        .as_deref()
+        .and_then(|roots| super::source_locations::shortest_relative_path(file_path, roots));
+    let relative_context_file_path = Some(Ident::from_in(
+        relative_context_file_path.as_deref().unwrap_or(file_path),
+        &allocator,
+    ));
 
     let ingest_options = IngestOptions {
         mode,

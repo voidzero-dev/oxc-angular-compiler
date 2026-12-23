@@ -297,7 +297,7 @@ export interface PluginOptions {
   /**
    * The `rootDirs` compiler option: the project roots that output paths are
    * relative to (`ɵsetClassDebugInfo`'s `filePath`, the `ɵɵattachSourceLocations`
-   * path), like ngtsc's `getProjectRelativePath`. Relative entries resolve
+   * path, the names of `goog.getMsg` messages), like ngtsc's. Relative entries resolve
    * against `workspaceRoot`. Default: `[workspaceRoot]`, like ngtsc, which falls
    * back to the working directory (in an Angular CLI build, the workspace root),
    * so library files of a monorepo outside the app's Vite `root` still get one.

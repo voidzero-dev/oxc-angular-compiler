@@ -59,6 +59,21 @@ fn project_relative_path_in(
     })
 }
 
+/// `file` relative to the root of `root_dirs` that gives the shortest path, which may be one
+/// outside of the root (`../x.ts`). `None` without roots.
+///
+/// Mirrors the `relativeContextFilePath` of ngtsc's `ComponentDecoratorHandler.analyze`. On a
+/// case-insensitive file system, ngtsc lowercases the roots but not the file, so its path there
+/// climbs to the directory whose name has a capital; this one compares both as given.
+pub(super) fn shortest_relative_path(file: &str, root_dirs: &[String]) -> Option<String> {
+    let cwd = || std::env::current_dir().ok().map(|cwd| cwd.to_string_lossy().into_owned());
+    let file = resolve(file, &cwd);
+    root_dirs
+        .iter()
+        .map(|root| relative(&resolve(root, &cwd), &file))
+        .min_by_key(|path| path.encode_utf16().count())
+}
+
 /// TypeScript's `toFileNameLowerCase`, the `getCanonicalFileName` of its
 /// compiler host on a case-insensitive file system. Only runs of characters
 /// other than `İ`, `ı`, `ß`, `a-z`, `0-9`, `\`, `/`, `:`, `-`, `_`, `.` and

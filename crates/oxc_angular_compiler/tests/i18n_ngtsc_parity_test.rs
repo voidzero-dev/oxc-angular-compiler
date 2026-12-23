@@ -474,3 +474,25 @@ export class X { x = 1; f(a: any) {} }
         r#"original_code: {"icu":"{n, plural,\r\n=1 {a}}","interpolation":"{{\r\nx }}"}"#;
     assert!(strip(&template_literal).contains(&strip(expected)), "{template_literal}");
 }
+
+#[test]
+fn the_name_of_a_closure_message_has_the_shortest_path_relative_to_a_root() {
+    let name = |root_dirs: &[&str]| {
+        let source = "import { Component } from '@angular/core';\n@Component({ selector: 'x', template: `<b i18n>a</b>` })\nexport class X {}\n";
+        let allocator = Allocator::default();
+        let options = TransformOptions {
+            root_dirs: Some(root_dirs.iter().map(|dir| (*dir).to_string()).collect()),
+            ..Default::default()
+        };
+        let result =
+            transform_angular_file(&allocator, "/p/src/app/x.ts", source, Some(&options), None);
+        let start = result.code.find("$$").expect("a message");
+        let end = result.code[start..].find(" =").expect("an assignment");
+        result.code[start + 2..start + end].to_string()
+    };
+    assert_eq!(name(&["/p"]), "SRC_APP_X_TS_0");
+    assert_eq!(name(&["/p", "/p/src/app", "/p/src"]), "X_TS_0");
+    // Unlike `ɵsetClassDebugInfo`, which leaves out a file outside of the roots.
+    assert_eq!(name(&["/p/src/lib"]), "___APP_X_TS_0");
+    assert_eq!(name(&[]), "_P_SRC_APP_X_TS_0");
+}

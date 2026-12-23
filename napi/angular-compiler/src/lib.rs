@@ -294,8 +294,9 @@ pub struct TransformOptions {
     /// resolve against the working directory.
     ///
     /// When set, `ɵsetClassDebugInfo`'s `filePath` is relative to the first
-    /// root that contains the file (and left out when none does). When unset,
-    /// `filePath` is the path given to the transform.
+    /// root that contains the file (and left out when none does). The names of
+    /// `goog.getMsg` messages contain the shortest path relative to a root.
+    /// When unset, both have the path given to the transform.
     pub root_dirs: Option<Vec<String>>,
 
     /// TypeScript's `ts.sys.useCaseSensitiveFileNames`. When `false` (macOS
