@@ -1,0 +1,214 @@
+/**
+ * What Vite's dev server does with the plugin when a file is edited, created or deleted: what the
+ * open page and the module runner of a server are told, and what they get after that.
+ */
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { createServer as createHttpServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+import {
+  createServer,
+  normalizePath,
+  type HotPayload,
+  type InlineConfig,
+  type RunnableDevEnvironment,
+} from 'vite'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import { angular, type PluginOptions } from '../vite-plugin/index.js'
+
+const cleanups: (() => unknown)[] = []
+
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
+})
+
+const angularCore = fileURLToPath(import.meta.resolve('@angular/core'))
+
+/** Starts a dev server for a new project of `files`. */
+async function start(
+  files: Record<string, string>,
+  options: PluginOptions = {},
+  config: InlineConfig = {},
+) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'dev-server-events-')))
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }))
+  const path = (file: string) => join(root, file)
+  const write = (file: string, content: string) => {
+    mkdirSync(dirname(path(file)), { recursive: true })
+    writeFileSync(path(file), content)
+  }
+  for (const [file, content] of Object.entries(files)) write(file, content)
+
+  let handled = () => {}
+  const server = await createServer({
+    root,
+    configFile: false,
+    logLevel: 'silent',
+    optimizeDeps: { noDiscovery: true },
+    ...config,
+    server: {
+      middlewareMode: true,
+      ws: false,
+      preTransformRequests: false,
+      watch: null,
+      async hotUpdateEnvironments(server, hmr) {
+        await Promise.all(Object.values(server.environments).map((environment) => hmr(environment)))
+        handled()
+      },
+      ...config.server,
+    },
+    plugins: [
+      {
+        // Nothing to resolve packages from in the temp root.
+        name: 'external-packages',
+        resolveId: (source) =>
+          source === '@angular/core'
+            ? { id: pathToFileURL(angularCore).href, external: true }
+            : null,
+      },
+      angular({ workspaceRoot: root, zoneless: true, emitClassMetadata: false, ...options }),
+    ],
+  })
+  cleanups.push(() => server.close())
+  const http = createHttpServer(server.middlewares).listen(0, '127.0.0.1')
+  await new Promise((done) => http.once('listening', done))
+  cleanups.push(() => http.close())
+  const { port } = http.address() as AddressInfo
+
+  const sent = vi.spyOn(server.environments.client.hot, 'send')
+  const messages = () => sent.mock.calls.map(([message]) => message as unknown as HotPayload)
+  const names = () =>
+    messages().map((message) => ('event' in message ? message.event : message.type))
+
+  /** Reports `event` of `file` like the watcher, and returns what the page is told. */
+  async function report(event: 'change' | 'add' | 'unlink', file: string): Promise<string[]> {
+    sent.mockClear()
+    const done = new Promise<void>((resolve) => (handled = resolve))
+    server.watcher.emit(event, normalizePath(path(file)))
+    await done
+    return names()
+  }
+
+  return {
+    server,
+    root,
+    path,
+    messages,
+    names,
+    report,
+    edit(file: string, content: string) {
+      write(file, content)
+      return report('change', file)
+    },
+    create(file: string, content: string) {
+      write(file, content)
+      return report('add', file)
+    },
+    remove(file: string) {
+      unlinkSync(path(file))
+      return report('unlink', file)
+    },
+    /** The code of the module at `url` in an environment. */
+    async code(url: string, environment = 'client'): Promise<string> {
+      return (await server.environments[environment]!.transformRequest(url))!.code
+    },
+    /** What the page gets for an update of the component `id` (`a.ts@A`). */
+    async update(id: string): Promise<string> {
+      const query = `c=${encodeURIComponent(id)}&t=${Date.now()}`
+      return (await fetch(`http://127.0.0.1:${port}/@ng/component?${query}`)).text()
+    },
+    runner: (server.environments.ssr as RunnableDevEnvironment).runner,
+  }
+}
+
+const UPDATE = 'angular:component-update'
+
+const component = (metadata: string, imports = '') => `import { Component } from '@angular/core';
+${imports}
+@Component({ selector: 'a-c', ${metadata} })
+export class A {}
+`
+
+describe('a component that is also compiled for a server', () => {
+  const files = {
+    'a.ts': component("templateUrl: './a.html', styleUrl: './a.scss', styles: ['.i { top: 1px }']"),
+    'a.html': 'text-1',
+    'a.scss': '@use "./partial"; .a { left: partial.$left }',
+    '_partial.scss': '$left: 1px;',
+  }
+
+  it.each([
+    ['the page', ['client', 'ssr', 'edge']],
+    ['a server', ['ssr', 'edge', 'client']],
+  ])('is updated everywhere when %s asked for it first', async (_, environments) => {
+    const { server, code, edit, update } = await start(files, {}, { environments: { edge: {} } })
+    const expectCode = async (text: string) => {
+      for (const environment of environments) {
+        if (environment === 'ssr') {
+          const { A } = await server.ssrLoadModule('/a.ts')
+          expect(`${A.ɵcmp.template} ${A.ɵcmp.styles}`).toContain(text)
+        } else {
+          expect(await code('/a.ts', environment)).toContain(text)
+        }
+      }
+    }
+    await expectCode('text-1')
+    const edits: [file: string, content: string, text: string][] = [
+      ['a.html', 'text-2', 'text-2'],
+      ['_partial.scss', '$left: 2px;', 'left: 2px'],
+      ['a.scss', '.a { left: 3px }', 'left: 3px'],
+      ['a.ts', files['a.ts'].replace('1px', '4px'), 'top: 4px'],
+    ]
+    for (const [file, content, text] of edits) {
+      const messages = await edit(file, content)
+      expect(messages, file).toContain(UPDATE)
+      expect(messages, file).not.toContain('full-reload')
+      expect(await update('a.ts@A')).toContain(text)
+      await expectCode(text)
+    }
+  })
+
+  it('is loaded again by the module runner', async () => {
+    const { edit, runner, code } = await start({
+      ...files,
+      'a.ts': component(
+        "templateUrl: './a.html', styleUrl: './a.scss', styles: ['.i { top: 1px }'], host: { id: ID }",
+        "import { ID } from './id';",
+      ),
+      'id.ts': "export const ID = 'id-1';",
+      'main.ts': `import { A } from './a';
+const { template, styles, hostAttrs } = (A as any).ɵcmp;
+((globalThis as any).devServerEvents ??= []).push([template, styles, hostAttrs].join());
+`,
+    })
+    const loads: string[] = ((globalThis as any).devServerEvents = [])
+    await runner.import('/main.ts')
+    await code('/a.ts')
+    expect(loads).toEqual([expect.stringMatching(/text-1.*left: 1px.*id-1/s)])
+    const edits: [file: string, content: string, text: string][] = [
+      ['a.html', 'text-2', 'text-2'],
+      ['_partial.scss', '$left: 2px;', 'left: 2px'],
+      ['a.scss', '.a { left: 3px }', 'left: 3px'],
+      ['id.ts', "export const ID = 'id-2';", 'id-2'],
+      ['a.ts', component("template: 'text-5'"), 'text-5'],
+    ]
+    for (const [file, content, text] of edits) {
+      loads.length = 0
+      await edit(file, content)
+      // Once.
+      await vi.waitFor(() => expect(loads, file).toEqual([expect.stringContaining(text)]))
+    }
+  })
+
+  it('reloads a page that only has it from the server', async () => {
+    const { code, edit } = await start(files)
+    await code('/a.ts', 'ssr')
+    // One is Vite's, for an `.html` file that the page has no module for.
+    expect(await edit('a.html', 'text-2')).toEqual(['full-reload', 'full-reload'])
+    expect(await edit('_partial.scss', '$left: 2px;')).toEqual(['full-reload'])
+  })
+})

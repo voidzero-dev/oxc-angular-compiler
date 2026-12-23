@@ -715,11 +715,14 @@ describe('files the compiler read from other modules', () => {
     const componentPath = normalizePath(join(dir, 'enum.component.ts'))
     const plugin = getAngularPlugin()
     const server = await setupPlugin(plugin, 'serve')
-    const graph = () => ({
-      getModuleById: vi.fn((id: string) => (id === componentPath ? { id } : null)),
-      invalidateModule: vi.fn(),
+    const environment = () => ({
+      config: {},
+      moduleGraph: {
+        getModuleById: vi.fn((id: string) => (id === componentPath ? { id } : null)),
+        invalidateModule: vi.fn(),
+      },
     })
-    const environments = { client: { moduleGraph: graph() }, edge: { moduleGraph: graph() } }
+    const environments = { client: environment(), edge: environment() }
     Object.assign(server, { environments })
     await transform(plugin, component, componentPath)
 
