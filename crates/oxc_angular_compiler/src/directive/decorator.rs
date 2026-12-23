@@ -3083,7 +3083,10 @@ fn evaluate_host_metadata_uncached<'a>(
             // A plain attribute's dynamic value is emitted as it is written
             // (`hostAttrs: ["role", make()]`).
             _ if dynamic
-                && matches!(HostKey::of(&prop.key, consts.angular_version).0, HostKey::Attribute)
+                && matches!(
+                    HostKey::of(&prop.key, consts.angular_version).0,
+                    HostKey::Attribute
+                )
                 && let Some(origin) = last.origin =>
             {
                 entries.push((alloc(&prop.key), HostValue::Expression(origin)));
