@@ -350,6 +350,75 @@ fn parentheses_do_not_stop_a_safe_chain_before_v20() {
 }
 
 #[test]
+fn a_property_behind_a_safe_read_is_assigned_before_v22() {
+    // Before v20.1 the receiver is the safe chain, since then the whole target. ngtsc prints the
+    // latter as `ctx.a == null ? null : ctx.a.b.c = 1`.
+    for (statement, v19, v20) in [
+        (
+            "a?.b.c = 1",
+            "return(((ctx.a==null)?null:ctx.a.b).c=1);",
+            "return((ctx.a==null)?null:(ctx.a.b.c=1));",
+        ),
+        (
+            "a?.b[0] = x",
+            "return(((ctx.a==null)?null:ctx.a.b)[0]=ctx.x);",
+            "return((ctx.a==null)?null:(ctx.a.b[0]=ctx.x));",
+        ),
+        (
+            "a?.b?.c.d = 1",
+            "return(((ctx.a==null)?null:((ctx.a.b==null)?null:ctx.a.b.c)).d=1);",
+            "return((ctx.a==null)?null:((ctx.a.b==null)?null:(ctx.a.b.c.d=1)));",
+        ),
+        (
+            "a.b(1)?.c.d = x",
+            "return((((tmp_0_0=ctx.a.b(1))==null)?null:tmp_0_0.c).d=ctx.x);",
+            "return(((tmp_0_0=ctx.a.b(1))==null)?null:(tmp_0_0.c.d=ctx.x));",
+        ),
+        // Parentheses end the chain since v20.
+        (
+            "(a?.b).c.d = 1",
+            "return(((ctx.a==null)?null:ctx.a.b.c).d=1);",
+            "return(((ctx.a==null)?null:ctx.a.b).c.d=1);",
+        ),
+        (
+            "f(a?.b.c = 1)",
+            "returnctx.f((((ctx.a==null)?null:ctx.a.b).c=1));",
+            "returnctx.f(((ctx.a==null)?null:(ctx.a.b.c=1)));",
+        ),
+        (
+            "x && (a?.b.c = 1)",
+            "return(ctx.x&&(((ctx.a==null)?null:ctx.a.b).c=1));",
+            "return(ctx.x&&((ctx.a==null)?null:(ctx.a.b.c=1)));",
+        ),
+    ] {
+        let template = format!(r#"<b (click)="{statement}"></b>"#);
+        check("19.2.14", &template, &[v19]);
+        check("20.3.7", &template, &[v20]);
+        check("21.2.10", &template, &[v20]);
+    }
+    check(
+        "21.2.10",
+        r#"<b (click)="a?.b.c += 1; a?.b[x?.y] ??= 1"></b>"#,
+        &[
+            "((ctx.a==null)?null:(ctx.a.b.c+=1));return((ctx.a==null)?null:(ctx.a.b[((ctx.x==null)?null:ctx.x.y)]??=1));",
+        ],
+    );
+    check_host(
+        "21.2.10",
+        "{'(click)': 'a?.b.c = 1'}",
+        &["return((ctx.a==null)?null:(ctx.a.b.c=1));"],
+    );
+    // As the target of a two-way binding it is an error since v20.1.4.
+    check(
+        "19.2.14",
+        r#"<b [(x)]="a?.b.c"></b>"#,
+        &[
+            "(i0.ɵɵtwoWayBindingSet(((ctx.a==null)?null:ctx.a.b.c),$event)||(((ctx.a==null)?null:ctx.a.b).c=$event));",
+        ],
+    );
+}
+
+#[test]
 fn a_statement_keeps_the_parentheses_it_requires() {
     check(
         LATEST,

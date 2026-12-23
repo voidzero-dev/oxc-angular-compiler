@@ -1595,6 +1595,25 @@ pub enum IrBinaryOperator {
     NullishCoalesceAssignment,
 }
 
+impl IrBinaryOperator {
+    /// Whether this is `=` or a compound assignment.
+    pub fn is_assignment(self) -> bool {
+        matches!(
+            self,
+            Self::Assign
+                | Self::AdditionAssignment
+                | Self::SubtractionAssignment
+                | Self::MultiplicationAssignment
+                | Self::DivisionAssignment
+                | Self::RemainderAssignment
+                | Self::ExponentiationAssignment
+                | Self::AndAssignment
+                | Self::OrAssignment
+                | Self::NullishCoalesceAssignment
+        )
+    }
+}
+
 /// Unary operators for IR expressions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IrUnaryOperator {
