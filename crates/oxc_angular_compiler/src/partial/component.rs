@@ -28,14 +28,16 @@
 //! `component.ts:98-102`.
 //!
 //! Partial mode keeps the template as a **verbatim string** — no
-//! parsing, no AST, no instruction emission. The linker re-parses on the
-//! consumer side.
+//! instruction emission. The linker re-parses on the consumer side.
 
 use oxc_allocator::{Allocator, Box, Vec};
 use oxc_str::Ident;
 
 use super::factory::compile_declare_factory_function;
 use super::wrap_forward_ref;
+use crate::ast::r3::{
+    R3DeferredBlock, R3ForLoopBlock, R3IfBlock, R3Node, R3SwitchBlock, R3Visitor, visit_all,
+};
 use crate::component::R3DependencyMetadata as ComponentDep;
 use crate::component::{
     ChangeDetectionStrategy, ComponentMetadata, DeclarationListEmitMode, HostDirectiveMetadata,
@@ -66,6 +68,11 @@ pub struct PartialComponentInputs<'a, 'm> {
     /// inline string or template literal as the source node, so its text is
     /// kept, not escaped.
     pub template_source: Option<&'a str>,
+    /// Whether the template has a block ([`template_has_blocks`]).
+    pub template_has_blocks: bool,
+    /// Whether the compiler has `ChangeDetectionStrategy.Eager`
+    /// ([`crate::component::AngularVersion::has_eager_change_detection`]).
+    pub has_eager_change_detection: bool,
     /// Whether the template came from an inline `template: '...'` literal
     /// (`true`) versus an external `templateUrl` (`false`).
     pub is_inline: bool,
@@ -332,14 +339,12 @@ pub fn compile_declare_component_from_metadata<'a>(
     // is applied later, when the linker fully compiles the declaration against
     // the consuming app's Angular version.
     if let Some(strategy) = meta.change_detection {
-        // Preserve the exact member the author wrote: `Eager` and `Default`
-        // share a numeric value but are different symbols, and a partial
-        // declaration targeting a pre-v22 Angular must not reference `Eager`
-        // (which does not exist there).
+        // The name is `ChangeDetectionStrategy[value]`: `Eager` and `Default`
+        // share a value, whose name is `Eager` where that exists.
         let variant = match strategy {
             ChangeDetectionStrategy::OnPush => "OnPush",
-            ChangeDetectionStrategy::Eager => "Eager",
-            ChangeDetectionStrategy::Default => "Default",
+            ChangeDetectionStrategy::Default if !inputs.has_eager_change_detection => "Default",
+            ChangeDetectionStrategy::Eager | ChangeDetectionStrategy::Default => "Eager",
         };
         entries.push(LiteralMapEntry::new(
             Ident::from("changeDetection"),
@@ -434,43 +439,51 @@ fn compute_min_version<'a>(
     meta: &ComponentMetadata<'a>,
     inputs: &PartialComponentInputs<'a, '_>,
 ) -> &'static str {
-    let mut min: &'static str = "14.0.0";
-
-    if meta.inputs.iter().any(|i| i.transform_function.is_some()) {
-        min = "16.1.0";
-    }
-    // Component bump: control-flow blocks in template.
-    if template_uses_blocks(inputs.template) {
-        min = bump(min, "17.0.0");
-    }
-    if needs_new_input_partial_output(&meta.inputs) {
-        min = bump(min, "17.1.0");
+    // `createComponentDefinitionMap` sets this over what
+    // `createDirectiveDefinitionMap` found, also when that is newer.
+    if inputs.template_has_blocks {
+        return "17.0.0";
     }
     // Signal-based queries emit `isSignal: true` in the query map, which
     // linkers below 17.2.0 don't know (directive.ts:146-149).
     if inputs.content_queries.iter().chain(inputs.view_queries.iter()).any(|q| q.is_signal) {
-        min = "17.2.0";
+        "17.2.0"
+    } else if needs_new_input_partial_output(&meta.inputs) {
+        "17.1.0"
+    } else if meta.inputs.iter().any(|i| i.transform_function.is_some()) {
+        "16.1.0"
+    } else {
+        "14.0.0"
     }
-
-    min
 }
 
-/// Returns the highest (most-recent) version between `current` and
-/// `candidate`. Simple lexicographic comparison works for the version
-/// strings we use ("14.0.0" < "17.0.0" < "17.1.0" < "17.2.0").
-fn bump(current: &'static str, candidate: &'static str) -> &'static str {
-    if candidate > current { candidate } else { current }
-}
-
-/// Cheap check for template control-flow block syntax — matches upstream
-/// `BlockPresenceVisitor` at component.ts:242-288 in intent (presence of
-/// any `@if`, `@for`, `@switch`, or `@defer` block). False positives are
-/// fine: the linker accepts any minVersion ≥ what it needs.
-fn template_uses_blocks(template: &str) -> bool {
-    template.contains("@if")
-        || template.contains("@for")
-        || template.contains("@switch")
-        || template.contains("@defer")
+/// Whether the template has a control flow or `@defer` block, as upstream's
+/// `BlockPresenceVisitor` finds it. `@let` is no block.
+pub(crate) fn template_has_blocks(template: &str, nodes: &[R3Node<'_>]) -> bool {
+    struct BlockPresenceVisitor {
+        has_blocks: bool,
+    }
+    impl<'a> R3Visitor<'a> for BlockPresenceVisitor {
+        fn visit_deferred_block(&mut self, _: &R3DeferredBlock<'a>) {
+            self.has_blocks = true;
+        }
+        fn visit_if_block(&mut self, _: &R3IfBlock<'a>) {
+            self.has_blocks = true;
+        }
+        fn visit_for_loop_block(&mut self, _: &R3ForLoopBlock<'a>) {
+            self.has_blocks = true;
+        }
+        fn visit_switch_block(&mut self, _: &R3SwitchBlock<'a>) {
+            self.has_blocks = true;
+        }
+    }
+    // Most templates of a library have no `@` at all.
+    if !template.contains('@') {
+        return false;
+    }
+    let mut visitor = BlockPresenceVisitor { has_blocks: false };
+    visit_all(&mut visitor, nodes);
+    visitor.has_blocks
 }
 
 // ---- inputs / outputs (duplicated from partial::directive — they take

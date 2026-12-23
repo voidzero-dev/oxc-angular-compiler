@@ -224,6 +224,12 @@ impl AngularVersion {
         self.major >= 22
     }
 
+    /// Check if this version has `ChangeDetectionStrategy.Eager`
+    /// (v21.2.0-next.2+), the value that was only named `Default` before.
+    pub fn has_eager_change_detection(&self) -> bool {
+        self.cmp_release(&Self::new(21, 2, 0).with_prerelease(Prerelease::Next(2))).is_ge()
+    }
+
     /// Check if this version emits control instructions at all (v21.2.0+).
     ///
     /// Angular's `specializeControlProperties` phase and the

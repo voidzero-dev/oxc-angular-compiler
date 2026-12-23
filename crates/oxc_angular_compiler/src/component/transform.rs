@@ -7985,6 +7985,7 @@ fn compile_component_partial<'a>(
     core_namespace: &'a str,
     template: &'a str,
     template_source: Option<&'a str>,
+    template_has_blocks: bool,
     metadata: &ComponentMetadata<'a>,
     view_queries: &[R3QueryMetadata<'a>],
     content_queries: &[R3QueryMetadata<'a>],
@@ -8012,6 +8013,9 @@ fn compile_component_partial<'a>(
     let inputs = crate::partial::PartialComponentInputs {
         template,
         template_source,
+        template_has_blocks,
+        has_eager_change_detection: angular_version
+            .is_none_or(|version| version.has_eager_change_detection()),
         is_inline: metadata.template.is_some(),
         content_queries,
         view_queries,
@@ -8951,6 +8955,7 @@ fn compile_component_full<'a>(
             namespace_registry.angular_core_ns().as_str(),
             template,
             template_source,
+            crate::partial::component::template_has_blocks(template, &r3_result.nodes),
             metadata,
             &view_queries,
             &content_queries,
