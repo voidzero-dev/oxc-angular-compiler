@@ -437,6 +437,13 @@ impl AngularVersion {
         ])
     }
 
+    /// Check if the JIT transform writes `transform: undefined` into the
+    /// `Input` decorator of an `input()` or `model()` field (before
+    /// v22.3.0-next.3, checked against the published compilers).
+    pub fn jit_signal_inputs_have_transform(&self) -> bool {
+        self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Next(3))).is_lt()
+    }
+
     /// Check if this version namespaces the name of an `@property` rule
     /// (`@property --x` to `@property --%NS%x`; v22.1.6+ / v22.2.0-next.6+,
     /// `angular/angular@9b80d4ce9e`).

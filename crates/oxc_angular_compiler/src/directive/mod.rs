@@ -63,6 +63,10 @@ pub use metadata::{
     R3HostMetadata, R3InputMetadata, R3QueryMetadata,
 };
 pub(crate) use property_decorators::{
+    IO_ACCESS, QUERY_ACCESS, initializer_api_access_error, literal_alias, member_access_level,
+    signal_query_call_error,
+};
+pub(crate) use property_decorators::{
     angular_class_decorator, angular_core_identifier, angular_member_decorator,
     angular_param_decorator, decorator_written_name, is_angular_core_decorator, metadata_field,
     parse_decorator_queries, try_parse_signal_input, try_parse_signal_model,

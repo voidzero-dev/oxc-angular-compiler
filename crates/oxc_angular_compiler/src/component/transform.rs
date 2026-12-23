@@ -1250,6 +1250,8 @@ struct JitClassInfo {
     /// Whether any initializer got one: ngtsc's initializer API transform
     /// then doesn't look at the classes inside this one.
     synthesized_signal_apis: bool,
+    /// The initializer API calls ngtsc's transform throws for.
+    initializer_api_errors: std::vec::Vec<OxcDiagnostic>,
     /// The temporaries of the [`JitMemberKey::Temp`] keys, in source order.
     key_temps: std::vec::Vec<String>,
 }
@@ -1265,6 +1267,7 @@ struct JitDecoratorScope<'s> {
     /// constructor parameter decorators. They go with the decorator text the
     /// class moves.
     nested: &'s [Edit],
+    angular_version: Option<AngularVersion>,
 }
 
 impl JitDecoratorScope<'_> {
@@ -1691,7 +1694,8 @@ fn extract_jit_ctor_params(
 /// - Non-Angular decorators → emitted as `__decorate([...], target, "name", desc)` calls
 ///
 /// `synthesize_signal_apis` adds the decorators for `input()`, `output()`, ...
-/// initializers; the third value tells whether any was added.
+/// initializers; the third value tells whether any was added, the last has the
+/// calls that can't get one.
 fn extract_all_jit_member_decorators(
     source: &str,
     class: &oxc_ast::ast::Class<'_>,
@@ -1699,12 +1703,18 @@ fn extract_all_jit_member_decorators(
     core_namespace: &str,
     synthesize_signal_apis: bool,
     scope: JitDecoratorScope<'_>,
-) -> (std::vec::Vec<JitMemberDecorator>, std::vec::Vec<JitNonAngularMemberDecorator>, bool) {
+) -> (
+    std::vec::Vec<JitMemberDecorator>,
+    std::vec::Vec<JitNonAngularMemberDecorator>,
+    bool,
+    std::vec::Vec<OxcDiagnostic>,
+) {
     use oxc_ast::ast::{ClassElement, MethodDefinitionKind, PropertyKey};
 
     let mut angular_members: std::vec::Vec<JitMemberDecorator> = std::vec::Vec::new();
     let mut non_angular_members: std::vec::Vec<JitNonAngularMemberDecorator> = std::vec::Vec::new();
     let mut synthesized_any = false;
+    let mut errors: std::vec::Vec<OxcDiagnostic> = std::vec::Vec::new();
 
     for element in &class.body.body {
         // `ambient`: a member TypeScript strips from the class body (`declare
@@ -1743,6 +1753,11 @@ fn extract_all_jit_member_decorators(
                 }
                 _ => continue,
             };
+        // The initializer, if ngtsc looks for an initializer API in it.
+        let signal_initializer = initializer.filter(|init| {
+            synthesize_signal_apis
+                && !scope.binds_locally(crate::directive::unwrap_initializer_api_expr(init))
+        });
         // A lone surrogate (`'\uD800'`) in a string key is stored as
         // [`crate::util::lone_surrogate`] describes.
         let (member_name, quoted_key) = match key {
@@ -1750,8 +1765,25 @@ fn extract_all_jit_member_decorators(
             PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
                 (js_str_to_str(s.value).into_owned(), true)
             }
-            // A private name can't be decorated.
-            PropertyKey::PrivateIdentifier(_) => continue,
+            // A private name can't be decorated, nor be an input, output or
+            // query: only the error for that is of interest.
+            PropertyKey::PrivateIdentifier(id) => {
+                if let Some(init) = signal_initializer
+                    && let Err(error) = synthesize_signal_api_decorators(
+                        source,
+                        element,
+                        init,
+                        &id.name,
+                        &rustc_hash::FxHashSet::default(),
+                        string_consts,
+                        core_namespace,
+                        scope.angular_version,
+                    )
+                {
+                    errors.push(error);
+                }
+                continue;
+            }
             _ => {
                 // Any other name (`1`, `[key]`) is one ngtsc's
                 // `transformClassElement` can't analyze: it leaves every
@@ -1852,17 +1884,21 @@ fn extract_all_jit_member_decorators(
         // initializers so the runtime JIT facade can discover them via `propDecorators`.
         // Mirrors `packages/compiler-cli/src/ngtsc/transform/jit/src/initializer_api_transforms/`.
         // When an explicit matching decorator already exists, the explicit one wins.
-        if let Some(init) = initializer.filter(|init| {
-            synthesize_signal_apis && !scope.binds_locally(unwrap_jit_initializer(init))
-        }) {
+        if let Some(init) = signal_initializer {
             let synthesized = synthesize_signal_api_decorators(
                 source,
+                element,
                 init,
                 &member_name,
                 &explicit_field_decorators,
                 string_consts,
                 core_namespace,
-            );
+                scope.angular_version,
+            )
+            .unwrap_or_else(|error| {
+                errors.push(error);
+                std::vec::Vec::new()
+            });
             // Upstream inserts the synthesized decorator ahead of the member's
             // existing decorators (`[newDecorator, ...member.node.modifiers]`),
             // so it precedes any explicit ones in `propDecorators`.
@@ -1904,74 +1940,23 @@ fn extract_all_jit_member_decorators(
         }
     }
 
-    (angular_members, non_angular_members, synthesized_any)
+    (angular_members, non_angular_members, synthesized_any, errors)
 }
 
-/// Strip `as`/`satisfies`/parenthesized wrappers around an initializer expression,
-/// mirroring ngc's `tryParseInitializerApi` (e.g. `x = input(0) as any`, `x = (input(0))`).
-fn unwrap_jit_initializer<'a, 'b>(expr: &'b Expression<'a>) -> &'b Expression<'a> {
-    match expr {
-        Expression::TSAsExpression(e) => unwrap_jit_initializer(&e.expression),
-        Expression::TSSatisfiesExpression(e) => unwrap_jit_initializer(&e.expression),
-        Expression::ParenthesizedExpression(e) => unwrap_jit_initializer(&e.expression),
-        _ => expr,
-    }
-}
-
-/// Recognized initializer API kinds. Used to dispatch synthesis.
-#[derive(Debug, Clone, Copy)]
-enum InitializerApiKind {
-    Input,
-    InputRequired,
-    Output,
-    OutputFromObservable,
-    Model,
-    ModelRequired,
-    ViewChild,
-    ViewChildRequired,
-    ViewChildren,
-    ContentChild,
-    ContentChildRequired,
-    ContentChildren,
-}
-
-/// Identify which initializer API a call expression represents.
-///
-/// Like ngtsc's `tryParseInitializerApi`, only Angular's functions count:
-/// `input(...)` / `input.required(...)` with `input` imported by name from
-/// `@angular/core` (`outputFromObservable` from `@angular/core/rxjs-interop`),
-/// under any alias, or `core.input(...)` / `core.input.required(...)` through a
-/// namespace import (see [`crate::directive::initializer_api`]).
-fn classify_initializer_api(
-    callee: &Expression<'_>,
-    string_consts: &crate::directive::StringConsts<'_>,
-) -> Option<InitializerApiKind> {
-    use crate::directive::{
-        INPUT_API, MODEL_API, OUTPUT_API, OUTPUT_FROM_OBSERVABLE_API, QUERY_APIS,
-    };
-    let apis = [INPUT_API, MODEL_API, OUTPUT_API, OUTPUT_FROM_OBSERVABLE_API]
-        .into_iter()
-        .chain(QUERY_APIS)
-        .collect::<std::vec::Vec<_>>();
-    let ((function, _), required) =
-        crate::directive::initializer_api(callee, Some(string_consts), &apis)?;
-    Some(match (function, required) {
-        ("input", false) => InitializerApiKind::Input,
-        ("input", true) => InitializerApiKind::InputRequired,
-        ("model", false) => InitializerApiKind::Model,
-        ("model", true) => InitializerApiKind::ModelRequired,
-        ("output", false) => InitializerApiKind::Output,
-        ("outputFromObservable", false) => InitializerApiKind::OutputFromObservable,
-        ("viewChild", false) => InitializerApiKind::ViewChild,
-        ("viewChild", true) => InitializerApiKind::ViewChildRequired,
-        ("viewChildren", false) => InitializerApiKind::ViewChildren,
-        ("contentChild", false) => InitializerApiKind::ContentChild,
-        ("contentChild", true) => InitializerApiKind::ContentChildRequired,
-        ("contentChildren", false) => InitializerApiKind::ContentChildren,
-        // `output.required()`, `viewChildren.required()`, ...
-        _ => return None,
-    })
-}
+/// The initializer APIs ngtsc's JIT transform lowers to decorators.
+const INITIALIZER_APIS: [crate::directive::InitializerApi; 8] = {
+    let [view_child, view_children, content_child, content_children] = crate::directive::QUERY_APIS;
+    [
+        crate::directive::INPUT_API,
+        crate::directive::OUTPUT_API,
+        crate::directive::OUTPUT_FROM_OBSERVABLE_API,
+        view_child,
+        view_children,
+        content_child,
+        content_children,
+        crate::directive::MODEL_API,
+    ]
+};
 
 /// Namespace alias under which `@angular/core` is imported when JIT synthesis needs
 /// to reference decorator names that the user didn't import (e.g. `Input` for a
@@ -2135,8 +2120,13 @@ fn names_enclosing_binding(
                     reads.visit_decorator(decorator);
                 }
                 if let Some(Expression::CallExpression(call)) =
-                    property.value.as_ref().map(unwrap_jit_initializer)
-                    && classify_initializer_api(&call.callee, string_consts).is_some()
+                    property.value.as_ref().map(crate::directive::unwrap_initializer_api_expr)
+                    && crate::directive::initializer_api(
+                        &call.callee,
+                        Some(string_consts),
+                        &INITIALIZER_APIS,
+                    )
+                    .is_some()
                 {
                     // The callee too: an enclosing `input` shadows the
                     // imported one, and the field is no input then.
@@ -2240,127 +2230,132 @@ fn jit_angular_core_namespace<'a>(
 /// Synthesized decorator names are prefixed with `core_namespace` (e.g. `i0.Input`,
 /// see [`jit_angular_core_namespace`]). The caller is responsible for emitting the
 /// matching `import * as i0 from "@angular/core"` when any synthesis occurred.
+///
+/// A call ngtsc's transform throws for (on a private member, with options it
+/// can't read, ...) gives that error.
+#[expect(clippy::too_many_arguments)]
 fn synthesize_signal_api_decorators(
     source: &str,
+    element: &oxc_ast::ast::ClassElement<'_>,
     initializer: &Expression<'_>,
     field_name: &str,
     existing: &rustc_hash::FxHashSet<String>,
     string_consts: &crate::directive::StringConsts<'_>,
     core_namespace: &str,
-) -> std::vec::Vec<JitParamDecorator> {
-    let unwrapped = unwrap_jit_initializer(initializer);
-    let Expression::CallExpression(call) = unwrapped else { return std::vec::Vec::new() };
-    let Some(kind) = classify_initializer_api(&call.callee, string_consts) else {
-        return std::vec::Vec::new();
-    };
-    // The `alias` option, or the field name.
-    let alias_or_field_name = |options_index: usize| {
-        extract_string_option(call, options_index, "alias")
-            .unwrap_or_else(|| field_name.to_string())
+    angular_version: Option<AngularVersion>,
+) -> Result<std::vec::Vec<JitParamDecorator>, OxcDiagnostic> {
+    use crate::directive::{
+        INPUT_API, IO_ACCESS, MODEL_API, OUTPUT_API, OUTPUT_FROM_OBSERVABLE_API, QUERY_ACCESS,
+        QUERY_APIS,
     };
 
-    match kind {
-        InitializerApiKind::Input | InitializerApiKind::InputRequired => {
-            if existing.contains("Input") {
-                return std::vec::Vec::new();
-            }
-            let required = matches!(kind, InitializerApiKind::InputRequired);
-            // input(initial, options?) → options is args[1]; input.required(options?) → args[0].
-            let options_index = if required { 0 } else { 1 };
-            let alias = alias_or_field_name(options_index);
-            let args = format!(
-                "{{ isSignal: true, alias: \"{alias}\", required: {required}, transform: undefined }}",
-                alias = escape_js_string(&alias),
-                required = required,
-            );
-            std::vec::Vec::from([JitParamDecorator {
-                name: format!("{core_namespace}.Input"),
-                args: Some(args),
-            }])
-        }
-        InitializerApiKind::Output | InitializerApiKind::OutputFromObservable => {
-            if existing.contains("Output") {
-                return std::vec::Vec::new();
-            }
-            // output(options?) → args[0]; outputFromObservable(source, options?) → args[1].
-            let options_index =
-                if matches!(kind, InitializerApiKind::OutputFromObservable) { 1 } else { 0 };
-            let alias = alias_or_field_name(options_index);
-            let args = format!("\"{}\"", escape_js_string(&alias));
-            std::vec::Vec::from([JitParamDecorator {
-                name: format!("{core_namespace}.Output"),
-                args: Some(args),
-            }])
-        }
-        InitializerApiKind::Model | InitializerApiKind::ModelRequired => {
-            // model() is two bindings — block if either @Input or @Output is already present.
-            if existing.contains("Input") || existing.contains("Output") {
-                return std::vec::Vec::new();
-            }
-            let required = matches!(kind, InitializerApiKind::ModelRequired);
-            // Same arg layout as input.
-            let options_index = if required { 0 } else { 1 };
-            let alias = alias_or_field_name(options_index);
-            let input_args = format!(
-                "{{ isSignal: true, alias: \"{alias}\", required: {required}, transform: undefined }}",
-                alias = escape_js_string(&alias),
-                required = required,
-            );
-            let output_args = format!("\"{}Change\"", escape_js_string(&alias));
-            std::vec::Vec::from([
-                JitParamDecorator {
-                    name: format!("{core_namespace}.Input"),
-                    args: Some(input_args),
-                },
-                JitParamDecorator {
-                    name: format!("{core_namespace}.Output"),
-                    args: Some(output_args),
-                },
-            ])
-        }
-        InitializerApiKind::ViewChild
-        | InitializerApiKind::ViewChildRequired
-        | InitializerApiKind::ViewChildren
-        | InitializerApiKind::ContentChild
-        | InitializerApiKind::ContentChildRequired
-        | InitializerApiKind::ContentChildren => {
-            // Any existing query decorator blocks all query synthesis on this field.
-            const QUERY_DECS: &[&str] =
-                &["ViewChild", "ViewChildren", "ContentChild", "ContentChildren"];
-            if QUERY_DECS.iter().any(|d| existing.contains(*d)) {
-                return std::vec::Vec::new();
-            }
-            let decorator_name = match kind {
-                InitializerApiKind::ViewChild | InitializerApiKind::ViewChildRequired => {
-                    "ViewChild"
-                }
-                InitializerApiKind::ViewChildren => "ViewChildren",
-                InitializerApiKind::ContentChild | InitializerApiKind::ContentChildRequired => {
-                    "ContentChild"
-                }
-                InitializerApiKind::ContentChildren => "ContentChildren",
-                _ => unreachable!(),
-            };
-            // Mirror ngc query lowering: positional args carry over; isSignal is folded into
-            // the options object (spreading the existing options if present).
-            let Some(locator_arg) = call.arguments.first() else { return std::vec::Vec::new() };
-            let locator_text = source
-                [locator_arg.span().start as usize..locator_arg.span().end as usize]
-                .to_string();
-            let options_text = if let Some(opts_arg) = call.arguments.get(1) {
-                let opts_src =
-                    &source[opts_arg.span().start as usize..opts_arg.span().end as usize];
-                format!("{{ ...{}, isSignal: true }}", opts_src)
-            } else {
-                "{ isSignal: true }".to_string()
-            };
-            let args = format!("{locator_text}, {options_text}");
-            std::vec::Vec::from([JitParamDecorator {
-                name: format!("{core_namespace}.{decorator_name}"),
-                args: Some(args),
-            }])
+    const NONE: std::vec::Vec<JitParamDecorator> = std::vec::Vec::new();
+    let Expression::CallExpression(call) =
+        crate::directive::unwrap_initializer_api_expr(initializer)
+    else {
+        return Ok(NONE);
+    };
+    let apis = INITIALIZER_APIS;
+    let Some((api, required)) =
+        crate::directive::initializer_api(&call.callee, Some(string_consts), &apis)
+    else {
+        return Ok(NONE);
+    };
+
+    // An explicit decorator of the kind this would add wins; `model()` is an
+    // input and an output, and any query decorator covers any query.
+    let (decorated, access): (&[&str], _) = if api == INPUT_API {
+        (&["Input"], IO_ACCESS)
+    } else if api == MODEL_API {
+        (&["Input", "Output"], IO_ACCESS)
+    } else if api == OUTPUT_API || api == OUTPUT_FROM_OBSERVABLE_API {
+        (&["Output"], IO_ACCESS)
+    } else {
+        (&["ViewChild", "ViewChildren", "ContentChild", "ContentChildren"], QUERY_ACCESS)
+    };
+    if decorated.iter().any(|name| existing.contains(*name)) {
+        return Ok(NONE);
+    }
+
+    let error = |code, message: String, span: Span| ng_error(code, message).with_label(span);
+    if required && (api == OUTPUT_API || api == OUTPUT_FROM_OBSERVABLE_API) {
+        return Err(error(
+            ErrorCode::InitializerApiNoRequiredFunction,
+            "Output does not support \".required()\".".to_string(),
+            call.span,
+        ));
+    }
+    if let oxc_ast::ast::ClassElement::PropertyDefinition(property) = element {
+        let level = crate::directive::member_access_level(
+            &property.key,
+            property.accessibility,
+            property.readonly,
+        );
+        if let Some((message, span)) =
+            crate::directive::initializer_api_access_error(api, level, access, call)
+        {
+            return Err(error(ErrorCode::InitializerApiDisallowedMemberVisibility, message, span));
         }
     }
+
+    let decorator = |name: &str, args: String| JitParamDecorator {
+        name: format!("{core_namespace}.{name}"),
+        args: Some(args),
+    };
+    if QUERY_APIS.contains(&api) {
+        if let Some((code, message, span)) = crate::directive::signal_query_call_error(call) {
+            return Err(error(code, message, span));
+        }
+        // Mirror ngc query lowering: positional args carry over; isSignal is folded into
+        // the options object (spreading the existing options if present).
+        let text = |span: Span| &source[span.start as usize..span.end as usize];
+        let Some(locator) = call.arguments.first() else { return Ok(NONE) };
+        let locator = text(locator.span());
+        let args = match call.arguments.get(1) {
+            Some(options) => {
+                format!("{locator}, {{ ...{}, isSignal: true }}", text(options.span()))
+            }
+            None => format!("{locator}, {{ isSignal: true }}"),
+        };
+        // `viewChild` and friends are named like their decorators.
+        let (function, _) = api;
+        let name = format!("{}{}", function[..1].to_ascii_uppercase(), &function[1..]);
+        return Ok(std::vec::Vec::from([decorator(&name, args)]));
+    }
+
+    // The options come first for `output()` and the `.required` forms, which
+    // have no initial value, and second otherwise.
+    let options_index = usize::from(!required && api != OUTPUT_API);
+    let alias = crate::directive::literal_alias(call, options_index)
+        .map_err(|(message, span)| error(ErrorCode::ValueHasWrongType, message, span))?;
+    let alias = escape_js_string(alias.as_deref().unwrap_or(field_name));
+    if api == OUTPUT_API || api == OUTPUT_FROM_OBSERVABLE_API {
+        return Ok(std::vec::Vec::from([decorator("Output", format!("\"{alias}\""))]));
+    }
+    let transform = if angular_version.is_some_and(|v| v.jit_signal_inputs_have_transform()) {
+        ", transform: undefined"
+    } else {
+        ""
+    };
+    let input = decorator(
+        "Input",
+        format!("{{ isSignal: true, alias: \"{alias}\", required: {required}{transform} }}"),
+    );
+    Ok(if api == MODEL_API {
+        std::vec::Vec::from([input, decorator("Output", format!("\"{alias}Change\""))])
+    } else {
+        std::vec::Vec::from([input])
+    })
+}
+
+/// Whether ngtsc's initializer API transform (`transform.ts`) looks at `class`:
+/// a named `@Component` or `@Directive` class.
+fn initializer_apis_are_lowered(
+    class: &oxc_ast::ast::Class<'_>,
+    kind: AngularDecoratorKind,
+) -> bool {
+    class.id.is_some()
+        && matches!(kind, AngularDecoratorKind::Component | AngularDecoratorKind::Directive)
 }
 
 /// The `input()` fields of the jit-forced `@Component`/`@Directive` classes,
@@ -2411,10 +2406,12 @@ fn jit_signal_input_fields(
                 continue;
             }
             let Some(Expression::CallExpression(call)) = &prop.value else { continue };
-            let is_signal_input = matches!(
-                classify_initializer_api(&call.callee, string_consts),
-                Some(InitializerApiKind::Input | InitializerApiKind::InputRequired)
-            );
+            let is_signal_input = crate::directive::initializer_api(
+                &call.callee,
+                Some(string_consts),
+                &[crate::directive::INPUT_API],
+            )
+            .is_some();
             let has_input_decorator = prop.decorators.iter().any(|decorator| {
                 crate::directive::angular_member_decorator(decorator, Some(string_consts))
                     == Some("Input")
@@ -2440,35 +2437,6 @@ fn jit_classes_need_angular_core_namespace(
             .iter()
             .any(|m| m.decorators.iter().any(|d| d.name.starts_with(&prefix)))
     })
-}
-
-/// Pull a string option (e.g. `alias`) from the object literal at `args[options_index]`.
-/// Returns `None` if the argument isn't an object literal or the option is missing/non-string.
-/// A lone surrogate (`'\uD800'`) is stored as [`crate::util::lone_surrogate`] describes.
-fn extract_string_option(
-    call: &oxc_ast::ast::CallExpression<'_>,
-    options_index: usize,
-    option_name: &str,
-) -> Option<String> {
-    let arg = call.arguments.get(options_index)?;
-    let Argument::ObjectExpression(obj) = arg else { return None };
-    for prop in &obj.properties {
-        let ObjectPropertyKind::ObjectProperty(prop) = prop else { continue };
-        let key_matches = match &prop.key {
-            PropertyKey::StaticIdentifier(id) => id.name.as_str() == option_name,
-            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
-                s.value == option_name
-            }
-            _ => false,
-        };
-        if !key_matches {
-            continue;
-        }
-        if let Expression::StringLiteral(s) = &prop.value {
-            return Some(js_str_to_str(s.value).into_owned());
-        }
-    }
-    None
 }
 
 /// Minimal JS-string escape for values embedded in synthesized propDecorator text.
@@ -4047,6 +4015,7 @@ fn collect_jit_class_info<'a>(
         has_angular_decorator,
         synthesize_signal_apis,
         synthesized_signal_apis: false,
+        initializer_api_errors: std::vec::Vec::new(),
         key_temps: std::vec::Vec::new(),
     };
     read_jit_class_members(&mut info, source, class, string_consts, core_namespace, scope);
@@ -4077,15 +4046,19 @@ fn read_jit_class_members(
     info.param_decorator_texts = param_decorator_texts;
 
     // Extract Angular and non-Angular member decorators.
-    (info.member_decorators, info.non_angular_member_decorators, info.synthesized_signal_apis) =
-        extract_all_jit_member_decorators(
-            source,
-            class,
-            string_consts,
-            core_namespace,
-            info.synthesize_signal_apis,
-            scope,
-        );
+    (
+        info.member_decorators,
+        info.non_angular_member_decorators,
+        info.synthesized_signal_apis,
+        info.initializer_api_errors,
+    ) = extract_all_jit_member_decorators(
+        source,
+        class,
+        string_consts,
+        core_namespace,
+        info.synthesize_signal_apis,
+        scope,
+    );
 }
 
 /// Generate the text edits that downlevel one class to JIT output:
@@ -4423,23 +4396,16 @@ fn transform_angular_file_jit(
     #[cfg(feature = "cross_file_elision")]
     let string_consts = string_consts.with_iterator_value(iterator_has_value(options, path));
 
-    // The bindings, to resolve the decorators of nested classes and the
-    // validation's calls. Semantic errors are dropped, as in the AOT path.
-    let semantic = oxc_semantic::SemanticBuilder::new()
-        .with_build_nodes(crate::validation::initializer_api_usage_needs_semantic(
-            &parser_ret.program,
-        ))
-        .build(&parser_ret.program)
-        .semantic;
-    let scope = JitDecoratorScope { scoping: Some(semantic.scoping()), nested: &[] };
-
-    // ngtsc's source-file rules (validation/): initializer APIs used outside a
-    // class member initializer (UNSUPPORTED_INITIALIZER_API_USAGE).
-    result.diagnostics.extend(crate::validation::initializer_api_usage_errors_with_semantic(
-        &parser_ret.program,
-        &string_consts,
-        &semantic,
-    ));
+    // The bindings, to resolve the decorators of nested classes. Semantic
+    // errors are dropped, as in the AOT path. ngtsc's source-file rules
+    // (UNSUPPORTED_INITIALIZER_API_USAGE) are part of its type check, which a
+    // JIT build doesn't run.
+    let semantic = oxc_semantic::SemanticBuilder::new().build(&parser_ret.program).semantic;
+    let scope = JitDecoratorScope {
+        scoping: Some(semantic.scoping()),
+        nested: &[],
+        angular_version: options.angular_version,
+    };
 
     // Build an import map so `find_angular_decorator` can verify that a bare
     // `@Service()` is actually Angular's, not a same-named decorator from
@@ -4571,7 +4537,7 @@ fn transform_angular_file_jit(
             &mut resource_imports,
             &string_consts,
             core_namespace.as_str(),
-            angular.is_some()
+            angular.is_some_and(|(kind, _)| initializer_apis_are_lowered(class, kind))
                 && !synthesized_class_spans
                     .iter()
                     .any(|outer| outer.start <= class.span.start && class.span.end <= outer.end),
@@ -4584,6 +4550,7 @@ fn transform_angular_file_jit(
             continue;
         }
         info.namespace = namespace;
+        result.diagnostics.append(&mut info.initializer_api_errors);
         if info.synthesized_signal_apis {
             synthesized_class_spans.push(class.span);
         }
@@ -5405,9 +5372,13 @@ fn transform_angular_file_aot(
                     &mut jit_resource_imports,
                     &string_consts,
                     core_namespace.as_str(),
-                    true,
-                    JitDecoratorScope::default(),
+                    initializer_apis_are_lowered(class, jit_kind),
+                    JitDecoratorScope {
+                        angular_version: options.angular_version,
+                        ..Default::default()
+                    },
                 );
+                result.diagnostics.append(&mut info.initializer_api_errors);
                 jit_key_temps.assign(&mut info, &parser_ret.program);
 
                 // A co-located @Injectable still compiles: upstream's

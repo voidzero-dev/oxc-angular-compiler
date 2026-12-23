@@ -407,6 +407,92 @@ pub(crate) fn literal_alias_error<'a>(
     Ok(None)
 }
 
+/// [`literal_alias_error`] with the alias as an owned string.
+pub(crate) fn literal_alias(
+    call: &CallExpression<'_>,
+    options_index: usize,
+) -> Result<Option<String>, (String, Span)> {
+    let allocator = Allocator::default();
+    let alias = literal_alias_error(&allocator, call, options_index)?;
+    Ok(alias.map(|alias| alias.to_string()))
+}
+
+/// The errors of ngtsc's `tryParseSignalQueryFromInitializer` for the arguments
+/// of a signal query `call`, in its order.
+pub(crate) fn signal_query_call_error(
+    call: &CallExpression<'_>,
+) -> Option<(crate::diagnostics::ErrorCode, String, Span)> {
+    use crate::diagnostics::ErrorCode;
+    // `predicateNode === undefined`: only a call with NO first argument errors;
+    // a `...args` locator parses like any other.
+    if call.arguments.is_empty() {
+        return Some((
+            ErrorCode::ValueHasWrongType,
+            "No locator specified.".to_string(),
+            call.span,
+        ));
+    }
+    let options = match call.arguments.get(1)? {
+        Argument::ObjectExpression(options) => options,
+        options => {
+            return Some((
+                ErrorCode::ValueHasWrongType,
+                "Argument needs to be an object literal.".to_string(),
+                options.span(),
+            ));
+        }
+    };
+    // `reflectObjectLiteral`: a repeated key's last property wins, and a
+    // computed one is skipped.
+    let option = |name: &str| {
+        options.properties.iter().rev().find_map(|prop| match prop {
+            ObjectPropertyKind::ObjectProperty(prop)
+                if !prop.key.is_computed()
+                    && get_property_key_name(&prop.key).is_some_and(|key| key == name) =>
+            {
+                Some(&prop.value)
+            }
+            _ => None,
+        })
+    };
+    if let Some(read) = option("read") {
+        // `parseReadOption`: `BLA` or `someImport.BLA`.
+        let mut value = read;
+        loop {
+            value = match value {
+                Expression::ParenthesizedExpression(e) => &e.expression,
+                Expression::TSAsExpression(e) => &e.expression,
+                Expression::TSInstantiationExpression(e) => &e.expression,
+                _ => break,
+            };
+        }
+        let is_reference = match value {
+            Expression::Identifier(_) => true,
+            Expression::StaticMemberExpression(member) => {
+                matches!(member.object, Expression::Identifier(_))
+            }
+            _ => false,
+        };
+        if !is_reference {
+            return Some((
+                ErrorCode::ValueNotLiteral,
+                "Query \"read\" option expected a literal class reference.".to_string(),
+                value.span(),
+            ));
+        }
+    }
+    if let Some(descendants) = option("descendants")
+        && !matches!(descendants, Expression::BooleanLiteral(_))
+    {
+        return Some((
+            ErrorCode::ValueHasWrongType,
+            "Expected \"descendants\" option to be a boolean literal.".to_string(),
+            descendants.span(),
+        ));
+    }
+    None
+}
+
 /// Get the property key name as an Atom.
 ///
 /// Handles both identifier keys and string literal keys.
@@ -2458,18 +2544,8 @@ pub(crate) fn member_query_error<'a>(
             if let Some(error) = initializer_api_access_error(api, level, QUERY_ACCESS, call) {
                 return Some(error);
             }
-            // `predicateNode === undefined`: only a call with NO first
-            // argument errors; a `...args` locator parses like any other.
-            if call.arguments.is_empty() {
-                return Some(("No locator specified.".to_string(), call.span));
-            }
-            if let Some(options) = call.arguments.get(1)
-                && !matches!(options, Argument::ObjectExpression(_))
-            {
-                return Some((
-                    "Argument needs to be an object literal.".to_string(),
-                    options.span(),
-                ));
+            if let Some((_, message, span)) = signal_query_call_error(call) {
+                return Some((message, span));
             }
         }
         // ngtsc rejects `@ViewChild` (and friends) with a signal query initializer.

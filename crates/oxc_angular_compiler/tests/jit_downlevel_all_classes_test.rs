@@ -99,14 +99,14 @@ export class PlainParam { constructor(@Inject(T) t: Dep, d: Dep) {} }
 
 /// Without an Angular class or parameter decorator, the constructor isn't
 /// listed; nor is a signal input given an `@Input` (ngtsc's initializer API
-/// transform only rewrites an `@Component`/`@Directive` class, and its
-/// validation reports the `input()` call, as ngtsc does).
+/// transform only rewrites an `@Component`/`@Directive` class). NG8110 for the
+/// `input()` call comes from ngtsc's type check, not from its JIT transform.
 #[test]
 fn undecorated_class_with_angular_member_decorators_gets_only_prop_decorators() {
     let (code, diagnostics) = transform_jit_with_diagnostics(&format!(
         "{PRELUDE}class PlainMember {{ @Input() a: string; @Output() b: any; s = input(0); constructor(d: Dep) {{}} }}\n"
     ));
-    assert_eq!(diagnostics, 1, "{code}");
+    assert_eq!(diagnostics, 0, "{code}");
     assert!(
         code.contains(
             "classPlainMember{a;b;s=input(0);constructor(d){}\
@@ -282,7 +282,7 @@ fn nested_angular_class_inside_a_lowered_class() {
         code.contains(
             "letNested=classNested{n;s2=input(1);constructor(t){}\
              staticctorParameters=()=>[{type:Dep,decorators:[{type:Inject,args:[T]}]}];\
-             staticpropDecorators={n:[{type:Input}],s2:[{type:i0.Input,args:[{isSignal:true,alias:\"s2\",required:false,"
+             staticpropDecorators={n:[{type:Input}],s2:[{type:i0.Input,args:[{isSignal:true,alias:\"s2\",required:false}"
         ),
         "{code}"
     );
@@ -456,7 +456,7 @@ fn initializer_apis_of_a_class_inside_a_rewritten_class_are_left_alone() {
     assert!(
         code.contains(
             "make(){letInner=classInner{u=input(2);\
-             staticpropDecorators={u:[{type:i0.Input,args:[{isSignal:true,alias:\"u\",required:false,transform:undefined}]}]};};\
+             staticpropDecorators={u:[{type:i0.Input,args:[{isSignal:true,alias:\"u\",required:false}]}]};};\
              Inner=__decorate([Directive({selector:\"[q]\"})],Inner);returnInner;}"
         ),
         "{code}"
