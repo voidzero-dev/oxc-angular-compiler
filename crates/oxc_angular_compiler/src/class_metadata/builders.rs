@@ -565,7 +565,8 @@ pub fn build_prop_decorators_metadata<'a>(
 /// synthetic decorator only when it calls Angular's function, imported the
 /// same way (`outputFromObservable` from `@angular/core/rxjs-interop`), and
 /// only for a version that lists such members (see
-/// [`AngularVersion::lists_signal_members_in_class_metadata`](crate::AngularVersion::lists_signal_members_in_class_metadata)).
+/// [`AngularVersion::lists_signal_members_in_class_metadata`](crate::AngularVersion::lists_signal_members_in_class_metadata)),
+/// in a `@Component` or `@Directive`.
 pub fn build_prop_decorators_metadata_in<'a>(
     allocator: &'a Allocator,
     class: &'a Class<'a>,
@@ -584,9 +585,18 @@ pub fn build_prop_decorators_metadata_in<'a>(
         "ContentChildren",
     ];
 
-    let lists_signal_members = consts
-        .and_then(StringConsts::angular_version)
-        .is_none_or(|version| version.lists_signal_members_in_class_metadata());
+    // Only the handlers of those two pass an `UndecoratedMetadataExtractor`.
+    let lists_signal_members = consts.is_none_or(|consts| {
+        consts
+            .angular_version()
+            .is_none_or(|version| version.lists_signal_members_in_class_metadata())
+            && class.decorators.iter().any(|decorator| {
+                matches!(
+                    crate::directive::angular_class_decorator(decorator, consts),
+                    Some("Component" | "Directive")
+                )
+            })
+    });
     let mut prop_entries = AllocVec::new_in(&allocator);
 
     for element in &class.body.body {
