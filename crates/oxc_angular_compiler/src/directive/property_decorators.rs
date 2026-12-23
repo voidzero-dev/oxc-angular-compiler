@@ -1244,26 +1244,11 @@ fn try_parse_signal_query<'a>(
     let mut read: Option<OutputExpression<'a>> = None;
     let mut descendants = query_type.default_descendants();
 
-    if let Some(second_arg) = call_expr.arguments.get(1) {
-        if let Argument::ObjectExpression(obj) = second_arg {
-            for prop in &obj.properties {
-                if let ObjectPropertyKind::ObjectProperty(prop) = prop {
-                    let Some(key_name) = get_property_key_name(&prop.key) else {
-                        continue;
-                    };
-
-                    match key_name.as_str() {
-                        "read" => {
-                            read = convert_oxc_expression(allocator, &prop.value, source_text);
-                        }
-                        "descendants" => {
-                            descendants = extract_boolean_value(&prop.value).unwrap_or(descendants);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
+    if let Some(Argument::ObjectExpression(options)) = call_expr.arguments.get(1) {
+        // [`member_query_error`] reports the errors.
+        let options = signal_query_options(options).ok()?;
+        read = options.read.and_then(|read| convert_oxc_expression(allocator, read, source_text));
+        descendants = options.descendants.unwrap_or(descendants);
     }
 
     Some((
@@ -1280,6 +1265,54 @@ fn try_parse_signal_query<'a>(
             is_forward_ref,
         },
     ))
+}
+
+/// The options of a signal query that ngtsc reads.
+struct SignalQueryOptions<'a> {
+    read: Option<&'a Expression<'a>>,
+    descendants: Option<bool>,
+}
+
+/// ngtsc's `parseReadOption` and `parseDescendantsOption`: `read` has to be a
+/// name or a member of one, as it's emitted outside of the class.
+fn signal_query_options<'a>(
+    options: &'a oxc_ast::ast::ObjectExpression<'a>,
+) -> Result<SignalQueryOptions<'a>, FatalError> {
+    let read = match super::decorator::config_property(options, "read") {
+        Some(read) => Some(signal_query_read(read)?),
+        None => None,
+    };
+    let descendants = match super::decorator::config_property(options, "descendants") {
+        Some(Expression::BooleanLiteral(descendants)) => Some(descendants.value),
+        Some(descendants) => {
+            return Err(FatalError::new(
+                ErrorCode::ValueHasWrongType,
+                "Expected \"descendants\" option to be a boolean literal.",
+                descendants.span(),
+            ));
+        }
+        None => None,
+    };
+    Ok(SignalQueryOptions { read, descendants })
+}
+
+fn signal_query_read<'a>(read: &'a Expression<'a>) -> Result<&'a Expression<'a>, FatalError> {
+    match read {
+        Expression::ParenthesizedExpression(e) => signal_query_read(&e.expression),
+        Expression::TSAsExpression(e) => signal_query_read(&e.expression),
+        Expression::TSInstantiationExpression(e) => signal_query_read(&e.expression),
+        Expression::Identifier(_) => Ok(read),
+        Expression::StaticMemberExpression(member)
+            if matches!(member.object, Expression::Identifier(_)) =>
+        {
+            Ok(read)
+        }
+        _ => Err(FatalError::new(
+            ErrorCode::ValueNotLiteral,
+            "Query \"read\" option expected a literal class reference.",
+            read.span(),
+        )),
+    }
 }
 
 /// Extract @ViewChild and @ViewChildren metadata from all properties in a class.
@@ -2320,14 +2353,20 @@ pub(crate) fn member_query_error<'a>(
                     call.span,
                 ));
             }
-            if let Some(options) = call.arguments.get(1)
-                && !matches!(options, Argument::ObjectExpression(_))
-            {
-                return Some(FatalError::new(
-                    ErrorCode::ValueHasWrongType,
-                    "Argument needs to be an object literal.",
-                    options.span(),
-                ));
+            match call.arguments.get(1) {
+                Some(Argument::ObjectExpression(options)) => {
+                    if let Err(error) = signal_query_options(options) {
+                        return Some(error);
+                    }
+                }
+                Some(options) => {
+                    return Some(FatalError::new(
+                        ErrorCode::ValueHasWrongType,
+                        "Argument needs to be an object literal.",
+                        options.span(),
+                    ));
+                }
+                None => {}
             }
         }
         // ngtsc rejects `@ViewChild` (and friends) with a signal query initializer.

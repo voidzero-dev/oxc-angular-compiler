@@ -1814,6 +1814,99 @@
           "message": "Host directive must be a reference Value is of type 'undefined'"
         }
       ]
+    },
+    {
+      "name": "signal_query_options",
+      "files": {
+        "signal_query_options.ts": "import * as core from '@angular/core';\nimport { Directive, ElementRef, contentChild, contentChildren, viewChild, viewChildren } from '@angular/core';\ndeclare const ext: any;\nconst read = ElementRef;\nconst descendants = true;\nclass T<X = any> {}\n@Directive() export class A1 { x = viewChild(T, { read: 'a' as any }); }\n@Directive() export class A2 { x = contentChildren('a', { descendants: 1 as any }); }\n@Directive() export class A3 { x = contentChildren('a', { descendants: ext }); }\n@Directive() export class A4 { x = viewChild('a', { read: ext.a.b }); }\n@Directive() export class A5 { x = contentChildren('a', { descendants: !0 }); }\n@Directive() export class A6 { x = contentChildren('a', { descendants }); }\n@Directive() export class A7 { x = viewChild('a', { read: ext['b'] }); }\n@Directive() export class A8 { x = viewChild('a', { read: ext! }); }\n@Directive() export class A9 { x = viewChild('a', { read: (<any>ext) }); }\n@Directive() export class A10 { x = viewChild('a', { read: ext satisfies any }); }\n@Directive() export class A11 { x = contentChildren('a', { descendants: (true) }); }\n@Directive() export class A12 { x = contentChildren('a', { descendants: true as any }); }\n@Directive() export class A13 { x = contentChildren('a', { descendants: ext, read: ext() } as any); y = viewChild(); }\n@Directive() export class A14 { x = contentChildren('a', { descendants: ext, read: ext() }); }\n@Directive() export class A15 { x = viewChild('a', { read: undefined }); y = viewChild.required('b', { read: null as any }); }\n// Fine ones.\n@Directive() export class V1 { x = viewChild(T, { read: ElementRef }); y = viewChildren('a', { read: core.ElementRef }); }\n@Directive() export class V2 { x = viewChild('a', { read }); y = viewChildren('a', { read: ((ElementRef as any)) }); }\n@Directive() export class V3 { x = contentChild('a', { read: T<string> as any, descendants: false }); }\n@Directive() export class V4 { x = contentChildren('a', { ['read']: ext(), ['descendants']: ext } as {}); }\n@Directive() export class V5 { x = contentChildren('a', { ['read']: ext() }); y = contentChildren('a', { ['descendants']: ext }); }\n@Directive() export class V6 { x = contentChildren('a', { read: ext(), read: T } ); y = viewChild('a', { debugName: ext() }); }\n@Directive() export class V7 { x = contentChildren('a', { read() {} } as any); y = viewChild('a', {}); }\n@Directive() export class V8 { x = contentChildren('a', { get read() { return T; } }); }\n@Directive() export class V9 { x = contentChildren('a', { read() {} }); }\n"
+      },
+      "errors": [
+        {
+          "code": "NG1011",
+          "at": "7:57+3",
+          "message": "Query \"read\" option expected a literal class reference"
+        },
+        {
+          "code": "NG1010",
+          "at": "8:72+8",
+          "message": "Expected \"descendants\" option to be a boolean literal"
+        },
+        {
+          "code": "NG1010",
+          "at": "9:72+3",
+          "message": "Expected \"descendants\" option to be a boolean literal"
+        },
+        {
+          "code": "NG1011",
+          "at": "10:59+7",
+          "message": "Query \"read\" option expected a literal class reference"
+        },
+        {
+          "code": "NG1010",
+          "at": "11:72+2",
+          "message": "Expected \"descendants\" option to be a boolean literal"
+        },
+        {
+          "code": "NG1010",
+          "at": "12:59+11",
+          "message": "Expected \"descendants\" option to be a boolean literal"
+        },
+        {
+          "code": "NG1011",
+          "at": "13:59+8",
+          "message": "Query \"read\" option expected a literal class reference"
+        },
+        {
+          "code": "NG1011",
+          "at": "14:59+4",
+          "message": "Query \"read\" option expected a literal class reference"
+        },
+        {
+          "code": "NG1011",
+          "at": "15:60+8",
+          "message": "Query \"read\" option expected a literal class reference"
+        },
+        {
+          "code": "NG1011",
+          "at": "16:60+17",
+          "message": "Query \"read\" option expected a literal class reference"
+        },
+        {
+          "code": "NG1010",
+          "at": "17:73+6",
+          "message": "Expected \"descendants\" option to be a boolean literal"
+        },
+        {
+          "code": "NG1010",
+          "at": "18:73+11",
+          "message": "Expected \"descendants\" option to be a boolean literal"
+        },
+        {
+          "code": "NG1010",
+          "at": "19:58+40",
+          "message": "Argument needs to be an object literal"
+        },
+        {
+          "code": "NG1011",
+          "at": "20:84+5",
+          "message": "Query \"read\" option expected a literal class reference"
+        },
+        {
+          "code": "NG1011",
+          "at": "21:110+4",
+          "message": "Query \"read\" option expected a literal class reference"
+        },
+        {
+          "code": "NG1010",
+          "at": "26:57+47",
+          "message": "Argument needs to be an object literal"
+        },
+        {
+          "code": "NG1010",
+          "at": "29:57+20",
+          "message": "Argument needs to be an object literal"
+        }
+      ]
     }
   ]
 }
