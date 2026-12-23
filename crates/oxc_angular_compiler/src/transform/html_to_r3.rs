@@ -5416,28 +5416,18 @@ impl<'a> HtmlToR3Transform<'a> {
     }
 }
 
-/// Checks if a stylesheet URL is resolvable.
-/// Angular only processes relative URLs and 'package:'/'asset:' scheme URLs.
-/// Reference: style_url_resolver.ts lines 12-18
+/// Whether Angular loads a stylesheet URL (`isStyleUrlResolvable`): not an empty or an absolute
+/// one, nor one with a scheme other than `package:` and `asset:`.
 fn is_style_url_resolvable(url: &str) -> bool {
-    // Empty URLs are not resolvable
-    if url.is_empty() {
+    if url.is_empty() || url.starts_with('/') {
         return false;
     }
-
-    // Absolute paths starting with '/' are not resolvable
-    if url.starts_with('/') {
-        return false;
-    }
-
-    // Check for URL scheme
-    if let Some(colon_pos) = url.find(':') {
-        let scheme = &url[..colon_pos];
-        // Only allow 'package' and 'asset' schemes
-        scheme == "package" || scheme == "asset"
-    } else {
-        // No scheme = relative URL = resolvable
-        true
+    // Angular's `/^([^:/?#]+):/`, so the colon in `a.css?v=1:2` ends no scheme.
+    match url.find([':', '/', '?', '#']) {
+        Some(end) if end > 0 && url.as_bytes()[end] == b':' => {
+            matches!(&url[..end], "package" | "asset")
+        }
+        _ => true,
     }
 }
 

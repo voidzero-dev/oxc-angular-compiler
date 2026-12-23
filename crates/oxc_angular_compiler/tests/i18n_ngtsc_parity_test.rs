@@ -154,3 +154,13 @@ fn a_link_in_svg_is_an_element() {
         ],
     );
 }
+
+#[test]
+fn a_colon_after_the_path_of_a_stylesheet_url_ends_no_scheme() {
+    // Angular loads the stylesheet of the first two, and keeps the other element.
+    for (url, loaded) in [("a.css?v=1:2", true), ("x/a:b.css", true), ("a:b.css", false)] {
+        let template = format!(r#"<link rel="stylesheet" href="{url}"><p></p>"#);
+        let result = transform(LATEST, &template);
+        assert_eq!(!result.code.contains(r#""link""#), loaded, "{url}: {}", result.code);
+    }
+}
