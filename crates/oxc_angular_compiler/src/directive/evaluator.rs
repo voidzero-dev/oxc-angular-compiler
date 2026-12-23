@@ -1441,6 +1441,10 @@ pub(crate) enum Value<'a> {
         name: String,
         kind: RefKind<'a>,
     },
+    /// `forwardRef(() => X)` with a reference `X`, in an evaluator that reads
+    /// it (ngtsc's synthetic reference; see [`Evaluator::with_forward_refs`]).
+    /// Anything else takes it for a dynamic value.
+    Forward(Box<Value<'a>>),
     /// A member of an enum declared in this file, or of one of the
     /// `@angular/core` enums in [`CORE_ENUMS`] (ngtsc's `EnumValue`): the enum's
     /// name, the member's value, and for one of Angular's, the member's name.
@@ -1487,6 +1491,8 @@ pub(crate) enum StaticValue {
     },
     /// A class, function or module: read or called in its own file.
     Reference(std::rc::Rc<ForeignRef>),
+    /// `forwardRef(() => X)`, with the reference `X` (see [`Value::Forward`]).
+    Forward(std::rc::Rc<ForeignRef>),
     /// A part the reader's file can't evaluate.
     Unknown,
 }
@@ -1499,6 +1505,9 @@ pub(crate) struct ForeignRef {
     /// The name the file declares it by at its top level, and for a static
     /// method its own name (`["K", "make"]`). Empty for the module itself.
     pub path: Vec<String>,
+    /// The non-relative module specifier it was reached through, if any
+    /// (ngtsc's `bestGuessOwningModule`).
+    pub owner: Option<String>,
 }
 
 #[cfg(feature = "cross_file_elision")]
@@ -1532,14 +1541,31 @@ impl StaticValue {
             Value::Reference { kind: RefKind::Import { target: Some(target), .. }, .. } => {
                 Self::Reference(target.clone())
             }
+            Value::Forward(value) => match part(value) {
+                Self::Reference(target) => Self::Forward(target),
+                _ => Self::Unknown,
+            },
             Value::Module { specifier, .. } => consts
                 .resolver()
                 .and_then(|resolver| resolver.module(specifier))
                 .map_or(Self::Unknown, |target| Self::Reference(std::rc::Rc::new(target))),
             _ => file
                 .zip(consts.scope().path_of(value))
-                .map(|(file, path)| ForeignRef { file: file.to_string(), path })
+                .map(|(file, path)| ForeignRef { file: file.to_string(), path, owner: None })
                 .map_or(Self::Unknown, |target| Self::Reference(std::rc::Rc::new(target))),
+        }
+    }
+
+    /// Record that the references in this value that have no `owner` yet were
+    /// reached through the module specifier `owner`.
+    pub(crate) fn set_owner(&mut self, owner: &str) {
+        match self {
+            Self::Array(items) => items.iter_mut().for_each(|item| item.set_owner(owner)),
+            Self::Object(props) => props.iter_mut().for_each(|(_, value)| value.set_owner(owner)),
+            Self::Reference(target) | Self::Forward(target) if target.owner.is_none() => {
+                std::rc::Rc::make_mut(target).owner = Some(owner.to_string());
+            }
+            _ => {}
         }
     }
 
@@ -1576,12 +1602,16 @@ impl StaticValue {
                 target.path.last().map_or(name, String::as_str),
                 Some(std::rc::Rc::clone(target)),
             ),
+            Self::Forward(target) => {
+                Value::Forward(Box::new(Self::Reference(std::rc::Rc::clone(target)).to_value(name)))
+            }
             Self::Unknown => foreign_value(name, None),
         }
     }
 }
 
 /// A value from another file that has no name in this one.
+#[cfg(feature = "cross_file_elision")]
 fn foreign_value<'a>(name: &str, target: Option<std::rc::Rc<ForeignRef>>) -> Value<'a> {
     Value::Reference {
         name: name.into(),
@@ -1624,6 +1654,18 @@ pub(crate) trait ImportValueResolver {
     /// The module `module`, as an object of its exports.
     fn module(&self, module: &str) -> Option<ForeignRef> {
         let _ = module;
+        None
+    }
+
+    /// How the resolver's file, whose text is `source`, names the class
+    /// `target`: like ngtsc's `ReferenceEmitter`, by its export from the
+    /// file that declares it, or from the module it was reached through.
+    fn imported_name(
+        &self,
+        target: &ForeignRef,
+        source: &str,
+    ) -> Option<crate::component::ImportedName> {
+        let _ = (target, source);
         None
     }
 
@@ -1697,7 +1739,7 @@ impl<'a> Value<'a> {
 
     /// A value computed from this one, when it's an import: it stands for
     /// something in another file that has no name here.
-    fn computed(self) -> Self {
+    pub(crate) fn computed(self) -> Self {
         match self {
             Value::Reference { name, kind: RefKind::Import { namespace_member, .. } } => {
                 Value::Reference {
@@ -1721,7 +1763,10 @@ impl<'a> Value<'a> {
     /// `||`, a transform) it's the truthy reference ngtsc resolves a global
     /// to; callers that read it as a value check `Value::Dynamic` instead.
     pub(crate) fn is_dynamic(&self) -> bool {
-        matches!(self, Value::Dynamic | Value::Reference { kind: RefKind::Ambient, .. })
+        matches!(
+            self,
+            Value::Dynamic | Value::Forward(_) | Value::Reference { kind: RefKind::Ambient, .. }
+        )
     }
 
     /// ngtsc's `describeResolvedType`, one level deep like its diagnostics.
@@ -1764,7 +1809,9 @@ impl<'a> Value<'a> {
             _ if self.is_dynamic() => "(not statically analyzable)".into(),
             Value::Reference { name, .. } | Value::Enum { name, .. } => name.clone(),
             Value::Builtin(_) => "Function".into(),
-            Value::Dynamic | Value::Function(_) => "(not statically analyzable)".into(),
+            Value::Dynamic | Value::Forward(_) | Value::Function(_) => {
+                "(not statically analyzable)".into()
+            }
         }
     }
 
@@ -2084,11 +2131,19 @@ pub(crate) struct Evaluator<'s, 'a> {
     /// reference dynamic (ngtsc overflows its stack on those).
     variables: RefCell<HashMap<Slot<'a>, Option<(Value<'a>, u32)>>>,
     fuel: Cell<u32>,
+    /// Whether `forwardRef(() => X)` is `X` (see [`Value::Forward`]).
+    forward_refs: bool,
 }
 
 impl<'s, 'a> Evaluator<'s, 'a> {
     pub(crate) fn new(consts: &'s super::StringConsts<'a>) -> Self {
-        Self { consts, variables: RefCell::default(), fuel: Cell::new(FUEL) }
+        Self { consts, variables: RefCell::default(), fuel: Cell::new(FUEL), forward_refs: false }
+    }
+
+    /// An evaluator with ngtsc's forward-ref resolver: `forwardRef(() => X)`
+    /// is a [`Value::Forward`] when `X` is a reference.
+    pub(crate) fn with_forward_refs(consts: &'s super::StringConsts<'a>) -> Self {
+        Self { forward_refs: true, ..Self::new(consts) }
     }
 
     /// A string value; a lone surrogate (`'\uD800'`) is stored as
@@ -2980,6 +3035,14 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     /// ngtsc's `visitCallExpression`: builtins, and same-file functions whose
     /// body is a single `return`.
     fn call(&self, call: &'a CallExpression<'a>, depth: u16, frame: &Frame<'a>) -> Value<'a> {
+        if self.forward_refs
+            && let Some(inner) = super::property_decorators::forward_ref_target(call, self.consts)
+        {
+            return match self.eval(inner, depth, frame) {
+                value @ Value::Reference { .. } => Value::Forward(Box::new(value)),
+                value => value,
+            };
+        }
         let (function, overloads) = match self.eval(&call.callee, depth, frame) {
             Value::Builtin(builtin) => {
                 let args = self.arguments(call, depth, frame);

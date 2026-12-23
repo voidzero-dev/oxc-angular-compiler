@@ -580,3 +580,75 @@ import {{ K, arrow, mixed, lists, loop, hf }} from './v';
         assert!(errors.contains(message), "{selector}: {errors}");
     }
 }
+
+/// ngtsc refers to a host directive by its export from the file that declares
+/// it, however the metadata reaches the class.
+#[test]
+fn host_directives_name_the_declaring_file() {
+    let dir = TempDir::new().unwrap();
+    create_test_file(
+        dir.path(),
+        "app/defs.ts",
+        "import { Directive } from '@angular/core';
+@Directive({ selector: '[tip]' }) export class Tip {}
+@Directive({ selector: '[d2]' }) class Hidden {}
+export { Hidden as Shown };
+export const H = { hidden: Hidden };
+",
+    );
+    create_test_file(
+        dir.path(),
+        "app/barrel.ts",
+        "import { forwardRef } from '@angular/core';
+import * as im from './defs';
+export * as deep from './defs';
+export * from './defs';
+export { im };
+export { Tip as ReTip } from './defs';
+export const G = { Tip: im.Tip };
+export const K = im.Tip;
+export const LIST = [im.Tip, { directive: im.Tip, inputs: ['tip: t'] }];
+export function pick() { return im.Tip; }
+export const FWD = forwardRef(() => im.Tip);
+",
+    );
+    for (expr, expected) in [
+        ("[deep.Tip]", "[i1.Tip]"),
+        ("[im.Tip]", "[i1.Tip]"),
+        ("[G.Tip]", "[i1.Tip]"),
+        ("[K]", "[i1.Tip]"),
+        ("[Tip]", "[i1.Tip]"),
+        ("[ReTip]", "[i1.Tip]"),
+        ("[b.deep.Tip, b.K]", "[i1.Tip,i1.Tip]"),
+        ("LIST", r#"[i1.Tip,{directive:i1.Tip,inputs:["tip","t"]}]"#),
+        ("[...LIST]", r#"[i1.Tip,{directive:i1.Tip,inputs:["tip","t"]}]"#),
+        ("[pick()]", "[i1.Tip]"),
+        ("[H.hidden]", "[i1.Shown]"),
+        ("[forwardRef(() => deep.Tip)]", "function(){return[i1.Tip];}"),
+        ("[FWD]", "function(){return[i1.Tip];}"),
+    ] {
+        for decorator in ["Directive", "Component"] {
+            let result = transform(
+                &dir,
+                &format!(
+                    "import {{ Component, Directive, forwardRef }} from '@angular/core';
+import * as b from './barrel';
+import {{ deep, im, G, K, Tip, ReTip, LIST, pick, H, FWD }} from './barrel';
+@{decorator}({{ selector: 'c', template: '', hostDirectives: {expr} }}) export class C {{}}
+"
+                ),
+                &resolve_options(),
+            );
+            assert!(!result.has_errors(), "{expr}: {}", error_messages(&result));
+            let compact: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
+            assert!(
+                compact.contains(&format!("i0.ɵɵHostDirectivesFeature({expected})")),
+                "{decorator} {expr}: {}",
+                result.code
+            );
+            assert!(result.code.contains("import * as i1 from './defs'"), "{}", result.code);
+            assert!(!result.code.contains("import * as i2"), "{}", result.code);
+            assert!(result.dts_declarations[0].members.contains("directive: typeof i1."));
+        }
+    }
+}

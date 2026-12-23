@@ -1102,6 +1102,10 @@ pub struct HostDirectiveMetadata<'a> {
     /// reference as written.
     pub namespace: Option<Ident<'a>>,
 
+    /// The members read off `directive`, for a class with no name of its own
+    /// in this file: `["X"]` for `obj.X` with an imported `obj`.
+    pub members: Vec<'a, Ident<'a>>,
+
     /// Input mappings: (publicName, internalName) pairs.
     /// Empty if no inputs are exposed.
     pub inputs: Vec<'a, (Ident<'a>, Ident<'a>)>,
@@ -1127,6 +1131,7 @@ impl<'a> HostDirectiveMetadata<'a> {
             source_module: None,
             export_name: None,
             namespace: None,
+            members: Vec::new_in(&allocator),
             inputs: Vec::new_in(&allocator),
             outputs: Vec::new_in(&allocator),
             is_forward_reference: false,

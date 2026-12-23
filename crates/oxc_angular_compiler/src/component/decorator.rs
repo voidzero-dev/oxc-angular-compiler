@@ -917,7 +917,10 @@ fn extract_host_directives<'a>(
     for entry in entries {
         let has_mapping_keys = entry.has_mapping_keys();
         let mut meta = HostDirectiveMetadata::new(allocator, entry.name);
-        if let Some(namespace) = entry.namespace {
+        meta.members.extend(entry.members);
+        if let Some(module) = entry.module {
+            meta.source_module = Some(module);
+        } else if let Some(namespace) = entry.namespace {
             // `ns.X`: the export `X` of the namespace import's module. The
             // export name is never looked up in the import map, where it may
             // name an unrelated import.

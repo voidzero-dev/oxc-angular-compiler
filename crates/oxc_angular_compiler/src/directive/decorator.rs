@@ -27,7 +27,7 @@ use super::property_decorators::{try_unwrap_forward_ref, unwrap_expression};
 use crate::component::AngularVersion;
 use crate::diagnostics::{ErrorCode, FatalError, ng_error};
 use crate::factory::R3DependencyMetadata;
-use crate::output::ast::{OutputAstBuilder, OutputExpression};
+use crate::output::ast::{ExternalExpr, ExternalReference, OutputAstBuilder, OutputExpression};
 use crate::output::oxc_converter::{convert_oxc_expression, make_raw_source};
 use crate::r3::CORE;
 use crate::util::chars::js_trim;
@@ -171,16 +171,29 @@ pub fn extract_directive_metadata<'a>(
                 }
                 "hostDirectives" => {
                     for entry in evaluate_host_directives(allocator, &prop.value, consts) {
-                        // `ns.X` stays a read off the namespace import; the
-                        // transform swaps `ns` for its own namespace alias.
-                        let directive = match entry.namespace {
-                            Some(namespace) => OutputAstBuilder::export_read(
+                        // The transform replaces the module, or the import that
+                        // is read, by its own namespace alias.
+                        let class = match (entry.module, entry.namespace) {
+                            (Some(module), _) => OutputExpression::External(Box::new_in(
+                                ExternalExpr {
+                                    value: ExternalReference {
+                                        module_name: Some(module),
+                                        name: Some(entry.name),
+                                    },
+                                    source_span: None,
+                                },
+                                &allocator,
+                            )),
+                            (None, Some(namespace)) => OutputAstBuilder::export_read(
                                 allocator,
                                 OutputAstBuilder::variable(allocator, namespace),
                                 entry.name,
                             ),
-                            None => OutputAstBuilder::variable(allocator, entry.name),
+                            (None, None) => OutputAstBuilder::variable(allocator, entry.name),
                         };
+                        let directive = entry.members.iter().fold(class, |object, member| {
+                            OutputAstBuilder::export_read(allocator, object, *member)
+                        });
                         builder = builder.add_host_directive(R3HostDirectiveMetadata {
                             directive,
                             is_forward_reference: entry.is_forward_reference,
@@ -3295,8 +3308,15 @@ pub struct HostDirectiveEntry<'a> {
     /// name, or the local name of its import. For `ns.X` read off
     /// `import * as ns`, the export name `X`.
     pub name: Ident<'a>,
+    /// The module that exports `name`, when the class was found in the file
+    /// that declares it: `name` is then its export name, not a name of this
+    /// file.
+    pub module: Option<Ident<'a>>,
     /// For `ns.X`, the local name `ns` of the `import * as ns`.
     pub namespace: Option<Ident<'a>>,
+    /// The members read off `name`, for a class that has no name of its own
+    /// here: `["X"]` for `obj.X` with an imported `obj`.
+    pub members: std::vec::Vec<Ident<'a>>,
     /// Written as `forwardRef(() => X)` (ngtsc's synthetic reference).
     pub is_forward_reference: bool,
     /// The `inputs` mappings as (publicName, internalName) pairs, or `None`
@@ -3316,31 +3336,61 @@ impl HostDirectiveEntry<'_> {
 /// Reads a `hostDirectives` array the way ngtsc's `extractHostDirectives`
 /// does: through the partial evaluator, so a constant, a spread, a constant
 /// `directive` or mapping array all work, and with its forward-ref resolver,
-/// so `forwardRef(() => X)` (`@angular/core`'s) resolves to `X`.
+/// so `forwardRef(() => X)` (`@angular/core`'s) resolves to `X`. Empty when
+/// the array has an error (see [`host_directives_error`]).
 ///
-/// Divergences: ngtsc reports a non-array, an entry that isn't a class
-/// reference and a mapping that isn't a string array; here they are skipped.
-/// A `forwardRef` is only seen where it's written in the array literal itself
-/// or as the `directive` of an object entry (also one read from a constant);
-/// a bare `forwardRef` element inside a constant array is skipped.
-/// A `[internalName, publicName]` tuple is accepted as a mapping.
+/// Divergence: a mapping that isn't a string array is skipped, where ngtsc
+/// reports it. A `[internalName, publicName]` tuple is accepted as a mapping.
 pub fn evaluate_host_directives<'a>(
     allocator: &'a Allocator,
     expr: &'a Expression<'a>,
     consts: &StringConsts<'a>,
 ) -> std::vec::Vec<HostDirectiveEntry<'a>> {
-    let evaluator = Evaluator::new(consts);
+    read_host_directives(allocator, expr, "Directive", consts).unwrap_or_default()
+}
+
+/// The error for the `hostDirectives` of a class: a value that isn't an array,
+/// or an entry that isn't a reference to a class.
+pub(crate) fn host_directives_error<'a>(
+    allocator: &'a Allocator,
+    class: &'a Class<'a>,
+    consts: &StringConsts<'a>,
+) -> Option<OxcDiagnostic> {
+    let (config, decorator_name) = angular_decorator_config(class, consts)?;
+    let expr = config_property(config?, "hostDirectives")?;
+    read_host_directives(allocator, expr, decorator_name, consts).err().map(OxcDiagnostic::from)
+}
+
+fn read_host_directives<'a>(
+    allocator: &'a Allocator,
+    expr: &'a Expression<'a>,
+    decorator_name: &str,
+    consts: &StringConsts<'a>,
+) -> Result<std::vec::Vec<HostDirectiveEntry<'a>>, FatalError> {
+    let evaluator = Evaluator::with_forward_refs(consts);
+    let error = |message: &str, value: &Value<'a>| {
+        let subject = format!("@{decorator_name}.hostDirectives");
+        value_error(&subject, || message.to_string(), value, expr.span(), consts)
+    };
+    let array = |expr| match evaluator.evaluate(expr) {
+        Value::Array(values) => Ok(values.into_iter().map(|value| (value, None)).collect()),
+        value => Err(value),
+    };
 
     // Each element's value, with the expression it was written as when that's
     // in the array literal.
     let mut elements: std::vec::Vec<(Value<'a>, Option<&'a Expression<'a>>)> = std::vec::Vec::new();
     match expr.get_inner_expression() {
-        Expression::ArrayExpression(array) => {
-            for element in &array.elements {
+        Expression::ArrayExpression(literal) => {
+            for element in &literal.elements {
                 match element {
                     ArrayExpressionElement::SpreadElement(spread) => {
-                        if let Value::Array(values) = evaluator.evaluate(&spread.argument) {
-                            elements.extend(values.into_iter().map(|value| (value, None)));
+                        match array(&spread.argument) {
+                            Ok(values) => elements.extend::<std::vec::Vec<_>>(values),
+                            Err(value) if value.is_import() => {
+                                elements.push((value.computed(), None));
+                            }
+                            Err(_) => elements.push((Value::Dynamic, None)),
                         }
                     }
                     ArrayExpressionElement::Elision(_) => elements.push((Value::Undefined, None)),
@@ -3352,71 +3402,134 @@ pub fn evaluate_host_directives<'a>(
             }
         }
         _ => {
-            if let Value::Array(values) = evaluator.evaluate(expr) {
-                elements.extend(values.into_iter().map(|value| (value, None)));
-            }
+            elements =
+                array(expr).map_err(|value| error("hostDirectives must be an array", &value))?;
         }
     }
 
-    // The class a directive reference names, and whether it's a forward ref.
-    let directive = |value: &Value<'a>, written: Option<&'a Expression<'a>>| {
-        if let Some(inner) = written.and_then(|e| try_unwrap_forward_ref(e, Some(consts))) {
-            return host_directive_name(allocator, &evaluator.evaluate(inner)).map(|n| (n, true));
-        }
-        host_directive_name(allocator, value).map(|name| (name, false))
-    };
-
     elements
         .into_iter()
-        .filter_map(|(value, written)| {
-            if let Value::Object(_) = &value {
-                let reference = value.prop("directive")?;
-                let ((name, namespace), is_forward_reference) =
-                    directive(&reference.value, reference.expr)?;
-                let mappings =
-                    |key| value.prop(key).map(|p| host_directive_mappings(allocator, &p.value));
-                Some(HostDirectiveEntry {
-                    name,
-                    namespace,
-                    is_forward_reference,
-                    inputs: mappings("inputs"),
-                    outputs: mappings("outputs"),
-                })
-            } else {
-                let ((name, namespace), is_forward_reference) = directive(&value, written)?;
-                Some(HostDirectiveEntry {
-                    name,
-                    namespace,
-                    is_forward_reference,
-                    inputs: None,
-                    outputs: None,
-                })
-            }
+        .map(|(value, written)| {
+            let (reference, written) = match &value {
+                Value::Object(_) => value
+                    .prop("directive")
+                    .map_or((&Value::Undefined, None), |prop| (&prop.value, prop.expr)),
+                value => (value, written),
+            };
+            let (class, is_forward_reference) = match reference {
+                Value::Forward(class) => (&**class, true),
+                class => (class, false),
+            };
+            let mut entry =
+                host_directive_class(allocator, class, written, consts).ok_or_else(|| {
+                    let message = if matches!(class, Value::Reference { .. }) {
+                        "Host directive reference must be a class"
+                    } else {
+                        "Host directive must be a reference"
+                    };
+                    error(message, class)
+                })?;
+            let mappings =
+                |key| value.prop(key).map(|p| host_directive_mappings(allocator, &p.value));
+            entry.is_forward_reference = is_forward_reference;
+            entry.inputs = mappings("inputs");
+            entry.outputs = mappings("outputs");
+            Ok(entry)
         })
         .collect()
 }
 
-/// The name a host directive class reference is written by in this file,
-/// and for `ns.X` (`import * as ns`) the export name `X` and the namespace's
-/// local name `ns`. A member of anything else (`ns.sub.X`) has no name here.
-fn host_directive_name<'a>(
+/// How this file names the class `value`, `written` as an expression in the
+/// metadata: like ngtsc's `toR3Reference`, by its own name, or by its export
+/// from the module it's imported from. `None` when it's no class.
+fn host_directive_class<'a>(
     allocator: &'a Allocator,
     value: &Value<'a>,
-) -> Option<(Ident<'a>, Option<Ident<'a>>)> {
+    written: Option<&'a Expression<'a>>,
+    consts: &StringConsts<'a>,
+) -> Option<HostDirectiveEntry<'a>> {
     let alloc = |s: &str| Ident::from(allocator.alloc_str(s));
-    match value {
-        Value::Reference { name, kind: RefKind::Class(_) | RefKind::Ambient } => {
-            Some((alloc(name), None))
+    let mut entry = HostDirectiveEntry {
+        name: Ident::from(""),
+        module: None,
+        namespace: None,
+        members: std::vec::Vec::new(),
+        is_forward_reference: false,
+        inputs: None,
+        outputs: None,
+    };
+    let Value::Reference { name, kind } = value else { return None };
+    match kind {
+        RefKind::Class(_) | RefKind::Ambient => entry.name = alloc(name),
+        RefKind::Import { local, namespace, target, .. } => {
+            #[cfg(feature = "cross_file_elision")]
+            if let Some(resolver) = consts.resolver()
+                && let Some(program) = consts.program()
+                && let Some(found) = target
+                    .as_ref()
+                    .and_then(|target| resolver.imported_name(target, program.source_text))
+            {
+                match found {
+                    crate::component::ImportedName::Local(name) => entry.name = alloc(&name),
+                    crate::component::ImportedName::Module { specifier, name } => {
+                        entry.name = alloc(&name);
+                        entry.module = Some(alloc(&specifier));
+                    }
+                }
+                return Some(entry);
+            }
+            let _ = target;
+            if let Some(local) = local {
+                entry.name = alloc(local);
+            } else if let Some(namespace) = namespace {
+                entry.name = alloc(name);
+                entry.namespace = Some(alloc(namespace));
+            } else {
+                // A member of something imported. As ngtsc's local compilation
+                // does, trust that it's a class and refer to it as it's written.
+                let written = written?;
+                let written = try_unwrap_forward_ref(written, Some(consts)).unwrap_or(written);
+                let (root, mut members) = member_path(written)?;
+                let import = consts.scope().import(root)?;
+                if import.imported.is_some() {
+                    entry.name = alloc(root);
+                } else {
+                    entry.name = alloc(members.remove(0));
+                    entry.namespace = Some(alloc(root));
+                }
+                entry.members = members.into_iter().map(alloc).collect();
+            }
         }
-        Value::Reference {
-            kind: RefKind::Import { namespace_member: false, local: Some(local), .. },
-            ..
-        } => Some((alloc(local), None)),
-        Value::Reference {
-            name,
-            kind: RefKind::Import { namespace_member: true, namespace: Some(namespace), .. },
-        } => Some((alloc(name), Some(alloc(namespace)))),
-        _ => None,
+        _ => return None,
+    }
+    Some(entry)
+}
+
+/// `a` and `["b", "c"]` for `a.b['c']`; `None` for any other expression, and
+/// for `a` alone.
+fn member_path<'a>(expr: &'a Expression<'a>) -> Option<(&'a str, std::vec::Vec<&'a str>)> {
+    let mut members = std::vec::Vec::new();
+    let mut expr = expr.get_inner_expression();
+    loop {
+        expr = match expr {
+            Expression::StaticMemberExpression(member) if !member.optional => {
+                members.push(member.property.name.as_str());
+                member.object.get_inner_expression()
+            }
+            Expression::ComputedMemberExpression(member) if !member.optional => {
+                let Expression::StringLiteral(name) = member.expression.get_inner_expression()
+                else {
+                    return None;
+                };
+                members.push(name.value.as_str()?);
+                member.object.get_inner_expression()
+            }
+            Expression::Identifier(id) if !members.is_empty() => {
+                members.reverse();
+                return Some((id.name.as_str(), members));
+            }
+            _ => return None,
+        };
     }
 }
 

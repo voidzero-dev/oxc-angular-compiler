@@ -1228,25 +1228,25 @@ pub(crate) fn create_directive_reference<'a>(
     namespace_registry: &mut NamespaceRegistry<'a>,
 ) -> OutputExpression<'a> {
     let export = directive.export_name.unwrap_or(directive.directive);
-    if let Some(ref source_module) = directive.source_module {
-        // Imported directive - use namespace.DirectiveName (e.g., i1.ExternalDir)
-        let namespace = namespace_registry.get_or_assign(source_module);
-        return OutputAstBuilder::export_read(
-            allocator,
-            OutputAstBuilder::variable(allocator, namespace),
-            export,
-        );
-    }
+    // Imported directive - use namespace.DirectiveName (e.g., i1.ExternalDir).
     // `ns.X` whose namespace import has no module to alias: as written.
-    if let Some(namespace) = directive.namespace {
-        return OutputAstBuilder::export_read(
+    let namespace = match &directive.source_module {
+        Some(source_module) => Some(namespace_registry.get_or_assign(source_module)),
+        None => directive.namespace,
+    };
+    let class = match namespace {
+        Some(namespace) => OutputAstBuilder::export_read(
             allocator,
             OutputAstBuilder::variable(allocator, namespace),
             export,
-        );
-    }
-    // No source module - use bare type name (local directive)
-    OutputAstBuilder::variable(allocator, directive.directive)
+        ),
+        // No source module - use bare type name (local directive)
+        None => OutputAstBuilder::variable(allocator, directive.directive),
+    };
+    directive
+        .members
+        .iter()
+        .fold(class, |object, member| OutputAstBuilder::export_read(allocator, object, *member))
 }
 
 /// Create the host directives argument array.

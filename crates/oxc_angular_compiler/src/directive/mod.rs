@@ -30,7 +30,6 @@ pub(crate) use compiler::{
     create_host_directive_mappings_array, create_host_directives_feature_arg,
     parse_host_property_name,
 };
-pub(crate) use decorator::evaluate_host_directives;
 pub(crate) use decorator::find_directive_decorator;
 pub(crate) use decorator::host_key_errors;
 pub(crate) use decorator::{
@@ -51,6 +50,7 @@ pub(crate) use decorator::{
     merge_by_class_property, merged_namespace_scopes, parse_decorator_io, reflected_method,
     value_error,
 };
+pub(crate) use decorator::{evaluate_host_directives, host_directives_error};
 #[cfg(feature = "cross_file_elision")]
 pub(crate) use decorator::{invalid_ctor_from, invalid_ctor_of_alias};
 pub use definition::{DirectiveDefinitions, generate_directive_definitions};

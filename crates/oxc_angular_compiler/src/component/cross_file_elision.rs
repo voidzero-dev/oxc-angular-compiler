@@ -29,6 +29,7 @@ use oxc_resolver::{Resolution, ResolveError, ResolveOptions, Resolver, TsConfig}
 use oxc_span::SourceType;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::ImportedName;
 use super::defer_resolver::{ClassUse, declared_class_selector, decorated_class_selector};
 use crate::directive::{
     Budget, Evaluator, ForeignRef, ImportValueResolver, RefKind, StaticValue, StringConsts, Value,
@@ -213,15 +214,21 @@ struct ParsedFileResolver {
 
 impl ImportValueResolver for ParsedFileResolver {
     fn resolve(&self, module: &str, name: &str) -> Option<StaticValue> {
-        self.inner.upgrade()?.resolve_export_value(module, name, &self.from_file)
+        let value = self.inner.upgrade()?.resolve_export_value(module, name, &self.from_file)?;
+        Some(reached_through(value, Some(module)))
     }
 
     fn exports(&self, module: &str) -> Option<Vec<(String, Option<StaticValue>)>> {
-        self.inner.upgrade()?.export_values_of(module, &self.from_file)
+        let mut exports = self.inner.upgrade()?.export_values_of(module, &self.from_file)?;
+        for (_, value) in &mut exports {
+            *value = value.take().map(|value| reached_through(value, Some(module)));
+        }
+        Some(exports)
     }
 
     fn member(&self, target: &ForeignRef, key: &str) -> Option<StaticValue> {
-        self.inner.upgrade()?.foreign_member(target, key)
+        let value = self.inner.upgrade()?.foreign_member(target, key)?;
+        Some(reached_through(value, target.owner.as_deref()))
     }
 
     fn call(
@@ -230,11 +237,16 @@ impl ImportValueResolver for ParsedFileResolver {
         args: &[StaticValue],
         budget: &Budget,
     ) -> Option<StaticValue> {
-        self.inner.upgrade()?.foreign_call(target, args, budget)
+        let value = self.inner.upgrade()?.foreign_call(target, args, budget)?;
+        Some(reached_through(value, target.owner.as_deref()))
     }
 
     fn module(&self, module: &str) -> Option<ForeignRef> {
         self.inner.upgrade()?.foreign_module(module, &self.from_file)
+    }
+
+    fn imported_name(&self, target: &ForeignRef, source: &str) -> Option<ImportedName> {
+        self.inner.upgrade()?.foreign_name(target, &self.from_file, source)
     }
 }
 
@@ -248,15 +260,21 @@ pub(crate) struct CrossFileResolver {
 
 impl ImportValueResolver for CrossFileResolver {
     fn resolve(&self, module: &str, name: &str) -> Option<StaticValue> {
-        self.inner.resolve_export_value(module, name, &self.from_file)
+        let value = self.inner.resolve_export_value(module, name, &self.from_file)?;
+        Some(reached_through(value, Some(module)))
     }
 
     fn exports(&self, module: &str) -> Option<Vec<(String, Option<StaticValue>)>> {
-        self.inner.export_values_of(module, &self.from_file)
+        let mut exports = self.inner.export_values_of(module, &self.from_file)?;
+        for (_, value) in &mut exports {
+            *value = value.take().map(|value| reached_through(value, Some(module)));
+        }
+        Some(exports)
     }
 
     fn member(&self, target: &ForeignRef, key: &str) -> Option<StaticValue> {
-        self.inner.foreign_member(target, key)
+        let value = self.inner.foreign_member(target, key)?;
+        Some(reached_through(value, target.owner.as_deref()))
     }
 
     fn call(
@@ -265,12 +283,26 @@ impl ImportValueResolver for CrossFileResolver {
         args: &[StaticValue],
         budget: &Budget,
     ) -> Option<StaticValue> {
-        self.inner.foreign_call(target, args, budget)
+        let value = self.inner.foreign_call(target, args, budget)?;
+        Some(reached_through(value, target.owner.as_deref()))
     }
 
     fn module(&self, module: &str) -> Option<ForeignRef> {
         self.inner.foreign_module(module, &self.from_file)
     }
+
+    fn imported_name(&self, target: &ForeignRef, source: &str) -> Option<ImportedName> {
+        self.inner.foreign_name(target, &self.from_file, source)
+    }
+}
+
+/// `value`, read through an import of `module`, which is the owner of its
+/// references (see [`ForeignRef::owner`]) when it isn't a relative path.
+fn reached_through(mut value: StaticValue, module: Option<&str>) -> StaticValue {
+    if let Some(module) = module.filter(|module| !ng_module_scope::is_relative(module)) {
+        value.set_owner(module);
+    }
+    value
 }
 
 /// The value of `path` (see [`ForeignRef::path`]) in the file `program`, whose
@@ -1180,6 +1212,7 @@ impl Inner {
                 return Some(StaticValue::Reference(Rc::new(ForeignRef {
                     file: resolved,
                     path: Vec::new(),
+                    owner: None,
                 })));
             }
             if !self.cache.borrow().contains_key(&resolved) {
@@ -1198,6 +1231,7 @@ impl Inner {
             return Some(StaticValue::Reference(Rc::new(ForeignRef {
                 file: file_path.to_string(),
                 path: vec![local],
+                owner: None,
             })));
         }
         self.eval_export(file_path, &local)
@@ -1246,7 +1280,7 @@ impl Inner {
         }
         self.memoized(&target.file, format!("{}.{key}", target.path.join(".")), || {
             self.parsed_file(&target.file)?.with(|allocator, program, consts| {
-                let evaluator = Evaluator::new(consts);
+                let evaluator = Evaluator::with_forward_refs(consts);
                 let object = declaration_value(&evaluator, allocator, program, &target.path)?;
                 evaluator.follow(object, [key]).as_static(&target.file, consts)
             })
@@ -1261,7 +1295,7 @@ impl Inner {
         budget: &Budget,
     ) -> Option<StaticValue> {
         self.parsed_file(&target.file)?.with(|allocator, program, consts| {
-            let evaluator = Evaluator::new(consts);
+            let evaluator = Evaluator::with_forward_refs(consts);
             let callee = declaration_value(&evaluator, allocator, program, &target.path)?;
             evaluator.call_with(&callee, args, budget)?.as_static(&target.file, consts)
         })
@@ -1274,7 +1308,8 @@ impl Inner {
             return None;
         }
         self.value_dependencies.borrow_mut().insert(file.clone());
-        Some(ForeignRef { file, path: Vec::new() })
+        let owner = (!ng_module_scope::is_relative(module)).then(|| module.to_string());
+        Some(ForeignRef { file, path: Vec::new(), owner })
     }
 
     /// [`Self::eval_export`] without the memo: evaluate the named binding in
@@ -1282,7 +1317,7 @@ impl Inner {
     fn eval_export_uncached(&self, file_path: &str, local: &str) -> Option<StaticValue> {
         let file = self.parsed_file(file_path)?;
         file.with(|allocator, program, consts| {
-            let evaluator = Evaluator::new(consts);
+            let evaluator = Evaluator::with_forward_refs(consts);
             if local == "default" {
                 return self
                     .find_default_expr(&program.body)

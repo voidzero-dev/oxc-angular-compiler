@@ -50,8 +50,8 @@ use crate::directive::collect_string_consts;
 use crate::directive::{
     R3QueryMetadata, StrictScope, create_content_queries_function, create_view_queries_function,
     decorator_io_errors, directive_flag_error, extract_class_queries, extract_directive_metadata,
-    find_directive_decorator, generate_directive_definitions, inherited_ctor_errors,
-    injectable_param_token_error, param_decorator_errors, param_token_error,
+    find_directive_decorator, generate_directive_definitions, host_directives_error,
+    inherited_ctor_errors, injectable_param_token_error, param_decorator_errors, param_token_error,
     parse_host_property_name,
 };
 use crate::dts;
@@ -1045,26 +1045,57 @@ fn dts_export_ref<'a>(
     dts::export_member(registry.get_or_assign(module).as_str(), export)
 }
 
-/// For a host directive `ns.X` / `ns["x"]` read off `import * as ns`, the
-/// namespace's import and the export name.
-fn host_directive_namespace_member<'e, 'a>(
-    expr: &'e OutputExpression<'a>,
-    import_map: &'e ImportMap<'a>,
-) -> Option<(&'e ImportInfo<'a>, Ident<'a>)> {
-    let (receiver, export) = match expr {
-        OutputExpression::ReadProp(prop) => (&prop.receiver, prop.name),
-        OutputExpression::ReadKey(key) => match &*key.index {
-            OutputExpression::Literal(lit) => match &lit.value {
-                LiteralValue::String(name) => (&key.receiver, *name),
-                _ => return None,
-            },
+/// Where a host directive comes from, when it's imported: the module, the
+/// export's name, and the members read off the export. `ns.X` (`import * as
+/// ns`) is the export `X`; `obj.X` is the member `X` of the export `obj`. The
+/// names are the module's: `Foo` for `import { Foo as Bar }`, `default` for a
+/// default import.
+fn host_directive_source<'a>(
+    expr: &OutputExpression<'a>,
+    import_map: &ImportMap<'a>,
+) -> Option<(Ident<'a>, Ident<'a>, std::vec::Vec<Ident<'a>>)> {
+    let mut members = std::vec::Vec::new();
+    let mut expr = expr;
+    let (module, export) = loop {
+        expr = match expr {
+            OutputExpression::ReadProp(prop) => {
+                members.push(prop.name);
+                &*prop.receiver
+            }
+            OutputExpression::ReadKey(key) => {
+                let OutputExpression::Literal(literal) = &*key.index else { return None };
+                let LiteralValue::String(name) = &literal.value else { return None };
+                members.push(*name);
+                &*key.receiver
+            }
+            OutputExpression::External(external) => {
+                break (external.value.module_name?, external.value.name?);
+            }
+            OutputExpression::ReadVar(var) => {
+                let info = import_map.get(&var.name)?;
+                let member = if info.is_named_import { None } else { members.pop() };
+                let export = member.unwrap_or_else(|| {
+                    info.string_export_name.or(info.imported_name).unwrap_or(var.name)
+                });
+                break (info.source_module, export);
+            }
             _ => return None,
-        },
-        _ => return None,
+        };
     };
-    let OutputExpression::ReadVar(namespace) = &**receiver else { return None };
-    let info = import_map.get(&namespace.name).filter(|info| !info.is_named_import)?;
-    Some((info, export))
+    members.reverse();
+    Some((module, export, members))
+}
+
+/// The `.d.ts` type of a host directive that [`host_directive_source`] found.
+fn dts_host_directive_ref<'a>(
+    module: &Ident<'a>,
+    export: &str,
+    members: &[Ident<'a>],
+    registry: &mut NamespaceRegistry<'a>,
+) -> String {
+    members.iter().fold(dts_export_ref(module, export, registry), |object, member| {
+        dts::export_member(&object, member)
+    })
 }
 
 /// `i1.name` for the export `name` of `specifier` in the `.d.ts`, or
@@ -1080,12 +1111,11 @@ fn dts_module_ref<'a>(
 
 /// Resolves namespace imports for host directive references in `R3HostDirectiveMetadata`.
 ///
-/// Replaces bare `ReadVar("X")` references with namespace-prefixed `ReadProp(ReadVar("i1"), "X")`
-/// for any host directive that has a corresponding import in the import map,
-/// and `ns.X` (`import * as ns`) with `i1.X`. Like ngtsc's `toR3Reference`, the
-/// module's export name is used: `i1.Foo` for `import { Foo as Bar }`,
-/// `i1.default` for a default import, `i1["s-dir"]` for a string export name.
-/// This ensures the compiled output works correctly even after import elision.
+/// Reads each imported host directive off a namespace import of its module,
+/// like ngtsc's `toR3Reference`: `i1.Foo` for `import { Foo as Bar }` and for
+/// `ns.Foo` (`import * as ns`), `i1.default` for a default import,
+/// `i1["s-dir"]` for a string export name. This ensures the compiled output
+/// works correctly even after import elision.
 fn resolve_host_directive_namespaces<'a>(
     allocator: &'a Allocator,
     host_directives: &mut oxc_allocator::Vec<'a, crate::R3HostDirectiveMetadata<'a>>,
@@ -1093,25 +1123,16 @@ fn resolve_host_directive_namespaces<'a>(
     namespace_registry: &mut NamespaceRegistry<'a>,
 ) {
     for hd in host_directives.iter_mut() {
-        let (source_module, export) = match &hd.directive {
-            OutputExpression::ReadVar(var) => {
-                let Some(info) = import_map.get(&var.name) else { continue };
-                let export = info.string_export_name.or(info.imported_name).unwrap_or(var.name);
-                (info.source_module, export)
-            }
-            expr => {
-                let Some((info, export)) = host_directive_namespace_member(expr, import_map) else {
-                    continue;
-                };
-                (info.source_module, export)
-            }
+        let Some((module, export, members)) = host_directive_source(&hd.directive, import_map)
+        else {
+            continue;
         };
-        let namespace = namespace_registry.get_or_assign(&source_module);
-        hd.directive = OutputAstBuilder::export_read(
-            allocator,
-            OutputAstBuilder::variable(allocator, namespace),
-            export,
-        );
+        let namespace = namespace_registry.get_or_assign(&module);
+        hd.directive = std::iter::once(export)
+            .chain(members)
+            .fold(OutputAstBuilder::variable(allocator, namespace), |object, member| {
+                OutputAstBuilder::export_read(allocator, object, member)
+            });
     }
 }
 
@@ -5585,9 +5606,11 @@ fn transform_angular_file_aot(
                 if param_errors.is_empty() {
                     // NG2003 comes once the parameters are read.
                     let token_error = param_token_error(class, import_map, string_consts);
-                    let error = token_error.or_else(|| {
-                        directive_flag_error(class, string_consts, options.angular_version)
-                    });
+                    let error = token_error
+                        .or_else(|| {
+                            directive_flag_error(class, string_consts, options.angular_version)
+                        })
+                        .or_else(|| host_directives_error(allocator, class, string_consts));
                     if error.is_some() {
                         result.diagnostics.extend(error);
                     } else {
@@ -6113,9 +6136,10 @@ fn transform_angular_file_aot(
                                     .iter()
                                     .map(|hd| match (&hd.source_module, hd.namespace) {
                                         // `ns.X`, or an import: the module's export.
-                                        (Some(module), _) => dts_export_ref(
+                                        (Some(module), _) => dts_host_directive_ref(
                                             module,
                                             hd.export_name.unwrap_or(hd.directive).as_str(),
+                                            &hd.members,
                                             &mut dts_namespace_registry,
                                         ),
                                         // `ns.X` with no module to alias: as written.
@@ -6226,20 +6250,14 @@ fn transform_angular_file_aot(
                         directive_metadata
                             .host_directives
                             .iter()
-                            .map(|hd| match &hd.directive {
-                                OutputExpression::ReadVar(var) => dts_type_ref(
-                                    var.name.as_str(),
-                                    import_map,
+                            .map(|hd| match host_directive_source(&hd.directive, import_map) {
+                                Some((module, export, members)) => dts_host_directive_ref(
+                                    &module,
+                                    export.as_str(),
+                                    &members,
                                     &mut dts_namespace_registry,
                                 ),
-                                expr => match host_directive_namespace_member(expr, import_map) {
-                                    Some((info, export)) => dts_export_ref(
-                                        &info.source_module,
-                                        export.as_str(),
-                                        &mut dts_namespace_registry,
-                                    ),
-                                    None => dts::extract_directive_name_from_expr(expr),
-                                },
+                                None => dts::extract_directive_name_from_expr(&hd.directive),
                             })
                             .collect()
                     } else {

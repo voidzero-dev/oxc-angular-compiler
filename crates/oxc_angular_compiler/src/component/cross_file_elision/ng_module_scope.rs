@@ -29,6 +29,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{CrossFileAnalyzer, Inner, MAX_EXPORT_CHAIN, real_path};
 use crate::component::metadata::{ComponentScope, ImportedName, ScopeEntry, ScopeKind};
+use crate::directive::ForeignRef;
 use crate::directive::{Evaluator, StringConsts, find_angular_class_decorator};
 use crate::ng_module::module_with_providers::{
     Answer, MwpInit, MwpModule, MwpRead, MwpType, NamedClass, Question, evaluated,
@@ -516,7 +517,7 @@ pub(super) fn in_node_modules(file: &str) -> bool {
 }
 
 /// Whether `spec` names a module by path rather than by package.
-fn is_relative(spec: &str) -> bool {
+pub(super) fn is_relative(spec: &str) -> bool {
     spec.starts_with('.') || Path::new(spec).is_absolute()
 }
 
@@ -1087,6 +1088,23 @@ impl Inner {
                 })
             })
             .collect()
+    }
+
+    /// [`Self::imported_name`] of the class `target`, for the file `from`
+    /// whose text is `source`.
+    pub(super) fn foreign_name(
+        &self,
+        target: &ForeignRef,
+        from: &Path,
+        source: &str,
+    ) -> Option<ImportedName> {
+        let [name] = target.path.as_slice() else { return None };
+        let file = self.set_compiled_source(from, source);
+        let decl = match name.as_str() {
+            "default" => self.find_export(&target.file, name)?,
+            _ => Decl { file: target.file.clone(), name: name.clone() },
+        };
+        self.imported_name(&ClassRef { decl, owner: target.owner.clone() }, &file)
     }
 
     /// How the compiled `file` names `class`: by its name when `file`

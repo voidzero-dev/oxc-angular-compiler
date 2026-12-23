@@ -463,6 +463,21 @@ pub fn try_unwrap_forward_ref<'a>(
     consts: Option<&super::StringConsts<'_>>,
 ) -> Option<&'a Expression<'a>> {
     let Expression::CallExpression(call) = unwrap_expression(expr) else { return None };
+    forward_ref_body(call, consts)
+}
+
+/// `X` for the call `forwardRef(() => X)` (see [`try_unwrap_forward_ref`]).
+pub(crate) fn forward_ref_target<'a>(
+    call: &'a CallExpression<'a>,
+    consts: &super::StringConsts<'_>,
+) -> Option<&'a Expression<'a>> {
+    forward_ref_body(call, Some(consts))
+}
+
+fn forward_ref_body<'a>(
+    call: &'a CallExpression<'a>,
+    consts: Option<&super::StringConsts<'_>>,
+) -> Option<&'a Expression<'a>> {
     let is_forward_ref = match &call.callee {
         Expression::Identifier(id) => match consts {
             Some(consts) => consts.scope().import(&id.name).is_some_and(|import| {
