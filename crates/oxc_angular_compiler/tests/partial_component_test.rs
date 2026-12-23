@@ -478,7 +478,7 @@ export class ChildC {}
             "dependencies:[{kind:\"directive\",type:ChildA,selector:\"*\"},\
              {kind:\"directive\",type:OtherB,selector:\"*\"},\
              {kind:\"directive\",type:ns.ChildB,selector:\"*\"},\
-             {kind:\"directive\",type:i0.forwardRef(function(){returnChildC;}),selector:\"*\"}]"
+             {kind:\"directive\",type:i0.forwardRef(()=>ChildC),selector:\"*\"}]"
         ),
         "got:\n{code}"
     );
@@ -642,7 +642,7 @@ export class C {
 ";
     let code = compile_partial(&allocator, "test.ts", source);
     assert!(
-        code.contains("predicate:i0.forwardRef(function") && code.contains("return ChildDir"),
+        code.contains("predicate:i0.forwardRef(() =>ChildDir)"),
         "expected forwardRef-wrapped predicate, got:\n{code}"
     );
 }
@@ -662,7 +662,7 @@ export class C {
 ";
     let code = compile_partial(&allocator, "test.ts", source);
     assert!(
-        code.contains("predicate:i0.forwardRef(function") && code.contains("isSignal:true"),
+        code.contains("predicate:i0.forwardRef(() =>ChildDir)") && code.contains("isSignal:true"),
         "expected forwardRef-wrapped signal predicate, got:\n{code}"
     );
 }

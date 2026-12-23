@@ -4,7 +4,7 @@
 //! sources (full and partial JS, and the `.d.ts`), compared with whitespace
 //! removed. Two known differences:
 //! - ngtsc writes `forwardRef(() => X)` in partial output, oxc writes
-//!   `forwardRef(function () { return X; })`.
+//!   `forwardRef(() => X)`.
 //! - For a string export name (`export { X as "s-dir" }`) ngtsc writes
 //!   `i1.s-dir`, which does not parse; oxc writes `i1["s-dir"]`.
 
@@ -213,7 +213,7 @@ import * as dep from './dep';
     let result = transform(source, CompilationMode::Partial);
     assert_has(
         &result.code,
-        r#"hostDirectives: [{ directive: i0.forwardRef(function () { return i1.H; }) }, { directive: i0.forwardRef(function () { return i1.H; }), outputs: ["changed", "ch"] }]"#,
+        r#"hostDirectives: [{ directive: i0.forwardRef(() => i1.H) }, { directive: i0.forwardRef(() => i1.H), outputs: ["changed", "ch"] }]"#,
     );
     assert!(dts(&result, "Cmp").contains(
         r#"[{ directive: typeof i1.H; inputs: {}; outputs: {}; }, { directive: typeof i1.H; inputs: {}; outputs: { "changed": "ch"; }; }]"#

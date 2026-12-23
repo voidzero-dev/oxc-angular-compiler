@@ -2193,6 +2193,25 @@ fn reflect_object_literal<'a>(
     entries
 }
 
+/// The value of the field `name` in a decorator metadata object, read like
+/// ngtsc's `reflectObjectLiteral` (see [`reflect_object_literal`]): the last
+/// `name: value` or shorthand `name`. A computed key (`['name']: value`), a
+/// method and an accessor are no fields.
+pub(crate) fn metadata_field<'a>(
+    config: &'a oxc_ast::ast::ObjectExpression<'a>,
+    name: &str,
+) -> Option<&'a Expression<'a>> {
+    config.properties.iter().rev().find_map(|prop| {
+        let ObjectPropertyKind::ObjectProperty(prop) = prop else { return None };
+        let is_named = match &prop.key {
+            PropertyKey::StaticIdentifier(id) => id.name == name,
+            PropertyKey::StaticStringLiteral(key) => key.value.as_str() == Some(name),
+            _ => false,
+        };
+        is_named.then_some(&prop.value)
+    })
+}
+
 /// Parse `queries:` from a decorator metadata object.
 ///
 /// Reference: `extractQueriesFromDecorator` / `extractDecoratorQueryMetadata` in

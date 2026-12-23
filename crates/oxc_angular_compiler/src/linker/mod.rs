@@ -1288,7 +1288,10 @@ fn link_injectable(
     // Angular omits providedIn when null; only include when explicitly set to a non-null value
     let provided_in_suffix = match provided_in {
         Some(("null", _)) | None => String::new(),
-        Some((val, _)) => format!(", providedIn: {val}"),
+        // `ɵprov` is a static field, so the module may not exist yet: the `forwardRef` stays
+        // (`convertFromMaybeForwardRefExpression` in `compileInjectable`).
+        Some((val, true)) => format!(", providedIn: {ns}.forwardRef(() => {val})"),
+        Some((val, false)) => format!(", providedIn: {val}"),
     };
 
     // Check for useClass, useFactory, useExisting, useValue
@@ -5275,7 +5278,8 @@ MyService.ɵprov = i0.ɵɵngDeclareInjectable({ minVersion: "12.0.0", version: "
 
     #[test]
     fn test_link_injectable_forward_ref_provided_in() {
-        // forwardRef in providedIn should be unwrapped
+        // `providedIn` is read when the class is evaluated, so its forwardRef stays,
+        // as Angular's linker writes it: an arrow on the `ngImport` namespace.
         let allocator = Allocator::default();
         let code = r#"
 import * as i0 from "@angular/core";
@@ -5285,8 +5289,8 @@ MyService.ɵprov = i0.ɵɵngDeclareInjectable({ minVersion: "12.0.0", version: "
         let result = link(&allocator, code, "test.mjs");
         assert!(result.linked, "Should have linked");
         assert!(
-            result.code.contains("providedIn: SomeModule"),
-            "providedIn should have forwardRef unwrapped, got:\n{}",
+            result.code.contains("providedIn: i0.forwardRef(() => SomeModule)"),
+            "providedIn should keep its forwardRef, got:\n{}",
             result.code
         );
     }
@@ -5294,7 +5298,7 @@ MyService.ɵprov = i0.ɵɵngDeclareInjectable({ minVersion: "12.0.0", version: "
     // Angular's own fesm bundles reference core through the `i0` namespace import,
     // so every forwardRef they ship is `i0.forwardRef(...)` rather than a bare
     // `forwardRef(...)`. The TS linker matches on `callee.getSymbolName()`, which
-    // returns the property name for a member expression, so both forms unwrap.
+    // returns the property name for a member expression, so both forms are read.
 
     #[test]
     fn test_link_injectable_namespaced_forward_ref_use_class() {
@@ -5334,8 +5338,8 @@ MyService.ɵprov = i0.ɵɵngDeclareInjectable({ minVersion: "12.0.0", version: "
         let result = link(&allocator, code, "test.mjs");
         assert!(result.linked, "Should have linked");
         assert!(
-            result.code.contains("providedIn: SomeModule"),
-            "providedIn should have forwardRef unwrapped, got:\n{}",
+            result.code.contains("providedIn: i0.forwardRef(() => SomeModule)"),
+            "providedIn should keep its forwardRef, got:\n{}",
             result.code
         );
     }

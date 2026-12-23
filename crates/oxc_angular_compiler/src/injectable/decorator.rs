@@ -5,14 +5,14 @@
 
 use oxc_allocator::{Allocator, Box, Vec};
 use oxc_ast::ast::{
-    Argument, ArrayExpressionElement, Class, Decorator, Expression, ObjectPropertyKind, PropertyKey,
+    Argument, ArrayExpressionElement, Class, Decorator, Expression, ObjectExpression,
 };
 use oxc_span::Span;
 use oxc_str::Ident;
 
-use crate::directive::StringConsts;
+use crate::directive::{StringConsts, metadata_field, try_unwrap_forward_ref};
 use crate::factory::R3DependencyMetadata;
-use crate::output::ast::{OutputExpression, ReadVarExpr};
+use crate::output::ast::{OutputExpression, ReadVarExpr, SpreadElementExpr};
 use crate::output::oxc_converter::convert_oxc_expression;
 
 /// Extracted injectable metadata from a `@Injectable` decorator.
@@ -29,7 +29,7 @@ pub struct InjectableMetadata<'a> {
     /// useFactory - A factory function to call.
     pub use_factory: Option<UseFactoryMetadata<'a>>,
     /// useValue - A literal value.
-    pub use_value: Option<OutputExpression<'a>>,
+    pub use_value: Option<UseValueMetadata<'a>>,
     /// useExisting - An alias to another token.
     pub use_existing: Option<UseExistingMetadata<'a>>,
     /// Constructor dependencies for factory generation.
@@ -49,7 +49,7 @@ pub enum ProvidedInValue<'a> {
     Any,
     /// providedIn: null
     None,
-    /// providedIn: SomeModule (module reference)
+    /// providedIn: SomeModule (module reference), or any other expression
     Module {
         /// The module expression.
         expression: OutputExpression<'a>,
@@ -78,6 +78,15 @@ pub struct UseFactoryMetadata<'a> {
     /// Dependencies for the factory function, `None` without a `deps` key.
     /// An empty `deps: []` still makes ngtsc build the delegated factory.
     pub deps: Option<Vec<'a, DependencyMetadata<'a>>>,
+}
+
+/// Metadata for useValue provider.
+#[derive(Debug)]
+pub struct UseValueMetadata<'a> {
+    /// The value expression.
+    pub value: OutputExpression<'a>,
+    /// Whether this is wrapped in forwardRef().
+    pub is_forward_ref: bool,
 }
 
 /// Metadata for useExisting provider.
@@ -125,15 +134,31 @@ impl<'a> InjectableMetadata<'a> {
                 ProvidedInValue::Root => builder.provided_in_root(),
                 ProvidedInValue::Platform => builder.provided_in_platform(),
                 ProvidedInValue::Any => builder.provided_in_any(),
-                ProvidedInValue::None => builder,
-                ProvidedInValue::Module { expression, .. } => {
+                // ngtsc writes the `null` it was given: only a missing `providedIn` is left out.
+                ProvidedInValue::None => {
+                    builder.provided_in_module(OutputExpression::Literal(Box::new_in(
+                        crate::output::ast::LiteralExpr {
+                            value: crate::output::ast::LiteralValue::Null,
+                            source_span: None,
+                        },
+                        &allocator,
+                    )))
+                }
+                ProvidedInValue::Module { expression, is_forward_ref: true } => {
+                    builder.provided_in_forward_ref(expression.clone_in(allocator))
+                }
+                ProvidedInValue::Module { expression, is_forward_ref: false } => {
                     builder.provided_in_module(expression.clone_in(allocator))
                 }
             };
         }
 
         if let Some(use_value) = &self.use_value {
-            builder = builder.use_value(use_value.clone_in(allocator));
+            builder = if use_value.is_forward_ref {
+                builder.use_value_forward_ref(use_value.value.clone_in(allocator))
+            } else {
+                builder.use_value(use_value.value.clone_in(allocator))
+            };
         } else if let Some(use_existing) = &self.use_existing {
             builder = builder.use_existing(
                 use_existing.existing.clone_in(allocator),
@@ -281,19 +306,29 @@ pub(crate) fn extract_injectable_metadata_in<'a>(
     };
 
     // Extract providedIn (None if not specified)
-    let provided_in = extract_provided_in(allocator, config_obj, source_text);
+    let provided_in = metadata_field(config_obj, "providedIn")
+        .and_then(|expr| parse_provided_in_value(allocator, expr, source_text, consts));
 
-    // Extract useClass
-    let use_class = extract_use_class(allocator, config_obj, source_text, consts);
-
-    // Extract useFactory
-    let use_factory = extract_use_factory(allocator, config_obj, source_text, consts);
-
-    // Extract useValue
-    let use_value = extract_use_value(allocator, config_obj, source_text);
-
-    // Extract useExisting
-    let use_existing = extract_use_existing(allocator, config_obj, source_text);
+    // The `use*` provider, with the `forwardRef` unwrapped, like ngtsc's `getProviderExpression`.
+    let provider = |name: &str| {
+        let expr = metadata_field(config_obj, name)?;
+        extract_forward_ref_or_expression(allocator, expr, source_text, consts)
+    };
+    let use_class = provider("useClass").map(|(class_expr, is_forward_ref)| UseClassMetadata {
+        class_expr,
+        is_forward_ref,
+        deps: extract_deps_from_config(allocator, config_obj, source_text, consts),
+    });
+    let use_factory = metadata_field(config_obj, "useFactory")
+        .and_then(|expr| convert_oxc_expression(allocator, expr, source_text))
+        .map(|factory| UseFactoryMetadata {
+            factory,
+            deps: extract_deps_from_config(allocator, config_obj, source_text, consts),
+        });
+    let use_value = provider("useValue")
+        .map(|(value, is_forward_ref)| UseValueMetadata { value, is_forward_ref });
+    let use_existing = provider("useExisting")
+        .map(|(existing, is_forward_ref)| UseExistingMetadata { existing, is_forward_ref });
 
     // Extract constructor dependencies
     let deps = extract_constructor_deps(allocator, class, source_text, consts);
@@ -321,190 +356,83 @@ fn is_injectable_decorator(decorator: &Decorator<'_>) -> bool {
     }
 }
 
-fn get_property_key_name<'a>(key: &'a PropertyKey<'a>) -> Option<Ident<'a>> {
-    match key {
-        PropertyKey::StaticIdentifier(id) => Some(id.name.clone().into()),
-        PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
-            s.value.as_str().map(Ident::from)
-        }
-        _ => None,
-    }
-}
-
-fn extract_provided_in<'a>(
-    allocator: &'a Allocator,
-    config_obj: &'a oxc_ast::ast::ObjectExpression<'a>,
-    source_text: Option<&'a str>,
-) -> Option<ProvidedInValue<'a>> {
-    for prop in &config_obj.properties {
-        if let ObjectPropertyKind::ObjectProperty(prop) = prop {
-            if let Some(key_name) = get_property_key_name(&prop.key) {
-                if key_name.as_str() == "providedIn" {
-                    return parse_provided_in_value(allocator, &prop.value, source_text);
-                }
-            }
-        }
-    }
-    None
-}
-
+/// `providedIn`, any expression ngtsc writes into `ɵprov`: the names of the
+/// injectors are told apart only for the callers of the public metadata.
 fn parse_provided_in_value<'a>(
     allocator: &'a Allocator,
     expr: &'a Expression<'a>,
     source_text: Option<&'a str>,
+    consts: Option<&StringConsts<'_>>,
 ) -> Option<ProvidedInValue<'a>> {
     match expr {
-        Expression::StringLiteral(s) => match s.value.as_str() {
-            Some("root") => Some(ProvidedInValue::Root),
-            Some("platform") => Some(ProvidedInValue::Platform),
-            Some("any") => Some(ProvidedInValue::Any),
-            _ => None,
-        },
-        Expression::NullLiteral(_) => Some(ProvidedInValue::None),
-        _ => {
-            // Check for forwardRef
-            let (expression, is_forward_ref) =
-                extract_forward_ref_or_expression(allocator, expr, source_text)?;
-            Some(ProvidedInValue::Module { expression, is_forward_ref })
+        Expression::StringLiteral(s) if s.value.as_str() == Some("root") => return Some(ProvidedInValue::Root),
+        Expression::StringLiteral(s) if s.value.as_str() == Some("platform") => {
+            return Some(ProvidedInValue::Platform);
         }
+        Expression::StringLiteral(s) if s.value.as_str() == Some("any") => return Some(ProvidedInValue::Any),
+        Expression::NullLiteral(_) => return Some(ProvidedInValue::None),
+        _ => {}
     }
+    let (expression, is_forward_ref) =
+        extract_forward_ref_or_expression(allocator, expr, source_text, consts)?;
+    Some(ProvidedInValue::Module { expression, is_forward_ref })
 }
 
-fn extract_use_class<'a>(
-    allocator: &'a Allocator,
-    config_obj: &'a oxc_ast::ast::ObjectExpression<'a>,
-    source_text: Option<&'a str>,
-    consts: Option<&StringConsts<'_>>,
-) -> Option<UseClassMetadata<'a>> {
-    for prop in &config_obj.properties {
-        if let ObjectPropertyKind::ObjectProperty(prop) = prop {
-            if let Some(key_name) = get_property_key_name(&prop.key) {
-                if key_name.as_str() == "useClass" {
-                    let (class_expr, is_forward_ref) =
-                        extract_forward_ref_or_expression(allocator, &prop.value, source_text)?;
-                    let deps = extract_deps_from_config(allocator, config_obj, source_text, consts);
-                    return Some(UseClassMetadata { class_expr, is_forward_ref, deps });
-                }
-            }
-        }
-    }
-    None
-}
-
-fn extract_use_factory<'a>(
-    allocator: &'a Allocator,
-    config_obj: &'a oxc_ast::ast::ObjectExpression<'a>,
-    source_text: Option<&'a str>,
-    consts: Option<&StringConsts<'_>>,
-) -> Option<UseFactoryMetadata<'a>> {
-    for prop in &config_obj.properties {
-        if let ObjectPropertyKind::ObjectProperty(prop) = prop {
-            if let Some(key_name) = get_property_key_name(&prop.key) {
-                if key_name.as_str() == "useFactory" {
-                    let factory = convert_oxc_expression(allocator, &prop.value, source_text)?;
-                    let deps = extract_deps_from_config(allocator, config_obj, source_text, consts);
-                    return Some(UseFactoryMetadata { factory, deps });
-                }
-            }
-        }
-    }
-    None
-}
-
-fn extract_use_value<'a>(
-    allocator: &'a Allocator,
-    config_obj: &'a oxc_ast::ast::ObjectExpression<'a>,
-    source_text: Option<&'a str>,
-) -> Option<OutputExpression<'a>> {
-    for prop in &config_obj.properties {
-        if let ObjectPropertyKind::ObjectProperty(prop) = prop {
-            if let Some(key_name) = get_property_key_name(&prop.key) {
-                if key_name.as_str() == "useValue" {
-                    return convert_oxc_expression(allocator, &prop.value, source_text);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn extract_use_existing<'a>(
-    allocator: &'a Allocator,
-    config_obj: &'a oxc_ast::ast::ObjectExpression<'a>,
-    source_text: Option<&'a str>,
-) -> Option<UseExistingMetadata<'a>> {
-    for prop in &config_obj.properties {
-        if let ObjectPropertyKind::ObjectProperty(prop) = prop {
-            if let Some(key_name) = get_property_key_name(&prop.key) {
-                if key_name.as_str() == "useExisting" {
-                    let (existing, is_forward_ref) =
-                        extract_forward_ref_or_expression(allocator, &prop.value, source_text)?;
-                    return Some(UseExistingMetadata { existing, is_forward_ref });
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Extract an expression, handling forwardRef wrapper.
-/// Returns (expression, is_forward_ref).
+/// An expression with its `forwardRef` unwrapped (see [`try_unwrap_forward_ref`]),
+/// and whether it had one.
 fn extract_forward_ref_or_expression<'a>(
     allocator: &'a Allocator,
     expr: &'a Expression<'a>,
     source_text: Option<&'a str>,
+    consts: Option<&StringConsts<'_>>,
 ) -> Option<(OutputExpression<'a>, bool)> {
-    // Check if this is forwardRef(() => X)
-    if let Expression::CallExpression(call) = expr {
-        if let Expression::Identifier(id) = &call.callee {
-            if id.name == "forwardRef" {
-                if let Some(Argument::ArrowFunctionExpression(arrow)) = call.arguments.first() {
-                    // Expression body: forwardRef(() => X)
-                    if let Some(body_expr) = arrow.get_expression() {
-                        if let Some(expression) =
-                            convert_oxc_expression(&allocator, body_expr, source_text)
-                        {
-                            return Some((expression, true));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    convert_oxc_expression(allocator, expr, source_text).map(|e| (e, false))
+    let inner = try_unwrap_forward_ref(expr, consts);
+    let expression = convert_oxc_expression(allocator, inner.unwrap_or(expr), source_text)?;
+    Some((expression, inner.is_some()))
 }
 
 /// The `deps` array of a provider config, `None` without one.
 fn extract_deps_from_config<'a>(
     allocator: &'a Allocator,
-    config_obj: &'a oxc_ast::ast::ObjectExpression<'a>,
+    config_obj: &'a ObjectExpression<'a>,
     source_text: Option<&'a str>,
     consts: Option<&StringConsts<'_>>,
 ) -> Option<Vec<'a, DependencyMetadata<'a>>> {
-    for prop in &config_obj.properties {
-        if let ObjectPropertyKind::ObjectProperty(prop) = prop {
-            if let Some(key_name) = get_property_key_name(&prop.key) {
-                if key_name.as_str() == "deps" {
-                    let Expression::ArrayExpression(arr) = &prop.value else { return None };
-                    let mut deps = Vec::new_in(&allocator);
-                    for element in &arr.elements {
-                        if let Some(dep) =
-                            extract_dependency(allocator, element, source_text, consts)
-                        {
-                            deps.push(dep);
-                        }
-                    }
-                    return Some(deps);
-                }
-            }
-        }
+    let Expression::ArrayExpression(arr) = metadata_field(config_obj, "deps")? else {
+        return None;
+    };
+    let mut deps = Vec::with_capacity_in(arr.elements.len(), &allocator);
+    for element in &arr.elements {
+        deps.extend(extract_dependency(allocator, element, source_text, consts));
     }
-
-    None
+    Some(deps)
 }
 
 /// Angular's DI flags a `deps` array entry can hold, see [`extract_dependency`].
 const DEP_FLAGS: &[&str] = &["Inject", "Optional", "SkipSelf", "Self"];
+
+/// The token of a `deps` entry, as written: a spread stays `...tokens`, so that
+/// `ɵɵinject(...tokens)` is emitted, and a hole is empty (`ɵɵinject()`), so that
+/// the entries after it keep their position.
+fn dependency_token<'a>(
+    allocator: &'a Allocator,
+    element: &'a ArrayExpressionElement<'a>,
+    source_text: Option<&'a str>,
+) -> Option<OutputExpression<'a>> {
+    match element {
+        ArrayExpressionElement::SpreadElement(spread) => {
+            let expr = convert_oxc_expression(allocator, &spread.argument, source_text)?;
+            Some(OutputExpression::SpreadElement(Box::new_in(
+                SpreadElementExpr { expr: Box::new_in(expr, &allocator), source_span: None },
+                &allocator,
+            )))
+        }
+        ArrayExpressionElement::Elision(_) => {
+            Some(crate::output::oxc_converter::raw_source(allocator, Ident::from("")))
+        }
+        _ => convert_oxc_expression(allocator, element.to_expression(), source_text),
+    }
+}
 
 /// One `deps` entry, like ngtsc's `getDep`
 /// (`packages/compiler-cli/src/ngtsc/annotations/src/injectable.ts`): an array
@@ -518,34 +446,20 @@ fn extract_dependency<'a>(
     source_text: Option<&'a str>,
     consts: Option<&StringConsts<'_>>,
 ) -> Option<DependencyMetadata<'a>> {
-    if matches!(
-        element,
-        ArrayExpressionElement::SpreadElement(_) | ArrayExpressionElement::Elision(_)
-    ) {
-        return None;
-    }
-    let expr = element.to_expression();
     let mut dep = DependencyMetadata {
-        token: convert_oxc_expression(allocator, expr, source_text)?,
+        token: dependency_token(allocator, element, source_text)?,
         optional: false,
         self_: false,
         skip_self: false,
         host: false,
     };
-    let Expression::ArrayExpression(arr) = expr else { return Some(dep) };
+    let ArrayExpressionElement::ArrayExpression(arr) = element else { return Some(dep) };
     for el in &arr.elements {
-        if matches!(
-            el,
-            ArrayExpressionElement::SpreadElement(_) | ArrayExpressionElement::Elision(_)
-        ) {
-            continue;
-        }
-        let el = el.to_expression();
         let (flag, inject_token) = match el {
-            Expression::Identifier(id) => {
+            ArrayExpressionElement::Identifier(id) => {
                 (crate::directive::angular_core_identifier(&id.name, consts, DEP_FLAGS), None)
             }
-            Expression::NewExpression(new) => match &new.callee {
+            ArrayExpressionElement::NewExpression(new) => match &new.callee {
                 Expression::Identifier(id) => (
                     crate::directive::angular_core_identifier(&id.name, consts, DEP_FLAGS),
                     new.arguments.first().and_then(Argument::as_expression),
@@ -566,7 +480,7 @@ fn extract_dependency<'a>(
             Some("SkipSelf") => dep.skip_self = true,
             Some("Self") => dep.self_ = true,
             _ => {
-                if let Some(token) = convert_oxc_expression(allocator, el, source_text) {
+                if let Some(token) = dependency_token(allocator, el, source_text) {
                     dep.token = token;
                 }
             }

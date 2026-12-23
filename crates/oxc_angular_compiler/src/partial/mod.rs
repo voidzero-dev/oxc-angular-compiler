@@ -65,32 +65,25 @@ use oxc_allocator::{Allocator, Box, Vec};
 use oxc_str::Ident;
 
 use crate::output::ast::{
-    FunctionExpr, InvokeFunctionExpr, OutputExpression, OutputStatement, ReadPropExpr, ReadVarExpr,
-    ReturnStatement,
+    ArrowFunctionBody, ArrowFunctionExpr, InvokeFunctionExpr, OutputExpression, ReadPropExpr,
+    ReadVarExpr,
 };
 use crate::r3::Identifiers;
 
-/// Wraps a forward-referenced expression as `i0.forwardRef(function() { return X; })`.
+/// Wraps a forward-referenced expression as `i0.forwardRef(() => X)`.
 ///
 /// Mirrors upstream `generateForwardRef` at
-/// `packages/compiler/src/render3/util.ts:174`. The linker recognizes this
+/// `packages/compiler/src/render3/util.ts`. The linker recognizes this
 /// exact shape and unwraps it before forwarding to the full-mode emitter.
 pub(crate) fn wrap_forward_ref<'a>(
     allocator: &'a Allocator,
     core_namespace: &'a str,
     expr: OutputExpression<'a>,
 ) -> OutputExpression<'a> {
-    let mut body: Vec<'a, OutputStatement<'a>> = Vec::new_in(&allocator);
-    body.push(OutputStatement::Return(Box::new_in(
-        ReturnStatement { value: expr, source_span: None },
-        &allocator,
-    )));
-
-    let inner_fn = OutputExpression::Function(Box::new_in(
-        FunctionExpr {
-            name: None,
+    let inner_fn = OutputExpression::ArrowFunction(Box::new_in(
+        ArrowFunctionExpr {
             params: Vec::new_in(&allocator),
-            statements: body,
+            body: ArrowFunctionBody::Expression(Box::new_in(expr, &allocator)),
             source_span: None,
         },
         &allocator,

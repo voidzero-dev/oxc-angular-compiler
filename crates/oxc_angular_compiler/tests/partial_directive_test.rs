@@ -244,7 +244,7 @@ fn host_directive_with_forward_ref_wraps_directive() {
     );
     let js = emit(&expr);
     assert!(
-        js.contains("forwardRef(function") && js.contains("return FwdHostDir"),
+        js.contains("forwardRef(() =>FwdHostDir)"),
         "expected forwardRef-wrapped host directive, got: {js}"
     );
 }

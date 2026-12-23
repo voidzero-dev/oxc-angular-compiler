@@ -679,7 +679,7 @@ export class App {}
     let code = compact(&result.code);
     assert!(
         code.contains(
-            "dependencies:[{kind:\"ngmodule\",type:M},{kind:\"directive\",type:Early,selector:\"[e]\"},{kind:\"directive\",type:i0.forwardRef(function(){returnLate;}),selector:\"[l]\"}]"
+            "dependencies:[{kind:\"ngmodule\",type:M},{kind:\"directive\",type:Early,selector:\"[e]\"},{kind:\"directive\",type:i0.forwardRef(()=>Late),selector:\"[l]\"}]"
         ),
         "{}",
         result.code
@@ -724,9 +724,7 @@ export class App {}
     );
     let code = compact(&result.code);
     assert!(
-        code.contains(
-            "{kind:\"directive\",type:i0.forwardRef(function(){returni1.D;}),selector:\"[d]\"}"
-        ),
+        code.contains("{kind:\"directive\",type:i0.forwardRef(()=>i1.D),selector:\"[d]\"}"),
         "{}",
         result.code
     );
