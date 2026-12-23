@@ -23,8 +23,12 @@ const NOT_RELATIVE_REGEX = /^(?:[/#]|[a-z][a-z\d+.-]*:|$)/i
 
 const TOKEN = '__OXC_STYLE_ASSET_'
 
-/** A `url()` with a token in a JavaScript string. The minifier may have removed its quotes. */
-const TOKEN_URL_REGEX = /url\((?:\\?["'])?__OXC_STYLE_ASSET_(\d+)__([^"'()\\]*)(?:\\?["'])?\)/g
+/**
+ * A `url()` with a token in a JavaScript string. The minifier may have removed its quotes, or, in
+ * an `image-set()`, the `url()` around them.
+ */
+const TOKEN_URL_REGEX =
+  /url\((?:\\?["'])?__OXC_STYLE_ASSET_(\d+)__([^"'()\\]*)(?:\\?["'])?\)|\\?["']__OXC_STYLE_ASSET_(\d+)__([^"'()\\]*)\\?["']/g
 
 /**
  * The files that the component styles of one module refer to with relative `url()`s.
@@ -62,11 +66,22 @@ export class StyleAssets {
     if (this.#files.length === 0) return code
     const name = (index: string | number) => `__ngStyleAsset${index}`
     const used = new Set<number>()
-    const applied = code.replaceAll(TOKEN_URL_REGEX, (_, index: string, postfix: string) => {
-      used.add(Number(index))
-      // A data URL can have single quotes.
-      return `url(\\"" + ${name(index)} + "${postfix}\\")`
-    })
+    const applied = code.replaceAll(
+      TOKEN_URL_REGEX,
+      (_, inUrl?: string, urlPostfix?: string, inString?: string, stringPostfix?: string) => {
+        const index = (inUrl ?? inString)!
+        used.add(Number(index))
+        // A data URL can have single quotes.
+        const text = `\\"" + ${name(index)} + "${urlPostfix ?? stringPostfix}\\"`
+        return inUrl === undefined ? text : `url(${text})`
+      },
+    )
+    // Better no output than one that asks for a file of this name.
+    const left = applied.indexOf(TOKEN)
+    if (left !== -1) {
+      const near = applied.slice(Math.max(left - 40, 0), left + 40)
+      throw new Error(`The URL of a file in a component style was not replaced: ${near}`)
+    }
     // Imports are hoisted: at the end, they leave the source map alone.
     const imports = [...used].map(
       (index) => `\nimport ${name(index)} from ${JSON.stringify(this.#files[index])};`,

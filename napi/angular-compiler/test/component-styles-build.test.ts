@@ -388,6 +388,37 @@ describe('component styles: url()', () => {
     expect(code).toMatch(/url\(\\"" \+ \w+ \+ "\?#iefix\\"\)/)
   })
 
+  // The minifier makes the `url()`s of an `image-set()` strings.
+  it('replaces the URLs of an image-set()', async () => {
+    const files = {
+      'main.ts': component("styleUrl: './a.css'"),
+      'a.css':
+        '.a { background: image-set(url("./a.png") 1x, url(./b.svg#id) 2x, url("/c.png") 3x) }',
+      'a.png': LARGE,
+      'b.svg': SVG,
+    }
+    for (const minify of [true, false]) {
+      const root = createProject(files)
+      const inline = config(root)
+      const output = await buildOutput({
+        ...inline,
+        build: { ...inline.build, minify, cssTarget: 'esnext' },
+      })
+      const code = output.find((file) => file.type === 'chunk')!.code
+      const [a, b] = output.filter((file) => file.type === 'asset').map((file) => file.fileName)
+      // The values of the variables that have the URLs.
+      const urls = code.replace(/["`] ?\+ ?([\w$]+) ?\+ ?["`]/g, (_, name: string) => {
+        const value = new RegExp(`\\b${name.replaceAll('$', '\\$')} ?= ?(["\`])(.*?)\\1`)
+        return value.exec(code)![2]!
+      })
+      expect(urls.replaceAll('\\', '')).toContain(
+        minify
+          ? `image-set("/${a}" 1x,"/${b}#id" 2x,"/c.png" 3x)`
+          : `image-set(url("/${a}") 1x, url("/${b}#id") 2x, url("/c.png") 3x)`,
+      )
+    }
+  })
+
   it('leaves other URLs as they are', async () => {
     const urls = [
       'url(/public.png)',
