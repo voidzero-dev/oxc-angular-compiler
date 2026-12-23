@@ -783,6 +783,8 @@ pub(crate) struct ComponentErrors<'a> {
     /// Whether ngtsc has no analysis of the component, or a poisoned one: it
     /// checks nothing more about it, nor about its template.
     pub(crate) stops: bool,
+    /// Whether ngtsc throws one of the errors, so it reads no more of the class.
+    pub(crate) is_fatal: bool,
     /// The classes `imports` names, for the checks that come after.
     pub(crate) imports: LocalImports<'a>,
 }
@@ -790,7 +792,7 @@ pub(crate) struct ComponentErrors<'a> {
 impl ComponentErrors<'_> {
     /// An error ngtsc throws: the ones before it are lost.
     fn fatal(error: impl Into<OxcDiagnostic>) -> Self {
-        Self { errors: vec![error.into()], stops: true, ..Self::default() }
+        Self { errors: vec![error.into()], stops: true, is_fatal: true, ..Self::default() }
     }
 }
 
@@ -814,7 +816,8 @@ pub(crate) fn component_errors<'a>(
         .with_label(decorator.span)
     };
     let Some(config) = crate::directive::class_decorator_config(decorator) else {
-        return ComponentErrors::fatal(missing_template());
+        let errors = vec![missing_template()];
+        return ComponentErrors { errors, stops: true, ..ComponentErrors::default() };
     };
     let property = |name: &str| config_property(config, name);
     let wrong_type = |expr: &'a Expression<'a>, name: &str, message: &str, value: &Value<'a>| {

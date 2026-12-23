@@ -9,11 +9,13 @@ use oxc_ast::ast::{
     ForStatementInit, ForStatementLeft, ObjectPropertyKind, Program, PropertyKey, Statement,
     TSNamespaceDeclarationBody, TSType, TSTypeName, VariableDeclaration,
 };
+use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::GetSpan;
 use oxc_str::Ident;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::component::{ImportMap, NamespaceRegistry, R3DependencyMetadata};
+use crate::diagnostics::{ErrorCode, ng_error};
 use crate::directive::{
     QUERY_APIS, R3InputMetadata, StringConsts, evaluate_string_value, initializer_api_call,
     try_parse_signal_input, try_parse_signal_model, try_parse_signal_output,
@@ -1794,6 +1796,42 @@ fn get_property_key_name<'a>(key: &PropertyKey<'a>) -> Option<Ident<'a>> {
         }
         _ => None,
     }
+}
+
+/// The error ngtsc's `extractClassMetadata` has for a class with two decorated
+/// members of one name, such as a getter and its setter: `propDecorators` can
+/// only list one.
+pub(crate) fn duplicate_decorated_members_error<'a>(
+    allocator: &'a Allocator,
+    class: &'a Class<'a>,
+) -> Option<OxcDiagnostic> {
+    let class_name = class.id.as_ref()?.name;
+    let decorated = || {
+        class.body.body.iter().enumerate().filter_map(|(index, element)| {
+            let (decorators, key, is_static) = match element {
+                ClassElement::PropertyDefinition(p) => (&p.decorators, &p.key, p.r#static),
+                ClassElement::MethodDefinition(m) => (&m.decorators, &m.key, m.r#static),
+                ClassElement::AccessorProperty(p) => (&p.decorators, &p.key, p.r#static),
+                _ => return None,
+            };
+            if is_static || !decorators.iter().any(is_reflectable_decorator) {
+                return None;
+            }
+            Some((index, member_key_name(allocator, key)?.0, key.span()))
+        })
+    };
+    let mut duplicates = decorated()
+        .filter(|(index, name, _)| {
+            decorated().take_while(|(other, ..)| other < index).any(|(_, other, _)| other == *name)
+        })
+        .peekable();
+    let (_, _, span) = *duplicates.peek()?;
+    let names: std::vec::Vec<_> = duplicates.map(|(_, name, _)| name.to_string()).collect();
+    let message = format!(
+        "Duplicate decorated properties found on class '{class_name}': {}",
+        names.join(", ")
+    );
+    Some(ng_error(ErrorCode::DuplicateDecoratedProperties, message).with_label(span))
 }
 
 /// A class member's `propDecorators` key and whether it's quoted.

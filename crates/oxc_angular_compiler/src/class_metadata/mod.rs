@@ -14,13 +14,13 @@ mod builders;
 mod compiler;
 mod metadata;
 
-#[cfg(feature = "cross_file_elision")]
-pub(crate) use builders::declares_only_types;
 pub(crate) use builders::{LocalDecls, entity_path, param_type_reference, type_param_names_of};
 pub use builders::{
     build_ctor_params_metadata, build_ctor_params_metadata_in, build_decorator_metadata_array,
     build_prop_decorators_metadata, build_prop_decorators_metadata_in,
 };
+#[cfg(feature = "cross_file_elision")]
+pub(crate) use builders::{declares_only_types, duplicate_decorated_members_error};
 pub use compiler::{
     compile_class_metadata, compile_component_class_metadata,
     compile_component_metadata_async_resolver, compile_deferred_dependency_import,

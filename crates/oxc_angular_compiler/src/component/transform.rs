@@ -50,7 +50,7 @@ use crate::ast::r3::{R3BoundAttribute, R3BoundEvent, SecurityContext};
 use crate::class_metadata::{
     R3ClassMetadata, R3DeferPerComponentDependency, build_ctor_params_metadata_in,
     build_decorator_metadata_array, build_prop_decorators_metadata_in, compile_class_metadata,
-    compile_component_class_metadata,
+    compile_component_class_metadata, duplicate_decorated_members_error,
 };
 use crate::diagnostics::{ErrorCode, add_guide_links, ng_error};
 use crate::directive::collect_string_consts;
@@ -5561,9 +5561,10 @@ fn transform_angular_file_aot(
                 None => None,
             };
             // The `@Injectable` handler reads the class on its own.
+            let injectable_decorator =
+                find_injectable_decorator(&class.decorators, Some(string_consts));
             let injectable_error =
-                find_injectable_decorator(&class.decorators, Some(string_consts))
-                    .and_then(|decorator| injectable_error(class, decorator));
+                injectable_decorator.and_then(|decorator| injectable_error(class, decorator));
             let argument_failed =
                 argument_error.is_some() || (primary.is_none() && injectable_error.is_some());
             let argument_errors = argument_error.into_iter().chain(injectable_error);
@@ -5601,14 +5602,34 @@ fn transform_angular_file_aot(
                             // checks above — has passed.
                             let found =
                                 component_errors(class, string_consts, options.angular_version);
-                            result.diagnostics.extend(found.errors);
                             stops = found.stops;
                             local_imports = found.imports;
                             is_analyzed = matches!(primary, Some(("NgModule", _)));
                             stops |= module_errors
                                 .iter()
                                 .any(|error| error.severity == oxc_diagnostics::Severity::Error);
-                            result.diagnostics.append(&mut module_errors);
+                            // Last comes the metadata for TestBed. An error there
+                            // is thrown, so those that aren't are lost.
+                            let has_handler = primary.is_some()
+                                || injectable_decorator.is_some()
+                                || service_decorator.is_some();
+                            let duplicate = if has_handler
+                                && options.emit_class_metadata
+                                && !options.advanced_optimizations
+                                && !found.is_fatal
+                            {
+                                duplicate_decorated_members_error(allocator, class)
+                            } else {
+                                None
+                            };
+                            if let Some(error) = duplicate {
+                                result.diagnostics.push(error);
+                                stops = true;
+                                is_analyzed = false;
+                            } else {
+                                result.diagnostics.extend(found.errors);
+                                result.diagnostics.append(&mut module_errors);
+                            }
                         }
                     }
                 }

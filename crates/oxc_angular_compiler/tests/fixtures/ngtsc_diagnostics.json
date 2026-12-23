@@ -2025,6 +2025,69 @@
           "message": "`a` is a required `input` and does not have a value in this context"
         }
       ]
+    },
+    {
+      "name": "duplicate_decorated_members",
+      "files": {
+        "duplicate_decorated_members.ts": "import { Component, Directive, HostBinding, Injectable, Input, NgModule, Pipe, Service } from '@angular/core';\ndeclare const other: any;\ndeclare const K: unique symbol;\n@Injectable() export class A1 { @Input() get g() { return 1; } @Input() set g(v: any) {} }\n@Injectable() export class A2 { @Input() g: any; @Input() g: any; }\n@Directive() export class A3 { @Input() get g() { return 1; } @HostBinding('x') set g(v: any) {} @other m() {} @other() 'm': any; @other m: any; }\n@Component({ template: '{{a b}}' }) export class A4 { @other() get g() { return 1; } @other() set g(v: any) {} }\n@Component({ template: '', standalone: false, imports: [] }) export class A5 { @other() get g() { return 1; } @other() set g(v: any) {} }\n@Component({}) export class A6 { @other() get g() { return 1; } @other() set g(v: any) {} }\n@Component() export class A10 { @other() get g() { return 1; } @other() set g(v: any) {} }\n@Component({ template: \"\", encapsulation: 9 as any }) export class A11 { @other() get g() { return 1; } @other() set g(v: any) {} }\n@Pipe({ name: 'p' }) export class A7 { @other() get g() { return 1; } @other() set g(v: any) {} transform() {} }\n@NgModule({ imports: [A7] }) export class A8 { @other() get g() { return 1; } @other() set g(v: any) {} }\n@Service() export class A9 { @other() get g() { return 1; } @other() set g(v: any) {} }\n// Fine ones.\n@Directive() export class V1 { @Input() get g() { return 1; } set g(v: any) {} get h() { return 1; } @Input() set h(v: any) {} }\n@Directive() export class V2 { @other static g: any; @other g: any; @other #p: any; @other ['x']: any; @other ['x']: any; @other 1: any; @other 1: any; @other [K]: any; }\n@Directive() export class V3 { @other.a.b() g: any; @other() g: any; @(other.a)() h: any; @other h: any; }\nexport class V4 { @other() get g() { return 1; } @other() set g(v: any) {} }\n"
+      },
+      "errors": [
+        {
+          "code": "NG1012",
+          "at": "4:77+1",
+          "message": "Duplicate decorated properties found on class 'A1': g"
+        },
+        {
+          "code": "NG1012",
+          "at": "5:59+1",
+          "message": "Duplicate decorated properties found on class 'A2': g"
+        },
+        {
+          "code": "NG1012",
+          "at": "6:85+1",
+          "message": "Duplicate decorated properties found on class 'A3': g, m, m"
+        },
+        {
+          "code": "NG1012",
+          "at": "7:99+1",
+          "message": "Duplicate decorated properties found on class 'A4': g"
+        },
+        {
+          "code": "NG1012",
+          "at": "8:124+1",
+          "message": "Duplicate decorated properties found on class 'A5': g"
+        },
+        {
+          "code": "NG1012",
+          "at": "9:78+1",
+          "message": "Duplicate decorated properties found on class 'A6': g"
+        },
+        {
+          "code": "NG1012",
+          "at": "10:77+1",
+          "message": "Duplicate decorated properties found on class 'A10': g"
+        },
+        {
+          "code": "NG1010",
+          "at": "11:43+8",
+          "message": "encapsulation must be a member of ViewEncapsulation enum from @angular/core Value is of type 'number'"
+        },
+        {
+          "code": "NG1012",
+          "at": "12:84+1",
+          "message": "Duplicate decorated properties found on class 'A7': g"
+        },
+        {
+          "code": "NG1012",
+          "at": "13:92+1",
+          "message": "Duplicate decorated properties found on class 'A8': g"
+        },
+        {
+          "code": "NG1012",
+          "at": "14:74+1",
+          "message": "Duplicate decorated properties found on class 'A9': g"
+        }
+      ]
     }
   ]
 }
