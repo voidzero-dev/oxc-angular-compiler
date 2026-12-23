@@ -575,3 +575,38 @@ fn interpolation_in_a_binding() {
         ),
     ]);
 }
+
+/// Only an unknown or repeated flag is an error. A regular expression with both `u` and `v`, or with a
+/// line break, is emitted as it is.
+#[test]
+fn regular_expressions_are_not_checked_further() {
+    assert_output(&[
+        (
+            "<b [title]=\"/x/guv.test(a)\"></b>",
+            "if(rf&1){element(0,\"b\",0);}if(rf&2){property(\"title\",/x/guv.test(ctx.a));}",
+        ),
+        (
+            "<b [title]=\"/x\ny/g.test(a)\"></b>",
+            "if(rf&1){element(0,\"b\",0);}if(rf&2){property(\"title\",/xy/g.test(ctx.a));}",
+        ),
+    ]);
+    assert_errors(&[
+        (
+            "<b [title]=\"/x/uu.test(a)\"></b>",
+            &[(12, "Duplicate regular expression flag \"u\" at column 11 in [/x/uu.test(a)]")],
+        ),
+        (
+            "<b [title]=\"/x\"></b>",
+            &[
+                (
+                    12,
+                    "Unexpected token Lexer Error: Unterminated regular expression at column 2 in expression [/x] at column 3 in [/x]",
+                ),
+                (
+                    12,
+                    "Lexer Error: Unterminated regular expression at column 2 in expression [/x] at the end of the expression [/x]",
+                ),
+            ],
+        ),
+    ]);
+}

@@ -2577,14 +2577,6 @@ impl<'a> Parser<'a> {
                 seen.push(flag);
             }
         }
-        // Not an error in Angular's parser, so it skips nothing; it is located at the flags
-        // (the token before the current one).
-        if seen.contains(&'u') && seen.contains(&'v') {
-            self.push_error_at_token(
-                "Regular expression flags 'u' and 'v' cannot be used together",
-                self.index.saturating_sub(1),
-            );
-        }
     }
 
     /// Parses an object literal.
