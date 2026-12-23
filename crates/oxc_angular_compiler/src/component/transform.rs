@@ -81,7 +81,6 @@ use crate::parser::html::{HtmlParser, remove_whitespaces};
 use crate::parser::{ParseTemplateOptions, TemplateSyntax};
 use crate::pipe::{
     extract_pipe_metadata_in, find_pipe_decorator, generate_full_pipe_definition_from_decorator,
-    pipe_has_no_metadata,
 };
 use crate::pipeline::compilation::{DeferBlockDepsEmitMode, TemplateCompilationMode};
 use crate::pipeline::constant_pool::{
@@ -6796,12 +6795,7 @@ fn transform_angular_file_aot(
                     implicit_standalone,
                     Some(source),
                     Some(string_consts),
-                )
-                .filter(|_| {
-                    options.angular_version.is_none_or(|v| v.supports_pipe_without_metadata())
-                        || !find_pipe_decorator(&class.decorators, Some(string_consts))
-                            .is_some_and(pipe_has_no_metadata)
-                }) {
+                ) {
                     // Not a @Component or @Directive - check if it's a @Pipe (PRIMARY)
                     // We need to compile @Pipe classes to generate ɵpipe and ɵfac definitions.
                     // - ɵpipe: Pipe definition for Angular's pipe system

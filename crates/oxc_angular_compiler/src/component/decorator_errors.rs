@@ -20,6 +20,7 @@ use crate::directive::{
     angular_core_decorator, angular_member_decorator, class_decorator_config, config_property,
     decorator_written_name, evaluate_boolean, unwrap_expression, value_error, value_node_span,
 };
+use crate::pipe::pipe_has_no_metadata;
 
 /// The decorator that decides what ngtsc compiles `class` to, with its name:
 /// `@Component`, `@Directive`, `@Pipe` or `@NgModule`. `Err` when the class has
@@ -163,11 +164,19 @@ pub(super) fn pipe_error<'a>(
     consts: &StringConsts<'a>,
 ) -> Option<FatalError> {
     let Some(arguments) = arguments(decorator) else { return Some(not_called("Pipe", decorator)) };
-    let argument = arguments.first()?;
-    // `@Pipe(null!)` stands for a pipe without a name.
-    if matches!(argument, Argument::TSNonNullExpression(e) if e.expression.is_null()) {
-        return None;
+    if consts.angular_version().is_none_or(|v| v.supports_pipe_without_metadata()) {
+        // `@Pipe()` and `@Pipe(null!)` stand for a pipe without a name.
+        if pipe_has_no_metadata(decorator) {
+            return None;
+        }
+    } else if arguments.len() != 1 {
+        return Some(FatalError::new(
+            ErrorCode::DecoratorArityWrong,
+            "@Pipe must have exactly one argument",
+            decorator.span,
+        ));
     }
+    let argument = arguments.first()?;
     let span = unwrapped_span(argument);
     let Some(config) = class_decorator_config(decorator) else {
         return Some(FatalError::new(
