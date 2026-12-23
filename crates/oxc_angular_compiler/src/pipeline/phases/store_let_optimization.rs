@@ -12,10 +12,9 @@
 //!
 //! Ported from Angular's `template/pipeline/src/phases/store_let_optimization.ts`.
 
-use std::collections::HashSet;
 use std::ptr::NonNull;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet as HashSet};
 
 use crate::ir::expression::IrExpression;
 use crate::ir::ops::{CreateOp, UpdateOp, XrefId};
@@ -41,7 +40,7 @@ pub fn optimize_store_let(job: &mut ComponentCompilationJob<'_>) {
     // - If no pipes, remove the DeclareLetOp
 
     // Collect which DeclareLetOps need to be removed
-    let mut declare_lets_to_remove: HashSet<XrefId> = HashSet::new();
+    let mut declare_lets_to_remove: HashSet<XrefId> = HashSet::default();
 
     // Process all views
     let view_xrefs: Vec<XrefId> = job.all_views().map(|v| v.xref).collect();
@@ -66,7 +65,7 @@ struct DeclareLetOpInfo {
 /// Collect all ContextLetReferenceExpr targets across all ops.
 /// These represent @let values that are used externally (cross-view).
 fn collect_context_let_references(job: &ComponentCompilationJob<'_>) -> HashSet<XrefId> {
-    let mut used_externally: HashSet<XrefId> = HashSet::new();
+    let mut used_externally: HashSet<XrefId> = HashSet::default();
 
     for view in job.all_views() {
         // Check create ops (including listener handler ops)

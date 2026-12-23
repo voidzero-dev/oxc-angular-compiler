@@ -32,8 +32,6 @@
 //! `SymbolId`, so a nested-scope shadow of a top-level name can't be
 //! mistaken for the top-level binding.
 
-use std::collections::{HashMap, HashSet};
-
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, BindingPattern, ChainElement, Class, ClassElement,
     Declaration, Decorator, ExportDefaultDeclarationKind, Expression, FormalParameters,
@@ -43,6 +41,7 @@ use oxc_ast_visit::Visit;
 use oxc_semantic::Semantic;
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::symbol::SymbolId;
+use rustc_hash::{FxBuildHasher, FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::directive::StringConsts;
 use crate::optimizer::Edit;
@@ -136,7 +135,7 @@ pub fn collect_hoist_edits<'a>(
     //
     // Computed once here so the BFS safe-skip guard, the cascade un-planning
     // pass, and the topological sort can all consult the same map.
-    let mut stmt_fn_valued_bindings: HashMap<u32, Vec<SymbolId>> = HashMap::new();
+    let mut stmt_fn_valued_bindings: HashMap<u32, Vec<SymbolId>> = HashMap::default();
     for (&sym, &stmt_start) in &symbol_to_stmt {
         if fn_body_symbol_refs.contains_key(&sym) {
             stmt_fn_valued_bindings.entry(stmt_start).or_default().push(sym);
@@ -169,8 +168,8 @@ pub fn collect_hoist_edits<'a>(
         if !has_hoistable_angular_decorator(class, import_map, consts) {
             continue;
         }
-        let mut direct: HashSet<SymbolId> = HashSet::new();
-        let mut decorator_called: HashSet<SymbolId> = HashSet::new();
+        let mut direct: HashSet<SymbolId> = HashSet::default();
+        let mut decorator_called: HashSet<SymbolId> = HashSet::default();
         for decorator in &class.decorators {
             collect_decorator_symbols(decorator, semantic, &mut direct, &mut decorator_called);
         }
@@ -189,14 +188,14 @@ pub fn collect_hoist_edits<'a>(
     // referenced by two different classes, the surviving entry's `insert_at`
     // depended on HashMap iteration order and could land *after* the earlier
     // class.
-    let mut plan: HashMap<u32, PlanEntry> = HashMap::new();
+    let mut plan: HashMap<u32, PlanEntry> = HashMap::default();
     // Union of per-class `eagerly_called` sets for all classes that
     // contributed to the plan. The topological sort's edge expansion
     // (`expand_through_functions`) must see every function whose body
     // could fire at module load *for some class in the plan*, so that
     // dependency edges between planned statements are computed against
     // the same eager-evaluation set used to plan them.
-    let mut combined_eagerly_called: HashSet<SymbolId> = HashSet::new();
+    let mut combined_eagerly_called: HashSet<SymbolId> = HashSet::default();
 
     for (class, stmt_start_pos, direct, decorator_called) in classes {
         let class_body_end = class.body.span.end;
@@ -209,7 +208,7 @@ pub fn collect_hoist_edits<'a>(
         // into the set and re-close — so a hoisted binding whose
         // initializer calls `g()` makes `g` (and everything `g`
         // transitively calls) eagerly evaluated for the chase.
-        let mut eagerly_called: HashSet<SymbolId> = HashSet::new();
+        let mut eagerly_called: HashSet<SymbolId> = HashSet::default();
         let mut call_worklist: Vec<SymbolId> = Vec::new();
         for &s in &decorator_called {
             if eagerly_called.insert(s) {
@@ -219,14 +218,14 @@ pub fn collect_hoist_edits<'a>(
         close_eagerly_called(&mut eagerly_called, &mut call_worklist, &fn_body_called_symbols);
 
         let mut worklist: Vec<SymbolId> = direct.into_iter().collect();
-        let mut visited: HashSet<SymbolId> = HashSet::new();
+        let mut visited: HashSet<SymbolId> = HashSet::default();
         // Track function symbols whose bodies we've already chased so we
         // can belatedly chase them if they become eagerly_called *after*
         // the BFS has already popped them.
-        let mut chased_fn_bodies: HashSet<SymbolId> = HashSet::new();
+        let mut chased_fn_bodies: HashSet<SymbolId> = HashSet::default();
         // Functions popped before they became eagerly_called — their body
         // refs need to be re-pushed when they do.
-        let mut deferred_fns: HashSet<SymbolId> = HashSet::new();
+        let mut deferred_fns: HashSet<SymbolId> = HashSet::default();
         while let Some(symbol) = worklist.pop() {
             if !visited.insert(symbol) {
                 continue;
@@ -591,10 +590,11 @@ pub fn collect_hoist_edits<'a>(
     // function) is consulted here too — see the doc comment on
     // `topological_order` for why each statement's fn-valued binding
     // symbols seed the topo edges.
-    let mut stmt_eager_sets: HashMap<u32, HashSet<SymbolId>> = HashMap::with_capacity(plan.len());
+    let mut stmt_eager_sets: HashMap<u32, HashSet<SymbolId>> =
+        HashMap::with_capacity_and_hasher(plan.len(), FxBuildHasher);
     for &start in plan.keys() {
         let Some(info) = stmt_info.get(&start) else {
-            stmt_eager_sets.insert(start, HashSet::new());
+            stmt_eager_sets.insert(start, HashSet::default());
             continue;
         };
         // Mirror the cascade un-planning pass exactly: seed with
@@ -646,7 +646,7 @@ pub fn collect_hoist_edits<'a>(
     // newly inserted IIFE/metadata text instead of the original const.
     const HOIST_INSERT_PRIORITY: i32 = 5;
     const HOIST_DELETE_PRIORITY: i32 = -1;
-    let mut per_target: HashMap<u32, String> = HashMap::new();
+    let mut per_target: HashMap<u32, String> = HashMap::default();
     let mut edits: Vec<Edit> = Vec::new();
 
     for stmt_start in &order {
@@ -692,7 +692,7 @@ fn topological_order(
     stmt_fn_valued_bindings: &HashMap<u32, Vec<SymbolId>>,
 ) -> Vec<u32> {
     let plan_starts: HashSet<u32> = plan.keys().copied().collect();
-    let empty_eager: HashSet<SymbolId> = HashSet::new();
+    let empty_eager: HashSet<SymbolId> = HashSet::default();
 
     // Adjacency list: stmt_start -> stmt_starts it depends on (must come
     // *before* it). Filter to only edges that land inside the plan; deps that
@@ -712,7 +712,8 @@ fn topological_order(
     // expansion descends into their arrow/function bodies — those body
     // refs are dependencies of THIS statement at runtime, but invisible
     // to plain `init_symbols` because arrow bodies are lazy.
-    let mut deps: HashMap<u32, Vec<u32>> = HashMap::with_capacity(plan_starts.len());
+    let mut deps: HashMap<u32, Vec<u32>> =
+        HashMap::with_capacity_and_hasher(plan_starts.len(), FxBuildHasher);
     for &start in &plan_starts {
         let Some(info) = stmt_info.get(&start) else {
             deps.insert(start, Vec::new());
@@ -741,7 +742,7 @@ fn topological_order(
     all_starts.sort_unstable();
 
     // States: 0 = unvisited, 1 = on stack (visiting), 2 = done.
-    let mut state: HashMap<u32, u8> = HashMap::new();
+    let mut state: HashMap<u32, u8> = HashMap::default();
     let mut order: Vec<u32> = Vec::new();
 
     // Iterative DFS via an explicit stack of (node, child_index). When all of
@@ -789,9 +790,9 @@ fn expand_through_functions(
     fn_body_symbol_refs: &HashMap<SymbolId, HashSet<SymbolId>>,
     eagerly_called: &HashSet<SymbolId>,
 ) -> HashSet<SymbolId> {
-    let mut out: HashSet<SymbolId> = HashSet::new();
+    let mut out: HashSet<SymbolId> = HashSet::default();
     let mut worklist: Vec<SymbolId> = seed.iter().copied().collect();
-    let mut seen: HashSet<SymbolId> = HashSet::new();
+    let mut seen: HashSet<SymbolId> = HashSet::default();
     while let Some(symbol) = worklist.pop() {
         if !seen.insert(symbol) {
             continue;
@@ -863,7 +864,7 @@ fn effective_class_start(class: &Class<'_>, stmt_start: u32) -> u32 {
 /// at-or-after the protect site, which would introduce a new TDZ on the
 /// class itself.
 fn collect_top_level_class_positionss(program: &Program<'_>) -> HashMap<SymbolId, u32> {
-    let mut out: HashMap<SymbolId, u32> = HashMap::new();
+    let mut out: HashMap<SymbolId, u32> = HashMap::default();
     for stmt in &program.body {
         let Some((class, _)) = class_of(stmt) else { continue };
         let Some(id) = &class.id else { continue };
@@ -995,10 +996,10 @@ fn collect_top_level_bindings<'a>(
     HashMap<SymbolId, HashSet<SymbolId>>,
 ) {
     let bytes = source.as_bytes();
-    let mut symbol_to_stmt: HashMap<SymbolId, u32> = HashMap::new();
-    let mut stmt_info: HashMap<u32, StmtInfo> = HashMap::new();
-    let mut fn_body_symbol_refs: HashMap<SymbolId, HashSet<SymbolId>> = HashMap::new();
-    let mut fn_body_called_symbols: HashMap<SymbolId, HashSet<SymbolId>> = HashMap::new();
+    let mut symbol_to_stmt: HashMap<SymbolId, u32> = HashMap::default();
+    let mut stmt_info: HashMap<u32, StmtInfo> = HashMap::default();
+    let mut fn_body_symbol_refs: HashMap<SymbolId, HashSet<SymbolId>> = HashMap::default();
+    let mut fn_body_called_symbols: HashMap<SymbolId, HashSet<SymbolId>> = HashMap::default();
 
     for stmt in &program.body {
         let var_decl = match stmt {
@@ -1015,8 +1016,8 @@ fn collect_top_level_bindings<'a>(
             let mut info = StmtInfo {
                 stmt_end: span.end,
                 delete_end: end_with_trailing_newline(span.end, bytes),
-                init_symbols: HashSet::new(),
-                init_called_symbols: HashSet::new(),
+                init_symbols: HashSet::default(),
+                init_called_symbols: HashSet::default(),
             };
 
             for declarator in &decl.declarations {
@@ -1106,8 +1107,8 @@ fn collect_top_level_bindings<'a>(
         if let Some(func) = func {
             if let (Some(id), Some(body)) = (&func.id, &func.body) {
                 let Some(fn_symbol) = id.symbol_id.get() else { continue };
-                let mut refs: HashSet<SymbolId> = HashSet::new();
-                let mut called: HashSet<SymbolId> = HashSet::new();
+                let mut refs: HashSet<SymbolId> = HashSet::default();
+                let mut called: HashSet<SymbolId> = HashSet::default();
                 let mut visitor = FunctionBodyIdentVisitor::new(semantic, &mut refs, &mut called);
                 visitor.visit_function_body(body);
                 // Parameter defaults (`function f(x = TOKEN)`) evaluate at
@@ -1144,8 +1145,8 @@ fn collect_top_level_bindings<'a>(
             if let Some(id) = &class.id
                 && let Some(class_symbol) = id.symbol_id.get()
             {
-                let mut refs: HashSet<SymbolId> = HashSet::new();
-                let mut called: HashSet<SymbolId> = HashSet::new();
+                let mut refs: HashSet<SymbolId> = HashSet::default();
+                let mut called: HashSet<SymbolId> = HashSet::default();
                 walk_class_eager_parts(
                     class,
                     /* include_constructor */ true,
@@ -1420,7 +1421,7 @@ impl<'a, 'b> FunctionBodyIdentVisitor<'a, 'b> {
         out: &'b mut HashSet<SymbolId>,
         called: &'b mut HashSet<SymbolId>,
     ) -> Self {
-        Self { semantic, out, called, local_fn_bodies: HashMap::new() }
+        Self { semantic, out, called, local_fn_bodies: HashMap::default() }
     }
 
     /// Fold every `local_fn_bodies` entry reachable through a call/new/tag
@@ -1434,7 +1435,7 @@ impl<'a, 'b> FunctionBodyIdentVisitor<'a, 'b> {
     fn fold_local_fn_body_at_callee(&mut self, callee: &Expression<'a>) {
         use Expression as E;
         let mut worklist: Vec<&Expression<'a>> = vec![callee];
-        let mut seen: HashSet<*const Expression<'a>> = HashSet::new();
+        let mut seen: HashSet<*const Expression<'a>> = HashSet::default();
         let mut callee_symbols: Vec<SymbolId> = Vec::new();
         while let Some(mut cur) = worklist.pop() {
             loop {
@@ -1501,7 +1502,7 @@ impl<'a, 'b> FunctionBodyIdentVisitor<'a, 'b> {
         // guards against cycles (`const a = () => b(); const b = () => a();`
         // — both would self-reference once cross-folded).
         let mut fold_worklist: Vec<SymbolId> = callee_symbols;
-        let mut folded: HashSet<SymbolId> = HashSet::new();
+        let mut folded: HashSet<SymbolId> = HashSet::default();
         while let Some(symbol) = fold_worklist.pop() {
             if !folded.insert(symbol) {
                 continue;
@@ -1543,8 +1544,8 @@ impl<'a, 'b> FunctionBodyIdentVisitor<'a, 'b> {
         params: &FormalParameters<'a>,
         body: Option<&oxc_ast::ast::FunctionBody<'a>>,
     ) {
-        let mut refs: HashSet<SymbolId> = HashSet::new();
-        let mut called: HashSet<SymbolId> = HashSet::new();
+        let mut refs: HashSet<SymbolId> = HashSet::default();
+        let mut called: HashSet<SymbolId> = HashSet::default();
         if let Some(body) = body {
             let mut scratch = FunctionBodyIdentVisitor::new(self.semantic, &mut refs, &mut called);
             scratch.visit_function_body(body);
@@ -1598,8 +1599,8 @@ impl<'a, 'b> Visit<'a> for FunctionBodyIdentVisitor<'a, 'b> {
             && let Some(fn_symbol) = id.symbol_id.get()
             && let Some(init) = &it.init
         {
-            let mut scratch_refs: HashSet<SymbolId> = HashSet::new();
-            let mut scratch_called: HashSet<SymbolId> = HashSet::new();
+            let mut scratch_refs: HashSet<SymbolId> = HashSet::default();
+            let mut scratch_called: HashSet<SymbolId> = HashSet::default();
             if index_local_fn_valued_binding(
                 init,
                 self.semantic,
@@ -2239,7 +2240,7 @@ fn record_direct_callee<'a>(
 ) {
     use Expression as E;
     let mut worklist: Vec<&Expression<'a>> = vec![callee];
-    let mut seen: HashSet<*const Expression<'a>> = HashSet::new();
+    let mut seen: HashSet<*const Expression<'a>> = HashSet::default();
     while let Some(mut cur) = worklist.pop() {
         loop {
             let key = cur as *const Expression<'a>;
@@ -2403,8 +2404,8 @@ fn index_fn_valued_binding<'a>(
     loop {
         match cur {
             E::ArrowFunctionExpression(arrow) => {
-                let mut refs: HashSet<SymbolId> = HashSet::new();
-                let mut called: HashSet<SymbolId> = HashSet::new();
+                let mut refs: HashSet<SymbolId> = HashSet::default();
+                let mut called: HashSet<SymbolId> = HashSet::default();
                 let mut visitor = FunctionBodyIdentVisitor::new(semantic, &mut refs, &mut called);
                 if let Some(body) = arrow.get_function_body() {
                     visitor.visit_function_body(body);
@@ -2418,8 +2419,8 @@ fn index_fn_valued_binding<'a>(
             }
             E::FunctionExpression(func) => {
                 let Some(body) = &func.body else { return false };
-                let mut refs: HashSet<SymbolId> = HashSet::new();
-                let mut called: HashSet<SymbolId> = HashSet::new();
+                let mut refs: HashSet<SymbolId> = HashSet::default();
+                let mut called: HashSet<SymbolId> = HashSet::default();
                 let mut visitor = FunctionBodyIdentVisitor::new(semantic, &mut refs, &mut called);
                 visitor.visit_function_body(body);
                 walk_param_defaults(&func.params, semantic, &mut refs, &mut called);

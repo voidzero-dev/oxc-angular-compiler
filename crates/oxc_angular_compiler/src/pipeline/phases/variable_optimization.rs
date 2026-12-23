@@ -8,11 +8,11 @@
 //!
 //! Ported from Angular's `template/pipeline/src/phases/variable_optimization.ts`.
 
-use std::collections::{HashMap, HashSet};
 use std::ptr::NonNull;
 
 use oxc_allocator::{Box as OxcBox, Vec as OxcVec};
 use oxc_diagnostics::OxcDiagnostic;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::ir::enums::VariableFlags;
 use crate::ir::expression::IrExpression;
@@ -502,10 +502,10 @@ fn inline_single_use_boundary_states(job: &mut ComponentCompilationJob<'_>) {
     };
 
     let allocator = job.allocator;
-    let mut to_remove: HashSet<XrefId> = HashSet::new();
+    let mut to_remove: HashSet<XrefId> = HashSet::default();
 
     for view in job.all_views_mut() {
-        let mut targets: HashMap<XrefId, XrefId> = HashMap::new();
+        let mut targets: HashMap<XrefId, XrefId> = HashMap::default();
         for op in view.update.iter() {
             if let UpdateOp::Variable(var) = op
                 && var.kind == SemanticVariableKind::BoundaryState
@@ -518,7 +518,7 @@ fn inline_single_use_boundary_states(job: &mut ComponentCompilationJob<'_>) {
             continue;
         }
 
-        let counts: RefCell<HashMap<XrefId, usize>> = RefCell::new(HashMap::new());
+        let counts: RefCell<HashMap<XrefId, usize>> = RefCell::new(HashMap::default());
         for op in view.update.iter() {
             visit_expressions_in_update_op(
                 op,
@@ -665,7 +665,7 @@ fn inline_always_inline_in_handler_ops_and_expr<'a>(
     allocator: &'a oxc_allocator::Allocator,
 ) {
     // First pass: collect AlwaysInline variables
-    let mut always_inline_vars: HashMap<XrefId, IrExpression<'a>> = HashMap::new();
+    let mut always_inline_vars: HashMap<XrefId, IrExpression<'a>> = HashMap::default();
     for op in handler_ops.iter() {
         if let UpdateOp::Variable(var) = op {
             if var.flags.contains(VariableFlags::ALWAYS_INLINE) {
@@ -762,7 +762,7 @@ fn inline_always_inline_in_op_list_update<'a>(
             return;
         };
 
-        let mut vars = HashMap::new();
+        let mut vars = HashMap::default();
         for op in view.update.iter() {
             if let UpdateOp::Variable(var) = op {
                 // Per TypeScript's variable_optimization.ts (lines 121-150),
@@ -855,7 +855,7 @@ fn inline_always_inline_in_op_list_create<'a>(
             return;
         };
 
-        let mut vars = HashMap::new();
+        let mut vars = HashMap::default();
         for op in view.create.iter() {
             if let CreateOp::Variable(var) = op {
                 // Per TypeScript's variable_optimization.ts (lines 121-150),
@@ -997,7 +997,7 @@ fn inline_identifier_ctx_vars_in_update_ops<'a>(
             return;
         };
 
-        let mut vars = HashMap::new();
+        let mut vars = HashMap::default();
         for op in view.update.iter() {
             if let UpdateOp::Variable(var) = op {
                 // Only collect Identifier kind variables with ctx initializer
@@ -1019,7 +1019,7 @@ fn inline_identifier_ctx_vars_in_update_ops<'a>(
         }
 
         // Count usages of these variables in the view's update ops
-        let mut counts: HashMap<XrefId, usize> = HashMap::new();
+        let mut counts: HashMap<XrefId, usize> = HashMap::default();
         for op in view.update.iter() {
             count_in_update_op(op, &mut counts);
         }
@@ -1149,8 +1149,8 @@ fn inline_context_vars_in_view_update_ops<'a>(
             return;
         };
 
-        let mut vars = HashMap::new();
-        let mut positions = HashMap::new();
+        let mut vars = HashMap::default();
+        let mut positions = HashMap::default();
         let mut fences = Vec::new();
         for (idx, op) in view.update.iter().enumerate() {
             fences.push(collect_op_fences(op));
@@ -1188,9 +1188,9 @@ fn inline_context_vars_in_view_update_ops<'a>(
             return;
         };
 
-        let mut counts: HashMap<XrefId, usize> = HashMap::new();
-        let mut var_usages: HashMap<XrefId, HashSet<XrefId>> = HashMap::new(); // context_xref -> set of using var xrefs
-        let mut var_positions: HashMap<XrefId, usize> = HashMap::new(); // var_xref -> position
+        let mut counts: HashMap<XrefId, usize> = HashMap::default();
+        let mut var_usages: HashMap<XrefId, HashSet<XrefId>> = HashMap::default(); // context_xref -> set of using var xrefs
+        let mut var_positions: HashMap<XrefId, usize> = HashMap::default(); // var_xref -> position
 
         for (idx, op) in view.update.iter().enumerate() {
             if let UpdateOp::Variable(var) = op {
@@ -1226,7 +1226,7 @@ fn inline_context_vars_in_view_update_ops<'a>(
     // - No intervening ops with VIEW_CONTEXT_READ fence between definition and usage
     //   (because nextContext() changes the view context state, and intervening reference()
     //   calls depend on that state being in the correct order)
-    let mut to_inline: HashSet<XrefId> = HashSet::new();
+    let mut to_inline: HashSet<XrefId> = HashSet::default();
     for (ctx_xref, count) in &usage_counts {
         if *count == 1 {
             // Check if the single usage is in a Variable op
@@ -1665,7 +1665,8 @@ fn collect_removable_variables_with_context_tracking(
     job: &ComponentCompilationJob<'_>,
     usage_counts: &HashMap<XrefId, usize>,
 ) -> VariableActions {
-    let mut actions = VariableActions { to_remove: HashSet::new(), to_convert: HashSet::new() };
+    let mut actions =
+        VariableActions { to_remove: HashSet::default(), to_convert: HashSet::default() };
 
     // Make a mutable copy of usage counts so we can decrement as we remove
     // Per TypeScript's variable_optimization.ts, when a variable is removed,
@@ -2106,8 +2107,8 @@ fn optimize_handler_ops_once<'a>(
     // Build OpInfo for each operation: fences and variable usage
     // We need indices to track operations
     let mut op_fences: Vec<Fence> = Vec::with_capacity(handler_ops.len());
-    let mut var_decls: HashMap<XrefId, usize> = HashMap::new(); // xref -> index in handler_ops
-    let mut var_usages: HashMap<XrefId, usize> = HashMap::new();
+    let mut var_decls: HashMap<XrefId, usize> = HashMap::default(); // xref -> index in handler_ops
+    let mut var_usages: HashMap<XrefId, usize> = HashMap::default();
 
     // First pass: collect variable declarations and calculate fences
     for (idx, op) in handler_ops.iter().enumerate() {
@@ -2265,8 +2266,8 @@ fn optimize_handler_ops_once<'a>(
     // Let's rewrite this more carefully
 
     // Build indices for removal and conversion to statements
-    let mut convert_indices: HashSet<usize> = HashSet::new();
-    let mut remove_indices: HashSet<usize> = HashSet::new();
+    let mut convert_indices: HashSet<usize> = HashSet::default();
+    let mut remove_indices: HashSet<usize> = HashSet::default();
 
     for (idx, action) in actions.iter().enumerate() {
         match action {
@@ -2281,7 +2282,7 @@ fn optimize_handler_ops_once<'a>(
     }
 
     // Create statement ops for converted variables
-    let mut statement_replacements: HashMap<usize, UpdateOp<'a>> = HashMap::new();
+    let mut statement_replacements: HashMap<usize, UpdateOp<'a>> = HashMap::default();
     for idx in &convert_indices {
         if let UpdateOp::Variable(var) = &handler_ops[*idx] {
             let wrapped = WrappedIrExpr {
@@ -2437,7 +2438,7 @@ fn clone_expr_with_ir_nodes<'a>(
 
 /// Count how many times each variable is referenced across all views.
 fn count_variable_usages(job: &ComponentCompilationJob<'_>) -> HashMap<XrefId, usize> {
-    let mut counts: HashMap<XrefId, usize> = HashMap::new();
+    let mut counts: HashMap<XrefId, usize> = HashMap::default();
 
     for view in job.all_views() {
         // Count usages in create ops
@@ -4026,7 +4027,7 @@ fn inline_context_vars_in_handler_ops<'a>(
     // First pass: collect Context variables with NextContext or RestoreView initializers
     // Per TypeScript's allowConservativeInlining (variable_optimization.ts lines 536-538):
     // "Context can only be inlined into other variables."
-    let mut context_vars: HashMap<XrefId, IrExpression<'a>> = HashMap::new();
+    let mut context_vars: HashMap<XrefId, IrExpression<'a>> = HashMap::default();
     for op in handler_ops.iter() {
         if let UpdateOp::Variable(var) = op {
             if var.kind == SemanticVariableKind::Context {
@@ -4046,8 +4047,8 @@ fn inline_context_vars_in_handler_ops<'a>(
     }
 
     // Count usages of context variables, tracking which are used in Variable ops only
-    let mut usage_counts: HashMap<XrefId, usize> = HashMap::new();
-    let mut var_op_usages: HashMap<XrefId, HashSet<XrefId>> = HashMap::new(); // context_xref -> set of using var xrefs
+    let mut usage_counts: HashMap<XrefId, usize> = HashMap::default();
+    let mut var_op_usages: HashMap<XrefId, HashSet<XrefId>> = HashMap::default(); // context_xref -> set of using var xrefs
 
     for op in handler_ops.iter() {
         if let UpdateOp::Variable(var) = op {
@@ -4093,7 +4094,7 @@ fn inline_context_vars_in_handler_ops<'a>(
     // Determine which context variables can be inlined:
     // - Used exactly once
     // - Used only in a Variable op (not in property bindings, etc.)
-    let mut to_inline: HashSet<XrefId> = HashSet::new();
+    let mut to_inline: HashSet<XrefId> = HashSet::default();
     for (ctx_xref, count) in &usage_counts {
         if *count == 1 {
             // Check if the single usage is in a Variable op

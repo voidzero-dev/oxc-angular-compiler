@@ -16,9 +16,8 @@
 //!
 //! Ported from Angular's `template/pipeline/src/phases/strip_nonrequired_parentheses.ts`.
 
-use std::collections::HashSet;
-
 use oxc_allocator::{Allocator, Box as ArenaBox};
+use rustc_hash::FxHashSet as HashSet;
 
 use crate::ast::expression::{AngularExpression, BinaryOperator};
 use crate::ir::expression::{
@@ -40,7 +39,7 @@ pub fn strip_nonrequired_parentheses(job: &mut ComponentCompilationJob<'_>) {
     // Process all views
     for view in job.all_views_mut() {
         // Pass 1: Find required parentheses
-        let mut required_parens: HashSet<*const ()> = HashSet::new();
+        let mut required_parens: HashSet<*const ()> = HashSet::default();
 
         for op in view.create.iter() {
             visit_expressions_for_required_parens(op, &mut required_parens);
@@ -782,7 +781,7 @@ pub fn strip_nonrequired_parentheses_for_host(job: &mut HostBindingCompilationJo
     let allocator = job.allocator;
 
     // Pass 1: Find required parentheses
-    let mut required_parens: HashSet<*const ()> = HashSet::new();
+    let mut required_parens: HashSet<*const ()> = HashSet::default();
 
     for op in job.root.create.iter() {
         visit_expressions_for_required_parens(op, &mut required_parens);
