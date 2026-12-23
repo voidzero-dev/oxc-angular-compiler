@@ -971,7 +971,7 @@
   {
     "id": "dynamic-injection-token",
     "category": "DIVERGENCE",
-    "reason": "The argument of `@Attribute` or `@Inject` is not a literal, a call for example: the factory is `ɵɵinvalidFactory()`, or the declaration has `null` where ngtsc has `{ attribute: unknown; }`.",
+    "reason": "The argument of `@Attribute` is not a literal, a call for example: the factory is `ɵɵinvalidFactory()`, or the declaration has `null` where ngtsc has `{ attribute: unknown; }`.",
     "specs": {
       "compliance/declaration-only": [
         "compliance tests (declaration-only emit) [r3_view_compiler_di/di] should create factory methods"

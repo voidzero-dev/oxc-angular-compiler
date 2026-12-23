@@ -236,6 +236,7 @@ let ok = true
 for (const backend of backends) {
   const start = performance.now()
   const results = await runBackend(backend)
+  if (results.length === 0) throw new Error(`No spec of the ${backend} backend was selected`)
   writeFileSync(join(RESULTS_DIR, `${backend}.json`), JSON.stringify(results, null, 1))
   ok = check(backend, results) && ok
   console.log(`${results.length} specs in ${((performance.now() - start) / 1000).toFixed(1)} s`)
