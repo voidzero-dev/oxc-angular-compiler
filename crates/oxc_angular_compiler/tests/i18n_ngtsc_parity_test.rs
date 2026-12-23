@@ -189,3 +189,15 @@ fn the_last_of_a_repeated_class_or_style_attribute_is_kept() {
     // The other attributes are all there.
     check(LATEST, r#"<b foo="a" foo="b"></b>"#, &[r#"consts:[["foo","a","foo","b"]]"#]);
 }
+
+#[test]
+fn empty_bindings_take_part_in_directive_matching_only() {
+    check(LATEST, "<b [class.d]></b>", &[r#"decls:1,vars:0,consts:[[3,"d"]]"#]);
+    check(LATEST, r#"<b [style.e.px]=""></b>"#, &[r#"decls:1,vars:0,consts:[[3,"e"]]"#]);
+    // An attribute binding does not, so it has no value to render.
+    check(
+        LATEST,
+        r#"<b [attr.f]="" [attr.g]="1"></b>"#,
+        &["decls:1,vars:1,template:", r#"ɵɵdomElement(0,"b");"#, r#"ɵɵattribute("g",1);"#],
+    );
+}
