@@ -403,10 +403,10 @@ fn extract_comments(css: &str) -> (String, Vec<String>) {
                 // Preserve only the newlines that were inside the comment. Angular
                 // v22 no longer appends an extra trailing newline (the old `+ '\n'`),
                 // so removing a comment doesn't insert blank lines.
-                let newline_count = comment.bytes().filter(|&b| b == b'\n').count();
                 let mut preserved = String::new();
-                for _ in 0..newline_count {
-                    preserved.push('\n');
+                for (position, _) in comment.match_indices('\n') {
+                    let is_crlf = comment[..position].ends_with('\r');
+                    preserved.push_str(if is_crlf { "\r\n" } else { "\n" });
                 }
                 comments.push(preserved);
             }
@@ -420,11 +420,16 @@ fn extract_comments(css: &str) -> (String, Vec<String>) {
     (result, comments)
 }
 
-/// Whether `comment` (starting with `/*`) is a sourcemap comment:
-/// `/* # source...` or `/*# source...`, like `r"/\*\s*#\s*source"`.
+/// Whether `comment` is a sourcemap comment, Angular's `_commentWithHashRe`:
+/// `/\/\*\s*#\s*source(Mapping)?URL=/`. It may be in the text after another `/*`.
 fn is_sourcemap_comment(comment: &str) -> bool {
-    let trimmed = comment[2..].trim_start();
-    trimmed.starts_with('#') && trimmed[1..].trim_start().starts_with("source")
+    comment.match_indices("/*").any(|(start, _)| {
+        comment[start + 2..]
+            .trim_start_matches(is_js_space)
+            .strip_prefix('#')
+            .and_then(|rest| rest.trim_start_matches(is_js_space).strip_prefix("source"))
+            .is_some_and(|rest| rest.strip_prefix("Mapping").unwrap_or(rest).starts_with("URL="))
+    })
 }
 
 /// Restore comments from placeholders.

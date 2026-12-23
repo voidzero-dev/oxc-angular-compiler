@@ -340,14 +340,28 @@ fn test_multibyte_utf8_preserved_in_css_values() {
 fn test_finalize_preserves_unicode() {
     // Full pipeline with Sass-compiled CSS containing actual bullet character
     let css = ".test:after { content: \"\u{2022}\"; }";
-    let result =
-        finalize_component_style(css, true, "_ngcontent-%COMP%", "_nghost-%COMP%", true, None, None);
+    let result = finalize_component_style(
+        css,
+        true,
+        "_ngcontent-%COMP%",
+        "_nghost-%COMP%",
+        true,
+        None,
+        None,
+    );
     assert!(result.contains('\u{2022}'), "Bullet lost in full pipeline: {result}");
 
     // With @charset prefix from Sass
     let css = "@charset \"UTF-8\";\n.test:after { content: \"\u{2022}\"; }";
-    let result =
-        finalize_component_style(css, true, "_ngcontent-%COMP%", "_nghost-%COMP%", true, None, None);
+    let result = finalize_component_style(
+        css,
+        true,
+        "_ngcontent-%COMP%",
+        "_nghost-%COMP%",
+        true,
+        None,
+        None,
+    );
     assert!(result.contains('\u{2022}'), "Bullet lost with @charset: {result}");
 }
 
@@ -545,6 +559,26 @@ fn test_replace_comments_without_adding_lines() {
 fn test_keep_sourcemapping_url_comments() {
     let result = shim("b {c} /*# sourceMappingURL=data:x */", "contenta");
     assert_eq!(result, "b[contenta] {c} /*# sourceMappingURL=data:x */");
+}
+
+#[test]
+fn test_keep_only_sourcemap_comments() {
+    for (css, expected) in [
+        ("/*#source*/.a{b:c}", ".a[_ngcontent-%COMP%]{b:c}"),
+        ("/* # source: internal notes */.a{b:c}", ".a[_ngcontent-%COMP%]{b:c}"),
+        ("/*# sourceMapURL=y */.a{b:c}", ".a[_ngcontent-%COMP%]{b:c}"),
+        ("/*# sourceURL=y */.a{b:c}", "/*# sourceURL=y */.a[_ngcontent-%COMP%]{b:c}"),
+        // Angular looks for `/*#` in the whole comment.
+        (".a{b:c}/*/*#sourceURL=*/", ".a[_ngcontent-%COMP%]{b:c}/*/*#sourceURL=*/"),
+        (
+            "/* x /*\n#\tsourceMappingURL=y */.a{b:c}",
+            "/* x /*\n#\tsourceMappingURL=y */.a[_ngcontent-%COMP%]{b:c}",
+        ),
+        // The line breaks of any other comment stay as they are.
+        ("/* a\r\nb\nc\r */.a{b:c}", "\r\n\n.a[_ngcontent-%COMP%]{b:c}"),
+    ] {
+        assert_eq!(ng_shim(css), expected, "{css:?}");
+    }
 }
 
 #[test]
@@ -1850,7 +1884,9 @@ fn test_css_nesting_era_strips_rule_bodies() {
 #[test]
 fn test_newline_combinator_scopes_both_sides() {
     // Oxc deviation: Angular only splits on a space and emits `.foo\n.bar[c]`
-    // and `[h]:hover\n.child`, leaving `.foo` and `.child` unscoped.
+    // and `[h]:hover\n.child`, leaving `.foo` and `.child` unscoped. An app
+    // built by the Angular CLI has these results, too: its stylesheet bundler
+    // prints the selector as `.foo .bar` before the compiler reads it.
     assert_eq!(ng_shim(".foo\n.bar {}"), ".foo[_ngcontent-%COMP%]   .bar[_ngcontent-%COMP%] {}");
     assert_eq!(
         ng_shim(":host:hover\n.child {}"),
