@@ -1327,6 +1327,329 @@
           "message": "Unsupported call to the input function. This function can only be used as the initializer of a property on a @Component or @Directive class"
         }
       ]
+    },
+    {
+      "name": "ng_module_scope",
+      "files": {
+        "ng_module_scope.ts": "import { Component, Directive, Injectable, NgModule, Pipe, forwardRef } from '@angular/core';\nimport { CommonModule } from '@angular/common';\n@Component({ selector: 'c-c', template: '', standalone: false }) export class C {}\n@Directive({ selector: '[d]', standalone: false }) export class D {}\n@Pipe({ name: 'p', standalone: false }) export class P { transform() {} }\n@Component({ selector: 's-c', template: '' }) export class SC {}\n@Directive({ selector: '[sd]' }) export class SD {}\n@Pipe({ name: 'sp' }) export class SP { transform() {} }\n@Directive({ standalone: false }) export class NoSelector {}\n@Component({ template: '', standalone: false }) export class NoSelectorComponent {}\n@Directive({ standalone: false }) export class NoSelector2 {}\nexport class Plain {}\n@Injectable() export class Srv {}\nconst LIST = [SC, Plain];\n@NgModule({ declarations: [C, D, P], exports: [C, D, P] }) export class Good {}\n@NgModule({ declarations: [SC, SD, SP] }) export class A1 {}\n@NgModule({ declarations: [Plain, Srv, Good] }) export class A2 {}\n@NgModule({ declarations: LIST }) export class A3 {}\n@NgModule({ imports: [C, D, P] }) export class A4 {}\n@NgModule({ imports: [Plain, Srv] }) export class A5 {}\n@NgModule({ imports: [A1, A2] }) export class A6 {}\n@NgModule({ exports: [A1] }) export class A7 {}\n@NgModule({ imports: [A7], exports: [A7] }) export class A8 {}\n@NgModule({ exports: [SC, C, Plain, Srv] }) export class A9 {}\n@NgModule({ imports: [CommonModule], exports: [SD, P] }) export class A10 {}\n@NgModule({ imports: [A11] }) export class A11 {}\n@NgModule({ exports: [A12] }) export class A12 {}\n@NgModule({ imports: [forwardRef(() => A14)] }) export class A13 {}\n@NgModule({ imports: [A13] }) export class A14 {}\n@NgModule({ declarations: [NoSelector] }) export class A15 {}\n@NgModule({ declarations: [NoSelector2], imports: [Plain] }) export class A16 {}\n// Fine ones.\n@NgModule({ imports: [Good, SC, SD, SP], exports: [Good, SC, SD, SP, C, D, P] }) export class V1 {}\n@NgModule({ imports: [CommonModule, V1], exports: [CommonModule, V1] }) export class V2 {}\n@NgModule({ declarations: [NoSelectorComponent] }) export class V3 {}\n@NgModule({ exports: [[Good], { ngModule: V1 } as any] }) export class V4 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG6007",
+          "at": "6:60+2",
+          "message": "The Component 'SC' is declared by more than one NgModule",
+          "related": [
+            "16:28+2 'SC' is listed in the declarations of the NgModule 'A1'",
+            "18:48+2 'SC' is listed in the declarations of the NgModule 'A3'"
+          ]
+        },
+        {
+          "code": "NG2004",
+          "at": "9:1+60",
+          "message": "Directive NoSelector has no selector, please add it!"
+        },
+        {
+          "code": "NG6008",
+          "at": "16:28+2",
+          "message": "Component SC is standalone, and cannot be declared in an NgModule. Did you mean to import it instead?"
+        },
+        {
+          "code": "NG6008",
+          "at": "16:32+2",
+          "message": "Directive SD is standalone, and cannot be declared in an NgModule. Did you mean to import it instead?"
+        },
+        {
+          "code": "NG6008",
+          "at": "16:36+2",
+          "message": "Pipe SP is standalone, and cannot be declared in an NgModule. Did you mean to import it instead?"
+        },
+        {
+          "code": "NG6001",
+          "at": "17:28+5",
+          "message": "The class 'Plain' is listed in the declarations of the NgModule 'A2', but is not a directive, a component, or a pipe. Either remove it from the NgModule's declarations, or add an appropriate Angular decorator",
+          "related": [
+            "12:14+5 'Plain' is declared here"
+          ]
+        },
+        {
+          "code": "NG6001",
+          "at": "17:35+3",
+          "message": "The class 'Srv' is listed in the declarations of the NgModule 'A2', but is not a directive, a component, or a pipe. Either remove it from the NgModule's declarations, or add an appropriate Angular decorator",
+          "related": [
+            "13:28+3 'Srv' is declared here"
+          ]
+        },
+        {
+          "code": "NG6001",
+          "at": "17:40+4",
+          "message": "The class 'Good' is listed in the declarations of the NgModule 'A2', but is not a directive, a component, or a pipe. Either remove it from the NgModule's declarations, or add an appropriate Angular decorator",
+          "related": [
+            "15:73+4 'Good' is declared here"
+          ]
+        },
+        {
+          "code": "NG6008",
+          "at": "18:27+4",
+          "message": "Component SC is standalone, and cannot be declared in an NgModule. Did you mean to import it instead?"
+        },
+        {
+          "code": "NG6001",
+          "at": "18:27+4",
+          "message": "The class 'Plain' is listed in the declarations of the NgModule 'A3', but is not a directive, a component, or a pipe. Either remove it from the NgModule's declarations, or add an appropriate Angular decorator",
+          "related": [
+            "12:14+5 'Plain' is declared here"
+          ]
+        },
+        {
+          "code": "NG2011",
+          "at": "19:23+1",
+          "message": "The component 'C' appears in 'imports', but is not standalone and cannot be imported directly",
+          "related": [
+            "15:73+4 It can be imported using its 'Good' NgModule instead"
+          ]
+        },
+        {
+          "code": "NG2011",
+          "at": "19:26+1",
+          "message": "The directive 'D' appears in 'imports', but is not standalone and cannot be imported directly",
+          "related": [
+            "15:73+4 It can be imported using its 'Good' NgModule instead"
+          ]
+        },
+        {
+          "code": "NG2011",
+          "at": "19:29+1",
+          "message": "The pipe 'P' appears in 'imports', but is not standalone and cannot be imported directly",
+          "related": [
+            "15:73+4 It can be imported using its 'Good' NgModule instead"
+          ]
+        },
+        {
+          "code": "NG6002",
+          "at": "20:23+5",
+          "message": "'Plain' does not appear to be an NgModule class",
+          "related": [
+            "12:14+5 Is it missing an @NgModule annotation?"
+          ]
+        },
+        {
+          "code": "NG6002",
+          "at": "20:30+3",
+          "message": "'Srv' does not appear to be an NgModule class",
+          "related": [
+            "13:28+3 Is it missing an @NgModule annotation?"
+          ]
+        },
+        {
+          "code": "NG6002",
+          "at": "21:23+2",
+          "message": "This import contains errors, which may affect components that depend on this NgModule"
+        },
+        {
+          "code": "NG6002",
+          "at": "21:27+2",
+          "message": "This import contains errors, which may affect components that depend on this NgModule"
+        },
+        {
+          "code": "NG6003",
+          "at": "22:23+2",
+          "message": "This export contains errors, which may affect components that depend on this NgModule"
+        },
+        {
+          "code": "NG6002",
+          "at": "23:23+2",
+          "message": "This import contains errors, which may affect components that depend on this NgModule"
+        },
+        {
+          "code": "NG6003",
+          "at": "23:38+2",
+          "message": "This export contains errors, which may affect components that depend on this NgModule"
+        },
+        {
+          "code": "NG6004",
+          "at": "24:23+2",
+          "message": "Can't be exported from this NgModule, as it must be imported first"
+        },
+        {
+          "code": "NG6004",
+          "at": "24:27+1",
+          "message": "Can't be exported from this NgModule, as it must be either declared by this NgModule, or imported here via its NgModule first"
+        },
+        {
+          "code": "NG6003",
+          "at": "24:30+5",
+          "message": "'Plain' does not appear to be an NgModule, Component, Directive, or Pipe class",
+          "related": [
+            "12:14+5 Is it missing an Angular annotation?"
+          ]
+        },
+        {
+          "code": "NG6003",
+          "at": "24:37+3",
+          "message": "'Srv' does not appear to be an NgModule, Component, Directive, or Pipe class",
+          "related": [
+            "13:28+3 Is it missing an Angular annotation?"
+          ]
+        },
+        {
+          "code": "NG6004",
+          "at": "25:48+2",
+          "message": "Can't be exported from this NgModule, as it must be imported first"
+        },
+        {
+          "code": "NG6004",
+          "at": "25:52+1",
+          "message": "Can't be exported from this NgModule, as it must be either declared by this NgModule, or imported here via its NgModule first"
+        },
+        {
+          "code": "NG6002",
+          "at": "26:44+3",
+          "message": "NgModule \"import\" field contains a cycle"
+        },
+        {
+          "code": "NG6003",
+          "at": "27:44+3",
+          "message": "NgModule \"export\" field contains a cycle"
+        },
+        {
+          "code": "NG6002",
+          "at": "28:40+3",
+          "message": "This import contains errors, which may affect components that depend on this NgModule"
+        },
+        {
+          "code": "NG6002",
+          "at": "28:62+3",
+          "message": "NgModule \"import\" field contains a cycle"
+        },
+        {
+          "code": "NG6002",
+          "at": "31:52+5",
+          "message": "'Plain' does not appear to be an NgModule class",
+          "related": [
+            "12:14+5 Is it missing an @NgModule annotation?"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "declared_twice",
+      "files": {
+        "declared_twice.ts": "import { Component, Directive, NgModule, Pipe } from '@angular/core';\n@Component({ selector: 'c-c', template: '', standalone: false }) export class C {}\n@Directive({ selector: '[d]', standalone: false }) export class D {}\n@Pipe({ name: 'p', standalone: false }) export class P { transform() {} }\n@Pipe({ name: 'o', standalone: false }) export class Once { transform() {} }\nconst LIST = [P];\n@NgModule({ declarations: [C, D, D, Once] }) export class M1 {}\n@NgModule({ declarations: [C, LIST] }) export class M2 {}\n@NgModule({ declarations: [[C], LIST], exports: [P] }) export class M3 {}\n@NgModule({ declarations: [] }) export class M4 {}\n@NgModule({ imports: [M1, M4] }) export class M5 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG6007",
+          "at": "2:79+1",
+          "message": "The Component 'C' is declared by more than one NgModule",
+          "related": [
+            "7:28+1 'C' is listed in the declarations of the NgModule 'M1'",
+            "8:28+1 'C' is listed in the declarations of the NgModule 'M2'",
+            "9:29+1 'C' is listed in the declarations of the NgModule 'M3'"
+          ]
+        },
+        {
+          "code": "NG6007",
+          "at": "4:54+1",
+          "message": "The Pipe 'P' is declared by more than one NgModule",
+          "related": [
+            "8:53+2 'P' is listed in the declarations of the NgModule 'M2'",
+            "9:69+2 'P' is listed in the declarations of the NgModule 'M3'"
+          ]
+        },
+        {
+          "code": "NG6002",
+          "at": "11:23+2",
+          "message": "This import contains errors, which may affect components that depend on this NgModule"
+        }
+      ]
+    },
+    {
+      "name": "providers",
+      "files": {
+        "providers.ts": "import { Component, Directive, Inject, Injectable, InjectionToken, NgModule, Service, forwardRef } from '@angular/core';\nexport class NoCtor {}\nexport class NoParams { constructor() {} }\nexport class Undecorated { constructor(readonly x: string) {} }\nexport class Inherits extends Undecorated {}\nexport class WithFac { static ɵfac: any; constructor(readonly x: string) {} }\n@Injectable() export class Srv { constructor(readonly x: NoParams) {} }\n@Service() export class NewSrv {}\n@Directive() export class Dir { constructor(readonly x: NoParams) {} }\nconst T = new InjectionToken<unknown>('t');\nconst LIST = [Undecorated];\nconst USE = { provide: T, useClass: Undecorated };\nconst Alias = Undecorated;\ndeclare const external: any;\n@Directive({ providers: [Undecorated] }) export class A1 {}\n@Directive({ providers: LIST }) export class A2 {}\n@Directive({ providers: [USE, LIST] }) export class A3 {}\n@Directive({ providers: [{ provide: T, useClass: Undecorated }, [Alias]] }) export class A4 {}\n@Component({ template: '{{a b}}', viewProviders: [Undecorated], providers: [Undecorated] }) export class A5 {}\n@NgModule({ providers: [NoCtor, Undecorated, ...LIST] }) export class A6 {}\n// Fine ones.\n@Component({ template: '', providers: [NoCtor, NoParams, Inherits, WithFac, Srv, NewSrv, Dir], viewProviders: [Srv] }) export class V1 {}\n@Directive({ providers: [{ provide: T, useClass: Undecorated, deps: [T] }, { provide: T, useExisting: Undecorated }] }) export class V2 {}\n@Directive({ providers: [{ provide: T, useFactory: () => new Undecorated('') }, { provide: Undecorated, useValue: 1 }] }) export class V3 {}\n@NgModule({ providers: [external, forwardRef(() => Undecorated)] }) export class V4 {}\n@Directive({ providers: external }) export class V5 {}\n@NgModule({}) export class V6 { constructor(@Inject(T) readonly t: unknown) {} }\n"
+      },
+      "errors": [
+        {
+          "code": "NG2005",
+          "at": "15:26+11",
+          "message": "The class 'Undecorated' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Undecorated', or configure a different provider (such as a provider with 'useFactory')",
+          "related": [
+            "4:1+63 'Undecorated' is declared here"
+          ]
+        },
+        {
+          "code": "NG2005",
+          "at": "16:25+4",
+          "message": "The class 'Undecorated' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Undecorated', or configure a different provider (such as a provider with 'useFactory')",
+          "related": [
+            "4:1+63 'Undecorated' is declared here"
+          ]
+        },
+        {
+          "code": "NG2005",
+          "at": "17:25+11",
+          "message": "The class 'Undecorated' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Undecorated', or configure a different provider (such as a provider with 'useFactory')",
+          "related": [
+            "4:1+63 'Undecorated' is declared here"
+          ]
+        },
+        {
+          "code": "NG2005",
+          "at": "17:25+11",
+          "message": "The class 'Undecorated' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Undecorated', or configure a different provider (such as a provider with 'useFactory')",
+          "related": [
+            "4:1+63 'Undecorated' is declared here"
+          ]
+        },
+        {
+          "code": "NG2005",
+          "at": "18:50+11",
+          "message": "The class 'Undecorated' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Undecorated', or configure a different provider (such as a provider with 'useFactory')",
+          "related": [
+            "4:1+63 'Undecorated' is declared here"
+          ]
+        },
+        {
+          "code": "NG2005",
+          "at": "18:66+5",
+          "message": "The class 'Undecorated' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Undecorated', or configure a different provider (such as a provider with 'useFactory')",
+          "related": [
+            "4:1+63 'Undecorated' is declared here"
+          ]
+        },
+        {
+          "code": "NG2005",
+          "at": "19:51+11",
+          "message": "The class 'Undecorated' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Undecorated', or configure a different provider (such as a provider with 'useFactory')",
+          "related": [
+            "4:1+63 'Undecorated' is declared here"
+          ]
+        },
+        {
+          "code": "NG2005",
+          "at": "19:77+11",
+          "message": "The class 'Undecorated' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Undecorated', or configure a different provider (such as a provider with 'useFactory')",
+          "related": [
+            "4:1+63 'Undecorated' is declared here"
+          ]
+        },
+        {
+          "code": "NG2005",
+          "at": "20:24+30",
+          "message": "The class 'Undecorated' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Undecorated', or configure a different provider (such as a provider with 'useFactory')",
+          "related": [
+            "4:1+63 'Undecorated' is declared here"
+          ]
+        },
+        {
+          "code": "NG2005",
+          "at": "20:33+11",
+          "message": "The class 'Undecorated' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Undecorated', or configure a different provider (such as a provider with 'useFactory')",
+          "related": [
+            "4:1+63 'Undecorated' is declared here"
+          ]
+        }
+      ]
     }
   ]
 }

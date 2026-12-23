@@ -21,6 +21,7 @@ mod import_elision;
 pub(crate) mod lib_type_names;
 mod metadata;
 mod namespace_registry;
+mod scope_errors;
 pub(crate) mod signal_debug_name;
 mod source_locations;
 mod transform;

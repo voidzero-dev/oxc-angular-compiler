@@ -351,7 +351,7 @@ pub(crate) fn schemas_error<'a>(
 
 /// What ngtsc's metadata registry has for a class of this file.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum LocalKind {
+pub(super) enum LocalKind {
     /// A component or directive, by its name in messages, or a pipe.
     Declarable {
         kind: &'static str,
@@ -364,7 +364,7 @@ enum LocalKind {
 
 /// How ngtsc registers `class`. `None` when that depends on an error of the
 /// class itself, which is reported there.
-fn local_kind<'a>(
+pub(super) fn local_kind<'a>(
     class: &'a Class<'a>,
     consts: &StringConsts<'a>,
     implicit_standalone: bool,
@@ -411,7 +411,8 @@ pub(super) fn is_standalone_component<'a>(
     )
 }
 
-/// The NgModule of this file that declares `class`, and whether it exports it.
+/// The one NgModule of this file that declares `class`, and whether it exports
+/// it.
 fn declaring_module<'a>(
     class: &'a Class<'a>,
     classes: &[DeclaredClass<'a, 'a>],
@@ -425,7 +426,7 @@ fn declaring_module<'a>(
             _ => false,
         }
     }
-    classes.iter().find_map(|site| {
+    let mut modules = classes.iter().filter_map(|site| {
         let module = find_angular_class_decorator(&site.class.decorators, "NgModule", consts)?;
         let config = class_decorator_config(module)?;
         let has_class = |field| {
@@ -433,7 +434,40 @@ fn declaring_module<'a>(
                 .is_some_and(|expr| names(&Evaluator::this_file(consts).evaluate(expr), class))
         };
         has_class("declarations").then(|| (site.class, has_class("exports")))
-    })
+    });
+    modules.next().filter(|_| modules.next().is_none())
+}
+
+/// NG2011 (`makeNotStandaloneDiagnostic`) for the non-standalone class `import`
+/// of this file, a `kind` in messages, in an `imports` list.
+pub(super) fn not_standalone_error<'a>(
+    import: &LocalImport<'a>,
+    kind: &str,
+    classes: &[DeclaredClass<'a, 'a>],
+    consts: &StringConsts<'a>,
+) -> Option<OxcDiagnostic> {
+    let name = import.class.id.as_ref()?.name;
+    let mut message = format!(
+        "The {kind} '{name}' appears in 'imports', but is not standalone and cannot be imported \
+         directly."
+    );
+    let hint = declaring_module(import.class, classes, consts).and_then(|(module, is_exported)| {
+        let module = module.id.as_ref()?;
+        let name = module.name;
+        Some(module.span.label(if is_exported {
+            format!("It can be imported using its '{name}' NgModule instead.")
+        } else {
+            format!(
+                "It's declared in the '{name}' NgModule, but is not exported. Consider exporting \
+                 it and importing the NgModule instead."
+            )
+        }))
+    });
+    if hint.is_none() {
+        message.push_str(" It must be imported via an NgModule.");
+    }
+    let error = ng_error(ErrorCode::ComponentImportNotStandalone, message);
+    Some(error.with_label(import.origin).and_labels(hint))
 }
 
 /// ngtsc's `validateStandaloneImports`: the errors for the classes of this
@@ -448,10 +482,9 @@ pub(crate) fn standalone_import_errors<'a>(
     imported
         .chain(imports.deferred.iter().map(|import| (import, true)))
         .filter_map(|(import, is_deferred)| {
-            let class = import.class;
-            let (kind, name) = match local_kind(class, consts, implicit_standalone)? {
+            let kind = match local_kind(import.class, consts, implicit_standalone)? {
                 LocalKind::Declarable { standalone: true, .. } => return None,
-                LocalKind::Declarable { kind, .. } => (kind, class.id.as_ref()?.name),
+                LocalKind::Declarable { kind, .. } => kind,
                 LocalKind::NgModule if !is_deferred => return None,
                 _ => {
                     let (code, message) = if is_deferred {
@@ -470,29 +503,7 @@ pub(crate) fn standalone_import_errors<'a>(
                     return Some(ng_error(code, message).with_label(import.origin));
                 }
             };
-            let mut message = format!(
-                "The {kind} '{name}' appears in 'imports', but is not standalone and cannot be \
-                 imported directly."
-            );
-            let hint =
-                declaring_module(class, classes, consts).and_then(|(module, is_exported)| {
-                    let module = module.id.as_ref()?;
-                    let name = module.name;
-                    Some(module.span.label(if is_exported {
-                        format!("It can be imported using its '{name}' NgModule instead.")
-                    } else {
-                        format!(
-                            "It's declared in the '{name}' NgModule, but is not exported. Consider \
-                         exporting it and importing the NgModule instead."
-                        )
-                    }))
-                });
-            if hint.is_none() {
-                message.push_str(" It must be imported via an NgModule.");
-            }
-            let error = ng_error(ErrorCode::ComponentImportNotStandalone, message)
-                .with_label(import.origin);
-            Some(error.and_labels(hint))
+            not_standalone_error(import, kind, classes, consts)
         })
         .collect()
 }

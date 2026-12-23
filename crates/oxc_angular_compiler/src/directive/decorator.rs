@@ -2276,7 +2276,7 @@ pub(crate) fn first_ctor<'a>(
 /// `@Service` and one that `jit: true` keeps from being analyzed, or a class
 /// with a static `ɵprov` or `ɵfac`. A class whose decorator has an error counts:
 /// that error is the one to fix.
-fn registers_injectable<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>) -> bool {
+pub(crate) fn registers_injectable<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>) -> bool {
     class.decorators.iter().any(|decorator| {
         match super::angular_class_decorator(decorator, consts) {
             Some("Component" | "Directive" | "NgModule") => class_decorator_config(decorator)

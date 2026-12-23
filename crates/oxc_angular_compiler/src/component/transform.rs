@@ -43,6 +43,7 @@ use super::metadata::{
     AngularVersion, ComponentMetadata, HostMetadata, ImportRef, TemplateDependency,
 };
 use super::namespace_registry::NamespaceRegistry;
+use super::scope_errors::{ModuleScopes, provider_errors};
 use super::signal_debug_name;
 use crate::ast::r3::{R3BoundAttribute, R3BoundEvent, SecurityContext};
 use crate::class_metadata::{
@@ -5290,6 +5291,7 @@ fn transform_angular_file_aot(
         &import_map,
     );
     let file_scope = (&string_consts, &import_map);
+    let mut module_scopes: Option<ModuleScopes<'_>> = None;
     for site in &declared_classes {
         let class = site.class;
         let stmt = site.top_level;
@@ -5535,6 +5537,8 @@ fn transform_angular_file_aot(
             let mut stops = true;
             let mut local_imports = LocalImports::default();
             let mut module_errors = std::vec::Vec::new();
+            // An NgModule is resolved with those of its errors ngtsc doesn't throw.
+            let mut is_analyzed = false;
             let argument_error = match primary {
                 Some(("Component" | "Directive", decorator)) => directive_argument_error(decorator),
                 Some(("Pipe", decorator)) => pipe_error(decorator, string_consts),
@@ -5595,6 +5599,7 @@ fn transform_angular_file_aot(
                             result.diagnostics.extend(found.errors);
                             stops = found.stops;
                             local_imports = found.imports;
+                            is_analyzed = matches!(primary, Some(("NgModule", _)));
                             stops |= module_errors
                                 .iter()
                                 .any(|error| error.severity == oxc_diagnostics::Severity::Error);
@@ -5606,16 +5611,50 @@ fn transform_angular_file_aot(
             let ctor_errors = ctor_errors(stops);
             stops |= !ctor_errors.is_empty();
             result.diagnostics.extend(ctor_errors);
-            if !stops {
+            if !stops || is_analyzed {
                 // The checks ngtsc's `resolve` makes once every class is analyzed.
                 // With an error there it doesn't look at the template either.
-                let errors = standalone_import_errors(
+                let mut errors = standalone_import_errors(
                     &local_imports,
                     &declared_classes,
                     string_consts,
                     implicit_standalone,
                 );
-                stops = !errors.is_empty();
+                let scopes = module_scopes
+                    .get_or_insert_with(|| ModuleScopes::new(&declared_classes, file_scope.0));
+                let mut only_error = None;
+                match primary {
+                    Some(("NgModule", _)) => match scopes.module_errors(
+                        class,
+                        &declared_classes,
+                        file_scope.0,
+                        implicit_standalone,
+                    ) {
+                        Ok(found) => errors.extend(found),
+                        Err(error) => only_error = Some(error),
+                    },
+                    Some((kind, _)) => {
+                        errors.extend(scopes.duplicate_declaration_error(class, kind));
+                    }
+                    None => {}
+                }
+                if let Some(error) = only_error {
+                    errors = vec![error];
+                } else if let Some((kind, decorator)) = primary
+                    && let Some(config) = crate::directive::class_decorator_config(decorator)
+                {
+                    let fields: &[&str] = match kind {
+                        "Component" => &["providers", "viewProviders"],
+                        "Pipe" => &[],
+                        _ => &["providers"],
+                    };
+                    for field in fields {
+                        if let Some(expr) = crate::directive::config_property(config, field) {
+                            errors.extend(provider_errors(expr, string_consts));
+                        }
+                    }
+                }
+                stops |= !errors.is_empty();
                 result.diagnostics.extend(errors);
             }
             if stops {

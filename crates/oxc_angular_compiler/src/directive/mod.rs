@@ -34,6 +34,7 @@ pub(crate) use decorator::find_directive_decorator;
 pub(crate) use decorator::host_errors;
 pub(crate) use decorator::{
     CtorKind, CtorScope, ImportedBase, InheritedCtor, inherited_ctor, inherited_ctor_errors,
+    registers_injectable,
 };
 pub(crate) use decorator::{
     HostKey, HostValue, angular_decorator_config, directive_flag_error, evaluate_host_metadata,

@@ -46,6 +46,14 @@ fn compile_injectors(path: &str, source: &str, options: &TransformOptions) -> Ve
     injectors(&result.code)
 }
 
+/// The codes of the errors for `source`, whose module ngtsc doesn't compile.
+fn error_codes(source: &str) -> Vec<String> {
+    let allocator = Allocator::default();
+    let result = transform_angular_file(&allocator, "app.ts", source, None, None);
+    assert_eq!(injectors(&result.code), Vec::<String>::new());
+    result.diagnostics.iter().map(|d| d.code.to_string()).collect()
+}
+
 /// The full and the partial `ɵinj` of a module, from its `imports` list
 /// (`None` for no `imports` key).
 fn both(name: &str, imports: Option<&str>) -> [String; 2] {
@@ -213,53 +221,46 @@ export class AliasModule {}
 }
 
 #[test]
-fn an_exported_component_stays_unless_imported_or_declared() {
+fn an_exported_component_is_left_out() {
     // ngtsc drops `Cmp` from `exports` and, as it has no providers, from
     // `imports` too. A component exported without being imported or declared
-    // is an error in ngtsc; Oxc keeps it, as before.
-    assert_injectors(
-        r"
+    // is an error.
+    let source = r"
 import { Component, NgModule } from '@angular/core';
 @Component({ selector: 'c', template: '' }) export class Cmp {}
 @Component({ selector: 'o', template: '' }) export class Orphan {}
-@NgModule({ imports: [Cmp], exports: [Cmp, Orphan] }) export class M {}
-",
-        &[("M", Some("Orphan"))],
-        &TransformOptions::default(),
-    );
+@NgModule({ imports: [Cmp], exports: [Cmp] }) export class M {}
+";
+    assert_injectors(source, &[("M", None)], &TransformOptions::default());
+    assert_eq!(error_codes(&source.replace("exports: [Cmp]", "exports: [Orphan]")), ["NG6004"]);
 }
 
 #[test]
-fn a_component_that_is_not_standalone_stays() {
-    // ngtsc fails here (-992011: not standalone, can't be imported). Oxc
-    // keeps such a component, alone or in a list, as before. `Dir` is left
-    // out.
-    assert_injectors(
+fn a_component_that_is_not_standalone_is_an_error() {
+    // Alone or in a list.
+    let codes = error_codes(
         r"
 import { Component, Directive, NgModule } from '@angular/core';
 @Component({ selector: 'l', template: '', standalone: false }) export class LocalNonStd {}
 @Directive({ selector: '[d]' }) export class Dir {}
 @NgModule({ imports: [LocalNonStd, [Dir, LocalNonStd]] }) export class M {}
 ",
-        &[("M", Some("LocalNonStd,LocalNonStd"))],
-        &TransformOptions::default(),
     );
+    assert_eq!(codes, ["NG2011", "NG2011"]);
 }
 
 #[test]
 fn what_is_not_known_to_be_a_directive_or_pipe_stays() {
-    // A decorator not imported from `@angular/core`, an imported class (no
-    // cross-file analysis), a `forRoot()` call, a const list, a spread and
-    // a `forwardRef` that is not Angular's all stay as written.
+    // An imported class (no cross-file analysis), a `forRoot()` call, a const
+    // list, a spread and a `forwardRef` that is not Angular's all stay as
+    // written.
     assert_injectors(
         r"
 import { NgModule } from '@angular/core';
-import { Directive } from './my-decorators';
 import { forwardRef } from './my-forward-ref';
 import { ImportedDir, RouterModule, LIST } from './lib';
-@Directive({ selector: '[x]' }) export class NotAngular {}
 @NgModule({
-  imports: [NotAngular, ImportedDir, RouterModule.forRoot([]), LIST, ...LIST, forwardRef(() => NotAngular)],
+  imports: [ImportedDir, RouterModule.forRoot([]), LIST, ...LIST, forwardRef(() => ImportedDir)],
   exports: [ImportedDir, Unknown],
 })
 export class M {}
@@ -267,11 +268,21 @@ export class M {}
         &[(
             "M",
             Some(
-                "NotAngular,ImportedDir,RouterModule.forRoot([]),LIST,...LIST,forwardRef(()=>NotAngular),ImportedDir,Unknown",
+                "ImportedDir,RouterModule.forRoot([]),LIST,...LIST,forwardRef(()=>ImportedDir),ImportedDir,Unknown",
             ),
         )],
         &TransformOptions::default(),
     );
+    // A decorator not imported from `@angular/core` makes no directive.
+    let codes = error_codes(
+        r"
+import { NgModule } from '@angular/core';
+import { Directive } from './my-decorators';
+@Directive({ selector: '[x]' }) export class NotAngular {}
+@NgModule({ imports: [NotAngular] }) export class M {}
+",
+    );
+    assert_eq!(codes, ["NG6002"]);
 }
 
 #[test]
@@ -999,8 +1010,8 @@ export class AppModule {}
     #[test]
     fn components_that_are_not_standalone_stay() {
         // ngtsc fails here (-992011: not standalone, can't be imported). Oxc
-        // keeps such a component from another file, a package or a list, as
-        // before. The directives are left out.
+        // only reports a component of this file. It keeps one from another
+        // file, a package or a list. The directives are left out.
         let dir = TempDir::new().unwrap();
         dep(&dir);
         fakelib(&dir);
@@ -1012,18 +1023,17 @@ export class AppModule {}
         check_modules(
             &dir,
             r"
-import { Component, Directive, NgModule } from '@angular/core';
+import { Directive, NgModule } from '@angular/core';
 import { NonStdCmp } from './dep';
 import { NL } from './list';
 import { LibNonStdCmp, LibDir } from 'fakelib';
-@Component({ selector: 'l', template: '', standalone: false }) export class LocalNonStd {}
 @Directive({ selector: '[d]' }) export class Dir {}
 @NgModule({
-  imports: [NonStdCmp, LibNonStdCmp, LocalNonStd, [Dir, LocalNonStd], [LibDir, LibNonStdCmp], ...NL],
+  imports: [NonStdCmp, LibNonStdCmp, [Dir, NonStdCmp], [LibDir, LibNonStdCmp], ...NL],
 })
 export class M {}
 ",
-            &[("M", Some("NonStdCmp,LibNonStdCmp,LocalNonStd,LocalNonStd,LibNonStdCmp,NL"))],
+            &[("M", Some("NonStdCmp,LibNonStdCmp,NonStdCmp,LibNonStdCmp,NL"))],
         );
     }
 

@@ -487,8 +487,9 @@ fn export_star_cycles_end() {
 import { Component, NgModule } from '@angular/core';
 import { EndModule, Missing } from './f0';
 @Component({ selector: 'app', template: '', standalone: false }) export class App {}
+@Component({ selector: 'other', template: '', standalone: false }) export class Other {}
 @NgModule({ declarations: [App], imports: [EndModule] }) export class AModule {}
-@NgModule({ declarations: [App], imports: [Missing] }) export class BModule {}
+@NgModule({ declarations: [Other], imports: [Missing] }) export class BModule {}
 ";
     let result = compile(&dir, "src/app.ts", source, &partial());
     let code = compact(&result.code);

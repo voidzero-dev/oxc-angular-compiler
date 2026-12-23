@@ -324,7 +324,8 @@ pub(super) fn find_service_decorator<'a>(
 #[derive(Default)]
 pub(super) struct ModuleList<'a> {
     pub(super) classes: std::vec::Vec<LocalImport<'a>>,
-    /// Whether the list has something of another file too.
+    /// Whether the list has something this file doesn't show, except what comes
+    /// from Angular's own packages.
     pub(super) has_others: bool,
 }
 
@@ -382,7 +383,9 @@ impl<'a> ReadList<'_, 'a> {
                     let origin = origin.unwrap_or_else(|| self.expr.span());
                     self.list.classes.push(LocalImport { class, origin });
                 }
-                value if !is_certain(value, written) => self.list.has_others = true,
+                value if !is_certain(value, written) => {
+                    self.list.has_others |= !is_from_angular(value, self.consts);
+                }
                 Value::Reference { .. } => {
                     let node = value_node_span(value, self.expr.span(), self.consts.scope());
                     return Err(self.error(value, "a class", node));
@@ -401,6 +404,17 @@ impl<'a> ReadList<'_, 'a> {
         );
         value.wrong_type_error(&message, span, self.consts.scope())
     }
+}
+
+/// Whether `value` is imported from one of Angular's own packages.
+fn is_from_angular(value: &Value<'_>, consts: &StringConsts<'_>) -> bool {
+    let Value::Reference { kind: RefKind::Import { local, namespace, .. }, .. } = value else {
+        return false;
+    };
+    local
+        .or(*namespace)
+        .and_then(|name| consts.scope().import(name))
+        .is_some_and(|import| import.module.starts_with("@angular/"))
 }
 
 /// The errors of an `@NgModule` and its fields
