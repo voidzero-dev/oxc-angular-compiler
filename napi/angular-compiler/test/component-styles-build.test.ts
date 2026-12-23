@@ -293,10 +293,7 @@ export class A {}
     })
     const { code } = output.find((file) => file.type === 'chunk')!
     const styles = minifies
-      ? [
-          '@media (max-width:600px){:host(.a) .b{color:red}}',
-          ':host ::ng-deep .i{color:red}',
-        ]
+      ? ['@media (max-width:600px){:host(.a) .b{color:red}}', ':host ::ng-deep .i{color:red}']
       : [
           '@media (max-width: 600px) { :host(.a) .b { color: red; } }',
           ':host ::ng-deep .i { color: red; }',
