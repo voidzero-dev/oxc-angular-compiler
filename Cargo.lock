@@ -1003,6 +1003,7 @@ dependencies = [
  "indexmap",
  "insta",
  "lightningcss",
+ "memchr",
  "oxc-miette",
  "oxc_allocator",
  "oxc_ast",

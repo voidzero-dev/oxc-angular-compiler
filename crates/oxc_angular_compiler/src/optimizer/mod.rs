@@ -41,6 +41,8 @@ use oxc_allocator::Allocator;
 use oxc_parser::Parser;
 use oxc_span::SourceType;
 
+use crate::util::plain_run;
+
 pub use adjust_static_members::AdjustStaticMembersTransformer;
 pub use adjust_typescript_enums::AdjustTypeScriptEnumsTransformer;
 pub use elide_metadata::ElideMetadataTransformer;
@@ -480,16 +482,23 @@ impl<'a> LineColCursor<'a> {
     }
 
     /// Line and column after every character that starts before `offset`.
+    #[expect(clippy::cast_possible_truncation, reason = "a source is under 4 GiB")]
     fn line_col(&mut self, offset: usize) -> (u32, u32) {
         if offset < self.offset {
             *self = Self::new(self.text);
         }
-        let mut chars = self.text[self.offset..].chars().peekable();
-        while let Some(ch) = chars.next() {
-            if self.offset >= offset {
+        let end = offset.min(self.text.len());
+        while self.offset < end {
+            // Most characters are one column wide and end no line.
+            let plain = plain_run(&self.text.as_bytes()[self.offset..end]);
+            self.offset += plain;
+            self.col += plain as u32;
+            if self.offset >= end {
                 break;
             }
-            if is_line_break(ch, chars.peek().copied()) {
+            let mut chars = self.text[self.offset..].chars();
+            let Some(ch) = chars.next() else { break };
+            if is_line_break(ch, chars.next()) {
                 self.line += 1;
                 self.col = 0;
             } else {
@@ -533,9 +542,29 @@ fn add_line_mappings_for_segment(
     let mut mapped_here = true;
     let mut previous_is_word = false;
 
-    let mut chars = segment.chars().peekable();
-    while let Some(ch) = chars.next() {
-        let next = chars.peek().copied();
+    let bytes = segment.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        // An ASCII character that ends no line, which most are: one column wide.
+        if byte.is_ascii() && !matches!(byte, b'\n' | b'\r') {
+            let is_word = byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$');
+            let is_space = matches!(byte, b' ' | b'\t' | b'\x0B' | b'\x0C');
+            if !(mapped_here || is_space || (is_word && previous_is_word)) {
+                builder.add_token(out_line, out_col, src_line, src_col, Some(0), None);
+            }
+            previous_is_word = is_word;
+            mapped_here = false;
+            out_col += 1;
+            src_col += 1;
+            at += 1;
+            continue;
+        }
+
+        let mut chars = segment[at..].chars();
+        let Some(ch) = chars.next() else { break };
+        at += ch.len_utf8();
+        let next = chars.next();
         let is_last = next.is_none();
         // Columns are UTF-16 code units, as `LineColCursor` counts them.
         let width = ch.len_utf16() as u32;

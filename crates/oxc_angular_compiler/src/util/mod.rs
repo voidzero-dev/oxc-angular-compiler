@@ -11,6 +11,19 @@ pub use deferred_time::*;
 pub use parse_util::*;
 pub use type_extract::*;
 
+/// How many bytes at the start of `text` are ASCII characters that end no line.
+pub fn plain_run(text: &[u8]) -> usize {
+    let is_plain = |byte: u8| byte < 0x80 && byte != b'\n' && byte != b'\r';
+    // Whole chunks without a branch per byte, which compiles to vector code
+    let (chunks, _) = text.as_chunks::<32>();
+    let plain_chunks = chunks
+        .iter()
+        .take_while(|chunk| chunk.iter().fold(true, |plain, &byte| plain & is_plain(byte)))
+        .count();
+    let start = plain_chunks * 32;
+    start + text[start..].iter().take_while(|byte| is_plain(**byte)).count()
+}
+
 /// The 1-based line and column of a byte offset in `text`, as TypeScript's
 /// `getLineAndCharacterOfPosition` (which `ngc` reports) and Babel count them: a
 /// column counts UTF-16 code units, and a line ends at LF, CR, CRLF, U+2028 or U+2029.
