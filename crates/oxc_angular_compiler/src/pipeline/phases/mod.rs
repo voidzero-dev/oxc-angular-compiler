@@ -47,6 +47,7 @@ mod naming;
 mod next_context_merging;
 mod ng_container;
 mod nonbindable;
+mod nullish_coalescing;
 mod ordering;
 pub(crate) mod parse_extracted_styles;
 mod phase_remove_content_selectors;
@@ -422,6 +423,13 @@ pub static PHASES: &[Phase] = &[
         run: local_refs::lift_local_refs,
         run_host: None,
         name: "liftLocalRefs",
+    },
+    // Phase 37b: generateNullishCoalesceExpressions (Both, before v20.0.0-next.1)
+    Phase {
+        kind: CompilationJobKind::Both,
+        run: nullish_coalescing::generate_nullish_coalesce_expressions,
+        run_host: Some(nullish_coalescing::generate_nullish_coalesce_expressions_for_host),
+        name: "generateNullishCoalesceExpressions",
     },
     // Phase 38: expandSafeReads (Both)
     Phase {

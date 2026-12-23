@@ -152,7 +152,7 @@ pub struct ComponentCompilationJob<'a> {
     /// Used for i18n dual-mode (Closure + $localize) declarations.
     pub consts_initializers: Vec<'a, OutputStatement<'a>>,
     /// Next cross-reference ID to allocate.
-    next_xref_id: u32,
+    pub(super) next_xref_id: u32,
     /// Compatibility mode for output.
     pub compatibility_mode: CompatibilityMode,
     /// Template compilation mode (Full or DomOnly).
@@ -685,7 +685,7 @@ pub struct HostBindingCompilationJob<'a> {
     /// The root unit for host bindings.
     pub root: HostBindingCompilationUnit<'a>,
     /// Next cross-reference ID to allocate.
-    next_xref_id: u32,
+    pub(super) next_xref_id: u32,
     /// Compatibility mode for output.
     pub compatibility_mode: CompatibilityMode,
     /// Template compilation mode (always DomOnly for host bindings).

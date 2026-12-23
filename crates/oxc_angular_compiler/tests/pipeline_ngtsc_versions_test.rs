@@ -441,3 +441,17 @@ fn a_listener_restores_the_view_only_when_it_needs_it_since_21_2() {
         check(version, template, &["if((rf&1)){i0.ɵɵdomElementStart(0,", "{returnctx.f();}"]);
     }
 }
+
+#[test]
+fn nullish_coalescing_is_expanded_before_v20() {
+    check(
+        "19.0.0",
+        r#"{{x ?? y}}<b (click)="f(a ?? b)" [title]="(a ?? b) ?? c?.d"></b>"#,
+        &[
+            "{lettmp_0_0;returnctx.f(((((tmp_0_0=ctx.a)!==null)&&(tmp_0_0!==undefined))?tmp_0_0:ctx.b));}",
+            "if((rf&2)){lettmp_0_0;lettmp_1_0;",
+        ],
+    );
+    check_host("19.0.0", "{'[title]': 'a ?? b'}", &["if((rf&2)){lettmp_0_0;", ":ctx.b));"]);
+    check("20.3.0", "{{x ?? y}}", &["ɵɵtextInterpolate((ctx.x??ctx.y))"]);
+}

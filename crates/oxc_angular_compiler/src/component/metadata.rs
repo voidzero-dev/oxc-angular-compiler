@@ -163,6 +163,15 @@ impl AngularVersion {
         self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Next(2))).is_ge()
     }
 
+    /// Check if `a ?? b` is emitted as it is (v20.0.0-next.1+).
+    ///
+    /// Before, the `generateNullishCoalesceExpressions` phase expanded it to
+    /// `(tmp = a) !== null && tmp !== undefined ? tmp : b` (verified against the
+    /// published `@angular/compiler@20.0.0-next.0` and `@20.0.0-next.1`).
+    pub fn emits_native_nullish_coalescing(&self) -> bool {
+        self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Next(1))).is_ge()
+    }
+
     /// Check if `ɵɵlistener` takes the global event target right after the
     /// handler (v20.0.0-next.3+).
     ///
