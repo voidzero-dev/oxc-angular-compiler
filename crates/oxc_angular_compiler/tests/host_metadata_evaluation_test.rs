@@ -845,7 +845,8 @@ fn host_listener_decorator_legacy_animation_name_is_not_checked() {
 /// ngtsc's `HOST_REG_EXP` needs a name, `[]` and `()` are plain host
 /// attributes and nothing is reported (ngtsc 19.2.15, 20.1.8, 20.2.0;
 /// `parseHostBindings` + `verifyHostBindings` of 21.2.7 and 22.0.0-next.6).
-/// The event-binding check runs on every version.
+/// The check for events (`[onclick]`) is newer: 20.3.20, 21.2.13, 22.0.0-next.12
+/// (ngtsc 19.2.14, 20.3.7 and 21.2.10 compile it).
 #[test]
 fn empty_binding_name_is_reported_from_21_2_8_and_22_0_0_next_7() {
     use oxc_angular_compiler::Prerelease;
@@ -873,20 +874,23 @@ fn empty_binding_name_is_reported_from_21_2_8_and_22_0_0_next_7() {
     }
 
     let source = source.replace("'()': 'go()'", "'[onclick]': 't'");
-    let allocator = Allocator::default();
-    let options = TransformOptions {
-        angular_version: Some(AngularVersion::new(21, 2, 7)),
-        ..TransformOptions::default()
+    let errors = |version: AngularVersion| -> Vec<String> {
+        let allocator = Allocator::default();
+        let options =
+            TransformOptions { angular_version: Some(version), ..TransformOptions::default() };
+        let result = transform_angular_file(&allocator, "/x/a.ts", &source, Some(&options), None);
+        result.diagnostics.into_iter().map(|d| d.message.to_string()).collect()
     };
-    let result = transform_angular_file(&allocator, "/x/a.ts", &source, Some(&options), None);
-    let messages: Vec<String> = result.diagnostics.iter().map(|d| d.message.to_string()).collect();
+    assert!(errors(AngularVersion::new(21, 2, 7)).is_empty());
+    let property = "Property name is missing in binding";
+    assert_eq!(errors(AngularVersion::new(21, 2, 12)), [property]);
     assert_eq!(
-        messages,
-        vec![
-            "Binding to event property 'onclick' is disallowed for security reasons, please use \
-             (click)=...\nIf 'onclick' is a directive input, make sure the directive is imported \
-             by the current module."
-        ]
+        errors(AngularVersion::new(21, 2, 13)),
+        [format!(
+            "{property}\nBinding to event property 'onclick' is disallowed for security reasons, \
+             please use (click)=...\nIf 'onclick' is a directive input, make sure the directive is \
+             imported by the current module."
+        )]
     );
 }
 

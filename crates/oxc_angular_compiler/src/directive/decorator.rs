@@ -3177,7 +3177,8 @@ pub(crate) fn host_errors<'k, 'a: 'k>(
     // 2. `createBoundHostProperties`, for each property in key order: `[]` has no
     //    property name; `[@]` / `[animate-]` has no animation trigger name.
     // 3. `validateNoEventBindings`: binding a host property or attribute to an
-    //    event (`[onclick]`, `[attr.onload]`) is disallowed.
+    //    event (`[onclick]`, `[attr.onload]`) is disallowed, in the versions that
+    //    check it in a template too.
     // Steps 1 and 2 also parse the binding's expression ([`host_expression_errors`]).
     // Only the name inside the brackets is checked, so `[ ]` and `( )` are not
     // errors.
@@ -3217,7 +3218,10 @@ pub(crate) fn host_errors<'k, 'a: 'k>(
         let kind = if is_animation { HostExpression::Animation } else { HostExpression::Property };
         errors.extend(host_expression_errors(allocator, expression, kind, syntax));
     }
-    errors.extend(properties.filter_map(|(prop, _)| host_property_event_error(prop, namespaced)));
+    if angular_version.is_none_or(|v| v.rejects_template_event_attribute_bindings()) {
+        errors
+            .extend(properties.filter_map(|(prop, _)| host_property_event_error(prop, namespaced)));
+    }
     errors
 }
 

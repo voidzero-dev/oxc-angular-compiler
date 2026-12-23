@@ -1015,3 +1015,15 @@ fn the_messages_after_the_first_250_have_functions() {
         assert!(!code.contains("functioni18n_"), "{version}");
     }
 }
+
+#[test]
+fn a_host_may_bind_to_an_event_property_before_20_3_20() {
+    let host = "{'[onclick]': 'a', '[attr.onload]': 'b'}";
+    for version in ["19.2.14", "20.3.19", "21.2.12", "22.0.0-next.11"] {
+        assert!(compile(version, "x", &format!("host: {host}")).is_ok(), "{version}");
+    }
+    for version in ["20.3.20", "21.2.13", "22.0.0-next.12", LATEST] {
+        let errors = compile(version, "x", &format!("host: {host}")).unwrap_err();
+        assert!(errors[0].starts_with("Binding to event property 'onclick' is"), "{version}");
+    }
+}

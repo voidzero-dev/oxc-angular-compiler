@@ -844,7 +844,8 @@ impl AngularVersion {
     /// Check if this version rejects a template binding to an event attribute
     /// (`[attr.onclick]`, `bind-attr.onclick`, `attr.onclick="{{x}}"`,
     /// `*attr.onclick="x"`): "Binding to event attribute 'onclick' is disallowed
-    /// for security reasons, please use (click)=...".
+    /// for security reasons, please use (click)=...". The same versions check the `host`
+    /// (`[onclick]`, `[attr.onclick]`).
     ///
     /// First in 20.3.20, 21.2.13 and 22.0.0-next.12; not in 20.3.19, 21.2.12,
     /// 22.0.0-next.11 or any 19.x, 20.0-20.2 or 21.0-21.1 release (published
