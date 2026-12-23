@@ -16,6 +16,7 @@
 //! (collectI18nConsts), ensuring correct const array ordering.
 
 use oxc_allocator::{Box, Vec as OxcVec};
+use rustc_hash::FxHashMap;
 
 use crate::ast::expression::{AbsoluteSourceSpan, LiteralPrimitive, LiteralValue, ParseSpan};
 use crate::ir::enums::DeferOpModifierKind;
@@ -67,11 +68,10 @@ pub fn configure_defer_instructions(job: &mut ComponentCompilationJob<'_>) {
     //
     // This matches Angular TS's defer_configs.ts which uses:
     //   op.loadingConfig = new ir.ConstCollectedExpr(literalOrArrayLiteral([...]))
-    let mut config_exprs: std::vec::Vec<(
+    let mut config_exprs: FxHashMap<
         XrefId,
-        Option<Box<'_, IrExpression<'_>>>,
-        Option<Box<'_, IrExpression<'_>>>,
-    )> = Vec::new();
+        (Option<Box<'_, IrExpression<'_>>>, Option<Box<'_, IrExpression<'_>>>),
+    > = FxHashMap::default();
 
     let span = ParseSpan { start: 0, end: 0 };
     let source_span = AbsoluteSourceSpan { start: 0, end: 0 };
@@ -164,7 +164,7 @@ pub fn configure_defer_instructions(job: &mut ComponentCompilationJob<'_>) {
             ));
         }
 
-        config_exprs.push((config.xref, placeholder_config_expr, loading_config_expr));
+        config_exprs.insert(config.xref, (placeholder_config_expr, loading_config_expr));
     }
 
     // Update DeferOp with config expressions
@@ -174,11 +174,10 @@ pub fn configure_defer_instructions(job: &mut ComponentCompilationJob<'_>) {
             for op in view.create.iter_mut() {
                 if let CreateOp::Defer(defer) = op {
                     // Find the config expressions for this defer block
-                    if let Some((_, placeholder_expr, loading_expr)) =
-                        config_exprs.iter_mut().find(|(xref, _, _)| *xref == defer.xref)
+                    if let Some((placeholder_expr, loading_expr)) = config_exprs.remove(&defer.xref)
                     {
-                        defer.placeholder_config = placeholder_expr.take();
-                        defer.loading_config = loading_expr.take();
+                        defer.placeholder_config = placeholder_expr;
+                        defer.loading_config = loading_expr;
                     }
                 }
             }

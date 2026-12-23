@@ -324,11 +324,11 @@ fn process_view_listeners(job: &mut ComponentCompilationJob<'_>, view_xref: Xref
     };
 
     // Iterate through create ops and update listeners
+    let mut var_xrefs = var_xrefs.into_iter().peekable();
     let mut current_idx = 0;
     for op in view.create.iter_mut() {
         // Check if this listener needs restore view (matches indices from first pass)
-        let needs_restore =
-            var_xrefs.iter().find(|(idx, _)| *idx == current_idx).map(|(_, xref)| *xref);
+        let needs_restore = var_xrefs.next_if(|(idx, _)| *idx == current_idx).map(|(_, xref)| xref);
 
         // Handle all listener-like operations
         match op {

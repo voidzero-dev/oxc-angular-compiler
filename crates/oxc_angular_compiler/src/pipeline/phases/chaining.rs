@@ -272,23 +272,21 @@ fn chain_statements<'a>(
         }
     }
 
-    // Third pass: apply chains and collect indices to remove
-    let mut to_remove: Vec<usize> = Vec::new();
+    // Third pass: apply chains
+    let mut is_chained = vec![false; statements.len()];
     for (start_idx, indices) in chains {
         // Chain all statements after the first into the first
         for &idx in indices.iter().skip(1) {
             if let Some((_, args)) = stmt_info[idx].take() {
                 chain_into_statement(allocator, &mut statements[start_idx], args);
-                to_remove.push(idx);
+                is_chained[idx] = true;
             }
         }
     }
 
-    // Sort and remove in reverse order
-    to_remove.sort_unstable();
-    for &idx in to_remove.iter().rev() {
-        statements.remove(idx);
-    }
+    // Remove the statements that are now part of the first one of their chain
+    let mut is_chained = is_chained.iter();
+    statements.retain(|_| is_chained.next() == Some(&false));
 }
 
 /// Gets the instruction name from a statement if it's a chainable instruction call.
