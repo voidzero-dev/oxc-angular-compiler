@@ -6033,6 +6033,13 @@ export class TestComponent {}
         ..Default::default()
     };
     assert!(compiles_dom_only(source, Some(&options)));
+
+    // ngtsc 21.2.28, 22.1.8 and 22.3.4 evaluate the value, so a cast is no
+    // different.
+    for empty in ["[] as any[]", "([])", "[]!"] {
+        let source = source.replace("imports: []", &format!("imports: {empty}"));
+        assert!(compiles_dom_only(&source, Some(&options)), "`imports: {empty}`");
+    }
 }
 
 /// Empty `imports` and `deferredImports` keep DomOnly mode.
@@ -6070,7 +6077,6 @@ fn test_full_mode_used_when_imports_are_not_provably_empty() {
         "imports: [...SHARED],",
         "imports: [forwardRef(() => Other)],",
         "deferredImports: [Other],",
-        "imports: [] as any[],",
     ] {
         let source = format!(
             "import {{ Component, forwardRef }} from '@angular/core';\n\

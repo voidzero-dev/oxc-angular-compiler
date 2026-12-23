@@ -5,6 +5,8 @@ expression: result.code
 import { Injectable, Inject, Optional, Input, Output, ViewChild, HostListener, HostBinding, ContentChild } from "@angular/core";
 import { __decorate } from "tslib";
 let MyService = class MyService {
+	token;
+	optService;
 	myInput = "";
 	myOutput;
 	myViewChild;
