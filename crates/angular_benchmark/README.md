@@ -59,3 +59,15 @@ $OLD --project ~/src/bitwarden/clients --packages node_modules/.pnpm --snapshot 
 $NEW --project ~/src/bitwarden/clients --packages node_modules/.pnpm --snapshot new.txt
 diff old.txt new.txt
 ```
+
+## The Vite plugin
+
+`napi/angular-compiler/benchmarks/plugin/benchmark.ts` times the transform
+hooks of the plugin on the same projects, through the native binding: files in
+parallel on the thread pool, and what stays on the main thread. Run it from
+`napi/angular-compiler`:
+
+```bash
+pnpm exec oxnode benchmarks/plugin/benchmark.ts ~/src/bitwarden/clients
+pnpm exec oxnode benchmarks/plugin/benchmark.ts ~/src/bitwarden/clients --serve
+```
