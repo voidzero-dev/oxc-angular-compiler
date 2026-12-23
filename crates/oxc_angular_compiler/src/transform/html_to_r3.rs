@@ -1384,6 +1384,9 @@ impl<'a> HtmlToR3Transform<'a> {
                     source_span: attr.span,
                     key_span: Some(attr.name_span),
                     value_span: attr.value_span,
+                    // Deliberately not the message of `i18n-title`: ngtsc emits
+                    // `const _c1 = ["title", i18n_0]` for it, outside of the function that
+                    // declares `i18n_0`, and the module fails to load with a `ReferenceError`.
                     i18n: None,
                 });
             }

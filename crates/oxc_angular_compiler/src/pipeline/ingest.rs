@@ -2607,7 +2607,6 @@ fn ingest_content<'a>(
     content: R3Content<'a>,
 ) {
     let allocator = job.allocator;
-    let xref = job.allocate_xref_id();
 
     // Handle fallback content if ng-content has meaningful children.
     // Ported from Angular's ingestContent (lines 408-422 in ingest.ts):
@@ -2635,6 +2634,9 @@ fn ingest_content<'a>(
     } else {
         None
     };
+
+    // After the fallback content, as the names of generated variables contain the ids.
+    let xref = job.allocate_xref_id();
 
     // Angular: createProjectionOp(id, content.selector, content.i18n, ...)
     let i18n_placeholder = match &content.i18n {

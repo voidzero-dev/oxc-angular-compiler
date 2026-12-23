@@ -243,3 +243,13 @@ fn an_operator_on_a_constant_is_constant_in_a_literal() {
         ],
     );
 }
+
+#[test]
+fn the_fallback_of_ng_content_comes_before_the_projection() {
+    // The number in `$index_2` is the id of the view of the `@for`.
+    check(
+        LATEST,
+        "<ng-content>@for (x of items; track x) {@if (x) {{{ $odd }}}}</ng-content>",
+        &["constɵ$index_2_r1=i0.ɵɵnextContext().$index;"],
+    );
+}
