@@ -4956,10 +4956,7 @@ fn transform_angular_file_jit(
             reads.drop_valueless(analyzer, path, |_| true);
         }
         result.dependencies.extend(analyzer.take_value_dependencies());
-        // Else their order depends on which file was compiled first.
-        if options.module_cache.is_some() {
-            result.dependencies.sort_unstable();
-        }
+        result.dependencies.sort_unstable();
         reads
     });
     #[cfg(not(feature = "cross_file_elision"))]
@@ -7866,10 +7863,7 @@ fn transform_angular_file_aot(
         && let Some(analyzer) = &cross_file_analyzer
     {
         result.dependencies.extend(analyzer.take_value_dependencies());
-        // Else their order depends on which file was compiled first.
-        if options.module_cache.is_some() {
-            result.dependencies.sort_unstable();
-        }
+        result.dependencies.sort_unstable();
     }
 
     // Taken from this parse, for exactly the classes compiled above, so it

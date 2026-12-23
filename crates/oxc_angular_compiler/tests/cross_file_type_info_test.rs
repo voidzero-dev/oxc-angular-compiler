@@ -1105,6 +1105,38 @@ fn module_cache_is_believed_until_cleared() {
     assert_contains(&compile(a, Some(&cache), false), "v=22/*E.A*/;");
 }
 
+/// The files read come in one order, whichever way the compiler is called and
+/// wherever the project is.
+#[test]
+fn dependencies_are_sorted() {
+    let names = ["v2", "v0", "v5", "v3", "v1", "v4"];
+    let imports: String =
+        names.iter().map(|name| format!("import {{ {name} }} from './{name}';\n")).collect();
+    let main = format!(
+        "import {{ Component, Input }} from '@angular/core';\n{imports}\
+         @Component({{ selector: v0 + v1 + v2, template: v3 + v4 + v5 }}) export class A {{}}\n"
+    );
+    let contents = names.map(|name| format!("export const {name} = '{name}';\n"));
+    let paths = names.map(|name| format!("{name}.ts"));
+    let mut files = vec![("a.ts", main.as_str())];
+    files.extend(paths.iter().map(String::as_str).zip(contents.iter().map(String::as_str)));
+    for jit in [false, true] {
+        for module_cache in [None, Some(ModuleCache::default())] {
+            let options = TransformOptions { module_cache, ..aot(CompilationMode::Full, true) };
+            let result = transform(&files, &TransformOptions { jit, ..options });
+            let read: Vec<_> = result
+                .dependencies
+                .iter()
+                .map(|path| std::path::Path::new(path).file_name().unwrap().to_str().unwrap())
+                .collect();
+            if !jit {
+                assert_eq!(read, ["v0.ts", "v1.ts", "v2.ts", "v3.ts", "v4.ts", "v5.ts"]);
+            }
+            assert!(read.is_sorted(), "{read:?}");
+        }
+    }
+}
+
 /// A tool can write a file with another content of the same size and set the
 /// modification time back.
 #[test]
