@@ -60,10 +60,8 @@ pub fn convert_ir_expression<'a>(
         }
 
         IrExpression::LexicalRead(lexical) => {
-            // Special cases for function parameters or context reference
-            // $event is a function parameter in event handlers
             // ctx is the context parameter itself (from resolve_contexts for conditional aliases)
-            if lexical.name.as_str() == "$event" || lexical.name.as_str() == "ctx" {
+            if lexical.name.as_str() == "ctx" {
                 OutputExpression::ReadVar(Box::new_in(
                     ReadVarExpr { name: lexical.name.clone(), source_span: lexical.source_span },
                     &allocator,

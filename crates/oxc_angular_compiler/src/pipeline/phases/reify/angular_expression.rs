@@ -150,19 +150,6 @@ fn convert_angular_expression_with_ctx<'a>(
         }
 
         AngularExpression::PropertyRead(prop) => {
-            // Special case: $event on implicit receiver becomes a local variable reference.
-            // This is used in event handlers where $event is the event parameter.
-            if prop.name.as_str() == "$event" {
-                if matches!(&prop.receiver, AngularExpression::ImplicitReceiver(_)) {
-                    return OutputExpression::ReadVar(Box::new_in(
-                        ReadVarExpr {
-                            name: Ident::from("$event"),
-                            source_span: Some(prop.source_span.to_span()),
-                        },
-                        &allocator,
-                    ));
-                }
-            }
             let receiver =
                 convert_angular_expression_with_ctx(allocator, &prop.receiver, root_xref, ctx);
             OutputExpression::ReadProp(Box::new_in(

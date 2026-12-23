@@ -9,19 +9,17 @@
 //!
 //! Ported from Angular's `template/pipeline/src/phases/resolve_names.ts`.
 
-use std::cell::RefCell;
-
 use oxc_allocator::Box;
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_str::Ident;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use crate::ast::expression::AngularExpression;
 use crate::ir::enums::SemanticVariableKind;
 use crate::ir::expression::{
-    ContextExpr, IrExpression, LexicalReadExpr, ReadVariableExpr, ResolvedCallExpr,
-    ResolvedKeyedReadExpr, ResolvedPropertyReadExpr, ResolvedSafePropertyReadExpr,
-    RestoreViewTarget, VisitorContextFlag, transform_expressions_in_create_op,
+    ContextExpr, IrExpression, ReadVariableExpr, ResolvedCallExpr, ResolvedKeyedReadExpr,
+    ResolvedPropertyReadExpr, ResolvedSafePropertyReadExpr, RestoreViewTarget, VisitorContextFlag,
+    transform_expressions_in_create_op, transform_expressions_in_expression,
     transform_expressions_in_update_op, visit_expressions_in_create_op,
     visit_expressions_in_update_op,
 };
@@ -72,20 +70,11 @@ pub fn resolve_names(job: &mut ComponentCompilationJob<'_>) {
             // of this phase, and the allocator keeps the data alive.
             let arrow_fn = unsafe { &mut **fn_ptr };
             let scope = build_scope_from_handler_ops(arrow_fn.ops.iter());
-            let fresh = FreshSlots::default();
             for op in arrow_fn.ops.iter_mut() {
                 transform_expressions_in_update_op(
                     op,
                     &|expr, _flags| {
-                        resolve_in_visitor(
-                            expr,
-                            &fresh,
-                            &scope,
-                            root_xref,
-                            None,
-                            &allocator,
-                            expressions,
-                        );
+                        resolve_leaf(expr, &scope, root_xref, None, &allocator, expressions);
                     },
                     VisitorContextFlag::NONE,
                 );
@@ -122,6 +111,9 @@ pub fn resolve_names(job: &mut ComponentCompilationJob<'_>) {
 struct ScopeMaps<'a> {
     scope: FxHashMap<Ident<'a>, XrefId>,
     local_definitions: FxHashMap<Ident<'a>, XrefId>,
+    /// Whether `$event` is the handler's parameter here. Everywhere else it is an
+    /// ordinary name (resolve_dollar_event.ts rewrites it only inside listeners).
+    has_event_param: bool,
 }
 
 impl<'a> ScopeMaps<'a> {
@@ -170,6 +162,14 @@ where
         }
     }
     maps
+}
+
+/// The scope of a listener's handler ops, where `$event` is the handler's parameter.
+fn build_listener_scope<'a, 'b>(ops: impl Iterator<Item = &'b UpdateOp<'a>>) -> ScopeMaps<'a>
+where
+    'a: 'b,
+{
+    ScopeMaps { has_event_param: true, ..build_scope_from_handler_ops(ops) }
 }
 
 /// Process create operations to build scope and resolve names.
@@ -231,7 +231,6 @@ fn process_lexical_scope_create<'a>(
     }
 
     // Second pass: Transform expressions
-    let fresh = FreshSlots::default();
     for op in ops.iter_mut() {
         match op {
             CreateOp::Listener(listener) => {
@@ -241,16 +240,15 @@ fn process_lexical_scope_create<'a>(
                 // scope/localDefinitions is built from handler_ops variables only,
                 // with NO merging from the parent view's scope. The generateVariables
                 // phase already prepends all necessary variables to handler_ops.
-                let handler_scope = build_scope_from_handler_ops(listener.handler_ops.iter());
+                let handler_scope = build_listener_scope(listener.handler_ops.iter());
 
                 // Process listener handler_ops with the handler scope
                 for handler_op in listener.handler_ops.iter_mut() {
                     transform_expressions_in_update_op(
                         handler_op,
                         &|expr, _flags| {
-                            resolve_in_visitor(
+                            resolve_leaf(
                                 expr,
-                                &fresh,
                                 &handler_scope,
                                 root_xref,
                                 current_saved_view.as_ref(),
@@ -275,15 +273,14 @@ fn process_lexical_scope_create<'a>(
             }
             CreateOp::TwoWayListener(listener) => {
                 // Per Angular's resolve_names.ts: handler ops get their own scope
-                let handler_scope = build_scope_from_handler_ops(listener.handler_ops.iter());
+                let handler_scope = build_listener_scope(listener.handler_ops.iter());
 
                 for handler_op in listener.handler_ops.iter_mut() {
                     transform_expressions_in_update_op(
                         handler_op,
                         &|expr, _flags| {
-                            resolve_in_visitor(
+                            resolve_leaf(
                                 expr,
-                                &fresh,
                                 &handler_scope,
                                 root_xref,
                                 current_saved_view.as_ref(),
@@ -297,15 +294,14 @@ fn process_lexical_scope_create<'a>(
             }
             CreateOp::AnimationListener(listener) => {
                 // Per Angular's resolve_names.ts: handler ops get their own scope
-                let handler_scope = build_scope_from_handler_ops(listener.handler_ops.iter());
+                let handler_scope = build_listener_scope(listener.handler_ops.iter());
 
                 for handler_op in listener.handler_ops.iter_mut() {
                     transform_expressions_in_update_op(
                         handler_op,
                         &|expr, _flags| {
-                            resolve_in_visitor(
+                            resolve_leaf(
                                 expr,
-                                &fresh,
                                 &handler_scope,
                                 root_xref,
                                 current_saved_view.as_ref(),
@@ -325,9 +321,8 @@ fn process_lexical_scope_create<'a>(
                     transform_expressions_in_update_op(
                         handler_op,
                         &|expr, _flags| {
-                            resolve_in_visitor(
+                            resolve_leaf(
                                 expr,
-                                &fresh,
                                 &handler_scope,
                                 root_xref,
                                 current_saved_view.as_ref(),
@@ -340,18 +335,15 @@ fn process_lexical_scope_create<'a>(
                 }
             }
             _ => {
-                // Note: RepeaterCreate falls through here. Angular's resolve_names.ts first
-                // pass (lines 88-92) processes trackByOps with its own scope, but trackByOps
-                // is always None at this phase (phase 31) — it's created later by
-                // track_fn_optimization (phase 34). The second pass processes all ops
-                // (including RepeaterCreate) via transformExpressionsInOp with the parent
-                // scope, which is what transform_expressions_in_create_op does here.
+                // Note: Angular's resolve_names.ts first pass (lines 88-92) processes the
+                // trackByOps of a RepeaterCreate with its own scope, but trackByOps is always
+                // None at this phase (phase 31) — it's created later by track_fn_optimization
+                // (phase 34).
                 transform_expressions_in_create_op(
                     op,
                     &|expr, _flags| {
-                        resolve_in_visitor(
+                        resolve_leaf(
                             expr,
-                            &fresh,
                             &scope,
                             root_xref,
                             current_saved_view.as_ref(),
@@ -411,14 +403,12 @@ fn process_lexical_scope_update<'a>(
     }
 
     // Second pass: Transform expressions
-    let fresh = FreshSlots::default();
     for op in ops.iter_mut() {
         transform_expressions_in_update_op(
             op,
             &|expr, _flags| {
-                resolve_in_visitor(
+                resolve_leaf(
                     expr,
-                    &fresh,
                     &scope,
                     root_xref,
                     current_saved_view.as_ref(),
@@ -431,65 +421,13 @@ fn process_lexical_scope_update<'a>(
     }
 }
 
-/// Slots holding subtrees that the visitor callback built and whose parent has
-/// not been resolved yet. See [`resolve_in_visitor`].
-///
-/// Keyed by the address of the slot. Slots do not move while one op list is
-/// transformed.
-type FreshSlots<'a> = RefCell<FxHashSet<*const IrExpression<'a>>>;
-
-/// Visitor callback for `transform_expressions_in_*_op`.
-///
-/// The visitor is post-order, so the children of `expr` were already passed to
-/// this callback. Running the recursive [`resolve_expression`] on `expr` again
-/// would walk the whole subtree once per level (nodes x depth). This does the
-/// same work once per node:
-///
-/// - a leaf (`LexicalRead`, `RestoreView`, `Ast`, `ExpressionRef`) is resolved in place;
-/// - an `Ast`/`ExpressionRef` leaf that became a new subtree is remembered in `fresh`.
-///   Before, that subtree was resolved once more when its parent was resolved (this
-///   second pass turns kept `Ast($event)` children into context reads). So the parent
-///   does that one pass here, only for the child slots `resolve_expression` descends
-///   into. Further passes from higher ancestors did not change anything.
-fn resolve_in_visitor<'a>(
-    expr: &mut IrExpression<'a>,
-    fresh: &FreshSlots<'a>,
-    scope: &ScopeMaps<'a>,
-    root_xref: XrefId,
-    saved_view: Option<&SavedView>,
-    allocator: &'a oxc_allocator::Allocator,
-    expressions: &ExpressionStore<'a>,
-) {
-    match resolve_leaf(expr, scope, root_xref, saved_view, allocator, expressions) {
-        Some(true) => {
-            fresh.borrow_mut().insert(std::ptr::from_ref(expr));
-        }
-        Some(false) => {}
-        None => {
-            if fresh.borrow().is_empty() {
-                return;
-            }
-            for_each_resolvable_child(expr, &mut |child| {
-                let was_fresh = fresh.borrow_mut().remove(&std::ptr::from_ref(child));
-                if was_fresh {
-                    resolve_expression(child, scope, root_xref, saved_view, allocator, expressions);
-                }
-            });
-        }
-    }
-}
-
-/// Resolve a single expression and, recursively, the children listed in
-/// [`for_each_resolvable_child`].
+/// Resolve every name read in `expr`.
 ///
 /// This handles:
 /// - `LexicalRead(name)` → `ReadVariable(xref)` if in scope
-/// - `LexicalRead(name)` → stays as-is with context property access for component properties
+/// - `LexicalRead(name)` → a read on the component context otherwise
 /// - `RestoreView(Static(xref))` → `RestoreView(Dynamic(ReadVariable(saved_view_var)))`
-/// - `Ast(PropertyRead(ImplicitReceiver, name))` → `ReadVariable` or `Context` access
-/// - `ExpressionRef` → `ReadVariable` if stored expression is PropertyRead(ImplicitReceiver, name) in scope
-///
-/// A subtree built from an `Ast`/`ExpressionRef` leaf is not descended into here.
+/// - `Ast` and `ExpressionRef` → the resolved expression
 fn resolve_expression<'a>(
     expr: &mut IrExpression<'a>,
     scope: &ScopeMaps<'a>,
@@ -498,18 +436,17 @@ fn resolve_expression<'a>(
     allocator: &'a oxc_allocator::Allocator,
     expressions: &ExpressionStore<'a>,
 ) {
-    if resolve_leaf(expr, scope, root_xref, saved_view, allocator, expressions).is_none() {
-        for_each_resolvable_child(expr, &mut |child| {
-            resolve_expression(child, scope, root_xref, saved_view, allocator, expressions);
-        });
-    }
+    transform_expressions_in_expression(
+        expr,
+        &|expr, _flags| {
+            resolve_leaf(expr, scope, root_xref, saved_view, allocator, expressions);
+        },
+        VisitorContextFlag::NONE,
+    );
 }
 
-/// Resolve `expr` in place if it is a leaf this phase rewrites.
-///
-/// Returns `None` if `expr` is not such a leaf, `Some(true)` if an `Ast` or
-/// `ExpressionRef` leaf was replaced by a subtree from [`resolve_angular_expression`],
-/// and `Some(false)` otherwise.
+/// Resolve `expr` in place if it is a leaf this phase rewrites. A subtree built from an
+/// `Ast` or `ExpressionRef` leaf is resolved whole, so nothing has to visit it again.
 fn resolve_leaf<'a>(
     expr: &mut IrExpression<'a>,
     scope: &ScopeMaps<'a>,
@@ -517,7 +454,7 @@ fn resolve_leaf<'a>(
     saved_view: Option<&SavedView>,
     allocator: &'a oxc_allocator::Allocator,
     expressions: &ExpressionStore<'a>,
-) -> Option<bool> {
+) {
     match expr {
         IrExpression::LexicalRead(lexical) => {
             // Check scope
@@ -529,33 +466,26 @@ fn resolve_leaf<'a>(
                     &allocator,
                 ));
             } else {
-                // Not in scope - access from component context (root view)
-                // $event is special - it's the event handler parameter, not a component property
-                let is_event_param = lexical.name.as_str() == "$event";
-
-                if !is_event_param {
-                    // Create PropertyRead on root context - resolve_contexts will handle
-                    // converting this to the appropriate variable reference in embedded views
-                    *expr = IrExpression::ResolvedPropertyRead(Box::new_in(
-                        ResolvedPropertyReadExpr {
-                            receiver: Box::new_in(
-                                IrExpression::Context(Box::new_in(
-                                    ContextExpr { view: root_xref, source_span: None },
-                                    &allocator,
-                                )),
+                // Not in scope - access from component context (root view).
+                // Create PropertyRead on root context - resolve_contexts will handle
+                // converting this to the appropriate variable reference in embedded views.
+                // `$event` of a listener was already replaced by resolve_dollar_event.
+                *expr = IrExpression::ResolvedPropertyRead(Box::new_in(
+                    ResolvedPropertyReadExpr {
+                        receiver: Box::new_in(
+                            IrExpression::Context(Box::new_in(
+                                ContextExpr { view: root_xref, source_span: None },
                                 &allocator,
-                            ),
-                            name: lexical.name.clone(),
-                            optional: false,
-                            source_span: lexical.source_span,
-                        },
-                        &allocator,
-                    ));
-                }
+                            )),
+                            &allocator,
+                        ),
+                        name: lexical.name.clone(),
+                        optional: false,
+                        source_span: lexical.source_span,
+                    },
+                    &allocator,
+                ));
             }
-            // If not in scope and in root view, it stays as LexicalRead for now
-            // The reify phase will convert it to ctx.propertyName
-            Some(false)
         }
 
         IrExpression::RestoreView(restore) => {
@@ -578,7 +508,6 @@ fn resolve_leaf<'a>(
                     }
                 }
             }
-            Some(false)
         }
 
         IrExpression::Ast(ast_expr) => {
@@ -589,74 +518,7 @@ fn resolve_leaf<'a>(
                 resolve_angular_expression(ast_expr.as_ref(), scope, root_xref, &allocator)
             {
                 *expr = resolved;
-                return Some(true);
             }
-
-            // Handle PropertyRead(ImplicitReceiver, name) pattern for remaining cases
-            // This handles simple lexical reads that weren't resolved above
-            if let AngularExpression::PropertyRead(prop_read) = ast_expr.as_ref() {
-                if matches!(prop_read.receiver, AngularExpression::ImplicitReceiver(_)) {
-                    let name = prop_read.name.clone();
-                    let source_span = Some(prop_read.source_span.to_span());
-
-                    // Context properties ($implicit, $index, etc.) may or may not be in scope:
-                    // - In listener handlers: generate_variables adds Variables for them,
-                    //   so they SHOULD be resolved to ReadVariable
-                    // - In update expressions: they're accessed via ctx.$index directly,
-                    //   so they should NOT be resolved
-                    //
-                    // Check scope first - if in scope, resolve it
-                    if let Some(&xref) = scope.get(&name) {
-                        // Leave name as None so the naming phase can assign the proper suffixed name
-                        *expr = IrExpression::ReadVariable(Box::new_in(
-                            ReadVariableExpr { xref, name: None, source_span },
-                            &allocator,
-                        ));
-                        return Some(false);
-                    }
-
-                    // Not in scope - check if it's a context property that should stay as-is
-                    let is_context_property = matches!(
-                        name.as_str(),
-                        "$implicit" | "$index" | "$count" | "$first" | "$last" | "$even" | "$odd"
-                    ) || name.as_str().starts_with("ɵ$");
-
-                    if is_context_property {
-                        // Context property not in scope - keep as Ast for now
-                        // reify will handle it properly (e.g., ctx.$index)
-                        return Some(false);
-                    }
-
-                    // Not a context property and not in scope - access from component context
-                    // resolve_contexts will handle converting this to the appropriate
-                    // variable reference (ctx in root view, ctx_r in embedded views)
-                    *expr = IrExpression::ResolvedPropertyRead(Box::new_in(
-                        ResolvedPropertyReadExpr {
-                            receiver: Box::new_in(
-                                IrExpression::Context(Box::new_in(
-                                    ContextExpr { view: root_xref, source_span: None },
-                                    &allocator,
-                                )),
-                                &allocator,
-                            ),
-                            name: name.clone(),
-                            optional: false,
-                            source_span,
-                        },
-                        &allocator,
-                    ));
-                    return Some(false);
-                }
-            }
-
-            // Handle ImplicitReceiver by itself (rare but possible)
-            if matches!(ast_expr.as_ref(), AngularExpression::ImplicitReceiver(_)) {
-                *expr = IrExpression::Context(Box::new_in(
-                    ContextExpr { view: root_xref, source_span: None },
-                    &allocator,
-                ));
-            }
-            Some(false)
         }
 
         IrExpression::ExpressionRef(id) => {
@@ -668,144 +530,9 @@ fn resolve_leaf<'a>(
                 resolve_angular_expression(stored_expr, scope, root_xref, &allocator)
             {
                 *expr = resolved;
-                return Some(true);
-            }
-            // Otherwise, keep the ExpressionRef - it will be converted during reify
-            Some(false)
-        }
-
-        _ => None,
-    }
-}
-
-/// Call `f` on each child of `expr` that [`resolve_expression`] descends into.
-///
-/// These IR expressions may hold nested expressions that need resolution (many
-/// are created by convert_ast_to_ir during ingest and may contain LexicalRead).
-/// Other expression types are not descended into.
-fn for_each_resolvable_child<'a>(
-    expr: &mut IrExpression<'a>,
-    f: &mut dyn FnMut(&mut IrExpression<'a>),
-) {
-    match expr {
-        // ResetView wraps an expression. This is important because save_restore_view
-        // wraps handler_expression in ResetView before resolve_names runs.
-        IrExpression::ResetView(reset) => f(reset.expr.as_mut()),
-
-        IrExpression::ResolvedCall(call) => {
-            f(call.receiver.as_mut());
-            for arg in &mut call.args {
-                f(arg);
             }
         }
 
-        IrExpression::ResolvedPropertyRead(prop) => f(prop.receiver.as_mut()),
-
-        IrExpression::ResolvedKeyedRead(keyed) => {
-            f(keyed.receiver.as_mut());
-            f(keyed.key.as_mut());
-        }
-
-        IrExpression::ResolvedBinary(binary) => {
-            f(binary.left.as_mut());
-            f(binary.right.as_mut());
-        }
-
-        // Binary expressions may contain LexicalRead operands that need resolution.
-        // This is critical for handler expressions like `activeOption = Option.A`
-        // which are converted to IrExpression::Binary during ingest.
-        IrExpression::Binary(binary) => {
-            f(binary.lhs.as_mut());
-            f(binary.rhs.as_mut());
-        }
-
-        IrExpression::ResolvedSafePropertyRead(safe) => f(safe.receiver.as_mut()),
-
-        // Ternary expressions (condition ? true : false) need all sub-expressions resolved.
-        // This is critical for handler expressions like `condition ? a : b` where
-        // a and b may contain variable references.
-        IrExpression::Ternary(ternary) => {
-            f(ternary.condition.as_mut());
-            f(ternary.true_expr.as_mut());
-            f(ternary.false_expr.as_mut());
-        }
-
-        // Safe property read (obj?.prop) - resolve the receiver
-        IrExpression::SafePropertyRead(safe) => f(safe.receiver.as_mut()),
-
-        // Safe keyed read (obj?.[key]) - resolve receiver and key
-        IrExpression::SafeKeyedRead(safe) => {
-            f(safe.receiver.as_mut());
-            f(safe.index.as_mut());
-        }
-
-        // Safe function invocation (fn?.()) - resolve receiver and arguments
-        IrExpression::SafeInvokeFunction(safe) => {
-            f(safe.receiver.as_mut());
-            for arg in &mut safe.args {
-                f(arg);
-            }
-        }
-
-        // Safe ternary (expanded safe navigation) - resolve all parts
-        IrExpression::SafeTernary(safe) => {
-            f(safe.guard.as_mut());
-            f(safe.expr.as_mut());
-        }
-
-        // Literal map (object literal) - resolve all values
-        IrExpression::LiteralMap(map) => {
-            for value in &mut map.values {
-                f(value);
-            }
-        }
-
-        // Derived literal map (object literal with some resolved values) - resolve all values
-        IrExpression::DerivedLiteralMap(map) => {
-            for value in &mut map.values {
-                f(value);
-            }
-        }
-
-        // Literal array - resolve all entries
-        IrExpression::LiteralArray(arr) => {
-            for elem in &mut arr.elements {
-                f(elem);
-            }
-        }
-
-        // Derived literal array - resolve all entries
-        IrExpression::DerivedLiteralArray(arr) => {
-            for entry in &mut arr.entries {
-                f(entry);
-            }
-        }
-
-        // Not (!expr), unary (+expr / -expr), typeof, void and parentheses - resolve the operand
-        IrExpression::Not(not) => f(not.expr.as_mut()),
-        IrExpression::Unary(unary) => f(unary.expr.as_mut()),
-        IrExpression::Typeof(typeof_expr) => f(typeof_expr.expr.as_mut()),
-        IrExpression::Void(void_expr) => f(void_expr.expr.as_mut()),
-        IrExpression::Parenthesized(paren) => f(paren.expr.as_mut()),
-
-        // `$safeNavigationMigration(...)` wrapper - resolve the wrapped expression. A listener's
-        // `handler_expression` and hoisted arrow-function bodies reach `resolve_expression`
-        // directly, not through the generic visitor, so the wrapper must be descended here.
-        IrExpression::SafeNavigationMigration(migration) => f(migration.expr.as_mut()),
-
-        // ResolvedTemplateLiteral (created by ingest for template literals with inner expressions)
-        // - resolve each inner expression so LexicalRead refs to @let vars and pipe args are resolved
-        IrExpression::ResolvedTemplateLiteral(tl) => {
-            for expr in &mut tl.expressions {
-                f(expr);
-            }
-        }
-
-        // Arrow function - resolve the names its body reads. Reads of its own parameters
-        // were already turned into plain variables during ingestion.
-        IrExpression::ArrowFunction(arrow_fn) => f(arrow_fn.body.as_mut()),
-
-        // Other expression types don't need resolution
         _ => {}
     }
 }
@@ -861,51 +588,25 @@ fn resolve_angular_expression_with_params<'a>(
                     }
                 }
 
-                // Context properties ($implicit, $index, etc.) and $event are special:
-                // - $event is the event handler parameter, never resolved to a variable
-                // - Context properties may or may not be in scope:
-                //   - In listener handlers: generate_variables adds Variables for them,
-                //     so they SHOULD be resolved to ReadVariable
-                //   - In update expressions: they're accessed via ctx.$index directly,
-                //     so they should NOT be resolved
-                //
-                // The key insight is to check scope FIRST: if the name is in scope,
-                // resolve it regardless of whether it's a "context property".
-                let is_event_param = name.as_str() == "$event";
-
-                // Check scope first - if in scope, resolve it
-                // This handles listener handlers where generate_variables adds
-                // Variables for $index, $implicit, etc.
-                if !is_event_param {
-                    if let Some(&xref) = scope.get(name) {
-                        // Found in scope - return ReadVariable
-                        return Some(IrExpression::ReadVariable(Box::new_in(
-                            ReadVariableExpr { xref, name: None, source_span },
+                if scope.has_event_param && name.as_str() == "$event" {
+                    return Some(IrExpression::OutputExpr(Box::new_in(
+                        crate::output::ast::OutputExpression::ReadVar(Box::new_in(
+                            crate::output::ast::ReadVarExpr { name: name.clone(), source_span },
                             &allocator,
-                        )));
-                    }
+                        )),
+                        &allocator,
+                    )));
                 }
 
-                // Not in scope - check if it's a context property that should stay as-is
-                let is_context_property = matches!(
-                    name.as_str(),
-                    "$implicit"
-                        | "$index"
-                        | "$count"
-                        | "$first"
-                        | "$last"
-                        | "$even"
-                        | "$odd"
-                        | "$event"
-                ) || name.as_str().starts_with("ɵ$");
-
-                if is_context_property {
-                    // Context property not in scope - keep as-is for later phases
-                    // (e.g., update expressions access ctx.$index directly)
-                    return None;
+                if let Some(&xref) = scope.get(name) {
+                    // Found in scope - return ReadVariable
+                    return Some(IrExpression::ReadVariable(Box::new_in(
+                        ReadVariableExpr { xref, name: None, source_span },
+                        &allocator,
+                    )));
                 }
 
-                // Not a context property and not in scope - access from component context
+                // Not in scope - access from component context.
                 // resolve_contexts will handle converting this to the appropriate
                 // variable reference (ctx in root view, ctx_r in embedded views)
                 Some(IrExpression::ResolvedPropertyRead(Box::new_in(
@@ -1761,20 +1462,11 @@ pub fn resolve_names_for_host(job: &mut HostBindingCompilationJob<'_>) {
         // SAFETY: We're only reading from expression_store, not modifying it
         let expressions = unsafe { &*expression_store_ptr };
         let scope = build_scope_from_handler_ops(arrow_fn.ops.iter());
-        let fresh = FreshSlots::default();
         for op in arrow_fn.ops.iter_mut() {
             transform_expressions_in_update_op(
                 op,
                 &|expr, _flags| {
-                    resolve_in_visitor(
-                        expr,
-                        &fresh,
-                        &scope,
-                        root_xref,
-                        None,
-                        &allocator,
-                        expressions,
-                    );
+                    resolve_leaf(expr, &scope, root_xref, None, &allocator, expressions);
                 },
                 VisitorContextFlag::NONE,
             );
@@ -1811,27 +1503,13 @@ fn verify_no_lexical_reads_remain(job: &mut ComponentCompilationJob<'_>) {
     // Collect errors in a RefCell to allow mutation from within the Fn closure
     let errors: RefCell<Vec<OxcDiagnostic>> = RefCell::new(Vec::new());
 
-    // `$event` inside listener handlers (IN_CHILD_OPERATION) legitimately stays
-    // a LexicalRead until reify turns it into the handler parameter. Upstream's
-    // resolveDollarEvent rewrites it to a ReadVarExpr before this check, so its
-    // verifier never sees it; this port leaves the LexicalRead in place instead,
-    // so it is exempt here.
-    let is_exempt_event_param = |lexical: &LexicalReadExpr<'_>,
-                                 flags: VisitorContextFlag|
-     -> bool {
-        flags.contains(VisitorContextFlag::IN_CHILD_OPERATION) && lexical.name.as_str() == "$event"
-    };
-
     for view in job.all_views() {
         // Check create ops
         for op in view.create.iter() {
             visit_expressions_in_create_op(
                 op,
-                &|expr, flags| {
+                &|expr, _flags| {
                     if let IrExpression::LexicalRead(lexical) = expr {
-                        if is_exempt_event_param(lexical, flags) {
-                            return;
-                        }
                         errors.borrow_mut().push(
                             OxcDiagnostic::error(format!(
                                 "AssertionError: no lexical reads should remain, but found read of {}",
@@ -1849,11 +1527,8 @@ fn verify_no_lexical_reads_remain(job: &mut ComponentCompilationJob<'_>) {
         for op in view.update.iter() {
             visit_expressions_in_update_op(
                 op,
-                &|expr, flags| {
+                &|expr, _flags| {
                     if let IrExpression::LexicalRead(lexical) = expr {
-                        if is_exempt_event_param(lexical, flags) {
-                            return;
-                        }
                         errors.borrow_mut().push(
                             OxcDiagnostic::error(format!(
                                 "AssertionError: no lexical reads should remain, but found read of {}",
@@ -1925,8 +1600,8 @@ fn verify_no_lexical_reads_remain_for_host(job: &mut HostBindingCompilationJob<'
 mod tests {
     use super::*;
     use crate::ir::expression::{
-        BinaryExpr, IrBinaryOperator, NotExpr, PipeBindingExpr, SafeInvokeFunctionExpr, SlotHandle,
-        transform_expressions_in_expression,
+        BinaryExpr, IrBinaryOperator, LexicalReadExpr, NotExpr, PipeBindingExpr,
+        SafeInvokeFunctionExpr, SlotHandle,
     };
     use crate::parser::expression::Parser;
     use oxc_allocator::{Allocator, Vec};
@@ -2013,53 +1688,35 @@ mod tests {
         expr
     }
 
-    #[derive(Clone, Copy)]
-    enum Callback {
-        /// The old callback: the recursive `resolve_expression` at every node.
-        Recursive,
-        /// The new callback.
-        Visitor,
-        /// Leaves only, without the extra pass for new subtrees.
-        LeavesOnly,
-    }
-
-    /// Runs the post-order visitor over `build()` and returns the result as text.
-    fn run(callback: Callback) -> String {
+    /// Resolves `build()` and returns the result as text.
+    fn run(has_event_param: bool) -> String {
         let allocator = Allocator::default();
         let mut store = ExpressionStore::new(&allocator);
         let mut expr = build(&allocator, &mut store);
-        let mut scope = ScopeMaps::default();
+        let mut scope = ScopeMaps { has_event_param, ..ScopeMaps::default() };
         scope.scope.insert(Ident::from("x"), XrefId::new(7));
         scope.local_definitions.insert(Ident::from("y"), XrefId::new(8));
-        let root = XrefId::new(0);
-        let fresh = FreshSlots::default();
-        transform_expressions_in_expression(
-            &mut expr,
-            &|e, _flags| match callback {
-                Callback::Recursive => {
-                    resolve_expression(e, &scope, root, None, &allocator, &store);
-                }
-                Callback::Visitor => {
-                    resolve_in_visitor(e, &fresh, &scope, root, None, &allocator, &store);
-                }
-                Callback::LeavesOnly => {
-                    resolve_leaf(e, &scope, root, None, &allocator, &store);
-                }
-            },
-            VisitorContextFlag::NONE,
-        );
+        resolve_expression(&mut expr, &scope, XrefId::new(0), None, &allocator, &store);
         format!("{expr:?}")
     }
 
-    /// The visitor callback gives the same tree as the old callback, which ran the
-    /// recursive `resolve_expression` again at every node (nodes x depth).
+    /// One visit resolves every read, also in subtrees built from stored expressions and
+    /// below parents such as a pipe binding.
     #[test]
-    fn visitor_callback_matches_recursive_resolution() {
-        let recursive = run(Callback::Recursive);
-        assert_eq!(run(Callback::Visitor), recursive);
+    fn one_pass_resolves_every_read() {
+        for has_event_param in [false, true] {
+            let resolved = run(has_event_param);
+            for unresolved in ["ExpressionRef", "Ast(", "ImplicitReceiver", "LexicalRead"] {
+                // The lexical `$event` of a listener is replaced before this phase.
+                assert!(!resolved.contains(unresolved), "{unresolved} in {resolved}");
+            }
+        }
+    }
 
-        // Resolving only the leaves is not the same: subtrees built from stored
-        // expressions under a resolving parent get one more pass.
-        assert_ne!(run(Callback::LeavesOnly), recursive);
+    /// `$event` is the handler's parameter in a listener, and a component property elsewhere.
+    #[test]
+    fn dollar_event_is_a_parameter_only_in_listeners() {
+        assert!(!run(false).contains("ReadVar("));
+        assert!(run(true).contains("ReadVar("));
     }
 }
