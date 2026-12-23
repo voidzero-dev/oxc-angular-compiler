@@ -15,7 +15,7 @@ use rustc_hash::FxHashMap;
 
 use crate::environment::{ConvertedDirective, Environment};
 use crate::golden::{BlockCase, BlockFile, GOLDEN, strs, type_parameters};
-use crate::host_elements::host_element;
+use crate::host_elements::HostFile;
 use crate::out_of_band::{OutOfBandCalls, SchemaCalls, schema_name};
 use crate::support::compare::Comparison;
 use crate::support::describe::{self, Printer};
@@ -45,6 +45,7 @@ fn generate<'t>(
     file: &'t BlockFile,
     bound: &'t R3BoundTarget<'t, '_>,
     template_offsets: &'t OffsetMap,
+    host_offsets: &'t OffsetMap,
 ) -> String {
     let converted = case.tcb_directives.iter().map(|(name, index)| (name.as_str(), *index));
     let converted: FxHashMap<&str, usize> = converted.collect();
@@ -81,7 +82,6 @@ fn generate<'t>(
         type_arguments: (!case.component.type_arguments.is_empty())
             .then(|| strs(&case.component.type_arguments)),
     };
-    let host_offsets = OffsetMap::default();
     let meta = TcbTypeCheckBlockMetadata {
         id: TypeCheckId(&case.id),
         bound_target: bound,
@@ -90,7 +90,7 @@ fn generate<'t>(
         is_standalone: case.is_standalone,
         preserve_whitespaces: case.preserve_whitespaces,
         template_offsets,
-        host_offsets: &host_offsets,
+        host_offsets,
     };
 
     let config = file.configs[case.config].into();
@@ -99,7 +99,7 @@ fn generate<'t>(
         env.directive(DirectiveId(id));
     }
     env.changes.clear();
-    let mut schema_calls = SchemaCalls::default();
+    let mut schema_calls = SchemaCalls { calls: Vec::new(), host_offsets };
     let mut out_of_band = OutOfBandCalls {
         calls: Vec::new(),
         printer: Printer { offsets: template_offsets },
@@ -115,7 +115,7 @@ fn generate<'t>(
         &mut out_of_band,
         &mut text,
     );
-    result(&text, &env.changes, &schema_calls.0, &out_of_band.calls)
+    result(&text, &env.changes, &schema_calls.calls, &out_of_band.calls)
 }
 
 #[test]
@@ -128,12 +128,17 @@ fn generates_the_text_of_upstream() {
             let expected =
                 result(&case.text, &case.env.changes, &case.schema_calls, &case.out_of_band);
             comparison.case(name, &case.name, &expected, || {
-                let host = case.target.host.as_ref().map(|host| host_element(host, &allocator));
+                let host = case.target.host.as_ref().map(|host| {
+                    let file = HostFile::new(host);
+                    (file.element(host, &allocator), file.offsets)
+                });
+                let (host, host_offsets) = host.unzip();
+                let host_offsets = host_offsets.unwrap_or_default();
                 case.target.with_bound(
                     &file.directives,
                     host.as_ref(),
                     &allocator,
-                    |bound, offsets| generate(case, file, bound, offsets),
+                    |bound, offsets| generate(case, file, bound, offsets, &host_offsets),
                 )
             });
         }

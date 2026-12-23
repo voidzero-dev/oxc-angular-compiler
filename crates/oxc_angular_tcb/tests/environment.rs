@@ -43,7 +43,9 @@ impl<'t> Environment<'t> {
     }
 
     fn answer(&mut self, kind: &str, answers: &FxHashMap<String, String>, key: &str) -> TcbExpr {
-        let Some(text) = answers.get(key) else { panic!("ngtsc does not ask for a {kind}") };
+        let Some(text) = answers.get(key) else {
+            panic!("ngtsc does not ask for the {kind} {key}")
+        };
         self.request(format!("{kind} {key}"));
         TcbExpr::new(text)
     }
@@ -78,7 +80,9 @@ impl<'t> TcbEnvironment<'t> for Environment<'t> {
 
     fn directive(&mut self, id: DirectiveId) -> &'t TcbDirectiveMetadata<'t> {
         let ConvertedDirective { name, metadata } = &self.directives[id.0 as usize];
-        let Some(metadata) = metadata else { panic!("ngtsc does not ask for a directive") };
+        let Some(metadata) = metadata else {
+            panic!("ngtsc does not ask for the directive {name}")
+        };
         self.request(format!("directive {name}"));
         metadata
     }

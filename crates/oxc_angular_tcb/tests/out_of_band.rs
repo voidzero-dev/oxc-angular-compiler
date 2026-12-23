@@ -16,6 +16,7 @@ use oxc_angular_tcb::oob::{
     TwoWayBindingConsumer,
 };
 use oxc_angular_tcb::schema::DomSchemaChecker;
+use oxc_str::Ident;
 use serde_json::{Value, json};
 
 use crate::environment::ConvertedDirective;
@@ -34,10 +35,13 @@ fn schema_names(schemas: &[SchemaMetadata]) -> Vec<&'static str> {
 }
 
 /// The calls of the schema checker.
-#[derive(Default)]
-pub struct SchemaCalls(pub Vec<Value>);
+pub struct SchemaCalls<'t> {
+    pub calls: Vec<Value>,
+    /// The offsets of the file with the class.
+    pub host_offsets: &'t OffsetMap,
+}
 
-impl DomSchemaChecker for SchemaCalls {
+impl DomSchemaChecker for SchemaCalls<'_> {
     fn check_element(
         &mut self,
         _: TypeCheckId<'_>,
@@ -48,7 +52,7 @@ impl DomSchemaChecker for SchemaCalls {
     ) {
         let span = describe::range(source_span_for_diagnostics);
         let schemas = schema_names(schemas);
-        self.0.push(json!(["checkElement", tag_name, span, schemas, host_is_standalone]));
+        self.calls.push(json!(["checkElement", tag_name, span, schemas, host_is_standalone]));
     }
 
     fn check_template_element_property(
@@ -62,7 +66,7 @@ impl DomSchemaChecker for SchemaCalls {
     ) {
         let (span, schemas) = (describe::range(span), schema_names(schemas));
         let method = "checkTemplateElementProperty";
-        self.0.push(json!([method, tag_name, name, span, schemas, host_is_standalone]));
+        self.calls.push(json!([method, tag_name, name, span, schemas, host_is_standalone]));
     }
 
     fn check_template_element_event(
@@ -76,7 +80,7 @@ impl DomSchemaChecker for SchemaCalls {
     ) {
         let (span, schemas) = (describe::range(span), schema_names(schemas));
         let method = "checkTemplateElementEvent";
-        self.0.push(json!([method, tag_name, event_name, span, schemas, has_component]));
+        self.calls.push(json!([method, tag_name, event_name, span, schemas, has_component]));
     }
 
     fn check_host_element_property(
@@ -88,8 +92,10 @@ impl DomSchemaChecker for SchemaCalls {
         schemas: &[SchemaMetadata],
     ) {
         let (span, schemas) = (describe::range(span), schema_names(schemas));
-        let element = describe::host_element_name(element);
-        self.0.push(json!(["checkHostElementProperty", element, name, span, schemas]));
+        let tag_names: Vec<_> = element.tag_names.iter().map(Ident::as_str).collect();
+        let source_span = describe::range(self.host_offsets.span(element.source_span));
+        let element = format!("HostElement({})@{source_span}", tag_names.join(","));
+        self.calls.push(json!(["checkHostElementProperty", element, name, span, schemas]));
     }
 }
 
