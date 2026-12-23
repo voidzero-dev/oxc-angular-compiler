@@ -49,6 +49,9 @@ const NG_MODULE_SCOPE =
 const INJECTOR_EXPORTS =
   'ɵinj leaves out an `exports` entry that `declarations` also lists, as a full ngtsc build does (a declaration is a component, directive or pipe, which gives no providers); ngtsc local mode keeps it'
 
+const NEWLINE_COMBINATOR =
+  'a line break in a selector separates two compounds, which are both scoped, where ngtsc scopes only the last one: it splits on spaces only. The Angular CLI prints the selector with a space before ngtsc reads it, so apps built with it have the same styles as with Oxc (issue #175, kept deliberately)'
+
 /**
  * Differences every fixture may have, matched against the labels `KnownDifference` uses. A
  * fixture whose differences are all documented here or in its own entry is reported as a known
@@ -162,6 +165,10 @@ export const KNOWN_DIFFERENCES: Record<string, KnownDifference> = {
   'regressions/formfield-alias-repro': {
     fields: ['AppComponent.ɵcmp'],
     reasons: [COMPONENT_DEPS],
+  },
+  'styles/shadow-css-newline-combinator': {
+    fields: ['NewlineCombinatorComponent.ɵcmp'],
+    reasons: [NEWLINE_COMBINATOR],
   },
   'templates/dom-only-empty-imports': {
     fields: ['DomOnlyEmptyImportsComponent.ɵcmp'],
