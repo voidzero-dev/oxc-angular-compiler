@@ -164,3 +164,10 @@ fn a_colon_after_the_path_of_a_stylesheet_url_ends_no_scheme() {
         assert_eq!(!result.code.contains(r#""link""#), loaded, "{url}: {}", result.code);
     }
 }
+
+#[test]
+fn a_style_in_ng_non_bindable_is_dropped() {
+    let result = transform(LATEST, "<div ngNonBindable><style>.a{color:red}</style>x</div>");
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert!(!result.code.contains("color"), "{}", result.code);
+}

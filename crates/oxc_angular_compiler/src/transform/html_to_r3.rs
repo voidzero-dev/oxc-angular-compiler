@@ -1154,7 +1154,10 @@ impl<'a> HtmlToR3Transform<'a> {
                 || (strips_namespaced_svg_style(self.angular_version)
                     && qualified_name == ":svg:style")
             {
-                if let Some(content) = self.get_text_content(element) {
+                // `NonBindableVisitor` drops the element without reading it.
+                if self.non_bindable_depth == 0
+                    && let Some(content) = self.get_text_content(element)
+                {
                     self.styles.push(content);
                 }
                 return None;
