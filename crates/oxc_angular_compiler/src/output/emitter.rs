@@ -24,7 +24,7 @@ use super::ast::{
     ArrowFunctionBody, BinaryOperator, DeclareVarStmt, DynamicImportUrl, FnParam, LeadingComment,
     LiteralValue, OutputExpression, OutputStatement, UnaryOperator,
 };
-use crate::util::lone_surrogate::{Piece, has_lone_surrogate, pieces};
+use crate::util::lone_surrogate::{Piece, has_lone_surrogate, pieces, split_first_piece};
 use crate::util::{ParseSourceFile, ParseSourceSpan};
 
 // ============================================================================
@@ -1445,17 +1445,20 @@ pub(crate) fn escape_string_for_linker(input: &str) -> String {
 fn escape_string_with(input: &str, escape_dollar: bool, non_ascii: NonAscii) -> String {
     let mut result = String::with_capacity(input.len() + 2);
     result.push('"');
-    // Most strings hold only characters printed as they are.
-    let plain = input
-        .bytes()
-        .take_while(|byte| {
-            matches!(byte, b' '..=b'~')
-                && !matches!(byte, b'"' | b'\\')
-                && !(escape_dollar && *byte == b'$')
-        })
-        .count();
-    result.push_str(&input[..plain]);
-    for piece in pieces(&input[plain..]) {
+    let mut rest = input;
+    loop {
+        // Most characters are printed as they are.
+        let plain = rest
+            .bytes()
+            .take_while(|byte| {
+                matches!(byte, b' '..=b'~')
+                    && !matches!(byte, b'"' | b'\\')
+                    && !(escape_dollar && *byte == b'$')
+            })
+            .count();
+        result.push_str(&rest[..plain]);
+        let Some((piece, after)) = split_first_piece(&rest[plain..]) else { break };
+        rest = after;
         let c = match piece {
             // A stored lone surrogate is printed as its `\uXXXX` escape.
             Piece::Lone(unit) => {
@@ -1470,8 +1473,6 @@ fn escape_string_with(input: &str, escape_dollar: bool, non_ascii: NonAscii) -> 
             '\n' => result.push_str("\\n"),
             '\r' => result.push_str("\\r"),
             '$' if escape_dollar => result.push_str("\\$"),
-            // ASCII printable characters (0x20-0x7E) are emitted literally
-            c if (' '..='\x7E').contains(&c) => result.push(c),
             // DEL (0x7F) is an ASCII control character and must be escaped
             '\x7F' => push_unicode_escape(&mut result, 0x7F),
             c if (c as u32) > 0x7F => match non_ascii {

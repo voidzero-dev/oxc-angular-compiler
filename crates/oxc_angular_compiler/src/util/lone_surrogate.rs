@@ -64,17 +64,25 @@ pub(crate) enum Piece {
 /// The pieces of `s`: its characters, with each stored lone surrogate as one
 /// [`Piece::Lone`].
 pub(crate) fn pieces(s: &str) -> impl Iterator<Item = Piece> + '_ {
-    let mut chars = s.chars().peekable();
+    let mut rest = s;
     std::iter::from_fn(move || {
-        let c = chars.next()?;
-        if c == MARK
-            && let Some(unit) = chars.peek().and_then(|&next| stored_unit(next))
-        {
-            chars.next();
-            return Some(Piece::Lone(unit));
-        }
-        Some(Piece::Char(c))
+        let piece;
+        (piece, rest) = split_first_piece(rest)?;
+        Some(piece)
     })
+}
+
+/// The first of the [`pieces`] of `s`, and the text after it.
+pub fn split_first_piece(s: &str) -> Option<(Piece, &str)> {
+    let mut chars = s.chars();
+    let c = chars.next()?;
+    let rest = chars.as_str();
+    if c == MARK
+        && let Some(unit) = chars.next().and_then(stored_unit)
+    {
+        return Some((Piece::Lone(unit), chars.as_str()));
+    }
+    Some((Piece::Char(c), rest))
 }
 
 /// Whether `s` stores a lone surrogate.
