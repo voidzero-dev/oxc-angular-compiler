@@ -48,21 +48,48 @@ use crate::pipeline::constant_pool::ConstantPool;
 pub enum I18nParamExpr {
     /// A string literal, e.g. `"\uFFFD0\uFFFD"`.
     Literal(String),
-    /// A reference to another message's variable, e.g. `i18n_0`.
-    Var(String),
-    /// An array of message variables, e.g. `[i18n_0, i18n_1]`.
-    Vars(Vec<String>),
+    /// Another message, e.g. `i18n_0`.
+    Message(MessageValue),
+    /// An array of messages, e.g. `[i18n_0, i18n_1]`.
+    Messages(Vec<MessageValue>),
+}
+
+/// What reads a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MessageValue {
+    /// Its variable: `i18n_0`.
+    Variable(String),
+    /// A call of the function it was extracted to: `i18n_250()`.
+    Function(String),
+}
+
+impl MessageValue {
+    /// Builds the output expression for this value.
+    pub fn to_expr<'a>(&self, allocator: &'a oxc_allocator::Allocator) -> OutputExpression<'a> {
+        let (Self::Variable(name) | Self::Function(name)) = self;
+        let read_var = OutputExpression::ReadVar(AllocBox::new_in(
+            ReadVarExpr { name: Ident::from(allocator.alloc_str(name)), source_span: None },
+            &allocator,
+        ));
+        if matches!(self, Self::Variable(_)) {
+            return read_var;
+        }
+        OutputExpression::InvokeFunction(AllocBox::new_in(
+            InvokeFunctionExpr {
+                fn_expr: AllocBox::new_in(read_var, &allocator),
+                args: AllocVec::new_in(&allocator),
+                pure: false,
+                optional: false,
+                source_span: None,
+            },
+            &allocator,
+        ))
+    }
 }
 
 impl I18nParamExpr {
     /// Builds the output expression for this value.
     pub fn to_expr<'a>(&self, allocator: &'a oxc_allocator::Allocator) -> OutputExpression<'a> {
-        let read_var = |name: &str| {
-            OutputExpression::ReadVar(AllocBox::new_in(
-                ReadVarExpr { name: Ident::from(allocator.alloc_str(name)), source_span: None },
-                &allocator,
-            ))
-        };
         match self {
             Self::Literal(value) => OutputExpression::Literal(AllocBox::new_in(
                 LiteralExpr {
@@ -71,10 +98,10 @@ impl I18nParamExpr {
                 },
                 &allocator,
             )),
-            Self::Var(name) => read_var(name),
-            Self::Vars(names) => {
+            Self::Message(message) => message.to_expr(allocator),
+            Self::Messages(messages) => {
                 let mut entries = AllocVec::new_in(&allocator);
-                entries.extend(names.iter().map(|name| read_var(name)));
+                entries.extend(messages.iter().map(|message| message.to_expr(allocator)));
                 OutputExpression::LiteralArray(AllocBox::new_in(
                     crate::output::ast::LiteralArrayExpr { entries, source_span: None },
                     &allocator,

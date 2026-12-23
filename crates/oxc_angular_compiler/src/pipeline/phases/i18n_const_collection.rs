@@ -22,13 +22,17 @@ use crate::output::ast::{
 use crate::pipeline::compilation::{ComponentCompilationJob, ConstValue};
 use crate::pipeline::constant_pool::ConstantPool;
 use crate::pipeline::phases::i18n_closure::{
-    I18nMessageMeta, I18nParamExpr, create_translation_declaration, generate_closure_var_name,
-    generate_file_based_i18n_suffix, generate_i18n_var_name,
+    I18nMessageMeta, I18nParamExpr, MessageValue, create_translation_declaration,
+    generate_closure_var_name, generate_file_based_i18n_suffix, generate_i18n_var_name,
 };
 use crate::r3::Identifiers;
 
 /// The escape sequence used for message param values.
 const ESCAPE: char = '\u{FFFD}';
+
+/// How many messages of a template are declared in its `consts` function. Each of the others
+/// gets a function of its own (see [`AngularVersion::extracts_i18n_messages`]).
+const MESSAGE_EXTRACTION_LIMIT: usize = 250;
 
 /// Prefix of ICU expressions for post processing.
 const I18N_ICU_MAPPING_PREFIX: &str = "I18N_EXP_";
@@ -69,6 +73,7 @@ pub fn collect_i18n_consts(job: &mut ComponentCompilationJob<'_>) {
         FxHashMap::default();
 
     // Collect info from all views
+    let extracts_messages = job.angular_version.is_none_or(|v| v.extracts_i18n_messages());
     for view in job.all_views() {
         for op in view.create.iter() {
             match op {
@@ -86,6 +91,8 @@ pub fn collect_i18n_consts(job: &mut ComponentCompilationJob<'_>) {
                     messages.insert(
                         msg_op.xref,
                         MessageInfo {
+                            requires_extraction: extracts_messages
+                                && messages.len() >= MESSAGE_EXTRACTION_LIMIT,
                             i18n_context: msg_op.i18n_context,
                             i18n_block: msg_op.i18n_block,
                             message_placeholder: msg_op
@@ -159,10 +166,10 @@ pub fn collect_i18n_consts(job: &mut ComponentCompilationJob<'_>) {
 
     // Map: i18n_block xref -> const index
     let mut message_const_indices: FxHashMap<XrefId, u32> = FxHashMap::default();
-    // Map: i18n_context xref -> i18n variable name (for attribute bindings)
-    let mut i18n_var_names_by_context: FxHashMap<XrefId, Ident<'_>> = FxHashMap::default();
-    // Map: i18n_context xref -> i18n variable name, for contexts owning an extracted attribute
-    let mut attr_var_names_by_context: FxHashMap<XrefId, Ident<'_>> = FxHashMap::default();
+    // Map: i18n_context xref -> message (for attribute bindings)
+    let mut i18n_values_by_context: FxHashMap<XrefId, MessageValue> = FxHashMap::default();
+    // Whether one of these contexts owns an extracted attribute
+    let mut has_attribute_values = false;
 
     // Collect view xrefs first to avoid borrowing issues
     let view_xrefs_for_messages: Vec<XrefId> = job.all_views().map(|v| v.xref).collect();
@@ -196,7 +203,7 @@ pub fn collect_i18n_consts(job: &mut ComponentCompilationJob<'_>) {
         let msg_info = msg_to_process.msg_info;
 
         // Collect messages recursively and generate statements
-        let (main_var_name, statements) = collect_message(
+        let (value, statements) = collect_message(
             &allocator,
             job.core_namespace.as_str(),
             &messages,
@@ -212,21 +219,15 @@ pub fn collect_i18n_consts(job: &mut ComponentCompilationJob<'_>) {
         if let Some(block_xref) = msg_info.i18n_block {
             // This is a regular i18n message with a corresponding i18n block.
             // Add to consts array with statements as initializers and record the index.
-            let var_name_str = allocator.alloc_str(&main_var_name);
-            let main_var = OutputExpression::ReadVar(oxc_allocator::Box::new_in(
-                ReadVarExpr { name: Ident::from(var_name_str), source_span: None },
-                &allocator,
-            ));
-            let const_index =
-                job.add_const_with_initializers(ConstValue::Expression(main_var), statements);
+            let const_index = job.add_const_with_initializers(
+                ConstValue::Expression(value.to_expr(allocator)),
+                statements,
+            );
             message_const_indices.insert(block_xref, const_index);
         } else if let Some(ctx_xref) = msg_info.i18n_context {
             // This is an i18n attribute message.
             // Add statements to consts_initializers and save the variable name.
             job.consts_initializers.extend(statements);
-            let var_name_str = allocator.alloc_str(&main_var_name);
-            let var_name_atom = Ident::from(var_name_str);
-            i18n_var_names_by_context.insert(ctx_xref, var_name_atom.clone());
 
             // This i18n message may correspond to an individual extracted attribute. If so,
             // the value of that attribute is updated to read the extracted i18n variable.
@@ -234,29 +235,25 @@ pub fn collect_i18n_consts(job: &mut ComponentCompilationJob<'_>) {
             // contain different i18n variables.
             // Ported from Angular's i18n_const_collection.ts lines 140-144.
             // The attributes are updated in one pass once every message is serialized.
-            if extracted_attributes_by_i18n_context.contains_key(&ctx_xref) {
-                attr_var_names_by_context.insert(ctx_xref, var_name_atom);
-            }
+            has_attribute_values |= extracted_attributes_by_i18n_context.contains_key(&ctx_xref);
+            i18n_values_by_context.insert(ctx_xref, value);
         }
     }
 
     // Point each i18n extracted attribute at its message's i18n variable.
-    if !attr_var_names_by_context.is_empty() {
+    if has_attribute_values {
         for view in job.all_views_mut() {
             for op in view.create.iter_mut() {
                 let CreateOp::ExtractedAttribute(attr_op) = op else { continue };
-                let Some(var_name) =
-                    attr_op.i18n_context.and_then(|ctx| attr_var_names_by_context.get(&ctx))
+                let Some(value) =
+                    attr_op.i18n_context.and_then(|ctx| i18n_values_by_context.get(&ctx))
                 else {
                     continue;
                 };
-                let var_expr = OutputExpression::ReadVar(oxc_allocator::Box::new_in(
-                    ReadVarExpr { name: *var_name, source_span: None },
-                    &allocator,
-                ));
                 attr_op.value = Some(oxc_allocator::Box::new_in(
                     crate::ir::expression::IrExpression::OutputExpr(oxc_allocator::Box::new_in(
-                        var_expr, &allocator,
+                        value.to_expr(allocator),
+                        &allocator,
                     )),
                     &allocator,
                 ));
@@ -341,7 +338,7 @@ pub fn collect_i18n_consts(job: &mut ComponentCompilationJob<'_>) {
             .unique_expressions
             .iter()
             .filter_map(|expr| {
-                let i18n_var_name = i18n_var_names_by_context.get(&expr.context)?;
+                let value = i18n_values_by_context.get(&expr.context)?;
 
                 // Add attribute name as literal
                 let name_str = allocator.alloc_str(&expr.name);
@@ -353,13 +350,7 @@ pub fn collect_i18n_consts(job: &mut ComponentCompilationJob<'_>) {
                     &allocator,
                 ));
 
-                // Add i18n variable reference
-                let i18n_var = OutputExpression::ReadVar(oxc_allocator::Box::new_in(
-                    ReadVarExpr { name: i18n_var_name.clone(), source_span: None },
-                    &allocator,
-                ));
-
-                Some(vec![name_literal, i18n_var])
+                Some(vec![name_literal, value.to_expr(allocator)])
             })
             .flatten()
             .collect();
@@ -448,6 +439,8 @@ pub fn collect_i18n_consts(job: &mut ComponentCompilationJob<'_>) {
 /// Information about an I18nMessage op.
 #[derive(Clone)]
 struct MessageInfo<'a> {
+    /// Whether the message gets a function of its own.
+    requires_extraction: bool,
     i18n_context: Option<XrefId>,
     i18n_block: Option<XrefId>,
     message_placeholder: Option<String>,
@@ -470,7 +463,8 @@ struct I18nExpressionInfo {
     context: XrefId,
 }
 
-/// Collects a message and its sub-messages, returning the main variable name and statements.
+/// Collects a message and its sub-messages, returning what reads it and the statements that
+/// declare it.
 fn collect_message<'a>(
     allocator: &'a oxc_allocator::Allocator,
     core_namespace: &'a str,
@@ -482,16 +476,16 @@ fn collect_message<'a>(
     use_external_ids: bool,
     pool: &mut ConstantPool<'a>,
     errors: &mut std::vec::Vec<OxcDiagnostic>,
-) -> (String, ArenaVec<'a, OutputStatement<'a>>) {
+) -> (MessageValue, ArenaVec<'a, OutputStatement<'a>>) {
     let mut all_statements = ArenaVec::new_in(&allocator);
 
     // Recursively collect sub-messages first
-    let mut sub_message_placeholders: FxHashMap<String, Vec<String>> = FxHashMap::default();
+    let mut sub_message_placeholders: FxHashMap<String, Vec<MessageValue>> = FxHashMap::default();
     // Placeholder -> `$localize` id of its sub-message.
     let mut associated_message_ids: FxHashMap<String, String> = FxHashMap::default();
     for &sub_msg_xref in &msg_info.sub_messages {
         if let Some(sub_msg) = messages.get(&sub_msg_xref) {
-            let (sub_var_name, sub_statements) = collect_message(
+            let (sub_value, sub_statements) = collect_message(
                 &allocator,
                 core_namespace,
                 messages,
@@ -506,7 +500,7 @@ fn collect_message<'a>(
             all_statements.extend(sub_statements);
 
             if let Some(ref placeholder) = sub_msg.message_placeholder {
-                sub_message_placeholders.entry(placeholder.clone()).or_default().push(sub_var_name);
+                sub_message_placeholders.entry(placeholder.clone()).or_default().push(sub_value);
                 if let Some(id) = &sub_msg.associated_message_id {
                     associated_message_ids.insert(placeholder.clone(), id.clone());
                 }
@@ -547,7 +541,7 @@ fn collect_message<'a>(
         file_suffix,
         use_external_ids,
     );
-    let i18n_var_name = generate_i18n_var_name(pool).to_string();
+    let i18n_var_name = generate_i18n_var_name(pool);
 
     // The meaning and description go into a JSDoc comment, so, as Angular's `tagToString` throws,
     // neither may end that comment or start another.
@@ -583,10 +577,11 @@ fn collect_message<'a>(
     );
 
     // Generate dual-mode translation declaration
-    let i18n_var_atom = Ident::from(allocator.alloc_str(&i18n_var_name));
+    let i18n_var_atom =
+        if msg_info.requires_extraction { Ident::from("msg") } else { i18n_var_name };
     let closure_var_atom = Ident::from(allocator.alloc_str(&closure_var_name));
 
-    let statements = create_translation_declaration(
+    let mut statements = create_translation_declaration(
         &allocator,
         i18n_var_atom,
         closure_var_atom,
@@ -596,8 +591,6 @@ fn collect_message<'a>(
         localized_expr,
         &meta,
     );
-
-    all_statements.extend(statements);
 
     // Angular applies post-processing after both the Closure and $localize branches:
     // `i18n_X = ɵɵi18nPostprocess(i18n_X, params?)`.
@@ -619,13 +612,37 @@ fn collect_message<'a>(
             },
             &allocator,
         ));
-        all_statements.push(OutputStatement::Expression(oxc_allocator::Box::new_in(
+        statements.push(OutputStatement::Expression(oxc_allocator::Box::new_in(
             crate::output::ast::ExpressionStatement { expr: assignment, source_span: None },
             &allocator,
         )));
     }
 
-    (i18n_var_name, all_statements)
+    if msg_info.requires_extraction {
+        statements.push(OutputStatement::Return(oxc_allocator::Box::new_in(
+            crate::output::ast::ReturnStatement {
+                value: OutputExpression::ReadVar(oxc_allocator::Box::new_in(
+                    ReadVarExpr { name: i18n_var_atom, source_span: None },
+                    &allocator,
+                )),
+                source_span: None,
+            },
+            &allocator,
+        )));
+        pool.statements.push(OutputStatement::DeclareFunction(oxc_allocator::Box::new_in(
+            crate::output::ast::DeclareFunctionStmt {
+                name: i18n_var_name,
+                params: ArenaVec::new_in(&allocator),
+                statements,
+                modifiers: crate::output::ast::StmtModifier::FINAL,
+                source_span: None,
+            },
+            &allocator,
+        )));
+        return (MessageValue::Function(i18n_var_name.to_string()), all_statements);
+    }
+    all_statements.extend(statements);
+    (MessageValue::Variable(i18n_var_name.to_string()), all_statements)
 }
 
 /// Add sub-message placeholder values to the params.
@@ -635,11 +652,11 @@ fn collect_message<'a>(
 fn add_sub_message_params(
     params: &mut Vec<(String, I18nParamExpr)>,
     postprocessing_params: &mut Vec<(String, I18nParamExpr)>,
-    sub_message_placeholders: &FxHashMap<String, Vec<String>>,
+    sub_message_placeholders: &FxHashMap<String, Vec<MessageValue>>,
 ) {
     for (placeholder, sub_vars) in sub_message_placeholders {
         if let [sub_var] = sub_vars.as_slice() {
-            params.push((placeholder.clone(), I18nParamExpr::Var(sub_var.clone())));
+            params.push((placeholder.clone(), I18nParamExpr::Message(sub_var.clone())));
         } else {
             params.push((
                 placeholder.clone(),
@@ -649,7 +666,7 @@ fn add_sub_message_params(
             ));
             postprocessing_params.retain(|(name, _)| name != placeholder);
             postprocessing_params
-                .push((placeholder.clone(), I18nParamExpr::Vars(sub_vars.clone())));
+                .push((placeholder.clone(), I18nParamExpr::Messages(sub_vars.clone())));
         }
     }
 }
@@ -1019,7 +1036,9 @@ mod tests {
 
         let params = vec![(
             "ICU_0".to_string(),
-            I18nParamExpr::Vars(vec!["i18n_1".to_string(), "i18n_2".to_string()]),
+            I18nParamExpr::Messages(
+                ["i18n_1", "i18n_2"].map(|name| MessageValue::Variable(name.to_string())).to_vec(),
+            ),
         )];
 
         let result = wrap_with_postprocess(&allocator, "i0", input_expr, &params);

@@ -698,6 +698,14 @@ impl AngularVersion {
         self.fixed_since(&[Self::new(22, 0, 0).with_prerelease(Prerelease::Next(4))])
     }
 
+    /// Check if the messages of a template after the first 250 are in functions of their own
+    /// (v22.1.8+ / v22.2.0+), for the limits of TypeScript's control flow analysis.
+    ///
+    /// The first of the published `@angular/compiler` packages with `MESSAGE_EXTRACTION_LIMIT`.
+    pub fn extracts_i18n_messages(&self) -> bool {
+        self.fixed_since(&[Self::new(22, 1, 8), Self::new(22, 2, 0)])
+    }
+
     /// Check if the parser drops the leading colon of a tag or attribute name (before
     /// v22.3.0-rc.0): `<b :foo>` has the attribute `foo`. Later versions keep and reject it.
     pub fn drops_leading_colon_of_names(&self) -> bool {

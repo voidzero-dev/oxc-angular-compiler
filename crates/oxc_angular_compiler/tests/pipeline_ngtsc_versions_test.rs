@@ -985,3 +985,33 @@ T.ɵfac = i0.ɵɵngDeclareFactory({ minVersion: "12.0.0", version: "22.3.0", ngI
     let expected = expected.map(|part| part.replace("/*@ts-ignore*/", ""));
     assert_contains(Ok(code), "21.2.0", &expected.each_ref().map(String::as_str));
 }
+
+/// TypeScript's control flow analysis does not get through very many `if`s in one function.
+#[test]
+fn the_messages_after_the_first_250_have_functions() {
+    let paragraphs =
+        |count: usize| -> String { (0..count).map(|i| format!("<p i18n>m{i}</p>")).collect() };
+    let template = format!(
+        "{}<p i18n-title=\"d\" title=\"t {{{{a}}}}\" i18n>{{a, plural, =1 {{<b>x</b>}}}} y</p>",
+        paragraphs(249)
+    );
+    let expected = [
+        "functioni18n_251(){letmsg;if(((typeofngI18nClosureMode!==\"undefined\")&&ngI18nClosureMode)){\
+         /**@suppress{msgDescriptions}*/const",
+        "=/*@ts-ignore*/goog.getMsg(\"{$icu}y\",{\"icu\":i18n_250()},{original_code:",
+        "}else{/*@ts-ignore*/(msg=$localize`${i18n_250()}:ICU@@4390972007136397182:y`);}returnmsg;}",
+        "(msg=i0.ɵɵi18nPostprocess(msg,{",
+        "/**@descd*/const",
+        "return[i18n_1,i18n_2,",
+        "i18n_248,i18n_249,i18n_251(),[\"title\",i18n_0],[6,\"title\"]];}",
+    ];
+    for version in [LATEST, "22.2.0", "22.1.8"] {
+        check(version, &template, &expected);
+        let code = compile(version, &paragraphs(250), "").unwrap();
+        assert!(!code.contains("functioni18n_"), "{version}");
+    }
+    for version in ["19.2.14", "22.0.0", "22.1.7", "22.2.0-rc.0"] {
+        let code = compile(version, &template, "").unwrap();
+        assert!(!code.contains("functioni18n_"), "{version}");
+    }
+}
