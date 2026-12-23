@@ -2471,13 +2471,15 @@ export { doSomething } from './utils';
         let main_file = dir.path().join("main.ts");
         let analyzer = CrossFileAnalyzer::new(dir.path(), None, true);
 
-        // Missing file, missing export, declare-only, function expressions,
-        // and package imports all stay opaque (None → the import-reference error).
+        // Missing file, missing export, declare-only and package imports all
+        // stay opaque (None → the import-reference error).
         assert!(resolve(&analyzer, &main_file, "./missing", "X").is_none());
         assert!(resolve(&analyzer, &main_file, "./other", "NOPE").is_none());
         assert!(resolve(&analyzer, &main_file, "./other", "DECLARED").is_none());
-        assert!(resolve(&analyzer, &main_file, "./other", "FN").is_none());
         assert!(resolve(&analyzer, &main_file, "rxjs", "of").is_none());
+        // ngtsc finds the function and has no value for it.
+        let function = resolve(&analyzer, &main_file, "./other", "FN");
+        assert!(matches!(function, Some(StaticValue::Dynamic)), "{function:?}");
     }
 
     #[test]
