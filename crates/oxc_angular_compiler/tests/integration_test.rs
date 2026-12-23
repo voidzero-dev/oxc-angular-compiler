@@ -15562,6 +15562,30 @@ const TOKEN = 'tok';
     );
 }
 
+/// Each of 60 functions declared in one another is read once. Read twice each (where the
+/// hoisted declarations are looked for, and where the function is), the innermost was read
+/// 2^60 times: the compilation never ended.
+#[test]
+fn component_eager_fn_body_nested_fn_decls_are_read_once() {
+    use std::fmt::Write;
+    let allocator = Allocator::default();
+    let mut source = "import { Component } from '@angular/core';\n\
+         @Component({ selector: 'x', template: '', providers: f0() })\n\
+         class TestComponent {}\n"
+        .to_string();
+    for i in 0..60 {
+        write!(source, "function f{i}() {{ return f{}();\n", i + 1).unwrap();
+    }
+    source += "function f60() { return TOKEN; }\n";
+    source += &"}".repeat(60);
+    source += "\nconst TOKEN = 'tok';\n";
+    let result = transform_angular_file(&allocator, "test.component.ts", &source, None, None);
+    assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
+    let token = result.code.find("const TOKEN").expect("the constant");
+    let class = result.code.find("class TestComponent").expect("the class");
+    assert!(token < class, "`const TOKEN` must be hoisted above the class:\n{}", result.code);
+}
+
 /// The safe-skip guard must refuse to hoist a `var TOKEN = make()` initializer
 /// when the eagerly-called `make()`'s body reads a later-declared top-level
 /// class. Without the fix, hoisting `var TOKEN = make()` above

@@ -1534,10 +1534,6 @@ impl<'a, 'b> FunctionBodyIdentVisitor<'a, 'b> {
     /// `local_fn_bodies`. The stored entry is folded into the surrounding
     /// eager surface only when something invokes the function — see
     /// `fold_local_fn_body_at_callee`.
-    ///
-    /// Idempotent: re-indexing a symbol overwrites the entry with the same
-    /// data, so the pre-pass + `visit_function` paths can both run without
-    /// duplicating work.
     fn index_local_fn_body(
         &mut self,
         fn_symbol: SymbolId,
@@ -1686,17 +1682,19 @@ impl<'a, 'b> Visit<'a> for FunctionBodyIdentVisitor<'a, 'b> {
     // resolve such a call by the time it visits it, so the pre-passes in
     // `visit_function_body` / `visit_block_statement` index every nested
     // function declaration in the current scope BEFORE walking statements.
-    // The duplicate indexing here is idempotent (HashMap insert overwrites
-    // with identical data) and also covers named function *expressions*
-    // (`x = function named() { ... }`), which the block pre-pass doesn't
-    // see.
+    // Indexing here covers named function *expressions* (`x = function named()
+    // { ... }`), which the block pre-pass doesn't see. What it did see is not
+    // indexed again: indexing each function twice would read one nested in n
+    // others 2^n times.
     fn visit_function(
         &mut self,
         it: &oxc_ast::ast::Function<'a>,
         _flags: oxc_syntax::scope::ScopeFlags,
     ) {
         if let Some(id) = &it.id {
-            if let Some(fn_symbol) = id.symbol_id.get() {
+            if let Some(fn_symbol) = id.symbol_id.get()
+                && !self.local_fn_bodies.contains_key(&fn_symbol)
+            {
                 self.index_local_fn_body(fn_symbol, &it.params, it.body.as_deref());
             }
         }
