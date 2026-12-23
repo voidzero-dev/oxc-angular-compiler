@@ -613,6 +613,26 @@ describe('files the compiler read from other modules', () => {
     expect(added).toContain(normalizePath(join(dir, 'e.ts')))
   })
 
+  it('are handed to the watcher once, and again after an event for them', async () => {
+    const dir = join(appDir, 'enum-watch-once')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'e.ts'), enumFile)
+    const file = normalizePath(join(dir, 'e.ts'))
+    const plugin = getAngularPlugin()
+    const server = await setupPlugin(plugin, 'serve')
+    const compile = (name: string) => transform(plugin, component, join(dir, name))
+    const added = () =>
+      server.watcher.add.mock.calls.filter(([path]) => normalizePath(path) === file).length
+
+    await compile('a.component.ts')
+    await compile('b.component.ts')
+    expect(added()).toBe(1)
+    // The file may have been deleted: the watcher then drops it.
+    await callPluginHook(plugin.watchChange, file, { event: 'delete' })
+    await compile('a.component.ts')
+    expect(added()).toBe(2)
+  })
+
   describe('with server.hmr false (Vitest)', () => {
     // `handleHotUpdate` never runs there: Vitest and Vite reach the readers
     // through the module graph.
