@@ -171,3 +171,21 @@ fn a_style_in_ng_non_bindable_is_dropped() {
     assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
     assert!(!result.code.contains("color"), "{}", result.code);
 }
+
+#[test]
+fn the_last_of_a_repeated_class_or_style_attribute_is_kept() {
+    check(LATEST, r#"<b class="q" title="t" class="r"></b>"#, &[r#"consts:[["title","t",1,"r"]]"#]);
+    check(
+        LATEST,
+        r#"<b style="color:red" style="width:1px"></b>"#,
+        &[r#"consts:[[2,"width","1px"]]"#],
+    );
+    // Also in the copy of the attributes on the template of a control flow block.
+    check(
+        LATEST,
+        r#"@if (x) {<b class="a" class="b"></b>}"#,
+        &[r#"consts:[[1,"b"]]"#, r#"0,X_Conditional_0_Template,1,0,"b",0);"#],
+    );
+    // The other attributes are all there.
+    check(LATEST, r#"<b foo="a" foo="b"></b>"#, &[r#"consts:[["foo","a","foo","b"]]"#]);
+}

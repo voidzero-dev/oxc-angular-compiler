@@ -1453,10 +1453,17 @@ fn ingest_element<'a>(
     }
 }
 
+/// Whether the static attribute `name` is a `class` or `style` that `later` repeats. Angular's
+/// `deduplicateTextBindings` keeps only the last one; static attributes are extracted before that
+/// phase here.
+fn is_repeated_class_or_style(name: &Ident<'_>, later: &[R3TextAttribute<'_>]) -> bool {
+    matches!(name.as_str(), "class" | "style") && later.iter().any(|attr| attr.name == *name)
+}
+
 /// Ingests static attributes from R3TextAttribute, preserving i18n metadata.
 ///
 /// This version takes R3TextAttribute directly so it can access the i18n field.
-/// For i18n-marked text attributes (e.g., `tooltip="text" i18n-tooltip="@@same-key"`),
+/// For i18n-marked text attributes (e.g., `tooltip="text" i18n-tooltip="same-key"`),
 /// we create an i18n_message xref to ensure proper context assignment in later phases.
 ///
 /// Ported from Angular's ingestElementBindings which passes attr.i18n to createBindingOp
@@ -1475,8 +1482,11 @@ fn ingest_static_attributes_with_i18n<'a>(
     // Before v20.2 a static `animate.*` is a plain attribute.
     let animate = job.angular_version.is_none_or(|v| v.supports_animate_instructions());
 
-    for attr in attributes {
+    for (index, attr) in attributes.iter().enumerate() {
         let name = attr.name.clone();
+        if is_repeated_class_or_style(&name, &attributes[index + 1..]) {
+            continue;
+        }
         let value = attr.value.clone();
         // `domSchema.securityContext(tag, attr.name, true)` in Angular's ingest.
         let security_context = crate::schema::get_security_context_for(
@@ -2293,6 +2303,7 @@ fn ingest_template<'a>(
                 // Structural template attributes (e.g., ngForOf from *ngFor="let item of items")
                 ingest_binding_owned(job, view_xref, xref, input, true);
             }
+            R3TemplateAttr::Text(attr) if is_repeated_class_or_style(&attr.name, &attributes) => {}
             R3TemplateAttr::Text(attr) => {
                 // Static structural template attributes (e.g., ngFor from *ngFor="let item of items")
                 // Process inline to preserve ordering
