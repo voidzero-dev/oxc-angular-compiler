@@ -133,7 +133,8 @@ impl ImportedEnumReads {
 }
 
 /// Whether `module`, as `from` writes it, exports `name` with no runtime value:
-/// an interface, a type alias or an ambient `const enum`.
+/// an interface, a type alias or an ambient `const enum`, or anything exported
+/// with `export type`.
 #[cfg(feature = "cross_file_elision")]
 fn has_no_value(
     analyzer: &super::CrossFileAnalyzer,
@@ -141,10 +142,12 @@ fn has_no_value(
     name: &str,
     from: &std::path::Path,
 ) -> bool {
-    match analyzer.type_path_end(module, &[name], from) {
-        PathEnd::NoValue => true,
-        PathEnd::ConstEnum => analyzer.const_enum_members(module, &[name], from, true).is_some(),
-        PathEnd::Unknown => false,
+    match analyzer.export_end(module, &[name], from) {
+        (_, true) | (PathEnd::NoValue, _) => true,
+        (PathEnd::ConstEnum, _) => {
+            analyzer.const_enum_members(module, &[name], from, true).is_some()
+        }
+        (PathEnd::Value | PathEnd::Unknown, _) => false,
     }
 }
 
@@ -1230,7 +1233,10 @@ fn param_types_of(
         let export_path: Vec<&str> =
             imported.name.into_iter().chain(type_path[1..].iter().map(String::as_str)).collect();
         if export_path.is_empty()
-            || analyzer.type_path_end(imported.module, &export_path, from) == PathEnd::Unknown
+            || matches!(
+                analyzer.type_path_end(imported.module, &export_path, from),
+                PathEnd::Value | PathEnd::Unknown
+            )
         {
             return ParamTypes::Value;
         }

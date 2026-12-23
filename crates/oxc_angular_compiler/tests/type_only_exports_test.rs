@@ -20,11 +20,23 @@ export default interface D {}
 export const val = 1;
 ";
 
+const RE_EXPORTS: &str = "export { I, V } from './t';
+export * from './t';
+export type { V as VT } from './t';
+import { V as Vx } from './t';
+export { Vx };
+import type { V as Vy } from './t';
+export { Vy };
+export type * as all from './t';
+";
+
 /// The import and export statements of the output, without `@angular/core`'s, and the
 /// whole output, for `source` next to `t.ts`.
 fn compile(source: &str, tsconfig: Option<&str>, jit: bool) -> (Vec<String>, String) {
     let dir = TempDir::new().unwrap();
     std::fs::write(dir.path().join("t.ts"), TYPES).unwrap();
+    std::fs::write(dir.path().join("re.ts"), RE_EXPORTS).unwrap();
+    std::fs::write(dir.path().join("re-types.ts"), "export type * from './t';\n").unwrap();
     let source = format!("import {{ Component }} from '@angular/core';\n{source}\n");
     let path = dir.path().join("a.ts");
     std::fs::write(&path, &source).unwrap();
@@ -94,6 +106,20 @@ export * as all from './t';";
         "export * from './t'",
         "export * as all from './t'",
     ];
+    for jit in [false, true] {
+        let (statements, code) = compile(&format!("{source}\n{CLASS}"), None, jit);
+        assert_eq!(statements, expected, "jit {jit}\n{code}");
+    }
+}
+
+/// A class that a module on the way exports or imports with `type` is no value of it.
+#[test]
+fn exports_through_a_type_only_export_are_dropped() {
+    let source = "import { I, V, T, val, VT, Vx, Vy, all } from './re';
+import { V as W, E } from './re-types';
+export { I, V, T, val, VT, Vx, Vy, all, W };
+export { E, I as J } from './re-types';";
+    let expected = ["import { V, val, Vx } from './re'", "export { V, val, Vx }"];
     for jit in [false, true] {
         let (statements, code) = compile(&format!("{source}\n{CLASS}"), None, jit);
         assert_eq!(statements, expected, "jit {jit}\n{code}");

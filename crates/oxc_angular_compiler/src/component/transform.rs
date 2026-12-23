@@ -7465,7 +7465,7 @@ pub(crate) fn imported_type_ends<'a>(
                 PathEnd::NoValue => {
                     no_values.insert(type_path);
                 }
-                PathEnd::Unknown => {}
+                PathEnd::Value | PathEnd::Unknown => {}
             }
         }
     }
