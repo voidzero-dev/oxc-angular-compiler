@@ -584,6 +584,12 @@ impl AngularVersion {
         ])
     }
 
+    /// Check if the pipes a template uses are listed after its directives, not in the order of
+    /// `imports` (v20.1.0-next.0+).
+    pub fn lists_pipes_after_directives(&self) -> bool {
+        self.cmp_release(&Self::new(20, 1, 0).with_prerelease(Prerelease::Next(0))).is_ge()
+    }
+
     /// Check if this version emits the `attrs` field on `ɵcmp` (before
     /// v22.0.0-next.4).
     ///

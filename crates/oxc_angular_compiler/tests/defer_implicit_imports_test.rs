@@ -751,6 +751,18 @@ export class Parent { name = ''; }
     assert!(code.contains("import { WhisperPipe } from './whisper'"), "{code}");
     assert!(!code.contains("import { ShoutPipe }"), "{code}");
 
+    // Before v20.1.0-next.0 the pipes keep their place in `imports` (ngtsc 19.2.17 and 20.0.7).
+    for version in [AngularVersion::new(19, 2, 17), AngularVersion::new(20, 0, 7)] {
+        let options = TransformOptions { angular_version: Some(version), ..options() };
+        let code = &transform_with(&dir, source, &options).code;
+        assert!(
+            compact(code).contains(
+                "constParent_Defer_1_DepsFn=()=>[import(\"./shout\").then((m)=>m.ShoutPipe),import(\"./lazy\").then((m)=>m.LazyCmp)];"
+            ),
+            "{code}"
+        );
+    }
+
     let code = &transform_with(&dir, source, &partial_options()).code;
     assert!(
         compact(code).contains(

@@ -9300,6 +9300,7 @@ fn implicit_defer_candidates<'a>(
     metadata: &ComponentMetadata<'a>,
     nodes: &[crate::ast::r3::R3Node<'a>],
     own: Option<super::defer_resolver::Candidate<'a>>,
+    angular_version: Option<AngularVersion>,
     import_selector: ImportSelector<'_>,
 ) -> Option<DeferCandidates<'a>> {
     if let Some(OutputExpression::LiteralArray(raw_imports)) = &metadata.raw_imports
@@ -9338,9 +9339,11 @@ fn implicit_defer_candidates<'a>(
     }
     // ngc's declarations list the pipes after the directives
     // (`componentDependenciesToDeclarations`).
-    candidates.sort_by_key(|(_, class_use)| {
-        matches!(class_use, super::defer_resolver::CandidateUse::Pipe(_))
-    });
+    if angular_version.is_none_or(|v| v.lists_pipes_after_directives()) {
+        candidates.sort_by_key(|(_, class_use)| {
+            matches!(class_use, super::defer_resolver::CandidateUse::Pipe(_))
+        });
+    }
     let block_only = super::defer_resolver::implicitly_deferred_imports(nodes, &candidates);
     let marked = metadata
         .import_entry_classes
@@ -9580,8 +9583,14 @@ fn component_deferrable_marks<'a>(
     if !r3_result.errors.is_empty() {
         return std::vec::Vec::new();
     }
-    implicit_defer_candidates(&metadata, &r3_result.nodes, None, import_selector)
-        .map_or_else(std::vec::Vec::new, |candidates| candidates.marked)
+    implicit_defer_candidates(
+        &metadata,
+        &r3_result.nodes,
+        None,
+        options.angular_version,
+        import_selector,
+    )
+    .map_or_else(std::vec::Vec::new, |candidates| candidates.marked)
 }
 
 /// What each `@defer` block uses, with the block's span.
@@ -9623,8 +9632,13 @@ fn resolve_implicit_defer<'a>(
     }
     if let Some(import_selector) = import_selector
         && let Some(can_defer) = can_defer
-        && let Some(DeferCandidates { candidates, block_only, marked }) =
-            implicit_defer_candidates(metadata, nodes, own, import_selector)
+        && let Some(DeferCandidates { candidates, block_only, marked }) = implicit_defer_candidates(
+            metadata,
+            nodes,
+            own,
+            options.angular_version,
+            import_selector,
+        )
     {
         // ngc's `DeferredSymbolTracker.canDefer`, over the whole file: the
         // `imports` entries this component marks are handed over with the
