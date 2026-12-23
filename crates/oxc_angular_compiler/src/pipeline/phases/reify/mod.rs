@@ -15,6 +15,7 @@ pub(crate) mod utils;
 
 use oxc_allocator::{Box, Vec as OxcVec};
 use oxc_diagnostics::OxcDiagnostic;
+use oxc_span::Span;
 use oxc_str::Ident;
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
@@ -487,7 +488,8 @@ fn reify_view_to_stmts<'a>(
             ctx,
             diagnostics,
         );
-        if let Some(s) = stmt {
+        if let Some(mut s) = stmt {
+            map_instruction(&mut s, create_instruction_span(op));
             create_stmts.push(s);
         }
     }
@@ -523,12 +525,71 @@ fn reify_view_to_stmts<'a>(
             diagnostics,
             ctx.options,
         );
-        if let Some(s) = stmt {
+        if let Some(mut s) = stmt {
+            map_instruction(&mut s, update_instruction_span(op, ctx.options));
             update_stmts.push(s);
         }
     }
 
     (create_stmts, update_stmts)
+}
+
+/// Maps the instruction call of a statement to `source_span` of the template.
+fn map_instruction(statement: &mut OutputStatement<'_>, source_span: Option<Span>) {
+    if source_span.is_some()
+        && let OutputStatement::Expression(statement) = statement
+        && let OutputExpression::InvokeFunction(call) = &mut statement.expr
+    {
+        call.source_span = source_span;
+    }
+}
+
+/// What Angular's `reify` maps the instruction of a create operation to. It has nothing for the
+/// operations that are not listed.
+fn create_instruction_span(op: &CreateOp<'_>) -> Option<Span> {
+    match op {
+        CreateOp::ElementStart(op) => op.base.source_span,
+        CreateOp::Element(op) => op.base.source_span,
+        CreateOp::ElementEnd(op) => op.base.source_span,
+        CreateOp::ContainerStart(op) => op.base.source_span,
+        CreateOp::Container(op) => op.base.source_span,
+        CreateOp::Text(op) => op.base.source_span,
+        CreateOp::Template(op) => op.base.source_span,
+        CreateOp::Conditional(op) => op.base.source_span,
+        CreateOp::ConditionalBranch(op) => op.base.source_span,
+        CreateOp::BoundaryCreate(op) => op.base.source_span,
+        CreateOp::BoundaryErrorCreate(op) => op.base.source_span,
+        CreateOp::RepeaterCreate(op) => op.base.source_span,
+        CreateOp::Projection(op) => op.base.source_span,
+        CreateOp::DeclareLet(op) => op.base.source_span,
+        CreateOp::Listener(op) => op.base.source_span,
+        CreateOp::TwoWayListener(op) => op.base.source_span,
+        CreateOp::Animation(op) => op.base.source_span,
+        CreateOp::AnimationString(op) => op.base.source_span,
+        CreateOp::AnimationListener(op) => op.base.source_span,
+        CreateOp::ControlCreate(op) => op.base.source_span,
+        CreateOp::Defer(op) => op.base.source_span,
+        CreateOp::DeferOn(op) => op.base.source_span,
+        CreateOp::EnableIncrementalHydrationRuntime(op) => op.base.source_span,
+        CreateOp::I18n(op) => op.base.source_span,
+        CreateOp::I18nStart(op) => op.base.source_span,
+        CreateOp::I18nEnd(op) => op.base.source_span,
+        _ => None,
+    }
+}
+
+/// What Angular's `reify` maps the instruction of an update operation to.
+fn update_instruction_span(op: &UpdateOp<'_>, options: ReifyOptions) -> Option<Span> {
+    match op {
+        // It has nothing for `ɵɵattribute`, unlike for Angular 19's `ɵɵattributeInterpolate1`.
+        UpdateOp::Attribute(attribute)
+            if options.supports_value_interpolation
+                || !matches!(*attribute.expression, IrExpression::Interpolation(_)) =>
+        {
+            None
+        }
+        _ => op.source_span(),
+    }
 }
 
 /// Reify a single create operation to a statement.
@@ -1876,7 +1937,8 @@ pub fn reify_host(job: &mut HostBindingCompilationJob<'_>) {
             &mut diagnostics,
             options,
         );
-        if let Some(s) = stmt {
+        if let Some(mut s) = stmt {
+            map_instruction(&mut s, create_instruction_span(op));
             job.root.create_statements.push(s);
         }
     }
@@ -1922,7 +1984,8 @@ pub fn reify_host(job: &mut HostBindingCompilationJob<'_>) {
             &mut diagnostics,
             options,
         );
-        if let Some(s) = stmt {
+        if let Some(mut s) = stmt {
+            map_instruction(&mut s, update_instruction_span(op, options));
             job.root.update_statements.push(s);
         }
     }

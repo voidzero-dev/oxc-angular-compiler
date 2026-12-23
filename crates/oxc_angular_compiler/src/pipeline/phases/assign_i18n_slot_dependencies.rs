@@ -183,7 +183,7 @@ fn check_has_different_target(update_op: &UpdateOp<'_>, expected_xref: Option<Xr
     let target = match update_op {
         // Some expressions depend on a slot as well (e.g. `storeLet`).
         UpdateOp::Statement(_) | UpdateOp::Variable(_) => {
-            get_slot_dependency_in_expressions(update_op)
+            get_slot_dependency_in_expressions(update_op).map(|(target, _)| target)
         }
         _ => get_update_op_target(update_op),
     };

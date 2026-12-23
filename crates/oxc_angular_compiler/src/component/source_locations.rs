@@ -127,6 +127,36 @@ fn resolve(path: &str, cwd: &dyn Fn() -> Option<String>) -> Vec<String> {
     segments
 }
 
+/// The path of the file that `url` names in `file`, in the style of `file`: relative if it is
+/// relative. An absolute `url` is kept.
+pub(super) fn resolve_beside(file: &str, url: &str) -> String {
+    let url = url.replace('\\', "/");
+    let is_absolute = |path: &str| {
+        path.starts_with('/') || path.as_bytes().get(1..3).is_some_and(|rest| rest == b":/")
+    };
+    if is_absolute(&url) {
+        return url;
+    }
+    let file = file.replace('\\', "/");
+    let directory = file.rfind('/').map_or("", |slash| &file[..slash]);
+    let mut segments: Vec<&str> = directory.split('/').filter(|part| *part != ".").collect();
+    if directory.is_empty() && !file.starts_with('/') {
+        segments.clear();
+    }
+    for part in url.split('/') {
+        match part {
+            "" | "." => {}
+            // Above the root is the root; above a relative directory needs a `..`.
+            ".." if segments.last().is_some_and(|last| !matches!(*last, "" | "..")) => {
+                segments.pop();
+            }
+            ".." if segments.first() == Some(&"") => {}
+            part => segments.push(part),
+        }
+    }
+    segments.join("/")
+}
+
 /// Node's `path.relative(from, to)` on resolved segments.
 fn relative(from: &[String], to: &[String]) -> String {
     let common = from.iter().zip(to).take_while(|(a, b)| a == b).count();
@@ -414,6 +444,25 @@ mod tests {
             project_relative_path("C:\\w\\src\\a.ts", &["C:/w".to_string()], true).as_deref(),
             Some("src/a.ts")
         );
+    }
+
+    #[test]
+    fn a_url_is_relative_to_the_directory_of_its_file() {
+        for (file, url, expected) in [
+            ("/w/src/a.ts", "./a.html", "/w/src/a.html"),
+            ("/w/src/a.ts", "sub/a.html", "/w/src/sub/a.html"),
+            ("/w/src/a.ts", "../a.html", "/w/a.html"),
+            ("/a.ts", "../../a.html", "/a.html"),
+            ("/w/a.ts", "/x/a.html", "/x/a.html"),
+            ("a.ts", "./a.html", "a.html"),
+            ("a.ts", "../a.html", "../a.html"),
+            ("./src/a.ts", "../../a.html", "../a.html"),
+            ("../src/a.ts", "../../a.html", "../../a.html"),
+            ("C:\\w\\src\\a.ts", ".\\a.html", "C:/w/src/a.html"),
+            ("C:/w/a.ts", "D:/x/a.html", "D:/x/a.html"),
+        ] {
+            assert_eq!(resolve_beside(file, url), expected, "{url} in {file}");
+        }
     }
 
     /// `project_relative_path` on a case-insensitive file system, with the

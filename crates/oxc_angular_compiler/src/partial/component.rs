@@ -31,6 +31,7 @@
 //! instruction emission. The linker re-parses on the consumer side.
 
 use oxc_allocator::{Allocator, Box, Vec};
+use oxc_span::Span;
 use oxc_str::Ident;
 
 use super::factory::compile_declare_factory_function;
@@ -68,6 +69,9 @@ pub struct PartialComponentInputs<'a, 'm> {
     /// inline string or template literal as the source node, so its text is
     /// kept, not escaped.
     pub template_source: Option<&'a str>,
+    /// Where the template is, for the source map: its literal, or all of the file of a
+    /// `templateUrl`. `None` for any other expression.
+    pub template_span: Option<Span>,
     /// Whether the template has a block ([`template_has_blocks`]).
     pub template_has_blocks: bool,
     /// Whether the compiler has `ChangeDetectionStrategy.Eager`
@@ -251,14 +255,14 @@ pub fn compile_declare_component_from_metadata<'a>(
 
     // ---- Component-specific fields ----
 
-    entries.push(LiteralMapEntry::new(
-        Ident::from("template"),
-        match inputs.template_source {
-            Some(source) => crate::output::oxc_converter::raw_source(allocator, source.into()),
-            None => string_literal_str(allocator, inputs.template),
-        },
-        false,
-    ));
+    let mut template = match inputs.template_source {
+        Some(source) => crate::output::oxc_converter::raw_source(allocator, source.into()),
+        None => string_literal_str(allocator, inputs.template),
+    };
+    if let Some(span) = inputs.template_span {
+        template.set_missing_source_span(span);
+    }
+    entries.push(LiteralMapEntry::new(Ident::from("template"), template, false));
 
     if inputs.is_inline {
         entries.push(LiteralMapEntry::new(

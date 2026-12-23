@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 
 use std::path::Path;
+use std::rc::Rc;
 
 use oxc_allocator::{Allocator, FromIn, TakeIn, Vec as OxcVec};
 use oxc_ast::ast::{
@@ -22,7 +23,7 @@ use crate::util::line_and_column;
 use crate::util::lone_surrogate::{Piece, js_str_to_str, pieces};
 use rustc_hash::FxHashMap;
 
-use crate::optimizer::{Edit, apply_edits, apply_edits_with_sourcemap};
+use crate::optimizer::{Edit, apply_edits, apply_edits_with_map_files, apply_edits_with_sourcemap};
 
 use super::class_errors::{LocalImports, is_standalone_component, standalone_import_errors};
 #[cfg(feature = "cross_file_elision")]
@@ -76,6 +77,7 @@ use crate::output::ast::{
     ReadVarExpr, StmtModifier,
 };
 use crate::output::emitter::JsEmitter;
+use crate::output::source_map::{ClassNames, EmittedCode, MapFiles, file_span, host_bindings_span};
 use crate::parser::expression::BindingParser;
 use crate::parser::html::{HtmlParser, remove_whitespaces};
 use crate::parser::{ParseTemplateOptions, TemplateSyntax};
@@ -1249,14 +1251,57 @@ fn find_last_import_end(program_body: &[Statement<'_>]) -> Option<usize> {
     last_import_end.map(|pos| pos as usize)
 }
 
+/// Emits code of a class that has nothing from a template.
+struct ClassEmitter(JsEmitter);
+
+impl ClassEmitter {
+    fn expression(&self, expr: &OutputExpression<'_>) -> EmittedCode {
+        emit_class_expression(&self.0, expr)
+    }
+
+    fn statement(&self, stmt: &OutputStatement<'_>) -> EmittedCode {
+        let mut code = self.0.emit_statement_code(stmt);
+        code.resolve_positions(|_| None);
+        code
+    }
+}
+
+/// Emits an expression that has nothing from a template.
+fn emit_class_expression(emitter: &JsEmitter, expr: &OutputExpression<'_>) -> EmittedCode {
+    let mut code = emitter.emit_expression_code(expr);
+    code.resolve_positions(|_| None);
+    code
+}
+
+/// Where the classes of a file are declared.
+fn class_names(scoping: &oxc_semantic::Scoping) -> ClassNames {
+    scoping
+        .symbol_ids()
+        .filter(|&symbol| scoping.symbol_flags(symbol).is_class())
+        .map(|symbol| {
+            let name = scoping.symbol_name(symbol).to_string();
+            (name, file_span(scoping.symbol_span(symbol)))
+        })
+        .collect()
+}
+
+/// The static fields of a class: `static {name} = {value};` lines.
+fn static_fields<const N: usize>(fields: [(&str, EmittedCode); N]) -> EmittedCode {
+    let mut code = EmittedCode::default();
+    for (name, value) in &fields {
+        code.push_static_field(name, value);
+    }
+    code
+}
+
 /// Build the `ɵsetClassMetadata(...)` declaration string for a non-`@Component`
 /// decorated class (`@Directive`/`@Pipe`/`@Injectable`/`@NgModule`/`@Service`).
 ///
 /// Mirrors the `@Component` metadata block (without template/style inlining):
 /// emits the decorator metadata, `ctorParameters` (reflected from the class, with
 /// imported token types namespace-prefixed via the import map), and prop decorators
-/// (real `@Input`/`@Output`/query plus synthesized initializer-API). Returns an
-/// empty string when metadata emission is disabled. Matches ngc, which emits
+/// (real `@Input`/`@Output`/query plus synthesized initializer-API). Returns no
+/// code when metadata emission is disabled. Matches ngc, which emits
 /// `setClassMetadata` for all decorated classes (needed for TestBed overrides).
 ///
 /// The decorators array lists ALL of the class's `@angular/core` decorators in
@@ -1273,9 +1318,10 @@ fn build_set_class_metadata_decls<'a>(
     string_consts: &crate::directive::StringConsts<'a>,
     import_map: &ImportMap<'a>,
     namespace_registry: &mut NamespaceRegistry<'a>,
-) -> String {
+    emitter: &ClassEmitter,
+) -> EmittedCode {
     if !options.emit_class_metadata || options.advanced_optimizations {
-        return String::new();
+        return EmittedCode::default();
     }
 
     let angular_decorators: std::vec::Vec<_> = class
@@ -1284,7 +1330,7 @@ fn build_set_class_metadata_decls<'a>(
         .filter(|d| crate::directive::is_angular_core_decorator(d, Some(string_consts)))
         .collect();
     if angular_decorators.is_empty() {
-        return String::new();
+        return EmittedCode::default();
     }
 
     let type_expr = OutputExpression::ReadVar(oxc_allocator::Box::new_in(
@@ -1331,8 +1377,9 @@ fn build_set_class_metadata_decls<'a>(
             &class_metadata,
         ),
     };
-    let emitter = JsEmitter::new();
-    format!("{};", emitter.emit_expression(&metadata_expr))
+    let mut code = emitter.expression(&metadata_expr);
+    code.push_str(";");
+    code
 }
 
 // ============================================================================
@@ -5124,7 +5171,18 @@ fn transform_angular_file_aot(
     // The external_declarations are things like _c0 constants and child view functions that
     // go outside the class.
     // (property_assignments, decls_before_class, decls_after_class)
-    let mut class_definitions: HashMap<Span, (String, String, String)> = HashMap::new();
+    let mut class_definitions: HashMap<Span, (EmittedCode, EmittedCode, EmittedCode)> =
+        HashMap::new();
+    // The templates of `templateUrl`s, for the source map.
+    let mut map_files = MapFiles::default();
+    if options.sourcemap {
+        map_files.class_names = Some(Rc::new(class_names(semantic.scoping())));
+    }
+    let emitter = ClassEmitter(
+        JsEmitter::new()
+            .with_marks(options.sourcemap)
+            .with_class_names(map_files.class_names.as_ref()),
+    );
     let mut decorator_spans_to_remove: Vec<Span> = Vec::new();
     // Collect class positions from original AST for edit-based output.
     // (class span, class_body_end)
@@ -5204,7 +5262,7 @@ fn transform_angular_file_aot(
     // components whose ɵcmp has a long style inline that a later component
     // may share: (class span, ɵcmp, its emitted text).
     let mut shared_pool = SharedPool::default();
-    let mut inline_style_cmps: Vec<(Span, OutputExpression<'_>, String)> = Vec::new();
+    let mut inline_style_cmps: Vec<InlineStyleCmp<'_>> = Vec::new();
 
     // The components compiled for HMR, whose inline template and styles the
     // HMR fingerprint leaves out.
@@ -5793,11 +5851,11 @@ fn transform_angular_file_aot(
                         options.angular_version,
                     ) {
                         jit_emitted_i0_statics = true;
-                        let emitter = JsEmitter::new();
+                        let js_emitter = JsEmitter::new();
                         extra_statics = format!(
                             "static ɵfac = {};\nstatic ɵprov = {};",
-                            emitter.emit_expression(&inj_def.fac_definition),
-                            emitter.emit_expression(&inj_def.prov_definition)
+                            js_emitter.emit_expression(&inj_def.fac_definition),
+                            js_emitter.emit_expression(&inj_def.prov_definition)
                         );
                         let type_argument_count =
                             class.type_parameters.as_ref().map_or(0, |tp| tp.params.len() as u32);
@@ -5820,7 +5878,9 @@ fn transform_angular_file_aot(
                             string_consts,
                             import_map,
                             &mut file_namespace_registry,
-                        );
+                            &emitter,
+                        )
+                        .code;
                     }
                 }
 
@@ -6204,12 +6264,14 @@ fn transform_angular_file_aot(
                         can_defer,
                         ng_module_exports,
                         false,
+                        &mut map_files,
                     ) {
                         Ok(mut compilation_result) => {
                             // Update the shared pool index for the next component
                             shared_pool_index = compilation_result.next_pool_index;
                             apply_inherited_fixups(
                                 allocator,
+                                &emitter.0,
                                 std::mem::take(&mut compilation_result.inherited_fixups),
                                 &mut inline_style_cmps,
                                 &mut class_definitions,
@@ -6289,10 +6351,11 @@ fn transform_angular_file_aot(
                             // External declarations (child view functions, constants) go BEFORE the class.
                             // Note: The /*@__PURE__*/ annotation is already included in cmp_js by the emitter.
                             // ES2022 style: static fields INSIDE the class body
-                            let mut property_assignments = format!(
-                                "static ɵfac = {};\nstatic ɵcmp = {};",
-                                compilation_result.fac_js, compilation_result.cmp_js
-                            );
+                            let mut property_assignments = EmittedCode::default();
+                            property_assignments
+                                .push_static_field("ɵfac", &compilation_result.fac_js);
+                            property_assignments
+                                .push_static_field("ɵcmp", &compilation_result.cmp_js);
 
                             // Check if the class also has an @Injectable decorator.
                             // @Injectable is SHARED precedence and can coexist with @Component.
@@ -6318,11 +6381,10 @@ fn transform_angular_file_aot(
                                     options.compilation_mode,
                                     options.angular_version,
                                 ) {
-                                    let emitter = JsEmitter::new();
-                                    property_assignments.push_str(&format!(
-                                        "\nstatic ɵprov = {};",
-                                        emitter.emit_expression(&inj_def.prov_definition)
-                                    ));
+                                    property_assignments.push_static_field(
+                                        "ɵprov",
+                                        &emitter.expression(&inj_def.prov_definition),
+                                    );
                                 }
                             }
                             let has_injectable = has_injectable.is_some();
@@ -6335,7 +6397,7 @@ fn transform_angular_file_aot(
                             // (annotations/common/src/util.ts): class metadata, then
                             // class debug info, then the HMR initializer.
                             let decls_before_class = compilation_result.declarations_js.clone();
-                            let mut decls_after_class = String::new();
+                            let mut decls_after_class = EmittedCode::default();
 
                             // Add class metadata for TestBed support (before debug info and HMR)
                             // Only emit when enabled and not in advanced optimizations mode
@@ -6358,8 +6420,6 @@ fn transform_angular_file_aot(
                                     })
                                     .collect();
                                 if !angular_decorators.is_empty() {
-                                    let emitter = JsEmitter::new();
-
                                     // Build the type expression: reference to the class
                                     let type_expr = crate::output::ast::OutputExpression::ReadVar(
                                         oxc_allocator::Box::new_in(
@@ -6475,32 +6535,22 @@ fn transform_angular_file_aot(
                                             }
                                         }
                                     };
-                                    let metadata_js = emitter.emit_expression(&metadata_expr);
-
-                                    if !decls_after_class.is_empty() {
-                                        decls_after_class.push('\n');
-                                    }
-                                    decls_after_class.push_str(&metadata_js);
-                                    decls_after_class.push(';');
+                                    decls_after_class
+                                        .push_line(&emitter.expression(&metadata_expr));
+                                    decls_after_class.push_str(";");
                                 }
                             }
 
                             // Add class debug info (after class metadata, before HMR)
                             if let Some(debug_info_js) = &compilation_result.class_debug_info_js {
-                                if !decls_after_class.is_empty() {
-                                    decls_after_class.push('\n');
-                                }
-                                decls_after_class.push_str(debug_info_js);
-                                decls_after_class.push(';');
+                                decls_after_class.push_line(debug_info_js);
+                                decls_after_class.push_str(";");
                             }
 
                             // Add HMR initializer last
                             if let Some(hmr_js) = &compilation_result.hmr_initializer_js {
-                                if !decls_after_class.is_empty() {
-                                    decls_after_class.push('\n');
-                                }
-                                decls_after_class.push_str(hmr_js);
-                                decls_after_class.push(';');
+                                decls_after_class.push_line(hmr_js);
+                                decls_after_class.push_str(";");
                             }
 
                             class_definitions.insert(
@@ -6508,11 +6558,12 @@ fn transform_angular_file_aot(
                                 (property_assignments, decls_before_class, decls_after_class),
                             );
                             if let Some(cmp_definition) = compilation_result.cmp_definition.take() {
-                                inline_style_cmps.push((
-                                    class.span,
+                                inline_style_cmps.push(InlineStyleCmp {
+                                    class_span: class.span,
                                     cmp_definition,
-                                    compilation_result.cmp_js.clone(),
-                                ));
+                                    cmp_js: compilation_result.cmp_js.clone(),
+                                    template_positions: compilation_result.template_positions,
+                                });
                             }
                             class_positions.push((class.span, class.body.span.end));
 
@@ -6692,16 +6743,13 @@ fn transform_angular_file_aot(
                     shared_pool_index = definitions.next_pool_index;
                     result.diagnostics.extend(definitions.errors);
 
-                    // Use JsEmitter to emit the expressions
-                    let emitter = JsEmitter::new();
                     let class_name = directive_metadata.name.to_string();
                     // Order: ɵfac BEFORE ɵdir (Angular convention)
                     // ES2022 style: static fields INSIDE the class body
-                    let mut property_assignments = format!(
-                        "static ɵfac = {};\nstatic ɵdir = {};",
-                        emitter.emit_expression(&definitions.fac_definition),
-                        emitter.emit_expression(&definitions.dir_definition)
-                    );
+                    let mut property_assignments = static_fields([
+                        ("ɵfac", emitter.expression(&definitions.fac_definition)),
+                        ("ɵdir", emitter.expression(&definitions.dir_definition)),
+                    ]);
 
                     // Check if the class also has an @Injectable decorator.
                     // @Injectable is SHARED precedence and can coexist with @Directive.
@@ -6725,10 +6773,10 @@ fn transform_angular_file_aot(
                             options.compilation_mode,
                             options.angular_version,
                         ) {
-                            property_assignments.push_str(&format!(
-                                "\nstatic ɵprov = {};",
-                                emitter.emit_expression(&inj_def.prov_definition)
-                            ));
+                            property_assignments.push_static_field(
+                                "ɵprov",
+                                &emitter.expression(&inj_def.prov_definition),
+                            );
                         }
                     }
                     let has_injectable = has_injectable.is_some();
@@ -6774,16 +6822,14 @@ fn transform_angular_file_aot(
                         string_consts,
                         import_map,
                         &mut file_namespace_registry,
+                        &emitter,
                     );
 
                     class_positions.push((class.span, class.body.span.end));
                     // Constants pooled by the host bindings are declared before the class.
-                    let mut decls_before_class = String::new();
+                    let mut decls_before_class = EmittedCode::default();
                     for stmt in &definitions.statements {
-                        if !decls_before_class.is_empty() {
-                            decls_before_class.push('\n');
-                        }
-                        decls_before_class.push_str(&emitter.emit_statement(stmt));
+                        decls_before_class.push_line(&emitter.statement(stmt));
                     }
 
                     class_definitions.insert(
@@ -6840,16 +6886,13 @@ fn transform_angular_file_aot(
                         options.compilation_mode,
                         options.angular_version,
                     ) {
-                        // Use JsEmitter to emit both expressions
-                        let emitter = JsEmitter::new();
                         let class_name = pipe_metadata.class_name.to_string();
                         // Order: ɵfac BEFORE ɵpipe (Angular convention)
                         // ES2022 style: static fields INSIDE the class body
-                        let mut property_assignments = format!(
-                            "static ɵfac = {};\nstatic ɵpipe = {};",
-                            emitter.emit_expression(&definition.fac_definition),
-                            emitter.emit_expression(&definition.pipe_definition)
-                        );
+                        let mut property_assignments = static_fields([
+                            ("ɵfac", emitter.expression(&definition.fac_definition)),
+                            ("ɵpipe", emitter.expression(&definition.pipe_definition)),
+                        ]);
 
                         // Check if the class also has an @Injectable decorator (issue #65).
                         // @Injectable is SHARED precedence and can coexist with @Pipe.
@@ -6873,10 +6916,10 @@ fn transform_angular_file_aot(
                                 options.compilation_mode,
                                 options.angular_version,
                             ) {
-                                property_assignments.push_str(&format!(
-                                    "\nstatic ɵprov = {};",
-                                    emitter.emit_expression(&inj_def.prov_definition)
-                                ));
+                                property_assignments.push_static_field(
+                                    "ɵprov",
+                                    &emitter.expression(&inj_def.prov_definition),
+                                );
                             }
                         }
                         let has_injectable = has_injectable.is_some();
@@ -6903,12 +6946,13 @@ fn transform_angular_file_aot(
                             string_consts,
                             import_map,
                             &mut file_namespace_registry,
+                            &emitter,
                         );
 
                         class_positions.push((class.span, class.body.span.end));
                         class_definitions.insert(
                             class.span,
-                            (property_assignments, String::new(), decls_after_class),
+                            (property_assignments, EmittedCode::default(), decls_after_class),
                         );
                     }
                 } else if let Some(mut ng_module_metadata) = extract_ng_module_metadata_in(
@@ -7019,7 +7063,6 @@ fn transform_angular_file_aot(
                         options.compilation_mode,
                         options.angular_version,
                     ) {
-                        let emitter = JsEmitter::new();
                         let class_name = ng_module_metadata.class_name.to_string();
 
                         // Generate static field definitions
@@ -7029,12 +7072,11 @@ fn transform_angular_file_aot(
                         // one), so its `factory: X.ɵfac` is undefined and `inject(X)`
                         // throws "record.factory is not a function".
                         // ES2022 style: static fields INSIDE the class body
-                        let mut property_assignments = format!(
-                            "static ɵfac = {};\nstatic ɵmod = {};\nstatic ɵinj = {};",
-                            emitter.emit_expression(&definition.fac_definition),
-                            emitter.emit_expression(&definition.mod_definition),
-                            emitter.emit_expression(&definition.inj_definition)
-                        );
+                        let mut property_assignments = static_fields([
+                            ("ɵfac", emitter.expression(&definition.fac_definition)),
+                            ("ɵmod", emitter.expression(&definition.mod_definition)),
+                            ("ɵinj", emitter.expression(&definition.inj_definition)),
+                        ]);
 
                         // Check if the class also has an @Injectable decorator.
                         // @Injectable is SHARED precedence and can coexist with @NgModule.
@@ -7058,22 +7100,13 @@ fn transform_angular_file_aot(
                                 options.compilation_mode,
                                 options.angular_version,
                             ) {
-                                property_assignments.push_str(&format!(
-                                    "\nstatic ɵprov = {};",
-                                    emitter.emit_expression(&inj_def.prov_definition)
-                                ));
+                                property_assignments.push_static_field(
+                                    "ɵprov",
+                                    &emitter.expression(&inj_def.prov_definition),
+                                );
                             }
                         }
                         let has_injectable = has_injectable.is_some();
-
-                        // Collect any side-effect statements as external declarations
-                        let mut external_decls = String::new();
-                        for stmt in &definition.statements {
-                            if !external_decls.is_empty() {
-                                external_decls.push('\n');
-                            }
-                            external_decls.push_str(&emitter.emit_statement(stmt));
-                        }
 
                         // Generate .d.ts type declaration for this NgModule
                         let type_argument_count =
@@ -7119,7 +7152,7 @@ fn transform_angular_file_aot(
                         // ngtsc's `insertMetadataStatement` (ng_module/src/handler.ts)
                         // unshifts it in front of the ɵmod statements, so it comes
                         // before the `ɵɵsetNgModuleScope` IIFE.
-                        let metadata = build_set_class_metadata_decls(
+                        let mut external_decls = build_set_class_metadata_decls(
                             &allocator,
                             class,
                             &class_name,
@@ -7128,12 +7161,10 @@ fn transform_angular_file_aot(
                             string_consts,
                             import_map,
                             &mut file_namespace_registry,
+                            &emitter,
                         );
-                        if !metadata.is_empty() {
-                            if !external_decls.is_empty() {
-                                external_decls.insert(0, '\n');
-                            }
-                            external_decls.insert_str(0, &metadata);
+                        for stmt in &definition.statements {
+                            external_decls.push_line(&emitter.statement(stmt));
                         }
 
                         // A partial declaration of a component this module
@@ -7166,7 +7197,7 @@ fn transform_angular_file_aot(
                         class_positions.push((class.span, class.body.span.end));
                         class_definitions.insert(
                             class.span,
-                            (property_assignments, String::new(), external_decls),
+                            (property_assignments, EmittedCode::default(), external_decls),
                         );
                     }
                 } else if let Some(service_decorator) = service_decorator {
@@ -7200,14 +7231,12 @@ fn transform_angular_file_aot(
                             options.angular_version,
                         );
 
-                        let emitter = JsEmitter::new();
                         let class_name = service_metadata.class_name.to_string();
 
-                        let property_assignments = format!(
-                            "static ɵfac = {};\nstatic ɵprov = {};",
-                            emitter.emit_expression(&definition.fac_definition),
-                            emitter.emit_expression(&definition.prov_definition)
-                        );
+                        let property_assignments = static_fields([
+                            ("ɵfac", emitter.expression(&definition.fac_definition)),
+                            ("ɵprov", emitter.expression(&definition.prov_definition)),
+                        ]);
 
                         if in_dts {
                             result.dts_declarations.push(dts_entry(dts::generate_service_dts(
@@ -7227,12 +7256,13 @@ fn transform_angular_file_aot(
                             string_consts,
                             import_map,
                             &mut file_namespace_registry,
+                            &emitter,
                         );
 
                         class_positions.push((class.span, class.body.span.end));
                         class_definitions.insert(
                             class.span,
-                            (property_assignments, String::new(), decls_after_class),
+                            (property_assignments, EmittedCode::default(), decls_after_class),
                         );
                     }
                 } else if let Some(mut injectable_metadata) = extract_injectable_metadata_in(
@@ -7280,15 +7310,13 @@ fn transform_angular_file_aot(
                         options.compilation_mode,
                         options.angular_version,
                     ) {
-                        let emitter = JsEmitter::new();
                         let class_name = injectable_metadata.class_name.to_string();
 
                         // ES2022 style: static fields INSIDE the class body
-                        let property_assignments = format!(
-                            "static ɵfac = {};\nstatic ɵprov = {};",
-                            emitter.emit_expression(&definition.fac_definition),
-                            emitter.emit_expression(&definition.prov_definition)
-                        );
+                        let property_assignments = static_fields([
+                            ("ɵfac", emitter.expression(&definition.fac_definition)),
+                            ("ɵprov", emitter.expression(&definition.prov_definition)),
+                        ]);
 
                         // Generate .d.ts type declaration for this injectable
                         let type_argument_count =
@@ -7312,12 +7340,13 @@ fn transform_angular_file_aot(
                             string_consts,
                             import_map,
                             &mut file_namespace_registry,
+                            &emitter,
                         );
 
                         class_positions.push((class.span, class.body.span.end));
                         class_definitions.insert(
                             class.span,
-                            (property_assignments, String::new(), decls_after_class),
+                            (property_assignments, EmittedCode::default(), decls_after_class),
                         );
                     }
                 }
@@ -7511,28 +7540,26 @@ fn transform_angular_file_aot(
     // 5d. Class definition insertion edits. Every class's constants and child
     // view functions go after the imports, joined into one edit in the order
     // the classes compiled, as ngtsc declares its constant pool's statements.
-    let mut decls_after_imports = String::new();
+    let mut decls_after_imports = EmittedCode::default();
     for (class_span, class_body_end) in &class_positions {
         if let Some((property_assignments, decls_before_class, decls_after_class)) =
             class_definitions.get(class_span)
         {
             // Static fields inside class body (before closing `}`)
             if !property_assignments.is_empty() {
-                edits.push(Edit::insert(
-                    class_body_end - 1,
-                    format!("\n{}\n", property_assignments),
-                ));
+                let fields = property_assignments.between("\n", "\n");
+                edits.push(Edit::insert_code(class_body_end - 1, fields));
             }
 
             // Constants/child views after the imports
             if !decls_before_class.is_empty() {
-                decls_after_imports.push_str(decls_before_class);
-                decls_after_imports.push('\n');
+                decls_after_imports.push_code(decls_before_class);
+                decls_after_imports.push_str("\n");
             }
 
             // Debug info/class metadata/HMR after the class
             if !decls_after_class.is_empty() && !namespace_compiled.contains(class_span) {
-                edits.push(Edit::insert(*class_body_end, format!("\n{}", decls_after_class)));
+                edits.push(Edit::insert_code(*class_body_end, decls_after_class.between("\n", "")));
             }
         }
     }
@@ -7568,7 +7595,7 @@ fn transform_angular_file_aot(
                     .map_or(stmt.span().start, |first| first.span.start.min(stmt.span().start))
             });
         let start = first_statement.map_or(after_imports, |start| start.min(after_imports));
-        edits.push(Edit::insert(start, decls_after_imports));
+        edits.push(Edit::insert_code(start, decls_after_imports));
     }
 
     // 5e. TDZ-safe hoisting of top-level bindings referenced by decorator
@@ -7625,7 +7652,7 @@ fn transform_angular_file_aot(
 
     // Apply all edits in one pass
     if options.sourcemap {
-        let (code, map) = apply_edits_with_sourcemap(source, edits, path);
+        let (code, map) = apply_edits_with_map_files(source, edits, path, &map_files);
         result.code = code;
         result.map = map;
     } else {
@@ -7674,20 +7701,23 @@ struct FullCompilationResult<'a> {
     template_js: Option<String>,
 
     /// ɵcmp definition as JavaScript.
-    cmp_js: String,
+    cmp_js: EmittedCode,
 
     /// ɵfac factory function as JavaScript.
-    fac_js: String,
+    fac_js: EmittedCode,
 
     /// Additional declarations (child view functions, constants).
-    declarations_js: String,
+    declarations_js: EmittedCode,
+
+    /// Where the template's text is, for the source map.
+    template_positions: TemplatePositions,
 
     /// HMR initialization code (if HMR is enabled).
-    hmr_initializer_js: Option<String>,
+    hmr_initializer_js: Option<EmittedCode>,
 
     /// Class debug info statement (for dev mode runtime errors).
     /// Wrapped in ngDevMode guard: `(() => { (typeof ngDevMode === "undefined" || ngDevMode) && i0.ɵsetClassDebugInfo(...); })();`
-    class_debug_info_js: Option<String>,
+    class_debug_info_js: Option<EmittedCode>,
 
     /// The next constant pool index to use for the next component.
     /// This is used to share pool state across multiple components in the same file.
@@ -8435,6 +8465,7 @@ pub fn compile_component_hmr_update(
         None,
         None,
         true,
+        &mut MapFiles::default(),
     ) {
         Ok(compiled) => compiled,
         Err(diagnostics) => {
@@ -8508,6 +8539,8 @@ fn compile_component_partial<'a>(
     angular_version: Option<AngularVersion>,
     pool_starting_index: u32,
     namespace_registry: &mut NamespaceRegistry<'a>,
+    emitter: &JsEmitter,
+    template_positions: TemplatePositions,
 ) -> FullCompilationResult<'a> {
     let version = allocator.alloc_str(&crate::partial::declaration_version(angular_version));
     // ngtsc emits `ɵfac` before `ɵcmp`, so the factory's dependencies take
@@ -8527,6 +8560,11 @@ fn compile_component_partial<'a>(
     let inputs = crate::partial::PartialComponentInputs {
         template,
         template_source,
+        template_span: if metadata.template.is_none() {
+            Some(Span::sized(0, template.len() as u32))
+        } else {
+            metadata.template_span.map(|text| file_span(Span::new(text.start - 1, text.end + 1)))
+        },
         template_has_blocks,
         has_eager_change_detection: angular_version
             .is_none_or(|version| version.has_eager_change_detection()),
@@ -8557,12 +8595,17 @@ fn compile_component_partial<'a>(
     // so err on the side of detection.
     let has_defer_block = template.contains("@defer");
 
-    let emitter = JsEmitter::new();
+    let mut cmp_js = emitter.emit_expression_code(&cmp_expr);
+    let mut fac_js = emitter.emit_expression_code(&fac_expr);
+    for code in [&mut cmp_js, &mut fac_js] {
+        code.resolve_positions(|offset| template_positions.get(offset));
+    }
     FullCompilationResult {
         template_js: None,
-        cmp_js: emitter.emit_expression(&cmp_expr),
-        fac_js: emitter.emit_expression(&fac_expr),
-        declarations_js: String::new(),
+        cmp_js,
+        fac_js,
+        declarations_js: EmittedCode::default(),
+        template_positions,
         hmr_initializer_js: None,
         class_debug_info_js: None,
         next_pool_index: pool_starting_index,
@@ -8636,20 +8679,79 @@ impl<'s> TemplateOrigin<'s> {
         let raw_offsets = if raw == template {
             None
         } else {
-            // As `template_source` maps the template for `ɵɵattachSourceLocations`.
-            let is_template_literal = span
-                .start
-                .checked_sub(1)
-                .is_some_and(|quote| source.as_bytes().get(quote as usize) == Some(&b'`'));
-            match super::source_locations::cook_literal(raw, span.start, is_template_literal) {
-                Some((cooked, mut offsets)) if cooked == template => {
-                    offsets.push(span.end);
-                    Some(offsets)
-                }
-                _ => return Self::Unknown,
+            match raw_template_offsets(source, span, template) {
+                Some(offsets) => Some(offsets),
+                None => return Self::Unknown,
             }
         };
         Self::InSource { path, source, offset: span.start, raw_offsets, whole_file: true }
+    }
+}
+
+/// The [`TemplateOrigin::InSource::raw_offsets`] of `template`, which a string or template literal
+/// has at `span`, quotes not included. `None` if the literal is not that of the template.
+fn raw_template_offsets(source: &str, span: Span, template: &str) -> Option<Vec<u32>> {
+    // As `template_source` maps the template for `ɵɵattachSourceLocations`.
+    let is_template_literal = span
+        .start
+        .checked_sub(1)
+        .is_some_and(|quote| source.as_bytes().get(quote as usize) == Some(&b'`'));
+    let raw = source.get(span.start as usize..span.end as usize)?;
+    let (cooked, mut offsets) =
+        super::source_locations::cook_literal(raw, span.start, is_template_literal)?;
+    offsets.push(span.end);
+    (cooked == template).then_some(offsets)
+}
+
+/// Where the text of a template is among the positions of the source map (see
+/// [`Mark`](crate::output::source_map::Mark)).
+enum TemplatePositions {
+    /// All of it, from this position on.
+    From(u32),
+    /// The position of each byte, then of the end.
+    Each(Vec<u32>),
+    /// It is not the text of a file. ngtsc maps no code of a template that is not one string or
+    /// template literal, as it may come from several files.
+    Unknown,
+}
+
+impl TemplatePositions {
+    /// The positions of a component's template, whose file is added to `map_files` if it has one.
+    fn of_component(
+        metadata: &ComponentMetadata<'_>,
+        template: &str,
+        path: &str,
+        source: &str,
+        resolved_resources: Option<&ResolvedResources>,
+        map_files: &mut MapFiles,
+    ) -> Self {
+        match TemplateOrigin::of_component(metadata, template, path, source, resolved_resources) {
+            TemplateOrigin::InSource { raw_offsets: Some(offsets), .. } => Self::Each(offsets),
+            TemplateOrigin::InSource { offset, .. } => Self::From(offset),
+            TemplateOrigin::External { url } => {
+                let name = super::source_locations::resolve_beside(path, url);
+                map_files.add(source.len(), &name, template).map_or(Self::Unknown, Self::From)
+            }
+            TemplateOrigin::Unknown => Self::Unknown,
+        }
+    }
+
+    /// The positions of a template that is the text of the literal at `span`, quotes included.
+    fn of_literal(template: &str, source: &str, span: Span) -> Self {
+        let text = span.shrink(1);
+        if source.get(text.start as usize..text.end as usize) == Some(template) {
+            return Self::From(text.start);
+        }
+        raw_template_offsets(source, text, template).map_or(Self::Unknown, Self::Each)
+    }
+
+    /// The position of a byte offset in the template.
+    fn get(&self, offset: u32) -> Option<u32> {
+        match self {
+            Self::From(start) => Some(start + offset),
+            Self::Each(positions) => positions.get(offset as usize).or(positions.last()).copied(),
+            Self::Unknown => None,
+        }
     }
 }
 
@@ -9041,6 +9143,7 @@ fn component_deferrable_marks<'a>(
         angular_version: options.angular_version,
         enable_i18n_legacy_message_id_format: options.enable_i18n_legacy_message_id_format,
         i18n_trims_message_ids: !options.i18n_preserve_whitespace_for_legacy_extraction,
+        i18n_message_spans: options.sourcemap,
     };
     let r3_result = HtmlToR3Transform::new(allocator, template, r3_transform_options)
         .with_untrimmed_nodes(untrimmed)
@@ -9305,6 +9408,7 @@ fn compile_component_full<'a>(
     can_defer: Option<CanDefer<'_>>,
     ng_module_exports: Option<NgModuleExports<'_>>,
     hmr_update: bool,
+    map_files: &mut MapFiles,
 ) -> Result<FullCompilationResult<'a>, Vec<OxcDiagnostic>> {
     use oxc_allocator::FromIn;
 
@@ -9374,6 +9478,7 @@ fn compile_component_full<'a>(
         angular_version: options.angular_version,
         enable_i18n_legacy_message_id_format: options.enable_i18n_legacy_message_id_format,
         i18n_trims_message_ids: !options.i18n_preserve_whitespace_for_legacy_extraction,
+        i18n_message_spans: options.sourcemap,
     };
     let transformer = HtmlToR3Transform::new(allocator, template, r3_transform_options)
         .with_untrimmed_nodes(untrimmed)
@@ -9612,6 +9717,18 @@ fn compile_component_full<'a>(
             })
             .and_then(|span| source.get(span.start as usize - 1..span.end as usize + 1))
             .map(|text| &*allocator.alloc_str(text));
+        let template_positions = if options.sourcemap {
+            TemplatePositions::of_component(
+                metadata,
+                template,
+                file_path,
+                source,
+                resolved_resources,
+                map_files,
+            )
+        } else {
+            TemplatePositions::Unknown
+        };
         let mut result = compile_component_partial(
             allocator,
             namespace_registry.angular_core_ns().as_str(),
@@ -9626,6 +9743,10 @@ fn compile_component_full<'a>(
             options.angular_version,
             pool_starting_index,
             namespace_registry,
+            &JsEmitter::new()
+                .with_marks(options.sourcemap)
+                .with_class_names(map_files.class_names.as_ref()),
+            template_positions,
         );
         result.implicitly_deferred_imports = implicitly_deferred_imports;
         result.explicitly_deferred_imports = explicitly_deferred_imports;
@@ -9811,6 +9932,7 @@ fn compile_component_full<'a>(
         relative_template_path,
         enable_debug_locations,
         template_source,
+        mapped_template: options.sourcemap.then_some(template),
         // PerComponent mode: pass the shared resolver expression so the
         // ingest stage attaches it to every defer block's create op.
         all_deferrable_deps_fn: defer_resolver_fn,
@@ -9967,19 +10089,21 @@ fn compile_component_full<'a>(
     );
 
     // Emit JavaScript
-    let emitter = JsEmitter::new();
+    let emitter = JsEmitter::new()
+        .with_marks(options.sourcemap)
+        .with_class_names(map_files.class_names.as_ref());
 
     // Emit declarations in the order they were pooled: the query predicates
     // (the template pool's first constants), the host bindings' constants,
     // then the template's (constants, child view functions).
-    let mut declarations_js = String::new();
+    let mut declarations_js = EmittedCode::default();
     let (query_declarations, template_declarations) =
         compiled.declarations.split_at(query_constant_count);
     for decl in
         query_declarations.iter().chain(&host_binding_declarations).chain(template_declarations)
     {
-        declarations_js.push_str(&emitter.emit_statement(decl));
-        declarations_js.push('\n');
+        declarations_js.push_code(&emitter.emit_statement_code(decl));
+        declarations_js.push_str("\n");
     }
 
     // An HMR update replaces the template fields of the live definition, so
@@ -9990,7 +10114,7 @@ fn compile_component_full<'a>(
         template_js: cmp_definition_field(&definitions.cmp_definition, "template")
             .map(|template| emitter.emit_expression(template))
             .unwrap_or_default(),
-        declarations_js: declarations_js.clone(),
+        declarations_js: declarations_js.code.clone(),
         consts_js: cmp_definition_field(&definitions.cmp_definition, "consts")
             .map(|consts| emitter.emit_expression(consts)),
         decls: job.root.decl_count.unwrap_or(0),
@@ -10006,8 +10130,8 @@ fn compile_component_full<'a>(
 
     // Emit the long styles this component shared (the pool's last constants)
     for decl in &declare_pooled_constants_from(&mut job.pool, template_constant_count) {
-        declarations_js.push_str(&emitter.emit_statement(decl));
-        declarations_js.push('\n');
+        declarations_js.push_code(&emitter.emit_statement_code(decl));
+        declarations_js.push_str("\n");
     }
     let inherited_fixups = job.pool.take_inherited_fixups();
 
@@ -10043,8 +10167,23 @@ fn compile_component_full<'a>(
     };
     *shared_pool = job.pool.take_shared();
 
-    let cmp_js = emitter.emit_expression(&definitions.cmp_definition);
-    let fac_js = emitter.emit_expression(&definitions.fac_definition);
+    let mut cmp_js = emitter.emit_expression_code(&definitions.cmp_definition);
+    let mut fac_js = emitter.emit_expression_code(&definitions.fac_definition);
+    let template_positions = if options.sourcemap {
+        TemplatePositions::of_component(
+            metadata,
+            template,
+            file_path,
+            source,
+            resolved_resources,
+            map_files,
+        )
+    } else {
+        TemplatePositions::Unknown
+    };
+    for code in [&mut cmp_js, &mut fac_js, &mut declarations_js] {
+        code.resolve_positions(|offset| template_positions.get(offset));
+    }
     // A later component may share a long style this one has inline; keep the
     // ɵcmp to point it at the constant then.
     let cmp_definition = cmp_definition_has_inline_long_style(&definitions.cmp_definition)
@@ -10078,7 +10217,7 @@ fn compile_component_full<'a>(
         let hmr_expr = compile_hmr_initializer(allocator, &hmr_meta);
 
         // Emit to JavaScript
-        Some(emitter.emit_expression(&hmr_expr))
+        Some(emit_class_expression(&emitter, &hmr_expr))
     } else {
         None
     };
@@ -10125,7 +10264,7 @@ fn compile_component_full<'a>(
         let debug_info_expr =
             compile_class_debug_info(allocator, job.core_namespace.as_str(), &debug_info);
 
-        Some(emitter.emit_expression(&debug_info_expr))
+        Some(emit_class_expression(&emitter, &debug_info_expr))
     } else {
         None
     };
@@ -10148,6 +10287,7 @@ fn compile_component_full<'a>(
         cmp_js,
         fac_js,
         declarations_js,
+        template_positions,
         hmr_initializer_js,
         class_debug_info_js,
         next_pool_index,
@@ -10240,25 +10380,33 @@ fn cmp_definition_has_inline_long_style(cmp_definition: &OutputExpression<'_>) -
     styles.entries.iter().any(is_long_string_literal)
 }
 
+/// A compiled component whose ɵcmp has a long style inline (see [`apply_inherited_fixups`]).
+struct InlineStyleCmp<'a> {
+    class_span: Span,
+    cmp_definition: OutputExpression<'a>,
+    /// The code of the ɵcmp, as it is in the component's `class_definitions` entry.
+    cmp_js: EmittedCode,
+    template_positions: TemplatePositions,
+}
+
 /// Points the earlier component's inline first use of a long style that a
 /// later component shared at the shared constant, like the `FixupExpression`
 /// ngtsc's single file pool resolves. The constant is declared with the
 /// current component's declarations, where ngtsc pools it: all of them go
 /// after the imports, before the earlier component.
 ///
-/// `inline_style_cmps` holds the components whose ɵcmp has a long style inline,
-/// with the ɵcmp text in their `class_definitions` entry.
+/// `inline_style_cmps` holds the components whose ɵcmp has a long style inline.
 fn apply_inherited_fixups<'a>(
     allocator: &'a Allocator,
+    emitter: &JsEmitter,
     fixups: Vec<InheritedFixup<'a>>,
-    inline_style_cmps: &mut [(Span, OutputExpression<'a>, String)],
-    class_definitions: &mut HashMap<Span, (String, String, String)>,
-    current_declarations_js: &mut String,
+    inline_style_cmps: &mut [InlineStyleCmp<'a>],
+    class_definitions: &mut HashMap<Span, (EmittedCode, EmittedCode, EmittedCode)>,
+    current_declarations_js: &mut EmittedCode,
 ) {
-    let emitter = JsEmitter::new();
     for fixup in fixups {
         let declaration =
-            emitter.emit_statement(&OutputStatement::DeclareVar(oxc_allocator::Box::new_in(
+            emitter.emit_statement_code(&OutputStatement::DeclareVar(oxc_allocator::Box::new_in(
                 DeclareVarStmt {
                     name: fixup.name,
                     value: Some(fixup.value.clone_in(allocator)),
@@ -10268,9 +10416,11 @@ fn apply_inherited_fixups<'a>(
                 },
                 &allocator,
             )));
-        let first_use = inline_style_cmps.iter_mut().find_map(|(class_span, cmp, cmp_js)| {
+        current_declarations_js.push_code(&declaration);
+        current_declarations_js.push_str("\n");
+        let first_use = inline_style_cmps.iter_mut().find_map(|component| {
             let Some(OutputExpression::LiteralArray(styles)) =
-                cmp_definition_field_mut(cmp, "styles")
+                cmp_definition_field_mut(&mut component.cmp_definition, "styles")
             else {
                 return None;
             };
@@ -10280,18 +10430,17 @@ fn apply_inherited_fixups<'a>(
                 ReadVarExpr { name: fixup.name, source_span: None },
                 &allocator,
             ));
-            Some((class_span, emitter.emit_expression(cmp), cmp_js))
+            Some(component)
         });
-        let first_use = first_use.and_then(|(class_span, new_cmp_js, cmp_js)| {
-            Some((class_definitions.get_mut(class_span)?, new_cmp_js, cmp_js))
-        });
-        current_declarations_js.push_str(&declaration);
-        current_declarations_js.push('\n');
-        let Some(((property_assignments, ..), new_cmp_js, cmp_js)) = first_use else {
+        let Some(component) = first_use else { continue };
+        let Some((property_assignments, ..)) = class_definitions.get_mut(&component.class_span)
+        else {
             continue;
         };
-        *property_assignments = property_assignments.replacen(cmp_js.as_str(), &new_cmp_js, 1);
-        *cmp_js = new_cmp_js;
+        let mut cmp_js = emitter.emit_expression_code(&component.cmp_definition);
+        cmp_js.resolve_positions(|offset| component.template_positions.get(offset));
+        property_assignments.replace_first(&component.cmp_js, &cmp_js);
+        component.cmp_js = cmp_js;
     }
 }
 
@@ -10498,10 +10647,7 @@ pub fn compile_template_to_js_with_options<'a>(
     file_path: &str,
     options: &TransformOptions,
 ) -> Result<TemplateCompileOutput, Vec<OxcDiagnostic>> {
-    use std::sync::Arc;
-
     use crate::pipeline::ingest::{IngestOptions, ingest_component_with_options};
-    use crate::util::ParseSourceFile;
     use oxc_allocator::FromIn;
 
     let mut diagnostics = Vec::new();
@@ -10551,6 +10697,7 @@ pub fn compile_template_to_js_with_options<'a>(
         angular_version: options.angular_version,
         enable_i18n_legacy_message_id_format: options.enable_i18n_legacy_message_id_format,
         i18n_trims_message_ids: !options.i18n_preserve_whitespace_for_legacy_extraction,
+        i18n_message_spans: options.sourcemap,
     };
     let transformer = HtmlToR3Transform::new(allocator, template, r3_transform_options)
         .with_untrimmed_nodes(untrimmed);
@@ -10591,6 +10738,7 @@ pub fn compile_template_to_js_with_options<'a>(
         relative_template_path: None,
         enable_debug_locations,
         template_source: None,
+        mapped_template: options.sourcemap.then_some(template),
         all_deferrable_deps_fn: None,
         defer_blocks: FxHashMap::default(),
         pool_starting_index: 0, // Standalone template compilation starts from 0
@@ -10703,9 +10851,8 @@ pub fn compile_template_to_js_with_options<'a>(
 
     // Generate code with optional source map
     if options.sourcemap {
-        let source_file = Arc::new(ParseSourceFile::new(template, file_path));
-        let (code, map) =
-            emitter.emit_statements_with_source_map(&all_statements, source_file, None);
+        let code = emitter.with_marks(true).emit_statements_code(&all_statements);
+        let (code, map) = code.into_code_and_map(file_path, template, Some(file_path));
         Ok(TemplateCompileOutput::with_source_map(code, map))
     } else {
         let code = emitter.emit_statements(&all_statements);
@@ -10771,6 +10918,7 @@ pub fn compile_template_for_hmr<'a>(
         angular_version: options.angular_version,
         enable_i18n_legacy_message_id_format: options.enable_i18n_legacy_message_id_format,
         i18n_trims_message_ids: !options.i18n_preserve_whitespace_for_legacy_extraction,
+        i18n_message_spans: options.sourcemap,
     };
     let transformer = HtmlToR3Transform::new(allocator, template, r3_transform_options)
         .with_untrimmed_nodes(untrimmed);
@@ -10811,6 +10959,7 @@ pub fn compile_template_for_hmr<'a>(
         relative_template_path: None,
         enable_debug_locations,
         template_source: None,
+        mapped_template: options.sourcemap.then_some(template),
         all_deferrable_deps_fn: None,
         defer_blocks: FxHashMap::default(),
         pool_starting_index: 0, // HMR template compilation starts from 0
@@ -11023,6 +11172,7 @@ fn compile_component_host_bindings<'a>(
         host,
         component_name,
         component_selector,
+        host_bindings_span(metadata.class_name_span),
         TemplateSyntax::of(angular_version),
     );
 
@@ -11050,17 +11200,20 @@ fn compile_component_host_bindings<'a>(
 ///
 /// This function parses the host binding expressions from the decorator
 /// and creates the properly typed structures needed for ingestion.
+///
+/// The bindings are at `type_span`, where the component has its name, as in Angular's
+/// `createHostBindingsFunction`.
 fn convert_host_metadata_to_input<'a>(
     allocator: &'a Allocator,
     host: &HostMetadata<'a>,
     component_name: Ident<'a>,
     component_selector: Ident<'a>,
+    type_span: Span,
     syntax: TemplateSyntax,
 ) -> HostBindingInput<'a> {
     use oxc_allocator::FromIn;
 
     let binding_parser = BindingParser::with_syntax(allocator, syntax);
-    let empty_span = Span::empty(0);
 
     // Convert property bindings: "[class.active]" -> R3BoundAttribute
     let mut properties: OxcVec<'a, R3BoundAttribute<'a>> = OxcVec::new_in(&allocator);
@@ -11079,7 +11232,7 @@ fn convert_host_metadata_to_input<'a>(
 
         // Parse the value expression
         let value_str = allocator.alloc_str(value.as_str());
-        let parse_result = binding_parser.parse_binding(value_str, empty_span);
+        let parse_result = binding_parser.parse_binding(value_str, type_span);
 
         properties.push(R3BoundAttribute {
             name: Ident::from_in(final_name, &allocator),
@@ -11087,9 +11240,9 @@ fn convert_host_metadata_to_input<'a>(
             security_context: SecurityContext::None,
             value: parse_result.ast,
             unit: unit.map(|u| Ident::from_in(u, &allocator)),
-            source_span: empty_span,
-            key_span: empty_span,
-            value_span: Some(empty_span),
+            source_span: type_span,
+            key_span: type_span,
+            value_span: Some(type_span),
             i18n: None,
         });
     }
@@ -11111,7 +11264,7 @@ fn convert_host_metadata_to_input<'a>(
 
         // Parse the handler expression
         let value_str = allocator.alloc_str(value.as_str());
-        let parse_result = binding_parser.parse_event(value_str, empty_span);
+        let parse_result = binding_parser.parse_event(value_str, type_span);
 
         events.push(R3BoundEvent {
             name: Ident::from_in(effective_name, &allocator),
@@ -11119,9 +11272,9 @@ fn convert_host_metadata_to_input<'a>(
             handler: parse_result.ast,
             target: target.map(|t| Ident::from_in(t, &allocator)),
             phase: phase.map(|p| Ident::from_in(p.as_str(), &allocator)),
-            source_span: empty_span,
-            handler_span: empty_span,
-            key_span: empty_span,
+            source_span: type_span,
+            handler_span: type_span,
+            key_span: type_span,
         });
     }
 
@@ -11290,6 +11443,7 @@ fn compile_host_bindings_from_input<'a>(
         &host,
         component_name_atom,
         component_selector,
+        Span::empty(0),
         TemplateSyntax::of(angular_version),
     );
     let mut job = ingest_host_binding_with_version(
@@ -11386,11 +11540,11 @@ pub fn compile_host_bindings_for_linker<'a>(
 pub struct LinkerTemplateOutput {
     /// The declarations (child view functions, pooled constants) as JavaScript code.
     /// These need to be emitted before the `defineComponent` call.
-    pub declarations_js: String,
+    pub declarations_js: EmittedCode,
 
     /// The main template function as a JavaScript expression
     /// (`function ComponentName_Template(rf, ctx) { ... }`).
-    pub template_fn_js: String,
+    pub template_fn_js: EmittedCode,
 
     /// The next available pool index after template compilation.
     pub next_pool_index: u32,
@@ -11402,7 +11556,7 @@ pub struct LinkerTemplateOutput {
     pub vars: u32,
 
     /// The consts array as a JavaScript expression string, if any.
-    pub consts_js: Option<String>,
+    pub consts_js: Option<EmittedCode>,
 
     /// The ngContentSelectors array as a JavaScript expression string, if any.
     pub ng_content_selectors_js: Option<String>,
@@ -11452,6 +11606,7 @@ pub fn compile_template_for_linker<'a>(
     legacy_optional_chaining: bool,
     pool_starting_index: u32,
     shared_pool: &mut SharedPool<'a>,
+    mapped_literal: Option<(&str, Span)>,
 ) -> Result<LinkerTemplateOutput, std::vec::Vec<OxcDiagnostic>> {
     use crate::pipeline::ingest::{IngestOptions, ingest_component_with_options};
     use oxc_allocator::FromIn;
@@ -11490,6 +11645,7 @@ pub fn compile_template_for_linker<'a>(
     let r3_transform_options = R3TransformOptions {
         collect_comment_nodes: parse_options.collect_comment_nodes,
         angular_version,
+        i18n_message_spans: mapped_literal.is_some(),
         ..R3TransformOptions::default()
     };
     let transformer = HtmlToR3Transform::new(allocator, template, r3_transform_options);
@@ -11515,7 +11671,11 @@ pub fn compile_template_for_linker<'a>(
         .map(|(i, span)| {
             let deps_fn = defer_block_deps.get(i).and_then(Option::as_deref).map(|source| {
                 OutputExpression::RawSource(oxc_allocator::Box::new_in(
-                    RawSourceExpr { source: Ident::from_in(source, &allocator), source_span: None },
+                    RawSourceExpr {
+                        source: Ident::from_in(source, &allocator),
+                        is_copy: false,
+                        source_span: None,
+                    },
                     &allocator,
                 ))
             });
@@ -11542,6 +11702,7 @@ pub fn compile_template_for_linker<'a>(
         relative_template_path: None,
         enable_debug_locations: false,
         template_source: None,
+        mapped_template: mapped_literal.is_some().then_some(template),
         all_deferrable_deps_fn: None,
         defer_blocks,
         pool_starting_index,
@@ -11578,7 +11739,8 @@ pub fn compile_template_for_linker<'a>(
     let decls = job.root.decl_count.unwrap_or(0);
     let vars = job.root.vars.unwrap_or(0);
 
-    let emitter = JsEmitter::with_core_namespace(core_namespace);
+    let emitter =
+        JsEmitter::with_core_namespace(core_namespace).with_marks(mapped_literal.is_some());
 
     // Emit consts array as JS expression
     let consts_js = if !job.consts.is_empty() {
@@ -11625,7 +11787,7 @@ pub fn compile_template_for_linker<'a>(
                 &allocator,
             ))
         };
-        Some(emitter.emit_expression(&consts_expr))
+        Some(emitter.emit_expression_code(&consts_expr))
     } else {
         None
     };
@@ -11635,12 +11797,12 @@ pub fn compile_template_for_linker<'a>(
         job.content_selectors.take().map(|expr| emitter.emit_expression(&expr));
 
     // The main template function goes inline in the definition, as in Angular's output
-    let template_fn_js = emitter.emit_expression(&OutputExpression::Function(
+    let template_fn_js = emitter.emit_expression_code(&OutputExpression::Function(
         oxc_allocator::Box::new_in(compiled.template_fn, &allocator),
     ));
-    let declarations_js = emitter.emit_statements(&compiled.declarations);
+    let declarations_js = emitter.emit_statements_code(&compiled.declarations);
 
-    Ok(LinkerTemplateOutput {
+    let mut output = LinkerTemplateOutput {
         declarations_js,
         template_fn_js,
         next_pool_index,
@@ -11649,7 +11811,15 @@ pub fn compile_template_for_linker<'a>(
         consts_js,
         ng_content_selectors_js,
         animations_feature,
-    })
+    };
+    if let Some((source, span)) = mapped_literal {
+        let positions = TemplatePositions::of_literal(template, source, span);
+        let codes = [&mut output.declarations_js, &mut output.template_fn_js];
+        for code in codes.into_iter().chain(&mut output.consts_js) {
+            code.resolve_positions(|offset| positions.get(offset));
+        }
+    }
+    Ok(output)
 }
 
 #[cfg(test)]

@@ -16,6 +16,7 @@
 
 use oxc_allocator::{Allocator, Box, Vec};
 use oxc_diagnostics::OxcDiagnostic;
+use oxc_span::Span;
 use oxc_str::Ident;
 
 use super::compilation::{
@@ -24,7 +25,9 @@ use super::compilation::{
 };
 use super::conversion::prefix_with_namespace;
 use super::phases::{create_placeholder_expression, is_control_eligible};
-use crate::ast::expression::{AngularExpression, ParsedEventType, ThisReceiver};
+use crate::ast::expression::{
+    AbsoluteSourceSpan, AngularExpression, ParseSpan, ParsedEventType, ThisReceiver,
+};
 use crate::ast::r3::{
     I18nIcuPlaceholder, I18nMessage, I18nMeta, I18nNode, R3BoundAttribute, R3BoundEvent,
     R3BoundText, R3BoundaryBlock, R3Content, R3DeferredBlock, R3Element, R3ForLoopBlock, R3Icu,
@@ -101,6 +104,9 @@ pub struct IngestOptions<'a> {
     pub template_source:
         Option<crate::pipeline::phases::attach_source_locations::TemplateSource<'a>>,
 
+    /// The template, when a source map is wanted.
+    pub mapped_template: Option<&'a str>,
+
     /// Reference to the deferrable dependencies function for PerComponent mode.
     ///
     /// This corresponds to Angular's `allDeferrableDepsFn` parameter.
@@ -151,6 +157,7 @@ impl Default for IngestOptions<'_> {
             relative_template_path: None,
             enable_debug_locations: false,
             template_source: None,
+            mapped_template: None,
             all_deferrable_deps_fn: None,
             defer_blocks: FxHashMap::default(),
             pool_starting_index: 0,
@@ -196,6 +203,19 @@ fn assignment_target<'a>(
     AngularExpression::PropertyRead(read)
 }
 
+/// Where a part of an expression is, for the source map. `span` is relative to the start of the
+/// expression, which `base` is the span of. Without a `base`, the expression is not mapped.
+///
+/// Ported from Angular's `convertSourceSpan` in `ingest.ts`.
+fn convert_source_span(span: ParseSpan, base: Option<Span>) -> Option<Span> {
+    base.map(|base| Span::new(base.start + span.start, base.start + span.end))
+}
+
+/// The span of an expression in the `ExpressionStore`, where only the source map reads it.
+fn mapped_source_span(span: Option<Span>) -> AbsoluteSourceSpan {
+    span.map_or(AbsoluteSourceSpan::UNMAPPED, |span| AbsoluteSourceSpan::new(span.start, span.end))
+}
+
 /// Converts an Angular expression to an IR expression during ingestion.
 ///
 /// This function directly converts pipe expressions to their IR equivalents,
@@ -204,10 +224,13 @@ fn assignment_target<'a>(
 /// by the `expand_safe_reads` phase later.
 /// Other expressions are stored in the ExpressionStore and referenced by ID.
 ///
+/// `base` is where the expression is (see [`convert_source_span`]).
+///
 /// This matches Angular's TypeScript `convertAst` function in `ingest.ts`.
 fn convert_ast_to_ir<'a>(
     job: &mut ComponentCompilationJob<'a>,
     expr: AngularExpression<'a>,
+    base: Option<Span>,
 ) -> Box<'a, IrExpression<'a>> {
     let allocator = job.allocator;
 
@@ -222,12 +245,12 @@ fn convert_ast_to_ir<'a>(
             let mut args = Vec::with_capacity_in(1 + pipe.args.len(), &allocator);
 
             // First argument is the pipe input expression
-            let input_expr = convert_ast_to_ir(job, pipe.exp);
+            let input_expr = convert_ast_to_ir(job, pipe.exp, base);
             args.push(input_expr.unbox());
 
             // Remaining arguments are the pipe arguments
             for arg in pipe.args {
-                let arg_expr = convert_ast_to_ir(job, arg);
+                let arg_expr = convert_ast_to_ir(job, arg, base);
                 args.push(arg_expr.unbox());
             }
 
@@ -250,14 +273,14 @@ fn convert_ast_to_ir<'a>(
         // Non-null assertion is transparent - just unwrap and convert inner expression
         AngularExpression::NonNullAssert(nna) => {
             let nna = nna.unbox();
-            convert_ast_to_ir(job, nna.expression)
+            convert_ast_to_ir(job, nna.expression, base)
         }
 
         // Convert SafePropertyRead (a?.b) to IR SafePropertyReadExpr
         // This makes safe reads visible to the expand_safe_reads phase
         AngularExpression::SafePropertyRead(safe) => {
             let safe = safe.unbox();
-            let receiver = convert_ast_to_ir(job, safe.receiver);
+            let receiver = convert_ast_to_ir(job, safe.receiver, base);
             Box::new_in(
                 IrExpression::SafePropertyRead(Box::new_in(
                     SafePropertyReadExpr {
@@ -274,8 +297,8 @@ fn convert_ast_to_ir<'a>(
         // Convert SafeKeyedRead (a?.[b]) to IR SafeKeyedReadExpr
         AngularExpression::SafeKeyedRead(safe) => {
             let safe = safe.unbox();
-            let receiver = convert_ast_to_ir(job, safe.receiver);
-            let index = convert_ast_to_ir(job, safe.key);
+            let receiver = convert_ast_to_ir(job, safe.receiver, base);
+            let index = convert_ast_to_ir(job, safe.key, base);
             Box::new_in(
                 IrExpression::SafeKeyedRead(Box::new_in(
                     SafeKeyedReadExpr {
@@ -292,15 +315,19 @@ fn convert_ast_to_ir<'a>(
         // Convert SafeCall (a?.()) to IR SafeInvokeFunctionExpr
         AngularExpression::SafeCall(safe) => {
             let safe = safe.unbox();
-            let receiver = convert_ast_to_ir(job, safe.receiver);
+            let receiver = convert_ast_to_ir(job, safe.receiver, base);
             let mut args = Vec::with_capacity_in(safe.args.len(), &allocator);
             for arg in safe.args {
-                let arg_expr = convert_ast_to_ir(job, arg);
+                let arg_expr = convert_ast_to_ir(job, arg, base);
                 args.push(arg_expr.unbox());
             }
             Box::new_in(
                 IrExpression::SafeInvokeFunction(Box::new_in(
-                    SafeInvokeFunctionExpr { receiver, args, source_span: None },
+                    SafeInvokeFunctionExpr {
+                        receiver,
+                        args,
+                        source_span: convert_source_span(safe.span, base),
+                    },
                     &allocator,
                 )),
                 &allocator,
@@ -316,9 +343,9 @@ fn convert_ast_to_ir<'a>(
             for elem in arr.expressions {
                 let is_spread = matches!(elem, AngularExpression::SpreadElement(_));
                 let inner = if let AngularExpression::SpreadElement(s) = elem {
-                    convert_ast_to_ir(job, s.unbox().expression)
+                    convert_ast_to_ir(job, s.unbox().expression, base)
                 } else {
-                    convert_ast_to_ir(job, elem)
+                    convert_ast_to_ir(job, elem, base)
                 };
                 elements.push(inner.unbox());
                 spreads.push(is_spread);
@@ -328,7 +355,7 @@ fn convert_ast_to_ir<'a>(
                     crate::ir::expression::IrLiteralArrayExpr {
                         elements,
                         spreads,
-                        source_span: Some(arr.source_span.to_span()),
+                        source_span: None,
                     },
                     &allocator,
                 )),
@@ -360,7 +387,7 @@ fn convert_ast_to_ir<'a>(
                         spreads.push(true);
                     }
                 }
-                let value_expr = convert_ast_to_ir(job, value);
+                let value_expr = convert_ast_to_ir(job, value, base);
                 values.push(value_expr.unbox());
             }
 
@@ -371,7 +398,7 @@ fn convert_ast_to_ir<'a>(
                         values,
                         quoted,
                         spreads,
-                        source_span: Some(map.source_span.to_span()),
+                        source_span: convert_source_span(map.span, base),
                     },
                     &allocator,
                 )),
@@ -388,8 +415,8 @@ fn convert_ast_to_ir<'a>(
             } else {
                 bin.left
             };
-            let lhs = convert_ast_to_ir(job, left);
-            let rhs = convert_ast_to_ir(job, bin.right);
+            let lhs = convert_ast_to_ir(job, left, base);
+            let rhs = convert_ast_to_ir(job, bin.right, base);
 
             Box::new_in(
                 IrExpression::Binary(oxc_allocator::Box::new_in(
@@ -409,7 +436,7 @@ fn convert_ast_to_ir<'a>(
         // This is needed for expressions like `(a | pipe)` where the pipe is inside parens
         AngularExpression::ParenthesizedExpression(paren) => {
             let paren = paren.unbox();
-            let inner = convert_ast_to_ir(job, paren.expression);
+            let inner = convert_ast_to_ir(job, paren.expression, base);
             if drops_parens(job.angular_version) {
                 return inner;
             }
@@ -425,9 +452,9 @@ fn convert_ast_to_ir<'a>(
         // Convert Conditional expression (ternary) - recursively convert operands to preserve pipes
         AngularExpression::Conditional(cond) => {
             let cond = cond.unbox();
-            let condition = convert_ast_to_ir(job, cond.condition);
-            let true_exp = convert_ast_to_ir(job, cond.true_exp);
-            let false_exp = convert_ast_to_ir(job, cond.false_exp);
+            let condition = convert_ast_to_ir(job, cond.condition, base);
+            let true_exp = convert_ast_to_ir(job, cond.true_exp, base);
+            let false_exp = convert_ast_to_ir(job, cond.false_exp, base);
 
             Box::new_in(
                 IrExpression::Ternary(oxc_allocator::Box::new_in(
@@ -493,7 +520,7 @@ fn convert_ast_to_ir<'a>(
             } else {
                 // This is a nested property read like `(expr).name`
                 // Recursively convert the receiver to preserve any pipes
-                let receiver = convert_ast_to_ir(job, prop.receiver);
+                let receiver = convert_ast_to_ir(job, prop.receiver, base);
                 Box::new_in(
                     IrExpression::ResolvedPropertyRead(oxc_allocator::Box::new_in(
                         ResolvedPropertyReadExpr {
@@ -513,8 +540,8 @@ fn convert_ast_to_ir<'a>(
         // This handles expressions like `(items$ | async)[0]` where the pipe is in the receiver
         AngularExpression::KeyedRead(keyed) => {
             let keyed = keyed.unbox();
-            let receiver = convert_ast_to_ir(job, keyed.receiver);
-            let key = convert_ast_to_ir(job, keyed.key);
+            let receiver = convert_ast_to_ir(job, keyed.receiver, base);
+            let key = convert_ast_to_ir(job, keyed.key, base);
             Box::new_in(
                 IrExpression::ResolvedKeyedRead(oxc_allocator::Box::new_in(
                     ResolvedKeyedReadExpr {
@@ -533,10 +560,10 @@ fn convert_ast_to_ir<'a>(
         // This handles expressions like `(fn$ | async)(arg | pipe)` where pipes are in receiver or args
         AngularExpression::Call(call) => {
             let call = call.unbox();
-            let receiver = convert_ast_to_ir(job, call.receiver);
+            let receiver = convert_ast_to_ir(job, call.receiver, base);
             let mut args = Vec::with_capacity_in(call.args.len(), &allocator);
             for arg in call.args {
-                let arg_expr = convert_ast_to_ir(job, arg);
+                let arg_expr = convert_ast_to_ir(job, arg, base);
                 args.push(arg_expr.unbox());
             }
             Box::new_in(
@@ -545,7 +572,7 @@ fn convert_ast_to_ir<'a>(
                         receiver,
                         args,
                         optional: false,
-                        source_span: Some(call.source_span.to_span()),
+                        source_span: convert_source_span(call.span, base),
                     },
                     &allocator,
                 )),
@@ -557,7 +584,7 @@ fn convert_ast_to_ir<'a>(
         // This handles expressions like `!(value$ | async)` where the pipe is in the operand
         AngularExpression::PrefixNot(not) => {
             let not = not.unbox();
-            let expr = convert_ast_to_ir(job, not.expression);
+            let expr = convert_ast_to_ir(job, not.expression, base);
             Box::new_in(
                 IrExpression::Not(oxc_allocator::Box::new_in(
                     crate::ir::expression::NotExpr {
@@ -574,7 +601,7 @@ fn convert_ast_to_ir<'a>(
         // This handles expressions like `+(value$ | pipe)` where the pipe is in the operand
         AngularExpression::Unary(unary) => {
             let unary = unary.unbox();
-            let expr = convert_ast_to_ir(job, unary.expr);
+            let expr = convert_ast_to_ir(job, unary.expr, base);
             let operator = match unary.operator {
                 crate::ast::expression::UnaryOperator::Plus => {
                     crate::ir::expression::IrUnaryOperator::Plus
@@ -606,7 +633,7 @@ fn convert_ast_to_ir<'a>(
         // Convert TypeofExpression - recursively convert operand to preserve pipes
         AngularExpression::TypeofExpression(typeof_expr) => {
             let typeof_expr = typeof_expr.unbox();
-            let expr = convert_ast_to_ir(job, typeof_expr.expression);
+            let expr = convert_ast_to_ir(job, typeof_expr.expression, base);
             Box::new_in(
                 IrExpression::Typeof(oxc_allocator::Box::new_in(
                     crate::ir::expression::TypeofExpr {
@@ -622,7 +649,7 @@ fn convert_ast_to_ir<'a>(
         // Convert VoidExpression - recursively convert operand to preserve pipes
         AngularExpression::VoidExpression(void_expr) => {
             let void_expr = void_expr.unbox();
-            let expr = convert_ast_to_ir(job, void_expr.expression);
+            let expr = convert_ast_to_ir(job, void_expr.expression, base);
             Box::new_in(
                 IrExpression::Void(oxc_allocator::Box::new_in(
                     crate::ir::expression::VoidExpr {
@@ -659,12 +686,12 @@ fn convert_ast_to_ir<'a>(
             for elem in tl.elements.iter() {
                 elements.push(crate::ir::expression::IrTemplateLiteralElement {
                     text: elem.text.clone(),
-                    source_span: Some(elem.source_span.to_span()),
+                    source_span: convert_source_span(elem.span, base),
                 });
             }
             let mut expressions = Vec::with_capacity_in(tl.expressions.len(), &allocator);
             for expr in tl.expressions {
-                let converted = convert_ast_to_ir(job, expr);
+                let converted = convert_ast_to_ir(job, expr, base);
                 expressions.push(converted.unbox());
             }
             Box::new_in(
@@ -673,7 +700,7 @@ fn convert_ast_to_ir<'a>(
                         elements,
                         expressions,
                         tagged: false,
-                        source_span: Some(tl.source_span.to_span()),
+                        source_span: convert_source_span(tl.span, base),
                     },
                     &allocator,
                 )),
@@ -684,19 +711,19 @@ fn convert_ast_to_ir<'a>(
         // Convert TaggedTemplateLiteral the same way, with the tag as the first expression.
         AngularExpression::TaggedTemplateLiteral(tagged) => {
             let tagged = tagged.unbox();
-            let source_span = Some(tagged.source_span.to_span());
+            let source_span = convert_source_span(tagged.span, base);
             let tl = tagged.template;
             let mut elements = Vec::with_capacity_in(tl.elements.len(), &allocator);
             for elem in &tl.elements {
                 elements.push(crate::ir::expression::IrTemplateLiteralElement {
                     text: elem.text,
-                    source_span: Some(elem.source_span.to_span()),
+                    source_span: convert_source_span(elem.span, base),
                 });
             }
             let mut expressions = Vec::with_capacity_in(tl.expressions.len() + 1, &allocator);
-            expressions.push(convert_ast_to_ir(job, tagged.tag).unbox());
+            expressions.push(convert_ast_to_ir(job, tagged.tag, base).unbox());
             for expr in tl.expressions {
-                expressions.push(convert_ast_to_ir(job, expr).unbox());
+                expressions.push(convert_ast_to_ir(job, expr, base).unbox());
             }
             Box::new_in(
                 IrExpression::ResolvedTemplateLiteral(Box::new_in(
@@ -716,8 +743,8 @@ fn convert_ast_to_ir<'a>(
         // the operand so the names it reads are resolved, and keep the spread.
         AngularExpression::SpreadElement(spread) => {
             let spread = spread.unbox();
-            let source_span = Some(spread.source_span.to_span());
-            let expr = convert_ast_to_ir(job, spread.expression);
+            let source_span = None;
+            let expr = convert_ast_to_ir(job, spread.expression, base);
             Box::new_in(
                 IrExpression::Unary(oxc_allocator::Box::new_in(
                     crate::ir::expression::UnaryExpr {
@@ -741,7 +768,7 @@ fn convert_ast_to_ir<'a>(
             for param in &arrow.parameters {
                 params.push(crate::output::ast::FnParam { name: param.name });
             }
-            let body = convert_ast_to_ir(job, arrow.body);
+            let body = convert_ast_to_ir(job, arrow.body, base);
             let mut expr = IrExpression::ArrowFunction(Box::new_in(
                 crate::ir::expression::ArrowFunctionExpr {
                     params,
@@ -755,6 +782,16 @@ fn convert_ast_to_ir<'a>(
             ));
             update_parameter_references(&mut expr, allocator);
             Box::new_in(expr, &allocator)
+        }
+
+        AngularExpression::LiteralPrimitive(mut literal) => {
+            literal.source_span = mapped_source_span(convert_source_span(literal.span, base));
+            store_and_ref_expr(job, AngularExpression::LiteralPrimitive(literal))
+        }
+        // Angular maps a regular expression to all of the expression it is in.
+        AngularExpression::RegularExpressionLiteral(mut regex) => {
+            regex.source_span = mapped_source_span(base);
+            store_and_ref_expr(job, AngularExpression::RegularExpressionLiteral(regex))
         }
 
         // For all other expressions, store in ExpressionStore and return reference.
@@ -784,7 +821,7 @@ fn update_parameter_references<'a>(root: &mut IrExpression<'a>, allocator: &'a A
             IrExpression::LexicalRead(read) if parameter_names.borrow().contains(&read.name) => {
                 *expr = IrExpression::OutputExpr(Box::new_in(
                     OutputExpression::ReadVar(Box::new_in(
-                        ReadVarExpr { name: read.name, source_span: read.source_span },
+                        ReadVarExpr { name: read.name, source_span: None },
                         &allocator,
                     )),
                     &allocator,
@@ -847,6 +884,7 @@ fn convert_interpolation_to_ir_with_i18n_placeholders<'a>(
     job: &mut ComponentCompilationJob<'a>,
     expr: AngularExpression<'a>,
     i18n_placeholders: Vec<'a, Ident<'a>>,
+    source_span: Span,
 ) -> Box<'a, IrExpression<'a>> {
     let allocator = job.allocator;
 
@@ -858,7 +896,7 @@ fn convert_interpolation_to_ir_with_i18n_placeholders<'a>(
         let mut ir_expressions = Vec::new_in(&allocator);
         for inner_expr in interp.expressions {
             // Convert each inner expression to IR (handles pipes, safe nav, etc.)
-            let converted = convert_ast_to_ir(job, inner_expr);
+            let converted = convert_ast_to_ir(job, inner_expr, None);
             ir_expressions.push(converted.unbox());
         }
 
@@ -868,7 +906,7 @@ fn convert_interpolation_to_ir_with_i18n_placeholders<'a>(
                     strings: interp.strings,
                     expressions: ir_expressions,
                     i18n_placeholders,
-                    source_span: Some(interp.source_span.to_span()),
+                    source_span: Some(source_span),
                 },
                 &allocator,
             )),
@@ -876,7 +914,7 @@ fn convert_interpolation_to_ir_with_i18n_placeholders<'a>(
         )
     } else {
         // For non-interpolation expressions, convert to IR
-        convert_ast_to_ir(job, expr)
+        convert_ast_to_ir(job, expr, None)
     }
 }
 /// Ingests a component template into a compilation job.
@@ -934,6 +972,7 @@ pub fn ingest_component_with_options<'a>(
     job.enable_debug_locations = options.enable_debug_locations;
     job.relative_template_path = options.relative_template_path;
     job.template_source = options.template_source;
+    job.mapped_template = options.mapped_template;
 
     // Set defer metadata based on emit mode
     // The all_deferrable_deps_fn is stored on the job and referenced during emit
@@ -1057,7 +1096,10 @@ fn ingest_text<'a>(
     let xref = job.allocate_xref_id();
 
     let op = CreateOp::Text(TextOp {
-        base: CreateOpBase { source_span: Some(text.source_span), ..Default::default() },
+        base: CreateOpBase {
+            source_span: Some(job.skip_leading_trivia(text.source_span)),
+            ..Default::default()
+        },
         xref,
         slot: None,
         initial_value: text.value,
@@ -1082,10 +1124,11 @@ fn ingest_bound_text<'a>(
 ) {
     let allocator = job.allocator;
     let xref = job.allocate_xref_id();
+    let source_span = Some(job.skip_leading_trivia(bound_text.source_span));
 
     // Create the text slot
     let text_op = CreateOp::Text(TextOp {
-        base: CreateOpBase { source_span: Some(bound_text.source_span), ..Default::default() },
+        base: CreateOpBase { source_span, ..Default::default() },
         xref,
         slot: None,
         initial_value: Ident::from(""),
@@ -1124,11 +1167,12 @@ fn ingest_bound_text<'a>(
         job,
         bound_text.value,
         i18n_placeholders,
+        bound_text.source_span,
     );
 
     // Create InterpolateText update op
     let update_op = UpdateOp::InterpolateText(InterpolateTextOp {
-        base: UpdateOpBase { source_span: Some(bound_text.source_span), ..Default::default() },
+        base: UpdateOpBase { source_span, ..Default::default() },
         target: xref,
         interpolation,
         i18n_placeholder: None,
@@ -1361,6 +1405,7 @@ fn ingest_element<'a>(
     // Element with children: ElementStart ... ElementEnd
     let start_op = CreateOp::ElementStart(ElementStartOp {
         base: CreateOpBase { source_span: Some(element.start_source_span), ..Default::default() },
+        whole_source_span: Some(element.source_span),
         xref,
         tag,
         slot: None,
@@ -1554,7 +1599,7 @@ fn ingest_static_attributes_with_i18n<'a>(
             let value_expr = IrExpression::OutputExpr(Box::new_in(literal_expr, &allocator));
 
             let binding = BindingOp {
-                base: UpdateOpBase::default(),
+                base: UpdateOpBase { source_span: Some(attr.source_span), ..Default::default() },
                 target: element_xref,
                 kind: BindingKind::Attribute,
                 name,
@@ -1858,9 +1903,14 @@ fn ingest_binding_owned<'a>(
                 ));
             }
         }
-        convert_interpolation_to_ir_with_i18n_placeholders(job, input.value, i18n_placeholders)
+        convert_interpolation_to_ir_with_i18n_placeholders(
+            job,
+            input.value,
+            i18n_placeholders,
+            input.source_span,
+        )
     } else {
-        convert_ast_to_ir(job, input.value)
+        convert_ast_to_ir(job, input.value, None)
     };
 
     let i18n_message = record_binding_i18n_message(job, &input.i18n);
@@ -1920,7 +1970,7 @@ fn ingest_listener_owned<'a>(
         let handler_expr = if handler_exprs.len() == 1 {
             let expr = handler_exprs.into_iter().next();
             if let Some(e) = expr {
-                convert_ast_to_ir(job, e)
+                convert_ast_to_ir(job, e, Some(job.skip_leading_trivia(output.handler_span)))
             } else {
                 // Empty handler - create empty expression
                 Box::new_in(
@@ -1936,7 +1986,7 @@ fn ingest_listener_owned<'a>(
             // but we handle gracefully by using the last expression
             let expr = handler_exprs.into_iter().last();
             if let Some(e) = expr {
-                convert_ast_to_ir(job, e)
+                convert_ast_to_ir(job, e, Some(job.skip_leading_trivia(output.handler_span)))
             } else {
                 Box::new_in(
                     IrExpression::Empty(Box::new_in(
@@ -2023,7 +2073,8 @@ fn ingest_listener_owned<'a>(
 
         let exprs_count = handler_exprs.len();
         for (i, expr) in handler_exprs.into_iter().enumerate() {
-            let ir_expr = convert_ast_to_ir(job, expr);
+            let ir_expr =
+                convert_ast_to_ir(job, expr, Some(job.skip_leading_trivia(output.handler_span)));
 
             if i == exprs_count - 1 {
                 // Last expression becomes handler_expression
@@ -2222,7 +2273,6 @@ fn ingest_template<'a>(
         children,
         references,
         variables,
-        source_span,
         i18n,
         ..
     } = template;
@@ -2284,7 +2334,7 @@ fn ingest_template<'a>(
     // Note: xref and embedded_view are the SAME value, matching TypeScript's design where
     // TemplateOp.xref IS the embedded view's xref.
     let op = CreateOp::Template(TemplateOp {
-        base: CreateOpBase { source_span: Some(source_span), ..Default::default() },
+        base: CreateOpBase { source_span: Some(template_start_span), ..Default::default() },
         xref,
         embedded_view: xref,
         slot: None,
@@ -2778,7 +2828,10 @@ fn ingest_if_block<'a>(
         let create_op = if i == 0 {
             // First branch uses ConditionalOp (ConditionalCreate)
             CreateOp::Conditional(ConditionalOp {
-                base: CreateOpBase { source_span: Some(branch.source_span), ..Default::default() },
+                base: CreateOpBase {
+                    source_span: Some(branch.start_source_span),
+                    ..Default::default()
+                },
                 xref: branch_view_xref,
                 slot: None,
                 namespace: Namespace::Html,
@@ -2796,7 +2849,10 @@ fn ingest_if_block<'a>(
         } else {
             // Subsequent branches use ConditionalBranchCreateOp
             CreateOp::ConditionalBranch(ConditionalBranchCreateOp {
-                base: CreateOpBase { source_span: Some(branch.source_span), ..Default::default() },
+                base: CreateOpBase {
+                    source_span: Some(branch.start_source_span),
+                    ..Default::default()
+                },
                 xref: branch_view_xref,
                 slot: None,
                 namespace: Namespace::Html,
@@ -2822,7 +2878,7 @@ fn ingest_if_block<'a>(
 
         // Convert the branch condition expression (None for @else)
         // convert_ast_to_ir returns Box<IrExpression>, so we don't need to wrap it again
-        let case_expr = branch.expression.map(|expr| convert_ast_to_ir(job, expr));
+        let case_expr = branch.expression.map(|expr| convert_ast_to_ir(job, expr, None));
 
         // Build the ConditionalCaseExpr for this branch
         let conditional_case = ConditionalCaseExpr {
@@ -2887,12 +2943,18 @@ fn ingest_boundary_block<'a>(
 
     let mut create_ops: std::vec::Vec<CreateOp<'a>> = std::vec::Vec::new();
     create_ops.push(CreateOp::BoundaryCreate(BoundaryCreateOp {
-        base: CreateOpBase { source_span: Some(boundary_block.source_span), ..Default::default() },
+        base: CreateOpBase {
+            source_span: Some(boundary_block.start_source_span),
+            ..Default::default()
+        },
         xref: boundary_xref,
         slot: None,
     }));
     create_ops.push(CreateOp::ConditionalBranch(ConditionalBranchCreateOp {
-        base: CreateOpBase { source_span: Some(boundary_block.source_span), ..Default::default() },
+        base: CreateOpBase {
+            source_span: Some(boundary_block.start_source_span),
+            ..Default::default()
+        },
         xref: primary_xref,
         slot: None,
         namespace: Namespace::Html,
@@ -2919,7 +2981,10 @@ fn ingest_boundary_block<'a>(
             }
         }
         create_ops.push(CreateOp::BoundaryErrorCreate(BoundaryErrorCreateOp {
-            base: CreateOpBase { source_span: Some(error_block.source_span), ..Default::default() },
+            base: CreateOpBase {
+                source_span: Some(error_block.start_source_span),
+                ..Default::default()
+            },
             xref: error_xref,
             slot: None,
             fn_name_suffix: Ident::from("Error"),
@@ -2929,7 +2994,7 @@ fn ingest_boundary_block<'a>(
             error_variable_names,
         }));
 
-        let case_expr = error_block.expression.map(|expr| convert_ast_to_ir(job, expr));
+        let case_expr = error_block.expression.map(|expr| convert_ast_to_ir(job, expr, None));
         conditions.push(ConditionalCaseExpr {
             expr: case_expr,
             target: error_xref,
@@ -3182,7 +3247,13 @@ fn ingest_for_block<'a>(
 
     // Convert the track expression from the for block.
     // ASTWithSource wraps the expression, so we extract the inner ast.
-    let track = convert_ast_to_ir(job, for_block.track_by.ast);
+    // Angular takes both expressions of the block to start where the block does.
+    let expression_span = |source: Option<Ident<'_>>| {
+        let len = source.map_or(0, |source| source.len() as u32);
+        Some(Span::sized(for_block.source_span.start, len))
+    };
+    let track_span = expression_span(for_block.track_by.source);
+    let track = convert_ast_to_ir(job, for_block.track_by.ast, track_span);
 
     let op = CreateOp::RepeaterCreate(RepeaterCreateOp {
         base: CreateOpBase { source_span: Some(for_block.source_span), ..Default::default() },
@@ -3214,7 +3285,8 @@ fn ingest_for_block<'a>(
 
     // Create the update operation for the repeater
     // This emits ɵɵrepeater(collection) in the update phase
-    let collection = convert_ast_to_ir(job, for_block.expression.ast);
+    let collection_span = expression_span(for_block.expression.source);
+    let collection = convert_ast_to_ir(job, for_block.expression.ast, collection_span);
     let update_op = UpdateOp::Repeater(RepeaterOp {
         base: UpdateOpBase { source_span: Some(for_block.source_span), ..Default::default() },
         target: body_xref,
@@ -3445,7 +3517,7 @@ fn ingest_switch_block<'a>(
     let allocator = job.allocator;
 
     // Convert the main switch expression as the test
-    let test = convert_ast_to_ir(job, switch_block.expression);
+    let test = convert_ast_to_ir(job, switch_block.expression, None);
 
     // Iterate groups in source order, matching Angular TS's ingestSwitchBlock.
     // The downstream generate_conditional_expressions phase handles @default at
@@ -3488,7 +3560,10 @@ fn ingest_switch_block<'a>(
         let create_op = if i == 0 {
             // First group uses ConditionalOp (ConditionalCreate)
             CreateOp::Conditional(ConditionalOp {
-                base: CreateOpBase { source_span: Some(group.source_span), ..Default::default() },
+                base: CreateOpBase {
+                    source_span: Some(group.start_source_span),
+                    ..Default::default()
+                },
                 xref: group_view_xref,
                 slot: None,
                 namespace: Namespace::Html,
@@ -3506,7 +3581,10 @@ fn ingest_switch_block<'a>(
         } else {
             // Subsequent groups use ConditionalBranchCreateOp
             CreateOp::ConditionalBranch(ConditionalBranchCreateOp {
-                base: CreateOpBase { source_span: Some(group.source_span), ..Default::default() },
+                base: CreateOpBase {
+                    source_span: Some(group.start_source_span),
+                    ..Default::default()
+                },
                 xref: group_view_xref,
                 slot: None,
                 namespace: Namespace::Html,
@@ -3533,7 +3611,9 @@ fn ingest_switch_block<'a>(
         // Process each case in the group - all cases in a group map to the same view
         for switch_case in group.cases {
             // Convert the case expression (None for @default)
-            let case_expr = switch_case.expression.map(|expr| convert_ast_to_ir(job, expr));
+            let case_expr = switch_case
+                .expression
+                .map(|expr| convert_ast_to_ir(job, expr, Some(switch_block.start_source_span)));
 
             // Build the ConditionalCaseExpr for this case
             let conditional_case = ConditionalCaseExpr {
@@ -3824,7 +3904,7 @@ fn ingest_defer_triggers<'a>(
     // Handle 'when' condition trigger (creates DeferWhenOp)
     if let Some(when_trigger) = triggers.when {
         // Convert the when trigger expression to IR
-        let condition = convert_ast_to_ir(job, when_trigger.value);
+        let condition = convert_ast_to_ir(job, when_trigger.value, Some(when_trigger.source_span));
         let op = UpdateOp::DeferWhen(DeferWhenOp {
             base: UpdateOpBase {
                 source_span: Some(when_trigger.source_span),
@@ -3957,7 +4037,9 @@ fn ingest_defer_triggers<'a>(
 
     // Handle viewport trigger
     if let Some(viewport_trigger) = triggers.viewport {
-        let options = viewport_trigger.options.map(|opts| convert_ast_to_ir(job, opts));
+        let options = viewport_trigger
+            .options
+            .map(|opts| convert_ast_to_ir(job, opts, Some(viewport_trigger.source_span)));
         let op = CreateOp::DeferOn(DeferOnOp {
             base: CreateOpBase {
                 source_span: Some(viewport_trigger.source_span),
@@ -4021,7 +4103,8 @@ fn ingest_let_declaration<'a>(
     });
 
     // Convert the value expression from the let declaration to IR.
-    let value = convert_ast_to_ir(job, let_decl.value);
+    let value =
+        convert_ast_to_ir(job, let_decl.value, Some(job.skip_leading_trivia(let_decl.value_span)));
 
     // Update op
     let update_op = UpdateOp::StoreLet(StoreLetOp {
@@ -4096,6 +4179,7 @@ fn host_store_and_ref_expr<'a>(
 fn host_convert_ast_to_ir<'a>(
     job: &mut HostBindingCompilationJob<'a>,
     expr: AngularExpression<'a>,
+    base: Option<Span>,
 ) -> Box<'a, IrExpression<'a>> {
     let allocator = job.allocator;
 
@@ -4108,12 +4192,12 @@ fn host_convert_ast_to_ir<'a>(
             let mut args = Vec::with_capacity_in(1 + pipe.args.len(), &allocator);
 
             // First argument is the pipe input expression
-            let input_expr = host_convert_ast_to_ir(job, pipe.exp);
+            let input_expr = host_convert_ast_to_ir(job, pipe.exp, base);
             args.push(input_expr.unbox());
 
             // Remaining arguments are the pipe arguments
             for arg in pipe.args {
-                let arg_expr = host_convert_ast_to_ir(job, arg);
+                let arg_expr = host_convert_ast_to_ir(job, arg, base);
                 args.push(arg_expr.unbox());
             }
 
@@ -4136,13 +4220,13 @@ fn host_convert_ast_to_ir<'a>(
         // Non-null assertion is transparent - just unwrap and convert inner expression
         AngularExpression::NonNullAssert(nna) => {
             let nna = nna.unbox();
-            host_convert_ast_to_ir(job, nna.expression)
+            host_convert_ast_to_ir(job, nna.expression, base)
         }
 
         // Convert SafePropertyRead (a?.b) to IR SafePropertyReadExpr
         AngularExpression::SafePropertyRead(safe) => {
             let safe = safe.unbox();
-            let receiver = host_convert_ast_to_ir(job, safe.receiver);
+            let receiver = host_convert_ast_to_ir(job, safe.receiver, base);
             Box::new_in(
                 IrExpression::SafePropertyRead(Box::new_in(
                     SafePropertyReadExpr {
@@ -4159,8 +4243,8 @@ fn host_convert_ast_to_ir<'a>(
         // Convert SafeKeyedRead (a?.[b]) to IR SafeKeyedReadExpr
         AngularExpression::SafeKeyedRead(safe) => {
             let safe = safe.unbox();
-            let receiver = host_convert_ast_to_ir(job, safe.receiver);
-            let index = host_convert_ast_to_ir(job, safe.key);
+            let receiver = host_convert_ast_to_ir(job, safe.receiver, base);
+            let index = host_convert_ast_to_ir(job, safe.key, base);
             Box::new_in(
                 IrExpression::SafeKeyedRead(Box::new_in(
                     SafeKeyedReadExpr {
@@ -4177,15 +4261,19 @@ fn host_convert_ast_to_ir<'a>(
         // Convert SafeCall (a?.()) to IR SafeInvokeFunctionExpr
         AngularExpression::SafeCall(safe) => {
             let safe = safe.unbox();
-            let receiver = host_convert_ast_to_ir(job, safe.receiver);
+            let receiver = host_convert_ast_to_ir(job, safe.receiver, base);
             let mut args = Vec::with_capacity_in(safe.args.len(), &allocator);
             for arg in safe.args {
-                let arg_expr = host_convert_ast_to_ir(job, arg);
+                let arg_expr = host_convert_ast_to_ir(job, arg, base);
                 args.push(arg_expr.unbox());
             }
             Box::new_in(
                 IrExpression::SafeInvokeFunction(Box::new_in(
-                    SafeInvokeFunctionExpr { receiver, args, source_span: None },
+                    SafeInvokeFunctionExpr {
+                        receiver,
+                        args,
+                        source_span: convert_source_span(safe.span, base),
+                    },
                     &allocator,
                 )),
                 &allocator,
@@ -4200,8 +4288,8 @@ fn host_convert_ast_to_ir<'a>(
             } else {
                 bin.left
             };
-            let lhs = host_convert_ast_to_ir(job, left);
-            let rhs = host_convert_ast_to_ir(job, bin.right);
+            let lhs = host_convert_ast_to_ir(job, left, base);
+            let rhs = host_convert_ast_to_ir(job, bin.right, base);
 
             Box::new_in(
                 IrExpression::Binary(oxc_allocator::Box::new_in(
@@ -4220,7 +4308,7 @@ fn host_convert_ast_to_ir<'a>(
         // Convert ParenthesizedExpression - recursively convert inner expression to preserve pipes
         AngularExpression::ParenthesizedExpression(paren) => {
             let paren = paren.unbox();
-            let inner = host_convert_ast_to_ir(job, paren.expression);
+            let inner = host_convert_ast_to_ir(job, paren.expression, base);
             if drops_parens(job.angular_version) {
                 return inner;
             }
@@ -4236,9 +4324,9 @@ fn host_convert_ast_to_ir<'a>(
         // Convert Conditional expression (ternary) - recursively convert operands to preserve pipes
         AngularExpression::Conditional(cond) => {
             let cond = cond.unbox();
-            let condition = host_convert_ast_to_ir(job, cond.condition);
-            let true_exp = host_convert_ast_to_ir(job, cond.true_exp);
-            let false_exp = host_convert_ast_to_ir(job, cond.false_exp);
+            let condition = host_convert_ast_to_ir(job, cond.condition, base);
+            let true_exp = host_convert_ast_to_ir(job, cond.true_exp, base);
+            let false_exp = host_convert_ast_to_ir(job, cond.false_exp, base);
 
             Box::new_in(
                 IrExpression::Ternary(oxc_allocator::Box::new_in(
@@ -4270,7 +4358,7 @@ fn host_convert_ast_to_ir<'a>(
                     &allocator,
                 )
             } else {
-                let receiver = host_convert_ast_to_ir(job, prop.receiver);
+                let receiver = host_convert_ast_to_ir(job, prop.receiver, base);
                 Box::new_in(
                     IrExpression::ResolvedPropertyRead(oxc_allocator::Box::new_in(
                         ResolvedPropertyReadExpr {
@@ -4289,8 +4377,8 @@ fn host_convert_ast_to_ir<'a>(
         // Convert KeyedRead - recursively convert receiver and key to preserve pipes
         AngularExpression::KeyedRead(keyed) => {
             let keyed = keyed.unbox();
-            let receiver = host_convert_ast_to_ir(job, keyed.receiver);
-            let key = host_convert_ast_to_ir(job, keyed.key);
+            let receiver = host_convert_ast_to_ir(job, keyed.receiver, base);
+            let key = host_convert_ast_to_ir(job, keyed.key, base);
             Box::new_in(
                 IrExpression::ResolvedKeyedRead(oxc_allocator::Box::new_in(
                     ResolvedKeyedReadExpr {
@@ -4308,10 +4396,10 @@ fn host_convert_ast_to_ir<'a>(
         // Convert Call - recursively convert receiver and args to preserve pipes
         AngularExpression::Call(call) => {
             let call = call.unbox();
-            let receiver = host_convert_ast_to_ir(job, call.receiver);
+            let receiver = host_convert_ast_to_ir(job, call.receiver, base);
             let mut args = Vec::with_capacity_in(call.args.len(), &allocator);
             for arg in call.args {
-                let arg_expr = host_convert_ast_to_ir(job, arg);
+                let arg_expr = host_convert_ast_to_ir(job, arg, base);
                 args.push(arg_expr.unbox());
             }
             Box::new_in(
@@ -4320,7 +4408,7 @@ fn host_convert_ast_to_ir<'a>(
                         receiver,
                         args,
                         optional: false,
-                        source_span: Some(call.source_span.to_span()),
+                        source_span: convert_source_span(call.span, base),
                     },
                     &allocator,
                 )),
@@ -4331,7 +4419,7 @@ fn host_convert_ast_to_ir<'a>(
         // Convert PrefixNot (!) - recursively convert operand to preserve pipes
         AngularExpression::PrefixNot(not) => {
             let not = not.unbox();
-            let expr = host_convert_ast_to_ir(job, not.expression);
+            let expr = host_convert_ast_to_ir(job, not.expression, base);
             Box::new_in(
                 IrExpression::Not(oxc_allocator::Box::new_in(
                     crate::ir::expression::NotExpr {
@@ -4347,7 +4435,7 @@ fn host_convert_ast_to_ir<'a>(
         // Convert Unary (+/-) - recursively convert operand to preserve pipes
         AngularExpression::Unary(unary) => {
             let unary = unary.unbox();
-            let expr = host_convert_ast_to_ir(job, unary.expr);
+            let expr = host_convert_ast_to_ir(job, unary.expr, base);
             let operator = match unary.operator {
                 crate::ast::expression::UnaryOperator::Plus => {
                     crate::ir::expression::IrUnaryOperator::Plus
@@ -4379,7 +4467,7 @@ fn host_convert_ast_to_ir<'a>(
         // Convert TypeofExpression - recursively convert operand to preserve pipes
         AngularExpression::TypeofExpression(typeof_expr) => {
             let typeof_expr = typeof_expr.unbox();
-            let expr = host_convert_ast_to_ir(job, typeof_expr.expression);
+            let expr = host_convert_ast_to_ir(job, typeof_expr.expression, base);
             Box::new_in(
                 IrExpression::Typeof(oxc_allocator::Box::new_in(
                     crate::ir::expression::TypeofExpr {
@@ -4395,7 +4483,7 @@ fn host_convert_ast_to_ir<'a>(
         // Convert VoidExpression - recursively convert operand to preserve pipes
         AngularExpression::VoidExpression(void_expr) => {
             let void_expr = void_expr.unbox();
-            let expr = host_convert_ast_to_ir(job, void_expr.expression);
+            let expr = host_convert_ast_to_ir(job, void_expr.expression, base);
             Box::new_in(
                 IrExpression::Void(oxc_allocator::Box::new_in(
                     crate::ir::expression::VoidExpr {
@@ -4417,9 +4505,9 @@ fn host_convert_ast_to_ir<'a>(
             for elem in arr.expressions {
                 let is_spread = matches!(elem, AngularExpression::SpreadElement(_));
                 let inner = if let AngularExpression::SpreadElement(s) = elem {
-                    host_convert_ast_to_ir(job, s.unbox().expression)
+                    host_convert_ast_to_ir(job, s.unbox().expression, base)
                 } else {
-                    host_convert_ast_to_ir(job, elem)
+                    host_convert_ast_to_ir(job, elem, base)
                 };
                 elements.push(inner.unbox());
                 spreads.push(is_spread);
@@ -4429,7 +4517,7 @@ fn host_convert_ast_to_ir<'a>(
                     crate::ir::expression::IrLiteralArrayExpr {
                         elements,
                         spreads,
-                        source_span: Some(arr.source_span.to_span()),
+                        source_span: None,
                     },
                     &allocator,
                 )),
@@ -4461,7 +4549,7 @@ fn host_convert_ast_to_ir<'a>(
                         spreads.push(true);
                     }
                 }
-                let value_expr = host_convert_ast_to_ir(job, value);
+                let value_expr = host_convert_ast_to_ir(job, value, base);
                 values.push(value_expr.unbox());
             }
 
@@ -4472,7 +4560,7 @@ fn host_convert_ast_to_ir<'a>(
                         values,
                         quoted,
                         spreads,
-                        source_span: Some(map.source_span.to_span()),
+                        source_span: convert_source_span(map.span, base),
                     },
                     &allocator,
                 )),
@@ -4488,12 +4576,12 @@ fn host_convert_ast_to_ir<'a>(
             for elem in tl.elements.iter() {
                 elements.push(crate::ir::expression::IrTemplateLiteralElement {
                     text: elem.text.clone(),
-                    source_span: Some(elem.source_span.to_span()),
+                    source_span: convert_source_span(elem.span, base),
                 });
             }
             let mut expressions = Vec::with_capacity_in(tl.expressions.len(), &allocator);
             for expr in tl.expressions {
-                let converted = host_convert_ast_to_ir(job, expr);
+                let converted = host_convert_ast_to_ir(job, expr, base);
                 expressions.push(converted.unbox());
             }
             Box::new_in(
@@ -4502,7 +4590,7 @@ fn host_convert_ast_to_ir<'a>(
                         elements,
                         expressions,
                         tagged: false,
-                        source_span: Some(tl.source_span.to_span()),
+                        source_span: convert_source_span(tl.span, base),
                     },
                     &allocator,
                 )),
@@ -4513,19 +4601,19 @@ fn host_convert_ast_to_ir<'a>(
         // Convert TaggedTemplateLiteral the same way, with the tag as the first expression.
         AngularExpression::TaggedTemplateLiteral(tagged) => {
             let tagged = tagged.unbox();
-            let source_span = Some(tagged.source_span.to_span());
+            let source_span = convert_source_span(tagged.span, base);
             let tl = tagged.template;
             let mut elements = Vec::with_capacity_in(tl.elements.len(), &allocator);
             for elem in &tl.elements {
                 elements.push(crate::ir::expression::IrTemplateLiteralElement {
                     text: elem.text,
-                    source_span: Some(elem.source_span.to_span()),
+                    source_span: convert_source_span(elem.span, base),
                 });
             }
             let mut expressions = Vec::with_capacity_in(tl.expressions.len() + 1, &allocator);
-            expressions.push(host_convert_ast_to_ir(job, tagged.tag).unbox());
+            expressions.push(host_convert_ast_to_ir(job, tagged.tag, base).unbox());
             for expr in tl.expressions {
-                expressions.push(host_convert_ast_to_ir(job, expr).unbox());
+                expressions.push(host_convert_ast_to_ir(job, expr, base).unbox());
             }
             Box::new_in(
                 IrExpression::ResolvedTemplateLiteral(Box::new_in(
@@ -4558,8 +4646,8 @@ fn host_convert_ast_to_ir<'a>(
         // the operand so the names it reads are resolved, and keep the spread.
         AngularExpression::SpreadElement(spread) => {
             let spread = spread.unbox();
-            let source_span = Some(spread.source_span.to_span());
-            let expr = host_convert_ast_to_ir(job, spread.expression);
+            let source_span = None;
+            let expr = host_convert_ast_to_ir(job, spread.expression, base);
             Box::new_in(
                 IrExpression::Unary(oxc_allocator::Box::new_in(
                     crate::ir::expression::UnaryExpr {
@@ -4583,7 +4671,7 @@ fn host_convert_ast_to_ir<'a>(
             for param in &arrow.parameters {
                 params.push(crate::output::ast::FnParam { name: param.name });
             }
-            let body = host_convert_ast_to_ir(job, arrow.body);
+            let body = host_convert_ast_to_ir(job, arrow.body, base);
             let mut expr = IrExpression::ArrowFunction(Box::new_in(
                 crate::ir::expression::ArrowFunctionExpr {
                     params,
@@ -4600,6 +4688,14 @@ fn host_convert_ast_to_ir<'a>(
         }
 
         // For all other expressions, store in ExpressionStore and return reference
+        AngularExpression::LiteralPrimitive(mut literal) => {
+            literal.source_span = mapped_source_span(convert_source_span(literal.span, base));
+            host_store_and_ref_expr(job, AngularExpression::LiteralPrimitive(literal))
+        }
+        AngularExpression::RegularExpressionLiteral(mut regex) => {
+            regex.source_span = mapped_source_span(base);
+            host_store_and_ref_expr(job, AngularExpression::RegularExpressionLiteral(regex))
+        }
         other => host_store_and_ref_expr(job, other),
     }
 }
@@ -4608,6 +4704,7 @@ fn host_convert_ast_to_ir<'a>(
 fn host_convert_interpolation_to_ir<'a>(
     job: &mut HostBindingCompilationJob<'a>,
     expr: AngularExpression<'a>,
+    base: Option<Span>,
 ) -> Box<'a, IrExpression<'a>> {
     let allocator = job.allocator;
 
@@ -4616,7 +4713,7 @@ fn host_convert_interpolation_to_ir<'a>(
 
         let mut ir_expressions = Vec::new_in(&allocator);
         for inner_expr in interp.expressions {
-            let converted = host_convert_ast_to_ir(job, inner_expr);
+            let converted = host_convert_ast_to_ir(job, inner_expr, base);
             ir_expressions.push(converted.unbox());
         }
 
@@ -4626,14 +4723,14 @@ fn host_convert_interpolation_to_ir<'a>(
                     strings: interp.strings,
                     expressions: ir_expressions,
                     i18n_placeholders: Vec::new_in(&allocator),
-                    source_span: Some(interp.source_span.to_span()),
+                    source_span: base,
                 },
                 &allocator,
             )),
             &allocator,
         )
     } else {
-        host_convert_ast_to_ir(job, expr)
+        host_convert_ast_to_ir(job, expr, base)
     }
 }
 
@@ -4748,10 +4845,11 @@ fn ingest_host_dom_property<'a>(
     };
 
     // Convert expression, handling interpolations
+    let base = Some(property.source_span);
     let expression = if matches!(&property.value, AngularExpression::Interpolation(_)) {
-        host_convert_interpolation_to_ir(job, property.value)
+        host_convert_interpolation_to_ir(job, property.value, base)
     } else {
-        host_convert_ast_to_ir(job, property.value)
+        host_convert_ast_to_ir(job, property.value, base)
     };
 
     // Create a binding op in the update list
@@ -4881,7 +4979,7 @@ fn ingest_host_event<'a>(job: &mut HostBindingCompilationJob<'a>, event: R3Bound
 
     let exprs_count = handler_exprs.len();
     for (i, expr) in handler_exprs.into_iter().enumerate() {
-        let ir_expr = host_convert_ast_to_ir(job, expr);
+        let ir_expr = host_convert_ast_to_ir(job, expr, Some(event.handler_span));
 
         if i == exprs_count - 1 {
             // Last expression becomes handler_expression
@@ -5251,6 +5349,7 @@ mod tests {
             message_string: Ident::from(""),
             placeholder_sources: Vec::new_in(&&allocator),
             associated_message_id: Ident::from(""),
+            spans: Vec::new_in(&&allocator),
         });
 
         let result = convert_i18n_meta_to_placeholder(

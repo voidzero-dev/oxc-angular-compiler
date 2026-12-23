@@ -59,6 +59,7 @@ use crate::output::ast::{
 use crate::output::emitter::JsEmitter;
 use crate::output::emitter::escape_string_for_linker;
 use crate::output::emitter::is_left_hand_side_source;
+use crate::output::source_map::EmittedCode;
 use crate::pipeline::constant_pool::{ConstantPool, SharedPool};
 use crate::pipeline::emit::declare_pooled_constants_from;
 use crate::pipeline::phases::parse_extracted_styles::parse_style_string;
@@ -246,9 +247,7 @@ fn collect_declaration_edits<'a>(
     for scope in collector.emit_scopes.into_values() {
         if !scope.statements_js.is_empty() {
             // After a declaration starting at the same place, so before its text
-            let edit = Edit::insert(scope.insert_at, scope.statements_js)
-                .with_priority(1)
-                .with_origins(scope.origins);
+            let edit = Edit::insert_code(scope.insert_at, scope.statements_js).with_priority(1);
             collector.edits.push(edit);
         }
     }
@@ -288,15 +287,12 @@ struct EmitScope<'a> {
     /// The scope's pool.
     pool: LinkPool<'a>,
     /// The pooled constants and child template functions, as JS.
-    statements_js: String,
-    /// The offset in `statements_js` of each declaration's, with its position.
-    origins: Vec<(usize, u32)>,
+    statements_js: EmittedCode,
 }
 
-/// Replaces a declaration. Like in the source map of the Angular CLI, each line of
-/// the linked code maps to the declaration.
-fn linked_call(call: &CallExpression<'_>, linked: String) -> Edit {
-    Edit::replace(call.span.start, call.span.end, linked).with_origins(vec![(0, call.span.start)])
+/// Replaces a declaration.
+fn linked_call(call: &CallExpression<'_>, linked: EmittedCode) -> Edit {
+    Edit::replace_with_code(call.span.start, call.span.end, linked)
 }
 
 struct DeclarationCollector<'s, 'a> {
@@ -400,7 +396,7 @@ impl<'a> DeclarationCollector<'_, 'a> {
         else {
             // Angular's `LocalEmitScope`: the constants go in an IIFE with the definition
             let mut pool = LinkPool::default();
-            let (definition, statements) = link_declaration(
+            let (mut definition, statements) = link_declaration(
                 name,
                 meta,
                 ng_import,
@@ -410,25 +406,28 @@ impl<'a> DeclarationCollector<'_, 'a> {
                 self.allocator,
                 &mut pool,
             )?;
-            let replacement = if statements.is_empty() {
-                definition
-            } else {
+            if !statements.is_empty() {
                 // The IIFE only declares the constants and child template functions
                 // of the pure define call, so it is pure too: without the annotation
                 // bundlers would keep unused classes
-                format!("/*@__PURE__*/ (() => {{\n{statements}\nreturn {definition};\n}})()")
-            };
-            return Ok(linked_call(call, replacement));
+                let mut iife = EmittedCode::from("/*@__PURE__*/ (() => {\n".to_string());
+                iife.push_code(&statements);
+                iife.push_str("\nreturn ");
+                iife.push_code(&definition);
+                iife.push_str(";\n})()");
+                definition = iife;
+            }
+            self.map_lines(&mut definition, call);
+            return Ok(linked_call(call, definition));
         };
         let insert_at = self.constant_scopes[&scope];
         let emit_scope = self.emit_scopes.entry(scope).or_insert_with(|| EmitScope {
             insert_at,
             pool: LinkPool::default(),
-            statements_js: String::new(),
-            origins: Vec::new(),
+            statements_js: EmittedCode::default(),
         });
         let saved = emit_scope.pool.clone();
-        let (definition, statements) = link_declaration(
+        let (mut definition, mut statements) = link_declaration(
             name,
             meta,
             ng_import,
@@ -443,10 +442,21 @@ impl<'a> DeclarationCollector<'_, 'a> {
             emit_scope.pool = saved;
         })?;
         if !statements.is_empty() {
-            emit_scope.origins.push((emit_scope.statements_js.len(), call.span.start));
-            emit_scope.statements_js.push_str(&statements);
+            if self.options.sourcemap {
+                statements.mark_lines(call.span.start);
+            }
+            emit_scope.statements_js.push_code(&statements);
         }
+        self.map_lines(&mut definition, call);
         Ok(linked_call(call, definition))
+    }
+
+    /// Like in the source map of the Angular CLI, each line of the linked code maps to the
+    /// declaration, up to the code that a part of the template maps to.
+    fn map_lines(&self, code: &mut EmittedCode, call: &CallExpression<'_>) {
+        if self.options.sourcemap {
+            code.mark_lines(call.span.start);
+        }
     }
 
     /// Checks that the application's Angular can link the declaration, like
@@ -897,7 +907,7 @@ fn link_declaration<'a>(
     options: &LinkOptions,
     allocator: &'a Allocator,
     pool: &mut LinkPool<'a>,
-) -> Result<(String, String), LinkError> {
+) -> Result<(EmittedCode, EmittedCode), LinkError> {
     let ns = &*parenthesize_left_side_of_access(ng_import, source);
     let version = DeclarationVersion::parse(&meta.value("version")?.string()?);
 
@@ -911,14 +921,15 @@ fn link_declaration<'a>(
         DECLARE_CLASS_METADATA => link_class_metadata(meta, source, ns),
         DECLARE_CLASS_METADATA_ASYNC => link_class_metadata_async(meta, source, ns),
         DECLARE_DIRECTIVE => {
-            return link_directive(meta, source, ns, &version, options, allocator, pool);
+            return link_directive(meta, source, ns, &version, options, allocator, pool)
+                .map(|(definition, statements)| (definition.into(), statements.into()));
         }
         _ => {
             return link_component(meta, source, filename, ns, &version, options, allocator, pool);
         }
     };
 
-    Ok((replacement?, String::new()))
+    Ok((replacement?.into(), EmittedCode::default()))
 }
 
 /// Link ɵɵngDeclareFactory → factory function.
@@ -2138,7 +2149,7 @@ fn link_component<'a>(
     options: &LinkOptions,
     allocator: &'a Allocator,
     pool: &mut LinkPool<'a>,
-) -> Result<(String, String), LinkError> {
+) -> Result<(EmittedCode, EmittedCode), LinkError> {
     let template_value = meta.value("template")?;
     let Some(template) = template_value.as_string() else {
         return Err(LinkError::new(
@@ -2176,7 +2187,7 @@ fn link_component<'a>(
         is_standalone,
         legacy_optional_chaining,
         has_input_transform,
-        mut parts,
+        parts,
         declarations_js: directive_declarations_js,
     } = link_directive_fields(meta, source, ns, version, options, allocator, pool)?;
 
@@ -2211,9 +2222,17 @@ fn link_component<'a>(
         legacy_optional_chaining,
         pool.next_index,
         &mut pool.shared,
+        // The declaration's string is what Angular's linker maps to, also if the library's
+        // template was a file.
+        options.sourcemap.then_some((source, template_value.span())),
     )
     .map_err(|diagnostics| template_errors(&diagnostics, template_value.span()))?;
     pool.next_index = template_output.next_pool_index;
+
+    let mut definition = EmittedCode::from(format!(
+        "/*@__PURE__*/ {ns}.\u{0275}\u{0275}defineComponent({{ {}",
+        parts.join(", ")
+    ));
 
     // features
     if let Some(features) = build_features(
@@ -2225,30 +2244,33 @@ fn link_component<'a>(
         options.angular_version,
         template_output.animations_feature,
     )? {
-        parts.push(format!("features: {features}"));
+        definition.push_property("features", &features);
     }
 
     // attrs (pooled above, before Angular v22)
     if let Some(attrs) = attrs {
-        parts.push(format!("attrs: {attrs}"));
+        definition.push_property("attrs", &attrs);
     }
 
     // ngContentSelectors, decls, vars, consts and template, from template compilation
     if let Some(ref ng_content_selectors) = template_output.ng_content_selectors_js {
-        parts.push(format!("ngContentSelectors: {ng_content_selectors}"));
+        definition.push_property("ngContentSelectors", ng_content_selectors);
     }
-    parts.push(format!("decls: {}", template_output.decls));
-    parts.push(format!("vars: {}", template_output.vars));
+    definition.push_property("decls", &template_output.decls.to_string());
+    definition.push_property("vars", &template_output.vars.to_string());
     if let Some(ref consts) = template_output.consts_js {
-        parts.push(format!("consts: {consts}"));
+        definition.push_property("consts", "");
+        definition.push_code(consts);
     }
-    parts.push(format!("template: {}", template_output.template_fn_js));
+    definition.push_property("template", "");
+    definition.push_code(&template_output.template_fn_js);
 
     // dependencies
     if !dependencies.types.is_empty() {
         // DeclarationListEmitMode.Closure: wrap in arrow function
         let arrow = if dependencies.has_forward_ref { "() => " } else { "" };
-        parts.push(format!("dependencies: {arrow}[{}]", dependencies.types.join(", ")));
+        definition
+            .push_property("dependencies", &format!("{arrow}[{}]", dependencies.types.join(", ")));
     }
 
     // styles + encapsulation (interdependent)
@@ -2331,22 +2353,22 @@ fn link_component<'a>(
             has_styles = true;
             let scoped_styles: Vec<String> =
                 scoped_styles.iter().map(|style| emitter.emit_expression(style)).collect();
-            parts.push(format!("styles: [{}]", scoped_styles.join(", ")));
+            definition.push_property("styles", &format!("[{}]", scoped_styles.join(", ")));
         }
     }
 
     // Encapsulation: downgrade Emulated → None when no styles
     // (per Angular compiler.ts: "If there is no style, don't generate css selectors on elements")
     if !is_emulated {
-        parts.push(format!("encapsulation: {encapsulation}"));
+        definition.push_property("encapsulation", &encapsulation.to_string());
     } else if !has_styles {
-        parts.push("encapsulation: 2".to_string());
+        definition.push_property("encapsulation", "2");
     }
     // else: Emulated with styles is the default (0), no need to emit
 
     // data (animations)
     if let Some(animations) = meta.source("animations", source) {
-        parts.push(format!("data: {{ animation: {animations} }}"));
+        definition.push_property("data", &format!("{{ animation: {animations} }}"));
     }
 
     // changeDetection — resolve the enum member to its numeric value.
@@ -2368,34 +2390,33 @@ fn link_component<'a>(
         // Default there and the component would silently lose OnPush. `0` is
         // correct on both.
         Some(true) if pre_v22_linker || options.angular_version.is_none() => {
-            parts.push("changeDetection: 0".to_string());
+            definition.push_property("changeDetection", "0");
         }
         Some(true) => {}
         _ if pre_v22_linker => {}
-        Some(false) => parts.push("changeDetection: 1".to_string()),
+        Some(false) => definition.push_property("changeDetection", "1"),
         // Omitted. Which strategy that meant depends on the version the library
         // was compiled against (Angular v22 made OnPush the default), and the
         // runtime reads an absent field as OnPush, so a pre-v22 declaration has
         // to say Eager out loud. Without this a component silently switches from
         // Eager to OnPush and stops re-rendering on anything that is not a signal
         // or input change.
-        None if !version.is_since(22, 0) => parts.push("changeDetection: 1".to_string()),
+        None if !version.is_since(22, 0) => definition.push_property("changeDetection", "1"),
         None => {}
     }
 
-    let define_component =
-        format!("/*@__PURE__*/ {ns}.\u{0275}\u{0275}defineComponent({{ {} }})", parts.join(", "));
+    definition.push_str(" })");
 
     // The query, host binding, attrs, template and style declarations, in the
     // order they were pooled
-    let mut declarations = directive_declarations_js;
+    let mut declarations = EmittedCode::from(directive_declarations_js);
     declarations.push_str(&attrs_declarations_js);
-    declarations.push_str(&template_output.declarations_js);
-    if !declarations.is_empty() && !declarations.ends_with('\n') {
-        declarations.push('\n');
+    declarations.push_code(&template_output.declarations_js);
+    if !declarations.is_empty() && !declarations.code.ends_with('\n') {
+        declarations.push_str("\n");
     }
     declarations.push_str(&styles_declarations_js);
-    Ok((define_component, declarations))
+    Ok((definition, declarations))
 }
 
 #[cfg(test)]

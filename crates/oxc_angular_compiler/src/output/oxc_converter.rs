@@ -27,6 +27,7 @@ use super::ast::{
     SpreadElementExpr, TemplateLiteralElement, TemplateLiteralExpr, TypeofExpr, UnaryOperator,
     UnaryOperatorExpr, VoidExpr,
 };
+use super::source_map::file_span;
 use crate::directive::quote_string_literal;
 
 // ============================================================================
@@ -56,6 +57,7 @@ pub fn string_literal_expr<'a>(
         None => OutputExpression::RawSource(Box::new_in(
             RawSourceExpr {
                 source: Ident::from(allocator.alloc_str(&quote_string_literal(lit))),
+                is_copy: false,
                 source_span: None,
             },
             &allocator,
@@ -66,7 +68,7 @@ pub fn string_literal_expr<'a>(
 /// Source text printed as is.
 pub fn raw_source<'a>(allocator: &'a Allocator, source: Ident<'a>) -> OutputExpression<'a> {
     OutputExpression::RawSource(Box::new_in(
-        RawSourceExpr { source, source_span: None },
+        RawSourceExpr { source, is_copy: false, source_span: None },
         &allocator,
     ))
 }
@@ -151,6 +153,17 @@ fn number_operand<'a>(
 /// # Returns
 /// `Some(OutputExpression)` if conversion succeeded, `None` otherwise.
 pub fn convert_oxc_expression<'a>(
+    allocator: &'a Allocator,
+    expr: &Expression<'a>,
+    source_text: Option<&'a str>,
+) -> Option<OutputExpression<'a>> {
+    let mut converted = convert_expression_kind(allocator, expr, source_text)?;
+    converted.set_missing_source_span(file_span(expr.span()));
+    Some(converted)
+}
+
+/// [`convert_oxc_expression`] without the span of `expr` itself.
+fn convert_expression_kind<'a>(
     allocator: &'a Allocator,
     expr: &Expression<'a>,
     source_text: Option<&'a str>,
@@ -400,7 +413,7 @@ fn convert_array_expression<'a>(
                 let spread_expr = OutputExpression::SpreadElement(Box::new_in(
                     SpreadElementExpr {
                         expr: Box::new_in(inner_expr, &allocator),
-                        source_span: None,
+                        source_span: Some(file_span(spread.span)),
                     },
                     &allocator,
                 ));
@@ -485,7 +498,9 @@ pub fn convert_plain_properties<'a>(
                     && lit.value.as_str().is_some()
                 {
                     let value = convert_oxc_expression(allocator, &p.value, source_text)?;
-                    entries.push(LiteralMapEntry::with_key_as_written(key, value));
+                    let mut entry = LiteralMapEntry::with_key_as_written(key, value);
+                    entry.key_span = Some(file_span(p.key.span()));
+                    entries.push(entry);
                     continue;
                 }
                 let (key, quoted) = match &p.key {
@@ -507,13 +522,17 @@ pub fn convert_plain_properties<'a>(
                 // Convert the value
                 let value = convert_oxc_expression(allocator, &p.value, source_text)?;
 
-                entries.push(LiteralMapEntry::new(key, value, quoted));
+                let mut entry = LiteralMapEntry::new(key, value, quoted);
+                entry.key_span = Some(file_span(p.key.span()));
+                entries.push(entry);
             }
             // Not a plain property, so left out like the ones above.
             ObjectPropertyKind::MethodProperty(_) => continue,
             ObjectPropertyKind::SpreadProperty(spread) => {
                 let value = convert_oxc_expression(allocator, &spread.argument, source_text)?;
-                entries.push(LiteralMapEntry::spread(value));
+                let mut entry = LiteralMapEntry::spread(value);
+                entry.key_span = Some(file_span(spread.span));
+                entries.push(entry);
             }
         }
     }
@@ -552,7 +571,10 @@ fn convert_call_expression_with_optional<'a>(
                 // Keep the spread — `f(...P)` is not `f(P)` (issue #511).
                 let expr = convert_oxc_expression(allocator, &spread.argument, source_text)?;
                 args.push(OutputExpression::SpreadElement(Box::new_in(
-                    SpreadElementExpr { expr: Box::new_in(expr, &allocator), source_span: None },
+                    SpreadElementExpr {
+                        expr: Box::new_in(expr, &allocator),
+                        source_span: Some(file_span(spread.span)),
+                    },
                     &allocator,
                 )));
             }
@@ -594,7 +616,10 @@ fn convert_new_expression<'a>(
                 // Keep the spread — `new X(...P)` is not `new X(P)` (#511).
                 let expr = convert_oxc_expression(allocator, &spread.argument, source_text)?;
                 args.push(OutputExpression::SpreadElement(Box::new_in(
-                    SpreadElementExpr { expr: Box::new_in(expr, &allocator), source_span: None },
+                    SpreadElementExpr {
+                        expr: Box::new_in(expr, &allocator),
+                        source_span: Some(file_span(spread.span)),
+                    },
                     &allocator,
                 )));
             }
@@ -897,7 +922,11 @@ pub(crate) fn make_raw_source<'a>(
     let raw = crate::component::signal_debug_name::source_text(source, span);
     let js = strip_expression_types(&raw);
     Some(OutputExpression::RawSource(Box::new_in(
-        RawSourceExpr { source: Ident::from(allocator.alloc_str(&js)), source_span: None },
+        RawSourceExpr {
+            source: Ident::from(allocator.alloc_str(&js)),
+            is_copy: js == source[span.start as usize..span.end as usize],
+            source_span: Some(file_span(span)),
+        },
         &allocator,
     )))
 }

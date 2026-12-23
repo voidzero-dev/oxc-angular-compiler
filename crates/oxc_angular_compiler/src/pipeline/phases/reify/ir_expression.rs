@@ -16,7 +16,7 @@ use crate::pipeline::expression_store::ExpressionStore;
 use crate::r3::{Identifiers, get_pipe_bind_instruction, get_pure_function_instruction};
 
 use super::angular_expression::convert_angular_expression;
-use super::utils::{create_instruction_call_expr, create_value_interpolate_expr};
+use super::utils::{create_instruction_call_expr, create_value_interpolate_expr, with_source_span};
 
 /// Converts an IR expression to an output expression.
 ///
@@ -45,16 +45,16 @@ pub fn convert_ir_expression<'a>(
                 }
             };
             OutputExpression::ReadVar(Box::new_in(
-                ReadVarExpr { name: var_name, source_span: var.source_span },
+                ReadVarExpr { name: var_name, source_span: None },
                 &allocator,
             ))
         }
 
-        IrExpression::Context(ctx) => {
+        IrExpression::Context(_) => {
             // Reference to the component context
             // This becomes `ctx` in the generated code
             OutputExpression::ReadVar(Box::new_in(
-                ReadVarExpr { name: Ident::from("ctx"), source_span: ctx.source_span },
+                ReadVarExpr { name: Ident::from("ctx"), source_span: None },
                 &allocator,
             ))
         }
@@ -63,7 +63,7 @@ pub fn convert_ir_expression<'a>(
             // ctx is the context parameter itself (from resolve_contexts for conditional aliases)
             if lexical.name.as_str() == "ctx" {
                 OutputExpression::ReadVar(Box::new_in(
-                    ReadVarExpr { name: lexical.name.clone(), source_span: lexical.source_span },
+                    ReadVarExpr { name: lexical.name.clone(), source_span: None },
                     &allocator,
                 ))
             } else {
@@ -98,10 +98,10 @@ pub fn convert_ir_expression<'a>(
             convert_angular_expression(allocator, angular_expr, root_xref)
         }
 
-        IrExpression::Empty(empty) => {
+        IrExpression::Empty(_) => {
             // Empty expression becomes undefined
             OutputExpression::Literal(Box::new_in(
-                LiteralExpr { value: LiteralValue::Undefined, source_span: empty.source_span },
+                LiteralExpr { value: LiteralValue::Undefined, source_span: None },
                 &allocator,
             ))
         }
@@ -327,10 +327,7 @@ pub fn convert_ir_expression<'a>(
             // Just output the slot number as a literal (-1.0 if no slot)
             let value = if let Some(slot) = slot_lit.slot.slot { slot.0 as f64 } else { -1.0 };
             OutputExpression::Literal(Box::new_in(
-                LiteralExpr {
-                    value: LiteralValue::Number(value),
-                    source_span: slot_lit.source_span,
-                },
+                LiteralExpr { value: LiteralValue::Number(value), source_span: None },
                 &allocator,
             ))
         }
@@ -345,7 +342,13 @@ pub fn convert_ir_expression<'a>(
                 expressions,
                 root_xref,
             ));
-            create_instruction_call_expr(allocator, core_namespace, Identifiers::STORE_LET, args)
+            let call = create_instruction_call_expr(
+                allocator,
+                core_namespace,
+                Identifiers::STORE_LET,
+                args,
+            );
+            with_source_span(call, Some(store.source_span))
         }
 
         IrExpression::ContextLetReference(ctx_let) => {
@@ -480,7 +483,7 @@ pub fn convert_ir_expression<'a>(
             // For single expression with empty surrounding strings, use ɵɵinterpolate(expr)
             // This is the simple form that just stringifies the value without prefix/suffix.
             // Note: we use expr_count=0 to select ɵɵinterpolate instead of ɵɵinterpolate1.
-            if expr_count == 1 && interp.strings.iter().all(|s| s.is_empty()) {
+            let call = if expr_count == 1 && interp.strings.iter().all(|s| s.is_empty()) {
                 args.push(convert_ir_expression(
                     &allocator,
                     core_namespace,
@@ -526,7 +529,8 @@ pub fn convert_ir_expression<'a>(
                     }
                 }
                 create_value_interpolate_expr(allocator, core_namespace, args, expr_count)
-            }
+            };
+            with_source_span(call, interp.source_span)
         }
 
         IrExpression::TwoWayBindingSet(tbs) => {
@@ -1021,6 +1025,7 @@ pub fn convert_ir_expression<'a>(
                     quoted,
                     is_spread,
                     key_as_written: false,
+                    key_span: None,
                 });
             }
             OutputExpression::LiteralMap(Box::new_in(
@@ -1066,6 +1071,7 @@ pub fn convert_ir_expression<'a>(
                     quoted,
                     is_spread,
                     key_as_written: false,
+                    key_span: None,
                 });
             }
             OutputExpression::LiteralMap(Box::new_in(

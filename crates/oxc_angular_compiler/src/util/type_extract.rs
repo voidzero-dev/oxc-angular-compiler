@@ -5,6 +5,7 @@ use oxc_ast::ast::TSTypeName;
 use oxc_str::Ident;
 
 use crate::output::ast::{OutputExpression, ReadPropExpr, ReadVarExpr};
+use crate::output::source_map::file_span;
 
 /// The value a DI token's type name refers to, as written: `Foo` → `Foo`,
 /// `ns.one.One` → `ns.one.One`. `this` has no value: `None`.
@@ -17,7 +18,7 @@ pub fn type_name_to_value_expr<'a>(
 ) -> Option<OutputExpression<'a>> {
     match name {
         TSTypeName::IdentifierReference(id) => Some(OutputExpression::ReadVar(Box::new_in(
-            ReadVarExpr { name: id.name, source_span: None },
+            ReadVarExpr { name: id.name, source_span: Some(file_span(id.span)) },
             &allocator,
         ))),
         TSTypeName::QualifiedName(qualified) => {
@@ -27,7 +28,7 @@ pub fn type_name_to_value_expr<'a>(
                     receiver: Box::new_in(receiver, &allocator),
                     name: qualified.right.name,
                     optional: false,
-                    source_span: None,
+                    source_span: Some(file_span(qualified.span)),
                 },
                 &allocator,
             )))

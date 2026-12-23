@@ -27,6 +27,7 @@ use crate::output::ast::{
 use crate::output::oxc_converter::{
     convert_oxc_expression, convert_plain_properties, is_plain_property, make_raw_source,
 };
+use crate::output::source_map::file_span;
 use crate::util::lone_surrogate::js_str_to_ident;
 
 /// Build the decorators metadata array expression.
@@ -83,7 +84,7 @@ pub fn build_decorator_metadata_array<'a>(
         let type_expr = match &decorator.expression {
             Expression::CallExpression(call) => match &call.callee {
                 Expression::Identifier(id) => Some(OutputExpression::ReadVar(Box::new_in(
-                    ReadVarExpr { name: id.name.into(), source_span: None },
+                    ReadVarExpr { name: id.name.into(), source_span: Some(file_span(id.span)) },
                     &allocator,
                 ))),
                 Expression::StaticMemberExpression(member) => {
@@ -94,7 +95,7 @@ pub fn build_decorator_metadata_array<'a>(
                                 receiver: Box::new_in(receiver, &allocator),
                                 name: member.property.name.into(),
                                 optional: false,
-                                source_span: None,
+                                source_span: Some(file_span(member.span)),
                             },
                             &allocator,
                         ))
@@ -103,7 +104,7 @@ pub fn build_decorator_metadata_array<'a>(
                 _ => None,
             },
             Expression::Identifier(id) => Some(OutputExpression::ReadVar(Box::new_in(
-                ReadVarExpr { name: id.name.into(), source_span: None },
+                ReadVarExpr { name: id.name.into(), source_span: Some(file_span(id.span)) },
                 &allocator,
             ))),
             _ => None,
@@ -147,6 +148,10 @@ pub fn build_decorator_metadata_array<'a>(
                 _ => convert_oxc_expression(allocator, obj, source_text),
             };
             if let Some(converted) = &mut converted {
+                // Its keys are new nodes, so they come from nowhere.
+                if let OutputExpression::LiteralMap(map) = converted {
+                    map.entries.iter_mut().for_each(|entry| entry.key_span = None);
+                }
                 inline_component_resources(&allocator, converted, inlined_template, inlined_styles);
                 // Drop config fields whose value is a template literal with an
                 // unresolvable `${…}` interpolation, matching the AOT `ɵcmp` path

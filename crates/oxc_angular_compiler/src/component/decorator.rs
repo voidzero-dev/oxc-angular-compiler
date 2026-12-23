@@ -64,7 +64,8 @@ pub fn extract_component_metadata<'a>(
     consts: &StringConsts<'a>,
 ) -> Option<ComponentMetadata<'a>> {
     // Get the class name
-    let class_name: Ident<'a> = class.id.as_ref()?.name.clone().into();
+    let class_id = class.id.as_ref()?;
+    let class_name: Ident<'a> = class_id.name.clone().into();
     let class_span = class.span;
 
     let config_obj = component_config(class, consts)?;
@@ -72,6 +73,7 @@ pub fn extract_component_metadata<'a>(
     // Create metadata with defaults (standalone uses implicit_standalone when not explicitly set)
     let mut metadata =
         ComponentMetadata::new(allocator, class_name, class_span, implicit_standalone);
+    metadata.class_name_span = class_id.span;
     if let Some(source) = source_text {
         metadata.class_name_pos = crate::class_debug_info::class_name_pos(source, class);
     }

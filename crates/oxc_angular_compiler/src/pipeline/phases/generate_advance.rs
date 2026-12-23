@@ -12,6 +12,7 @@
 use std::cell::Cell;
 
 use oxc_diagnostics::OxcDiagnostic;
+use oxc_span::Span;
 use rustc_hash::FxHashMap;
 
 use crate::ir::expression::{IrExpression, VisitorContextFlag, visit_expressions_in_update_op};
@@ -92,10 +93,9 @@ fn generate_advance_in_view<'a>(
 
     while cursor.move_next() {
         // Get the target XrefId if this operation depends on slot context
-        let target =
-            if let Some(op) = cursor.current() { get_slot_dependency_target(op) } else { None };
+        let target = cursor.current().and_then(get_slot_dependency);
 
-        if let Some(target_xref) = target {
+        if let Some((target_xref, source_span)) = target {
             if let Some(&slot) = slot_map.get(&target_xref) {
                 let target_slot = slot.0;
 
@@ -113,7 +113,7 @@ fn generate_advance_in_view<'a>(
                     if delta > 0 {
                         // Insert advance operation before current operation
                         let advance_op = UpdateOp::Advance(AdvanceOp {
-                            base: UpdateOpBase::default(),
+                            base: UpdateOpBase { source_span, ..Default::default() },
                             delta,
                             slot,
                         });
@@ -126,38 +126,43 @@ fn generate_advance_in_view<'a>(
     }
 }
 
-/// Gets the target XrefId if an update operation depends on slot context.
-fn get_slot_dependency_target(op: &UpdateOp<'_>) -> Option<XrefId> {
-    match op {
-        UpdateOp::Property(prop) => Some(prop.target),
-        UpdateOp::Attribute(attr) => Some(attr.target),
-        UpdateOp::StyleProp(style) => Some(style.target),
-        UpdateOp::ClassProp(class) => Some(class.target),
-        UpdateOp::StyleMap(style) => Some(style.target),
-        UpdateOp::ClassMap(class) => Some(class.target),
-        UpdateOp::DomProperty(dom) => Some(dom.target),
-        UpdateOp::InterpolateText(text) => Some(text.target),
-        UpdateOp::TwoWayProperty(prop) => Some(prop.target),
-        UpdateOp::Binding(binding) => Some(binding.target),
-        UpdateOp::I18nExpression(i18n) => Some(i18n.target),
-        UpdateOp::AnimationBinding(anim) => Some(anim.target),
-        UpdateOp::Control(ctrl) => Some(ctrl.target),
-        UpdateOp::Repeater(rep) => Some(rep.target),
-        UpdateOp::Conditional(cond) => Some(cond.target),
-        UpdateOp::Boundary(op) => Some(op.target),
-        UpdateOp::StoreLet(store_let) => Some(store_let.target),
+/// Gets the target XrefId if an update operation depends on slot context, and the span of what
+/// depends on it.
+fn get_slot_dependency(op: &UpdateOp<'_>) -> Option<(XrefId, Option<Span>)> {
+    let target = match op {
+        UpdateOp::Property(prop) => prop.target,
+        UpdateOp::Attribute(attr) => attr.target,
+        UpdateOp::StyleProp(style) => style.target,
+        UpdateOp::ClassProp(class) => class.target,
+        UpdateOp::StyleMap(style) => style.target,
+        UpdateOp::ClassMap(class) => class.target,
+        UpdateOp::DomProperty(dom) => dom.target,
+        UpdateOp::InterpolateText(text) => text.target,
+        UpdateOp::TwoWayProperty(prop) => prop.target,
+        UpdateOp::Binding(binding) => binding.target,
+        UpdateOp::I18nExpression(i18n) => i18n.target,
+        UpdateOp::AnimationBinding(anim) => anim.target,
+        UpdateOp::Control(ctrl) => ctrl.target,
+        UpdateOp::Repeater(rep) => rep.target,
+        UpdateOp::Conditional(cond) => cond.target,
+        UpdateOp::Boundary(op) => op.target,
+        UpdateOp::StoreLet(store_let) => store_let.target,
         // `optimizeVariables` turns a Variable op whose variable is not read into a Statement
-        UpdateOp::Variable(_) | UpdateOp::Statement(_) => get_slot_dependency_in_expressions(op),
-        UpdateOp::DeferWhen(defer_when) => Some(defer_when.defer),
+        UpdateOp::Variable(_) | UpdateOp::Statement(_) => {
+            return get_slot_dependency_in_expressions(op)
+                .map(|(target, span)| (target, Some(span)));
+        }
+        UpdateOp::DeferWhen(defer_when) => defer_when.defer,
         // These operations don't depend on slot context
-        UpdateOp::ListEnd(_) | UpdateOp::Advance(_) | UpdateOp::I18nApply(_) => None,
-    }
+        UpdateOp::ListEnd(_) | UpdateOp::Advance(_) | UpdateOp::I18nApply(_) => return None,
+    };
+    Some((target, op.source_span()))
 }
 
-/// Gets the target of the first expression in an op that depends on slot context.
+/// Gets the target and the span of the first expression in an op that depends on slot context.
 ///
 /// Only `ɵɵstoreLet` does: it writes to the slot of its `@let` declaration.
-pub(super) fn get_slot_dependency_in_expressions(op: &UpdateOp<'_>) -> Option<XrefId> {
+pub(super) fn get_slot_dependency_in_expressions(op: &UpdateOp<'_>) -> Option<(XrefId, Span)> {
     let target = Cell::new(None);
     visit_expressions_in_update_op(
         op,
@@ -165,7 +170,7 @@ pub(super) fn get_slot_dependency_in_expressions(op: &UpdateOp<'_>) -> Option<Xr
             if let IrExpression::StoreLet(store_let) = expr
                 && target.get().is_none()
             {
-                target.set(Some(store_let.target));
+                target.set(Some((store_let.target, store_let.source_span)));
             }
         },
         VisitorContextFlag::NONE,

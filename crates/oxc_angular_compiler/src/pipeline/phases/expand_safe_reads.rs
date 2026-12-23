@@ -454,7 +454,7 @@ enum AccessInfo<'a> {
     /// Keyed read: `[key]`
     KeyedRead { key: IrExpression<'a>, source_span: Option<Span> },
     /// Function call: `(args)`
-    Call { args: ArenaVec<'a, IrExpression<'a>>, source_span: Option<Span> },
+    Call { args: ArenaVec<'a, IrExpression<'a>> },
 }
 
 /// Checks if an expression is a safe access expression.
@@ -525,7 +525,7 @@ fn extract_access_info<'a>(
             for arg in c.args.iter() {
                 args.push(arg.clone_in(allocator));
             }
-            Some((AccessInfo::Call { args, source_span: c.source_span }, receiver, true))
+            Some((AccessInfo::Call { args }, receiver, true))
         }
         IrExpression::ResolvedPropertyRead(p) => {
             let receiver = std::mem::replace(p.receiver.as_mut(), make_placeholder(allocator));
@@ -546,7 +546,7 @@ fn extract_access_info<'a>(
             for arg in c.args.iter() {
                 args.push(arg.clone_in(allocator));
             }
-            Some((AccessInfo::Call { args, source_span: c.source_span }, receiver, false))
+            Some((AccessInfo::Call { args }, receiver, false))
         }
         _ => None,
     }
@@ -583,12 +583,13 @@ fn create_access_expr<'a>(
                 &allocator,
             ))
         }
-        AccessInfo::Call { args, source_span } => IrExpression::ResolvedCall(ArenaBox::new_in(
+        AccessInfo::Call { args } => IrExpression::ResolvedCall(ArenaBox::new_in(
             ResolvedCallExpr {
                 receiver: ArenaBox::new_in(receiver, &allocator),
                 args,
                 optional: false,
-                source_span,
+                // Angular builds the call anew, without a span.
+                source_span: None,
             },
             &allocator,
         )),

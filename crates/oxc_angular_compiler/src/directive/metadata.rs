@@ -4,6 +4,7 @@
 
 use oxc_allocator::{Allocator, Vec};
 use oxc_ast::ast::Class;
+use oxc_span::Span;
 use oxc_str::Ident;
 
 use crate::factory::R3DependencyMetadata;
@@ -465,6 +466,9 @@ pub struct R3DirectiveMetadata<'a> {
     /// An expression representing a reference to the directive itself.
     pub r#type: OutputExpression<'a>,
 
+    /// Where the class has its name, as a [`crate::output::source_map::file_span`].
+    pub type_span: Span,
+
     /// Number of generic type parameters of the type itself.
     pub type_argument_count: u32,
 
@@ -564,6 +568,7 @@ impl<'a> R3DirectiveMetadata<'a> {
 pub struct R3DirectiveMetadataBuilder<'a> {
     name: Option<Ident<'a>>,
     r#type: Option<OutputExpression<'a>>,
+    type_span: Span,
     type_argument_count: u32,
     deps: Option<Vec<'a, R3DependencyMetadata<'a>>>,
     selector: Option<Ident<'a>>,
@@ -588,6 +593,7 @@ impl<'a> R3DirectiveMetadataBuilder<'a> {
         Self {
             name: None,
             r#type: None,
+            type_span: Span::empty(0),
             type_argument_count: 0,
             deps: None,
             selector: None,
@@ -616,6 +622,12 @@ impl<'a> R3DirectiveMetadataBuilder<'a> {
     /// Set the directive type expression.
     pub fn r#type(mut self, type_expr: OutputExpression<'a>) -> Self {
         self.r#type = Some(type_expr);
+        self
+    }
+
+    /// Set where the class has its name.
+    pub fn type_span(mut self, span: Span) -> Self {
+        self.type_span = span;
         self
     }
 
@@ -808,6 +820,7 @@ impl<'a> R3DirectiveMetadataBuilder<'a> {
         Some(R3DirectiveMetadata {
             name,
             r#type,
+            type_span: self.type_span,
             type_argument_count: self.type_argument_count,
             deps: self.deps,
             selector: self.selector,

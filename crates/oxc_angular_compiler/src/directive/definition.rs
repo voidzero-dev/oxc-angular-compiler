@@ -268,6 +268,7 @@ mod tests {
         R3DirectiveMetadata {
             name: Ident::from("TestDirective"),
             r#type: type_expr,
+            type_span: oxc_span::Span::empty(0),
             type_argument_count: 0,
             deps: None,
             selector: Some(Ident::from("[testDir]")),
@@ -350,6 +351,7 @@ mod tests {
         let metadata = R3DirectiveMetadata {
             name: Ident::from("ChildDirective"),
             r#type: type_expr,
+            type_span: oxc_span::Span::empty(0),
             type_argument_count: 0,
             deps: None, // No explicit constructor deps
             selector: Some(Ident::from("[childDir]")),
@@ -390,6 +392,7 @@ mod tests {
         let metadata = R3DirectiveMetadata {
             name: Ident::from("TestDirective"),
             r#type: type_expr,
+            type_span: oxc_span::Span::empty(0),
             type_argument_count: 0,
             deps: Some(Vec::new_in(&&allocator)), // Empty deps - has constructor but no params
             selector: Some(Ident::from("[testDir]")),
@@ -440,6 +443,7 @@ mod tests {
         let metadata = R3DirectiveMetadata {
             name: Ident::from("TestDirective"),
             r#type: type_expr,
+            type_span: oxc_span::Span::empty(0),
             type_argument_count: 0,
             deps: Some(deps),
             selector: Some(Ident::from("[testDir]")),
@@ -513,6 +517,7 @@ mod tests {
         let metadata1 = R3DirectiveMetadata {
             name: Ident::from("Dir1"),
             r#type: type_expr1,
+            type_span: oxc_span::Span::empty(0),
             type_argument_count: 0,
             deps: None,
             selector: Some(Ident::from("[dir1]")),
@@ -559,6 +564,7 @@ mod tests {
         let metadata2 = R3DirectiveMetadata {
             name: Ident::from("Dir2"),
             r#type: type_expr2,
+            type_span: oxc_span::Span::empty(0),
             type_argument_count: 0,
             deps: None,
             selector: Some(Ident::from("[dir2]")),
