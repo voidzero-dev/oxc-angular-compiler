@@ -11,12 +11,11 @@
 use std::ptr::NonNull;
 
 use oxc_allocator::{Box as OxcBox, Vec as OxcVec};
-use oxc_diagnostics::OxcDiagnostic;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::ir::enums::VariableFlags;
 use crate::ir::expression::IrExpression;
-use crate::ir::ops::{CreateOp, Op, StatementOp, UpdateOp, UpdateOpBase, UpdateVariableOp, XrefId};
+use crate::ir::ops::{CreateOp, StatementOp, UpdateOp, UpdateOpBase, XrefId};
 use crate::output::ast::{
     ExpressionStatement, OutputExpression, OutputStatement, ReturnStatement, WrappedIrExpr,
 };
@@ -1787,7 +1786,6 @@ fn uncount_variable_usages_in_expr(
 /// save/restore view optimization after variable optimization.
 fn optimize_arrow_function_ops<'a>(job: &mut ComponentCompilationJob<'a>) {
     let allocator = job.allocator;
-    let mut local_diagnostics = Vec::new();
 
     // The inlining steps above rebuild expressions, so find the arrow functions again.
     super::generate_arrow_functions::collect_arrow_functions(job);
@@ -1817,20 +1815,13 @@ fn optimize_arrow_function_ops<'a>(job: &mut ComponentCompilationJob<'a>) {
                 inline_always_inline_in_handler_ops_and_expr(ops, body.as_mut(), &allocator);
 
                 // Step 1: Optimize variables in the arrow function's ops
-                optimize_handler_ops(
-                    ops,
-                    body.as_ref().map(|e| e.as_ref()),
-                    &allocator,
-                    &mut local_diagnostics,
-                );
+                optimize_handler_ops(ops, body.as_ref().map(|e| e.as_ref()), &allocator);
 
                 // Step 2: Apply save/restore view optimization
                 optimize_save_restore_view(ops, body, &allocator);
             });
         }
     }
-
-    job.diagnostics.extend(local_diagnostics);
 }
 
 /// Optimize variables within listener handler_ops.
@@ -1842,7 +1833,6 @@ fn optimize_arrow_function_ops<'a>(job: &mut ComponentCompilationJob<'a>) {
 fn optimize_listener_handler_ops<'a>(job: &mut ComponentCompilationJob<'a>) {
     // Get allocator reference
     let allocator = job.allocator;
-    let mut local_diagnostics = Vec::new();
 
     // Collect view xrefs
     let view_xrefs: Vec<XrefId> =
@@ -1868,7 +1858,6 @@ fn optimize_listener_handler_ops<'a>(job: &mut ComponentCompilationJob<'a>) {
                         &mut listener.handler_ops,
                         listener.handler_expression.as_ref().map(|e| e.as_ref()),
                         &allocator,
-                        &mut local_diagnostics,
                     );
                     optimize_save_restore_view(
                         &mut listener.handler_ops,
@@ -1877,30 +1866,15 @@ fn optimize_listener_handler_ops<'a>(job: &mut ComponentCompilationJob<'a>) {
                     );
                 }
                 CreateOp::TwoWayListener(listener) => {
-                    optimize_handler_ops(
-                        &mut listener.handler_ops,
-                        None,
-                        &allocator,
-                        &mut local_diagnostics,
-                    );
+                    optimize_handler_ops(&mut listener.handler_ops, None, &allocator);
                     optimize_save_restore_view(&mut listener.handler_ops, &mut None, &allocator);
                 }
                 CreateOp::AnimationListener(listener) => {
-                    optimize_handler_ops(
-                        &mut listener.handler_ops,
-                        None,
-                        &allocator,
-                        &mut local_diagnostics,
-                    );
+                    optimize_handler_ops(&mut listener.handler_ops, None, &allocator);
                     optimize_save_restore_view(&mut listener.handler_ops, &mut None, &allocator);
                 }
                 CreateOp::Animation(animation) => {
-                    optimize_handler_ops(
-                        &mut animation.handler_ops,
-                        None,
-                        &allocator,
-                        &mut local_diagnostics,
-                    );
+                    optimize_handler_ops(&mut animation.handler_ops, None, &allocator);
                     // Per Angular's variable_optimization.ts lines 61-66,
                     // Animation handlers also get optimizeSaveRestoreView.
                     optimize_save_restore_view(&mut animation.handler_ops, &mut None, &allocator);
@@ -1909,8 +1883,6 @@ fn optimize_listener_handler_ops<'a>(job: &mut ComponentCompilationJob<'a>) {
             }
         }
     }
-
-    job.diagnostics.extend(local_diagnostics);
 }
 
 /// Optimize variables within a single handler_ops Vec.
@@ -1929,12 +1901,10 @@ fn optimize_handler_ops<'a>(
     handler_ops: &mut OxcVec<'a, UpdateOp<'a>>,
     handler_expression: Option<&IrExpression<'a>>,
     allocator: &'a oxc_allocator::Allocator,
-    diagnostics: &mut Vec<OxcDiagnostic>,
 ) {
     // Step 1: Remove unused variables (loop until stable)
     loop {
-        let changed =
-            optimize_handler_ops_once(handler_ops, handler_expression, &allocator, diagnostics);
+        let changed = optimize_handler_ops_once(handler_ops, handler_expression, &allocator);
         if !changed {
             break;
         }
@@ -1943,7 +1913,7 @@ fn optimize_handler_ops<'a>(
     // Step 2: Inline context variables (nextContext()) into other variable ops.
     // Per TypeScript's allowConservativeInlining (lines 536-538):
     // "Context can only be inlined into other variables."
-    inline_context_vars_in_handler_ops(handler_ops, handler_expression, &allocator, diagnostics);
+    inline_context_vars_in_handler_ops(handler_ops, handler_expression, &allocator);
 }
 
 /// After variables have been optimized in nested ops (e.g. handlers or functions), we may end up
@@ -2102,26 +2072,13 @@ fn optimize_handler_ops_once<'a>(
     handler_ops: &mut OxcVec<'a, UpdateOp<'a>>,
     handler_expression: Option<&IrExpression<'a>>,
     allocator: &'a oxc_allocator::Allocator,
-    diagnostics: &mut Vec<OxcDiagnostic>,
 ) -> bool {
     // Build OpInfo for each operation: fences and variable usage
     // We need indices to track operations
-    let mut op_fences: Vec<Fence> = Vec::with_capacity(handler_ops.len());
-    let mut var_decls: HashMap<XrefId, usize> = HashMap::default(); // xref -> index in handler_ops
-    let mut var_usages: HashMap<XrefId, usize> = HashMap::default();
-
-    // First pass: collect variable declarations and calculate fences
-    for (idx, op) in handler_ops.iter().enumerate() {
-        let fences = collect_op_fences(op);
-        op_fences.push(fences);
-
-        if let UpdateOp::Variable(var) = op {
-            var_decls.insert(var.xref, idx);
-            var_usages.insert(var.xref, 0);
-        }
-    }
+    let op_fences: Vec<Fence> = handler_ops.iter().map(collect_op_fences).collect();
 
     // Count usages in handler_ops
+    let mut var_usages: HashMap<XrefId, usize> = HashMap::default();
     for op in handler_ops.iter() {
         count_in_update_op(op, &mut var_usages);
     }
@@ -2215,225 +2172,31 @@ fn optimize_handler_ops_once<'a>(
     }
 
     // Apply the actions
-    // We need to rebuild the handler_ops vector since we can't easily mutate in place
-    // and also need to replace some ops with statement ops
-    let mut new_ops: OxcVec<'a, UpdateOp<'a>> =
-        OxcVec::with_capacity_in(handler_ops.len(), &allocator);
-
-    for (idx, op) in handler_ops.iter().enumerate() {
-        match &actions[idx] {
-            Action::Keep => {
-                // Clone the op - we need to move it to the new vec
-                // Since we can't clone UpdateOp directly, we'll need a different approach
-                // For now, we'll use unsafe to avoid the clone
-            }
-            Action::Remove => {
-                // Skip this op
-                continue;
-            }
-            Action::ConvertToStatement => {
-                // Convert variable to expression statement
-                if let UpdateOp::Variable(var) = op {
-                    // Create an expression statement with the initializer wrapped
-                    let wrapped = WrappedIrExpr {
-                        node: oxc_allocator::Box::new_in(
-                            var.initializer.clone_in(allocator),
-                            &allocator,
-                        ),
-                        source_span: None,
-                    };
-                    let expr_stmt = OutputStatement::Expression(oxc_allocator::Box::new_in(
-                        ExpressionStatement {
-                            expr: OutputExpression::WrappedIrNode(oxc_allocator::Box::new_in(
-                                wrapped, &allocator,
-                            )),
-                            source_span: None,
-                        },
-                        &allocator,
-                    ));
-                    new_ops.push(UpdateOp::Statement(StatementOp {
-                        base: UpdateOpBase::default(),
-                        statement: expr_stmt,
-                    }));
-                    continue;
-                }
-            }
-        }
-    }
-
-    // Now we need to properly handle the "Keep" case
-    // Since we already pushed ConvertToStatement cases, we need to handle Keep
-    // Let's rewrite this more carefully
-
-    // Build indices for removal and conversion to statements
-    let mut convert_indices: HashSet<usize> = HashSet::default();
-    let mut remove_indices: HashSet<usize> = HashSet::default();
-
-    for (idx, action) in actions.iter().enumerate() {
-        match action {
-            Action::ConvertToStatement => {
-                convert_indices.insert(idx);
-            }
-            Action::Remove => {
-                remove_indices.insert(idx);
-            }
-            Action::Keep => {}
-        }
-    }
-
-    // Create statement ops for converted variables
-    let mut statement_replacements: HashMap<usize, UpdateOp<'a>> = HashMap::default();
-    for idx in &convert_indices {
-        if let UpdateOp::Variable(var) = &handler_ops[*idx] {
-            let wrapped = WrappedIrExpr {
-                node: oxc_allocator::Box::new_in(var.initializer.clone_in(allocator), &allocator),
-                source_span: None,
-            };
-            let expr_stmt = OutputStatement::Expression(oxc_allocator::Box::new_in(
-                ExpressionStatement {
-                    expr: OutputExpression::WrappedIrNode(oxc_allocator::Box::new_in(
-                        wrapped, &allocator,
-                    )),
+    let mut actions = actions.into_iter();
+    handler_ops.retain_mut(|op| match actions.next() {
+        Some(Action::Remove) => false,
+        Some(Action::ConvertToStatement) => {
+            // Replace the variable by an expression statement with its initializer
+            if let UpdateOp::Variable(var) = op {
+                let wrapped = WrappedIrExpr {
+                    node: OxcBox::new_in(var.initializer.clone_in(allocator), &allocator),
                     source_span: None,
-                },
-                &allocator,
-            ));
-            statement_replacements.insert(
-                *idx,
-                UpdateOp::Statement(StatementOp {
-                    base: UpdateOpBase::default(),
-                    statement: expr_stmt,
-                }),
-            );
+                };
+                let statement = OutputStatement::Expression(OxcBox::new_in(
+                    ExpressionStatement {
+                        expr: OutputExpression::WrappedIrNode(OxcBox::new_in(wrapped, &allocator)),
+                        source_span: None,
+                    },
+                    &allocator,
+                ));
+                *op = UpdateOp::Statement(StatementOp { base: UpdateOpBase::default(), statement });
+            }
+            true
         }
-    }
-
-    // Now rebuild the ops vector
-    let mut result_ops: OxcVec<'a, UpdateOp<'a>> =
-        OxcVec::with_capacity_in(handler_ops.len(), &allocator);
-
-    for (idx, op) in handler_ops.iter().enumerate() {
-        if remove_indices.contains(&idx) {
-            continue;
-        }
-        if let Some(replacement) = statement_replacements.remove(&idx) {
-            result_ops.push(replacement);
-        } else {
-            // Clone the original op
-            result_ops.push(clone_update_op(op, &allocator, diagnostics));
-        }
-    }
-
-    // Replace the original handler_ops
-    *handler_ops = result_ops;
+        Some(Action::Keep) | None => true,
+    });
 
     true
-}
-
-/// Clone an UpdateOp, focusing on the types we care about in handler_ops.
-fn clone_update_op<'a>(
-    op: &UpdateOp<'a>,
-    allocator: &'a oxc_allocator::Allocator,
-    diagnostics: &mut Vec<OxcDiagnostic>,
-) -> UpdateOp<'a> {
-    match op {
-        UpdateOp::Variable(var) => UpdateOp::Variable(UpdateVariableOp {
-            base: UpdateOpBase::default(),
-            xref: var.xref,
-            kind: var.kind,
-            name: var.name.clone(),
-            initializer: oxc_allocator::Box::new_in(
-                var.initializer.clone_in(allocator),
-                &allocator,
-            ),
-            flags: var.flags,
-            view: var.view,
-            local: var.local,
-        }),
-        UpdateOp::Statement(stmt) => UpdateOp::Statement(StatementOp {
-            base: UpdateOpBase::default(),
-            statement: clone_statement_with_ir_nodes(&stmt.statement, &allocator),
-        }),
-        // For other op types that might appear in handler_ops, we'd need to clone them too.
-        // This shouldn't happen in practice for handler_ops but we handle it gracefully
-        // by emitting a no-op statement and reporting a diagnostic.
-        _ => {
-            diagnostics.push(OxcDiagnostic::error(format!(
-                "Unexpected UpdateOp variant {:?} in clone_update_op",
-                op.kind()
-            )));
-            UpdateOp::Statement(StatementOp {
-                base: UpdateOpBase::default(),
-                statement: crate::output::ast::OutputStatement::Expression(
-                    oxc_allocator::Box::new_in(
-                        crate::output::ast::ExpressionStatement {
-                            expr: crate::output::ast::OutputExpression::Literal(
-                                oxc_allocator::Box::new_in(
-                                    crate::output::ast::LiteralExpr {
-                                        value: crate::output::ast::LiteralValue::Undefined,
-                                        source_span: None,
-                                    },
-                                    &allocator,
-                                ),
-                            ),
-                            source_span: None,
-                        },
-                        &allocator,
-                    ),
-                ),
-            })
-        }
-    }
-}
-
-/// Clone an OutputStatement, handling WrappedIrNode expressions specially.
-/// Unlike `clone_output_statement`, this version can handle WrappedIrNode by cloning
-/// the underlying IR expression.
-fn clone_statement_with_ir_nodes<'a>(
-    stmt: &OutputStatement<'a>,
-    allocator: &'a oxc_allocator::Allocator,
-) -> OutputStatement<'a> {
-    match stmt {
-        OutputStatement::Expression(expr_stmt) => {
-            OutputStatement::Expression(oxc_allocator::Box::new_in(
-                ExpressionStatement {
-                    expr: clone_expr_with_ir_nodes(&expr_stmt.expr, &allocator),
-                    source_span: expr_stmt.source_span,
-                },
-                &allocator,
-            ))
-        }
-        OutputStatement::Return(ret_stmt) => OutputStatement::Return(oxc_allocator::Box::new_in(
-            crate::output::ast::ReturnStatement {
-                value: clone_expr_with_ir_nodes(&ret_stmt.value, &allocator),
-                source_span: ret_stmt.source_span,
-            },
-            &allocator,
-        )),
-        // For other statement types, use the standard clone
-        _ => crate::output::ast::clone_output_statement(stmt, &allocator),
-    }
-}
-
-/// Clone an OutputExpression, handling WrappedIrNode specially.
-fn clone_expr_with_ir_nodes<'a>(
-    expr: &OutputExpression<'a>,
-    allocator: &'a oxc_allocator::Allocator,
-) -> OutputExpression<'a> {
-    match expr {
-        OutputExpression::WrappedIrNode(wrapped) => {
-            // Clone the wrapped IR expression
-            OutputExpression::WrappedIrNode(oxc_allocator::Box::new_in(
-                WrappedIrExpr {
-                    node: oxc_allocator::Box::new_in(wrapped.node.clone_in(allocator), &allocator),
-                    source_span: wrapped.source_span,
-                },
-                &allocator,
-            ))
-        }
-        // For other expression types, use the standard clone
-        _ => expr.clone_in(allocator),
-    }
 }
 
 /// Count how many times each variable is referenced across all views.
@@ -4020,7 +3783,6 @@ fn inline_context_vars_in_handler_ops<'a>(
     handler_ops: &mut OxcVec<'a, UpdateOp<'a>>,
     handler_expression: Option<&IrExpression<'a>>,
     allocator: &'a oxc_allocator::Allocator,
-    diagnostics: &mut Vec<OxcDiagnostic>,
 ) {
     use crate::ir::enums::SemanticVariableKind;
 
@@ -4132,18 +3894,6 @@ fn inline_context_vars_in_handler_ops<'a>(
     }
 
     // Third pass: remove the inlined context variable declarations
-    // Build a new vector without the inlined variables
-    let mut new_ops: OxcVec<'a, UpdateOp<'a>> =
-        OxcVec::with_capacity_in(handler_ops.len(), &allocator);
-    for op in handler_ops.iter() {
-        if let UpdateOp::Variable(var) = op {
-            if to_inline.contains(&var.xref) {
-                // Skip this variable - it was inlined
-                continue;
-            }
-        }
-        new_ops.push(clone_update_op(op, &allocator, diagnostics));
-    }
-
-    *handler_ops = new_ops;
+    handler_ops
+        .retain(|op| !matches!(op, UpdateOp::Variable(var) if to_inline.contains(&var.xref)));
 }
