@@ -178,9 +178,20 @@ fn v22_profile(kind: SchemaKind, svg_animation_fallback: bool) -> SecurityProfil
     }
 }
 
-/// Whether this Angular version strips `:svg:script` during template lowering.
-pub fn strips_namespaced_svg_script(version: Option<crate::AngularVersion>) -> bool {
-    security_profile(version).strip_svg_script
+/// Whether this Angular version's preparser drops the element `name` (`script`, `:svg:script`, in
+/// lowercase) as a script.
+pub fn is_stripped_script(name: &str, version: Option<crate::AngularVersion>) -> bool {
+    let Some(prefix) = name.strip_suffix("script") else { return false };
+    match prefix {
+        "" => true,
+        ":svg:" => security_profile(version).strip_svg_script,
+        ":math:" if version.is_some_and(|v| v.strips_math_script()) => true,
+        // Browsers put an element of an unknown namespace in the HTML one.
+        _ => {
+            version.is_none_or(|v| v.strips_script_in_any_namespace())
+                && prefix.strip_prefix(':').and_then(|p| p.find(':')) == prefix.len().checked_sub(2)
+        }
+    }
 }
 
 /// Whether this Angular version's preparser classifies `:svg:style` as a style
@@ -1608,7 +1619,7 @@ mod tests {
             SecurityContext::None
         );
         assert!(!rejects_iframe_src_i18n(version));
-        assert!(!strips_namespaced_svg_script(version));
+        assert!(!is_stripped_script(":svg:script", version));
     }
 
     #[test]
@@ -1701,7 +1712,7 @@ mod tests {
         // `:svg:a|href` arrived in 21.2.15.
         assert_eq!(get_security_context_for(":svg:a", "href", version), SecurityContext::None);
         assert_eq!(get_security_context_for("script", "src", version), SecurityContext::None);
-        assert!(strips_namespaced_svg_script(version));
+        assert!(is_stripped_script(":svg:script", version));
         assert!(strips_namespaced_svg_style(version));
     }
 
@@ -1714,13 +1725,39 @@ mod tests {
         ] {
             let version = Some(version);
             assert_eq!(get_security_context_for(":svg:a", "href", version), SecurityContext::Url);
-            assert!(strips_namespaced_svg_script(version));
+            assert!(is_stripped_script(":svg:script", version));
         }
         // `:svg:style` classification was reverted after 21.2.14 / 20.3.22.
         assert!(!strips_namespaced_svg_style(Some(crate::AngularVersion::new(21, 2, 15))));
         assert!(strips_namespaced_svg_style(Some(crate::AngularVersion::new(20, 3, 22))));
         assert!(!strips_namespaced_svg_style(Some(crate::AngularVersion::new(20, 3, 23))));
         assert!(!strips_namespaced_svg_style(None));
+    }
+
+    #[test]
+    fn scripts_are_stripped_in_the_namespaces_of_each_version() {
+        // Read in the published `@angular/compiler` packages.
+        for (version, svg, math, other) in [
+            ("20.3.36", true, false, false),
+            ("21.2.28", true, false, false),
+            ("22.0.0", true, false, false),
+            ("22.1.1", true, false, false),
+            ("22.1.2", true, true, false),
+            ("22.2.0-next.1", true, false, false),
+            ("22.2.0-next.2", true, true, false),
+            ("22.2.1", true, true, false),
+            ("22.2.2", true, true, true),
+            ("22.3.0-next.0", true, true, false),
+            ("22.3.0-next.1", true, true, true),
+        ] {
+            let parsed = crate::AngularVersion::parse(version);
+            let stripped = ["script", ":svg:script", ":math:script", ":foo:script"]
+                .map(|name| is_stripped_script(name, parsed));
+            assert_eq!(stripped, [true, svg, math, other], "{version}");
+        }
+        assert!(is_stripped_script(":foo:script", None));
+        assert!(!is_stripped_script("my-script", None));
+        assert!(!is_stripped_script(":foo:my-script", None));
     }
 
     #[test]
@@ -1765,7 +1802,7 @@ mod tests {
         assert!(uses_namespaced_schema(v19_2_23));
         assert_eq!(get_security_context_for(":svg:a", "href", v19_2_23), SecurityContext::Url);
         assert_eq!(get_security_context_for("script", "src", v19_2_23), SecurityContext::None);
-        assert!(strips_namespaced_svg_script(v19_2_23));
+        assert!(is_stripped_script(":svg:script", v19_2_23));
         assert!(strips_namespaced_svg_style(v19_2_23));
         let v19_2_24 = Some(crate::AngularVersion::new(19, 2, 24));
         assert!(uses_namespaced_schema(v19_2_24));

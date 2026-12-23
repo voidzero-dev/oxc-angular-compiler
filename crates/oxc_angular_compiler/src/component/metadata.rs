@@ -500,6 +500,21 @@ impl AngularVersion {
         self.at_22_2_2_cutoff_or_later()
     }
 
+    /// Check if the element preparser drops `<script>` in every namespace
+    /// (`:xml:script`), not only `:svg:script` (v22.2.2+ / v22.3.0-next.1+).
+    pub fn strips_script_in_any_namespace(&self) -> bool {
+        self.at_22_2_2_cutoff_or_later()
+    }
+
+    /// Check if the element preparser drops `:math:script` (v22.1.2+ /
+    /// v22.2.0-next.2+; not 21.2.28 or 20.3.36).
+    pub fn strips_math_script(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(22, 1, 2),
+            Self::new(22, 2, 0).with_prerelease(Prerelease::Next(2)),
+        ])
+    }
+
     /// Check if this version sanitizes two-way property bindings
     /// (`[(innerHTML)]`, `[(href)]`, ...).
     ///

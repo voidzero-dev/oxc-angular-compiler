@@ -37,8 +37,8 @@ use crate::parser::expression::{
 use crate::parser::html::{decode_entities_in_string, split_ns_name};
 use crate::parser::{MAX_CALL_STACK_ERROR, depth_limit_reached, depth_limits};
 use crate::schema::{
-    element_security_context_for, is_known_element, is_trusted_types_sink_at,
-    strips_namespaced_svg_script, strips_namespaced_svg_style, uses_namespaced_schema,
+    element_security_context_for, is_known_element, is_stripped_script, is_trusted_types_sink_at,
+    strips_namespaced_svg_style, uses_namespaced_schema,
 };
 use crate::transform::control_flow::{
     parse_conditional_params, parse_defer_triggers, parse_loading_parameters,
@@ -1144,12 +1144,7 @@ impl<'a> HtmlToR3Transform<'a> {
                 return None;
             }
         } else {
-            // HTML `<script>` is always stripped. `:svg:script` is stripped from
-            // v22 (`SCRIPT_ELEMENTS`). Other prefixes, such as `:xml:script`, stay.
-            if qualified_name == "script"
-                || (strips_namespaced_svg_script(self.angular_version)
-                    && qualified_name == ":svg:script")
-            {
+            if is_stripped_script(&qualified_name, self.angular_version) {
                 return None;
             }
             // The preparser classified `:svg:style` as a style element only on

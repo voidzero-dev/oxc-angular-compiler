@@ -127,3 +127,18 @@ fn icu_cases_and_placeholders_have_the_key_order_of_javascript() {
         &["ɵɵi18nExp(ctx.b)(ctx.x)(ctx.a);"],
     );
 }
+
+#[test]
+fn a_script_is_dropped_in_every_namespace() {
+    for (version, template, expected) in [
+        (LATEST, "<foo:div><script>a</script><b></b></foo:div>", ""),
+        (LATEST, "<foo:div ngNonBindable><script>a</script><b></b></foo:div>", ""),
+        (LATEST, "<math><script>a</script><mi/></math>", ""),
+        ("21.2.28", "<math><script>a</script><mi/></math>", "script"),
+    ] {
+        let result = transform(version, template);
+        assert!(result.diagnostics.is_empty(), "`{template}`: {:?}", result.diagnostics);
+        let script = if result.code.contains(r#""script""#) { "script" } else { "" };
+        assert_eq!(script, expected, "`{template}`: {}", result.code);
+    }
+}
