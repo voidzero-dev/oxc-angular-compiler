@@ -25,5 +25,6 @@ export function styleError(error: unknown, stylePath: string, source = stylePath
       atLine && !(source !== stylePath && file === stylePath)
         ? { file, line: atLine, column: atColumn || 0 }
         : undefined,
+    framed: span !== undefined,
   }
 }

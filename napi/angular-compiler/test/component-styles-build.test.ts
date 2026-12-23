@@ -192,7 +192,9 @@ export class A {}
       (e: { errors: Rolldown.RollupError[] }) => e.errors[0]!,
     )
     expect(error?.message).toContain('Undefined variable.')
-    expect(error?.loc).toEqual({ file: join(root, file), line: 2, column: 12 })
+    expect(error?.message).toContain(`${join(root, file)} 2:13`)
+    // Rolldown would print the line as one of main.ts.
+    expect(error?.loc).toBeUndefined()
   })
 
   it('fails the build for an error in an inline style', async () => {
@@ -209,8 +211,16 @@ export class A {}
     })
     const error = await buildOutput(config(root)).catch((e) => e.errors[0])
     expect(error.message).toContain('Undefined variable.')
-    expect(error.message).toContain("Unexpected token 'b' at column 4 in [ a b ]")
-    expect(error.loc).toEqual({ file: join(root, 'a.scss'), line: 1, column: 12 })
+    expect(error.message).toContain("NG5002: Parser Error: Unexpected token 'b' at column 4")
+    expect(error.message).toContain(`${join(root, 'a.scss')} 1:13`)
+    // Sass's message shows its code already.
+    expect(error.loc).toBeUndefined()
+    expect(error.frame).toBe(`${join(root, 'main.ts')}:2:40
+1  |  import { Component } from '@angular/core';
+2  |  @Component({ selector: 'a', template: '{{ a b }}', styleUrl: './a.scss' })
+   |                                         ^
+3  |  export class A {}
+4  |  (globalThis as any).a = A;`)
   })
 
   it('rebuilds in watch mode when a partial changes', async () => {
@@ -314,6 +324,53 @@ export class A {}
         buildOutput(config(root, { jit: true, inlineStylesExtension: 'scss' })),
       ).rejects.toThrow(`Failed to preprocess ${name!.replace('%', normalizePath(root))}\n[sass]`)
     }
+  })
+})
+
+describe('errors of a build', () => {
+  async function printed(files: Record<string, string>, options?: PluginOptions): Promise<string> {
+    const root = createProject(files)
+    const error = await buildOutput(config(root, options)).then(
+      () => new Error('no error'),
+      (e: Error) => e,
+    )
+    const message = error.message.replaceAll(normalizePath(root), '<root>')
+    return message.replace(/\n +at [\s\S]*$/, '').trim()
+  }
+
+  it('show the code of the template they are in', async () => {
+    const message = await printed({
+      'main.ts': component('').replace("template: ''", "templateUrl: './a.html'"),
+      'a.html': '<p></p>\n\n<b>\n  {{ a b }}</b>\n<i></i>\n<u></u>\n<s></s>',
+    })
+    expect(message).toBe(`Build failed with 1 error:
+
+[plugin @oxc-angular/vite] <root>/main.ts
+RolldownError: NG5002: Parser Error: Unexpected token 'b' at column 4 in [ a b ] in <root>/a.html@3:2
+./a.html:4:3
+2  |  
+3  |  <b>
+4  |    {{ a b }}</b>
+   |    ^
+5  |  <i></i>
+6  |  <u></u>`)
+  })
+
+  it('show the code of the component they are in', async () => {
+    const message = await printed({ 'main.ts': component('').replace("'a'", '5 as any') })
+    expect(message).toContain(`[plugin @oxc-angular/vite] <root>/main.ts:2:23
+RolldownError: NG1010: selector must be a string Value is of type 'number'.
+1  |  import { Component } from '@angular/core';
+2  |  @Component({ selector: 5 as any, template: '',  })
+   |                         ^
+3  |  export class A {}`)
+  })
+
+  it.each([false, true])('show where the syntax is wrong, jit: %j', async (jit) => {
+    const files = { 'main.ts': component('').replace('A {}', 'A { x = ; }') }
+    const message = await printed(files, { jit })
+    expect(message).toContain('[plugin @oxc-angular/vite] <root>/main.ts:3:21\n')
+    expect(message).toContain('3  |  export class A { x = ; }\n   |                       ^')
   })
 })
 

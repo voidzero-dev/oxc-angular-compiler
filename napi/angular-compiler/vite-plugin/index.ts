@@ -1374,6 +1374,9 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     return true
   }
 
+  /** What `combineErrors` needs for an error of the module `id`. */
+  const errorModule = (id: string) => (watchMode ? undefined : id)
+
   /**
    * The module of a component stylesheet in JIT mode: `stylePath`, or an
    * inline style that is compiled as if it were in that file.
@@ -1400,7 +1403,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       } catch (e) {
         const error = styleError(e, stylePath, inline?.file)
         if (error.loc) plugin.addWatchFile(error.loc.file)
-        plugin.error(combineErrors([error])!)
+        plugin.error(combineErrors([error], errorModule(''))!)
       }
     }
     css = (await context.assets?.rewrite(css, stylePath)) ?? css
@@ -1980,10 +1983,13 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               for (const dep of readDeps) watchFile(dep)
               addScriptDepEdges(id, (file) => this.addWatchFile(file))
             }
-            const error = combineErrors(result.errors.map((e) => reportedDiagnostic(e, id)))
+            const error = combineErrors(
+              result.errors.map((e) => reportedDiagnostic(e, id)),
+              errorModule(id),
+            )
             if (error) this.error(error)
             for (const warning of result.warnings) {
-              this.warn(combineErrors([reportedDiagnostic(warning, id)])!)
+              this.warn(combineErrors([reportedDiagnostic(warning, id)], errorModule(id))!)
             }
             return {
               code: result.code,
@@ -2207,17 +2213,17 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           }
 
           // Report errors and warnings
-          const error = combineErrors([
-            ...styleContext.errors,
-            ...result.errors.map((e) => reportedDiagnostic(e, id)),
-          ])
+          const error = combineErrors(
+            [...styleContext.errors, ...result.errors.map((e) => reportedDiagnostic(e, id))],
+            errorModule(id),
+          )
           if (error) {
             failedComponentFiles.add(id)
             this.error(error)
           }
           failedComponentFiles.delete(id)
           for (const warning of result.warnings) {
-            this.warn(combineErrors([reportedDiagnostic(warning, id)])!)
+            this.warn(combineErrors([reportedDiagnostic(warning, id)], errorModule(id))!)
           }
 
           // Library builds: stash the Ivy `.d.ts` member declarations for this

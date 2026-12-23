@@ -86,6 +86,20 @@ const component = (metadata: string) => `import { Component } from '@angular/cor
 export class A {}
 `
 
+describe('an error', () => {
+  it('has the code of Angular and the file it is in', async () => {
+    const { root, code } = await start({
+      'app/a.ts': component('').replace("template: '<b></b>'", "templateUrl: './a.html'"),
+      'app/a.html': '<b>\n  {{ a b }}</b>',
+    })
+    const error = await code('/a.ts').catch((e) => e)
+    expect(error.message).toMatch(/^NG5002: Parser Error: .*\n\.\/a\.html:2:3$/)
+    expect(error.id).toBe(join(root, 'app/a.html'))
+    expect(error.loc).toMatchObject({ line: 2, column: 2 })
+    expect(error.frame).toBe('1  |  <b>\n2  |    {{ a b }}</b>\n   |    ^')
+  })
+})
+
 describe('a stylesheet that fails to compile', () => {
   it('is an error of the component until it is fixed', async () => {
     const { code, edit } = await start({
