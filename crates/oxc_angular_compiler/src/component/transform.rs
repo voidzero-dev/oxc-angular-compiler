@@ -20,11 +20,13 @@ use oxc_str::Ident;
 use crate::r3::CORE;
 use crate::util::line_and_column;
 use crate::util::lone_surrogate::{Piece, js_str_to_str, pieces};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::optimizer::{Edit, apply_edits, apply_edits_with_sourcemap};
 
-use super::class_errors::{LocalImports, is_standalone_component, standalone_import_errors};
+use super::class_errors::{
+    LocalImports, is_standalone_component, is_standalone_declarable, standalone_import_errors,
+};
 #[cfg(feature = "cross_file_elision")]
 use super::cross_file_elision::CrossFileAnalyzer;
 use super::decorator::{
@@ -387,6 +389,14 @@ pub struct TransformOptions {
     ///
     /// Default: `false`, as in ngtsc.
     pub strict_standalone: bool,
+
+    /// Angular's `compileNonExportedClasses` compiler option: when `false`, a
+    /// class the file doesn't export keeps its decorators and isn't compiled,
+    /// unless it is a standalone component, directive or pipe. Not used in JIT
+    /// mode.
+    ///
+    /// Default: `true`, as in ngtsc.
+    pub compile_non_exported_classes: bool,
 }
 
 /// Input for host metadata when passed via TransformOptions.
@@ -456,6 +466,7 @@ impl Default for TransformOptions {
             use_case_sensitive_file_names: true,
             strict_injection_parameters: false,
             strict_standalone: false,
+            compile_non_exported_classes: true,
         }
     }
 }
@@ -2113,6 +2124,86 @@ impl<'a> oxc_ast_visit::Visit<'a> for DecoratorIdentifiers<'a> {
     fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
         self.0.insert(it.name.as_str());
     }
+}
+
+/// The declared classes that `isStaticallyExported` finds no export of: neither `export` before the
+/// class, also in a namespace, nor an `export { Name }` or `export default Name` of the file.
+fn non_exported_classes(
+    program: &Program<'_>,
+    declared_classes: &[crate::util::DeclaredClass<'_, '_>],
+) -> FxHashSet<Span> {
+    #[derive(Default)]
+    struct Exported(FxHashSet<Span>);
+    impl<'a> oxc_ast_visit::Visit<'a> for Exported {
+        fn visit_export_declaration(&mut self, export: &oxc_ast::ast::ExportDeclaration<'a>) {
+            if let Declaration::ClassDeclaration(class) = &export.declaration {
+                self.0.insert(class.span);
+            }
+            oxc_ast_visit::walk::walk_export_declaration(self, export);
+        }
+        fn visit_export_default_declaration(
+            &mut self,
+            export: &oxc_ast::ast::ExportDefaultDeclaration<'a>,
+        ) {
+            if let ExportDefaultDeclarationKind::ClassDeclaration(class) = &export.declaration {
+                self.0.insert(class.span);
+            }
+            oxc_ast_visit::walk::walk_export_default_declaration(self, export);
+        }
+    }
+    let mut exported = Exported::default();
+    oxc_ast_visit::Visit::visit_program(&mut exported, program);
+
+    let mut names = FxHashSet::default();
+    for stmt in &program.body {
+        match stmt {
+            Statement::ExportNamedDeclaration(export) => {
+                names.extend(
+                    export.specifiers.iter().map(|specifier| specifier.local.name().as_str()),
+                );
+            }
+            Statement::ExportDefaultDeclaration(export) => {
+                if let ExportDefaultDeclarationKind::Identifier(id) = &export.declaration {
+                    names.insert(id.name.as_str());
+                }
+            }
+            _ => {}
+        }
+    }
+    let is_exported = |site: &crate::util::DeclaredClass<'_, '_>| {
+        exported.0.contains(&site.class.span)
+            || (!site.nested
+                && site.class.id.as_ref().is_some_and(|id| names.contains(id.name.as_str())))
+    };
+    declared_classes.iter().filter(|site| !is_exported(site)).map(|site| site.class.span).collect()
+}
+
+/// Whether ngtsc analyzes `class` and then leaves it as written, for
+/// `compileNonExportedClasses: false`: when it is not exported nor standalone.
+fn is_left_as_written<'a>(
+    non_exported: &FxHashSet<Span>,
+    class: &'a oxc_ast::ast::Class<'a>,
+    consts: &crate::directive::StringConsts<'a>,
+    options: &TransformOptions,
+) -> bool {
+    non_exported.contains(&class.span)
+        && !is_standalone_declarable(class, consts, options.implicit_standalone())
+}
+
+/// The metadata of the `@Injectable` that ngtsc compiles for `class`. That handler doesn't know
+/// that a class is standalone, so `compileNonExportedClasses: false` leaves it out next to a
+/// component that compiles.
+fn compiled_injectable_metadata<'a>(
+    non_exported: &FxHashSet<Span>,
+    allocator: &'a Allocator,
+    class: &'a oxc_ast::ast::Class<'a>,
+    source: &'a str,
+    consts: &crate::directive::StringConsts<'a>,
+) -> Option<crate::injectable::InjectableMetadata<'a>> {
+    if non_exported.contains(&class.span) {
+        return None;
+    }
+    extract_injectable_metadata_in(allocator, class, Some(source), Some(consts))
 }
 
 /// Identifier references inside every decorator on `class` and its
@@ -5591,6 +5682,31 @@ fn transform_angular_file_aot(
         &import_map,
     );
     let file_scope = (&string_consts, &import_map);
+    // The classes `compileNonExportedClasses: false` is about.
+    let non_exported = if options.compile_non_exported_classes {
+        FxHashSet::default()
+    } else {
+        non_exported_classes(&parser_ret.program, &declared_classes)
+    };
+    if !non_exported.is_empty() {
+        for site in &declared_classes {
+            let class = site.class;
+            let consts = nested_scopes.of(site).map_or(file_scope.0, |scope| &scope.consts);
+            if is_left_as_written(&non_exported, class, consts, options) {
+                for name in collect_decorator_identifiers(class) {
+                    import_elision_mut.preserve(name);
+                }
+            } else if non_exported.contains(&class.span)
+                && let Some(decorator) = find_injectable_decorator(&class.decorators, Some(consts))
+            {
+                let mut identifiers = DecoratorIdentifiers::default();
+                oxc_ast_visit::Visit::visit_decorator(&mut identifiers, decorator);
+                for name in identifiers.0 {
+                    import_elision_mut.preserve(name);
+                }
+            }
+        }
+    }
     let mut module_scopes: Option<ModuleScopes<'_>> = None;
     for site in &declared_classes {
         let class = site.class;
@@ -5793,11 +5909,12 @@ fn transform_angular_file_aot(
                 result.diagnostics.extend(ctor_errors(false));
                 let mut extra_statics = String::new();
                 let mut after_class_extra = String::new();
-                if let Some(mut injectable_metadata) = extract_injectable_metadata_in(
+                if let Some(mut injectable_metadata) = compiled_injectable_metadata(
+                    &non_exported,
                     allocator,
                     class,
-                    Some(source),
-                    Some(string_consts),
+                    source,
+                    string_consts,
                 ) {
                     // Same namespace resolution the standalone-@Injectable
                     // branch applies to factory deps.
@@ -5970,8 +6087,12 @@ fn transform_angular_file_aot(
                     }
                 }
             }
-            let ctor_errors = ctor_errors(stops);
-            stops |= !ctor_errors.is_empty();
+            // ngtsc analyzes the class, and then drops the analysis.
+            let is_left_as_written =
+                is_left_as_written(&non_exported, class, string_consts, options);
+            let ctor_errors = ctor_errors(stops || is_left_as_written);
+            stops |= is_left_as_written || !ctor_errors.is_empty();
+            is_analyzed &= !is_left_as_written;
             result.diagnostics.extend(ctor_errors);
             if !stops || is_analyzed {
                 // The checks ngtsc's `resolve` makes once every class is analyzed.
@@ -6323,11 +6444,12 @@ fn transform_angular_file_aot(
 
                             // Check if the class also has an @Injectable decorator.
                             // @Injectable is SHARED precedence and can coexist with @Component.
-                            let has_injectable = extract_injectable_metadata_in(
+                            let has_injectable = compiled_injectable_metadata(
+                                &non_exported,
                                 allocator,
                                 class,
-                                Some(source),
-                                Some(string_consts),
+                                source,
+                                string_consts,
                             );
                             if let Some(injectable_metadata) = &has_injectable {
                                 if let Some(span) = find_injectable_decorator(
@@ -6732,11 +6854,12 @@ fn transform_angular_file_aot(
 
                     // Check if the class also has an @Injectable decorator.
                     // @Injectable is SHARED precedence and can coexist with @Directive.
-                    let has_injectable = extract_injectable_metadata_in(
+                    let has_injectable = compiled_injectable_metadata(
+                        &non_exported,
                         allocator,
                         class,
-                        Some(source),
-                        Some(string_consts),
+                        source,
+                        string_consts,
                     );
                     if let Some(injectable_metadata) = &has_injectable {
                         if let Some(span) =
@@ -6875,11 +6998,12 @@ fn transform_angular_file_aot(
 
                         // Check if the class also has an @Injectable decorator (issue #65).
                         // @Injectable is SHARED precedence and can coexist with @Pipe.
-                        let has_injectable = extract_injectable_metadata_in(
+                        let has_injectable = compiled_injectable_metadata(
+                            &non_exported,
                             allocator,
                             class,
-                            Some(source),
-                            Some(string_consts),
+                            source,
+                            string_consts,
                         );
                         if let Some(injectable_metadata) = &has_injectable {
                             if let Some(span) =
@@ -7061,11 +7185,12 @@ fn transform_angular_file_aot(
 
                         // Check if the class also has an @Injectable decorator.
                         // @Injectable is SHARED precedence and can coexist with @NgModule.
-                        let has_injectable = extract_injectable_metadata_in(
+                        let has_injectable = compiled_injectable_metadata(
+                            &non_exported,
                             allocator,
                             class,
-                            Some(source),
-                            Some(string_consts),
+                            source,
+                            string_consts,
                         );
                         if let Some(injectable_metadata) = &has_injectable {
                             if let Some(span) =
@@ -7258,11 +7383,12 @@ fn transform_angular_file_aot(
                             (property_assignments, String::new(), decls_after_class),
                         );
                     }
-                } else if let Some(mut injectable_metadata) = extract_injectable_metadata_in(
+                } else if let Some(mut injectable_metadata) = compiled_injectable_metadata(
+                    &non_exported,
                     allocator,
                     class,
-                    Some(source),
-                    Some(string_consts),
+                    source,
+                    string_consts,
                 ) {
                     // Standalone @Injectable (no PRIMARY decorator on the class)
                     // We need to compile @Injectable classes to generate ɵprov and ɵfac definitions.

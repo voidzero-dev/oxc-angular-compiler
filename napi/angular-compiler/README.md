@@ -196,6 +196,9 @@ interface TransformOptions {
   strictInjectionParameters?: boolean
   // NG2023 for a component, directive or pipe with `standalone: false`
   strictStandalone?: boolean
+  // false leaves a class the file doesn't export as written, unless it is
+  // standalone (default: true)
+  compileNonExportedClasses?: boolean
   // Roots that ɵsetClassDebugInfo's filePath and source locations are relative to
   rootDirs?: string[]
   // ts.sys.useCaseSensitiveFileNames; false lowercases those paths, like ngtsc
@@ -280,6 +283,9 @@ interface PluginOptions {
   enableTemplateSourceLocations?: boolean
   // NG2023 for a component, directive or pipe with `standalone: false`
   strictStandalone?: boolean
+  // false leaves a class its file doesn't export as written, unless it is
+  // standalone (default: true)
+  compileNonExportedClasses?: boolean
   // NG2003 for an @Injectable whose constructor has a parameter with no DI
   // token, NG2016 for an @Injectable/@Component/@Directive inheriting one
   // from a base class in this or another file (not from a .d.ts or node_modules)

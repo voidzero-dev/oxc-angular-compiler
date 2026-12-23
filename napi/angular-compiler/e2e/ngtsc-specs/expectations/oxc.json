@@ -3076,19 +3076,6 @@
     }
   },
   {
-    "id": "non-exported-classes-option",
-    "category": "DIVERGENCE",
-    "reason": "`compileNonExportedClasses: false` is not supported.",
-    "specs": {
-      "ngtsc/ngtsc": [
-        "ngtsc behavioral tests non-exported classes should not emit component definitions for non-exported classes if configured",
-        "ngtsc behavioral tests non-exported classes should not emit directive definitions for non-exported classes if configured",
-        "ngtsc behavioral tests non-exported classes should not emit module definitions for non-exported classes if configured",
-        "ngtsc behavioral tests non-exported classes should not emit pipe definitions for non-exported classes if configured"
-      ]
-    }
-  },
-  {
     "id": "i18n-icu-line-endings",
     "category": "DIVERGENCE",
     "reason": "`i18nNormalizeLineEndingsInICUs` is not supported, so ICU messages of external templates with CRLF get other ids.",

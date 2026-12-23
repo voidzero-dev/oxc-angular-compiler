@@ -323,6 +323,17 @@ export interface PluginOptions {
   strictStandalone?: boolean
 
   /**
+   * Angular's `compileNonExportedClasses` compiler option: with `false`, a
+   * class that its file doesn't export keeps its decorators and is not
+   * compiled, unless it is a standalone component, directive or pipe. Not used
+   * with `jit`. This option is the value used, not the one in the tsconfig, and
+   * the plugin warns about a different one, as for `strictInjectionParameters`.
+   *
+   * Default: `true`, as in ngtsc.
+   */
+  compileNonExportedClasses?: boolean
+
+  /**
    * Angular's `legacyOptionalChaining` compiler option: `a?.b` in a template
    * gives `null` for a missing `a`, not `undefined`. Default: as in ngtsc, `true`
    * before Angular 22 and `false` since.
@@ -409,6 +420,7 @@ const TSCONFIG_OPTIONS = [
   'forbidOrphanComponents',
   'strictInjectionParameters',
   'strictStandalone',
+  'compileNonExportedClasses',
   'enableTemplateSourceLocations',
   'legacyOptionalChaining',
   'compilationMode',
@@ -599,6 +611,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     forbidOrphanComponents: options.forbidOrphanComponents ?? false,
     strictInjectionParameters: options.strictInjectionParameters ?? false,
     strictStandalone: options.strictStandalone ?? false,
+    compileNonExportedClasses: options.compileNonExportedClasses ?? true,
     legacyOptionalChaining: options.legacyOptionalChaining,
     enableTemplateSourceLocations: options.enableTemplateSourceLocations ?? false,
     rootDirs: options.rootDirs?.map((dir) => resolve(workspaceRoot, dir)),
@@ -1193,6 +1206,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       forbidOrphanComponents: pluginOptions.forbidOrphanComponents,
       strictInjectionParameters: pluginOptions.strictInjectionParameters,
       strictStandalone: pluginOptions.strictStandalone,
+      compileNonExportedClasses: pluginOptions.compileNonExportedClasses,
       legacyOptionalChaining: pluginOptions.legacyOptionalChaining,
       enableTemplateSourceLocations: pluginOptions.enableTemplateSourceLocations,
       // ngtsc makes output paths relative to its root dirs (`rootDir`, else the
@@ -1452,6 +1466,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       forbidOrphanComponents: pluginOptions.forbidOrphanComponents,
       strictInjectionParameters: pluginOptions.strictInjectionParameters,
       strictStandalone: pluginOptions.strictStandalone,
+      compileNonExportedClasses: pluginOptions.compileNonExportedClasses,
       enableTemplateSourceLocations: pluginOptions.enableTemplateSourceLocations,
       legacyOptionalChaining:
         pluginOptions.legacyOptionalChaining ?? (pluginOptions.angularVersion?.major ?? 0) < 22,

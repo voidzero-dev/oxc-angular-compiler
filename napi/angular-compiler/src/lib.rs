@@ -371,6 +371,14 @@ pub struct TransformOptions {
     /// ngtsc.
     pub strict_standalone: Option<bool>,
 
+    /// The `compileNonExportedClasses` Angular compiler option
+    /// (`angularCompilerOptions.compileNonExportedClasses` in `tsconfig.json`).
+    ///
+    /// When `false`, a class that the file doesn't export keeps its decorators
+    /// and is not compiled, unless it is a standalone component, directive or
+    /// pipe. Not used in JIT mode. Defaults to `true`, as in ngtsc.
+    pub compile_non_exported_classes: Option<bool>,
+
     // Component metadata fields for full compilation testing
     // These mirror Angular's @Component decorator options.
     /// The CSS selector that identifies this component in a template.
@@ -515,6 +523,7 @@ impl From<TransformOptions> for RustTransformOptions {
             use_case_sensitive_file_names: options.use_case_sensitive_file_names.unwrap_or(true),
             strict_injection_parameters: options.strict_injection_parameters.unwrap_or(false),
             strict_standalone: options.strict_standalone.unwrap_or(false),
+            compile_non_exported_classes: options.compile_non_exported_classes.unwrap_or(true),
             // Component metadata overrides
             selector: options.selector,
             standalone: options.standalone,

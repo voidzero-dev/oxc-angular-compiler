@@ -1369,6 +1369,15 @@ export interface TransformOptions {
    * ngtsc.
    */
   strictStandalone?: boolean
+  /**
+   * The `compileNonExportedClasses` Angular compiler option
+   * (`angularCompilerOptions.compileNonExportedClasses` in `tsconfig.json`).
+   *
+   * When `false`, a class that the file doesn't export keeps its decorators
+   * and is not compiled, unless it is a standalone component, directive or
+   * pipe. Not used in JIT mode. Defaults to `true`, as in ngtsc.
+   */
+  compileNonExportedClasses?: boolean
   /** The CSS selector that identifies this component in a template. */
   selector?: string
   /**

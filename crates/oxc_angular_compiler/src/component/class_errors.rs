@@ -399,6 +399,18 @@ pub(super) fn local_kind<'a>(
     Some(found)
 }
 
+/// Whether `class` is a standalone component, directive or pipe, as far as this file shows.
+pub(super) fn is_standalone_declarable<'a>(
+    class: &'a Class<'a>,
+    consts: &StringConsts<'a>,
+    implicit_standalone: bool,
+) -> bool {
+    matches!(
+        local_kind(class, consts, implicit_standalone),
+        Some(LocalKind::Declarable { standalone: true, .. })
+    )
+}
+
 /// Whether `class` is a standalone component, as far as this file shows.
 pub(super) fn is_standalone_component<'a>(
     class: &'a Class<'a>,

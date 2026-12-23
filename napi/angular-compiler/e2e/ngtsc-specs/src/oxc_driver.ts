@@ -79,6 +79,7 @@ function toTransformOptions(
     crossFileElision: !isLocal,
     resolveImportedValues: !isLocal,
     baseDir: dirname(file),
+    compileNonExportedClasses: options['compileNonExportedClasses'] !== false,
     rootDirs,
     tsconfigPath,
     emitClassMetadata: options['supportTestBed'] !== false,
