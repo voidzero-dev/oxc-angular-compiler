@@ -610,3 +610,38 @@ fn regular_expressions_are_not_checked_further() {
         ),
     ]);
 }
+
+/// The message quotes the text at the index in the template, not in the expression.
+#[test]
+fn the_text_of_an_incomplete_conditional() {
+    assert_errors(&[
+        (
+            "{{ a ? b }}",
+            &[(
+                0,
+                "Conditional expression ? b  requires all 3 expressions at the end of the expression [ a ? b ]",
+            )],
+        ),
+        (
+            "x{{ aaaa ? b }}",
+            &[(
+                1,
+                "Conditional expression a ? b  requires all 3 expressions at the end of the expression [ aaaa ? b ]",
+            )],
+        ),
+        (
+            "<b [title]=\"a ? b\"></b>",
+            &[(
+                12,
+                "Conditional expression a ? b requires all 3 expressions at the end of the expression [a ? b]",
+            )],
+        ),
+        (
+            "{{ a //}} y {{ a ? b }}",
+            &[(
+                0,
+                "Conditional expression a ? b requires all 3 expressions at the end of the expression [{{ a //}} y {{ a ? b }}]",
+            )],
+        ),
+    ]);
+}

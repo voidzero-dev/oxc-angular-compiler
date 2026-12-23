@@ -981,18 +981,17 @@ impl<'a> Parser<'a> {
         crate::util::lone_surrogate::utf16_len(&self.source[..end])
     }
 
-    /// `source[start..end]` with JavaScript `substring` rules (the bounds swap when
-    /// `start > end` and are clamped to the source), on char boundaries.
-    fn source_substring(&self, start: u32, end: u32) -> &'a str {
-        let clamp = |i: u32| {
-            let mut i = (i as usize).min(self.source.len());
-            while !self.source.is_char_boundary(i) {
-                i -= 1;
-            }
-            i
-        };
-        let (start, end) = (clamp(start.min(end)), clamp(start.max(end)));
-        &self.source[start..end]
+    /// The text Angular's `this.input.substring(start, end)` gives for the source's bytes
+    /// `start..end`. Its indices hold the offset of an interpolation's expression in the
+    /// template, which its `input` leaves out when the expression has a token: the text is
+    /// then the one that many UTF-16 units later (`? b ` in `{{ a ? b }}`).
+    fn error_input_substring(&self, start: u32, end: u32) -> String {
+        let index = |byte: u32| self.utf16_index(byte as usize) + self.interpolation_offset;
+        let (start, end) = (index(start), index(end));
+        let units = crate::util::lone_surrogate::encode_utf16(self.error_input());
+        let units: std::vec::Vec<u16> =
+            units.skip(start.min(end)).take(start.abs_diff(end)).collect();
+        String::from_utf16_lossy(&units)
     }
 
     /// Where the next token starts, or the length of the source at the end.
@@ -1230,7 +1229,7 @@ impl<'a> Parser<'a> {
             } else {
                 // Missing colon - emit error with the expression so far
                 let end = self.input_index();
-                let expression = self.source_substring(start, end);
+                let expression = self.error_input_substring(start, end);
                 self.error(&format!(
                     "Conditional expression {expression} requires all 3 expressions"
                 ));
