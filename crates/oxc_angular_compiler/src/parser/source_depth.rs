@@ -32,23 +32,30 @@ fn quick_depth(source: &[u8]) -> usize {
     // In units, like `max`
     let (mut brackets, mut chains, mut max) = (0, 0, 0);
     // A block is short enough for its counts to fit in a byte: that compiles to vector code.
-    for block in source.chunks(64) {
+    let mut read = |block: &[u8]| {
         let (mut open, mut close, mut levels, mut operators, mut ends) = (0u8, 0u8, 0u8, 0u8, 0u8);
         for &byte in block {
-            // `[` and `{` differ in this bit only, and so do `]` and `}`
-            let bracket = byte | 0x20;
-            open += u8::from(byte == b'(') + u8::from(bracket == b'{');
-            close += u8::from(byte == b')') + u8::from(bracket == b'}');
-            levels += u8::from(matches!(byte, b'<'..=b'?'));
-            operators += u8::from(matches!(byte, b'!'..=b'/' | b'^' | b'|' | b'~'));
-            ends += u8::from(byte == b';');
+            // `[` and `{` differ in this bit only, and so do `]` and `}`, and `^` and `~`
+            let folded = byte | 0x20;
+            open += u8::from(byte == b'(') + u8::from(folded == b'{');
+            close += u8::from(byte == b')') + u8::from(folded == b'}');
+            // `<`, `=`, `>` and `?`
+            levels += u8::from(byte & !3 == b'<');
+            // `!` to `/` and the ones after the letters
+            operators += u8::from(byte.wrapping_sub(b'!') <= b'/' - b'!')
+                + u8::from(folded == b'~')
+                + u8::from(byte == b'|');
+            ends |= u8::from(byte == b';');
         }
         let units = u32::from(levels) * LEVEL + u32::from(operators) * OPERATOR;
         let opened = brackets + u32::from(open) * LEVEL;
         max = max.max(opened + chains + units);
         brackets = opened.saturating_sub(u32::from(close) * LEVEL);
         chains = if ends > 0 { units } else { chains + units };
-    }
+    };
+    let (blocks, rest) = source.as_chunks::<64>();
+    blocks.iter().for_each(|block| read(block));
+    read(rest);
     // An `else {` nests no deeper than its bracket, which ends before the next `else`.
     let elses = memmem::find_iter(source, b"else").filter(|at| {
         source[at + 4..].iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{')
