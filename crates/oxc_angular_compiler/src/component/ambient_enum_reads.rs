@@ -33,8 +33,8 @@ use oxc_allocator::TakeIn;
 use oxc_ast::ast::{
     BinaryExpression, BinaryOperator, CallExpression, ComputedMemberExpression, Declaration,
     ExportDefaultDeclarationKind, Expression, IdentifierReference, ImportDeclarationSpecifier,
-    ImportOrExportKind, ModuleExportName, NewExpression, PrivateFieldExpression, Program,
-    Statement, StaticMemberExpression, TSEnumDeclaration, TSNamespaceDeclarationBody,
+    ImportOrExportKind, NewExpression, PrivateFieldExpression, Program, Statement,
+    StaticMemberExpression, TSEnumDeclaration, TSNamespaceDeclarationBody,
     TaggedTemplateExpression, UnaryOperator,
 };
 use oxc_ast_visit::Visit;
@@ -1128,7 +1128,7 @@ fn drop_valueless_exports(
         match stmt {
             Statement::ExportNamedDeclaration(export) if !export.export_kind.is_type() => {
                 for spec in export.specifiers.iter().filter(|spec| !spec.export_kind.is_type()) {
-                    if let ModuleExportName::IdentifierReference(id) = &spec.local {
+                    if let oxc_ast::ast::ModuleExportName::IdentifierReference(id) = &spec.local {
                         drop_local(id);
                     }
                 }
