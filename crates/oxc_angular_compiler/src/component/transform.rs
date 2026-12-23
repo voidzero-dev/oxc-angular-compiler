@@ -7946,6 +7946,8 @@ pub fn compile_component_hmr_update(
                 animations_feature: parts.animations_feature,
             }),
             styles: update.styles.as_deref(),
+            emulated_encapsulation: metadata.encapsulation
+                == super::metadata::ViewEncapsulation::Emulated,
             declarations_js: Some(parts.declarations_js.as_str()).filter(|d| !d.is_empty()),
         }));
     update.template_js = parts.template_js;

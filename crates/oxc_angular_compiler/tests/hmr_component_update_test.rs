@@ -246,6 +246,41 @@ fn clears_styles_only_for_the_source_the_component_was_compiled_from() {
     assert!(!update.module.as_deref().unwrap().contains("styles:"));
 }
 
+/// The `encapsulation` of ngtsc's `ɵɵdefineComponent` follows the styles: a component
+/// without any gets `None`. The live definition may have the other one.
+#[test]
+fn emulated_encapsulation_follows_the_styles() {
+    let options = hmr(TransformOptions::default());
+    let module = |metadata: &str, template: &str| {
+        let source = format!(
+            "import {{ ViewEncapsulation }} from '@angular/core';\n{}",
+            component(metadata, template)
+        );
+        squash(&update(&source, &options, None).module.unwrap())
+    };
+    let shimmed = r#"styles:["b[_ngcontent-%COMP%]{color:red}",],encapsulation:0,"#;
+    assert!(module("styles: 'b{color:red}',", "<b>x</b>").contains(shimmed));
+    assert!(module("", "<style>b{color:red}</style><b>x</b>").contains(shimmed));
+    assert!(module("styles: '',", "<b>x</b>").contains("styles:[],encapsulation:2,"));
+    // Another mode does not depend on them, and an edit of it reloads the page.
+    for mode in ["None", "ShadowDom"] {
+        let metadata =
+            format!("encapsulation: ViewEncapsulation.{mode}, styles: 'b{{color:red}}',");
+        assert!(!module(&metadata, "<b>x</b>").contains("encapsulation"), "{mode}");
+    }
+    let allocator = Allocator::default();
+    let input = ComponentHmrUpdateInput {
+        class_name: "X",
+        source_fingerprint: Some("another source"),
+        ..Default::default()
+    };
+    let source = component("", "<b>x</b>");
+    let update =
+        compile_component_hmr_update(&allocator, PATH, &source, &input, Some(&options), None);
+    assert_eq!(update.styles, None);
+    assert!(!update.module.unwrap().contains("encapsulation"));
+}
+
 #[test]
 fn sends_nothing_for_an_empty_template_or_another_class() {
     let options = hmr(TransformOptions::default());

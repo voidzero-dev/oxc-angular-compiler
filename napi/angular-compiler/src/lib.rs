@@ -1137,6 +1137,7 @@ pub fn compile_for_hmr_sync(
                     animations_feature: output.animations_feature,
                 }),
                 styles: encapsulated_styles.as_deref(),
+                emulated_encapsulation: emulate,
                 declarations_js,
             });
 
