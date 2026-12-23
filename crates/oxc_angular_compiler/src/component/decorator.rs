@@ -19,13 +19,16 @@ use super::metadata::{
     HostMetadata, ImportRef, TemplateDependency, ViewEncapsulation,
 };
 use super::transform::ImportMap;
-use crate::diagnostics::{ErrorCode, ng_error};
+use crate::diagnostics::{ErrorCode, FatalError, ng_error};
 use crate::directive::{
-    HostKey, HostValue, MemberHostBindings, StringConsts, evaluate_host_directives,
-    extract_input_metadata_in, extract_output_metadata_in, merge_by_class_property,
-    merge_host_bindings, parse_decorator_io, try_unwrap_forward_ref,
+    Evaluator, HostKey, HostValue, MemberHostBindings, StringConsts, Value, config_options,
+    config_property, evaluate_boolean, evaluate_core_enum, evaluate_host_directives,
+    extract_input_metadata_in, extract_output_metadata_in,
+    merge_by_class_property, merge_host_bindings, parse_decorator_io, 
+    try_unwrap_forward_ref, value_error,
 };
 use crate::output::oxc_converter::convert_oxc_expression;
+use crate::util::chars::js_trim;
 
 /// Extract component metadata from a class with decorators.
 ///
@@ -72,208 +75,174 @@ pub fn extract_component_metadata<'a>(
         metadata.class_name_pos = crate::class_debug_info::class_name_pos(source, class);
     }
 
-    // Whether `imports` and `deferredImports` are provably empty; a spread or
-    // accessor this loop skips could add them.
+    // Whether `imports` and `deferredImports` are provably empty.
     let mut imports_provably_empty = true;
 
     // Parse each property in the config object
-    for prop in &config_obj.properties {
-        if let ObjectPropertyKind::ObjectProperty(prop) = prop {
-            // A string key with a lone surrogate (`'\uD800'`) has no `&str`
-            // form and names no option, so it is ignored like any unknown key.
-            if matches!(&prop.key, PropertyKey::StaticStringLiteral(lit) | PropertyKey::StringLiteral(lit) if lit.value.has_lone_surrogate())
-            {
-                continue;
+    for (name, prop) in config_options(config_obj) {
+        match name {
+            "selector" => {
+                metadata.selector =
+                    crate::directive::evaluate_string_value(allocator, &prop.value, consts)
+                        // ngtsc maps `selector: ''` to the default selector
+                        // ('ng-component' for components), same as a missing
+                        // selector. See annotations/directive/src/shared.ts
+                        // (`resolved === '' ? defaultSelector : resolved`).
+                        .filter(|s| !s.as_str().is_empty());
             }
-            let key_name = get_property_key_name(&prop.key, consts)?;
-
-            match key_name.as_str() {
-                "selector" => {
-                    metadata.selector =
-                        crate::directive::evaluate_string_value(allocator, &prop.value, consts)
-                            // ngtsc maps `selector: ''` to the default selector
-                            // ('ng-component' for components), same as a missing
-                            // selector. See annotations/directive/src/shared.ts
-                            // (`resolved === '' ? defaultSelector : resolved`).
-                            .filter(|s| !s.as_str().is_empty());
-                }
-                "template" => {
-                    // A value that isn't statically resolvable (e.g. a
-                    // template literal referencing an unknown identifier)
-                    // leaves `metadata.template` as `None`: the caller then
-                    // emits the component with no ɵcmp and no diagnostic.
-                    // Upstream errors instead ("Unresolved identifier found
-                    // for @Component.template field" in local mode,
-                    // "template must be a string" otherwise) — pre-existing.
-                    metadata.template =
-                        crate::directive::evaluate_string_value(allocator, &prop.value, consts);
-                    // The text between the quotes or backticks.
-                    metadata.template_span = match &prop.value {
-                        Expression::StringLiteral(lit) => Some(lit.span),
-                        Expression::TemplateLiteral(lit) if lit.expressions.is_empty() => {
-                            Some(lit.span)
-                        }
-                        _ => None,
+            "template" => {
+                // Anything but a string is an error `component_errors` reports.
+                metadata.template =
+                    crate::directive::evaluate_string_value(allocator, &prop.value, consts);
+                // The text between the quotes or backticks.
+                metadata.template_span = match &prop.value {
+                    Expression::StringLiteral(lit) => Some(lit.span),
+                    Expression::TemplateLiteral(lit) if lit.expressions.is_empty() => {
+                        Some(lit.span)
                     }
-                    .map(|span| Span::new(span.start + 1, span.end - 1));
-                    // ngtsc parses an inline literal's raw text, escapes and all,
-                    // with Angular's `EscapedCharacterCursor`: the text it reads
-                    // can differ from the literal's value (`\400`, a line
-                    // continuation), and a lone surrogate has no `&str` value.
-                    if let (Some(span), Some(source)) = (metadata.template_span, source_text)
-                        && let Some(raw) = source.get(span.start as usize..span.end as usize)
-                        && raw.contains('\\')
+                    _ => None,
+                }
+                .map(|span| Span::new(span.start + 1, span.end - 1));
+                // ngtsc parses an inline literal's raw text, escapes and all,
+                // with Angular's `EscapedCharacterCursor`: the text it reads
+                // can differ from the literal's value (`\400`, a line
+                // continuation), and a lone surrogate has no `&str` value.
+                if let (Some(span), Some(source)) = (metadata.template_span, source_text)
+                    && let Some(raw) = source.get(span.start as usize..span.end as usize)
+                    && raw.contains('\\')
+                {
+                    let is_template_literal = matches!(&prop.value, Expression::TemplateLiteral(_));
+                    if let Some((text, _)) =
+                        super::source_locations::cook_literal(raw, 0, is_template_literal)
+                        && metadata.template.as_ref().is_none_or(|value| value.as_str() != text)
                     {
-                        let is_template_literal =
-                            matches!(&prop.value, Expression::TemplateLiteral(_));
-                        if let Some((text, _)) =
-                            super::source_locations::cook_literal(raw, 0, is_template_literal)
-                            && metadata.template.as_ref().is_none_or(|value| value.as_str() != text)
-                        {
-                            metadata.template = Some(Ident::from(allocator.alloc_str(&text)));
-                        }
+                        metadata.template = Some(Ident::from(allocator.alloc_str(&text)));
                     }
-                }
-                "templateUrl" => {
-                    // Evaluated like ngtsc's `parseTemplateDeclaration`, so a
-                    // URL imported from another file resolves when the consts
-                    // carry the cross-file resolver. The resource extractor
-                    // (`extract_component_resource_urls`) reads it the same way.
-                    metadata.template_url =
-                        crate::directive::evaluate_string_value(allocator, &prop.value, consts);
-                }
-                "styles" => {
-                    // ngtsc's `reflectObjectLiteral` drops computed keys and
-                    // folds duplicate `styles` entries with `Map.set` — the
-                    // last one is the only one `parseDirectiveStyles` sees.
-                    if prop.key.is_computed() {
-                        continue;
-                    }
-                    // Anything that isn't styles is an error `styles_error` reports.
-                    match crate::directive::evaluate_styles(&prop.value, consts) {
-                        Ok(styles) => {
-                            metadata.styles = Vec::from_iter_in(
-                                styles.iter().map(|style| Ident::from(allocator.alloc_str(style))),
-                                &allocator,
-                            );
-                            // A later `styles:` overwrites an earlier failed
-                            // one: `Map.set` makes the last entry the only
-                            // one upstream reads.
-                            metadata.styles_resolved = true;
-                        }
-                        Err(_) => {
-                            // Failed evaluation is reported as a diagnostic;
-                            // here it marks the value unknown so readers do
-                            // not mistake the empty array for "no styles".
-                            metadata.styles.clear();
-                            metadata.styles_resolved = false;
-                        }
-                    }
-                }
-                "styleUrls" | "styleUrl" => {
-                    read_style_urls(allocator, &prop.value, consts, &mut metadata.style_urls);
-                }
-                "standalone" => {
-                    // Only override the implicit value if an explicit boolean is provided
-                    if let Some(value) = extract_boolean_value(&prop.value) {
-                        metadata.standalone = value;
-                    }
-                }
-                "encapsulation" => {
-                    metadata.encapsulation = extract_encapsulation(&prop.value);
-                }
-                "changeDetection" => {
-                    metadata.change_detection = Some(extract_change_detection(&prop.value));
-                }
-                "host" => {
-                    // ngtsc's `reflectObjectLiteral` drops computed keys, and
-                    // `host_metadata_error` doesn't see this property either —
-                    // an invalid one must not be applied here where it would
-                    // be dropped silently.
-                    if !prop.key.is_computed() {
-                        metadata.host =
-                            extract_host_metadata(allocator, &prop.value, source_text, consts);
-                    }
-                }
-                "imports" => {
-                    imports_provably_empty &= is_empty_array_literal(&prop.value);
-                    // For standalone components, we need:
-                    // 1. The identifier list for local analysis
-                    metadata.imports = extract_identifier_array(allocator, &prop.value);
-                    metadata.import_entry_classes =
-                        extract_import_entry_classes(allocator, &prop.value, consts);
-                    metadata.import_refs = extract_import_refs(allocator, &prop.value, consts);
-                    // 2. The raw expression to pass to ɵɵgetComponentDepsFactory in RuntimeResolved mode
-                    metadata.raw_imports =
-                        convert_oxc_expression(allocator, &prop.value, source_text);
-                }
-                "deferredImports" => {
-                    imports_provably_empty &= is_empty_array_literal(&prop.value);
-                    // Symbols explicitly opted into lazy loading via `@defer`.
-                    // Mirrors Angular's `@Component.deferredImports` field; in
-                    // local compilation this is the only source of deferrable
-                    // dependencies (full compilation additionally derives them
-                    // from template usage of `imports: [...]`, which requires
-                    // cross-file selector info OXC doesn't have).
-                    read_deferred_imports(allocator, &prop.value, consts, &mut metadata);
-                }
-                "exportAs" => {
-                    // exportAs can be comma-separated: "foo, bar"
-                    if let Some(export_as) =
-                        crate::directive::evaluate_string_value(allocator, &prop.value, consts)
-                    {
-                        for part in export_as.as_str().split(',') {
-                            let trimmed = part.trim();
-                            if !trimmed.is_empty() {
-                                metadata.export_as.push(Ident::from(allocator.alloc_str(trimmed)));
-                            }
-                        }
-                    }
-                }
-                "preserveWhitespaces" => {
-                    metadata.preserve_whitespaces =
-                        Some(extract_boolean_value(&prop.value).unwrap_or(false));
-                }
-                "animations" => {
-                    // Extract animations expression as full OutputExpression
-                    // Handles both identifier references and complex array expressions
-                    metadata.animations =
-                        convert_oxc_expression(allocator, &prop.value, source_text);
-                }
-                "schemas" => {
-                    // Extract schemas identifiers (e.g., [CUSTOM_ELEMENTS_SCHEMA, NO_ERRORS_SCHEMA])
-                    metadata.schemas = extract_identifier_array(allocator, &prop.value);
-                }
-                "providers" => {
-                    // Extract providers as full OutputExpression
-                    // Handles complex expressions like [{provide: TOKEN, useFactory: Factory}]
-                    metadata.providers =
-                        convert_oxc_expression(allocator, &prop.value, source_text);
-                }
-                "viewProviders" => {
-                    // Extract view providers as full OutputExpression
-                    metadata.view_providers =
-                        convert_oxc_expression(allocator, &prop.value, source_text);
-                }
-                "hostDirectives" => {
-                    // Extract host directives array
-                    // Handles both simple identifiers and complex objects with inputs/outputs
-                    metadata.host_directives =
-                        extract_host_directives(allocator, &prop.value, import_map, consts);
-                }
-                "signals" => {
-                    // Extract signals flag (true if component uses signal-based inputs)
-                    // See: packages/compiler-cli/src/ngtsc/annotations/directive/src/shared.ts:382-390
-                    if let Some(value) = extract_boolean_value(&prop.value) {
-                        metadata.is_signal = value;
-                    }
-                }
-                _ => {
-                    // Unknown property - ignore
                 }
             }
-        } else {
-            imports_provably_empty = false;
+            "templateUrl" => {
+                // Evaluated like ngtsc's `parseTemplateDeclaration`, so a
+                // URL imported from another file resolves when the consts
+                // carry the cross-file resolver. The resource extractor
+                // (`extract_component_resource_urls`) reads it the same way.
+                metadata.template_url =
+                    crate::directive::evaluate_string_value(allocator, &prop.value, consts);
+            }
+            "styles" => {
+                // Anything that isn't styles is an error `styles_error` reports.
+                match crate::directive::evaluate_styles(&prop.value, consts) {
+                    Ok(styles) => {
+                        metadata.styles = Vec::from_iter_in(
+                            styles.iter().map(|style| Ident::from(allocator.alloc_str(style))),
+                            &allocator,
+                        );
+                        // A later `styles:` overwrites an earlier failed
+                        // one: `Map.set` makes the last entry the only
+                        // one upstream reads.
+                        metadata.styles_resolved = true;
+                    }
+                    Err(_) => {
+                        // Failed evaluation is reported as a diagnostic;
+                        // here it marks the value unknown so readers do
+                        // not mistake the empty array for "no styles".
+                        metadata.styles.clear();
+                        metadata.styles_resolved = false;
+                    }
+                }
+            }
+            "styleUrls" | "styleUrl" => {
+                crate::directive::evaluate_style_urls(
+                    allocator,
+                    &prop.value,
+                    consts,
+                    &mut metadata.style_urls,
+                );
+            }
+            "standalone" => {
+                // Anything but a boolean is an error `directive_flag_error` reports.
+                if let Ok(value) = evaluate_boolean(&prop.value, consts) {
+                    metadata.standalone = value;
+                }
+            }
+            "encapsulation" => {
+                metadata.encapsulation = extract_encapsulation(&prop.value, consts);
+            }
+            "changeDetection" => {
+                metadata.change_detection = Some(extract_change_detection(&prop.value, consts));
+            }
+            "host" => {
+                metadata.host = extract_host_metadata(allocator, &prop.value, source_text, consts);
+            }
+            "imports" => {
+                imports_provably_empty &= is_empty_array_literal(&prop.value);
+                // For standalone components, we need:
+                // 1. The identifier list for local analysis
+                metadata.imports = extract_identifier_array(allocator, &prop.value);
+                metadata.import_entry_classes =
+                    extract_import_entry_classes(allocator, &prop.value, consts);
+                metadata.import_refs = extract_import_refs(allocator, &prop.value, consts);
+                // 2. The raw expression to pass to ɵɵgetComponentDepsFactory in RuntimeResolved mode
+                metadata.raw_imports = convert_oxc_expression(allocator, &prop.value, source_text);
+            }
+            "deferredImports" => {
+                imports_provably_empty &= is_empty_array_literal(&prop.value);
+                // Symbols explicitly opted into lazy loading via `@defer`.
+                // Mirrors Angular's `@Component.deferredImports` field; in
+                // local compilation this is the only source of deferrable
+                // dependencies (full compilation additionally derives them
+                // from template usage of `imports: [...]`, which requires
+                // cross-file selector info OXC doesn't have).
+                read_deferred_imports(allocator, &prop.value, consts, &mut metadata);
+            }
+            "exportAs" => {
+                // `foo, bar`; an empty part is a name too.
+                if let Some(export_as) =
+                    crate::directive::evaluate_string_value(allocator, &prop.value, consts)
+                {
+                    for part in export_as.as_str().split(',') {
+                        metadata.export_as.push(Ident::from(allocator.alloc_str(js_trim(part))));
+                    }
+                }
+            }
+            "preserveWhitespaces" => {
+                metadata.preserve_whitespaces =
+                    Some(evaluate_boolean(&prop.value, consts).unwrap_or(false));
+            }
+            "animations" => {
+                // Extract animations expression as full OutputExpression
+                // Handles both identifier references and complex array expressions
+                metadata.animations = convert_oxc_expression(allocator, &prop.value, source_text);
+            }
+            "schemas" => {
+                // Extract schemas identifiers (e.g., [CUSTOM_ELEMENTS_SCHEMA, NO_ERRORS_SCHEMA])
+                metadata.schemas = extract_identifier_array(allocator, &prop.value);
+            }
+            "providers" => {
+                // Extract providers as full OutputExpression
+                // Handles complex expressions like [{provide: TOKEN, useFactory: Factory}]
+                metadata.providers = convert_oxc_expression(allocator, &prop.value, source_text);
+            }
+            "viewProviders" => {
+                // Extract view providers as full OutputExpression
+                metadata.view_providers =
+                    convert_oxc_expression(allocator, &prop.value, source_text);
+            }
+            "hostDirectives" => {
+                // Extract host directives array
+                // Handles both simple identifiers and complex objects with inputs/outputs
+                metadata.host_directives =
+                    extract_host_directives(allocator, &prop.value, import_map, consts);
+            }
+            "signals" => {
+                // Extract signals flag (true if component uses signal-based inputs)
+                // See: packages/compiler-cli/src/ngtsc/annotations/directive/src/shared.ts:382-390
+                if let Ok(value) = evaluate_boolean(&prop.value, consts) {
+                    metadata.is_signal = value;
+                }
+            }
+            _ => {
+                // Unknown property - ignore
+            }
         }
     }
     metadata.imports_provably_empty = imports_provably_empty;
@@ -392,65 +361,18 @@ pub fn find_component_decorator<'a>(
     crate::directive::find_angular_class_decorator(decorators, "Component", consts)
 }
 
-/// Get the name of a property key as a string.
-///
-/// Resolves same-file `const` identifiers in computed keys (`[FOO]: bar`) so the
-/// emitted component metadata matches the official Angular compiler's output.
-fn get_property_key_name<'a>(
-    key: &PropertyKey<'a>,
-    consts: &StringConsts<'a>,
-) -> Option<Ident<'a>> {
-    match key {
-        PropertyKey::StaticIdentifier(id) => Some(id.name.clone().into()),
-        PropertyKey::StaticStringLiteral(lit) | PropertyKey::StringLiteral(lit) => {
-            lit.value.as_str().map(Ident::from)
-        }
-        // Computed identifier reference: `[FOO]: bar` — resolve against same-file consts.
-        PropertyKey::Identifier(id) => consts.get(id.name.as_str()).cloned(),
-        _ => None,
-    }
-}
-
 /// Whether `expr` is the array literal `[]`.
 fn is_empty_array_literal(expr: &Expression<'_>) -> bool {
     matches!(expr, Expression::ArrayExpression(array) if array.elements.is_empty())
 }
 
-/// Extract a boolean value from an expression.
-fn extract_boolean_value(expr: &Expression<'_>) -> Option<bool> {
-    match expr {
-        Expression::BooleanLiteral(lit) => Some(lit.value.into()),
-        _ => None,
-    }
-}
 /// The `{...}` config object of `class`'s `@Component(...)`, or `None` when
 /// the class has no `@Component` call with an object literal argument.
 fn component_config<'a>(
     class: &'a Class<'a>,
     consts: &StringConsts<'_>,
 ) -> Option<&'a ObjectExpression<'a>> {
-    let component_decorator = find_component_decorator(&class.decorators, consts)?;
-    let Expression::CallExpression(call_expr) = &component_decorator.expression else {
-        return None;
-    };
-    match call_expr.arguments.first()? {
-        Argument::ObjectExpression(obj) => Some(obj),
-        _ => None,
-    }
-}
-
-/// One `styleUrl` / `styleUrls` property: an array literal replaces the URLs
-/// read so far; any other value adds to them.
-fn read_style_urls<'a>(
-    allocator: &'a Allocator,
-    value: &'a Expression<'a>,
-    consts: &StringConsts<'a>,
-    urls: &mut Vec<'a, Ident<'a>>,
-) {
-    if matches!(value, Expression::ArrayExpression(_)) {
-        urls.clear();
-    }
-    crate::directive::evaluate_style_urls(allocator, value, consts, urls);
+    crate::directive::class_decorator_config(find_component_decorator(&class.decorators, consts)?)
 }
 
 /// The `templateUrl` and `styleUrl(s)` of `class`'s `@Component`, read exactly
@@ -467,22 +389,21 @@ pub fn extract_component_resource_urls_of<'a>(
     let config_obj = component_config(class, consts)?;
     let mut template_url = None;
     let mut style_urls = Vec::new_in(&allocator);
-    for prop in &config_obj.properties {
-        if let ObjectPropertyKind::ObjectProperty(prop) = prop {
-            if matches!(&prop.key, PropertyKey::StaticStringLiteral(lit) | PropertyKey::StringLiteral(lit) if lit.value.has_lone_surrogate())
-            {
-                continue;
+    for (name, prop) in config_options(config_obj) {
+        match name {
+            "templateUrl" => {
+                template_url =
+                    crate::directive::evaluate_string_value(allocator, &prop.value, consts);
             }
-            match get_property_key_name(&prop.key, consts)?.as_str() {
-                "templateUrl" => {
-                    template_url =
-                        crate::directive::evaluate_string_value(allocator, &prop.value, consts);
-                }
-                "styleUrls" | "styleUrl" => {
-                    read_style_urls(allocator, &prop.value, consts, &mut style_urls);
-                }
-                _ => {}
+            "styleUrls" | "styleUrl" => {
+                crate::directive::evaluate_style_urls(
+                    allocator,
+                    &prop.value,
+                    consts,
+                    &mut style_urls,
+                );
             }
+            _ => {}
         }
     }
     Some((template_url, style_urls))
@@ -509,13 +430,11 @@ pub(crate) fn resource_not_found_errors<'a, 'u>(
 ) -> std::vec::Vec<OxcDiagnostic> {
     let property = |name: &str| {
         let config = component_config(class, consts)?;
-        crate::directive::config_property(config, name, consts)
+        config_property(config, name)
     };
     let mut style_urls = std::vec::Vec::new();
-    for name in ["styleUrls", "styleUrl"] {
-        if let Some(expr) = property(name) {
-            style_url_spans(allocator, expr, consts, &mut style_urls);
-        }
+    if let Some(expr) = property("styleUrls").or_else(|| property("styleUrl")) {
+        style_url_spans(allocator, expr, consts, &mut style_urls);
     }
     let mut style_urls = style_urls.into_iter();
     missing
@@ -800,56 +719,146 @@ fn top_level_const_init<'a>(consts: &StringConsts<'a>, name: &str) -> Option<&'a
     None
 }
 
-/// Extract ViewEncapsulation from an expression.
-fn extract_encapsulation(expr: &Expression<'_>) -> ViewEncapsulation {
-    // Look for patterns like:
-    // - ViewEncapsulation.None
-    // - ViewEncapsulation.Emulated
-    // - ViewEncapsulation.ShadowDom
-    // - 0, 2, 3 (numeric values)
-    match expr {
-        Expression::StaticMemberExpression(member) => match member.property.name.as_str() {
-            "None" => ViewEncapsulation::None,
-            "ShadowDom" => ViewEncapsulation::ShadowDom,
-            "ExperimentalIsolatedShadowDom" => ViewEncapsulation::ExperimentalIsolatedShadowDom,
-            "Emulated" => ViewEncapsulation::Emulated,
-            _ => ViewEncapsulation::default(),
-        },
-        Expression::NumericLiteral(num) => {
-            // Angular's numeric values: Emulated = 0, None = 2, ShadowDom = 3
-            match num.value as i32 {
-                0 => ViewEncapsulation::Emulated,
-                2 => ViewEncapsulation::None,
-                3 => ViewEncapsulation::ShadowDom,
-                _ => ViewEncapsulation::default(),
-            }
-        }
-        _ => ViewEncapsulation::default(),
+/// The `encapsulation` ngtsc reads (`resolveEnumValue`). For a value that isn't
+/// a member of `@angular/core`'s enum, which [`component_errors`] reports, it's
+/// the member it is written as, as in ngtsc's local compilation
+/// (`resolveEncapsulationEnumValueLocally`).
+fn extract_encapsulation<'a>(
+    expr: &'a Expression<'a>,
+    consts: &StringConsts<'a>,
+) -> ViewEncapsulation {
+    match evaluate_core_enum(expr, "ViewEncapsulation", consts)
+        .unwrap_or_else(|_| written_member(expr))
+    {
+        "None" => ViewEncapsulation::None,
+        "ShadowDom" => ViewEncapsulation::ShadowDom,
+        "ExperimentalIsolatedShadowDom" => ViewEncapsulation::ExperimentalIsolatedShadowDom,
+        _ => ViewEncapsulation::Emulated,
     }
 }
 
-/// Extract ChangeDetectionStrategy from an expression.
-fn extract_change_detection(expr: &Expression<'_>) -> ChangeDetectionStrategy {
-    match expr {
-        Expression::StaticMemberExpression(member) => match member.property.name.as_str() {
-            "OnPush" => ChangeDetectionStrategy::OnPush,
-            "Eager" => ChangeDetectionStrategy::Eager,
-            // `Default` (value 1) is the pre-v22 spelling of `Eager`. Keep it
-            // distinct so partial emit can preserve the author's exact member
-            // for older Angular targets that lack `Eager`.
-            "Default" => ChangeDetectionStrategy::Default,
-            _ => ChangeDetectionStrategy::default(),
-        },
-        Expression::NumericLiteral(num) => {
-            // Angular v22 numeric values: OnPush = 0, Eager = 1 (Default = 1).
-            match num.value as i32 {
-                0 => ChangeDetectionStrategy::OnPush,
-                1 => ChangeDetectionStrategy::Eager,
-                _ => ChangeDetectionStrategy::default(),
-            }
-        }
+/// The `changeDetection` ngtsc reads (`resolveEnumValue`), or the member it is
+/// written as (see [`extract_encapsulation`]).
+fn extract_change_detection<'a>(
+    expr: &'a Expression<'a>,
+    consts: &StringConsts<'a>,
+) -> ChangeDetectionStrategy {
+    match evaluate_core_enum(expr, "ChangeDetectionStrategy", consts)
+        .unwrap_or_else(|_| written_member(expr))
+    {
+        "OnPush" => ChangeDetectionStrategy::OnPush,
+        "Eager" => ChangeDetectionStrategy::Eager,
+        // `Default` (value 1) is the pre-v22 spelling of `Eager`. Keep it
+        // distinct so partial emit can preserve the author's exact member
+        // for older Angular targets that lack `Eager`.
+        "Default" => ChangeDetectionStrategy::Default,
         _ => ChangeDetectionStrategy::default(),
     }
+}
+
+/// `Member` of `Enum.Member`.
+fn written_member<'e>(expr: &'e Expression<'_>) -> &'e str {
+    match expr {
+        Expression::StaticMemberExpression(member) => member.property.name.as_str(),
+        _ => "",
+    }
+}
+
+/// The errors of ngtsc's component handler for the fields it reads after
+/// `extractDirectiveMetadata`: the first of `encapsulation` and
+/// `changeDetection`, or else the one of the template, then the one of `styles`.
+pub(crate) fn component_errors<'a>(
+    class: &'a Class<'a>,
+    consts: &StringConsts<'a>,
+) -> std::vec::Vec<OxcDiagnostic> {
+    let Some(config) = component_config(class, consts) else { return std::vec::Vec::new() };
+    let property = |name: &str| config_property(config, name);
+    let wrong_type = |expr: &'a Expression<'a>, name: &str, message: &str, value: &Value<'a>| {
+        let subject = format!("@Component.{name}");
+        value_error(&subject, || message.to_string(), value, expr.span(), consts).into()
+    };
+    for (name, of) in
+        [("encapsulation", "ViewEncapsulation"), ("changeDetection", "ChangeDetectionStrategy")]
+    {
+        if let Some(expr) = property(name)
+            && let Err(value) = evaluate_core_enum(expr, of, consts)
+        {
+            let message = format!("{name} must be a member of {of} enum from @angular/core");
+            return vec![wrong_type(expr, name, &message, &value)];
+        }
+    }
+    let mut errors = std::vec::Vec::new();
+    let template_error = || {
+        if let Some(expr) = property("preserveWhitespaces")
+            && let Err(value) = evaluate_boolean(expr, consts)
+        {
+            let message = "preserveWhitespaces must be a boolean";
+            return Some(wrong_type(expr, "preserveWhitespaces", message, &value));
+        }
+        let (name, expr) = match property("templateUrl") {
+            Some(expr) => ("templateUrl", expr),
+            None => ("template", property("template")?),
+        };
+        // The value of a literal needs no check.
+        if matches!(expr, Expression::StringLiteral(_))
+            || matches!(expr, Expression::TemplateLiteral(tpl) if tpl.expressions.is_empty())
+        {
+            return None;
+        }
+        match Evaluator::new(consts).evaluate(expr) {
+            Value::String(_) => None,
+            value => Some(wrong_type(expr, name, &format!("{name} must be a string"), &value)),
+        }
+    };
+    errors.extend(template_error());
+    let styles_error = match (property("styleUrls"), property("styleUrl")) {
+        (Some(_), Some(expr)) => Some(
+            ng_error(
+                ErrorCode::ComponentInvalidStyleUrls,
+                "@Component cannot define both `styleUrl` and `styleUrls`. \
+                 Use `styleUrl` if the component has one stylesheet, \
+                 or `styleUrls` if it has multiple",
+            )
+            .with_label(expr.span()),
+        ),
+        (Some(expr), None) => style_urls_error(expr, consts).map(OxcDiagnostic::from),
+        (None, Some(expr)) => match Evaluator::new(consts).evaluate(expr) {
+            Value::String(_) => None,
+            value => Some(wrong_type(expr, "styleUrl", "styleUrl must be a string", &value)),
+        },
+        (None, None) => None,
+    };
+    errors.extend(styles_error.or_else(|| crate::directive::styles_error(class, consts)));
+    errors
+}
+
+/// The error of ngtsc's `extractStyleUrlsFromExpression` for `styleUrls`: the
+/// first entry of an array literal that isn't a string, or any other value that
+/// isn't an array of strings.
+fn style_urls_error<'a>(expr: &'a Expression<'a>, consts: &StringConsts<'a>) -> Option<FatalError> {
+    let error = |expr: &'a Expression<'a>, message: &str, value: &Value<'a>| {
+        value_error("@Component.styleUrls", || message.to_string(), value, expr.span(), consts)
+    };
+    let evaluator = Evaluator::new(consts);
+    let Expression::ArrayExpression(array) = expr else {
+        let value = evaluator.evaluate(expr);
+        let is_string_array = matches!(
+            &value,
+            Value::Array(entries) if entries.iter().all(|entry| matches!(entry, Value::String(_)))
+        );
+        return (!is_string_array)
+            .then(|| error(expr, "styleUrls must be an array of strings", &value));
+    };
+    array.elements.iter().find_map(|element| {
+        if let ArrayExpressionElement::SpreadElement(spread) = element {
+            return style_urls_error(&spread.argument, consts);
+        }
+        let element = element.as_expression()?;
+        match evaluator.evaluate(element) {
+            Value::String(_) => None,
+            value => Some(error(element, "styleUrl must be a string", &value)),
+        }
+    })
 }
 
 /// Extract host metadata from a host expression.
@@ -1702,37 +1711,38 @@ mod tests {
         });
     }
 
+    /// ngtsc's `resolveEnumValue` takes a member of the enum only, not its value.
     #[test]
-    fn test_extract_encapsulation_numeric_none() {
-        // Angular uses numeric values: Emulated=0, None=2, ShadowDom=3
-        let code = r#"
-            import {Component} from '@angular/core';
-            @Component({
-                selector: 'app-test',
-                template: '',
-                encapsulation: 2
-            })
-            class TestComponent {}
-        "#;
-        assert_metadata(code, |meta| {
-            assert_eq!(meta.encapsulation, ViewEncapsulation::None);
-        });
-    }
-
-    #[test]
-    fn test_extract_encapsulation_numeric_shadow_dom() {
-        let code = r#"
-            import {Component} from '@angular/core';
-            @Component({
-                selector: 'app-test',
-                template: '',
-                encapsulation: 3
-            })
-            class TestComponent {}
-        "#;
-        assert_metadata(code, |meta| {
-            assert_eq!(meta.encapsulation, ViewEncapsulation::ShadowDom);
-        });
+    fn test_numeric_enum_values_are_errors() {
+        for (field, of) in [
+            ("encapsulation: 2", "encapsulation must be a member of ViewEncapsulation"),
+            ("encapsulation: 3", "encapsulation must be a member of ViewEncapsulation"),
+            ("changeDetection: 1", "changeDetection must be a member of ChangeDetectionStrategy"),
+        ] {
+            let code = format!(
+                "import {{Component}} from '@angular/core';
+                 @Component({{ selector: 'app-test', template: '', {field} }})
+                 class TestComponent {{}}"
+            );
+            let allocator = Allocator::default();
+            let program = Parser::new(&allocator, &code, SourceType::ts()).parse().program;
+            let consts = crate::directive::collect_string_consts(&allocator, &program);
+            let class = program
+                .body
+                .iter()
+                .find_map(|stmt| match stmt {
+                    Statement::ClassDeclaration(class) => Some(class),
+                    _ => None,
+                })
+                .unwrap();
+            let errors = component_errors(class, &consts);
+            let [error] = errors.as_slice() else { panic!("{errors:?}") };
+            assert_eq!(
+                error.message,
+                format!("{of} enum from @angular/core Value is of type 'number'.")
+            );
+            assert_eq!(error.code.to_string(), "NG1010");
+        }
     }
 
     #[test]
@@ -1785,23 +1795,6 @@ mod tests {
         "#;
         assert_metadata(code, |meta| {
             assert_eq!(meta.change_detection, Some(ChangeDetectionStrategy::Default));
-        });
-    }
-
-    #[test]
-    fn test_extract_change_detection_numeric_eager() {
-        // Angular v22 numeric values: OnPush = 0, Eager = 1.
-        let code = r#"
-            import {Component} from '@angular/core';
-            @Component({
-                selector: 'app-test',
-                template: '',
-                changeDetection: 1
-            })
-            class TestComponent {}
-        "#;
-        assert_metadata(code, |meta| {
-            assert_eq!(meta.change_detection, Some(ChangeDetectionStrategy::Eager));
         });
     }
 

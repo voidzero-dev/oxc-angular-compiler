@@ -2155,7 +2155,7 @@ pub(crate) struct DecoratorQueries<'a> {
 const QUERY_TYPES: &[&str] = &["ViewChild", "ViewChildren", "ContentChild", "ContentChildren"];
 
 /// ngtsc's `unwrapExpression`: parentheses and `as` casts.
-fn unwrap_expression<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
+pub(super) fn unwrap_expression<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
     loop {
         expr = match expr {
             Expression::ParenthesizedExpression(e) => &e.expression,
@@ -2215,7 +2215,7 @@ pub(crate) fn parse_decorator_queries<'a>(
         content: Vec::new_in(&allocator),
         error: None,
     };
-    let Some(query_data) = super::decorator::config_property(config, "queries", consts) else {
+    let Some(query_data) = super::decorator::config_property(config, "queries") else {
         return queries;
     };
     let Expression::ObjectExpression(query_data) = query_data else {

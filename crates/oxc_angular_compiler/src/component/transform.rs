@@ -28,7 +28,8 @@ use crate::optimizer::{Edit, apply_edits, apply_edits_with_sourcemap};
 use super::cross_file_elision::CrossFileAnalyzer;
 use super::decorator::{
     MissingResource, collect_constructor_decorator_spans, collect_member_decorator_spans,
-    extract_component_metadata, find_component_decorator, resource_not_found_errors,
+    component_errors, extract_component_metadata, find_component_decorator,
+    resource_not_found_errors,
 };
 use super::definition::{const_value_to_expression, generate_component_definitions};
 use super::hoist::{collect_hoist_edits, program_has_angular_decorated_class};
@@ -48,10 +49,10 @@ use crate::diagnostics::{ErrorCode, add_guide_links, ng_error};
 use crate::directive::collect_string_consts;
 use crate::directive::{
     R3QueryMetadata, StrictScope, create_content_queries_function, create_view_queries_function,
-    decorator_io_errors, extract_class_queries, extract_directive_metadata,
+    decorator_io_errors, directive_flag_error, extract_class_queries, extract_directive_metadata,
     find_directive_decorator, generate_directive_definitions, inherited_ctor_errors,
     injectable_param_token_error, param_decorator_errors, param_token_error,
-    parse_host_property_name, styles_error,
+    parse_host_property_name,
 };
 use crate::dts;
 use crate::injectable::{
@@ -1587,23 +1588,9 @@ fn find_angular_decorator<'a>(
 /// Mirrors ngtsc's `extractDirectiveMetadata` / `NgModuleDecoratorHandler.analyze`
 /// (`shared.ts:176`, `ng_module/handler.ts:352`): mere presence of the `jit`
 /// property forces JIT — `directive.has('jit')` — regardless of the value.
-fn decorator_forces_jit(decorator: &oxc_ast::ast::Decorator<'_>) -> bool {
-    let Expression::CallExpression(call) = &decorator.expression else { return false };
-    let Some(Argument::ObjectExpression(config)) = call.arguments.first() else {
-        return false;
-    };
-    for prop in &config.properties {
-        let ObjectPropertyKind::ObjectProperty(prop) = prop else { continue };
-        let is_jit = match &prop.key {
-            PropertyKey::StaticIdentifier(id) => id.name.as_str() == "jit",
-            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => s.value == "jit",
-            _ => false,
-        };
-        if is_jit {
-            return true;
-        }
-    }
-    false
+fn decorator_forces_jit<'a>(decorator: &'a oxc_ast::ast::Decorator<'a>) -> bool {
+    crate::directive::class_decorator_config(decorator)
+        .is_some_and(|config| crate::directive::config_property(config, "jit").is_some())
 }
 
 /// The `@Component`/`@Directive`/`@NgModule` decorator on `class` that sets
@@ -2948,15 +2935,7 @@ fn build_jit_decorator_text<'a>(
     }
 
     // For Component decorators, check for resource properties to replace
-    let Expression::CallExpression(call) = &decorator.expression else {
-        return apply_jit_decorator_text_edits(expr_text, edits);
-    };
-
-    let Some(config_arg) = call.arguments.first() else {
-        return apply_jit_decorator_text_edits(expr_text, edits);
-    };
-
-    let Argument::ObjectExpression(config_obj) = config_arg else {
+    let Some(config_obj) = crate::directive::class_decorator_config(decorator) else {
         return apply_jit_decorator_text_edits(expr_text, edits);
     };
 
@@ -5487,6 +5466,7 @@ fn transform_angular_file_aot(
             // Compute implicit_standalone based on Angular version
             let implicit_standalone = options.implicit_standalone();
 
+            let errors_before = result.diagnostics.len();
             // `inputs:`/`outputs:` forms ngtsc rejects, rather than dropping them silently.
             let io_errors = decorator_io_errors(
                 allocator,
@@ -5508,16 +5488,20 @@ fn transform_angular_file_aot(
                 if param_errors.is_empty() {
                     // NG2003 comes once the parameters are read.
                     let token_error = param_token_error(class, &import_map, &string_consts);
-                    if token_error.is_some() {
-                        result.diagnostics.extend(token_error);
+                    let error = token_error.or_else(|| {
+                        directive_flag_error(class, &string_consts, options.angular_version)
+                    });
+                    if error.is_some() {
+                        result.diagnostics.extend(error);
                     } else {
-                        // `styles` resolves in the component handler, after
+                        // The component handler reads its own fields after
                         // `extractDirectiveMetadata` — including the constructor
                         // checks above — has passed.
-                        result.diagnostics.extend(styles_error(class, &string_consts));
+                        result.diagnostics.extend(component_errors(class, &string_consts));
                     }
                 }
             }
+            let has_errors = result.diagnostics.len() > errors_before;
             result.diagnostics.extend(strict_errors(false));
 
             if let Some(mut metadata) = extract_component_metadata(
@@ -5554,8 +5538,10 @@ fn transform_angular_file_aot(
                 let class_name = metadata.class_name.to_string();
 
                 // Resources were provided but a templateUrl or styleUrl was
-                // not among them (#314).
-                if missing_template_url.is_some() || !missing_style_urls.is_empty() {
+                // not among them (#314). ngtsc stops at an earlier error of
+                // the class.
+                if !has_errors && (missing_template_url.is_some() || !missing_style_urls.is_empty())
+                {
                     let template = missing_template_url.as_deref().map(MissingResource::Template);
                     let styles =
                         missing_style_urls.iter().map(|url| MissingResource::Stylesheet(url));
@@ -6084,12 +6070,8 @@ fn transform_angular_file_aot(
                         }),
                     );
                 }
-                // A `template:` value that isn't statically resolvable
-                // (`extract_string_value` returned `None`) reaches neither
-                // branch: the component is emitted with no ɵcmp and no
-                // diagnostic. Upstream errors instead ("Unresolved identifier
-                // found for @Component.template field" in local mode /
-                // "template must be a string") — pre-existing gap.
+                // A `template:` value that isn't statically resolvable reaches
+                // neither branch: `component_errors` reported it.
             } else {
                 // Not a @Component - check if it's a @Directive
                 // We need to compile @Directive classes properly to generate ɵdir/ɵfac

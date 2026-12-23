@@ -4,7 +4,7 @@
 //! on TypeScript class declarations.
 
 use oxc_allocator::{Allocator, Box, Vec};
-use oxc_ast::ast::{Argument, Class, Decorator, Expression, ObjectPropertyKind, PropertyKey};
+use oxc_ast::ast::{Argument, Class, Decorator, Expression, PropertyKey};
 use oxc_span::Span;
 use oxc_str::Ident;
 
@@ -159,46 +159,29 @@ pub fn extract_pipe_metadata_in<'a>(
     // Find the @Pipe decorator
     let pipe_decorator = find_pipe_decorator(&class.decorators, consts)?;
 
-    // Get the decorator call arguments
-    let call_expr = match &pipe_decorator.expression {
-        Expression::CallExpression(call) => call,
-        _ => return None,
-    };
-
-    // Get the first argument (the config object)
-    let config_arg = call_expr.arguments.first()?;
-    let config_obj = match config_arg {
-        Argument::ObjectExpression(obj) => obj,
-        _ => return None,
-    };
+    let config_obj = crate::directive::class_decorator_config(pipe_decorator)?;
 
     // Create metadata with defaults
     let mut metadata = PipeMetadata::new(allocator, class_name, class_span, implicit_standalone);
 
     // Parse each property in the config object
-    for prop in &config_obj.properties {
-        if let ObjectPropertyKind::ObjectProperty(prop) = prop {
-            let Some(key_name) = get_property_key_name(&prop.key) else {
-                continue;
-            };
-
-            match key_name.as_str() {
-                "name" => {
-                    metadata.pipe_name = extract_string_value(&prop.value);
+    for (name, prop) in crate::directive::config_options(config_obj) {
+        match name {
+            "name" => {
+                metadata.pipe_name = extract_string_value(&prop.value);
+            }
+            "pure" => {
+                if let Some(value) = extract_boolean_value(&prop.value) {
+                    metadata.pure = value;
                 }
-                "pure" => {
-                    if let Some(value) = extract_boolean_value(&prop.value) {
-                        metadata.pure = value;
-                    }
+            }
+            "standalone" => {
+                if let Some(value) = extract_boolean_value(&prop.value) {
+                    metadata.standalone = value;
                 }
-                "standalone" => {
-                    if let Some(value) = extract_boolean_value(&prop.value) {
-                        metadata.standalone = value;
-                    }
-                }
-                _ => {
-                    // Unknown property - ignore
-                }
+            }
+            _ => {
+                // Unknown property - ignore
             }
         }
     }
@@ -245,17 +228,6 @@ fn is_pipe_call(callee: &Expression<'_>) -> bool {
             matches!(&member.property.name.as_str(), &"Pipe")
         }
         _ => false,
-    }
-}
-
-/// Get the name of a property key as a string.
-fn get_property_key_name<'a>(key: &PropertyKey<'a>) -> Option<Ident<'a>> {
-    match key {
-        PropertyKey::StaticIdentifier(id) => Some(id.name.clone().into()),
-        PropertyKey::StaticStringLiteral(lit) | PropertyKey::StringLiteral(lit) => {
-            lit.value.as_str().map(Ident::from)
-        }
-        _ => None,
     }
 }
 

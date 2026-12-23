@@ -37,6 +37,7 @@ use oxc_syntax::scope::ScopeFlags;
 
 use crate::diagnostics::{ErrorCode, FatalError};
 use crate::output::emitter::format_number_like_js;
+use crate::r3::CORE;
 use crate::util::lone_surrogate::{encode_utf16, js_str_to_str};
 
 /// Everything declared at the top level of a file that the evaluator can resolve.
@@ -1235,11 +1236,13 @@ pub(crate) enum Value<'a> {
         name: String,
         kind: RefKind<'a>,
     },
-    /// A member of an enum declared in this file (ngtsc's `EnumValue`): the
-    /// enum's name and the member's value.
+    /// A member of an enum declared in this file, or of one of the
+    /// `@angular/core` enums in [`CORE_ENUMS`] (ngtsc's `EnumValue`): the enum's
+    /// name, the member's value, and for one of Angular's, the member's name.
     Enum {
         name: String,
         value: Box<Value<'a>>,
+        core_member: Option<&'static str>,
     },
     /// `array.slice`, `array.concat` or `string.concat`, which ngtsc can call.
     Builtin(Builtin<'a>),
@@ -1275,6 +1278,7 @@ pub(crate) enum StaticValue {
     Enum {
         name: String,
         value: Box<StaticValue>,
+        core_member: Option<&'static str>,
     },
 }
 
@@ -1299,8 +1303,9 @@ impl StaticValue {
                 .map(Self::Object),
             // An enum member keeps its enum identity, like ngtsc's EnumValue
             // travelling across module resolution.
-            Value::Enum { name, value } => Self::to_static(value)
-                .map(|value| Self::Enum { name: name.clone(), value: Box::new(value) }),
+            Value::Enum { name, value, core_member } => Self::to_static(value).map(|value| {
+                Self::Enum { name: name.clone(), value: Box::new(value), core_member: *core_member }
+            }),
             _ => None,
         }
     }
@@ -1327,9 +1332,11 @@ impl StaticValue {
                     })
                     .collect(),
             ),
-            Self::Enum { name, value } => {
-                Value::Enum { name: name.clone(), value: Box::new(value.to_value()) }
-            }
+            Self::Enum { name, value, core_member } => Value::Enum {
+                name: name.clone(),
+                value: Box::new(value.to_value()),
+                core_member: *core_member,
+            },
         }
     }
 }
@@ -1578,6 +1585,55 @@ fn quote_key(key: &str) -> String {
         key.to_string()
     } else {
         format!("'{}'", key.replace('\'', "\\'"))
+    }
+}
+
+/// An enum's name, and the name and value of each member.
+type CoreEnum = (&'static str, &'static [(&'static str, f64)]);
+
+/// The enums of `@angular/core` that decorator metadata takes a member of.
+const CORE_ENUMS: &[CoreEnum] = &[
+    (
+        "ViewEncapsulation",
+        &[
+            ("Emulated", 0.0),
+            ("None", 2.0),
+            ("ShadowDom", 3.0),
+            ("ExperimentalIsolatedShadowDom", 4.0),
+        ],
+    ),
+    ("ChangeDetectionStrategy", &[("OnPush", 0.0), ("Default", 1.0), ("Eager", 1.0)]),
+];
+
+/// The enum in [`CORE_ENUMS`] that `module` exports as `name`.
+fn core_enum(module: &str, name: &str) -> Option<CoreEnum> {
+    CORE_ENUMS.iter().copied().find(|(core_enum, _)| module == CORE && *core_enum == name)
+}
+
+/// ngtsc's `resolveEnumValue`: the member of `@angular/core`'s enum `name` that
+/// `expr` evaluates to, or else its value.
+pub(crate) fn evaluate_core_enum<'a>(
+    expr: &'a Expression<'a>,
+    name: &str,
+    consts: &super::StringConsts<'a>,
+) -> Result<&'static str, Value<'a>> {
+    match Evaluator::new(consts).evaluate(expr) {
+        Value::Enum { name: of, core_member: Some(member), .. } if of == name => Ok(member),
+        value => Err(value),
+    }
+}
+
+/// `expr` as the boolean ngtsc's evaluator reads, or else its value.
+pub(crate) fn evaluate_boolean<'a>(
+    expr: &'a Expression<'a>,
+    consts: &super::StringConsts<'a>,
+) -> Result<bool, Value<'a>> {
+    if let Expression::BooleanLiteral(literal) = expr {
+        return Ok(literal.value);
+    }
+    match Evaluator::new(consts).evaluate(expr) {
+        Value::Bool(value) => Ok(value),
+        value => Err(value),
     }
 }
 
@@ -2236,6 +2292,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                     // reference and its diagnostics.
                     #[cfg(feature = "cross_file_elision")]
                     if let Some(resolver) = self.consts.resolver()
+                        && core_enum(import.module, imported).is_none()
                         && let Some(value) = resolver.resolve(import.module, imported)
                     {
                         return value.to_value();
@@ -2490,7 +2547,11 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                     Some(init) => self.eval(init, depth, &frame),
                     None => Value::Number(index as f64),
                 };
-                let value = Value::Enum { name: e.id.name.to_string(), value: Box::new(value) };
+                let value = Value::Enum {
+                    name: e.id.name.to_string(),
+                    value: Box::new(value),
+                    core_member: None,
+                };
                 Some(Prop { key: key.to_string(), value, expr: None, origin: None })
             })
             .collect();
@@ -2790,6 +2851,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                 // like the identifier path does for `import { x }`.
                 #[cfg(feature = "cross_file_elision")]
                 if let Some(resolver) = self.consts.resolver()
+                    && core_enum(_specifier, &key_str()).is_none()
                     && let Some(value) = resolver.resolve(_specifier, &key_str())
                 {
                     return value.to_value();
@@ -2806,12 +2868,37 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             Value::Reference { kind: RefKind::Class(class), .. } => {
                 self.static_member(class, &key_str(), depth)
             }
-            // The object is in another file, and so is its member.
-            object @ Value::Reference { kind: RefKind::Import { .. }, .. } => object.computed(),
+            // The object is in another file, and so is its member, unless it's
+            // an enum of `@angular/core` whose members are known.
+            object @ Value::Reference { kind: RefKind::Import { .. }, .. } => {
+                let Some((name, members)) = self.imported_core_enum(&object) else {
+                    return object.computed();
+                };
+                let key = key_str();
+                match members.iter().find(|(member, _)| *member == key) {
+                    Some((member, value)) => Value::Enum {
+                        name: name.into(),
+                        value: Box::new(Value::Number(*value)),
+                        core_member: Some(member),
+                    },
+                    None => Value::Undefined,
+                }
+            }
             // Including a member of a global (`Math.round`): ngtsc only
             // resolves the global's own declaration.
             _ => Value::Dynamic,
         }
+    }
+
+    /// The enum in [`CORE_ENUMS`] that `reference` imports, by name or through
+    /// a namespace import.
+    fn imported_core_enum(&self, reference: &Value<'a>) -> Option<CoreEnum> {
+        let Value::Reference { name, kind: RefKind::Import { local, namespace, .. } } = reference
+        else {
+            return None;
+        };
+        let import = self.consts.scope().import((*local).or(*namespace)?)?;
+        core_enum(import.module, import.imported.unwrap_or(name))
     }
 
     fn static_member(&self, class: &'a Class<'a>, key: &str, depth: u16) -> Value<'a> {
@@ -3710,7 +3797,7 @@ pub fn input_transform_types<'a>(
         }
     };
     if let Some((Some(config), _)) = super::angular_decorator_config(class, consts)
-        && let Some(inputs) = super::decorator::config_property(config, "inputs", consts)
+        && let Some(inputs) = super::decorator::config_property(config, "inputs")
         && let Value::Array(items) = evaluator.evaluate(inputs)
     {
         for item in &items {

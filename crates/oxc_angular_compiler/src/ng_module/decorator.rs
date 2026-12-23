@@ -4,9 +4,7 @@
 //! on TypeScript class declarations.
 
 use oxc_allocator::{Allocator, Box, Vec};
-use oxc_ast::ast::{
-    Argument, ArrayExpressionElement, Class, Decorator, Expression, ObjectPropertyKind, PropertyKey,
-};
+use oxc_ast::ast::{Argument, ArrayExpressionElement, Class, Decorator, Expression, PropertyKey};
 use oxc_span::Span;
 use oxc_str::Ident;
 
@@ -260,96 +258,84 @@ pub(crate) fn extract_ng_module_metadata_in<'a>(
     // Find the @NgModule decorator
     let ng_module_decorator = find_ng_module_decorator(&class.decorators, consts)?;
 
-    // Get the decorator call arguments
-    let call_expr = match &ng_module_decorator.expression {
-        Expression::CallExpression(call) => call,
-        _ => return None,
-    };
-
-    // Get the first argument (the config object)
-    let config_arg = call_expr.arguments.first()?;
-    let config_obj = match config_arg {
-        Argument::ObjectExpression(obj) => obj,
-        _ => return None,
-    };
+    // `@NgModule()` is a module without options, as in ngtsc.
+    let config_obj = crate::directive::class_decorator_config(ng_module_decorator);
+    if config_obj.is_none()
+        && !matches!(&ng_module_decorator.expression, Expression::CallExpression(call) if call.arguments.is_empty())
+    {
+        return None;
+    }
 
     // Create metadata with defaults
     let mut metadata = NgModuleMetadata::new(allocator, class_name, class_span);
 
     // Parse each property in the config object
-    for prop in &config_obj.properties {
-        if let ObjectPropertyKind::ObjectProperty(prop) = prop {
-            let Some(key_name) = get_property_key_name(&prop.key) else {
-                continue;
-            };
-
-            match key_name.as_str() {
-                "declarations" => {
-                    let (identifiers, has_forward_refs, is_static) =
-                        extract_reference_array(allocator, &prop.value);
-                    metadata.declarations = identifiers;
-                    if has_forward_refs {
-                        metadata.contains_forward_decls = true;
-                    }
-                    if !is_static {
-                        metadata.declarations_scope_expr =
-                            convert_oxc_expression(allocator, &prop.value, source_text);
-                    }
+    for (name, prop) in config_obj.into_iter().flat_map(crate::directive::config_options) {
+        match name {
+            "declarations" => {
+                let (identifiers, has_forward_refs, is_static) =
+                    extract_reference_array(allocator, &prop.value);
+                metadata.declarations = identifiers;
+                if has_forward_refs {
+                    metadata.contains_forward_decls = true;
                 }
-                "imports" => {
-                    let (identifiers, has_forward_refs, is_static) =
-                        extract_reference_array(allocator, &prop.value);
-                    metadata.imports = identifiers;
-                    if has_forward_refs {
-                        metadata.contains_forward_decls = true;
-                    }
-                    // Also store the raw imports expression for ɵinj generation.
-                    // This preserves call expressions like StoreModule.forRoot(...)
-                    // and spread elements that are dropped by extract_reference_array.
-                    metadata.raw_imports_expr =
-                        convert_oxc_expression(allocator, &prop.value, source_text);
-                    if !is_static {
-                        metadata.imports_scope_expr =
-                            metadata.raw_imports_expr.as_ref().map(|e| e.clone_in(allocator));
-                    }
-                }
-                "exports" => {
-                    let (identifiers, has_forward_refs, is_static) =
-                        extract_reference_array(allocator, &prop.value);
-                    metadata.exports = identifiers;
-                    if has_forward_refs {
-                        metadata.contains_forward_decls = true;
-                    }
-                    metadata.raw_exports_expr =
-                        convert_oxc_expression(allocator, &prop.value, source_text);
-                    if !is_static {
-                        metadata.exports_scope_expr =
-                            metadata.raw_exports_expr.as_ref().map(|e| e.clone_in(allocator));
-                    }
-                }
-                "providers" => {
-                    metadata.providers =
+                if !is_static {
+                    metadata.declarations_scope_expr =
                         convert_oxc_expression(allocator, &prop.value, source_text);
                 }
-                "bootstrap" => {
-                    let (identifiers, has_forward_refs, _) =
-                        extract_reference_array(allocator, &prop.value);
-                    metadata.bootstrap = identifiers;
-                    if has_forward_refs {
-                        metadata.contains_forward_decls = true;
-                    }
+            }
+            "imports" => {
+                let (identifiers, has_forward_refs, is_static) =
+                    extract_reference_array(allocator, &prop.value);
+                metadata.imports = identifiers;
+                if has_forward_refs {
+                    metadata.contains_forward_decls = true;
                 }
-                "schemas" => {
-                    metadata.schemas = extract_identifier_array(allocator, &prop.value);
+                // Also store the raw imports expression for ɵinj generation.
+                // This preserves call expressions like StoreModule.forRoot(...)
+                // and spread elements that are dropped by extract_reference_array.
+                metadata.raw_imports_expr =
+                    convert_oxc_expression(allocator, &prop.value, source_text);
+                if !is_static {
+                    metadata.imports_scope_expr =
+                        metadata.raw_imports_expr.as_ref().map(|e| e.clone_in(allocator));
                 }
-                "id" => {
-                    metadata.id = extract_string_value(&prop.value);
-                    metadata.id_source =
-                        crate::output::oxc_converter::literal_as_written(allocator, &prop.value);
+            }
+            "exports" => {
+                let (identifiers, has_forward_refs, is_static) =
+                    extract_reference_array(allocator, &prop.value);
+                metadata.exports = identifiers;
+                if has_forward_refs {
+                    metadata.contains_forward_decls = true;
                 }
-                _ => {
-                    // Unknown property - ignore (e.g., "jit")
+                metadata.raw_exports_expr =
+                    convert_oxc_expression(allocator, &prop.value, source_text);
+                if !is_static {
+                    metadata.exports_scope_expr =
+                        metadata.raw_exports_expr.as_ref().map(|e| e.clone_in(allocator));
                 }
+            }
+            "providers" => {
+                metadata.providers = convert_oxc_expression(allocator, &prop.value, source_text);
+            }
+            "bootstrap" => {
+                let (identifiers, has_forward_refs, _) =
+                    extract_reference_array(allocator, &prop.value);
+                metadata.bootstrap = identifiers;
+                if has_forward_refs {
+                    metadata.contains_forward_decls = true;
+                }
+            }
+            "schemas" => {
+                metadata.schemas = extract_identifier_array(allocator, &prop.value);
+            }
+            "id" => {
+                metadata.id = extract_string_value(&prop.value);
+                metadata.id_source =
+                    crate::output::oxc_converter::literal_as_written(allocator, &prop.value);
+            }
+            _ => {
+                // Unknown property - ignore (e.g., "jit")
             }
         }
     }
@@ -396,17 +382,6 @@ fn is_ng_module_call(callee: &Expression<'_>) -> bool {
             matches!(&member.property.name.as_str(), &"NgModule")
         }
         _ => false,
-    }
-}
-
-/// Get the name of a property key as a string.
-fn get_property_key_name<'a>(key: &PropertyKey<'a>) -> Option<Ident<'a>> {
-    match key {
-        PropertyKey::StaticIdentifier(id) => Some(id.name.clone().into()),
-        PropertyKey::StaticStringLiteral(lit) | PropertyKey::StringLiteral(lit) => {
-            lit.value.as_str().map(Ident::from)
-        }
-        _ => None,
     }
 }
 
