@@ -3170,6 +3170,11 @@ fn resolves_to_no_value(
 
 /// Whether `name` is bound by a type-only import: `import type { X }`,
 /// `import { type X }`, `import type X` or `import type * as X`.
+///
+/// ngtsc's JIT transform looks through the import at the class and writes
+/// `type: X` for it, but TypeScript drops the import: Angular gets a
+/// `ReferenceError` when it reads the parameters. Oxc writes `undefined`, as
+/// ngtsc does for a type without a value.
 fn is_type_only_import(program: &oxc_ast::ast::Program<'_>, name: &str) -> bool {
     use oxc_ast::ast::ImportDeclarationSpecifier;
     program.body.iter().any(|stmt| {
@@ -3475,6 +3480,14 @@ fn apply_jit_decorator_text_edits(
     result
 }
 
+/// The TypeScript options that change JIT output.
+struct JitCompilerOptions {
+    /// [`TransformOptions::use_define_for_class_fields`].
+    use_define: bool,
+    /// Whether the imports without a value use stay.
+    verbatim_module_syntax: bool,
+}
+
 /// Transform an Angular TypeScript file in JIT (Just-In-Time) compilation mode.
 ///
 /// Strip TypeScript syntax from JIT output using oxc_transformer.
@@ -3499,8 +3512,9 @@ fn strip_typescript(
     sourcemap: bool,
     namespace_param_placeholder: Option<&str>,
     imported_enum_reads: Option<&super::ambient_enum_reads::ImportedEnumReads>,
-    use_define: bool,
+    compiler_options: &JitCompilerOptions,
 ) -> (String, Option<String>) {
+    let JitCompilerOptions { use_define, verbatim_module_syntax } = *compiler_options;
     let source_type = SourceType::from_path(path).unwrap_or_default();
     let parser_ret = Parser::new(allocator, code, source_type).parse();
     if parser_ret.fatal_error {
@@ -3510,16 +3524,17 @@ fn strip_typescript(
     let mut program = parser_ret.program;
 
     // An import whose specifiers all carry inline `type` modifiers has no runtime
-    // bindings. Promote it to `import type` so `only_remove_type_imports` elides
-    // the whole statement instead of leaving a bare side-effect import behind.
+    // bindings. Promote it to `import type` so the transformer elides the whole
+    // statement instead of leaving a bare side-effect import behind.
     // This intentionally diverges from tsc's verbatimModuleSyntax (which keeps
     // `import {}` for side effects) to match Angular CLI's esbuild pipeline;
     // side effects need an explicit `import 'mod'`, which is left untouched.
+    // `import {} from 'mod'` goes too, unless `verbatimModuleSyntax` keeps it.
     for stmt in &mut program.body {
         if let Statement::ImportDeclaration(import_decl) = stmt
             && import_decl.import_kind == ImportOrExportKind::Value
             && import_decl.specifiers.as_ref().is_some_and(|specs| {
-                !specs.is_empty()
+                !(specs.is_empty() && verbatim_module_syntax)
                     && specs.iter().all(|spec| {
                         matches!(
                             spec,
@@ -3610,12 +3625,11 @@ fn strip_typescript(
         oxc_ast::builder::AstBuilder::new(allocator),
         imported_enum_reads,
     );
-    let has_dropped_imports = imported_enum_reads.is_some_and(|reads| {
-        !reads.dropped_imports.is_empty() || !reads.dropped_exports.is_empty()
-    });
-    if !ambient_reads.is_empty() || has_dropped_imports {
+    let has_dropped_exports =
+        imported_enum_reads.is_some_and(|reads| !reads.dropped_exports.is_empty());
+    if !ambient_reads.is_empty() || has_dropped_exports {
         oxc_ast_visit::VisitMut::visit_program(&mut ambient_reads, &mut program);
-        ambient_reads.drop_imports(&mut program);
+        ambient_reads.drop_exports(&mut program);
         ambient_reads.drop_aliases(&mut program);
         scoping = build_scoping(&program);
     }
@@ -3626,7 +3640,7 @@ fn strip_typescript(
     }
 
     let ts_options = oxc_transformer::TypeScriptOptions {
-        only_remove_type_imports: true,
+        only_remove_type_imports: verbatim_module_syntax,
         optimize_const_enums: true,
         remove_class_fields_without_initializer: !use_define,
         ..Default::default()
@@ -4907,21 +4921,15 @@ fn transform_angular_file_jit(
     };
 
     // With `resolve_imported_values`, reads of other files' ambient `const
-    // enum`s are inlined, and imports with no runtime value dropped.
+    // enum`s are inlined, and exports with no runtime value dropped.
     #[cfg(feature = "cross_file_elision")]
     let imported_enum_reads = cross_file_analyzer.as_ref().map(|analyzer| {
-        let mut reads = super::ambient_enum_reads::collect_imported_reads(
+        let reads = super::ambient_enum_reads::collect_imported_reads(
             &parser_ret.program,
             semantic.scoping(),
             analyzer,
             path,
         );
-        // The transformer keeps every import it isn't told to drop
-        // (`only_remove_type_imports`): each one with no value use is looked up.
-        // With `verbatimModuleSyntax` they stay, as TypeScript keeps them.
-        if !analyzer.verbatim_module_syntax() {
-            reads.drop_valueless(analyzer, path, |_| true);
-        }
         result.dependencies.extend(analyzer.take_value_dependencies());
         // Else their order depends on which file was compiled first.
         if options.module_cache.is_some() {
@@ -5172,7 +5180,15 @@ fn transform_angular_file_jit(
         options.sourcemap,
         namespace_param_placeholder.as_deref(),
         imported_enum_reads.as_ref(),
-        uses_define_for_class_fields(options, path),
+        &JitCompilerOptions {
+            use_define: uses_define_for_class_fields(options, path),
+            #[cfg(feature = "cross_file_elision")]
+            verbatim_module_syntax: cross_file_analyzer
+                .as_ref()
+                .is_some_and(CrossFileAnalyzer::verbatim_module_syntax),
+            #[cfg(not(feature = "cross_file_elision"))]
+            verbatim_module_syntax: false,
+        },
     );
     if let (Some(edit_map), Some(codegen_map)) = (&result.map, &codegen_map) {
         result.map = Some(compose_sourcemaps(codegen_map, edit_map));

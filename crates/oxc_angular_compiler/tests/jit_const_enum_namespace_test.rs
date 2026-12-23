@@ -276,7 +276,9 @@ fn other_values_named_like_the_namespace() {
         ),
         ("function N() {}", "functionN(){}"),
         ("if (Math.random()) { var N = 1; }", "if(Math.random()){varN=1;}"),
-        ("import N = Other;", "varN=Other;"),
+        ("import N = Other; export const z = N.z;", "varN=Other;constz=_N.z=N.z;"),
+        // TypeScript writes no alias without a use, but still `N_1`.
+        ("import N = Other;", ""),
         ("export const N = 1;", "constN=_N.N=1;"),
         ("const enum N { A }", "letN=/*@__PURE__*/function(N){N[N[\"A\"]=0]=\"A\";returnN;}({});"),
     ] {
