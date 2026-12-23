@@ -2511,6 +2511,9 @@ impl<'a> HtmlToR3Transform<'a> {
     }
 
     /// Angular's `replaceNgsp`: the `&ngsp;` pseudo-entity (U+E500) is a space.
+    ///
+    /// Before 22.3.0-rc.0 Angular forgot it for a text in `ngNonBindable` when whitespace is
+    /// preserved, and showed the character U+E500. That is not copied.
     fn replace_ngsp(&self, text: &'a str) -> &'a str {
         use crate::parser::html::NGSP_UNICODE;
 
@@ -2595,6 +2598,10 @@ impl<'a> HtmlToR3Transform<'a> {
     /// TypeScript returns an array [startText, ...children, endText].flat(Infinity),
     /// but since our visitor returns a single node, we create a wrapper template
     /// containing all the text nodes and children.
+    ///
+    /// The text is the one of the template. Angular takes it from the file, so in a template in a
+    /// string literal with escapes it shows their backslashes (`@if (a === \'b\') {`), as in the
+    /// markup of an ICU. That is an upstream bug and not copied.
     fn visit_block_as_text(&mut self, block: &HtmlBlock<'a>) -> Option<R3Node<'a>> {
         let mut nodes = Vec::new_in(&self.allocator);
 

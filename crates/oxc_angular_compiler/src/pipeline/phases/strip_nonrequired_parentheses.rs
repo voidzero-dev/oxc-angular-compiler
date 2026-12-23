@@ -14,6 +14,10 @@
 //! 3. **Ternary in nullish coalescing**: TypeScript generates incorrect code if parentheses
 //!    are missing. `(a ? b : c) ?? d` must keep the parentheses.
 //!
+//! Before 22.2.1 Angular also dropped parentheses that are needed, which is not copied: those of
+//! an arrow function that is an operand (`(a => b) && c` became `a => b && c`, another program), and
+//! of `!`, `typeof` and `void` before `**` (`typeof a ** b` is a syntax error).
+//!
 //! Ported from Angular's `template/pipeline/src/phases/strip_nonrequired_parentheses.ts`.
 
 use std::cell::RefCell;
@@ -241,10 +245,8 @@ fn check_ast_expression_for_required_parens(
 fn check_exponentiation_parens(expr: &AngularExpression<'_>, required: &mut HashSet<*const ()>) {
     if let AngularExpression::Binary(binary) = expr {
         if binary.operation == BinaryOperator::Power {
-            // Check if left side is a parenthesized unary expression. Upstream
-            // checks only `UnaryOperatorExpr` because its output goes through
-            // the TypeScript printer, which re-adds parens; we emit JS
-            // directly, so `!`/`typeof`/`void` bases need parens kept too.
+            // Check if left side is a parenthesized unary expression. Angular checks
+            // `!`, `typeof` and `void` too since 22.2.1.
             if let AngularExpression::ParenthesizedExpression(paren) = &binary.left {
                 if matches!(
                     paren.expression,
