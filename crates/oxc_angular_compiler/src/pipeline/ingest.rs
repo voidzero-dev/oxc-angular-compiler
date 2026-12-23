@@ -3748,6 +3748,7 @@ fn ingest_defer_block<'a>(
         defer_block.hydrate_triggers,
         DeferOpModifierKind::Hydrate,
     );
+    let has_concrete_trigger = defer_block.triggers.has_any();
     ingest_defer_triggers(job, view_xref, xref, defer_block.triggers, DeferOpModifierKind::None);
     ingest_defer_triggers(
         job,
@@ -3756,6 +3757,23 @@ fn ingest_defer_block<'a>(
         defer_block.prefetch_triggers,
         DeferOpModifierKind::Prefetch,
     );
+
+    // If no (non-prefetching or hydrating) defer triggers were provided, default to `idle`.
+    if !has_concrete_trigger && let Some(view) = job.view_mut(view_xref) {
+        view.create.push(CreateOp::DeferOn(DeferOnOp {
+            base: CreateOpBase::default(),
+            defer: xref,
+            trigger: DeferTriggerKind::Idle,
+            modifier: DeferOpModifierKind::None,
+            target_xref: None,
+            target_view: None,
+            target_slot: None,
+            target_slot_view_steps: None,
+            target_name: None,
+            delay: None,
+            options: None,
+        }));
+    }
 }
 
 /// Ingests deferred block triggers into DeferOnOp and DeferWhenOp operations.
@@ -3766,37 +3784,6 @@ fn ingest_defer_triggers<'a>(
     triggers: crate::ast::r3::R3DeferredBlockTriggers<'a>,
     modifier: DeferOpModifierKind,
 ) {
-    // Check if any triggers are specified
-    let has_any_trigger = triggers.when.is_some()
-        || triggers.idle.is_some()
-        || triggers.immediate.is_some()
-        || triggers.hover.is_some()
-        || triggers.timer.is_some()
-        || triggers.interaction.is_some()
-        || triggers.viewport.is_some()
-        || triggers.never.is_some();
-
-    // If no triggers specified and this is the main trigger set (not prefetch/hydrate),
-    // add a default idle trigger
-    if !has_any_trigger && matches!(modifier, DeferOpModifierKind::None) {
-        let op = CreateOp::DeferOn(DeferOnOp {
-            base: CreateOpBase::default(),
-            defer: defer_xref,
-            trigger: DeferTriggerKind::Idle,
-            modifier,
-            target_xref: None,
-            target_view: None,
-            target_slot: None,
-            target_slot_view_steps: None,
-            target_name: None,
-            delay: None,
-            options: None,
-        });
-        if let Some(view) = job.view_mut(view_xref) {
-            view.create.push(op);
-        }
-    }
-
     // Handle 'when' condition trigger (creates DeferWhenOp)
     if let Some(when_trigger) = triggers.when {
         // Convert the when trigger expression to IR

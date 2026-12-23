@@ -308,3 +308,19 @@ fn a_trigger_reference_can_be_on_a_template() {
         &["i0.ɵɵdeferOnViewport(null,null);"],
     );
 }
+
+#[test]
+fn the_default_idle_trigger_follows_the_other_triggers() {
+    check(
+        LATEST,
+        "@defer (prefetch on immediate; hydrate on idle) {x}",
+        &["i0.ɵɵdeferHydrateOnIdle();i0.ɵɵdeferPrefetchOnImmediate();i0.ɵɵdeferOnIdle();"],
+    );
+    check(
+        LATEST,
+        "@defer (prefetch when y) {x}",
+        &[
+            "i0.ɵɵdefer(1,0);i0.ɵɵdeferOnIdle();}if((rf&2)){i0.ɵɵadvance();i0.ɵɵdeferPrefetchWhen(ctx.y);}",
+        ],
+    );
+}
