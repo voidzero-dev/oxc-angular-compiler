@@ -109,16 +109,12 @@ pub fn compile_declare_component_from_metadata<'a>(
     ));
     entries.push(LiteralMapEntry::new(Ident::from("type"), type_expr, false));
 
-    // isStandalone — emit only when not standalone. Matches the
-    // Pipe/Directive convention; linker defaults to true.
-    // An older linker defaults to `false`, so it's told `true`.
-    if !meta.standalone || !super::standalone_is_default(version) {
-        entries.push(LiteralMapEntry::new(
-            Ident::from("isStandalone"),
-            bool_lit(allocator, meta.standalone),
-            false,
-        ));
-    }
+    // Upstream leaves out only an undefined `isStandalone`; ngtsc always sets it.
+    entries.push(LiteralMapEntry::new(
+        Ident::from("isStandalone"),
+        bool_lit(allocator, meta.standalone),
+        false,
+    ));
 
     if meta.is_signal {
         entries.push(LiteralMapEntry::new(

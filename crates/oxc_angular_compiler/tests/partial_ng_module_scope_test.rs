@@ -371,8 +371,8 @@ export class App {}
     let result = compile(&dir, "src/app.ts", source, &v20);
     assert!(compact(&result.code).contains("version:\"20.1.4\""), "{}", result.code);
     assert!(!result.code.contains("22.2.3"), "{}", result.code);
-    assert!(!result.code.contains("isStandalone"), "{}", result.code);
-    // Angular's linker reads a missing `isStandalone` as `false` before v19.
+    // Every version writes `isStandalone`, whatever its linker's default is.
+    assert!(compact(&result.code).contains("isStandalone:true"), "{}", result.code);
     let v18 =
         TransformOptions { angular_version: Some(AngularVersion::new(18, 2, 0)), ..partial() };
     let standalone = source.replace("selector: 'app',", "selector: 'app', standalone: true,");
