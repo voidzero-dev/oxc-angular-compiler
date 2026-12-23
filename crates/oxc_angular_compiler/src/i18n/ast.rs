@@ -2,8 +2,10 @@
 //!
 //! Ported from Angular's `i18n/i18n_ast.ts`.
 
+use std::hash::BuildHasher;
+
 use indexmap::IndexMap;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use crate::i18n::serializer::format_i18n_placeholder_name;
 use crate::util::ParseSourceSpan;
@@ -32,13 +34,45 @@ pub struct MessageSpan {
     pub end_col: u32,
 }
 
+/// The placeholders of a message by name, in the order the message registered them
+/// (JavaScript object key order, see [`set_js_property`]).
+pub type MessagePlaceholders = IndexMap<String, MessagePlaceholder, FxBuildHasher>;
+
+/// Sets `map[key] = value` on a map with the key order of a JavaScript object: the array
+/// indexes (`1`, `10`) come first, in ascending order, then the other keys in the order they
+/// were added. Angular keeps the cases and the placeholders of a message in such objects.
+pub fn set_js_property<V, S: BuildHasher>(map: &mut IndexMap<String, V, S>, key: String, value: V) {
+    match js_array_index(&key) {
+        Some(index) if !map.contains_key(&key) => {
+            let before = |key: &&String| js_array_index(key).is_some_and(|other| other < index);
+            let position = map.keys().take_while(before).count();
+            map.shift_insert(position, key, value);
+        }
+        _ => {
+            map.insert(key, value);
+        }
+    }
+}
+
+/// The array index a JavaScript object key is (`0`, `1`, ... with no leading zero, below
+/// 2^32 - 1), if any. Object key order lists these first.
+pub fn js_array_index(key: &str) -> Option<u32> {
+    if key.is_empty() || (key.len() > 1 && key.starts_with('0')) {
+        return None;
+    }
+    if !key.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    key.parse::<u32>().ok().filter(|&index| index != u32::MAX)
+}
+
 /// An i18n message containing translatable content.
 #[derive(Debug, Clone)]
 pub struct Message {
     /// Message AST nodes.
     pub nodes: Vec<Node>,
     /// Maps placeholder names to static content and their source spans.
-    pub placeholders: FxHashMap<String, MessagePlaceholder>,
+    pub placeholders: MessagePlaceholders,
     /// Maps placeholder names to messages (used for nested ICU messages).
     pub placeholder_to_message: FxHashMap<String, Message>,
     /// The meaning of the message (for disambiguation).
@@ -61,7 +95,7 @@ impl Message {
     /// Creates a new i18n message.
     pub fn new(
         nodes: Vec<Node>,
-        placeholders: FxHashMap<String, MessagePlaceholder>,
+        placeholders: MessagePlaceholders,
         placeholder_to_message: FxHashMap<String, Message>,
         meaning: String,
         description: String,
@@ -737,7 +771,7 @@ mod tests {
             vec![Node::Text(Text::new("Hello World".to_string(), ParseSourceSpan::default()))];
         let msg = Message::new(
             nodes,
-            FxHashMap::default(),
+            Default::default(),
             FxHashMap::default(),
             String::new(),
             String::new(),
@@ -759,7 +793,7 @@ mod tests {
         ];
         let msg = Message::new(
             nodes,
-            FxHashMap::default(),
+            Default::default(),
             FxHashMap::default(),
             String::new(),
             String::new(),

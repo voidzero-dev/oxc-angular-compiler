@@ -29,10 +29,7 @@ use crate::ast::r3::{
     R3Variable, SecurityContext,
 };
 use crate::directive::parse_event_target;
-use crate::i18n::parser::{
-    I18nMessageFactory, extract_placeholder_name, start_block_placeholder_signature,
-    start_tag_placeholder_signature,
-};
+use crate::i18n::parser::I18nMessageFactory;
 use crate::i18n::placeholder::PlaceholderRegistry;
 use crate::parser::expression::{
     BindingParser, blank_interpolation_error, comment_only_interpolation_error, is_comment_only,
@@ -588,20 +585,6 @@ fn ordered_insert_var<'a>(
     }
 }
 
-/// Inserts or updates a placeholder entry in an ordered Vec, preserving first-insertion order.
-/// This matches JS object semantics where reassigning an existing key keeps its position.
-fn ordered_insert_placeholder<'a>(
-    vec: &mut Vec<'a, (Ident<'a>, R3IcuPlaceholder<'a>)>,
-    key: Ident<'a>,
-    value: R3IcuPlaceholder<'a>,
-) {
-    if let Some(existing) = vec.iter_mut().find(|(k, _)| *k == key) {
-        existing.1 = value;
-    } else {
-        vec.push((key, value));
-    }
-}
-
 /// Transforms HTML AST to R3 AST.
 pub struct HtmlToR3Transform<'a> {
     allocator: &'a Allocator,
@@ -631,9 +614,6 @@ pub struct HtmlToR3Transform<'a> {
     i18n_depth: u32,
     /// Counter for generating unique block placeholder names (for i18n).
     block_placeholder_counter: u32,
-    /// Counters for generating unique ICU placeholder names (e.g., VAR_PLURAL, VAR_PLURAL_1, etc.).
-    /// Maps base name (e.g., "VAR_PLURAL") to count.
-    icu_placeholder_counts: FxHashMap<String, u32>,
     /// Placeholder registry for generating unique tag placeholder names within i18n blocks.
     /// Reset when entering a new i18n block.
     i18n_placeholder_registry: PlaceholderRegistry,
@@ -652,8 +632,6 @@ pub struct HtmlToR3Transform<'a> {
     sole_icu_message: Option<(String, u32, Ident<'a>)>,
     /// Placeholder names from the enclosing i18n message.
     message_names: MessagePlaceholderNames,
-    /// Placeholder names from the message of the ICU being visited.
-    icu_names: IcuPlaceholderNames,
     /// Whether i18n messages get legacy ids (`enableI18nLegacyMessageIdFormat`).
     legacy_message_ids: bool,
     /// The children of each element as parsed, before whitespace removal, keyed by the
@@ -682,93 +660,9 @@ struct MessagePlaceholderNames {
     blocks: FxHashMap<u32, (String, String)>,
     /// Tag start and close names, keyed by the element's start offset.
     tags: FxHashMap<u32, (String, String)>,
-}
-
-/// The errors of an ICU's placeholders, kept as Angular's R3 `visitExpansion` reports
-/// them: one entry per message placeholder, in the order the message first names it
-/// (JavaScript object key order), with the last span and errors given under that name.
-#[derive(Default)]
-struct IcuPlaceholderErrors {
-    /// The placeholder's signature (`None` for a `VAR_*`, which is always new), where its
-    /// errors are reported, and the errors.
-    entries: std::vec::Vec<(Option<String>, Span, std::vec::Vec<ParseError>)>,
-    /// The custom interpolation names (`//i18n(ph="1")`, upper case) seen so far, and for
-    /// each entry whose placeholder name is an array index, the entry and the index.
-    names: FxHashSet<String>,
-    array_indexes: std::vec::Vec<(usize, u32)>,
-}
-
-impl IcuPlaceholderErrors {
-    fn set(&mut self, key: Option<String>, span: Span, errors: std::vec::Vec<ParseError>) {
-        if let Some(entry) =
-            key.as_ref().and_then(|key| self.entries.iter_mut().find(|e| e.0.as_ref() == Some(key)))
-        {
-            entry.1 = span;
-            entry.2 = errors;
-        } else {
-            self.entries.push((key, span, errors));
-        }
-    }
-
-    /// `set` for an interpolation named `name` (upper case). Angular names the first
-    /// placeholder of a name `name`, the later ones `name_1`, ...; a name such as `1`
-    /// is an array index, which JavaScript lists before the other object keys.
-    fn set_interpolation(
-        &mut self,
-        key: String,
-        name: &str,
-        span: Span,
-        errors: std::vec::Vec<ParseError>,
-    ) {
-        let is_new = !self.entries.iter().any(|e| e.0.as_ref() == Some(&key));
-        if is_new
-            && self.names.insert(name.to_string())
-            && let Some(index) = js_array_index(name)
-        {
-            self.array_indexes.push((self.entries.len(), index));
-        }
-        self.set(Some(key), span, errors);
-    }
-
-    /// The entries in JavaScript object key order: array indexes first, in numeric
-    /// order, then the other keys in the order they were added.
-    fn into_ordered(self) -> std::vec::Vec<(Span, std::vec::Vec<ParseError>)> {
-        let mut rank: std::vec::Vec<Option<u32>> = vec![None; self.entries.len()];
-        for (entry, index) in self.array_indexes {
-            rank[entry] = Some(index);
-        }
-        let mut entries: std::vec::Vec<_> = self
-            .entries
-            .into_iter()
-            .zip(rank)
-            .map(|((_, span, errors), rank)| (rank, span, errors))
-            .collect();
-        // A stable sort: `None` keys keep their order after the indexes.
-        entries.sort_by_key(|(rank, _, _)| rank.map_or((1, 0), |index| (0, index)));
-        entries.into_iter().map(|(_, span, errors)| (span, errors)).collect()
-    }
-}
-
-/// Whether a JavaScript object key is an array index (`0`, `1`, ... no leading zero,
-/// below 2^32 - 1), which object key order lists first.
-fn js_array_index(key: &str) -> Option<u32> {
-    if key.is_empty() || (key.len() > 1 && key.starts_with('0')) {
-        return None;
-    }
-    if !key.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    key.parse::<u32>().ok().filter(|&index| index != u32::MAX)
-}
-
-/// Placeholder names taken from the message of the ICU being visited.
-#[derive(Default)]
-struct IcuPlaceholderNames {
-    /// `VAR_*` names of the ICU and its nested ICUs, keyed by the start offset of each switch
-    /// expression.
-    vars: FxHashMap<u32, String>,
-    /// Interpolation placeholder names, keyed by their interpolation text (`{{count}}`).
-    interpolations: FxHashMap<String, String>,
+    /// Interpolation names (`INTERPOLATION`, `INTERPOLATION_1`, ...), keyed by the start offset
+    /// of the `{{`.
+    interpolations: FxHashMap<u32, String>,
 }
 
 impl<'a> HtmlToR3Transform<'a> {
@@ -793,13 +687,11 @@ impl<'a> HtmlToR3Transform<'a> {
             non_bindable_depth: 0,
             i18n_depth: 0,
             block_placeholder_counter: 0,
-            icu_placeholder_counts: FxHashMap::default(),
             i18n_placeholder_registry: PlaceholderRegistry::new(),
             i18n_message_instance_counter: 0,
             angular_version: options.angular_version,
             sole_icu_message: None,
             message_names: MessagePlaceholderNames::default(),
-            icu_names: IcuPlaceholderNames::default(),
             legacy_message_ids: options.enable_i18n_legacy_message_id_format,
             untrimmed_children: FxHashMap::default(),
             in_i18n_message: false,
@@ -2211,41 +2103,6 @@ impl<'a> HtmlToR3Transform<'a> {
         directives
     }
 
-    /// Generates a unique placeholder name for ICU variables.
-    ///
-    /// Similar to Angular's PlaceholderRegistry.getUniquePlaceholder:
-    /// - First call with "VAR_PLURAL" returns "VAR_PLURAL"
-    /// - Second call with "VAR_PLURAL" returns "VAR_PLURAL_1"
-    /// - Third call with "VAR_PLURAL" returns "VAR_PLURAL_2"
-    ///
-    /// Ported from Angular's `placeholder.ts:96-98` and `_generateUniqueName:151-161`.
-    /// The `VAR_*` name of the ICU whose switch expression starts at `start`, from the ICU's
-    /// message, or a newly generated one.
-    fn icu_var_name(&mut self, start: u32, base_name: &str) -> String {
-        match self.icu_names.vars.remove(&start) {
-            // Angular's visitExpansion trims the key: `{count, select , ...}` is named
-            // "VAR_SELECT " in the message but the var is VAR_SELECT.
-            Some(name) => js_trim(&name).to_string(),
-            None => self.generate_unique_icu_placeholder(base_name),
-        }
-    }
-
-    fn generate_unique_icu_placeholder(&mut self, base_name: &str) -> String {
-        let count = self.icu_placeholder_counts.entry(base_name.to_string()).or_insert(0);
-        let result =
-            if *count == 0 { base_name.to_string() } else { format!("{base_name}_{count}") };
-        *count += 1;
-        result
-    }
-
-    /// Resets the ICU placeholder counters for a new ICU context.
-    ///
-    /// This should be called when entering a new top-level ICU to ensure
-    /// placeholder names are unique within each ICU but can restart for different ICUs.
-    fn reset_icu_placeholder_counts(&mut self) {
-        self.icu_placeholder_counts.clear();
-    }
-
     /// Visits an ICU expansion (e.g., {var, plural, other { ... }}).
     /// Only emits ICU nodes when inside an i18n context.
     /// An i18n context is present when:
@@ -2257,11 +2114,6 @@ impl<'a> HtmlToR3Transform<'a> {
         // Every ICU gets an i18n message, including ICUs outside an i18n block: Angular's
         // I18nMetaVisitor visits all expansions, and the wrap_icus phase later gives such an ICU
         // its own i18n block.
-
-        // Reset ICU placeholder counters for this new top-level ICU.
-        // This ensures unique placeholder names within each ICU context.
-        // Ported from Angular's PlaceholderRegistry usage in i18n_parser.ts.
-        self.reset_icu_placeholder_counts();
 
         // The ICU's message is built from the expansion itself (Angular's I18nMetaVisitor:
         // `_generateI18nMessage([expansion], currentMessage || meta)`). An ICU that is the only
@@ -2289,21 +2141,6 @@ impl<'a> HtmlToR3Transform<'a> {
         let legacy_ids = self.legacy_ids(&icu_message);
         // A sole ICU has its element's message id.
         let message_id = element_message_id.unwrap_or_else(|| self.message_id(&icu_message));
-        // Angular builds the ICU's placeholders from the message's placeholders: `VAR_*` become
-        // vars, interpolations become bound text, and element markup becomes plain text.
-        let (vars, others): (std::vec::Vec<_>, std::vec::Vec<_>) =
-            icu_message.placeholders.into_iter().partition(|(name, _)| name.starts_with("VAR_"));
-        self.icu_names.vars = vars
-            .into_iter()
-            .map(|(name, placeholder)| (placeholder.source_span.start.offset, name))
-            .collect();
-        let (interpolations, mut tags): (std::vec::Vec<_>, std::vec::Vec<_>) =
-            others.into_iter().partition(|(_, placeholder)| placeholder.text.starts_with("{{"));
-        self.icu_names.interpolations = interpolations
-            .into_iter()
-            .map(|(name, placeholder)| (placeholder.text, name))
-            .collect();
-        tags.sort_by(|a, b| a.0.cmp(&b.0));
         let I18nMeta::Message(mut i18n_message) =
             parse_i18n_meta_with_message(self.allocator, &meta_value, instance_id, &message_string)
         else {
@@ -2321,12 +2158,12 @@ impl<'a> HtmlToR3Transform<'a> {
         i18n_message.id = message_id;
 
         // The pipeline identifies the ICU by a message holding a single IcuPlaceholder.
-        let icu_type_upper = expansion.expansion_type.as_str().to_uppercase();
-        let base_name = format!("VAR_{icu_type_upper}");
-        let expression_placeholder = Ident::from_in(
-            &self.icu_var_name(expansion.switch_value_span.start, &base_name),
-            self.allocator,
-        );
+        let expression_placeholder = match icu_message.nodes.first() {
+            Some(crate::i18n::ast::Node::Icu(icu)) => icu.expression_placeholder.as_deref(),
+            _ => None,
+        };
+        let expression_placeholder =
+            expression_placeholder.map(|name| Ident::from_in(js_trim(name), self.allocator));
         i18n_message.nodes.push(I18nNode::IcuPlaceholder(I18nIcuPlaceholder {
             value: Box::new_in(
                 I18nIcu {
@@ -2334,7 +2171,7 @@ impl<'a> HtmlToR3Transform<'a> {
                     icu_type: expansion.expansion_type,
                     cases: HashMap::new_in(self.allocator),
                     source_span: expansion.span,
-                    expression_placeholder: Some(expression_placeholder),
+                    expression_placeholder,
                 },
                 &self.allocator,
             ),
@@ -2345,73 +2182,41 @@ impl<'a> HtmlToR3Transform<'a> {
             source_span: expansion.span,
         }));
 
-        // Create variable for the switch value (using VAR_* placeholder name)
+        // Angular goes through `message.placeholders` once: a `VAR_*` becomes a var, everything else
+        // (interpolations, but also the source of tags and blocks, which may hold some) a text.
         let mut vars = Vec::new_in(&self.allocator);
-        let switch_value_str = expansion.switch_value.as_str();
-        let switch_value_span = expansion.switch_value_span;
-
-        // Parse the switch value as a binding expression
-        let value_str = self.allocator.alloc_str(switch_value_str);
-        // Angular's `parseInterpolationExpression`: `{{ }}` in it is not reported.
-        let parse_result =
-            self.binding_parser.parse_interpolation_expression(value_str, switch_value_span);
-
-        // Parse placeholders from expansion cases FIRST (before adding the outer VAR).
-        // This matches Angular's visitExpansion behavior where nested ICUs are visited first,
-        // and their VAR_* placeholders are added before the outer ICU's VAR_*.
-        // Ported from Angular's i18n_parser.ts:137-159
         let mut placeholders = Vec::new_in(&self.allocator);
-        let mut icu_errors = IcuPlaceholderErrors::default();
-        for case in &expansion.cases {
-            self.extract_placeholders_from_nodes(
-                &case.expansion,
-                &mut placeholders,
-                &mut vars,
-                &mut icu_errors,
-            );
-        }
-        for (name, placeholder) in tags {
-            // Angular: `_visitTextWithInterpolation(value.text, ...)`, so markup such as
-            // `<span title="{{a}}">` becomes bound text with expression placeholders. Its
-            // errors were taken from the start tags in `extract_placeholders_from_nodes`.
-            let span =
-                Span::new(placeholder.source_span.start.offset, placeholder.source_span.end.offset);
+        for (name, placeholder) in &icu_message.placeholders {
+            let span = placeholder.source_span.to_span();
             let text = self.allocator.alloc_str(&placeholder.text);
-            let value =
-                self.binding_parser.parse_interpolation_without_tokens(text, span).map(|result| {
-                    R3IcuPlaceholder::BoundText(R3BoundText {
-                        value: result.ast,
+            if name.starts_with("VAR_") {
+                // Angular trims the key: `{count, select , ...}` is named "VAR_SELECT " in the
+                // message.
+                let name = Ident::from_in(js_trim(name), self.allocator);
+                // `{{ }}` in the switch value is not reported.
+                let result = self.binding_parser.parse_interpolation_expression(text, span);
+                self.report_expression_errors(result.errors, span);
+                let value = R3BoundText { value: result.ast, source_span: span, i18n: None };
+                ordered_insert_var(&mut vars, name, value);
+            } else {
+                let name = Ident::from_in(name.as_str(), self.allocator);
+                let text = self.replace_ngsp(text);
+                let value = match self.binding_parser.parse_interpolation_without_tokens(text, span)
+                {
+                    Some(result) => {
+                        self.report_expression_errors(result.errors, span);
+                        R3IcuPlaceholder::BoundText(R3BoundText {
+                            value: result.ast,
+                            source_span: span,
+                            i18n: None,
+                        })
+                    }
+                    None => R3IcuPlaceholder::Text(R3Text {
+                        value: Ident::from(text),
                         source_span: span,
-                        i18n: None,
-                    })
-                });
-            let value = value.unwrap_or_else(|| {
-                R3IcuPlaceholder::Text(R3Text { value: Ident::from(text), source_span: span })
-            });
-            ordered_insert_placeholder(
-                &mut placeholders,
-                Ident::from_in(name.as_str(), self.allocator),
-                value,
-            );
-        }
-
-        // Add the outer ICU's var AFTER processing all children.
-        // This ensures the correct order: nested ICU vars first, then outer ICU var.
-        // Use the unique VAR_* placeholder name as the key, matching Angular's behavior.
-        // The expression_placeholder was already generated above with getUniquePlaceholder.
-        ordered_insert_var(
-            &mut vars,
-            expression_placeholder,
-            R3BoundText { value: parse_result.ast, source_span: switch_value_span, i18n: None },
-        );
-        icu_errors.set(None, switch_value_span, parse_result.errors);
-
-        // Angular parses the message's placeholders in its key order: the case content
-        // (an element's children before its start tag, a nested ICU's cases before its
-        // `VAR_*`), the ICU's `VAR_*` last. Inside ngNonBindable Angular drops the ICU.
-        if self.non_bindable_depth == 0 {
-            for (span, errors) in icu_errors.into_ordered() {
-                self.report_expression_errors(errors, span);
+                    }),
+                };
+                placeholders.push((name, value));
             }
         }
 
@@ -2425,222 +2230,14 @@ impl<'a> HtmlToR3Transform<'a> {
         Some(R3Node::Icu(Box::new_in(icu, &self.allocator)))
     }
 
-    /// Extracts placeholders and nested ICU vars from expansion case nodes.
-    ///
-    /// The placeholders' errors go to `icu_errors`, in the order Angular's i18n visitor
-    /// names the placeholders; `parent` is the full name of the enclosing element.
-    fn extract_placeholders_from_nodes(
-        &mut self,
-        nodes: &[HtmlNode<'a>],
-        placeholders: &mut Vec<'a, (Ident<'a>, R3IcuPlaceholder<'a>)>,
-        vars: &mut Vec<'a, (Ident<'a>, R3BoundText<'a>)>,
-        icu_errors: &mut IcuPlaceholderErrors,
-    ) {
-        for node in nodes {
-            match node {
-                HtmlNode::Text(text) => {
-                    // Extract individual interpolations from text
-                    self.extract_interpolations_as_placeholders(
-                        text.value.as_str(),
-                        text.span,
-                        placeholders,
-                    );
-                    self.collect_icu_interpolation_errors(text, icu_errors);
-                }
-                HtmlNode::Expansion(nested_expansion) => {
-                    // Process nested ICU: first visit children, then add the VAR.
-                    // This matches Angular's visitExpansion behavior in i18n_parser.ts:137-159
-                    // where nested ICUs are visited first (depth-first), and their VAR_*
-                    // placeholders are added AFTER visiting all children.
+    /// Angular's `replaceNgsp`: the `&ngsp;` pseudo-entity (U+E500) is a space.
+    fn replace_ngsp(&self, text: &'a str) -> &'a str {
+        use crate::parser::html::NGSP_UNICODE;
 
-                    // Parse the switch value expression
-                    let switch_value_str = nested_expansion.switch_value.as_str();
-                    let switch_value_span = nested_expansion.switch_value_span;
-                    let value_str = self.allocator.alloc_str(switch_value_str);
-                    let parse_result = self
-                        .binding_parser
-                        .parse_interpolation_expression(value_str, switch_value_span);
-
-                    // Name the nested ICU's VAR_* placeholder as the ICU's message does
-                    // (Angular numbers nested ICUs before their parent).
-                    let icu_type_upper = nested_expansion.expansion_type.as_str().to_uppercase();
-                    let base_name = format!("VAR_{icu_type_upper}");
-                    let unique_name = self.icu_var_name(switch_value_span.start, &base_name);
-                    let var_placeholder_name = Ident::from_in(&unique_name, self.allocator);
-
-                    // Recursively extract from nested expansion cases FIRST.
-                    // This ensures placeholders and further nested ICU vars are processed
-                    // before adding this ICU's VAR_*.
-                    for case in &nested_expansion.cases {
-                        self.extract_placeholders_from_nodes(
-                            &case.expansion,
-                            placeholders,
-                            vars,
-                            icu_errors,
-                        );
-                    }
-
-                    // Add the nested ICU's var AFTER processing all its children.
-                    // Use the unique VAR_* placeholder name as the key, not the raw switch value.
-                    // This is critical: when multiple nested ICUs have the same switch value
-                    // (e.g., same pipe expression), they MUST have separate entries in the vars
-                    // collection. Angular uses unique placeholder names (VAR_SELECT, VAR_SELECT_1,
-                    // VAR_SELECT_2) to ensure each nested ICU creates its own TextOp with its
-                    // own pipe slot allocation.
-                    ordered_insert_var(
-                        vars,
-                        var_placeholder_name,
-                        R3BoundText {
-                            value: parse_result.ast,
-                            source_span: switch_value_span,
-                            i18n: None,
-                        },
-                    );
-                    icu_errors.set(None, switch_value_span, parse_result.errors);
-                }
-                HtmlNode::Element(element) => {
-                    // Recurse into element children to extract interpolations inside HTML
-                    // elements like `<strong>{{ expr }}</strong>` within ICU branches.
-                    // Angular's i18n_parser.ts visitElement recursively visits children,
-                    // so interpolations inside elements are correctly registered as
-                    // placeholders. Without this recursion, these interpolations are lost.
-                    self.extract_placeholders_from_nodes(
-                        &element.children,
-                        placeholders,
-                        vars,
-                        icu_errors,
-                    );
-                    // Then the start tag, whose raw source Angular parses as an
-                    // interpolation with no tokens.
-                    let start_tag = self
-                        .source_text
-                        .get(element.start_span.start as usize..element.start_span.end as usize)
-                        .unwrap_or("");
-                    let errors = self
-                        .binding_parser
-                        .parse_interpolation_without_tokens(start_tag, element.start_span)
-                        .map(|result| result.errors)
-                        .unwrap_or_default();
-                    icu_errors.set(
-                        Some(start_tag_placeholder_signature(element, &element.full_name())),
-                        element.start_span,
-                        errors,
-                    );
-                }
-                HtmlNode::Block(block) => {
-                    // Angular's i18n `visitBlock` names the start of the block
-                    // (`@default never(...);`) as a placeholder and parses its raw source
-                    // like a start tag. `@switch` has no placeholder. A block's children are
-                    // not walked here (as before): that would also name their placeholders
-                    // and nested ICU vars, which changes the output.
-                    if let Some(signature) = start_block_placeholder_signature(block) {
-                        let start = self
-                            .source_text
-                            .get(block.start_span.start as usize..block.start_span.end as usize)
-                            .unwrap_or("");
-                        let errors = self
-                            .binding_parser
-                            .parse_interpolation_without_tokens(start, block.start_span)
-                            .map(|result| result.errors)
-                            .unwrap_or_default();
-                        icu_errors.set(Some(signature), block.start_span, errors);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// Collects the errors of the interpolations in an ICU case's text. Angular parses each
-    /// interpolation placeholder's raw text (`{{a &amp;&amp; b}}`, entities kept) with no
-    /// tokens and reports its errors at the interpolation token.
-    fn collect_icu_interpolation_errors(
-        &self,
-        text: &HtmlText<'a>,
-        icu_errors: &mut IcuPlaceholderErrors,
-    ) {
-        for token in &text.tokens {
-            if token.token_type != InterpolatedTokenType::Interpolation {
-                continue;
-            }
-            let expression = token.parts.get(1).map_or("", |part| part.as_str());
-            // Angular's `getPlaceholderName(name, expression)` signature.
-            let name = extract_placeholder_name(expression);
-            let name = name.as_deref().unwrap_or("INTERPOLATION").to_uppercase();
-            let key = format!("PH: {name}={expression}");
-            let raw: String = token.parts.iter().map(Ident::as_str).collect();
-            let raw = self.allocator.alloc_str(&raw);
-            let errors = self
-                .binding_parser
-                .parse_interpolation_without_tokens(raw, token.span)
-                .map(|result| result.errors)
-                .unwrap_or_default();
-            icu_errors.set_interpolation(key, &name, token.span, errors);
-        }
-    }
-
-    /// Extracts individual interpolations from text and adds them as placeholders.
-    fn extract_interpolations_as_placeholders(
-        &mut self,
-        text: &str,
-        base_span: Span,
-        placeholders: &mut Vec<'a, (Ident<'a>, R3IcuPlaceholder<'a>)>,
-    ) {
-        // Use default Angular interpolation markers
-        let start_marker = "{{";
-        let end_marker = "}}";
-
-        let mut pos = 0;
-        while pos < text.len() {
-            // Find start of interpolation
-            if let Some(start_idx) = text[pos..].find(start_marker) {
-                let abs_start = pos + start_idx;
-                let content_start = abs_start + start_marker.len();
-
-                // Find end of interpolation
-                if let Some(end_idx) = text[content_start..].find(end_marker) {
-                    let content_end = content_start + end_idx;
-                    let abs_end = content_end + end_marker.len();
-
-                    // Extract the full interpolation including markers
-                    let interpolation = &text[abs_start..abs_end];
-                    let expr_content = &text[content_start..content_end];
-
-                    // Calculate the span for this interpolation
-                    let interp_span = Span::new(
-                        base_span.start + abs_start as u32,
-                        base_span.start + abs_end as u32,
-                    );
-
-                    // Parse the expression
-                    let value_str = self.allocator.alloc_str(expr_content);
-                    let parse_result = self.binding_parser.parse_binding(value_str, interp_span);
-
-                    let placeholder_key = Ident::from_in(
-                        self.icu_names
-                            .interpolations
-                            .get(interpolation)
-                            .map_or(interpolation, String::as_str),
-                        self.allocator,
-                    );
-                    let bound_text = R3BoundText {
-                        value: parse_result.ast,
-                        source_span: interp_span,
-                        i18n: None,
-                    };
-                    ordered_insert_placeholder(
-                        placeholders,
-                        placeholder_key,
-                        R3IcuPlaceholder::BoundText(bound_text),
-                    );
-
-                    pos = abs_end;
-                } else {
-                    break; // No closing marker found
-                }
-            } else {
-                break; // No more interpolations
-            }
+        if text.contains(NGSP_UNICODE) {
+            self.allocator.alloc_str(&text.replace(NGSP_UNICODE, " "))
+        } else {
+            text
         }
     }
 
@@ -2678,24 +2275,7 @@ impl<'a> HtmlToR3Transform<'a> {
             };
 
             if let Some(expr) = expr {
-                // Create i18n metadata for bound text when inside an i18n block.
-                // This creates a Container with Text and Placeholder nodes that match
-                // the structure expected by the ingest phase.
-                // Ported from Angular's r3_template_transform.ts I18nMetaVisitor.visitText
-                let i18n_meta =
-                    if self.i18n_depth > 0 {
-                        let processed_text = if has_ngsp {
-                            value_str.replace(NGSP_UNICODE, " ")
-                        } else {
-                            value_str.to_string()
-                        };
-                        Some(self.create_i18n_meta_for_text_with_interpolation(
-                            &processed_text,
-                            text.span,
-                        ))
-                    } else {
-                        None
-                    };
+                let i18n_meta = (self.i18n_depth > 0).then(|| self.create_i18n_meta_for_text(text));
                 let bound_text =
                     R3BoundText { value: expr, source_span: text.span, i18n: i18n_meta };
                 return Some(R3Node::BoundText(Box::new_in(bound_text, &self.allocator)));
@@ -5403,80 +4983,34 @@ impl<'a> HtmlToR3Transform<'a> {
         }
     }
 
-    /// Creates i18n metadata (Container with Text and Placeholder nodes) for text with interpolation.
-    /// This is used when bound text appears inside an i18n block.
+    /// The i18n metadata of a text inside an i18n block, from which ingest takes the placeholder
+    /// names of the expressions: a `Container` with a `Text` or a `Placeholder` for each token, or
+    /// a `Text` when no token is an interpolation. The names are those of the enclosing message.
     ///
-    /// The generated structure contains:
-    /// - I18nText nodes for literal text parts
-    /// - I18nPlaceholder nodes for interpolation expressions
-    ///
-    /// Example: "Hello {{name}}!" produces:
-    /// - Container([Text("Hello "), Placeholder("name", "INTERPOLATION"), Text("!")])
-    ///
-    /// Ported from Angular's I18nMetaVisitor._visitTextWithInterpolation in i18n/meta.ts.
-    fn create_i18n_meta_for_text_with_interpolation(
-        &mut self,
-        text: &str,
-        span: Span,
-    ) -> I18nMeta<'a> {
-        let mut children = Vec::new_in(&self.allocator);
-        let mut current_pos = 0;
-
-        // Find all interpolations {{ expr }}
-        while let Some(start) = text[current_pos..].find("{{") {
-            let abs_start = current_pos + start;
-
-            // Add text before interpolation
-            if start > 0 {
-                let text_before = &text[current_pos..abs_start];
-                if !text_before.is_empty() {
-                    let text_atom = Ident::from_in(text_before, &self.allocator);
-                    children.push(I18nNode::Text(I18nText { value: text_atom, source_span: span }));
-                }
-            }
-
-            // Find the closing }}
-            if let Some(end) = text[abs_start + 2..].find("}}") {
-                let abs_end = abs_start + 2 + end;
-                let expr = text[abs_start + 2..abs_end].trim();
-
-                if !expr.is_empty() {
-                    // Generate placeholder name using the i18n placeholder registry, honouring a
-                    // custom name from `// i18n(ph="NAME")` as Angular's i18n parser does.
-                    let base_name = crate::i18n::parser::extract_placeholder_name(expr);
-                    let placeholder_name = self.i18n_placeholder_registry.get_placeholder_name(
-                        base_name.as_deref().unwrap_or("INTERPOLATION"),
-                        expr,
-                    );
-                    let name_atom = Ident::from_in(&placeholder_name, self.allocator);
-                    let value_atom = Ident::from_in(expr, self.allocator);
-
-                    children.push(I18nNode::Placeholder(I18nPlaceholder {
-                        value: value_atom,
-                        name: name_atom,
-                        source_span: span,
-                    }));
-                }
-
-                current_pos = abs_end + 2;
-            } else {
-                // No closing }}, treat rest as text
-                break;
+    /// Ported from Angular's `_visitTextWithInterpolation` in `i18n/i18n_parser.ts`.
+    fn create_i18n_meta_for_text(&self, text: &HtmlText<'a>) -> I18nMeta<'a> {
+        let mut children = Vec::with_capacity_in(text.tokens.len(), &self.allocator);
+        let mut has_interpolation = false;
+        for token in &text.tokens {
+            let name = (token.token_type == InterpolatedTokenType::Interpolation)
+                .then(|| self.message_names.interpolations.get(&token.span.start))
+                .flatten();
+            if let Some(name) = name {
+                has_interpolation = true;
+                children.push(I18nNode::Placeholder(I18nPlaceholder {
+                    value: token.parts.get(1).copied().unwrap_or(Ident::from("")),
+                    name: Ident::from_in(name.as_str(), self.allocator),
+                    source_span: token.span,
+                }));
+            } else if let Some(&value) = token.parts.first().filter(|value| !value.is_empty()) {
+                children.push(I18nNode::Text(I18nText { value, source_span: token.span }));
             }
         }
-
-        // Add remaining text after last interpolation
-        if current_pos < text.len() {
-            let remaining = &text[current_pos..];
-            if !remaining.is_empty() {
-                let text_atom = Ident::from_in(remaining, &self.allocator);
-                children.push(I18nNode::Text(I18nText { value: text_atom, source_span: span }));
-            }
+        if has_interpolation {
+            I18nMeta::Node(I18nNode::Container(I18nContainer { children, source_span: text.span }))
+        } else {
+            I18nMeta::Node(I18nNode::Text(I18nText { value: text.value, source_span: text.span }))
         }
-
-        // Text with an interpolation is always a Container, even `{{ x }}` alone, as in
-        // Angular's _visitTextWithInterpolation; ingest reads placeholder names from it.
-        I18nMeta::Node(I18nNode::Container(I18nContainer { children, source_span: span }))
     }
 
     /// Parses an interpolation expression. Its errors are reported where Angular's
@@ -5911,8 +5445,8 @@ fn is_style_url_resolvable(url: &str) -> bool {
     }
 }
 
-/// Records the placeholder names of each ICU and block in an i18n message, keyed by their start
-/// offset. Angular takes these names from the message (`getPlaceholderName('ICU', ...)`,
+/// Records the placeholder names of an i18n message, keyed by the start offset of what they stand
+/// for. Angular takes these names from the message (`getPlaceholderName('ICU', ...)`,
 /// `getStartBlockPlaceholderName(...)`), giving `ICU_1`, `START_BLOCK_IF_1`, ... as needed.
 fn collect_placeholder_names(
     nodes: &[crate::i18n::ast::Node],
@@ -5941,7 +5475,10 @@ fn collect_placeholder_names(
                 );
                 collect_placeholder_names(&block.children, names);
             }
-            Node::Text(_) | Node::Icu(_) | Node::Placeholder(_) => {}
+            Node::Placeholder(ph) => {
+                names.interpolations.insert(ph.source_span.start.offset, ph.name.clone());
+            }
+            Node::Text(_) | Node::Icu(_) => {}
         }
     }
 }

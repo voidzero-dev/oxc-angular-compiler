@@ -127,7 +127,7 @@ impl MessageBundle {
 
                 Message {
                     nodes,
-                    placeholders: FxHashMap::default(),
+                    placeholders: Default::default(),
                     placeholder_to_message: FxHashMap::default(),
                     meaning: msg.meaning,
                     description: msg.description,
@@ -266,7 +266,7 @@ mod tests {
     fn create_test_message(text: &str) -> Message {
         Message::new(
             vec![Node::Text(Text::new(text.to_string(), crate::util::ParseSourceSpan::default()))],
-            FxHashMap::default(),
+            Default::default(),
             FxHashMap::default(),
             String::new(),
             String::new(),

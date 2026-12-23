@@ -1058,6 +1058,16 @@ fn ingest_bound_text<'a>(
         view.create.push(text_op);
     }
 
+    // Angular throws here for the text of `<textarea>{{ x }}</textarea>` in an i18n block: the
+    // message holds it as a text, not as placeholders.
+    if matches!(&bound_text.i18n, Some(I18nMeta::Node(I18nNode::Text(_))))
+        && job.emit_errors.is_empty()
+    {
+        job.emit_errors.push(OxcDiagnostic::error(
+            "Unhandled i18n metadata type for text interpolation: Text",
+        ));
+    }
+
     // Extract i18n placeholders from the bound text's i18n metadata
     // Ported from Angular's ingestBoundText (ingest.ts lines 485-495)
     let i18n_placeholders: Vec<'_, Ident<'_>> = match &bound_text.i18n {
@@ -1165,22 +1175,19 @@ fn ingest_icu<'a>(job: &mut ComponentCompilationJob<'a>, view_xref: XrefId, icu:
         view.create.push(start_op);
     }
 
-    // Process vars (bound text expressions)
-    // In Rust, vars is typed as HashMap<Ident, R3BoundText> so no runtime check needed
+    // Angular goes through `Object.entries({...icu.vars, ...icu.placeholders})`, which lists the
+    // names that are array indexes (`// i18n(ph="1")`) first.
+    let mut placeholders = icu.placeholders.into_iter().peekable();
+    while let Some((placeholder_name, placeholder)) =
+        placeholders.next_if(|(name, _)| crate::i18n::ast::js_array_index(name).is_some())
+    {
+        ingest_icu_placeholder(job, view_xref, placeholder_name, placeholder);
+    }
     for (placeholder_name, bound_text) in icu.vars {
         ingest_bound_text(job, view_xref, bound_text, Some(placeholder_name));
     }
-
-    // Process placeholders (text or bound text)
-    for (placeholder_name, placeholder) in icu.placeholders {
-        match placeholder {
-            R3IcuPlaceholder::Text(text) => {
-                ingest_text(job, view_xref, text, Some(placeholder_name));
-            }
-            R3IcuPlaceholder::BoundText(bound_text) => {
-                ingest_bound_text(job, view_xref, bound_text, Some(placeholder_name));
-            }
-        }
+    for (placeholder_name, placeholder) in placeholders {
+        ingest_icu_placeholder(job, view_xref, placeholder_name, placeholder);
     }
 
     // Create IcuEndOp
@@ -1191,6 +1198,19 @@ fn ingest_icu<'a>(job: &mut ComponentCompilationJob<'a>, view_xref: XrefId, icu:
 
     if let Some(view) = job.view_mut(view_xref) {
         view.create.push(end_op);
+    }
+}
+
+/// Ingests a placeholder of an ICU: a text or an interpolation.
+fn ingest_icu_placeholder<'a>(
+    job: &mut ComponentCompilationJob<'a>,
+    view_xref: XrefId,
+    name: Ident<'a>,
+    placeholder: R3IcuPlaceholder<'a>,
+) {
+    match placeholder {
+        R3IcuPlaceholder::Text(text) => ingest_text(job, view_xref, text, Some(name)),
+        R3IcuPlaceholder::BoundText(text) => ingest_bound_text(job, view_xref, text, Some(name)),
     }
 }
 

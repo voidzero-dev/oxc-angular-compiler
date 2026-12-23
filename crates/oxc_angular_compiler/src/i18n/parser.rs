@@ -15,11 +15,10 @@ use crate::ast::html::{
     InterpolatedToken, InterpolatedTokenType,
 };
 use crate::i18n::ast::{
-    BlockPlaceholder, Container, Icu, IcuPlaceholder, Message, MessagePlaceholder, Node,
-    Placeholder, TagPlaceholder, Text,
+    BlockPlaceholder, Container, Icu, IcuPlaceholder, Message, MessagePlaceholder,
+    MessagePlaceholders, Node, Placeholder, TagPlaceholder, Text, set_js_property,
 };
 use crate::i18n::placeholder::PlaceholderRegistry;
-use crate::parser::html::is_void_element;
 use crate::util::lone_surrogate::push_joined;
 use crate::util::{ParseSourceFile, ParseSourceSpan};
 
@@ -33,7 +32,7 @@ pub struct I18nVisitorContext {
     /// Placeholder name registry for generating unique names.
     pub placeholder_registry: PlaceholderRegistry,
     /// Map from placeholder name to content.
-    pub placeholders: FxHashMap<String, MessagePlaceholder>,
+    pub placeholders: MessagePlaceholders,
     /// Map from placeholder name to nested message.
     pub placeholder_to_message: FxHashMap<String, Message>,
     /// Source file for span conversion.
@@ -46,7 +45,7 @@ impl I18nVisitorContext {
             is_icu: false,
             icu_depth: 0,
             placeholder_registry: PlaceholderRegistry::default(),
-            placeholders: FxHashMap::default(),
+            placeholders: MessagePlaceholders::default(),
             placeholder_to_message: FxHashMap::default(),
             source_file,
         }
@@ -203,8 +202,9 @@ impl I18nMessageFactory {
         }
         let value = text.value.as_str();
 
-        // Check if text contains interpolations
-        if value.contains("{{") && value.contains("}}") {
+        // A text node that was not parsed from a template has no tokens. The `{{ }}` of a single
+        // token (`<textarea>{{ x }}</textarea>`) is text.
+        if text.tokens.is_empty() && value.contains("{{") && value.contains("}}") {
             return Some(self.visit_text_with_interpolation(value, text.span, context));
         }
 
@@ -307,7 +307,8 @@ impl I18nMessageFactory {
                         format!("{{{{{}}}}}", expr)
                     };
 
-                    context.placeholders.insert(
+                    set_js_property(
+                        &mut context.placeholders,
                         ph_name.clone(),
                         MessagePlaceholder {
                             text: placeholder_text,
@@ -410,7 +411,8 @@ impl I18nMessageFactory {
                         format!("{}{}{}", start_marker, normalized, end_marker)
                     };
 
-                    context.placeholders.insert(
+                    set_js_property(
+                        &mut context.placeholders,
                         ph_name.clone(),
                         MessagePlaceholder {
                             text: placeholder_text,
@@ -486,7 +488,7 @@ impl I18nMessageFactory {
                 None,
             );
             let case_node = Node::Container(Container::new(case_nodes, case_span));
-            cases.insert(case.value.to_string(), case_node);
+            set_js_property(&mut cases, case.value.to_string(), case_node);
         }
 
         // Store the ICU type string as-is (for placeholder naming and serialization)
@@ -519,7 +521,8 @@ impl I18nMessageFactory {
                 .placeholder_registry
                 .get_unique_placeholder(&format!("VAR_{}", icu_type.to_uppercase()));
             icu.expression_placeholder = Some(exp_ph.clone());
-            context.placeholders.insert(
+            set_js_property(
+                &mut context.placeholders,
                 exp_ph,
                 MessagePlaceholder {
                     text: expansion.switch_value.to_string(),
@@ -540,37 +543,10 @@ impl I18nMessageFactory {
             let ph_name =
                 context.placeholder_registry.get_placeholder_name("ICU", &icu_span.to_string());
 
-            // Create a nested message containing the ICU node
-            // We clone the ICU and create a message with it set as isIcu=true
-            let mut nested_icu = icu.clone();
-            let exp_ph = context
-                .placeholder_registry
-                .get_unique_placeholder(&format!("VAR_{}", icu_type.to_uppercase()));
-            nested_icu.expression_placeholder = Some(exp_ph.clone());
-
-            let mut nested_placeholders = FxHashMap::default();
-            nested_placeholders.insert(
-                exp_ph,
-                MessagePlaceholder {
-                    text: expansion.switch_value.to_string(),
-                    source_span: ParseSourceSpan::from_offsets(
-                        &context.source_file,
-                        expansion.switch_value_span.start,
-                        expansion.switch_value_span.end,
-                        None,
-                        None,
-                    ),
-                },
-            );
-
-            let nested_message = Message::new(
-                vec![Node::Icu(nested_icu)],
-                nested_placeholders,
-                FxHashMap::default(),
-                String::new(),
-                String::new(),
-                String::new(),
-            );
+            // Angular: `toI18nMessage([icu], ...)`, a message with a placeholder registry of
+            // its own.
+            let nested_message =
+                self.create_icu_message(expansion, Arc::clone(&context.source_file));
             context.placeholder_to_message.insert(ph_name.clone(), nested_message);
 
             Some(Node::IcuPlaceholder(IcuPlaceholder::new(icu, ph_name, icu_span)))
@@ -636,7 +612,8 @@ impl I18nMessageFactory {
         );
 
         // Record the placeholder content
-        context.placeholders.insert(
+        set_js_property(
+            &mut context.placeholders,
             start_name.clone(),
             MessagePlaceholder {
                 text: start_source_span.to_string(),
@@ -645,7 +622,8 @@ impl I18nMessageFactory {
         );
         if !is_void {
             let close_span = end_source_span.clone().unwrap_or_else(|| source_span.clone());
-            context.placeholders.insert(
+            set_js_property(
+                &mut context.placeholders,
                 close_name,
                 MessagePlaceholder { text: format!("</{tag_name}>"), source_span: close_span },
             );
@@ -722,7 +700,8 @@ impl I18nMessageFactory {
         );
 
         // Record the placeholder content
-        context.placeholders.insert(
+        set_js_property(
+            &mut context.placeholders,
             start_name.clone(),
             MessagePlaceholder {
                 text: start_source_span.to_string(),
@@ -730,7 +709,8 @@ impl I18nMessageFactory {
             },
         );
         let close_span = end_source_span.clone().unwrap_or_else(|| source_span.clone());
-        context.placeholders.insert(
+        set_js_property(
+            &mut context.placeholders,
             close_name,
             MessagePlaceholder { text: format!("</{tag_name}>"), source_span: close_span },
         );
@@ -796,7 +776,8 @@ impl I18nMessageFactory {
         );
 
         // Record the placeholder content
-        context.placeholders.insert(
+        set_js_property(
+            &mut context.placeholders,
             start_name.clone(),
             MessagePlaceholder {
                 text: start_source_span.to_string(),
@@ -804,7 +785,8 @@ impl I18nMessageFactory {
             },
         );
         let close_span = end_source_span.clone().unwrap_or_else(|| source_span.clone());
-        context.placeholders.insert(
+        set_js_property(
+            &mut context.placeholders,
             close_name,
             MessagePlaceholder {
                 text: end_source_span.map(|s| s.to_string()).unwrap_or_else(|| "}".to_string()),
@@ -838,38 +820,12 @@ fn tag_placeholder_attrs(element: &HtmlElement<'_>) -> IndexMap<String, String> 
     attrs
 }
 
-/// The signature Angular's `PlaceholderRegistry` names an element's start tag
-/// placeholder by (`_hashTag`), for the element with full name `full_name`: two start
-/// tags with the same signature share one placeholder.
-pub(crate) fn start_tag_placeholder_signature(
-    element: &HtmlElement<'_>,
-    full_name: &str,
-) -> String {
-    PlaceholderRegistry::hash_tag(
-        full_name,
-        &tag_placeholder_attrs(element),
-        is_void_element(full_name),
-    )
-}
-
-/// The signature Angular's `PlaceholderRegistry` names a block's start placeholder by
-/// (`_hashBlock`). `@switch` has no placeholder.
-pub(crate) fn start_block_placeholder_signature(block: &HtmlBlock<'_>) -> Option<String> {
-    let name = block.name.as_str();
-    if name == "switch" {
-        return None;
-    }
-    let parameters: Vec<String> =
-        block.parameters.iter().map(|p| p.expression.to_string()).collect();
-    Some(PlaceholderRegistry::hash_block(name, &parameters))
-}
-
 /// Extracts a custom placeholder name from an expression if present.
 /// Looks for a trailing comment like `// i18n(ph="CUSTOM_NAME")` in the expression, allowing
 /// whitespace between the parts (`// i18n(ph = 'name')`), as Angular's `_CUSTOM_PH_EXP` does.
 ///
 /// Returns `Some(name)` if a custom placeholder name is found, `None` otherwise.
-pub(crate) fn extract_placeholder_name(expression: &str) -> Option<String> {
+fn extract_placeholder_name(expression: &str) -> Option<String> {
     // Angular: /\/\/[\s\S]*i18n[\s\S]*\([\s\S]*ph[\s\S]*=[\s\S]*("|')([\s\S]*?)\1[\s\S]*\)/
     let rest = &expression[expression.find("//")?..];
     let rest = &rest[rest.find("i18n")?..];

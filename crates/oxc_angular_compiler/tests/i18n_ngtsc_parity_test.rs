@@ -1,0 +1,129 @@
+//! i18n messages and their placeholders, compared with ngtsc.
+//!
+//! Every expected output, message and offset is what `@angular/compiler-cli` of the named
+//! version (22.3.3 for [`LATEST`]) gives for the same inline template. The output is compared
+//! without whitespace, and with the quotes of our printer.
+
+use oxc_allocator::Allocator;
+use oxc_angular_compiler::{
+    AngularVersion, TransformOptions, TransformResult, transform_angular_file,
+};
+
+const LATEST: &str = "22.3.3";
+
+const PREFIX: &str = "import { Component } from '@angular/core';\n\
+     @Component({ selector: 'x', template: `";
+
+fn transform(version: &str, template: &str) -> TransformResult {
+    let source = format!("{PREFIX}{template}` }})\nexport class X {{ [k: string]: any }}\n");
+    let allocator = Allocator::default();
+    let options = TransformOptions {
+        angular_version: AngularVersion::parse(version),
+        emit_class_metadata: false,
+        ..Default::default()
+    };
+    transform_angular_file(&allocator, "x.ts", &source, Some(&options), None)
+}
+
+/// Checks that the output has each of `expected`, written without whitespace.
+#[track_caller]
+fn check(version: &str, template: &str, expected: &[&str]) {
+    let result = transform(version, template);
+    assert!(result.diagnostics.is_empty(), "`{template}`: {:?}", result.diagnostics);
+    let code: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
+    for part in expected {
+        assert!(code.contains(part), "`{template}`: missing `{part}` in:\n{code}");
+    }
+}
+
+/// Checks the messages of the errors.
+#[track_caller]
+fn check_errors(version: &str, template: &str, expected: &[&str]) {
+    let diagnostics = transform(version, template).diagnostics;
+    let messages: Vec<&str> = diagnostics.iter().map(|d| d.message.as_ref()).collect();
+    assert_eq!(messages, expected, "`{template}`");
+}
+
+#[test]
+fn interpolations_have_the_names_of_the_message() {
+    // Named by the raw text of the expression, so the two are not the same placeholder.
+    check(
+        LATEST,
+        "<div i18n>Hi {{ name }}, dear {{name}}</div>",
+        &[
+            r#"$localize`Hi${"\uFFFD0\uFFFD"}:INTERPOLATION:,dear${"\uFFFD1\uFFFD"}:INTERPOLATION_1:`"#,
+        ],
+    );
+    // The expressions of an ICU are named before those of the text after it.
+    check(
+        LATEST,
+        "<div i18n>{n, plural, =1 {{{a}} x} other {{{b}}}} {{b}} {{a}}</div>",
+        &[
+            r#"$localize`${i18n_0}:ICU@@3215748403175940681:${"\uFFFD3\uFFFD"}:INTERPOLATION_1:${"\uFFFD4\uFFFD"}:INTERPOLATION:`"#,
+        ],
+    );
+    // The message has the content of `@empty` after that of `@for`, the view order is another one.
+    check(
+        LATEST,
+        "<div i18n>@for (x of items; track x) {{{x}}} @empty {{{y}}}</div>",
+        &[
+            r#"${"\uFFFD0:1\uFFFD"}:INTERPOLATION:${"\uFFFD/*3:1\uFFFD"}:CLOSE_BLOCK_FOR:"#,
+            r#"${"\uFFFD0:2\uFFFD"}:INTERPOLATION_1:${"\uFFFD/*4:2\uFFFD"}:CLOSE_BLOCK_EMPTY:"#,
+        ],
+    );
+    check(
+        LATEST,
+        "<div i18n>{{ '}}' }} {{x}}</div>",
+        &[
+            r#"$localize`${"\uFFFD0\uFFFD"}:INTERPOLATION:${"\uFFFD1\uFFFD"}:INTERPOLATION_1:`"#,
+            r#"ɵɵi18nExp("}}")(ctx.x);"#,
+        ],
+    );
+}
+
+#[test]
+fn an_interpolation_in_raw_text_is_no_placeholder() {
+    check_errors(
+        LATEST,
+        "<div i18n>a <textarea>{{x}}</textarea></div>",
+        &["Unhandled i18n metadata type for text interpolation: Text"],
+    );
+}
+
+#[test]
+fn icu_placeholders_are_those_of_the_message() {
+    check(
+        LATEST,
+        "<div i18n>{x, select, a {{{ '}}' }} t} other {o}}</div>",
+        &[
+            r#"{"INTERPOLATION":"\uFFFD1\uFFFD","VAR_SELECT":"\uFFFD0\uFFFD"}"#,
+            r#"ɵɵi18nExp(ctx.x)("}}");"#,
+        ],
+    );
+    // In the order of the message: an element's content, its start tag, what follows it.
+    check(
+        LATEST,
+        r#"<div i18n>{x, select, a {<i title="{{a}}">{{c}}</i>{{b}}} other {{{y}}}}</div>"#,
+        &["ɵɵi18nExp(ctx.x)(ctx.c)(ctx.a)(ctx.b)(ctx.y);"],
+    );
+}
+
+#[test]
+fn icu_cases_and_placeholders_have_the_key_order_of_javascript() {
+    // The ids are of `1 {one} 2 {two} b {B} other {o}`.
+    check(
+        LATEST,
+        "<div i18n>{x, select, b {B} 2 {two} 1 {one} other {o}}</div>",
+        &["MSG_EXTERNAL_9192447411558370309$$", "{VAR_SELECT,select,1{one}2{two}b{B}other{o}}"],
+    );
+    check(
+        LATEST,
+        "<div i18n>hello {x, plural, other {o} =1 {one} 10 {ten} 2 {two}} bye</div>",
+        &["MSG_EXTERNAL_4930170621687269094$$", ":ICU@@3931617612944751416:"],
+    );
+    check(
+        LATEST,
+        r#"<div i18n>{x, select, a {{{ a // i18n(ph="foo bar") }}} other {{{ b // i18n(ph='1') }}}}</div>"#,
+        &["ɵɵi18nExp(ctx.b)(ctx.x)(ctx.a);"],
+    );
+}
