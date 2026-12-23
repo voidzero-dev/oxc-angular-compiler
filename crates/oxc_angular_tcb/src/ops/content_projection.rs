@@ -128,7 +128,7 @@ fn should_check(children: &[R3Node<'_>], preserves_whitespaces: bool) -> bool {
         // `@let` declarations don't render anything so they don't affect content projection. And
         // upstream has no comments here.
         R3Node::LetDeclaration(_) | R3Node::Comment(_) => false,
-        // Normally `preserveWhitspaces` would have been accounted for during parsing, however
+        // Normally `preserveWhitespaces` would have been accounted for during parsing, however
         // in `ngtsc/annotations/component/src/resources.ts#parseExtractedTemplate` we enable
         // `preserveWhitespaces` to preserve the accuracy of source maps diagnostics. This means
         // that we have to account for it here since the presence of text nodes affects the
