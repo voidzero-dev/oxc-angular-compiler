@@ -217,6 +217,29 @@ fn an_unknown_block_name_is_an_error_before_20_1_1() {
     }
 }
 
+/// `@content` was text between 20.1.1 and 22.1.0-next.0. The error for the block is ngtsc's:
+/// the JIT compiler throws "Unsupported template node: ContentBlock".
+#[test]
+fn content_blocks_since_22_1() {
+    let template = "@content (a) {x}";
+    assert_errors(template, "20.1.0", &["Unrecognized block @content."]);
+    for version in ["20.1.1", "22.0.0"] {
+        assert_code("@content x", version, r#""@contentx""#);
+        assert_errors(
+            template,
+            version,
+            &["Unexpected character \"EOF\"", "Invalid ICU message. Missing '}'."],
+        );
+    }
+    for version in ["22.1.0-next.0", "22.1.0"] {
+        assert_errors(
+            template,
+            version,
+            &["@content blocks are only valid as direct children of foreign components."],
+        );
+    }
+}
+
 /// `@boundary` was text between 20.1.1 and 22.2.0-next.6.
 #[test]
 fn boundary_blocks_are_text_before_22_2() {
