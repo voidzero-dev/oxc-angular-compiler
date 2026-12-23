@@ -614,3 +614,13 @@ fn i18n_expressions_come_first_before_20_0_0_rc_1() {
     assert_has(&full(template, "19.2.17"), "lettmp_2_0;");
     assert_has(&full(template, "20.0.7"), "lettmp_1_0;");
 }
+
+/// Before 22.2.4 a template literal in a template could miss its end. Its last expression is not
+/// printed then. Verified against ngtsc 20.3.36, 21.2.28 and 22.0.8.
+#[test]
+fn a_template_literal_without_an_end() {
+    let template = r#"<b [title]="\`x\${a}y\${b {c}\`"></b>"#;
+    for version in ["20.3.36", "21.2.28", "22.0.8"] {
+        assert_has(&full(template, version), "i0.ɵɵproperty(\"title\",`x${ctx.a}y`);");
+    }
+}
