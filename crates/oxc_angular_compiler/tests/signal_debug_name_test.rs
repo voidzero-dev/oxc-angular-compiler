@@ -460,3 +460,22 @@ const e = afterRenderEffect(() => {});
         assert_eq!(named, names, "{version:?}\n{code}");
     }
 }
+
+/// ngtsc looks the function up by its source text to compare the module since
+/// 21.0.1, so a name written with an escape gets no `debugName`.
+#[test]
+fn a_function_name_with_an_escape_gets_no_debug_name() {
+    let source = r"
+import { signal, computed } from '@angular/core';
+const a = \u0073ignal(1);
+const b = computed(() => 2);
+";
+    let named = |version| {
+        let options = TransformOptions { angular_version: version, ..TransformOptions::default() };
+        let code = transform_with(source, &options);
+        ["a", "b"].map(|name| code.contains(&spread(name)))
+    };
+    assert_eq!(named(None), [false, true]);
+    assert_eq!(named(Some(AngularVersion::new(21, 0, 1))), [false, true]);
+    assert_eq!(named(Some(AngularVersion::new(21, 0, 0))), [true, true]);
+}

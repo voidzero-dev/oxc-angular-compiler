@@ -381,6 +381,12 @@ impl AngularVersion {
         }
     }
 
+    /// Check if ngtsc's `signalMetadataTransform` looks the function up by its
+    /// source text, to know its package (v21.0.1+, with `httpResource`).
+    pub fn names_signals_by_source_text(&self) -> bool {
+        self.is_at_least(21, 0, 1)
+    }
+
     /// Check if ngtsc's `signalMetadataTransform` also names a required query
     /// (`viewChild.required('x')`; v22.0.6+ / v22.1.0-next.5+). Before, it
     /// took the locator for the options of the call and left it alone.
