@@ -623,3 +623,30 @@ fn query_temporary_is_declared_at_its_first_use() {
         "if((rf&2)){i0.ɵɵqueryAdvance(2);let_t;(i0.ɵɵqueryRefresh((_t=i0.ɵɵloadQuery()))&&(ctx.x=_t.first));",
     );
 }
+
+/// Metadata expressions are emitted as written, whatever their syntax: one that
+/// the output AST has no node for used to drop the whole value it was part of.
+#[test]
+fn metadata_expressions_of_any_syntax() {
+    let code = compile(
+        "import { Component, Directive, Injectable, InjectionToken, NgModule, ViewChild } from '@angular/core';
+const T = new InjectionToken<any>('t'); let n = 0; declare const o: any;
+@Component({ selector: 'a-a', template: '', providers: [{ provide: T, useValue: /ab+c/gi }, { provide: T, useValue: 10n }], viewProviders: [{ provide: T, useValue: import.meta.url }], animations: [{ x: ~5 }] }) export class A {}
+@Directive({ selector: '[b]', providers: [{ provide: T, useValue: n++ }, { provide: T, useFactory: () => { o.x = 1; return delete o.a; } }] }) export class B { @ViewChild('v', { read: o.r ??= 1 }) v: any }
+@NgModule({ providers: [{ provide: T, useValue: import(\"./x\") }] }) export class M {}
+@Injectable({ providedIn: 'root', useValue: /x/ as any }) export class I {}",
+    );
+    for expected in [
+        "features:[i0.ɵɵProvidersFeature([{provide:T,useValue:/ab+c/gi},{provide:T,useValue:10n}],[{provide:T,useValue:import.meta.url}])]",
+        "data:{animation:[{x:~5}]}",
+        "features:[i0.ɵɵProvidersFeature([{provide:T,useValue:n++},{provide:T,useFactory:()=>{o.x=1;returndeleteo.a;}}])]",
+        "i0.ɵɵviewQuery(_c0,5,o.r??=1);",
+        "defineInjector({providers:[{provide:T,useValue:import(\"./x\")}]})",
+        "(__ngConditionalFactory__=/x/);",
+        // `setClassMetadata` shows the same arguments.
+        "args:[{selector:\"a-a\",template:\"\",providers:[{provide:T,useValue:/ab+c/gi},{provide:T,useValue:10n}],viewProviders:[{provide:T,useValue:import.meta.url}],animations:[{x:~5}]}]",
+        "args:[\"v\",{read:o.r??=1}]",
+    ] {
+        assert_contains(&code, expected);
+    }
+}
