@@ -1600,6 +1600,8 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
     // The quote of the string `current_selector` starts in, when an escaped
     // brace in that string ended the rule before it.
     let mut selector_quote: Option<u8> = None;
+    // Whether `current_selector` starts right after the `}` of a block.
+    let mut after_block = false;
     let mut in_declaration = false;
     let mut declaration_depth: u32 = 0;
     let mut declaration_start = 0; // Where the current rule body starts in `result`
@@ -1763,6 +1765,7 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
                     result.push('}');
                     unscoped_content.clear();
                     in_unscoped_at_rule = false;
+                    after_block = true;
                     at_rule_depth = at_rule_depth.saturating_sub(1);
                 } else {
                     unscoped_content.push(c);
@@ -1784,10 +1787,11 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
         {
             // Flush any pending selector
             if !current_selector.is_empty() {
-                result.push_str(&current_selector);
+                push_text(result, &current_selector, scoper, selector_quote, after_block);
                 current_selector.clear();
                 selector_quote = None;
             }
+            after_block = false;
             in_at_rule_header = true;
             at_rule_header.clear();
             at_rule_header.push(c);
@@ -1834,9 +1838,10 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
         if at_rule_depth > 0 && c == '}' && !in_declaration {
             // Text with no `{` before the `}` (`@media x { .a {} b }`) is not
             // a rule; Angular leaves it unscoped, in place.
-            result.push_str(&current_selector);
+            push_text(result, &current_selector, scoper, selector_quote, after_block);
             current_selector.clear();
             selector_quote = None;
+            after_block = true;
             at_rule_depth = at_rule_depth.saturating_sub(1);
             result.push(c);
             continue;
@@ -1850,6 +1855,7 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
                 declaration_depth -= 1;
                 if declaration_depth == 0 {
                     in_declaration = false;
+                    after_block = true;
                     if css_nesting {
                         // The body is `css` up to this `}`.
                         let body = &css[body_start..css.len() - chars.as_str().len() - 1];
@@ -1869,7 +1875,8 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
             // Only v22.2+ reads it (`scope_rule_body`).
             rule_has_deep_combinator =
                 css_nesting && scoper.contains_deep(&current_selector, selector_quote);
-            let scoped = scope_rule_selector(&current_selector, scoper, selector_quote);
+            let scoped =
+                scope_rule_selector(&current_selector, scoper, selector_quote, after_block, true);
             result.push_str(&scoped);
             result.push('{');
             current_selector.clear();
@@ -1880,9 +1887,10 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
             body_start = css.len() - chars.as_str().len();
         } else if c == '}' {
             // A stray `}`: keep the text before it unscoped, in place.
-            result.push_str(&current_selector);
+            push_text(result, &current_selector, scoper, selector_quote, after_block);
             current_selector.clear();
             selector_quote = None;
+            after_block = false;
             result.push(c);
         } else {
             current_selector.push(c);
@@ -1905,7 +1913,23 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
 
     // Text after the last rule is kept, like `processRules` keeps what
     // `_ruleRe` does not match (`.a { .b {}  }` keeps the spaces before `}`).
-    result.push_str(&current_selector);
+    push_text(result, &current_selector, scoper, selector_quote, after_block);
+}
+
+/// Adds the text `raw`, which no `{` follows. Angular leaves it alone, but before v22.2 scopes each
+/// part of it that ends in a `;`.
+fn push_text(
+    result: &mut String,
+    raw: &str,
+    scoper: &mut SelectorScoper,
+    quote: Option<u8>,
+    after_block: bool,
+) {
+    if scoper.css_nesting || !raw.contains(';') {
+        result.push_str(raw);
+    } else {
+        result.push_str(&scope_rule_selector(raw, scoper, quote, after_block, false));
+    }
 }
 
 /// Whether an `@` read after `text` (the text since the last rule) starts an
@@ -2606,8 +2630,16 @@ fn apply_simple_selector_scope(selector: &str, host_selector: &str) -> String {
 /// have none and are only scoped before v22.2.
 ///
 /// `quote` is the quote of the string `raw` starts in, if any; the text after
-/// a `;` (outside strings) starts outside.
-fn scope_rule_selector(raw: &str, scoper: &mut SelectorScoper, quote: Option<u8>) -> String {
+/// a `;` (outside strings) starts outside. With `after_block`, `raw` starts after
+/// the `}` of a block, whose rule includes the next `;` when only whitespace is
+/// before it. Without `has_block` the last rule is only text.
+fn scope_rule_selector(
+    raw: &str,
+    scoper: &mut SelectorScoper,
+    quote: Option<u8>,
+    after_block: bool,
+    has_block: bool,
+) -> String {
     let segments = split_outside_strings_from(raw, b';', quote);
     let mut result = String::with_capacity(raw.len() * 2);
     let last = segments.len() - 1;
@@ -2615,7 +2647,12 @@ fn scope_rule_selector(raw: &str, scoper: &mut SelectorScoper, quote: Option<u8>
         if i > 0 {
             result.push(';');
         }
-        if i < last && scoper.css_nesting {
+        let is_text = if i < last {
+            scoper.css_nesting || (i == 0 && after_block && segment.chars().all(is_js_space))
+        } else {
+            !has_block
+        };
+        if is_text {
             result.push_str(segment);
         } else {
             let quote = if i == 0 { quote } else { None };
@@ -4639,6 +4676,30 @@ mod tests {
         assert_eq!(unescape_quotes(r"a\\\'", true), r"a\\'");
         assert_eq!(unescape_quotes(r"\\'", true), r"\\'");
         assert_eq!(unescape_quotes(r"a\'b", false), r"a\'b");
+    }
+
+    /// Expected values from ngtsc 21.2.28 and 22.3.4.
+    #[test]
+    fn test_a_rule_without_a_block_before_v22_2() {
+        for (css, before, now) in [
+            ("a{c:d} ; b{e:f}", "a[c]{c:d} ; b[c]{e:f}", "a[c]{c:d} ; b[c]{e:f}"),
+            (
+                "@media x{a{c:d}} ; b{e:f}",
+                "@media x{a[c]{c:d}} ; b[c]{e:f}",
+                "@media x{a[c]{c:d}} ; b[c]{e:f}",
+            ),
+            ("@media x{ ; b{e:f}}", "@media x{   ; b[c]{e:f}}", "@media x{ ; b[c]{e:f}}"),
+            ("a{c:d}} ; b{e:f}", "a[c]{c:d}}   ; b[c]{e:f}", "a[c]{c:d}} ; b[c]{e:f}"),
+            ("a{c:d} x;", "a[c]{c:d} x[c];", "a[c]{c:d} x;"),
+            ("@media y{a{b:c} x;}", "@media y{a[c]{b:c} x[c];}", "@media y{a[c]{b:c} x;}"),
+            ("x; @media y{a{b:c}}", "x[c]; @media y{a[c]{b:c}}", "x; @media y{a[c]{b:c}}"),
+            ("::ng-deep x;", "x;", "::ng-deep x;"),
+        ] {
+            for (version, expected) in [("21.2.28", before), ("22.3.4", now)] {
+                let version = AngularVersion::parse(version);
+                assert_eq!(shim_css_text_for_version(css, "c", "h", version), expected, "{css}");
+            }
+        }
     }
 
     #[test]
