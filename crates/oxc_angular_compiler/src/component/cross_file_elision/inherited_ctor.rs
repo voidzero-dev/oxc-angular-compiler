@@ -145,8 +145,9 @@ impl CrossFileAnalyzer {
         // The constructor parameter types that end at an interface, type
         // alias or `const enum` in another file, as when the file is
         // compiled (and with `iterator` from the compiled file's project).
+        let classes = crate::util::declared_classes(program);
         let ends = crate::component::transform::imported_type_ends(
-            program,
+            &classes,
             &mut import_map,
             self,
             file,
@@ -154,8 +155,7 @@ impl CrossFileAnalyzer {
         );
         let consts =
             ends.record(collect_string_consts(&allocator, program)).with_iterator_value(iterator);
-        let classes: Vec<_> =
-            crate::util::declared_classes(program).into_iter().map(|site| site.class).collect();
+        let classes: Vec<_> = classes.into_iter().map(|site| site.class).collect();
         let merged_namespaces = merged_namespace_scopes(program, semantic.scoping());
         let scope = StrictScope {
             scoping: semantic.scoping(),

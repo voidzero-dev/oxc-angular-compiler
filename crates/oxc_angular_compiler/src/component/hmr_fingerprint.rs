@@ -18,7 +18,7 @@
 use std::hash::{DefaultHasher, Hasher};
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Class, Expression, ObjectPropertyKind, Program, PropertyKey};
+use oxc_ast::ast::{Class, Expression, ObjectPropertyKind, PropertyKey};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
 
@@ -61,16 +61,16 @@ pub fn component_hmr_fingerprint(
         return fingerprint_with_exclusions(source, Vec::new(), Vec::new());
     }
     let consts = collect_string_consts(allocator, &parser_ret.program);
-    hmr_fingerprint_of_program(&parser_ret.program, source, &consts, |name| {
-        class_names.contains(&name)
-    })
+    let classes = crate::util::declared_classes(&parser_ret.program);
+    hmr_fingerprint_of_classes(&classes, source, &consts, |name| class_names.contains(&name))
 }
 
-/// [`component_hmr_fingerprint`] on an already parsed program. `consts` must
+/// [`component_hmr_fingerprint`] of an already parsed program with these
+/// [`declared_classes`](crate::util::declared_classes). `consts` must
 /// be collected from the same program; `is_compiled` says which class names
 /// to read.
-pub(super) fn hmr_fingerprint_of_program(
-    program: &Program<'_>,
+pub(super) fn hmr_fingerprint_of_classes(
+    declared_classes: &[crate::util::DeclaredClass<'_, '_>],
     source: &str,
     consts: &StringConsts<'_>,
     is_compiled: impl Fn(&str) -> bool,
@@ -80,9 +80,8 @@ pub(super) fn hmr_fingerprint_of_program(
     // Every class the transform compiles, nested ones too. A name two classes
     // declare compiles without HMR, so neither is read, nor is a `namespace`
     // member.
-    let declared_classes = crate::util::declared_classes(program);
-    let ambiguous = super::transform::ambiguous_class_names(&declared_classes);
-    for declared in &declared_classes {
+    let ambiguous = super::transform::ambiguous_class_names(declared_classes);
+    for declared in declared_classes {
         let class = declared.class;
         let Some(id) = &class.id else { continue };
         if declared.namespace.is_some()
