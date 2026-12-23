@@ -7,7 +7,8 @@
 //! declares is checked: a class or value of another file is taken to be right.
 
 use oxc_ast::ast::{
-    ArrayExpressionElement, Class, Expression, ObjectExpression, ObjectPropertyKind,
+    ArrayExpressionElement, CallExpression, Class, ClassElement, Expression, ObjectExpression,
+    ObjectPropertyKind, TSType,
 };
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::{GetSpan, Span};
@@ -17,6 +18,7 @@ use crate::diagnostics::{ErrorCode, FatalError, ng_error};
 use crate::directive::{
     Evaluator, RefKind, StringConsts, Value, angular_class_decorator, class_decorator_config,
     config_property, evaluate_boolean, find_angular_class_decorator, forward_ref_target,
+    returns_only,
 };
 use crate::util::DeclaredClass;
 
@@ -239,18 +241,142 @@ fn unwrapped<'a>(expr: &'a Expression<'a>) -> &'a Expression<'a> {
     }
 }
 
-/// Where the value of `expr` comes from: the initializer of the variable of
-/// this file that it names, or `expr` itself.
+/// How often [`source`] follows a name: names can lead to each other in a circle.
+const SOURCE_LIMIT: u32 = 16;
+
+/// Where the value of `expr` comes from: the initializer of the variable,
+/// static field, property or array element of this file that it names, or
+/// `expr` itself.
 fn source<'a>(expr: &'a Expression<'a>, consts: &StringConsts<'a>) -> &'a Expression<'a> {
-    // Variables can name each other in a circle.
-    const LIMIT: usize = 16;
+    source_within(expr, consts, &mut { SOURCE_LIMIT })
+}
+
+fn source_within<'a>(
+    expr: &'a Expression<'a>,
+    consts: &StringConsts<'a>,
+    limit: &mut u32,
+) -> &'a Expression<'a> {
     let mut expr = unwrapped(expr);
-    for _ in 0..LIMIT {
-        let Expression::Identifier(id) = expr else { break };
-        let Some(init) = consts.scope().initializer(&id.name) else { break };
+    while let Some(left) = limit.checked_sub(1) {
+        *limit = left;
+        let init = match expr {
+            Expression::Identifier(id) => consts.scope().initializer(&id.name),
+            Expression::StaticMemberExpression(member) => {
+                member_source(&member.object, &member.property.name, consts, limit)
+            }
+            Expression::ComputedMemberExpression(member) => match &member.expression {
+                Expression::StringLiteral(key) => key
+                    .value
+                    .as_str()
+                    .and_then(|key| member_source(&member.object, key, consts, limit)),
+                Expression::NumericLiteral(index) => {
+                    match source_within(&member.object, consts, limit) {
+                        Expression::ArrayExpression(array) => array
+                            .elements
+                            .iter()
+                            .take_while(|e| !matches!(e, ArrayExpressionElement::SpreadElement(_)))
+                            .enumerate()
+                            .find_map(|(i, e)| (i as f64 == index.value).then_some(e))
+                            .and_then(ArrayExpressionElement::as_expression),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(init) = init else { break };
         expr = unwrapped(init);
     }
     expr
+}
+
+/// What the property `key` of the object literal, or the static field `key` of
+/// the class of this file, that `object` names is initialized with.
+fn member_source<'a>(
+    object: &'a Expression<'a>,
+    key: &str,
+    consts: &StringConsts<'a>,
+    limit: &mut u32,
+) -> Option<&'a Expression<'a>> {
+    match source_within(object, consts, limit) {
+        Expression::ObjectExpression(object) => {
+            object.properties.iter().rev().find_map(|property| match property {
+                ObjectPropertyKind::ObjectProperty(property) => {
+                    property.key.is_specific_static_name(key).then_some(Some(&property.value))
+                }
+                // It may have the property too.
+                _ => Some(None),
+            })?
+        }
+        object @ Expression::Identifier(_) => {
+            let Value::Reference { kind: RefKind::Class(class), .. } =
+                Evaluator::this_file(consts).evaluate(object)
+            else {
+                return None;
+            };
+            class.body.body.iter().find_map(|element| match element {
+                ClassElement::PropertyDefinition(field)
+                    if field.r#static && field.key.is_specific_static_name(key) =>
+                {
+                    field.value.as_ref()
+                }
+                _ => None,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Whether ngtsc has no value for `written`, whatever the other files are: it
+/// is, or is a member or a call of, an expression ngtsc doesn't evaluate.
+fn never_evaluates<'a>(
+    written: &'a Expression<'a>,
+    consts: &StringConsts<'a>,
+    limit: &mut u32,
+) -> bool {
+    if *limit == 0 {
+        return false;
+    }
+    match source_within(written, consts, limit) {
+        Expression::NewExpression(_)
+        | Expression::ArrowFunctionExpression(_)
+        | Expression::FunctionExpression(_)
+        | Expression::ClassExpression(_)
+        | Expression::TSSatisfiesExpression(_)
+        | Expression::TSTypeAssertion(_)
+        | Expression::RegExpLiteral(_)
+        | Expression::TaggedTemplateExpression(_) => true,
+        Expression::ObjectExpression(object) => {
+            object.properties.iter().any(|p| matches!(p, ObjectPropertyKind::MethodProperty(_)))
+        }
+        Expression::StaticMemberExpression(member) => {
+            never_evaluates(&member.object, consts, limit)
+        }
+        Expression::ComputedMemberExpression(member) => {
+            never_evaluates(&member.object, consts, limit)
+        }
+        Expression::CallExpression(call) => {
+            calls_complex_function(call, consts) || never_evaluates(&call.callee, consts, limit)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `call` calls a function of this file that does more than return a
+/// value. ngtsc has none for it, unless the function's return type is a
+/// `ModuleWithProviders` (`createModuleWithProvidersResolver`).
+fn calls_complex_function<'a>(call: &'a CallExpression<'a>, consts: &StringConsts<'a>) -> bool {
+    let Value::Reference { kind: RefKind::Function(function, overloads), .. } =
+        Evaluator::this_file(consts).evaluate(&call.callee)
+    else {
+        return false;
+    };
+    let is_overloaded = overloads > 0 && function.body.is_some();
+    let return_type = function.return_type.as_ref().map(|t| &t.type_annotation);
+    !is_overloaded
+        && !returns_only(function)
+        && !matches!(return_type, Some(TSType::TSTypeReference(_) | TSType::TSIntersectionType(_)))
 }
 
 /// The value `deferredImports` is written with for the block `name`.
@@ -266,7 +392,7 @@ fn block_dependencies<'a>(expr: &'a Expression<'a>, name: &str) -> Option<&'a Ex
 
 /// Whether ngtsc has the same `value` for `written`, whatever the other files
 /// are. The evaluator gives a dynamic value to what it can't read here, which
-/// ngtsc may; only for an expression ngtsc doesn't evaluate is it one there too.
+/// ngtsc may; only what ngtsc [never evaluates](never_evaluates) is one there too.
 pub(super) fn is_certain<'a>(
     value: &Value<'a>,
     written: Option<&'a Expression<'a>>,
@@ -276,19 +402,7 @@ pub(super) fn is_certain<'a>(
         return false;
     }
     !value.is_dynamic()
-        || written.is_some_and(|written| {
-            matches!(
-                source(written, consts),
-                Expression::NewExpression(_)
-                    | Expression::ArrowFunctionExpression(_)
-                    | Expression::FunctionExpression(_)
-                    | Expression::ClassExpression(_)
-                    | Expression::TSSatisfiesExpression(_)
-                    | Expression::TSTypeAssertion(_)
-                    | Expression::RegExpLiteral(_)
-                    | Expression::TaggedTemplateExpression(_)
-            )
-        })
+        || written.is_some_and(|written| never_evaluates(written, consts, &mut { SOURCE_LIMIT }))
 }
 
 /// ngtsc's `Reference.getOriginForDiagnostics`: the identifier in `expr` that

@@ -26,8 +26,14 @@ use parser_error::without_parser_position;
 const FIXTURES: &str = include_str!("fixtures/ngtsc_diagnostics.json");
 
 /// The related information of ngtsc's `traceDynamicValue`.
-const TRACE: [&str; 2] =
-    ["Unable to evaluate this expression statically", "This syntax is not supported"];
+const TRACE: [&str; 6] = [
+    "Unable to evaluate this expression statically",
+    "Unable to evaluate statically",
+    "This syntax is not supported",
+    "A function must have exactly one return statement",
+    "Function is declared here",
+    "cannot be determined statically, as it is an external declaration",
+];
 
 /// `line:column+length` of the UTF-8 span, in UTF-16 units as TypeScript counts.
 fn position(source: &str, start: usize, length: usize) -> String {

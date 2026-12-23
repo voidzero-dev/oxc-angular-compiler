@@ -2779,6 +2779,136 @@
           "message": "The injectable E5 inherits its constructor from Both, but the latter has a constructor parameter that is not compatible with dependency injection. Either add an explicit constructor to E5 or change Both's constructor to use parameters that are valid for DI"
         }
       ]
+    },
+    {
+      "name": "values_ngtsc_never_reads",
+      "files": {
+        "values_ngtsc_never_reads.ts": "import {Component, Directive, ModuleWithProviders, NgModule} from '@angular/core';\n@Directive({selector: 'd-d'}) export class D {}\nfunction returned() { return [D]; }\nfunction computed() { const list = [D]; return list; }\ndeclare function declared(): any;\nconst arrow = () => D;\nconst list = [D, computed(), returned()] as const;\nconst object = {computed: computed(), returned: returned()};\nconst withMethod = {list: [D], method() { return D; }};\nclass K { static read = [D]; static computed = computed(); static nested = {list: [[computed()]]}; }\n\n@Component({template: '', imports: [K.computed]}) export class C1 {}\n@Component({template: '', imports: [list[1]]}) export class C2 {}\n@Component({template: '', imports: [object.computed]}) export class C3 {}\n@Component({template: '', imports: [object['computed']]}) export class C4 {}\n@Component({template: '', imports: [K.nested.list[0]]}) export class C5 {}\n@Component({template: '', imports: [computed()]}) export class C6 {}\n@Component({template: '', imports: computed()}) export class C7 {}\n@Component({template: '', imports: [computed()[0]]}) export class C8 {}\n@Component({template: '', imports: [declared()]}) export class C9 {}\n@Component({template: '', imports: [arrow()]}) export class C10 {}\n@Component({template: '', imports: [withMethod.list]}) export class C11 {}\n@Component({template: '', imports: [K.read, list[0], list[2], object.returned, returned(), returned()[0]]}) export class C12 {}\n\n@NgModule({}) export class M {\n  static typed(): ModuleWithProviders<M> { const module = M; return {ngModule: module}; }\n  static returned() { return {ngModule: M}; }\n  static computed() { const module = M; return {ngModule: module}; }\n}\n@NgModule({imports: [M.computed()]}) export class M1 {}\n@NgModule({exports: [K.computed]}) export class M2 {}\n@NgModule({declarations: list[1]}) export class M3 {}\n@NgModule({imports: [M.typed(), M.returned(), K.read, returned()]}) export class M4 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG1010",
+          "at": "12:37+10",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "10:48+10 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "4:1+54 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "13:37+7",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "7:18+10 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "4:1+54 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "14:37+15",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "8:27+10 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "4:1+54 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "15:37+18",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "8:27+10 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "4:1+54 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "16:37+16",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "17:37+10",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "17:37+10 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "4:1+54 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "18:36+10",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "18:36+10 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "4:1+54 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "19:37+13",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "19:37+10 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "4:1+54 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "20:37+10",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "20:37+8 A value for 'declared' cannot be determined statically, as it is an external declaration"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "21:37+7",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "21:37+5 Unable to evaluate this expression statically",
+            "6:15+7 This syntax is not supported"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "22:37+15",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "22:37+10 Unable to evaluate this expression statically",
+            "9:20+35 Unable to evaluate statically"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "30:21+14",
+          "message": "Value at position 0 in the NgModule.imports of M1 is not a reference Value could not be determined statically",
+          "related": [
+            "30:22+12 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "28:3+66 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "31:21+12",
+          "message": "Value at position 0 in the NgModule.exports of M2 is not a reference Value could not be determined statically",
+          "related": [
+            "31:22+10 Unable to evaluate this expression statically",
+            "10:48+10 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "4:1+54 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "32:26+7",
+          "message": "Expected array when reading the NgModule.declarations of M3 Value could not be determined statically",
+          "related": [
+            "7:18+10 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "4:1+54 Function is declared here"
+          ]
+        }
+      ]
     }
   ]
 }

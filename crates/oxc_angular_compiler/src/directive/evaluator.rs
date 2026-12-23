@@ -3853,8 +3853,6 @@ impl<'a> Visit<'a> for Mentions<'a> {
     }
 }
 
-/// An arrow or function expression written in place, which ngtsc can analyze
-/// as an input transform.
 /// What `function`, with `overloads` body-less declarations, returns when its
 /// body is just a `return`: the only one ngtsc evaluates. A body-less first
 /// declaration (an overload, `declare function`) isn't.
@@ -3867,6 +3865,13 @@ fn returned<'a>(
     body.directives.is_empty().then_some(ret.argument.as_ref())
 }
 
+/// Whether the body of `function` is just a `return`.
+pub(crate) fn returns_only(function: &Function<'_>) -> bool {
+    returned(function, 0).is_some()
+}
+
+/// An arrow or function expression written in place, which ngtsc can analyze
+/// as an input transform.
 fn function_value<'a>(expr: &'a Expression<'a>) -> Option<Value<'a>> {
     match expr {
         Expression::ArrowFunctionExpression(f) => Some(Value::Function(FnDef::Arrow(f))),

@@ -70,7 +70,7 @@ pub(crate) use evaluator::{
 };
 pub(crate) use evaluator::{
     Evaluator, ForeignRef, RefKind, Value, evaluate_boolean, evaluate_core_enum,
-    input_transform_types, value_node_span,
+    input_transform_types, returns_only, value_node_span,
 };
 pub use metadata::{
     ControlCreate, QueryPredicate, R3DirectiveMetadata, R3DirectiveMetadataBuilder,

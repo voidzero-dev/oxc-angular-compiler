@@ -249,8 +249,7 @@ fn an_unreadable_scope_leaves_the_module_as_before() {
         let source = format!(
             r"
 import {{ Component, NgModule }} from '@angular/core';
-import {{ UNKNOWN, UnknownPkgModule }} from 'unknown-pkg';
-declare function makeModules(): any[];
+import {{ UNKNOWN, UnknownPkgModule, makeModules }} from 'unknown-pkg';
 @Component({{ selector: 'app', template: '', standalone: false }}) export class App {{}}
 @NgModule({{ declarations: [App], imports: {imports} }})
 export class AppModule {{}}
