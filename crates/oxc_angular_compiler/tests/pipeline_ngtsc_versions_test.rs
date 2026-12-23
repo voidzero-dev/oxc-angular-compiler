@@ -778,3 +778,10 @@ fn a_host_key_without_a_name_was_an_attribute() {
     }
     check_host(LATEST, "{'[title]x': 'a'}", &[r#"hostAttrs:["[title]x","a"]"#]);
 }
+
+#[test]
+fn a_legacy_animation_of_a_host_without_a_value_is_undefined() {
+    let host = "{'[@a]': ''}";
+    check_host("19.2.14", host, &[r#"ɵɵsyntheticHostProperty("@a",undefined)"#]);
+    check_host(LATEST, host, &[r#"ɵɵsyntheticHostProperty("@a",undefined)"#]);
+}

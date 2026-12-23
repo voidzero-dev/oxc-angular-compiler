@@ -11079,7 +11079,10 @@ fn convert_host_metadata_to_input<'a>(
         let (binding_type, final_name, unit) = parse_host_property_name(prop_name);
 
         // Parse the value expression
-        let value_str = allocator.alloc_str(value.as_str());
+        let value_str = allocator.alloc_str(crate::directive::compiler::host_property_expression(
+            binding_type,
+            value.as_str(),
+        ));
         let parse_result = binding_parser.parse_binding(value_str, empty_span);
 
         properties.push(R3BoundAttribute {
