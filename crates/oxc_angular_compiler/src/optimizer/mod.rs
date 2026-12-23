@@ -175,27 +175,36 @@ pub struct Edit {
     pub replacement: String,
     /// Priority for ordering edits at the same position (higher = applied later)
     pub priority: i32,
+    /// Where the replacement comes from, for the source map: from a byte offset in it on, each
+    /// line maps to a source position. In ascending order. Unmapped if empty.
+    pub origins: Vec<(usize, u32)>,
 }
 
 impl Edit {
     /// Create a deletion edit.
     pub fn delete(start: u32, end: u32) -> Self {
-        Self { start, end, replacement: String::new(), priority: 0 }
+        Self { start, end, replacement: String::new(), priority: 0, origins: Vec::new() }
     }
 
     /// Create a replacement edit.
     pub fn replace(start: u32, end: u32, replacement: String) -> Self {
-        Self { start, end, replacement, priority: 0 }
+        Self { start, end, replacement, priority: 0, origins: Vec::new() }
     }
 
     /// Create an insertion edit (at a position, replacing nothing).
     pub fn insert(position: u32, text: String) -> Self {
-        Self { start: position, end: position, replacement: text, priority: 0 }
+        Self { start: position, end: position, replacement: text, priority: 0, origins: Vec::new() }
     }
 
     /// Set the priority for this edit.
     pub fn with_priority(mut self, priority: i32) -> Self {
         self.priority = priority;
+        self
+    }
+
+    /// Set the [`Edit::origins`].
+    pub fn with_origins(mut self, origins: Vec<(usize, u32)>) -> Self {
+        self.origins = origins;
         self
     }
 }
@@ -352,10 +361,27 @@ fn generate_sourcemap_from_edits(
     let mut replaced_starts: Vec<u32> = edits
         .iter()
         .filter(|e| e.start < e.end && e.end <= code_len && !e.replacement.is_empty())
+        .filter(|e| e.origins.is_empty())
         .map(|e| e.start)
         .collect();
     replaced_starts.sort_unstable();
     replaced_starts.dedup();
+
+    // The edits with origins, in output order, with the shift of the edits before each.
+    let mut with_origins: Vec<(&Edit, i64)> = Vec::new();
+    if edits.iter().any(|edit| !edit.origins.is_empty()) {
+        let mut ordered: Vec<&Edit> = edits.iter().rev().collect();
+        ordered.sort_by_key(|edit| (edit.start, std::cmp::Reverse(edit.priority)));
+        let mut shift = 0;
+        for edit in ordered {
+            if !edit.origins.is_empty() {
+                with_origins.push((edit, shift));
+            }
+            shift += edit.replacement.len() as i64 - (i64::from(edit.end) - i64::from(edit.start));
+        }
+    }
+    let mut with_origins = with_origins.into_iter().peekable();
+    let mut origin_cursor = LineColCursor::new(source);
 
     // `unchanged` is in ascending source order, so the edit-shift prefix sum and
     // both line/column cursors only move forward: linear in the input size
@@ -369,6 +395,10 @@ fn generate_sourcemap_from_edits(
         let segment = &source[*src_start as usize..*src_end as usize];
         if segment.is_empty() {
             continue;
+        }
+        while let Some((edit, shift)) = with_origins.next_if(|(edit, _)| edit.start <= *src_start) {
+            let out_start = (i64::from(edit.start) + shift) as usize;
+            add_origin_mappings(&mut builder, edit, out_start, &mut out_cursor, &mut origin_cursor);
         }
         // Compute output byte offset: src_start + net shift from all edits ending at or before src_start
         while let Some((end, shift)) = edit_shifts.get(shift_idx) {
@@ -407,8 +437,40 @@ fn generate_sourcemap_from_edits(
             map_trailing_line_start,
         );
     }
+    for (edit, shift) in with_origins {
+        let out_start = (i64::from(edit.start) + shift) as usize;
+        add_origin_mappings(&mut builder, edit, out_start, &mut out_cursor, &mut origin_cursor);
+    }
 
     builder.into_sourcemap().to_json_string()
+}
+
+/// Map each line of an edit's replacement, which starts at `out_start`, to its
+/// [origin](Edit::origins).
+fn add_origin_mappings(
+    builder: &mut oxc_sourcemap::SourceMapBuilder,
+    edit: &Edit,
+    out_start: usize,
+    out_cursor: &mut LineColCursor<'_>,
+    origin_cursor: &mut LineColCursor<'_>,
+) {
+    let ends = edit.origins.iter().skip(1).map(|(offset, _)| *offset);
+    for (&(start, origin), end) in edit.origins.iter().zip(ends.chain([edit.replacement.len()])) {
+        let (src_line, src_col) = origin_cursor.line_col(origin as usize);
+        let (mut out_line, mut out_col) = out_cursor.line_col(out_start + start);
+        let mut chars = edit.replacement[start..end].chars().peekable();
+        let mut at_start = true;
+        while let Some(ch) = chars.next() {
+            if at_start {
+                builder.add_token(out_line, out_col, src_line, src_col, Some(0), None);
+            }
+            at_start = is_line_break(ch, chars.peek().copied());
+            if at_start {
+                out_line += 1;
+                out_col = 0;
+            }
+        }
+    }
 }
 
 /// Whether `ch`, followed by `next`, ends a line. Lines end where a JS engine ends

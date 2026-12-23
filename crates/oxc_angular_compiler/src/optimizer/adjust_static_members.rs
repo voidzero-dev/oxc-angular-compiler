@@ -266,7 +266,7 @@ impl AdjustStaticMembersTransformer {
         }
         vec![
             Edit::insert(group.start, format!("{keyword} {name} = /* @__PURE__ */ (() => {{\n")),
-            Edit { start: end, end, replacement: tail, priority: 1 },
+            Edit::insert(end, tail).with_priority(1),
         ]
     }
 }

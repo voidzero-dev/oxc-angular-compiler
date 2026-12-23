@@ -514,3 +514,58 @@ fn features_follow_the_application_version() {
         );
     }
 }
+
+/// Each line of the linked code maps to its declaration, as in the source map the Angular CLI
+/// makes with its linker (`@angular/build` 22.3.1), also those hoisted out of it.
+#[test]
+fn the_source_map_covers_the_linked_code() {
+    let code = "import * as i0 from \"@angular/core\";
+class C {}
+C.ɵcmp = i0.ɵɵngDeclareComponent({ minVersion: \"17.0.0\", version: \"22.0.0\", ngImport: i0, type: C, selector: \"c\", template: \"@if (a) {<b (click)='go()'>{{b}}</b>}\" });
+class D {}
+/* 🙂 */ D.ɵcmp = i0.ɵɵngDeclareComponent({ minVersion: \"17.0.0\", version: \"22.0.0\", ngImport: i0, type: D, selector: \"d\",
+  template: \"@for (x of xs; track x) {{{x}}}\" }), after();
+";
+    let result = link_with_options(
+        &Allocator::default(),
+        code,
+        "lib.mjs",
+        &LinkOptions { sourcemap: true, ..LATEST },
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let map = result.map.unwrap();
+    let map = oxc_sourcemap::SourceMap::from_json_string(&map).unwrap();
+    let table = map.generate_lookup_table();
+    // What the source has where `text` of the output maps to
+    let source_of = |text: &str| {
+        assert_eq!(result.code.matches(text).count(), 1, "{text}:\n{}", result.code);
+        let before = &result.code[..result.code.find(text).unwrap()];
+        let line = before.matches('\n').count() as u32;
+        let column = before.rsplit('\n').next().unwrap().encode_utf16().count() as u32;
+        let token = map.lookup_token(&table, line, column).unwrap();
+        assert_eq!(token.get_dst_line(), line, "{text}: from another line");
+        let source_line = code.lines().nth(token.get_src_line() as usize).unwrap();
+        let units: Vec<u16> =
+            source_line.encode_utf16().skip(token.get_src_col() as usize).collect();
+        (token.get_src_line() + 1, String::from_utf16(&units).unwrap())
+    };
+    for (text, line) in [
+        ("function C_Conditional_0_Template(", 3),
+        (".go()", 3),
+        ("i0.ɵɵtextInterpolate(ctx_r1.b)", 3),
+        ("i0.ɵɵdefineComponent({ type: C", 3),
+        ("i0.ɵɵconditional(", 3),
+        ("function D_For_1_Template(", 5),
+        ("const x_r", 5),
+        ("i0.ɵɵdefineComponent({ type: D", 5),
+        ("i0.ɵɵrepeater(", 5),
+    ] {
+        let (source_line, source) = source_of(text);
+        assert_eq!(source_line, line, "{text}");
+        assert!(source.starts_with("i0.ɵɵngDeclareComponent"), "{text}: {source}");
+    }
+    // The code around keeps its own
+    assert!(source_of("class C {}").1.starts_with("class C {}"));
+    assert!(source_of("class D {}").1.starts_with("class D {}"));
+    assert_eq!(source_of("after()"), (6, "after();".to_string()));
+}

@@ -246,8 +246,9 @@ fn collect_declaration_edits<'a>(
     for scope in collector.emit_scopes.into_values() {
         if !scope.statements_js.is_empty() {
             // After a declaration starting at the same place, so before its text
-            let mut edit = Edit::insert(scope.insert_at, scope.statements_js);
-            edit.priority = 1;
+            let edit = Edit::insert(scope.insert_at, scope.statements_js)
+                .with_priority(1)
+                .with_origins(scope.origins);
             collector.edits.push(edit);
         }
     }
@@ -288,6 +289,14 @@ struct EmitScope<'a> {
     pool: LinkPool<'a>,
     /// The pooled constants and child template functions, as JS.
     statements_js: String,
+    /// The offset in `statements_js` of each declaration's, with its position.
+    origins: Vec<(usize, u32)>,
+}
+
+/// Replaces a declaration. Like in the source map of the Angular CLI, each line of
+/// the linked code maps to the declaration.
+fn linked_call(call: &CallExpression<'_>, linked: String) -> Edit {
+    Edit::replace(call.span.start, call.span.end, linked).with_origins(vec![(0, call.span.start)])
 }
 
 struct DeclarationCollector<'s, 'a> {
@@ -409,13 +418,14 @@ impl<'a> DeclarationCollector<'_, 'a> {
                 // bundlers would keep unused classes
                 format!("/*@__PURE__*/ (() => {{\n{statements}\nreturn {definition};\n}})()")
             };
-            return Ok(Edit::replace(call.span.start, call.span.end, replacement));
+            return Ok(linked_call(call, replacement));
         };
         let insert_at = self.constant_scopes[&scope];
         let emit_scope = self.emit_scopes.entry(scope).or_insert_with(|| EmitScope {
             insert_at,
             pool: LinkPool::default(),
             statements_js: String::new(),
+            origins: Vec::new(),
         });
         let saved = emit_scope.pool.clone();
         let (definition, statements) = link_declaration(
@@ -432,8 +442,11 @@ impl<'a> DeclarationCollector<'_, 'a> {
             // A declaration that fails to link pools nothing
             emit_scope.pool = saved;
         })?;
-        emit_scope.statements_js.push_str(&statements);
-        Ok(Edit::replace(call.span.start, call.span.end, definition))
+        if !statements.is_empty() {
+            emit_scope.origins.push((emit_scope.statements_js.len(), call.span.start));
+            emit_scope.statements_js.push_str(&statements);
+        }
+        Ok(linked_call(call, definition))
     }
 
     /// Checks that the application's Angular can link the declaration, like
