@@ -423,3 +423,21 @@ fn a_global_listener_has_a_use_capture_argument_before_v20() {
     check_host("19.0.0", host, &[&listeners("false,i0.ɵɵresolveWindow")]);
     check_host("20.3.0", host, &[&listeners("i0.ɵɵresolveWindow")]);
 }
+
+#[test]
+fn a_listener_restores_the_view_only_when_it_needs_it_since_21_2() {
+    let template = r#"<b #r (click)="f()"></b>"#;
+    for version in ["19.0.0", "20.3.0", "21.0.0"] {
+        check(
+            version,
+            template,
+            &[
+                "const_r1=i0.ɵɵgetCurrentView();",
+                "{i0.ɵɵrestoreView(_r1);returni0.ɵɵresetView(ctx.f());}",
+            ],
+        );
+    }
+    for version in ["21.2.0", LATEST] {
+        check(version, template, &["if((rf&1)){i0.ɵɵdomElementStart(0,", "{returnctx.f();}"]);
+    }
+}

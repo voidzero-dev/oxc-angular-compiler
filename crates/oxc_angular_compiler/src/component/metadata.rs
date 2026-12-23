@@ -182,6 +182,15 @@ impl AngularVersion {
         self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Rc(1))).is_ge()
     }
 
+    /// Check if a listener that doesn't need its view loses its
+    /// `ɵɵrestoreView()`/`ɵɵresetView()` pair (v21.2.0-next.0+).
+    ///
+    /// `optimizeSaveRestoreView` is not in the published
+    /// `@angular/compiler@21.1.6`.
+    pub fn removes_unused_restore_view(&self) -> bool {
+        self.cmp_release(&Self::new(21, 2, 0).with_prerelease(Prerelease::Next(0))).is_ge()
+    }
+
     /// Check if an illegal forward read of a `@let` or read of an outer variable in a
     /// `track` expression becomes `ɵɵinvalid()` (v22.3.0-next.4+).
     ///

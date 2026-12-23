@@ -1842,6 +1842,8 @@ fn optimize_listener_handler_ops<'a>(job: &mut ComponentCompilationJob<'a>) {
     // Get allocator reference
     let allocator = job.allocator;
     let mut local_diagnostics = Vec::new();
+    let removes_restore_view =
+        job.angular_version.is_none_or(|version| version.removes_unused_restore_view());
 
     // Collect view xrefs
     let view_xrefs: Vec<XrefId> =
@@ -1869,11 +1871,13 @@ fn optimize_listener_handler_ops<'a>(job: &mut ComponentCompilationJob<'a>) {
                         &allocator,
                         &mut local_diagnostics,
                     );
-                    optimize_save_restore_view(
-                        &mut listener.handler_ops,
-                        &mut listener.handler_expression,
-                        &allocator,
-                    );
+                    if removes_restore_view {
+                        optimize_save_restore_view(
+                            &mut listener.handler_ops,
+                            &mut listener.handler_expression,
+                            &allocator,
+                        );
+                    }
                 }
                 CreateOp::TwoWayListener(listener) => {
                     optimize_handler_ops(
@@ -1882,7 +1886,13 @@ fn optimize_listener_handler_ops<'a>(job: &mut ComponentCompilationJob<'a>) {
                         &allocator,
                         &mut local_diagnostics,
                     );
-                    optimize_save_restore_view(&mut listener.handler_ops, &mut None, &allocator);
+                    if removes_restore_view {
+                        optimize_save_restore_view(
+                            &mut listener.handler_ops,
+                            &mut None,
+                            &allocator,
+                        );
+                    }
                 }
                 CreateOp::AnimationListener(listener) => {
                     optimize_handler_ops(
@@ -1891,7 +1901,13 @@ fn optimize_listener_handler_ops<'a>(job: &mut ComponentCompilationJob<'a>) {
                         &allocator,
                         &mut local_diagnostics,
                     );
-                    optimize_save_restore_view(&mut listener.handler_ops, &mut None, &allocator);
+                    if removes_restore_view {
+                        optimize_save_restore_view(
+                            &mut listener.handler_ops,
+                            &mut None,
+                            &allocator,
+                        );
+                    }
                 }
                 CreateOp::Animation(animation) => {
                     optimize_handler_ops(
@@ -1902,7 +1918,13 @@ fn optimize_listener_handler_ops<'a>(job: &mut ComponentCompilationJob<'a>) {
                     );
                     // Per Angular's variable_optimization.ts lines 61-66,
                     // Animation handlers also get optimizeSaveRestoreView.
-                    optimize_save_restore_view(&mut animation.handler_ops, &mut None, &allocator);
+                    if removes_restore_view {
+                        optimize_save_restore_view(
+                            &mut animation.handler_ops,
+                            &mut None,
+                            &allocator,
+                        );
+                    }
                 }
                 _ => {}
             }
