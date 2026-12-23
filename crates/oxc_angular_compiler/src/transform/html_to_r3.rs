@@ -5,6 +5,8 @@
 //!
 //! Ported from Angular's `render3/r3_template_transform.ts`.
 
+use std::borrow::Cow;
+
 use oxc_allocator::{Allocator, Box, FromIn, HashMap, Vec};
 use oxc_span::Span;
 use oxc_str::Ident;
@@ -607,12 +609,11 @@ pub struct HtmlToR3Transform<'a> {
     source_text: &'a str,
     /// Binding parser for parsing expressions.
     binding_parser: BindingParser<'a>,
-    /// The errors of Angular's `I18nMetaVisitor`. With one, ngtsc does not transform the
-    /// template, so no other error is reported.
-    /// Uses std::vec::Vec since ParseError contains Drop types (Arc, String).
-    i18n_errors: std::vec::Vec<ParseError>,
+    /// Whether an attribute cannot be translated (see [`Self::i18n_errors`]).
+    has_i18n_error: bool,
     /// The errors of Angular's binding parser. All of a template's come before `errors`
     /// (`bindingParser.errors.concat(transformer.errors)`).
+    /// Uses std::vec::Vec since ParseError contains Drop types (Arc, String).
     binding_errors: std::vec::Vec<ParseError>,
     /// The errors of the transform itself.
     errors: std::vec::Vec<ParseError>,
@@ -780,7 +781,7 @@ impl<'a> HtmlToR3Transform<'a> {
             allocator,
             source_text,
             binding_parser: BindingParser::new(allocator),
-            i18n_errors: std::vec::Vec::new(),
+            has_i18n_error: false,
             binding_errors: std::vec::Vec::new(),
             errors: std::vec::Vec::new(),
             too_many_cases: None,
@@ -1059,22 +1060,25 @@ impl<'a> HtmlToR3Transform<'a> {
     pub fn transform(mut self, html_nodes: &[HtmlNode<'a>]) -> R3ParseResult<'a> {
         let nodes = self.visit_siblings(html_nodes);
 
+        let has_errors =
+            self.has_i18n_error || !self.binding_errors.is_empty() || !self.errors.is_empty();
+        let mut errors = std::vec::Vec::new();
+        if has_errors {
+            self.i18n_errors(html_nodes, &mut errors);
+        }
         // ngc's stack overflows on such a `@switch` only when it prints the compiled
         // output, which it does only for a template without errors.
         if let Some(start) = self.too_many_cases
-            && self.i18n_errors.is_empty()
-            && self.binding_errors.is_empty()
-            && self.errors.is_empty()
+            && !has_errors
         {
             self.report_error(MAX_CALL_STACK_ERROR, Span::new(start, start));
         }
 
-        let errors = if self.i18n_errors.is_empty() {
-            self.binding_errors.append(&mut self.errors);
-            self.binding_errors
-        } else {
-            self.i18n_errors
-        };
+        // ngtsc does not transform a template with an i18n error.
+        if errors.is_empty() {
+            errors = self.binding_errors;
+            errors.append(&mut self.errors);
+        }
         R3ParseResult {
             nodes,
             errors,
@@ -1083,6 +1087,45 @@ impl<'a> HtmlToR3Transform<'a> {
             ng_content_selectors: self.ng_content_selectors,
             comment_nodes: self.comment_nodes,
         }
+    }
+
+    /// The errors of Angular's `I18nMetaVisitor`: the attributes that cannot be translated, also
+    /// those in a block that is left out.
+    fn i18n_errors(&self, nodes: &[HtmlNode<'a>], errors: &mut std::vec::Vec<ParseError>) {
+        for node in nodes {
+            let (name, attrs, children) = match node {
+                HtmlNode::Element(element) if element.is_component => {
+                    (element.host_tag(), &element.attrs[..], &element.children)
+                }
+                HtmlNode::Element(element) => {
+                    (Some(element.full_name()), &element.attrs[..], &element.children)
+                }
+                HtmlNode::Component(component) => {
+                    let tag = component.tag_name.as_ref().map(|tag| Cow::Borrowed(tag.as_str()));
+                    (tag, &component.attrs[..], &component.children)
+                }
+                HtmlNode::Block(block) => (None, &[][..], &block.children),
+                _ => continue,
+            };
+            for attr in attrs {
+                if let Some(target) = attr.name.strip_prefix("i18n-")
+                    && !self.is_translatable(name.as_deref(), target)
+                {
+                    let msg = format!(
+                        "Translating attribute '{target}' is disallowed for security reasons."
+                    );
+                    errors.push(self.error(&msg, attr.span));
+                }
+            }
+            self.i18n_errors(children, errors);
+        }
+    }
+
+    /// Whether `i18n-{attr}` is allowed on an element. `element_name` is `None` for a selectorless
+    /// component with no host tag (`tagName === null`), which is not a sink. `isTrustedTypesSink`
+    /// lowercases the parser's full name and does not strip a namespace prefix.
+    fn is_translatable(&self, element_name: Option<&str>, attr: &str) -> bool {
+        !element_name.is_some_and(|name| is_trusted_types_sink_at(name, attr, self.angular_version))
     }
 
     /// Visits a list of sibling nodes, handling connected blocks.
@@ -4023,18 +4066,8 @@ impl<'a> HtmlToR3Transform<'a> {
         for attr in attrs {
             let name = attr.name.as_str();
             if let Some(target_attr) = name.strip_prefix("i18n-") {
-                // `isTrustedTypesSink` lowercases the parser's full name and does
-                // not strip a namespace prefix. `None` is a selectorless component
-                // with no host tag (`tagName === null`), which is not a sink.
-                if i18n_element_name.is_some_and(|element_name| {
-                    is_trusted_types_sink_at(element_name, target_attr, self.angular_version)
-                }) {
-                    self.i18n_errors.push(self.error(
-                        &format!(
-                            "Translating attribute '{target_attr}' is disallowed for security reasons."
-                        ),
-                        attr.span,
-                    ));
+                if !self.is_translatable(i18n_element_name, target_attr) {
+                    self.has_i18n_error = true;
                     continue;
                 }
                 attrs_meta.insert(target_attr, attr.value.as_str());

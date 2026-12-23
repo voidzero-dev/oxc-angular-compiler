@@ -907,16 +907,26 @@ fn errors_of_a_switch() {
     ]);
 }
 
-/// ngtsc does not transform a template with one.
+/// ngtsc does not transform a template with one, also if it is in a block that would be left out.
 #[test]
 fn an_i18n_error_hides_the_others() {
-    assert_errors(&[(
-        "{{ a + }}<b i18n-innerHTML=\"x\" innerHTML=\"{{ b + }}\" #a-b></b><b i18n-outerHTML=\"y\" outerHTML=\"z\"></b>",
-        &[
-            (12, "Translating attribute 'innerHTML' is disallowed for security reasons."),
-            (65, "Translating attribute 'outerHTML' is disallowed for security reasons."),
-        ],
-    )]);
+    assert_errors(&[
+        (
+            "{{ a + }}<b i18n-innerHTML=\"x\" innerHTML=\"{{ b + }}\" #a-b></b><b i18n-outerHTML=\"y\" outerHTML=\"z\"></b>",
+            &[
+                (12, "Translating attribute 'innerHTML' is disallowed for security reasons."),
+                (65, "Translating attribute 'outerHTML' is disallowed for security reasons."),
+            ],
+        ),
+        (
+            "@switch (a) {<b i18n-innerHTML=\"x\" innerHTML=\"b\"></b>}",
+            &[(16, "Translating attribute 'innerHTML' is disallowed for security reasons.")],
+        ),
+        (
+            "@defer {} @error (x) {<b i18n-innerHTML=\"x\" innerHTML=\"b\"></b>}",
+            &[(25, "Translating attribute 'innerHTML' is disallowed for security reasons.")],
+        ),
+    ]);
 }
 
 /// The error is after the white space of the value.
