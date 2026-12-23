@@ -359,17 +359,19 @@ describe('watcher events with server.hmr false (Vitest watch)', () => {
   }
 
   it.each([
-    ['on', true, { template: true, styles: false }, undefined],
-    ['false (Vitest)', true, { template: true, styles: true }, false],
-    ['on', false, { template: false, styles: false }, undefined],
-    ['false (Vitest)', false, { template: true, styles: true }, false],
+    ['on', true, { styles: false }, undefined],
+    ['false (Vitest)', true, { styles: true }, false],
+    ['on', false, { styles: false }, undefined],
+    ['false (Vitest)', false, { styles: true }, false],
   ] as const)(
-    'with server.hmr %s and liveReload %s, the module graph gets %o',
+    'with server.hmr %s and liveReload %s, the module graph gets the template and %o',
     async (_, liveReload, inGraph, serverHmr) => {
       // Vitest finds the tests to re-run, and Vite the cached transforms to
       // drop, through the module graph. With HMR on, a style edge would make
-      // Vite re-execute the component on a style edit, and with liveReload
-      // off a template edge would turn a template edit into a full reload.
+      // Vite re-execute the component on a style edit. A template needs its
+      // edge: Vite reloads for an `.html` file that is no module, and
+      // `handleHotUpdate` ends the update at the template (with liveReload
+      // off, too: see 'should stop the update of a template').
       const { paths, source } = writeStyledComponent(
         appDir,
         `graph-hmr-${serverHmr ?? 'on'}-lr-${liveReload}`,
@@ -379,8 +381,7 @@ describe('watcher events with server.hmr false (Vitest watch)', () => {
       const { watched } = await transform(plugin, source, paths.component)
 
       const template = normalizePath(paths.template)
-      if (inGraph.template) expect(watched).toContain(template)
-      else expect(watched).not.toContain(template)
+      expect(watched).toContain(template)
       const styles = [paths.style, paths.partial].map((p) => normalizePath(p))
       for (const style of styles) {
         if (inGraph.styles) expect(watched).toContain(style)
@@ -715,11 +716,14 @@ describe('files the compiler read from other modules', () => {
     const componentPath = normalizePath(join(dir, 'enum.component.ts'))
     const plugin = getAngularPlugin()
     const server = await setupPlugin(plugin, 'serve')
-    const graph = () => ({
-      getModuleById: vi.fn((id: string) => (id === componentPath ? { id } : null)),
-      invalidateModule: vi.fn(),
+    const environment = () => ({
+      config: {},
+      moduleGraph: {
+        getModuleById: vi.fn((id: string) => (id === componentPath ? { id } : null)),
+        invalidateModule: vi.fn(),
+      },
     })
-    const environments = { client: { moduleGraph: graph() }, edge: { moduleGraph: graph() } }
+    const environments = { client: environment(), edge: environment() }
     Object.assign(server, { environments })
     await transform(plugin, component, componentPath)
 

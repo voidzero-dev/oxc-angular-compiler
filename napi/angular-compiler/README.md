@@ -142,8 +142,19 @@ into one of these branches, mirroring Angular CLI's official behavior
 | Global stylesheet (no `styleUrl` owner)                              | any                                       | Vite default style HMR                    |
 | Anything in `node_modules/` or `*.spec.ts`                           | any                                       | ignore                                    |
 
-Set `liveReload: false` to disable both HMR and reloads — the plugin
-returns from `handleHotUpdate` without sending any event.
+A template, stylesheet or script of a component that is created or deleted
+counts as an edit of it. Module runners of server environments (SSR) take no
+component updates: they load the app again for each of these changes.
+
+An update with an error (in the template, a stylesheet or a file they need)
+changes nothing on the page: it keeps the component as it is and shows Vite's
+error overlay, until an update succeeds. A page that is loaded with an error is
+reloaded when the error is fixed.
+
+Set `liveReload: false` to disable both HMR and reloads: the plugin sends no
+event, and an edit that Vite would reload the page for is not reported to it.
+The next page load gets the new code. Vite still updates what accepts its
+updates, such as a global stylesheet.
 
 "No reload" means no reload is requested. Vite full-reloads any changed
 `.html` whose module list is empty or holds no `js` module, so the plugin
@@ -330,7 +341,7 @@ For `"auto"`, the plugin uses `build.cssMinify` when it is set, otherwise it fal
 
 Minified component styles only use syntax the browsers of `build.cssTarget` support, like the CSS that Vite minifies.
 
-Files that component styles refer to with a relative `url()` are emitted or inlined like Vite's other assets. In `compilationMode: 'partial'` they are always inlined, as ng-packagr does.
+Files that component styles refer to with a relative `url()` are emitted or inlined like Vite's other assets. The URL is relative to the file that contains it, which can be one that the stylesheet imports. In `compilationMode: 'partial'` they are always inlined, as ng-packagr does.
 
 ### Critical CSS in SSR
 

@@ -4933,7 +4933,8 @@ fn transform_angular_file_jit(
 
     if !parser_ret.diagnostics.is_empty() {
         for error in parser_ret.diagnostics {
-            result.diagnostics.push(OxcDiagnostic::error(error.to_string()));
+            let labels = error.labels.iter().cloned();
+            result.diagnostics.push(OxcDiagnostic::error(error.to_string()).with_labels(labels));
         }
     }
 
@@ -5329,7 +5330,8 @@ fn transform_angular_file_aot(
     let parsed_cleanly = parser_ret.diagnostics.is_empty();
     if !parsed_cleanly {
         for error in parser_ret.diagnostics {
-            result.diagnostics.push(OxcDiagnostic::error(error.to_string()));
+            let labels = error.labels.iter().cloned();
+            result.diagnostics.push(OxcDiagnostic::error(error.to_string()).with_labels(labels));
         }
         if update.is_some() {
             return result;

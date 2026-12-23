@@ -86,6 +86,20 @@ const component = (metadata: string) => `import { Component } from '@angular/cor
 export class A {}
 `
 
+describe('an error', () => {
+  it('has the code of Angular and the file it is in', async () => {
+    const { root, code } = await start({
+      'app/a.ts': component('').replace("template: '<b></b>'", "templateUrl: './a.html'"),
+      'app/a.html': '<b>\n  {{ a b }}</b>',
+    })
+    const error = await code('/a.ts').catch((e) => e)
+    expect(error.message).toMatch(/^NG5002: Parser Error: .*\n\.\/a\.html:2:3$/)
+    expect(error.id).toBe(join(root, 'app/a.html'))
+    expect(error.loc).toMatchObject({ line: 2, column: 2 })
+    expect(error.frame).toBe('1  |  <b>\n2  |    {{ a b }}</b>\n   |    ^')
+  })
+})
+
 describe('a stylesheet that fails to compile', () => {
   it('is an error of the component until it is fixed', async () => {
     const { code, edit } = await start({
@@ -108,11 +122,10 @@ describe('a stylesheet that fails to compile', () => {
     })
     expect(await code('/a.ts')).toContain('color: red')
 
-    // The styles on the page stay.
+    // The styles on the page stay, see 'an update that fails' in
+    // dev-server-events.test.ts.
     expect(await edit('app/a.scss', '.a { color: $nope }')).toEqual(['angular:component-update'])
-    const module = await update('app/a.ts@A')
-    expect(module).toContain('ɵcmp')
-    expect(module).not.toContain('styles:')
+    expect(await update('app/a.ts@A')).toBe('')
     await expect(code('/a.ts')).rejects.toThrow('Undefined variable.')
 
     expect(await edit('app/a.scss', '.a { color: blue }')).toContain('full-reload')
@@ -185,5 +198,29 @@ describe('url()', () => {
 
     await edit('app/c/css/a.css', '.a { top: 0; background: url(./a.svg#id) }')
     expect(await update('app/c/a.ts@A')).toContain(urls[0])
+  })
+
+  it('is relative to the imported stylesheet that has it', async () => {
+    const { code, edit, update } = await start(
+      {
+        'app/a.ts': component(`styleUrl: './a.css', styles: ['@import "./theme/inline.css";']`),
+        'app/a.css': '@import "./theme/theme.css"; .a { background: url(./own.png) }',
+        'app/theme/theme.css': '.t { background: url(./own.png), url(only.png) }',
+        'app/theme/inline.css': '.i { background: url("./only.png") }',
+        'app/own.png': '1',
+        'app/theme/own.png': '2',
+        'app/theme/only.png': '3',
+      },
+      { emitClassMetadata: false },
+    )
+    const urls = async (js: Promise<string>) =>
+      (await js).match(/url\([^)]*\)/g)!.map((url) => url.replaceAll('\\', ''))
+    const [own, themeOwn, only] = ['/own.png', '/theme/own.png', '/theme/only.png'].map(
+      (url) => `url("${url}")`,
+    )
+    expect(await urls(code('/a.ts'))).toEqual([themeOwn, only, own, only])
+
+    await edit('app/theme/theme.css', '.t { background: url(only.png), url(./own.png) }')
+    expect(await urls(update('app/a.ts@A'))).toEqual([only, themeOwn, own, only])
   })
 })

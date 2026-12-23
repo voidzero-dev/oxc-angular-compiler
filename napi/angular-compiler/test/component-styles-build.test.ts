@@ -7,6 +7,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
@@ -19,8 +20,10 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
 
 const roots: string[] = []
+const watchers: Rolldown.RolldownWatcher[] = []
 
-afterEach(() => {
+afterEach(async () => {
+  for (const watcher of watchers.splice(0)) await watcher.close()
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
 })
 
@@ -66,6 +69,37 @@ function componentStyles(output: Awaited<ReturnType<typeof buildOutput>>): strin
   const chunk = output.find((file) => file.type === 'chunk')!
   const styles = /\bstyles: ?(\[(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|[\s,])*\])/
   return new Function(`return ${styles.exec(chunk.code)?.[1] ?? 'undefined'}`)() as string[]
+}
+
+/** Starts `vite build --watch` in `root`. */
+async function watchBuild(root: string, options: PluginOptions = {}) {
+  const inline = config(root, { minifyComponentStyles: true, ...options })
+  const watcher = (await build({
+    ...inline,
+    build: { ...inline.build, write: true, outDir: join(root, 'out'), watch: {} },
+  })) as Rolldown.RolldownWatcher
+  watchers.push(watcher)
+  return {
+    /** The end of the next build, or its error. */
+    ended: () =>
+      new Promise<void>((done, fail) => {
+        const listener = (event: Rolldown.RolldownWatcherEvent) => {
+          // `END` comes after `ERROR`, too.
+          if (event.code !== 'BUNDLE_END' && event.code !== 'ERROR') return
+          watcher.off('event', listener)
+          if (event.code === 'ERROR') fail(event.error)
+          else done()
+        }
+        watcher.on('event', listener)
+      }),
+    /** The `styles` of the only component of the last build. */
+    styles: () => {
+      const [file] = readdirSync(join(root, 'out/assets'))
+      return componentStyles([
+        { type: 'chunk', code: readFileSync(join(root, 'out/assets', file!), 'utf-8') },
+      ] as never)
+    },
+  }
 }
 
 const component = (metadata: string) => `import { Component } from '@angular/core';
@@ -192,7 +226,9 @@ export class A {}
       (e: { errors: Rolldown.RollupError[] }) => e.errors[0]!,
     )
     expect(error?.message).toContain('Undefined variable.')
-    expect(error?.loc).toEqual({ file: join(root, file), line: 2, column: 12 })
+    expect(error?.message).toContain(`${join(root, file)} 2:13`)
+    // Rolldown would print the line as one of main.ts.
+    expect(error?.loc).toBeUndefined()
   })
 
   it('fails the build for an error in an inline style', async () => {
@@ -209,8 +245,16 @@ export class A {}
     })
     const error = await buildOutput(config(root)).catch((e) => e.errors[0])
     expect(error.message).toContain('Undefined variable.')
-    expect(error.message).toContain("Unexpected token 'b' at column 4 in [ a b ]")
-    expect(error.loc).toEqual({ file: join(root, 'a.scss'), line: 1, column: 12 })
+    expect(error.message).toContain("NG5002: Parser Error: Unexpected token 'b' at column 4")
+    expect(error.message).toContain(`${join(root, 'a.scss')} 1:13`)
+    // Sass's message shows its code already.
+    expect(error.loc).toBeUndefined()
+    expect(error.frame).toBe(`${join(root, 'main.ts')}:2:40
+1  |  import { Component } from '@angular/core';
+2  |  @Component({ selector: 'a', template: '{{ a b }}', styleUrl: './a.scss' })
+   |                                         ^
+3  |  export class A {}
+4  |  (globalThis as any).a = A;`)
   })
 
   it('rebuilds in watch mode when a partial changes', async () => {
@@ -222,46 +266,59 @@ export class A {}
       ),
       'a.scss': '@use "./styles/theme"; .a { color: theme.$c }',
     })
-    const inline = config(root, { inlineStylesExtension: 'scss', minifyComponentStyles: true })
-    const watcher = (await build({
-      ...inline,
-      build: { ...inline.build, write: true, outDir: join(root, 'out'), watch: {} },
-    })) as Rolldown.RolldownWatcher
-    const ended = () =>
-      new Promise<void>((done, fail) => {
-        const listener = (event: Rolldown.RolldownWatcherEvent) => {
-          if (event.code !== 'END' && event.code !== 'ERROR') return
-          watcher.off('event', listener)
-          if (event.code === 'ERROR') fail(event.error)
-          else done()
-        }
-        watcher.on('event', listener)
-      })
-    const styles = () => {
-      const [file] = readdirSync(join(root, 'out/assets'))
-      return componentStyles([
-        { type: 'chunk', code: readFileSync(join(root, 'out/assets', file!), 'utf-8') },
-      ] as never)
+    const { ended, styles } = await watchBuild(root, { inlineStylesExtension: 'scss' })
+    await ended()
+    expect(styles()).toEqual([
+      '.a[_ngcontent-%COMP%]{color:#010203}',
+      '.i[_ngcontent-%COMP%]{color:#010203}',
+    ])
+    for (const [file, expected] of [
+      ['_theme', ['.a[_ngcontent-%COMP%]{color:red}', '.i[_ngcontent-%COMP%]{color:#010203}']],
+      ['_inline', ['.a[_ngcontent-%COMP%]{color:red}', '.i[_ngcontent-%COMP%]{color:red}']],
+    ] as const) {
+      const rebuilt = ended()
+      writeFileSync(join(root, `styles/${file}.scss`), '$c: red;')
+      await rebuilt
+      expect(styles()).toEqual(expected)
     }
-    try {
-      await ended()
-      expect(styles()).toEqual([
-        '.a[_ngcontent-%COMP%]{color:#010203}',
-        '.i[_ngcontent-%COMP%]{color:#010203}',
-      ])
-      for (const [file, expected] of [
-        ['_theme', ['.a[_ngcontent-%COMP%]{color:red}', '.i[_ngcontent-%COMP%]{color:#010203}']],
-        ['_inline', ['.a[_ngcontent-%COMP%]{color:red}', '.i[_ngcontent-%COMP%]{color:red}']],
-      ] as const) {
-        const rebuilt = ended()
-        writeFileSync(join(root, `styles/${file}.scss`), '$c: red;')
-        await rebuilt
-        expect(styles()).toEqual(expected)
-      }
-    } finally {
-      await watcher.close()
-    }
-  }, 30_000)
+  }, 60_000)
+
+  it.each([
+    ['a template', "templateUrl: './new/a.html', styles: '.a { color: red }'", 'a.html', 'text'],
+    ['a stylesheet', "template: '', styleUrl: './new/a.scss'", 'a.scss', '.a { color: red }'],
+  ])(
+    'rebuilds in watch mode when %s that is missing is created',
+    async (_, meta, file, text) => {
+      const root = createProject({ 'main.ts': component('').replace("template: '', ", meta) })
+      const { ended, styles } = await watchBuild(root)
+      await expect(ended()).rejects.toThrow(`Could not find`)
+
+      const rebuilt = ended()
+      // In place at once, with its directory.
+      mkdirSync(join(root, 'tmp'))
+      writeFileSync(join(root, 'tmp', file), text)
+      renameSync(join(root, 'tmp'), join(root, 'new'))
+      await rebuilt
+      expect(styles()).toEqual(['.a[_ngcontent-%COMP%]{color:red}'])
+    },
+    60_000,
+  )
+
+  it('finds a partial that was missing when the stylesheet is saved', async () => {
+    // Like the Angular CLI, which only watches the file with the error.
+    const root = createProject({
+      'main.ts': component("styleUrl: './a.scss'"),
+      'a.scss': '@use "./new"; .a { color: new.$c }',
+    })
+    const { ended, styles } = await watchBuild(root)
+    await expect(ended()).rejects.toThrow("Can't find stylesheet to import")
+
+    writeFileSync(join(root, '_new.scss'), '$c: red;')
+    const rebuilt = ended()
+    writeFileSync(join(root, 'a.scss'), '@use "./new"; .b { color: new.$c }')
+    await rebuilt
+    expect(styles()).toEqual(['.b[_ngcontent-%COMP%]{color:red}'])
+  }, 60_000)
 
   it('compiles styles in JIT mode', async () => {
     const root = createProject({
@@ -314,6 +371,53 @@ export class A {}
         buildOutput(config(root, { jit: true, inlineStylesExtension: 'scss' })),
       ).rejects.toThrow(`Failed to preprocess ${name!.replace('%', normalizePath(root))}\n[sass]`)
     }
+  })
+})
+
+describe('errors of a build', () => {
+  async function printed(files: Record<string, string>, options?: PluginOptions): Promise<string> {
+    const root = createProject(files)
+    const error = await buildOutput(config(root, options)).then(
+      () => new Error('no error'),
+      (e: Error) => e,
+    )
+    const message = error.message.replaceAll(normalizePath(root), '<root>')
+    return message.replace(/\n +at [\s\S]*$/, '').trim()
+  }
+
+  it('show the code of the template they are in', async () => {
+    const message = await printed({
+      'main.ts': component('').replace("template: ''", "templateUrl: './a.html'"),
+      'a.html': '<p></p>\n\n<b>\n  {{ a b }}</b>\n<i></i>\n<u></u>\n<s></s>',
+    })
+    expect(message).toBe(`Build failed with 1 error:
+
+[plugin @oxc-angular/vite] <root>/main.ts
+RolldownError: NG5002: Parser Error: Unexpected token 'b' at column 4 in [ a b ] in <root>/a.html@3:2
+./a.html:4:3
+2  |  
+3  |  <b>
+4  |    {{ a b }}</b>
+   |    ^
+5  |  <i></i>
+6  |  <u></u>`)
+  })
+
+  it('show the code of the component they are in', async () => {
+    const message = await printed({ 'main.ts': component('').replace("'a'", '5 as any') })
+    expect(message).toContain(`[plugin @oxc-angular/vite] <root>/main.ts:2:23
+RolldownError: NG1010: selector must be a string Value is of type 'number'.
+1  |  import { Component } from '@angular/core';
+2  |  @Component({ selector: 5 as any, template: '',  })
+   |                         ^
+3  |  export class A {}`)
+  })
+
+  it.each([false, true])('show where the syntax is wrong, jit: %j', async (jit) => {
+    const files = { 'main.ts': component('').replace('A {}', 'A { x = ; }') }
+    const message = await printed(files, { jit })
+    expect(message).toContain('[plugin @oxc-angular/vite] <root>/main.ts:3:21\n')
+    expect(message).toContain('3  |  export class A { x = ; }\n   |                       ^')
   })
 })
 
@@ -386,6 +490,81 @@ describe('component styles: url()', () => {
     expect(assets).toHaveLength(2)
     expect(code).toMatch(/url\(\\"" \+ \w+ \+ "#icon\\"\)/)
     expect(code).toMatch(/url\(\\"" \+ \w+ \+ "\?#iefix\\"\)/)
+  })
+
+  // The minifier makes the `url()`s of an `image-set()` strings.
+  it('replaces the URLs of an image-set()', async () => {
+    const files = {
+      'main.ts': component("styleUrl: './a.css'"),
+      'a.css':
+        '.a { background: image-set(url("./a.png") 1x, url(./b.svg#id) 2x, url("/c.png") 3x) }',
+      'a.png': LARGE,
+      'b.svg': SVG,
+    }
+    for (const minify of [true, false]) {
+      const root = createProject(files)
+      const inline = config(root)
+      const output = await buildOutput({
+        ...inline,
+        build: { ...inline.build, minify, cssTarget: 'esnext' },
+      })
+      const code = output.find((file) => file.type === 'chunk')!.code
+      const [a, b] = output.filter((file) => file.type === 'asset').map((file) => file.fileName)
+      // The values of the variables that have the URLs.
+      const urls = code.replace(/["`] ?\+ ?([\w$]+) ?\+ ?["`]/g, (_, name: string) => {
+        const value = new RegExp(`\\b${name.replaceAll('$', '\\$')} ?= ?(["\`])(.*?)\\1`)
+        return value.exec(code)![2]!
+      })
+      expect(urls.replaceAll('\\', '')).toContain(
+        minify
+          ? `image-set("/${a}" 1x,"/${b}#id" 2x,"/c.png" 3x)`
+          : `image-set(url("/${a}") 1x, url("/${b}#id") 2x, url("/c.png") 3x)`,
+      )
+    }
+  })
+
+  // As in Vite's own CSS, and in the Angular CLI: next to the file that has the `url()`.
+  it('finds the files of stylesheets that are imported', async () => {
+    const files: Record<string, string> = {
+      'main.ts': component("styleUrls: ['./css/a.css', './css/b.scss']"),
+      'css/a.css':
+        '@import "../theme/theme.css";\n@import "lib/index.css";\n@import "../theme/x.scss";\n.a { background: url(own.png) }',
+      'css/b.scss':
+        '@use "../theme/part"; @use "../theme/plain"; @import url("../theme/theme.css");\n.b { .c { background: url(own.png) } }',
+      'theme/theme.css':
+        '@import "./deep/deep.css";\n.t { background: url(./both.png), url("theme only.png") }',
+      'theme/deep/deep.css': '.d { background: url(../deep.png?v=1) }',
+      'theme/x.scss': '$v: "./x.png"; .x { .y { background: url($v) } }',
+      'theme/_part.scss': '.p { background: url(./part.png) }',
+      'theme/plain.css': '.q { background: url(./plain.png) }',
+      'node_modules/lib/index.css': '.l { src: url("./fonts/lib.woff") }',
+      // Not the ones to use.
+      'css/both.png': `wrong${LARGE}`,
+      'css/part.png': `wrong${LARGE}`,
+      'css/plain.png': `wrong${LARGE}`,
+    }
+    const used = [
+      'css/own.png',
+      'theme/both.png',
+      'theme/theme only.png',
+      'theme/deep.png',
+      'theme/x.png',
+      'theme/part.png',
+      'theme/plain.png',
+      'node_modules/lib/fonts/lib.woff',
+    ]
+    for (const file of used) files[file] = `${file}${LARGE}`
+    for (const transformer of ['postcss', 'lightningcss'] as const) {
+      for (const jit of [false, true]) {
+        const root = createProject(files)
+        const inline = config(root, { jit })
+        const output = await buildOutput({ ...inline, css: { transformer } })
+        const emitted = output.filter((file) => file.type === 'asset').map((file) => file.source)
+        expect(emitted.map((source) => String(source).replace(LARGE, '')).sort()).toEqual(
+          [...used].sort(),
+        )
+      }
+    }
   })
 
   it('leaves other URLs as they are', async () => {

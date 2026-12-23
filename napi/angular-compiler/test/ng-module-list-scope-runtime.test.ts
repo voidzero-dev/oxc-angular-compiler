@@ -15,9 +15,13 @@ import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import { transformAngularFileSync } from '../index.js'
+
+// Each test starts processes that load Angular, which takes seconds on a busy
+// machine.
+vi.setConfig({ testTimeout: 60_000 })
 
 const TMP = join(fileURLToPath(new URL('.', import.meta.url)), '.ng-module-list-scope-tmp')
 let nextCase = 0

@@ -277,7 +277,7 @@ export class AppComponent {
     expect(reported).toEqual([
       {
         message:
-          'Incomplete block "if". If you meant to write the @ character, you should use the "&#64;" HTML entity instead.\napp.component.ts:6:5',
+          'NG5002: Incomplete block "if". If you meant to write the @ character, you should use the "&#64;" HTML entity instead.\napp.component.ts:6:5',
         id: 'app.component.ts',
         loc: { file: 'app.component.ts', line: 6, column: 4 },
       },

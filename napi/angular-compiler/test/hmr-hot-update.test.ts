@@ -15,7 +15,7 @@ import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import type { Plugin, ModuleNode, HmrContext } from 'vite'
+import type { ErrorPayload, HmrContext, ModuleNode, Plugin } from 'vite'
 import { normalizePath, parseSync, resolveConfig } from 'vite'
 import { afterAll, beforeAll, describe, it, expect, vi } from 'vitest'
 
@@ -178,10 +178,7 @@ async function setupPluginWithServer(plugin: Plugin) {
   // configResolved() stores the resolved config
   await callPluginHook(
     plugin.configResolved as Plugin['configResolved'],
-    {
-      build: {},
-      isProduction: false,
-    } as any,
+    (await resolveConfig({ configFile: false, root: tempDir, logLevel: 'silent' }, 'serve')) as any,
   )
 
   // configureServer() sets up the custom watcher and stores viteServer
@@ -228,6 +225,22 @@ function expectNoStyles(body: string) {
   const definition = body.slice(body.indexOf('ɵɵdefineComponent('), body.indexOf('ɵsetClass'))
   expect(definition).not.toMatch(/\bstyles\b/)
   expect(definition).toMatch(/\bencapsulation:\s*2\b/)
+}
+
+/**
+ * A failed update: the page keeps its component, styles included, and shows the
+ * error, as with the Angular CLI. The CLI sends an `error` message with the errors
+ * of a build and none of its updates.
+ */
+function expectFailedUpdate(server: ReturnType<typeof createMockServer>, body: string) {
+  expect(body).toBe('')
+  const errors = server._wsMessages.filter((message) => message.type === 'error')
+  expect(errors).toHaveLength(1)
+  expect(server._wsMessages).not.toContainEqual(expect.objectContaining({ type: 'full-reload' }))
+  expect(server._wsMessages).not.toContainEqual(
+    expect.objectContaining({ event: 'angular:invalidate' }),
+  )
+  return errors[0].err as ErrorPayload['err']
 }
 
 /**
@@ -857,7 +870,7 @@ describe('pendingHmrUpdates race condition', () => {
     }
   })
 
-  it('consumes pending entry and dispatches angular:invalidate on compile error', async () => {
+  it('consumes pending entry and shows the error when an update fails', async () => {
     const plugin = getAngularPlugin()
     const mockServer = await setupPluginWithServer(plugin)
     await transformComponent(plugin)
@@ -881,12 +894,7 @@ describe('pendingHmrUpdates race condition', () => {
     renameSync(componentPath, hiddenPath)
     try {
       const errorBody = await invokeAngularMiddleware(middleware, componentId)
-      expect(errorBody).toBe('')
-
-      // angular:invalidate must have been dispatched
-      expect(mockServer._wsMessages).toContainEqual(
-        expect.objectContaining({ type: 'custom', event: 'angular:invalidate' }),
-      )
+      expect(expectFailedUpdate(mockServer, errorBody).message).toContain('ENOENT')
 
       // Pending entry must have been consumed — subsequent request returns ''
       const afterErrorBody = await invokeAngularMiddleware(middleware, componentId)
@@ -912,11 +920,11 @@ describe('pendingHmrUpdates race condition', () => {
         (m: any) => m.event === 'angular:component-update',
       )
       const middleware = (mockServer.middlewares.use as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]
-      expect(await invokeAngularMiddleware(middleware, decodeURIComponent(updateMsg.data.id))).toBe(
-        '',
-      )
-      const invalidate = mockServer._wsMessages.find((m: any) => m.event === 'angular:invalidate')
-      expect(invalidate.data.message).toContain('./app.component.html:2:1')
+      const body = await invokeAngularMiddleware(middleware, decodeURIComponent(updateMsg.data.id))
+      const { message, loc, frame } = expectFailedUpdate(mockServer, body)
+      expect(message).toMatch(/^NG5002: .*\n\.\/app\.component\.html:2:1$/)
+      expect(loc).toEqual({ file: templatePath, line: 2, column: 0 })
+      expect(frame).toBe('1  |  <h1>\n2  |  </h2>\n   |  ^')
     } finally {
       writeFileSync(templatePath, '<h1>Hello</h1>')
     }
@@ -1093,17 +1101,24 @@ describe('handleHotUpdate - Issue #185', () => {
     expect(mockServer._wsMessages).toHaveLength(0)
   })
 
-  it('should not add template graph edges when liveReload is disabled', async () => {
+  it('should stop the update of a template when liveReload is disabled', async () => {
     const plugin = getAngularPlugin({ liveReload: false })
-    await setupPluginWithServer(plugin)
+    const mockServer = await setupPluginWithServer(plugin)
 
     const watched = await transformComponent(plugin)
 
-    // The graph edge exists only to keep Vite off its `.html` reload branch
-    // during HMR. With HMR off, `handleHotUpdate` returns before it can use
-    // the edge, and the edge alone turns Vite's dropped `.html` payload into
-    // an unconditional `full-reload` with path `*`.
-    expect(watched).toEqual([])
+    // Without the graph edge, Vite would reload the page for an `.html` file
+    // that has no module (path `*` in middleware mode). With it, Vite would
+    // for the component that imports the template, unless the template accepts
+    // the update.
+    const file = normalizePath(templatePath)
+    expect(new Set(watched)).toEqual(new Set([file]))
+    const { module, clientModule } = createMockTemplateModule(file)
+    const graphNode = Object.assign(module, { isSelfAccepting: false, importers: new Set() })
+    const ctx = createMockHmrContext(file, [graphNode], mockServer)
+    expect(await callHandleHotUpdate(plugin, ctx)).toEqual([graphNode])
+    expect(clientModule.isSelfAccepting).toBe(true)
+    expect(mockServer._wsMessages).toHaveLength(0)
   })
 
   it('should add a template graph edge when liveReload is enabled', async () => {
@@ -3053,9 +3068,8 @@ describe('@ng/component endpoint resolves the styles per class', () => {
     writeFileSync(gonePath, source)
     await transformSource(plugin, source, gonePath)
 
-    // The file is unreadable, which is what the truncate window of an atomic
-    // write looks like. A read failure is not evidence of stylelessness, so
-    // the module must say nothing about `styles` and leave the live CSS on.
+    // A read failure is not evidence of stylelessness: no module that changes
+    // `styles` may be served, which leaves the live CSS on.
     rmSync(goneCssPath, { force: true })
     const ctx = createMockHmrContext(
       normalizePath(goneCssPath),
@@ -3068,8 +3082,9 @@ describe('@ng/component endpoint resolves the styles per class', () => {
       getMiddleware(mockServer),
       `${gonePath}@GoneCssComponent`,
     )
-    expect(body).not.toBe('')
-    expect(body).not.toContain('styles:')
+    expect(expectFailedUpdate(mockServer, body).message).toBe(
+      "NG2008: Could not find stylesheet file './ps457-gone.component.css'.",
+    )
   })
 
   it('serves the styles of a class whose `styles` names an array constant', async () => {
@@ -3200,15 +3215,13 @@ describe('@ng/component endpoint resolves the styles per class', () => {
     expect(body).not.toContain('styles: []')
   })
 
-  // A read that FAILED on one stylesheet but succeeded on another is not the
-  // same as a read that found nothing. The `complete` flag exists to stop an
-  // unknown answer from becoming a definitive `styles: []` and wiping live
-  // CSS — it must not also throw away content that WAS read. A permanently
-  // unreadable stylesheet (missing, a permission error, a preprocessor
-  // failure) would otherwise make every edit to its healthy sibling a no-op,
-  // and the pending slot is consumed either way, so nothing retries.
+  // An update defines `styles` as a whole: one with only the stylesheets that
+  // could be read would remove the CSS of the others from the page. So nothing
+  // is served while one is missing, and the page says why an edit of a healthy
+  // sibling does not show. (The transform fails for such a class, too: with
+  // Vite, a page only has it when the stylesheet was deleted afterwards.)
 
-  it('serves the readable stylesheet of a class whose other stylesheet is missing', async () => {
+  it('serves nothing for a class whose other stylesheet is missing', async () => {
     const plugin = getAngularPlugin()
     const mockServer = await setupPluginWithRealConfig(plugin)
 
@@ -3235,9 +3248,7 @@ describe('@ng/component endpoint resolves the styles per class', () => {
     writeFileSync(partialPath, source)
     await transformSource(plugin, source, partialPath)
 
-    // The user edits the HEALTHY stylesheet. A partial answer that still holds
-    // content is an UPDATE, which is what main did; only the empty one has to
-    // stay unknown.
+    // The user edits the HEALTHY stylesheet.
     writeFileSync(partialOkCssPath, '.PS457_PARTIAL_MARKER { color: green; }')
     const ctx = createMockHmrContext(
       normalizePath(partialOkCssPath),
@@ -3250,14 +3261,12 @@ describe('@ng/component endpoint resolves the styles per class', () => {
       getMiddleware(mockServer),
       `${partialPath}@PartialCssComponent`,
     )
-    expect(body).not.toBe('')
-    expect(body).toContain('PS457_PARTIAL_MARKER')
-    expect(body).toContain('green')
-    // Delivering a partial read must never be confused with clearing.
-    expect(body).not.toContain('styles: []')
+    expect(expectFailedUpdate(mockServer, body).message).toBe(
+      "NG2008: Could not find stylesheet file './ps457-partial-gone.component.css'.",
+    )
   })
 
-  it('serves the inline styles of a class whose styleUrl is missing', async () => {
+  it('serves nothing for a class with inline styles whose styleUrl is missing', async () => {
     const plugin = getAngularPlugin()
     const mockServer = await setupPluginWithRealConfig(plugin)
 
@@ -3265,8 +3274,6 @@ describe('@ng/component endpoint resolves the styles per class', () => {
     const inlineKeptPath = join(appDir, 'ps457-inline-kept.component.ts')
     rmSync(inlineKeptCssPath, { force: true })
 
-    // The external stylesheet is unreadable, but the inline `styles` entry was
-    // read straight out of the decorator and is not in doubt.
     const source = `
       import { Component } from '@angular/core';
       @Component({
@@ -3290,13 +3297,12 @@ describe('@ng/component endpoint resolves the styles per class', () => {
       getMiddleware(mockServer),
       `${inlineKeptPath}@InlineKeptComponent`,
     )
-    expect(body).not.toBe('')
-    expect(body).toContain('two')
-    expect(body).toContain('PS457_INLINE_KEPT_MARKER')
-    expect(body).not.toContain('styles: []')
+    expect(expectFailedUpdate(mockServer, body).message).toBe(
+      "NG2008: Could not find stylesheet file './ps457-inline-kept.component.css'.",
+    )
   })
 
-  it('still omits `styles` when the incomplete read produced nothing at all', async () => {
+  it('serves nothing for a class whose only stylesheet is missing', async () => {
     const plugin = getAngularPlugin()
     const mockServer = await setupPluginWithRealConfig(plugin)
 
@@ -3304,9 +3310,8 @@ describe('@ng/component endpoint resolves the styles per class', () => {
     const onlyGonePath = join(appDir, 'ps457-only-gone.component.ts')
     rmSync(onlyGoneCssPath, { force: true })
 
-    // The guard on the other side of the same branch: an incomplete read that
-    // yields NO content stays unknown. `[]` here would clear the CSS the
-    // missing stylesheet used to supply.
+    // `styles: []` here would clear the CSS the missing stylesheet used to
+    // supply.
     const source = `
       import { Component } from '@angular/core';
       @Component({
@@ -3329,9 +3334,9 @@ describe('@ng/component endpoint resolves the styles per class', () => {
       getMiddleware(mockServer),
       `${onlyGonePath}@OnlyGoneComponent`,
     )
-    expect(body).not.toBe('')
-    expect(body).toContain('two')
-    expect(body).not.toContain('styles:')
+    expect(expectFailedUpdate(mockServer, body).message).toBe(
+      "NG2008: Could not find stylesheet file './ps457-only-gone.component.css'.",
+    )
   })
 
   // ----------------------------------------------------------------
