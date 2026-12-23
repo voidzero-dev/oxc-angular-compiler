@@ -53,10 +53,15 @@ path handling, so only the native one runs.
 ## Formatting
 
 Specs look for text (`toContain('...')`), and Oxc does not print like TypeScript. `src/print.ts`
-therefore rebuilds the code Oxc generated (what its source map does not map) as syntax nodes
-without positions and has TypeScript print them, which is how ngtsc's output gets its formatting.
+therefore rebuilds the code Oxc generated as syntax nodes and has TypeScript print them, which is
+how ngtsc's output gets its formatting. Code counts as copied, and is kept, where Oxc's source map
+leads to the same text in the source file.
 Only spacing, quotes, line breaks and redundant parentheses can change that way. Names, order,
 comments, imports and structure stay as Oxc emitted them, and user code stays as it is.
+
+The specs with a source map get TypeScript's map of that second print, chained with Oxc's
+(`src/compose_source_maps.ts`). In generated code the chain keeps only the positions that Oxc maps
+itself, so a mapping that is missing or wrong there still fails its spec.
 
 ## Known failures
 

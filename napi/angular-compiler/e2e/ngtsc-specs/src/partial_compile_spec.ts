@@ -1,3 +1,4 @@
+import { decode } from '@jridgewell/sourcemap-codec'
 import ts from 'typescript'
 
 /**
@@ -20,6 +21,7 @@ import {
   parseGoldenPartial,
   type PartiallyCompiledFile,
 } from '../../../../../crates/oxc_angular_compiler/angular/packages/compiler-cli/test/compliance/test_helpers/golden_partials.ts'
+import type { RawSourceMap } from './compose_source_maps.ts'
 import { isNgpTestMode } from './oxc_driver.ts'
 import { printGenerated } from './print.ts'
 import { PLACEHOLDER_VERSION, PRINTED_VERSION } from './versions.ts'
@@ -64,11 +66,57 @@ const quoteTemplates: ts.TransformerFactory<ts.SourceFile> = (context) => {
   return (file) => ts.visitEachChild(file, visit, context)
 }
 
-function normalize({ path, content }: PartiallyCompiledFile): PartiallyCompiledFile {
-  return {
-    path,
-    content: path.endsWith('.map') ? content : printGenerated(content, path, [quoteTemplates]),
+interface Token {
+  start: number
+  end: number
+  text: string
+}
+
+function tokensOf(file: ts.SourceFile): Token[] {
+  const tokens: Token[] = []
+  const visit = (node: ts.Node): void => {
+    const children = node.getChildren(file)
+    children.forEach(visit)
+    const start = node.getStart(file)
+    if (children.length === 0 && start < node.end) {
+      // Without the quotes, as in `quoteTemplates`.
+      const text = ts.isStringLiteralLike(node) ? node.text : node.getText(file)
+      tokens.push({ start, end: node.end, text })
+    }
   }
+  visit(file)
+  return tokens
+}
+
+/**
+ * Lists what a source map maps, independent of how the code is printed: after how many tokens of
+ * the code, and to which place of the input.
+ */
+function normalizeMap(content: string, code: string): string {
+  const { mappings, ...map } = JSON.parse(content) as RawSourceMap
+  const file = ts.createSourceFile('file.js', code, ts.ScriptTarget.Latest, true)
+  const tokens = tokensOf(file)
+  const lineStarts = file.getLineStarts()
+  const mapped = decode(mappings).flatMap((segments, line) =>
+    segments.map(([column, ...original]) => {
+      const position = lineStarts[line] + column
+      const index = tokens.findIndex(({ end }) => end > position)
+      const { start, text } = tokens[index] ?? { start: position, text: 'end of file' }
+      const inside = Math.max(0, position - start)
+      return `${index}+${inside} (${text}) <- ${original.join(':')}`
+    }),
+  )
+  return JSON.stringify({ ...map, mapped }, undefined, 2)
+}
+
+function normalize(files: PartiallyCompiledFile[]): PartiallyCompiledFile[] {
+  const contents = new Map(files.map(({ path, content }) => [path, content]))
+  return files.map(({ path, content }) => ({
+    path,
+    content: path.endsWith('.map')
+      ? normalizeMap(content, contents.get(path.slice(0, -'.map'.length))!)
+      : printGenerated(content, path, [quoteTemplates]),
+  }))
 }
 
 describe('partial compile', () => {
@@ -107,14 +155,14 @@ describe('partial compile', () => {
           expect(actual).toEqual(expected)
           return
         }
-        const versioned = expected.map(({ path, content }) => ({
+        const versioned = normalize(expected).map(({ path, content }) => ({
           path,
           content: content.replaceAll(
             `version: "${PLACEHOLDER_VERSION}"`,
             `version: "${PRINTED_VERSION}"`,
           ),
         }))
-        expect(actual.map(normalize)).toEqual(versioned.map(normalize))
+        expect(normalize(actual)).toEqual(versioned)
       })
     }
     it(`[${tests[0].relativePath}] GOLDEN_PARTIAL.js has no other files`, () => {
