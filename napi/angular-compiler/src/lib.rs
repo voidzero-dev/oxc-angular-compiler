@@ -12,6 +12,9 @@
 #[global_allocator]
 static ALLOC: mimalloc_safe::MiMalloc = mimalloc_safe::MiMalloc;
 
+#[cfg(feature = "typecheck")]
+mod typecheck;
+
 use std::collections::HashMap;
 
 use napi::{
