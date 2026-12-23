@@ -144,3 +144,36 @@ fn the_sticky_flag_was_shared_before_22_0_1() {
         &["const_c0=/a/y;", r#"ɵɵtextInterpolate2("",_c0.test(ctx.x),"",/a/g.test(ctx.x))"#],
     );
 }
+
+#[test]
+fn more_than_eight_interpolations_are_passed_as_an_array() {
+    let value = "a{{x0}}a{{x1}}a{{x2}}a{{x3}}a{{x4}}a{{x5}}a{{x6}}a{{x7}}a{{x8}}";
+    let args = |last: &str| {
+        let args: Vec<_> = (0..9).map(|i| format!(r#""a",ctx.x{i}"#)).collect();
+        format!("[{}{last}]", args.join(","))
+    };
+    let (open, closed) = (args(""), args(r#","b""#));
+
+    let old = [
+        ("title", format!(r#"ɵɵpropertyInterpolateV("title",{closed})"#)),
+        ("attr.x", format!(r#"ɵɵattributeInterpolateV("x",{closed})"#)),
+        ("class", format!("ɵɵclassMapInterpolateV({closed})")),
+        ("style", format!("ɵɵstyleMapInterpolateV({closed})")),
+        ("style.width", format!(r#"ɵɵstylePropInterpolateV("width",{closed})"#)),
+    ];
+    let new = [
+        ("title", format!(r#"ɵɵdomProperty("title",i0.ɵɵinterpolateV({closed}))"#)),
+        ("attr.x", format!(r#"ɵɵattribute("x",i0.ɵɵinterpolateV({closed}))"#)),
+        ("class", format!("ɵɵclassMap(i0.ɵɵinterpolateV({closed}))")),
+        ("style", format!("ɵɵstyleMap(i0.ɵɵinterpolateV({closed}))")),
+        ("style.width", format!(r#"ɵɵstyleProp("width",i0.ɵɵinterpolateV({closed}))"#)),
+    ];
+    for (version, bindings) in [("19.0.0", &old), ("20.3.0", &new), (LATEST, &new)] {
+        for (name, expected) in bindings {
+            check(version, &format!(r#"<b {name}="{value}b"></b>"#), &[expected]);
+        }
+    }
+
+    check(LATEST, value, &[&format!("ɵɵtextInterpolateV({open})")]);
+    check("19.0.0", value, &[&format!("ɵɵtextInterpolateV({})", args(r#","""#))]);
+}

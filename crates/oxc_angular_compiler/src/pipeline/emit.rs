@@ -22,6 +22,7 @@ use crate::ir::ops::XrefId;
 use super::compilation::{ComponentCompilationJob, HostBindingCompilationJob, ViewCompilationUnit};
 use super::constant_pool::ConstantPool;
 use super::phases;
+use super::phases::reify::utils::create_variadic_interpolation_args;
 
 // ============================================================================
 // Transform
@@ -506,6 +507,7 @@ fn convert_pure_function_body<'a>(
 
             // Choose instruction based on expression count
             let instruction = get_interpolate_instruction(expr_count);
+            let args = create_variadic_interpolation_args(allocator, args, expr_count);
 
             OutputExpression::InvokeFunction(Box::new_in(
                 InvokeFunctionExpr {
