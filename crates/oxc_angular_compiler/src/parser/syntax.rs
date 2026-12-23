@@ -166,6 +166,47 @@ impl TemplateSyntax {
     }
 }
 
+/// What starts and ends an interpolation: `{{` and `}}`, or a component's `interpolation`, which
+/// Angular read before 21.0.0-next.6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InterpolationMarkers<'a> {
+    /// The start marker.
+    pub start: &'a str,
+    /// The end marker.
+    pub end: &'a str,
+}
+
+impl InterpolationMarkers<'_> {
+    /// The markers as the options of a parse hold them.
+    pub fn to_owned(self) -> (String, String) {
+        (self.start.to_string(), self.end.to_string())
+    }
+
+    /// The message of Angular's `assertInterpolationSymbols` when a marker means something else in
+    /// a template.
+    pub fn error(&self) -> Option<String> {
+        let is_unusable = |marker: &str| {
+            let mut chars = marker.chars();
+            marker.contains(['@', '<', '>'])
+                || marker.starts_with("//")
+                || matches!((chars.next(), chars.next()), (Some('{' | '}'), None))
+                || marker.bytes().zip(marker.bytes().skip(1)).any(|(first, second)| {
+                    first == b'&' && (second == b'#' || second.is_ascii_alphabetic())
+                })
+                || marker.chars().all(crate::util::chars::is_js_whitespace)
+        };
+        (is_unusable(self.start) || is_unusable(self.end)).then(|| {
+            format!("['{}', '{}'] contains unusable interpolation symbol.", self.start, self.end)
+        })
+    }
+}
+
+impl Default for InterpolationMarkers<'_> {
+    fn default() -> Self {
+        Self { start: "{{", end: "}}" }
+    }
+}
+
 impl Default for TemplateSyntax {
     fn default() -> Self {
         Self::LATEST

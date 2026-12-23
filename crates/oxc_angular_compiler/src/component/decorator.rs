@@ -30,6 +30,7 @@ use crate::directive::{
 };
 use crate::factory::ParamDecorators;
 use crate::output::oxc_converter::convert_oxc_expression;
+use crate::parser::InterpolationMarkers;
 use crate::util::chars::js_trim;
 
 /// Extract component metadata from a class with decorators.
@@ -213,6 +214,17 @@ pub fn extract_component_metadata<'a>(
             "preserveWhitespaces" => {
                 metadata.preserve_whitespaces =
                     Some(evaluate_boolean(&prop.value, consts).unwrap_or(false));
+            }
+            "interpolation"
+                if consts.angular_version().is_some_and(|v| v.reads_interpolation_markers()) =>
+            {
+                metadata.interpolation = interpolation_markers(
+                    &Evaluator::new(consts).evaluate(&prop.value),
+                )
+                .map(|markers| InterpolationMarkers {
+                    start: allocator.alloc_str(markers.start),
+                    end: allocator.alloc_str(markers.end),
+                });
             }
             "animations" => {
                 // Extract animations expression as full OutputExpression
@@ -801,6 +813,13 @@ impl ComponentErrors<'_> {
     }
 }
 
+/// The markers of an `interpolation`, an array of two strings.
+fn interpolation_markers<'v>(value: &'v Value<'_>) -> Option<InterpolationMarkers<'v>> {
+    let Value::Array(markers) = value else { return None };
+    let [start, end] = markers.as_slice() else { return None };
+    Some(InterpolationMarkers { start: start.as_str()?, end: end.as_str()? })
+}
+
 /// The errors of ngtsc's component handler for the fields it reads after
 /// `extractDirectiveMetadata`, in its order: `encapsulation`,
 /// `changeDetection`, `imports`, `schemas`, the template, the style URLs, the
@@ -886,14 +905,15 @@ pub(crate) fn component_errors<'a>(
         }
         if let Some(expr) = property("interpolation") {
             let value = Evaluator::new(consts).evaluate(expr);
-            let is_pair = matches!(
-                &value,
-                Value::Array(marks)
-                    if marks.len() == 2 && marks.iter().all(|mark| mark.as_str().is_some())
-            );
-            if !is_pair {
+            let Some(markers) = interpolation_markers(&value) else {
                 let message = "interpolation must be an array with 2 elements of string type";
                 return Some(wrong_type(expr, "interpolation", message, &value).into());
+            };
+            // ngtsc throws this instead of reporting it.
+            if angular_version.is_some_and(|v| v.reads_interpolation_markers())
+                && let Some(message) = markers.error()
+            {
+                return Some(OxcDiagnostic::error(message).with_label(expr.span()));
             }
         }
         let (name, expr) = match (property("templateUrl"), property("template")) {

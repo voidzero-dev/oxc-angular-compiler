@@ -53,6 +53,7 @@ use crate::output::ast::{
     InvokeFunctionExpr, LiteralArrayExpr, LiteralExpr, LiteralMapEntry, LiteralMapExpr,
     LiteralValue, OutputExpression, ReadPropExpr, ReadVarExpr,
 };
+use crate::parser::InterpolationMarkers;
 use crate::r3::Identifiers;
 
 /// Inputs the partial Component emitter needs that aren't carried on the
@@ -367,6 +368,23 @@ pub fn compile_declare_component_from_metadata<'a>(
         entries.push(LiteralMapEntry::new(
             Ident::from("encapsulation"),
             namespaced_enum_member(allocator, core_namespace, "ViewEncapsulation", variant),
+            false,
+        ));
+    }
+
+    // Any `interpolation` the component has, `{{` and `}}` too.
+    if let Some(InterpolationMarkers { start, end }) = meta.interpolation {
+        let markers =
+            [start, end].map(|marker| string_literal_owned(allocator, Ident::from(marker)));
+        entries.push(LiteralMapEntry::new(
+            Ident::from("interpolation"),
+            OutputExpression::LiteralArray(Box::new_in(
+                LiteralArrayExpr {
+                    entries: Vec::from_iter_in(markers, &allocator),
+                    source_span: None,
+                },
+                &allocator,
+            )),
             false,
         ));
     }

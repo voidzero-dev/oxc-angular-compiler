@@ -38,7 +38,9 @@ use crate::parser::html::{
     decode_entities_in_string, merge_ns_and_name, split_ns_name, trim_icu_whitespace,
     trim_message_whitespace,
 };
-use crate::parser::{MAX_CALL_STACK_ERROR, TemplateSyntax, depth_limit_reached, depth_limits};
+use crate::parser::{
+    InterpolationMarkers, MAX_CALL_STACK_ERROR, TemplateSyntax, depth_limit_reached, depth_limits,
+};
 use crate::pipeline::selector::CssSelector;
 use crate::schema::{
     element_security_context_for, is_known_element, is_stripped_script, is_trusted_types_sink_at,
@@ -202,10 +204,10 @@ fn validate_attribute_name(name: &str) -> Option<String> {
 
 /// Whether `value` has an interpolation, as Angular's `splitInterpolation` finds
 /// them: a `{{` with a `}}` after it.
-fn has_interpolation(value: &str) -> bool {
-    value.find("{{").is_some_and(|start| {
-        crate::parser::expression::Parser::find_interpolation_end(&value[start + 2..], "}}")
-            .is_some()
+fn has_interpolation(value: &str, markers: InterpolationMarkers<'_>) -> bool {
+    value.find(markers.start).is_some_and(|start| {
+        let rest = &value[start + markers.start.len()..];
+        crate::parser::expression::Parser::find_interpolation_end(rest, markers.end).is_some()
     })
 }
 
@@ -741,6 +743,15 @@ impl<'a> HtmlToR3Transform<'a> {
             i18n_source_file: std::cell::OnceCell::new(),
             error_source_file: std::cell::OnceCell::new(),
         }
+    }
+
+    /// Sets what starts and ends an interpolation, if not `{{` and `}}`.
+    #[must_use]
+    pub fn with_interpolation(mut self, markers: Option<InterpolationMarkers<'a>>) -> Self {
+        if let Some(markers) = markers {
+            self.binding_parser = self.binding_parser.with_interpolation(markers);
+        }
+        self
     }
 
     /// Gives the transformer the literal of an inline template: the `original_code` of
@@ -1941,7 +1952,10 @@ impl<'a> HtmlToR3Transform<'a> {
                         Some((BANANA_BOX_START | "[", name)) => Some(name),
                         Some(_) => None,
                         None => (!attr_name.starts_with('#')
-                            && has_interpolation(attr.value.as_str()))
+                            && has_interpolation(
+                                attr.value.as_str(),
+                                self.binding_parser.interpolation(),
+                            ))
                         .then_some(attr_name),
                     },
                 };
@@ -5397,8 +5411,8 @@ impl<'a> HtmlToR3Transform<'a> {
         use crate::ast::expression::Interpolation;
         use crate::parser::expression::Parser;
 
-        const START: &str = "{{";
-        const END: &str = "}}";
+        let InterpolationMarkers { start: start_marker, end: end_marker } =
+            self.binding_parser.interpolation();
 
         let mut strings = Vec::new_in(&self.allocator);
         let mut expressions = Vec::new_in(&self.allocator);
@@ -5413,15 +5427,16 @@ impl<'a> HtmlToR3Transform<'a> {
 
         // Angular's `splitInterpolation`: a `{{` with no `}}` after it is text.
         let mut pos = 0;
-        while let Some(found) = input[pos..].find(START) {
+        while let Some(found) = input[pos..].find(start_marker) {
             let full_start = pos + found;
-            let expr_start = full_start + START.len();
-            let Some(expr_len) = Parser::find_interpolation_end(&input[expr_start..], END) else {
+            let expr_start = full_start + start_marker.len();
+            let Some(expr_len) = Parser::find_interpolation_end(&input[expr_start..], end_marker)
+            else {
                 break;
             };
             let expr_end = expr_start + expr_len;
             strings.push(Ident::from_in(&input[pos..full_start], self.allocator));
-            pos = expr_end + END.len();
+            pos = expr_end + end_marker.len();
 
             utf16_cursor.1 += lone_surrogate::utf16_len(&input[utf16_cursor.0..full_start]);
             utf16_cursor.0 = full_start;
@@ -5448,7 +5463,7 @@ impl<'a> HtmlToR3Transform<'a> {
             }
 
             let offset = index_map.get_or_insert_with(|| TemplateIndexMap::new(tokens)).get(column)
-                + START.len();
+                + lone_surrogate::utf16_len(start_marker);
             let at = interpolation_error_span(tokens, expressions.len());
             let parse_result = self.binding_parser.parse_interpolation_part(
                 expr_text,

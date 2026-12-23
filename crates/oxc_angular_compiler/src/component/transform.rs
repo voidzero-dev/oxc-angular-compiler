@@ -78,7 +78,7 @@ use crate::output::ast::{
 use crate::output::emitter::JsEmitter;
 use crate::parser::expression::BindingParser;
 use crate::parser::html::{HtmlParser, remove_whitespaces};
-use crate::parser::{ParseTemplateOptions, TemplateSyntax};
+use crate::parser::{InterpolationMarkers, ParseTemplateOptions, TemplateSyntax};
 use crate::pipe::{
     extract_pipe_metadata_in, find_pipe_decorator, generate_full_pipe_definition_from_decorator,
 };
@@ -9031,6 +9031,7 @@ fn component_deferrable_marks<'a>(
         enable_let_syntax: true,
         tokenize_expansion_forms: true,
         syntax: TemplateSyntax::of(options.angular_version),
+        interpolation: metadata.interpolation.map(InterpolationMarkers::to_owned),
         ..Default::default()
     };
     let html_result = HtmlParser::with_options(allocator, template, path, &parse_options).parse();
@@ -9050,6 +9051,7 @@ fn component_deferrable_marks<'a>(
         i18n_trims_message_ids: !options.i18n_preserve_whitespace_for_legacy_extraction,
     };
     let r3_result = HtmlToR3Transform::new(allocator, template, r3_transform_options)
+        .with_interpolation(metadata.interpolation)
         .with_untrimmed_nodes(untrimmed)
         .transform(nodes);
     if !r3_result.errors.is_empty() {
@@ -9347,6 +9349,7 @@ fn compile_component_full<'a>(
         // Always enable ICU expansion forms - Angular forces this in template.ts:152
         tokenize_expansion_forms: true,
         syntax,
+        interpolation: metadata.interpolation.map(InterpolationMarkers::to_owned),
         ..Default::default()
     };
     let parser = HtmlParser::with_options(allocator, template, file_path, &parse_options);
@@ -9383,6 +9386,7 @@ fn compile_component_full<'a>(
         i18n_trims_message_ids: !options.i18n_preserve_whitespace_for_legacy_extraction,
     };
     let transformer = HtmlToR3Transform::new(allocator, template, r3_transform_options)
+        .with_interpolation(metadata.interpolation)
         .with_untrimmed_nodes(untrimmed)
         .with_raw_literal(raw_template_literal(
             allocator,
@@ -11422,13 +11426,15 @@ pub struct LinkerTemplateOutput {
 
 /// How the linker parses a template, which depends on the version its library was compiled with.
 #[derive(Debug, Clone, Copy)]
-pub struct LinkerTemplateSyntax {
+pub struct LinkerTemplateSyntax<'a> {
     /// The component's `preserveWhitespaces`.
     pub preserve_whitespaces: bool,
     /// Whether `@if (…) {…}` is a block rather than text.
     pub blocks: bool,
     /// Whether `@let x = …;` is a declaration rather than text.
     pub let_declarations: bool,
+    /// The component's `interpolation`.
+    pub interpolation: Option<InterpolationMarkers<'a>>,
 }
 
 /// Compile a template for the linker, returning all data needed to build a `defineComponent` call.
@@ -11451,7 +11457,7 @@ pub fn compile_template_for_linker<'a>(
     template: &'a str,
     component_name: &str,
     file_path: &str,
-    syntax: &LinkerTemplateSyntax,
+    syntax: &LinkerTemplateSyntax<'a>,
     core_namespace: &str,
     angular_version: Option<crate::AngularVersion>,
     defer_block_deps: &[Option<std::borrow::Cow<'_, str>>],
@@ -11472,6 +11478,7 @@ pub fn compile_template_for_linker<'a>(
         enable_let_syntax: syntax.let_declarations,
         tokenize_expansion_forms: true,
         syntax: TemplateSyntax::of(angular_version),
+        interpolation: syntax.interpolation.map(InterpolationMarkers::to_owned),
         ..Default::default()
     };
     let parser = HtmlParser::with_options(allocator, template, file_path, &parse_options);
@@ -11499,7 +11506,8 @@ pub fn compile_template_for_linker<'a>(
         angular_version,
         ..R3TransformOptions::default()
     };
-    let transformer = HtmlToR3Transform::new(allocator, template, r3_transform_options);
+    let transformer = HtmlToR3Transform::new(allocator, template, r3_transform_options)
+        .with_interpolation(syntax.interpolation);
     let r3_result = transformer.transform(nodes);
 
     if !r3_result.errors.is_empty() {

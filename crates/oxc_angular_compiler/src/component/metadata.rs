@@ -9,6 +9,7 @@ use oxc_str::Ident;
 use super::dependency::R3DependencyMetadata;
 use crate::directive::R3InputMetadata;
 use crate::output::ast::OutputExpression;
+use crate::parser::InterpolationMarkers;
 
 /// Angular prerelease tag (`-next.N` / `-rc.N` in the published version).
 ///
@@ -239,6 +240,13 @@ impl AngularVersion {
     /// exactly one argument" and `@angular/compiler` has no fallback name.
     pub fn supports_pipe_without_metadata(&self) -> bool {
         self.cmp_release(&Self::new(20, 1, 0).with_prerelease(Prerelease::Next(0))).is_ge()
+    }
+
+    /// Check if `@Component.interpolation` and the `interpolation` of a partial
+    /// declaration set the markers of the template's interpolations (before
+    /// v21.0.0-next.6).
+    pub fn reads_interpolation_markers(&self) -> bool {
+        self.cmp_release(&Self::new(21, 0, 0).with_prerelease(Prerelease::Next(6))).is_lt()
     }
 
     /// Check if a component without a template is told which fields it can have
@@ -1105,6 +1113,9 @@ pub struct ComponentMetadata<'a> {
     /// applies.
     pub preserve_whitespaces: Option<bool>,
 
+    /// The decorator's `interpolation`, for a version that reads it.
+    pub interpolation: Option<InterpolationMarkers<'a>>,
+
     /// Constructor parameter dependencies for DI.
     ///
     /// - `Some(deps)`: Constructor exists, deps contains parameters to inject
@@ -1615,6 +1626,7 @@ impl<'a> ComponentMetadata<'a> {
             import_refs: Vec::new_in(&allocator),
             export_as: Vec::new_in(&allocator),
             preserve_whitespaces: None,
+            interpolation: None,
             constructor_deps: None,
             inputs: Vec::new_in(&allocator),
             outputs: Vec::new_in(&allocator),

@@ -1869,3 +1869,49 @@ fn test_link_reports_host_binding_errors() {
         assert!(!result.code.contains("ɵɵngDeclare"), "{kind}: not linked");
     }
 }
+
+/// `parseInterpolationConfig` of Angular's linker, which 21.0.0-next.6 dropped. Compared with the
+/// linkers of 20.3.36 and 22.3.0.
+#[test]
+fn links_custom_interpolation_markers_before_21() {
+    let link_with = |interpolation: &str, template: &str, version: AngularVersion| {
+        let code = format!(
+            r#"import * as i0 from "@angular/core";
+class C {{}}
+C.ɵcmp = i0.ɵɵngDeclareComponent({{ minVersion: "14.0.0", version: "19.0.0", type: C, selector: "c", ngImport: i0, template: "{template}", isInline: true, interpolation: {interpolation} }});"#
+        );
+        let allocator = Allocator::default();
+        let options = LinkOptions { angular_version: Some(version), ..LinkOptions::default() };
+        let result = link_with_options(&allocator, &code, "lib.mjs", &options);
+        let errors: Vec<String> = result.errors.iter().map(|e| e.message.to_string()).collect();
+        (result.code, errors.join("\n"))
+    };
+    let next = |patch| AngularVersion::new(21, 0, 0).with_prerelease(Prerelease::Next(patch));
+    for (version, expected) in [
+        (AngularVersion::new(19, 0, 0), r#"i0.ɵɵtextInterpolate1("a ",ctx.a,"")"#),
+        (AngularVersion::new(20, 3, 0), r#"i0.ɵɵtextInterpolate1("a ",ctx.a)"#),
+        (next(5), r#"i0.ɵɵtextInterpolate1("a ",ctx.a)"#),
+        (next(6), r#"i0.ɵɵtext(0,"a [[a]]")"#),
+        (AngularVersion::new(22, 3, 0), r#"i0.ɵɵtext(0,"a [[a]]")"#),
+    ] {
+        let (code, errors) = link_with(r#"["[[", "]]"]"#, "a [[a]]", version);
+        assert_eq!(errors, "", "{version:?}");
+        assert!(code.contains(expected), "{version:?}: {code}");
+    }
+    for (interpolation, message) in [
+        (
+            r#"["[["]"#,
+            "Unsupported interpolation config, expected an array containing exactly two strings",
+        ),
+        (r#"[1, "]]"]"#, "Unsupported syntax, expected a string literal."),
+        (r#""x""#, "Unsupported syntax, expected an array literal."),
+        (r#"["<", ">"]"#, "['<', '>'] contains unusable interpolation symbol."),
+        (r#"["", ""]"#, "['', ''] contains unusable interpolation symbol."),
+        (r#"["{", "}"]"#, "['{', '}'] contains unusable interpolation symbol."),
+        (r#"["&amp", "&"]"#, "['&amp', '&'] contains unusable interpolation symbol."),
+    ] {
+        let (_, errors) = link_with(interpolation, "a", AngularVersion::new(20, 3, 0));
+        assert_eq!(errors, message, "{interpolation}");
+        assert_eq!(link_with(interpolation, "a", AngularVersion::new(21, 0, 0)).1, "");
+    }
+}

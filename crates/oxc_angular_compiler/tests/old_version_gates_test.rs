@@ -6,7 +6,9 @@
 //! 19.2.0, 19.2.15 and 19.2.25 give the same output for every v19 template here.
 
 use oxc_allocator::Allocator;
-use oxc_angular_compiler::{AngularVersion, TransformOptions, transform_angular_file};
+use oxc_angular_compiler::{
+    AngularVersion, CompilationMode, TransformOptions, transform_angular_file,
+};
 
 fn compact(code: &str) -> String {
     code.chars().filter(|c| !c.is_whitespace()).collect()
@@ -524,5 +526,66 @@ fn text_for_a_missing_template() {
         let result = transform_angular_file(&allocator, "/x/c.ts", source, Some(&options), None);
         let errors: Vec<_> = result.diagnostics.iter().map(|d| d.message.to_string()).collect();
         assert_eq!(errors, [message], "{version}");
+    }
+}
+
+/// Compared with @angular/compiler-cli@19.0.0, 20.3.0 and 21.0.0. `@Component.interpolation` is
+/// read up to 21.0.0-next.5.
+#[test]
+fn custom_interpolation_markers_before_21() {
+    let compile = |config: &str, version: &str, mode: CompilationMode| {
+        let allocator = Allocator::default();
+        let options = TransformOptions {
+            angular_version: AngularVersion::parse(version),
+            compilation_mode: mode,
+            ..Default::default()
+        };
+        let source = format!(
+            "import {{ Component }} from '@angular/core';
+@Component({{ selector: 'c', {config} }}) export class C {{ a = 1; }}"
+        );
+        let result = transform_angular_file(&allocator, "/x/c.ts", &source, Some(&options), None);
+        let errors: Vec<_> = result.diagnostics.iter().map(|d| d.message.to_string()).collect();
+        (compact(&result.code), errors.join("\n"))
+    };
+    let config = "template: '<p title=\"[[a]]\">b [[ a ]]&amp;[[a]]</p><b i18n>x [[a]] {a, \
+                  plural, =1 {[[a]]}}</b>', interpolation: ['[[', ']]']";
+    for version in ["19.0.0", "20.3.0", "21.0.0-next.5"] {
+        let (code, errors) = compile(config, version, CompilationMode::Full);
+        assert_eq!(errors, "", "{version}");
+        assert_has(&code, r#"i0.ɵɵtextInterpolate2("b",ctx.a,"&",ctx.a"#);
+        assert_has(&code, r#"[3,"title"]"#);
+        assert_has(
+            &code,
+            r#"original_code:{"icu":"{a,plural,=1{[[a]]}}","interpolation":"[[a]]"}"#,
+        );
+    }
+    let (code, errors) = compile(config, "21.0.0-next.6", CompilationMode::Full);
+    assert_eq!(errors, "");
+    assert_has(&code, r#"["title","[[a]]"]"#);
+
+    // The declaration of a library names them, the usual ones too.
+    for (markers, expected) in [
+        ("['[[', ']]']", r#"interpolation:["[[","]]"]"#),
+        ("['{{', '}}']", r#"interpolation:["{{","}}"]"#),
+    ] {
+        let config = format!("template: 'a', interpolation: {markers}");
+        let (code, _) = compile(&config, "20.3.0", CompilationMode::Partial);
+        assert_has(&code, expected);
+        let (code, _) = compile(&config, "21.0.0", CompilationMode::Partial);
+        assert_eq!(code.matches("interpolation:").count(), 1, "only in the metadata: {code}");
+    }
+
+    for (config, message) in [
+        (
+            "template: '<p [title]=\"[[a]]\"></p>', interpolation: ['[[', ']]']",
+            "Got interpolation ([[]]) where expression was expected at column 0 in [[[a]]]",
+        ),
+        (
+            "template: 'a', interpolation: ['<', '>']",
+            "['<', '>'] contains unusable interpolation symbol.",
+        ),
+    ] {
+        assert_eq!(compile(config, "20.3.0", CompilationMode::Full).1, message);
     }
 }

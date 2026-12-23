@@ -59,6 +59,7 @@ use crate::output::ast::{
 use crate::output::emitter::JsEmitter;
 use crate::output::emitter::escape_string_for_linker;
 use crate::output::emitter::is_left_hand_side_source;
+use crate::parser::InterpolationMarkers;
 use crate::pipeline::constant_pool::{ConstantPool, SharedPool};
 use crate::pipeline::emit::declare_pooled_constants_from;
 use crate::pipeline::phases::parse_extracted_styles::parse_style_string;
@@ -2090,6 +2091,30 @@ fn check_directive_dependency(directive: AstObject<'_>) -> Result<(), LinkError>
     Ok(())
 }
 
+/// The markers of a component's `interpolation` (`parseInterpolationConfig`), which the linkers
+/// before Angular 21.0.0-next.6 read.
+fn read_interpolation<'a>(
+    meta: AstObject<'_>,
+    options: &LinkOptions,
+    allocator: &'a Allocator,
+) -> Result<Option<InterpolationMarkers<'a>>, LinkError> {
+    if !options.angular_version.is_some_and(|v| v.reads_interpolation_markers()) {
+        return Ok(None);
+    }
+    let Some(value) = meta.get("interpolation") else { return Ok(None) };
+    let markers =
+        value.array()?.into_iter().map(AstValue::string).collect::<Result<Vec<_>, _>>()?;
+    let [start, end] = markers.as_slice() else {
+        return Err(LinkError::new(
+            "Unsupported interpolation config, expected an array containing exactly two strings",
+            value.span(),
+        ));
+    };
+    let markers =
+        InterpolationMarkers { start: allocator.alloc_str(start), end: allocator.alloc_str(end) };
+    markers.error().map_or(Ok(Some(markers)), |message| Err(LinkError::new(message, value.span())))
+}
+
 /// The value of the `ViewEncapsulation` member an `encapsulation` reads.
 fn read_encapsulation(value: AstValue<'_>) -> Result<u32, LinkError> {
     match value.symbol_name() {
@@ -2154,6 +2179,7 @@ fn link_component<'a>(
         preserve_whitespaces: meta.boolean("preserveWhitespaces")?.unwrap_or(false),
         blocks: version.is_since(17, 0),
         let_declarations: version.is_since(18, 1),
+        interpolation: read_interpolation(meta, options, allocator)?,
     };
     let dependencies = Dependencies::read(meta, source)?;
 

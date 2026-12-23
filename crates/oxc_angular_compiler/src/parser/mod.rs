@@ -10,7 +10,7 @@ pub mod expression;
 pub mod html;
 mod syntax;
 
-pub use syntax::TemplateSyntax;
+pub use syntax::{InterpolationMarkers, TemplateSyntax};
 
 use crate::styles::MAX_NESTED_RULE_DEPTH;
 

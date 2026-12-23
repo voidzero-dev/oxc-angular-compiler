@@ -23,7 +23,9 @@ use crate::util::chars::js_trim;
 
 use super::lexer::{Lexer, Token};
 use super::{TemplateBindingParseResult, is_comment_only, strip_comments};
-use crate::parser::{MAX_CALL_STACK_ERROR, TemplateSyntax, depth_limit_reached, depth_limits};
+use crate::parser::{
+    InterpolationMarkers, MAX_CALL_STACK_ERROR, TemplateSyntax, depth_limit_reached, depth_limits,
+};
 
 /// Angular's error for an interpolation with a blank expression (`{{ }}`), raised by
 /// `splitInterpolation`; `column` is the offset of the `{{` in `input`.
@@ -110,6 +112,8 @@ pub struct Parser<'a> {
     source: &'a str,
     /// The syntax to read.
     syntax: TemplateSyntax,
+    /// What starts and ends an interpolation in the template.
+    markers: InterpolationMarkers<'a>,
     /// Parsing errors.
     errors: std::vec::Vec<ParseError>,
     /// Absolute offset in the template.
@@ -208,6 +212,7 @@ impl<'a> Parser<'a> {
             index: 0,
             source,
             syntax,
+            markers: InterpolationMarkers::default(),
             errors: std::vec::Vec::new(),
             absolute_offset: offset,
             rparens_expected: 0,
@@ -222,6 +227,13 @@ impl<'a> Parser<'a> {
             nesting: 0,
             too_deep: false,
         }
+    }
+
+    /// Sets what starts and ends an interpolation in the template.
+    #[must_use]
+    pub fn with_interpolation(mut self, markers: InterpolationMarkers<'a>) -> Self {
+        self.markers = markers;
+        self
     }
 
     /// Sets the template spans of the interpolations in the input (the interpolation
@@ -249,13 +261,14 @@ impl<'a> Parser<'a> {
     /// Reports an input that starts with an interpolation (`{{ }}`), which is not allowed
     /// in the expression of a binding, as Angular's `_checkNoInterpolation`.
     fn check_no_interpolation(&mut self) {
+        let InterpolationMarkers { start, end } = self.markers;
         // It looks for the `}}` from the second character on.
-        if self.source.starts_with("{{")
-            && Self::find_interpolation_end(&self.source[1..], "}}").is_some()
+        if self.source.starts_with(start)
+            && let Some(first) = self.source.chars().next()
+            && Self::find_interpolation_end(&self.source[first.len_utf8()..], end).is_some()
         {
-            // `{{{{` and `}}}}` give `{{` and `}}`.
             let error_msg = format!(
-                "Got interpolation ({{{{}}}}) where expression was expected at column 0 in [{}]",
+                "Got interpolation ({start}{end}) where expression was expected at column 0 in [{}]",
                 self.source
             );
             self.errors.push(ParseError::new(Default::default(), error_msg));

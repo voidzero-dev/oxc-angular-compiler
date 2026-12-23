@@ -26,7 +26,7 @@ use oxc_str::Ident;
 use crate::ast::expression::{
     AbsoluteSourceSpan, AngularExpression, TemplateBinding, TemplateBindingIdentifier,
 };
-use crate::parser::TemplateSyntax;
+use crate::parser::{InterpolationMarkers, TemplateSyntax};
 
 /// Result of parsing template bindings (microsyntax).
 pub struct TemplateBindingParseResult<'a> {
@@ -135,6 +135,7 @@ pub struct SplitInterpolation {
 pub struct BindingParser<'a> {
     allocator: &'a Allocator,
     syntax: TemplateSyntax,
+    markers: InterpolationMarkers<'a>,
 }
 
 impl<'a> BindingParser<'a> {
@@ -145,7 +146,19 @@ impl<'a> BindingParser<'a> {
 
     /// Creates a new binding parser for the given syntax.
     pub fn with_syntax(allocator: &'a Allocator, syntax: TemplateSyntax) -> Self {
-        Self { allocator, syntax }
+        Self { allocator, syntax, markers: InterpolationMarkers::default() }
+    }
+
+    /// Sets what starts and ends an interpolation.
+    #[must_use]
+    pub fn with_interpolation(mut self, markers: InterpolationMarkers<'a>) -> Self {
+        self.markers = markers;
+        self
+    }
+
+    /// What starts and ends an interpolation.
+    pub(crate) fn interpolation(&self) -> InterpolationMarkers<'a> {
+        self.markers
     }
 
     /// The syntax this parser reads.
@@ -155,6 +168,7 @@ impl<'a> BindingParser<'a> {
 
     fn parser(&self, value: &'a str, span: Span) -> Parser<'a> {
         Parser::with_syntax(self.allocator, value, span.start, self.syntax)
+            .with_interpolation(self.markers)
     }
 
     /// Parses a property binding expression.
@@ -234,11 +248,12 @@ impl<'a> BindingParser<'a> {
         // Use for_interpolation to avoid tokenizing the full input including
         // literal text like "/ " before interpolations.
         let parser = Parser::for_interpolation(self.allocator, value, span.start, self.syntax)
+            .with_interpolation(self.markers)
             .with_interpolation_spans(interpolation_spans);
         parser.parse_interpolation(start_delimiter, end_delimiter)
     }
 
-    /// Parses an interpolation with default delimiters as Angular does with no
+    /// Parses an interpolation with this parser's markers as Angular does with no
     /// interpolation tokens (an ICU placeholder's text): every error is left at the
     /// whole text, and the expressions' errors print the whole text as their input.
     pub fn parse_interpolation_without_tokens(
@@ -249,14 +264,15 @@ impl<'a> BindingParser<'a> {
         self.parse_default_interpolation(value, span, std::vec::Vec::new())
     }
 
-    /// Parses an interpolation with default delimiters (`{{` and `}}`).
+    /// Parses an interpolation with this parser's markers (`{{` and `}}` by default).
     pub fn parse_default_interpolation(
         &self,
         value: &'a str,
         span: Span,
         interpolation_spans: std::vec::Vec<Span>,
     ) -> Option<ParseResult<'a>> {
-        self.parse_interpolation(value, span, "{{", "}}", interpolation_spans)
+        let InterpolationMarkers { start, end } = self.markers;
+        self.parse_interpolation(value, span, start, end, interpolation_spans)
     }
 
     /// Extracts the expression from a parse result.
