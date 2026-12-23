@@ -67,7 +67,7 @@ struct RawRef {
 struct Flat {
     raw: RawRef,
     class: ClassRef,
-    declared: Rc<Declared>,
+    declared: Arc<Declared>,
     /// Reached through a `ModuleWithProviders`.
     is_mwp: bool,
     /// Reached through a `forwardRef`.
@@ -107,6 +107,15 @@ enum Declared {
     List(Vec<RawRef>),
     /// A `declare const X: readonly [typeof A, typeof B]` list, by its type.
     TypeList(Vec<RawRef>),
+}
+
+/// A declaration as [`Inner::read_declaration`] reads it.
+#[derive(Debug)]
+pub(super) struct ReadDeclaration {
+    declared: Option<Arc<Declared>>,
+    /// The files read for the values it names.
+    values: FxHashSet<String>,
+    read: FileSet,
 }
 
 /// What a component brings into an NgModule's injector through its
@@ -214,7 +223,7 @@ pub(super) struct ScopeState {
     /// The file being compiled, once a query named it, by the key it is
     /// read by: its text can differ from what is on disk.
     compiled: RefCell<Option<Compiled>>,
-    declared: RefCell<FxHashMap<Decl, Option<Rc<Declared>>>>,
+    declared: RefCell<FxHashMap<Decl, Option<Arc<Declared>>>>,
     exported: RefCell<ExportedScopes>,
     /// Modules whose exported scope is being read: a cycle gives `None`.
     visiting: RefCell<FxHashSet<Decl>>,
@@ -917,15 +926,51 @@ impl Inner {
     }
 
     /// What the declaration `decl` is to a module scope.
-    fn declared(&self, decl: &Decl) -> Option<Rc<Declared>> {
+    fn declared(&self, decl: &Decl) -> Option<Arc<Declared>> {
         if let Some(declared) = self.scope.declared.borrow().get(decl) {
             return declared.clone();
         }
-        let declared = self.parsed_file(&decl.file).and_then(|parsed| {
-            parsed.with(|_, program, consts| read_declared(program, consts, decl)).map(Rc::new)
+        let file = self.modules.id(&decl.file);
+        let known = self.modules.declaration_of(file, &decl.name);
+        let declaration = known.filter(|known| self.is_on_disk(file, known)).unwrap_or_else(|| {
+            let declaration = Arc::new(self.read_declaration(decl));
+            if self.is_on_disk(file, &declaration) {
+                self.modules.add_declaration(file, &decl.name, &declaration);
+            }
+            declaration
         });
+        self.value_dependencies.borrow_mut().extend(declaration.values.iter().cloned());
+        self.resolved_files.borrow_mut().extend(&declaration.read);
+        let declared = declaration.declared.clone();
         self.scope.declared.borrow_mut().insert(decl.clone(), declared.clone());
         declared
+    }
+
+    /// Read `decl` from its file, with the files that takes.
+    fn read_declaration(&self, decl: &Decl) -> ReadDeclaration {
+        // Of this one only: a value read before is known without its files.
+        let values = self.value_dependencies.take();
+        let read = self.resolved_files.take();
+        let memo = self.value_memo.take();
+        let declared = self.parsed_file(&decl.file).and_then(|parsed| {
+            parsed.with(|_, program, consts| read_declared(program, consts, decl)).map(Arc::new)
+        });
+        self.value_memo.replace(memo);
+        ReadDeclaration {
+            declared,
+            values: self.value_dependencies.replace(values),
+            read: self.resolved_files.replace(read),
+        }
+    }
+
+    /// Whether `declaration`, of `file`, was read without the text of the
+    /// file being compiled, which can differ from what is on disk.
+    fn is_on_disk(&self, file: FileId, declaration: &ReadDeclaration) -> bool {
+        self.scope.compiled.borrow().as_ref().is_none_or(|compiled| {
+            compiled.file != file
+                && !declaration.read.contains(compiled.file)
+                && !declaration.values.contains(&self.modules.path(compiled.file))
+        })
     }
 
     /// The classes `refs` name, with `const` lists flattened.
@@ -934,7 +979,7 @@ impl Inner {
         refs: &[RawRef],
         owner: Option<&str>,
         depth: u16,
-    ) -> Option<Vec<(ClassRef, Rc<Declared>)>> {
+    ) -> Option<Vec<(ClassRef, Arc<Declared>)>> {
         let flat = self.flatten(refs, owner, depth, false, false)?;
         Some(flat.into_iter().map(|flat| (flat.class, flat.declared)).collect())
     }

@@ -1686,4 +1686,43 @@ export class M {}
         assert!(names.contains(&"barrel.ts"), "{:?}", result.dependencies);
         assert!(names.contains(&"dep.ts"), "{:?}", result.dependencies);
     }
+
+    /// Files compiled with one `ModuleCache` share what is on disk, not the
+    /// text of a file being compiled: `Cmp` brings in what `own.ts` provides,
+    /// which only its compiled text does.
+    #[test]
+    fn a_module_cache_holds_what_is_on_disk() {
+        let own = |provided: &str| {
+            format!(
+                "import {{ NgModule }} from '@angular/core';\n\
+                 import {{ Cmp }} from './cmp';\n\
+                 @NgModule({{ {provided} }}) export class Own {{}}\n\
+                 @NgModule({{ imports: [Cmp] }}) export class M {{}}\n"
+            )
+        };
+        let dir = TempDir::new().unwrap();
+        let own_path = write(&dir, "own.ts", &own(""));
+        write(
+            &dir,
+            "cmp.ts",
+            "import { Component } from '@angular/core';\n\
+             import { Own } from './own';\n\
+             @Component({ standalone: true, imports: [Own], template: '' }) export class Cmp {}\n",
+        );
+        let other = "import { NgModule } from '@angular/core';\n\
+                     import { Cmp } from './cmp';\n\
+                     @NgModule({ imports: [Cmp] }) export class Other {}\n";
+        let other_path = write(&dir, "other.ts", other);
+        let base = TransformOptions {
+            module_cache: Some(oxc_angular_compiler::ModuleCache::default()),
+            ..cross_file()
+        };
+        let check = |path: &std::path::Path, source: &str, expected: &[(&str, Option<&str>)]| {
+            assert_module_imports(path.to_str().unwrap(), source, expected, &base);
+        };
+        check(&other_path, other, &[("Other", None)]);
+        check(&own_path, &own("providers: []"), &[("Own", None), ("M", Some("Cmp"))]);
+        check(&other_path, other, &[("Other", None)]);
+        check(&own_path, &own(""), &[("Own", None), ("M", None)]);
+    }
 }
