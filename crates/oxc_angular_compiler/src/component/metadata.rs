@@ -535,6 +535,15 @@ impl AngularVersion {
         ])
     }
 
+    /// Check if the attributes of `<ng-content>` are a shared constant (v21.2.16+ /
+    /// v22.0.0-rc.3+; angular/angular@2891f7e) and not an array in `ɵɵprojection(...)`.
+    pub fn pools_projection_attributes(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(21, 2, 16),
+            Self::new(22, 0, 0).with_prerelease(Prerelease::Rc(3)),
+        ])
+    }
+
     /// Check if this version sanitizes two-way property bindings
     /// (`[(innerHTML)]`, `[(href)]`, ...).
     ///

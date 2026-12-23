@@ -376,3 +376,15 @@ fn a_pipe_of_an_animation_has_variables_but_no_slot() {
         &["decls:1,vars:2,", "returni0.ɵɵpipeBind1(null,0,ctx.x);"],
     );
 }
+
+#[test]
+fn the_attributes_of_ng_content_are_pooled_since_21_2_16() {
+    let template = r#"<ng-content title="x" />"#;
+    // Read in the published packages: 21.2.15 and 22.0.0-rc.2 do not pool them.
+    for version in ["21.2.16", "22.0.0-rc.3", LATEST] {
+        check(version, template, &[r#"const_c1=["title","x"];"#, "i0.ɵɵprojection(0,0,_c1);"]);
+    }
+    for version in ["19.2.14", "20.3.7", "21.2.15", "22.0.0-rc.2"] {
+        check(version, template, &[r#"i0.ɵɵprojection(0,0,["title","x"]);"#]);
+    }
+}
