@@ -1228,12 +1228,15 @@ impl<'a> Parser<'a> {
             let false_exp = if self.optional_character(':') {
                 self.nested(Self::parse_pipe)
             } else {
-                // Missing colon - emit error with the expression so far
+                // Missing colon - emit error with the expression so far. If the branch is too
+                // deep, only that is reported.
                 let end = self.input_index();
-                let expression = self.error_input_substring(start, end);
-                self.error(&format!(
-                    "Conditional expression {expression} requires all 3 expressions"
-                ));
+                if !self.too_deep {
+                    let expression = self.error_input_substring(start, end);
+                    self.error(&format!(
+                        "Conditional expression {expression} requires all 3 expressions"
+                    ));
+                }
                 let empty_span = ParseSpan::new(end, end);
                 let empty_source_span = empty_span.to_absolute(self.absolute_offset);
                 AngularExpression::Empty(Box::new_in(
