@@ -591,6 +591,7 @@ fn custom_interpolation_markers_before_21() {
             "['<', '>'] contains unusable interpolation symbol.",
         ),
     ] {
-        assert_eq!(compile(config, "20.3.0", CompilationMode::Full).1, message);
+        let (_, error) = compile(config, "20.3.0", CompilationMode::Full);
+        assert_eq!(without_parser_position(&error), message);
     }
 }
