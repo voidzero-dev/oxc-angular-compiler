@@ -8003,8 +8003,7 @@ fn compile_component_partial<'a>(
         has_defer_block,
         implicitly_deferred_imports: Vec::new(),
         explicitly_deferred_imports: Vec::new(),
-        // Partial mode only parses the template to report its errors; the
-        // linker collects link URLs at consumer build time.
+        // Set by the caller, which has read the template's links.
         template_style_urls: Vec::new(),
         missing_link_urls: Vec::new(),
         hmr_update: None,
@@ -8713,6 +8712,32 @@ fn compile_component_full<'a>(
     let explicitly_deferred_imports =
         explicitly_deferred_imports(metadata, !defer_blocks.is_empty(), options, import_map);
 
+    // Resolve stylesheet `<link>`s the preparser collected (`_extractTemplateStyleUrls`):
+    // they compile to styles like decorator `styleUrls` (handler.ts resolves both through
+    // `resourceLoader`), so they come right after those. The template's `<style>`s come
+    // last, after the decorator's `styles`.
+    let mut missing_link_urls = Vec::new();
+    let template_style_urls: Vec<String> =
+        r3_result.style_urls.iter().map(ToString::to_string).collect();
+    if let Some(resources) = resolved_resources {
+        let mut linked = std::vec::Vec::new();
+        for style_url in &r3_result.style_urls {
+            if let Some(style_contents) = resources.styles.get(style_url.as_str()) {
+                // Read like `templateUrl` files: without a leading BOM.
+                let read = |style: &String| Ident::from_in(strip_bom(style), &allocator);
+                linked.extend(style_contents.iter().map(read));
+            } else {
+                missing_link_urls.push(style_url.to_string());
+            }
+        }
+        if !linked.is_empty() {
+            let own = metadata.styles.split_off(metadata.url_styles_len);
+            metadata.styles.extend(linked);
+            metadata.styles.extend(own);
+        }
+    }
+    metadata.styles.extend(r3_result.styles.iter().copied());
+
     // Partial mode stops here. Its declaration carries the template as a
     // verbatim string for the linker to compile at consumer build time, but
     // ngtsc still parses it first: its template errors are reported and
@@ -8827,40 +8852,14 @@ fn compile_component_full<'a>(
         );
         result.implicitly_deferred_imports = implicitly_deferred_imports;
         result.explicitly_deferred_imports = explicitly_deferred_imports;
+        result.template_style_urls = template_style_urls;
+        result.missing_link_urls = missing_link_urls;
         return Ok(result);
     }
 
     // Capture ng-content selectors from the R3 AST for .d.ts generation
     let ng_content_selectors: Vec<String> =
         r3_result.ng_content_selectors.iter().map(|s| s.to_string()).collect();
-
-    // Resolve stylesheet `<link>`s the preparser collected (`_extractTemplateStyleUrls`):
-    // they compile to styles like decorator `styleUrls` (handler.ts resolves both through
-    // `resourceLoader` and the link element is removed from the template). Upstream puts
-    // external styles before inline ones; the file's own ordering keeps URL contents after
-    // the decorator's inline styles, and the links land ahead of the `<style>` contents
-    // below, like upstream.
-    let mut missing_link_urls = Vec::new();
-    let template_style_urls: Vec<String> =
-        r3_result.style_urls.iter().map(ToString::to_string).collect();
-    if let Some(resources) = resolved_resources {
-        for style_url in &r3_result.style_urls {
-            if let Some(style_contents) = resources.styles.get(style_url.as_str()) {
-                // Read like `templateUrl` files: without a leading BOM.
-                for style in style_contents {
-                    metadata.styles.push(Ident::from_in(strip_bom(style), &allocator));
-                }
-            } else {
-                missing_link_urls.push(style_url.to_string());
-            }
-        }
-    }
-
-    // Merge inline template styles into component metadata
-    // These are styles from <style> tags directly in the template HTML
-    for style in r3_result.styles.iter() {
-        metadata.styles.push(style.clone());
-    }
 
     // Stage 3-5: Ingest and compile
     // Build ingest options from metadata and transform options
@@ -9546,7 +9545,8 @@ fn strip_bom(text: &str) -> &str {
     text.strip_prefix('\u{FEFF}').unwrap_or(text)
 }
 
-/// Resolve external styles and merge into component metadata.
+/// Resolve external styles and put them before the component's own `styles`, as
+/// ngtsc does: "external resources (styleUrls) precede inline styles".
 ///
 /// Returns the styleUrls that were NOT found in `resources` (only when
 /// resources were provided), so the caller can surface a
@@ -9561,6 +9561,7 @@ fn resolve_styles<'a>(
     let mut missing = Vec::new();
 
     if let Some(resources) = resources {
+        let own = std::mem::replace(&mut metadata.styles, OxcVec::new_in(&allocator));
         // Resolve each styleUrl from the resources
         for style_url in &metadata.style_urls {
             if let Some(style_contents) = resources.styles.get(style_url.as_str()) {
@@ -9573,6 +9574,8 @@ fn resolve_styles<'a>(
                 missing.push(style_url.to_string());
             }
         }
+        metadata.url_styles_len = metadata.styles.len();
+        metadata.styles.extend(own);
     }
 
     missing

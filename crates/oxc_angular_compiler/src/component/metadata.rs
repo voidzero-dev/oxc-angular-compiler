@@ -839,6 +839,9 @@ pub struct ComponentMetadata<'a> {
     /// `true` when `styles` was absent or fully evaluated.
     pub styles_resolved: bool,
 
+    /// How many of `styles`, from the start, are the contents of `style_urls`.
+    pub url_styles_len: usize,
+
     /// The control directive definition of a `ɵngControlCreate` method.
     pub control_create: Option<crate::directive::ControlCreate<'a>>,
 
@@ -1375,6 +1378,7 @@ impl<'a> ComponentMetadata<'a> {
             template_url: None,
             styles: Vec::new_in(&allocator),
             styles_resolved: true,
+            url_styles_len: 0,
             control_create: None,
             style_urls: Vec::new_in(&allocator),
             standalone: implicit_standalone,

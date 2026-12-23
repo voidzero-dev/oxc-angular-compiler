@@ -192,7 +192,8 @@ fn takes_template_and_styles_from_the_resources() {
             "{style}\nis not in\n{code}"
         );
     }
-    assert!(styles[0].contains("blue") && styles[1].contains("red") && styles[2].contains("green"));
+    // ngtsc's order: `styleUrl`, the template's links, then `styles`.
+    assert!(styles[0].contains("red") && styles[1].contains("green") && styles[2].contains("blue"));
 }
 
 #[test]
