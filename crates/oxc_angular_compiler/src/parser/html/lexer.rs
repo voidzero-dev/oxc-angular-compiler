@@ -544,6 +544,8 @@ pub struct HtmlLexer<'a> {
     entity_error: Option<EntityError>,
     /// Enable escape sequence processing (for inline template strings).
     escaped_string: bool,
+    /// Keep CRLF and CR in the text of tokens.
+    preserve_line_endings: bool,
     /// Enable block tokenization (default: true).
     /// When enabled, standalone `}` characters become BLOCK_CLOSE tokens.
     tokenize_blocks: bool,
@@ -590,6 +592,7 @@ impl<'a> HtmlLexer<'a> {
             tag_stopped: false,
             entity_error: None,
             escaped_string: false,
+            preserve_line_endings: false,
             tokenize_blocks: true, // default to true like Angular
             tokenize_let: true,    // default to true like Angular
             syntax: TemplateSyntax::LATEST,
@@ -625,6 +628,12 @@ impl<'a> HtmlLexer<'a> {
     /// Enables escape sequence processing (for inline template strings).
     pub fn with_escaped_string(mut self, enabled: bool) -> Self {
         self.escaped_string = enabled;
+        self
+    }
+
+    /// Keeps CRLF and CR in the text of tokens, where Angular otherwise reads LF.
+    pub fn with_preserved_line_endings(mut self, enabled: bool) -> Self {
+        self.preserve_line_endings = enabled;
         self
     }
 
@@ -924,7 +933,11 @@ impl<'a> HtmlLexer<'a> {
     /// Normalizes the line endings of token text, but only outside an escaped string: there, the escape pass does it
     /// once the escapes are decoded, as Angular's `_processCarriageReturns` runs on the characters its cursor reads.
     fn normalize_plain_line_endings(&self, text: &str) -> String {
-        if self.escaped_string { text.to_string() } else { normalize_line_endings(text) }
+        if self.escaped_string || self.preserve_line_endings {
+            text.to_string()
+        } else {
+            normalize_line_endings(text)
+        }
     }
 
     /// Pushes the attribute value text from `start` to `end`, with its line endings normalized.
