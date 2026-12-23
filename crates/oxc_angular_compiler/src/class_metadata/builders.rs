@@ -148,10 +148,11 @@ pub fn build_decorator_metadata_array<'a>(
                 _ => convert_oxc_expression(allocator, obj, source_text),
             };
             if let Some(converted) = &mut converted {
-                // They are new properties there: without the comments of the source, and with keys
-                // that come from nowhere.
+                // They are new properties there: written out, without the comments of the source, and
+                // with keys that come from nowhere.
                 if let OutputExpression::LiteralMap(map) = converted {
                     for entry in &mut map.entries {
+                        entry.shorthand = false;
                         entry.comments = None;
                         entry.key_span = None;
                     }

@@ -178,3 +178,23 @@ export class M {}
         assert_eq!(code.matches(providers).count(), 2, "{code}");
     }
 }
+
+/// ngtsc builds the metadata of a component with styles anew, from the values of its properties.
+#[test]
+fn rebuilt_component_metadata_has_no_shorthand_properties() {
+    let source = "import { Component } from '@angular/core';
+const template = '<b>x</b>';
+const providers: any[] = [];
+@Component({ template, providers: [providers, { provide: 'a', useValue: { template } }], styles: 'b { color: red }' })
+export class C {}
+@Component({ template, providers })
+export class D {}
+";
+    for mode in [CompilationMode::Full, CompilationMode::Partial] {
+        let code = compile(source, mode);
+        let rebuilt = "args:[{template:template,\
+                       providers:[providers,{provide:\"a\",useValue:{template}}],styles:[";
+        assert!(code.contains(rebuilt), "{code}");
+        assert!(code.contains("args:[{template,providers}]"), "{code}");
+    }
+}
