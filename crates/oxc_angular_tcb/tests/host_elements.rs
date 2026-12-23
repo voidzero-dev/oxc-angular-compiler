@@ -1,7 +1,7 @@
 //! Checks the nodes made from host bindings.
 
 use oxc_allocator::Allocator;
-use oxc_angular_binder::offsets::{OffsetMap, SourceRange, value_text_span};
+use oxc_angular_binder::offsets::{OffsetMap, SourceRange};
 use oxc_angular_compiler::ast::r3::{R3BoundAttribute, R3HostElement};
 use oxc_angular_tcb::host_bindings::{
     HostBindingDecorator, HostClassKind, HostListenerDecorator, HostObjectLiteralBinding,
@@ -170,7 +170,7 @@ fn makes_the_nodes_of_upstream() {
                 let element = host_file.element(host, &allocator);
                 let mut tree = describe::tree(&[], Some(&element), &host_file.offsets).0;
                 for (line, binding) in tree.iter_mut().skip(1).zip(&element.bindings) {
-                    let printed = host_file.offsets.moved_span(value_text_span(binding));
+                    let printed = host_file.offsets.value_text_span(binding);
                     let expected = host_file.value_source_span(host, binding);
                     *line = line.replacen(
                         &format!("<{}-{}>", printed.start, printed.end),

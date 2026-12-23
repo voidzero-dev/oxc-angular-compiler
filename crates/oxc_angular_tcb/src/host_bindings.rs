@@ -489,7 +489,7 @@ fn fixup_spans(ast: &mut AngularExpression<'_>, node: &StaticSourceNode<'_>) {
     };
     let span = node.source_span;
     let replacer = SpanReplacer {
-        after_offset: span.start + offset(escape_index + 1),
+        after_index: offset(escape_index + 1),
         span: ParseSpan::new(0, span.end - span.start),
         source_span: absolute(span),
     };
@@ -501,21 +501,17 @@ fn offset(index: usize) -> u32 {
 }
 
 /// Visitor that replaces the spans of all nodes with new ones, if they're defined after a specific
-/// position (`ReplaceSpanVisitor`).
-///
-/// Upstream compares the `span`, which is relative to the text. The parser has offsets in the file
-/// there for some nodes, so this compares the `source_span`.
+/// index (`ReplaceSpanVisitor`).
 struct SpanReplacer {
-    after_offset: u32,
+    after_index: u32,
     span: ParseSpan,
     source_span: AbsoluteSourceSpan,
 }
 
 impl SpanReplacer {
-    /// Replaces the spans of a node if it is after the position.
+    /// Replaces the spans of a node if it is after the index.
     fn replace(&self, span: &mut ParseSpan, source_span: &mut AbsoluteSourceSpan) -> bool {
-        let is_after =
-            source_span.start >= self.after_offset || source_span.end >= self.after_offset;
+        let is_after = span.start >= self.after_index || span.end >= self.after_index;
         if is_after {
             *span = self.span;
             *source_span = self.source_span;
@@ -530,7 +526,7 @@ impl SpanReplacer {
                 match ast {
                     $(AngularExpression::$kind(ast) => {
                         let ast = &mut **ast;
-                        // Only nodes after the position need to be adjusted, but all nodes should
+                        // Only nodes after the index need to be adjusted, but all nodes should
                         // be visited.
                         if self.replace(&mut ast.span, &mut ast.source_span) {
                             $(ast.$field = self.source_span;)?

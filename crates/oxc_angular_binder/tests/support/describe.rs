@@ -2,7 +2,7 @@
 
 use std::fmt::{Display, Write};
 
-use oxc_angular_binder::offsets::{OffsetMap, SourceRange, value_text_span};
+use oxc_angular_binder::offsets::{OffsetMap, SourceRange};
 use oxc_angular_binder::t2_api::{
     BindingConsumer, BindingKind, BindingNode, DirectiveId, DirectiveMeta, DirectiveOwner,
     ElementTrigger, ReferenceTarget, ScopedNode, TemplateEntity,
@@ -18,6 +18,7 @@ use oxc_angular_compiler::ast::r3::{
     R3Directive, R3HostElement, R3IcuPlaceholder, R3Node, R3Reference, R3TemplateAttr, R3Text,
     R3TextAttribute, R3Variable,
 };
+use oxc_angular_compiler::output::emitter::format_number_like_js;
 use oxc_span::Span;
 use oxc_str::Ident;
 
@@ -35,13 +36,9 @@ pub fn range(range: SourceRange) -> String {
     format!("{}-{}", range.start.cast_signed(), range.end.cast_signed())
 }
 
-/// A number as JavaScript prints it, for those that templates have.
+/// The JSON form of a number.
 fn number(value: f64) -> String {
-    if value.fract() == 0.0 && value.abs() < 1e21 {
-        format!("{value:.0}")
-    } else {
-        value.to_string()
-    }
+    if value.is_finite() { format_number_like_js(value) } else { "null".into() }
 }
 
 /// Prints nodes with ngtsc's offsets.
@@ -211,10 +208,7 @@ pub fn tree<'t, 'a>(
         Tree { printer: Printer { offsets }, lines: Vec::new(), expressions: Vec::new() };
     tree.nodes(0, nodes);
     if let Some(host) = host {
-        let offsets = OffsetMap::default();
-        let mut host_tree = Tree { printer: Printer { offsets: &offsets }, ..tree };
-        host_tree.host_element(host);
-        return (host_tree.lines, host_tree.expressions);
+        tree.host_element(host);
     }
     (tree.lines, tree.expressions)
 }
@@ -323,8 +317,11 @@ impl<'t, 'a> Tree<'_, 't, 'a> {
                 self.references(depth + 1, &node.references);
                 if !node.variables.is_empty() {
                     self.line(depth + 1, "variables:");
+                    // Those of an `<ng-template>` are `let-` attributes.
+                    let is_moved =
+                        !node.tag_name.as_ref().is_some_and(|name| name.ends_with("ng-template"));
                     for variable in &node.variables {
-                        self.variable(depth + 2, variable);
+                        self.variable(depth + 2, variable, is_moved);
                     }
                 }
                 self.nodes(depth + 1, &node.children);
@@ -400,7 +397,7 @@ impl<'t, 'a> Tree<'_, 't, 'a> {
                     printer.optional_span(node.track_keyword_span)
                 );
                 self.line(depth, line);
-                self.variable(depth + 1, &node.item);
+                self.variable(depth + 1, &node.item, true);
                 self.variables(depth + 1, &node.context_variables);
                 self.nodes(depth + 1, &node.children);
                 if let Some(node) = &node.empty {
@@ -415,7 +412,7 @@ impl<'t, 'a> Tree<'_, 't, 'a> {
                     let line = format!("IfBlockBranch {} {expression}", block!(self, node));
                     self.line(depth + 1, line);
                     if let Some(alias) = &node.expression_alias {
-                        self.variable(depth + 2, alias);
+                        self.variable(depth + 2, alias, true);
                     }
                     self.nodes(depth + 2, &node.children);
                 }
@@ -606,18 +603,20 @@ impl<'t, 'a> Tree<'_, 't, 'a> {
 
     fn variables(&mut self, depth: usize, nodes: &'t [R3Variable<'a>]) {
         for node in nodes {
-            self.variable(depth, node);
+            self.variable(depth, node, true);
         }
     }
 
-    fn variable(&mut self, depth: usize, node: &'t R3Variable<'a>) {
-        let value_span = node.value_span.map(|span| self.printer.moved_span(span));
+    fn variable(&mut self, depth: usize, node: &'t R3Variable<'a>, is_moved: bool) {
+        let printer = self.printer;
+        let span = |span| if is_moved { printer.moved_span(span) } else { printer.span(span) };
+        let value_span = node.value_span.map(span);
         let line = format!(
             "Variable {} {} s={} k={} v={}",
             text(&node.name),
             text(&node.value),
-            self.printer.moved_span(node.source_span),
-            self.printer.moved_span(node.key_span),
+            span(node.source_span),
+            span(node.key_span),
             value_span.as_deref().unwrap_or("-")
         );
         self.line(depth, line);
@@ -655,7 +654,13 @@ impl<'t, 'a> Tree<'_, 't, 'a> {
         let optional = |value: Option<Span>| value.map_or_else(|| "-".to_string(), span);
         let expression = self.expression(&node.value);
         // The span of upstream's `ASTWithSource`; see `offsets`.
-        let source = printer.moved_span(value_text_span(node));
+        let source = range(printer.offsets.value_text_span(node));
+        // For a binding of a `*directive` that is what the node has, and upstream has the span of
+        // the expression, which is another one if it has an error.
+        let value_span = match node.value_span {
+            Some(_) if is_moved => Some(node.value.source_span().to_span()),
+            value_span => value_span,
+        };
         let line = format!(
             "BoundAttribute {} type={} unit={} s={} k={} v={} <{source}>{expression}",
             text(&node.name),
@@ -663,7 +668,7 @@ impl<'t, 'a> Tree<'_, 't, 'a> {
             node.unit.as_ref().map_or("-", Ident::as_str),
             span(node.source_span),
             span(node.key_span),
-            optional(node.value_span),
+            optional(value_span),
         );
         self.line(depth, line);
     }
@@ -685,9 +690,8 @@ impl<'t, 'a> Tree<'_, 't, 'a> {
     }
 
     fn expression_with_source(&mut self, node: &'t ASTWithSource<'a>) -> String {
-        let length = node.source.as_ref().map_or(0, |source| u32::try_from(source.len()).unwrap());
-        let span = AbsoluteSourceSpan::new(node.absolute_offset, node.absolute_offset + length);
-        format!("<{}>{}", self.printer.absolute_span(span), self.expression(&node.ast))
+        let span = self.printer.absolute_span(node.source_span);
+        format!("<{span}>{}", self.expression(&node.ast))
     }
 
     fn optional_expression(&mut self, ast: Option<&'t AngularExpression<'a>>) -> String {

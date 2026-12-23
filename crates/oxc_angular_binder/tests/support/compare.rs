@@ -104,7 +104,8 @@ impl Comparison {
     /// Prints the result and fails if a case differs.
     ///
     /// # Panics
-    /// If a case differs that is not known to, or if none is identical.
+    /// If a case differs that is not known to, or if none is identical. With `ORACLE_GOLDEN` there
+    /// can be no case at all: a project need not have a host binding.
     #[expect(clippy::print_stdout, reason = "the result of the test")]
     pub fn finish(self, what: &str) {
         let known = match self.known {
@@ -117,7 +118,9 @@ impl Comparison {
         for (message, count) in &self.panics {
             writeln!(report, "\n{count} panicked: {message}").unwrap();
         }
-        let is_good = self.identical > 0 && self.identical + self.known == self.total;
+        let can_be_empty = self.total == 0 && std::env::var_os("ORACLE_GOLDEN").is_some();
+        let is_good =
+            (self.identical > 0 || can_be_empty) && self.identical + self.known == self.total;
         assert!(is_good, "{summary}{report}");
     }
 }

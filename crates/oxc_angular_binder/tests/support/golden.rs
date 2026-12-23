@@ -318,6 +318,9 @@ impl Template {
             ..ParseTemplateOptions::default()
         };
         let html = HtmlParser::with_options(allocator, text, "", &options).parse();
+        if !html.errors.is_empty() {
+            return (&[], offsets);
+        }
         offsets.add_expressions(&html.nodes);
         let untrimmed = &*allocator.alloc(html.nodes);
         let nodes = if self.options.preserve_whitespaces {

@@ -1,6 +1,5 @@
 //! Ported from `@angular/compiler`, `src/typecheck/ops/signal_forms.ts`.
 
-use oxc_angular_binder::offsets::value_text_span;
 use oxc_angular_binder::t2_api::DirectiveOwner;
 use oxc_angular_compiler::AngularExpression;
 use oxc_angular_compiler::ast::expression::BindingType;
@@ -271,7 +270,7 @@ impl<'t, 'a> SyntheticFieldValue<'t, 'a> {
         tcb: &mut Context<'_, 't, 'a>,
         scope: Scope,
     ) -> Comments {
-        let comments = Comments::of_span(tcb.offsets.moved_span(value_text_span(self.binding)));
+        let comments = Comments::of_span(tcb.offsets.value_text_span(self.binding));
         let is_strict = tcb.config.strict_safe_navigation_types;
         out.push_str(match self.access {
             FieldAccess::Call => "(",

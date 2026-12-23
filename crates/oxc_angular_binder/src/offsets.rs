@@ -19,12 +19,13 @@
 //!
 //! Upstream keeps the value of a binding in an `ASTWithSource`, whose span is that of the text and
 //! not that of the expression in it. The R3 AST of `oxc_angular_compiler` has no such node:
-//! [`value_text_span`] has the same span, for [`OffsetMap::moved_span`].
+//! [`OffsetMap::value_text_span`] has the same span.
 
-use oxc_angular_compiler::ast::expression::AbsoluteSourceSpan;
-use oxc_angular_compiler::ast::html::HtmlNode;
+use oxc_angular_compiler::ast::expression::{AbsoluteSourceSpan, BindingType};
+use oxc_angular_compiler::ast::html::{HtmlAttribute, HtmlNode, InterpolatedTokenType};
 use oxc_angular_compiler::ast::r3::R3BoundAttribute;
 use oxc_angular_compiler::component::cook_literal;
+use oxc_angular_compiler::encode_utf16;
 use oxc_span::Span;
 
 /// Upstream's offset -1, for nodes of a host binding that are not in the source: both ends of a
@@ -48,6 +49,11 @@ pub struct OffsetMap {
     base: u32,
     /// `None` if the text is ASCII and is in the file as it is.
     table: Option<Box<Table>>,
+    /// Whether the text can have an HTML entity.
+    has_entities: bool,
+    /// The spans of the values of attributes with an HTML entity, sorted, and their lengths in
+    /// UTF-16 units after the entities are read.
+    decoded_values: Vec<(Span, u32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -57,14 +63,10 @@ struct Table {
     /// The offset in the text of each byte and of the end, in UTF-16 units. Empty if the text has
     /// no escapes, because it is `offsets` then.
     units: Vec<u32>,
-    /// Where the texts that hold expressions start, sorted.
-    roots: Vec<u32>,
-}
-
-/// The span of the text that the value of a binding was parsed from (`value.sourceSpan` in
-/// upstream, where `value` is an `ASTWithSource`). Without a value, it is empty.
-pub fn value_text_span(attribute: &R3BoundAttribute<'_>) -> Span {
-    attribute.value_span.unwrap_or_else(|| Span::empty(attribute.source_span.start))
+    /// The texts that hold expressions, sorted.
+    roots: Vec<Root>,
+    /// Where the attributes start, sorted.
+    attributes: Vec<u32>,
 }
 
 /// The UTF-16 offset of each byte of `text` and of its end. A byte inside a character has the
@@ -86,9 +88,14 @@ impl OffsetMap {
     pub fn new(text: &str, base: u32) -> Self {
         let table = (!text.is_ascii()).then(|| {
             let offsets = utf16_offsets(text);
-            Box::new(Table { offsets, units: Vec::new(), roots: Vec::new() })
+            Box::new(Table {
+                offsets,
+                units: Vec::new(),
+                roots: Vec::new(),
+                attributes: Vec::new(),
+            })
         });
-        Self { base, table }
+        Self { base, table, has_entities: text.contains('&'), decoded_values: Vec::new() }
     }
 
     /// Reads the template of a string literal, and returns it with its map. The text has the line
@@ -97,8 +104,6 @@ impl OffsetMap {
     ///
     /// `raw` is the text between the quotes as it is written and `base` where it starts in the
     /// file, in UTF-16 units. `None` for a text that is not valid JavaScript.
-    ///
-    /// If the template has escapes, the map needs [`add_expressions`](Self::add_expressions) too.
     pub fn of_literal(raw: &str, base: u32) -> Option<(String, Self)> {
         if !raw.contains('\\') {
             return Some((raw.to_owned(), Self::new(raw, base)));
@@ -108,19 +113,29 @@ impl OffsetMap {
         let end = raw_offsets.last().copied();
         let offsets = bytes.iter().map(|&at| raw_offsets[at as usize]).chain(end).collect();
         let units = utf16_offsets(&text);
-        let table = Some(Box::new(Table { offsets, units, roots: Vec::new() }));
-        Some((text, Self { base, table }))
+        let table =
+            Some(Box::new(Table { offsets, units, roots: Vec::new(), attributes: Vec::new() }));
+        let has_entities = text.contains('&');
+        Some((text, Self { base, table, has_entities, decoded_values: Vec::new() }))
     }
 
-    /// Finds the texts of the template that hold expressions, in the parsed HTML. Does nothing for
-    /// a template without escapes.
+    /// Finds the texts of the template that hold expressions, in the parsed HTML. Every map needs
+    /// this before it is used. It does nothing for a template without escapes and HTML entities.
     pub fn add_expressions(&mut self, nodes: &[HtmlNode<'_>]) {
-        let Some(table) = &mut self.table else { return };
-        if !table.units.is_empty() {
-            collect_roots(nodes, &mut table.roots);
-            table.roots.sort_unstable();
-            table.roots.dedup();
+        let table = self.table.as_deref_mut().filter(|table| !table.units.is_empty());
+        if table.is_none() && !self.has_entities {
+            return;
         }
+        let mut texts = Texts::default();
+        texts.collect(nodes, false);
+        if let Some(table) = table {
+            texts.roots.sort_unstable();
+            table.roots = texts.roots;
+            texts.attributes.sort_unstable();
+            table.attributes = texts.attributes;
+        }
+        texts.decoded_values.sort_unstable_by_key(|&(span, _)| (span.start, span.end));
+        self.decoded_values = texts.decoded_values;
     }
 
     /// Maps a span of a node.
@@ -135,20 +150,59 @@ impl OffsetMap {
 
     /// Maps a span of an expression.
     pub fn absolute_span(&self, span: AbsoluteSourceSpan) -> SourceRange {
-        self.moved_span(span.to_span())
+        // No expression ends where the template starts. Upstream has the offset 0 *of the file* for
+        // the missing expression of `@switch ()`.
+        if span.end == 0 {
+            return SourceRange { start: 0, end: 0 };
+        }
+        let Some(table) = self.table_of_expressions() else { return self.span(span.to_span()) };
+        let root = table.root(span.start);
+        SourceRange {
+            start: self.base + table.moved(root, span.start),
+            end: self.base + table.moved(root, span.end),
+        }
     }
 
-    /// Maps a span of a node that upstream computes from the span of an expression.
+    /// Maps a span of a node that upstream computes from the span of an expression, and also the
+    /// span of a `let-` attribute.
     pub fn moved_span(&self, span: Span) -> SourceRange {
-        let Some(table) = self.table.as_deref().filter(|table| !table.roots.is_empty()) else {
+        let Some(table) = self.table_of_expressions() else { return self.span(span) };
+        // No binding of a `*directive` starts at the star.
+        if table.attributes.binary_search(&span.start).is_ok() {
             return self.span(span);
-        };
-        let root = match table.roots.partition_point(|&root| root <= span.start) {
-            0 => 0,
-            after => table.roots[after - 1],
-        };
-        let start = self.base + table.offset(root) - table.unit(root);
-        SourceRange { start: start + table.unit(span.start), end: start + table.unit(span.end) }
+        }
+        // The first binding of a `*directive` starts in its name and ends in its value.
+        SourceRange {
+            start: self.base + table.moved(table.root(span.start), span.start),
+            end: self.base + table.moved(table.root(span.end), span.end),
+        }
+    }
+
+    /// The table, if a position in an expression can be another than that in the file.
+    fn table_of_expressions(&self) -> Option<&Table> {
+        self.table.as_deref().filter(|table| !table.roots.is_empty())
+    }
+
+    /// The span of the text that the value of a binding was parsed from (`value.sourceSpan` in
+    /// upstream, where `value` is an `ASTWithSource`). Without a value, it is empty.
+    ///
+    /// Upstream adds the length of the text to its start. It has read the HTML entities by then, so
+    /// the span ends too early after an entity.
+    pub fn value_text_span(&self, attribute: &R3BoundAttribute<'_>) -> SourceRange {
+        let span = attribute.value_span.unwrap_or_else(|| Span::empty(attribute.source_span.start));
+        let mut range = self.moved_span(span);
+        // Upstream parses the text `undefined` for `[@trigger]` without a value.
+        if attribute.binding_type == BindingType::LegacyAnimation && range.start == range.end {
+            range.end = range.start + 9;
+            return range;
+        }
+        // The span of a part of a `*directive` has that length already.
+        let key = (span.start, span.end);
+        let found = self.decoded_values.binary_search_by_key(&key, |(it, _)| (it.start, it.end));
+        if let Ok(at) = found {
+            range.end = range.start + self.decoded_values[at].1;
+        }
+        range
     }
 }
 
@@ -160,44 +214,114 @@ impl Table {
     fn unit(&self, at: u32) -> u32 {
         self.units[(at as usize).min(self.units.len() - 1)]
     }
+
+    /// Where the text starts that a position is in.
+    fn root(&self, at: u32) -> u32 {
+        match self.roots.partition_point(|root| root.first <= at) {
+            0 => 0,
+            after => self.roots[after - 1].start,
+        }
+    }
+
+    /// The offset of a position as upstream computes it: that of the text's start plus the index
+    /// in the text.
+    fn moved(&self, root: u32, at: u32) -> u32 {
+        self.offset(root) + self.unit(at) - self.unit(root)
+    }
 }
 
-/// Collects where the texts that upstream parses expressions from start.
-fn collect_roots(nodes: &[HtmlNode<'_>], roots: &mut Vec<u32>) {
-    for node in nodes {
-        let (attributes, directives, children) = match node {
-            HtmlNode::Text(text) => {
-                roots.push(text.full_start.unwrap_or(text.span.start));
-                continue;
-            }
-            HtmlNode::LetDeclaration(node) => {
-                roots.push(node.value_span.start);
-                continue;
-            }
-            HtmlNode::Expansion(node) => {
-                roots.push(node.switch_value_span.start);
-                for case in &node.cases {
-                    collect_roots(&case.expansion, roots);
+/// A text that upstream parses expressions from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Root {
+    /// The first position that upstream has in it. For an error (see `Parser::is_past_end`) that
+    /// is one before an expression, which can start where the text does. In another text it cannot,
+    /// and the position before it can be one after the end of the text before: that is where
+    /// upstream has the error of an escape character at the end.
+    first: u32,
+    start: u32,
+}
+
+/// The texts that upstream parses expressions from.
+#[derive(Default)]
+struct Texts {
+    roots: Vec<Root>,
+    /// Where the attributes start.
+    attributes: Vec<u32>,
+    /// See [`OffsetMap::decoded_values`].
+    decoded_values: Vec<(Span, u32)>,
+}
+
+impl Texts {
+    /// Adds a text that starts with an expression.
+    fn expression(&mut self, start: u32) {
+        self.roots.push(Root { first: start.saturating_sub(1), start });
+    }
+
+    /// Adds a text with something before its first expression.
+    fn text(&mut self, start: u32) {
+        self.roots.push(Root { first: start, start });
+    }
+
+    fn collect(&mut self, nodes: &[HtmlNode<'_>], is_in_icu: bool) {
+        for node in nodes {
+            let (attributes, directives, children) = match node {
+                HtmlNode::Text(text) => {
+                    self.text(text.full_start.unwrap_or(text.span.start));
+                    if is_in_icu {
+                        // Each interpolation is a placeholder, with a text of its own.
+                        let interpolations = text.tokens.iter().filter(|token| {
+                            token.token_type == InterpolatedTokenType::Interpolation
+                        });
+                        interpolations.for_each(|token| self.text(token.span.start));
+                    }
+                    continue;
                 }
-                continue;
+                HtmlNode::LetDeclaration(node) => {
+                    self.expression(node.value_span.start);
+                    continue;
+                }
+                HtmlNode::Expansion(node) => {
+                    self.expression(node.switch_value_span.start);
+                    for case in &node.cases {
+                        self.collect(&case.expansion, true);
+                    }
+                    continue;
+                }
+                HtmlNode::Block(node) => {
+                    let mut parameters = node.parameters.iter().map(|it| it.span.start);
+                    if let Some(first) = parameters.next() {
+                        self.expression(first);
+                    }
+                    // The others start with a keyword.
+                    parameters.for_each(|start| self.text(start));
+                    self.collect(&node.children, is_in_icu);
+                    continue;
+                }
+                HtmlNode::Element(node) => (&node.attrs, &node.directives, &node.children),
+                HtmlNode::Component(node) => (&node.attrs, &node.directives, &node.children),
+                HtmlNode::Attribute(_)
+                | HtmlNode::Comment(_)
+                | HtmlNode::ExpansionCase(_)
+                | HtmlNode::BlockParameter(_) => continue,
+            };
+            let directives = directives.iter().flat_map(|node| &node.attrs);
+            for attribute in attributes.iter().chain(directives) {
+                self.attribute(attribute);
             }
-            HtmlNode::Block(node) => {
-                roots.extend(node.parameters.iter().map(|parameter| parameter.span.start));
-                collect_roots(&node.children, roots);
-                continue;
-            }
-            HtmlNode::Element(node) => (&node.attrs, &node.directives, &node.children),
-            HtmlNode::Component(node) => (&node.attrs, &node.directives, &node.children),
-            HtmlNode::Attribute(_)
-            | HtmlNode::Comment(_)
-            | HtmlNode::ExpansionCase(_)
-            | HtmlNode::BlockParameter(_) => continue,
-        };
-        for attribute in attributes.iter().chain(directives.iter().flat_map(|node| &node.attrs)) {
-            // The name of a `*directive` is parsed like its value.
-            roots.push(attribute.span.start);
-            roots.extend(attribute.value_span.map(|span| span.start));
+            self.collect(children, is_in_icu);
         }
-        collect_roots(children, roots);
+    }
+
+    fn attribute(&mut self, attribute: &HtmlAttribute<'_>) {
+        // The name of a `*directive` is parsed like its value.
+        self.text(attribute.span.start);
+        self.attributes.push(attribute.span.start);
+        let Some(span) = attribute.value_span else { return };
+        self.expression(span.start);
+        // An entity can be as many bytes as its character, but not if that is ASCII.
+        if attribute.value.len() != span.size() as usize || !attribute.value.is_ascii() {
+            let length = encode_utf16(&attribute.value).count();
+            self.decoded_values.push((span, u32::try_from(length).unwrap_or(u32::MAX)));
+        }
     }
 }

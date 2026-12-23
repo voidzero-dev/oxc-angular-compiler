@@ -1,7 +1,6 @@
 //! Ported from `@angular/compiler`, `src/typecheck/ops/for_block.ts`.
 
 use oxc_angular_compiler::ast::r3::R3ForLoopBlock;
-use oxc_span::Span;
 
 use super::base::TcbOp;
 use super::codegen::{TcbExpr, TcbIdentifier, push_span, push_statements_block};
@@ -36,10 +35,7 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbForOfOp<'t, 'a> {
         comments.push_to(&mut source);
         source.push_str(")!");
         tcb.wrapped(comments);
-        let start = block.expression.absolute_offset;
-        let length = block.expression.source.as_ref().map_or(0, |source| source.len());
-        let end = start + u32::try_from(length).unwrap_or(u32::MAX);
-        push_span(&mut source, tcb.offsets.moved_span(Span::new(start, end)));
+        push_span(&mut source, tcb.offsets.absolute_span(block.expression.source_span));
         source.push_str(") {\n");
 
         // Upstream translates the tracking expression before the body.

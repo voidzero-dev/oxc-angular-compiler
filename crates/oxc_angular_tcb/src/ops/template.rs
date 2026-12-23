@@ -1,6 +1,5 @@
 //! Ported from `@angular/compiler`, `src/typecheck/ops/template.ts`.
 
-use oxc_angular_binder::offsets::value_text_span;
 use oxc_angular_binder::t2_api::DirectiveOwner;
 use oxc_angular_compiler::ast::r3::{R3BoundAttribute, R3Template, R3TemplateAttr};
 
@@ -160,7 +159,7 @@ fn add_directive_guards<'t, 'a>(
 
             if guard.guard_type == TemplateGuardType::Invocation {
                 source.push(')');
-                let span = tcb.offsets.moved_span(value_text_span(bound_input));
+                let span = tcb.offsets.value_text_span(bound_input);
                 Comments::of_span(span).push_to(&mut source);
             }
             guards.push(source);
