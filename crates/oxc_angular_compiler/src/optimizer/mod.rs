@@ -205,6 +205,11 @@ impl Edit {
 /// Edits are sorted by position (descending) so that applying them
 /// from the end doesn't invalidate earlier positions.
 pub fn apply_edits(code: &str, mut edits: Vec<Edit>) -> String {
+    apply_sorting(code, &mut edits)
+}
+
+/// Sorts `edits` into the order they are applied in, and applies them.
+fn apply_sorting(code: &str, edits: &mut [Edit]) -> String {
     if edits.is_empty() {
         return code.to_string();
     }
@@ -216,20 +221,45 @@ pub fn apply_edits(code: &str, mut edits: Vec<Edit>) -> String {
         other => other,
     });
 
-    let mut result = code.to_string();
+    // The result so far is `code[..untouched]`, which no edit has reached yet, and
+    // then the pieces of `tail`, the last one first.
+    let mut untouched = code.len();
+    let mut tail: Vec<&str> = Vec::with_capacity(edits.len() * 2);
+    let mut tail_len = 0;
 
-    for edit in edits {
+    for edit in &*edits {
         let start = edit.start as usize;
         let end = edit.end as usize;
 
         // Bounds check
-        if start > result.len() || end > result.len() || start > end {
+        if start > end || end > untouched + tail_len {
             continue;
         }
 
-        result = format!("{}{}{}", &result[..start], edit.replacement, &result[end..]);
+        if end < untouched {
+            tail.push(&code[end..untouched]);
+            tail_len += untouched - end;
+        }
+        // An edit that overlaps the ones before it takes from what they put in place.
+        let mut overlap = end.saturating_sub(untouched);
+        tail_len -= overlap;
+        while overlap > 0
+            && let Some(piece) = tail.pop()
+        {
+            if overlap < piece.len() {
+                tail.push(&piece[overlap..]);
+                break;
+            }
+            overlap -= piece.len();
+        }
+        tail.push(&edit.replacement);
+        tail_len += edit.replacement.len();
+        untouched = start;
     }
 
+    let mut result = String::with_capacity(untouched + tail_len);
+    result.push_str(&code[..untouched]);
+    result.extend(tail.into_iter().rev());
     result
 }
 
@@ -241,14 +271,14 @@ pub fn apply_edits(code: &str, mut edits: Vec<Edit>) -> String {
 /// regardless of edit ordering.
 pub fn apply_edits_with_sourcemap(
     code: &str,
-    edits: Vec<Edit>,
+    mut edits: Vec<Edit>,
     filename: &str,
 ) -> (String, Option<String>) {
     // Generate the output using the existing algorithm
-    let output = apply_edits(code, edits.clone());
+    let output = apply_sorting(code, &mut edits);
 
     // Generate sourcemap by finding unchanged source segments in the actual output
-    let map = generate_sourcemap_from_edits(code, &output, edits, filename);
+    let map = generate_sourcemap_from_edits(code, &output, &edits, filename);
     (output, Some(map))
 }
 
@@ -264,7 +294,7 @@ pub fn apply_edits_with_sourcemap(
 fn generate_sourcemap_from_edits(
     source: &str,
     output: &str,
-    edits: Vec<Edit>,
+    edits: &[Edit],
     filename: &str,
 ) -> String {
     let mut builder = oxc_sourcemap::SourceMapBuilder::default();
@@ -286,7 +316,7 @@ fn generate_sourcemap_from_edits(
     let mut boundary_points: Vec<u32> = Vec::new();
     let mut deleted_ranges: Vec<(u32, u32)> = Vec::new();
 
-    for edit in &edits {
+    for edit in edits {
         if edit.start > code_len || edit.end > code_len || edit.start > edit.end {
             continue;
         }
@@ -318,14 +348,17 @@ fn generate_sourcemap_from_edits(
     // 2. Compute unchanged source sub-ranges.
     //    A sub-range [boundary[i], boundary[i+1]) is unchanged if it doesn't
     //    overlap with any deletion range.
+    //    Both are in ascending order, so one pass over the deletions is enough.
     let mut unchanged: Vec<(u32, u32)> = Vec::new();
+    let mut deletions = merged_deleted.iter().peekable();
     for window in boundary_points.windows(2) {
         let (start, end) = (window[0], window[1]);
         if start >= end {
             continue;
         }
         // Check if this sub-range overlaps with any merged deletion
-        let overlaps = merged_deleted.iter().any(|(del_s, del_e)| start < *del_e && end > *del_s);
+        while deletions.next_if(|(_, del_e)| *del_e <= start).is_some() {}
+        let overlaps = deletions.peek().is_some_and(|(del_s, _)| end > *del_s);
         if !overlaps {
             unchanged.push((start, end));
         }
