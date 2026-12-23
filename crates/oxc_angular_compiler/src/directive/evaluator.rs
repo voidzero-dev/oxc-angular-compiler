@@ -10,7 +10,6 @@
 //! from one stays a reference to that import (see [`Value::is_import`]).
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
 
 use oxc_ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression,
@@ -34,6 +33,7 @@ use oxc_span::{GetSpan, Span};
 use oxc_str::JSStr;
 use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
 use oxc_syntax::scope::ScopeFlags;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::output::emitter::format_number_like_js;
 use crate::util::lone_surrogate::{encode_utf16, js_str_to_str};
@@ -1447,7 +1447,7 @@ impl<'a> Value<'a> {
             Value::Object(_) if depth == 0 => "object".into(),
             Value::Object(props) if props.is_empty() => "{}".into(),
             Value::Object(props) => {
-                let mut seen = HashSet::new();
+                let mut seen = HashSet::default();
                 // Later duplicates win but keep the first key's position, like a Map.
                 let entries: std::vec::Vec<String> = props
                     .iter()
@@ -2310,7 +2310,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     fn evaluate_dependencies(&self, root: Slot<'a>, depth: u16) {
         let scope = self.consts.scope();
         let pending = |slot: &Slot<'a>| !self.variables.borrow().contains_key(slot);
-        let mut seen = HashSet::from([root]);
+        let mut seen = HashSet::from_iter([root]);
         let mut stack = vec![(root, false)];
         while let Some((slot, ready)) = stack.pop() {
             if ready {
@@ -2606,7 +2606,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         let offset = usize::from(function.this_param.is_some());
         // Its body sees the declarations where it's written.
         let block = self.consts.scope().block_of(function);
-        let mut scope = Frame { bindings: HashMap::new(), in_call: true, block };
+        let mut scope = Frame { bindings: HashMap::default(), in_call: true, block };
         for (i, param) in function.params.items.iter().enumerate() {
             let binding = match args.get(i + offset) {
                 None | Some(Value::Undefined) if param.initializer.is_some() => {
@@ -3629,7 +3629,7 @@ pub fn input_transform_types<'a>(
     source: &'a str,
     comments: &'a [oxc_ast::ast::Comment],
     core_namespace: &'a str,
-) -> HashMap<String, String> {
+) -> std::collections::HashMap<String, String> {
     let evaluator = Evaluator::new(consts);
     let scope = consts.scope();
     // The transform that ends up compiled for each input: a member `@Input`

@@ -21,8 +21,10 @@
 
 #![cfg(feature = "cross_file_elision")]
 
+use std::collections::HashMap;
+
 use oxc_allocator::Allocator;
-use oxc_angular_compiler::{CompilationMode, TransformOptions, TransformResult};
+use oxc_angular_compiler::{CompilationMode, ModuleCache, TransformOptions, TransformResult};
 use tempfile::TempDir;
 
 const MODES: [CompilationMode; 2] = [CompilationMode::Full, CompilationMode::Partial];
@@ -1049,6 +1051,55 @@ export class Cmp { v = E.A; }";
     let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
     std::fs::File::options().write(true).open(&e).unwrap().set_modified(later).unwrap();
     assert_contains(&compile_now(), "v=33/*E.A*/;");
+}
+
+/// Files compiled with one `ModuleCache` share what they read, so a change on
+/// disk shows only after `clear`. Without one, it shows at once.
+#[test]
+fn module_cache_is_believed_until_cleared() {
+    const SOURCE: &str = "import { Component } from '@angular/core';\n\
+         import { E } from './e';\n\
+         @Component({ template: '' }) export class A { v = E.A; }\n";
+    let dir = TempDir::new().unwrap();
+    let paths = [write(&dir, "a.ts", SOURCE), write(&dir, "b.ts", SOURCE)];
+    let other = write(&dir, "other.ts", "export const enum E { A = 9 }\n");
+    let e = dir.path().join("e.ts");
+    let cache = ModuleCache::default();
+    let compile = |path: &str, cache: Option<&ModuleCache>, replaced: bool| {
+        let options = TransformOptions {
+            resolve_imported_values: true,
+            module_cache: cache.cloned(),
+            file_replacements: replaced
+                .then(|| HashMap::from([(e.clone(), std::path::PathBuf::from(&other))])),
+            ..Default::default()
+        };
+        let allocator = Allocator::default();
+        let result = oxc_angular_compiler::transform_angular_file(
+            &allocator,
+            path,
+            SOURCE,
+            Some(&options),
+            None,
+        );
+        assert!(!result.has_errors(), "{:?}", result.diagnostics);
+        result.code.chars().filter(|c| !c.is_whitespace()).collect::<String>()
+    };
+    let [a, b] = &paths;
+    // Not there yet: the import stays as written.
+    assert_contains(&compile(a, Some(&cache), false), "v=E.A;");
+    write(&dir, "e.ts", "export const enum E { A = 1 }\n");
+    assert_contains(&compile(a, None, false), "v=1/*E.A*/;");
+    assert_contains(&compile(b, Some(&cache), false), "v=E.A;");
+    cache.clear();
+    assert_contains(&compile(b, Some(&cache), false), "v=1/*E.A*/;");
+    write(&dir, "e.ts", "export const enum E { A = 22 }\n");
+    assert_contains(&compile(a, None, false), "v=22/*E.A*/;");
+    assert_contains(&compile(a, Some(&cache), false), "v=1/*E.A*/;");
+    // Other `file_replacements` are looked up apart.
+    assert_contains(&compile(a, Some(&cache), true), "v=9/*E.A*/;");
+    assert_contains(&compile(a, Some(&cache), false), "v=1/*E.A*/;");
+    cache.clear();
+    assert_contains(&compile(a, Some(&cache), false), "v=22/*E.A*/;");
 }
 
 /// The tsconfig's `lib` is read through its `extends` chain each time a

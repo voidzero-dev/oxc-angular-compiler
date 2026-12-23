@@ -138,15 +138,24 @@ impl SignalDebugNames {
     /// or replaces (a decorator, a hoisted statement) are left out, since
     /// that text is printed again from [`source_text`] where it is kept.
     pub fn into_file_edits(self, edits: &[Edit]) -> Vec<Edit> {
+        if self.edits.is_empty() {
+            return Vec::new();
+        }
+        // The removed ranges by start, each with the furthest end so far
+        let mut removed: Vec<(u32, u32)> =
+            edits.iter().filter(|e| e.start < e.end).map(|e| (e.start, e.end)).collect();
+        removed.sort_unstable();
+        let mut furthest = 0;
+        for (_, end) in &mut removed {
+            furthest = furthest.max(*end);
+            *end = furthest;
+        }
         self.edits
             .into_iter()
             .map(|(_, edit)| edit)
             .filter(|edit| {
-                let is_removed = |other: &Edit| {
-                    let removes_text = other.start < other.end;
-                    removes_text && other.start < edit.end && edit.start < other.end
-                };
-                !edits.iter().any(is_removed)
+                let before = removed.partition_point(|&(start, _)| start < edit.end);
+                before == 0 || removed[before - 1].1 <= edit.start
             })
             .collect()
     }

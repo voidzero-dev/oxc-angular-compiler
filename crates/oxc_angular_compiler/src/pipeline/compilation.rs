@@ -6,19 +6,21 @@
 //!
 //! Ported from Angular's `template/pipeline/src/compilation.ts`.
 
+use std::hash::{Hash, Hasher};
+
 use indexmap::IndexMap;
 use oxc_allocator::{Allocator, Box, Vec};
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::Span;
 use oxc_str::Ident;
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHasher};
 
 use crate::AngularVersion;
 use crate::ast::r3::I18nMessage;
 use crate::ir::enums::CompatibilityMode;
 use crate::ir::list::{CreateOpList, UpdateOpList};
 use crate::ir::ops::XrefId;
-use crate::output::ast::OutputStatement;
+use crate::output::ast::{OutputExpression, OutputStatement};
 
 use super::constant_pool::ConstantPool;
 use super::expression_store::ExpressionStore;
@@ -151,6 +153,8 @@ pub struct ComponentCompilationJob<'a> {
     /// These statements are executed before the consts array is constructed.
     /// Used for i18n dual-mode (Closure + $localize) declarations.
     pub consts_initializers: Vec<'a, OutputStatement<'a>>,
+    /// The indices in `consts` of the values [`add_const`] added.
+    pub(super) const_indices: ConstIndices,
     /// Next cross-reference ID to allocate.
     pub(super) next_xref_id: u32,
     /// Compatibility mode for output.
@@ -274,6 +278,7 @@ impl<'a> ComponentCompilationJob<'a> {
             views: IndexMap::with_hasher(FxBuildHasher),
             consts: Vec::new_in(&allocator),
             consts_initializers: Vec::new_in(&allocator),
+            const_indices: FxHashMap::default(),
             next_xref_id: 1, // 0 is reserved for root
             compatibility_mode: CompatibilityMode::TemplateDefinitionBuilder,
             mode: TemplateCompilationMode::default(),
@@ -416,7 +421,7 @@ impl<'a> ComponentCompilationJob<'a> {
     ///
     /// Returns the index of the constant (either existing or newly added).
     pub fn add_const(&mut self, value: ConstValue<'a>) -> u32 {
-        add_const(&mut self.consts, value)
+        add_const(&mut self.consts, &mut self.const_indices, value)
     }
 
     /// Adds a constant to the consts array with optional initializer statements.
@@ -569,16 +574,33 @@ pub enum ConstValue<'a> {
     /// An external reference (e.g., to a directive).
     External(ExternalRef<'a>),
     /// An output expression (for complex const expressions).
-    Expression(crate::output::ast::OutputExpression<'a>),
+    Expression(OutputExpression<'a>),
 }
 
-/// Adds a constant to a consts array unless an equal one is there, and returns its index.
-pub(super) fn add_const<'a>(consts: &mut Vec<'a, ConstValue<'a>>, value: ConstValue<'a>) -> u32 {
-    let index = consts.iter().position(|existing| existing.is_equivalent(&value));
-    index.unwrap_or_else(|| {
-        consts.push(value);
-        consts.len() - 1
-    }) as u32
+/// The indices of the constants of a consts array, by [`ConstValue::hash_equivalent`].
+pub(super) type ConstIndices = FxHashMap<u64, std::vec::Vec<u32>>;
+
+/// Adds a constant to a consts array unless an equivalent one is there, and returns its index.
+pub(super) fn add_const<'a>(
+    consts: &mut Vec<'a, ConstValue<'a>>,
+    indices: &mut ConstIndices,
+    value: ConstValue<'a>,
+) -> u32 {
+    // Check for existing equivalent constant
+    let mut hasher = FxHasher::default();
+    value.hash_equivalent(&mut hasher);
+    let candidates = indices.entry(hasher.finish()).or_default();
+    for &index in &*candidates {
+        if consts[index as usize].is_equivalent(&value) {
+            return index;
+        }
+    }
+
+    // No equivalent found, add new constant
+    let index = consts.len() as u32;
+    consts.push(value);
+    candidates.push(index);
+    index
 }
 
 impl<'a> ConstValue<'a> {
@@ -602,6 +624,34 @@ impl<'a> ConstValue<'a> {
             }
             (ConstValue::Expression(a), ConstValue::Expression(b)) => a.is_equivalent(b),
             _ => false,
+        }
+    }
+
+    /// Hashes the value so that equivalent ones have the same hash.
+    fn hash_equivalent(&self, hasher: &mut FxHasher) {
+        std::mem::discriminant(self).hash(hasher);
+        match self {
+            ConstValue::String(value) => value.as_str().hash(hasher),
+            // `0` and `-0` are equivalent, and so is `NaN` to itself
+            ConstValue::Number(value) => {
+                let value = if value.is_nan() { f64::NAN } else { value + 0.0 };
+                value.to_bits().hash(hasher);
+            }
+            ConstValue::Boolean(value) => value.hash(hasher),
+            ConstValue::Expression(OutputExpression::ReadVar(variable)) => {
+                variable.name.as_str().hash(hasher);
+            }
+            ConstValue::Null | ConstValue::Expression(_) => {}
+            ConstValue::Array(values) => {
+                values.len().hash(hasher);
+                for value in values {
+                    value.hash_equivalent(hasher);
+                }
+            }
+            ConstValue::External(external) => {
+                external.module_name.as_str().hash(hasher);
+                external.name.as_str().hash(hasher);
+            }
         }
     }
 }

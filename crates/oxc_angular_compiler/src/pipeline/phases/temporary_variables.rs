@@ -31,7 +31,7 @@
 //!
 //! Ported from Angular's `template/pipeline/src/phases/temporary_variables.ts`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use indexmap::IndexMap;
 use oxc_allocator::Allocator;
@@ -99,44 +99,37 @@ fn generate_temporaries_for_create<'a>(
 
     for op in ops.iter_mut() {
         // Pass 1: Count reads per xref to determine final reads
-        let read_counts = RefCell::new(FxHashMap::<XrefId, usize>::default());
+        let uses = TemporaryUses::default();
         visit_expressions_in_create_op(
             op,
-            &|expr, flags| {
-                if flags.contains(VisitorContextFlag::IN_CHILD_OPERATION) {
-                    return;
-                }
-                if let IrExpression::ReadTemporary(read) = expr {
-                    *read_counts.borrow_mut().entry(read.xref).or_insert(0) += 1;
-                }
-            },
+            &|expr, flags| uses.add(expr, flags),
             VisitorContextFlag::NONE,
         );
-        let total_reads = read_counts.into_inner();
+        if let Some(total_reads) = uses.into_reads() {
+            // Pass 2: Assign names with reuse when final read is encountered
+            let tracker = RefCell::new(TempVarTracker::new(op_count, total_reads));
 
-        // Pass 2: Assign names with reuse when final read is encountered
-        let tracker = RefCell::new(TempVarTracker::new(op_count, total_reads));
+            transform_expressions_in_create_op(
+                op,
+                &|expr, flags| {
+                    // Skip child operations (like handler_ops) - they're processed separately
+                    if flags.contains(VisitorContextFlag::IN_CHILD_OPERATION) {
+                        return;
+                    }
+                    assign_temp_name(expr, &tracker, &allocator);
+                },
+                VisitorContextFlag::NONE,
+            );
 
-        transform_expressions_in_create_op(
-            op,
-            &|expr, flags| {
-                // Skip child operations (like handler_ops) - they're processed separately
-                if flags.contains(VisitorContextFlag::IN_CHILD_OPERATION) {
-                    return;
-                }
-                assign_temp_name(expr, &tracker, &allocator);
-            },
-            VisitorContextFlag::NONE,
-        );
-
-        // Collect unique names and create declarations
-        let defs = tracker.into_inner().defs;
-        for name in collect_unique_names(&defs) {
-            let stmt = create_declare_var_statement(allocator, &name);
-            generated_statements.push(CreateOp::Statement(CreateStatementOp {
-                base: CreateOpBase::default(),
-                statement: stmt,
-            }));
+            // Collect unique names and create declarations
+            let defs = tracker.into_inner().defs;
+            for name in collect_unique_names(&defs) {
+                let stmt = create_declare_var_statement(allocator, &name);
+                generated_statements.push(CreateOp::Statement(CreateStatementOp {
+                    base: CreateOpBase::default(),
+                    statement: stmt,
+                }));
+            }
         }
 
         op_count += 1;
@@ -201,44 +194,37 @@ fn generate_temporaries_for_handler_ops<'a>(
 
     for op in ops.iter_mut() {
         // Pass 1: Count reads per xref to determine final reads
-        let read_counts = RefCell::new(FxHashMap::<XrefId, usize>::default());
+        let uses = TemporaryUses::default();
         visit_expressions_in_update_op(
             op,
-            &|expr, flags| {
-                if flags.contains(VisitorContextFlag::IN_CHILD_OPERATION) {
-                    return;
-                }
-                if let IrExpression::ReadTemporary(read) = expr {
-                    *read_counts.borrow_mut().entry(read.xref).or_insert(0) += 1;
-                }
-            },
+            &|expr, flags| uses.add(expr, flags),
             VisitorContextFlag::NONE,
         );
-        let total_reads = read_counts.into_inner();
+        if let Some(total_reads) = uses.into_reads() {
+            // Pass 2: Assign names with reuse when final read is encountered
+            let tracker = RefCell::new(TempVarTracker::new(op_count, total_reads));
 
-        // Pass 2: Assign names with reuse when final read is encountered
-        let tracker = RefCell::new(TempVarTracker::new(op_count, total_reads));
+            transform_expressions_in_update_op(
+                op,
+                &|expr, flags| {
+                    // Skip child operations - they're processed separately
+                    if flags.contains(VisitorContextFlag::IN_CHILD_OPERATION) {
+                        return;
+                    }
+                    assign_temp_name(expr, &tracker, &allocator);
+                },
+                VisitorContextFlag::NONE,
+            );
 
-        transform_expressions_in_update_op(
-            op,
-            &|expr, flags| {
-                // Skip child operations - they're processed separately
-                if flags.contains(VisitorContextFlag::IN_CHILD_OPERATION) {
-                    return;
-                }
-                assign_temp_name(expr, &tracker, &allocator);
-            },
-            VisitorContextFlag::NONE,
-        );
-
-        // Collect unique names and create declarations
-        let defs = tracker.into_inner().defs;
-        for name in collect_unique_names(&defs) {
-            let stmt = create_declare_var_statement(allocator, &name);
-            generated_statements.push(UpdateOp::Statement(StatementOp {
-                base: UpdateOpBase::default(),
-                statement: stmt,
-            }));
+            // Collect unique names and create declarations
+            let defs = tracker.into_inner().defs;
+            for name in collect_unique_names(&defs) {
+                let stmt = create_declare_var_statement(allocator, &name);
+                generated_statements.push(UpdateOp::Statement(StatementOp {
+                    base: UpdateOpBase::default(),
+                    statement: stmt,
+                }));
+            }
         }
 
         op_count += 1;
@@ -273,42 +259,35 @@ fn generate_temporaries_for_handler_ops_with_expression<'a>(
         let op_count = ops.len();
 
         // Pass 1: Count reads per xref to determine final reads
-        let read_counts = RefCell::new(FxHashMap::<XrefId, usize>::default());
+        let uses = TemporaryUses::default();
         visit_expressions_in_expression(
             handler_expr,
-            &|expr, flags| {
-                if flags.contains(VisitorContextFlag::IN_CHILD_OPERATION) {
-                    return;
-                }
-                if let IrExpression::ReadTemporary(read) = expr {
-                    *read_counts.borrow_mut().entry(read.xref).or_insert(0) += 1;
-                }
-            },
+            &|expr, flags| uses.add(expr, flags),
             VisitorContextFlag::NONE,
         );
-        let total_reads = read_counts.into_inner();
+        if let Some(total_reads) = uses.into_reads() {
+            // Pass 2: Assign names with reuse when final read is encountered
+            let tracker = RefCell::new(TempVarTracker::new(op_count, total_reads));
+            transform_expressions_in_expression(
+                handler_expr,
+                &|expr, flags| {
+                    if flags.contains(VisitorContextFlag::IN_CHILD_OPERATION) {
+                        return;
+                    }
+                    assign_temp_name(expr, &tracker, &allocator);
+                },
+                VisitorContextFlag::NONE,
+            );
 
-        // Pass 2: Assign names with reuse when final read is encountered
-        let tracker = RefCell::new(TempVarTracker::new(op_count, total_reads));
-        transform_expressions_in_expression(
-            handler_expr,
-            &|expr, flags| {
-                if flags.contains(VisitorContextFlag::IN_CHILD_OPERATION) {
-                    return;
-                }
-                assign_temp_name(expr, &tracker, &allocator);
-            },
-            VisitorContextFlag::NONE,
-        );
-
-        // Collect unique names and create declarations
-        let defs = tracker.into_inner().defs;
-        for name in collect_unique_names(&defs) {
-            let stmt = create_declare_var_statement(allocator, &name);
-            generated_statements.push(UpdateOp::Statement(StatementOp {
-                base: UpdateOpBase::default(),
-                statement: stmt,
-            }));
+            // Collect unique names and create declarations
+            let defs = tracker.into_inner().defs;
+            for name in collect_unique_names(&defs) {
+                let stmt = create_declare_var_statement(allocator, &name);
+                generated_statements.push(UpdateOp::Statement(StatementOp {
+                    base: UpdateOpBase::default(),
+                    statement: stmt,
+                }));
+            }
         }
     }
 
@@ -354,44 +333,37 @@ fn generate_temporaries_for_update<'a>(
 
     for op in ops.iter_mut() {
         // Pass 1: Count reads per xref to determine final reads
-        let read_counts = RefCell::new(FxHashMap::<XrefId, usize>::default());
+        let uses = TemporaryUses::default();
         visit_expressions_in_update_op(
             op,
-            &|expr, flags| {
-                if flags.contains(VisitorContextFlag::IN_CHILD_OPERATION) {
-                    return;
-                }
-                if let IrExpression::ReadTemporary(read) = expr {
-                    *read_counts.borrow_mut().entry(read.xref).or_insert(0) += 1;
-                }
-            },
+            &|expr, flags| uses.add(expr, flags),
             VisitorContextFlag::NONE,
         );
-        let total_reads = read_counts.into_inner();
+        if let Some(total_reads) = uses.into_reads() {
+            // Pass 2: Assign names with reuse when final read is encountered
+            let tracker = RefCell::new(TempVarTracker::new(op_count, total_reads));
 
-        // Pass 2: Assign names with reuse when final read is encountered
-        let tracker = RefCell::new(TempVarTracker::new(op_count, total_reads));
+            transform_expressions_in_update_op(
+                op,
+                &|expr, flags| {
+                    // Skip child operations (like handler_ops) - they're processed separately
+                    if flags.contains(VisitorContextFlag::IN_CHILD_OPERATION) {
+                        return;
+                    }
+                    assign_temp_name(expr, &tracker, &allocator);
+                },
+                VisitorContextFlag::NONE,
+            );
 
-        transform_expressions_in_update_op(
-            op,
-            &|expr, flags| {
-                // Skip child operations (like handler_ops) - they're processed separately
-                if flags.contains(VisitorContextFlag::IN_CHILD_OPERATION) {
-                    return;
-                }
-                assign_temp_name(expr, &tracker, &allocator);
-            },
-            VisitorContextFlag::NONE,
-        );
-
-        // Collect unique names and create declarations
-        let defs = tracker.into_inner().defs;
-        for name in collect_unique_names(&defs) {
-            let stmt = create_declare_var_statement(allocator, &name);
-            generated_statements.push(UpdateOp::Statement(StatementOp {
-                base: UpdateOpBase::default(),
-                statement: stmt,
-            }));
+            // Collect unique names and create declarations
+            let defs = tracker.into_inner().defs;
+            for name in collect_unique_names(&defs) {
+                let stmt = create_declare_var_statement(allocator, &name);
+                generated_statements.push(UpdateOp::Statement(StatementOp {
+                    base: UpdateOpBase::default(),
+                    statement: stmt,
+                }));
+            }
         }
 
         op_count += 1;
@@ -456,6 +428,38 @@ fn assign_temp_name<'a>(
 // ============================================================================
 // Supporting Types
 // ============================================================================
+
+/// The temporary variables one operation uses, found by the first pass.
+#[derive(Default)]
+struct TemporaryUses {
+    /// Whether any is assigned or read.
+    any: Cell<bool>,
+    /// How often each is read.
+    reads: RefCell<FxHashMap<XrefId, usize>>,
+}
+
+impl TemporaryUses {
+    fn add(&self, expr: &IrExpression<'_>, flags: VisitorContextFlag) {
+        // Child operations are processed separately
+        if flags.contains(VisitorContextFlag::IN_CHILD_OPERATION) {
+            return;
+        }
+        match expr {
+            IrExpression::ReadTemporary(read) => {
+                self.any.set(true);
+                *self.reads.borrow_mut().entry(read.xref).or_insert(0) += 1;
+            }
+            IrExpression::AssignTemporary(_) => self.any.set(true),
+            _ => {}
+        }
+    }
+
+    /// How often each temporary is read, or `None` for an operation without
+    /// one, as most are: it needs no second pass.
+    fn into_reads(self) -> Option<FxHashMap<XrefId, usize>> {
+        self.any.get().then(|| self.reads.into_inner())
+    }
+}
 
 /// Tracks temporary variable assignment state with name reuse support.
 ///

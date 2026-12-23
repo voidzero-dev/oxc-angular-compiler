@@ -32,6 +32,7 @@ use std::ptr::NonNull;
 
 use oxc_span::Span;
 use oxc_str::Ident;
+use rustc_hash::FxHashMap;
 
 use crate::ast::r3::SecurityContext;
 use crate::ir::enums::OpKind;
@@ -126,8 +127,12 @@ fn process_view<'a>(
         unsafe { update.remove(op_ptr) };
     }
 
+    if eligible.is_empty() {
+        return;
+    }
+    let anchors = control_anchors(create, first_anchor);
     for entry in eligible {
-        let Some(anchor) = find_control_anchor(create, entry.target, first_anchor) else {
+        let Some(&anchor) = anchors.get(&entry.target) else {
             // No valid anchor drops both instructions. On v22.1.8+ that
             // covers `ng-template` targets; on v21.2 upstream throws, and we
             // skip instead.
@@ -226,33 +231,31 @@ fn eligible_entry<'a>(
     })
 }
 
-/// Finds the create-op anchor for `ɵɵcontrolCreate()`.
+/// The create-op anchor for `ɵɵcontrolCreate()` of each target.
 ///
 /// Through v22.1.7 upstream keeps the *last* relevant create op for the target
 /// (element/container ends and templates included). v22.1.8+ keeps the *first*
 /// and only accepts element/container starts (or their collapsed forms).
-fn find_control_anchor<'a>(
+fn control_anchors<'a>(
     create: &CreateOpList<'a>,
-    target: XrefId,
     first_anchor: bool,
-) -> Option<NonNull<CreateOp<'a>>> {
-    let mut last: Option<NonNull<CreateOp<'a>>> = None;
+) -> FxHashMap<XrefId, NonNull<CreateOp<'a>>> {
+    let mut anchors = FxHashMap::default();
     let mut ptr = create.head_ptr();
     while let Some(op_ptr) = ptr {
         // SAFETY: pointers come from a live op list and outlive this loop.
         let op = unsafe { op_ptr.as_ref() };
-        if let Some(xref) = anchor_xref(op, first_anchor)
-            && xref == target
-        {
+        if let Some(xref) = anchor_xref(op, first_anchor) {
             if first_anchor {
-                return Some(op_ptr);
+                anchors.entry(xref).or_insert(op_ptr);
+            } else {
+                anchors.insert(xref, op_ptr);
             }
-            last = Some(op_ptr);
         }
 
         ptr = op.next();
     }
-    last
+    anchors
 }
 
 /// Returns the xref of a create op that can anchor `ɵɵcontrolCreate()`,

@@ -10,7 +10,7 @@
 
 use std::cell::RefCell;
 
-use oxc_allocator::{Box, Vec};
+use oxc_allocator::Box;
 
 use crate::ir::expression::{
     ConstReferenceExpr, IrExpression, VisitorContextFlag, transform_expressions_in_create_op,
@@ -32,14 +32,15 @@ pub fn collect_const_expressions<'a>(job: &mut ComponentCompilationJob<'a>) {
     let allocator = job.allocator;
     let root_xref = job.root.xref;
 
-    let consts = RefCell::new(std::mem::replace(&mut job.consts, Vec::new_in(&allocator)));
+    let consts = RefCell::new((&mut job.consts, &mut job.const_indices));
     let expressions = &job.expressions;
     let core_namespace = job.core_namespace.as_str();
     let collect = |expr: &mut IrExpression<'a>, _flags: VisitorContextFlag| {
         let IrExpression::ConstCollected(cc) = expr else { return };
         let value =
             convert_ir_expression(allocator, core_namespace, &cc.expr, expressions, root_xref);
-        let index = add_const(&mut consts.borrow_mut(), ConstValue::Expression(value));
+        let (consts, indices) = &mut *consts.borrow_mut();
+        let index = add_const(consts, indices, ConstValue::Expression(value));
         let source_span = cc.source_span;
         *expr = IrExpression::ConstReference(Box::new_in(
             ConstReferenceExpr { index, source_span },
@@ -51,7 +52,6 @@ pub fn collect_const_expressions<'a>(job: &mut ComponentCompilationJob<'a>) {
     for view in job.views.values_mut() {
         process_view_const_expressions(view, &collect);
     }
-    job.consts = consts.into_inner();
 }
 
 /// Process a single view's operations for const expression collection.

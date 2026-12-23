@@ -3,8 +3,6 @@
 //! This module provides utilities for finding and extracting metadata from
 //! `@Directive({...})` decorators on TypeScript class declarations.
 
-use std::collections::HashMap;
-
 use oxc_allocator::{Allocator, Box, Vec};
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, BindingPattern, CallExpression, Class, ClassElement,
@@ -14,6 +12,7 @@ use oxc_ast::ast::{
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::{GetSpan, Span};
 use oxc_str::Ident;
+use rustc_hash::FxHashMap as HashMap;
 
 use super::evaluator::{Evaluator, FileScope, Prop, RefKind, Value, transform_error};
 use super::metadata::{
@@ -1332,7 +1331,7 @@ pub fn decorator_io_errors<'a>(
     let class_name = class.id.as_ref().map_or(String::new(), |id| id.name.to_string());
     // `parseInputFields`' `bindings` map: binding property name to the first
     // member bound to it (its name and node), for DUPLICATE_BINDING_NAME.
-    let mut input_bindings = HashMap::<String, (String, Span)>::new();
+    let mut input_bindings = HashMap::<String, (String, Span)>::default();
     let input_members = || {
         class.body.body.iter().find_map(|element| {
             let (key, decorators, value, is_static, accessibility, readonly) = match element {
@@ -1462,7 +1461,7 @@ pub fn decorator_io_errors<'a>(
         })
     };
     // `parseOutputFields`' `bindings` map, like `input_bindings` above.
-    let mut output_bindings = HashMap::<String, (String, Span)>::new();
+    let mut output_bindings = HashMap::<String, (String, Span)>::default();
     let output_members = || {
         class.body.body.iter().find_map(|element| {
             // `@Output(...)`, as ngtsc's `tryParseDecoratorOutput` reads it; it

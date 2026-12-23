@@ -299,9 +299,7 @@ fn prepend_listener_variables<'a>(
 
         if let Some(handler_ops) = handler_ops {
             if current_listener == listener_index {
-                for var in variables.into_iter().rev() {
-                    handler_ops.insert(0, clone_update_op(allocator, &var));
-                }
+                prepend(allocator, handler_ops, variables);
                 return; // Found and processed, we're done
             }
             current_listener += 1;
@@ -332,9 +330,7 @@ fn prepend_track_by_variables<'a>(
         if let CreateOp::RepeaterCreate(repeater) = op {
             if repeater.xref == repeater_xref {
                 if let Some(track_by_ops) = &mut repeater.track_by_ops {
-                    for var in variables.into_iter().rev() {
-                        track_by_ops.insert(0, clone_update_op(allocator, &var));
-                    }
+                    prepend(allocator, track_by_ops, variables);
                 }
                 return; // Found and processed, we're done
             }
@@ -496,8 +492,20 @@ fn generate_variables_in_scope_for_view<'a>(
     scope: &Scope<'a, '_>,
     is_callback: bool,
 ) -> Vec<UpdateOp<'a>> {
+    let mut new_ops = Vec::new();
+    push_variables_in_scope_for_view(job, view_xref, scope, is_callback, &mut new_ops);
+    new_ops
+}
+
+/// Adds the variables of `scope` and of the scopes around it to `new_ops`.
+fn push_variables_in_scope_for_view<'a>(
+    job: &mut ComponentCompilationJob<'a>,
+    view_xref: XrefId,
+    scope: &Scope<'a, '_>,
+    is_callback: bool,
+    new_ops: &mut Vec<UpdateOp<'a>>,
+) {
     let allocator = job.allocator;
-    let mut new_ops: Vec<UpdateOp<'a>> = Vec::new();
 
     // If scope.view !== view.xref, we need a NextContext to navigate to parent
     if scope.view != view_xref {
@@ -560,46 +568,20 @@ fn generate_variables_in_scope_for_view<'a>(
 
     // Recursively add variables from parent scope
     if let Some(parent) = scope.parent {
-        new_ops.extend(generate_variables_in_scope_for_view(job, view_xref, parent, false));
+        push_variables_in_scope_for_view(job, view_xref, parent, false, new_ops);
     }
-
-    new_ops
 }
 
-/// Clone an UpdateOp (needed because we insert into multiple handlers).
-fn clone_update_op<'a>(allocator: &'a oxc_allocator::Allocator, op: &UpdateOp<'a>) -> UpdateOp<'a> {
-    match op {
-        UpdateOp::Variable(var) => UpdateOp::Variable(UpdateVariableOp {
-            // Create a fresh base since UpdateOpBase doesn't implement Clone
-            // (it contains linked list pointers that shouldn't be copied)
-            base: Default::default(),
-            xref: var.xref,
-            kind: var.kind,
-            name: var.name.clone(),
-            initializer: Box::new_in(var.initializer.clone_in(allocator), &allocator),
-            flags: var.flags,
-            view: var.view,
-            local: var.local,
-        }),
-        // For now, we only clone Variable ops since that's what we generate here.
-        // This branch should never be reached in practice.
-        _ => UpdateOp::Variable(UpdateVariableOp {
-            base: Default::default(),
-            xref: XrefId(0),
-            kind: SemanticVariableKind::Identifier,
-            name: Ident::from(""),
-            initializer: Box::new_in(
-                IrExpression::NextContext(Box::new_in(
-                    NextContextExpr { steps: 0, source_span: None },
-                    &allocator,
-                )),
-                &allocator,
-            ),
-            flags: VariableFlags::NONE,
-            view: None,
-            local: false,
-        }),
-    }
+/// Puts `variables` before `ops`.
+fn prepend<'a>(
+    allocator: &'a oxc_allocator::Allocator,
+    ops: &mut oxc_allocator::Vec<'a, UpdateOp<'a>>,
+    variables: Vec<UpdateOp<'a>>,
+) {
+    let mut all = oxc_allocator::Vec::with_capacity_in(variables.len() + ops.len(), &allocator);
+    all.extend(variables);
+    all.append(ops);
+    *ops = all;
 }
 
 /// Prepend variables to a view's update phase.
@@ -656,6 +638,7 @@ fn prepend_variables_to_arrow_functions<'a, 'b>(
             .push(generate_variables_in_scope_for_view(job, view_xref, scope, true));
     }
 
+    let allocator = job.allocator;
     let is_root = view_xref == job.root.xref;
     let view = if is_root {
         &mut job.root
@@ -669,9 +652,7 @@ fn prepend_variables_to_arrow_functions<'a, 'b>(
         // SAFETY: These pointers are valid as they point to ArrowFunctionExpr
         // allocated in the allocator and stored in the view's functions vec.
         let func = unsafe { &mut **func_ptr };
-        for var in variables.into_iter().rev() {
-            func.ops.insert(0, var);
-        }
+        prepend(allocator, &mut func.ops, variables);
     }
 }
 

@@ -317,7 +317,11 @@ impl HtmlToken {
 /// Normalizes line endings in text content.
 /// Per HTML5 spec, CRLF and standalone CR are converted to LF.
 fn normalize_line_endings(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\r', "\n")
+    if text.contains('\r') {
+        text.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        text.to_string()
+    }
 }
 
 /// Converts byte offsets to line:column positions, in one pass over the input.
@@ -885,8 +889,25 @@ impl<'a> HtmlLexer<'a> {
         HtmlTokenizeResult { tokens: merge_text_tokens(tokens), errors: self.errors }
     }
 
+    /// The character at byte `pos` when it is ASCII and no backslash, which starts an escape. Most characters of a
+    /// template are, and the cursor reads such a character as it is.
+    #[inline]
+    fn plain_char_at(&self, pos: usize) -> Option<char> {
+        if pos >= self.length as usize {
+            return None;
+        }
+        self.input
+            .as_bytes()
+            .get(pos)
+            .filter(|&&byte| byte.is_ascii() && byte != b'\\')
+            .map(|&byte| byte.into())
+    }
+
     /// Peeks at the raw current character (no escape processing).
     fn raw_peek(&self) -> char {
+        if let Some(ch) = self.plain_char_at(self.index as usize) {
+            return ch;
+        }
         if self.index >= self.length {
             chars::EOF
         } else {
@@ -895,13 +916,20 @@ impl<'a> HtmlLexer<'a> {
     }
 
     /// Peeks at the current character (handles escape sequences when escaped_string is true).
+    #[inline]
     fn peek(&self) -> char {
         self.cursor_char_at(self.index as usize)
     }
 
     /// The character the cursor reads at byte `pos`: an escape is decoded, unless it starts right after a line
     /// continuation.
+    #[inline]
     fn cursor_char_at(&self, pos: usize) -> char {
+        self.plain_char_at(pos).unwrap_or_else(|| self.decoded_char_at(pos))
+    }
+
+    /// [`Self::cursor_char_at`] for any character.
+    fn decoded_char_at(&self, pos: usize) -> char {
         let ch = self.input.get(pos..self.length as usize).and_then(|s| s.chars().next());
         let Some(ch) = ch else { return chars::EOF };
         if !self.escaped_string || ch != '\\' || self.reads_raw_at(pos) {
@@ -933,9 +961,9 @@ impl<'a> HtmlLexer<'a> {
     fn push_attr_value_text(&mut self, start: u32, end: u32) {
         let text = &self.input[start as usize..end as usize];
         let normalized = self.normalize_plain_line_endings(text);
-        self.tokens.push(HtmlToken::with_part(
+        self.tokens.push(HtmlToken::new(
             HtmlTokenType::AttrValueText,
-            &normalized,
+            vec![normalized],
             start,
             end,
         ));
@@ -991,6 +1019,9 @@ impl<'a> HtmlLexer<'a> {
 
     /// The byte after the cursor character at `pos`: a whole escape, unless it is read as is.
     fn cursor_char_end(&self, pos: usize) -> usize {
+        if self.plain_char_at(pos).is_some() {
+            return pos + 1;
+        }
         let ch = self.input[pos..].chars().next().unwrap_or(chars::EOF);
         if !self.escaped_string || ch != '\\' || self.reads_raw_at(pos) {
             return pos + ch.len_utf8();
@@ -1205,6 +1236,14 @@ impl<'a> HtmlLexer<'a> {
 
     /// Advances the index and returns the current character, then skips a line continuation the cursor lands on.
     fn advance(&mut self) -> char {
+        if let Some(ch) = self.plain_char_at(self.index as usize)
+            && !matches!(ch, '\n' | '\r')
+        {
+            self.index += 1;
+            self.column += 1;
+            self.skip_line_continuation();
+            return ch;
+        }
         if self.index >= self.length {
             return chars::EOF;
         }
@@ -1258,7 +1297,14 @@ impl<'a> HtmlLexer<'a> {
     fn starts_with(&self, s: &str) -> bool {
         if self.escaped_string {
             // Through the cursor, so an escaped `<` or `{` counts, as in Angular's `_attemptStr`
-            return s.chars().zip(0..).all(|(ch, i)| self.peek_at(i) == ch);
+            let mut pos = self.index as usize;
+            return s.chars().all(|ch| {
+                let matches = self.cursor_char_at(pos) == ch;
+                if matches && pos < self.length as usize {
+                    pos = self.next_cursor_pos(pos);
+                }
+                matches
+            });
         }
         self.input[self.index as usize..].starts_with(s)
     }

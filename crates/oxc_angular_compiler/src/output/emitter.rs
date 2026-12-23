@@ -24,7 +24,7 @@ use super::ast::{
     ArrowFunctionBody, BinaryOperator, DeclareVarStmt, DynamicImportUrl, FnParam, LeadingComment,
     LiteralValue, OutputExpression, OutputStatement, UnaryOperator,
 };
-use crate::util::lone_surrogate::{Piece, has_lone_surrogate, pieces};
+use crate::util::lone_surrogate::{Piece, has_lone_surrogate, pieces, split_first_piece};
 use crate::util::{ParseSourceFile, ParseSourceSpan};
 
 // ============================================================================
@@ -40,25 +40,16 @@ const LINE_LENGTH_LIMIT: usize = 80;
 
 /// A single emitted line with source span tracking.
 ///
-/// Tracks both the emitted code parts and their corresponding source spans.
 /// See: `packages/compiler/src/output/abstract_emitter.ts:18-23`
 #[derive(Debug)]
 struct EmittedLine {
     /// Current indentation level.
     indent: usize,
-    /// Parts of the line (code fragments).
-    parts: Vec<String>,
-    /// Source spans for each part (parallel array with `parts`).
-    /// `None` indicates generated code without a source mapping.
-    src_spans: Vec<Option<ParseSourceSpan>>,
-    /// Total length of all parts.
+    /// Where its text starts in [`EmitterContext::text`]. It ends where the
+    /// next line's starts.
+    start: usize,
+    /// Length of its text in characters.
     parts_length: usize,
-}
-
-impl EmittedLine {
-    fn new(indent: usize) -> Self {
-        Self { indent, parts: Vec::new(), src_spans: Vec::new(), parts_length: 0 }
-    }
 }
 
 /// Context for emitting code, managing indentation and lines.
@@ -69,8 +60,14 @@ impl EmittedLine {
 pub struct EmitterContext {
     /// Current indentation level.
     indent: usize,
+    /// The text of all lines, one after the other, without their indentation
+    /// and line breaks.
+    text: String,
     /// All emitted lines.
     lines: Vec<EmittedLine>,
+    /// The parts of [`Self::text`] with a source span, by where they start.
+    /// Kept only with a source file.
+    src_spans: Vec<(usize, ParseSourceSpan)>,
     /// Diagnostics collected during emission.
     pub diagnostics: std::vec::Vec<OxcDiagnostic>,
     /// Source file for source map generation.
@@ -83,7 +80,9 @@ impl EmitterContext {
     pub fn new() -> Self {
         Self {
             indent: 0,
-            lines: vec![EmittedLine::new(0)],
+            text: String::new(),
+            lines: vec![EmittedLine { indent: 0, start: 0, parts_length: 0 }],
+            src_spans: Vec::new(),
             diagnostics: std::vec::Vec::new(),
             source_file: None,
         }
@@ -94,12 +93,7 @@ impl EmitterContext {
     /// The `ParseSourceFile` provides both the source URL and content,
     /// plus efficient byte offset to line/column conversion.
     pub fn with_source_file(source_file: Arc<ParseSourceFile>) -> Self {
-        Self {
-            indent: 0,
-            lines: vec![EmittedLine::new(0)],
-            diagnostics: std::vec::Vec::new(),
-            source_file: Some(source_file),
-        }
+        Self { source_file: Some(source_file), ..Self::new() }
     }
 
     /// Convert an `oxc_span::Span` (byte offsets) to a `ParseSourceSpan` (line/column).
@@ -144,12 +138,14 @@ impl EmitterContext {
     /// See: `packages/compiler/src/output/abstract_emitter.ts:89-98`
     pub fn print_with_span(&mut self, part: &str, source_span: Option<ParseSourceSpan>) {
         if !part.is_empty() {
-            let line = self.current_line_mut();
-            // Use chars().count() to count Unicode characters, not bytes.
+            // Count Unicode characters, not bytes.
             // This matches Angular's JavaScript behavior where "ɵɵ" counts as 2 chars.
-            line.parts_length += part.chars().count();
-            line.parts.push(part.to_string());
-            line.src_spans.push(source_span);
+            let chars = if part.is_ascii() { part.len() } else { part.chars().count() };
+            self.current_line_mut().parts_length += chars;
+            if let Some(span) = source_span.filter(|_| self.source_file.is_some()) {
+                self.src_spans.push((self.text.len(), span));
+            }
+            self.text.push_str(part);
         }
     }
 
@@ -161,17 +157,21 @@ impl EmitterContext {
     /// Print a string with source span and start a new line.
     pub fn println_with_span(&mut self, part: &str, source_span: Option<ParseSourceSpan>) {
         self.print_with_span(part, source_span);
-        self.lines.push(EmittedLine::new(self.indent));
+        self.newline();
     }
 
     /// Start a new line.
     pub fn newline(&mut self) {
-        self.lines.push(EmittedLine::new(self.indent));
+        self.lines.push(EmittedLine {
+            indent: self.indent,
+            start: self.text.len(),
+            parts_length: 0,
+        });
     }
 
     /// Check if the current line is empty.
     pub fn line_is_empty(&self) -> bool {
-        self.current_line().parts.is_empty()
+        self.current_line().start == self.text.len()
     }
 
     /// Get the current line length including indentation.
@@ -203,27 +203,33 @@ impl EmitterContext {
         }
     }
 
+    /// The lines, without the last one when it's empty, each with its text.
+    fn source_lines(&self) -> impl Iterator<Item = (&EmittedLine, &str)> {
+        let count = if self.line_is_empty() { self.lines.len() - 1 } else { self.lines.len() };
+        let ends = self.lines.iter().skip(1).map(|next| next.start).chain([self.text.len()]);
+        self.lines
+            .iter()
+            .zip(ends)
+            .take(count)
+            .map(|(line, end)| (line, &self.text[line.start..end]))
+    }
+
     /// Convert the context to a source string.
     pub fn to_source(&self) -> String {
-        let source_lines: &[EmittedLine] =
-            if !self.lines.is_empty() && self.lines.last().is_some_and(|l| l.parts.is_empty()) {
-                &self.lines[..self.lines.len() - 1]
-            } else {
-                &self.lines
-            };
-
-        source_lines
-            .iter()
-            .map(|line| {
-                if line.parts.is_empty() {
-                    String::new()
-                } else {
-                    let indent = INDENT_WITH.repeat(line.indent);
-                    format!("{}{}", indent, line.parts.join(""))
+        let indents: usize = self.lines.iter().map(|line| line.indent * INDENT_WITH.len()).sum();
+        let mut source = String::with_capacity(self.text.len() + indents + self.lines.len());
+        for (index, (line, text)) in self.source_lines().enumerate() {
+            if index > 0 {
+                source.push('\n');
+            }
+            if !text.is_empty() {
+                for _ in 0..line.indent {
+                    source.push_str(INDENT_WITH);
                 }
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+                source.push_str(text);
+            }
+        }
+        source
     }
 
     /// Generate a source map from the accumulated source spans.
@@ -251,54 +257,44 @@ impl EmitterContext {
         let source_id =
             builder.set_source_and_content(source_url.as_ref(), source_content.unwrap_or(" "));
 
-        let source_lines: &[EmittedLine] =
-            if !self.lines.is_empty() && self.lines.last().is_some_and(|l| l.parts.is_empty()) {
-                &self.lines[..self.lines.len() - 1]
-            } else {
-                &self.lines
-            };
-
         let mut has_mappings = false;
+        let mut src_spans = self.src_spans.iter().peekable();
 
         // Iterate through each line
-        for (generated_line, line) in source_lines.iter().enumerate() {
-            // Calculate column position within the generated line
+        for (generated_line, (line, text)) in self.source_lines().enumerate() {
             let indent_len = line.indent * INDENT_WITH.len();
-            let mut generated_col = indent_len;
 
             // Track which spans we've seen to deduplicate consecutive mappings
             let mut last_span: Option<&ParseSourceSpan> = None;
 
-            for (part_idx, part) in line.parts.iter().enumerate() {
-                let src_span = line.src_spans.get(part_idx).and_then(|s| s.as_ref());
-
-                // Only emit a mapping if we have a span and it's different from the last one
-                if let Some(span) = src_span {
-                    let should_emit = match last_span {
-                        None => true,
-                        Some(last) => {
-                            span.start.offset != last.start.offset
-                                || span.start.line != last.start.line
-                                || span.start.col != last.start.col
-                        }
-                    };
-
-                    if should_emit {
-                        #[expect(clippy::cast_possible_truncation)]
-                        builder.add_token(
-                            generated_line as u32,
-                            generated_col as u32,
-                            span.start.line,
-                            span.start.col,
-                            Some(source_id),
-                            None,
-                        );
-                        has_mappings = true;
-                        last_span = Some(span);
+            while let Some((start, span)) =
+                src_spans.next_if(|(start, _)| *start < line.start + text.len())
+            {
+                // Only emit a mapping if the span is different from the last one
+                let should_emit = match last_span {
+                    None => true,
+                    Some(last) => {
+                        span.start.offset != last.start.offset
+                            || span.start.line != last.start.line
+                            || span.start.col != last.start.col
                     }
-                }
+                };
 
-                generated_col += part.len();
+                if should_emit {
+                    // Calculate column position within the generated line
+                    let generated_col = indent_len + start - line.start;
+                    #[expect(clippy::cast_possible_truncation)]
+                    builder.add_token(
+                        generated_line as u32,
+                        generated_col as u32,
+                        span.start.line,
+                        span.start.col,
+                        Some(source_id),
+                        None,
+                    );
+                    has_mappings = true;
+                    last_span = Some(span);
+                }
             }
         }
 
@@ -1477,7 +1473,20 @@ pub(crate) fn escape_string_for_linker(input: &str) -> String {
 fn escape_string_with(input: &str, escape_dollar: bool, non_ascii: NonAscii) -> String {
     let mut result = String::with_capacity(input.len() + 2);
     result.push('"');
-    for piece in pieces(input) {
+    let mut rest = input;
+    loop {
+        // Most characters are printed as they are.
+        let plain = rest
+            .bytes()
+            .take_while(|byte| {
+                matches!(byte, b' '..=b'~')
+                    && !matches!(byte, b'"' | b'\\')
+                    && !(escape_dollar && *byte == b'$')
+            })
+            .count();
+        result.push_str(&rest[..plain]);
+        let Some((piece, after)) = split_first_piece(&rest[plain..]) else { break };
+        rest = after;
         let c = match piece {
             // A stored lone surrogate is printed as its `\uXXXX` escape.
             Piece::Lone(unit) => {
@@ -1492,8 +1501,6 @@ fn escape_string_with(input: &str, escape_dollar: bool, non_ascii: NonAscii) -> 
             '\n' => result.push_str("\\n"),
             '\r' => result.push_str("\\r"),
             '$' if escape_dollar => result.push_str("\\$"),
-            // ASCII printable characters (0x20-0x7E) are emitted literally
-            c if (' '..='\x7E').contains(&c) => result.push(c),
             // DEL (0x7F) is an ASCII control character and must be escaped
             '\x7F' => push_unicode_escape(&mut result, 0x7F),
             c if (c as u32) > 0x7F => match non_ascii {
@@ -1645,6 +1652,12 @@ pub(crate) fn format_number_like_js(value: f64) -> String {
     // 4. Infinity
     if value.is_infinite() {
         return "Infinity".to_string();
+    }
+
+    // An integer that `f64` holds exactly, with its neighbors, prints all its digits.
+    if value < 9_007_199_254_740_992.0 && value.fract() == 0.0 {
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        return (value as u64).to_string();
     }
 
     // 5. For finite positive numbers, extract the significant digits and exponent.

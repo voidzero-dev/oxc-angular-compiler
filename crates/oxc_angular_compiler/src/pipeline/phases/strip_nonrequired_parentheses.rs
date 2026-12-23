@@ -17,9 +17,9 @@
 //! Ported from Angular's `template/pipeline/src/phases/strip_nonrequired_parentheses.ts`.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
 
 use oxc_allocator::{Allocator, Box as ArenaBox};
+use rustc_hash::FxHashSet as HashSet;
 
 use crate::ast::expression::{AngularExpression, BinaryOperator};
 use crate::ir::expression::{
@@ -72,7 +72,7 @@ fn find_required_parens<'a>(
     create: &CreateOpList<'a>,
     update: &UpdateOpList<'a>,
 ) -> HashSet<*const ()> {
-    let required = RefCell::new(HashSet::new());
+    let required = RefCell::new(HashSet::default());
     let check = |expr: &IrExpression<'a>, _flags: VisitorContextFlag| {
         check_ir_expression_for_required_parens(expr, &mut required.borrow_mut());
     };

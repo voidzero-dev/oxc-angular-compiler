@@ -2,6 +2,7 @@
 //!
 //! Ported from Angular's `render3/r3_class_debug_info_compiler.ts`.
 
+use memchr::{memchr_iter, memchr2};
 use oxc_str::Ident;
 
 use crate::output::ast::OutputExpression;
@@ -71,6 +72,11 @@ impl<'a> R3ClassDebugInfo<'a> {
 /// `getLineAndCharacterOfPosition`, which uses those line starts.
 pub fn line_number_at(source: &str, offset: usize) -> u32 {
     let bytes = &source.as_bytes()[..offset.min(source.len())];
+    // In most files every line ends at a `\n`.
+    if memchr2(b'\r', 0xE2, bytes).is_none() {
+        let line = 1 + memchr_iter(b'\n', bytes).count();
+        return u32::try_from(line).unwrap_or(u32::MAX);
+    }
     let mut line = 1u32;
     let mut i = 0;
     while i < bytes.len() {
@@ -141,5 +147,22 @@ mod tests {
         // Other non-ASCII characters do not.
         let src = "é\u{2027}class";
         assert_eq!(line_number_at(src, src.find("class").unwrap()), 1);
+    }
+
+    #[test]
+    fn counts_line_breaks_of_a_long_text() {
+        let breaks = ["\n", "\r\n", "\r", "\u{2028}", "\u{2029}", "\n\n"];
+        for shift in 0..40 {
+            let mut src = "x".repeat(shift);
+            let mut lines = 1;
+            for i in 0..60 {
+                let line_break = breaks[(i / 7) % breaks.len()];
+                src.push_str(line_break);
+                src.push_str(&"é = 1;".repeat(i % 9));
+                lines += if line_break == "\n\n" { 2 } else { 1 };
+            }
+            src.push_str("class");
+            assert_eq!(line_number_at(&src, src.find("class").unwrap()), lines, "shift {shift}");
+        }
     }
 }

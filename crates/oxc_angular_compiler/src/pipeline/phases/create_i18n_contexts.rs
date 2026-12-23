@@ -11,8 +11,7 @@
 //!
 //! Ported from Angular's `template/pipeline/src/phases/create_i18n_contexts.ts`.
 
-use oxc_str::Ident;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::ir::enums::I18nContextKind;
 use crate::ir::ops::{CreateOp, CreateOpBase, I18nContextOp, UpdateOp, XrefId};
@@ -31,17 +30,8 @@ pub fn create_i18n_contexts(job: &mut ComponentCompilationJob<'_>) {
     let view_xrefs_for_attrs: Vec<XrefId> =
         std::iter::once(job.root.xref).chain(job.views.keys().copied()).collect();
 
-    // Collect attribute ops that need i18n contexts
-    #[derive(Clone)]
-    struct AttrI18nInfo<'a> {
-        view_xref: XrefId,
-        message_instance_id: u32,
-        is_create_op: bool, // true for ExtractedAttribute, false for update ops
-        // Additional fields to uniquely identify the attribute
-        target: XrefId,  // Element xref this attribute belongs to
-        name: Ident<'a>, // Attribute name
-    }
-    let mut attr_ops_needing_context: Vec<AttrI18nInfo<'_>> = Vec::new();
+    // Collect the messages of the attribute ops, each with the view the op is in
+    let mut attr_messages: Vec<(XrefId, u32)> = Vec::new();
 
     for view_xref in &view_xrefs_for_attrs {
         let view = if view_xref.0 == 0 { Some(&job.root) } else { job.view(*view_xref) };
@@ -50,45 +40,18 @@ pub fn create_i18n_contexts(job: &mut ComponentCompilationJob<'_>) {
             // Check CreateOps (ExtractedAttribute)
             for op in view.create.iter() {
                 if let CreateOp::ExtractedAttribute(attr_op) = op {
-                    if let Some(instance_id) = attr_op.i18n_message {
-                        attr_ops_needing_context.push(AttrI18nInfo {
-                            view_xref: *view_xref,
-                            message_instance_id: instance_id,
-                            is_create_op: true,
-                            target: attr_op.target,
-                            name: attr_op.name.clone(),
-                        });
-                    }
+                    attr_messages.extend(attr_op.i18n_message.map(|message| (*view_xref, message)));
                 }
             }
 
             // Check UpdateOps (Property, Attribute)
             for op in view.update.iter() {
-                match op {
-                    UpdateOp::Property(prop_op) => {
-                        if let Some(instance_id) = prop_op.i18n_message {
-                            attr_ops_needing_context.push(AttrI18nInfo {
-                                view_xref: *view_xref,
-                                message_instance_id: instance_id,
-                                is_create_op: false,
-                                target: prop_op.target,
-                                name: prop_op.name.clone(),
-                            });
-                        }
-                    }
-                    UpdateOp::Attribute(attr_op) => {
-                        if let Some(instance_id) = attr_op.i18n_message {
-                            attr_ops_needing_context.push(AttrI18nInfo {
-                                view_xref: *view_xref,
-                                message_instance_id: instance_id,
-                                is_create_op: false,
-                                target: attr_op.target,
-                                name: attr_op.name.clone(),
-                            });
-                        }
-                    }
-                    _ => {}
-                }
+                let message = match op {
+                    UpdateOp::Property(prop_op) => prop_op.i18n_message,
+                    UpdateOp::Attribute(attr_op) => attr_op.i18n_message,
+                    _ => None,
+                };
+                attr_messages.extend(message.map(|message| (*view_xref, message)));
             }
         }
     }
@@ -103,9 +66,9 @@ pub fn create_i18n_contexts(job: &mut ComponentCompilationJob<'_>) {
     // We use the instance_id as the key. Since the instance_id is assigned during parsing
     // and survives Rust moves/copies, attributes from the same source share the same
     // instance_id and get the same context here.
-    for info in &attr_ops_needing_context {
+    for (view_xref, message) in attr_messages {
         // Skip if we've already created a context for this message instance_id
-        if attr_context_by_message.contains_key(&info.message_instance_id) {
+        if attr_context_by_message.contains_key(&message) {
             continue;
         }
 
@@ -118,65 +81,44 @@ pub fn create_i18n_contexts(job: &mut ComponentCompilationJob<'_>) {
             params: oxc_allocator::HashMap::new_in(&allocator),
             postprocessing_params: oxc_allocator::HashMap::new_in(&allocator),
             icu_placeholder_literals: oxc_allocator::HashMap::new_in(&allocator),
-            message: Some(info.message_instance_id),
+            message: Some(message),
         });
 
         // Add context op to the view
-        if info.view_xref.0 == 0 {
+        if view_xref.0 == 0 {
             job.root.create.push(context_op);
-        } else if let Some(view) = job.view_mut(info.view_xref) {
+        } else if let Some(view) = job.view_mut(view_xref) {
             view.create.push(context_op);
         }
 
-        attr_context_by_message.insert(info.message_instance_id, context_xref);
+        attr_context_by_message.insert(message, context_xref);
     }
 
     // Assign contexts to the attribute ops using the message-based map
-    for info in attr_ops_needing_context {
-        if let Some(&context_xref) = attr_context_by_message.get(&info.message_instance_id) {
-            let view = if info.view_xref.0 == 0 {
-                Some(&mut job.root)
-            } else {
-                job.view_mut(info.view_xref)
-            };
-
-            if let Some(view) = view {
-                // Match the op by target, name and message: two attributes of one
-                // element can share a name (`title="t" title="u"`) but not a message.
-                let message = Some(info.message_instance_id);
-                if info.is_create_op {
-                    for op in view.create.iter_mut() {
-                        if let CreateOp::ExtractedAttribute(attr_op) = op {
-                            if attr_op.target == info.target
-                                && attr_op.name == info.name
-                                && attr_op.i18n_message == message
-                            {
-                                attr_op.i18n_context = Some(context_xref);
-                            }
+    if !attr_context_by_message.is_empty() {
+        let context_of =
+            |message: Option<u32>| message.and_then(|m| attr_context_by_message.get(&m).copied());
+        for view in job.all_views_mut() {
+            for op in view.create.iter_mut() {
+                if let CreateOp::ExtractedAttribute(attr_op) = op
+                    && let Some(context) = context_of(attr_op.i18n_message)
+                {
+                    attr_op.i18n_context = Some(context);
+                }
+            }
+            for op in view.update.iter_mut() {
+                match op {
+                    UpdateOp::Property(prop_op) => {
+                        if let Some(context) = context_of(prop_op.i18n_message) {
+                            prop_op.i18n_context = Some(context);
                         }
                     }
-                } else {
-                    for op in view.update.iter_mut() {
-                        match op {
-                            UpdateOp::Property(prop_op) => {
-                                if prop_op.target == info.target
-                                    && prop_op.name == info.name
-                                    && prop_op.i18n_message == message
-                                {
-                                    prop_op.i18n_context = Some(context_xref);
-                                }
-                            }
-                            UpdateOp::Attribute(attr_op) => {
-                                if attr_op.target == info.target
-                                    && attr_op.name == info.name
-                                    && attr_op.i18n_message == message
-                                {
-                                    attr_op.i18n_context = Some(context_xref);
-                                }
-                            }
-                            _ => {}
+                    UpdateOp::Attribute(attr_op) => {
+                        if let Some(context) = context_of(attr_op.i18n_message) {
+                            attr_op.i18n_context = Some(context);
                         }
                     }
+                    _ => {}
                 }
             }
         }
@@ -240,40 +182,19 @@ pub fn create_i18n_contexts(job: &mut ComponentCompilationJob<'_>) {
             view.create.push(context_op);
         }
 
-        // Update the I18nStart op to reference this context
-        if view_xref.0 == 0 {
-            for op in job.root.create.iter_mut() {
-                if let CreateOp::I18nStart(i18n_op) = op {
-                    if i18n_op.xref == i18n_xref {
-                        i18n_op.context = Some(context_xref);
-                        break;
-                    }
-                }
-            }
-        } else if let Some(view) = job.view_mut(view_xref) {
-            for op in view.create.iter_mut() {
-                if let CreateOp::I18nStart(i18n_op) = op {
-                    if i18n_op.xref == i18n_xref {
-                        i18n_op.context = Some(context_xref);
-                        break;
-                    }
-                }
-            }
-        }
-
         block_context_by_i18n_block.insert(i18n_xref, context_xref);
     }
 
     // Phase 3: Assign i18n contexts for child i18n blocks.
     // These don't need their own context, they inherit from their root i18n block.
-    let mut child_i18n_blocks: Vec<(XrefId, XrefId, XrefId)> = Vec::new(); // (view_xref, i18n_xref, root_xref)
+    let mut child_i18n_blocks: Vec<(XrefId, XrefId)> = Vec::new(); // (i18n_xref, root_xref)
 
     // Collect from root view
     for op in job.root.create.iter() {
         if let CreateOp::I18nStart(i18n_op) = op {
             if let Some(root) = i18n_op.root {
                 if root != i18n_op.xref {
-                    child_i18n_blocks.push((job.root.xref, i18n_op.xref, root));
+                    child_i18n_blocks.push((i18n_op.xref, root));
                 }
             }
         }
@@ -286,7 +207,7 @@ pub fn create_i18n_contexts(job: &mut ComponentCompilationJob<'_>) {
                 if let CreateOp::I18nStart(i18n_op) = op {
                     if let Some(root) = i18n_op.root {
                         if root != i18n_op.xref {
-                            child_i18n_blocks.push((*view_xref, i18n_op.xref, root));
+                            child_i18n_blocks.push((i18n_op.xref, root));
                         }
                     }
                 }
@@ -295,73 +216,61 @@ pub fn create_i18n_contexts(job: &mut ComponentCompilationJob<'_>) {
     }
 
     // Assign contexts to child i18n blocks
-    for (view_xref, i18n_xref, root_xref) in child_i18n_blocks {
+    for (i18n_xref, root_xref) in child_i18n_blocks {
         if let Some(&root_context) = block_context_by_i18n_block.get(&root_xref) {
-            // Update the child I18nStart op to use the root's context
-            if view_xref.0 == 0 {
-                for op in job.root.create.iter_mut() {
-                    if let CreateOp::I18nStart(i18n_op) = op {
-                        if i18n_op.xref == i18n_xref {
-                            i18n_op.context = Some(root_context);
-                            break;
-                        }
-                    }
-                }
-            } else if let Some(view) = job.view_mut(view_xref) {
-                for op in view.create.iter_mut() {
-                    if let CreateOp::I18nStart(i18n_op) = op {
-                        if i18n_op.xref == i18n_xref {
-                            i18n_op.context = Some(root_context);
-                            break;
-                        }
-                    }
-                }
-            }
-
-            // Also track this child block's context for ICU handling
             block_context_by_i18n_block.insert(i18n_xref, root_context);
         }
     }
 
+    // Update the I18nStart ops to reference their contexts
+    if !block_context_by_i18n_block.is_empty() {
+        for view in job.all_views_mut() {
+            for op in view.create.iter_mut() {
+                if let CreateOp::I18nStart(i18n_op) = op
+                    && let Some(&context) = block_context_by_i18n_block.get(&i18n_op.xref)
+                {
+                    i18n_op.context = Some(context);
+                }
+            }
+        }
+    }
+
     // Phase 4: Create or assign i18n contexts for ICUs.
-    create_icu_contexts_for_view(job, job.root.xref, &block_context_by_i18n_block);
+    create_icu_contexts_for_view(job, job.root.xref);
 
     for view_xref in view_xrefs {
-        create_icu_contexts_for_view(job, view_xref, &block_context_by_i18n_block);
+        create_icu_contexts_for_view(job, view_xref);
     }
 }
 
 /// Creates ICU contexts for a single view.
-fn create_icu_contexts_for_view(
-    job: &mut ComponentCompilationJob<'_>,
-    view_xref: XrefId,
-    _block_context_by_i18n_block: &FxHashMap<XrefId, XrefId>,
-) {
+fn create_icu_contexts_for_view(job: &mut ComponentCompilationJob<'_>, view_xref: XrefId) {
     let allocator = job.allocator;
 
-    // Collect ICU info: (icu_xref, icu_message_id, current_i18n_xref, current_i18n_message_id, current_i18n_context)
+    // Collect ICU info: (icu_xref, icu_message_id, current_i18n_root, current_i18n_message_id, current_i18n_context)
     let mut icu_info: Vec<(XrefId, Option<u32>, XrefId, Option<u32>, Option<XrefId>)> = Vec::new();
 
     {
         let view = if view_xref.0 == 0 { Some(&job.root) } else { job.view(view_xref) };
 
         if let Some(view) = view {
-            let mut current_i18n: Option<(XrefId, Option<u32>, Option<XrefId>)> = None; // (xref, message_instance_id, context)
+            let mut current_i18n: Option<(XrefId, Option<u32>, Option<XrefId>)> = None; // (root, message_instance_id, context)
 
             for op in view.create.iter() {
                 match op {
                     CreateOp::I18nStart(i18n_op) => {
-                        current_i18n = Some((i18n_op.xref, i18n_op.message, i18n_op.context));
+                        let root = i18n_op.root.unwrap_or(i18n_op.xref);
+                        current_i18n = Some((root, i18n_op.message, i18n_op.context));
                     }
                     CreateOp::I18nEnd(_) => {
                         current_i18n = None;
                     }
                     CreateOp::IcuStart(icu_op) => {
-                        if let Some((i18n_xref, i18n_message, i18n_context)) = current_i18n {
+                        if let Some((i18n_root, i18n_message, i18n_context)) = current_i18n {
                             icu_info.push((
                                 icu_op.xref,
                                 icu_op.message,
-                                i18n_xref,
+                                i18n_root,
                                 i18n_message,
                                 i18n_context,
                             ));
@@ -373,8 +282,16 @@ fn create_icu_contexts_for_view(
         }
     }
 
+    if icu_info.is_empty() {
+        return;
+    }
+
+    let mut icu_contexts: FxHashMap<XrefId, XrefId> = FxHashMap::default(); // icu xref -> context xref
+    let mut contexts_of_icus: FxHashSet<XrefId> = FxHashSet::default();
+    let mut new_contexts: Vec<CreateOp<'_>> = Vec::new();
+
     // Process ICUs
-    for (icu_xref, icu_message, i18n_xref, i18n_message, i18n_context) in icu_info {
+    for (icu_xref, icu_message, i18n_root, i18n_message, i18n_context) in icu_info {
         // Check if ICU message is different from parent i18n message
         let icu_is_sub_message = icu_message != i18n_message;
 
@@ -382,113 +299,45 @@ fn create_icu_contexts_for_view(
             // This ICU is a sub-message inside its parent i18n block message.
             // We need to give it its own context.
             let context_xref = job.allocate_xref_id();
-
-            // Find the root i18n block for this ICU
-            let root_xref = find_root_i18n_block(job, view_xref, i18n_xref).unwrap_or(i18n_xref);
-
-            let context_op = CreateOp::I18nContext(I18nContextOp {
+            new_contexts.push(CreateOp::I18nContext(I18nContextOp {
                 base: CreateOpBase::default(),
                 xref: context_xref,
                 context_kind: I18nContextKind::Icu,
-                i18n_block: Some(root_xref),
+                i18n_block: Some(i18n_root),
                 params: oxc_allocator::HashMap::new_in(&allocator),
                 postprocessing_params: oxc_allocator::HashMap::new_in(&allocator),
                 icu_placeholder_literals: oxc_allocator::HashMap::new_in(&allocator),
                 message: icu_message,
-            });
-
-            // Add context op to the view
-            if view_xref.0 == 0 {
-                job.root.create.push(context_op);
-            } else if let Some(view) = job.view_mut(view_xref) {
-                view.create.push(context_op);
-            }
-
-            // Update the IcuStart op to reference this context
-            if view_xref.0 == 0 {
-                for op in job.root.create.iter_mut() {
-                    if let CreateOp::IcuStart(icu_op) = op {
-                        if icu_op.xref == icu_xref {
-                            icu_op.context = Some(context_xref);
-                            break;
-                        }
-                    }
-                }
-            } else if let Some(view) = job.view_mut(view_xref) {
-                for op in view.create.iter_mut() {
-                    if let CreateOp::IcuStart(icu_op) = op {
-                        if icu_op.xref == icu_xref {
-                            icu_op.context = Some(context_xref);
-                            break;
-                        }
-                    }
-                }
-            }
-        } else {
+            }));
+            icu_contexts.insert(icu_xref, context_xref);
+        } else if let Some(context_xref) = i18n_context {
             // This ICU is the only translatable content in its parent i18n block.
             // We need to convert the parent's context into an ICU context.
-            if let Some(context_xref) = i18n_context {
-                // Update the IcuStart op to use the parent's context
-                if view_xref.0 == 0 {
-                    for op in job.root.create.iter_mut() {
-                        if let CreateOp::IcuStart(icu_op) = op {
-                            if icu_op.xref == icu_xref {
-                                icu_op.context = Some(context_xref);
-                                break;
-                            }
-                        }
-                    }
-
-                    // Update the context's kind to Icu
-                    for op in job.root.create.iter_mut() {
-                        if let CreateOp::I18nContext(ctx_op) = op {
-                            if ctx_op.xref == context_xref {
-                                ctx_op.context_kind = I18nContextKind::Icu;
-                                break;
-                            }
-                        }
-                    }
-                } else if let Some(view) = job.view_mut(view_xref) {
-                    for op in view.create.iter_mut() {
-                        if let CreateOp::IcuStart(icu_op) = op {
-                            if icu_op.xref == icu_xref {
-                                icu_op.context = Some(context_xref);
-                                break;
-                            }
-                        }
-                    }
-
-                    for op in view.create.iter_mut() {
-                        if let CreateOp::I18nContext(ctx_op) = op {
-                            if ctx_op.xref == context_xref {
-                                ctx_op.context_kind = I18nContextKind::Icu;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Finds the root i18n block for a given i18n block.
-fn find_root_i18n_block(
-    job: &ComponentCompilationJob<'_>,
-    view_xref: XrefId,
-    i18n_xref: XrefId,
-) -> Option<XrefId> {
-    let view = if view_xref.0 == 0 { Some(&job.root) } else { job.view(view_xref) };
-
-    if let Some(view) = view {
-        for op in view.create.iter() {
-            if let CreateOp::I18nStart(i18n_op) = op {
-                if i18n_op.xref == i18n_xref {
-                    return i18n_op.root;
-                }
-            }
+            icu_contexts.insert(icu_xref, context_xref);
+            contexts_of_icus.insert(context_xref);
         }
     }
 
-    None
+    let view = if view_xref.0 == 0 { Some(&mut job.root) } else { job.view_mut(view_xref) };
+    let Some(view) = view else { return };
+
+    // Add the context ops to the view
+    for context_op in new_contexts {
+        view.create.push(context_op);
+    }
+
+    // Update the IcuStart ops to reference their contexts, and the kind of the parents' contexts
+    for op in view.create.iter_mut() {
+        match op {
+            CreateOp::IcuStart(icu_op) => {
+                if let Some(&context_xref) = icu_contexts.get(&icu_op.xref) {
+                    icu_op.context = Some(context_xref);
+                }
+            }
+            CreateOp::I18nContext(ctx_op) if contexts_of_icus.contains(&ctx_op.xref) => {
+                ctx_op.context_kind = I18nContextKind::Icu;
+            }
+            _ => {}
+        }
+    }
 }

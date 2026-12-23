@@ -5,6 +5,7 @@
 //!
 //! DO NOT EDIT THIS LIST OF SECURITY SENSITIVE PROPERTIES WITHOUT A SECURITY REVIEW!
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -57,6 +58,9 @@ enum SchemaKind {
     /// the older maintained lines, so the other kinds still carry them.
     V22_2_2,
 }
+
+/// Per lowercased property, the lowercased elements it is a sink on.
+type Schema = FxHashMap<String, FxHashMap<String, SecurityContext>>;
 
 struct SecurityProfile {
     kind: SchemaKind,
@@ -231,7 +235,7 @@ pub fn is_iframe_security_sensitive_attr(attr_name: &str) -> bool {
     )
 }
 
-fn build_v22_schema(kind: SchemaKind) -> FxHashMap<String, SecurityContext> {
+fn build_v22_schema(kind: SchemaKind) -> Schema {
     let with_svg_a = kind != SchemaKind::V21_2_14;
     // `img|src` and `video|src` left the URL context in 22.2.2
     // (`angular/angular@439ff1bdf4`); that change was never backported to
@@ -353,30 +357,22 @@ fn build_v22_schema(kind: SchemaKind) -> FxHashMap<String, SecurityContext> {
     schema
 }
 
-static V22_SCHEMA: LazyLock<FxHashMap<String, SecurityContext>> =
-    LazyLock::new(|| build_v22_schema(SchemaKind::V22));
-static V22_0_1_SCHEMA: LazyLock<FxHashMap<String, SecurityContext>> =
-    LazyLock::new(|| build_v22_schema(SchemaKind::V22_0_1));
-static V22_0_2_SCHEMA: LazyLock<FxHashMap<String, SecurityContext>> =
-    LazyLock::new(|| build_v22_schema(SchemaKind::V22_0_2));
-static V22_2_2_SCHEMA: LazyLock<FxHashMap<String, SecurityContext>> =
-    LazyLock::new(|| build_v22_schema(SchemaKind::V22_2_2));
-static V21_2_14_SCHEMA: LazyLock<FxHashMap<String, SecurityContext>> =
-    LazyLock::new(|| build_v22_schema(SchemaKind::V21_2_14));
-static V21_27_SCHEMA: LazyLock<FxHashMap<String, SecurityContext>> =
-    LazyLock::new(|| build_pren22_schema(SchemaKind::V21_2_7));
-static V21_1_SCHEMA: LazyLock<FxHashMap<String, SecurityContext>> =
-    LazyLock::new(|| build_pren22_schema(SchemaKind::V21_1));
-static V20_3_16_SCHEMA: LazyLock<FxHashMap<String, SecurityContext>> =
+static V22_SCHEMA: LazyLock<Schema> = LazyLock::new(|| build_v22_schema(SchemaKind::V22));
+static V22_0_1_SCHEMA: LazyLock<Schema> = LazyLock::new(|| build_v22_schema(SchemaKind::V22_0_1));
+static V22_0_2_SCHEMA: LazyLock<Schema> = LazyLock::new(|| build_v22_schema(SchemaKind::V22_0_2));
+static V22_2_2_SCHEMA: LazyLock<Schema> = LazyLock::new(|| build_v22_schema(SchemaKind::V22_2_2));
+static V21_2_14_SCHEMA: LazyLock<Schema> = LazyLock::new(|| build_v22_schema(SchemaKind::V21_2_14));
+static V21_27_SCHEMA: LazyLock<Schema> = LazyLock::new(|| build_pren22_schema(SchemaKind::V21_2_7));
+static V21_1_SCHEMA: LazyLock<Schema> = LazyLock::new(|| build_pren22_schema(SchemaKind::V21_1));
+static V20_3_16_SCHEMA: LazyLock<Schema> =
     LazyLock::new(|| build_pren22_schema(SchemaKind::V20_3_16));
-static V20_3_15_SCHEMA: LazyLock<FxHashMap<String, SecurityContext>> =
+static V20_3_15_SCHEMA: LazyLock<Schema> =
     LazyLock::new(|| build_pren22_schema(SchemaKind::V20_3_15));
-static V21_0_6_SCHEMA: LazyLock<FxHashMap<String, SecurityContext>> =
+static V21_0_6_SCHEMA: LazyLock<Schema> =
     LazyLock::new(|| build_pren22_schema(SchemaKind::V21_0_6));
-static LEGACY_SCHEMA: LazyLock<FxHashMap<String, SecurityContext>> =
-    LazyLock::new(|| build_pren22_schema(SchemaKind::Legacy));
+static LEGACY_SCHEMA: LazyLock<Schema> = LazyLock::new(|| build_pren22_schema(SchemaKind::Legacy));
 
-fn schema_for(kind: SchemaKind) -> &'static FxHashMap<String, SecurityContext> {
+fn schema_for(kind: SchemaKind) -> &'static Schema {
     match kind {
         SchemaKind::Legacy => &LEGACY_SCHEMA,
         SchemaKind::V20_3_15 => &V20_3_15_SCHEMA,
@@ -393,7 +389,7 @@ fn schema_for(kind: SchemaKind) -> &'static FxHashMap<String, SecurityContext> {
 }
 /// Pre-v22 schemas look up bare `tag|attr` keys (`normalizeTagName` did not keep
 /// namespaces yet), so nothing here registers `:svg:` or `:math:` keys.
-fn build_pren22_schema(kind: SchemaKind) -> FxHashMap<String, SecurityContext> {
+fn build_pren22_schema(kind: SchemaKind) -> Schema {
     let mut schema = FxHashMap::default();
     register_base_html_style_and_url(&mut schema);
 
@@ -524,7 +520,7 @@ fn build_pren22_schema(kind: SchemaKind) -> FxHashMap<String, SecurityContext> {
     schema
 }
 
-fn register_base_html_style_and_url(schema: &mut FxHashMap<String, SecurityContext>) {
+fn register_base_html_style_and_url(schema: &mut Schema) {
     register(
         schema,
         SecurityContext::Html,
@@ -830,7 +826,7 @@ static KNOWN_ELEMENT_SET: LazyLock<FxHashSet<&'static str>> =
     LazyLock::new(|| KNOWN_ELEMENT_NAMES.iter().copied().collect());
 
 fn register(
-    schema: &mut FxHashMap<String, SecurityContext>,
+    schema: &mut Schema,
     ctx: SecurityContext,
     namespace: Option<&str>,
     specs: &[(&str, &[&str])],
@@ -841,7 +837,7 @@ fn register(
 }
 
 fn register_uniform(
-    schema: &mut FxHashMap<String, SecurityContext>,
+    schema: &mut Schema,
     ctx: SecurityContext,
     namespace: Option<&str>,
     elements: &[&str],
@@ -854,7 +850,7 @@ fn register_uniform(
             _ => (*element).to_ascii_lowercase(),
         };
         for attr in attrs {
-            schema.insert(format!("{tag}|{}", attr.to_ascii_lowercase()), ctx);
+            schema.entry(attr.to_ascii_lowercase()).or_default().insert(tag.clone(), ctx);
         }
     }
 }
@@ -862,17 +858,25 @@ fn register_uniform(
 /// Whether `name` is in the DOM element schema (`allKnownElementNames`),
 /// including `:svg:`/`:math:`-prefixed entries.
 pub fn is_known_element(name: &str) -> bool {
-    KNOWN_ELEMENT_SET.contains(name.to_ascii_lowercase().as_str())
+    KNOWN_ELEMENT_SET.contains(&*lowercase(name))
 }
 
 /// `normalizeTagName` from `dom_element_schema_registry.ts`.
 /// `:svg:` and `:math:` are kept; every other namespace is stripped.
-fn normalize_tag_name(tag_name: &str) -> String {
-    let lower = tag_name.to_ascii_lowercase();
-    let (ns, name) = split_ns_name(&lower);
-    match ns {
-        Some(ns @ ("svg" | "math")) => format!(":{ns}:{name}"),
-        _ => name.to_string(),
+fn normalize_tag_name(tag_name: &str) -> Cow<'_, str> {
+    let lower = lowercase(tag_name);
+    match split_ns_name(&lower) {
+        (Some("svg" | "math") | None, _) => lower,
+        (Some(_), name) => Cow::Owned(name.to_string()),
+    }
+}
+
+/// `text` in ASCII lowercase, which most names are written in.
+fn lowercase(text: &str) -> Cow<'_, str> {
+    if text.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Owned(text.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(text)
     }
 }
 
@@ -896,15 +900,13 @@ pub fn get_security_context_for(
     version: Option<crate::AngularVersion>,
 ) -> SecurityContext {
     let profile = security_profile(version);
-    let tag = if profile.normalizes_tag_names {
-        normalize_tag_name(element)
-    } else {
-        element.to_ascii_lowercase()
+    let Some(elements) = schema_for(profile.kind).get(&*lowercase(property)) else {
+        return SecurityContext::None;
     };
-    let property_lower = property.to_ascii_lowercase();
-    let schema = schema_for(profile.kind);
+    let tag =
+        if profile.normalizes_tag_names { normalize_tag_name(element) } else { lowercase(element) };
 
-    let lookup = |tag: &str| schema.get(&format!("{tag}|{property_lower}")).copied();
+    let lookup = |tag: &str| elements.get(tag).copied();
     if let Some(ctx) = lookup(&tag) {
         return ctx;
     }
@@ -959,6 +961,9 @@ pub fn host_binding_security_context_for(
     prop_name: &str,
     version: Option<crate::AngularVersion>,
 ) -> SecurityContext {
+    if !is_sink_on_any_element(prop_name, version) {
+        return SecurityContext::None;
+    }
     let declaring = collect_host_contexts(selector, prop_name, version);
     if !version.is_none_or(|v| v.sanitizes_host_bindings_on_concrete_hosts()) {
         return reduce_security_contexts(&declaring);
@@ -990,6 +995,12 @@ pub fn host_binding_security_context_for(
     reduce_security_contexts(&declaring)
 }
 
+/// Whether the schema names `prop_name` for any element: no other name has a
+/// security context.
+fn is_sink_on_any_element(prop_name: &str, version: Option<crate::AngularVersion>) -> bool {
+    schema_for(security_profile(version).kind).contains_key(&*lowercase(prop_name))
+}
+
 /// `calcPossibleSecurityContexts` for a host selector; an empty selector
 /// stands for every known element.
 fn collect_host_contexts(
@@ -1019,6 +1030,9 @@ pub fn element_security_context_for(
     prop_name: &str,
     version: Option<crate::AngularVersion>,
 ) -> SecurityContext {
+    if !is_sink_on_any_element(prop_name, version) {
+        return SecurityContext::None;
+    }
     let contexts = if security_profile(version).namespaced {
         collect_namespaced_contexts(element, prop_name, version)
     } else {

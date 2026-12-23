@@ -986,12 +986,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxc_angular_benchmark"
+version = "0.0.0"
+dependencies = [
+ "mimalloc-safe",
+ "oxc_allocator",
+ "oxc_angular_compiler",
+ "pico-args",
+ "rustc-hash",
+]
+
+[[package]]
 name = "oxc_angular_compiler"
 version = "0.1.0"
 dependencies = [
  "indexmap",
  "insta",
  "lightningcss",
+ "memchr",
  "oxc-miette",
  "oxc_allocator",
  "oxc_ast",

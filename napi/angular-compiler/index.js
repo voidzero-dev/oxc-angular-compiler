@@ -906,6 +906,7 @@ if (!nativeBinding) {
 }
 
 const {
+  ModuleCache,
   compileClassMetadata,
   compileComponentHmrUpdate,
   compileComponentHmrUpdateSync,
@@ -935,6 +936,7 @@ const {
   transformForBrowserSync,
   Severity,
 } = nativeBinding
+export { ModuleCache }
 export { compileClassMetadata }
 export { compileComponentHmrUpdate }
 export { compileComponentHmrUpdateSync }
