@@ -212,3 +212,73 @@ const { template, styles, hostAttrs } = (A as any).ɵcmp;
     expect(await edit('_partial.scss', '$left: 2px;')).toEqual(['full-reload'])
   })
 })
+
+describe('an error that is fixed', () => {
+  const files: Record<string, string> = {
+    'a.ts': component("template: 'text-1', host: { id: ID }", "import { ID } from './id.js';"),
+    'id.js': "export const ID = 'id-1';",
+    'service.ts': `import { Injectable } from '@angular/core';
+import { Dependency } from './dependency';
+@Injectable()
+export class Service { constructor(d: Dependency) {} }
+`,
+    'dependency.ts': 'export class Dependency {}',
+    'plain.ts': `import { signal } from '@angular/core';
+export class Plain { value = signal(1); }
+`,
+    'base.ts': `import { Directive, ElementRef } from '@angular/core';
+@Directive()
+export class Base { constructor(e: ElementRef) {} }
+`,
+    'derived.ts': `import { Directive } from '@angular/core';
+import { Base } from './base';
+@Directive({ selector: '[derived]' })
+export class Derived extends Base {}
+`,
+  }
+
+  it.each([
+    ['a class ngtsc rejects', 'a.ts', 'a.ts', "'a-c'", '5 as any', 'NG1010'],
+    ['a syntax error', 'a.ts', 'a.ts', 'A {}', 'A {', 'Expected `}`'],
+    [
+      'a class without a decorator',
+      'plain.ts',
+      'plain.ts',
+      'value',
+      'ngOnInit() {} value',
+      'NG2007',
+    ],
+    [
+      'a parameter without a token',
+      'service.ts',
+      'service.ts',
+      'd: D',
+      'd: string, e: D',
+      'NG2003',
+    ],
+    ['a base class', 'base.ts', 'derived.ts', 'ElementRef)', 'string)', 'NG2016'],
+    ['a value in a script', 'id.js', 'a.ts', 'ID', 'OTHER', "depends on 'ID'"],
+  ])('reloads the page: %s', async (_, file, failing, from, to, message) => {
+    const { code, edit } = await start(files, { strictInjectionParameters: true })
+    for (const module of ['a.ts', 'service.ts', 'plain.ts', 'base.ts', 'derived.ts']) {
+      await code(`/${module}`)
+    }
+    const bad = files[file]!.replace(from, to)
+    expect(await edit(file, bad)).toEqual(['full-reload'])
+    await expect(code(`/${failing}`)).rejects.toThrow(message)
+
+    expect(await edit(file, files[file]!)).toEqual(['full-reload'])
+    await code(`/${failing}`)
+  })
+
+  it('reloads the page for an edit that is undone at once', async () => {
+    const { code, edit } = await start(files)
+    await code('/a.ts')
+    // The page may have asked for the file in between.
+    expect(await edit('a.ts', files['a.ts']!.replace('A {}', 'A {'))).toEqual(['full-reload'])
+    expect(await edit('a.ts', files['a.ts']!)).toEqual(['full-reload'])
+    expect(await edit('a.ts', files['a.ts']!.replace('text-1', 'text-2'))).toEqual(['full-reload'])
+    await code('/a.ts')
+    expect(await edit('a.ts', files['a.ts']!.replace('text-1', 'text-3'))).toEqual([UPDATE])
+  })
+})

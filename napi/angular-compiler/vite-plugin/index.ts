@@ -709,9 +709,9 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   const componentsByFile = new Map<string, Set<string>>()
 
   // Files whose last transform reported an error. The page has no module for
-  // them, so nothing in it can take an HMR update: an edit of a template or
-  // style that may fix the error reloads the page.
-  const failedComponentFiles = new Set<string>()
+  // them, so nothing in it can take an HMR update: an edit of the file, or of
+  // one it is compiled from, may fix the error and reloads the page.
+  const failedFiles = new Set<string>()
 
   // Reverse mapping: resource file path → component file path. Single-valued:
   // the last transform to reference a resource owns the slot. Multiple
@@ -1656,7 +1656,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         dispatchedOwners.add(owner)
         // Nor has the page a module that was only compiled for a server. What
         // that rendered may be in the page.
-        const isFailed = failedComponentFiles.has(owner)
+        const isFailed = failedFiles.has(owner)
         if (isFailed || !componentsByFile.has(owner)) {
           debugHmr('%s %s, triggering full reload', owner, isFailed ? 'failed' : 'is not loaded')
           if (!reloaded) ctx.server.ws.send({ type: 'full-reload', path: '*' })
@@ -1796,8 +1796,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       // both-at-once changes uniformly, including the multi-component
       // case (a single edit to one component's template still keeps the
       // fingerprint, because everything outside the values is unchanged).
+      //
+      // Not when the page shows an error: it has no component to update.
       const cachedFingerprint = componentFingerprintCache.get(ctx.file)
-      if (cachedFingerprint !== undefined) {
+      const isFailed = [ctx.file, ...readersOf(ctx.file)].some((file) => failedFiles.has(file))
+      if (cachedFingerprint !== undefined && !isFailed) {
         let newContent: string
         try {
           newContent = readFileSync(ctx.file, 'utf-8')
@@ -1823,6 +1826,9 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       for (const className of fileClassNames) {
         pendingHmrUpdates.delete(`${ctx.file}@${className}`)
       }
+      // Of what the page no longer has. The next edit may undo this one before
+      // the file compiled again, or after it failed to.
+      componentFingerprintCache.delete(ctx.file)
       debugHmr('component .ts: triggering full reload for %s', ctx.file)
       const componentModule = ctx.server.moduleGraph.getModuleById(ctx.file)
       if (componentModule) ctx.server.moduleGraph.invalidateModule(componentModule)
@@ -1845,8 +1851,15 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     // Use `normalizedFile` for the node_modules check — on Windows
     // `ctx.file` may contain backslashes; `normalizePath` converts to
     // forward slashes so the substring match works cross-platform.
-    if (isTsFile && !normalizedFile.includes('/node_modules/')) {
-      debugHmr('plain .ts: triggering full reload for %s', ctx.file)
+    //
+    // The same goes for another file that the compiler read a value from
+    // (`./config.js`): its import may be gone from the output, so that Vite
+    // knows no importer.
+    if (
+      (isTsFile && !normalizedFile.includes('/node_modules/')) ||
+      scriptDepReaders.has(normalizedFile)
+    ) {
+      debugHmr('plain script: triggering full reload for %s', ctx.file)
       for (const mod of ctx.modules) {
         ctx.server.moduleGraph.invalidateModule(mod)
       }
@@ -2290,6 +2303,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           if (!hasAngularDecorator && !mayNameSignals && !mayMissDecorator) {
             // Not compiled any more: it reads no other file through us.
             if (readerScriptDeps.has(id)) recordScriptDeps(id, [])
+            failedFiles.delete(id)
             if (importsJitCompiler)
               return prependJitCompilerImport(code, identitySourceMap(code, id))
             return
@@ -2324,7 +2338,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               result.errors.map((e) => reportedDiagnostic(e, id)),
               errorModule(id),
             )
-            if (error) this.error(error)
+            if (error) {
+              failedFiles.add(id)
+              this.error(error)
+            }
+            failedFiles.delete(id)
             for (const warning of result.warnings) {
               this.warn(combineErrors([reportedDiagnostic(warning, id)], errorModule(id))!)
             }
@@ -2555,10 +2573,10 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             errorModule(id),
           )
           if (error) {
-            failedComponentFiles.add(id)
+            failedFiles.add(id)
             this.error(error)
           }
-          failedComponentFiles.delete(id)
+          failedFiles.delete(id)
           for (const warning of result.warnings) {
             this.warn(combineErrors([reportedDiagnostic(warning, id)], errorModule(id))!)
           }
