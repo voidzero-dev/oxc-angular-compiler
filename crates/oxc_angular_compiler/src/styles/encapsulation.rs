@@ -2256,17 +2256,25 @@ impl<'a> SelectorScoper<'a> {
         // them as selector text (`.a /* c */ .b` gets a bare `[content]` part
         // for the comment, and a comment glued to `:where(.one)` turns it into
         // `[content]:where(.one)`, which changes specificity). The placeholders
-        // restore to blank text or the comment, so they go back in front.
+        // restore to blank text or the comment, so they go back in front. (Angular
+        // leaves a part that is only a comment alone since v22.2.3 and
+        // v22.3.0-next.2. Before, `a /* x */ {}` became `a[content] [content] {}`,
+        // which doesn't match the `a`.)
         if part.contains(COMMENT_PLACEHOLDER_PREFIX) {
             let (stripped, placeholders) = strip_comment_placeholders(part);
             if !placeholders.is_empty() {
                 if js_trim(&stripped).is_empty() {
                     return part.to_string();
                 }
-                return placeholders + &self.scope_pseudo_function_aware_part(&stripped);
+                return placeholders + &self.scope_part_without_comments(&stripped, true);
             }
         }
+        self.scope_part_without_comments(part, false)
+    }
 
+    /// [`Self::scope_pseudo_function_aware_part`] of a part without its comments, which it
+    /// had if `had_comment`.
+    fn scope_part_without_comments(&mut self, part: &str, had_comment: bool) -> String {
         // `_cssPrefixWithPseudoSelectorFunction.exec` loop, collecting each
         // `:where(`/`:is(` up to its balancing `)`.
         let bytes = part.as_bytes();
@@ -2316,14 +2324,21 @@ impl<'a> SelectorScoper<'a> {
             scoped
         } else {
             self.should_scope = self.should_scope || part.contains(POLYFILL_HOST_NO_COMBINATOR);
-            if self.should_scope { self.scope_selector_part(part) } else { part.to_string() }
+            if self.should_scope {
+                self.scope_selector_part(part, had_comment)
+            } else {
+                part.to_string()
+            }
         }
     }
 
     /// Port of the `_scopeSelectorPart` closure of `_applySelectorScope`.
-    fn scope_selector_part(&self, part: &str) -> String {
+    ///
+    /// With `had_comment`, Angular's `part` has a comment too, so it is neither a lone `&`
+    /// nor a lone `:host`.
+    fn scope_selector_part(&self, part: &str, had_comment: bool) -> String {
         let trimmed = js_trim(part);
-        if trimmed.is_empty() || (self.css_nesting && trimmed == "&") {
+        if trimmed.is_empty() || (self.css_nesting && trimmed == "&" && !had_comment) {
             return part.to_string();
         }
         if part.contains(POLYFILL_HOST_NO_COMBINATOR) {
@@ -2337,7 +2352,7 @@ impl<'a> SelectorScoper<'a> {
             }
         } else {
             let without_host = replace_ignore_ascii_case(part, POLYFILL_HOST, "", |_| true);
-            if without_host.is_empty() {
+            if without_host.is_empty() && !had_comment {
                 trimmed.to_string()
             } else {
                 insert_before_first_colon(&without_host, &self.attr_name)
@@ -3924,6 +3939,21 @@ mod tests {
             shim_ng(":host( ) c {}", "22.3.4"),
             "[_nghost-%COMP%]   c[_ngcontent-%COMP%] {}"
         );
+    }
+
+    #[test]
+    fn test_comment_glued_to_an_ampersand_or_host() {
+        let scoped = ".a[_ngcontent-%COMP%]{&[_ngcontent-%COMP%]{}}";
+        assert_eq!(shim_ng(".a{&/* x */{}}", "22.2.0"), scoped);
+        assert_eq!(shim_ng(".a{&/* x */{}}", "22.3.4"), scoped);
+        assert_eq!(shim_ng(".a{&{}}", "22.3.4"), ".a[_ngcontent-%COMP%]{&{}}");
+        for version in ["21.2.28", "22.0.0", "22.3.4"] {
+            assert_eq!(
+                shim_ng(":host :host/* x */ {}", version),
+                "[_nghost-%COMP%]   [_ngcontent-%COMP%] {}",
+                "{version}"
+            );
+        }
     }
 
     #[test]
