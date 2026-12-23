@@ -54,7 +54,7 @@ pub fn parse_content_block_parameters<'a>(
         let start = param.span.start + expression.find(names).unwrap_or(0) as u32;
         parse_variables(allocator, names, start, param.span, &mut variables, errors);
     }
-    Some((Ident::from_in(name, &allocator), variables))
+    Some((Ident::from_in(name, allocator), variables))
 }
 
 /// Parses `item, index`, the text at `start` of the parameter at `param_span`.
@@ -91,7 +91,7 @@ fn parse_variables<'a>(
             errors.push((msg, span));
         } else {
             variables.push(R3Variable {
-                name: Ident::from_in(name, &allocator),
+                name: Ident::from_in(name, allocator),
                 value: Ident::from(""),
                 source_span: span,
                 key_span: span,

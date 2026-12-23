@@ -544,7 +544,7 @@ impl<'a> Parser<'a> {
                 } else {
                     // `of` gives `ngForOf`, `trackBy` gives `ngForTrackBy`.
                     let source = format!("{directive}{}", capitalize_first(&key.source));
-                    let source = Ident::from_in(source, &self.allocator);
+                    let source = Ident::from_in(source, self.allocator);
                     let key = TemplateBindingIdentifier { source, span: key.span };
                     self.parse_directive_keyword_bindings(key, &mut bindings);
                 }
@@ -613,7 +613,7 @@ impl<'a> Parser<'a> {
                     joined.push_str(&token.str_value);
                 }
             }
-            source = Ident::from_in(joined, &self.allocator);
+            source = Ident::from_in(joined, self.allocator);
         }
         let span = AbsoluteSourceSpan::new(start, start + source.len() as u32);
         TemplateBindingIdentifier { source, span }

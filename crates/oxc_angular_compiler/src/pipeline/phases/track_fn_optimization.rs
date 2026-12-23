@@ -277,12 +277,11 @@ fn check_track_by_function_call(
         // Check receiver: must be a ResolvedPropertyRead on Context whose view is the root view.
         // Angular's isTrackByFunctionCall (track_fn_optimization.ts:96-100) requires
         // receiver.receiver.view === rootView, rejecting non-root-view contexts.
-        if let IrExpression::ResolvedPropertyRead(rp) = receiver.as_ref() {
-            if let IrExpression::Context(ctx) = rp.receiver.as_ref() {
-                if ctx.view == root_xref {
-                    return Some((rp.name.to_string(), true));
-                }
-            }
+        if let IrExpression::ResolvedPropertyRead(rp) = receiver.as_ref()
+            && let IrExpression::Context(ctx) = rp.receiver.as_ref()
+            && ctx.view == root_xref
+        {
+            return Some((rp.name.to_string(), true));
         }
 
         return None;

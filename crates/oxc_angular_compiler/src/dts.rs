@@ -17,6 +17,8 @@
 //! Reference: Angular's `IvyDeclarationDtsTransform` in
 //! `packages/compiler-cli/src/ngtsc/transform/src/declaration.ts`
 
+use std::collections::HashMap;
+
 use crate::component::{
     AngularVersion, ComponentMetadata, HostDirectiveMetadata, R3DependencyMetadata,
 };
@@ -26,8 +28,8 @@ use crate::ng_module::NgModuleMetadata;
 use crate::pipe::PipeMetadata;
 use crate::service::ServiceMetadata;
 use crate::util::lone_surrogate::{Piece, has_lone_surrogate, pieces};
+use indexmap::IndexMap;
 use oxc_str::Ident;
-use std::collections::HashMap;
 
 /// A `.d.ts` type declaration for an Angular class.
 ///
@@ -56,7 +58,7 @@ pub struct DtsDeclaration {
     /// `IvyDeclarationDtsTransform` `ImportManager` produces.
     /// Populated by the transform, which knows each alias's module;
     /// empty when the members reference no namespace at all.
-    pub namespace_imports: HashMap<String, String>,
+    pub namespace_imports: IndexMap<String, String>,
 }
 
 /// The type argument of the `ɵɵInjectableDeclaration` that types `ɵprov`
@@ -215,7 +217,7 @@ pub fn generate_component_dts(
     DtsDeclaration {
         class_name: class_name.to_string(),
         members,
-        namespace_imports: HashMap::new(),
+        namespace_imports: IndexMap::new(),
     }
 }
 
@@ -333,7 +335,7 @@ pub fn generate_directive_dts(
     DtsDeclaration {
         class_name: class_name.to_string(),
         members,
-        namespace_imports: HashMap::new(),
+        namespace_imports: IndexMap::new(),
     }
 }
 
@@ -384,7 +386,7 @@ pub fn generate_pipe_dts(
     DtsDeclaration {
         class_name: class_name.to_string(),
         members,
-        namespace_imports: HashMap::new(),
+        namespace_imports: IndexMap::new(),
     }
 }
 
@@ -443,7 +445,7 @@ pub fn generate_ng_module_dts(
     DtsDeclaration {
         class_name: class_name.to_string(),
         members,
-        namespace_imports: HashMap::new(),
+        namespace_imports: IndexMap::new(),
     }
 }
 
@@ -480,7 +482,7 @@ pub fn generate_injectable_dts(
     DtsDeclaration {
         class_name: class_name.to_string(),
         members,
-        namespace_imports: HashMap::new(),
+        namespace_imports: IndexMap::new(),
     }
 }
 
@@ -512,7 +514,7 @@ pub fn generate_service_dts(
     DtsDeclaration {
         class_name: class_name.to_string(),
         members,
-        namespace_imports: HashMap::new(),
+        namespace_imports: IndexMap::new(),
     }
 }
 

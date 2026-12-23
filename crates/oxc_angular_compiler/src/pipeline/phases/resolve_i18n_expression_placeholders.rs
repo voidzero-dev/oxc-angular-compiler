@@ -12,6 +12,9 @@ use crate::ir::i18n_params::{I18nParamValue, I18nParamValueContent};
 use crate::ir::ops::{CreateOp, UpdateOp, XrefId};
 use crate::pipeline::compilation::ComponentCompilationJob;
 
+/// The value of a placeholder: its name, the value and when it is resolved.
+type ContextUpdate<'a> = (Ident<'a>, I18nParamValue, I18nParamResolutionTime);
+
 /// Resolves expression placeholders in i18n messages.
 ///
 /// This phase assigns expression indices to i18n expression ops and updates
@@ -32,9 +35,7 @@ pub fn resolve_i18n_expression_placeholders(job: &mut ComponentCompilationJob<'_
     // Keep track of the next available expression index for each i18n message.
     let mut expression_indices: FxHashMap<XrefId, u32> = FxHashMap::default();
 
-    // Collect the placeholder values of each context, in order:
-    // (placeholder_name, value, resolution_time)
-    type ContextUpdate<'a> = (Ident<'a>, I18nParamValue, I18nParamResolutionTime);
+    // Collect the placeholder values of each context, in order
     let mut context_updates: FxHashMap<XrefId, Vec<ContextUpdate<'_>>> = FxHashMap::default();
     // And those of each ICU placeholder
     let mut icu_updates: FxHashMap<XrefId, Vec<I18nParamValue>> = FxHashMap::default();

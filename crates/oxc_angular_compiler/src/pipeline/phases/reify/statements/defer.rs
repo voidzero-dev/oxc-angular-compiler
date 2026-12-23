@@ -187,11 +187,12 @@ pub fn create_defer_stmt<'a>(
 }
 
 /// The number of views between a trigger and its target, or `null` if there is no target.
-fn create_view_steps_literal<'a>(
-    allocator: &'a oxc_allocator::Allocator,
+fn create_view_steps_literal(
+    allocator: &oxc_allocator::Allocator,
     view_steps: Option<i32>,
-) -> OutputExpression<'a> {
-    let value = view_steps.map_or(LiteralValue::Null, |steps| LiteralValue::Number(steps as f64));
+) -> OutputExpression<'_> {
+    let value =
+        view_steps.map_or(LiteralValue::Null, |steps| LiteralValue::Number(f64::from(steps)));
     OutputExpression::Literal(Box::new_in(LiteralExpr { value, source_span: None }, &allocator))
 }
 

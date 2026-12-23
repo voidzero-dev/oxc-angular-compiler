@@ -8,7 +8,7 @@
 //! Expected text is what `@angular/compiler-cli` 22.2.3 writes for the same
 //! sources, except that a barrel is kept as written.
 
-use std::collections::HashMap;
+use indexmap::IndexMap;
 
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::{
@@ -29,7 +29,7 @@ fn transform(source: &str, mode: CompilationMode) -> TransformResult {
 fn dts<'r>(
     result: &'r TransformResult,
     class_name: &str,
-) -> (&'r str, &'r HashMap<String, String>) {
+) -> (&'r str, &'r IndexMap<String, String>) {
     let decl = result
         .dts_declarations
         .iter()
@@ -38,7 +38,7 @@ fn dts<'r>(
     (&decl.members, &decl.namespace_imports)
 }
 
-fn map(entries: &[(&str, &str)]) -> HashMap<String, String> {
+fn map(entries: &[(&str, &str)]) -> IndexMap<String, String> {
     entries.iter().map(|(alias, module)| ((*alias).to_string(), (*module).to_string())).collect()
 }
 

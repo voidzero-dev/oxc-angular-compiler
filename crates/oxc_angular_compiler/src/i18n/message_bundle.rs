@@ -8,8 +8,8 @@
 use rustc_hash::FxHashMap;
 
 use crate::i18n::ast::{
-    BlockPlaceholder, Container, Icu, IcuPlaceholder, Message, Node, Placeholder, TagPlaceholder,
-    Text, Visitor,
+    BlockPlaceholder, Container, Icu, IcuPlaceholder, Message, MessagePlaceholders, Node,
+    Placeholder, TagPlaceholder, Text, Visitor,
 };
 use crate::i18n::serializers::{PlaceholderMapper, Serializer};
 
@@ -127,7 +127,7 @@ impl MessageBundle {
 
                 Message {
                     nodes,
-                    placeholders: Default::default(),
+                    placeholders: MessagePlaceholders::default(),
                     placeholder_to_message: FxHashMap::default(),
                     meaning: msg.meaning,
                     description: msg.description,

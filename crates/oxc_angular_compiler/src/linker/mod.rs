@@ -61,11 +61,12 @@ use crate::output::emitter::escape_string_for_linker;
 use crate::output::emitter::is_left_hand_side_source;
 use crate::output::emitter::{JsEmitter, ts_ignore_comment};
 use crate::output::source_map::EmittedCode;
-use crate::parser::InterpolationMarkers;
+use crate::parser::{InterpolationMarkers, source_fits, too_deep_source};
 use crate::pipeline::constant_pool::{ConstantPool, SharedPool};
 use crate::pipeline::emit::declare_pooled_constants_from;
 use crate::pipeline::phases::parse_extracted_styles::parse_style_string;
 use crate::pipeline::selector::{CssSelector, R3SelectorElement, parse_selector_to_r3_selector};
+use crate::util::LineIndex;
 
 mod ast;
 
@@ -176,6 +177,13 @@ pub fn link_with_options(
     if !code.contains("ngDeclare") {
         return LinkResult { code: code.to_string(), ..LinkResult::default() };
     }
+    if !source_fits(code) {
+        return LinkResult {
+            code: code.to_string(),
+            errors: vec![too_deep_source()],
+            ..LinkResult::default()
+        };
+    }
 
     let source_type = SourceType::from_path(filename).unwrap_or(SourceType::mjs());
     let parser_result = Parser::new(allocator, code, source_type).parse();
@@ -237,6 +245,7 @@ fn collect_declaration_edits<'a>(
     let mut collector = DeclarationCollector {
         allocator,
         source,
+        lines: LineIndex::of_file(source),
         filename,
         options,
         edits,
@@ -263,7 +272,7 @@ fn collect_declaration_edits<'a>(
 
 /// The state of a constant pool carried from one declaration to the next, and
 /// between the steps of one declaration.
-#[derive(Default, Clone)]
+#[derive(Default)]
 struct LinkPool<'a> {
     /// The next `_c` constant index.
     next_index: u32,
@@ -277,6 +286,11 @@ impl<'a> LinkPool<'a> {
         let mut pool = ConstantPool::with_starting_index(allocator, self.next_index);
         pool.inherit_shared(std::mem::take(&mut self.shared));
         pool
+    }
+
+    /// The state to go back to if the next declaration fails to link.
+    fn save(&mut self) -> Self {
+        Self { next_index: self.next_index, shared: self.shared.share() }
     }
 
     /// Carries what `pool` pooled on to the next one.
@@ -301,6 +315,8 @@ struct EmitScope<'a> {
 struct DeclarationCollector<'s, 'a> {
     allocator: &'a Allocator,
     source: &'s str,
+    /// The lines of `source`, for the errors.
+    lines: LineIndex<'s>,
     filename: &'s str,
     options: &'s LinkOptions,
     edits: &'s mut Vec<Edit>,
@@ -366,14 +382,14 @@ impl<'a> DeclarationCollector<'_, 'a> {
     /// Links a declaration, or reports why it can't be.
     fn link(&mut self, name: &str, call: &CallExpression<'a>) -> Option<EmittedCode> {
         // Angular's plugin only takes a call whose arguments are all expressions
-        if call.arguments.iter().any(|argument| argument.is_spread()) {
+        if call.arguments.iter().any(oxc_ast::ast::Argument::is_spread) {
             return None;
         }
         match self.link_call(name, call) {
             Ok(linked) => Some(linked),
             Err(mut error) => {
                 error.span.get_or_insert(call.span);
-                let error = located_error(error, self.source, self.filename);
+                let error = located_error(error, &self.lines, self.filename);
                 self.diagnostics.errors.push(error);
                 None
             }
@@ -433,7 +449,7 @@ impl<'a> DeclarationCollector<'_, 'a> {
                 name,
                 meta,
                 ng_import,
-                self.source,
+                &self.lines,
                 self.filename,
                 self.options,
                 self.allocator,
@@ -459,12 +475,12 @@ impl<'a> DeclarationCollector<'_, 'a> {
             pool: LinkPool::default(),
             statements_js: EmittedCode::default(),
         });
-        let saved = emit_scope.pool.clone();
+        let saved = emit_scope.pool.save();
         let (mut definition, mut statements) = link_declaration(
             name,
             meta,
             ng_import,
-            self.source,
+            &self.lines,
             self.filename,
             self.options,
             self.allocator,
@@ -527,7 +543,7 @@ impl<'a> DeclarationCollector<'_, 'a> {
             format!("{message}\nAttempting to continue using this version of Angular."),
             call,
         );
-        let warning = located_error(warning, self.source, self.filename);
+        let warning = located_error(warning, &self.lines, self.filename);
         self.diagnostics.warnings.push(warning.with_severity(oxc_diagnostics::Severity::Warning));
         Ok(())
     }
@@ -944,12 +960,13 @@ fn link_declaration<'a>(
     name: &str,
     meta: AstObject<'_>,
     ng_import: AstValue<'_>,
-    source: &str,
+    lines: &LineIndex<'_>,
     filename: &str,
     options: &LinkOptions,
     allocator: &'a Allocator,
     pool: &mut LinkPool<'a>,
 ) -> Result<(EmittedCode, EmittedCode), LinkError> {
+    let source = lines.text();
     let ns = &*parenthesize_left_side_of_access(ng_import, source);
     let version = DeclarationVersion::parse(&meta.value("version")?.string()?);
     let ts_ignore = ts_ignore_comment(options.angular_version);
@@ -964,11 +981,11 @@ fn link_declaration<'a>(
         DECLARE_CLASS_METADATA => link_class_metadata(meta, source, ns),
         DECLARE_CLASS_METADATA_ASYNC => link_class_metadata_async(meta, source, ns),
         DECLARE_DIRECTIVE => {
-            return link_directive(meta, source, filename, ns, &version, options, allocator, pool)
+            return link_directive(meta, lines, filename, ns, &version, options, allocator, pool)
                 .map(|(definition, statements)| (definition.into(), statements.into()));
         }
         _ => {
-            return link_component(meta, source, filename, ns, &version, options, allocator, pool);
+            return link_component(meta, lines, filename, ns, &version, options, allocator, pool);
         }
     };
 
@@ -1410,7 +1427,7 @@ fn link_export_as(meta: AstObject<'_>) -> Result<Option<String>, LinkError> {
 #[expect(clippy::too_many_arguments)]
 fn link_directive<'a>(
     meta: AstObject<'_>,
-    source: &str,
+    lines: &LineIndex<'_>,
     filename: &str,
     ns: &str,
     version: &DeclarationVersion,
@@ -1418,8 +1435,9 @@ fn link_directive<'a>(
     allocator: &'a Allocator,
     pool: &mut LinkPool<'a>,
 ) -> Result<(String, String), LinkError> {
+    let source = lines.text();
     let fields =
-        link_directive_fields(meta, source, filename, ns, version, options, allocator, pool)?;
+        link_directive_fields(meta, lines, filename, ns, version, options, allocator, pool)?;
     let mut parts = fields.parts;
     if let Some(features) = build_features(
         meta,
@@ -1458,7 +1476,7 @@ struct DirectiveFields<'m> {
 #[expect(clippy::too_many_arguments)]
 fn link_directive_fields<'a, 'm>(
     meta: AstObject<'m>,
-    source: &'m str,
+    lines: &LineIndex<'m>,
     filename: &str,
     ns: &str,
     version: &DeclarationVersion,
@@ -1466,6 +1484,7 @@ fn link_directive_fields<'a, 'm>(
     allocator: &'a Allocator,
     pool: &mut LinkPool<'a>,
 ) -> Result<DirectiveFields<'m>, LinkError> {
+    let source = lines.text();
     if matches!(version, DeclarationVersion::Invalid) {
         let version = meta.value("version")?;
         let message = format!("Invalid Version: {}", version.string()?);
@@ -1475,7 +1494,7 @@ fn link_directive_fields<'a, 'm>(
     let ty = DeclaredType::read(meta, source)?;
     let host = DeclaredHost::read(meta)?;
     if let Some(host) = &host {
-        check_host(host, source, filename, options)?;
+        check_host(host, lines, filename, options)?;
     }
     let selector = meta.string("selector")?;
     let legacy_optional_chaining = uses_legacy_optional_chaining(version, angular_version);
@@ -1889,6 +1908,7 @@ fn declare_pooled_constants_js(pool: &mut ConstantPool<'_>, ns: &str) -> String 
 /// - `usesInheritance: true` → `ns.ɵɵInheritDefinitionFeature`
 /// - `usesOnChanges: true` → `ns.ɵɵNgOnChangesFeature`
 /// - `controlCreate: { passThroughInput }` → `ns.ɵɵControlFeature(passThroughInput)`
+///
 /// Order is important: ProvidersFeature → InputTransformsFeature → HostDirectivesFeature → InheritDefinitionFeature → NgOnChangesFeature → ControlFeature
 /// (see packages/compiler/src/render3/view/compiler.ts:119-161)
 fn build_features(
@@ -1990,7 +2010,7 @@ fn host_directives_feature_arg(
         has_forward_ref |= is_forward_ref;
         let mut mappings = Vec::new();
         for key in ["inputs", "outputs"] {
-            let mapping = host_directive_binding_mapping(host_directive.array(key)?)?;
+            let mapping = host_directive_binding_mapping(&host_directive.array(key)?)?;
             if !mapping.is_empty() {
                 let pairs: Vec<String> = mapping
                     .iter()
@@ -2011,16 +2031,19 @@ fn host_directives_feature_arg(
     Ok(Some(if has_forward_ref { format!("function () {{ return {list}; }}") } else { list }))
 }
 
+/// The fields of a host directive's `inputs` or `outputs`, each with its alias.
+type BindingMapping<'a> = Vec<(Cow<'a, str>, Cow<'a, str>)>;
+
 /// A partial host directive `inputs` / `outputs` array read like Angular's
 /// `getHostDirectiveBindingMapping`: pairs collected into an object, so a
 /// trailing odd element is dropped, a field listed twice keeps its first
 /// place and its last alias, and array-index fields come first.
-fn host_directive_binding_mapping(
-    names: Vec<AstValue<'_>>,
-) -> Result<Vec<(Cow<'_, str>, Cow<'_, str>)>, LinkError> {
-    let mut mapping: Vec<(Cow<'_, str>, Cow<'_, str>)> = Vec::new();
-    for pair in names.chunks_exact(2) {
-        let (field, alias) = (pair[0].string()?, pair[1].string()?);
+fn host_directive_binding_mapping<'a>(
+    names: &[AstValue<'a>],
+) -> Result<BindingMapping<'a>, LinkError> {
+    let mut mapping = BindingMapping::new();
+    for [field, alias] in names.as_chunks::<2>().0 {
+        let (field, alias) = (field.string()?, alias.string()?);
         match mapping.iter_mut().find(|(f, _)| *f == field) {
             Some(entry) => entry.1 = alias,
             None => mapping.push((field, alias)),
@@ -2054,7 +2077,7 @@ fn has_animate_leave_host(host: &DeclaredHost<'_>) -> bool {
 /// global target, is reported by [`host_pipeline_error`].
 fn check_host(
     host: &DeclaredHost<'_>,
-    source: &str,
+    lines: &LineIndex<'_>,
     filename: &str,
     options: &LinkOptions,
 ) -> Result<(), LinkError> {
@@ -2069,7 +2092,7 @@ fn check_host(
     if errors.is_empty() {
         return Ok(());
     }
-    let (line, column) = crate::util::file_line_and_column(source, host.span.start);
+    let (line, column) = lines.line_and_column(host.span.start);
     let errors: Vec<String> = errors
         .iter()
         .map(|error| with_parser_position(error, filename, line - 1, column - 1))
@@ -2085,10 +2108,10 @@ fn host_pipeline_error(diagnostics: &[OxcDiagnostic], host: &DeclaredHost<'_>) -
 }
 
 /// An error with the label `span` and its `file:line:column` as help.
-fn located_error(error: LinkError, source: &str, filename: &str) -> OxcDiagnostic {
+fn located_error(error: LinkError, lines: &LineIndex<'_>, filename: &str) -> OxcDiagnostic {
     let diagnostic = OxcDiagnostic::error(error.message);
     let Some(span) = error.span else { return diagnostic };
-    let (line, column) = crate::util::file_line_and_column(source, span.start);
+    let (line, column) = lines.line_and_column(span.start);
     diagnostic.with_label(span).with_help(format!("{filename}:{line}:{column}"))
 }
 
@@ -2245,7 +2268,7 @@ fn read_is_on_push(value: AstValue<'_>) -> Result<bool, LinkError> {
 #[expect(clippy::too_many_arguments)]
 fn link_component<'a>(
     meta: AstObject<'_>,
-    source: &str,
+    lines: &LineIndex<'_>,
     filename: &str,
     ns: &str,
     version: &DeclarationVersion,
@@ -2253,6 +2276,7 @@ fn link_component<'a>(
     allocator: &'a Allocator,
     pool: &mut LinkPool<'a>,
 ) -> Result<(EmittedCode, EmittedCode), LinkError> {
+    let source = lines.text();
     let template_value = meta.value("template")?;
     let Some(template) = template_value.as_string() else {
         return Err(LinkError::new(
@@ -2293,7 +2317,7 @@ fn link_component<'a>(
         has_input_transform,
         parts,
         declarations_js: directive_declarations_js,
-    } = link_directive_fields(meta, source, filename, ns, version, options, allocator, pool)?;
+    } = link_directive_fields(meta, lines, filename, ns, version, options, allocator, pool)?;
 
     // Pool the `attrs` const when the first selector has attributes, after the
     // host bindings and before the template. Only Angular before
@@ -2316,7 +2340,7 @@ fn link_component<'a>(
     let template_output = crate::component::compile_template_for_linker(
         allocator,
         allocator.alloc_str(&template),
-        (source, template_value.span()),
+        (lines, template_value.span()),
         ty.name,
         filename,
         &syntax,

@@ -8,9 +8,12 @@
 
 pub mod expression;
 pub mod html;
+mod source_depth;
 mod syntax;
 
 pub use syntax::{InterpolationMarkers, TemplateSyntax};
+
+use oxc_diagnostics::OxcDiagnostic;
 
 use crate::styles::MAX_NESTED_RULE_DEPTH;
 
@@ -43,15 +46,28 @@ pub const MAX_EXPRESSION_DEPTH: usize = 2000;
 /// a thread's default (2 MiB for Rust threads, 8 MiB for most main threads): up to
 /// about 20 MiB in an optimized build. A Rust caller that may get such input can do
 /// as the NAPI binding does: compile with lower limits ([`with_depth_limits`]), and
-/// only when the input nests deeper, again on a thread with a large stack.
+/// only when the input nests deeper, again on a thread with a large stack
+/// ([`on_large_stack`]).
 pub const MAX_TEMPLATE_DEPTH: usize = 2000;
 
-/// The error for an expression or template nested deeper than
-/// [`MAX_EXPRESSION_DEPTH`] or [`MAX_TEMPLATE_DEPTH`]: the text of the error ngc
-/// reports when its stack overflows on one.
+/// How deep a TypeScript or JavaScript source may nest.
+///
+/// Brackets, type arguments, arrow functions and the branches of a conditional or an
+/// `else if` chain count; 4 assignments of `a = b = c` or 16 operators of `a + b + c` or
+/// `a.b.c` count as one level. The depth is estimated from the text, since the parser
+/// already recurses. A deeper source is not compiled: it is reported with
+/// [`MAX_CALL_STACK_ERROR`].
+///
+/// TypeScript overflows its stack on brackets about 160 to 1600 deep, depending on what
+/// they are, and an optimized build needs up to about 5 KiB of stack per level.
+pub const MAX_SOURCE_DEPTH: usize = 5000;
+
+/// The error for an expression, template or source nested deeper than
+/// [`MAX_EXPRESSION_DEPTH`], [`MAX_TEMPLATE_DEPTH`] or [`MAX_SOURCE_DEPTH`]: the text of
+/// the error ngc reports when its stack overflows on one.
 pub const MAX_CALL_STACK_ERROR: &str = "RangeError: Maximum call stack size exceeded";
 
-/// How deep templates, expressions and CSS rules may nest on a thread (see
+/// How deep templates, expressions, CSS rules and sources may nest on a thread (see
 /// [`with_depth_limits`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DepthLimits {
@@ -62,6 +78,8 @@ pub struct DepthLimits {
     /// How many rule bodies deep nested CSS rules are scoped:
     /// [`MAX_NESTED_RULE_DEPTH`] or less.
     pub css: usize,
+    /// How deep a TypeScript or JavaScript source may nest: [`MAX_SOURCE_DEPTH`] or less.
+    pub source: usize,
 }
 
 impl DepthLimits {
@@ -70,6 +88,7 @@ impl DepthLimits {
         template: MAX_TEMPLATE_DEPTH,
         expression: MAX_EXPRESSION_DEPTH,
         css: MAX_NESTED_RULE_DEPTH,
+        source: MAX_SOURCE_DEPTH,
     };
 }
 
@@ -86,6 +105,61 @@ pub(crate) fn depth_limits() -> DepthLimits {
 /// Records that the input nests deeper than a limit of [`depth_limits`].
 pub(crate) fn depth_limit_reached() {
     DEPTH_LIMIT_REACHED.set(true);
+}
+
+/// Whether this thread's input nests deeper than a limit of [`depth_limits`], as far as it was
+/// read.
+#[cfg(feature = "cross_file_elision")]
+pub(crate) fn is_depth_limit_reached() -> bool {
+    DEPTH_LIMIT_REACHED.get()
+}
+
+/// The stack size of [`on_large_stack`]: enough for an input nested as deep as
+/// [`DepthLimits::MAX`] allows. There an optimized build uses up to about 45 MiB, an
+/// unoptimized one up to about 700 MiB. Only the part of the stack used is backed by memory.
+const LARGE_STACK_SIZE: usize = if cfg!(debug_assertions) { 1 << 30 } else { 64 << 20 };
+
+/// Runs `f` on a new thread with a stack that is large enough for any input the compiler
+/// accepts.
+///
+/// # Errors
+///
+/// When the thread cannot start.
+pub fn on_large_stack<T: Send>(f: impl FnOnce() -> T + Send) -> std::io::Result<T> {
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new()
+            .name("oxc-angular-compile".to_string())
+            .stack_size(LARGE_STACK_SIZE)
+            .spawn_scoped(scope, f)?;
+        Ok(thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+    })
+}
+
+/// Whether `source` (TypeScript or JavaScript) nests no deeper than [`DepthLimits::source`]
+/// allows, so that it can be parsed on this thread. Otherwise it is not to be parsed.
+pub fn source_fits(source: &str) -> bool {
+    let fits = source_depth::nests_at_most(source, depth_limits().source);
+    if !fits {
+        depth_limit_reached();
+    }
+    fits
+}
+
+/// What `read` makes of a parse of `source`, on this thread or, if it nests deeper than the
+/// limit here, on one with a large stack. `None` when the source cannot be parsed there either.
+#[cfg(feature = "cross_file_elision")]
+pub(crate) fn read_source<T: Send>(source: &str, read: impl FnOnce() -> T + Send) -> Option<T> {
+    if source_depth::nests_at_most(source, depth_limits().source) {
+        return Some(read());
+    }
+    source_depth::nests_at_most(source, MAX_SOURCE_DEPTH)
+        .then(|| on_large_stack(read).ok())
+        .flatten()
+}
+
+/// The error for a source that does not [fit](source_fits).
+pub(crate) fn too_deep_source() -> OxcDiagnostic {
+    OxcDiagnostic::error(MAX_CALL_STACK_ERROR)
 }
 
 /// Runs `f` (a compilation) with lower depth limits, so that it needs little stack.

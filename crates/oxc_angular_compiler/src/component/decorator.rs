@@ -5,9 +5,8 @@
 
 use oxc_allocator::{Allocator, Vec};
 use oxc_ast::ast::{
-    ArrayExpressionElement, BindingPattern, Class, ClassElement, Declaration, Decorator,
-    Expression, IdentifierReference, MethodDefinitionKind, ObjectExpression, ObjectPropertyKind,
-    PropertyKey, Statement,
+    ArrayExpressionElement, Class, ClassElement, Decorator, Expression, IdentifierReference,
+    MethodDefinitionKind, ObjectExpression, ObjectPropertyKind, PropertyKey,
 };
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::{GetSpan, Span};
@@ -307,12 +306,12 @@ pub fn extract_component_metadata<'a>(
     metadata.inputs = merge_by_class_property(
         io.inputs,
         extract_input_metadata_in(allocator, class, source_text, Some(consts)),
-        |i| i.class_property_name.as_str(),
+        |i| i.class_property_name,
     );
     metadata.outputs = merge_by_class_property(
         io.outputs,
         extract_output_metadata_in(allocator, class, Some(consts)),
-        |o| o.0.as_str(),
+        |o| o.0,
     );
 
     // Detect if ngOnChanges lifecycle hook is implemented
@@ -452,7 +451,7 @@ pub fn extract_component_resource_urls_of<'a>(
 }
 
 /// A file that a component names and `ResolvedResources` doesn't have.
-pub(crate) enum MissingResource<'u> {
+pub enum MissingResource<'u> {
     Template(&'u str),
     /// A `styleUrl(s)` entry.
     Stylesheet(&'u str),
@@ -464,7 +463,7 @@ pub(crate) enum MissingResource<'u> {
 /// of `class`'s `@Component` that gives its URL. Two stylesheets with the same
 /// URL are the first and the second one, in the order of `missing`.
 #[cold]
-pub(crate) fn resource_not_found_errors<'a, 'u>(
+pub fn resource_not_found_errors<'a, 'u>(
     allocator: &'a Allocator,
     class: &'a Class<'a>,
     consts: &StringConsts<'a>,
@@ -711,7 +710,7 @@ fn collect_import_refs<'a>(
                 collect_import_refs(allocator, element, consts, refs, depth + 1);
             }
         }
-        Expression::Identifier(id) => match top_level_const_init(consts, &id.name) {
+        Expression::Identifier(id) => match variable_init(consts, &id.name) {
             Some(init @ Expression::ArrayExpression(_)) => {
                 collect_import_refs(allocator, init, consts, refs, depth + 1);
             }
@@ -739,39 +738,17 @@ fn collect_import_refs<'a>(
     }
 }
 
-/// The initializer of the top-level variable (`const`, `let` or `var`,
-/// exported or not) that binds `name` in the file `consts` were collected
-/// from. Like ngtsc's partial evaluator, it reads through `as const` and
-/// through a variable that names another one (`const IMPORTS = BASE`).
-fn top_level_const_init<'a>(consts: &StringConsts<'a>, name: &str) -> Option<&'a Expression<'a>> {
+/// The initializer of the variable (`const`, `let` or `var`, exported or not)
+/// that binds `name` in the file `consts` were collected from, or the part of
+/// it that `name` is destructured from. Like ngtsc's partial evaluator, it
+/// reads through `as const` and through a variable that names another one
+/// (`const IMPORTS = BASE`).
+fn variable_init<'a>(consts: &StringConsts<'a>, name: &str) -> Option<&'a Expression<'a>> {
     let mut name = name;
     // `const A = B; const B = A;` never ends.
     for _ in 0..16 {
         // A variable of a function or block around the class comes first.
-        if consts.scope().shadows(name) {
-            match consts.scope().initializer(name)?.get_inner_expression() {
-                Expression::Identifier(id) => name = id.name.as_str(),
-                init => return Some(init),
-            }
-            continue;
-        }
-        let init = consts.program()?.body.iter().find_map(|stmt| {
-            let decl = match stmt {
-                Statement::VariableDeclaration(decl) => decl,
-                Statement::ExportDeclaration(export) => match &export.declaration {
-                    Declaration::VariableDeclaration(decl) => decl,
-                    _ => return None,
-                },
-                _ => return None,
-            };
-            decl.declarations.iter().find_map(|declarator| match &declarator.id {
-                BindingPattern::BindingIdentifier(id) if id.name == name => {
-                    declarator.init.as_ref()
-                }
-                _ => None,
-            })
-        })?;
-        match init.get_inner_expression() {
+        match consts.scope().initializer(name)?.get_inner_expression() {
             Expression::Identifier(id) => name = id.name.as_str(),
             init => return Some(init),
         }
@@ -827,7 +804,7 @@ fn written_member<'e>(expr: &'e Expression<'_>) -> &'e str {
 /// What ngtsc's component handler finds wrong with the fields it reads after
 /// `extractDirectiveMetadata`.
 #[derive(Default)]
-pub(crate) struct ComponentErrors<'a> {
+pub struct ComponentErrors<'a> {
     pub(crate) errors: std::vec::Vec<OxcDiagnostic>,
     /// Whether ngtsc has no analysis of the component, or a poisoned one: it
     /// checks nothing more about it, nor about its template.
@@ -856,7 +833,7 @@ fn interpolation_markers<'v>(value: &'v Value<'_>) -> Option<InterpolationMarker
 /// `extractDirectiveMetadata`, in its order: `encapsulation`,
 /// `changeDetection`, `imports`, `schemas`, the template, the style URLs, the
 /// selector of a shadow DOM component and `styles`.
-pub(crate) fn component_errors<'a>(
+pub fn component_errors<'a>(
     class: &'a Class<'a>,
     consts: &StringConsts<'a>,
     angular_version: Option<AngularVersion>,

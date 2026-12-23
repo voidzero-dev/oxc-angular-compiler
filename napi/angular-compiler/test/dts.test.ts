@@ -1033,21 +1033,39 @@ describe('angular() dts plugin (#104)', () => {
 
     it('handles thousands of files quickly', async () => {
       const { transform, dts } = getPlugins('partial')
-      const n = 2000
-      const ids = Array.from({ length: n }, (_, i) => `/p/src/d${i % 40}/file${i}.ts`)
-      await runTransform(transform, cardSource('x-card'), ids[n - 1])
       const code = 'export declare class Card {\n}\n'
-      const bundle = Object.fromEntries(
-        ids.map((id) => {
-          const fileName = `types/${id.slice('/p/src/'.length, -3)}.d.ts`
-          return [fileName, asset(fileName, code)]
-        }),
-      )
-      const start = performance.now()
-      await runGenerateBundle(dts, bundle, ids)
-      expect(performance.now() - start).toBeLessThan(500)
-      expect(bundle[`types/d39/file${n - 1}.d.ts`].source).toContain('"x-card"')
+      const last = 'types/d39/file1999.d.ts'
+      const allIds = Array.from({ length: 2000 }, (_, i) => `/p/src/d${i % 40}/file${i}.ts`)
+      await runTransform(transform, cardSource('x-card'), allIds[1999])
+      const run = async (from: number, to: number) => {
+        const ids = allIds.slice(from, to)
+        const bundle = Object.fromEntries(
+          ids.map((id) => {
+            const fileName = `types/${id.slice('/p/src/'.length, -3)}.d.ts`
+            return [fileName, asset(fileName, code)]
+          }),
+        )
+        const start = performance.now()
+        await runGenerateBundle(dts, bundle, ids)
+        return { time: performance.now() - start, bundle }
+      }
+
+      const { bundle } = await run(0, 2000)
+      expect(bundle[last].source).toContain('"x-card"')
       expect(bundle['types/d0/file0.d.ts'].source).toBe(code)
+
+      // All the files at once against the same files in 4 parts: the same time
+      // on any machine, and 4 times as long for a cost that grows with the
+      // square. Other programs only make a run slower, so the fastest of a few
+      // attempts counts.
+      let [atOnce, apart] = [Infinity, Infinity]
+      for (let attempt = 0; attempt < 8 && atOnce >= 2 * apart; attempt++) {
+        let parts = 0
+        for (let from = 0; from < 2000; from += 500) parts += (await run(from, from + 500)).time
+        apart = Math.min(apart, parts)
+        atOnce = Math.min(atOnce, (await run(0, 2000)).time)
+      }
+      expect(atOnce).toBeLessThan(2 * apart)
     })
   })
 

@@ -22,10 +22,12 @@ pub fn wrap_i18n_icus(job: &mut ComponentCompilationJob<'_>) {
     }
 }
 
+/// The start of an ICU, its message, and its end once found.
+type IcuOps<'a> = (NonNull<CreateOp<'a>>, Option<u32>, Option<NonNull<CreateOp<'a>>>);
+
 fn wrap_icus_in_view(job: &mut ComponentCompilationJob<'_>, view_xref: XrefId) {
     // First pass: collect the start, the message and the end of the ICUs that need wrapping
-    let mut icus_to_wrap: Vec<(NonNull<CreateOp<'_>>, Option<u32>, Option<NonNull<CreateOp<'_>>>)> =
-        Vec::new();
+    let mut icus_to_wrap: Vec<IcuOps<'_>> = Vec::new();
 
     {
         let view = match job.view(view_xref) {

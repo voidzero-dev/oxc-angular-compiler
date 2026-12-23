@@ -139,64 +139,68 @@ impl<'a> AngularExpression<'a> {
             if depth > limit {
                 return true;
             }
-            let mut push = |child| stack.push((child, depth + 1));
-            match expr {
-                Self::Empty(_)
-                | Self::ImplicitReceiver(_)
-                | Self::ThisReceiver(_)
-                | Self::LiteralPrimitive(_)
-                | Self::RegularExpressionLiteral(_) => {}
-                Self::Chain(e) => e.expressions.iter().for_each(push),
-                Self::Conditional(e) => {
-                    push(&e.condition);
-                    push(&e.true_exp);
-                    push(&e.false_exp);
-                }
-                Self::PropertyRead(e) => push(&e.receiver),
-                Self::SafePropertyRead(e) => push(&e.receiver),
-                Self::KeyedRead(e) => {
-                    push(&e.receiver);
-                    push(&e.key);
-                }
-                Self::SafeKeyedRead(e) => {
-                    push(&e.receiver);
-                    push(&e.key);
-                }
-                Self::BindingPipe(e) => {
-                    push(&e.exp);
-                    e.args.iter().for_each(push);
-                }
-                Self::LiteralArray(e) => e.expressions.iter().for_each(push),
-                Self::LiteralMap(e) => e.values.iter().for_each(push),
-                Self::Interpolation(e) => e.expressions.iter().for_each(push),
-                Self::Binary(e) => {
-                    push(&e.left);
-                    push(&e.right);
-                }
-                Self::Unary(e) => push(&e.expr),
-                Self::PrefixNot(e) => push(&e.expression),
-                Self::TypeofExpression(e) => push(&e.expression),
-                Self::VoidExpression(e) => push(&e.expression),
-                Self::NonNullAssert(e) => push(&e.expression),
-                Self::Call(e) => {
-                    push(&e.receiver);
-                    e.args.iter().for_each(push);
-                }
-                Self::SafeCall(e) => {
-                    push(&e.receiver);
-                    e.args.iter().for_each(push);
-                }
-                Self::TaggedTemplateLiteral(e) => {
-                    push(&e.tag);
-                    e.template.expressions.iter().for_each(push);
-                }
-                Self::TemplateLiteral(e) => e.expressions.iter().for_each(push),
-                Self::ParenthesizedExpression(e) => push(&e.expression),
-                Self::SpreadElement(e) => push(&e.expression),
-                Self::ArrowFunction(e) => push(&e.body),
-            }
+            expr.for_each_child(|child| stack.push((child, depth + 1)));
         }
         false
+    }
+
+    /// Calls `push` with each expression directly in this one, in source order.
+    pub fn for_each_child<'s>(&'s self, mut push: impl FnMut(&'s Self)) {
+        match self {
+            Self::Empty(_)
+            | Self::ImplicitReceiver(_)
+            | Self::ThisReceiver(_)
+            | Self::LiteralPrimitive(_)
+            | Self::RegularExpressionLiteral(_) => {}
+            Self::Chain(e) => e.expressions.iter().for_each(push),
+            Self::Conditional(e) => {
+                push(&e.condition);
+                push(&e.true_exp);
+                push(&e.false_exp);
+            }
+            Self::PropertyRead(e) => push(&e.receiver),
+            Self::SafePropertyRead(e) => push(&e.receiver),
+            Self::KeyedRead(e) => {
+                push(&e.receiver);
+                push(&e.key);
+            }
+            Self::SafeKeyedRead(e) => {
+                push(&e.receiver);
+                push(&e.key);
+            }
+            Self::BindingPipe(e) => {
+                push(&e.exp);
+                e.args.iter().for_each(push);
+            }
+            Self::LiteralArray(e) => e.expressions.iter().for_each(push),
+            Self::LiteralMap(e) => e.values.iter().for_each(push),
+            Self::Interpolation(e) => e.expressions.iter().for_each(push),
+            Self::Binary(e) => {
+                push(&e.left);
+                push(&e.right);
+            }
+            Self::Unary(e) => push(&e.expr),
+            Self::PrefixNot(e) => push(&e.expression),
+            Self::TypeofExpression(e) => push(&e.expression),
+            Self::VoidExpression(e) => push(&e.expression),
+            Self::NonNullAssert(e) => push(&e.expression),
+            Self::Call(e) => {
+                push(&e.receiver);
+                e.args.iter().for_each(push);
+            }
+            Self::SafeCall(e) => {
+                push(&e.receiver);
+                e.args.iter().for_each(push);
+            }
+            Self::TaggedTemplateLiteral(e) => {
+                push(&e.tag);
+                e.template.expressions.iter().for_each(push);
+            }
+            Self::TemplateLiteral(e) => e.expressions.iter().for_each(push),
+            Self::ParenthesizedExpression(e) => push(&e.expression),
+            Self::SpreadElement(e) => push(&e.expression),
+            Self::ArrowFunction(e) => push(&e.body),
+        }
     }
 
     /// Returns the span of this expression.

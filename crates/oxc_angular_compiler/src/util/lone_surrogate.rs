@@ -22,7 +22,7 @@ const MARK: char = '\u{FDD0}';
 /// The second character of a stored lone code unit `0xD800`.
 const BASE: u32 = 0x10_F800;
 /// The length in bytes of a stored lone surrogate: every second character takes four.
-pub(crate) const STORED_LEN: usize = MARK.len_utf8() + 4;
+pub const STORED_LEN: usize = MARK.len_utf8() + 4;
 
 /// `value` as a `&str`, with each lone surrogate stored as described above.
 pub(crate) fn js_str_to_str(value: JSStr<'_>) -> Cow<'_, str> {
@@ -116,7 +116,7 @@ pub fn push_lone_surrogate(out: &mut String, unit: u16) {
 
 /// Appends `text` to `out` as JavaScript's `+` does: a high surrogate that ends `out` and a low one that
 /// starts `text` make their character.
-pub(crate) fn push_joined(out: &mut String, text: &str) {
+pub fn push_joined(out: &mut String, text: &str) {
     match joined(out, text) {
         Some((character, rest)) => {
             out.truncate(out.len() - STORED_LEN);
@@ -128,7 +128,7 @@ pub(crate) fn push_joined(out: &mut String, text: &str) {
 }
 
 /// Whether [`push_joined`] makes one character of the end of `before` and the start of `after`.
-pub(crate) fn is_joined(before: &str, after: &str) -> bool {
+pub fn is_joined(before: &str, after: &str) -> bool {
     joined(before, after).is_some()
 }
 

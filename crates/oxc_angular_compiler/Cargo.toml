@@ -31,6 +31,8 @@ oxc_codegen = { workspace = true }
 miette = { workspace = true }
 rustc-hash = { workspace = true }
 indexmap = { workspace = true }
+# Only sets the lower bound for `oxc_sourcemap` (see the workspace manifest).
+json-escape-simd = { workspace = true }
 lightningcss = "1.0.0-alpha.71"
 memchr = "2.8"
 oxc_resolver = { version = "11.25", optional = true }

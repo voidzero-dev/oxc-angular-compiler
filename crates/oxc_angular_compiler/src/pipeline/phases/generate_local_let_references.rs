@@ -114,6 +114,7 @@ pub fn generate_local_let_references(job: &mut ComponentCompilationJob<'_>) {
                         flags: VariableFlags::NONE,
                         view: None,
                         local: true, // @let declarations are local to the view
+                        unused: 0,
                     }))
                 } else {
                     None

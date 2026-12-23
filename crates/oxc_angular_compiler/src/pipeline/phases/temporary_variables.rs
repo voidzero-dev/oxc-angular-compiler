@@ -234,7 +234,7 @@ fn generate_temporaries_for_handler_ops<'a>(
             }
         }
 
-        op_count += 1;
+        op_count += op.angular_op_count();
     }
 
     generated_statements
@@ -248,8 +248,8 @@ fn generate_temporaries_for_handler_ops<'a>(
 /// the listener function scope rather than the parent create scope.
 ///
 /// The handler_ops are processed first (same as `generate_temporaries_for_handler_ops`),
-/// then handler_expression is processed once AFTER the loop with op_count equal to
-/// handler_ops.len(). This matches Angular TS where the return expression is the last
+/// then handler_expression is processed once AFTER the loop with the op_count after the
+/// last of them. This matches Angular TS where the return expression is the last
 /// entry in handlerOps at index N.
 fn generate_temporaries_for_handler_ops_with_expression<'a>(
     ops: &mut [UpdateOp<'a>],
@@ -259,11 +259,11 @@ fn generate_temporaries_for_handler_ops_with_expression<'a>(
     // First, process handler_ops exactly like generate_temporaries_for_handler_ops
     let mut generated_statements = generate_temporaries_for_handler_ops(ops, &allocator);
 
-    // Then process handler_expression once, with op_count = ops.len().
+    // Then process handler_expression once, with the op_count after the last op.
     // In Angular TS, the return expression is the last entry in handlerOps,
     // so its op index equals the number of preceding ops.
     if let Some(handler_expr) = handler_expression.as_mut() {
-        let op_count = ops.len();
+        let op_count = ops.iter().map(UpdateOp::angular_op_count).sum();
 
         // Pass 1: Count reads per xref to determine final reads
         let uses = TemporaryUses::default();
@@ -380,7 +380,7 @@ fn generate_temporaries_for_update<'a>(
             }
         }
 
-        op_count += 1;
+        op_count += op.angular_op_count();
     }
 
     generated_statements

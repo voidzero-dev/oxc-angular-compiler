@@ -23,6 +23,8 @@ use oxc_transformer::{
     HelperLoaderMode, HelperLoaderOptions, TransformOptions, Transformer, TypeScriptOptions,
 };
 
+use crate::parser::{source_fits, too_deep_source};
+
 /// Options for [`transform_for_browser`].
 #[derive(Debug, Clone, Default)]
 pub struct BrowserTransformOptions {
@@ -56,6 +58,9 @@ pub fn transform_for_browser(
     filename: &str,
     options: &BrowserTransformOptions,
 ) -> BrowserTransformResult {
+    if !source_fits(code) {
+        return BrowserTransformResult { errors: vec![too_deep_source()], ..Default::default() };
+    }
     // Bundler ids can carry a query (`a.ts?v=1`); the extension comes before it.
     let path = filename.split_once('?').map_or(filename, |(path, _)| path);
     let mut source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());

@@ -276,10 +276,13 @@ pub(crate) fn inlined_const_enum(
 /// The namespace that the name at `span` of `source` is read from (see
 /// [`SignalDebugNames::add_namespaced_read`]), for an expression printed from
 /// the AST.
-pub(crate) fn namespace_of_read(source: &str, span: Span) -> Option<String> {
+pub fn namespace_of_read(source: &str, span: Span) -> Option<String> {
     FILE_DEBUG_NAMES.with(|file| match &*file.borrow() {
         Some((key, names)) if !names.namespaced_reads.is_empty() && *key == source_key(source) => {
-            names.namespaced_reads.get(&(span.start, span.end)).map(|name| name.to_string())
+            names
+                .namespaced_reads
+                .get(&(span.start, span.end))
+                .map(std::string::ToString::to_string)
         }
         _ => None,
     })

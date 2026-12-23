@@ -235,6 +235,11 @@ export interface ComponentExtractionResult {
  * The result equals `TransformResult.hmrFingerprint` for the same source
  * and class names, so a build tool can compare the two to decide between an
  * HMR update (equal: only those values changed) and a full reload.
+ *
+ * # Errors
+ *
+ * Throws when the source nests too deep for the calling thread and a thread with a
+ * larger stack could not be started.
  */
 export declare function componentHmrFingerprint(
   source: string,
@@ -511,6 +516,11 @@ export declare function encodeComponentId(componentId: string): string
  * # Returns
  *
  * A `ComponentExtractionResult` containing all found elements.
+ *
+ * # Errors
+ *
+ * Throws when the source nests deeper than 5000 levels, or too deep for the calling
+ * thread when a thread with a larger stack could not be started.
  */
 export declare function extractAngularComponentByAst(
   source: string,
@@ -531,6 +541,11 @@ export declare function extractAngularComponentByAst(
  * # Returns
  *
  * A vector of `ExtractedComponentMetadata` for each component found.
+ *
+ * # Errors
+ *
+ * Throws when the source nests deeper than 5000 levels, or too deep for the calling
+ * thread when a thread with a larger stack could not be started.
  */
 export declare function extractComponentMetadataSync(
   source: string,
@@ -834,6 +849,11 @@ export interface HostMetadataInput {
  * and emits the namespace imports they reference, canonicalized one alias
  * per module identity. See `dts_inject` in `oxc_angular_compiler` for the
  * full contract.
+ *
+ * # Errors
+ *
+ * Throws when the source nests too deep for the calling thread and a thread with a
+ * larger stack could not be started.
  */
 export declare function injectDtsDeclarations(
   source: string,
@@ -844,6 +864,11 @@ export declare function injectDtsDeclarations(
  * [`inject_dts_declarations`], plus `mappings` from the new code back to
  * `source` (source index 0), e.g. for a bundler `transform` hook. Injected
  * text is unmapped. Nothing injected gives no `mappings`.
+ *
+ * # Errors
+ *
+ * Throws when the source nests too deep for the calling thread and a thread with a
+ * larger stack could not be started.
  */
 export declare function injectDtsDeclarationsWithIdentityMap(
   source: string,
@@ -855,6 +880,11 @@ export declare function injectDtsDeclarationsWithIdentityMap(
  * existing declaration map to fit the new code. Original tokens keep their
  * mapping, injected text is unmapped. Nothing injected gives `mappings`
  * back as is; bad VLQ gives no `mappings`.
+ *
+ * # Errors
+ *
+ * Throws when the source nests too deep for the calling thread and a thread with a
+ * larger stack could not be started.
  */
 export declare function injectDtsDeclarationsWithMap(
   source: string,
@@ -940,7 +970,7 @@ export declare function linkAngularPackage(
  *
  * A `LinkResult` containing the linked code. If no partial declarations
  * were found, the original code is returned with `linked: false`. A
- * component whose template has errors is left as it is and reported in
+ * declaration that can't be linked is left as it is and reported in
  * `errors`.
  */
 export declare function linkAngularPackageSync(
@@ -1241,6 +1271,11 @@ export declare function transformForBrowser(
  * TypeScript stripped as `tsc` does it with Angular's settings (`experimentalDecorators`,
  * `useDefineForClassFields: false`, target ES2022) and `async` downleveled to generators, which zone.js needs;
  * JavaScript gets only the downleveling. Runtime helpers are imported from `@oxc-project/runtime`.
+ *
+ * # Errors
+ *
+ * Throws when the source nests too deep for the calling thread and a thread with a
+ * larger stack could not be started.
  */
 export declare function transformForBrowserSync(
   code: string,

@@ -24,7 +24,7 @@ use crate::util::DeclaredClass;
 
 /// A class of this file that `imports` or another list names, and where.
 #[derive(Clone, Copy)]
-pub(crate) struct LocalImport<'a> {
+pub struct LocalImport<'a> {
     pub(super) class: &'a Class<'a>,
     pub(super) origin: Span,
 }
@@ -426,7 +426,7 @@ pub(super) fn reference_origin<'a>(
 
 /// The errors of a standalone component's `imports` and `deferredImports`, and
 /// the classes of this file they name.
-pub(crate) fn component_import_errors<'a>(
+pub fn component_import_errors<'a>(
     config: &'a ObjectExpression<'a>,
     consts: &StringConsts<'a>,
     angular_version: Option<AngularVersion>,
@@ -458,14 +458,14 @@ pub(crate) fn component_import_errors<'a>(
 /// The classes of this file that a component's `imports` and `deferredImports`
 /// name.
 #[derive(Default)]
-pub(crate) struct LocalImports<'a> {
+pub struct LocalImports<'a> {
     imports: std::vec::Vec<LocalImport<'a>>,
     deferred: std::vec::Vec<LocalImport<'a>>,
 }
 
 /// The error of `schemas` (ngtsc's `extractSchemas`). `context` is `Component`
 /// or `NgModule`.
-pub(crate) fn schemas_error<'a>(
+pub fn schemas_error<'a>(
     expr: &'a Expression<'a>,
     context: &str,
     consts: &StringConsts<'a>,
@@ -657,7 +657,7 @@ pub(super) fn not_standalone_error<'a>(
 
 /// ngtsc's `validateStandaloneImports`: the errors for the classes of this
 /// file in `imports` and `deferredImports` that a component can't import.
-pub(crate) fn standalone_import_errors<'a>(
+pub fn standalone_import_errors<'a>(
     imports: &LocalImports<'a>,
     classes: &[DeclaredClass<'a, 'a>],
     consts: &StringConsts<'a>,

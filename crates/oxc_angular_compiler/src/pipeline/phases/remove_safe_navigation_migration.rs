@@ -44,14 +44,14 @@ pub fn remove_safe_navigation_migration(job: &mut ComponentCompilationJob<'_>) {
             for op in view.create.iter_mut() {
                 transform_expressions_in_create_op(
                     op,
-                    &|expr, _flags| convert_marker(expr, &allocator, &wrong_argument_count),
+                    &|expr, _flags| convert_marker(expr, allocator, &wrong_argument_count),
                     VisitorContextFlag::NONE,
                 );
             }
             for op in view.update.iter_mut() {
                 transform_expressions_in_update_op(
                     op,
-                    &|expr, _flags| convert_marker(expr, &allocator, &wrong_argument_count),
+                    &|expr, _flags| convert_marker(expr, allocator, &wrong_argument_count),
                     VisitorContextFlag::NONE,
                 );
             }
@@ -111,14 +111,14 @@ pub fn remove_safe_navigation_migration_for_host(job: &mut HostBindingCompilatio
     for op in job.root.create.iter_mut() {
         transform_expressions_in_create_op(
             op,
-            &|expr, _flags| convert_marker(expr, &allocator, &wrong_argument_count),
+            &|expr, _flags| convert_marker(expr, allocator, &wrong_argument_count),
             VisitorContextFlag::NONE,
         );
     }
     for op in job.root.update.iter_mut() {
         transform_expressions_in_update_op(
             op,
-            &|expr, _flags| convert_marker(expr, &allocator, &wrong_argument_count),
+            &|expr, _flags| convert_marker(expr, allocator, &wrong_argument_count),
             VisitorContextFlag::NONE,
         );
     }

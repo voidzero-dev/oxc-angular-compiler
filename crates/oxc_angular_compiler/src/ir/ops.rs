@@ -505,6 +505,16 @@ impl<'a> Default for UpdateOpBase<'a> {
     }
 }
 
+impl UpdateOp<'_> {
+    /// How many ops Angular has in place of this one (see [`UpdateVariableOp::unused`]).
+    pub fn angular_op_count(&self) -> usize {
+        match self {
+            Self::Variable(variable) => 1 + variable.unused as usize,
+            _ => 1,
+        }
+    }
+}
+
 /// Update-time operation.
 #[derive(Debug)]
 pub enum UpdateOp<'a> {
@@ -2198,6 +2208,9 @@ pub struct UpdateVariableOp<'a> {
     /// Whether this variable was declared locally within the same view (e.g., @let declarations).
     /// Local variables take precedence during name resolution over non-local variables.
     pub local: bool,
+    /// How many unused variables Angular has next to this one that `generate_variables`
+    /// leaves out. They count in the names of the temporary variables.
+    pub unused: u32,
 }
 
 /// Control binding.

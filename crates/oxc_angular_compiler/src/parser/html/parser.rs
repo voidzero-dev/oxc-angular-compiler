@@ -750,7 +750,7 @@ impl<'a> HtmlParser<'a> {
         // Parse attributes and directives
         let (attrs, directives, comments) = self.parse_attributes_and_directives();
 
-        let prefix = (!prefix.is_empty()).then(|| Ident::from_in(prefix, &self.allocator));
+        let prefix = (!prefix.is_empty()).then(|| Ident::from_in(prefix, self.allocator));
         let local_definition = get_html_tag_definition(&local_name);
         // The namespace of the element, or of the host tag of a component, as Angular's `_getPrefix`: its own
         // prefix, or the one its name implies (`svg`), or the one it takes from the element it is in.
@@ -826,15 +826,15 @@ impl<'a> HtmlParser<'a> {
         // For regular tags, the name includes the namespace prefix if it is written
         // Angular uses :prefix:name format for namespaced elements
         let name = if is_component {
-            Ident::from_in(component_name, &self.allocator)
+            Ident::from_in(component_name, self.allocator)
         } else {
             match &prefix {
-                Some(prefix) => Ident::from_in(format!(":{prefix}:{local_name}"), &self.allocator),
-                None => Ident::from_in(local_name.as_str(), &self.allocator),
+                Some(prefix) => Ident::from_in(format!(":{prefix}:{local_name}"), self.allocator),
+                None => Ident::from_in(local_name.as_str(), self.allocator),
             }
         };
         let component_tag_name = (is_component && !local_name.is_empty())
-            .then(|| Ident::from_in(local_name.as_str(), &self.allocator));
+            .then(|| Ident::from_in(local_name.as_str(), self.allocator));
 
         let element = HtmlElement {
             name,

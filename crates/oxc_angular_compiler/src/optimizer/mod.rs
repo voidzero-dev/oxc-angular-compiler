@@ -145,6 +145,11 @@ pub fn optimize(
     filename: &str,
     options: OptimizeOptions,
 ) -> OptimizeResult {
+    // Too deep to parse: return original code, as if parsing failed
+    if !crate::parser::source_fits(code) {
+        return OptimizeResult { code: code.to_string(), map: None };
+    }
+
     // An application's `.ts` file is compiled to JavaScript already, where `a < b, c > (d)` is no
     // call with type arguments.
     let source_type = SourceType::from_path(filename)

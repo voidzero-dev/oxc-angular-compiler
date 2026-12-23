@@ -280,6 +280,7 @@ fn object_ng_module<'b, 'a>(
 }
 
 /// How a constant's initializer gives a `ModuleWithProviders`.
+#[cfg(feature = "cross_file_elision")]
 pub enum MwpInit<'b, 'a> {
     /// `Class.method(...)` or `ns.Class.method(...)`.
     Call { namespace: Option<&'b str>, class: &'b str, method: &'b str },
@@ -289,6 +290,7 @@ pub enum MwpInit<'b, 'a> {
 
 /// How `init` gives a `ModuleWithProviders`, if it is one of the shapes
 /// ngtsc can evaluate to one.
+#[cfg(feature = "cross_file_elision")]
 pub fn module_with_providers_init<'b, 'a>(init: &'b Expression<'a>) -> Option<MwpInit<'b, 'a>> {
     match evaluated(init) {
         Expression::CallExpression(call) => {
@@ -981,8 +983,8 @@ impl<'a, B: Fn(&str) -> Binding> Walker<'a, '_, '_, B> {
             return self.ask_import(name, Use::Call);
         };
         let module = match function_ng_module(function)? {
-            MwpModule::Value(Expression::Identifier(id)) => id.name.as_str(),
-            MwpModule::Type(TSTypeName::IdentifierReference(id)) => id.name.as_str(),
+            MwpModule::Value(Expression::Identifier(id))
+            | MwpModule::Type(TSTypeName::IdentifierReference(id)) => id.name.as_str(),
             MwpModule::Call { namespace, class, method, .. } => {
                 return self
                     .read_at(function.span.start, |this| this.mwp_call(namespace, class, method));

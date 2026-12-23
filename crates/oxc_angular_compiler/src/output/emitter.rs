@@ -851,21 +851,7 @@ impl JsEmitter {
                     }
                 }
             }
-            OutputExpression::InvokeFunction(e) => {
-                // Emit /*@__PURE__*/ annotation if this is a pure call
-                if e.pure {
-                    ctx.print(PURE_COMMENT);
-                }
-                self.visit_receiver(&e.fn_expr, ctx);
-                // Use optional chaining syntax if this is an optional call
-                if e.optional {
-                    ctx.print("?.(");
-                } else {
-                    ctx.print("(");
-                }
-                self.visit_all_expressions(&e.args, ctx, ",");
-                ctx.print(")");
-            }
+            OutputExpression::InvokeFunction(e) => self.visit_call(e, ctx),
             OutputExpression::Instantiate(e) => {
                 ctx.print("new ");
                 // A user `useClass` like `makeClass()` must not take the
@@ -1080,6 +1066,44 @@ impl JsEmitter {
     /// Visits the receiver of a property or keyed read, or the callee of a call.
     fn visit_receiver(&self, receiver: &OutputExpression<'_>, ctx: &mut EmitterContext) {
         self.visit_parenthesized_if(!is_left_hand_side(receiver), receiver, ctx);
+    }
+
+    /// Visits a call. The calls of a chain (`ɵɵviewQuery(a)(b)…` has one for each query of the
+    /// class) are visited in a loop, so that a long chain needs no deep stack. As with
+    /// [`Self::visit_expression_at`], each has a mark at its start and one at its end; those of the
+    /// outermost one are the caller's.
+    fn visit_call(&self, mut call: &super::ast::InvokeFunctionExpr<'_>, ctx: &mut EmitterContext) {
+        let mut outer_calls = Vec::new();
+        loop {
+            // Emit /*@__PURE__*/ annotation if this is a pure call
+            if call.pure {
+                ctx.print(PURE_COMMENT);
+            }
+            let OutputExpression::InvokeFunction(callee) = &*call.fn_expr else { break };
+            outer_calls.push(call);
+            call = callee;
+            if let Some(span) = call.source_span {
+                ctx.mark(if call.pure { PURE_COMMENT.len() } else { 0 }, span.start);
+            }
+        }
+        self.visit_receiver(&call.fn_expr, ctx);
+        self.visit_call_arguments(call, ctx);
+        while let Some(outer) = outer_calls.pop() {
+            ctx.mark_end(call.source_span);
+            call = outer;
+            self.visit_call_arguments(call, ctx);
+        }
+    }
+
+    fn visit_call_arguments(
+        &self,
+        call: &super::ast::InvokeFunctionExpr<'_>,
+        ctx: &mut EmitterContext,
+    ) {
+        // Use optional chaining syntax if this is an optional call
+        ctx.print(if call.optional { "?.(" } else { "(" });
+        self.visit_all_expressions(&call.args, ctx, ",");
+        ctx.print(")");
     }
 
     /// Visits the operand of a unary operator. Of the expressions that don't print their
@@ -1828,7 +1852,7 @@ fn is_optional_chain(expr: &OutputExpression<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::output::ast::{LiteralExpr, LiteralValue, ReadVarExpr};
+    use crate::output::ast::{InvokeFunctionExpr, LiteralExpr, LiteralValue, ReadVarExpr};
     use oxc_allocator::{Allocator, Box};
     use oxc_str::Ident;
 
@@ -2137,6 +2161,35 @@ mod tests {
             map_tokens(ctx, "let x = y + z;"),
             [(0, 8, 0, 8), (0, 10, 0, 9), (0, 13, 0, 12), (0, 15, 0, 13)]
         );
+    }
+
+    /// A chain of calls is printed in a loop, with the mappings of calls printed in one another.
+    #[test]
+    fn test_source_map_of_chained_calls() {
+        let alloc = Allocator::default();
+        let variable = |name: &'static str| {
+            let name = Ident::from(name);
+            OutputExpression::ReadVar(Box::new_in(ReadVarExpr { name, source_span: None }, &&alloc))
+        };
+        let call = |fn_expr, arg, pure, source_span| {
+            let mut args = oxc_allocator::Vec::new_in(&&alloc);
+            args.push(variable(arg));
+            let call = InvokeFunctionExpr {
+                fn_expr: Box::new_in(fn_expr, &&alloc),
+                args,
+                pure,
+                optional: false,
+                source_span,
+            };
+            OutputExpression::InvokeFunction(Box::new_in(call, &&alloc))
+        };
+        let chain = call(variable("f"), "a", true, Some(Span::new(1, 2)));
+        let chain = call(chain, "b", false, None);
+        let chain = call(chain, "c", false, Some(Span::new(5, 6)));
+        let code = JsEmitter::new().with_marks(true).emit_expression_code(&chain);
+        assert_eq!(code.code, "/*@__PURE__*/ f(a)(b)(c)");
+        let marks: Vec<_> = code.marks.iter().map(|mark| (mark.offset, mark.position)).collect();
+        assert_eq!(marks, [(0, 5), (14, 1), (18, 2), (24, 6)]);
     }
 
     #[test]

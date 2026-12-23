@@ -975,7 +975,8 @@ impl Inner {
         let known = self.modules.declaration_of(file, &decl.name);
         let declaration = known.filter(|known| self.is_on_disk(file, known)).unwrap_or_else(|| {
             let declaration = Arc::new(self.read_declaration(decl));
-            if self.is_on_disk(file, &declaration) {
+            // A file that nests too deep for this thread was not read.
+            if self.is_on_disk(file, &declaration) && !crate::parser::is_depth_limit_reached() {
                 self.modules.add_declaration(file, &decl.name, &declaration);
             }
             declaration

@@ -24,6 +24,7 @@
 use std::collections::HashMap;
 
 use oxc_allocator::Allocator;
+use oxc_angular_compiler::parser::{DepthLimits, with_depth_limits};
 use oxc_angular_compiler::{CompilationMode, ModuleCache, TransformOptions, TransformResult};
 use tempfile::TempDir;
 
@@ -1092,6 +1093,128 @@ fn module_cache_is_believed_until_cleared() {
     assert_contains(&compile(a, Some(&cache), false), "v=1/*E.A*/;");
     cache.clear();
     assert_contains(&compile(a, Some(&cache), false), "v=22/*E.A*/;");
+}
+
+/// The files read come in one order, whichever way the compiler is called and
+/// wherever the project is.
+#[test]
+fn dependencies_are_sorted() {
+    let names = ["v2", "v0", "v5", "v3", "v1", "v4"];
+    let imports: String =
+        names.iter().map(|name| format!("import {{ {name} }} from './{name}';\n")).collect();
+    let main = format!(
+        "import {{ Component, Input }} from '@angular/core';\n{imports}\
+         @Component({{ selector: v0 + v1 + v2, template: v3 + v4 + v5 }}) export class A {{}}\n"
+    );
+    let contents = names.map(|name| format!("export const {name} = '{name}';\n"));
+    let paths = names.map(|name| format!("{name}.ts"));
+    let mut files = vec![("a.ts", main.as_str())];
+    files.extend(paths.iter().map(String::as_str).zip(contents.iter().map(String::as_str)));
+    for jit in [false, true] {
+        for module_cache in [None, Some(ModuleCache::default())] {
+            let options = TransformOptions { module_cache, ..aot(CompilationMode::Full, true) };
+            let result = transform(&files, &TransformOptions { jit, ..options });
+            let read: Vec<_> = result
+                .dependencies
+                .iter()
+                .map(|path| std::path::Path::new(path).file_name().unwrap().to_str().unwrap())
+                .collect();
+            if !jit {
+                assert_eq!(read, ["v0.ts", "v1.ts", "v2.ts", "v3.ts", "v4.ts", "v5.ts"]);
+            }
+            assert!(read.is_sorted(), "{read:?}");
+        }
+    }
+}
+
+/// A tool can write a file with another content of the same size and set the
+/// modification time back.
+#[test]
+fn a_change_that_keeps_size_and_time_is_seen() {
+    const SOURCE: &str = "import { Component } from '@angular/core';\n\
+         import { E } from './e';\n\
+         @Component({ template: '' }) export class A { v = E.A; }\n";
+    let dir = TempDir::new().unwrap();
+    let main = write(&dir, "a.ts", SOURCE);
+    let cache = ModuleCache::default();
+    let compile = |cache: Option<&ModuleCache>| {
+        let options = TransformOptions {
+            resolve_imported_values: true,
+            module_cache: cache.cloned(),
+            ..Default::default()
+        };
+        let allocator = Allocator::default();
+        oxc_angular_compiler::transform_angular_file(
+            &allocator,
+            &main,
+            SOURCE,
+            Some(&options),
+            None,
+        )
+        .code
+    };
+    let time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let write_at_time = |value: u32| {
+        let path = write(&dir, "e.ts", &format!("export const enum E {{ A = {value} }}\n"));
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+    };
+    write_at_time(1);
+    assert_contains(&compile(Some(&cache)), "v = 1");
+    write_at_time(2);
+    // The change time of the file tells it, where there is one.
+    #[cfg(unix)]
+    assert_contains(&compile(None), "v = 2");
+    // A caller that knows says so.
+    cache.clear();
+    assert_contains(&compile(Some(&cache)), "v = 2");
+}
+
+/// A caller first compiles with low depth limits, on a small stack, and only when
+/// something nests deeper again without them (as the NAPI binding does). When an
+/// imported file is what nests deeper, the first try must not leave it unread in
+/// the `ModuleCache`.
+#[test]
+fn a_deep_imported_file_is_read_without_the_lower_limits() {
+    let deep = format!("export const deep = {}{};\n", "[".repeat(40), "]".repeat(40));
+    let dep = format!(
+        "{deep}import {{ Component, Injectable }} from '@angular/core';\n\
+         export const NAME = 'x-dep';\n\
+         export const enum E {{ A = 7 }}\n\
+         @Injectable() export class Base {{ constructor(b: B) {{}} }}\nclass B {{}}\n\
+         @Component({{ selector: 'x-d', template: '' }}) export class D {{}}\n"
+    );
+    let main = "import { Component, NgModule } from '@angular/core';\n\
+                import { Base, D, E, NAME } from './dep';\n\
+                @Component({ selector: NAME, template: '' })\n\
+                export class A extends Base { v = E.A; }\n\
+                @NgModule({ imports: [D] }) export class N {}\n";
+    let dir = TempDir::new().unwrap();
+    write(&dir, "dep.ts", &dep);
+    let path = write(&dir, "a.ts", main);
+    let compile = |cache: &ModuleCache| {
+        let options = TransformOptions {
+            module_cache: Some(cache.clone()),
+            ..aot(CompilationMode::Full, true)
+        };
+        let allocator = Allocator::default();
+        let result = oxc_angular_compiler::transform_angular_file(
+            &allocator,
+            &path,
+            main,
+            Some(&options),
+            None,
+        );
+        (result.diagnostics.iter().map(ToString::to_string).collect::<Vec<_>>(), result.code)
+    };
+    let expected = compile(&ModuleCache::default());
+    assert_eq!(expected.0, Vec::<String>::new());
+    for read in ["\"x-dep\"", "ɵɵInheritDefinitionFeature", "v = 7", "defineInjector({})"] {
+        assert_contains(&expected.1, read);
+    }
+    let limits = DepthLimits { source: 32, ..DepthLimits::MAX };
+    let cache = ModuleCache::default();
+    assert!(with_depth_limits(limits, || compile(&cache)).is_err());
+    assert_eq!(compile(&cache), expected);
 }
 
 /// The tsconfig's `lib` is read through its `extends` chain each time a

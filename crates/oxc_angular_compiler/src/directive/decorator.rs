@@ -20,7 +20,7 @@ use super::evaluator::{
 };
 use super::metadata::{
     ControlCreate, R3DirectiveMetadata, R3DirectiveMetadataBuilder, R3HostDirectiveMetadata,
-    R3HostMetadata, R3InputMetadata,
+    R3HostMetadata, R3InputMetadata, assign_all,
 };
 use super::property_decorators::{try_unwrap_forward_ref, unwrap_expression};
 use crate::ast::expression::AngularExpression;
@@ -35,6 +35,7 @@ use crate::parser::TemplateSyntax;
 use crate::parser::expression::{BindingParser, SimpleExpressionChecker, is_keyword};
 use crate::pipeline::selector::CssSelector;
 use crate::r3::CORE;
+use crate::util::LineIndex;
 use crate::util::chars::js_trim;
 use crate::util::legacy_animation::{
     legacy_animation_event_errors, split_legacy_animation_event_name,
@@ -264,10 +265,9 @@ pub fn extract_directive_metadata<'a>(
 
     if let Some(io) = io {
         let fields = std::mem::replace(&mut metadata.inputs, Vec::new_in(&allocator));
-        metadata.inputs =
-            merge_by_class_property(io.inputs, fields, |i| i.class_property_name.as_str());
+        metadata.inputs = merge_by_class_property(io.inputs, fields, |i| i.class_property_name);
         let fields = std::mem::replace(&mut metadata.outputs, Vec::new_in(&allocator));
-        metadata.outputs = merge_by_class_property(io.outputs, fields, |o| o.0.as_str());
+        metadata.outputs = merge_by_class_property(io.outputs, fields, |o| o.0);
     }
 
     Some(metadata)
@@ -275,7 +275,7 @@ pub fn extract_directive_metadata<'a>(
 
 /// The first method `name() {}` ngtsc's reflection lists for `class`: not a
 /// static one, an accessor or one with a computed key (`['ngOnChanges']() {}`).
-pub(crate) fn reflected_method<'c, 'a>(
+pub fn reflected_method<'c, 'a>(
     class: &'c Class<'a>,
     name: &str,
 ) -> Option<&'c MethodDefinition<'a>> {
@@ -295,7 +295,7 @@ pub(crate) fn reflected_method<'c, 'a>(
 /// ngtsc's `extractControlDirectiveDefinition`: a class with a `ɵngControlCreate`
 /// method is a control directive, which may name a pass-through input in the
 /// type of the first parameter (`host: ControlDirectiveHost<'formField'>`).
-pub(crate) fn extract_control_create<'a>(class: &Class<'a>) -> Option<ControlCreate<'a>> {
+pub fn extract_control_create<'a>(class: &Class<'a>) -> Option<ControlCreate<'a>> {
     let method = reflected_method(class, "ɵngControlCreate")?;
     let pass_through_input = || {
         let param = method.value.params.items.first()?;
@@ -329,6 +329,8 @@ pub struct StringConsts<'a> {
     program: Option<&'a Program<'a>>,
     /// The file's path, for the messages of the expression parser.
     path: &'a str,
+    /// The lines of the file, for the messages of the expression parser.
+    lines: std::cell::OnceCell<LineIndex<'a>>,
     /// Built on first use: most files have no decorator metadata to evaluate.
     scope: std::cell::OnceCell<FileScope<'a>>,
     /// The file's type and value declarations, built on first use and shared
@@ -420,6 +422,7 @@ impl<'a> StringConsts<'a> {
             strings: HashMap::default(),
             program: Some(program),
             path: "",
+            lines: std::cell::OnceCell::new(),
             scope: std::cell::OnceCell::new(),
             local_decls: std::cell::OnceCell::new(),
             #[cfg(feature = "cross_file_elision")]
@@ -457,6 +460,7 @@ impl<'a> StringConsts<'a> {
             strings,
             program: self.program,
             path: self.path,
+            lines: std::cell::OnceCell::new(),
             scope: scope.into(),
             local_decls: decls.map(Into::into).unwrap_or_default(),
             #[cfg(feature = "cross_file_elision")]
@@ -482,6 +486,11 @@ impl<'a> StringConsts<'a> {
             .collect();
         nested.strings.extend(strings);
         nested
+    }
+
+    fn lines(&self) -> &LineIndex<'a> {
+        let source = || self.program.map_or("", |program| program.source_text);
+        self.lines.get_or_init(|| LineIndex::of_file(source()))
     }
 
     /// The file's top-level declarations, for the partial evaluator.
@@ -704,6 +713,7 @@ pub fn collect_string_consts<'a>(
         strings: HashMap::default(),
         program: Some(program),
         path: "",
+        lines: std::cell::OnceCell::new(),
         scope: std::cell::OnceCell::new(),
         local_decls: std::cell::OnceCell::new(),
         #[cfg(feature = "cross_file_elision")]
@@ -880,7 +890,7 @@ pub(crate) struct DecoratorIo<'a> {
 /// ngtsc's `reflectObjectLiteral`, computed keys (`[K]: ...`, `['x']: ...`),
 /// methods, accessors and spreads name none, and of two properties with one
 /// name the last one counts.
-pub(crate) fn config_options<'a>(
+pub fn config_options<'a>(
     config: &'a ObjectExpression<'a>,
 ) -> impl Iterator<Item = (&'a str, &'a ObjectProperty<'a>)> {
     config.properties.iter().enumerate().filter_map(|(index, prop)| {
@@ -907,7 +917,7 @@ fn config_option<'a>(
 
 /// The value of the option `name` in a decorator metadata object (see
 /// [`config_options`]).
-pub(crate) fn config_property<'a>(
+pub fn config_property<'a>(
     config: &'a ObjectExpression<'a>,
     name: &str,
 ) -> Option<&'a Expression<'a>> {
@@ -919,7 +929,7 @@ pub(crate) fn config_property<'a>(
 /// [`Value::wrong_type_error`]), or, when the value comes from another module
 /// that no resolver read, why oxc can't tell: ngtsc would read that file, and
 /// `subject` depends on it.
-pub(crate) fn value_error(
+pub fn value_error(
     subject: &str,
     message: impl FnOnce() -> String,
     value: &Value<'_>,
@@ -1055,13 +1065,10 @@ pub(crate) fn parse_decorator_io<'a>(
                     let error = match item {
                         Value::String(s) => {
                             let (class_name, binding_name) = parse_mapping_string(s);
-                            upsert_input(
-                                &mut io.inputs,
-                                R3InputMetadata {
-                                    binding_property_name: alloc(binding_name),
-                                    ..R3InputMetadata::simple(alloc(class_name))
-                                },
-                            );
+                            io.inputs.push(R3InputMetadata {
+                                binding_property_name: alloc(binding_name),
+                                ..R3InputMetadata::simple(alloc(class_name))
+                            });
                             None
                         }
                         Value::Object(_) => parse_input_object(
@@ -1087,6 +1094,7 @@ pub(crate) fn parse_decorator_io<'a>(
                     };
                     io.input_error = io.input_error.take().or(error);
                 }
+                io.inputs = assigned_to_object(allocator, io.inputs, |i| i.class_property_name);
             }
             other => {
                 io.input_error = Some(io_error(
@@ -1108,11 +1116,7 @@ pub(crate) fn parse_decorator_io<'a>(
                     match item {
                         Value::String(s) => {
                             let (class_name, binding_name) = parse_mapping_string(s);
-                            upsert_meta(
-                                &mut io.outputs,
-                                (alloc(class_name), alloc(binding_name)),
-                                |o| o.0.as_str(),
-                            );
+                            io.outputs.push((alloc(class_name), alloc(binding_name)));
                         }
                         other => {
                             io.output_error = io.output_error.take().or_else(|| {
@@ -1124,6 +1128,7 @@ pub(crate) fn parse_decorator_io<'a>(
                         }
                     }
                 }
+                io.outputs = assigned_to_object(allocator, io.outputs, |o| o.0);
             }
             other => {
                 io.output_error = Some(io_error(
@@ -1199,16 +1204,13 @@ fn parse_input_object<'a>(
         }
         None => (None, None),
     };
-    upsert_input(
-        &mut io.inputs,
-        R3InputMetadata {
-            class_property_name: Ident::from(allocator.alloc_str(name)),
-            binding_property_name: Ident::from(allocator.alloc_str(alias)),
-            required,
-            is_signal: false,
-            transform_function,
-        },
-    );
+    io.inputs.push(R3InputMetadata {
+        class_property_name: Ident::from(allocator.alloc_str(name)),
+        binding_property_name: Ident::from(allocator.alloc_str(alias)),
+        required,
+        is_signal: false,
+        transform_function,
+    });
     error
 }
 
@@ -1237,17 +1239,17 @@ pub(crate) fn transform_expression<'a>(
 /// The inputs (class property name, public name, whether it's required) and
 /// outputs (class property name, public name) that `class`, a directive or
 /// component, declares itself. `None` when one of its lists can't be read.
-pub(crate) type DeclaredBindings<'a> =
+pub type DeclaredBindings<'a> =
     (std::vec::Vec<(Ident<'a>, Ident<'a>, bool)>, std::vec::Vec<(Ident<'a>, Ident<'a>)>);
 
-pub(crate) fn declared_bindings<'a>(
+pub fn declared_bindings<'a>(
     allocator: &'a Allocator,
     class: &'a Class<'a>,
     source_text: &'a str,
     consts: &StringConsts<'a>,
 ) -> Option<DeclaredBindings<'a>> {
     let (config, _) = angular_decorator_config(class, consts)?;
-    let name: Ident<'a> = class.id.as_ref()?.name.into();
+    let name: Ident<'a> = class.id.as_ref()?.name;
     let fields = R3DirectiveMetadataBuilder::new(allocator)
         .name(name)
         .r#type(OutputAstBuilder::variable(allocator, name))
@@ -1259,8 +1261,8 @@ pub(crate) fn declared_bindings<'a>(
         if io.input_error.is_some() || io.output_error.is_some() {
             return None;
         }
-        inputs = merge_by_class_property(io.inputs, inputs, |i| i.class_property_name.as_str());
-        outputs = merge_by_class_property(io.outputs, outputs, |o| o.0.as_str());
+        inputs = merge_by_class_property(io.inputs, inputs, |i| i.class_property_name);
+        outputs = merge_by_class_property(io.outputs, outputs, |o| o.0);
     }
     let inputs = inputs
         .iter()
@@ -1272,16 +1274,14 @@ pub(crate) fn declared_bindings<'a>(
 /// declaration replaces the metadata entry in place, new members are appended.
 /// The result is ordered like the keys of a JavaScript object: integer-like
 /// keys first, in ascending order.
-pub(crate) fn merge_by_class_property<T>(
-    mut from_meta: Vec<'_, T>,
+pub fn merge_by_class_property<'a, T>(
+    mut from_meta: Vec<'a, T>,
     from_fields: impl IntoIterator<Item = T>,
-    key: impl Fn(&T) -> &str,
-) -> Vec<'_, T> {
-    for field in from_fields {
-        upsert(&mut from_meta, field, &key);
-    }
+    key: impl Fn(&T) -> Ident<'a>,
+) -> Vec<'a, T> {
+    assign_all(&mut from_meta, from_fields, &key);
     // A stable sort: the other keys keep their insertion order.
-    from_meta.sort_by_key(|item| array_index(key(item)).unwrap_or(u32::MAX));
+    from_meta.sort_by_key(|item| array_index(key(item).as_str()).unwrap_or(u32::MAX));
     from_meta
 }
 
@@ -1292,25 +1292,19 @@ fn array_index(key: &str) -> Option<u32> {
     (index != u32::MAX && index.to_string() == key).then_some(index)
 }
 
-/// Insert keyed by class property name, like assigning to a JS object: a
-/// repeated key keeps its first position and takes the later value.
-fn upsert<T>(list: &mut Vec<'_, T>, item: T, key: impl Fn(&T) -> &str) {
-    match list.iter().position(|existing| key(existing) == key(&item)) {
-        Some(i) => list[i] = item,
-        None => list.push(item),
-    }
-}
-
-/// [`upsert`] for a metadata entry. ngtsc assigns those to a plain object, where
-/// `__proto__` sets the prototype instead, so that entry is dropped.
-fn upsert_meta<T>(list: &mut Vec<'_, T>, item: T, key: impl Fn(&T) -> &str) {
-    if key(&item) != "__proto__" {
-        upsert(list, item, key);
-    }
-}
-
-fn upsert_input<'a>(inputs: &mut Vec<'a, R3InputMetadata<'a>>, input: R3InputMetadata<'a>) {
-    upsert_meta(inputs, input, |i| i.class_property_name.as_str());
+/// The entries of an `inputs:` or `outputs:` array as ngtsc assigns them to a
+/// plain object by class property name: a repeated key keeps its first position
+/// and takes the later value, and `__proto__` sets the prototype instead, so
+/// that entry is dropped.
+fn assigned_to_object<'a, T>(
+    allocator: &'a Allocator,
+    entries: Vec<'a, T>,
+    key: impl Fn(&T) -> Ident<'a>,
+) -> Vec<'a, T> {
+    let mut object = Vec::new_in(&allocator);
+    let entries = entries.into_iter().filter(|entry| key(entry) != "__proto__");
+    assign_all(&mut object, entries, &key);
+    object
 }
 
 /// Angular's `@Component` / `@Directive` decorator on `class` (imported from
@@ -1730,7 +1724,7 @@ fn duplicate_binding(message: String, span: Span, first: Span) -> FatalError {
 /// `@Component` / `@Directive`: a list or a `:not()` in a `:not()`, or an
 /// unescaped `$`. ngtsc doesn't catch it, so the build fails with no position
 /// and no code; here it is at the `selector` value.
-pub(crate) fn selector_syntax_error<'a>(
+pub fn selector_syntax_error<'a>(
     class: &'a Class<'a>,
     consts: &StringConsts<'a>,
 ) -> Option<OxcDiagnostic> {
@@ -1783,7 +1777,7 @@ fn directive_selector_error<'a>(
 
 /// The error for a `standalone` or `signals` flag that isn't a boolean, which
 /// ngtsc reads at the end of `extractDirectiveMetadata`, after the constructor.
-pub(crate) fn directive_flag_error<'a>(
+pub fn directive_flag_error<'a>(
     class: &'a Class<'a>,
     consts: &StringConsts<'a>,
     angular_version: Option<AngularVersion>,
@@ -2082,7 +2076,7 @@ fn injectable_requires_valid_ctor(decorator: &Decorator<'_>) -> Option<bool> {
 ///
 /// `inherited` finds the constructor (see [`inherited_ctor`]): it only runs for
 /// a class these checks are about.
-pub(crate) fn inherited_ctor_errors<'a>(
+pub fn inherited_ctor_errors<'a>(
     class: &'a Class<'a>,
     consts: &StringConsts<'a>,
     strict: bool,
@@ -2156,7 +2150,8 @@ const MAX_BASE_STEPS: u32 = 64;
 /// A base class that an `extends` clause reads from another module, for the
 /// walk of [`inherited_ctor`] to go on in the file that declares it.
 #[derive(Debug, Clone)]
-pub(crate) struct ImportedBase {
+#[cfg_attr(not(feature = "cross_file_elision"), expect(dead_code))]
+pub struct ImportedBase {
     /// The module specifier, as the file with the `extends` clause writes it.
     pub module: std::string::String,
     /// The export of the module (`"default"` for a default import), then
@@ -2170,7 +2165,7 @@ pub(crate) struct ImportedBase {
 
 /// The constructor a class inherits.
 #[derive(Debug, Clone)]
-pub(crate) struct InheritedCtor {
+pub struct InheritedCtor {
     /// The class that declares it.
     pub class_name: std::string::String,
     pub kind: CtorKind,
@@ -2178,7 +2173,7 @@ pub(crate) struct InheritedCtor {
 
 /// What ngtsc's checks need of an inherited constructor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CtorKind {
+pub enum CtorKind {
     /// It has no parameters.
     Empty,
     /// It has parameters, and the class has no Angular decorator.
@@ -2192,7 +2187,7 @@ pub(crate) enum CtorKind {
 
 /// The file the walk of [`inherited_ctor`] is in.
 #[derive(Clone, Copy)]
-pub(crate) struct CtorScope<'s, 'a> {
+pub struct CtorScope<'s, 'a> {
     pub consts: &'s StringConsts<'a>,
     /// To resolve names where they are written, and to tell
     /// [`CtorKind::Invalid`]: only the classes and `const`s at the top level of
@@ -2203,7 +2198,7 @@ pub(crate) struct CtorScope<'s, 'a> {
 /// The first constructor above `class`, of the class its `extends` clause names
 /// or that one's bases (ngtsc's `findInheritedCtor`): only called for a class
 /// without one. A base imported from another module is handed to `imported`.
-pub(crate) fn inherited_ctor<'a>(
+pub fn inherited_ctor<'a>(
     class: &'a Class<'a>,
     scope: CtorScope<'_, 'a>,
     imported: &dyn Fn(ImportedBase) -> Option<InheritedCtor>,
@@ -2214,7 +2209,7 @@ pub(crate) fn inherited_ctor<'a>(
 /// The first constructor from `start` up its bases: `start` itself counts, for
 /// the walk that goes on at an imported base in the base's file. At most
 /// `steps` `extends` clauses are read.
-pub(crate) fn first_ctor<'a>(
+pub fn first_ctor<'a>(
     start: &'a Class<'a>,
     scope: CtorScope<'_, 'a>,
     imported: &dyn Fn(ImportedBase) -> Option<InheritedCtor>,
@@ -2260,7 +2255,7 @@ pub(crate) fn first_ctor<'a>(
 /// `@Service` and one that `jit: true` keeps from being analyzed, or a class
 /// with a static `ɵprov` or `ɵfac`. A decorator with an error registers nothing
 /// (see [`FailedClasses`]).
-pub(crate) fn registers_injectable<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>) -> bool {
+pub fn registers_injectable<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>) -> bool {
     let failed = consts.failed_classes();
     class.decorators.iter().any(|decorator| {
         match super::angular_class_decorator(decorator, consts) {
@@ -2402,7 +2397,7 @@ fn base_of_value<'a>(
 /// the alias takes a step. The walk goes on here in the file that exports an
 /// imported base under such a name.
 #[cfg(feature = "cross_file_elision")]
-pub(crate) fn first_ctor_of_alias<'a>(
+pub fn first_ctor_of_alias<'a>(
     name: &'a str,
     scope: CtorScope<'_, 'a>,
     imported: &dyn Fn(ImportedBase) -> Option<InheritedCtor>,
@@ -2491,7 +2486,7 @@ fn registers_invalid_ctor<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>) -
 /// `@NgModule` read it (ngtsc's `unwrapExpression`): `Ok(None)` for no
 /// argument, `Ok(Some(config))` for an object literal (in `(...)` or `as`
 /// too), `Err(())` for anything else or no call.
-pub(crate) fn decorator_args<'a>(
+pub fn decorator_args<'a>(
     decorator: &'a Decorator<'a>,
 ) -> Result<Option<&'a ObjectExpression<'a>>, ()> {
     let Expression::CallExpression(call) = &decorator.expression else { return Err(()) };
@@ -2504,7 +2499,7 @@ pub(crate) fn decorator_args<'a>(
 /// The object literal a class decorator is called with, as ngtsc's handlers of
 /// `@Component`, `@Directive`, `@Pipe` and `@NgModule` read it: in parentheses
 /// or an `as` cast too (`unwrapExpression`).
-pub(crate) fn class_decorator_config<'a>(
+pub fn class_decorator_config<'a>(
     decorator: &'a Decorator<'a>,
 ) -> Option<&'a ObjectExpression<'a>> {
     let Expression::CallExpression(call) = &decorator.expression else { return None };
@@ -3119,18 +3114,18 @@ fn evaluate_host_metadata_uncached<'a>(
     // kinds in `parseHostBindings` afterwards, and `verifyHostBindings` last:
     // the first error of an earlier step wins over every later one.
     let mut parse_error = None;
+    // The value a key ends up with is its last one.
+    let mut last_props: HashMap<&str, &Prop<'a>> =
+        props.iter().map(|prop| (prop.key.as_str(), prop)).collect();
     for prop in props {
         // `hostMetaMap.forEach` assigns to `hostMetadata['__proto__']`, which
         // sets the object's prototype instead of adding a key, so the entry
-        // never reaches `parseHostBindings` (as in `upsert_meta`).
+        // never reaches `parseHostBindings` (as in `assigned_to_object`).
         if prop.key == "__proto__" {
             continue;
         }
-        if entries.iter().any(|(key, _)| key.as_str() == prop.key) {
-            continue;
-        }
-        // The value the key ends up with: its last one.
-        let last = host.prop(&prop.key).unwrap_or(prop);
+        // A key is where it was first written.
+        let Some(last) = last_props.remove(prop.key.as_str()) else { continue };
         let value = match &last.value {
             Value::Enum { value, .. } => value,
             value => value,
@@ -3227,7 +3222,7 @@ fn host_binding_errors<'a>(
 /// Not every version has a binding for a `[]` / `()` key (see [`HostKey::of`])
 /// and reads namespaced names (see
 /// [`AngularVersion::verifies_namespaced_host_bindings`]).
-pub(crate) fn host_errors<'k, 'a: 'k>(
+pub fn host_errors<'k, 'a: 'k>(
     allocator: &'a Allocator,
     entries: impl Iterator<Item = (&'k str, &'k str)> + Clone,
     angular_version: Option<AngularVersion>,
@@ -3438,8 +3433,7 @@ fn host_metadata_error<'a>(
     let first = errors.first()?;
     let span = host_error_span(first, expr);
     // The parser is told that the text is at the start of the `host` value.
-    let source = consts.program().map_or("", |program| program.source_text);
-    let (line, column) = crate::util::file_line_and_column(source, expr.span().start);
+    let (line, column) = consts.lines().line_and_column(expr.span().start);
     let errors: std::vec::Vec<String> =
         errors.iter().map(|error| with_parser_position(error, consts.path, line, column)).collect();
     Some(FatalError::new(ErrorCode::HostBindingParseError, errors.join("\n"), span))
@@ -3455,7 +3449,7 @@ fn host_error_span(error: &str, host: &Expression<'_>) -> Span {
         let text = match &property.value {
             Expression::StringLiteral(string) => string.value.as_str()?,
             Expression::TemplateLiteral(template) => {
-                template.single_quasi().and_then(|quasi| quasi.as_str())?
+                template.single_quasi().and_then(oxc_str::JSStr::as_str)?
             }
             _ => return None,
         };
@@ -3526,7 +3520,7 @@ pub struct HostDirectiveEntry<'a> {
 }
 
 /// Where a host directive is declared.
-pub(crate) enum HostDirectiveDeclaration<'a> {
+pub enum HostDirectiveDeclaration<'a> {
     Local(&'a Class<'a>),
     /// In another file.
     #[cfg(feature = "cross_file_elision")]
@@ -3555,7 +3549,7 @@ pub fn evaluate_host_directives<'a>(
 
 /// The error for the `hostDirectives` of a class: a value that isn't an array,
 /// an entry that isn't a reference to a class, or a mapping that isn't a string.
-pub(crate) fn host_directives_error<'a>(
+pub fn host_directives_error<'a>(
     allocator: &'a Allocator,
     class: &'a Class<'a>,
     consts: &StringConsts<'a>,

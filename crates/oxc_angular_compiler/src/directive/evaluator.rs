@@ -1508,7 +1508,7 @@ pub(crate) enum StaticValue {
 
 /// A class, function or static method, or a module, of another file.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ForeignRef {
+pub struct ForeignRef {
     /// The file, as the resolver names it.
     pub file: String,
     /// The name the file declares it by at its top level, and for a static
@@ -1547,7 +1547,7 @@ impl StaticValue {
                 },
             },
             Value::Reference { kind: RefKind::Import { target: Some(target), .. }, .. } => {
-                Self::Reference(target.clone())
+                Self::Reference(std::rc::Rc::clone(target))
             }
             Value::Forward(value) => match part(value) {
                 Self::Reference(target) => Self::Forward(target),
@@ -2005,7 +2005,7 @@ fn core_enum(module: &str, name: &str) -> Option<CoreEnum> {
 
 /// ngtsc's `resolveEnumValue`: the member of `@angular/core`'s enum `name` that
 /// `expr` evaluates to, or else its value.
-pub(crate) fn evaluate_core_enum<'a>(
+pub fn evaluate_core_enum<'a>(
     expr: &'a Expression<'a>,
     name: &str,
     consts: &super::StringConsts<'a>,
@@ -2017,7 +2017,7 @@ pub(crate) fn evaluate_core_enum<'a>(
 }
 
 /// `expr` as the boolean ngtsc's evaluator reads, or else its value.
-pub(crate) fn evaluate_boolean<'a>(
+pub fn evaluate_boolean<'a>(
     expr: &'a Expression<'a>,
     consts: &super::StringConsts<'a>,
 ) -> Result<bool, Value<'a>> {
@@ -2186,7 +2186,7 @@ enum Key<'k> {
 
 /// How much an evaluator has left for what it calls in another file.
 #[cfg(feature = "cross_file_elision")]
-pub(crate) struct Budget {
+pub struct Budget {
     depth: u16,
     fuel: Cell<u32>,
 }
@@ -3373,7 +3373,8 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             Value::String(s) if matches!(key, Key::Str("concat")) => {
                 Value::Builtin(Builtin::StringConcat(s))
             }
-            Value::Module { specifier: _specifier, local } => {
+            #[cfg_attr(not(feature = "cross_file_elision"), expect(unused_variables))]
+            Value::Module { specifier, local } => {
                 // `ns.x`: the resolver answers with `x`'s value in `module`,
                 // like the identifier path does for `import { x }`.
                 #[cfg(not(feature = "cross_file_elision"))]
@@ -3381,8 +3382,8 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                 #[cfg(feature = "cross_file_elision")]
                 let target = match self
                     .resolver()
-                    .filter(|_| core_enum(_specifier, &key_str()).is_none())
-                    .and_then(|resolver| resolver.resolve(_specifier, &key_str()))
+                    .filter(|_| core_enum(specifier, &key_str()).is_none())
+                    .and_then(|resolver| resolver.resolve(specifier, &key_str()))
                 {
                     Some(StaticValue::Reference(target)) => Some(target),
                     Some(value) => return value.to_value(&key_str()),
@@ -3499,8 +3500,9 @@ impl<'s, 'a> Evaluator<'s, 'a> {
 
 /// What ngtsc checks of the function an input `transform` names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TransformFunction {
+pub enum TransformFunction {
     /// Not a function: a class.
+    #[cfg(feature = "cross_file_elision")]
     No,
     Generic,
     Overloaded,
@@ -3541,6 +3543,7 @@ impl TransformFunction {
     /// the class of the input.
     fn error(self) -> Option<(&'static str, bool)> {
         Some(match self {
+            #[cfg(feature = "cross_file_elision")]
             Self::No => ("Input transform must be a function", true),
             Self::Generic => ("Input transform function cannot be generic", true),
             Self::Overloaded => ("Input transform function cannot have multiple signatures", true),
@@ -3705,7 +3708,7 @@ pub(crate) fn transform_error<'a>(
 
 /// The node of ngtsc's `value.node`: a function expression, the declaration a
 /// reference resolves to, or else the expression written.
-pub(crate) fn value_node_span(value: &Value<'_>, expr_span: Span, scope: &FileScope<'_>) -> Span {
+pub fn value_node_span(value: &Value<'_>, expr_span: Span, scope: &FileScope<'_>) -> Span {
     let visible = |name: &str| scope.declarations(scope.home_block(name));
     let span = match value {
         Value::Function(def) => Some(def.span()),
@@ -4405,7 +4408,7 @@ type TransformParam<'f> =
 /// `transform_param` gives the type for a function of another module, `None`
 /// when that isn't known. Such inputs are left out. `type_ref` names an export
 /// of another module (specifier, export name).
-pub(crate) fn input_transform_types<'a>(
+pub fn input_transform_types<'a>(
     class: &'a Class<'a>,
     consts: &super::StringConsts<'a>,
     source: &'a str,
@@ -4505,7 +4508,7 @@ pub(crate) fn input_transform_types<'a>(
 /// file, `program`, whose own types `other_type` names too, without a
 /// specifier.
 #[cfg(feature = "cross_file_elision")]
-pub(crate) fn imported_transform_type<'a>(
+pub fn imported_transform_type<'a>(
     consts: &super::StringConsts<'a>,
     program: &'a Program<'a>,
     name: &str,

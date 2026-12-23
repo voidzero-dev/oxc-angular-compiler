@@ -1756,6 +1756,7 @@ pub fn clone_arrow_function_ops<'a>(
                 flags: var.flags,
                 view: var.view,
                 local: var.local,
+                unused: var.unused,
             })),
             UpdateOp::Statement(stmt) => cloned.push(UpdateOp::Statement(StatementOp {
                 base: Default::default(),

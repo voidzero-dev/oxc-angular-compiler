@@ -34,7 +34,7 @@ pub fn decode_entity(entity: &str) -> Option<String> {
     // Check for numeric entity
     let Some(digits) = name.strip_prefix('#') else {
         // Named entity
-        return get_named_entities().get(name).map(|s| s.to_string());
+        return get_named_entities().get(name).map(std::string::ToString::to_string);
     };
     let (digits, radix) = match digits.strip_prefix(['x', 'X']) {
         Some(digits) => (digits, 16), // Hex: &#xABC;

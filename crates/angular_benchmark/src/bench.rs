@@ -43,11 +43,11 @@ impl Output {
             Self::Code(code, map) => format!("{code}\n--- map\n{}", map.unwrap_or_default()),
             Self::Transform(mut result) => {
                 use std::fmt::Write as _;
-                fn sorted<V: std::fmt::Debug>(
-                    map: &std::collections::HashMap<String, V>,
+                fn sorted<'m, V: std::fmt::Debug + 'm>(
+                    map: impl IntoIterator<Item = (&'m String, &'m V)>,
                 ) -> Vec<String> {
                     let mut entries: Vec<String> =
-                        map.iter().map(|(key, value)| format!("{key}: {value:?}")).collect();
+                        map.into_iter().map(|(key, value)| format!("{key}: {value:?}")).collect();
                     entries.sort_unstable();
                     entries
                 }

@@ -213,7 +213,7 @@ fn resolve_expression_for_body<'a>(
         &mut expr,
         &|expr, _| {
             if let IrExpression::ExpressionRef(id) = expr {
-                let angular_expr = clone_angular_expression(expressions.get(*id), &allocator);
+                let angular_expr = clone_angular_expression(expressions.get(*id), allocator);
                 *expr = IrExpression::Ast(AllocBox::new_in(angular_expr, &allocator));
             }
         },

@@ -11,21 +11,29 @@
 //!
 //! Note: SavedView variables are created by the `save_restore_view` phase, not here.
 //!
-//! Variables are generated unconditionally and may be optimized away later
-//! if their values are unused.
+//! Angular generates a variable for every name in scope, and the variable
+//! optimization drops the unused ones. A template can have many views and listeners
+//! that see many names, so here a list of ops only gets a variable for the names it reads.
 //!
 //! Ported from Angular's `template/pipeline/src/phases/generate_variables.ts`.
 
+use std::cell::RefCell;
+
 use oxc_allocator::Box;
 use oxc_str::Ident;
+use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::ast::expression::AngularExpression;
 use crate::ir::enums::{SemanticVariableKind, VariableFlags};
 use crate::ir::expression::{
     BoundaryStateExpr, ContextExpr, ContextLetReferenceExpr, GetBoundaryExpr, IrExpression,
-    NextContextExpr, ReferenceExpr, ResolvedPropertyReadExpr, SlotHandle,
+    NextContextExpr, ReferenceExpr, ResolvedPropertyReadExpr, SlotHandle, VisitorContextFlag,
+    transform_expressions_in_create_op, transform_expressions_in_expression,
+    transform_expressions_in_update_op,
 };
 use crate::ir::ops::{CreateOp, SlotId, UpdateOp, UpdateVariableOp, XrefId};
-use crate::pipeline::compilation::ComponentCompilationJob;
+use crate::pipeline::compilation::{ComponentCompilationJob, ViewCompilationUnit};
+use crate::pipeline::expression_store::ExpressionStore;
 
 /// Information about a local reference collected from an element in a view.
 #[derive(Debug, Clone)]
@@ -60,16 +68,101 @@ struct Scope<'a, 'b> {
     view: XrefId,
     /// Context variables (name, value) from the view.
     context_variables: Vec<(Ident<'a>, Ident<'a>)>,
-    /// Alias variables (name, expression) from the view.
-    alias_variables: Vec<(Ident<'a>, IrExpression<'a>)>,
+    /// Alias variables (name, expression) from the view, with the names each reads.
+    alias_variables: Vec<(Ident<'a>, IrExpression<'a>, FxHashSet<Ident<'a>>)>,
     /// Local references collected from elements within the view.
     references: Vec<LocalRefInfo<'a>>,
     /// @let declarations collected from the view.
     let_declarations: Vec<LetDeclarationInfo<'a>>,
     /// `@boundary` blocks declared in the view (their `BoundaryCreateOp` xrefs).
     boundary_variables: Vec<XrefId>,
+    /// The first variable of each name, by its place in the order they are generated in:
+    /// that of the fields above, with the boundary variables after the aliases.
+    names: FxHashMap<Ident<'a>, usize>,
     /// Parent scope, if any.
     parent: Option<&'b Scope<'a, 'b>>,
+}
+
+impl<'a, 'b> Scope<'a, 'b> {
+    /// How many variables come before those of the `@let` declarations.
+    fn first_let(&self) -> usize {
+        self.context_variables.len()
+            + self.alias_variables.len()
+            + self.boundary_variables.len()
+            + self.references.len()
+    }
+
+    /// How many variables a view, or a callback in it (`is_callback`), has of this scope.
+    /// A view reads its own `@let` declarations without one.
+    fn variable_count(&self, view_xref: XrefId, is_callback: bool) -> usize {
+        let has_lets = self.view != view_xref || is_callback;
+        self.first_let() + if has_lets { self.let_declarations.len() } else { 0 }
+    }
+
+    /// Whether an expression in this scope can read a variable by its name.
+    fn has_names(&self) -> bool {
+        self.ancestors().any(|scope| !scope.names.is_empty())
+    }
+
+    /// The scope and those around it, from the inside out.
+    fn ancestors(&self) -> impl Iterator<Item = &Scope<'a, 'b>> {
+        std::iter::successors(Some(self), |scope| scope.parent)
+    }
+}
+
+/// Collects the names read in expressions, which resolve_names looks up in the scope.
+struct NameReads<'e, 'a> {
+    expressions: &'e ExpressionStore<'a>,
+    names: RefCell<FxHashSet<Ident<'a>>>,
+}
+
+impl<'e, 'a> NameReads<'e, 'a> {
+    fn new(expressions: &'e ExpressionStore<'a>) -> Self {
+        Self { expressions, names: RefCell::default() }
+    }
+
+    fn visit(&self, expr: &IrExpression<'a>) {
+        match expr {
+            IrExpression::LexicalRead(read) => {
+                self.names.borrow_mut().insert(read.name);
+            }
+            IrExpression::Ast(expr) => self.visit_angular_expression(expr),
+            IrExpression::ExpressionRef(id) => {
+                self.visit_angular_expression(self.expressions.get(*id));
+            }
+            _ => {}
+        }
+    }
+
+    /// Any property may be the name of a variable: a few more don't matter.
+    fn visit_angular_expression(&self, expr: &AngularExpression<'a>) {
+        if let AngularExpression::PropertyRead(read) = expr {
+            self.names.borrow_mut().insert(read.name);
+        }
+        expr.for_each_child(|child| self.visit_angular_expression(child));
+    }
+
+    // The visitors that resolve_names uses, which may change an expression, see all it reads.
+
+    fn visit_create_op(&self, op: &mut CreateOp<'a>) {
+        let visit = |expr: &mut IrExpression<'a>, _: VisitorContextFlag| self.visit(expr);
+        transform_expressions_in_create_op(op, &visit, VisitorContextFlag::NONE);
+    }
+
+    fn visit_update_ops<'o>(&self, ops: impl Iterator<Item = &'o mut UpdateOp<'a>>)
+    where
+        'a: 'o,
+    {
+        let visit = |expr: &mut IrExpression<'a>, _: VisitorContextFlag| self.visit(expr);
+        for op in ops {
+            transform_expressions_in_update_op(op, &visit, VisitorContextFlag::NONE);
+        }
+    }
+
+    fn visit_expression(&self, expr: &mut IrExpression<'a>) {
+        let visit = |expr: &mut IrExpression<'a>, _: VisitorContextFlag| self.visit(expr);
+        transform_expressions_in_expression(expr, &visit, VisitorContextFlag::NONE);
+    }
 }
 
 /// Generates variable declarations for template contexts.
@@ -129,18 +222,19 @@ fn recursively_process_view<'a, 'b>(
 
     // Second pass: process each action in order, matching Angular's exact sequence.
     // This is critical for XrefId allocation order.
+    let mut listener_reads = listener_reads(job, view_xref, &scope);
+    let mut listener_vars = Vec::with_capacity(listener_reads.len());
     for action in actions {
         match action {
             ProcessAction::RecurseChildView(child_xref) => {
                 recursively_process_view(job, child_xref, Some(&scope));
             }
             ProcessAction::GenerateListenerVars(listener_index) => {
+                let reads = std::mem::take(&mut listener_reads[listener_index]);
                 // Generate variables for listener handler with is_callback=true
-                let listener_vars =
-                    generate_variables_in_scope_for_view(job, view_xref, &scope, true);
-                if !listener_vars.is_empty() {
-                    prepend_listener_variables(job, view_xref, listener_index, listener_vars);
-                }
+                listener_vars.push(generate_variables_in_scope_for_view(
+                    job, view_xref, &scope, true, reads,
+                ));
             }
             ProcessAction::ProcessRepeater {
                 body_view,
@@ -160,8 +254,9 @@ fn recursively_process_view<'a, 'b>(
                 // 22.1.0-next.6 to 22.2 declares it in the create block of the view, and the track
                 // function outside of that reads `ref_r1`: a ReferenceError, which is not copied.
                 if has_track_by_ops {
+                    let reads = track_by_reads(job, view_xref, repeater_xref);
                     let track_vars =
-                        generate_variables_in_scope_for_view(job, view_xref, &scope, false);
+                        generate_variables_in_scope_for_view(job, view_xref, &scope, false, reads);
                     if !track_vars.is_empty() {
                         prepend_track_by_variables(job, view_xref, repeater_xref, track_vars);
                     }
@@ -170,13 +265,105 @@ fn recursively_process_view<'a, 'b>(
         }
     }
 
+    prepend_listener_variables(job, view_xref, listener_vars);
+
     // Generate variables for the view's update phase (matches Angular line 76)
-    let variables = generate_variables_in_scope_for_view(job, view_xref, &scope, false);
+    let reads = update_reads(job, view_xref, &scope);
+    let variables = generate_variables_in_scope_for_view(job, view_xref, &scope, false, reads);
     prepend_variables_to_update(job, view_xref, variables);
 
     // Generate variables for arrow functions (matches Angular lines 78-82)
     // Arrow functions need variables with is_callback=true like listeners
-    prepend_variables_to_arrow_functions(job, view_xref, &scope, parent_scope);
+    prepend_variables_to_arrow_functions(job, view_xref, &scope);
+}
+
+/// The view `view_xref`, and the job's stored expressions.
+fn view_and_expressions<'j, 'a>(
+    job: &'j mut ComponentCompilationJob<'a>,
+    view_xref: XrefId,
+) -> Option<(&'j mut ViewCompilationUnit<'a>, &'j ExpressionStore<'a>)> {
+    let view = if view_xref == job.root.xref {
+        &mut job.root
+    } else {
+        job.views.get_mut(&view_xref)?.as_mut()
+    };
+    Some((view, &job.expressions))
+}
+
+/// The names each listener of a view reads, in order.
+fn listener_reads<'a>(
+    job: &mut ComponentCompilationJob<'a>,
+    view_xref: XrefId,
+    scope: &Scope<'a, '_>,
+) -> Vec<FxHashSet<Ident<'a>>> {
+    let Some((view, expressions)) = view_and_expressions(job, view_xref) else {
+        return Vec::new();
+    };
+    let has_names = scope.has_names();
+    let mut all_reads = Vec::new();
+    for op in view.create.iter_mut() {
+        let (handler_ops, handler_expression) = match op {
+            CreateOp::Listener(listener) => {
+                (&mut listener.handler_ops, listener.handler_expression.as_mut())
+            }
+            CreateOp::TwoWayListener(listener) => (&mut listener.handler_ops, None),
+            CreateOp::AnimationListener(listener) => (&mut listener.handler_ops, None),
+            CreateOp::Animation(animation) => (&mut animation.handler_ops, None),
+            _ => continue,
+        };
+        let reads = NameReads::new(expressions);
+        if has_names {
+            reads.visit_update_ops(handler_ops.iter_mut());
+            if let Some(expr) = handler_expression {
+                reads.visit_expression(expr);
+            }
+        }
+        all_reads.push(reads.names.into_inner());
+    }
+    all_reads
+}
+
+/// The names the update ops of a view read. The `track` expressions of its `@for` blocks
+/// see the variables of the update ops too (see `build_track_scope` in resolve_names).
+fn update_reads<'a>(
+    job: &mut ComponentCompilationJob<'a>,
+    view_xref: XrefId,
+    scope: &Scope<'a, '_>,
+) -> FxHashSet<Ident<'a>> {
+    if !scope.has_names() {
+        return FxHashSet::default();
+    }
+    let Some((view, expressions)) = view_and_expressions(job, view_xref) else {
+        return FxHashSet::default();
+    };
+    let reads = NameReads::new(expressions);
+    reads.visit_update_ops(view.update.iter_mut());
+    for op in view.create.iter_mut() {
+        if matches!(op, CreateOp::RepeaterCreate(_)) {
+            reads.visit_create_op(op);
+        }
+    }
+    reads.names.into_inner()
+}
+
+/// The names the track_by_ops of a repeater read.
+fn track_by_reads<'a>(
+    job: &mut ComponentCompilationJob<'a>,
+    view_xref: XrefId,
+    repeater_xref: XrefId,
+) -> FxHashSet<Ident<'a>> {
+    let Some((view, expressions)) = view_and_expressions(job, view_xref) else {
+        return FxHashSet::default();
+    };
+    let reads = NameReads::new(expressions);
+    for op in view.create.iter_mut() {
+        if let CreateOp::RepeaterCreate(repeater) = op
+            && repeater.xref == repeater_xref
+        {
+            reads.visit_update_ops(repeater.track_by_ops.iter_mut().flatten());
+        }
+    }
+    reads.names.into_inner()
 }
 
 /// Collect process actions from a view's create ops in iteration order.
@@ -271,41 +458,26 @@ fn collect_process_actions(
     actions
 }
 
-/// Prepend variables to a listener's handler_ops (identified by listener index).
+/// Prepend the variables of each listener of a view, in order, to its handler_ops.
 fn prepend_listener_variables<'a>(
     job: &mut ComponentCompilationJob<'a>,
     view_xref: XrefId,
-    listener_index: usize,
-    variables: Vec<UpdateOp<'a>>,
+    listener_vars: Vec<Vec<UpdateOp<'a>>>,
 ) {
-    let is_root = view_xref == job.root.xref;
-    let view = if is_root {
-        &mut job.root
-    } else if let Some(v) = job.views.get_mut(&view_xref) {
-        v.as_mut()
-    } else {
-        return;
-    };
-
     let allocator = job.allocator;
-
-    // Find the nth listener op and prepend variables
-    let mut current_listener = 0usize;
+    let Some((view, _)) = view_and_expressions(job, view_xref) else { return };
+    let mut listener_vars = listener_vars.into_iter();
     for op in view.create.iter_mut() {
         let handler_ops = match op {
-            CreateOp::Listener(listener) => Some(&mut listener.handler_ops),
-            CreateOp::TwoWayListener(listener) => Some(&mut listener.handler_ops),
-            CreateOp::AnimationListener(listener) => Some(&mut listener.handler_ops),
-            CreateOp::Animation(animation) => Some(&mut animation.handler_ops),
-            _ => None,
+            CreateOp::Listener(listener) => &mut listener.handler_ops,
+            CreateOp::TwoWayListener(listener) => &mut listener.handler_ops,
+            CreateOp::AnimationListener(listener) => &mut listener.handler_ops,
+            CreateOp::Animation(animation) => &mut animation.handler_ops,
+            _ => continue,
         };
-
-        if let Some(handler_ops) = handler_ops {
-            if current_listener == listener_index {
-                prepend(allocator, handler_ops, variables);
-                return; // Found and processed, we're done
-            }
-            current_listener += 1;
+        let Some(variables) = listener_vars.next() else { return };
+        if !variables.is_empty() {
+            prepend(allocator, handler_ops, variables);
         }
     }
 }
@@ -361,10 +533,15 @@ fn get_scope_for_view<'a, 'b>(
                 view.context_variables.iter().map(|v| (v.name.clone(), v.value.clone())).collect();
 
             // Collect alias variables
+            let alias = |name: Ident<'a>, mut expr: IrExpression<'a>| {
+                let reads = NameReads::new(&job.expressions);
+                reads.visit_expression(&mut expr);
+                (name, expr, reads.names.into_inner())
+            };
             let mut alias_vars: Vec<_> = view
                 .aliases
                 .iter()
-                .map(|a| (a.identifier.clone(), a.expression.clone_in(allocator)))
+                .map(|a| alias(a.identifier, a.expression.clone_in(allocator)))
                 .collect();
 
             // Collect local references from create ops
@@ -382,8 +559,8 @@ fn get_scope_for_view<'a, 'b>(
                     CreateOp::BoundaryCreate(boundary) => boundaries.push(boundary.xref),
                     CreateOp::BoundaryErrorCreate(error) => {
                         for name in &error.error_variable_names {
-                            alias_vars
-                                .push((*name, boundary_error_expr(allocator, error.boundary_xref)));
+                            let expr = boundary_error_expr(allocator, error.boundary_xref);
+                            alias_vars.push(alias(*name, expr));
                         }
                     }
                     _ => {}
@@ -395,6 +572,19 @@ fn get_scope_for_view<'a, 'b>(
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
         };
 
+    let mut names = FxHashMap::default();
+    let variables = context_variables.iter().map(|(name, _)| Some(*name));
+    let variables = variables
+        .chain(alias_variables.iter().map(|(name, ..)| Some(*name)))
+        .chain(boundary_variables.iter().map(|_| None))
+        .chain(references.iter().map(|reference| Some(reference.name)))
+        .chain(let_declarations.iter().map(|decl| Some(decl.variable_name)));
+    for (index, name) in variables.enumerate() {
+        if let Some(name) = name {
+            names.entry(name).or_insert(index);
+        }
+    }
+
     Scope {
         view: view_xref,
         context_variables,
@@ -402,8 +592,23 @@ fn get_scope_for_view<'a, 'b>(
         references,
         let_declarations,
         boundary_variables,
+        names,
         parent,
     }
+}
+
+/// Whether Angular gives the callbacks of a view a variable that needs the view restored: one
+/// for a local reference or `@let` declaration of the view, even if the callback does not read it.
+pub(super) fn declares_references(view: &ViewCompilationUnit<'_>) -> bool {
+    view.create.iter().any(|op| match op {
+        CreateOp::ElementStart(op) => !op.local_refs.is_empty(),
+        CreateOp::Element(op) => !op.local_refs.is_empty(),
+        CreateOp::Template(op) => !op.local_refs.is_empty(),
+        CreateOp::Conditional(op) => !op.local_refs.is_empty(),
+        CreateOp::ConditionalBranch(op) => !op.local_refs.is_empty(),
+        CreateOp::DeclareLet(_) => true,
+        _ => false,
+    })
 }
 
 /// Collect local references from a view's create operations.
@@ -486,93 +691,118 @@ fn collect_let_declarations_from_view<'a>(
     let_decls
 }
 
-/// Generate variable ops for all variables in scope for a view.
+/// Generate variable ops for the variables in scope for a view that `reads` names, and for the
+/// contexts and boundary states, which other phases look for.
 ///
-/// This corresponds to Angular's `generateVariablesInScopeForView` function.
+/// This corresponds to Angular's `generateVariablesInScopeForView` function, which generates all
+/// of them. Each still takes its xref.
 fn generate_variables_in_scope_for_view<'a>(
     job: &mut ComponentCompilationJob<'a>,
     view_xref: XrefId,
     scope: &Scope<'a, '_>,
     is_callback: bool,
+    reads: FxHashSet<Ident<'a>>,
 ) -> Vec<UpdateOp<'a>> {
+    let mut read_variables = find_variables(view_xref, scope, is_callback, reads);
+    read_variables.sort_unstable();
+    // One op has to stand for the unused variables (see `UpdateVariableOp::unused`).
+    if read_variables.is_empty()
+        && scope.parent.is_none()
+        && scope.boundary_variables.is_empty()
+        && scope.variable_count(view_xref, is_callback) > 0
+    {
+        read_variables.push((0, 0));
+    }
+    let mut read_variables = read_variables.into_iter().peekable();
+
+    let allocator = job.allocator;
     let mut new_ops = Vec::new();
-    push_variables_in_scope_for_view(job, view_xref, scope, is_callback, &mut new_ops);
+    let mut angular_count = 0;
+    for (depth, scope) in scope.ancestors().enumerate() {
+        // If scope.view !== view.xref, we need a NextContext to navigate to parent
+        if scope.view != view_xref {
+            let xref = job.allocate_xref_id();
+            new_ops.push(create_next_context_variable(allocator, xref, scope.view));
+            angular_count += 1;
+        }
+
+        // Per Angular's generate_variables.ts lines 293-304:
+        // If scope.view !== view.xref (cross-view) OR is_callback (listener handler),
+        // create ContextLetReferenceExpr for @let declarations
+        let count = scope.variable_count(view_xref, is_callback && depth == 0);
+        angular_count += count;
+        let first_xref = job.allocate_xref_ids(count);
+        let xref = |index: usize| XrefId::new(first_xref.0 + index as u32);
+
+        let first_alias = scope.context_variables.len();
+        let first_boundary = first_alias + scope.alias_variables.len();
+        let first_reference = first_boundary + scope.boundary_variables.len();
+        let mut boundaries = scope.boundary_variables.iter().zip(first_boundary..).peekable();
+        loop {
+            let read = read_variables.next_if(|&(at, index)| {
+                at == depth && boundaries.peek().is_none_or(|(_, boundary)| index < *boundary)
+            });
+            let Some((_, index)) = read else {
+                // Add the next boundary state variable
+                let Some((&boundary, index)) = boundaries.next() else { break };
+                let xref = xref(index);
+                new_ops.push(create_boundary_state_variable(allocator, xref, scope.view, boundary));
+                continue;
+            };
+            let xref = xref(index);
+            new_ops.push(if let Some((name, value)) = scope.context_variables.get(index) {
+                create_context_read_variable(allocator, xref, scope.view, *name, *value)
+            } else if index < first_boundary {
+                let (name, expr, _) = &scope.alias_variables[index - first_alias];
+                let expr = expr.clone_in(allocator);
+                create_alias_variable(allocator, xref, scope.view, *name, expr)
+            } else if index < scope.first_let() {
+                let reference = &scope.references[index - first_reference];
+                create_reference_variable(allocator, xref, scope.view, reference.clone())
+            } else {
+                let decl = &scope.let_declarations[index - scope.first_let()];
+                create_context_let_reference_variable(
+                    allocator,
+                    xref,
+                    scope.view,
+                    decl.variable_name,
+                    decl.target_id,
+                    decl.target_slot,
+                )
+            });
+        }
+    }
+    let unused = angular_count - new_ops.len();
+    if let Some(UpdateOp::Variable(variable)) = new_ops.last_mut() {
+        variable.unused = unused as u32;
+    }
     new_ops
 }
 
-/// Adds the variables of `scope` and of the scopes around it to `new_ops`.
-fn push_variables_in_scope_for_view<'a>(
-    job: &mut ComponentCompilationJob<'a>,
+/// The variables in scope that `reads` and the aliases among them name: how many scopes out each
+/// one is, and its place there. The innermost variable of a name hides the others.
+fn find_variables<'a>(
     view_xref: XrefId,
     scope: &Scope<'a, '_>,
     is_callback: bool,
-    new_ops: &mut Vec<UpdateOp<'a>>,
-) {
-    let allocator = job.allocator;
-
-    // If scope.view !== view.xref, we need a NextContext to navigate to parent
-    if scope.view != view_xref {
-        let xref = job.allocate_xref_id();
-        new_ops.push(create_next_context_variable(allocator, xref, scope.view));
-    }
-
-    // Add context variables from this scope's view
-    for (name, value) in &scope.context_variables {
-        let xref = job.allocate_xref_id();
-        new_ops.push(create_context_read_variable(
-            &allocator,
-            xref,
-            scope.view,
-            name.clone(),
-            value.clone(),
-        ));
-    }
-
-    // Add alias variables
-    for (name, expr) in &scope.alias_variables {
-        let xref = job.allocate_xref_id();
-        new_ops.push(create_alias_variable(
-            &allocator,
-            xref,
-            scope.view,
-            name.clone(),
-            expr.clone_in(allocator),
-        ));
-    }
-
-    // Add boundary state variables
-    for &boundary in &scope.boundary_variables {
-        let xref = job.allocate_xref_id();
-        new_ops.push(create_boundary_state_variable(allocator, xref, scope.view, boundary));
-    }
-
-    // Add local reference variables
-    for local_ref in &scope.references {
-        let xref = job.allocate_xref_id();
-        new_ops.push(create_reference_variable(allocator, xref, scope.view, local_ref.clone()));
-    }
-
-    // Per Angular's generate_variables.ts lines 293-304:
-    // If scope.view !== view.xref (cross-view) OR is_callback (listener handler),
-    // create ContextLetReferenceExpr for @let declarations
-    if scope.view != view_xref || is_callback {
-        for decl in &scope.let_declarations {
-            let xref = job.allocate_xref_id();
-            new_ops.push(create_context_let_reference_variable(
-                &allocator,
-                xref,
-                scope.view,
-                decl.variable_name.clone(),
-                decl.target_id,
-                decl.target_slot,
-            ));
+    mut reads: FxHashSet<Ident<'a>>,
+) -> Vec<(usize, usize)> {
+    let mut found = Vec::new();
+    let mut names: Vec<_> = reads.iter().copied().collect();
+    while let Some(name) = names.pop() {
+        let variable = scope.ancestors().enumerate().find_map(|(depth, scope)| {
+            let index = *scope.names.get(&name)?;
+            let count = scope.variable_count(view_xref, is_callback && depth == 0);
+            (index < count).then_some((scope, depth, index))
+        });
+        let Some((scope, depth, index)) = variable else { continue };
+        found.push((depth, index));
+        let alias = index.checked_sub(scope.context_variables.len());
+        if let Some((.., alias_reads)) = alias.and_then(|index| scope.alias_variables.get(index)) {
+            names.extend(alias_reads.iter().copied().filter(|name| reads.insert(*name)));
         }
     }
-
-    // Recursively add variables from parent scope
-    if let Some(parent) = scope.parent {
-        push_variables_in_scope_for_view(job, view_xref, parent, false, new_ops);
-    }
+    found
 }
 
 /// Puts `variables` before `ops`.
@@ -621,40 +851,35 @@ fn prepend_variables_to_update<'a>(
 ///   );
 /// }
 /// ```
-fn prepend_variables_to_arrow_functions<'a, 'b>(
+fn prepend_variables_to_arrow_functions<'a>(
     job: &mut ComponentCompilationJob<'a>,
     view_xref: XrefId,
-    scope: &Scope<'a, 'b>,
-    _parent_scope: Option<&'b Scope<'a, 'b>>,
+    scope: &Scope<'a, '_>,
 ) {
-    let function_count = {
-        let is_root = view_xref == job.root.xref;
-        let view =
-            if is_root { Some(&job.root) } else { job.views.get(&view_xref).map(|v| v.as_ref()) };
-        view.map_or(0, |v| v.functions.len())
-    };
+    let Some((view, expressions)) = view_and_expressions(job, view_xref) else { return };
+    let functions: Vec<_> = view.functions.iter().copied().collect();
+    let has_names = scope.has_names();
+    let all_reads: Vec<_> = functions
+        .iter()
+        .map(|&func_ptr| {
+            let reads = NameReads::new(expressions);
+            if has_names {
+                // SAFETY: These pointers are valid as they point to ArrowFunctionExpr
+                // allocated in the allocator and stored in the view's functions vec.
+                let func = unsafe { &mut *func_ptr };
+                reads.visit_update_ops(func.ops.iter_mut());
+                reads.visit_expression(&mut func.body);
+            }
+            reads.names.into_inner()
+        })
+        .collect();
 
     // Each arrow function gets its own variables, as a listener does.
-    let mut variables_per_function = Vec::with_capacity(function_count);
-    for _ in 0..function_count {
-        variables_per_function
-            .push(generate_variables_in_scope_for_view(job, view_xref, scope, true));
-    }
-
     let allocator = job.allocator;
-    let is_root = view_xref == job.root.xref;
-    let view = if is_root {
-        &mut job.root
-    } else if let Some(v) = job.views.get_mut(&view_xref) {
-        v.as_mut()
-    } else {
-        return;
-    };
-
-    for (func_ptr, variables) in view.functions.iter().zip(variables_per_function) {
-        // SAFETY: These pointers are valid as they point to ArrowFunctionExpr
-        // allocated in the allocator and stored in the view's functions vec.
-        let func = unsafe { &mut **func_ptr };
+    for (func_ptr, reads) in functions.into_iter().zip(all_reads) {
+        let variables = generate_variables_in_scope_for_view(job, view_xref, scope, true, reads);
+        // SAFETY: As above.
+        let func = unsafe { &mut *func_ptr };
         prepend(allocator, &mut func.ops, variables);
     }
 }
@@ -682,6 +907,7 @@ fn create_next_context_variable<'a>(
         flags: VariableFlags::NONE,
         view: Some(context_view),
         local: false,
+        unused: 0,
     })
 }
 
@@ -736,6 +962,7 @@ fn create_context_read_variable<'a>(
         flags: VariableFlags::NONE,
         view: Some(view_xref),
         local: false,
+        unused: 0,
     })
 }
 
@@ -756,6 +983,7 @@ fn create_alias_variable<'a>(
         flags: VariableFlags::ALWAYS_INLINE,
         view: Some(view_xref),
         local: false,
+        unused: 0,
     })
 }
 
@@ -796,6 +1024,7 @@ fn create_boundary_state_variable(
         flags: VariableFlags::NONE,
         view: Some(view_xref),
         local: false,
+        unused: 0,
     })
 }
 
@@ -830,6 +1059,7 @@ fn create_reference_variable<'a>(
         flags: VariableFlags::NONE,
         view: Some(view_xref),
         local: false,
+        unused: 0,
     })
 }
 
@@ -863,5 +1093,6 @@ fn create_context_let_reference_variable<'a>(
         flags: VariableFlags::NONE,
         view: Some(view),
         local: false,
+        unused: 0,
     })
 }

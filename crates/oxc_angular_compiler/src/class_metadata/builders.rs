@@ -1123,21 +1123,22 @@ fn build_param_type_expression<'a>(
 /// Whether `class` is declared in `program`'s body, not in a function, block
 /// or namespace.
 fn is_top_level_class(program: &Program<'_>, class: &Class<'_>) -> bool {
-    program.body.iter().any(|stmt| {
-        let top = match stmt {
-            Statement::ClassDeclaration(top) => top,
-            Statement::ExportDeclaration(export) => match &export.declaration {
-                Declaration::ClassDeclaration(top) => top,
-                _ => return false,
-            },
-            Statement::ExportDefaultDeclaration(export) => match &export.declaration {
-                oxc_ast::ast::ExportDefaultDeclarationKind::ClassDeclaration(top) => top,
-                _ => return false,
-            },
+    // The statement around the class, if any
+    let body = class.body.span.start;
+    let index = program.body.partition_point(|stmt| stmt.span().end <= body);
+    let top = match program.body.get(index) {
+        Some(Statement::ClassDeclaration(top)) => top,
+        Some(Statement::ExportDeclaration(export)) => match &export.declaration {
+            Declaration::ClassDeclaration(top) => top,
             _ => return false,
-        };
-        std::ptr::eq(top.as_ref(), class)
-    })
+        },
+        Some(Statement::ExportDefaultDeclaration(export)) => match &export.declaration {
+            oxc_ast::ast::ExportDefaultDeclarationKind::ClassDeclaration(top) => top,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    std::ptr::eq(top.as_ref(), class)
 }
 
 /// The `TSTypeReference` a ctor-param annotation narrows to, mirroring
@@ -1825,13 +1826,17 @@ fn get_property_key_name<'a>(key: &PropertyKey<'a>) -> Option<Ident<'a>> {
 /// The error ngtsc's `extractClassMetadata` has for a class with two decorated
 /// members of one name, such as a getter and its setter: `propDecorators` can
 /// only list one.
-pub(crate) fn duplicate_decorated_members_error<'a>(
+pub fn duplicate_decorated_members_error<'a>(
     allocator: &'a Allocator,
     class: &'a Class<'a>,
 ) -> Option<OxcDiagnostic> {
     let class_name = class.id.as_ref()?.name;
-    let decorated = || {
-        class.body.body.iter().enumerate().filter_map(|(index, element)| {
+    let mut seen = FxHashSet::default();
+    let mut duplicates = class
+        .body
+        .body
+        .iter()
+        .filter_map(|element| {
             let (decorators, key, is_static) = match element {
                 ClassElement::PropertyDefinition(p) => (&p.decorators, &p.key, p.r#static),
                 ClassElement::MethodDefinition(m) => (&m.decorators, &m.key, m.r#static),
@@ -1841,16 +1846,12 @@ pub(crate) fn duplicate_decorated_members_error<'a>(
             if is_static || !decorators.iter().any(is_reflectable_decorator) {
                 return None;
             }
-            Some((index, member_key_name(allocator, key)?.0, key.span()))
-        })
-    };
-    let mut duplicates = decorated()
-        .filter(|(index, name, _)| {
-            decorated().take_while(|(other, ..)| other < index).any(|(_, other, _)| other == *name)
+            let name = member_key_name(allocator, key)?.0;
+            (!seen.insert(name)).then(|| (name, key.span()))
         })
         .peekable();
-    let (_, _, span) = *duplicates.peek()?;
-    let names: std::vec::Vec<_> = duplicates.map(|(_, name, _)| name.to_string()).collect();
+    let (_, span) = *duplicates.peek()?;
+    let names: std::vec::Vec<_> = duplicates.map(|(name, _)| name.to_string()).collect();
     let message = format!(
         "Duplicate decorated properties found on class '{class_name}': {}",
         names.join(", ")

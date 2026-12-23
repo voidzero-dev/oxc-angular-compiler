@@ -2,6 +2,8 @@
 
 pub mod chars;
 mod deferred_time;
+#[cfg(feature = "cross_file_elision")]
+pub mod file_stamp;
 pub(crate) mod legacy_animation;
 mod line_index;
 pub(crate) mod lone_surrogate;
@@ -94,6 +96,7 @@ pub struct CtorParam<'c, 'a> {
     /// The parameter's type annotation.
     pub type_annotation: Option<&'c oxc_ast::ast::TSTypeAnnotation<'a>>,
     /// Whether this is the rest parameter (`...args`).
+    #[cfg(feature = "cross_file_elision")]
     pub is_rest: bool,
     /// The parameter's name or pattern (`xs` for `...xs`).
     pub pattern: &'c oxc_ast::ast::BindingPattern<'a>,
@@ -110,12 +113,14 @@ pub fn ctor_params<'c, 'a>(
     let items = params.items.iter().map(|param| CtorParam {
         decorators: &param.decorators,
         type_annotation: param.type_annotation.as_deref(),
+        #[cfg(feature = "cross_file_elision")]
         is_rest: false,
         pattern: &param.pattern,
     });
     let rest = params.rest.iter().map(|rest| CtorParam {
         decorators: &rest.decorators,
         type_annotation: rest.type_annotation.as_deref(),
+        #[cfg(feature = "cross_file_elision")]
         is_rest: true,
         pattern: &rest.rest.argument,
     });

@@ -613,7 +613,7 @@ impl<'a> TypePrinter<'_, 'a> {
                     // ReadonlyKeyword | MinusToken ReadonlyKeyword` — the sign
                     // and `readonly` are separate tokens (`{ - /** j */
                     // readonly … }` prints `- /** j */readonly`).
-                    let mut start = skip_trivia(self.source, m.span.start as usize + 1);
+                    let start = skip_trivia(self.source, m.span.start as usize + 1);
                     if readonly != &TSMappedTypeModifierOperator::True {
                         let sign =
                             if readonly == &TSMappedTypeModifierOperator::Plus { "+" } else { "-" };
@@ -672,7 +672,7 @@ impl<'a> TypePrinter<'_, 'a> {
                     // `questionToken` is `QuestionToken | PlusToken
                     // QuestionToken | MinusToken QuestionToken` — separate
                     // tokens, like `readonlyToken` above.
-                    let mut start =
+                    let start =
                         skip_trivia(self.source, skip_trivia(self.source, after as usize) + 1);
                     if optional != &TSMappedTypeModifierOperator::True {
                         let sign =

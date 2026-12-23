@@ -18,7 +18,7 @@ use crate::directive::{
 
 /// What the checks read a file with.
 #[derive(Clone, Copy)]
-pub(crate) struct FileInfo<'c, 'a> {
+pub struct FileInfo<'c, 'a> {
     pub(crate) allocator: &'a Allocator,
     pub(crate) source: &'a str,
     pub(crate) consts: &'c StringConsts<'a>,
@@ -26,7 +26,7 @@ pub(crate) struct FileInfo<'c, 'a> {
 }
 
 /// A class that `hostDirectives` names, as ngtsc registers it.
-pub(crate) struct HostDirective {
+pub struct HostDirective {
     name: String,
     /// `None` for a class that is no directive or component.
     metadata: Option<DirectiveInfo>,
@@ -58,7 +58,7 @@ struct Binding {
 /// How `hostDirectives` sees `class`, which `file` declares. `None` when that
 /// depends on an error of the class itself. `depth` counts the classes that
 /// inherit from it.
-pub(crate) fn host_directive<'a>(
+pub fn host_directive<'a>(
     class: &'a Class<'a>,
     file: FileInfo<'_, 'a>,
     depth: u32,
@@ -121,15 +121,12 @@ impl Binding {
     /// `ClassPropertyMapping.merge`: keyed by class property.
     fn merge(list: &mut std::vec::Vec<Self>, name: &str, public_name: &str, is_required: bool) {
         let public_name = public_name.to_string();
-        match list.iter_mut().find(|other| other.class_property_name == name) {
-            Some(other) => {
-                other.public_name = public_name;
-                other.is_required = is_required;
-            }
-            None => {
-                let class_property_name = name.to_string();
-                list.push(Self { class_property_name, public_name, is_required });
-            }
+        if let Some(other) = list.iter_mut().find(|other| other.class_property_name == name) {
+            other.public_name = public_name;
+            other.is_required = is_required;
+        } else {
+            let class_property_name = name.to_string();
+            list.push(Self { class_property_name, public_name, is_required });
         }
     }
 }

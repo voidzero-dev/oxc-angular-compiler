@@ -10,6 +10,11 @@
 //!
 //! The goal is to have 1:1 compatibility with Angular's ShadowCss implementation.
 
+#[path = "utils/scaling.rs"]
+mod scaling;
+
+use std::time::Instant;
+
 use oxc_angular_compiler::AngularVersion;
 use oxc_angular_compiler::styles::{
     finalize_component_style, shim_css_text, shim_css_text_for_version,
@@ -1550,21 +1555,22 @@ fn test_escaped_brace_and_at_outside_string() {
 #[test]
 fn test_long_selector_list_scopes_in_linear_time() {
     // Finding whether a comma or combinator sits inside parentheses used to
-    // scan to the end of the selector each time, quadratic in its length: this
-    // ~250k-char list took 3.6s in a debug build, and takes about 0.1s now.
-    let items: Vec<String> = (0..10_000).map(|i| format!(".a{i} > .b:not(.x, .y)")).collect();
-    let selector = items.join(", ");
-    assert!(selector.len() > 200_000);
-    let expected = (0..10_000)
-        .map(|i| format!(".a{i}[_ngcontent-%COMP%]    > .b[_ngcontent-%COMP%]:not(.x, .y)"))
-        .collect::<Vec<_>>()
-        .join(", ");
-
-    let start = std::time::Instant::now();
-    let scoped = ng_shim(&format!("{selector} {{}}"));
-    let elapsed = start.elapsed();
-    assert_eq!(scoped, format!("{expected} {{}}"));
-    assert!(elapsed.as_secs() < 2, "scoping a 250k-char selector list took {elapsed:?}");
+    // scan to the end of the selector each time, quadratic in its length: a
+    // list of 10000 took 3.6s in a debug build, and takes about 0.1s now.
+    scaling::assert_linear_time(500, |count| {
+        let selector =
+            (0..count).map(|i| format!(".a{i} > .b:not(.x, .y)")).collect::<Vec<_>>().join(", ");
+        let expected = (0..count)
+            .map(|i| format!(".a{i}[_ngcontent-%COMP%]    > .b[_ngcontent-%COMP%]:not(.x, .y)"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let css = format!("{selector} {{}}");
+        let start = Instant::now();
+        let scoped = ng_shim(&css);
+        let elapsed = start.elapsed();
+        assert_eq!(scoped, format!("{expected} {{}}"));
+        elapsed
+    });
 }
 
 #[test]

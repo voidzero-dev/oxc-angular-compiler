@@ -1,15 +1,24 @@
 //! The line and column of many offsets in one text.
 
+use std::cell::OnceCell;
+
 use super::{is_line_break, plain_run};
 
+/// How far from the start an offset is counted without reading the rest of the text.
+const NEAR: usize = 1024;
+
 /// Answers [`line_and_column`](super::line_and_column) for many offsets of the same text, which it
-/// reads once.
+/// reads once, at the first offset that is not near the start.
 pub struct LineIndex<'t> {
     text: &'t str,
     /// Where counting starts: past the BOM of a file.
     start: usize,
+    lines: OnceCell<Lines>,
+}
+
+struct Lines {
     /// Where each line starts.
-    line_starts: Vec<usize>,
+    starts: Vec<usize>,
     /// The end of each character with more UTF-8 bytes than UTF-16 code units, and how many more
     /// the text up to there has.
     wide: Vec<(usize, usize)>,
@@ -18,37 +27,18 @@ pub struct LineIndex<'t> {
 impl<'t> LineIndex<'t> {
     /// An index for [`line_and_column`](super::line_and_column).
     pub fn of_text(text: &'t str) -> Self {
-        Self::new(text, 0)
+        Self { text, start: 0, lines: OnceCell::new() }
     }
 
     /// An index for [`file_line_and_column`](super::file_line_and_column).
     pub fn of_file(text: &'t str) -> Self {
-        Self::new(text, if text.starts_with('\u{FEFF}') { 3 } else { 0 })
+        let start = if text.starts_with('\u{FEFF}') { 3 } else { 0 };
+        Self { text, start, lines: OnceCell::new() }
     }
 
-    fn new(text: &'t str, start: usize) -> Self {
-        let mut index = Self { text, start, line_starts: vec![start], wide: Vec::new() };
-        let mut offset = start;
-        let mut surplus = 0;
-        loop {
-            // Most characters are one column wide and end no line.
-            offset += plain_run(&text.as_bytes()[offset..]);
-            let mut chars = text[offset..].chars();
-            let Some(ch) = chars.next() else { return index };
-            offset += ch.len_utf8();
-            if ch.len_utf8() > ch.len_utf16() {
-                surplus += ch.len_utf8() - ch.len_utf16();
-                index.wide.push((offset, surplus));
-            }
-            if is_line_break(ch, chars.next()) {
-                index.line_starts.push(offset);
-            }
-        }
-    }
-
-    /// Whether this is an index of `text`.
-    pub fn is_of(&self, text: &str) -> bool {
-        std::ptr::eq(self.text, text)
+    /// The indexed text.
+    pub fn text(&self) -> &'t str {
+        self.text
     }
 
     /// The 1-based line and column of a byte offset in the text.
@@ -58,8 +48,35 @@ impl<'t> LineIndex<'t> {
             offset -= 1;
         }
         let offset = offset.max(self.start);
-        let line = self.line_starts.partition_point(|start| *start <= offset);
-        (line, self.units(offset) - self.units(self.line_starts[line - 1]) + 1)
+        let near = offset - self.start;
+        if near <= NEAR && self.lines.get().is_none() {
+            return super::line_and_column(&self.text[self.start..], near as u32);
+        }
+        let lines = self.lines.get_or_init(|| Lines::new(self.text, self.start));
+        let line = lines.starts.partition_point(|start| *start <= offset);
+        (line, lines.units(offset) - lines.units(lines.starts[line - 1]) + 1)
+    }
+}
+
+impl Lines {
+    fn new(text: &str, start: usize) -> Self {
+        let mut lines = Self { starts: vec![start], wide: Vec::new() };
+        let mut offset = start;
+        let mut surplus = 0;
+        loop {
+            // Most characters are one column wide and end no line.
+            offset += plain_run(&text.as_bytes()[offset..]);
+            let mut chars = text[offset..].chars();
+            let Some(ch) = chars.next() else { return lines };
+            offset += ch.len_utf8();
+            if ch.len_utf8() > ch.len_utf16() {
+                surplus += ch.len_utf8() - ch.len_utf16();
+                lines.wide.push((offset, surplus));
+            }
+            if is_line_break(ch, chars.next()) {
+                lines.starts.push(offset);
+            }
+        }
     }
 
     /// The UTF-16 code units before `offset`.

@@ -67,7 +67,10 @@ async function start(
       sent.mockClear()
       writeFileSync(join(root, file), content)
       server.watcher.emit('change', normalizePath(join(root, file)))
-      await new Promise((done) => setTimeout(done, 100))
+      // The handler of the event compiles the styles first. Every edit here is
+      // one the page is told about; a second message comes right after.
+      await vi.waitFor(() => expect(sent).toHaveBeenCalled(), 4_000)
+      await new Promise((done) => setTimeout(done, 50))
       return sent.mock.calls.map(([message]) => {
         const { type, event } = message as unknown as { type: string; event?: string }
         return event ?? type

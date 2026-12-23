@@ -184,6 +184,21 @@ pub fn shapes() -> Vec<Shape> {
                 format!("<input #r{i}><b (click)=\"f(r{i}.value)\">{{{{ r{i}.value }}}}</b>")
             }))
         }),
+        transform("else-templates", |n| {
+            component(&lines(n, |i| {
+                format!(
+                    "<b *ngIf=\"a; else r{i}\"></b><ng-template #r{i}><i>{{{{ v{i} }}}}</i></ng-template>"
+                )
+            }))
+        }),
+        transform("viewport-triggers", |n| {
+            component(&lines(n, |i| {
+                format!("<b #r{i}></b>@defer (on viewport(r{i})) {{ <p>{i}</p> }}")
+            }))
+        }),
+        transform("arrow-functions", |n| {
+            component(&lines(n, |i| format!("<b [a]=\"(x) => x + v{i}\"></b>")))
+        }),
         transform("ng-content", |n| {
             component(&lines(n, |i| format!("<ng-content select=\"[s{i}]\"></ng-content>")))
         }),
@@ -268,6 +283,17 @@ pub fn shapes() -> Vec<Shape> {
             }
             text
         }),
+        transform("errors-in-one-file", |n| {
+            let mut text = String::from("import { Component } from '@angular/core';\n");
+            for i in 0..n {
+                writeln!(
+                    text,
+                    "@Component({{ selector: {i}, template: '' }})\nexport class C{i} {{}}"
+                )
+                .expect("a String takes it");
+            }
+            text
+        }),
         transform("injectables-in-one-file", |n| {
             let mut text = String::from("import { Injectable } from '@angular/core';\n");
             for i in 0..n {
@@ -324,6 +350,25 @@ pub fn shapes() -> Vec<Shape> {
                         "class C{i} {{\n  static ɵcmp = i0.ɵɵngDeclareComponent({{ minVersion: \
                          \"17.0.0\", version: \"22.3.0\", type: C{i}, isStandalone: true, selector: \
                          \"c-{i}\", ngImport: i0, template: '<p class=\"x{i}\">{{{{ a }}}}</p>', \
+                         isInline: true, styles: [\".a{i} {{ color: red }}\"] }});\n}}\n"
+                    )
+                    .expect("a String takes it");
+                }
+                text
+            },
+        },
+        Shape {
+            name: "partial-components-with-errors",
+            through: Through::Link,
+            largest: 1600,
+            build: |n| {
+                let mut text = String::from("import * as i0 from '@angular/core';\n");
+                for i in 0..n {
+                    write!(
+                        text,
+                        "class C{i} {{\n  static ɵcmp = i0.ɵɵngDeclareComponent({{ minVersion: \
+                         \"17.0.0\", version: \"22.3.0\", type: C{i}, isStandalone: true, selector: \
+                         \"c-{i}\", ngImport: i0, template: '<p class=\"x{i}\">{{{{ a b }}}}</p>', \
                          isInline: true, styles: [\".a{i} {{ color: red }}\"] }});\n}}\n"
                     )
                     .expect("a String takes it");

@@ -260,7 +260,9 @@ impl<'s> Visit<'s> for IdentifierReads<'_, '_> {
 }
 
 /// The names a file declares at its top level and has at runtime: what an update function can be
-/// passed. ngtsc's `getTopLevelDeclarationNames`, with the names of `namespace`s and
+/// passed.
+///
+/// ngtsc's `getTopLevelDeclarationNames`, with the names of `namespace`s and
 /// `import x = ...` added, which it forgets.
 pub fn top_level_names<'p>(program: &'p Program<'_>) -> FxHashSet<&'p str> {
     let mut names = FxHashSet::default();

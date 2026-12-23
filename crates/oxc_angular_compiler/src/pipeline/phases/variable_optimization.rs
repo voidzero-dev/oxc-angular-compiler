@@ -1809,7 +1809,11 @@ fn optimize_arrow_function_ops<'a>(job: &mut ComponentCompilationJob<'a>) {
                 inline_always_inline_in_handler_ops_and_expr(ops, body.as_mut(), &allocator);
 
                 // Step 1: Optimize variables in the arrow function's ops
-                optimize_handler_ops(ops, body.as_ref().map(|e| e.as_ref()), &allocator);
+                optimize_handler_ops(
+                    ops,
+                    body.as_ref().map(std::convert::AsRef::as_ref),
+                    allocator,
+                );
 
                 // Step 2: Apply save/restore view optimization
                 optimize_save_restore_view(ops, body, &allocator);
@@ -1864,7 +1868,7 @@ fn optimize_listener_handler_ops<'a>(job: &mut ComponentCompilationJob<'a>) {
                     }
                 }
                 CreateOp::TwoWayListener(listener) => {
-                    optimize_handler_ops(&mut listener.handler_ops, None, &allocator);
+                    optimize_handler_ops(&mut listener.handler_ops, None, allocator);
                     if removes_restore_view {
                         optimize_save_restore_view(
                             &mut listener.handler_ops,
@@ -1874,7 +1878,7 @@ fn optimize_listener_handler_ops<'a>(job: &mut ComponentCompilationJob<'a>) {
                     }
                 }
                 CreateOp::AnimationListener(listener) => {
-                    optimize_handler_ops(&mut listener.handler_ops, None, &allocator);
+                    optimize_handler_ops(&mut listener.handler_ops, None, allocator);
                     if removes_restore_view {
                         optimize_save_restore_view(
                             &mut listener.handler_ops,
@@ -1884,7 +1888,7 @@ fn optimize_listener_handler_ops<'a>(job: &mut ComponentCompilationJob<'a>) {
                     }
                 }
                 CreateOp::Animation(animation) => {
-                    optimize_handler_ops(&mut animation.handler_ops, None, &allocator);
+                    optimize_handler_ops(&mut animation.handler_ops, None, allocator);
                     // Per Angular's variable_optimization.ts lines 61-66,
                     // Animation handlers also get optimizeSaveRestoreView.
                     if removes_restore_view {
@@ -1920,7 +1924,7 @@ fn optimize_handler_ops<'a>(
 ) {
     // Step 1: Remove unused variables (loop until stable)
     loop {
-        let changed = optimize_handler_ops_once(handler_ops, handler_expression, &allocator);
+        let changed = optimize_handler_ops_once(handler_ops, handler_expression, allocator);
         if !changed {
             break;
         }
@@ -1929,7 +1933,7 @@ fn optimize_handler_ops<'a>(
     // Step 2: Inline context variables (nextContext()) into other variable ops.
     // Per TypeScript's allowConservativeInlining (lines 536-538):
     // "Context can only be inlined into other variables."
-    inline_context_vars_in_handler_ops(handler_ops, handler_expression, &allocator);
+    inline_context_vars_in_handler_ops(handler_ops, handler_expression, allocator);
 }
 
 /// After variables have been optimized in nested ops (e.g. handlers or functions), we may end up

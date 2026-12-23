@@ -26,6 +26,6 @@ Path: `parser/parseAction/template literals/should report error if interpolation
 
 **Error:**
 ```
-Unexpected parse errors: ["Unexpected token } at column 10 in [`hello ${}`]", "Template literal interpolation cannot be empty at column 10 in [`hello ${}`]"]
+Unexpected parse errors: ["Parser Error: Unexpected token } at column 10 in [`hello ${}`]", "Parser Error: Template literal interpolation cannot be empty at column 10 in [`hello ${}`]"]
 ```
 
