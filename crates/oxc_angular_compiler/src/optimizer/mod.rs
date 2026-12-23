@@ -421,7 +421,7 @@ fn generate_sourcemap_from_edits(
         .any(|edit| !edit.marks.is_empty())
         .then(|| files.register(&mut builder, source));
 
-    // Both positions only move forward, so both cursors scan their string once.
+    // Both positions only move forward, so both cursors scan their string at most once.
     let mut src_cursor = LineColCursor::new(source);
     let mut out_cursor = LineColCursor::new(output);
     let mut src_start = 0;
@@ -447,7 +447,7 @@ fn generate_sourcemap_from_edits(
                 .any(|edit| {
                     edit.start < edit.end && !edit.replacement.is_empty() && edit.marks.is_empty()
                 });
-            add_line_mappings_for_segment(
+            let (out_pos, src_pos) = add_line_mappings_for_segment(
                 &mut builder,
                 segment,
                 out_pos,
@@ -456,6 +456,8 @@ fn generate_sourcemap_from_edits(
                 src_after,
                 map_trailing_line_start,
             );
+            out_cursor.skip_to(out_end, out_pos);
+            src_cursor.skip_to(src_end, src_pos);
         }
         if let Some(edit) = edits.get(index) {
             if let Some(positions) = &mark_positions {
@@ -495,6 +497,11 @@ struct LineColCursor<'a> {
 impl<'a> LineColCursor<'a> {
     fn new(text: &'a str) -> Self {
         Self { text, offset: 0, line: 0, col: 0 }
+    }
+
+    /// Moves to `offset`, whose line and column are known, without a scan.
+    fn skip_to(&mut self, offset: usize, (line, col): (u32, u32)) {
+        (self.offset, self.line, self.col) = (offset, line, col);
     }
 
     /// Line and column after every character that starts before `offset`.
@@ -543,6 +550,8 @@ impl<'a> LineColCursor<'a> {
 /// its own start mapping. The exception is `map_trailing_line_start`, set when the next thing
 /// is replacement text: it then maps to the start of the text it replaced, as it would in the
 /// middle of a line.
+///
+/// Returns the output and source positions of the end of the segment.
 fn add_line_mappings_for_segment(
     builder: &mut oxc_sourcemap::SourceMapBuilder,
     segment: &str,
@@ -551,7 +560,7 @@ fn add_line_mappings_for_segment(
     out_after: Option<char>,
     src_after: Option<char>,
     map_trailing_line_start: bool,
-) {
+) -> ((u32, u32), (u32, u32)) {
     // Add mapping at the start of this segment
     builder.add_token(out_line, out_col, src_line, src_col, Some(0), None);
     // Whether the current position already has a mapping, so it is not added twice.
@@ -620,6 +629,7 @@ fn add_line_mappings_for_segment(
         out_col += width;
         src_col += width;
     }
+    ((out_line, out_col), (src_line, src_col))
 }
 
 #[cfg(test)]
