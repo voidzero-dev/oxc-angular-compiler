@@ -467,3 +467,116 @@ export class TestCmp {}
     let definition = define_call(&result.code, "TestCmp");
     assert!(definition.contains(r#"hostAttrs:["test",test]"#), "{definition}");
 }
+
+/// Declarations for the tests of imported classes and functions.
+const V: &str = r"
+import { InjectionToken } from '@angular/core';
+import * as d from './d';
+import { base, wrap, Other, twice } from './d';
+export { d };
+export * as all from './d';
+export class K { static sel = 'k' + base; static readonly N = { a: 'ka' }; static make(x: string) { return wrap(x); } static cls = Other; static o = Other.sel; }
+export function hf(x: string, y = 'dflt') { return x + y; }
+export const arrow = (x: string) => x + '!';
+export const lists = { ins: ['a', 'b: c'], tok: new InjectionToken<any>('x'), cls: K, ns: d };
+export const mixed = ['a', Date.now() + '', 'c'];
+export const viaCall = twice('q');
+export function loop(n: number): any { return loop2(n); }
+export function loop2(n: number): any { return loop(n); }
+export default class Def { static sel = 'def'; }
+export const [arr0, { deepv }] = ['x0', { deepv: 'dv' }];
+export function ident(x: any) { return x; }
+export function rest(...xs: string[]) { return xs; }
+";
+const D: &str = r"
+import { K } from './v';
+export const base = 'base';
+export function wrap(x: string) { return { sel: '[' + x + ']', k: K.sel }; }
+export class Other { static sel = 'other'; static back = K.sel; }
+export function twice(x: string) { return x + x; }
+export default function (x: string) { return 'def-' + x; }
+";
+
+/// ngtsc's checker reads any declaration of the program: a static member of an
+/// imported class, a call of an imported function, one member of an object
+/// that also holds a class or an instance. The definitions are ngtsc 22.3.3's.
+#[test]
+fn members_and_calls_of_imported_declarations() {
+    let dir = TempDir::new().unwrap();
+    create_test_file(dir.path(), "app/v.ts", V);
+    create_test_file(dir.path(), "app/d.ts", D);
+    let result = transform(
+        &dir,
+        r"import { Directive, Input, HostBinding } from '@angular/core';
+import Def, { K, hf, lists, mixed, viaCall, d, all, arr0, deepv, ident, rest } from './v';
+import * as v from './v';
+import df from './d';
+@Directive({ selector: K.sel }) export class A1 {}
+@Directive({ selector: K.make('q').sel, exportAs: K.make('z').k }) export class A2 {}
+@Directive({ selector: hf('h'), exportAs: hf('h', 'i') }) export class A3 {}
+@Directive({ selector: K.N.a, inputs: lists.ins, exportAs: K.cls.sel }) export class A4 { a: any; b: any; }
+@Directive({ selector: viaCall, exportAs: lists.cls.sel, inputs: [lists.ns.base] }) export class A5 { base: any; }
+@Directive({ selector: d.base, exportAs: all.Other.sel, inputs: [all.Other.back] }) export class A6 { kbase: any; }
+@Directive({ selector: v.K.sel, exportAs: v.d.Other.sel, inputs: [v.all.base, v.hf('m')] }) export class A7 { base: any; mdflt: any }
+@Directive({ selector: Def.sel, exportAs: df('e'), inputs: [mixed[0], mixed[2]] }) export class A8 { a: any; c: any; }
+@Directive({ selector: arr0, exportAs: deepv, inputs: rest('u', 'w') }) export class A9 { u: any; w: any; }
+@Directive({ selector: ident({ s: 'ids' }).s, exportAs: ident(Def).sel }) export class A10 { @Input({ alias: K.o }) x: any; @HostBinding(hf('attr.', 'zz')) y: any; }
+@Directive({ selector: `${K.N.a}-${hf('p')}`, host: { [K.sel]: hf('v'), ...{ class: d.base } } }) export class A11 {}
+",
+        &resolve_options(),
+    );
+    assert!(!result.has_errors(), "{}", error_messages(&result));
+    for (class, expected) in [
+        ("A1", r#"selectors:[["kbase"]]"#),
+        ("A2", r#"selectors:[["","q",""]],exportAs:["kbase"]"#),
+        ("A3", r#"selectors:[["hdflt"]],exportAs:["hi"]"#),
+        ("A4", r#"selectors:[["ka"]],inputs:{a:"a",b:[0,"c","b"]},exportAs:["other"]"#),
+        ("A5", r#"selectors:[["qq"]],inputs:{base:"base"},exportAs:["kbase"]"#),
+        ("A6", r#"selectors:[["base"]],inputs:{kbase:"kbase"},exportAs:["other"]"#),
+        ("A7", r#"selectors:[["kbase"]],inputs:{base:"base",mdflt:"mdflt"},exportAs:["other"]"#),
+        ("A8", r#"selectors:[["def"]],inputs:{a:"a",c:"c"},exportAs:["def-e"]"#),
+        ("A9", r#"selectors:[["x0"]],inputs:{u:"u",w:"w"},exportAs:["dv"]"#),
+        (
+            "A10",
+            r#"selectors:[["ids"]],hostVars:1,hostBindings:functionA10_HostBindings(rf,ctx){if((rf&2)){i0.ɵɵattribute("zz",ctx.y);}},inputs:{x:[0,"other","x"]},exportAs:["def"]"#,
+        ),
+        ("A11", r#"selectors:[["ka-pdflt"]],hostAttrs:["kbase","vdflt",1,"base"]"#),
+    ] {
+        let define = define_call(&result.code, class);
+        assert_eq!(define, format!("({{type:{class},{expected}"), "{}", result.code);
+    }
+}
+
+/// Only the part that's read has to be known. ngtsc rejects each of these.
+#[test]
+fn unknown_parts_of_imported_values_are_reported() {
+    let dir = TempDir::new().unwrap();
+    create_test_file(dir.path(), "app/v.ts", V);
+    create_test_file(dir.path(), "app/d.ts", D);
+    for (selector, message) in [
+        ("arrow('x')", "depends on 'arrow'"),
+        ("mixed[1]", "depends on 'mixed'"),
+        ("lists.tok", "depends on 'lists'"),
+        ("lists.cls", "depends on 'K'"),
+        ("K.nope", "selector must be a string Value is of type 'undefined'."),
+        ("hf", "depends on 'hf'"),
+        ("K.make", "depends on 'make'"),
+        ("K.make('a')", "selector must be a string Value is of type '{ sel: string; k: string }'."),
+        // Two functions that call each other come to an end.
+        ("loop(1)", "depends on 'loop'"),
+    ] {
+        let result = transform(
+            &dir,
+            &format!(
+                "import {{ Directive }} from '@angular/core';
+import {{ K, arrow, mixed, lists, loop, hf }} from './v';
+@Directive({{ selector: {selector} }}) export class B {{}}
+"
+            ),
+            &resolve_options(),
+        );
+        let errors = error_messages(&result);
+        assert_eq!(result.diagnostics.len(), 1, "{selector}: {errors}");
+        assert!(errors.contains(message), "{selector}: {errors}");
+    }
+}

@@ -1054,6 +1054,33 @@ impl<'a> FileScope<'a> {
         })
     }
 
+    /// The names a reader in another file finds the class, function or static
+    /// method `value` by (see [`ForeignRef::path`]), when it's declared at the
+    /// top level.
+    #[cfg(feature = "cross_file_elision")]
+    fn path_of(&self, value: &Value<'_>) -> Option<Vec<String>> {
+        let Value::Reference { name, kind } = value else { return None };
+        match kind {
+            RefKind::Class(class) => {
+                let top_level = self.classes.get(name.as_str())?;
+                std::ptr::addr_eq(*top_level, *class).then(|| vec![name.clone()])
+            }
+            RefKind::Function(function, _) => {
+                if self.is_top_level_function(name, function) {
+                    return Some(vec![name.clone()]);
+                }
+                let (class, _) = self.classes.iter().find(|(_, class)| {
+                    class.body.body.iter().any(|element| {
+                        matches!(element, ClassElement::MethodDefinition(m)
+                            if std::ptr::addr_eq(&raw const *m.value, *function))
+                    })
+                })?;
+                Some(vec![(*class).to_string(), name.clone()])
+            }
+            _ => None,
+        }
+    }
+
     fn function(&mut self, function: &'a Function<'a>, exported: bool, span: Span) {
         let Some(id) = &function.id else { return };
         let id = id.name.as_str();
@@ -1368,6 +1395,8 @@ pub(crate) enum RefKind<'a> {
         /// `ns` of the `import * as ns` it is read off; the reference's name
         /// is then the export name `x`.
         namespace: Option<&'a str>,
+        /// The class, function or module it is, when the resolver found it.
+        target: Option<std::rc::Rc<ForeignRef>>,
     },
     /// An identifier with no declaration in this file that names a standard
     /// ECMAScript global (see [`ES_GLOBALS`]).
@@ -1456,53 +1485,83 @@ pub(crate) enum StaticValue {
         value: Box<StaticValue>,
         core_member: Option<&'static str>,
     },
+    /// A class, function or module: read or called in its own file.
+    Reference(std::rc::Rc<ForeignRef>),
+    /// A part the reader's file can't evaluate.
+    Unknown,
 }
 
+/// A class, function or static method, or a module, of another file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ForeignRef {
+    /// The file, as the resolver names it.
+    pub file: String,
+    /// The name the file declares it by at its top level, and for a static
+    /// method its own name (`["K", "make"]`). Empty for the module itself.
+    pub path: Vec<String>,
+}
+
+#[cfg(feature = "cross_file_elision")]
 impl StaticValue {
-    /// `value` as a [`StaticValue`], or `None` when any part of it can't leave
-    /// its file (references, functions, builtins, dynamic or partial members).
-    #[cfg(feature = "cross_file_elision")]
-    pub(crate) fn to_static(value: &Value<'_>) -> Option<Self> {
+    /// `value` as a [`StaticValue`]. A part that can't leave its file (a
+    /// function expression, a value ngtsc can't evaluate either) is
+    /// [`Self::Unknown`]. `file` is the one `consts` was collected from, when
+    /// its name is known.
+    fn to_static(value: &Value<'_>, file: Option<&str>, consts: &super::StringConsts<'_>) -> Self {
+        let part = |value: &Value<'_>| Self::to_static(value, file, consts);
         match value {
-            Value::Null => Some(Self::Null),
-            Value::Undefined => Some(Self::Undefined),
-            Value::Bool(b) => Some(Self::Bool(*b)),
-            Value::Number(n) => Some(Self::Number(*n)),
-            Value::String(s) => Some(Self::String(s.clone())),
-            Value::Array(items) => {
-                items.iter().map(Self::to_static).collect::<Option<_>>().map(Self::Array)
+            Value::Null => Self::Null,
+            Value::Undefined => Self::Undefined,
+            Value::Bool(b) => Self::Bool(*b),
+            Value::Number(n) => Self::Number(*n),
+            Value::String(s) => Self::String(s.clone()),
+            Value::Array(items) => Self::Array(items.iter().map(part).collect()),
+            Value::Object(props) => {
+                Self::Object(props.iter().map(|p| (p.key.clone(), part(&p.value))).collect())
             }
-            Value::Object(props) => props
-                .iter()
-                .map(|p| Self::to_static(&p.value).map(|v| (p.key.clone(), v)))
-                .collect::<Option<_>>()
-                .map(Self::Object),
             // An enum member keeps its enum identity, like ngtsc's EnumValue
             // travelling across module resolution.
-            Value::Enum { name, value, core_member } => Self::to_static(value).map(|value| {
-                Self::Enum { name: name.clone(), value: Box::new(value), core_member: *core_member }
-            }),
-            _ => None,
+            Value::Enum { name, value, core_member } => match part(value) {
+                Self::Unknown => Self::Unknown,
+                value => Self::Enum {
+                    name: name.clone(),
+                    value: Box::new(value),
+                    core_member: *core_member,
+                },
+            },
+            Value::Reference { kind: RefKind::Import { target: Some(target), .. }, .. } => {
+                Self::Reference(target.clone())
+            }
+            Value::Module { specifier, .. } => consts
+                .resolver()
+                .and_then(|resolver| resolver.module(specifier))
+                .map_or(Self::Unknown, |target| Self::Reference(std::rc::Rc::new(target))),
+            _ => file
+                .zip(consts.scope().path_of(value))
+                .map(|(file, path)| ForeignRef { file: file.to_string(), path })
+                .map_or(Self::Unknown, |target| Self::Reference(std::rc::Rc::new(target))),
         }
     }
 
-    /// The [`Value`] an identifier bound to this import resolves to. Built
-    /// from owned data, so it fits any arena lifetime.
-    #[cfg(feature = "cross_file_elision")]
-    pub(crate) fn to_value(&self) -> Value<'static> {
+    /// The [`Value`] an identifier bound to this import resolves to; `name`
+    /// stands for a part of it that isn't known. Built from owned data, so it
+    /// fits any arena lifetime.
+    fn to_value(&self, name: &str) -> Value<'static> {
         match self {
             Self::Null => Value::Null,
             Self::Undefined => Value::Undefined,
             Self::Bool(b) => Value::Bool(*b),
             Self::Number(n) => Value::Number(*n),
             Self::String(s) => Value::String(s.clone()),
-            Self::Array(items) => Value::Array(items.iter().map(Self::to_value).collect()),
+            Self::Array(items) => {
+                Value::Array(items.iter().map(|item| item.to_value(name)).collect())
+            }
             Self::Object(props) => Value::Object(
                 props
                     .iter()
                     .map(|(key, value)| Prop {
                         key: key.clone(),
-                        value: value.to_value(),
+                        value: value.to_value(name),
                         expr: None,
                         origin: None,
                     })
@@ -1510,31 +1569,63 @@ impl StaticValue {
             ),
             Self::Enum { name, value, core_member } => Value::Enum {
                 name: name.clone(),
-                value: Box::new(value.to_value()),
+                value: Box::new(value.to_value(name)),
                 core_member: *core_member,
             },
+            Self::Reference(target) => foreign_value(
+                target.path.last().map_or(name, String::as_str),
+                Some(std::rc::Rc::clone(target)),
+            ),
+            Self::Unknown => foreign_value(name, None),
         }
+    }
+}
+
+/// A value from another file that has no name in this one.
+fn foreign_value<'a>(name: &str, target: Option<std::rc::Rc<ForeignRef>>) -> Value<'a> {
+    Value::Reference {
+        name: name.into(),
+        kind: RefKind::Import { namespace_member: false, local: None, namespace: None, target },
     }
 }
 
 /// Answers the value an imported binding has in the file it's exported from.
 ///
-/// The evaluator consults it at the two places a [`Value`] is built from an
-/// `import`: the identifier itself, and a member of `import * as ns`. `None`
-/// falls back to the opaque import reference, so every diagnostic and emit a
-/// missing or unresolvable value produced before is unchanged.
+/// The evaluator consults it where a [`Value`] is built from an `import` (the
+/// identifier itself, and a member of `import * as ns`), and where a class,
+/// function or module of another file is read or called. `None` falls back to
+/// the opaque import reference, so every diagnostic and emit a missing or
+/// unresolvable value produced before is unchanged.
 #[cfg(feature = "cross_file_elision")]
 pub(crate) trait ImportValueResolver {
     /// The exported value of `name` in `module`, as `module` is written in
     /// the importing file (`import { name } from 'module'`), or `None` when
     /// it can't be resolved or read statically.
-    ///
-    /// `None` also covers what `StaticValue` can't hold: imported functions
-    /// and classes, which ngtsc's checker evaluates through (`{ role:
-    /// make() }` calls the foreign body, `role: Cls.STATIC` reads the static
-    /// member). Those keep the opaque-import diagnostic rather than the
-    /// value upstream computes.
     fn resolve(&self, module: &str, name: &str) -> Option<StaticValue>;
+
+    /// The static member or export `key` of `target`, evaluated in its file.
+    fn member(&self, target: &ForeignRef, key: &str) -> Option<StaticValue> {
+        let _ = (target, key);
+        None
+    }
+
+    /// What the function `target` returns for `args`, evaluated in its file
+    /// within `budget`.
+    fn call(
+        &self,
+        target: &ForeignRef,
+        args: &[StaticValue],
+        budget: &Budget,
+    ) -> Option<StaticValue> {
+        let _ = (target, args, budget);
+        None
+    }
+
+    /// The module `module`, as an object of its exports.
+    fn module(&self, module: &str) -> Option<ForeignRef> {
+        let _ = module;
+        None
+    }
 
     /// Every value `module` exports, like `ResolvedModule.getExports()`: the
     /// only way `{ ...ns }` (`import * as ns`) can be evaluated, since
@@ -1584,11 +1675,18 @@ impl<'a> Value<'a> {
         }
     }
 
-    /// This value in the owned form that crosses a file boundary
-    /// ([`StaticValue`]), or `None` when any part of it can't leave its file.
+    /// The value for a reader in another file, `None` when nothing of it is
+    /// known (see [`StaticValue::to_static`]).
     #[cfg(feature = "cross_file_elision")]
-    pub(crate) fn as_static(&self) -> Option<StaticValue> {
-        StaticValue::to_static(self)
+    pub(crate) fn as_static(
+        &self,
+        file: &str,
+        consts: &super::StringConsts<'_>,
+    ) -> Option<StaticValue> {
+        match StaticValue::to_static(self, Some(file), consts) {
+            StaticValue::Unknown => None,
+            value => Some(value),
+        }
     }
 
     /// Whether this is an imported binding (or a value computed from one), which
@@ -1604,7 +1702,12 @@ impl<'a> Value<'a> {
             Value::Reference { name, kind: RefKind::Import { namespace_member, .. } } => {
                 Value::Reference {
                     name,
-                    kind: RefKind::Import { namespace_member, local: None, namespace: None },
+                    kind: RefKind::Import {
+                        namespace_member,
+                        local: None,
+                        namespace: None,
+                        target: None,
+                    },
                 }
             }
             value => value,
@@ -1963,6 +2066,13 @@ impl<'a> Binding<'a> {
 enum Key<'k> {
     Str(&'k str),
     Num(f64),
+}
+
+/// How much an evaluator has left for what it calls in another file.
+#[cfg(feature = "cross_file_elision")]
+pub(crate) struct Budget {
+    depth: u16,
+    fuel: Cell<u32>,
 }
 
 pub(crate) struct Evaluator<'s, 'a> {
@@ -2413,8 +2523,8 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             exports
                 .into_iter()
                 .map(|(key, value)| Prop {
+                    value: value.map_or(Value::Dynamic, |value| value.to_value(&key)),
                     key,
-                    value: value.map_or(Value::Dynamic, |value| value.to_value()),
                     expr: None,
                     origin: None,
                 })
@@ -2474,13 +2584,19 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                     // reads its value across the file boundary like ngtsc's
                     // checker, and everything unresolvable keeps the opaque
                     // reference and its diagnostics.
+                    #[cfg(not(feature = "cross_file_elision"))]
+                    let target = None;
                     #[cfg(feature = "cross_file_elision")]
-                    if let Some(resolver) = self.consts.resolver()
-                        && core_enum(import.module, imported).is_none()
-                        && let Some(value) = resolver.resolve(import.module, imported)
+                    let target = match self
+                        .consts
+                        .resolver()
+                        .filter(|_| core_enum(import.module, imported).is_none())
+                        .and_then(|resolver| resolver.resolve(import.module, imported))
                     {
-                        return value.to_value();
-                    }
+                        Some(StaticValue::Reference(target)) => Some(target),
+                        Some(value) => return value.to_value(name),
+                        None => None,
+                    };
                     let declared = if imported == "default" { name } else { imported };
                     Value::Reference {
                         name: declared.into(),
@@ -2488,6 +2604,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                             namespace_member: false,
                             local: Some(name),
                             namespace: None,
+                            target,
                         },
                     }
                 }
@@ -2808,7 +2925,12 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                     let imported = matches!(left, TSTypeName::IdentifierReference(id)
                         if self.consts.scope().imports.contains_key(id.name.as_str()));
                     let kind = if imported {
-                        RefKind::Import { namespace_member: false, local: None, namespace: None }
+                        RefKind::Import {
+                            namespace_member: false,
+                            local: None,
+                            namespace: None,
+                            target: None,
+                        }
                     } else {
                         RefKind::Other
                     };
@@ -2867,19 +2989,25 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                 (function, overloads)
             }
             // An imported function runs in another file.
+            #[cfg(feature = "cross_file_elision")]
+            Value::Reference { name, kind: RefKind::Import { target: Some(target), .. } }
+                if let Some(resolver) = self.consts.resolver() =>
+            {
+                let args: std::vec::Vec<_> = self
+                    .arguments(call, depth, frame)
+                    .iter()
+                    .map(|arg| StaticValue::to_static(arg, None, self.consts))
+                    .collect();
+                let budget = Budget { depth, fuel: Cell::new(self.fuel.get()) };
+                let value = resolver.call(&target, &args, &budget);
+                self.fuel.set(budget.fuel.get());
+                return value
+                    .map_or_else(|| foreign_value(&name, None), |value| value.to_value(&name));
+            }
             callee if callee.is_import() => return callee.computed(),
             _ => return Value::Dynamic,
         };
-        // A body-less first declaration (an overload, `declare function`) can't be evaluated.
-        let Some(body) = function.body.as_ref().filter(|_| overloads == 0) else {
-            return Value::Dynamic;
-        };
-        let [Statement::ReturnStatement(ret)] = body.statements.as_slice() else {
-            return Value::Dynamic;
-        };
-        if !body.directives.is_empty() {
-            return Value::Dynamic;
-        }
+        let Some(result) = returned(function, overloads) else { return Value::Dynamic };
         // Each argument's value, and where it was written.
         let mut args = std::vec::Vec::new();
         let mut origins = std::vec::Vec::new();
@@ -2906,6 +3034,21 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                 origins.push(self.origin(expr, frame));
             }
         }
+        self.apply(function, result, &args, &origins, &functions, depth)
+    }
+
+    /// What `function`, whose body returns `result`, returns for `args`. For
+    /// each argument, `origins` has where it was written, and `functions` the
+    /// function expression it is.
+    fn apply(
+        &self,
+        function: &'a Function<'a>,
+        result: Option<&'a Expression<'a>>,
+        args: &[Value<'a>],
+        origins: &[Option<&'a Expression<'a>>],
+        functions: &[Option<Value<'a>>],
+        depth: u16,
+    ) -> Value<'a> {
         // ngtsc counts a `this` parameter as the first one.
         let offset = usize::from(function.this_param.is_some());
         // Its body sees the declarations where it's written.
@@ -2939,7 +3082,38 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                 Binding { value: Value::Array(rest_args), origin: None, elements: Some(elements) };
             bind(&mut scope, &rest.rest.argument, binding);
         }
-        ret.argument.as_ref().map_or(Value::Undefined, |e| self.eval(e, depth, &scope))
+        result.map_or(Value::Undefined, |e| self.eval(e, depth, &scope))
+    }
+
+    /// The member `keys[0]` of `value`, then `keys[1]` of that, and so on.
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn follow<'k>(
+        &self,
+        value: Value<'a>,
+        keys: impl IntoIterator<Item = &'k str>,
+    ) -> Value<'a> {
+        keys.into_iter().fold(value, |value, key| self.member(value, Key::Str(key), 0))
+    }
+
+    /// What `callee`, a function of this file, returns for the `args` another
+    /// file calls it with, within the `budget` that file has left.
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn call_with(
+        &self,
+        callee: &Value<'a>,
+        args: &[StaticValue],
+        budget: &Budget,
+    ) -> Option<Value<'a>> {
+        let Value::Reference { kind: RefKind::Function(function, overloads), .. } = callee else {
+            return None;
+        };
+        let result = returned(function, *overloads)?;
+        let args: std::vec::Vec<_> = args.iter().map(|arg| arg.to_value("argument")).collect();
+        self.fuel.set(budget.fuel.get());
+        // The levels between the two evaluators count as well.
+        let value = self.apply(function, result, &args, &[], &[], budget.depth.saturating_add(4));
+        budget.fuel.set(self.fuel.get());
+        Some(value)
     }
 
     fn arguments(
@@ -3034,19 +3208,26 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             Value::Module { specifier: _specifier, local } => {
                 // `ns.x`: the resolver answers with `x`'s value in `module`,
                 // like the identifier path does for `import { x }`.
+                #[cfg(not(feature = "cross_file_elision"))]
+                let target = None;
                 #[cfg(feature = "cross_file_elision")]
-                if let Some(resolver) = self.consts.resolver()
-                    && core_enum(_specifier, &key_str()).is_none()
-                    && let Some(value) = resolver.resolve(_specifier, &key_str())
+                let target = match self
+                    .consts
+                    .resolver()
+                    .filter(|_| core_enum(_specifier, &key_str()).is_none())
+                    .and_then(|resolver| resolver.resolve(_specifier, &key_str()))
                 {
-                    return value.to_value();
-                }
+                    Some(StaticValue::Reference(target)) => Some(target),
+                    Some(value) => return value.to_value(&key_str()),
+                    None => None,
+                };
                 Value::Reference {
                     name: key_str(),
                     kind: RefKind::Import {
                         namespace_member: true,
                         local: None,
                         namespace: Some(local),
+                        target,
                     },
                 }
             }
@@ -3056,6 +3237,15 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             // The object is in another file, and so is its member, unless it's
             // an enum of `@angular/core` whose members are known.
             object @ Value::Reference { kind: RefKind::Import { .. }, .. } => {
+                #[cfg(feature = "cross_file_elision")]
+                if let Value::Reference { name, kind: RefKind::Import { target: Some(target), .. } } =
+                    &object
+                    && let Some(resolver) = self.consts.resolver()
+                {
+                    return resolver
+                        .member(target, &key_str())
+                        .map_or_else(|| foreign_value(name, None), |value| value.to_value(name));
+                }
                 let Some((name, members)) = self.imported_core_enum(&object) else {
                     return object.computed();
                 };
@@ -3437,6 +3627,18 @@ impl<'a> Visit<'a> for Mentions<'a> {
 
 /// An arrow or function expression written in place, which ngtsc can analyze
 /// as an input transform.
+/// What `function`, with `overloads` body-less declarations, returns when its
+/// body is just a `return`: the only one ngtsc evaluates. A body-less first
+/// declaration (an overload, `declare function`) isn't.
+fn returned<'a>(
+    function: &'a Function<'a>,
+    overloads: usize,
+) -> Option<Option<&'a Expression<'a>>> {
+    let body = function.body.as_ref().filter(|_| overloads == 0)?;
+    let [Statement::ReturnStatement(ret)] = body.statements.as_slice() else { return None };
+    body.directives.is_empty().then_some(ret.argument.as_ref())
+}
+
 fn function_value<'a>(expr: &'a Expression<'a>) -> Option<Value<'a>> {
     match expr {
         Expression::ArrowFunctionExpression(f) => Some(Value::Function(FnDef::Arrow(f))),
