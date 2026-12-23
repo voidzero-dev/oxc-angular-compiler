@@ -2505,13 +2505,14 @@ fn first_missing_token<'a>(
     })
 }
 
-/// Whether ngtsc validates `class`'s constructor deps (see [`param_token_error`]).
+/// Whether ngtsc validates `class`'s constructor deps (see
+/// [`param_token_error`]). It only reads the first decorator of a kind.
 fn requires_valid_ctor_deps<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>) -> bool {
-    class.decorators.iter().any(|decorator| {
-        let kind = super::angular_class_decorator(decorator, consts);
-        if !matches!(kind, Some("Component" | "Directive" | "Pipe" | "NgModule")) {
-            return false;
-        }
+    let first = class.decorators.iter().find_map(|decorator| {
+        let kind = super::angular_class_decorator(decorator, consts)?;
+        matches!(kind, "Component" | "Directive" | "Pipe" | "NgModule").then_some((kind, decorator))
+    });
+    first.is_some_and(|(kind, decorator)| {
         // Like ngtsc's `unwrapExpression`: strip `(...)` and `as` only.
         let mut config = match &decorator.expression {
             Expression::CallExpression(call) => {
@@ -2532,13 +2533,13 @@ fn requires_valid_ctor_deps<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>)
         };
         // A `jit` key forces JIT for a component, directive or NgModule, so
         // ngtsc never reads its deps. A pipe has no `jit` option.
-        if kind != Some("Pipe") && config.is_some_and(|c| config_property(c, "jit").is_some()) {
+        if kind != "Pipe" && config.is_some_and(|c| config_property(c, "jit").is_some()) {
             return false;
         }
         match kind {
             // `extractDirectiveMetadata` validates when `selector` is set. An
             // empty or non-string one is its own error first.
-            Some("Directive") => config.is_some_and(|c| config_property(c, "selector").is_some()),
+            "Directive" => config.is_some_and(|c| config_property(c, "selector").is_some()),
             _ => true,
         }
     })

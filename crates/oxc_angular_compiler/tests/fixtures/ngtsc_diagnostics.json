@@ -2441,6 +2441,29 @@
           "related": ["5:44+7 This syntax is not supported"]
         }
       ]
+    },
+    {
+      "name": "first_decorator_of_a_kind",
+      "options": {
+        "strictInjectionParameters": true
+      },
+      "files": {
+        "first_decorator_of_a_kind.ts": "import {Directive, Injectable} from '@angular/core';\n@Directive({selector: '[a]'}) @Directive() export class A { constructor(x: string) {} }\n@Directive() @Directive({selector: '[b]'}) export class B { constructor(x: string) {} }\n@Injectable() @Injectable({providedIn: 'root', useValue: 1}) export class C { constructor(x: string) {} }\n@Injectable({providedIn: 'root', useValue: 1}) @Injectable() export class D { constructor(x: string) {} }\n"
+      },
+      "errors": [
+        {
+          "code": "NG2003",
+          "at": "2:73+1",
+          "message": "No suitable injection token for parameter 'x' of class 'A'. Consider using the @Inject decorator to specify an injection token",
+          "related": ["2:76+6 This type is not supported as injection token"]
+        },
+        {
+          "code": "NG2003",
+          "at": "4:91+1",
+          "message": "No suitable injection token for parameter 'x' of class 'C'. Consider using the @Inject decorator to specify an injection token",
+          "related": ["4:94+6 This type is not supported as injection token"]
+        }
+      ]
     }
   ]
 }
