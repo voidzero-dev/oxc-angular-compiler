@@ -1,0 +1,35 @@
+[package]
+name = "oxc_angular_binder"
+version = "0.0.0"
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+license.workspace = true
+publish = false
+autotests = false
+repository.workspace = true
+rust-version.workspace = true
+description = "Target binder of Angular templates: which directives, references and scopes a node has"
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false
+
+[[test]]
+name = "main"
+path = "tests/main.rs"
+
+[dependencies]
+oxc_angular_compiler = { workspace = true }
+oxc_span = { workspace = true }
+rustc-hash = { workspace = true }
+
+[dev-dependencies]
+oxc_allocator = { workspace = true }
+oxc_str = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+similar = { workspace = true }

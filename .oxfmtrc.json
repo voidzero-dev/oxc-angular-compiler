@@ -2,7 +2,8 @@
   "$schema": "./node_modules/oxfmt/configuration_schema.json",
   "ignorePatterns": [
     "/crates/oxc_angular_compiler/angular",
-    "/crates/angular_conformance/snapshots/angular.snap.md"
+    "/crates/angular_conformance/snapshots/angular.snap.md",
+    "/crates/oxc_angular_binder/tests/golden"
   ],
   "singleQuote": true,
   "experimentalSortPackageJson": true,

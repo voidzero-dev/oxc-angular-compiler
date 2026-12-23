@@ -6,6 +6,8 @@ extend-exclude = [
   "crates/oxc_angular_compiler/src/parser/html/entities.rs",
   # E2E comparison fixtures contain CSS/HTML test strings
   "napi/angular-compiler/e2e/",
+  # Recorded from Angular's specs, which misspell names on purpose
+  "crates/oxc_angular_binder/tests/golden/",
 ]
 
 [default.extend-words]

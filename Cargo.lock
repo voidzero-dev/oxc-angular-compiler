@@ -1092,6 +1092,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxc_angular_binder"
+version = "0.0.0"
+dependencies = [
+ "oxc_allocator",
+ "oxc_angular_compiler",
+ "oxc_span",
+ "oxc_str",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "similar 3.3.0",
+]
+
+[[package]]
 name = "oxc_angular_compiler"
 version = "0.1.0"
 dependencies = [
