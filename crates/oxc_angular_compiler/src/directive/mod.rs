@@ -34,7 +34,8 @@ pub(crate) use decorator::find_directive_decorator;
 pub(crate) use decorator::host_errors;
 pub(crate) use decorator::{
     HostKey, HostValue, angular_decorator_config, directive_flag_error, evaluate_host_metadata,
-    evaluate_string_value, evaluate_style_urls, evaluate_styles, styles_error,
+    evaluate_string_value, evaluate_style_urls, evaluate_styles, selector_syntax_error,
+    styles_error,
 };
 pub(crate) use decorator::{
     INPUT_API, InitializerApi, MODEL_API, OUTPUT_API, OUTPUT_FROM_OBSERVABLE_API, QUERY_APIS,

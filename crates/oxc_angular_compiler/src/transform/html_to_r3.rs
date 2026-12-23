@@ -36,6 +36,7 @@ use crate::parser::expression::{
 };
 use crate::parser::html::{decode_entities_in_string, get_html_tag_definition, split_ns_name};
 use crate::parser::{MAX_CALL_STACK_ERROR, depth_limit_reached, depth_limits};
+use crate::pipeline::selector::CssSelector;
 use crate::schema::{
     element_security_context_for, is_known_element, is_trusted_types_sink_at,
     strips_namespaced_svg_script, strips_namespaced_svg_style, uses_namespaced_schema,
@@ -6330,14 +6331,19 @@ impl<'a> HtmlToR3Transform<'a> {
     /// Gets the ng-content selector.
     /// `preparseElement` lowercases the attribute name, keeps the last
     /// `select`, and defaults a missing or empty one to `*`.
-    fn get_ng_content_selector(&self, element: &HtmlElement<'a>) -> Ident<'a> {
-        let mut selector = Ident::from("*");
-        for attr in &element.attrs {
-            if attr.name.as_str().eq_ignore_ascii_case("select") {
-                selector = attr.value;
-            }
+    ///
+    /// Angular's `CssSelector.parse` throws for a selector it can't read, when
+    /// the component is emitted. It is an error of the attribute here.
+    fn get_ng_content_selector(&mut self, element: &HtmlElement<'a>) -> Ident<'a> {
+        let mut select = element.attrs.iter().rev();
+        let select = select.find(|attr| attr.name.as_str().eq_ignore_ascii_case("select"));
+        let Some(select) = select.filter(|attr| !attr.value.is_empty()) else {
+            return Ident::from("*");
+        };
+        if let Some(error) = CssSelector::syntax_error(&select.value) {
+            self.report_error(&error, select.span);
         }
-        if selector.is_empty() { Ident::from("*") } else { selector }
+        select.value
     }
 }
 

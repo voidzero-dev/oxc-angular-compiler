@@ -31,6 +31,7 @@ use crate::factory::R3DependencyMetadata;
 use crate::output::ast::{ExternalExpr, ExternalReference, OutputAstBuilder, OutputExpression};
 use crate::output::oxc_converter::{convert_oxc_expression, make_raw_source};
 use crate::parser::expression::{BindingParser, SimpleExpressionChecker, is_keyword};
+use crate::pipeline::selector::CssSelector;
 use crate::r3::CORE;
 use crate::util::chars::js_trim;
 use crate::util::legacy_animation::{
@@ -1702,13 +1703,7 @@ pub fn decorator_io_errors<'a>(
     };
     let selector =
         || directive_selector_error(config, decorator_name, &class_name, &evaluator, consts);
-    // `extractHostBindings` runs right after the selector check. Only the
-    // `host:` field's errors are diagnosed here: upstream's @HostBinding /
-    // @HostListener argument checks in the same step (arity, "argument must
-    // be a string") aren't ported — `extract_host_binding_name` falls back
-    // to the member name and `parse_host_listener_config` drops a non-string
-    // argument instead of reporting it — except for a string with a lone
-    // surrogate, which oxc can't read.
+    // `extractHostBindings` runs right after the selector check.
     let host = || host_metadata_error(allocator, config, decorator_name, consts, angular_version);
     let host_members =
         || super::property_decorators::host_member_error(allocator, class, consts, angular_version);
@@ -1745,6 +1740,21 @@ pub fn decorator_io_errors<'a>(
 fn duplicate_binding(message: String, span: Span, first: Span) -> FatalError {
     FatalError::new(ErrorCode::DuplicateBindingName, message, span)
         .with_related([(first, "The first binding is declared here.".to_string())])
+}
+
+/// The error Angular's `CssSelector.parse` throws for the `selector` of a
+/// `@Component` / `@Directive`: a list or a `:not()` in a `:not()`, or an
+/// unescaped `$`. ngtsc doesn't catch it, so the build fails with no position
+/// and no code; here it is at the `selector` value.
+pub(crate) fn selector_syntax_error<'a>(
+    class: &'a Class<'a>,
+    consts: &StringConsts<'a>,
+) -> Option<OxcDiagnostic> {
+    let (config, _) = angular_decorator_config(class, consts)?;
+    let expr = config_property(config?, "selector")?;
+    let selector = Evaluator::new(consts).evaluate(expr);
+    let error = CssSelector::syntax_error(selector.as_str()?)?;
+    Some(OxcDiagnostic::error(error).with_label(expr.span()))
 }
 
 /// ngtsc's `selector` check at the end of `extractDirectiveMetadata`, which

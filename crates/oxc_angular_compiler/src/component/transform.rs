@@ -52,7 +52,7 @@ use crate::directive::{
     decorator_io_errors, directive_flag_error, extract_class_queries, extract_directive_metadata,
     find_directive_decorator, generate_directive_definitions, host_directives_error,
     inherited_ctor_errors, injectable_param_token_error, param_decorator_errors, param_token_error,
-    parse_host_property_name,
+    parse_host_property_name, selector_syntax_error,
 };
 use crate::dts;
 use crate::injectable::{
@@ -5610,7 +5610,8 @@ fn transform_angular_file_aot(
                         .or_else(|| {
                             directive_flag_error(class, string_consts, options.angular_version)
                         })
-                        .or_else(|| host_directives_error(allocator, class, string_consts));
+                        .or_else(|| host_directives_error(allocator, class, string_consts))
+                        .or_else(|| selector_syntax_error(class, string_consts));
                     if error.is_some() {
                         result.diagnostics.extend(error);
                     } else {
