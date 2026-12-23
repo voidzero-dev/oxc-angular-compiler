@@ -14,6 +14,7 @@ static ALLOC: mimalloc_safe::MiMalloc = mimalloc_safe::MiMalloc;
 
 use std::collections::HashMap;
 
+use indexmap::IndexMap;
 use napi::{
     Task,
     bindgen_prelude::{AsyncTask, Utf16String},
@@ -1000,7 +1001,7 @@ pub struct DtsDeclaration {
     /// `import * as <alias> from "<specifier>"` for each — or rewrite the
     /// member heads to their own canonical aliases.
     #[napi(ts_type = "Record<string, string>")]
-    pub namespace_imports: HashMap<String, String>,
+    pub namespace_imports: IndexMap<String, String>,
 }
 
 /// Result of transforming an Angular file.
@@ -1018,11 +1019,11 @@ pub struct TransformResult {
 
     /// Template updates for HMR (component_id → compiled_template).
     #[napi(ts_type = "Map<string, string>")]
-    pub template_updates: HashMap<String, String>,
+    pub template_updates: IndexMap<String, String>,
 
     /// Style updates for HMR (component_id → styles).
     #[napi(ts_type = "Map<string, string[]>")]
-    pub style_updates: HashMap<String, Vec<String>>,
+    pub style_updates: IndexMap<String, Vec<String>>,
 
     /// For HMR: each compiled component's `@Component` decorator callee as
     /// written (component_id → `Component`, `Cmp`, `ng.Component`, ...).
@@ -1031,7 +1032,7 @@ pub struct TransformResult {
     /// longer reads it. Use `hmrFingerprint` to decide between an HMR update
     /// and a full reload.
     #[napi(ts_type = "Record<string, string>")]
-    pub component_decorators: HashMap<String, String>,
+    pub component_decorators: IndexMap<String, String>,
 
     /// For HMR (`hmr: true`): the fingerprint of the source with the inline
     /// `template` / `styles` values of the compiled components left out.

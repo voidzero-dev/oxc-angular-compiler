@@ -20,6 +20,7 @@ use oxc_str::Ident;
 use crate::r3::CORE;
 use crate::util::LineIndex;
 use crate::util::lone_surrogate::{Piece, js_str_to_str, pieces};
+use indexmap::IndexMap;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::optimizer::{Edit, apply_edits, apply_edits_with_sourcemap};
@@ -615,11 +616,11 @@ pub struct TransformResult {
     /// Template updates for HMR.
     /// Maps component ID (path@ClassName, the path relative to the root
     /// directories) to compiled template function.
-    pub template_updates: HashMap<String, String>,
+    pub template_updates: IndexMap<String, String>,
 
     /// Style updates for HMR.
     /// Maps component ID to list of styles.
-    pub style_updates: HashMap<String, Vec<String>>,
+    pub style_updates: IndexMap<String, Vec<String>>,
 
     /// For HMR: maps the ID of each compiled component (path@ClassName) to its
     /// `@Component` decorator's callee as written in the source (`Component`,
@@ -628,7 +629,7 @@ pub struct TransformResult {
     ///
     /// Deprecated: kept for existing callers; the bundled Vite plugin no
     /// longer reads it and uses [`Self::hmr_fingerprint`] instead.
-    pub component_decorators: HashMap<String, String>,
+    pub component_decorators: IndexMap<String, String>,
 
     /// For HMR: the fingerprint of the source with the inline `template` /
     /// `styles` values of the compiled components left out (see
@@ -7829,7 +7830,7 @@ fn transform_angular_file_aot(
     // the `.d.ts` — what upstream's `IvyDeclarationDtsTransform`
     // `ImportManager` adds when a declaration references an external type.
     if !result.dts_declarations.is_empty() {
-        let module_by_alias: HashMap<String, String> = dts_namespace_registry
+        let module_by_alias: IndexMap<String, String> = dts_namespace_registry
             .get_all_modules()
             .into_iter()
             .map(|(module, alias)| (alias.as_str().to_string(), module.as_str().to_string()))

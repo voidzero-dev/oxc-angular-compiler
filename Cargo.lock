@@ -831,6 +831,7 @@ dependencies = [
  "bitflags",
  "ctor",
  "futures",
+ "indexmap",
  "libc",
  "napi-build",
  "napi-sys",
@@ -1039,6 +1040,7 @@ dependencies = [
 name = "oxc_angular_compiler_napi"
 version = "0.1.0"
 dependencies = [
+ "indexmap",
  "mimalloc-safe",
  "napi",
  "napi-build",
