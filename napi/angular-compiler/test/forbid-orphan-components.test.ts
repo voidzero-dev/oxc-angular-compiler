@@ -74,3 +74,11 @@ describe('@oxc-angular/vite forbidOrphanComponents (ngtsc parity)', () => {
     )
   })
 })
+
+describe('@oxc-angular/vite strictStandalone', () => {
+  it('rejects `standalone: false`', async () => {
+    await expect(transform({ strictStandalone: true })).rejects.toThrow(
+      "Only standalone components/directives are allowed when 'strictStandalone' is enabled.",
+    )
+  })
+})

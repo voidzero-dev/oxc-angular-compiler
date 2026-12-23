@@ -9,7 +9,9 @@ use oxc_span::Span;
 use oxc_str::Ident;
 
 use super::metadata::{R3DependencyMetadata as PipeDependencyMetadata, R3PipeMetadata};
-use crate::directive::{Evaluator, StringConsts, Value, evaluate_string_value, metadata_field};
+use crate::directive::{
+    StringConsts, class_decorator_config, config_property, evaluate_boolean, evaluate_string_value,
+};
 use crate::factory::{R3DependencyMetadata, extract_constructor_deps};
 use crate::output::ast::{OutputExpression, ReadVarExpr};
 
@@ -167,24 +169,21 @@ pub fn extract_pipe_metadata_in<'a>(
     let config = if has_no_metadata(pipe_decorator) {
         None
     } else {
-        Some(crate::directive::decorator_args(pipe_decorator).ok()??)
+        Some(class_decorator_config(pipe_decorator)?)
     };
 
     // Create metadata with defaults
     let mut metadata = PipeMetadata::new(allocator, class_name, class_span, implicit_standalone);
 
     if let Some(config) = config {
-        metadata.pipe_name = metadata_field(config, "name").and_then(|name| match consts {
+        metadata.pipe_name = config_property(config, "name").and_then(|name| match consts {
             Some(consts) => evaluate_string_value(allocator, name, consts),
             None => extract_string_value(name),
         });
         let boolean = |name: &str| {
-            let value = metadata_field(config, name)?;
+            let value = config_property(config, name)?;
             match consts {
-                Some(consts) => match Evaluator::new(consts).evaluate(value) {
-                    Value::Bool(value) => Some(value),
-                    _ => None,
-                },
+                Some(consts) => evaluate_boolean(value, consts).ok(),
                 None => extract_boolean_value(value),
             }
         };

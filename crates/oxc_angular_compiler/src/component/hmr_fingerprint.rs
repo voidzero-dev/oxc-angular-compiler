@@ -18,7 +18,7 @@
 use std::hash::{DefaultHasher, Hasher};
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Argument, Class, Expression, ObjectPropertyKind, Program, PropertyKey};
+use oxc_ast::ast::{Class, Expression, ObjectPropertyKind, Program, PropertyKey};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
 
@@ -108,10 +108,7 @@ fn collect_excluded_ranges(
     let Some(decorator) = find_component_decorator(&class.decorators, consts) else {
         return false;
     };
-    let Expression::CallExpression(call) = &decorator.expression else { return false };
-    let Some(Argument::ObjectExpression(config)) = call.arguments.first() else {
-        return false;
-    };
+    let Some(config) = crate::directive::class_decorator_config(decorator) else { return false };
     for property in &config.properties {
         let ObjectPropertyKind::ObjectProperty(property) = property else { continue };
         // `get template() {}`, `styles() {}` and `{ styles }` name the field

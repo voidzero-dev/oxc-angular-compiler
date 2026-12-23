@@ -191,6 +191,8 @@ interface TransformOptions {
   // from a base class in the same file, or in another file with
   // resolveImportedValues (not from a .d.ts or node_modules)
   strictInjectionParameters?: boolean
+  // NG2023 for a component, directive or pipe with `standalone: false`
+  strictStandalone?: boolean
   // Roots that ɵsetClassDebugInfo's filePath and source locations are relative to
   rootDirs?: string[]
   // ts.sys.useCaseSensitiveFileNames; false lowercases those paths, like ngtsc
@@ -214,7 +216,7 @@ interface PluginOptions {
   // The app's tsconfig (relative to the working directory), also used by
   // Vite to strip TypeScript (its `tsconfig` option, Vite 8.3+), so
   // `useDefineForClassFields: false` applies. Its angularCompilerOptions are
-  // not applied; see strictInjectionParameters below.
+  // not applied; see strictInjectionParameters and strictStandalone below.
   // The compiler reads values from other files (decorator metadata, const
   // enum members, base classes) through its `paths`, `baseUrl` and
   // `customConditions`, from the referenced project that includes the file
@@ -274,6 +276,9 @@ interface PluginOptions {
   // build or dev server start; set it to match. The tsconfig read: `tsconfig`,
   // else Vite's `tsconfig`, else tsconfig.json in Vite's root
   strictInjectionParameters?: boolean
+  // NG2023 for a component, directive or pipe with `standalone: false`. The
+  // plugin warns about another value in the tsconfig in the same way
+  strictStandalone?: boolean
   // Roots for ɵsetClassDebugInfo's filePath and source locations,
   // resolved against workspaceRoot (default: [workspaceRoot], like ngtsc)
   rootDirs?: string[]

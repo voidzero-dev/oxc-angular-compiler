@@ -338,6 +338,17 @@ fn add_features<'a>(
         ));
     }
 
+    // InputTransformsFeature (before v19.1.7)
+    if angular_version.is_some_and(|v| v.needs_input_transforms_feature())
+        && metadata.inputs.iter().any(|input| input.transform_function.is_some())
+    {
+        features.push(create_feature_ref(
+            allocator,
+            core_namespace,
+            Identifiers::INPUT_TRANSFORMS_FEATURE,
+        ));
+    }
+
     // HostDirectivesFeature (before InheritDefinitionFeature)
     if !metadata.host_directives.is_empty() {
         let host_directives_arg =
@@ -367,6 +378,18 @@ fn add_features<'a>(
             allocator,
             core_namespace,
             Identifiers::NG_ON_CHANGES_FEATURE,
+        ));
+    }
+
+    // ControlFeature
+    if let Some(control_create) = &metadata.control_create {
+        let mut args = Vec::new_in(&allocator);
+        args.push(control_create.pass_through_literal(allocator));
+        features.push(create_feature_call(
+            allocator,
+            core_namespace,
+            Identifiers::CONTROL_FEATURE,
+            args,
         ));
     }
 
@@ -1051,6 +1074,7 @@ mod tests {
             view_queries: Vec::new_in(&&allocator),
             host: R3HostMetadata::new(&allocator),
             uses_on_changes: false,
+            control_create: None,
             inputs: Vec::new_in(&&allocator),
             outputs: Vec::new_in(&&allocator),
             uses_inheritance: false,
@@ -1095,6 +1119,7 @@ mod tests {
             view_queries: Vec::new_in(&&allocator),
             host: R3HostMetadata::new(&allocator),
             uses_on_changes: false,
+            control_create: None,
             inputs,
             outputs,
             uses_inheritance: false,
@@ -1348,6 +1373,7 @@ mod tests {
             view_queries: Vec::new_in(&&allocator),
             host: R3HostMetadata::new(&allocator),
             uses_on_changes: true,
+            control_create: None,
             inputs: Vec::new_in(&&allocator),
             outputs: Vec::new_in(&&allocator),
             uses_inheritance: true,
@@ -1390,6 +1416,7 @@ mod tests {
             view_queries: Vec::new_in(&&allocator),
             host: R3HostMetadata::new(&allocator),
             uses_on_changes: false,
+            control_create: None,
             inputs: Vec::new_in(&&allocator),
             outputs: Vec::new_in(&&allocator),
             uses_inheritance: false,
@@ -1430,6 +1457,7 @@ mod tests {
             view_queries: Vec::new_in(&&allocator),
             host: R3HostMetadata::new(&allocator),
             uses_on_changes: false,
+            control_create: None,
             inputs: Vec::new_in(&&allocator),
             outputs: Vec::new_in(&&allocator),
             uses_inheritance: false,
@@ -1485,6 +1513,7 @@ mod tests {
             view_queries: Vec::new_in(&&allocator),
             host: R3HostMetadata::new(&allocator),
             uses_on_changes: false,
+            control_create: None,
             inputs: Vec::new_in(&&allocator),
             outputs: Vec::new_in(&&allocator),
             uses_inheritance: false,
@@ -1547,6 +1576,7 @@ mod tests {
             view_queries: Vec::new_in(&&allocator),
             host: R3HostMetadata::new(&allocator),
             uses_on_changes: false,
+            control_create: None,
             inputs: Vec::new_in(&&allocator),
             outputs: Vec::new_in(&&allocator),
             uses_inheritance: false,
@@ -1613,6 +1643,7 @@ mod tests {
             view_queries: Vec::new_in(&&allocator),
             host: R3HostMetadata::new(&allocator),
             uses_on_changes: false,
+            control_create: None,
             inputs: Vec::new_in(&&allocator),
             outputs: Vec::new_in(&&allocator),
             uses_inheritance: false,

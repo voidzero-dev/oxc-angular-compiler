@@ -3,11 +3,12 @@ source: crates/oxc_angular_compiler/tests/integration_test.rs
 expression: result.code
 ---
 
-import { Component, Inject, Injectable } from '@angular/core';
+import { Component, Inject } from '@angular/core';
 import { Inject as ForeignInject } from 'not-angular';
 import * as i0 from '@angular/core';
 
 const TOKEN = 'token';
+class Dep {}
 
 export class TestComponent {
     @Component()
@@ -21,12 +22,11 @@ export class TestComponent {
 
     constructor(
         known: any,
-        @Injectable() customDec: any,
-        @ForeignInject(TOKEN) foreign: any,
+        @ForeignInject(TOKEN) foreign: Dep,
     ) {}
 
 static ɵfac = function TestComponent_Factory(__ngFactoryType__) {
-  i0.ɵɵinvalidFactory();
+  return new (__ngFactoryType__ || TestComponent)(i0.ɵɵdirectiveInject(TOKEN),i0.ɵɵdirectiveInject(Dep));
 };
 static ɵcmp = /*@__PURE__*/ i0.ɵɵdefineComponent({type:TestComponent,selectors:[["app-test"]],decls:0,
     vars:0,template:function TestComponent_Template(rf,ctx) {
@@ -35,11 +35,10 @@ static ɵcmp = /*@__PURE__*/ i0.ɵɵdefineComponent({type:TestComponent,selector
 (() =>{
   (((typeof ngDevMode === "undefined") || ngDevMode) && i0.ɵsetClassMetadata(TestComponent,
       [{type:Component,args:[{selector:"app-test",template:""}]}],() =>[{type:undefined,
-          decorators:[{type:Inject,args:[TOKEN]}]},{type:undefined,decorators:[{type:Injectable}]},
-          {type:undefined,decorators:[]}],{componentMember:[{type:Component}],knownMember:[{type:Inject,
-          args:[TOKEN]}],foreignMember:[]}));
+          decorators:[{type:Inject,args:[TOKEN]}]},{type:Dep,decorators:[]}],{componentMember:[{type:Component}],
+          knownMember:[{type:Inject,args:[TOKEN]}],foreignMember:[]}));
 })();
 (() =>{
   (((typeof ngDevMode === "undefined") || ngDevMode) && i0.ɵsetClassDebugInfo(TestComponent,
-      {className:"TestComponent",filePath:"test.component.ts",lineNumber:8}));
+      {className:"TestComponent",filePath:"test.component.ts",lineNumber:9}));
 })();

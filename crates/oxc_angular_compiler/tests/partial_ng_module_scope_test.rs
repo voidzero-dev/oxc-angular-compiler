@@ -245,12 +245,11 @@ export class AppModule {}
 #[test]
 fn an_unreadable_scope_leaves_the_module_as_before() {
     let dir = TempDir::new().unwrap();
-    for imports in ["[Missing]", "[makeModules()]", "[UnknownPkgModule]"] {
+    for imports in ["[UNKNOWN]", "[makeModules()]", "[UnknownPkgModule]"] {
         let source = format!(
             r"
 import {{ Component, NgModule }} from '@angular/core';
-import {{ UnknownPkgModule }} from 'unknown-pkg';
-declare const Missing: any;
+import {{ UNKNOWN, UnknownPkgModule }} from 'unknown-pkg';
 declare function makeModules(): any[];
 @Component({{ selector: 'app', template: '', standalone: false }}) export class App {{}}
 @NgModule({{ declarations: [App], imports: {imports} }})
@@ -488,8 +487,9 @@ fn export_star_cycles_end() {
 import { Component, NgModule } from '@angular/core';
 import { EndModule, Missing } from './f0';
 @Component({ selector: 'app', template: '', standalone: false }) export class App {}
+@Component({ selector: 'other', template: '', standalone: false }) export class Other {}
 @NgModule({ declarations: [App], imports: [EndModule] }) export class AModule {}
-@NgModule({ declarations: [App], imports: [Missing] }) export class BModule {}
+@NgModule({ declarations: [Other], imports: [Missing] }) export class BModule {}
 ";
     let result = compile(&dir, "src/app.ts", source, &partial());
     let code = compact(&result.code);

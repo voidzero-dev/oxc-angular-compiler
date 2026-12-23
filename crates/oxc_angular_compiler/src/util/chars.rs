@@ -71,6 +71,11 @@ pub fn is_whitespace(ch: char) -> bool {
     matches!(ch, TAB..=SPACE | NBSP)
 }
 
+/// `String.prototype.trim`.
+pub fn js_trim(text: &str) -> &str {
+    text.trim_matches(is_js_whitespace)
+}
+
 /// Matches JavaScript's `\s`, which is also what `String.prototype.trim`,
 /// `trimStart` and `trimEnd` strip. Unlike `char::is_whitespace`, it includes
 /// U+FEFF and leaves out U+0085.

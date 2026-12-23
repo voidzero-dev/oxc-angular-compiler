@@ -10,7 +10,7 @@ use oxc_ast::ast::{
 use oxc_span::Span;
 use oxc_str::Ident;
 
-use crate::directive::{StringConsts, metadata_field, try_unwrap_forward_ref};
+use crate::directive::{StringConsts, config_property, try_unwrap_forward_ref};
 use crate::factory::{R3DependencyMetadata, extract_constructor_deps};
 use crate::output::ast::{OutputExpression, ReadVarExpr, SpreadElementExpr};
 use crate::output::oxc_converter::convert_oxc_expression;
@@ -306,12 +306,12 @@ pub(crate) fn extract_injectable_metadata_in<'a>(
     };
 
     // Extract providedIn (None if not specified)
-    let provided_in = metadata_field(config_obj, "providedIn")
+    let provided_in = config_property(config_obj, "providedIn")
         .and_then(|expr| parse_provided_in_value(allocator, expr, source_text, consts));
 
     // The `use*` provider, with the `forwardRef` unwrapped, like ngtsc's `getProviderExpression`.
     let provider = |name: &str| {
-        let expr = metadata_field(config_obj, name)?;
+        let expr = config_property(config_obj, name)?;
         extract_forward_ref_or_expression(allocator, expr, source_text, consts)
     };
     let use_class = provider("useClass").map(|(class_expr, is_forward_ref)| UseClassMetadata {
@@ -319,7 +319,7 @@ pub(crate) fn extract_injectable_metadata_in<'a>(
         is_forward_ref,
         deps: extract_deps_from_config(allocator, config_obj, source_text, consts),
     });
-    let use_factory = metadata_field(config_obj, "useFactory")
+    let use_factory = config_property(config_obj, "useFactory")
         .and_then(|expr| convert_oxc_expression(allocator, expr, source_text))
         .map(|factory| UseFactoryMetadata {
             factory,
@@ -402,7 +402,7 @@ fn extract_deps_from_config<'a>(
     source_text: Option<&'a str>,
     consts: Option<&StringConsts<'_>>,
 ) -> Option<Vec<'a, DependencyMetadata<'a>>> {
-    let Expression::ArrayExpression(arr) = metadata_field(config_obj, "deps")? else {
+    let Expression::ArrayExpression(arr) = config_property(config_obj, "deps")? else {
         return None;
     };
     let mut deps = Vec::with_capacity_in(arr.elements.len(), &allocator);

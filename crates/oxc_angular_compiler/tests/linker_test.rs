@@ -1822,6 +1822,14 @@ fn test_link_reports_host_binding_errors() {
                     .to_string(),
             ),
             (r#"{ properties: { "": "v" } }"#, "Property name is missing in binding".to_string()),
+            // An expression's errors (without Angular's `Parser Error: ` prefix
+            // and position suffix, as for a template).
+            (
+                r#"{ properties: { id: "a | b", "@t": "a | b" }, listeners: { x: "", y: "a b" } }"#,
+                "Empty expressions are not allowed\nUnexpected token 'b' at column 3 in [a b]\n\
+                 Host binding expression cannot contain pipes[a | b]"
+                    .to_string(),
+            ),
         ] {
             let code = declare(kind, host);
             let allocator = Allocator::default();

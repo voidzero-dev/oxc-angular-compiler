@@ -557,7 +557,10 @@ export interface ExtractedComponentMetadata {
   styleUrls: Array<string>
   /** Whether this is a standalone component. */
   standalone: boolean
-  /** View encapsulation mode: "Emulated" | "None" | "ShadowDom". */
+  /**
+   * View encapsulation mode: "Emulated" | "None" | "ShadowDom" |
+   * "ExperimentalIsolatedShadowDom".
+   */
   encapsulation: string
   /** Change detection strategy: "Default" | "OnPush". */
   changeDetection: string
@@ -1226,6 +1229,15 @@ export interface TransformOptions {
    * turns it on in `tsconfig.json`).
    */
   strictInjectionParameters?: boolean
+  /**
+   * The `strictStandalone` Angular compiler option
+   * (`angularCompilerOptions.strictStandalone` in `tsconfig.json`).
+   *
+   * When `true`, a component, directive or pipe with `standalone: false` is
+   * an error (NG2023). Not used in JIT mode. Defaults to `false`, as in
+   * ngtsc.
+   */
+  strictStandalone?: boolean
   /** The CSS selector that identifies this component in a template. */
   selector?: string
   /**
@@ -1234,7 +1246,8 @@ export interface TransformOptions {
    */
   standalone?: boolean
   /**
-   * View encapsulation mode: "Emulated" | "None" | "ShadowDom".
+   * View encapsulation mode: "Emulated" | "None" | "ShadowDom" |
+   * "ExperimentalIsolatedShadowDom".
    * Defaults to "Emulated" if not specified.
    */
   encapsulation?: string

@@ -183,6 +183,10 @@ pub(crate) fn create_directive_definition_map<'a>(
         ));
     }
 
+    if let Some(control_create) = &meta.control_create {
+        entries.push(control_create.partial_entry(allocator));
+    }
+
     if !meta.host_directives.is_empty() {
         entries.push(LiteralMapEntry::new(
             Ident::from("hostDirectives"),

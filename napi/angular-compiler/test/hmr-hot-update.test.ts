@@ -2532,10 +2532,9 @@ describe('@ng/component endpoint resolves the styles per class', () => {
     expect(body).not.toContain('PS_DQUOTED_SIB_MARKER')
   })
 
-  // A computed key whose value is a same-file string const still resolves in
-  // the extractor (verified: it reports ./ps-computed-own.component.css), so
-  // the class is served its own stylesheet directly.
-  it('serves the own stylesheet of a class whose style field has a computed key', async () => {
+  // ngtsc reads no computed key, not even one that is a string const of the
+  // file: the component has no styles, and its update has none to serve.
+  it('serves no stylesheet for a style field with a computed key', async () => {
     const plugin = getAngularPlugin()
     const mockServer = await setupPluginWithRealConfig(plugin)
 
@@ -2554,7 +2553,9 @@ describe('@ng/component endpoint resolves the styles per class', () => {
       export class ComputedKeyComponent {}
     `
     writeFileSync(computedPath, source)
-    await transformSource(plugin, source, computedPath)
+    const transformed = await transformSource(plugin, source, computedPath)
+    expect(transformed?.code).toContain('ComputedKeyComponent_Template')
+    expect(transformed?.code).not.toContain('PS_COMPUTED_OWN_MARKER')
 
     writeFileSync(computedCssPath, '.PS_COMPUTED_OWN_MARKER { color: green; }')
     const ctx = createMockHmrContext(
@@ -2568,8 +2569,7 @@ describe('@ng/component endpoint resolves the styles per class', () => {
       getMiddleware(mockServer),
       `${computedPath}@ComputedKeyComponent`,
     )
-    expect(body).not.toBe('')
-    expect(body).toContain('PS_COMPUTED_OWN_MARKER')
+    expect(body).toBe('')
   })
 
   // A spread is the one unreadable form the compiler ALSO drops, so

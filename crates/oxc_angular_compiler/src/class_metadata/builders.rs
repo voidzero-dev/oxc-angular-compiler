@@ -9,11 +9,13 @@ use oxc_ast::ast::{
     ForStatementInit, ForStatementLeft, ObjectPropertyKind, Program, PropertyKey, Statement,
     TSNamespaceDeclarationBody, TSType, TSTypeName, VariableDeclaration,
 };
+use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::GetSpan;
 use oxc_str::Ident;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::component::{ImportMap, NamespaceRegistry, R3DependencyMetadata};
+use crate::diagnostics::{ErrorCode, ng_error};
 use crate::directive::{
     QUERY_APIS, R3InputMetadata, StringConsts, evaluate_string_value, initializer_api_call,
     try_parse_signal_input, try_parse_signal_model, try_parse_signal_output,
@@ -1243,7 +1245,7 @@ pub(crate) fn declares_only_types(body: &TSNamespaceDeclarationBody<'_>) -> bool
 /// aliases; `namespaces` records namespace bodies recursively, needed for
 /// `ns.Interface` lookups and for the merged `interface I` + `namespace I`
 /// case — the merged symbol's valueDeclaration is the namespace, so it emits.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct LocalDecls<'a> {
     type_decls: FxHashSet<&'a str>,
     /// Names with a runtime declaration — classes, enums, functions, vars,
@@ -1295,6 +1297,50 @@ impl<'a> LocalDecls<'a> {
             decls.global_decls = Some(std::boxed::Box::new(global_decls));
         }
         decls
+    }
+
+    /// The declarations of a function or block: interfaces, type aliases and
+    /// type parameters in `types` (classes and enums may be there too), and
+    /// `values`, `const_enums` among them.
+    pub(crate) fn of_names(
+        types: impl Iterator<Item = &'a str>,
+        values: impl Iterator<Item = &'a str>,
+        const_enums: impl Iterator<Item = &'a str>,
+    ) -> Self {
+        let value_decls: FxHashSet<_> = values.collect();
+        LocalDecls {
+            type_decls: types.filter(|name| !value_decls.contains(name)).collect(),
+            value_decls,
+            const_enums: const_enums.collect(),
+            ..LocalDecls::default()
+        }
+    }
+
+    /// Adds the declarations of a scope inside this one, whose names hide
+    /// this one's.
+    pub(crate) fn shadow(&mut self, inner: LocalDecls<'a>) {
+        let names =
+            inner.type_decls.iter().chain(&inner.value_decls).chain(inner.namespaces.keys());
+        for name in names {
+            self.type_decls.remove(name);
+            self.value_decls.remove(name);
+            self.namespaces.remove(name);
+            self.global_names.remove(name);
+            self.const_enums.remove(name);
+            self.instantiated_namespaces.remove(name);
+        }
+        self.type_decls.extend(inner.type_decls);
+        self.value_decls.extend(inner.value_decls);
+        self.namespaces.extend(inner.namespaces);
+        self.const_enums.extend(inner.const_enums);
+        self.instantiated_namespaces.extend(inner.instantiated_namespaces);
+    }
+
+    /// [`Self::shadow`] with the declarations of the namespace `name`.
+    pub(crate) fn enter_namespace(&mut self, name: &str) {
+        if let Some(namespace) = self.namespaces.get(name).cloned() {
+            self.shadow(namespace);
+        }
     }
 
     fn insert_all(
@@ -1759,14 +1805,50 @@ fn get_property_key_name<'a>(key: &PropertyKey<'a>) -> Option<Ident<'a>> {
     }
 }
 
+/// The error ngtsc's `extractClassMetadata` has for a class with two decorated
+/// members of one name, such as a getter and its setter: `propDecorators` can
+/// only list one.
+pub(crate) fn duplicate_decorated_members_error<'a>(
+    allocator: &'a Allocator,
+    class: &'a Class<'a>,
+) -> Option<OxcDiagnostic> {
+    let class_name = class.id.as_ref()?.name;
+    let decorated = || {
+        class.body.body.iter().enumerate().filter_map(|(index, element)| {
+            let (decorators, key, is_static) = match element {
+                ClassElement::PropertyDefinition(p) => (&p.decorators, &p.key, p.r#static),
+                ClassElement::MethodDefinition(m) => (&m.decorators, &m.key, m.r#static),
+                ClassElement::AccessorProperty(p) => (&p.decorators, &p.key, p.r#static),
+                _ => return None,
+            };
+            if is_static || !decorators.iter().any(is_reflectable_decorator) {
+                return None;
+            }
+            Some((index, member_key_name(allocator, key)?.0, key.span()))
+        })
+    };
+    let mut duplicates = decorated()
+        .filter(|(index, name, _)| {
+            decorated().take_while(|(other, ..)| other < index).any(|(_, other, _)| other == *name)
+        })
+        .peekable();
+    let (_, _, span) = *duplicates.peek()?;
+    let names: std::vec::Vec<_> = duplicates.map(|(_, name, _)| name.to_string()).collect();
+    let message = format!(
+        "Duplicate decorated properties found on class '{class_name}': {}",
+        names.join(", ")
+    );
+    Some(ng_error(ErrorCode::DuplicateDecoratedProperties, message).with_label(span))
+}
+
 /// A class member's `propDecorators` key and whether it's quoted.
 ///
 /// Like ngtsc's `shouldQuoteName` (`ts.isStringLiteralLike(nameNode)`), a
 /// string-literal key (`'x-y'`, `'x'`) is always quoted in the emitted object
-/// literal; a bare identifier is not. Private (`#x`), computed (`['x']`) and
-/// numeric keys have no usable name (`reflectClassMember`) and return `None`. A
-/// lone surrogate (`'\uD800'`) is stored as [`crate::util::lone_surrogate`]
-/// describes.
+/// literal; a bare identifier is not. Private (`#x`), numeric and computed
+/// (`['x']`) keys return `None`: ngtsc's `reflectClassMember` names no member
+/// for the last two. A lone surrogate (`'\uD800'`) is stored as
+/// [`crate::util::lone_surrogate`] describes.
 fn member_key_name<'a>(
     allocator: &'a Allocator,
     key: &PropertyKey<'a>,

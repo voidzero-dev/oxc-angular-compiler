@@ -2290,8 +2290,8 @@ export function make() {
 
 #[test]
 fn nested_component_keeping_its_decorators_keeps_the_import() {
-    // `Inner` reads a binding of `make`, so it keeps its decorators and JIT
-    // compiles: its `imports` entry stays a reference to `LazyCmp`.
+    // `Inner` keeps its decorators and JIT compiles: its `imports` entry
+    // stays a reference to `LazyCmp`.
     let dir = TempDir::new().unwrap();
     lazy_cmp(&dir);
     let result = transform(
@@ -2300,8 +2300,8 @@ fn nested_component_keeping_its_decorators_keeps_the_import() {
 import { Component } from '@angular/core';
 import { LazyCmp } from './lazy';
 
-export function make(selector: string) {
-  @Component({ selector, imports: [LazyCmp], template: '@defer { <app-lazy/> }' })
+export function make() {
+  @Component({ selector: 'app-in', imports: [LazyCmp], template: '@defer { <app-lazy/> }', jit: true })
   class Inner {}
   return Inner;
 }

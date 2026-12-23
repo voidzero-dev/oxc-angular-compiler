@@ -6,7 +6,8 @@
  *   resource through an escaped key. Only a missing-resource error sends the
  *   file back through the full resolution; a template syntax error does not.
  * - A file without an Angular decorator is compiled only when it calls a
- *   signal API, which ngtsc gives a `debugName`.
+ *   signal API, which ngtsc gives a `debugName`, or has what a class needs a
+ *   decorator for (NG2007).
  * - JIT `transform` never reads external resources: its output imports them.
  * - The `@ng/component` endpoint compiles with the decorator's
  *   `preserveWhitespaces`, like the full transform.
@@ -499,7 +500,7 @@ describe('transform skips the resource URL parse when no URL is spelled', () => 
     )
 
     expect(errors.length).toBeGreaterThan(0)
-    expect(errors.join('\n')).not.toContain('COMPONENT_RESOURCE_NOT_FOUND')
+    expect(errors.join('\n')).not.toContain('Could not find')
     expect(spies.transformAngularFile).toHaveBeenCalledTimes(1)
     expect(spies.extractComponentUrls).not.toHaveBeenCalled()
   })
@@ -875,6 +876,22 @@ describe('a file without an Angular decorator', () => {
     )
 
     expect(spies.transformAngularFile).not.toHaveBeenCalled()
+  })
+
+  it('has an undecorated class with Angular features reported', async () => {
+    const message = 'Class is using Angular features but is not decorated.'
+    const cases: [source: string, error: string | null][] = [
+      [`import { Input } from '@angular/core'; export class Base { @Input() a = 1 }`, message],
+      [`export class Base { ngOnInit() {} }`, message],
+      [`export class Base { static ngOnInit() {} }`, null],
+      [`import { Input } from './input'; export class Base { @Input() a = 1 }`, null],
+    ]
+    for (const [source, error] of cases) {
+      const plugin = getAngularPlugin()
+      await setupPlugin(plugin, 'build')
+      const { errors } = await transform(plugin, source, join(appDir, 'base.ts'))
+      expect(errors).toEqual(error === null ? [] : [expect.stringContaining(error)])
+    }
   })
 
   it('has the files the compiler read watched in a build', async () => {

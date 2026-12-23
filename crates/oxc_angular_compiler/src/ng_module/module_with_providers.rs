@@ -38,7 +38,8 @@ use oxc_ast::ast::{
 use oxc_syntax::operator::LogicalOperator;
 
 use crate::directive::{
-    Evaluator, RefKind, StringConsts, Value, decorator_args, metadata_field, try_unwrap_forward_ref,
+    Evaluator, ForeignRef, RefKind, StringConsts, Value, config_property, decorator_args,
+    try_unwrap_forward_ref,
 };
 
 use super::decorator::{find_ng_module_decorator, list_entry};
@@ -474,6 +475,8 @@ pub enum Use<'s> {
     Call,
     /// `name.a.b`, a member of an object.
     Member(&'s [&'s str]),
+    /// A class of another file, `name` there, that the evaluator found.
+    Class(&'s ForeignRef),
 }
 
 /// What cross-file analysis read for a [`Question`]. `unready` is set when
@@ -556,7 +559,7 @@ pub fn read_module_lists<'a>(
     };
     let lists = ["bootstrap", "declarations", "imports", "exports"].map(|key| {
         config
-            .and_then(|config| metadata_field(config, key))
+            .and_then(|config| config_property(config, key))
             .map(|value| walker.entries(value))
             .unwrap_or_default()
     });
@@ -735,14 +738,22 @@ impl<'a, B: Fn(&str) -> Binding> Walker<'a, '_, '_, B> {
     /// The classes of the value ngtsc's evaluator gives for `expr`, for what
     /// is not read by its shape: a member of an object, the result of a
     /// function... Only an array counts for a `spread`.
+    ///
+    /// An import is asked about by its name where the value holds it, which
+    /// also reads what only a type tells (the `ModuleWithProviders` of a
+    /// package). The other files are evaluated when the value depends on one.
     fn evaluate(&mut self, expr: &'a Expression<'a>, spread: bool) -> Option<std::vec::Vec<Ref>> {
-        let value = Evaluator::new(self.consts).evaluate(expr);
-        if spread && !matches!(value, Value::Array(_)) {
-            return None;
-        }
-        let mut refs = std::vec::Vec::new();
-        self.value_refs(&value, &mut refs)?;
-        Some(refs)
+        [Evaluator::this_file(self.consts), Evaluator::with_forward_refs(self.consts)]
+            .iter()
+            .find_map(|evaluator| {
+                let value = evaluator.evaluate(expr);
+                if spread && !matches!(value, Value::Array(_)) {
+                    return None;
+                }
+                let mut refs = std::vec::Vec::new();
+                self.value_refs(&value, &mut refs)?;
+                Some(refs)
+            })
     }
 
     fn value_refs(&mut self, value: &Value<'a>, refs: &mut std::vec::Vec<Ref>) -> Option<()> {
@@ -753,14 +764,23 @@ impl<'a, B: Fn(&str) -> Binding> Walker<'a, '_, '_, B> {
                 refs.extend(self.class_name(name)?);
                 Some(())
             }
-            Value::Reference { name, kind: RefKind::Import { local, namespace, .. } } => {
-                refs.extend(match (namespace, local) {
-                    (Some(namespace), _) => self.ask_namespace(namespace, name, Use::Name)?,
-                    (None, Some(local)) => self.ask_import(local, Use::Name)?,
-                    (None, None) => return None,
+            Value::Reference { name, kind: RefKind::Import { local, namespace, target, .. } } => {
+                refs.extend(match (namespace, local, target) {
+                    (Some(namespace), ..) => self.ask_namespace(namespace, name, Use::Name)?,
+                    (None, Some(local), _) => self.ask_import(local, Use::Name)?,
+                    (None, None, Some(target)) => {
+                        let answer = self.ask(&Question {
+                            namespace: None,
+                            name,
+                            r#use: Use::Class(target),
+                        })?;
+                        self.classes(answer)?
+                    }
+                    (None, None, None) => return None,
                 });
                 Some(())
             }
+            Value::Forward(target) => self.in_forward_ref(|this| this.value_refs(target, refs)),
             _ => None,
         }
     }
@@ -980,8 +1000,13 @@ impl<'a, B: Fn(&str) -> Binding> Walker<'a, '_, '_, B> {
     /// is (its file loads this one back): the full-mode scope runs with no
     /// `ngJitMode` guard, so reading it early would throw.
     fn forward_ref(&mut self, target: &'a Expression<'a>, depth: u8) -> Option<std::vec::Vec<Ref>> {
+        self.in_forward_ref(|this| this.value(target, depth + 1))
+    }
+
+    /// Reads the target of a `forwardRef` (see [`Self::forward_ref`]).
+    fn in_forward_ref<T>(&mut self, read: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
         let unsure = std::mem::replace(&mut self.unsure, false);
-        let refs = self.value(target, depth + 1);
+        let refs = read(self);
         self.wrap |= refs.is_none() || self.unsure;
         self.unsure |= unsure;
         refs

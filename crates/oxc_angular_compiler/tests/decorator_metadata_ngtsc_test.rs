@@ -207,7 +207,7 @@ fn decorator_metadata_matches_ngtsc() {
             .diagnostics
             .iter()
             .filter(|d| d.severity == oxc_diagnostics::Severity::Error)
-            .map(|d| d.message.to_string())
+            .map(|d| without_docs_link(&d.message).to_string())
             .collect();
         if actual != expected {
             failures.push(format!(
@@ -1462,6 +1462,11 @@ export class C {
 ";
     assert_eq!(
         errors(&transform(source), source),
-        vec![("@ViewChild options must be an object literal".to_string(), "OPTS".to_string())]
+        vec![(
+            "@ViewChild options must be an object literal. \
+             Find more at https://angular.dev/errors/NG1001"
+                .to_string(),
+            "OPTS".to_string()
+        )]
     );
 }

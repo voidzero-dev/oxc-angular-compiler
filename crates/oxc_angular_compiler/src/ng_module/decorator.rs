@@ -8,7 +8,7 @@ use oxc_ast::ast::{ArrayExpressionElement, Class, Decorator, Expression};
 use oxc_span::Span;
 use oxc_str::Ident;
 
-use crate::directive::{StringConsts, metadata_field, try_unwrap_forward_ref};
+use crate::directive::{StringConsts, config_property, try_unwrap_forward_ref};
 use crate::factory::{R3DependencyMetadata, extract_constructor_deps};
 use crate::output::ast::{OutputExpression, ReadVarExpr};
 use crate::output::oxc_converter::convert_oxc_expression;
@@ -269,7 +269,7 @@ pub(crate) fn extract_ng_module_metadata_in<'a>(
     // Create metadata with defaults
     let mut metadata = NgModuleMetadata::new(allocator, class_name, class_span);
 
-    let field = |name: &str| metadata_field(config?, name);
+    let field = |name: &str| config_property(config?, name);
     // The classes a list names, and the whole of it as written when they are
     // not all of it.
     let mut list = |name: &str| {

@@ -901,6 +901,10 @@ impl Identifiers {
 
     /// NgOnChanges feature.
     pub const NG_ON_CHANGES_FEATURE: &'static str = "ɵɵNgOnChangesFeature";
+    /// `ɵɵControlFeature` (signal forms' `ɵngControlCreate`)
+    pub const CONTROL_FEATURE: &'static str = "ɵɵControlFeature";
+    /// `ɵɵInputTransformsFeature` (before 19.1.7)
+    pub const INPUT_TRANSFORMS_FEATURE: &'static str = "ɵɵInputTransformsFeature";
 
     /// Inherit definition feature.
     pub const INHERIT_DEFINITION_FEATURE: &'static str = "ɵɵInheritDefinitionFeature";

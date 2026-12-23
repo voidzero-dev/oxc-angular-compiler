@@ -18,7 +18,7 @@
 //!   viewProviders?: <expr>,
 //!   animations?: <expr>,
 //!   changeDetection?: i0.ChangeDetectionStrategy.OnPush,
-//!   encapsulation?: i0.ViewEncapsulation.None | ShadowDom,
+//!   encapsulation?: i0.ViewEncapsulation.None | ShadowDom | ExperimentalIsolatedShadowDom,
 //!   preserveWhitespaces?: true
 //! })
 //! ```
@@ -223,6 +223,9 @@ pub fn compile_declare_component_from_metadata<'a>(
             false,
         ));
     }
+    if let Some(control_create) = &meta.control_create {
+        entries.push(control_create.partial_entry(allocator));
+    }
     if !meta.host_directives.is_empty() {
         entries.push(LiteralMapEntry::new(
             Ident::from("hostDirectives"),
@@ -359,6 +362,7 @@ pub fn compile_declare_component_from_metadata<'a>(
             ViewEncapsulation::Emulated => "Emulated",
             ViewEncapsulation::None => "None",
             ViewEncapsulation::ShadowDom => "ShadowDom",
+            ViewEncapsulation::ExperimentalIsolatedShadowDom => "ExperimentalIsolatedShadowDom",
         };
         entries.push(LiteralMapEntry::new(
             Ident::from("encapsulation"),

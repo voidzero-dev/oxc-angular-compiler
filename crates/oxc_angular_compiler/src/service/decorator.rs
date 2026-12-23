@@ -9,7 +9,7 @@
 //! takes the already-resolved `Decorator` reference rather than searching
 //! the class by literal name, so aliased imports like
 //! `import { Service as NgService }; @NgService()` flow through correctly.
-//! See `component/transform.rs::find_angular_service_decorator` for the
+//! See `component/decorator_errors.rs::find_service_decorator` for the
 //! import-map gate the AOT caller uses.
 
 use std::borrow::Cow;
@@ -81,11 +81,11 @@ pub fn extract_service_metadata<'a>(
         _ => return None,
     };
 
-    let auto_provided = match crate::directive::metadata_field(config_obj, "autoProvided") {
+    let auto_provided = match crate::directive::config_property(config_obj, "autoProvided") {
         Some(Expression::BooleanLiteral(value)) => Some(value.value),
         _ => None,
     };
-    let factory = source_text.zip(crate::directive::metadata_field(config_obj, "factory")).map(
+    let factory = source_text.zip(crate::directive::config_property(config_obj, "factory")).map(
         // With the signal `debugName`s inside it.
         |(src, value)| match crate::component::signal_debug_name::source_text(src, value.span()) {
             Cow::Borrowed(text) => text,

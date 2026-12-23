@@ -31,6 +31,7 @@ import {
   type TransformOptions,
   type ResolvedResources,
   type AngularVersion,
+  type OxcError,
 } from '#binding'
 
 import { asyncDownlevelPlugin } from './angular-async-downlevel-plugin.js'
@@ -286,6 +287,16 @@ export interface PluginOptions {
   strictInjectionParameters?: boolean
 
   /**
+   * Angular's `strictStandalone` compiler option: a component, directive or
+   * pipe with `standalone: false` fails the build (NG2023). Not used with
+   * `jit`. This option is the value used, not the one in the tsconfig, and the
+   * plugin warns about a different one, as for `strictInjectionParameters`.
+   *
+   * Default: `false`, as in ngtsc.
+   */
+  strictStandalone?: boolean
+
+  /**
    * Angular's `enableTemplateSourceLocations` compiler option: each template view
    * calls `ɵɵattachSourceLocations`, which puts a `data-ng-source-location`
    * attribute (`path@o:offset,l:line,c:column`) on every element. The call is not
@@ -342,6 +353,12 @@ const ANGULAR_TS_REGEX = /\.tsx?$/
 // (`signal?.(0)`, `signal /* c */ (0)`, `input.required(`, `computed<T>(`, ...).
 const SIGNAL_API_NAME_REGEX =
   /\b(?:signal|computed|linkedSignal|input|model|viewChild|viewChildren|contentChild|contentChildren|effect|afterRenderEffect|resource|httpResource)\b/
+// What a class without a decorator can't have: a lifecycle hook, or a member with one of these
+// decorators of `@angular/core`.
+const LIFECYCLE_HOOK_REGEX =
+  /\bng(?:OnChanges|OnInit|OnDestroy|DoCheck|After(?:View|Content)(?:Init|Checked))\b/
+const MEMBER_DECORATOR_REGEX =
+  /\b(?:Input|Output|HostBinding|HostListener|(?:View|Content)Child(?:ren)?)\b/
 const TEMPLATE_REGEX = /\.html?$/
 const DTS_REGEX = /\.d\.[cm]?ts$/
 // A file the compiler can read a value from: TypeScript or JavaScript, `.d.ts` included.
@@ -367,13 +384,12 @@ function plainResources(resources: ResolvedResources): PlainResources {
 }
 
 /**
- * True for the compiler's COMPONENT_RESOURCE_NOT_FOUND error: a `templateUrl`,
- * `styleUrl(s)` entry or template stylesheet `<link>` missing from the
- * resources. Diagnostics carry no code field, so the code is matched in the
- * message, where the compiler always writes it as `(COMPONENT_RESOURCE_NOT_FOUND)`.
+ * True for the compiler's COMPONENT_RESOURCE_NOT_FOUND error (NG2008): a
+ * `templateUrl`, `styleUrl(s)` entry or template stylesheet `<link>` missing
+ * from the resources.
  */
-function isResourceNotFound(diagnostic: { message: string }): boolean {
-  return diagnostic.message.includes('(COMPONENT_RESOURCE_NOT_FOUND)')
+function isResourceNotFound(diagnostic: OxcError): boolean {
+  return diagnostic.code?.name === 'NG2008'
 }
 
 /**
@@ -513,6 +529,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     enableI18nLegacyMessageIdFormat: options.enableI18nLegacyMessageIdFormat ?? false,
     forbidOrphanComponents: options.forbidOrphanComponents ?? false,
     strictInjectionParameters: options.strictInjectionParameters ?? false,
+    strictStandalone: options.strictStandalone ?? false,
     enableTemplateSourceLocations: options.enableTemplateSourceLocations ?? false,
     rootDirs: options.rootDirs?.map((dir) => resolve(workspaceRoot, dir)),
   }
@@ -934,6 +951,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       enableI18nLegacyMessageIdFormat: pluginOptions.enableI18nLegacyMessageIdFormat,
       forbidOrphanComponents: pluginOptions.forbidOrphanComponents,
       strictInjectionParameters: pluginOptions.strictInjectionParameters,
+      strictStandalone: pluginOptions.strictStandalone,
       enableTemplateSourceLocations: pluginOptions.enableTemplateSourceLocations,
       // ngtsc makes output paths relative to its root dirs (`rootDir`, else the
       // working directory); `workspaceRoot` (the working directory by default)
@@ -1074,7 +1092,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
    * Vite's `tsconfig` (Vite 8.3+, from Vite's root), else the
    * `tsconfig.json` in Vite's root (the one Vite strips TypeScript with
    * there) when that file exists. The compiler reads module aliases from it
-   * and `strictInjectionParameters` is compared with it. Without a resolved
+   * and `strictInjectionParameters` and `strictStandalone` are compared with it. Without a resolved
    * Vite config (plain Rolldown, tsdown), the root is `workspaceRoot`.
    */
   function appTsconfigPath(config: ResolvedConfig | undefined): string | undefined {
@@ -1101,30 +1119,33 @@ export function angular(options: PluginOptions = {}): Plugin[] {
 
   /**
    * Warn once when the tsconfig's `angularCompilerOptions` set
-   * `strictInjectionParameters` to another value than the plugin compiles
-   * with: the plugin does not apply the tsconfig's value, so the build would
-   * accept (or reject) constructors that `ng build` rejects (or accepts).
-   * Not in JIT mode, which does not use the option, nor for `vite preview`,
-   * which compiles nothing.
+   * `strictInjectionParameters` or `strictStandalone` to another value than the
+   * plugin compiles with: the plugin does not apply the tsconfig's value, so
+   * the build would accept (or reject) classes that `ng build` rejects (or
+   * accepts). Not in JIT mode, which does not use the options, nor for
+   * `vite preview`, which compiles nothing.
    */
-  function warnStrictInjectionParametersMismatch(config: ResolvedConfig): void {
+  function warnStrictOptionMismatch(config: ResolvedConfig): void {
     if (pluginOptions.jit || previewOnly) return
     const tsconfig = appTsconfigPath(config)
     if (tsconfig === undefined) return
-    const fromTsconfig = readAngularCompilerOptions(tsconfig)?.strictInjectionParameters
-    const used = pluginOptions.strictInjectionParameters
-    if (typeof fromTsconfig !== 'boolean' || fromTsconfig === used) return
-    const name = relative(process.cwd(), tsconfig) || tsconfig
-    // Tests hand the hook a partial config.
-    const logger = config.logger ?? console
-    logger.warn(
-      `[@oxc-angular/vite] ${name} sets angularCompilerOptions.strictInjectionParameters ` +
-        `to ${fromTsconfig}, but the plugin's strictInjectionParameters option is ${used}` +
-        `${options.strictInjectionParameters === undefined ? ' (its default)' : ''}. ` +
-        `The plugin does not apply the tsconfig's value: this build uses ${used}. ` +
-        `To align them, pass \`strictInjectionParameters: ${fromTsconfig}\` to angular() ` +
-        `(or change the tsconfig).`,
-    )
+    const angularOptions = readAngularCompilerOptions(tsconfig)
+    for (const option of ['strictInjectionParameters', 'strictStandalone'] as const) {
+      const fromTsconfig = angularOptions?.[option]
+      const used = pluginOptions[option]
+      if (typeof fromTsconfig !== 'boolean' || fromTsconfig === used) continue
+      const name = relative(process.cwd(), tsconfig) || tsconfig
+      // Tests hand the hook a partial config.
+      const logger = config.logger ?? console
+      logger.warn(
+        `[@oxc-angular/vite] ${name} sets angularCompilerOptions.${option} ` +
+          `to ${fromTsconfig}, but the plugin's ${option} option is ${used}` +
+          `${options[option] === undefined ? ' (its default)' : ''}. ` +
+          `The plugin does not apply the tsconfig's value: this build uses ${used}. ` +
+          `To align them, pass \`${option}: ${fromTsconfig}\` to angular() ` +
+          `(or change the tsconfig).`,
+      )
+    }
   }
 
   /**
@@ -1181,7 +1202,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       configResolved(config) {
         resolvedConfig = config
         pluginOptions.angularVersion = angularVersionFor(config.root ?? workspaceRoot)
-        warnStrictInjectionParametersMismatch(config)
+        warnStrictOptionMismatch(config)
       },
       outputOptions(options) {
         outputMinify = options.minify
@@ -1511,11 +1532,18 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             !pluginOptions.jit &&
             (code.includes('@angular/core') || code.includes('@angular/common')) &&
             SIGNAL_API_NAME_REGEX.test(code)
+          // It also reports a class that uses Angular features without a
+          // decorator (NG2007).
+          const mayMissDecorator =
+            !hasAngularDecorator &&
+            !pluginOptions.jit &&
+            (LIFECYCLE_HOOK_REGEX.test(code) ||
+              (code.includes('@angular/core') && MEMBER_DECORATOR_REGEX.test(code)))
           // JIT: every app module imports the runtime compiler first (see
           // `jit`), compiled or not: `main.ts` or `app.config.ts` may import a
           // partial library before any component.
           const importsJitCompiler = loadsJitCompiler && !id.startsWith('\0') && !isDtsFile(id)
-          if (!hasAngularDecorator && !mayNameSignals) {
+          if (!hasAngularDecorator && !mayNameSignals && !mayMissDecorator) {
             // Not compiled any more: it reads no other file through us.
             if (readerScriptDeps.has(id)) recordScriptDeps(id, [])
             if (importsJitCompiler)
@@ -1524,7 +1552,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           }
 
           // Such a file has no component: nothing to resolve or register for HMR.
-          if (mayNameSignals) {
+          if (!hasAngularDecorator) {
             if (tsdownCjsDtsPass) return
             const result = await transformAngularFile(
               code,

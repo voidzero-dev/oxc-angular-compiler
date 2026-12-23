@@ -202,6 +202,21 @@ impl AngularVersion {
         self.cmp_release(&Self::new(22, 3, 2)).is_ge()
     }
 
+    /// Check if `@Component.animations` can't be used with `animate.enter` and
+    /// `animate.leave` (v21.0.0-next.9+).
+    pub fn rejects_mixed_animations(&self) -> bool {
+        self.cmp_release(&Self::new(21, 0, 0).with_prerelease(Prerelease::Next(9))).is_ge()
+    }
+
+    /// Check if a field initializer or the constructor can't call a required
+    /// input, model or query (v20.3.1+ / v21.0.0-next.4+).
+    pub fn rejects_required_initializer_invocations(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(20, 3, 1),
+            Self::new(21, 0, 0).with_prerelease(Prerelease::Next(4)),
+        ])
+    }
+
     /// Check if this version supports the `@Service` decorator (v22.0.0+).
     ///
     /// Angular v22 introduced the `@Service` decorator as a lighter alternative to
@@ -843,6 +858,8 @@ pub enum ViewEncapsulation {
     None,
     /// Native Shadow DOM encapsulation.
     ShadowDom,
+    /// Shadow DOM without the document's global styles. Angular v21+.
+    ExperimentalIsolatedShadowDom,
 }
 
 /// Change detection strategy for the component.
@@ -907,6 +924,9 @@ pub struct ComponentMetadata<'a> {
 
     /// How many of `styles`, from the start, are the contents of `style_urls`.
     pub url_styles_len: usize,
+
+    /// The control directive definition of a `ɵngControlCreate` method.
+    pub control_create: Option<crate::directive::ControlCreate<'a>>,
 
     /// URLs to external stylesheet files.
     pub style_urls: Vec<'a, Ident<'a>>,
@@ -1068,6 +1088,9 @@ pub struct ComponentMetadata<'a> {
     /// Which literal `@Component.deferredImports` is written as, if any.
     pub deferred_imports_form: Option<DeferredImportsForm>,
 
+    /// The `deferredImports` value, where ngtsc reports its errors.
+    pub deferred_imports_span: Option<Span>,
+
     /// The object form of `@Component.deferredImports` (Angular v22.2+):
     /// each block name with the classes its list names, in source order.
     /// `deferred_imports` lists them all once. Like ngtsc's local
@@ -1102,6 +1125,9 @@ pub struct ComponentMetadata<'a> {
     /// Stores the full expression (e.g., `[trigger('open', [transition(...)])]`)
     /// not just identifier names.
     pub animations: Option<OutputExpression<'a>>,
+
+    /// Where `animations` is written.
+    pub animations_span: Option<Span>,
 
     /// Schemas for the component.
     ///
@@ -1162,6 +1188,10 @@ pub struct HostDirectiveMetadata<'a> {
     /// reference as written.
     pub namespace: Option<Ident<'a>>,
 
+    /// The members read off `directive`, for a class with no name of its own
+    /// in this file: `["X"]` for `obj.X` with an imported `obj`.
+    pub members: Vec<'a, Ident<'a>>,
+
     /// Input mappings: (publicName, internalName) pairs.
     /// Empty if no inputs are exposed.
     pub inputs: Vec<'a, (Ident<'a>, Ident<'a>)>,
@@ -1187,6 +1217,7 @@ impl<'a> HostDirectiveMetadata<'a> {
             source_module: None,
             export_name: None,
             namespace: None,
+            members: Vec::new_in(&allocator),
             inputs: Vec::new_in(&allocator),
             outputs: Vec::new_in(&allocator),
             is_forward_reference: false,
@@ -1439,6 +1470,7 @@ impl<'a> ComponentMetadata<'a> {
             styles: Vec::new_in(&allocator),
             styles_resolved: true,
             url_styles_len: 0,
+            control_create: None,
             style_urls: Vec::new_in(&allocator),
             standalone: implicit_standalone,
             encapsulation: ViewEncapsulation::default(),
@@ -1465,11 +1497,13 @@ impl<'a> ComponentMetadata<'a> {
             raw_imports: None,
             deferred_imports: Vec::new_in(&allocator),
             deferred_imports_form: None,
+            deferred_imports_span: None,
             deferred_imports_by_block: Vec::new_in(&allocator),
             deferred_import_refs: Vec::new_in(&allocator),
             deferred_import_mentions: Vec::new_in(&allocator),
             imports_provably_empty: false,
             animations: None,
+            animations_span: None,
             schemas: Vec::new_in(&allocator),
             is_signal: false,
         }

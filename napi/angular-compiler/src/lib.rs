@@ -322,6 +322,14 @@ pub struct TransformOptions {
     /// turns it on in `tsconfig.json`).
     pub strict_injection_parameters: Option<bool>,
 
+    /// The `strictStandalone` Angular compiler option
+    /// (`angularCompilerOptions.strictStandalone` in `tsconfig.json`).
+    ///
+    /// When `true`, a component, directive or pipe with `standalone: false` is
+    /// an error (NG2023). Not used in JIT mode. Defaults to `false`, as in
+    /// ngtsc.
+    pub strict_standalone: Option<bool>,
+
     // Component metadata fields for full compilation testing
     // These mirror Angular's @Component decorator options.
     /// The CSS selector that identifies this component in a template.
@@ -331,7 +339,8 @@ pub struct TransformOptions {
     /// When not set, defaults based on Angular version (true for v19+, false for v18-).
     pub standalone: Option<bool>,
 
-    /// View encapsulation mode: "Emulated" | "None" | "ShadowDom".
+    /// View encapsulation mode: "Emulated" | "None" | "ShadowDom" |
+    /// "ExperimentalIsolatedShadowDom".
     /// Defaults to "Emulated" if not specified.
     pub encapsulation: Option<String>,
 
@@ -454,6 +463,7 @@ impl From<TransformOptions> for RustTransformOptions {
             root_dirs: options.root_dirs,
             use_case_sensitive_file_names: options.use_case_sensitive_file_names.unwrap_or(true),
             strict_injection_parameters: options.strict_injection_parameters.unwrap_or(false),
+            strict_standalone: options.strict_standalone.unwrap_or(false),
             // Component metadata overrides
             selector: options.selector,
             standalone: options.standalone,
@@ -655,12 +665,15 @@ fn parse_compilation_mode(s: &str) -> Option<oxc_angular_compiler::CompilationMo
 
 /// Parse a ViewEncapsulation string to the Rust enum.
 ///
-/// Valid values: "Emulated", "None", "ShadowDom"
+/// Valid values: "Emulated", "None", "ShadowDom", "ExperimentalIsolatedShadowDom"
 fn parse_view_encapsulation(s: &str) -> Option<RustViewEncapsulation> {
     match s {
         "Emulated" => Some(RustViewEncapsulation::Emulated),
         "None" => Some(RustViewEncapsulation::None),
         "ShadowDom" => Some(RustViewEncapsulation::ShadowDom),
+        "ExperimentalIsolatedShadowDom" => {
+            Some(RustViewEncapsulation::ExperimentalIsolatedShadowDom)
+        }
         _ => None,
     }
 }
@@ -2321,7 +2334,8 @@ pub struct ExtractedComponentMetadata {
     pub style_urls: Vec<String>,
     /// Whether this is a standalone component.
     pub standalone: bool,
-    /// View encapsulation mode: "Emulated" | "None" | "ShadowDom".
+    /// View encapsulation mode: "Emulated" | "None" | "ShadowDom" |
+    /// "ExperimentalIsolatedShadowDom".
     pub encapsulation: String,
     /// Change detection strategy: "Default" | "OnPush".
     pub change_detection: String,
@@ -2428,6 +2442,9 @@ pub fn extract_component_metadata_sync(
                     RustViewEncapsulation::Emulated => "Emulated",
                     RustViewEncapsulation::None => "None",
                     RustViewEncapsulation::ShadowDom => "ShadowDom",
+                    RustViewEncapsulation::ExperimentalIsolatedShadowDom => {
+                        "ExperimentalIsolatedShadowDom"
+                    }
                 }
                 .to_string();
 
