@@ -761,3 +761,20 @@ fn legacy_optional_chaining_applies_to_host_bindings() {
         }
     }
 }
+
+/// Before 21.2.8 and 22.0.0-next.7 the brackets of a host key needed a name between them.
+#[test]
+fn a_host_key_without_a_name_was_an_attribute() {
+    for version in ["19.2.14", "20.3.7"] {
+        for (host, expected) in [
+            ("{'[]': 'a'}", r#"hostAttrs:["[]","a"]"#),
+            ("{'()': 'a()'}", r#"hostAttrs:["()","a()"]"#),
+            ("{'(())': 'a()'}", r#"hostAttrs:["(())","a()"]"#),
+            ("{'[title]x': 'a'}", r#"("title",ctx.a)"#),
+            ("{'x(click)': 'a()'}", r#"ɵɵlistener("click","#),
+        ] {
+            check_host(version, host, &[expected]);
+        }
+    }
+    check_host(LATEST, "{'[title]x': 'a'}", &[r#"hostAttrs:["[title]x","a"]"#]);
+}

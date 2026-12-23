@@ -1018,7 +1018,8 @@ fn extract_host_metadata<'a>(
 
     let mut host = HostMetadata::new(allocator);
     for (key, value) in entries {
-        let kind = HostKey::of(key.as_str());
+        let (kind, key) = HostKey::of(key.as_str(), consts.angular_version);
+        let key = Ident::from(key);
         if matches!(kind, HostKey::Attribute) {
             host.attributes.push((key, value.to_output(allocator, source_text)?));
             continue;
