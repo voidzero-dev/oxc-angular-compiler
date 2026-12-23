@@ -55,7 +55,7 @@ pub(crate) use decorator::{
     merge_by_class_property, merged_namespace_scopes, parse_decorator_io, reflected_method,
     value_error,
 };
-pub(crate) use decorator::{evaluate_host_directives, host_directives_error};
+pub(crate) use decorator::{declared_bindings, evaluate_host_directives, host_directives_error};
 #[cfg(feature = "cross_file_elision")]
 pub(crate) use decorator::{first_ctor, first_ctor_of_alias};
 pub use definition::{DirectiveDefinitions, generate_directive_definitions};

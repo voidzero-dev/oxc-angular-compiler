@@ -1650,6 +1650,170 @@
           ]
         }
       ]
+    },
+    {
+      "name": "host_directives",
+      "files": {
+        "host_directives.ts": "import { Component, Directive, EventEmitter, Injectable, Input, NgModule, Output, Pipe, forwardRef, input, model, output } from '@angular/core';\n@Directive() export class D { @Input() x: any; @Input('al') b: any; @Output() o = new EventEmitter(); @Input() y: any; @Output() p: any; }\n@Directive() export class Required { @Input({ required: true }) r: any; s = input.required<string>({ alias: 'sig' }); @Input() t: any; }\n@Directive({ inputs: ['x', { name: 'q', alias: 'quux', required: true }], outputs: ['x: y'] } as any) export class Io { x: any; q: any; }\n@Directive() export class Signals { a = input(1); m = model(1); z = output(); }\n@Directive() export class Child extends D { @Input('renamed') x2: any; @Input('over') override y: any; }\n@Directive() export class OfUndecorated extends (class {} as any) {}\n@Directive({ selector: '[ns]', standalone: false }) export class NotStandalone {}\n@Component({ selector: 'c-c', template: '' }) export class C {}\n@Component({ selector: 'n-c', template: '', standalone: false }) export class NotStandaloneC {}\n@Pipe({ name: 'p' }) export class P { transform() {} }\n@NgModule() export class M {}\n@Injectable() export class Srv {}\nexport class Plain {}\nexport function fn() {}\nconst HD = [Plain];\nconst N = { directive: Plain, inputs: ['x'] };\nconst NAME = 'x';\n@Directive({ hostDirectives: Plain as any }) export class A1 {}\n@Directive({ hostDirectives: [1 as any] }) export class A2 {}\n@Directive({ hostDirectives: [fn as any] }) export class A3 {}\n@Directive({ hostDirectives: [Plain, P, M, Srv] }) export class A4 {}\n@Directive({ hostDirectives: [C, NotStandalone, NotStandaloneC] }) export class A5 {}\n@Directive({ hostDirectives: HD }) export class A6 {}\n@Directive({ hostDirectives: [N, { directive: Plain }, forwardRef(() => Plain)] }) export class A7 {}\n@Directive({ hostDirectives: [...HD] }) export class A8 {}\n@Directive({ hostDirectives: [{ directive: D, inputs: ['zz', 'b'], outputs: ['x'] }] }) export class A9 {}\n@Directive({ hostDirectives: [{ directive: D, inputs: ['x: y', 'al: x'], outputs: ['o: p'] }] }) export class A10 {}\n@Directive({ hostDirectives: [{ directive: D, inputs: ['x', 1 as any] }] }) export class A11 {}\n@Directive({ hostDirectives: [{ directive: D, outputs: [['o', 'p']] as any }] }) export class A12 {}\n@Directive({ hostDirectives: [Required] }) export class A13 {}\n@Directive({ hostDirectives: [{ directive: Required, inputs: ['r: other'] }] }) export class A14 {}\n@Directive({ hostDirectives: [{ directive: Io, inputs: ['x'] }] }) export class A15 {}\n@Directive({ hostDirectives: [{ directive: Child, inputs: ['y'] }] }) export class A16 {}\n@Component({ template: '{{a b}}', hostDirectives: [Plain] }) export class A17 {}\n@Directive({ hostDirectives: [{ inputs: ['x'] } as any] }) export class A18 {}\n// Fine ones.\n@Directive({ hostDirectives: [D, { directive: D, inputs: ['x: q', 'al', NAME], outputs: ['o', 'p: r'] }] }) export class V1 {}\n@Directive({ hostDirectives: [{ directive: Required, inputs: ['r', 'sig: s'] }] }) export class V2 {}\n@Directive({ hostDirectives: [{ directive: Io, inputs: ['quux'], outputs: ['y'] }] }) export class V3 {}\n@Directive({ hostDirectives: [{ directive: Signals, inputs: ['a', 'm'], outputs: ['z', 'mChange'] }] }) export class V4 {}\n@Directive({ hostDirectives: [{ directive: Child, inputs: ['x', 'al', 'renamed', 'over'], outputs: ['o'] }] }) export class V5 {}\n@Component({ template: '', hostDirectives: [forwardRef(() => Later), { directive: forwardRef(() => Later), inputs: ['w'] }] }) export class V6 {}\n@Directive() export class Later { @Input() w: any; }\n@Directive({ hostDirectives: [{ directive: D, inputs: 'x' as any }] }) export class V7 {}\n@Directive({ hostDirectives: [{ directive: D, inputs: ['x:x', 'x: x'] }] }) export class V8 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG1010",
+          "at": "19:30+12",
+          "message": "hostDirectives must be an array Value is a reference to 'Plain'",
+          "related": [
+            "14:14+5 Reference is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "20:30+10",
+          "message": "Host directive must be a reference Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "21:30+11",
+          "message": "Host directive reference must be a class Value is a reference to 'fn'",
+          "related": [
+            "15:17+2 Reference is declared here"
+          ]
+        },
+        {
+          "code": "NG2013",
+          "at": "22:31+5",
+          "message": "Plain must be a standalone directive to be used as a host directive"
+        },
+        {
+          "code": "NG2013",
+          "at": "22:38+1",
+          "message": "P must be a standalone directive to be used as a host directive"
+        },
+        {
+          "code": "NG2013",
+          "at": "22:41+1",
+          "message": "M must be a standalone directive to be used as a host directive"
+        },
+        {
+          "code": "NG2013",
+          "at": "22:44+3",
+          "message": "Srv must be a standalone directive to be used as a host directive"
+        },
+        {
+          "code": "NG2015",
+          "at": "23:31+1",
+          "message": "Host directive C cannot be a component"
+        },
+        {
+          "code": "NG2014",
+          "at": "23:34+13",
+          "message": "Host directive NotStandalone must be standalone"
+        },
+        {
+          "code": "NG2014",
+          "at": "23:49+14",
+          "message": "Host directive NotStandaloneC must be standalone"
+        },
+        {
+          "code": "NG2015",
+          "at": "23:49+14",
+          "message": "Host directive NotStandaloneC cannot be a component"
+        },
+        {
+          "code": "NG2013",
+          "at": "24:30+2",
+          "message": "Plain must be a standalone directive to be used as a host directive"
+        },
+        {
+          "code": "NG2013",
+          "at": "25:30+50",
+          "message": "Plain must be a standalone directive to be used as a host directive"
+        },
+        {
+          "code": "NG2013",
+          "at": "25:47+5",
+          "message": "Plain must be a standalone directive to be used as a host directive"
+        },
+        {
+          "code": "NG2013",
+          "at": "25:73+5",
+          "message": "Plain must be a standalone directive to be used as a host directive"
+        },
+        {
+          "code": "NG2013",
+          "at": "26:30+7",
+          "message": "Plain must be a standalone directive to be used as a host directive"
+        },
+        {
+          "code": "NG2017",
+          "at": "27:44+1",
+          "message": "Directive D does not have an input with a public name of zz"
+        },
+        {
+          "code": "NG2017",
+          "at": "27:44+1",
+          "message": "Directive D does not have an input with a public name of b"
+        },
+        {
+          "code": "NG2017",
+          "at": "27:44+1",
+          "message": "Directive D does not have an output with a public name of x"
+        },
+        {
+          "code": "NG2018",
+          "at": "28:44+1",
+          "message": "Cannot alias input x of host directive D to y, because it already has a different input with the same public name"
+        },
+        {
+          "code": "NG2018",
+          "at": "28:44+1",
+          "message": "Cannot alias input al of host directive D to x, because it already has a different input with the same public name"
+        },
+        {
+          "code": "NG2018",
+          "at": "28:44+1",
+          "message": "Cannot alias output o of host directive D to p, because it already has a different output with the same public name"
+        },
+        {
+          "code": "NG1010",
+          "at": "29:30+43",
+          "message": "Failed to resolve @Directive.hostDirectives.D.input at position 1 to a string Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "30:30+48",
+          "message": "Failed to resolve @Directive.hostDirectives.D.output at position 0 to a string Value is of type '[string, string]'"
+        },
+        {
+          "code": "NG2019",
+          "at": "31:31+8",
+          "message": "Required inputs 'r', 'sig' from host directive Required must be exposed"
+        },
+        {
+          "code": "NG2019",
+          "at": "32:44+8",
+          "message": "Required input 'sig' from host directive Required must be exposed"
+        },
+        {
+          "code": "NG2019",
+          "at": "33:44+2",
+          "message": "Required input 'quux' from host directive Io must be exposed"
+        },
+        {
+          "code": "NG2017",
+          "at": "34:44+5",
+          "message": "Directive Child does not have an input with a public name of y"
+        },
+        {
+          "code": "NG2013",
+          "at": "35:52+5",
+          "message": "Plain must be a standalone directive to be used as a host directive"
+        },
+        {
+          "code": "NG1010",
+          "at": "36:30+26",
+          "message": "Host directive must be a reference Value is of type 'undefined'"
+        }
+      ]
     }
   ]
 }

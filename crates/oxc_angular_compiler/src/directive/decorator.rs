@@ -1284,6 +1284,37 @@ pub(crate) fn transform_expression<'a>(
     }
 }
 
+/// The inputs (class property name, public name, whether it's required) and
+/// outputs (class property name, public name) that `class`, a directive or
+/// component, declares itself.
+pub(crate) type DeclaredBindings<'a> =
+    (std::vec::Vec<(Ident<'a>, Ident<'a>, bool)>, std::vec::Vec<(Ident<'a>, Ident<'a>)>);
+
+pub(crate) fn declared_bindings<'a>(
+    allocator: &'a Allocator,
+    class: &'a Class<'a>,
+    source_text: &'a str,
+    consts: &StringConsts<'a>,
+) -> Option<DeclaredBindings<'a>> {
+    let (config, _) = angular_decorator_config(class, consts)?;
+    let name: Ident<'a> = class.id.as_ref()?.name.into();
+    let fields = R3DirectiveMetadataBuilder::new(allocator)
+        .name(name)
+        .r#type(OutputAstBuilder::variable(allocator, name))
+        .extract_from_class_in(allocator, class, Some(source_text), Some(consts))
+        .build()?;
+    let (mut inputs, mut outputs) = (fields.inputs, fields.outputs);
+    if let Some(config) = config {
+        let io = parse_decorator_io(allocator, config, class, Some(source_text), consts);
+        inputs = merge_by_class_property(io.inputs, inputs, |i| i.class_property_name.as_str());
+        outputs = merge_by_class_property(io.outputs, outputs, |o| o.0.as_str());
+    }
+    let inputs = inputs
+        .iter()
+        .map(|input| (input.class_property_name, input.binding_property_name, input.required));
+    Some((inputs.collect(), outputs.into_iter().collect()))
+}
+
 /// ngtsc's `{...fromMeta, ...fromFields}` keyed by class property name: a member
 /// declaration replaces the metadata entry in place, new members are appended.
 /// The result is ordered like the keys of a JavaScript object: integer-like
@@ -3494,6 +3525,9 @@ pub struct HostDirectiveEntry<'a> {
     pub inputs: Option<Vec<'a, (Ident<'a>, Ident<'a>)>>,
     /// The `outputs` mappings, like `inputs`.
     pub outputs: Option<Vec<'a, (Ident<'a>, Ident<'a>)>>,
+    /// The class, when this file declares it, and the expression in the
+    /// `hostDirectives` that names it, if one does.
+    pub(crate) local: Option<(&'a Class<'a>, Option<&'a Expression<'a>>)>,
 }
 
 impl HostDirectiveEntry<'_> {
@@ -3509,8 +3543,7 @@ impl HostDirectiveEntry<'_> {
 /// so `forwardRef(() => X)` (`@angular/core`'s) resolves to `X`. Empty when
 /// the array has an error (see [`host_directives_error`]).
 ///
-/// Divergence: a mapping that isn't a string array is skipped, where ngtsc
-/// reports it. A `[internalName, publicName]` tuple is accepted as a mapping.
+/// A mapping that isn't an array is ignored, as ngtsc does.
 pub fn evaluate_host_directives<'a>(
     allocator: &'a Allocator,
     expr: &'a Expression<'a>,
@@ -3520,7 +3553,7 @@ pub fn evaluate_host_directives<'a>(
 }
 
 /// The error for the `hostDirectives` of a class: a value that isn't an array,
-/// or an entry that isn't a reference to a class.
+/// an entry that isn't a reference to a class, or a mapping that isn't a string.
 pub(crate) fn host_directives_error<'a>(
     allocator: &'a Allocator,
     class: &'a Class<'a>,
@@ -3580,6 +3613,9 @@ fn read_host_directives<'a>(
     elements
         .into_iter()
         .map(|(value, written)| {
+            let is_literal = written.is_some_and(|written| {
+                matches!(unwrap_expression(written), Expression::ObjectExpression(_))
+            });
             let (reference, written) = match &value {
                 Value::Object(_) => value
                     .prop("directive")
@@ -3599,11 +3635,31 @@ fn read_host_directives<'a>(
                     };
                     error(message, class)
                 })?;
-            let mappings =
-                |key| value.prop(key).map(|p| host_directive_mappings(allocator, &p.value));
+            let mappings = |key: &str| {
+                let Some(prop) = value.prop(key) else { return Ok(None) };
+                if let Value::Array(mappings) = &prop.value
+                    && let Some(at) = mappings.iter().position(|mapping| mapping.as_str().is_none())
+                {
+                    let subject = format!(
+                        "@Directive.hostDirectives.{}.{}",
+                        entry.name,
+                        key.trim_end_matches('s')
+                    );
+                    let message =
+                        || format!("Failed to resolve {subject} at position {at} to a string");
+                    let value = &mappings[at];
+                    return Err(value_error(&subject, message, value, expr.span(), consts));
+                }
+                Ok(Some(host_directive_mappings(allocator, &prop.value)))
+            };
+            let (inputs, outputs) = (mappings("inputs")?, mappings("outputs")?);
             entry.is_forward_reference = is_forward_reference;
-            entry.inputs = mappings("inputs");
-            entry.outputs = mappings("outputs");
+            entry.inputs = inputs;
+            entry.outputs = outputs;
+            if let Value::Reference { kind: RefKind::Class(class), .. } = class {
+                let is_written = is_literal || !matches!(value, Value::Object(_));
+                entry.local = Some((class, written.filter(|_| is_written)));
+            }
             Ok(entry)
         })
         .collect()
@@ -3627,6 +3683,7 @@ fn host_directive_class<'a>(
         is_forward_reference: false,
         inputs: None,
         outputs: None,
+        local: None,
     };
     let Value::Reference { name, kind } = value else { return None };
     match kind {
@@ -3716,22 +3773,10 @@ fn host_directive_mappings<'a>(
     // (internalName, publicName) while collecting, keyed like the object.
     let mut by_field: Vec<'a, (Ident<'a>, Ident<'a>)> = Vec::new_in(&allocator);
     if let Value::Array(values) = value {
-        for value in values {
-            let (field, alias) = match value {
-                Value::String(mapping) => {
-                    let mut parts = mapping.split(':').map(str::trim);
-                    let field = parts.next().unwrap_or_default();
-                    (field, parts.next().unwrap_or(field))
-                }
-                // `[internalName, publicName]`, which ngtsc rejects.
-                Value::Array(pair) => match pair.as_slice() {
-                    [Value::String(field), Value::String(alias), ..] => {
-                        (field.as_str(), alias.as_str())
-                    }
-                    _ => continue,
-                },
-                _ => continue,
-            };
+        for mapping in values.iter().filter_map(Value::as_str) {
+            let mut parts = mapping.split(':').map(str::trim);
+            let field = parts.next().unwrap_or_default();
+            let alias = parts.next().unwrap_or(field);
             match by_field.iter_mut().find(|(f, _)| f.as_str() == field) {
                 Some(entry) => entry.1 = alloc(alias),
                 None => by_field.push((alloc(field), alloc(alias))),

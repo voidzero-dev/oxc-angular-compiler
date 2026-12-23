@@ -2512,7 +2512,7 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_host_directives_tuple_array_mapping() {
+    fn test_host_directives_tuple_mapping_is_rejected() {
         let code = r#"
             import {Component} from '@angular/core';
             @Component({
@@ -2528,11 +2528,9 @@ mod tests {
             class TestComponent {}
         "#;
         assert_metadata(code, |meta| {
-            assert_eq!(meta.host_directives.len(), 1);
-            assert_eq!(meta.host_directives[0].inputs.len(), 1);
-            // Tuple array: ["internal", "public"]
-            assert_eq!(meta.host_directives[0].inputs[0].0.as_str(), "bgColor");
-            assert_eq!(meta.host_directives[0].inputs[0].1.as_str(), "color");
+            // ngtsc: "Failed to resolve @Directive.hostDirectives.ColorDirective.input at
+            // position 0 to a string", so there is no metadata.
+            assert!(meta.host_directives.is_empty());
         });
     }
 

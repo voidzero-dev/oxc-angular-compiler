@@ -17,6 +17,7 @@ mod definition;
 mod dependency;
 mod hmr_fingerprint;
 mod hoist;
+mod host_directive_errors;
 mod import_elision;
 pub(crate) mod lib_type_names;
 mod metadata;

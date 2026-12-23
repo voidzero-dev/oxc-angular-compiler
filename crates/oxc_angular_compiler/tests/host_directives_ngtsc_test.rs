@@ -122,7 +122,7 @@ fn partial_mapping_duplicates_and_several_pairs() {
 #[test]
 fn dts_mapping_is_keyed_by_field() {
     let source = r"import { H } from './dep';
-@Directive({ selector: '[l]' }) export class L {}
+@Directive({ selector: '[l]' }) export class L { @Input() color: any; @Output() changed = new EventEmitter(); }
 @Component({ selector: 'c', template: '', hostDirectives: [{ directive: H, inputs: ['color: c', 'x: y'], outputs: ['changed'] }] }) export class Cmp {}
 @Directive({ selector: '[d]', hostDirectives: [{ directive: L, inputs: ['color: c', 'color'], outputs: ['changed: ch'] }] }) export class Dir {}";
     for mode in MODES {

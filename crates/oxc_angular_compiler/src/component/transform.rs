@@ -38,6 +38,7 @@ use super::decorator_errors::{
 };
 use super::definition::{const_value_to_expression, generate_component_definitions};
 use super::hoist::{collect_hoist_edits, program_has_angular_decorated_class};
+use super::host_directive_errors::{FileInfo, host_directive_errors};
 use super::import_elision::{ImportElisionAnalyzer, import_elision_edits};
 use super::metadata::{
     AngularVersion, ComponentMetadata, HostMetadata, ImportRef, TemplateDependency,
@@ -5652,6 +5653,14 @@ fn transform_angular_file_aot(
                         if let Some(expr) = crate::directive::config_property(config, field) {
                             errors.extend(provider_errors(expr, string_consts));
                         }
+                    }
+                    if matches!(kind, "Component" | "Directive")
+                        && let Some(expr) =
+                            crate::directive::config_property(config, "hostDirectives")
+                    {
+                        let consts = string_consts;
+                        let file = FileInfo { allocator, source, consts, implicit_standalone };
+                        errors.extend(host_directive_errors(expr, file));
                     }
                 }
                 stops |= !errors.is_empty();
