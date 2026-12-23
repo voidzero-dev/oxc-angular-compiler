@@ -1131,6 +1131,21 @@ fn record_i18n_message_metadata<'a>(
     message.instance_id
 }
 
+/// The message of a bound attribute marked with `i18n-*`, if any, recorded for later phases.
+///
+/// Angular TS stores the i18n.Message object reference directly on the BindingOp without
+/// allocating an xref. We store the instance_id as a dedup key instead. The xref for the
+/// i18n context is allocated later in create_i18n_contexts.
+fn record_binding_i18n_message<'a>(
+    job: &mut ComponentCompilationJob<'a>,
+    i18n: &Option<I18nMeta<'a>>,
+) -> Option<u32> {
+    match i18n {
+        Some(I18nMeta::Message(message)) => Some(record_i18n_message_metadata(job, message)),
+        _ => None,
+    }
+}
+
 /// Ingests an ICU expression node (plural, select, selectordinal).
 ///
 /// Creates IcuStartOp and IcuEndOp to bracket the ICU expression,
@@ -1793,25 +1808,7 @@ fn ingest_binding_owned<'a>(
         convert_ast_to_ir(job, input.value)
     };
 
-    // Handle i18n message if present (for i18n-* attribute bindings)
-    // Ported from Angular's ingestElementBindings in ingest.ts
-    //
-    // Angular TS stores the i18n.Message object reference directly on the BindingOp
-    // without allocating an xref. We store the instance_id as a dedup key instead.
-    // The xref for the i18n context is allocated later in create_i18n_contexts.
-    let i18n_message = if let Some(I18nMeta::Message(ref message)) = input.i18n {
-        let instance_id = message.instance_id;
-
-        // Store i18n message metadata for later phases (keyed by instance_id)
-        if !job.i18n_message_metadata.contains_key(&instance_id) {
-            let metadata = I18nMessageMetadata::from_message(allocator, message);
-            job.i18n_message_metadata.insert(instance_id, metadata);
-        }
-
-        Some(instance_id)
-    } else {
-        None
-    };
+    let i18n_message = record_binding_i18n_message(job, &input.i18n);
 
     // Create a generic Binding op that will be specialized during binding_specialization phase
     let op = UpdateOp::Binding(BindingOp {
@@ -2332,6 +2329,7 @@ fn ingest_template<'a>(
                 BindingType::Property | BindingType::Class | BindingType::Style => {
                     // Create ExtractedAttributeOp only - no update op.
                     // The actual binding will be created on the child element inside the embedded view.
+                    let i18n_message = record_binding_i18n_message(job, &input.i18n);
                     let extracted = ExtractedAttributeOp {
                         base: CreateOpBase {
                             source_span: Some(input.source_span),
@@ -2345,7 +2343,7 @@ fn ingest_template<'a>(
                         security_context: input.security_context,
                         truthy_expression: false,
                         i18n_context: None,
-                        i18n_message: None,
+                        i18n_message,
                         trusted_value_fn: None,
                     };
                     if let Some(view) = job.view_mut(view_xref) {
@@ -2354,6 +2352,7 @@ fn ingest_template<'a>(
                 }
                 BindingType::TwoWay => {
                     // Create ExtractedAttributeOp with TwoWayProperty kind - no update op.
+                    let i18n_message = record_binding_i18n_message(job, &input.i18n);
                     let extracted = ExtractedAttributeOp {
                         base: CreateOpBase {
                             source_span: Some(input.source_span),
@@ -2367,7 +2366,7 @@ fn ingest_template<'a>(
                         security_context: input.security_context,
                         truthy_expression: false,
                         i18n_context: None,
-                        i18n_message: None,
+                        i18n_message,
                         trusted_value_fn: None,
                     };
                     if let Some(view) = job.view_mut(view_xref) {

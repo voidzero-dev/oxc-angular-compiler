@@ -531,3 +531,19 @@ fn attribute_namespaces_are_an_argument_in_templates_only() {
         ],
     );
 }
+
+#[test]
+fn i18n_attributes_of_a_structural_element_come_first() {
+    let compile = |template: &str| {
+        let code = compile(LATEST, template, "imports: [D]").expect(template);
+        code[code.find("consts:").expect("consts")..].to_string()
+    };
+    let code = compile(r#"<p i18n>a</p><div *d="x" i18n-alt alt="hi {{x}}">x</div>"#);
+    assert!(code.contains(r#"i18n_0=$localize`hi${"\uFFFD0\uFFFD"}:INTERPOLATION:`"#), "{code}");
+    assert!(code.contains(r#"return[i18n_1,["alt",i18n_0],[3,"alt",4,"d"],[6,"alt"]];"#), "{code}");
+    let code = compile(r#"<div i18n><c-c *d title="{{ b }}" i18n-title="d"></c-c></div>"#);
+    assert!(
+        code.contains(r#"return[i18n_1,["title",i18n_0],[3,"title",4,"d"],[6,"title"]];"#),
+        "{code}"
+    );
+}
