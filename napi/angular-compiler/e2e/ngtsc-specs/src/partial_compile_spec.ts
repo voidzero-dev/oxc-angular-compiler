@@ -45,10 +45,29 @@ function countEmittedFiles(test: ComplianceTest): number {
   return files.size * perFile
 }
 
+/**
+ * ngtsc puts the string node of an inline `template` in the declaration, so it is quoted as in the
+ * source. Oxc prints the value, always in double quotes.
+ */
+const quoteTemplates: ts.TransformerFactory<ts.SourceFile> = (context) => {
+  const visit = (node: ts.Node): ts.Node =>
+    ts.isPropertyAssignment(node) &&
+    ts.isIdentifier(node.name) &&
+    node.name.text === 'template' &&
+    ts.isStringLiteralLike(node.initializer)
+      ? ts.factory.updatePropertyAssignment(
+          node,
+          node.name,
+          ts.factory.createStringLiteral(node.initializer.text),
+        )
+      : ts.visitEachChild(node, visit, context)
+  return (file) => ts.visitEachChild(file, visit, context)
+}
+
 function normalize({ path, content }: PartiallyCompiledFile): PartiallyCompiledFile {
   return {
     path,
-    content: path.endsWith('.map') ? content : printGenerated(content, path),
+    content: path.endsWith('.map') ? content : printGenerated(content, path, [quoteTemplates]),
   }
 }
 

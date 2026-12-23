@@ -42,6 +42,15 @@ export class CopiedCode {
   }
 }
 
+/** ngtsc writes the tags of a JSDoc comment on lines of their own. */
+const breakJsDocTags = (comment: string): string =>
+  comment.includes('\n') || !/^\*\s*@/.test(comment)
+    ? comment
+    : `*\n${comment
+        .slice(1)
+        .trimEnd()
+        .replace(/ (?=@(desc|meaning|suppress)\b)/g, '\n * ')}\n `.replace('*\n\n', '*\n')
+
 const COMMENT = /\/\*[\s\S]*?\*\/|\/\/[^\n]*/g
 
 /** Copies the comments in front of `node` in `text` to `to`, which has no positions. */
@@ -53,7 +62,7 @@ function copyComments(text: string, node: ts.Node, sourceFile: ts.SourceFile, to
     ts.addSyntheticLeadingComment(
       to,
       isBlock ? SyntaxKind.MultiLineCommentTrivia : SyntaxKind.SingleLineCommentTrivia,
-      isBlock ? comment.slice(2, -2) : comment.slice(2),
+      isBlock ? breakJsDocTags(comment.slice(2, -2)) : comment.slice(2),
       // Where ngtsc breaks the line after a comment.
       !isBlock || comment.startsWith('/**') || comment === '/* @ts-ignore */',
     )
@@ -141,6 +150,10 @@ export function withoutPositions<T extends ts.Node>(
         ;(rebuilt as { multiLine?: boolean }).multiLine = undefined
       }
     }
+    // ngtsc asks for these to be printed on one line.
+    if (ts.isTupleTypeNode(rebuilt) || ts.isTypeLiteralNode(rebuilt)) {
+      ts.setEmitFlags(rebuilt, ts.EmitFlags.SingleLine)
+    }
     ts.setTextRange(rebuilt, { pos: -1, end: -1 })
     if (node.pos !== outerPos) copyComments(text, node, sourceFile, rebuilt)
     onNode?.(rebuilt, node)
@@ -161,30 +174,67 @@ function writtenSpecifiers(input: ts.SourceFile): Map<string, string> {
   return specifiers
 }
 
+/**
+ * The names of parameters the input always writes in parentheses as in `(value) => value`. ngtsc
+ * copies such a function from the input. Oxc prints it, always with parentheses.
+ */
+function parenthesizedParameters(input: ts.SourceFile): Set<string> {
+  const withParentheses = new Set<string>()
+  const without = new Set<string>()
+  const visit = (node: ts.Node): void => {
+    if (ts.isArrowFunction(node) && node.parameters.length === 1) {
+      const names = node.parameters[0].pos === node.pos ? without : withParentheses
+      names.add(node.parameters[0].name.getText(input))
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(input)
+  return new Set([...withParentheses].filter((name) => !without.has(name)))
+}
+
 /** Whether the node could be the `...(ngDevMode ? ... : ...)` that gives a signal its name. */
 const isDebugName = (node: ts.Node): boolean =>
   ts.isSpreadElement(node) || ts.isSpreadAssignment(node)
 
+/** The names of the input's classes whose members refer to the class. */
+function selfReferringClasses(input: ts.SourceFile): Set<string> {
+  const names = new Set<string>()
+  const visit = (node: ts.Node): void => {
+    if (ts.isClassDeclaration(node) && node.name) {
+      const { text } = node.name
+      const refersToClass = (child: ts.Node): boolean =>
+        ts.isIdentifier(child)
+          ? child.text === text
+          : ts.forEachChild(child, refersToClass) === true
+      if (node.members.some(refersToClass)) names.add(text)
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(input)
+  return names
+}
+
 /**
- * TypeScript gives a decorated class that refers to itself a second name for those references. It
- * decides that by what it parsed, which with ngtsc does not have the generated references yet. So
- * a class without other references is replaced by one that was never parsed.
+ * TypeScript gives a decorated class whose members refer to it a second name for that. It decides
+ * so by what it parsed, which with ngtsc does not have the generated members yet. So a class that
+ * does not refer to itself in the input is replaced by one that was never parsed.
  */
 function detachGeneratedReferences(
-  parsed: ts.ClassDeclaration,
   visited: ts.ClassDeclaration,
-  copied: CopiedCode,
+  output: ts.SourceFile,
+  { emitDecoratorMetadata, target = ts.ScriptTarget.Latest }: ts.CompilerOptions,
 ): ts.ClassDeclaration {
-  const refersToItself = (node: ts.Node): boolean =>
-    ts.isIdentifier(node)
-      ? node !== parsed.name && node.text === parsed.name?.text
-      : ts.forEachChild(node, refersToItself) === true
-  if (parsed.members.some((member) => copied.has(member) && refersToItself(member))) return visited
   const { modifiers, name, typeParameters, heritageClauses, members } = visited
-  return ts.setTextRange(
+  const detached = ts.setTextRange(
     factory.createClassDeclaration(modifiers, name, typeParameters, heritageClauses, members),
     visited,
   )
+  // Decorator metadata needs a parsed node, to look up the types of the parameters from. Static
+  // members TypeScript has to move out of the class need the class itself.
+  const nearby = output.statements.find(ts.isImportDeclaration)
+  return emitDecoratorMetadata && target >= ts.ScriptTarget.ES2022 && nearby !== undefined
+    ? ts.setOriginalNode(detached, nearby)
+    : detached
 }
 
 /** Rebuilds the generated code in a file Oxc compiled, and leaves the copied code alone. */
@@ -194,11 +244,22 @@ export function rebuildGeneratedCode(
   keepPositions: boolean,
 ): ts.TransformerFactory<ts.SourceFile> {
   const specifiers = writtenSpecifiers(input)
+  const parenthesized = parenthesizedParameters(input)
+  const selfReferring = selfReferringClasses(input)
   return (context) => (output) => {
-    const onNode = keepPositions
-      ? (rebuilt: ts.Node, node: ts.Node) =>
-          void ts.setSourceMapRange(rebuilt, { pos: node.getStart(output), end: node.end })
-      : undefined
+    const onNode = (rebuilt: ts.Node, node: ts.Node): void => {
+      if (keepPositions) {
+        ts.setSourceMapRange(rebuilt, { pos: node.getStart(output), end: node.end })
+      }
+      if (
+        ts.isParameter(rebuilt) &&
+        ts.isIdentifier(rebuilt.name) &&
+        parenthesized.has(rebuilt.name.text)
+      ) {
+        // The printer leaves the parentheses out if the parameter starts where the function does.
+        ts.setTextRange(rebuilt, { pos: -2, end: -2 })
+      }
+    }
 
     const visit = (node: ts.Node): ts.Node => {
       if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
@@ -242,8 +303,11 @@ export function rebuildGeneratedCode(
       ) {
         return factory.updateObjectLiteralExpression(visited, [...visited.properties])
       }
-      if (ts.isClassDeclaration(visited) && visited !== node && ts.getDecorators(visited)) {
-        return detachGeneratedReferences(node as ts.ClassDeclaration, visited, copied)
+      if (ts.isClassDeclaration(visited) && visited !== node) {
+        const refersToItself = visited.name === undefined || selfReferring.has(visited.name.text)
+        return refersToItself
+          ? visited
+          : detachGeneratedReferences(visited, output, context.getCompilerOptions())
       }
       return visited
     }
@@ -252,7 +316,11 @@ export function rebuildGeneratedCode(
 }
 
 /** Prints a whole file as if every node in it was generated. */
-export function printGenerated(code: string, fileName: string): string {
+export function printGenerated(
+  code: string,
+  fileName: string,
+  transformers: ts.TransformerFactory<ts.SourceFile>[] = [],
+): string {
   const file = ts.createSourceFile(fileName, code, ts.ScriptTarget.Latest, true)
   const { transformed } = ts.transform(file, [
     (context) => (sourceFile) =>
@@ -260,6 +328,7 @@ export function printGenerated(code: string, fileName: string): string {
         sourceFile,
         sourceFile.statements.map((statement) => withoutPositions(statement, sourceFile, context)),
       ),
+    ...transformers,
   ])
   return ts.createPrinter({ newLine: ts.NewLineKind.LineFeed }).printFile(transformed[0])
 }

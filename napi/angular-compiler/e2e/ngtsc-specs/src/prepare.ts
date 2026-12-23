@@ -40,14 +40,16 @@ const COMPILES_THROUGH_DRIVER = new Set([
   'test/ngtsc/ngtsc_spec.ts',
 ])
 
+/** Normalises both sides, but only for `compliance/full-masked`; see `normalizer.ts`. */
+const MASKS_DIFFERENCES = 'test/compliance/test_helpers/expect_emit.ts'
+
 /**
  * Files that ask `isNgpTestMode()` whether to relax what they assert, for the differences
- * upstream accepts from its own preprocessor. Oxc is held to what ngtsc does, so these always
- * get "no".
+ * upstream accepts from its own preprocessor. Oxc is held to what ngtsc does, so these get "no".
  */
 const RELAXES_ASSERTIONS = new Set([
   'test/compliance/test_helpers/check_type_declarations.ts',
-  'test/compliance/test_helpers/expect_emit.ts',
+  MASKS_DIFFERENCES,
   'test/compliance/test_helpers/sourcemap_helpers.ts',
   'test/ngtsc/defer_spec.ts',
   'test/ngtsc/sourcemap_utils.ts',
@@ -57,7 +59,7 @@ const RELAXES_ASSERTIONS = new Set([
 /** Modules replaced by the harness's own, keyed by their path in `packages/compiler-cli`. */
 const REPLACED_MODULES = new Map([
   ['src/ngtsc/testing/src/ngp_test_driver.ts', 'oxc_driver.ts'],
-  ['src/ngtsc/testing/src/ngp_emit_normalizer.ts', 'no_normalizer.ts'],
+  ['src/ngtsc/testing/src/ngp_emit_normalizer.ts', 'normalizer.ts'],
 ])
 
 /** Modules replaced only for the linked compliance suite, which calls the linker itself. */
@@ -112,7 +114,9 @@ function angularSources(): esbuild.Plugin {
           // A new upstream use of the seam: decide which of the two lists it belongs to.
           return { errors: [{ text: `isNgpTestMode() is used in ${file}, which is not listed` }] }
         }
-        return { contents: contents.replaceAll('isNgpTestMode()', 'false'), loader: 'ts' }
+        const relaxes =
+          file === MASKS_DIFFERENCES ? 'globalThis.masksDocumentedDifferences' : 'false'
+        return { contents: contents.replaceAll('isNgpTestMode()', relaxes), loader: 'ts' }
       })
     },
   }

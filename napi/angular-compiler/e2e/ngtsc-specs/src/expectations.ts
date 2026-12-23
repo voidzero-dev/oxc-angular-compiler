@@ -24,7 +24,7 @@ export const CATEGORIES = [
 /** Where `--update` puts new failures. A run fails as long as there are any. */
 const UNTRIAGED = 'untriaged'
 
-/** Specs that fail for the same reason. */
+/** Specs that fail for the same reason. A spec is in several groups when it has several. */
 export interface KnownFailures {
   id: string
   category: (typeof CATEGORIES)[number] | typeof UNTRIAGED
@@ -39,14 +39,14 @@ export function readExpectations(backend: Backend): KnownFailures[] {
   const file = fileOf(backend)
   if (!existsSync(file)) return []
   const groups = JSON.parse(readFileSync(file, 'utf8')) as KnownFailures[]
-  const seen = new Set<string>()
   for (const { id, category, reason, specs } of groups) {
+    const seen = new Set<string>()
     if (category !== UNTRIAGED && !CATEGORIES.includes(category)) {
       throw new Error(`${file}: "${id}" has the unknown category "${category}"`)
     }
     if (reason === '') throw new Error(`${file}: "${id}" needs a reason`)
     for (const key of keysOf(specs)) {
-      if (seen.has(key)) throw new Error(`${file} lists a spec twice: ${key}`)
+      if (seen.has(key)) throw new Error(`${file}: "${id}" lists a spec twice: ${key}`)
       seen.add(key)
     }
   }

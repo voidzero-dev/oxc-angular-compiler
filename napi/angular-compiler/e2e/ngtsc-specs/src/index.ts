@@ -16,6 +16,7 @@ import {
   readExpectations,
   updateExpectations,
   writeExpectations,
+  type KnownFailures,
 } from './expectations.ts'
 import {
   ANGULAR_DIR,
@@ -137,7 +138,10 @@ function printSpecs(title: string, specs: { suite: string; name: string; message
 /** Compares the results with the known failures. Returns whether they match. */
 function check(backend: Backend, results: SpecResult[]): boolean {
   const groups = readExpectations(backend)
-  const known = new Map(groups.flatMap((group) => keysOf(group.specs).map((key) => [key, group])))
+  const known = new Map<string, Set<KnownFailures['category']>>()
+  for (const { category, specs } of groups) {
+    for (const key of keysOf(specs)) known.set(key, (known.get(key) ?? new Set()).add(category))
+  }
   const status = new Map(results.map((result) => [keyOf(result.suite, result.name), result.status]))
 
   const columns = ['passed', 'known', 'regressed', 'skipped', ...CATEGORIES] as const
@@ -153,17 +157,19 @@ function check(backend: Backend, results: SpecResult[]): boolean {
   const unexpectedPasses: SpecResult[] = []
   const untriaged: SpecResult[] = []
   for (const result of results) {
-    const group = known.get(keyOf(result.suite, result.name))
-    if (result.status === 'failed' && group === undefined) {
+    const categories = known.get(keyOf(result.suite, result.name))
+    if (result.status === 'failed' && categories === undefined) {
       count(result.suite, 'regressed')
       regressions.push(result)
     } else if (result.status === 'failed') {
       count(result.suite, 'known')
-      if (group!.category === 'untriaged') untriaged.push(result)
-      else count(result.suite, group!.category)
+      for (const category of categories!) {
+        if (category === 'untriaged') untriaged.push(result)
+        else count(result.suite, category)
+      }
     } else {
       count(result.suite, result.status)
-      if (result.status === 'passed' && group !== undefined) unexpectedPasses.push(result)
+      if (result.status === 'passed' && categories !== undefined) unexpectedPasses.push(result)
     }
   }
   const stale = isFullRun

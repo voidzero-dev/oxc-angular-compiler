@@ -51,6 +51,7 @@ const COMPLIANCE = `${COMPILER_CLI_DIR}/test/compliance`
 
 export const SUITES: Suite[] = [
   compliance('full', `${COMPLIANCE}/full/full_compile_spec.ts`),
+  compliance('full-masked', `${HARNESS_DIR}/src/full_masked_spec.ts`),
   compliance('local', `${COMPLIANCE}/local/local_compile_spec.ts`),
   // Upstream compares the partial output through a Bazel golden test, not through a spec.
   compliance('partial', `${HARNESS_DIR}/src/partial_compile_spec.ts`),
