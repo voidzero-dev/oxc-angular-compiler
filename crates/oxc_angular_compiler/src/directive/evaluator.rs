@@ -3651,26 +3651,36 @@ fn loose_equals(a: &Value<'_>, b: &Value<'_>) -> bool {
 // =============================================================================
 
 /// An input transform whose first parameter the `.d.ts` can be typed with.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Transform<'a> {
     /// A function defined in this file (its first declaration).
     Def(FnDef<'a>),
     /// A function of TypeScript's library: the type of its first parameter.
     Lib(&'static str),
+    /// The export `.1` of the module `.0`.
+    Import(&'a str, String),
 }
+
+/// Writes the type of the first parameter of a function of another module
+/// (specifier, export name), with the function that names an export of a
+/// module in the `.d.ts`: `i1.Opts`.
+type TransformParam<'f> =
+    &'f dyn Fn(&str, &str, &mut dyn FnMut(&str, &str) -> String) -> Option<String>;
 
 /// The `.d.ts` type of each input transform's first parameter, for
 /// `static ngAcceptInputType_<name>: T;`.
 ///
-/// Only transforms defined in this file or in TypeScript's library
-/// ([`ES_GLOBAL_FUNCTIONS`]) are covered; imported ones can't be inspected and
-/// are left out.
-pub fn input_transform_types<'a>(
+/// `transform_param` gives the type for a function of another module, `None`
+/// when that isn't known. Such inputs are left out. `type_ref` names an export
+/// of another module (specifier, export name).
+pub(crate) fn input_transform_types<'a>(
     class: &'a Class<'a>,
     consts: &super::StringConsts<'a>,
     source: &'a str,
     comments: &'a [oxc_ast::ast::Comment],
-    core_namespace: &'a str,
+    core_namespace: &str,
+    transform_param: TransformParam<'_>,
+    type_ref: &mut dyn FnMut(&str, &str) -> String,
 ) -> HashMap<String, String> {
     let evaluator = Evaluator::new(consts);
     let scope = consts.scope();
@@ -3687,6 +3697,18 @@ pub fn input_transform_types<'a>(
             }
             Value::Reference { name, kind: RefKind::Global } => {
                 es_global_function_param(name).map(Transform::Lib)
+            }
+            // `toNum` of `import {toNum}`, or `ns.toNum` of `import * as ns`
+            Value::Reference { name, kind: RefKind::Import { local, namespace, .. } } => {
+                match (local, namespace) {
+                    (Some(local), None) => scope.import(local).and_then(|import| {
+                        Some(Transform::Import(import.module, import.imported?.to_string()))
+                    }),
+                    (_, Some(namespace)) => scope
+                        .import(namespace)
+                        .map(|import| Transform::Import(import.module, name.clone())),
+                    _ => None,
+                }
             }
             _ => None,
         };
@@ -3729,31 +3751,71 @@ pub fn input_transform_types<'a>(
     transforms
         .into_iter()
         .filter_map(|(name, transform)| {
-            let def = match transform? {
-                Transform::Def(def) => def,
-                Transform::Lib(ty) => return Some((name, ty.to_string())),
-            };
-            let ty = match def.first_param_type().ok()? {
-                Some(ty) => {
-                    let mut printer = super::dts_type::TypePrinter {
-                        scope,
-                        source,
-                        core_ns: core_namespace,
-                        other_module: false,
-                        container_pos: u32::MAX,
-                        container_end: u32::MAX,
-                        indent: 1,
-                        lexed: lexed.clone(),
-                    };
-                    let ty = printer.print(ty);
-                    if printer.other_module {
-                        return None;
-                    }
-                    ty
-                }
-                None => "unknown".to_string(),
+            let ty = match transform? {
+                Transform::Def(def) => transform_param_type(
+                    def,
+                    scope,
+                    source,
+                    &lexed,
+                    core_namespace,
+                    false,
+                    &mut |module, export| Some(type_ref(module?, export)),
+                )?,
+                Transform::Lib(ty) => ty.to_string(),
+                Transform::Import(module, export) => transform_param(module, &export, type_ref)?,
             };
             Some((name, ty))
         })
         .collect()
+}
+
+/// [`input_transform_types`] for the top-level function `name` of another
+/// file, `program`, whose own types `other_type` names too, without a
+/// specifier.
+#[cfg(feature = "cross_file_elision")]
+pub(crate) fn imported_transform_type<'a>(
+    consts: &super::StringConsts<'a>,
+    program: &'a Program<'a>,
+    name: &str,
+    core_namespace: &str,
+    other_type: &mut dyn FnMut(Option<&str>, &str) -> Option<String>,
+) -> Option<String> {
+    let scope = consts.scope();
+    // Its first declaration, as in the file itself
+    let def = FnDef::Function(scope.first_functions.get(name).copied()?);
+    // An error in ngtsc
+    if def.is_generic() {
+        return None;
+    }
+    let lexed = std::rc::Rc::new(super::dts_type::Lexed::from_comments(&program.comments));
+    let source = program.source_text;
+    transform_param_type(def, scope, source, &lexed, core_namespace, true, other_type)
+}
+
+/// The type of the first parameter of `def`, as ngtsc writes it into the
+/// `.d.ts`: see [`super::dts_type::TypePrinter`].
+fn transform_param_type<'a>(
+    def: FnDef<'a>,
+    scope: &FileScope<'a>,
+    source: &'a str,
+    lexed: &std::rc::Rc<super::dts_type::Lexed>,
+    core_ns: &str,
+    foreign: bool,
+    other_type: &mut dyn FnMut(Option<&str>, &str) -> Option<String>,
+) -> Option<String> {
+    let Some(ty) = def.first_param_type().ok()? else { return Some("unknown".to_string()) };
+    let mut printer = super::dts_type::TypePrinter {
+        scope,
+        source,
+        core_ns,
+        other_type,
+        foreign,
+        other_module: false,
+        container_pos: u32::MAX,
+        container_end: u32::MAX,
+        indent: 1,
+        lexed: lexed.clone(),
+    };
+    let ty = printer.print(ty);
+    (!printer.other_module).then_some(ty)
 }

@@ -50,10 +50,9 @@ pub(crate) use decorator::{invalid_ctor_from, invalid_ctor_of_alias};
 pub(crate) use decorator::{merge_by_class_property, merged_namespace_scopes, parse_decorator_io};
 pub use definition::{DirectiveDefinitions, generate_directive_definitions};
 pub(crate) use dts_type::{quote as ts_string_literal, quote_literal as quote_string_literal};
-pub use evaluator::input_transform_types;
-pub(crate) use evaluator::{Evaluator, RefKind, Value};
+pub(crate) use evaluator::{Evaluator, RefKind, Value, input_transform_types};
 #[cfg(feature = "cross_file_elision")]
-pub(crate) use evaluator::{ImportValueResolver, StaticValue};
+pub(crate) use evaluator::{ImportValueResolver, StaticValue, imported_transform_type};
 pub(crate) use metadata::{
     MemberHostBindings, has_animate_leave_host_binding, merge_host_bindings, strip_host_key,
     template_uses_animate_leave,

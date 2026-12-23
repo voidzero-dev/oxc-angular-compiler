@@ -34,6 +34,7 @@ use crate::directive::{ImportValueResolver, StringConsts};
 
 mod const_enums;
 mod inherited_ctor;
+mod input_transform;
 mod ng_module_scope;
 mod project_tsconfig;
 

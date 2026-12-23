@@ -530,7 +530,7 @@ pub(super) fn in_node_modules(file: &str) -> bool {
 }
 
 /// Whether `spec` names a module by path rather than by package.
-fn is_relative(spec: &str) -> bool {
+pub(super) fn is_relative(spec: &str) -> bool {
     spec.starts_with('.') || Path::new(spec).is_absolute()
 }
 

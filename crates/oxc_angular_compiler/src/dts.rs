@@ -639,9 +639,9 @@ fn generate_ctor_deps_type_from_factory_deps(
 ///
 /// Signal inputs do NOT generate these fields (they capture WriteT within the InputSignal type).
 ///
-/// `accept_types` maps input names to that type for transforms defined in the
-/// same file; the rest (imported transforms) fall back to `unknown`, since their
-/// signature isn't visible here.
+/// `accept_types` maps input names to that type (see
+/// `directive::input_transform_types`). A transform whose signature isn't known
+/// takes `unknown`.
 fn generate_input_transform_fields(
     inputs: &[R3InputMetadata],
     accept_types: &HashMap<String, String>,

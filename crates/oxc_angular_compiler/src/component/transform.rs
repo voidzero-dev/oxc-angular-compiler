@@ -5269,6 +5269,28 @@ fn transform_angular_file_aot(
             let _ = base;
             None
         };
+        // The type of the first parameter of a function of another file, for
+        // the `.d.ts`. It is only read where oxc reads other files; without
+        // that it is `unknown`, as in ngtsc's local compilation. Packages are
+        // only read for a library's declarations.
+        let dts_transform_param =
+            |module: &str, export: &str, type_ref: &mut dyn FnMut(&str, &str) -> String| {
+                #[cfg(feature = "cross_file_elision")]
+                if options.resolve_imported_values
+                    && let Some(analyzer) = &cross_file_analyzer
+                {
+                    return analyzer.imported_transform_type(
+                        std::path::Path::new(path),
+                        module,
+                        export,
+                        dts_core_namespace.as_str(),
+                        options.compilation_mode == crate::CompilationMode::Partial,
+                        type_ref,
+                    );
+                }
+                let _ = (module, export, type_ref);
+                None
+            };
         // `strictInjectionParameters`: ngtsc's @Injectable handler checks the
         // constructor on its own, whatever the class's other decorators do
         // (a @Service conflict, `jit: true`, a nested class kept as is), and
@@ -5983,13 +6005,6 @@ fn transform_angular_file_aot(
                                 .type_parameters
                                 .as_ref()
                                 .map_or(0, |tp| tp.params.len() as u32);
-                            let accept_types = crate::directive::input_transform_types(
-                                class,
-                                &string_consts,
-                                source,
-                                &parser_ret.program.comments,
-                                dts_core_namespace.as_str(),
-                            );
                             if in_dts {
                                 let host_directive_types: Vec<String> = metadata
                                     .host_directives
@@ -6008,6 +6023,22 @@ fn transform_angular_file_aot(
                                         (None, None) => hd.directive.to_string(),
                                     })
                                     .collect();
+                                let accept_types = crate::directive::input_transform_types(
+                                    class,
+                                    &string_consts,
+                                    source,
+                                    &parser_ret.program.comments,
+                                    dts_core_namespace.as_str(),
+                                    &dts_transform_param,
+                                    &mut |module, export| {
+                                        dts_module_ref(
+                                            allocator,
+                                            module,
+                                            export,
+                                            &mut dts_namespace_registry,
+                                        )
+                                    },
+                                );
                                 result.dts_declarations.push(dts_entry(
                                     dts::generate_component_dts(
                                         dts_core_namespace.as_str(),
@@ -6187,14 +6218,23 @@ fn transform_angular_file_aot(
                     let type_argument_count =
                         class.type_parameters.as_ref().map_or(0, |tp| tp.params.len() as u32);
                     directive_metadata.type_argument_count = type_argument_count;
-                    let accept_types = crate::directive::input_transform_types(
-                        class,
-                        &string_consts,
-                        source,
-                        &parser_ret.program.comments,
-                        dts_core_namespace.as_str(),
-                    );
                     if in_dts {
+                        let accept_types = crate::directive::input_transform_types(
+                            class,
+                            &string_consts,
+                            source,
+                            &parser_ret.program.comments,
+                            dts_core_namespace.as_str(),
+                            &dts_transform_param,
+                            &mut |module, export| {
+                                dts_module_ref(
+                                    allocator,
+                                    module,
+                                    export,
+                                    &mut dts_namespace_registry,
+                                )
+                            },
+                        );
                         result.dts_declarations.push(dts_entry(dts::generate_directive_dts(
                             dts_core_namespace.as_str(),
                             &directive_metadata,
