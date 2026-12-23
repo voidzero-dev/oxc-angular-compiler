@@ -1,4 +1,4 @@
-import { resolveConfig, type Plugin, type Rolldown } from 'vite'
+import { build, resolveConfig, type Plugin, type Rolldown } from 'vite'
 import { describe, expect, it } from 'vitest'
 
 import { angular } from '../vite-plugin/index.js'
@@ -282,5 +282,40 @@ export class AppComponent {
         loc: { file: 'app.component.ts', line: 6, column: 4 },
       },
     ])
+  })
+})
+
+describe('@oxc-angular/vite compiled files', () => {
+  // As in the Angular CLI, which loads `/\.[cm]?[jt]sx?$/`.
+  it.each([
+    ['/app/a.ts', true],
+    ['/app/a.tsx', true],
+    ['/app/a.mts', true],
+    ['/app/a.cts', true],
+    ['/app/my_node_modules/node_modules_copy/a.ts', true],
+    ['/app/node_modules/lib/a.ts', false],
+  ])('compiles %s: %j', async (file, compiled) => {
+    const result = (await build({
+      configFile: false,
+      logLevel: 'silent',
+      plugins: [
+        {
+          name: 'memory-file',
+          resolveId: (id) => (id === file ? id : null),
+          load: (id) => (id === file ? COMPONENT_SOURCE : null),
+        },
+        angular(),
+      ],
+      build: {
+        write: false,
+        minify: false,
+        rolldownOptions: {
+          input: file,
+          external: /^@angular\//,
+          preserveEntrySignatures: 'strict',
+        },
+      },
+    })) as Rolldown.RolldownOutput
+    expect(result.output[0].code.includes('ɵɵdefineComponent')).toBe(compiled)
   })
 })

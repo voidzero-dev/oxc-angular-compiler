@@ -102,7 +102,7 @@ export interface PluginOptions {
    *
    * Like the Angular CLI with `aot: false` (it puts the compiler first in the
    * browser and server polyfills), the compiler runs before any app code: each
-   * app module the plugin transforms (`.ts`/`.tsx` outside `node_modules`,
+   * app module the plugin transforms (TypeScript outside `node_modules`,
    * decorated or not) starts with an import of a module that imports the
    * compiler, resolved from Vite's `root`. Libraries that are not linked
    * (`linkerExclude`, `optimizeDeps.exclude` in dev) then find it when their
@@ -350,7 +350,8 @@ export interface PluginOptions {
 }
 
 // Match all TypeScript files - we'll filter by @Component/@Directive decorator in the handler
-const ANGULAR_TS_REGEX = /\.tsx?$/
+const ANGULAR_TS_REGEX = /\.[cm]?tsx?$/
+const NODE_MODULES_REGEX = /(?:^|[\\/])node_modules[\\/]/
 // The name of a signal API ngtsc's implicit signal debugName transform names. Only the
 // name is matched: the file has to import it, and a call can take any shape
 // (`signal?.(0)`, `signal /* c */ (0)`, `input.required(`, `computed<T>(`, ...).
@@ -1666,7 +1667,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         },
         async handler(code, id, options) {
           // Skip node_modules
-          if (id.includes('node_modules')) {
+          if (NODE_MODULES_REGEX.test(id)) {
             return
           }
 
