@@ -286,3 +286,20 @@ fn an_event_attribute_cannot_be_translated() {
     );
     check_errors(LATEST, r#"<div i18n-only only="a" i18n-on on="b">a</div>"#, &[]);
 }
+
+#[test]
+fn a_message_without_content_is_ignored() {
+    check(
+        LATEST,
+        r#"<ng-template i18n="m|d"></ng-template>"#,
+        &["functionX_ng_template_0_Template(rf,ctx){}", "decls:1,vars:0,template:"],
+    );
+    let result = transform(LATEST, "<div i18n>@let q = a;</div>");
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert!(!result.code.contains("i18n"), "{}", result.code);
+    check(
+        LATEST,
+        "<ng-template i18n><!-- c --></ng-template><p i18n>a</p>",
+        &["i18n_0=$localize`a`", "decls:3,vars:0,consts:", "return[i18n_0];"],
+    );
+}

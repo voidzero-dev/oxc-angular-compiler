@@ -556,9 +556,8 @@ export class Cut {}
         assert!(errors.is_empty(), "{template:?}: {errors:?}");
         assert!(result.code.contains("ɵɵdefineComponent("), "{template:?}: {}", result.code);
         if template.contains("@let") {
-            // Same output as before this change: the i18n block still wraps the @let.
-            assert!(result.code.contains("ɵɵi18nStart("), "{template:?}: {}", result.code);
-            assert!(result.code.contains("ɵɵdeclareLet("), "{template:?}: {}", result.code);
+            // The message has no content, so there is no i18n block.
+            assert!(!result.code.contains("ɵɵi18n"), "{template:?}: {}", result.code);
         }
     }
 }

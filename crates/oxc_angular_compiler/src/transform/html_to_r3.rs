@@ -1215,14 +1215,15 @@ impl<'a> HtmlToR3Transform<'a> {
 
         // Check if element has i18n attribute (marks ICU expansions for translation)
         // and extract its metadata for the i18n block generation
-        let i18n_attr = element.attrs.iter().find(|attr| attr.name.as_str() == "i18n");
-        let has_i18n = i18n_attr.is_some();
+        let mut i18n_attr = element.attrs.iter().find(|attr| attr.name.as_str() == "i18n");
+        let has_i18n_attr = i18n_attr.is_some();
 
         // Generate i18n message string from HTML children BEFORE transforming to R3.
         // This is needed because the message text comes from the original HTML content.
         // Ported from Angular's I18nMetaVisitor._generateI18nMessage in i18n/meta.ts.
         let (i18n_message_string, legacy_ids, message_id) = if let Some(attr) = i18n_attr {
             if element.children.is_empty() {
+                i18n_attr = None;
                 (String::new(), Vec::new_in(&self.allocator), Ident::from(""))
             } else {
                 // Use I18nMessageFactory to convert children to i18n AST and serialize
@@ -1237,6 +1238,10 @@ impl<'a> HtmlToR3Transform<'a> {
                     None,
                     std::sync::Arc::clone(&source_file),
                 );
+                // Angular ignores a message with no content (`<div i18n>@let x = 1;</div>`).
+                if message.nodes.is_empty() {
+                    i18n_attr = None;
+                }
                 collect_placeholder_names(&message.nodes, &mut self.message_names);
                 // The message id and legacy ids are computed before whitespace removal.
                 let untrimmed = match self.untrimmed_children.get(&element.span.start) {
@@ -1261,6 +1266,7 @@ impl<'a> HtmlToR3Transform<'a> {
         } else {
             (String::new(), Vec::new_in(&self.allocator), Ident::from(""))
         };
+        let has_i18n = i18n_attr.is_some();
 
         // Now create the i18n metadata with the generated message string. An element
         // inside an ngNonBindable element has none: Angular's `NonBindableVisitor`
@@ -1281,7 +1287,7 @@ impl<'a> HtmlToR3Transform<'a> {
                 message.id = message_id;
             }
             Some(meta)
-        } else if self.i18n_depth > 0 {
+        } else if self.i18n_depth > 0 && !has_i18n_attr {
             // Element is inside an i18n block - create a TagPlaceholder for it.
             // This matches TypeScript's behavior where child elements inside i18n blocks
             // get TagPlaceholder metadata assigned during i18n message parsing.
