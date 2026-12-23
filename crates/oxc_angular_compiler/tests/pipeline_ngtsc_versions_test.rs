@@ -501,6 +501,8 @@ fn builtin_functions_have_one_argument() {
         ("{{ $any(a, b) }}", any),
         (r#"<b (click)="$any()"></b>"#, any),
         ("{{ $safeNavigationMigration() }}", migration),
+        ("{{ $any?.(a, b) }}", any),
+        ("{{ $safeNavigationMigration?.() }}", migration),
     ] {
         assert_eq!(compile(LATEST, template, ""), Err(vec![message.to_string()]), "{template}");
     }
@@ -510,6 +512,25 @@ fn builtin_functions_have_one_argument() {
         "21.2.0",
         "{{ $safeNavigationMigration() }}",
         &["ɵɵtextInterpolate(ctx.$safeNavigationMigration())"],
+    );
+}
+
+#[test]
+fn an_optional_call_of_a_builtin_function_is_removed_since_v22() {
+    check(
+        LATEST,
+        r#"<b (click)="$safeNavigationMigration?.(a?.b)"></b>{{ $any?.(a) }}{{ $any?.(a)?.b }}{{ $safeNavigationMigration?.(a?.b) }}"#,
+        &[
+            "return((ctx.a==null)?null:ctx.a.b);",
+            r#"ɵɵtextInterpolate3("",ctx.a,"",ctx.a?.b,"",((ctx.a==null)?null:ctx.a.b))"#,
+        ],
+    );
+    check_host(LATEST, "{'[title]': '$any?.(a)'}", &[r#"ɵɵdomProperty("title",ctx.a)"#]);
+    // Before, only the plain call was the builtin.
+    check(
+        "21.2.0",
+        "{{ $any?.(a) }}",
+        &["ɵɵtextInterpolate(((ctx.$any==null)?null:ctx.$any(ctx.a)))"],
     );
 }
 
