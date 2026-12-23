@@ -86,6 +86,19 @@ function mixesNullishCoalescing(node: ts.ParenthesizedExpression): boolean {
   )
 }
 
+/** `(-a) ** b` needs its parentheses too, and gets none from the factory either. */
+function isUnaryBase(node: ts.ParenthesizedExpression): boolean {
+  const { expression, parent } = node
+  return (
+    ts.isBinaryExpression(parent) &&
+    parent.operatorToken.kind === SyntaxKind.AsteriskAsteriskToken &&
+    parent.left === node &&
+    (ts.isPrefixUnaryExpression(expression) ||
+      ts.isTypeOfExpression(expression) ||
+      ts.isVoidExpression(expression))
+  )
+}
+
 /**
  * Rebuilds generated code without positions.
  *
@@ -107,12 +120,13 @@ export function withoutPositions<T extends ts.Node>(
   /** `outerPos` is where the parent starts, whose comments are already copied. */
   const rebuild = (node: ts.Node, outerPos: number): ts.Node => {
     // ngtsc leaves parentheses to TypeScript's factory. It writes them itself around the
-    // operand of a spread, and the factory needs help with `??`.
+    // operand of a spread, and the factory needs help with `??` and `**`.
     if (
       ts.isParenthesizedExpression(node) &&
       !ts.isSpreadElement(node.parent) &&
       !ts.isSpreadAssignment(node.parent) &&
-      !mixesNullishCoalescing(node)
+      !mixesNullishCoalescing(node) &&
+      !isUnaryBase(node)
     ) {
       const inner = rebuild(node.expression, node.expression.pos)
       if (node.pos !== outerPos) copyComments(text, node, sourceFile, inner)
