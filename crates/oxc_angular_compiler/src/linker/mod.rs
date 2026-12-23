@@ -239,6 +239,7 @@ fn collect_declaration_edits<'a>(
         scoping,
         constant_scopes: FxHashMap::default(),
         method: None,
+        linked_around: None,
         emit_scopes: FxHashMap::default(),
     };
     collector.visit_program(program);
@@ -319,6 +320,8 @@ struct DeclarationCollector<'s, 'a> {
     constant_scopes: FxHashMap<ScopeId, u32>,
     /// The function of the method being visited
     method: Option<Span>,
+    /// The linked code of the declaration whose arguments are being visited (see [`Self::link_nested`])
+    linked_around: Option<String>,
     emit_scopes: FxHashMap<ScopeId, EmitScope<'a>>,
 }
 
@@ -378,6 +381,28 @@ impl<'a> DeclarationCollector<'_, 'a> {
                 None
             }
         }
+    }
+
+    /// Links the declarations in the arguments of `call` that `linked`, its own linked code, has
+    /// copied: Angular's plugin visits the code it puts in as well.
+    fn link_nested(&mut self, call: &CallExpression<'a>, linked: String) -> String {
+        if !linked.contains("ngDeclare") {
+            return linked;
+        }
+        let edits = std::mem::take(self.edits);
+        let around = self.linked_around.replace(linked);
+        let statement_start = self.statement_start.take();
+        let decorator = self.decorator.take();
+        walk::walk_arguments(self, &call.arguments);
+        self.decorator = decorator;
+        self.statement_start = statement_start;
+        let linked = std::mem::replace(&mut self.linked_around, around).unwrap_or_default();
+        let mut nested = std::mem::replace(self.edits, edits);
+        // A longer one can have the text of a shorter one in it
+        nested.sort_by_key(|edit| std::cmp::Reverse(edit.end - edit.start));
+        nested.into_iter().fold(linked, |linked, edit| {
+            linked.replace(&self.source[edit.start as usize..edit.end as usize], &edit.replacement)
+        })
     }
 
     /// Links a declaration, with the pool of its constant scope or one of its own.
@@ -543,7 +568,9 @@ impl<'a> Visit<'a> for DeclarationCollector<'_, 'a> {
     }
 
     fn visit_function(&mut self, func: &Function<'a>, flags: ScopeFlags) {
+        // The text of a function in a declaration is replaced with it, so no constants go there
         if self.method != Some(func.span)
+            && self.linked_around.is_none()
             && let Some(body) = &func.body
             && let Some(scope) = func.scope_id.get()
         {
@@ -589,8 +616,12 @@ impl<'a> Visit<'a> for DeclarationCollector<'_, 'a> {
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         if let Some(name) = get_declare_name(call)
+            && self.linked_around.as_ref().is_none_or(|linked| {
+                linked.contains(&self.source[call.span.start as usize..call.span.end as usize])
+            })
             && let Some(mut edit) = self.link(name, call)
         {
+            edit.replacement = self.link_nested(call, edit.replacement);
             // A linked factory is a `function` expression: where it starts a longer statement, such as
             // `ɵɵngDeclareFactory(…).name;`, it would be read as a declaration, so it gets parentheses (and, in a
             // statement list, a `;` so that they do not call the line before)
@@ -604,8 +635,6 @@ impl<'a> Visit<'a> for DeclarationCollector<'_, 'a> {
                 let semicolon = if is_statement { ";" } else { "" };
                 edit.replacement = format!("{semicolon}({})", edit.replacement);
             }
-            // The edit replaces the whole call, so a declaration nested in its arguments
-            // must not get an overlapping edit of its own.
             self.edits.push(edit);
             return;
         }

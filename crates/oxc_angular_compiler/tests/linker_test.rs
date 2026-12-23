@@ -1915,3 +1915,47 @@ C.ɵcmp = i0.ɵɵngDeclareComponent({{ minVersion: "14.0.0", version: "19.0.0", 
         assert_eq!(link_with(interpolation, "a", AngularVersion::new(21, 0, 0)).1, "");
     }
 }
+
+/// Angular's plugin visits the code it puts in, so it links the declarations the arguments of
+/// another one have. Compared with the linker of 22.3.0.
+#[test]
+fn links_declarations_nested_in_another_one() {
+    let declare = |kind: &str, fields: &str| {
+        format!(
+            r#"i0.ɵɵngDeclare{kind}({{ minVersion: "12.0.0", version: "19.0.0", ngImport: i0, {fields} }})"#
+        )
+    };
+    let factory = declare("Factory", "type: C, deps: [], target: i0.ɵɵFactoryTarget.Component");
+    let injector = declare("Injector", "type: C, providers: [1]");
+    let nested = declare("Injectable", &format!("type: C, useFactory: () => {injector}"));
+    // Not in the linked code, so its error isn't one.
+    let dropped = declare("Pipe", "type: C");
+    let component = declare(
+        "Component",
+        &format!(
+            r#"type: C, selector: "c", template: "", unknown: {dropped}, viewProviders: [{{ provide: C, useValue: {factory} }}]"#
+        ),
+    );
+    let metadata = declare(
+        "ClassMetadata",
+        &format!(
+            "type: C, decorators: [{{ type: C, args: [{injector}, {nested}, () => {{ {factory}.name; }}] }}]"
+        ),
+    );
+    let code =
+        format!("import * as i0 from '@angular/core';\nclass C {{}}\n{component};\n{metadata};\n");
+    let allocator = Allocator::default();
+    let result = link(&allocator, &code, "lib.mjs");
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert!(!result.code.contains("ngDeclare"), "{}", result.code);
+    for expected in [
+        "useValue: function C_Factory(__ngFactoryType__) {",
+        "factory: () => (() => /*@__PURE__*/ i0.ɵɵdefineInjector({ providers: [1] }))()",
+        "args: [/*@__PURE__*/ i0.ɵɵdefineInjector({ providers: [1] }), /*@__PURE__*/ i0.ɵɵdefineInjectable(",
+        "() => { ;(function C_Factory(__ngFactoryType__) {",
+    ] {
+        assert!(result.code.contains(expected), "missing `{expected}` in:\n{}", result.code);
+    }
+    let parsed = Parser::new(&allocator, &result.code, SourceType::mjs()).parse();
+    assert!(parsed.diagnostics.is_empty(), "{:?}\n{}", parsed.diagnostics, result.code);
+}
