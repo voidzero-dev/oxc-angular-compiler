@@ -591,7 +591,8 @@ pub struct TransformResult {
     pub dependencies: Vec<String>,
 
     /// Template updates for HMR.
-    /// Maps component ID (path@ClassName) to compiled template function.
+    /// Maps component ID (path@ClassName, the path relative to the root
+    /// directories) to compiled template function.
     pub template_updates: HashMap<String, String>,
 
     /// Style updates for HMR.
@@ -6327,7 +6328,7 @@ fn transform_angular_file_aot(
                                 .unprocessed_styles
                                 .extend_from_slice(&compilation_result.unprocessed_styles);
 
-                            let component_id = format!("{}@{}", path, class_name);
+                            let component_id = hmr_component_id(path, &class_name, options);
 
                             let component_decorator =
                                 find_component_decorator(&class.decorators, string_consts);
@@ -8309,7 +8310,7 @@ pub fn compile_component_hmr_update(
     let empty_resources = ResolvedResources::default();
     let resources = resolved_resources.unwrap_or(&empty_resources);
     let mut update = ComponentHmrUpdate {
-        component_id: format!("{path}@{}", input.class_name),
+        component_id: hmr_component_id(path, input.class_name, options),
         ..ComponentHmrUpdate::default()
     };
     let mut compile = HmrUpdateCompile {
@@ -8416,6 +8417,20 @@ impl HmrUpdateCompile<'_> {
         });
         update.template_js = parts.template_js;
     }
+}
+
+/// The id that the HMR code of a component and the development server know it by: its class, and
+/// its file relative to the root directories (`extractHmrMetatadata` in ngtsc).
+fn hmr_component_id(path: &str, class_name: &str, options: &TransformOptions) -> String {
+    use super::source_locations::{project_relative_path, to_file_name_lower_case};
+    let Some(roots) = &options.root_dirs else { return format!("{path}@{class_name}") };
+    let case_sensitive = options.use_case_sensitive_file_names;
+    let file = project_relative_path(path, roots, case_sensitive)
+        .filter(|file| !file.is_empty())
+        .unwrap_or_else(|| {
+            if case_sensitive { path.to_string() } else { to_file_name_lower_case(path) }
+        });
+    format!("{file}@{class_name}")
 }
 
 /// What the update function of a component is passed: the modules and the names of the file that

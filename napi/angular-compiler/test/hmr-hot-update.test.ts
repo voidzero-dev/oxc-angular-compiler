@@ -2425,6 +2425,35 @@ describe('@ng/component endpoint resolves the styles per class', () => {
     expectNoStyles(body)
   })
 
+  // Like ngtsc, the initializer names the file relative to `rootDirs`, and the
+  // browser asks for the update under that name.
+  it('knows a component by the path from the root', async () => {
+    const plugin = getAngularPlugin({ liveReload: true, rootDirs: [appDir] })
+    const mockServer = await setupPluginWithRealConfig(plugin)
+
+    const htmlPath = normalizePath(join(appDir, 'ps-root.component.html'))
+    const rootPath = normalizePath(join(appDir, 'ps-root.component.ts'))
+    writeFileSync(htmlPath, '<p>one</p>')
+    const source = `
+      import { Component } from '@angular/core';
+      @Component({ selector: 'app-ps-root', templateUrl: './ps-root.component.html' })
+      export class RootComponent {}
+    `
+    writeFileSync(rootPath, source)
+    const transformed = await transformSource(plugin, source, rootPath)
+    const id = 'ps-root.component.ts@RootComponent'
+    expect(transformed?.code).toContain(`"${encodeURIComponent(id)}"`)
+
+    writeFileSync(htmlPath, '<p>two</p>')
+    const ctx = createMockHmrContext(htmlPath, [{ id: htmlPath }], mockServer)
+    await callHandleHotUpdate(plugin, ctx)
+    expectDispatched(mockServer, id)
+
+    const body = await invokeAngularMiddleware(getMiddleware(mockServer), id)
+    expect(body).toContain('function RootComponent_UpdateMetadata(RootComponent')
+    expect(body).toContain('two')
+  })
+
   it('serves both entries of a `styleUrls` array mixing a constant with a literal', async () => {
     const plugin = getAngularPlugin()
     const mockServer = await setupPluginWithRealConfig(plugin)

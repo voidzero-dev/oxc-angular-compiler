@@ -79,7 +79,7 @@ pub(super) fn shortest_relative_path(file: &str, root_dirs: &[String]) -> Option
 /// other than `İ`, `ı`, `ß`, `a-z`, `0-9`, `\`, `/`, `:`, `-`, `_`, `.` and
 /// space are lowercased, each on its own: `İ` stays, and `ΑΣa` gives `αςa`
 /// (a final sigma), not `ασa`.
-fn to_file_name_lower_case(path: &str) -> String {
+pub(super) fn to_file_name_lower_case(path: &str) -> String {
     let kept = |c: char| {
         matches!(c, '\u{130}' | '\u{131}' | 'ß' | 'a'..='z' | '0'..='9')
             || matches!(c, '\\' | '/' | ':' | '-' | '_' | '.' | ' ')

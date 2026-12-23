@@ -408,6 +408,35 @@ fn passes_what_only_a_defer_block_reads() {
     assert!(module.contains("ɵhmr0.ɵɵgetComponentDepsFactory(X,[Child])"), "{module}");
 }
 
+/// ngtsc's `extractHmrMetatadata`: the path relative to the first root that has the file, else
+/// the file as `getCanonicalFileName` gives it.
+#[test]
+fn has_the_path_from_the_root_in_its_id() {
+    let source = component("", "<b>x</b>");
+    for (roots, case_sensitive, id) in [
+        (None, true, "/app/src/x.component.ts@X"),
+        (Some(vec!["/other", "/app"]), true, "src/x.component.ts@X"),
+        (Some(vec!["/other"]), true, "/app/src/x.component.ts@X"),
+        (Some(vec!["/App/SRC"]), true, "/app/src/x.component.ts@X"),
+        (Some(vec!["/App/SRC"]), false, "x.component.ts@X"),
+    ] {
+        let options = hmr(TransformOptions {
+            root_dirs: roots.map(|roots| roots.iter().map(ToString::to_string).collect()),
+            use_case_sensitive_file_names: case_sensitive,
+            ..Default::default()
+        });
+        let update = update(&source, &options, None);
+        assert_eq!(update.component_id, id);
+        let first_line = format!("// HMR update for: {id}\n");
+        assert!(update.module.unwrap().starts_with(&first_line));
+        let allocator = Allocator::default();
+        let file = transform_angular_file(&allocator, PATH, &source, Some(&options), None);
+        assert_eq!(file.template_updates.keys().collect::<Vec<_>>(), [id]);
+        let encoded = id.replace('/', "%2F").replace('@', "%40");
+        assert!(squash(&file.code).contains(&format!("constid=\"{encoded}\"")), "{}", file.code);
+    }
+}
+
 trait ConstsJs {
     fn consts_js(&self) -> &str;
 }

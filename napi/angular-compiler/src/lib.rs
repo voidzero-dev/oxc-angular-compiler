@@ -359,16 +359,17 @@ pub struct TransformOptions {
     /// resolve against the working directory.
     ///
     /// When set, `ɵsetClassDebugInfo`'s `filePath` is relative to the first
-    /// root that contains the file (and left out when none does). The names of
-    /// `goog.getMsg` messages contain the shortest path relative to a root.
-    /// When unset, both have the path given to the transform.
+    /// root that contains the file (and left out when none does), and so is the
+    /// path in the component IDs of HMR. The names of `goog.getMsg` messages
+    /// contain the shortest path relative to a root. When unset, all have the
+    /// path given to the transform.
     pub root_dirs: Option<Vec<String>>,
 
     /// TypeScript's `ts.sys.useCaseSensitiveFileNames`. When `false` (macOS
     /// and Windows by default), the paths made relative to `rootDirs` are
-    /// lowercased, like ngtsc does: `ɵsetClassDebugInfo`'s `filePath` and the
-    /// `ɵɵattachSourceLocations` path. The HMR id keeps its case. Defaults to
-    /// `true`.
+    /// lowercased, like ngtsc does: `ɵsetClassDebugInfo`'s `filePath`, the
+    /// `ɵɵattachSourceLocations` path and the component IDs of HMR. Defaults
+    /// to `true`.
     pub use_case_sensitive_file_names: Option<bool>,
 
     /// The `strictInjectionParameters` Angular compiler option

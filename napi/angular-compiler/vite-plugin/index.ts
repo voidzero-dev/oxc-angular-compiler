@@ -1121,6 +1121,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   // it to decide whether to serve the update module or an empty response.
   const pendingHmrUpdates = new Set<string>()
 
+  // The id that each component (`filePath@ClassName`) has in its HMR code, and the
+  // component of each id: like ngtsc's, it has the file relative to `rootDirs`.
+  const hmrIds = new Map<string, string>()
+  const componentOfHmrId = new Map<string, string>()
+
   // The HMR fingerprint of each component .ts file: a hash of its source with
   // the compiled components' inline `template:` / `styles:` values left out
   // (`TransformResult.hmrFingerprint`). If the fingerprint is the same before
@@ -1611,14 +1616,15 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             // initializer put in `id`; a second decodeURIComponent would
             // corrupt ids containing a literal `%` (e.g. `a%2Fb.ts`, or a
             // bare `%` which throws URIError).
-            const componentId = requestUrl.searchParams.get('c')
+            const hmrId = requestUrl.searchParams.get('c')
 
-            if (!componentId) {
+            if (!hmrId) {
               res.statusCode = 400
               res.end()
               return
             }
 
+            const componentId = componentOfHmrId.get(hmrId) ?? hmrId
             const atIndex = componentId.lastIndexOf('@')
 
             // Validate component ID format: should be "filePath@ClassName"
@@ -1829,7 +1835,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               server.ws.send({
                 type: 'custom',
                 event: 'angular:invalidate',
-                data: { id: encodeURIComponent(componentId), message: errorMessage, error: true },
+                data: { id: encodeURIComponent(hmrId), message: errorMessage, error: true },
               })
 
               res.setHeader('Content-Type', 'text/javascript')
@@ -2195,7 +2201,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
 
           // Track component IDs for HMR — one entry per @Component class.
           if (pluginOptions.liveReload) {
-            // templateUpdates is keyed by `filePath@ClassName` (NAPI HashMap → JS object).
+            // templateUpdates is keyed by HMR id (NAPI HashMap → JS object).
             const templateUpdateKeys = Object.keys(result.templateUpdates)
             debugTransform(
               'transform %s templateUpdates=%O deps=%O',
@@ -2204,10 +2210,13 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               dependencies,
             )
             const classNamesInFile = new Set<string>()
-            for (const componentId of templateUpdateKeys) {
-              const atIdx = componentId.lastIndexOf('@')
+            for (const hmrId of templateUpdateKeys) {
+              const atIdx = hmrId.lastIndexOf('@')
               if (atIdx === -1) continue
-              classNamesInFile.add(componentId.slice(atIdx + 1))
+              const className = hmrId.slice(atIdx + 1)
+              classNamesInFile.add(className)
+              hmrIds.set(`${id}@${className}`, hmrId)
+              componentOfHmrId.set(hmrId, `${id}@${className}`)
             }
             // Prune pending updates for components that USED to be in this
             // file but no longer are (e.g. a class was renamed or removed).
@@ -2334,7 +2343,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           const mod = ctx.server.moduleGraph.getModuleById(componentFile)
           if (mod) ctx.server.moduleGraph.invalidateModule(mod)
 
-          const encodedId = encodeURIComponent(componentId)
+          const encodedId = encodeURIComponent(hmrIds.get(componentId) ?? componentId)
           debugHmr('sending angular:component-update id=%s', encodedId)
           ctx.server.ws.send({
             type: 'custom',
