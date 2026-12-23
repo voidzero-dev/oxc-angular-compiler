@@ -43,17 +43,22 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbForOfOp<'t, 'a> {
         source.push_str(") {\n");
 
         // Upstream translates the tracking expression before the body.
-        let mut track_translator =
-            TcbExpressionTranslator::new(tcb, loop_scope, ExpressionPlace::ForLoopTrack(block));
-        let mut track_expression = String::new();
-        track_translator
-            .translate(&block.track_by.ast, &mut track_expression)
-            .push_to(&mut track_expression);
+        let track_expression = block.track_by.as_ref().map(|track_by| {
+            let place = ExpressionPlace::ForLoopTrack(block);
+            let mut track_expression = String::new();
+            TcbExpressionTranslator::new(tcb, loop_scope, place)
+                .translate(&track_by.ast, &mut track_expression)
+                .push_to(&mut track_expression);
+            track_expression
+        });
 
         let statements = loop_scope.render(tcb);
         push_statements_block(&mut source, &statements, false);
-        source.push_str(&track_expression);
-        source.push_str(";\n }");
+        if let Some(track_expression) = track_expression {
+            source.push_str(&track_expression);
+            source.push_str(";\n");
+        }
+        source.push_str(" }");
         scope.add_statement(tcb, TcbExpr::new(source));
         None
     }

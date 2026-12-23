@@ -15,13 +15,11 @@ const LINES: usize = 40;
 
 /// Specs whose templates `oxc_angular_compiler` does not parse as upstream does, by the end of their
 /// names. Their cases are expected to differ.
-const KNOWN_GAPS: [&str; 4] = [
+const KNOWN_GAPS: [&str; 3] = [
     // `@content` is only for foreign components, which Angular has no public API for.
     "should allow @content block when used as a direct child of a foreign component",
     "should allow @content (children, let ...) with parameters",
     "should allow the same @content block name under different foreign components",
-    // `R3ForLoopBlock` needs a `track` expression, so the block is left out after the error.
-    "should type check a @for loop without a `track` expression",
 ];
 
 thread_local! {

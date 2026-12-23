@@ -1070,7 +1070,11 @@ impl<'s, 't, 'a> TemplateBinder<'s, 't, 'a> {
             self.visit_entity(variable);
         }
         match node {
-            ScopedNode::ForLoopBlock(node) => self.visit_expression(&node.track_by.ast),
+            ScopedNode::ForLoopBlock(node) => {
+                self.visit_optional_expression(
+                    node.track_by.as_ref().map(|track_by| &track_by.ast),
+                );
+            }
             ScopedNode::DeferredBlock(node) => self.deferred_blocks.push(node),
             ScopedNode::BoundaryErrorBlock(node) => {
                 self.visit_optional_expression(node.expression.as_ref());

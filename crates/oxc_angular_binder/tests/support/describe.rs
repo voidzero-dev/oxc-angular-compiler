@@ -391,12 +391,13 @@ impl<'t, 'a> Tree<'_, 't, 'a> {
             }
             R3Node::ForLoopBlock(node) => {
                 let expression = self.expression_with_source(&node.expression);
-                let track_by = self.expression(&node.track_by.ast);
+                let track_by = node.track_by.as_ref().map(|track_by| &track_by.ast);
+                let track_by = self.optional_expression(track_by);
                 let line = format!(
                     "ForLoopBlock {} m={} t={} {expression} {track_by}",
                     block!(self, node),
                     printer.span(node.main_block_span),
-                    printer.span(node.track_keyword_span)
+                    printer.optional_span(node.track_keyword_span)
                 );
                 self.line(depth, line);
                 self.variable(depth + 1, &node.item);

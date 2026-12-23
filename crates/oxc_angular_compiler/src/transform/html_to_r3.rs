@@ -3306,19 +3306,22 @@ impl<'a> HtmlToR3Transform<'a> {
 
         // A missing track is an error. From v22 Angular still creates the block (without a
         // track), so the errors of its children are reported too.
-        let Some(track_info) = params.track_by else {
+        let (track_by, track_keyword_span) = match params.track_by {
+            Some(track) => (Some(track.expression), Some(track.keyword_span)),
+            None => (None, None),
+        };
+        if let (Some(track_by), Some(span)) = (&track_by, track_keyword_span) {
+            // Before 20.3.5 ngtsc throws "Pipes are not allowed in this context" when it emits this.
+            if contains_pipe(&track_by.ast) {
+                errors.push(("Cannot use pipes in track expressions".to_string(), span));
+            }
+        } else {
             let msg = "@for loop must have a \"track\" expression".to_string();
             errors.push((msg, block.start_span));
-            if self.angular_version.is_none_or(|v| v.major >= 22) {
-                self.visit_children(&block.children);
+            if self.angular_version.is_some_and(|v| v.major < 22) {
+                self.report_block_errors(errors);
+                return None;
             }
-            self.report_block_errors(errors);
-            return None;
-        };
-        let (track_by, track_keyword_span) = (track_info.expression, track_info.keyword_span);
-        // Before 20.3.5 ngtsc throws "Pipes are not allowed in this context" when it emits this.
-        if contains_pipe(&track_by.ast) {
-            errors.push(("Cannot use pipes in track expressions".to_string(), track_keyword_span));
         }
 
         let children = self.visit_children(&block.children);

@@ -76,7 +76,7 @@ enum R3NodeRef {
     },
     ForLoopBlock {
         expression: String,
-        track_by: String,
+        track_by: Option<String>,
         item: (String, String),
         context_variables: Vec<(String, String)>,
         children: Vec<R3NodeRef>,
@@ -276,7 +276,7 @@ fn convert_node(node: &R3Node<'_>) -> R3NodeRef {
         },
         R3Node::ForLoopBlock(b) => R3NodeRef::ForLoopBlock {
             expression: unparse(&b.expression.ast),
-            track_by: unparse(&b.track_by.ast),
+            track_by: b.track_by.as_ref().map(|track_by| unparse(&track_by.ast)),
             item: (b.item.name.to_string(), b.item.value.to_string()),
             context_variables: b
                 .context_variables
@@ -610,7 +610,9 @@ impl R3AstHumanizer {
                 children,
                 empty,
             } => {
-                self.result.push(h!["ForLoopBlock", expression.as_str(), track_by.as_str()]);
+                let mut row = h!["ForLoopBlock", expression.as_str()];
+                row.extend(track_by.as_deref().map(HumanValue::from));
+                self.result.push(row);
                 self.result.push(h!["Variable", item.0.as_str(), item.1.as_str()]);
                 for (n, v) in context_variables {
                     self.result.push(h!["Variable", n.as_str(), v.as_str()]);
@@ -3394,6 +3396,23 @@ mod nodes_with_errors {
         let options = TransformOptions { angular_version, ..Default::default() };
         let result = HtmlToR3Transform::new(&allocator, template, options).transform(&html.nodes);
         check(&result.nodes, result.errors.iter().map(|error| error.msg.clone()).collect());
+    }
+
+    #[test]
+    fn keeps_a_loop_without_a_tracking_expression() {
+        let template = "@for (v of a) {<b></b>}";
+        with_nodes(template, None, |nodes, errors| {
+            assert_eq!(errors, ["@for loop must have a \"track\" expression"]);
+            let [R3Node::ForLoopBlock(node)] = nodes else { panic!("{nodes:?}") };
+            assert!(node.track_by.is_none() && node.track_keyword_span.is_none());
+            assert_eq!(node.item.name, "v");
+            assert_eq!(node.children.len(), 1);
+        });
+        // Before v22 its `visitForLoopBlock` returned no block.
+        with_nodes(template, Some(AngularVersion::new(21, 2, 0)), |nodes, errors| {
+            assert_eq!(errors, ["@for loop must have a \"track\" expression"]);
+            assert!(nodes.is_empty(), "{nodes:?}");
+        });
     }
 
     #[test]
