@@ -5708,9 +5708,12 @@ mod security_tests {
     }
 
     #[test]
-    fn xml_script_is_kept_and_xml_iframe_src_stays_translatable() {
-        let (names, _, _) = compile(r#"<xml:script>alert(1)</xml:script>"#);
+    fn xml_script_is_dropped_since_22_2_2_and_xml_iframe_src_stays_translatable() {
+        let template = r#"<xml:script>alert(1)</xml:script>"#;
+        let (names, _, _) = compile_at(template, Some(AngularVersion::new(22, 2, 1)));
         assert!(names.iter().any(|name| name.contains("script")), "{names:?}");
+        let (names, _, _) = compile(template);
+        assert!(!names.iter().any(|name| name.contains("script")), "{names:?}");
         let (_, _, errors) =
             compile(r#"<xml:iframe i18n-src src="https://example.com"></xml:iframe>"#);
         assert!(!errors.iter().any(|msg| msg.contains("disallowed")), "{errors:?}");
