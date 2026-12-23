@@ -476,6 +476,33 @@ const MODS2 = [StandaloneDir, LocalMod];
     );
 }
 
+/// ngtsc reads the metadata and its lists in parentheses and `as` casts too
+/// (`unwrapExpression`).
+#[test]
+fn wrapped_lists_are_read() {
+    assert_injectors(
+        r"
+import { Directive, NgModule } from '@angular/core';
+@Directive({ selector: '[d]' }) export class D {}
+@NgModule({}) export class M {}
+@NgModule({ imports: ([]), exports: [] as any }) export class A {}
+@NgModule({ imports: ([M, D]) }) export class B {}
+@NgModule({ imports: [M, D] as any }) export class C {}
+@NgModule({ imports: ([[M, D]]) } as any) export class E {}
+@NgModule({ exports: ([M] as any) }) export class F {}
+",
+        &[
+            ("M", None),
+            ("A", None),
+            ("B", Some("M")),
+            ("C", Some("M")),
+            ("E", Some("M")),
+            ("F", Some("M")),
+        ],
+        &TransformOptions::default(),
+    );
+}
+
 #[test]
 fn lists_with_a_value_are_written_like_ngtsc() {
     // A member of an object or a condition, by the classes its value holds.

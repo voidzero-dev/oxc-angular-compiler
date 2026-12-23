@@ -40,7 +40,10 @@ use rustc_hash::FxHashSet;
 use super::decorator::{NgModuleMetadata, find_ng_module_decorator};
 use super::module_with_providers::{MwpModule, static_method_ng_module, top_level_const_init};
 use crate::component::ImportedName;
-use crate::directive::{Evaluator, RefKind, StringConsts, Value, find_angular_class_decorator};
+use crate::directive::{
+    Evaluator, RefKind, StringConsts, Value, class_decorator_config, find_angular_class_decorator,
+    unwrap_expression,
+};
 use crate::output::ast::{LiteralArrayExpr, OutputExpression, ReadPropExpr, ReadVarExpr};
 
 /// How deep `const` lists and imports are followed in this file.
@@ -169,11 +172,8 @@ pub fn injector_entries<'s>(
     class: &'s Class<'s>,
     consts: &StringConsts<'s>,
 ) -> Option<InjectorEntries<'s>> {
-    let decorator = find_ng_module_decorator(&class.decorators, Some(consts))?;
-    let Expression::CallExpression(call) = &decorator.expression else { return None };
-    let Expression::ObjectExpression(object) = call.arguments.first()?.as_expression()? else {
-        return None;
-    };
+    let object =
+        class_decorator_config(find_ng_module_decorator(&class.decorators, Some(consts))?)?;
     let mut entries = InjectorEntries {
         imports: List::default(),
         exports: List::default(),
@@ -201,6 +201,8 @@ pub fn injector_entries<'s>(
 }
 
 fn read_list<'s>(value: &'s Expression<'s>) -> List<'s> {
+    // The list may be in parentheses or an `as` cast.
+    let value = unwrap_expression(value);
     let Expression::ArrayExpression(array) = value else {
         return List {
             entries: vec![Some(InjectorEntry { expr: value, is_spread: false })],
