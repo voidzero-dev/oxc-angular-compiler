@@ -11747,6 +11747,11 @@ fn compile_component_host_bindings<'a>(
 
     // Get component name and selector
     let component_name = metadata.class_name.clone();
+    // Without a selector the bindings are sanitized for any host element. ngtsc
+    // did that for `ng-component` alone, which leaves a URL unsanitized on the
+    // `<a>` of `createComponent`'s `hostElement`; it has the sanitizer since the
+    // releases of `sanitizes_host_bindings_on_concrete_hosts`. The older ones
+    // are not copied: they are the ones that security fix is for.
     let component_selector = metadata.selector.clone().unwrap_or_else(|| Ident::from(""));
 
     // Convert HostMetadata to HostBindingInput
