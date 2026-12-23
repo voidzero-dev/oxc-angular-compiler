@@ -893,20 +893,6 @@ export declare function injectDtsDeclarationsWithMap(
 ): DtsInjectResult
 
 /**
- * A style written in a component: in `styles`, or in a `<style>` element of
- * its template.
- */
-export interface InlineStyle {
-  /** The text, as the compiler reads it. */
-  source: string
-  /**
-   * The `templateUrl`, as written, of the template with the `<style>`
-   * element. Not set for a style in the component's file.
-   */
-  templateUrl?: string
-}
-
-/**
  * Input for compiling an injector.
  *
  * Injectors are generated from `@NgModule` metadata, not from a decorator.
@@ -936,6 +922,20 @@ export interface InjectorNapiCompileResult {
   code: string
   /** Compilation errors. */
   errors: Array<OxcError>
+}
+
+/**
+ * A style written in a component: in `styles`, or in a `<style>` element of
+ * its template.
+ */
+export interface InlineStyle {
+  /** The text, as the compiler reads it. */
+  source: string
+  /**
+   * The `templateUrl`, as written, of the template with the `<style>`
+   * element. Not set for a style in the component's file.
+   */
+  templateUrl?: string
 }
 
 /**
@@ -1672,9 +1672,7 @@ export interface Comment {
 
 export interface ErrorLabel {
   message: string | null
-  /** Where the label starts, as an index into the source string (UTF-16 units). */
   start: number
-  /** Where it ends (exclusive), counted in the same way. */
   end: number
 }
 

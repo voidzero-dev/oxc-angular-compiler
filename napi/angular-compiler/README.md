@@ -88,6 +88,12 @@ transformAngularFile(
 ): Promise<TransformResult>
 ```
 
+#### Errors
+
+Compile errors are in the `errors` of a result (`OxcError[]`), not thrown. The
+`start` and `end` (exclusive) of a label are indexes into the source string
+(UTF-16 units).
+
 #### Component Metadata Extraction
 
 ```typescript
