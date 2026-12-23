@@ -1819,8 +1819,12 @@ pub(crate) fn duplicate_decorated_members_error<'a>(
     class: &'a Class<'a>,
 ) -> Option<OxcDiagnostic> {
     let class_name = class.id.as_ref()?.name;
-    let decorated = || {
-        class.body.body.iter().enumerate().filter_map(|(index, element)| {
+    let mut seen = FxHashSet::default();
+    let mut duplicates = class
+        .body
+        .body
+        .iter()
+        .filter_map(|element| {
             let (decorators, key, is_static) = match element {
                 ClassElement::PropertyDefinition(p) => (&p.decorators, &p.key, p.r#static),
                 ClassElement::MethodDefinition(m) => (&m.decorators, &m.key, m.r#static),
@@ -1830,16 +1834,12 @@ pub(crate) fn duplicate_decorated_members_error<'a>(
             if is_static || !decorators.iter().any(is_reflectable_decorator) {
                 return None;
             }
-            Some((index, member_key_name(allocator, key)?.0, key.span()))
-        })
-    };
-    let mut duplicates = decorated()
-        .filter(|(index, name, _)| {
-            decorated().take_while(|(other, ..)| other < index).any(|(_, other, _)| other == *name)
+            let name = member_key_name(allocator, key)?.0;
+            (!seen.insert(name)).then(|| (name, key.span()))
         })
         .peekable();
-    let (_, _, span) = *duplicates.peek()?;
-    let names: std::vec::Vec<_> = duplicates.map(|(_, name, _)| name.to_string()).collect();
+    let (_, span) = *duplicates.peek()?;
+    let names: std::vec::Vec<_> = duplicates.map(|(name, _)| name.to_string()).collect();
     let message = format!(
         "Duplicate decorated properties found on class '{class_name}': {}",
         names.join(", ")
