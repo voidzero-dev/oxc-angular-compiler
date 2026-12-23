@@ -47,7 +47,9 @@ pub use decorator::{
 };
 #[cfg(feature = "cross_file_elision")]
 pub(crate) use decorator::{invalid_ctor_from, invalid_ctor_of_alias};
-pub(crate) use decorator::{merge_by_class_property, merged_namespace_scopes, parse_decorator_io};
+pub(crate) use decorator::{
+    config_property, merge_by_class_property, merged_namespace_scopes, parse_decorator_io,
+};
 pub use definition::{DirectiveDefinitions, generate_directive_definitions};
 pub(crate) use dts_type::{quote as ts_string_literal, quote_literal as quote_string_literal};
 pub use evaluator::input_transform_types;

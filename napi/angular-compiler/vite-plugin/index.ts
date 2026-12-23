@@ -31,6 +31,7 @@ import {
   type TransformOptions,
   type ResolvedResources,
   type AngularVersion,
+  type OxcError,
 } from '#binding'
 
 import { asyncDownlevelPlugin } from './angular-async-downlevel-plugin.js'
@@ -367,13 +368,12 @@ function plainResources(resources: ResolvedResources): PlainResources {
 }
 
 /**
- * True for the compiler's COMPONENT_RESOURCE_NOT_FOUND error: a `templateUrl`,
- * `styleUrl(s)` entry or template stylesheet `<link>` missing from the
- * resources. Diagnostics carry no code field, so the code is matched in the
- * message, where the compiler always writes it as `(COMPONENT_RESOURCE_NOT_FOUND)`.
+ * True for the compiler's COMPONENT_RESOURCE_NOT_FOUND error (NG2008): a
+ * `templateUrl`, `styleUrl(s)` entry or template stylesheet `<link>` missing
+ * from the resources.
  */
-function isResourceNotFound(diagnostic: { message: string }): boolean {
-  return diagnostic.message.includes('(COMPONENT_RESOURCE_NOT_FOUND)')
+function isResourceNotFound(diagnostic: OxcError): boolean {
+  return diagnostic.code?.name === 'NG2008'
 }
 
 /**

@@ -8,7 +8,8 @@ use oxc_ast::ast::{
     Argument, ArrayExpressionElement, BindingPattern, Class, ClassElement, Declaration, Decorator,
     Expression, MethodDefinitionKind, ObjectExpression, ObjectPropertyKind, PropertyKey, Statement,
 };
-use oxc_span::Span;
+use oxc_diagnostics::OxcDiagnostic;
+use oxc_span::{GetSpan, Span};
 use oxc_str::Ident;
 use oxc_syntax::constant_value::ConstantValue;
 
@@ -18,6 +19,7 @@ use super::metadata::{
     HostMetadata, ImportRef, TemplateDependency, ViewEncapsulation,
 };
 use super::transform::ImportMap;
+use crate::diagnostics::{ErrorCode, ng_error};
 use crate::directive::{
     HostKey, HostValue, MemberHostBindings, StringConsts, evaluate_host_directives,
     extract_input_metadata_in, extract_output_metadata_in, merge_by_class_property,
@@ -486,6 +488,91 @@ pub fn extract_component_resource_urls_of<'a>(
     Some((template_url, style_urls))
 }
 
+/// A file that a component names and `ResolvedResources` doesn't have.
+pub(crate) enum MissingResource<'u> {
+    Template(&'u str),
+    /// A `styleUrl(s)` entry.
+    Stylesheet(&'u str),
+    /// A stylesheet `<link>` in the template.
+    LinkedStylesheet(&'u str),
+}
+
+/// ngtsc's `makeResourceNotFoundError` for each of `missing`, at the expression
+/// of `class`'s `@Component` that gives its URL. Two stylesheets with the same
+/// URL are the first and the second one, in the order of `missing`.
+#[cold]
+pub(crate) fn resource_not_found_errors<'a, 'u>(
+    allocator: &'a Allocator,
+    class: &'a Class<'a>,
+    consts: &StringConsts<'a>,
+    missing: impl IntoIterator<Item = MissingResource<'u>>,
+) -> std::vec::Vec<OxcDiagnostic> {
+    let property = |name: &str| {
+        let config = component_config(class, consts)?;
+        crate::directive::config_property(config, name, consts)
+    };
+    let mut style_urls = std::vec::Vec::new();
+    for name in ["styleUrls", "styleUrl"] {
+        if let Some(expr) = property(name) {
+            style_url_spans(allocator, expr, consts, &mut style_urls);
+        }
+    }
+    let mut style_urls = style_urls.into_iter();
+    missing
+        .into_iter()
+        .map(|resource| {
+            let (message, span) = match resource {
+                MissingResource::Template(url) => (
+                    format!("Could not find template file '{url}'."),
+                    property("templateUrl").map(GetSpan::span),
+                ),
+                MissingResource::Stylesheet(url) => (
+                    format!("Could not find stylesheet file '{url}'."),
+                    style_urls
+                        .by_ref()
+                        .find(|(style_url, _)| style_url.as_str() == url)
+                        .map(|(_, span)| span),
+                ),
+                MissingResource::LinkedStylesheet(url) => (
+                    format!("Could not find stylesheet file '{url}' linked from the template."),
+                    property("templateUrl").or_else(|| property("template")).map(GetSpan::span),
+                ),
+            };
+            let error = ng_error(ErrorCode::ComponentResourceNotFound, message);
+            match span {
+                Some(span) => error.with_label(span),
+                None => error,
+            }
+        })
+        .collect()
+}
+
+/// Each URL that [`crate::directive::evaluate_style_urls`] reads from `expr`,
+/// with the expression ngtsc reports it at: the entry of an array literal, or
+/// the whole expression.
+fn style_url_spans<'a>(
+    allocator: &'a Allocator,
+    expr: &'a Expression<'a>,
+    consts: &StringConsts<'a>,
+    urls: &mut std::vec::Vec<(Ident<'a>, Span)>,
+) {
+    let mut read = |expr: &'a Expression<'a>| {
+        let mut entry = Vec::new_in(&allocator);
+        crate::directive::evaluate_style_urls(allocator, expr, consts, &mut entry);
+        urls.extend(entry.into_iter().map(|url| (url, expr.span())));
+    };
+    let Expression::ArrayExpression(array) = expr else { return read(expr) };
+    for element in &array.elements {
+        if let ArrayExpressionElement::SpreadElement(spread) = element {
+            style_url_spans(allocator, &spread.argument, consts, urls);
+        } else if let Some(element) = element.as_expression()
+            && let Some(url) = crate::directive::evaluate_string_value(allocator, element, consts)
+        {
+            urls.push((url, element.span()));
+        }
+    }
+}
+
 /// Extract an array of identifiers (for imports).
 fn extract_identifier_array<'a>(
     allocator: &'a Allocator,
@@ -533,6 +620,7 @@ fn read_deferred_imports<'a>(
     match expr {
         Expression::ArrayExpression(_) => {
             metadata.deferred_imports_form = Some(DeferredImportsForm::Array);
+            metadata.deferred_imports_span = Some(expr.span());
             metadata.deferred_import_mentions = classes(expr);
             for name in &metadata.deferred_import_mentions {
                 if !metadata.deferred_imports.contains(name) {
@@ -542,6 +630,7 @@ fn read_deferred_imports<'a>(
         }
         Expression::ObjectExpression(object) => {
             metadata.deferred_imports_form = Some(DeferredImportsForm::Object);
+            metadata.deferred_imports_span = Some(expr.span());
             for property in &object.properties {
                 let ObjectPropertyKind::ObjectProperty(property) = property else { continue };
                 let block = match &property.key {

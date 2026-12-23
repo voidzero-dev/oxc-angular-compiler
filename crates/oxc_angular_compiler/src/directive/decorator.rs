@@ -22,6 +22,7 @@ use super::metadata::{
 };
 use super::property_decorators::try_unwrap_forward_ref;
 use crate::component::AngularVersion;
+use crate::diagnostics::{ErrorCode, FatalError, ng_error};
 use crate::factory::R3DependencyMetadata;
 use crate::output::ast::{OutputAstBuilder, OutputExpression};
 use crate::output::oxc_converter::{convert_oxc_expression, make_raw_source};
@@ -521,7 +522,7 @@ pub struct StringConsts<'a> {
     /// diagnostic pass (`decorator_io_errors`) and the metadata extraction
     /// both evaluate it, and evaluation is deterministic.
     host_values: std::cell::RefCell<
-        HashMap<(usize, String), Result<std::vec::Vec<(Ident<'a>, HostValue<'a>)>, String>>,
+        HashMap<(usize, String), Result<std::vec::Vec<(Ident<'a>, HostValue<'a>)>, FatalError>>,
     >,
 }
 
@@ -896,15 +897,15 @@ pub(crate) struct DecoratorIo<'a> {
     pub outputs: Vec<'a, (Ident<'a>, Ident<'a>)>,
     /// The first error ngtsc reports for `inputs:`, then for `outputs:`, and
     /// the node it reports it on (the `inputs:` / `outputs:` value).
-    pub input_error: Option<(String, Span)>,
-    pub output_error: Option<(String, Span)>,
+    pub input_error: Option<FatalError>,
+    pub output_error: Option<FatalError>,
 }
 
 /// The last property called `name` in a decorator metadata object. Like
 /// ngtsc's `reflectObjectLiteral`, computed keys (`[K]: ...`), methods and
 /// accessors are skipped — `host() {}` or `get host() {}` are class members,
 /// not metadata.
-pub(super) fn config_property<'a>(
+pub(crate) fn config_property<'a>(
     config: &'a ObjectExpression<'a>,
     name: &str,
     consts: &StringConsts<'a>,
@@ -920,26 +921,37 @@ pub(super) fn config_property<'a>(
     })
 }
 
-/// ngtsc's error for a `value` of the wrong type (`message` and the line
-/// describing the value), or, when the value comes from another module, why oxc
-/// can't tell: ngtsc would read that file, and `subject` depends on it.
+/// ngtsc's error at `span` for a `value` of the wrong type (see
+/// [`Value::wrong_type_error`]), or, when the value comes from another module,
+/// why oxc can't tell: ngtsc would read that file, and `subject` depends on it.
 pub(super) fn value_error(
     subject: &str,
     message: impl FnOnce() -> String,
     value: &Value<'_>,
-) -> String {
+    span: Span,
+    consts: &StringConsts<'_>,
+) -> FatalError {
     match value {
-        Value::Reference { name, .. } if value.is_import() => format!(
-            "{subject} depends on '{name}', which is imported from another module. \
-             OXC compiles one file at a time and cannot evaluate values from other files."
+        Value::Reference { name, .. } if value.is_import() => FatalError::without_code(
+            format!(
+                "{subject} depends on '{name}', which is imported from another module. \
+                 OXC compiles one file at a time and cannot evaluate values from other files."
+            ),
+            span,
         ),
-        _ => format!("{}{}", message(), value.wrong_type_suffix()),
+        _ => value.wrong_type_error(&message(), span, consts.scope()),
     }
 }
 
 /// [`value_error`] for `value` in `@Directive.{field}`.
-fn io_error(field: &str, message: impl FnOnce() -> String, value: &Value<'_>) -> String {
-    value_error(&format!("@Directive.{field}"), message, value)
+fn io_error(
+    field: &str,
+    message: impl FnOnce() -> String,
+    value: &Value<'_>,
+    span: Span,
+    consts: &StringConsts<'_>,
+) -> FatalError {
+    value_error(&format!("@Directive.{field}"), message, value, span, consts)
 }
 
 /// oxc's error for a transform written inside a function that the metadata
@@ -978,12 +990,13 @@ fn imported_transform_error(
     subject: &str,
     transform: &Prop<'_>,
     span: Span,
-) -> Option<(String, Span)> {
+    consts: &StringConsts<'_>,
+) -> Option<FatalError> {
     let computed = matches!(
         transform.value,
         Value::Reference { kind: RefKind::Import { namespace_member: false, local: None, .. }, .. }
     );
-    computed.then(|| (value_error(subject, String::new, &transform.value), span))
+    computed.then(|| value_error(subject, String::new, &transform.value, span, consts))
 }
 
 /// Whether [`transform_expression`] has no expression to emit for a transform
@@ -1063,28 +1076,28 @@ pub(crate) fn parse_decorator_io<'a>(
                             source_text,
                             consts,
                         ),
-                        other => Some((
-                            io_error(
-                                "inputs",
-                                || {
-                                    "@Directive.inputs array can only contain strings or object literals"
-                                        .into()
-                                },
-                                other,
-                            ),
+                        other => Some(io_error(
+                            "inputs",
+                            || {
+                                "@Directive.inputs array can only contain strings or object literals"
+                                    .into()
+                            },
+                            other,
                             span,
+                            consts,
                         )),
                     };
                     io.input_error = io.input_error.take().or(error);
                 }
             }
             other => {
-                let error = io_error(
+                io.input_error = Some(io_error(
                     "inputs",
                     || "Failed to resolve @Directive.inputs to an array".into(),
                     &other,
-                );
-                io.input_error = Some((error, span));
+                    span,
+                    consts,
+                ));
             }
         }
     }
@@ -1108,19 +1121,20 @@ pub(crate) fn parse_decorator_io<'a>(
                                 let message = || {
                                     format!("Failed to resolve outputs at position {i} to a string")
                                 };
-                                Some((io_error("outputs", message, other), span))
+                                Some(io_error("outputs", message, other, span, consts))
                             });
                         }
                     }
                 }
             }
             other => {
-                let error = io_error(
+                io.output_error = Some(io_error(
                     "outputs",
                     || "Failed to resolve @Directive.outputs to a string array".into(),
                     &other,
-                );
-                io.output_error = Some((error, span));
+                    span,
+                    consts,
+                ));
             }
         }
     }
@@ -1148,7 +1162,7 @@ fn parse_input_object<'a>(
     span: Span,
     source_text: Option<&'a str>,
     consts: &StringConsts<'a>,
-) -> Option<(String, Span)> {
+) -> Option<FatalError> {
     let name = match item.prop("name").map(|p| &p.value) {
         Some(Value::String(name)) => name.as_str(),
         other => {
@@ -1157,14 +1171,15 @@ fn parse_input_object<'a>(
                     "Value at position {position} of @Directive.inputs array must have a \"name\" property"
                 )
             };
-            return Some((io_error("inputs", message, other.unwrap_or(&Value::Undefined)), span));
+            let value = other.unwrap_or(&Value::Undefined);
+            return Some(io_error("inputs", message, value, span, consts));
         }
     };
     // ngtsc would read an imported alias or `required` flag from its file; oxc
     // can't, and guessing would compile the wrong binding.
     for key in ["alias", "required"] {
         if let Some(value) = item.prop(key).map(|p| &p.value).filter(|v| v.is_import()) {
-            return Some((io_error("inputs", String::new, value), span));
+            return Some(io_error("inputs", String::new, value, span, consts));
         }
     }
     let alias = item.prop("alias").and_then(|p| p.value.as_str()).unwrap_or(name);
@@ -1172,15 +1187,13 @@ fn parse_input_object<'a>(
     let (transform_function, error) = match item.prop("transform") {
         Some(transform) => {
             let expr = transform_expression(allocator, transform, source_text, consts);
-            let error = imported_transform_error("@Directive.inputs", transform, span)
-                .or_else(|| {
-                    transform_error(transform, Some(position), name, class, consts.scope(), span)
-                })
+            let error = imported_transform_error("@Directive.inputs", transform, span, consts)
+                .or_else(|| transform_error(transform, Some(position), name, class, consts, span))
                 .or_else(|| match transform {
                     Prop { expr: Some(written), .. } if is_out_of_scope(transform, consts) => {
                         let message =
                             scoped_transform_error("@Directive.inputs", name, written, consts);
-                        Some((message, span))
+                        Some(FatalError::without_code(message, span))
                     }
                     _ => None,
                 });
@@ -1313,8 +1326,6 @@ pub fn decorator_io_errors<'a>(
         member_access_level, member_name,
     };
 
-    // (message, primary span, span of the first binding a duplicate points at).
-    let at = |(message, span): (String, Span)| (message, span, None);
     let Some((config, decorator_name)) = angular_decorator_config(class, consts) else {
         return std::vec::Vec::new();
     };
@@ -1364,11 +1375,11 @@ pub fn decorator_io_errors<'a>(
             if let Some((api, is_required, call)) = signal_input {
                 let level = member_access_level(key, accessibility, readonly);
                 if let Some(error) = initializer_api_access_error(api, level, IO_ACCESS, call) {
-                    return Some(at(error));
+                    return Some(error);
                 }
                 match literal_alias_error(allocator, call, usize::from(!is_required)) {
                     Ok(alias) => signal_alias = alias,
-                    Err(error) => return Some(at(error)),
+                    Err(error) => return Some(error),
                 }
             }
             let model_input =
@@ -1377,11 +1388,11 @@ pub fn decorator_io_errors<'a>(
             if let Some((api, is_required, call)) = model_input {
                 let level = member_access_level(key, accessibility, readonly);
                 if let Some(error) = initializer_api_access_error(api, level, IO_ACCESS, call) {
-                    return Some(at(error));
+                    return Some(error);
                 }
                 match literal_alias_error(allocator, call, usize::from(!is_required)) {
                     Ok(alias) => model_alias = alias,
-                    Err(error) => return Some(at(error)),
+                    Err(error) => return Some(error),
                 }
             }
             // `@Input(...)`, as ngtsc's `tryParseInputFieldMapping` reads it.
@@ -1398,13 +1409,17 @@ pub fn decorator_io_errors<'a>(
                     None
                 };
                 if let Some(message) = message {
-                    return Some((message.to_string(), decorator.span, None));
+                    return Some(FatalError::new(
+                        ErrorCode::InitializerApiWithDisallowedDecorator,
+                        message,
+                        decorator.span,
+                    ));
                 }
             }
             let error = decorator
                 .and_then(|d| input_decorator_error(d, &member_name, class, consts, &evaluator));
             if let Some(error) = error {
-                return Some(at(error));
+                return Some(error);
             }
             // With the member's mapping parsed, `parseInputFields` rejects a
             // second member bound to the same name — before its static check.
@@ -1431,7 +1446,7 @@ pub fn decorator_io_errors<'a>(
                         "Input '{binding_name}' is bound to both '{first_name}' and \
                          '{member_name}'."
                     );
-                    return Some((message, element.span(), Some(*first_span)));
+                    return Some(duplicate_binding(message, element.span(), *first_span));
                 }
                 input_bindings.insert(binding_name, (member_name.clone(), element.span()));
             }
@@ -1445,7 +1460,11 @@ pub fn decorator_io_errors<'a>(
                         "Input \"{member_name}\" is incorrectly declared as static member of \
                          \"{class_name}\"."
                     );
-                    return Some((message, element.span(), None));
+                    return Some(FatalError::new(
+                        ErrorCode::IncorrectlyDeclaredOnStaticMember,
+                        message,
+                        element.span(),
+                    ));
                 }
             }
             // A signal input only collides with a metadata entry of the same name.
@@ -1456,7 +1475,11 @@ pub fn decorator_io_errors<'a>(
                 let message = format!(
                     "Input \"{member_name}\" is also declared as non-signal in @{decorator_name}."
                 );
-                (message, element.span(), None)
+                FatalError::new(
+                    ErrorCode::InitializerApiDecoratorMetadataCollision,
+                    message,
+                    element.span(),
+                )
             })
         })
     };
@@ -1494,8 +1517,8 @@ pub fn decorator_io_errors<'a>(
             let decorator = super::property_decorators::member_decorator(
                 decorators, "Output", consts,
             );
-            if let Some(error) = decorator.and_then(|d| output_decorator_error(d, &evaluator)) {
-                return Some(at(error));
+            if let Some(error) = decorator.and_then(|d| output_decorator_error(d, consts, &evaluator)) {
+                return Some(error);
             }
             // `tryParseInitializerBasedOutput`: `output.required()` is rejected
             // first, then the member's visibility, then its options. Members
@@ -1506,20 +1529,20 @@ pub fn decorator_io_errors<'a>(
             let mut output_alias = None;
             if let Some((api, is_required, call)) = signal_output {
                 if is_required {
-                    return Some((
-                        "Output does not support \".required()\".".to_string(),
+                    return Some(FatalError::new(
+                        ErrorCode::InitializerApiNoRequiredFunction,
+                        "Output does not support \".required()\".",
                         call.span,
-                        None,
                     ));
                 }
                 let level = member_access_level(key, accessibility, readonly);
                 if let Some(error) = initializer_api_access_error(api, level, IO_ACCESS, call) {
-                    return Some(at(error));
+                    return Some(error);
                 }
                 let options_index = usize::from(api == OUTPUT_FROM_OBSERVABLE_API);
                 match literal_alias_error(allocator, call, options_index) {
                     Ok(alias) => output_alias = alias,
-                    Err(error) => return Some(at(error)),
+                    Err(error) => return Some(error),
                 }
             }
             // `parseOutputFields` parses a model here too; the input pass
@@ -1532,11 +1555,11 @@ pub fn decorator_io_errors<'a>(
             if let Some((api, is_required, call)) = model_mapping {
                 let level = member_access_level(key, accessibility, readonly);
                 if let Some(error) = initializer_api_access_error(api, level, IO_ACCESS, call) {
-                    return Some(at(error));
+                    return Some(error);
                 }
                 match literal_alias_error(allocator, call, usize::from(!is_required)) {
                     Ok(alias) => model_alias = alias,
-                    Err(error) => return Some(at(error)),
+                    Err(error) => return Some(error),
                 }
             }
             // Then `@Output` on an `output()` or a model, like ngtsc's
@@ -1550,7 +1573,11 @@ pub fn decorator_io_errors<'a>(
                     None
                 };
                 if let Some(message) = message {
-                    return Some((message.to_string(), decorator.span, None));
+                    return Some(FatalError::new(
+                        ErrorCode::InitializerApiWithDisallowedDecorator,
+                        message,
+                        decorator.span,
+                    ));
                 }
             }
             // ngtsc's `parseOutputFields` rejects an output on a static member
@@ -1564,9 +1591,11 @@ pub fn decorator_io_errors<'a>(
                     model_mapping.map(|(_, _, call)| call.span)
                 });
                 if let Some(span) = node {
-                    let message =
-                        "Output is incorrectly declared on a static class member.".to_string();
-                    return Some((message, span, None));
+                    return Some(FatalError::new(
+                        ErrorCode::IncorrectlyDeclaredOnStaticMember,
+                        "Output is incorrectly declared on a static class member.",
+                        span,
+                    ));
                 }
             }
             // Then a second member bound to the same name
@@ -1592,7 +1621,7 @@ pub fn decorator_io_errors<'a>(
                         "Output '{binding_name}' is bound to both '{first_name}' and \
                          '{member_name}'."
                     );
-                    return Some((message, element.span(), Some(*first_span)));
+                    return Some(duplicate_binding(message, element.span(), *first_span));
                 }
                 output_bindings.insert(binding_name, (member_name.clone(), element.span()));
             }
@@ -1607,14 +1636,16 @@ pub fn decorator_io_errors<'a>(
                 let message = format!(
                     "Output \"{member_name}\" is unexpectedly declared in @{decorator_name} as well."
                 );
-                (message, element.span(), None)
+                FatalError::new(
+                    ErrorCode::InitializerApiDecoratorMetadataCollision,
+                    message,
+                    element.span(),
+                )
             })
         })
     };
-    let member_queries = || {
-        super::property_decorators::member_query_error(allocator, class, source_text, consts)
-            .map(at)
-    };
+    let member_queries =
+        || super::property_decorators::member_query_error(allocator, class, source_text, consts);
     // With the source text, like the compiled queries: a predicate is emitted
     // as written, which some expressions (functions) need it for.
     let queries = || {
@@ -1627,7 +1658,7 @@ pub fn decorator_io_errors<'a>(
             consts,
             decorator_name,
         );
-        queries.error.map(at)
+        queries.error
     };
     let selector =
         || directive_selector_error(config, decorator_name, &class_name, &evaluator, consts);
@@ -1639,34 +1670,31 @@ pub fn decorator_io_errors<'a>(
     // argument instead of reporting it — except for a string with a lone
     // surrogate, which oxc can't read.
     let host =
-        || host_metadata_error(allocator, config, decorator_name, consts, angular_version).map(at);
+        || host_metadata_error(allocator, config, decorator_name, consts, angular_version);
     let host_members = || {
         super::property_decorators::host_member_error(allocator, class, consts, angular_version)
-            .map(at)
     };
 
     io.as_ref()
         .and_then(|io| io.input_error.clone())
-        .map(at)
         .or_else(input_members)
-        .or_else(|| io.as_ref().and_then(|io| io.output_error.clone()).map(at))
+        .or_else(|| io.as_ref().and_then(|io| io.output_error.clone()))
         .or_else(output_members)
         .or_else(member_queries)
         .or_else(queries)
         .or_else(selector)
         .or_else(host)
         .or_else(host_members)
-        .map(|(message, span, related)| {
-            let diagnostic = OxcDiagnostic::error(message).with_label(span);
-            match related {
-                Some(first) => {
-                    diagnostic.and_label(first.label("The first binding is declared here."))
-                }
-                None => diagnostic,
-            }
-        })
+        .map(OxcDiagnostic::from)
         .into_iter()
         .collect()
+}
+
+/// DUPLICATE_BINDING_NAME for the member at `span`, whose binding the member at
+/// `first` has too.
+fn duplicate_binding(message: String, span: Span, first: Span) -> FatalError {
+    FatalError::new(ErrorCode::DuplicateBindingName, message, span)
+        .with_related([(first, "The first binding is declared here.".to_string())])
 }
 
 /// ngtsc's `selector` check at the end of `extractDirectiveMetadata`, which
@@ -1680,7 +1708,7 @@ fn directive_selector_error<'a>(
     class_name: &str,
     evaluator: &Evaluator<'_, 'a>,
     consts: &StringConsts<'a>,
-) -> Option<(String, Span, Option<Span>)> {
+) -> Option<FatalError> {
     let expr = config.and_then(|config| config_property(config, "selector", consts))?;
     let resolved = evaluator.evaluate(expr);
     // oxc's selector parser can't read a lone surrogate (`'[a\uD800]'`), so
@@ -1691,18 +1719,19 @@ fn directive_selector_error<'a>(
     };
     let Some(selector) = readable else {
         let value = if matches!(resolved, Value::String(_)) { &Value::Dynamic } else { &resolved };
-        let message = value_error(
+        return Some(value_error(
             &format!("@{decorator_name}.selector"),
             || "selector must be a string".to_string(),
             value,
-        );
-        return Some((message, expr.span(), None));
+            expr.span(),
+            consts,
+        ));
     };
     if selector.is_empty() && decorator_name == "Directive" {
-        return Some((
+        return Some(FatalError::new(
+            ErrorCode::DirectiveMissingSelector,
             format!("Directive {class_name} has no selector, please add it!"),
             expr.span(),
-            None,
         ));
     }
     None
@@ -1720,9 +1749,7 @@ pub fn styles_error<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>) -> Opti
     let expr = config
         .filter(|_| decorator_name == "Component")
         .and_then(|config| config_property(config, "styles", consts))?;
-    evaluate_styles(expr, consts)
-        .err()
-        .map(|message| OxcDiagnostic::error(message).with_label(expr.span()))
+    evaluate_styles(expr, consts).err().map(OxcDiagnostic::from)
 }
 
 /// ngtsc's `parseDirectiveStyles`: the `styles` of a `@Component`, evaluated
@@ -1732,7 +1759,7 @@ pub fn styles_error<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>) -> Opti
 pub(crate) fn evaluate_styles<'a>(
     expr: &'a Expression<'a>,
     consts: &StringConsts<'a>,
-) -> Result<std::vec::Vec<String>, String> {
+) -> Result<std::vec::Vec<String>, FatalError> {
     const SUBJECT: &str = "@Component.styles";
     match Evaluator::new(consts).evaluate(expr) {
         Value::String(style) => Ok(vec![style]),
@@ -1745,6 +1772,8 @@ pub(crate) fn evaluate_styles<'a>(
                     SUBJECT,
                     || format!("Failed to resolve styles at position {position} to a string"),
                     &entry,
+                    expr.span(),
+                    consts,
                 )),
             })
             .collect(),
@@ -1752,6 +1781,8 @@ pub(crate) fn evaluate_styles<'a>(
             SUBJECT,
             || format!("Failed to resolve {SUBJECT} to a string or an array of strings"),
             &value,
+            expr.span(),
+            consts,
         )),
     }
 }
@@ -1812,17 +1843,19 @@ pub fn param_decorator_errors<'a>(
                 _ => None,
             };
             let error = match angular_decorator_name(decorator, consts) {
-                name @ ("Inject" | "Attribute") => {
-                    if args.is_none_or(|a| a.len() != 1) {
-                        Some(format!("Unexpected number of arguments to @{name}()."))
-                    } else {
-                        None
-                    }
-                }
+                name @ ("Inject" | "Attribute") => args.is_none_or(|a| a.len() != 1).then(|| {
+                    ng_error(
+                        ErrorCode::DecoratorArityWrong,
+                        format!("Unexpected number of arguments to @{name}()."),
+                    )
+                }),
                 "Optional" | "Self" | "SkipSelf" | "Host" => None,
-                name => Some(format!("Unexpected decorator {name} on parameter.")),
+                name => Some(ng_error(
+                    ErrorCode::DecoratorUnexpected,
+                    format!("Unexpected decorator {name} on parameter."),
+                )),
             };
-            error.map(|message| OxcDiagnostic::error(message).with_label(decorator.span))
+            error.map(|error| error.with_label(decorator.span))
         })
         .into_iter()
         .collect()
@@ -2032,12 +2065,15 @@ pub fn inherited_ctor_errors<'a>(
     let name = id.name.as_str();
     for kind in kinds {
         errors.push(
-            OxcDiagnostic::error(format!(
-                "The {kind} {name} inherits its constructor from {base_name}, but the latter has \
-                 a constructor parameter that is not compatible with dependency injection. \
-                 Either add an explicit constructor to {name} or change {base_name}'s \
-                 constructor to use parameters that are valid for DI."
-            ))
+            ng_error(
+                ErrorCode::InjectableInheritsInvalidConstructor,
+                format!(
+                    "The {kind} {name} inherits its constructor from {base_name}, but the latter \
+                     has a constructor parameter that is not compatible with dependency injection. \
+                     Either add an explicit constructor to {name} or change {base_name}'s \
+                     constructor to use parameters that are valid for DI."
+                ),
+            )
             .with_label(id.span),
         );
     }
@@ -2351,9 +2387,10 @@ fn first_missing_token<'a>(
             BindingPattern::BindingIdentifier(id) => (id.name.to_string(), id.span),
             pattern => (index.to_string(), pattern.span()),
         };
-        let diagnostic = OxcDiagnostic::error(format!(
-            "No suitable injection token for parameter '{name}' of class '{class_name}'."
-        ))
+        let diagnostic = ng_error(
+            ErrorCode::ParamMissingToken,
+            format!("No suitable injection token for parameter '{name}' of class '{class_name}'."),
+        )
         .with_help(help)
         .with_label(name_span);
         Some(
@@ -2620,7 +2657,7 @@ fn input_decorator_error<'a>(
     class: &'a Class<'a>,
     consts: &StringConsts<'a>,
     evaluator: &Evaluator<'_, 'a>,
-) -> Option<(String, Span)> {
+) -> Option<FatalError> {
     // ngtsc names it as it's written: `@In` for `import { Input as In }`.
     let subject = format!("@{}", super::property_decorators::decorator_written_name(decorator));
     if let Some(error) = decorator_arity_error(decorator, &subject) {
@@ -2629,13 +2666,10 @@ fn input_decorator_error<'a>(
     // ngtsc evaluates `decorator.args[0]` as an expression; a `...args`
     // spread isn't analyzable, so it hits the wrong-type error.
     if has_spread_argument(decorator) {
-        return Some((
-            format!(
-                "{subject} decorator argument must resolve to a string or an \
-                 object literal{}",
-                Value::Dynamic.wrong_type_suffix()
-            ),
+        return Some(Value::Dynamic.wrong_type_error(
+            &format!("{subject} decorator argument must resolve to a string or an object literal"),
             decorator.span,
+            consts.scope(),
         ));
     }
     let options = super::property_decorators::decorator_argument(decorator)?;
@@ -2648,27 +2682,26 @@ fn input_decorator_error<'a>(
         .chain(["alias", "required"].iter().filter_map(|k| Some(&options.prop(k)?.value)))
         .find(|value| value.is_import());
     if let Some(value) = imported {
-        return Some((value_error(&subject, String::new, value), span));
+        return Some(value_error(&subject, String::new, value, span, consts));
     }
     if !matches!(options, Value::Null | Value::String(_) | Value::Object(_)) {
-        let message = format!(
-            "{subject} decorator argument must resolve to a string or an object literal{}",
-            options.wrong_type_suffix()
-        );
-        return Some((message, decorator.span));
+        return Some(options.wrong_type_error(
+            &format!("{subject} decorator argument must resolve to a string or an object literal"),
+            decorator.span,
+            consts.scope(),
+        ));
     }
     let transform = options.prop("transform")?;
-    if let Some(error) = imported_transform_error(&subject, transform, span) {
+    if let Some(error) = imported_transform_error(&subject, transform, span, consts) {
         return Some(error);
     }
-    transform_error(transform, None, name, class, consts.scope(), span).or_else(
-        || match transform {
-            Prop { expr: Some(written), .. } if is_out_of_scope(transform, consts) => {
-                Some((scoped_transform_error("@Input", name, written, consts), span))
-            }
-            _ => None,
-        },
-    )
+    transform_error(transform, None, name, class, consts, span).or_else(|| match transform {
+        Prop { expr: Some(written), .. } if is_out_of_scope(transform, consts) => {
+            let message = scoped_transform_error("@Input", name, written, consts);
+            Some(FatalError::without_code(message, span))
+        }
+        _ => None,
+    })
 }
 
 /// Whether a `@X(...)` decorator call's first argument is a spread — the one
@@ -2682,12 +2715,12 @@ fn has_spread_argument(decorator: &Decorator<'_>) -> bool {
 
 /// ngtsc's error for a member decorator called with more than one argument,
 /// named `subject` (`@Input`, or `@In` for `import { Input as In }`).
-fn decorator_arity_error(decorator: &Decorator<'_>, subject: &str) -> Option<(String, Span)> {
+fn decorator_arity_error(decorator: &Decorator<'_>, subject: &str) -> Option<FatalError> {
     let Expression::CallExpression(call) = &decorator.expression else { return None };
     let count = call.arguments.len();
     (count > 1).then(|| {
         let message = format!("{subject} can have at most one argument, got {count} argument(s)");
-        (message, decorator.span)
+        FatalError::new(ErrorCode::DecoratorArityWrong, message, decorator.span)
     })
 }
 
@@ -2696,35 +2729,25 @@ fn decorator_arity_error(decorator: &Decorator<'_>, subject: &str) -> Option<(St
 /// from another module is reported as such (see [`value_error`]).
 fn output_decorator_error<'a>(
     decorator: &'a Decorator<'a>,
+    consts: &StringConsts<'a>,
     evaluator: &Evaluator<'_, 'a>,
-) -> Option<(String, Span)> {
+) -> Option<FatalError> {
+    const MESSAGE: &str = "@Output decorator argument must resolve to a string";
     // ngtsc names it `@Output` whatever it's imported as.
     if let Some(error) = decorator_arity_error(decorator, "@Output") {
         return Some(error);
     }
     // Like the `@Input` decorator: a `...args` spread is not analyzable.
     if has_spread_argument(decorator) {
-        return Some((
-            format!(
-                "@Output decorator argument must resolve to a string{}",
-                Value::Dynamic.wrong_type_suffix()
-            ),
-            decorator.span,
-        ));
+        return Some(Value::Dynamic.wrong_type_error(MESSAGE, decorator.span, consts.scope()));
     }
     let argument = super::property_decorators::decorator_argument(decorator)?;
     match evaluator.evaluate(argument) {
         Value::String(_) => None,
         value if value.is_import() => {
-            Some((value_error("@Output", String::new, &value), argument.span()))
+            Some(value_error("@Output", String::new, &value, argument.span(), consts))
         }
-        value => {
-            let message = format!(
-                "@Output decorator argument must resolve to a string{}",
-                value.wrong_type_suffix()
-            );
-            Some((message, decorator.span))
-        }
+        value => Some(value.wrong_type_error(MESSAGE, decorator.span, consts.scope())),
     }
 }
 
@@ -2887,10 +2910,12 @@ pub(crate) fn evaluate_host_metadata<'a>(
     expr: &'a Expression<'a>,
     decorator_name: &str,
     consts: &StringConsts<'a>,
-) -> Result<std::vec::Vec<(Ident<'a>, HostValue<'a>)>, String> {
+) -> Result<std::vec::Vec<(Ident<'a>, HostValue<'a>)>, FatalError> {
     let entries = parse_host_metadata(allocator, expr, decorator_name, consts)?;
     match host_binding_errors(&entries, false, false) {
-        Some(error) => Err(error),
+        Some(message) => {
+            Err(FatalError::new(ErrorCode::HostBindingParseError, message, expr.span()))
+        }
         None => Ok(entries),
     }
 }
@@ -2903,7 +2928,7 @@ fn parse_host_metadata<'a>(
     expr: &'a Expression<'a>,
     decorator_name: &str,
     consts: &StringConsts<'a>,
-) -> Result<std::vec::Vec<(Ident<'a>, HostValue<'a>)>, String> {
+) -> Result<std::vec::Vec<(Ident<'a>, HostValue<'a>)>, FatalError> {
     // This runs twice per decorated class — the diagnostic checks it and the
     // metadata extraction reads the entries — so each `host:` expression is
     // evaluated once and the result shared (`StringConsts::host_values`).
@@ -2921,7 +2946,7 @@ fn parse_host_metadata_uncached<'a>(
     expr: &'a Expression<'a>,
     decorator_name: &str,
     consts: &StringConsts<'a>,
-) -> Result<std::vec::Vec<(Ident<'a>, HostValue<'a>)>, String> {
+) -> Result<std::vec::Vec<(Ident<'a>, HostValue<'a>)>, FatalError> {
     let subject = format!("@{decorator_name}.host");
     let host = Evaluator::new(consts).evaluate(expr);
     let Value::Object(props) = &host else {
@@ -2929,6 +2954,8 @@ fn parse_host_metadata_uncached<'a>(
             &subject,
             || "Decorator host metadata must be an object".to_string(),
             &host,
+            expr.span(),
+            consts,
         ));
     };
 
@@ -2973,25 +3000,29 @@ fn parse_host_metadata_uncached<'a>(
                 entries.push((alloc(&prop.key), HostValue::Expression(origin)));
             }
             // `parseHostBindings` rejects a dynamic value for everything but a
-            // plain attribute. Upstream throws these as bare `Error`s (a
-            // compiler crash, no node); here they surface as diagnostics on
-            // the host expression like the rest of `decorator_io_errors`.
+            // plain attribute, on the host expression.
             _ if dynamic && !value.is_import() => {
                 if parse_error.is_none() {
+                    let error = |message: &str| {
+                        FatalError::new(ErrorCode::HostBindingParseError, message, expr.span())
+                    };
                     parse_error = Some(match HostKey::of(&prop.key) {
-                        HostKey::Property => "Property binding must be string".to_string(),
-                        HostKey::Listener => "Event binding must be string".to_string(),
-                        HostKey::Class => "Class binding must be string".to_string(),
-                        HostKey::Style => "Style binding must be string".to_string(),
+                        HostKey::Property => error("Property binding must be string"),
+                        HostKey::Listener => error("Event binding must be string"),
+                        HostKey::Class => error("Class binding must be string"),
+                        HostKey::Style => error("Style binding must be string"),
                         // No expression to emit: it uses the parameters of
                         // a function the metadata calls, or is written in
                         // another file.
-                        HostKey::Attribute => format!(
-                            "Decorator host metadata must be a string -> string object, but the \
-                             value of '{}' could not be determined statically, and OXC can't \
-                             emit the expression it is written as where the metadata is \
-                             compiled.",
-                            prop.key
+                        HostKey::Attribute => FatalError::without_code(
+                            format!(
+                                "Decorator host metadata must be a string -> string object, but \
+                                 the value of '{}' could not be determined statically, and OXC \
+                                 can't emit the expression it is written as where the metadata is \
+                                 compiled.",
+                                prop.key
+                            ),
+                            expr.span(),
                         ),
                     });
                 }
@@ -3005,6 +3036,8 @@ fn parse_host_metadata_uncached<'a>(
                             .to_string()
                     },
                     value,
+                    expr.span(),
+                    consts,
                 ));
             }
         }
@@ -3148,15 +3181,15 @@ fn host_metadata_error<'a>(
     decorator_name: &str,
     consts: &StringConsts<'a>,
     angular_version: Option<AngularVersion>,
-) -> Option<(String, Span)> {
+) -> Option<FatalError> {
     let expr = config_property(config?, "host", consts)?;
     let check_empty_names = angular_version.is_none_or(|v| v.reports_empty_host_binding_names());
     let namespaced = angular_version.is_none_or(|v| v.verifies_namespaced_host_bindings());
-    let error = match parse_host_metadata(allocator, expr, decorator_name, consts) {
-        Ok(entries) => host_binding_errors(&entries, check_empty_names, namespaced)?,
-        Err(error) => error,
-    };
-    Some((error, expr.span()))
+    match parse_host_metadata(allocator, expr, decorator_name, consts) {
+        Ok(entries) => host_binding_errors(&entries, check_empty_names, namespaced)
+            .map(|message| FatalError::new(ErrorCode::HostBindingParseError, message, expr.span())),
+        Err(error) => Some(error),
+    }
 }
 
 /// Extract host metadata from a host expression.

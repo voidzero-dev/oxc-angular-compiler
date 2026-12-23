@@ -35,6 +35,7 @@ use oxc_str::JSStr;
 use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
 use oxc_syntax::scope::ScopeFlags;
 
+use crate::diagnostics::{ErrorCode, FatalError};
 use crate::output::emitter::format_number_like_js;
 use crate::util::lone_surrogate::{encode_utf16, js_str_to_str};
 
@@ -58,8 +59,9 @@ pub(crate) struct FileScope<'a> {
     /// `export default name`).
     exported: HashSet<&'a str>,
     /// Interfaces, type aliases, classes and enums declared in the file, and
-    /// whether the first declaration of each is itself marked `export`.
-    types: HashMap<&'a str, bool>,
+    /// whether the first declaration of each is itself marked `export`, and
+    /// where it is.
+    types: HashMap<&'a str, (bool, Span)>,
     /// Namespaces (`namespace NS {}`, `declare namespace NS {}`, `module NS {}`),
     /// with every declaration of each (TypeScript merges them).
     namespaces: HashMap<&'a str, std::vec::Vec<&'a TSNamespaceDeclaration<'a>>>,
@@ -115,6 +117,7 @@ struct NamespaceBlock<'a> {
     /// The statement that declares it (with `export`), where ngtsc's
     /// diagnostics point.
     statement: Span,
+    name_span: Span,
 }
 
 /// What `typeof A.B.X` names, for `A.B` a namespace the file declares.
@@ -357,7 +360,7 @@ impl<'a> FileScope<'a> {
                         scope.function(function, true, export.span);
                     }
                     ExportDefaultDeclarationKind::TSInterfaceDeclaration(i) => {
-                        scope.types.entry(i.id.name.as_str()).or_insert(true);
+                        scope.types.entry(i.id.name.as_str()).or_insert((true, export.span));
                     }
                     ExportDefaultDeclarationKind::Identifier(id) => {
                         scope.exported.insert(id.name.as_str());
@@ -440,6 +443,7 @@ impl<'a> FileScope<'a> {
             name: qualified,
             span: ns.span,
             statement,
+            name_span: ns.id.span,
             ..NamespaceBlock::default()
         });
         let statements = match &ns.body {
@@ -523,10 +527,12 @@ impl<'a> FileScope<'a> {
     /// A reference to the (instantiated) namespace `name` with the id `id`,
     /// which ngtsc points at the first declaration of it that declares a value.
     fn namespace_reference<'v>(&self, name: &str, id: usize) -> Value<'v> {
-        let span = (0..self.blocks.len())
+        let (node, name_node) = (0..self.blocks.len())
             .find(|&b| self.blocks[b].namespace == id && self.block_has_values(b))
-            .map_or(Span::default(), |b| self.blocks[b].statement);
-        Value::Reference { name: name.into(), kind: RefKind::Namespace(span) }
+            .map_or_else(Default::default, |b| {
+                (self.blocks[b].statement, self.blocks[b].name_span)
+            });
+        Value::Reference { name: name.into(), kind: RefKind::Namespace(node, name_node) }
     }
 
     /// The innermost namespace block whose declaration contains `span`.
@@ -537,28 +543,28 @@ impl<'a> FileScope<'a> {
     }
 
     /// For a type named `name` in the namespace block `block` (`None`: at the
-    /// top level), whether ngtsc's `isStaticallyExported` holds for the
-    /// declaration it resolves to (see [`Self::type_is_exported`]): in a
-    /// namespace, whether it's marked `export`. `None` for a name the file
-    /// doesn't declare as a type.
-    fn type_is_exported_in(&self, block: Option<usize>, name: &str) -> Option<bool> {
+    /// top level), the declaration it resolves to when ngtsc's
+    /// `isStaticallyExported` doesn't hold for it (see
+    /// [`Self::type_is_exported`]): in a namespace, when it isn't marked
+    /// `export`. `None` too for a name the file doesn't declare as a type.
+    fn unexported_type(&self, block: Option<usize>, name: &str) -> Option<Span> {
         let mut current = block;
         while let Some(b) = current {
             let namespace = self.blocks[b].namespace;
-            if let Some(exported) = self.blocks[b].scope.types.get(name) {
-                return Some(*exported);
+            if let Some((exported, declaration)) = self.blocks[b].scope.types.get(name) {
+                return (!exported).then_some(*declaration);
             }
             // Exported from another body of the namespace.
-            if self
-                .blocks
-                .iter()
-                .any(|o| o.namespace == namespace && o.scope.types.get(name) == Some(&true))
-            {
-                return Some(true);
+            if self.blocks.iter().any(|o| {
+                o.namespace == namespace
+                    && o.scope.types.get(name).is_some_and(|(exported, _)| *exported)
+            }) {
+                return None;
             }
             current = self.blocks[b].parent;
         }
-        self.type_is_exported(name)
+        let (_, declaration) = self.types.get(name)?;
+        (self.type_is_exported(name) == Some(false)).then_some(*declaration)
     }
 
     /// The declarations of the scope (a namespace block or the top level) the
@@ -741,15 +747,15 @@ impl<'a> FileScope<'a> {
                 let id = e.id.name.as_str();
                 self.enums.entry(id).or_insert(e);
                 self.enum_declarations.entry(id).or_default().push(e);
-                self.types.entry(id).or_insert(exported);
+                self.types.entry(id).or_insert((exported, span));
                 name(self, id);
             }
             Declaration::TSInterfaceDeclaration(i) => {
-                self.types.entry(i.id.name.as_str()).or_insert(exported);
+                self.types.entry(i.id.name.as_str()).or_insert((exported, span));
                 name(self, i.id.name.as_str());
             }
             Declaration::TSTypeAliasDeclaration(t) => {
-                self.types.entry(t.id.name.as_str()).or_insert(exported);
+                self.types.entry(t.id.name.as_str()).or_insert((exported, span));
                 name(self, t.id.name.as_str());
             }
             Declaration::TSImportEqualsDeclaration(alias) => {
@@ -910,7 +916,7 @@ impl<'a> FileScope<'a> {
         let id = id.name.as_str();
         self.classes.insert(id, class);
         self.declaration_spans.entry(id).or_insert(span);
-        self.types.entry(id).or_insert(exported);
+        self.types.entry(id).or_insert((exported, span));
         if exported {
             self.exported.insert(id);
         }
@@ -925,7 +931,7 @@ impl<'a> FileScope<'a> {
     /// exported by `export { X }` or `export default X`. An interface or type
     /// alias has no value declaration: only its own `export` counts.
     fn type_is_exported(&self, name: &str) -> Option<bool> {
-        let exported_itself = *self.types.get(name)?;
+        let (exported_itself, _) = *self.types.get(name)?;
         let has_value = self.classes.contains_key(name)
             || self.enums.contains_key(name)
             || self.variables.contains_key(name)
@@ -1199,11 +1205,11 @@ pub(crate) enum RefKind<'a> {
     /// calls, spreads, ..., see [`Value::is_dynamic`]).
     Ambient,
     /// A static getter or setter, or a static property without an
-    /// initializer, declared at the span.
-    StaticMember(Span),
-    /// A namespace that declares a value, whose first declaration that does
-    /// is at the span.
-    Namespace(Span),
+    /// initializer: the span of its declaration and of its name.
+    StaticMember(Span, Span),
+    /// A namespace that declares a value: the span of its first declaration
+    /// that does, and of the name there.
+    Namespace(Span, Span),
     /// Any other declaration (a `declare`d variable, an enum member, ...).
     Other,
 }
@@ -1486,6 +1492,52 @@ impl<'a> Value<'a> {
         }
     }
 
+    /// ngtsc's `createValueHasWrongTypeError`: `message`, reported at `span`,
+    /// and a line that describes the value. Where this file declares what the
+    /// value refers to, that declaration is related information.
+    #[cold]
+    pub(crate) fn wrong_type_error(
+        &self,
+        message: &str,
+        span: Span,
+        scope: &FileScope<'_>,
+    ) -> FatalError {
+        FatalError::new(
+            ErrorCode::ValueHasWrongType,
+            format!("{message}{}", self.wrong_type_suffix()),
+            span,
+        )
+        .with_related(
+            self.declaration_name(scope).map(|name| (name, "Reference is declared here.".into())),
+        )
+    }
+
+    /// The name in the declaration a reference resolves to (or the declaration,
+    /// when it has no identifier for a name), if this file has it.
+    fn declaration_name(&self, scope: &FileScope<'_>) -> Option<Span> {
+        let Value::Reference { name, kind } = self else { return None };
+        match kind {
+            RefKind::Function(function, _) => {
+                let scope = scope.scope_of(*function);
+                if scope.is_top_level_function(name, function) {
+                    let first = scope.first_functions.get(name.as_str())?;
+                    return first.id.as_ref().map(|id| id.span);
+                }
+                scope.first_static_method(function).map(|m| name_node(&m.key, m.span))
+            }
+            RefKind::Class(class) => Some(class.id.as_ref().map_or(class.span, |id| id.span)),
+            RefKind::StaticMember(_, name) | RefKind::Namespace(_, name) => Some(*name),
+            RefKind::Other => match scope.variables.get(name.as_str()) {
+                Some(Variable::Declared(_)) => scope
+                    .declaration_spans
+                    .get(name.as_str())
+                    .map(|declarator| Span::sized(declarator.start, name.len() as u32)),
+                _ => None,
+            },
+            RefKind::Import { .. } | RefKind::Global | RefKind::Ambient => None,
+        }
+    }
+
     /// JavaScript truthiness. Arrays, objects and references are objects.
     fn truthy(&self) -> bool {
         match self {
@@ -1513,6 +1565,12 @@ impl<'a> Value<'a> {
             _ => 1,
         }
     }
+}
+
+/// ngtsc's `identifierOfNode` for a class member at `span`: its name when
+/// that's an identifier, or else the member.
+fn name_node(key: &PropertyKey<'_>, span: Span) -> Span {
+    if matches!(key, PropertyKey::StaticIdentifier(_)) { key.span() } else { span }
 }
 
 fn quote_key(key: &str) -> String {
@@ -2767,7 +2825,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                     if m.kind != MethodDefinitionKind::Method {
                         return Value::Reference {
                             name: key.into(),
-                            kind: RefKind::StaticMember(m.span),
+                            kind: RefKind::StaticMember(m.span, name_node(&m.key, m.span)),
                         };
                     }
                     if m.value.body.is_none() {
@@ -2789,7 +2847,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                         }
                         None => Value::Reference {
                             name: key.into(),
-                            kind: RefKind::StaticMember(p.span),
+                            kind: RefKind::StaticMember(p.span, name_node(&p.key, p.span)),
                         },
                     };
                 }
@@ -2822,11 +2880,12 @@ pub(crate) fn transform_error<'a>(
     position: Option<usize>,
     input_name: &str,
     class: &Class<'a>,
-    scope: &FileScope<'a>,
+    consts: &super::StringConsts<'a>,
     container: Span,
-) -> Option<(String, Span)> {
+) -> Option<FatalError> {
+    let scope = consts.scope();
     let value = &transform.value;
-    let suffix = value.wrong_type_suffix();
+    let wrong_type = |message: &str, span: Span| Some(value.wrong_type_error(message, span, scope));
     let expr_span = transform.expr.map_or(container, GetSpan::span);
     // ngtsc's `value.node`: where the reference is declared, or the expression
     // that isn't analyzable. For a declaration in another file, the nearest
@@ -2846,7 +2905,8 @@ pub(crate) fn transform_error<'a>(
                         .is_some_and(|n| js_str_to_str(n.as_js_str()) == conflicting.as_str())
             })
             .then(|| {
-                (
+                FatalError::new(
+                    ErrorCode::ConflictingInputTransform,
                     format!(
                         "Class cannot have both a transform function on Input {input_name} and a static member called {conflicting}"
                     ),
@@ -2873,7 +2933,7 @@ pub(crate) fn transform_error<'a>(
         // ngtsc can't name `ns.f` in the compiled file.
         Value::Reference { kind: RefKind::Import { namespace_member: true, .. }, .. } => {
             return clash().or_else(|| {
-                Some((format!("Input transform function could not be referenced{suffix}"), node()))
+                wrong_type("Input transform function could not be referenced", node())
             });
         }
         // A `declare function` of TypeScript's library: neither generic nor
@@ -2887,44 +2947,36 @@ pub(crate) fn transform_error<'a>(
         // function, like an imported one.
         Value::Reference { kind: RefKind::Ambient, .. } => return clash(),
         Value::Reference { .. } | Value::Dynamic => {
-            return Some((format!("Input transform must be a function{suffix}"), node()));
+            return wrong_type("Input transform must be a function", node());
         }
         _ => {
             let message = match position {
                 Some(i) => format!(
-                    "Transform of value at position {i} of @Directive.inputs array must be a function{suffix}"
+                    "Transform of value at position {i} of @Directive.inputs array must be a function"
                 ),
-                None => format!("Input transform must be a function{suffix}"),
+                None => "Input transform must be a function".to_string(),
             };
-            return Some((message, container));
+            return wrong_type(&message, container);
         }
     };
     if def.is_generic() {
-        return Some((format!("Input transform function cannot be generic{suffix}"), node()));
+        return wrong_type("Input transform function cannot be generic", node());
     }
     if let Value::Reference { kind: RefKind::Function(_, overloads), .. } = value
         && (*overloads).max(1) > 1
     {
-        return Some((
-            format!("Input transform function cannot have multiple signatures{suffix}"),
-            node(),
-        ));
+        return wrong_type("Input transform function cannot have multiple signatures", node());
     }
     if let Some(error) = clash() {
         return Some(error);
     }
     match def.first_param_type() {
         Ok(None) => None,
-        Err(()) => Some((
-            format!("Input transform function first parameter must have a type{suffix}"),
+        Err(()) => wrong_type("Input transform function first parameter must have a type", node()),
+        Ok(Some(_)) if def.params().items.is_empty() => wrong_type(
+            "Input transform function first parameter cannot be a spread parameter",
             node(),
-        )),
-        Ok(Some(_)) if def.params().items.is_empty() => Some((
-            format!(
-                "Input transform function first parameter cannot be a spread parameter{suffix}"
-            ),
-            node(),
-        )),
+        ),
         Ok(Some(ty)) => {
             // An arrow written in a member's `@Input` sees the class's type
             // parameters.
@@ -2940,16 +2992,17 @@ pub(crate) fn transform_error<'a>(
             // Its types resolve where it's written, in a namespace or not.
             let block = scope.block_at(def.span());
             let mut check =
-                UnexportedType { scope, block, type_params: std::vec::Vec::new(), found: false };
+                UnexportedType { scope, block, type_params: std::vec::Vec::new(), found: None };
             check.with_params(helper_params, |check| {
                 check.with_params(class_params, |check| check.visit_ts_type(ty));
             });
-            check.found.then(|| {
-                (
-                    "Symbol must be exported in order to be used as the type of an Input transform function"
-                        .to_string(),
+            check.found.map(|declaration| {
+                FatalError::new(
+                    ErrorCode::SymbolNotExported,
+                    "Symbol must be exported in order to be used as the type of an Input transform function",
                     ty.span(),
                 )
+                .with_related([(declaration, "The symbol is declared here.".to_string())])
             })
         }
     }
@@ -2975,7 +3028,8 @@ fn value_node_span(value: &Value<'_>, expr_span: Span, scope: &FileScope<'_>) ->
             .as_ref()
             .and_then(|id| scope.scope_of(*class).declaration_spans.get(id.name.as_str()).copied()),
         Value::Reference {
-            kind: RefKind::StaticMember(span) | RefKind::Namespace(span), ..
+            kind: RefKind::StaticMember(span, _) | RefKind::Namespace(span, _),
+            ..
         } => Some(*span),
         Value::Reference { name, kind: RefKind::Other }
             if matches!(scope.variables.get(name.as_str()), Some(Variable::Declared(_))) =>
@@ -2996,9 +3050,10 @@ struct UnexportedType<'s, 'a> {
     scope: &'s FileScope<'a>,
     /// The namespace block the function is written in (`None`: the top level).
     block: Option<usize>,
-    /// The type parameters in scope, innermost last.
-    type_params: std::vec::Vec<&'a str>,
-    found: bool,
+    /// The type parameters in scope and their declarations, innermost last.
+    type_params: std::vec::Vec<(&'a str, Span)>,
+    /// The declaration of the first one found.
+    found: Option<Span>,
 }
 
 impl<'a> UnexportedType<'_, 'a> {
@@ -3009,8 +3064,9 @@ impl<'a> UnexportedType<'_, 'a> {
         walk: impl FnOnce(&mut Self),
     ) {
         let len = self.type_params.len();
-        self.type_params
-            .extend(params.into_iter().flat_map(|d| &d.params).map(|p| p.name.name.as_str()));
+        self.type_params.extend(
+            params.into_iter().flat_map(|d| &d.params).map(|p| (p.name.name.as_str(), p.span)),
+        );
         walk(self);
         self.type_params.truncate(len);
     }
@@ -3021,12 +3077,12 @@ impl<'a> Visit<'a> for UnexportedType<'_, 'a> {
         if let TSTypeName::IdentifierReference(id) = &reference.type_name {
             let name = id.name.as_str();
             // Innermost first: a type parameter shadows a declaration.
-            let exported = if self.type_params.contains(&name) {
-                Some(false)
-            } else {
-                self.scope.type_is_exported_in(self.block, name)
-            };
-            self.found |= exported == Some(false);
+            let type_param = self.type_params.iter().rev().find(|(param, _)| *param == name);
+            if self.found.is_none() {
+                self.found = type_param
+                    .map(|(_, span)| *span)
+                    .or_else(|| self.scope.unexported_type(self.block, name));
+            }
         }
         if let Some(args) = &reference.type_arguments {
             self.visit_ts_type_parameter_instantiation(args);
@@ -3035,7 +3091,7 @@ impl<'a> Visit<'a> for UnexportedType<'_, 'a> {
 
     fn visit_ts_mapped_type(&mut self, ty: &TSMappedType<'a>) {
         let len = self.type_params.len();
-        self.type_params.push(ty.key.name.as_str());
+        self.type_params.push((ty.key.name.as_str(), ty.key.span));
         walk::walk_ts_mapped_type(self, ty);
         self.type_params.truncate(len);
     }
@@ -3085,11 +3141,11 @@ impl<'a> Visit<'a> for UnexportedType<'_, 'a> {
 
 /// The type parameters `infer` declares in a conditional type's `extends`
 /// clause (not those of a conditional type nested in it).
-struct InferNames<'a>(std::vec::Vec<&'a str>);
+struct InferNames<'a>(std::vec::Vec<(&'a str, Span)>);
 
 impl<'a> Visit<'a> for InferNames<'a> {
     fn visit_ts_infer_type(&mut self, ty: &TSInferType<'a>) {
-        self.0.push(ty.type_parameter.name.name.as_str());
+        self.0.push((ty.type_parameter.name.name.as_str(), ty.type_parameter.span));
     }
 
     fn visit_ts_conditional_type(&mut self, _: &TSConditionalType<'a>) {}

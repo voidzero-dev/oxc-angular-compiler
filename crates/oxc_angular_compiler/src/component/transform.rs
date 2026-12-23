@@ -27,8 +27,8 @@ use crate::optimizer::{Edit, apply_edits, apply_edits_with_sourcemap};
 #[cfg(feature = "cross_file_elision")]
 use super::cross_file_elision::CrossFileAnalyzer;
 use super::decorator::{
-    collect_constructor_decorator_spans, collect_member_decorator_spans,
-    extract_component_metadata, find_component_decorator,
+    MissingResource, collect_constructor_decorator_spans, collect_member_decorator_spans,
+    extract_component_metadata, find_component_decorator, resource_not_found_errors,
 };
 use super::definition::{const_value_to_expression, generate_component_definitions};
 use super::hoist::{collect_hoist_edits, program_has_angular_decorated_class};
@@ -1513,21 +1513,20 @@ pub(crate) fn is_angular_core_namespace(import_map: &ImportMap<'_>, local_name: 
         .is_some_and(|info| info.source_module.as_str() == CORE && !info.is_named_import)
 }
 
-/// Return the name of the first non-`Service` `@angular/core` decorator on
+/// Return the first non-`Service` `@angular/core` decorator on
 /// the class, if any. Used to enforce upstream's collision rule (see
 /// `service.ts:101-116`): `@Service` cannot coexist with another Angular
 /// decorator on the same class. Only Angular's count (imported from
 /// `@angular/core`, see [`crate::directive::angular_class_decorator`]): an
 /// unrelated `@thirdParty.Component()` on an @Service class doesn't block it.
-fn find_conflicting_angular_decorator(
-    class: &oxc_ast::ast::Class<'_>,
+fn find_conflicting_angular_decorator<'a>(
+    class: &'a oxc_ast::ast::Class<'a>,
     string_consts: &crate::directive::StringConsts<'_>,
-) -> Option<&'static str> {
-    class
-        .decorators
-        .iter()
-        .filter(|d| matches!(d.expression, Expression::CallExpression(_)))
-        .find_map(|d| crate::directive::angular_class_decorator(d, string_consts))
+) -> Option<&'a oxc_ast::ast::Decorator<'a>> {
+    class.decorators.iter().find(|d| {
+        matches!(d.expression, Expression::CallExpression(_))
+            && crate::directive::angular_class_decorator(d, string_consts).is_some()
+    })
 }
 
 /// Find any Angular decorator on a class and return its kind and the decorator reference.
@@ -5345,16 +5344,14 @@ fn transform_angular_file_aot(
             // (leaving the @Service decorator removed inconsistently) instead
             // of producing the intended diagnostic.
             if find_angular_service_decorator(class, &import_map).is_some() {
-                if let Some(conflict_name) =
-                    find_conflicting_angular_decorator(class, &string_consts)
-                {
-                    let class_name_for_diag =
-                        class.id.as_ref().map_or(String::new(), |id| id.name.to_string());
-                    result.diagnostics.push(OxcDiagnostic::error(format!(
-                        "Cannot apply more than one Angular decorator on an @Service class. \
-                         '{}' is also decorated with @{}.",
-                        class_name_for_diag, conflict_name
-                    )));
+                if let Some(conflict) = find_conflicting_angular_decorator(class, &string_consts) {
+                    result.diagnostics.push(
+                        ng_error(
+                            ErrorCode::DecoratorCollision,
+                            "Cannot apply more than one Angular decorator on an @Service class.",
+                        )
+                        .with_label(conflict.span),
+                    );
                     result.diagnostics.extend(strict_errors(false));
                     continue;
                 }
@@ -5531,6 +5528,12 @@ fn transform_angular_file_aot(
                 Some(source),
                 &string_consts,
             ) {
+                // The declaration as ngtsc reports it: with its decorators and
+                // modifiers.
+                metadata.class_span.start = class
+                    .decorators
+                    .first()
+                    .map_or(stmt_start, |decorator| decorator.span.start.min(stmt_start));
                 // Track external resource dependencies before resolution so build tools
                 // still learn which sibling files to watch when the resource isn't in
                 // `resolved_resources` or compilation fails downstream.
@@ -5550,22 +5553,18 @@ fn transform_angular_file_aot(
                     resolve_template(&metadata, resolved_resources);
                 let class_name = metadata.class_name.to_string();
 
-                // Resources were provided but a styleUrl was not among them:
-                // fail loudly like ngc (COMPONENT_RESOURCE_NOT_FOUND) instead
-                // of silently dropping the styles (#314).
-                for style_url in &missing_style_urls {
-                    result.diagnostics.push(OxcDiagnostic::error(format!(
-                        "Component '{}': style URL '{}' could not be resolved \
-                         (COMPONENT_RESOURCE_NOT_FOUND)",
-                        class_name, style_url
-                    )));
-                }
-                if let Some(template_url) = &missing_template_url {
-                    result.diagnostics.push(OxcDiagnostic::error(format!(
-                        "Component '{}': template URL '{}' could not be resolved \
-                         (COMPONENT_RESOURCE_NOT_FOUND)",
-                        class_name, template_url
-                    )));
+                // Resources were provided but a templateUrl or styleUrl was
+                // not among them (#314).
+                if missing_template_url.is_some() || !missing_style_urls.is_empty() {
+                    let template = missing_template_url.as_deref().map(MissingResource::Template);
+                    let styles =
+                        missing_style_urls.iter().map(|url| MissingResource::Stylesheet(url));
+                    result.diagnostics.extend(resource_not_found_errors(
+                        allocator,
+                        class,
+                        &string_consts,
+                        template.into_iter().chain(styles),
+                    ));
                 }
 
                 if let Some(template_string) = template_source {
@@ -5725,12 +5724,16 @@ fn transform_angular_file_aot(
                             for style_url in &compilation_result.template_style_urls {
                                 result.dependencies.push(style_url.clone());
                             }
-                            for style_url in &compilation_result.missing_link_urls {
-                                result.diagnostics.push(OxcDiagnostic::error(format!(
-                                    "Component '{}': style URL '{}' could not be resolved \
-                                     (COMPONENT_RESOURCE_NOT_FOUND)",
-                                    class_name, style_url
-                                )));
+                            if !compilation_result.missing_link_urls.is_empty() {
+                                result.diagnostics.extend(resource_not_found_errors(
+                                    allocator,
+                                    class,
+                                    &string_consts,
+                                    compilation_result
+                                        .missing_link_urls
+                                        .iter()
+                                        .map(|url| MissingResource::LinkedStylesheet(url)),
+                                ));
                             }
                             result
                                 .missing_link_urls
@@ -6063,16 +6066,23 @@ fn transform_angular_file_aot(
                 } else if missing_template_url.is_none()
                     && let Some(template_url) = &metadata.template_url
                 {
-                    // External template not resolved: the class is emitted
-                    // without its compiled definition, so fail loudly like
-                    // ngc's COMPONENT_RESOURCE_NOT_FOUND instead of letting
-                    // the build ship a broken component (#314).
-                    result.diagnostics.push(OxcDiagnostic::error(format!(
-                        "Component '{}': template URL '{}' could not be resolved \
-                         (COMPONENT_RESOURCE_NOT_FOUND); the component was emitted \
-                         without its compiled definition",
-                        class_name, template_url
-                    )));
+                    // No resources were passed at all: the class is emitted
+                    // without its compiled definition, so fail loudly instead
+                    // of letting the build ship a broken component (#314).
+                    result.diagnostics.extend(
+                        resource_not_found_errors(
+                            allocator,
+                            class,
+                            &string_consts,
+                            [MissingResource::Template(template_url)],
+                        )
+                        .into_iter()
+                        .map(|error| {
+                            error.with_help(
+                                "The component was emitted without its compiled definition.",
+                            )
+                        }),
+                    );
                 }
                 // A `template:` value that isn't statically resolvable
                 // (`extract_string_value` returned `None`) reaches neither
@@ -6662,11 +6672,14 @@ fn transform_angular_file_aot(
                     // become `undefined` at runtime. Surface upstream's error
                     // (service.ts:312-318) instead of emitting broken code.
                     if class_has_own_constructor_params(class) {
-                        result.diagnostics.push(OxcDiagnostic::error(
-                            "@Service class cannot use constructor dependency injection. \
-                             Use the `inject` function instead."
-                                .to_string(),
-                        ));
+                        result.diagnostics.push(
+                            ng_error(
+                                ErrorCode::ServiceConstructorDi,
+                                "@Service class cannot use constructor dependency injection. \
+                                 Use the `inject` function instead.",
+                            )
+                            .with_label(class.id.as_ref().map_or(class.span, |id| id.span)),
+                        );
                         continue;
                     }
 
@@ -8477,20 +8490,26 @@ fn deferred_imports_diagnostics(
 ) -> Vec<OxcDiagnostic> {
     use super::metadata::DeferredImportsForm;
     let mut diagnostics = Vec::new();
+    // Without `deferredImports`, ngtsc reports the class.
+    let span = metadata.deferred_imports_span.unwrap_or(metadata.class_span);
+    let error = |code: ErrorCode, message: String| ng_error(code, message).with_label(span);
     match metadata.deferred_imports_form {
         Some(DeferredImportsForm::Array)
             if angular_version.is_none_or(|v| v.requires_named_deferred_imports()) =>
         {
-            diagnostics.push(OxcDiagnostic::error(
-                "'deferredImports' must be an object mapping block names to dependency arrays.",
+            diagnostics.push(error(
+                ErrorCode::ValueHasWrongType,
+                "'deferredImports' must be an object mapping block names to dependency arrays."
+                    .into(),
             ));
             return diagnostics;
         }
         Some(DeferredImportsForm::Object)
             if !angular_version.is_none_or(|v| v.supports_named_deferred_imports()) =>
         {
-            diagnostics.push(OxcDiagnostic::error(
-                "'deferredImports' must be an array of components, directives, or pipes.",
+            diagnostics.push(error(
+                ErrorCode::ValueHasWrongType,
+                "'deferredImports' must be an array of components, directives, or pipes.".into(),
             ));
             return diagnostics;
         }
@@ -8500,23 +8519,30 @@ fn deferred_imports_diagnostics(
     for (_, name) in blocks {
         match (metadata.deferred_imports_form, name) {
             (Some(DeferredImportsForm::Object), None) => {
-                diagnostics.push(OxcDiagnostic::error(
+                diagnostics.push(error(
+                    ErrorCode::DeferBlockMissingNameParameter,
                     "@defer block must specify a 'name' parameter (e.g. '@defer (name blockName)') \
-                     when 'deferredImports' is defined.",
+                     when 'deferredImports' is defined."
+                        .into(),
                 ));
             }
             (Some(DeferredImportsForm::Object), Some(name))
                 if !by_block.iter().any(|(block, _)| block == name) =>
             {
-                diagnostics.push(OxcDiagnostic::error(format!(
-                    "The 'name' parameter references block '{name}' which is missing from \
-                     '@Component.deferredImports'."
-                )));
+                diagnostics.push(error(
+                    ErrorCode::DeferBlockUnknownNameParameter,
+                    format!(
+                        "The 'name' parameter references block '{name}' which is missing from \
+                         '@Component.deferredImports'."
+                    ),
+                ));
             }
             (None | Some(DeferredImportsForm::Array), Some(_)) => {
-                diagnostics.push(OxcDiagnostic::error(
+                diagnostics.push(error(
+                    ErrorCode::DeferBlockInvalidNameParameter,
                     "The 'name' parameter can only be used when '@Component.deferredImports' is \
-                     defined.",
+                     defined."
+                        .into(),
                 ));
             }
             _ => {}
@@ -8874,14 +8900,20 @@ fn compile_component_full<'a>(
     if !metadata.deferred_imports.is_empty() && !metadata.imports.is_empty() {
         let eager: rustc_hash::FxHashSet<&str> =
             metadata.imports.iter().map(|i| i.as_str()).collect();
-        for deferred in &metadata.deferred_imports {
-            if eager.contains(deferred.as_str()) {
-                diagnostics.push(OxcDiagnostic::error(format!(
-                    "`{}` is imported via both `@Component.imports` and `@Component.deferredImports`. \
-                     To fix this, make sure that dependencies are imported only once.",
-                    deferred.as_str()
-                )));
-            }
+        if let Some(deferred) =
+            metadata.deferred_imports.iter().find(|name| eager.contains(name.as_str()))
+        {
+            diagnostics.push(
+                ng_error(
+                    ErrorCode::DeferredDependencyImportedEagerly,
+                    format!(
+                        "`The `{deferred}`` is imported via both `@Component.imports` and \
+                         `@Component.deferredImports`. To fix this, make sure that dependencies \
+                         are imported only once."
+                    ),
+                )
+                .with_label(metadata.deferred_imports_span.unwrap_or(metadata.class_span)),
+            );
         }
         if !diagnostics.is_empty() {
             return Err(diagnostics);

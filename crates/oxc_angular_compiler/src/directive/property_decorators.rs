@@ -21,6 +21,7 @@ use oxc_str::Ident;
 
 use super::evaluator::{Evaluator, Value};
 use super::metadata::{QueryPredicate, R3InputMetadata, R3QueryMetadata};
+use crate::diagnostics::{ErrorCode, FatalError};
 use crate::output::ast::OutputExpression;
 use crate::output::oxc_converter::{convert_oxc_expression, make_raw_source};
 use crate::r3::CORE;
@@ -350,12 +351,13 @@ pub(crate) fn initializer_api_access_error(
     level: AccessLevel,
     allowed: &[AccessLevel],
     call: &CallExpression<'_>,
-) -> Option<(String, Span)> {
+) -> Option<FatalError> {
     if allowed.contains(&level) {
         return None;
     }
     let allowed_names = allowed.iter().map(|l| l.name()).collect::<std::vec::Vec<_>>().join(", ");
-    Some((
+    Some(FatalError::new(
+        ErrorCode::InitializerApiDisallowedMemberVisibility,
         format!(
             "Cannot use \"{}\" on a class member that is declared as {}.\n\
              Update the class field to be either: {allowed_names}",
@@ -376,13 +378,14 @@ pub(crate) fn literal_alias_error<'a>(
     allocator: &'a Allocator,
     call: &'a CallExpression<'a>,
     options_index: usize,
-) -> Result<Option<Ident<'a>>, (String, Span)> {
+) -> Result<Option<Ident<'a>>, FatalError> {
     let Some(argument) = call.arguments.get(options_index) else {
         return Ok(None);
     };
     let Argument::ObjectExpression(options) = argument else {
-        return Err((
-            "Argument needs to be an object literal that is statically analyzable.".to_string(),
+        return Err(FatalError::new(
+            ErrorCode::ValueHasWrongType,
+            "Argument needs to be an object literal that is statically analyzable.",
             argument.span(),
         ));
     };
@@ -398,8 +401,9 @@ pub(crate) fn literal_alias_error<'a>(
         }
         return match extract_name_value(allocator, &prop.value) {
             Some(alias) => Ok(Some(alias)),
-            None => Err((
-                "Alias needs to be a string that is statically analyzable.".to_string(),
+            None => Err(FatalError::new(
+                ErrorCode::ValueHasWrongType,
+                "Alias needs to be a string that is statically analyzable.",
                 prop.value.span(),
             )),
         };
@@ -1958,7 +1962,7 @@ pub(crate) fn host_member_error<'a>(
     class: &'a Class<'a>,
     consts: &super::StringConsts<'a>,
     angular_version: Option<crate::AngularVersion>,
-) -> Option<(String, Span)> {
+) -> Option<FatalError> {
     // The members `extract_host_bindings_in` / `extract_host_listeners_in`
     // compile, with each of their decorators, its call (if it is one), the
     // member name and whether the key is computed.
@@ -1998,15 +2002,13 @@ pub(crate) fn host_member_error<'a>(
             })
             .flatten()
     };
-    let suffix = Value::Dynamic.wrong_type_suffix();
+    let not_a_string =
+        |message: &str, span| Some(Value::Dynamic.wrong_type_error(message, span, consts.scope()));
     let is_lone = |arg: &Argument<'_>| arg.as_expression().is_some_and(is_lone_surrogate_literal);
     let verify = angular_version.is_none_or(|v| v.verifies_namespaced_host_bindings());
     for (decorator, call, member_name, computed) in members("HostBinding") {
         if call.is_some_and(|call| call.arguments.first().is_some_and(is_lone)) {
-            return Some((
-                format!("@HostBinding's argument must be a string{suffix}"),
-                decorator.span,
-            ));
+            return not_a_string("@HostBinding's argument must be a string", decorator.span);
         }
         if verify && !computed {
             let prop = match call.and_then(|call| call.arguments.first()) {
@@ -2018,7 +2020,11 @@ pub(crate) fn host_member_error<'a>(
             if let Some(prop) = prop
                 && let Some(error) = super::decorator::host_binding_decorator_error(prop.as_str())
             {
-                return Some((error, decorator.span));
+                return Some(FatalError::new(
+                    ErrorCode::HostBindingParseError,
+                    error,
+                    decorator.span,
+                ));
             }
         }
     }
@@ -2026,8 +2032,8 @@ pub(crate) fn host_member_error<'a>(
         let Some(call) = call else { continue };
         let Some(event_name) = call.arguments.first() else { continue };
         if is_lone(event_name) {
-            let message = format!("@HostListener's event name argument must be a string{suffix}");
-            return Some((message, event_name.span()));
+            let message = "@HostListener's event name argument must be a string";
+            return not_a_string(message, event_name.span());
         }
         if let Some(Argument::ArrayExpression(args)) = call.arguments.get(1)
             && let Some(position) = args
@@ -2035,10 +2041,9 @@ pub(crate) fn host_member_error<'a>(
                 .iter()
                 .position(|elem| elem.as_expression().is_some_and(is_lone_surrogate_literal))
         {
-            let message = format!(
-                "Failed to resolve @HostListener.args at position {position} to a string{suffix}"
-            );
-            return Some((message, args.span));
+            let message =
+                format!("Failed to resolve @HostListener.args at position {position} to a string");
+            return not_a_string(&message, args.span);
         }
     }
     None
@@ -2144,7 +2149,7 @@ pub(crate) struct DecoratorQueries<'a> {
     pub view: Vec<'a, R3QueryMetadata<'a>>,
     pub content: Vec<'a, R3QueryMetadata<'a>>,
     /// The first error ngtsc reports for them, and the node it reports it on.
-    pub error: Option<(String, Span)>,
+    pub error: Option<FatalError>,
 }
 
 const QUERY_TYPES: &[&str] = &["ViewChild", "ViewChildren", "ContentChild", "ContentChildren"];
@@ -2214,8 +2219,9 @@ pub(crate) fn parse_decorator_queries<'a>(
         return queries;
     };
     let Expression::ObjectExpression(query_data) = query_data else {
-        queries.error = Some((
-            "Decorator queries metadata must be an object literal".into(),
+        queries.error = Some(FatalError::new(
+            ErrorCode::ValueHasWrongType,
+            "Decorator queries metadata must be an object literal",
             query_data.span(),
         ));
         return queries;
@@ -2225,8 +2231,9 @@ pub(crate) fn parse_decorator_queries<'a>(
     let (mut content_exprs, mut view_exprs) = (std::vec::Vec::new(), std::vec::Vec::new());
     for (property_name, expr) in reflect_object_literal(query_data) {
         let not_a_query = || {
-            Some((
-                "Decorator query metadata must be an instance of a query type".into(),
+            Some(FatalError::new(
+                ErrorCode::ValueHasWrongType,
+                "Decorator query metadata must be an instance of a query type",
                 query_data.span,
             ))
         };
@@ -2305,7 +2312,8 @@ pub(crate) fn parse_decorator_queries<'a>(
         .chain(queries.view.iter().zip(view_exprs))
         .find(|(q, _)| signal_queries.iter().any(|name| name == q.property_name.as_str()));
     if let Some((_, span)) = collision {
-        queries.error = Some((
+        queries.error = Some(FatalError::new(
+            ErrorCode::InitializerApiDecoratorMetadataCollision,
             format!(
                 "Query is declared multiple times. \"@{decorator_name}\" declares a query for the same property."
             ),
@@ -2326,7 +2334,7 @@ fn member_query<'a>(
     span: Span,
     source_text: Option<&'a str>,
     consts: &super::StringConsts<'a>,
-) -> Result<R3QueryMetadata<'a>, (String, Span)> {
+) -> Result<R3QueryMetadata<'a>, FatalError> {
     // `@ViewChild` without a call has no arguments.
     let args: &'a [Argument<'a>] = match &decorator.expression {
         Expression::CallExpression(call) => &call.arguments,
@@ -2347,7 +2355,7 @@ pub(crate) fn member_query_error<'a>(
     class: &'a Class<'a>,
     source_text: Option<&'a str>,
     consts: &super::StringConsts<'a>,
-) -> Option<(String, Span)> {
+) -> Option<FatalError> {
     class.body.body.iter().find_map(|element| {
         // Upstream's `isPropertyTypeMember`: only getters, setters and
         // properties (incl. auto-accessors) may hold a query decorator.
@@ -2399,15 +2407,20 @@ pub(crate) fn member_query_error<'a>(
         // `tryGetQueryFromFieldDecorator` reports these collisions first,
         // before the member-kind and query metadata checks.
         if query_decorators.len() > 1 {
-            return Some(("Cannot combine multiple query decorators.".to_string(), span));
+            return Some(FatalError::new(
+                ErrorCode::DecoratorCollision,
+                "Cannot combine multiple query decorators.",
+                span,
+            ));
         }
         // `@Input` as written (`decorators.some(v => v.name === 'Input')`):
         // an aliased `@In` doesn't count, `@core.Input` does.
         if !query_decorators.is_empty()
             && decorators.iter().any(|d| decorator_written_name(d) == "Input")
         {
-            return Some((
-                "Cannot combine @Input decorators with query decorators".to_string(),
+            return Some(FatalError::new(
+                ErrorCode::DecoratorCollision,
+                "Cannot combine @Input decorators with query decorators",
                 span,
             ));
         }
@@ -2416,7 +2429,11 @@ pub(crate) fn member_query_error<'a>(
         // decorator metadata is parsed upstream (`isPropertyTypeMember`
         // precedes `extractDecoratorQueryMetadata`).
         if decorator.is_some() && !is_property_type {
-            return Some(("Query decorator must go on a property-type member".to_string(), span));
+            return Some(FatalError::new(
+                ErrorCode::DecoratorUnexpected,
+                "Query decorator must go on a property-type member",
+                span,
+            ));
         }
         // A query decorator's own errors come next (`tryGetQueryFromFieldDecorator`).
         if let Some((decorator, name)) = decorator
@@ -2442,13 +2459,18 @@ pub(crate) fn member_query_error<'a>(
             // `predicateNode === undefined`: only a call with NO first
             // argument errors; a `...args` locator parses like any other.
             if call.arguments.is_empty() {
-                return Some(("No locator specified.".to_string(), call.span));
+                return Some(FatalError::new(
+                    ErrorCode::ValueHasWrongType,
+                    "No locator specified.",
+                    call.span,
+                ));
             }
             if let Some(options) = call.arguments.get(1)
                 && !matches!(options, Argument::ObjectExpression(_))
             {
-                return Some((
-                    "Argument needs to be an object literal.".to_string(),
+                return Some(FatalError::new(
+                    ErrorCode::ValueHasWrongType,
+                    "Argument needs to be an object literal.",
                     options.span(),
                 ));
             }
@@ -2456,7 +2478,11 @@ pub(crate) fn member_query_error<'a>(
         // ngtsc rejects `@ViewChild` (and friends) with a signal query initializer.
         if let (Some((decorator, name)), Some(_)) = (decorator, signal) {
             let message = format!("Using @{name} with a signal-based query is not allowed.");
-            return Some((message, decorator.span));
+            return Some(FatalError::new(
+                ErrorCode::InitializerApiWithDisallowedDecorator,
+                message,
+                decorator.span,
+            ));
         }
         // A query on a static member (INCORRECTLY_DECLARED_ON_STATIC_MEMBER),
         // on the decorator or the call.
@@ -2465,8 +2491,11 @@ pub(crate) fn member_query_error<'a>(
                 .map(|(decorator, _)| decorator.span)
                 .or(signal.map(|(_, _, call)| call.span));
             if let Some(span) = node {
-                let message = "Query is incorrectly declared on a static class member.".to_string();
-                return Some((message, span));
+                return Some(FatalError::new(
+                    ErrorCode::IncorrectlyDeclaredOnStaticMember,
+                    "Query is incorrectly declared on a static class member.",
+                    span,
+                ));
             }
         }
         None
@@ -2487,15 +2516,18 @@ fn decorator_query<'a>(
     span: Span,
     property_name: &str,
     source_text: Option<&'a str>,
-) -> Result<R3QueryMetadata<'a>, (String, Span)> {
+) -> Result<R3QueryMetadata<'a>, FatalError> {
     use super::evaluator::Value;
     let Some(first) = args.first().and_then(Argument::as_expression) else {
-        return Err((format!("@{name} must have arguments"), span));
+        return Err(FatalError::new(
+            ErrorCode::DecoratorArityWrong,
+            format!("@{name} must have arguments"),
+            span,
+        ));
     };
     let unwrapped = try_unwrap_forward_ref(first, Some(consts));
     let is_forward_ref = unwrapped.is_some();
     let node = unwrapped.unwrap_or(first);
-    let at_node = |message: String| (message, node.span());
     let predicate = match evaluator.evaluate(node) {
         // Like ngtsc, a reference or a value that can't be statically
         // evaluated is wrapped in a `WrappedNodeExpr` and emitted as written,
@@ -2504,7 +2536,10 @@ fn decorator_query<'a>(
         Value::Reference { .. } | Value::Dynamic | Value::Function(_) => {
             let expr = convert_oxc_expression(allocator, node, source_text)
                 .or_else(|| make_raw_source(allocator, source_text, node.span()))
-                .ok_or_else(|| at_node(format!("@{name} predicate cannot be interpreted")))?;
+                .ok_or_else(|| {
+                    let message = format!("@{name} predicate cannot be interpreted");
+                    FatalError::without_code(message, node.span())
+                })?;
             QueryPredicate::Type(expr)
         }
         Value::String(s) => {
@@ -2516,7 +2551,7 @@ fn decorator_query<'a>(
             let mut selectors = Vec::new_in(&allocator);
             for (i, item) in items.iter().enumerate() {
                 let Value::String(s) = item else {
-                    return Err(at_node(super::decorator::value_error(
+                    return Err(super::decorator::value_error(
                         &format!("@{name} predicate"),
                         || {
                             format!(
@@ -2524,17 +2559,20 @@ fn decorator_query<'a>(
                             )
                         },
                         item,
-                    )));
+                        node.span(),
+                        consts,
+                    ));
                 };
                 selectors.push(Ident::from(allocator.alloc_str(s)));
             }
             QueryPredicate::Selectors(selectors)
         }
         other => {
-            return Err(at_node(format!(
-                "@{name} predicate cannot be interpreted{}",
-                other.wrong_type_suffix()
-            )));
+            return Err(other.wrong_type_error(
+                &format!("@{name} predicate cannot be interpreted"),
+                node.span(),
+                consts.scope(),
+            ));
         }
     };
 
@@ -2543,19 +2581,22 @@ fn decorator_query<'a>(
         let options = args[1].as_expression().map(unwrap_expression);
         let Some(Expression::ObjectExpression(options)) = options else {
             let span = options.map_or(args[1].span(), GetSpan::span);
-            return Err((format!("@{name} options must be an object literal"), span));
+            return Err(FatalError::new(
+                ErrorCode::DecoratorArgNotLiteral,
+                format!("@{name} options must be an object literal"),
+                span,
+            ));
         };
         for (key, value) in reflect_object_literal(options) {
             // ngtsc reports a bad `static` on the predicate, the others on their value.
             let flag = |option: &str, span: Span| match evaluator.evaluate(value) {
                 Value::Bool(b) => Ok(b),
-                other => Err((
-                    super::decorator::value_error(
-                        &format!("@{name} options.{option}"),
-                        || format!("@{name} options.{option} must be a boolean"),
-                        &other,
-                    ),
+                other => Err(super::decorator::value_error(
+                    &format!("@{name} options.{option}"),
+                    || format!("@{name} options.{option} must be a boolean"),
+                    &other,
                     span,
+                    consts,
                 )),
             };
             match key.as_str() {
@@ -2570,7 +2611,11 @@ fn decorator_query<'a>(
             }
         }
     } else if args.len() > 2 {
-        return Err(at_node(format!("@{name} has too many arguments")));
+        return Err(FatalError::new(
+            ErrorCode::DecoratorArityWrong,
+            format!("@{name} has too many arguments"),
+            node.span(),
+        ));
     }
 
     Ok(R3QueryMetadata {

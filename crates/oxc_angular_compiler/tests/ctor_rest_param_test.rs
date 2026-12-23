@@ -420,7 +420,8 @@ import {Component} from '@angular/core';
             result.diagnostics.iter().map(|d| d.message.to_string()).collect();
         assert_eq!(
             messages,
-            ["No suitable injection token for parameter 'args' of class 'GenCmp'."]
+            ["No suitable injection token for parameter 'args' of class 'GenCmp'. \
+              Find more at https://angular.dev/errors/NG2003"]
         );
         result.code.chars().filter(|c| !c.is_whitespace()).collect::<String>()
     };

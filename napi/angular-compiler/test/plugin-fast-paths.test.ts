@@ -499,7 +499,7 @@ describe('transform skips the resource URL parse when no URL is spelled', () => 
     )
 
     expect(errors.length).toBeGreaterThan(0)
-    expect(errors.join('\n')).not.toContain('COMPONENT_RESOURCE_NOT_FOUND')
+    expect(errors.join('\n')).not.toContain('Could not find')
     expect(spies.transformAngularFile).toHaveBeenCalledTimes(1)
     expect(spies.extractComponentUrls).not.toHaveBeenCalled()
   })
