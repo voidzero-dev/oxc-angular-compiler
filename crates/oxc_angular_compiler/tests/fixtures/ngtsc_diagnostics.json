@@ -662,6 +662,573 @@
           "message": "A component cannot have both the '@Component.animations' property (legacy animations) and use 'animate.enter' or 'animate.leave' in the template"
         }
       ]
+    },
+    {
+      "name": "component_and_directive_arguments",
+      "files": {
+        "component_and_directive_arguments.ts": "import { Component as Cmp, Component, Directive } from '@angular/core';\nimport * as core from '@angular/core';\nconst CONFIG = { selector: '[a]' };\nconst ARGS: [{}] = [CONFIG];\n@Directive(CONFIG) export class A1 {}\n@Directive({}, 1 as any) export class A2 {}\n@Directive('x' as any) export class A3 {}\n@Directive(null!) export class A4 {}\n@Directive({ selector: '[a]' } satisfies {}) export class A5 {}\n@Directive(<any>{ selector: '[a]' }) export class A6 {}\n@Directive({ selector: '[a]' }!) export class A7 {}\n@Directive(...ARGS) export class A8 {}\n@Component(CONFIG as any) export class A9 {}\n@Cmp((CONFIG)) export class A10 {}\n@core.Component({ template: '' }, 1 as any) export class A11 {}\n@Cmp({ template: '' }, 1 as any) export class A12 {}\n@Directive(1 as any, 2 as any) export class A13 { constructor(x: string) {} }\n// Fine ones.\n@Directive() export class V1 {}\n@Directive export class V2 {}\n@Directive({}) export class V3 {}\n@Directive(({ selector: '[a]' })) export class V4 {}\n@Directive({ selector: '[a]' } as Directive) export class V5 {}\n@Component(({ template: '' } as Component)) export class V6 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG1001",
+          "at": "5:12+6",
+          "message": "@Directive argument must be an object literal"
+        },
+        {
+          "code": "NG1002",
+          "at": "6:1+24",
+          "message": "Incorrect number of arguments to @Directive decorator"
+        },
+        {
+          "code": "NG1001",
+          "at": "7:12+3",
+          "message": "@Directive argument must be an object literal"
+        },
+        {
+          "code": "NG1001",
+          "at": "8:12+5",
+          "message": "@Directive argument must be an object literal"
+        },
+        {
+          "code": "NG1001",
+          "at": "9:12+32",
+          "message": "@Directive argument must be an object literal"
+        },
+        {
+          "code": "NG1001",
+          "at": "10:12+24",
+          "message": "@Directive argument must be an object literal"
+        },
+        {
+          "code": "NG1001",
+          "at": "11:12+20",
+          "message": "@Directive argument must be an object literal"
+        },
+        {
+          "code": "NG1001",
+          "at": "12:12+7",
+          "message": "@Directive argument must be an object literal"
+        },
+        {
+          "code": "NG1001",
+          "at": "13:12+6",
+          "message": "@Component argument must be an object literal"
+        },
+        {
+          "code": "NG1001",
+          "at": "14:7+6",
+          "message": "@Cmp argument must be an object literal"
+        },
+        {
+          "code": "NG1002",
+          "at": "15:1+43",
+          "message": "Incorrect number of arguments to @Component decorator"
+        },
+        {
+          "code": "NG1002",
+          "at": "16:1+32",
+          "message": "Incorrect number of arguments to @Cmp decorator"
+        },
+        {
+          "code": "NG1002",
+          "at": "17:1+30",
+          "message": "Incorrect number of arguments to @Directive decorator"
+        }
+      ]
+    },
+    {
+      "name": "injectable_arguments",
+      "files": {
+        "injectable_arguments.ts": "import { Component, Directive, Inject, Injectable } from '@angular/core';\nconst CONFIG = { providedIn: 'root' } as const;\nconst DEPS = ['x'];\nexport class Use { constructor(x: string) {} }\n@Injectable(CONFIG) export class A1 {}\n@Injectable export class A2 {}\n@Injectable(({ providedIn: 'root' })) export class A3 {}\n@Injectable({ providedIn: 'root' } as Injectable) export class A4 {}\n@Injectable({ providedIn: 'root', useClass: Use, deps: DEPS }) export class A5 {}\n@Injectable({ providedIn: 'root', useFactory: () => 1, deps: DEPS as any }) export class A6 {}\n@Injectable({} as any, 1 as any, 2 as any) export class A7 {}\n@Injectable(null!) export class A8 { constructor(@Inject() x: string) {} }\n@Component({ template: '{{a b}}' }) @Injectable(CONFIG) export class A9 { a: any }\n@Directive(CONFIG as any) @Injectable(CONFIG) export class A10 {}\n// Fine ones.\n@Injectable() export class V1 {}\n@Injectable({}) export class V2 {}\n@Injectable({ providedIn: 'root', useClass: Use, deps: ['x'] }) export class V3 {}\n@Injectable({ providedIn: 'root', useValue: 1, deps: DEPS } as any) export class V4 {}\n@Injectable({ providedIn: 'root', useFactory: () => 1 }) export class V5 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG1001",
+          "at": "5:13+6",
+          "message": "@Injectable argument must be an object literal"
+        },
+        {
+          "code": "NG1003",
+          "at": "6:1+11",
+          "message": "@Injectable must be called"
+        },
+        {
+          "code": "NG1001",
+          "at": "7:13+24",
+          "message": "@Injectable argument must be an object literal"
+        },
+        {
+          "code": "NG1001",
+          "at": "8:13+36",
+          "message": "@Injectable argument must be an object literal"
+        },
+        {
+          "code": "NG1011",
+          "at": "9:56+4",
+          "message": "@Injectable deps metadata must be an inline array"
+        },
+        {
+          "code": "NG1011",
+          "at": "10:62+11",
+          "message": "@Injectable deps metadata must be an inline array"
+        },
+        {
+          "code": "NG1002",
+          "at": "11:34+8",
+          "message": "Too many arguments to @Injectable"
+        },
+        {
+          "code": "NG1001",
+          "at": "12:13+5",
+          "message": "@Injectable argument must be an object literal"
+        },
+        {
+          "code": "NG5002",
+          "at": "13:25+7",
+          "message": "Unexpected token 'b' at column 3 in [a b]"
+        },
+        {
+          "code": "NG1001",
+          "at": "13:49+6",
+          "message": "@Injectable argument must be an object literal"
+        },
+        {
+          "code": "NG1001",
+          "at": "14:12+6",
+          "message": "@Directive argument must be an object literal"
+        },
+        {
+          "code": "NG1001",
+          "at": "14:39+6",
+          "message": "@Injectable argument must be an object literal"
+        },
+        {
+          "code": "NG1001",
+          "at": "19:13+54",
+          "message": "@Injectable argument must be an object literal"
+        }
+      ]
+    },
+    {
+      "name": "pipe_arguments",
+      "files": {
+        "pipe_arguments.ts": "import { Pipe } from '@angular/core';\nconst NAME = 'name';\nconst CONFIG = { name: 'a' };\nconst FLAGS = { pure: false };\ndeclare const no: boolean;\n@Pipe export class A1 { transform() {} }\n@Pipe(CONFIG) export class A2 { transform() {} }\n@Pipe({} as any) export class A3 { transform() {} }\n@Pipe({ pure: 1 } as any) export class A4 { transform() {} }\n@Pipe({ name: 1 as any }) export class A5 { transform() {} }\n@Pipe({ name: 'a', pure: 'x' as any }) export class A6 { transform() {} }\n@Pipe({ name: 'a', pure: true, standalone: 0 as any }) export class A7 { transform() {} }\n@Pipe({ name: 'a', pure: no }) export class A8 { transform() {} }\n@Pipe({ name: 1, pure: 1 } as any) export class A9 { transform() {} constructor(x: string) {} }\n@Pipe({ name: 'a' } satisfies {}) export class A10 { transform() {} }\n// Fine ones.\n@Pipe(({ name: 'a' })) export class V1 { transform() {} }\n@Pipe({ name: NAME } as Pipe) export class V2 { transform() {} }\n@Pipe({ name: `${NAME}s`, pure: !true, standalone: FLAGS.pure }) export class V3 { transform() {} }\n@Pipe({ name: 'a' }, 1 as any) export class V4 { transform() {} }\n"
+      },
+      "errors": [
+        {
+          "code": "NG1003",
+          "at": "6:1+5",
+          "message": "@Pipe must be called"
+        },
+        {
+          "code": "NG1001",
+          "at": "7:7+6",
+          "message": "@Pipe must have a literal argument"
+        },
+        {
+          "code": "NG2002",
+          "at": "8:7+2",
+          "message": "@Pipe decorator is missing name field"
+        },
+        {
+          "code": "NG2002",
+          "at": "9:7+11",
+          "message": "@Pipe decorator is missing name field"
+        },
+        {
+          "code": "NG1010",
+          "at": "10:15+8",
+          "message": "@Pipe.name must be a string Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "11:26+10",
+          "message": "@Pipe.pure must be a boolean Value is of type 'string'"
+        },
+        {
+          "code": "NG1010",
+          "at": "12:44+8",
+          "message": "standalone flag must be a boolean Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "13:26+2",
+          "message": "@Pipe.pure must be a boolean Value is a reference to 'no'",
+          "related": [
+            "5:15+2 Reference is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "14:15+1",
+          "message": "@Pipe.name must be a string Value is of type 'number'"
+        },
+        {
+          "code": "NG1001",
+          "at": "15:7+26",
+          "message": "@Pipe must have a literal argument"
+        }
+      ]
+    },
+    {
+      "name": "service_arguments",
+      "files": {
+        "service_arguments.ts": "import { Service } from '@angular/core';\nconst CONFIG = {};\nconst NO = false;\n@Service export class A1 {}\n@Service(CONFIG) export class A2 {}\n@Service(({})) export class A3 {}\n@Service({ autoProvided: 1 as any }) export class A4 {}\n@Service({ autoProvided: NO }) export class A5 {}\n@Service({ autoProvided: (false) }) export class A6 {}\n@Service({} as any, 1 as any, 2 as any) export class A7 {}\nexport class Base { constructor(readonly x: string) {} }\nexport class Middle extends Base {}\nconst Alias = Middle;\n@Service() export class B1 { constructor(x: string) {} }\n@Service() export class B2 extends Base {}\n@Service() export class B3 extends Middle {}\n@Service() export class B4 extends Alias {}\n@Service(CONFIG) export class B5 extends Base {}\n// Fine ones.\nexport class NoParams { constructor() {} }\ndeclare const Unknown: any;\n@Service() export class V1 {}\n@Service({ autoProvided: false, factory: () => new V2() }) export class V2 {}\n@Service() export class V3 extends NoParams {}\n@Service() export class V4 extends Base { constructor() { super(''); } }\n@Service() export class V5 extends Unknown {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG1003",
+          "at": "4:1+8",
+          "message": "@Service must be called"
+        },
+        {
+          "code": "NG1001",
+          "at": "5:10+6",
+          "message": "@Service argument must be an object literal"
+        },
+        {
+          "code": "NG1001",
+          "at": "6:10+4",
+          "message": "@Service argument must be an object literal"
+        },
+        {
+          "code": "NG1010",
+          "at": "7:10+26",
+          "message": "`autoProvided` property must be a boolean literal"
+        },
+        {
+          "code": "NG1010",
+          "at": "8:10+20",
+          "message": "`autoProvided` property must be a boolean literal"
+        },
+        {
+          "code": "NG1010",
+          "at": "9:10+25",
+          "message": "`autoProvided` property must be a boolean literal"
+        },
+        {
+          "code": "NG1002",
+          "at": "10:31+8",
+          "message": "Too many arguments to @Service"
+        },
+        {
+          "code": "NG2028",
+          "at": "14:25+2",
+          "message": "@Service class cannot use constructor dependency injection. Use the `inject` function instead"
+        },
+        {
+          "code": "NG2028",
+          "at": "15:25+2",
+          "message": "@Service class cannot use constructor dependency injection. Use the `inject` function instead"
+        },
+        {
+          "code": "NG2028",
+          "at": "16:25+2",
+          "message": "@Service class cannot use constructor dependency injection. Use the `inject` function instead"
+        },
+        {
+          "code": "NG2028",
+          "at": "17:25+2",
+          "message": "@Service class cannot use constructor dependency injection. Use the `inject` function instead"
+        },
+        {
+          "code": "NG1001",
+          "at": "18:10+6",
+          "message": "@Service argument must be an object literal"
+        }
+      ]
+    },
+    {
+      "name": "ng_module_arguments",
+      "files": {
+        "ng_module_arguments.ts": "import { CUSTOM_ELEMENTS_SCHEMA, Component, Directive, NgModule, forwardRef } from '@angular/core';\nimport { CommonModule, NgIf } from '@angular/common';\nimport { RouterModule } from '@angular/router';\ndeclare const module: any;\nconst CONFIG = {};\n@Directive({ selector: '[d]', standalone: false }) export class D {}\n@Component({ selector: 'c-c', template: '', standalone: false }) export class C {}\n@Component({ selector: 's-c', template: '' }) export class Standalone {}\nexport function fn() {}\ndeclare const external: any;\nconst LIST = [D, 1];\n@NgModule export class A1 {}\n@NgModule({}, 1 as any) export class A2 {}\n@NgModule(CONFIG) export class A3 {}\n@NgModule({ imports: 1, declarations: 2 } as any) export class A4 {}\n@NgModule({ imports: 1, exports: 2 } as any) export class A5 {}\n@NgModule({ exports: { a: 1 } } as any) export class A6 {}\n@NgModule({ bootstrap: C } as any) export class A7 {}\n@NgModule({ imports: [CommonModule, [NgIf, 'x']] } as any) export class A8 {}\n@NgModule({ declarations: [fn] } as any) export class A9 {}\n@NgModule({ declarations: LIST } as any) export class A10 {}\n@NgModule({ imports: [{ ngModule: 1 }] } as any) export class A11 {}\n@NgModule({ schemas: ['x'], id: module.id } as any) export class A12 {}\n@NgModule({ schemas: CUSTOM_ELEMENTS_SCHEMA } as any) export class A13 {}\n@NgModule({ bootstrap: [Standalone], schemas: 1 } as any) export class A14 {}\n@NgModule({ bootstrap: [Standalone] }) export class A15 { constructor(x: string) {} }\n@NgModule({ imports: [external] }) export class A16 {}\n@NgModule({ id: module.id }) export class W1 {}\n@NgModule({ id: (module.id) }) export class V1 {}\n@NgModule() export class V2 {}\n@NgModule(({ id: module['id'], bootstrap: [C, forwardRef(() => C)] }) as NgModule) export class V3 {}\n@NgModule({ schemas: [CUSTOM_ELEMENTS_SCHEMA], imports: [CommonModule, [NgIf], { ngModule: V2, providers: [] } as any] }) export class V4 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG1010",
+          "at": "9:1+23",
+          "message": "Value at position 0 in the NgModule.declarations of A9 is not a class Value is a reference to 'fn'",
+          "related": [
+            "9:17+2 Reference is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "10:15+13",
+          "message": "Value at position 0 in the NgModule.imports of A16 is not a class Value is a reference to 'external'",
+          "related": [
+            "10:15+8 Reference is declared here"
+          ]
+        },
+        {
+          "code": "NG1002",
+          "at": "12:1+9",
+          "message": "Incorrect number of arguments to @NgModule decorator"
+        },
+        {
+          "code": "NG1002",
+          "at": "13:1+23",
+          "message": "Incorrect number of arguments to @NgModule decorator"
+        },
+        {
+          "code": "NG1001",
+          "at": "14:11+6",
+          "message": "@NgModule argument must be an object literal"
+        },
+        {
+          "code": "NG1010",
+          "at": "15:39+1",
+          "message": "Expected array when reading the NgModule.declarations of A4 Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "16:22+1",
+          "message": "Expected array when reading the NgModule.imports of A5 Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "17:22+8",
+          "message": "Expected array when reading the NgModule.exports of A6 Value is of type '{ a: number }'"
+        },
+        {
+          "code": "NG1010",
+          "at": "18:24+1",
+          "message": "Expected array when reading the NgModule.bootstrap of A7 Value is a reference to 'C'",
+          "related": [
+            "7:79+1 Reference is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "19:22+27",
+          "message": "Value at position 2 in the NgModule.imports of A8 is not a reference Value is of type 'string'"
+        },
+        {
+          "code": "NG1010",
+          "at": "21:27+4",
+          "message": "Value at position 1 in the NgModule.declarations of A10 is not a reference Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "22:22+17",
+          "message": "Value at position 0 in the NgModule.imports of A11 is not a reference Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "23:22+5",
+          "message": "NgModule.schemas must be an array of schemas Value is of type '[string]'"
+        },
+        {
+          "code": "NG6100",
+          "at": "23:33+9",
+          "message": "Using 'module.id' for NgModule.id is a common anti-pattern that is ignored by the Angular compiler",
+          "warning": true
+        },
+        {
+          "code": "NG1010",
+          "at": "24:22+22",
+          "message": "NgModule.schemas must be an array Value is a reference to 'CUSTOM_ELEMENTS_SCHEMA'"
+        },
+        {
+          "code": "NG6009",
+          "at": "25:25+10",
+          "message": "The `Standalone` class is a standalone component, which can not be used in the `@NgModule.bootstrap` array. Use the `bootstrapApplication` function for bootstrap instead",
+          "related": [
+            "25:1+77 The 'bootstrap' array is present on this NgModule"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "25:47+1",
+          "message": "NgModule.schemas must be an array Value is of type 'number'"
+        },
+        {
+          "code": "NG2003",
+          "at": "26:71+1",
+          "message": "No suitable injection token for parameter 'x' of class 'A15'. Consider using the @Inject decorator to specify an injection token",
+          "related": [
+            "26:74+6 This type is not supported as injection token"
+          ]
+        },
+        {
+          "code": "NG6100",
+          "at": "28:17+9",
+          "message": "Using 'module.id' for NgModule.id is a common anti-pattern that is ignored by the Angular compiler",
+          "warning": true
+        }
+      ]
+    },
+    {
+      "name": "inherited_ctor",
+      "files": {
+        "inherited_ctor.ts": "import { Component, Directive, Inject, Injectable, NgModule, Pipe, Service } from '@angular/core';\nexport class Undecorated { constructor(readonly x: string) {} }\nexport class NoParams { constructor() {} }\nexport class Middle extends Undecorated {}\nexport class MiddleNoParams extends NoParams {}\nexport class Rest { constructor(...x: string[]) {} }\nexport class WithFac { static ɵfac: any; constructor(readonly x: string) {} }\n@Directive() export class Decorated { constructor(readonly x: NoParams) {} }\n@Directive() export class DecoratedNoCtor extends Undecorated {}\n@Directive({ jit: true }) export class Jit { constructor(readonly x: NoParams) {} }\n@Injectable() @Directive({ jit: true }) export class JitInjectable { constructor(readonly x: NoParams) {} }\n@Service() export class Srv { constructor(readonly x: NoParams) {} }\n@Pipe({ name: 'p' }) export class P { constructor(readonly x: NoParams) {} }\n@NgModule() export class M { constructor(readonly x: NoParams) {} }\nexport abstract class AbstractBase { constructor(@Inject('t') readonly x: string) {} }\nexport function mixin<T extends new (...args: any[]) => {}>(base: T) { return class extends base {}; }\nconst Alias = Undecorated;\n\n@Component({ template: '{{a b}}' }) export class A1 extends Undecorated {}\n@Directive() export class A2 extends Undecorated {}\n@Injectable() export class A3 extends Undecorated {}\n@Injectable({ providedIn: 'root' }) export class A4 extends Middle {}\n@Directive() export abstract class A5 extends Undecorated {}\n@Directive() export class A6 extends Rest {}\n@Directive() export class A7 extends DecoratedNoCtor {}\n@Directive() export class A8 extends Jit {}\n@Directive() export class A9 extends Srv {}\n@Injectable() @Directive() export class A10 extends Undecorated {}\n@Injectable() export class A11 extends AbstractBase {}\n@Directive() export class A12 extends Alias {}\n@Injectable({ providedIn: 'root', useFactory: () => 1 }) @Component({ template: '' }) export class A13 extends (Undecorated) {}\n// Fine ones.\n@Component({ template: '' }) export class V1 extends NoParams {}\n@Directive() export class V2 extends MiddleNoParams {}\n@Directive() export class V3 extends Undecorated { constructor() { super(''); } }\n@Directive() export class V4 extends WithFac {}\n@Directive() export class V5 extends Decorated {}\n@Directive() export class V6 extends JitInjectable {}\n@Directive() export class V7 extends P {}\n@Directive() export class V8 extends M {}\n@Injectable({ providedIn: 'root', useFactory: () => 1 }) export class V9 extends Undecorated {}\n@Injectable({ providedIn: 'root', useValue: 1 }) export class V10 extends Undecorated {}\n@Pipe({ name: 'v' }) export class V11 extends Undecorated {}\n@NgModule() export class V12 extends Undecorated {}\n@Directive() export class V13 extends mixin(Undecorated) {}\n@Directive({ jit: true }) export class V14 extends Undecorated {}\nexport class V15 extends Undecorated {}\n@Directive() export class V16 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG2006",
+          "at": "9:27+15",
+          "message": "The directive DecoratedNoCtor inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Directive decorator to Undecorated, or add an explicit constructor to DecoratedNoCtor"
+        },
+        {
+          "code": "NG2028",
+          "at": "12:25+3",
+          "message": "@Service class cannot use constructor dependency injection. Use the `inject` function instead"
+        },
+        {
+          "code": "NG2006",
+          "at": "19:50+2",
+          "message": "The component A1 inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Directive decorator to Undecorated, or add an explicit constructor to A1"
+        },
+        {
+          "code": "NG2006",
+          "at": "20:27+2",
+          "message": "The directive A2 inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Directive decorator to Undecorated, or add an explicit constructor to A2"
+        },
+        {
+          "code": "NG2006",
+          "at": "21:28+2",
+          "message": "The injectable A3 inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Injectable decorator to Undecorated, or add an explicit constructor to A3"
+        },
+        {
+          "code": "NG2006",
+          "at": "22:50+2",
+          "message": "The injectable A4 inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Injectable decorator to Undecorated, or add an explicit constructor to A4"
+        },
+        {
+          "code": "NG2006",
+          "at": "23:36+2",
+          "message": "The directive A5 inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Directive decorator to Undecorated, or add an explicit constructor to A5"
+        },
+        {
+          "code": "NG2006",
+          "at": "24:27+2",
+          "message": "The directive A6 inherits its constructor from Rest, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Rest's constructor. Either add a @Directive decorator to Rest, or add an explicit constructor to A6"
+        },
+        {
+          "code": "NG2006",
+          "at": "25:27+2",
+          "message": "The directive A7 inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Directive decorator to Undecorated, or add an explicit constructor to A7"
+        },
+        {
+          "code": "NG2006",
+          "at": "26:27+2",
+          "message": "The directive A8 inherits its constructor from Jit, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Jit's constructor. Either add a @Directive decorator to Jit, or add an explicit constructor to A8"
+        },
+        {
+          "code": "NG2006",
+          "at": "27:27+2",
+          "message": "The directive A9 inherits its constructor from Srv, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Srv's constructor. Either add a @Directive decorator to Srv, or add an explicit constructor to A9"
+        },
+        {
+          "code": "NG2006",
+          "at": "28:41+3",
+          "message": "The directive A10 inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Directive decorator to Undecorated, or add an explicit constructor to A10"
+        },
+        {
+          "code": "NG2006",
+          "at": "28:41+3",
+          "message": "The injectable A10 inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Injectable decorator to Undecorated, or add an explicit constructor to A10"
+        },
+        {
+          "code": "NG2006",
+          "at": "29:28+3",
+          "message": "The injectable A11 inherits its constructor from AbstractBase, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of AbstractBase's constructor. Either add a @Injectable decorator to AbstractBase, or add an explicit constructor to A11"
+        },
+        {
+          "code": "NG2006",
+          "at": "30:27+3",
+          "message": "The directive A12 inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Directive decorator to Undecorated, or add an explicit constructor to A12"
+        },
+        {
+          "code": "NG2006",
+          "at": "31:100+3",
+          "message": "The component A13 inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Directive decorator to Undecorated, or add an explicit constructor to A13"
+        }
+      ]
+    },
+    {
+      "name": "inherited_ctor_strict",
+      "options": {
+        "strictInjectionParameters": true
+      },
+      "files": {
+        "inherited_ctor_strict.ts": "import { Component, Directive, Injectable } from '@angular/core';\nexport class Undecorated { constructor(readonly x: string) {} }\n@Directive() export class Invalid { constructor(readonly x: string) {} }\n@Component({ template: '{{a b}}' }) export class A1 extends Undecorated {}\n@Component({ template: '{{a b}}' }) export class A2 extends Invalid {}\n@Injectable() export abstract class A3 extends Undecorated {}\n// Fine.\n@Directive() export abstract class V1 extends Invalid {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG2006",
+          "at": "4:50+2",
+          "message": "The component A1 inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Directive decorator to Undecorated, or add an explicit constructor to A1"
+        },
+        {
+          "code": "NG2016",
+          "at": "5:50+2",
+          "message": "The component A2 inherits its constructor from Invalid, but the latter has a constructor parameter that is not compatible with dependency injection. Either add an explicit constructor to A2 or change Invalid's constructor to use parameters that are valid for DI"
+        },
+        {
+          "code": "NG2006",
+          "at": "6:37+2",
+          "message": "The injectable A3 inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Injectable decorator to Undecorated, or add an explicit constructor to A3"
+        }
+      ]
+    },
+    {
+      "name": "inherited_ctor_of_import",
+      "files": {
+        "inherited_ctor_of_import.ts": "import { Component, Directive, Injectable, Service } from '@angular/core';\nimport * as ns from './base';\nimport { Alias, Decorated, Derived, Jit, NoParams, Undecorated } from './base';\nimport DefaultBase from './default';\n@Component({ template: '' }) export class A1 extends Undecorated {}\n@Directive() export class A2 extends ns.Undecorated {}\n@Injectable() export class A3 extends Alias {}\n@Injectable() export class A4 extends Derived {}\n@Directive() export class A5 extends DefaultBase {}\n@Service() export class A6 extends Derived {}\n@Service() export class A7 extends Decorated {}\n@Component({ template: '' }) export class A8 extends Jit {}\n// Fine ones.\n@Directive() export class V1 extends Decorated {}\n@Directive() export class V2 extends NoParams {}\n@Service() export class V3 extends NoParams {}\n@Directive() export class V4 extends Undecorated { constructor() { super(''); } }\n",
+        "base.ts": "import { Directive, Inject } from '@angular/core';\nimport DefaultBase from './default';\nexport class Undecorated { constructor(readonly x: string) {} }\nexport class NoParams { constructor() {} }\n@Directive() export class Decorated { constructor(@Inject('t') readonly x: string) {} }\n@Directive({ jit: true }) export class Jit { constructor(readonly x: NoParams) {} }\nexport class Derived extends DefaultBase {}\nexport const Alias = Undecorated;\n",
+        "default.ts": "export default class Root { constructor(...x: string[]) {} }\n"
+      },
+      "errors": [
+        {
+          "code": "NG2006",
+          "file": "inherited_ctor_of_import.ts",
+          "at": "5:43+2",
+          "message": "The component A1 inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Directive decorator to Undecorated, or add an explicit constructor to A1"
+        },
+        {
+          "code": "NG2006",
+          "file": "inherited_ctor_of_import.ts",
+          "at": "6:27+2",
+          "message": "The directive A2 inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Directive decorator to Undecorated, or add an explicit constructor to A2"
+        },
+        {
+          "code": "NG2006",
+          "file": "inherited_ctor_of_import.ts",
+          "at": "7:28+2",
+          "message": "The injectable A3 inherits its constructor from Undecorated, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Undecorated's constructor. Either add a @Injectable decorator to Undecorated, or add an explicit constructor to A3"
+        },
+        {
+          "code": "NG2006",
+          "file": "inherited_ctor_of_import.ts",
+          "at": "8:28+2",
+          "message": "The injectable A4 inherits its constructor from Root, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Root's constructor. Either add a @Injectable decorator to Root, or add an explicit constructor to A4"
+        },
+        {
+          "code": "NG2006",
+          "file": "inherited_ctor_of_import.ts",
+          "at": "9:27+2",
+          "message": "The directive A5 inherits its constructor from Root, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Root's constructor. Either add a @Directive decorator to Root, or add an explicit constructor to A5"
+        },
+        {
+          "code": "NG2028",
+          "file": "inherited_ctor_of_import.ts",
+          "at": "10:25+2",
+          "message": "@Service class cannot use constructor dependency injection. Use the `inject` function instead"
+        },
+        {
+          "code": "NG2028",
+          "file": "inherited_ctor_of_import.ts",
+          "at": "11:25+2",
+          "message": "@Service class cannot use constructor dependency injection. Use the `inject` function instead"
+        },
+        {
+          "code": "NG2006",
+          "file": "inherited_ctor_of_import.ts",
+          "at": "12:43+2",
+          "message": "The component A8 inherits its constructor from Jit, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Jit's constructor. Either add a @Directive decorator to Jit, or add an explicit constructor to A8"
+        }
+      ]
     }
   ]
 }

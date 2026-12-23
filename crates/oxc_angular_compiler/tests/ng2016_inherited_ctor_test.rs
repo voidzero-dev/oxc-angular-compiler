@@ -21,7 +21,8 @@ import {Component, Directive, Pipe, NgModule, Injectable, Inject, Service} from 
 const ABS_BASE: &str =
     "@Injectable() export abstract class AbsBase { constructor(x: string) {} }\n";
 
-/// `(kind, class, base)` of each NG2016, in order, and the other messages.
+/// `(kind, class, base)` of each NG2016, in order, with ` (NG2006)` after the
+/// kind for a base without a decorator, and the other messages.
 fn ng2016(body: &str, options: &TransformOptions) -> (Vec<(String, String, String)>, Vec<String>) {
     let source = format!("{PRELUDE}{body}");
     let allocator = Allocator::default();
@@ -44,7 +45,8 @@ fn ng2016(body: &str, options: &TransformOptions) -> (Vec<(String, String, Strin
         let label = &d.labels.as_slice()[0];
         let start = label.offset() as usize;
         assert_eq!(&source[start..start + label.len() as usize], class);
-        found.push((kind.to_string(), class.to_string(), base.to_string()));
+        let note = if d.code.to_string() == "NG2006" { " (NG2006)" } else { "" };
+        found.push((format!("{kind}{note}"), class.to_string(), base.to_string()));
     }
     (found, other)
 }
@@ -234,6 +236,7 @@ export class HB { constructor(x: string) {} static ɵprov = null as any; }
         found,
         triples(&[
             ("injectable", "I30", "CB2"),
+            ("injectable (NG2006)", "I31", "JB"),
             ("injectable", "I32", "HB"),
             ("directive", "D5", "UV"),
             ("component", "C5", "SD"),

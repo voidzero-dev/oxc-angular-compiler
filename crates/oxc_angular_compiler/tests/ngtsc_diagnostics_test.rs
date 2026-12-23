@@ -150,3 +150,27 @@ fn checks_only_what_the_version_checks() {
         assert_eq!(codes_with_version(source, since), [code], "{since}");
     }
 }
+
+/// ngtsc throws this one when it writes the file, so it is not among its
+/// diagnostics: `Code: 9001, Message: Injectables cannot contain a static ɵprov
+/// property, because the compiler is going to generate one.`
+#[test]
+fn reports_a_static_prov() {
+    for (decorator, kind) in [("Injectable", "Injectables"), ("Service", "Services")] {
+        let source = format!(
+            "import {{ {decorator} }} from '@angular/core';
+            @{decorator}() export class A {{ static ɵprov = 1; }}
+            @{decorator}() export class B {{ static ɵfoo = 1; }}
+            export class C {{ static ɵprov = 1; }}"
+        );
+        let allocator = Allocator::default();
+        let result = transform_angular_file(&allocator, "test.ts", &source, None, None);
+        let errors: Vec<String> = result.diagnostics.iter().map(ToString::to_string).collect();
+        let expected = format!(
+            "{kind} cannot contain a static ɵprov property, because the compiler is going to \
+             generate one."
+        );
+        assert_eq!(errors, [expected]);
+        assert_eq!(result.diagnostics[0].code.to_string(), "NG9001");
+    }
+}

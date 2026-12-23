@@ -11,6 +11,7 @@ mod class_errors;
 #[cfg(feature = "cross_file_elision")]
 mod cross_file_elision;
 mod decorator;
+mod decorator_errors;
 mod defer_resolver;
 mod definition;
 mod dependency;

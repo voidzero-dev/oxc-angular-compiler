@@ -2010,7 +2010,7 @@ pub(crate) struct DecoratorQueries<'a> {
 const QUERY_TYPES: &[&str] = &["ViewChild", "ViewChildren", "ContentChild", "ContentChildren"];
 
 /// ngtsc's `unwrapExpression`: parentheses and `as` casts.
-pub(super) fn unwrap_expression<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
+pub(crate) fn unwrap_expression<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
     loop {
         expr = match expr {
             Expression::ParenthesizedExpression(e) => &e.expression,

@@ -245,12 +245,11 @@ export class AppModule {}
 #[test]
 fn an_unreadable_scope_leaves_the_module_as_before() {
     let dir = TempDir::new().unwrap();
-    for imports in ["[Missing]", "[makeModules()]", "[UnknownPkgModule]"] {
+    for imports in ["[UNKNOWN]", "[makeModules()]", "[UnknownPkgModule]"] {
         let source = format!(
             r"
 import {{ Component, NgModule }} from '@angular/core';
-import {{ UnknownPkgModule }} from 'unknown-pkg';
-declare const Missing: any;
+import {{ UNKNOWN, UnknownPkgModule }} from 'unknown-pkg';
 declare function makeModules(): any[];
 @Component({{ selector: 'app', template: '', standalone: false }}) export class App {{}}
 @NgModule({{ declarations: [App], imports: {imports} }})

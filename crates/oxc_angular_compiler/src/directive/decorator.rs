@@ -2078,38 +2078,36 @@ fn injectable_requires_valid_ctor(decorator: &Decorator<'_>) -> Option<bool> {
     }
 }
 
-/// NG2016 from ngtsc's `checkInheritanceOfInjectable`, under
-/// `strictInjectionParameters` only.
+/// The errors of ngtsc's `checkInheritanceOfInjectable`
+/// (annotations/common/src/diagnostics.ts) for a class with no constructor of
+/// its own, whose base has one with parameters:
 ///
-/// It reports (annotations/common/src/diagnostics.ts) a concrete class with
-/// no constructor of its own whose decorated base has a constructor
-/// parameter with no DI token. ngtsc checks a `@Component` or
-/// `@Directive` (not `jit: true`), then an `@Injectable` whose metadata
-/// needs a valid constructor; not a `@Pipe` or `@NgModule`. A class with
-/// both a component and an injectable decorator gets both errors.
-/// `injectable_only` checks the `@Injectable` alone (a class oxc keeps as
-/// is, or one whose component or directive metadata has an error). Same logic in @angular/compiler-cli 19.2.15, 20.3.15, 21.2.27 and
-/// 22.3.0.
+/// - NG2006 when the base has no Angular decorator, so no `ɵfac` to call.
+/// - NG2016 when the base is decorated and a parameter has no DI token. That's
+///   for a concrete class under `strictInjectionParameters` only (`strict`).
+///
+/// ngtsc checks a `@Component` or `@Directive` (not `jit: true`), then an
+/// `@Injectable` whose metadata needs a valid constructor; not a `@Pipe` or
+/// `@NgModule`. A class with both a component and an injectable decorator gets
+/// both errors. `injectable_only` checks the `@Injectable` alone (a class oxc
+/// keeps as is, or one whose component or directive metadata has an error).
+/// Same logic in @angular/compiler-cli 19.2.15, 20.3.15, 21.2.27 and 22.3.0.
 ///
 /// Each handler reads only the first decorator of its kind, as ngtsc's
 /// `findAngularDecorator` does.
 ///
-/// A base declared in this file is followed here. A base imported from
-/// another module is handed to `imported`, which answers with the name of
-/// the base whose constructor is invalid, or `None` (see [`ImportedBase`]).
-/// ngtsc's NG2006 (a base with no Angular decorator, or one whose analysis
-/// failed) is not reported.
-pub fn inherited_ctor_errors<'a>(
+/// `inherited` finds the constructor (see [`inherited_ctor`]): it only runs for
+/// a class these checks are about.
+pub(crate) fn inherited_ctor_errors<'a>(
     class: &'a Class<'a>,
-    import_map: &crate::component::ImportMap<'a>,
     consts: &StringConsts<'a>,
-    scope: StrictScope<'_, 'a>,
+    strict: bool,
     injectable_only: bool,
-    imported: &dyn Fn(ImportedBase) -> Option<std::string::String>,
+    inherited: impl FnOnce() -> Option<InheritedCtor>,
 ) -> std::vec::Vec<OxcDiagnostic> {
     let mut errors = std::vec::Vec::new();
     let Some(id) = class.id.as_ref() else { return errors };
-    if class.r#abstract {
+    if class.heritage.is_none() || crate::util::find_constructor(class).is_some() {
         return errors;
     }
     let mut kinds = std::vec::Vec::new();
@@ -2134,18 +2132,24 @@ pub fn inherited_ctor_errors<'a>(
     {
         kinds.push("injectable");
     }
-    if kinds.is_empty() || crate::util::find_constructor(class).is_some() {
+    if kinds.is_empty() {
         return errors;
     }
-    let Some(base_name) =
-        invalid_ctor_from(class, import_map, consts, scope, imported, MAX_BASE_STEPS)
-    else {
-        return errors;
-    };
-    let name = id.name.as_str();
+    let Some(ctor) = inherited() else { return errors };
+    let (name, base_name) = (id.name.as_str(), &ctor.class_name);
     for kind in kinds {
-        errors.push(
-            ng_error(
+        let (code, message) = match ctor.kind {
+            CtorKind::Undecorated => (
+                ErrorCode::DirectiveInheritsUndecoratedCtor,
+                format!(
+                    "The {kind} {name} inherits its constructor from {base_name}, but the latter \
+                     does not have an Angular decorator of its own. Dependency injection will not \
+                     be able to resolve the parameters of {base_name}'s constructor. Either add a \
+                     @{} decorator to {base_name}, or add an explicit constructor to {name}.",
+                    if kind == "injectable" { "Injectable" } else { "Directive" }
+                ),
+            ),
+            CtorKind::Invalid if strict && !class.r#abstract => (
                 ErrorCode::InjectableInheritsInvalidConstructor,
                 format!(
                     "The {kind} {name} inherits its constructor from {base_name}, but the latter \
@@ -2153,21 +2157,22 @@ pub fn inherited_ctor_errors<'a>(
                      Either add an explicit constructor to {name} or change {base_name}'s \
                      constructor to use parameters that are valid for DI."
                 ),
-            )
-            .with_label(id.span),
-        );
+            ),
+            _ => break,
+        };
+        errors.push(ng_error(code, message).with_label(id.span));
     }
     errors
 }
 
-/// How many `extends` clauses the NG2016 walk reads, across all files: a
+/// How many `extends` clauses the walk of [`inherited_ctor`] reads, across all files: a
 /// bound for `class A extends B {} class B extends A {}`.
 const MAX_BASE_STEPS: u32 = 64;
 
 /// A base class that an `extends` clause reads from another module, for the
-/// NG2016 walk to go on in the file that declares it.
+/// walk of [`inherited_ctor`] to go on in the file that declares it.
 #[derive(Debug, Clone)]
-pub struct ImportedBase {
+pub(crate) struct ImportedBase {
     /// The module specifier, as the file with the `extends` clause writes it.
     pub module: std::string::String,
     /// The export of the module (`"default"` for a default import), then
@@ -2179,43 +2184,114 @@ pub struct ImportedBase {
     pub steps_left: u32,
 }
 
-/// ngtsc's `findInheritedCtor` from `start`, with an invalid result: the
-/// name of the first class from `start` up its bases that has a
-/// constructor, when that constructor has a parameter with no DI token and
-/// ngtsc's `InjectableClassRegistry` holds the class with `ctorDeps:
-/// 'invalid'`. `start` itself counts: the walk starts at a class with no
-/// constructor for NG2016, and at the imported base when it goes on in the
-/// base's file. A base imported from another module is handed to
-/// `imported`. At most `steps` `extends` clauses are read.
-pub(crate) fn invalid_ctor_from<'a>(
+/// The constructor a class inherits.
+#[derive(Debug, Clone)]
+pub(crate) struct InheritedCtor {
+    /// The class that declares it.
+    pub class_name: std::string::String,
+    pub kind: CtorKind,
+}
+
+/// What ngtsc's checks need of an inherited constructor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CtorKind {
+    /// It has no parameters.
+    Empty,
+    /// It has parameters, and the class has no Angular decorator.
+    Undecorated,
+    /// It has parameters, and the class has an Angular decorator.
+    Decorated,
+    /// Like `Decorated`, and a parameter has no DI token: ngtsc's
+    /// `InjectableClassRegistry` holds the class with `ctorDeps: 'invalid'`.
+    Invalid,
+}
+
+/// The file the walk of [`inherited_ctor`] is in.
+#[derive(Clone, Copy)]
+pub(crate) struct CtorScope<'s, 'a> {
+    pub consts: &'s StringConsts<'a>,
+    /// To resolve names where they are written, and to tell
+    /// [`CtorKind::Invalid`]: only the classes and `const`s at the top level of
+    /// the file are followed without it.
+    pub full: Option<(&'s crate::component::ImportMap<'a>, StrictScope<'s, 'a>)>,
+}
+
+/// The first constructor above `class`, of the class its `extends` clause names
+/// or that one's bases (ngtsc's `findInheritedCtor`): only called for a class
+/// without one. A base imported from another module is handed to `imported`.
+pub(crate) fn inherited_ctor<'a>(
+    class: &'a Class<'a>,
+    scope: CtorScope<'_, 'a>,
+    imported: &dyn Fn(ImportedBase) -> Option<InheritedCtor>,
+) -> Option<InheritedCtor> {
+    first_ctor(class, scope, imported, MAX_BASE_STEPS)
+}
+
+/// The first constructor from `start` up its bases: `start` itself counts, for
+/// the walk that goes on at an imported base in the base's file. At most
+/// `steps` `extends` clauses are read.
+pub(crate) fn first_ctor<'a>(
     start: &'a Class<'a>,
-    import_map: &crate::component::ImportMap<'a>,
-    consts: &StringConsts<'a>,
-    scope: StrictScope<'_, 'a>,
-    imported: &dyn Fn(ImportedBase) -> Option<std::string::String>,
+    scope: CtorScope<'_, 'a>,
+    imported: &dyn Fn(ImportedBase) -> Option<InheritedCtor>,
     steps: u32,
-) -> Option<std::string::String> {
+) -> Option<InheritedCtor> {
+    let consts = scope.consts;
     let evaluator = Evaluator::new(consts);
     let mut current = start;
     let mut steps_left = steps;
-    while crate::util::find_constructor(current).is_none() {
+    let ctor = loop {
+        if let Some(ctor) = crate::util::find_constructor(current) {
+            break ctor;
+        }
         steps_left = steps_left.checked_sub(1)?;
         // `readBaseClass`: anything but a class stops the walk.
-        match base_class(current, &evaluator, consts, scope)? {
+        match base_class(current, &evaluator, consts, scope.full.map(|(_, scope)| scope))? {
             BaseClass::Local(base) => current = base,
             BaseClass::Imported { module, path } => {
                 return imported(ImportedBase { module, path, steps_left });
             }
         }
-    }
-    // Parameter decorator errors fail the class's analysis.
-    if !param_decorator_errors(current, consts).is_empty() {
-        return None;
-    }
-    let _invalid = first_missing_token(current, import_map, consts, Some(scope))?;
-    registers_invalid_ctor(current, consts)
-        .then(|| current.id.as_ref().map(|id| id.name.to_string()))
-        .flatten()
+    };
+    let params = &ctor.value.params;
+    let kind = if params.items.is_empty() && params.rest.is_none() {
+        CtorKind::Empty
+    } else if !registers_injectable(current, consts) {
+        CtorKind::Undecorated
+    } else if let Some((import_map, scope)) = scope.full
+        && registers_invalid_ctor(current, consts)
+        // Parameter decorator errors fail the class's analysis.
+        && param_decorator_errors(current, consts).is_empty()
+        && first_missing_token(current, import_map, consts, Some(scope)).is_some()
+    {
+        CtorKind::Invalid
+    } else {
+        CtorKind::Decorated
+    };
+    Some(InheritedCtor { class_name: current.id.as_ref()?.name.to_string(), kind })
+}
+
+/// Whether ngtsc has the constructor of `class` in its
+/// `InjectableClassRegistry`: a class with an Angular decorator, except
+/// `@Service` and one that `jit: true` keeps from being analyzed, or a class
+/// with a static `ɵprov` or `ɵfac`. A class whose decorator has an error counts:
+/// that error is the one to fix.
+fn registers_injectable<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>) -> bool {
+    class.decorators.iter().any(|decorator| {
+        match super::angular_class_decorator(decorator, consts) {
+            Some("Component" | "Directive" | "NgModule") => class_decorator_config(decorator)
+                .is_none_or(|config| config_property(config, "jit").is_none()),
+            name => name.is_some(),
+        }
+    }) || has_injectable_fields(class)
+}
+
+/// ngtsc's `hasInjectableFields`.
+fn has_injectable_fields(class: &Class<'_>) -> bool {
+    class.body.body.iter().any(|element| {
+        element.r#static()
+            && element.static_name().is_some_and(|name| name == "ɵprov" || name == "ɵfac")
+    })
 }
 
 /// What an `extends` clause names (see [`base_class`]).
@@ -2239,7 +2315,7 @@ fn base_class<'a>(
     class: &'a Class<'a>,
     evaluator: &Evaluator<'_, 'a>,
     consts: &StringConsts<'a>,
-    scope: StrictScope<'_, 'a>,
+    scope: Option<StrictScope<'_, 'a>>,
 ) -> Option<BaseClass<'a>> {
     use oxc_ast_visit::Visit;
     struct NestedRead<'s> {
@@ -2259,6 +2335,8 @@ fn base_class<'a>(
     }
 
     let expr = &class.heritage.as_ref()?.expression;
+    let of_value = || base_of_value(evaluator.evaluate(expr), BaseRef::Expr(expr), consts.scope());
+    let Some(scope) = scope else { return of_value() };
     if scope.in_merged_namespace(class) {
         return None;
     }
@@ -2280,7 +2358,7 @@ fn base_class<'a>(
     if reads.found {
         return None;
     }
-    base_of_value(evaluator.evaluate(expr), BaseRef::Expr(expr), consts.scope())
+    of_value()
 }
 
 /// A base class reference as written: the expression of an `extends`
@@ -2329,28 +2407,25 @@ fn base_of_value<'a>(
     }
 }
 
-/// [`invalid_ctor_from`] for the class the top-level variable `name` of the
-/// file is an alias of: a class of the file (`const Alias = Base`) or an
-/// import. Reading the alias takes a step. The walk goes on here in the file
-/// that exports an imported base under such a name.
+/// [`first_ctor`] for the class the top-level variable `name` of the file is an
+/// alias of: a class of the file (`const Alias = Base`) or an import. Reading
+/// the alias takes a step. The walk goes on here in the file that exports an
+/// imported base under such a name.
 #[cfg(feature = "cross_file_elision")]
-pub(crate) fn invalid_ctor_of_alias<'a>(
+pub(crate) fn first_ctor_of_alias<'a>(
     name: &'a str,
-    import_map: &crate::component::ImportMap<'a>,
-    consts: &StringConsts<'a>,
-    scope: StrictScope<'_, 'a>,
-    imported: &dyn Fn(ImportedBase) -> Option<std::string::String>,
+    scope: CtorScope<'_, 'a>,
+    imported: &dyn Fn(ImportedBase) -> Option<InheritedCtor>,
     steps: u32,
-) -> Option<std::string::String> {
+) -> Option<InheritedCtor> {
     let steps_left = steps.checked_sub(1)?;
+    let consts = scope.consts;
     match base_of_value(
         Evaluator::new(consts).evaluate_name(name),
         BaseRef::Name(name),
         consts.scope(),
     )? {
-        BaseClass::Local(class) => {
-            invalid_ctor_from(class, import_map, consts, scope, imported, steps_left)
-        }
+        BaseClass::Local(class) => first_ctor(class, scope, imported, steps_left),
         BaseClass::Imported { module, path } => imported(ImportedBase { module, path, steps_left }),
     }
 }
@@ -2419,12 +2494,7 @@ fn registers_invalid_ctor<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>) -
             })
         })
     });
-    lenient_injectable
-        || lenient_directive
-        || class.body.body.iter().any(|element| {
-            element.r#static()
-                && element.static_name().is_some_and(|name| name == "ɵprov" || name == "ɵfac")
-        })
+    lenient_injectable || lenient_directive || has_injectable_fields(class)
 }
 
 /// A class decorator's argument, as `@Directive` and `@Component` read it:

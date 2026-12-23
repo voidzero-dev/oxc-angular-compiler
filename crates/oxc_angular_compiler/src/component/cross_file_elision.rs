@@ -165,7 +165,7 @@ struct Inner {
     this: Weak<Inner>,
     /// Memoized NgModule scope reads (see [`ng_module_scope`]).
     scope: ng_module_scope::ScopeState,
-    /// Memoized NG2016 verdicts of imported bases (see [`inherited_ctor`]).
+    /// Memoized constructors of imported bases (see [`inherited_ctor`]).
     ctor: inherited_ctor::CtorState,
     /// File path -> what the `const enum` lookups read of it (see
     /// [`const_enums`]).

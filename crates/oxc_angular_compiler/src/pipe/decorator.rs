@@ -9,7 +9,7 @@ use oxc_span::Span;
 use oxc_str::Ident;
 
 use super::metadata::{R3DependencyMetadata as PipeDependencyMetadata, R3PipeMetadata};
-use crate::directive::StringConsts;
+use crate::directive::{Evaluator, StringConsts, evaluate_boolean};
 use crate::factory::R3DependencyMetadata;
 use crate::output::ast::{OutputExpression, ReadVarExpr};
 use crate::output::oxc_converter::convert_oxc_expression;
@@ -150,7 +150,7 @@ pub fn extract_pipe_metadata_in<'a>(
     class: &'a Class<'a>,
     implicit_standalone: bool,
     source_text: Option<&'a str>,
-    consts: Option<&StringConsts<'_>>,
+    consts: Option<&StringConsts<'a>>,
 ) -> Option<PipeMetadata<'a>> {
     // Get the class name
     let class_name: Ident<'a> = class.id.as_ref()?.name.clone().into();
@@ -168,15 +168,15 @@ pub fn extract_pipe_metadata_in<'a>(
     for (name, prop) in crate::directive::config_options(config_obj) {
         match name {
             "name" => {
-                metadata.pipe_name = extract_string_value(&prop.value);
+                metadata.pipe_name = extract_string_value(allocator, &prop.value, consts);
             }
             "pure" => {
-                if let Some(value) = extract_boolean_value(&prop.value) {
+                if let Some(value) = extract_boolean_value(&prop.value, consts) {
                     metadata.pure = value;
                 }
             }
             "standalone" => {
-                if let Some(value) = extract_boolean_value(&prop.value) {
+                if let Some(value) = extract_boolean_value(&prop.value, consts) {
                     metadata.standalone = value;
                 }
             }
@@ -231,21 +231,35 @@ fn is_pipe_call(callee: &Expression<'_>) -> bool {
     }
 }
 
-/// Extract a string value from an expression.
-fn extract_string_value<'a>(expr: &Expression<'a>) -> Option<Ident<'a>> {
-    match expr {
-        Expression::StringLiteral(lit) => lit.value.as_str().map(Ident::from),
-        Expression::TemplateLiteral(tpl) if tpl.expressions.is_empty() => {
+/// Extract a string value from an expression, evaluated with the file's
+/// `consts`.
+fn extract_string_value<'a>(
+    allocator: &'a Allocator,
+    expr: &'a Expression<'a>,
+    consts: Option<&StringConsts<'a>>,
+) -> Option<Ident<'a>> {
+    match (expr, consts) {
+        (Expression::StringLiteral(lit), _) => lit.value.as_str().map(Ident::from),
+        (Expression::TemplateLiteral(tpl), _) if tpl.expressions.is_empty() => {
             tpl.quasis.first().and_then(|q| q.value.cooked?.as_str()).map(Ident::from)
+        }
+        (_, Some(consts)) => {
+            let value = Evaluator::new(consts).evaluate(expr);
+            value.as_str().map(|value| Ident::from(allocator.alloc_str(value)))
         }
         _ => None,
     }
 }
 
-/// Extract a boolean value from an expression.
-fn extract_boolean_value(expr: &Expression<'_>) -> Option<bool> {
-    match expr {
-        Expression::BooleanLiteral(lit) => Some(lit.value.into()),
+/// Extract a boolean value from an expression, evaluated with the file's
+/// `consts`.
+fn extract_boolean_value<'a>(
+    expr: &'a Expression<'a>,
+    consts: Option<&StringConsts<'a>>,
+) -> Option<bool> {
+    match (expr, consts) {
+        (Expression::BooleanLiteral(lit), _) => Some(lit.value),
+        (_, Some(consts)) => evaluate_boolean(expr, consts).ok(),
         _ => None,
     }
 }

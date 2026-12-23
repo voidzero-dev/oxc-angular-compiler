@@ -3558,9 +3558,9 @@ pub(crate) fn transform_error<'a>(
     }
 }
 
-/// The node of ngtsc's `value.node` for a transform: a function expression,
-/// the declaration a reference resolves to, or else the expression written.
-fn value_node_span(value: &Value<'_>, expr_span: Span, scope: &FileScope<'_>) -> Span {
+/// The node of ngtsc's `value.node`: a function expression, the declaration a
+/// reference resolves to, or else the expression written.
+pub(crate) fn value_node_span(value: &Value<'_>, expr_span: Span, scope: &FileScope<'_>) -> Span {
     let visible = |name: &str| scope.declarations(scope.home_block(name));
     let span = match value {
         Value::Function(def) => Some(def.span()),

@@ -33,6 +33,9 @@ pub(crate) use compiler::{
 pub(crate) use decorator::find_directive_decorator;
 pub(crate) use decorator::host_errors;
 pub(crate) use decorator::{
+    CtorKind, CtorScope, ImportedBase, InheritedCtor, inherited_ctor, inherited_ctor_errors,
+};
+pub(crate) use decorator::{
     HostKey, HostValue, angular_decorator_config, directive_flag_error, evaluate_host_metadata,
     evaluate_string_value, evaluate_style_urls, evaluate_styles, selector_syntax_error,
     styles_error,
@@ -42,9 +45,9 @@ pub(crate) use decorator::{
     initializer_api, initializer_api_call,
 };
 pub use decorator::{
-    ImportedBase, StrictScope, StringConsts, collect_string_consts, decorator_io_errors,
-    extract_directive_metadata, find_directive_decorator_span, inherited_ctor_errors,
-    injectable_param_token_error, param_decorator_errors, param_token_error,
+    StrictScope, StringConsts, collect_string_consts, decorator_io_errors,
+    extract_directive_metadata, find_directive_decorator_span, injectable_param_token_error,
+    param_decorator_errors, param_token_error,
 };
 pub(crate) use decorator::{
     class_decorator_config, config_options, config_property, extract_control_create,
@@ -53,14 +56,16 @@ pub(crate) use decorator::{
 };
 pub(crate) use decorator::{evaluate_host_directives, host_directives_error};
 #[cfg(feature = "cross_file_elision")]
-pub(crate) use decorator::{invalid_ctor_from, invalid_ctor_of_alias};
+pub(crate) use decorator::{first_ctor, first_ctor_of_alias};
 pub use definition::{DirectiveDefinitions, generate_directive_definitions};
 pub(crate) use dts_type::{quote as ts_string_literal, quote_literal as quote_string_literal};
 pub(crate) use enclosing::EnclosingBindings;
 pub use evaluator::input_transform_types;
 #[cfg(feature = "cross_file_elision")]
 pub(crate) use evaluator::{Budget, ForeignRef, ImportValueResolver, StaticValue};
-pub(crate) use evaluator::{Evaluator, RefKind, Value, evaluate_boolean, evaluate_core_enum};
+pub(crate) use evaluator::{
+    Evaluator, RefKind, Value, evaluate_boolean, evaluate_core_enum, value_node_span,
+};
 pub use metadata::{
     ControlCreate, QueryPredicate, R3DirectiveMetadata, R3DirectiveMetadataBuilder,
     R3HostDirectiveMetadata, R3HostMetadata, R3InputMetadata, R3QueryMetadata,
@@ -70,10 +75,11 @@ pub(crate) use metadata::{
     template_uses_animate_leave, template_uses_animations,
 };
 pub(crate) use property_decorators::{
-    angular_class_decorator, angular_core_identifier, angular_member_decorator,
-    angular_param_decorator, decorator_written_name, forward_ref_target, is_angular_core_decorator,
-    parse_decorator_queries, try_parse_signal_input, try_parse_signal_model,
-    try_parse_signal_output, try_unwrap_forward_ref, unwrap_initializer_api_expr,
+    angular_class_decorator, angular_core_decorator, angular_core_identifier,
+    angular_member_decorator, angular_param_decorator, decorator_written_name, forward_ref_target,
+    is_angular_core_decorator, parse_decorator_queries, try_parse_signal_input,
+    try_parse_signal_model, try_parse_signal_output, try_unwrap_forward_ref, unwrap_expression,
+    unwrap_initializer_api_expr,
 };
 pub use property_decorators::{
     extract_class_queries, extract_content_queries, extract_host_bindings, extract_host_listeners,

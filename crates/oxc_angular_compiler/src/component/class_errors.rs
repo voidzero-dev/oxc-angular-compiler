@@ -20,11 +20,11 @@ use crate::directive::{
 };
 use crate::util::DeclaredClass;
 
-/// A class of this file that `imports` names, and where.
+/// A class of this file that `imports` or another list names, and where.
 #[derive(Clone, Copy)]
 pub(crate) struct LocalImport<'a> {
-    class: &'a Class<'a>,
-    origin: Span,
+    pub(super) class: &'a Class<'a>,
+    pub(super) origin: Span,
 }
 
 /// The node an error about a value points at: an expression, or `...x`.
@@ -120,7 +120,7 @@ impl<'a> ImportsCheck<'_, 'a> {
             _ => None,
         };
         let written = written
-            .map(|written| self.written_elements(written))
+            .map(|written| written_elements(written, &self.evaluator))
             .filter(|written| written.len() == values.len());
         for (index, value) in values.iter().enumerate() {
             let written = written.as_ref().and_then(|written| written[index]);
@@ -171,38 +171,40 @@ impl<'a> ImportsCheck<'_, 'a> {
             }
         }
     }
+}
 
-    /// How each value of the array `expr` is written in it: `None` for one that
-    /// comes from elsewhere (`...LIST`).
-    fn written_elements(
-        &self,
-        expr: &'a Expression<'a>,
-    ) -> std::vec::Vec<Option<&'a Expression<'a>>> {
-        let elements = match expr {
-            Expression::ParenthesizedExpression(e) => return self.written_elements(&e.expression),
-            Expression::TSAsExpression(e) => return self.written_elements(&e.expression),
-            Expression::TSNonNullExpression(e) => return self.written_elements(&e.expression),
-            Expression::ArrayExpression(array) => &array.elements,
-            _ => return std::vec::Vec::new(),
-        };
-        let mut written = std::vec::Vec::with_capacity(elements.len());
-        for element in elements {
-            match element {
-                ArrayExpressionElement::SpreadElement(spread) => {
-                    match self.evaluator.evaluate(&spread.argument) {
-                        Value::Array(values) => {
-                            let mut inner = self.written_elements(&spread.argument);
-                            inner.resize(values.len(), None);
-                            written.extend(inner);
-                        }
-                        _ => written.push(None),
-                    }
-                }
-                element => written.push(element.as_expression()),
-            }
+/// How each value of the array `expr` is written in it: `None` for one that
+/// comes from elsewhere (`...LIST`).
+pub(super) fn written_elements<'a>(
+    expr: &'a Expression<'a>,
+    evaluator: &Evaluator<'_, 'a>,
+) -> std::vec::Vec<Option<&'a Expression<'a>>> {
+    let elements = match expr {
+        Expression::ParenthesizedExpression(e) => {
+            return written_elements(&e.expression, evaluator);
         }
-        written
+        Expression::TSAsExpression(e) => return written_elements(&e.expression, evaluator),
+        Expression::TSNonNullExpression(e) => return written_elements(&e.expression, evaluator),
+        Expression::ArrayExpression(array) => &array.elements,
+        _ => return std::vec::Vec::new(),
+    };
+    let mut written = std::vec::Vec::with_capacity(elements.len());
+    for element in elements {
+        match element {
+            ArrayExpressionElement::SpreadElement(spread) => {
+                match evaluator.evaluate(&spread.argument) {
+                    Value::Array(values) => {
+                        let mut inner = written_elements(&spread.argument, evaluator);
+                        inner.resize(values.len(), None);
+                        written.extend(inner);
+                    }
+                    _ => written.push(None),
+                }
+            }
+            element => written.push(element.as_expression()),
+        }
     }
+    written
 }
 
 /// The value `deferredImports` is written with for the block `name`.
@@ -219,7 +221,7 @@ fn block_dependencies<'a>(expr: &'a Expression<'a>, name: &str) -> Option<&'a Ex
 /// Whether ngtsc has the same `value` for `written`, whatever the other files
 /// are. The evaluator gives a dynamic value to what it can't read here, which
 /// ngtsc may; only for an expression ngtsc doesn't evaluate is it one there too.
-fn is_certain(value: &Value<'_>, written: Option<&Expression<'_>>) -> bool {
+pub(super) fn is_certain(value: &Value<'_>, written: Option<&Expression<'_>>) -> bool {
     fn is_never_evaluated(expr: &Expression<'_>) -> bool {
         match expr {
             Expression::ParenthesizedExpression(e) => is_never_evaluated(&e.expression),
@@ -246,7 +248,10 @@ fn is_certain(value: &Value<'_>, written: Option<&Expression<'_>>) -> bool {
 /// ngtsc's `Reference.getOriginForDiagnostics`: the identifier in `expr` that
 /// names the class (or other declaration) `expr` is. `None` when there's none,
 /// as in `ns.X`.
-fn reference_origin<'a>(expr: &'a Expression<'a>, consts: &StringConsts<'a>) -> Option<Span> {
+pub(super) fn reference_origin<'a>(
+    expr: &'a Expression<'a>,
+    consts: &StringConsts<'a>,
+) -> Option<Span> {
     match expr {
         Expression::Identifier(id) => Some(id.span),
         Expression::ParenthesizedExpression(e) => reference_origin(&e.expression, consts),
@@ -392,6 +397,18 @@ fn local_kind<'a>(
         };
     }
     Some(found)
+}
+
+/// Whether `class` is a standalone component, as far as this file shows.
+pub(super) fn is_standalone_component<'a>(
+    class: &'a Class<'a>,
+    consts: &StringConsts<'a>,
+    implicit_standalone: bool,
+) -> bool {
+    matches!(
+        local_kind(class, consts, implicit_standalone),
+        Some(LocalKind::Declarable { kind: "component", standalone: true })
+    )
 }
 
 /// The NgModule of this file that declares `class`, and whether it exports it.
