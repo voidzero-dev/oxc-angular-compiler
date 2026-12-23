@@ -641,6 +641,9 @@ impl Identifiers {
     /// Get a template reference.
     pub const REFERENCE: &'static str = "ɵɵreference";
 
+    /// Stands for a read that is not legal in its place. It throws when it runs.
+    pub const INVALID: &'static str = "ɵɵinvalid";
+
     // ========================================================================
     // Injection Instructions
     // ========================================================================

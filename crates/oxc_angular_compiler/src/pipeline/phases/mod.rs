@@ -60,6 +60,7 @@ pub(super) mod reify;
 mod remove_empty_bindings;
 mod remove_i18n_contexts;
 mod remove_illegal_let_references;
+mod remove_illegal_track_references;
 mod remove_safe_navigation_migration;
 mod remove_unused_i18n_attrs;
 mod resolve_boundaries;
@@ -372,6 +373,13 @@ pub static PHASES: &[Phase] = &[
         run: resolve_names::resolve_names,
         run_host: Some(resolve_names::resolve_names_for_host),
         name: "resolveNames",
+    },
+    // Phase 31b: removeIllegalTrackReferences (Template only)
+    Phase {
+        kind: CompilationJobKind::Template,
+        run: remove_illegal_track_references::remove_illegal_track_references,
+        run_host: None,
+        name: "removeIllegalTrackReferences",
     },
     // Phase 32: resolveDeferTargetNames (Template only)
     Phase {

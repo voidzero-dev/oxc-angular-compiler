@@ -357,3 +357,30 @@ fn a_statement_keeps_the_parentheses_it_requires() {
         &["{(ctx.x=((ctx.a??ctx.b)||ctx.c));returnctx.y();}", "{return((ctx.a??ctx.b)||ctx.c);}"],
     );
 }
+
+#[test]
+fn a_track_expression_that_reads_a_template_variable_is_invalid() {
+    check(
+        LATEST,
+        "<b #r></b>@for (i of items; track r) {}",
+        &["const_forTrack0=($index,$item)=>i0.ɵɵinvalid();", "null,null,_forTrack0);"],
+    );
+    check(
+        LATEST,
+        "@for (o of outer; track o) {@for (i of items; track o.id) {}}",
+        &["const_forTrack0=($index,$item)=>i0.ɵɵinvalid().id;"],
+    );
+    // Older versions read a property of the component.
+    check(
+        "21.2.0",
+        "<b #r></b>@for (i of items; track r) {}",
+        &["function_forTrack0($index,$item){returnthis.r;}", "null,null,_forTrack0,true);"],
+    );
+}
+
+#[test]
+fn a_let_declaration_read_before_its_position_is_invalid() {
+    let template = "@let a = x; {{ b }} @let b = 2;";
+    check(LATEST, template, &[r#"i0.ɵɵtextInterpolate1("",i0.ɵɵinvalid(),"");"#]);
+    check("21.2.0", template, &[r#"i0.ɵɵtextInterpolate1("",undefined,"");"#]);
+}

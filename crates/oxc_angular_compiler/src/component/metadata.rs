@@ -172,6 +172,14 @@ impl AngularVersion {
         self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Rc(1))).is_ge()
     }
 
+    /// Check if an illegal forward read of a `@let` or read of an outer variable in a
+    /// `track` expression becomes `ɵɵinvalid()` (v22.3.0-next.4+).
+    ///
+    /// Before, a forward `@let` read became `undefined`, and the `track` one stayed.
+    pub fn supports_invalid_instruction(&self) -> bool {
+        self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Next(4))).is_ge()
+    }
+
     /// Check if `animate.leave` needs `ɵɵAnimationsFeature()` (v20.2.0 to v20.3.0).
     ///
     /// In those versions only that feature sets up the registry `ɵɵanimateLeave`

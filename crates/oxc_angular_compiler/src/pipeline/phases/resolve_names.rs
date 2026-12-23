@@ -51,14 +51,17 @@ pub fn resolve_names(job: &mut ComponentCompilationJob<'_>) {
     // We need to borrow expression_store immutably while modifying views
     // Collect expression store data we need first
     let expression_store_ptr = &job.expressions as *const ExpressionStore<'_>;
+    let rejects_track_variables =
+        job.angular_version.is_none_or(|v| v.supports_invalid_instruction());
 
     // Process each view's create and update operation lists.
     // Per Angular's TypeScript (resolve_names.ts lines 25-26), create and update ops are
     // processed as SEPARATE lexical scopes — each builds its own scope/localDefinitions
     // from its own Variable ops. This is important because variables from update ops
     // (like @for loop items: $implicit, $index) should NOT be visible when resolving
-    // expressions in create ops (like RepeaterCreate.track). The generateVariables phase
-    // already prepends all necessary variables to each op list.
+    // expressions in create ops (like listeners). The generateVariables phase already
+    // prepends all necessary variables to each op list, except for track expressions,
+    // which have `track_scope`.
     for view in job.all_views_mut() {
         // SAFETY: We're only reading from expression_store, not modifying it
         let expressions = unsafe { &*expression_store_ptr };
@@ -90,7 +93,21 @@ pub fn resolve_names(job: &mut ComponentCompilationJob<'_>) {
         }
 
         // Process create ops with their own scope (no update scope merged in)
-        process_lexical_scope_create(root_xref, &mut view.create, None, &allocator, expressions);
+        let track_scope = if rejects_track_variables
+            && view.create.iter().any(|op| matches!(op, CreateOp::RepeaterCreate(_)))
+        {
+            build_track_scope(view.update.iter())
+        } else {
+            ScopeMaps::default()
+        };
+        process_lexical_scope_create(
+            root_xref,
+            &mut view.create,
+            &track_scope,
+            None,
+            &allocator,
+            expressions,
+        );
         process_lexical_scope_update(root_xref, &mut view.update, None, &allocator, expressions);
     }
 
@@ -164,6 +181,21 @@ where
     maps
 }
 
+/// The scope of the `track` expressions of a view.
+///
+/// Angular prepends the variables of the lexical scope to the create ops too, but a
+/// tracking function cannot read them: `removeIllegalTrackReferences` replaces every such
+/// read right after this phase. So the variables of the update ops, which are the same
+/// except for the `@let` declarations of the view itself, stand for them here.
+fn build_track_scope<'a, 'b>(update: impl Iterator<Item = &'b UpdateOp<'a>>) -> ScopeMaps<'a>
+where
+    'a: 'b,
+{
+    build_scope_from_handler_ops(
+        update.filter(|op| matches!(op, UpdateOp::Variable(variable) if !variable.local)),
+    )
+}
+
 /// The scope of a listener's handler ops, where `$event` is the handler's parameter.
 fn build_listener_scope<'a, 'b>(ops: impl Iterator<Item = &'b UpdateOp<'a>>) -> ScopeMaps<'a>
 where
@@ -176,6 +208,7 @@ where
 fn process_lexical_scope_create<'a>(
     root_xref: XrefId,
     ops: &mut crate::ir::list::CreateOpList<'a>,
+    track_scope: &ScopeMaps<'a>,
     saved_view: Option<SavedView>,
     allocator: &'a oxc_allocator::Allocator,
     expressions: &ExpressionStore<'a>,
@@ -339,12 +372,16 @@ fn process_lexical_scope_create<'a>(
                 // trackByOps of a RepeaterCreate with its own scope, but trackByOps is always
                 // None at this phase (phase 31) — it's created later by track_fn_optimization
                 // (phase 34).
+                let scope = match op {
+                    CreateOp::RepeaterCreate(_) => track_scope,
+                    _ => &scope,
+                };
                 transform_expressions_in_create_op(
                     op,
                     &|expr, _flags| {
                         resolve_leaf(
                             expr,
-                            &scope,
+                            scope,
                             root_xref,
                             current_saved_view.as_ref(),
                             &allocator,
@@ -1485,7 +1522,14 @@ pub fn resolve_names_for_host(job: &mut HostBindingCompilationJob<'_>) {
     let expressions = unsafe { &*expression_store_ptr };
 
     // Process create ops with their own scope (no update scope merged in)
-    process_lexical_scope_create(root_xref, &mut job.root.create, None, &allocator, expressions);
+    process_lexical_scope_create(
+        root_xref,
+        &mut job.root.create,
+        &ScopeMaps::default(),
+        None,
+        &allocator,
+        expressions,
+    );
     process_lexical_scope_update(root_xref, &mut job.root.update, None, &allocator, expressions);
 
     // Verify no LexicalRead expressions remain after resolution.
