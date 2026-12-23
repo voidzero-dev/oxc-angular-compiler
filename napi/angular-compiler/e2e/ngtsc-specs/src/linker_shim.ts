@@ -1,0 +1,46 @@
+/** Stands in for the Babel linker in `linked_compile_spec.ts`; see `prepare.ts`. */
+import {
+  transformSync as babelTransformSync,
+  type InputOptions,
+  type PluginObject,
+} from '@babel/core'
+import { linkAngularPackageSync } from '@oxc-angular/vite/api'
+
+import { createEs2015LinkerPlugin as createNgtscLinkerPlugin } from '../../../../../crates/oxc_angular_compiler/angular/packages/compiler-cli/linker/babel/index.ts'
+import { isNgpTestMode } from './oxc_driver.ts'
+import { parseVersion } from './versions.ts'
+
+export { needsLinking } from '../../../../../crates/oxc_angular_compiler/angular/packages/compiler-cli/linker/index.ts'
+
+/** Makes Babel print strings like it prints the ones a plugin creates: with its own escapes. */
+const forgetWrittenStrings: PluginObject = {
+  visitor: {
+    StringLiteral(path) {
+      path.node.extra = undefined
+    },
+  },
+}
+
+export function createEs2015LinkerPlugin(
+  options: Parameters<typeof createNgtscLinkerPlugin>[0],
+): unknown {
+  // Oxc's linker has no options for what this configures. A spec that needs one fails.
+  return isNgpTestMode() ? forgetWrittenStrings : createNgtscLinkerPlugin(options)
+}
+
+/** Links with Oxc, then has Babel print the result as it prints the real linker's. */
+export function transformSync(
+  source: string,
+  options: InputOptions & { filename: string },
+): ReturnType<typeof babelTransformSync> {
+  if (!isNgpTestMode()) return babelTransformSync(source, options)
+  const { code, map, errors } = linkAngularPackageSync(source, options.filename, {
+    angularVersion: parseVersion(process.env.OXC_SPECS_ANGULAR_VERSION!),
+    sourcemap: Boolean(options.sourceMaps),
+  })
+  if (errors.length > 0) throw new Error(errors.map(({ message }) => message).join('\n'))
+  return babelTransformSync(code, {
+    ...options,
+    inputSourceMap: map == null ? undefined : JSON.parse(map),
+  })
+}
