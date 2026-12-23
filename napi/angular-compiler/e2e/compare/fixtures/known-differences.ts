@@ -51,6 +51,9 @@ const NEWLINE_COMBINATOR =
 const ESCAPED_ICU_MARKUP =
   "the markup in an ICU is the text of the template, where ngtsc takes it from the file: in a string literal with escapes it keeps their backslashes, and the element's title is \\'yes\\' instead of yes (upstream bug)"
 
+const MULTIPLICATION_GROUPING =
+  'the parentheses of `a * (b * c)` stay, where ngtsc loses them: the printer of TypeScript takes `*` for associative and writes `a * b * c`, which has other last digits (0.7 * (0.1 * 3) is 0.21000000000000002, 0.7 * 0.1 * 3 is 0.20999999999999996). It does the same with `&`, `|` and `^`, where the result is equal'
+
 /**
  * Differences every fixture may have, matched against the labels `KnownDifference` uses. A
  * fixture whose differences are all documented here or in its own entry is reported as a known
@@ -125,6 +128,10 @@ export const KNOWN_DIFFERENCES: Record<string, KnownDifference> = {
   'regressions/formfield-alias-repro': {
     fields: ['AppComponent.ɵcmp'],
     reasons: [COMPONENT_DEPS],
+  },
+  'regressions/multiplication-grouping': {
+    fields: ['MultiplicationGroupingComponent.ɵcmp'],
+    reasons: [MULTIPLICATION_GROUPING],
   },
   'styles/shadow-css-newline-combinator': {
     fields: ['NewlineCombinatorComponent.ɵcmp'],

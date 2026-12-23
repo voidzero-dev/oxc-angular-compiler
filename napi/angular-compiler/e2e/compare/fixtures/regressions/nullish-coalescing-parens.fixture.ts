@@ -99,4 +99,25 @@ export class NullishCoalescingComplexComponent {
     `.trim(),
     expectedFeatures: ['ɵɵtextInterpolate1'],
   },
+  {
+    name: 'multiplication-grouping',
+    category: 'regressions',
+    description: 'Parentheses around the right side of a multiplication',
+    className: 'MultiplicationGroupingComponent',
+    type: 'full-transform',
+    sourceCode: `
+import { Component } from '@angular/core';
+
+@Component({
+  selector: 'app-multiplication-grouping',
+  standalone: true,
+  template: \`{{ price * (rate * 3) }}\`,
+})
+export class MultiplicationGroupingComponent {
+  price = 0.7;
+  rate = 0.1;
+}
+    `.trim(),
+    expectedFeatures: ['ɵɵtextInterpolate'],
+  },
 ]
