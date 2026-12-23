@@ -46,8 +46,8 @@ pub use decorator::{
     injectable_param_token_error, param_decorator_errors, param_token_error,
 };
 pub(crate) use decorator::{
-    class_decorator_config, config_options, config_property, 
-    merge_by_class_property, merged_namespace_scopes, parse_decorator_io, 
+    class_decorator_config, config_options, config_property, extract_control_create,
+    merge_by_class_property, merged_namespace_scopes, parse_decorator_io, reflected_method,
     value_error,
 };
 #[cfg(feature = "cross_file_elision")]
@@ -59,7 +59,7 @@ pub(crate) use evaluator::{Evaluator, Value, evaluate_boolean, evaluate_core_enu
 #[cfg(feature = "cross_file_elision")]
 pub(crate) use evaluator::{ImportValueResolver, StaticValue};
 pub use metadata::{
-    QueryPredicate, R3DirectiveMetadata, R3DirectiveMetadataBuilder,
+    ControlCreate, QueryPredicate, R3DirectiveMetadata, R3DirectiveMetadataBuilder,
     R3HostDirectiveMetadata, R3HostMetadata, R3InputMetadata, R3QueryMetadata,
 };
 pub(crate) use metadata::{

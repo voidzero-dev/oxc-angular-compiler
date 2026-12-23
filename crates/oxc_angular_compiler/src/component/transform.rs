@@ -407,6 +407,17 @@ impl Default for TransformOptions {
 }
 
 impl TransformOptions {
+    /// Whether the target compiler has [`AngularVersion::reads_signals_flag`];
+    /// the newest one doesn't.
+    fn reads_signals_flag(&self) -> bool {
+        self.angular_version.is_some_and(|v| v.reads_signals_flag())
+    }
+
+    /// See [`AngularVersion::supports_control_feature`].
+    fn supports_control_feature(&self) -> bool {
+        self.angular_version.is_none_or(|v| v.supports_control_feature())
+    }
+
     /// Compute the implicit standalone value based on the Angular version.
     ///
     /// - Returns `true` for Angular v19+ or when version is unknown (None)
@@ -5518,6 +5529,9 @@ fn transform_angular_file_aot(
                     .decorators
                     .first()
                     .map_or(stmt_start, |decorator| decorator.span.start.min(stmt_start));
+                metadata.is_signal &= options.reads_signals_flag();
+                metadata.control_create =
+                    metadata.control_create.filter(|_| options.supports_control_feature());
                 // Track external resource dependencies before resolution so build tools
                 // still learn which sibling files to watch when the resource isn't in
                 // `resolved_resources` or compilation fails downstream.
@@ -6085,6 +6099,10 @@ fn transform_angular_file_aot(
                     Some(source),
                     &string_consts,
                 ) {
+                    directive_metadata.is_signal &= options.reads_signals_flag();
+                    directive_metadata.control_create = directive_metadata
+                        .control_create
+                        .filter(|_| options.supports_control_feature());
                     // Track decorator span for removal
                     if let Some(span) =
                         find_directive_decorator(&class.decorators, Some(&string_consts))

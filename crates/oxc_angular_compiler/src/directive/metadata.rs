@@ -7,7 +7,9 @@ use oxc_ast::ast::Class;
 use oxc_str::Ident;
 
 use crate::factory::R3DependencyMetadata;
-use crate::output::ast::OutputExpression;
+use crate::output::ast::{
+    LiteralExpr, LiteralMapEntry, LiteralMapExpr, LiteralValue, OutputExpression,
+};
 
 /// Metadata for an individual input on a directive.
 ///
@@ -456,6 +458,9 @@ pub struct R3DirectiveMetadata<'a> {
     /// Whether the directive uses NgOnChanges.
     pub uses_on_changes: bool,
 
+    /// The control directive definition of a `ɵngControlCreate` method.
+    pub control_create: Option<ControlCreate<'a>>,
+
     /// Inputs of the directive.
     pub inputs: Vec<'a, R3InputMetadata<'a>>,
 
@@ -481,6 +486,41 @@ pub struct R3DirectiveMetadata<'a> {
     pub host_directives: Vec<'a, R3HostDirectiveMetadata<'a>>,
 }
 
+/// The private control directive contract of a directive with a
+/// `ɵngControlCreate` method (`extractControlDirectiveDefinition` in ngtsc).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlCreate<'a> {
+    /// The input the directive passes through to the control: `X` for a
+    /// `ControlDirectiveHost<'X'>` parameter.
+    pub pass_through_input: Option<Ident<'a>>,
+}
+
+impl<'a> ControlCreate<'a> {
+    /// `'X'`, or `null`.
+    pub(crate) fn pass_through_literal(&self, allocator: &'a Allocator) -> OutputExpression<'a> {
+        let value = self.pass_through_input.map_or(LiteralValue::Null, LiteralValue::String);
+        OutputExpression::Literal(oxc_allocator::Box::new_in(
+            LiteralExpr { value, source_span: None },
+            &allocator,
+        ))
+    }
+
+    /// The `controlCreate` of a partial declaration.
+    pub(crate) fn partial_entry(&self, allocator: &'a Allocator) -> LiteralMapEntry<'a> {
+        let mut entries = Vec::new_in(&allocator);
+        let value = self.pass_through_literal(allocator);
+        entries.push(LiteralMapEntry::new(Ident::from("passThroughInput"), value, false));
+        LiteralMapEntry::new(
+            Ident::from("controlCreate"),
+            OutputExpression::LiteralMap(oxc_allocator::Box::new_in(
+                LiteralMapExpr { entries, source_span: None },
+                &allocator,
+            )),
+            false,
+        )
+    }
+}
+
 impl<'a> R3DirectiveMetadata<'a> {
     /// Check if this directive has any features that need to be emitted.
     pub fn has_features(&self) -> bool {
@@ -488,6 +528,7 @@ impl<'a> R3DirectiveMetadata<'a> {
             || !self.host_directives.is_empty()
             || self.uses_inheritance
             || self.uses_on_changes
+            || self.control_create.is_some()
     }
 }
 
@@ -502,6 +543,7 @@ pub struct R3DirectiveMetadataBuilder<'a> {
     view_queries: Vec<'a, R3QueryMetadata<'a>>,
     host: R3HostMetadata<'a>,
     uses_on_changes: bool,
+    control_create: Option<ControlCreate<'a>>,
     inputs: Vec<'a, R3InputMetadata<'a>>,
     outputs: Vec<'a, (Ident<'a>, Ident<'a>)>,
     uses_inheritance: bool,
@@ -525,6 +567,7 @@ impl<'a> R3DirectiveMetadataBuilder<'a> {
             view_queries: Vec::new_in(&allocator),
             host: R3HostMetadata::new(allocator),
             uses_on_changes: false,
+            control_create: None,
             inputs: Vec::new_in(&allocator),
             outputs: Vec::new_in(&allocator),
             uses_inheritance: false,
@@ -587,6 +630,12 @@ impl<'a> R3DirectiveMetadataBuilder<'a> {
     /// Set whether the directive uses ngOnChanges.
     pub fn uses_on_changes(mut self, uses: bool) -> Self {
         self.uses_on_changes = uses;
+        self
+    }
+
+    /// Set the control directive definition.
+    pub fn control_create(mut self, control_create: Option<ControlCreate<'a>>) -> Self {
+        self.control_create = control_create;
         self
     }
 
@@ -738,6 +787,7 @@ impl<'a> R3DirectiveMetadataBuilder<'a> {
             view_queries: self.view_queries,
             host: self.host,
             uses_on_changes: self.uses_on_changes,
+            control_create: self.control_create,
             inputs: self.inputs,
             outputs: self.outputs,
             uses_inheritance: self.uses_inheritance,

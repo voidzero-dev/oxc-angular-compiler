@@ -647,6 +647,25 @@ impl AngularVersion {
         self.cmp_release(&Self::new(22, 0, 0).with_prerelease(Prerelease::Next(0))).is_lt()
     }
 
+    /// Check if the compiler reads the `signals` flag of a decorator and emits
+    /// `signals: true`. Removed in 22.3.0-rc.0; still in 22.3.0-next.4.
+    pub fn reads_signals_flag(&self) -> bool {
+        self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Rc(0))).is_lt()
+    }
+
+    /// Check if a definition lists `ɵɵInputTransformsFeature` for an input with
+    /// a transform. The runtime of these versions runs the transforms only
+    /// through it. Removed in 19.1.7.
+    pub fn needs_input_transforms_feature(&self) -> bool {
+        self.cmp_release(&Self::new(19, 1, 7)).is_lt()
+    }
+
+    /// Check if a directive with a `ɵngControlCreate` method gets
+    /// `ɵɵControlFeature`. First in 21.2.0-next.2.
+    pub fn supports_control_feature(&self) -> bool {
+        self.cmp_release(&Self::new(21, 2, 0).with_prerelease(Prerelease::Next(2))).is_ge()
+    }
+
     /// Check if the template check of
     /// [`AngularVersion::rejects_template_event_attribute_bindings`] reads a
     /// namespaced name: it tests the local name after the last `:`
@@ -819,6 +838,9 @@ pub struct ComponentMetadata<'a> {
     /// cover): `styles` is then empty and must not be read as "no styles".
     /// `true` when `styles` was absent or fully evaluated.
     pub styles_resolved: bool,
+
+    /// The control directive definition of a `ɵngControlCreate` method.
+    pub control_create: Option<crate::directive::ControlCreate<'a>>,
 
     /// URLs to external stylesheet files.
     pub style_urls: Vec<'a, Ident<'a>>,
@@ -1353,6 +1375,7 @@ impl<'a> ComponentMetadata<'a> {
             template_url: None,
             styles: Vec::new_in(&allocator),
             styles_resolved: true,
+            control_create: None,
             style_urls: Vec::new_in(&allocator),
             standalone: implicit_standalone,
             encapsulation: ViewEncapsulation::default(),

@@ -1756,22 +1756,18 @@ fn get_property_key_name<'a>(key: &PropertyKey<'a>) -> Option<Ident<'a>> {
 ///
 /// Like ngtsc's `shouldQuoteName` (`ts.isStringLiteralLike(nameNode)`), a
 /// string-literal key (`'x-y'`, `'x'`) is always quoted in the emitted object
-/// literal; a bare identifier is not. A no-substitution template literal
-/// counts too; private (`#x`), computed and numeric keys have no usable name
-/// and return `None`. A lone surrogate (`'\uD800'`) is stored as
+/// literal; a bare identifier is not. Private (`#x`), numeric and computed
+/// (`['x']`) keys return `None`: ngtsc's `reflectClassMember` names no member
+/// for the last two. A lone surrogate (`'\uD800'`) is stored as
 /// [`crate::util::lone_surrogate`] describes.
 fn member_key_name<'a>(
     allocator: &'a Allocator,
     key: &PropertyKey<'a>,
 ) -> Option<(Ident<'a>, bool)> {
-    let quoted = |value: oxc_str::JSStr<'a>| Some((js_str_to_ident(value, allocator), true));
     match key {
         PropertyKey::StaticIdentifier(id) => Some((id.name.into(), false)),
-        PropertyKey::StaticStringLiteral(lit) | PropertyKey::StringLiteral(lit) => {
-            quoted(lit.value)
-        }
-        PropertyKey::TemplateLiteral(tpl) if tpl.expressions.is_empty() => {
-            tpl.quasis.first().and_then(|q| q.value.cooked.and_then(quoted))
+        PropertyKey::StaticStringLiteral(lit) => {
+            Some((js_str_to_ident(lit.value, allocator), true))
         }
         _ => None,
     }

@@ -23,8 +23,8 @@ use crate::diagnostics::{ErrorCode, FatalError, ng_error};
 use crate::directive::{
     Evaluator, HostKey, HostValue, MemberHostBindings, StringConsts, Value, config_options,
     config_property, evaluate_boolean, evaluate_core_enum, evaluate_host_directives,
-    extract_input_metadata_in, extract_output_metadata_in,
-    merge_by_class_property, merge_host_bindings, parse_decorator_io, 
+    extract_control_create, extract_input_metadata_in, extract_output_metadata_in,
+    merge_by_class_property, merge_host_bindings, parse_decorator_io, reflected_method,
     try_unwrap_forward_ref, value_error,
 };
 use crate::output::oxc_converter::convert_oxc_expression;
@@ -290,7 +290,8 @@ pub fn extract_component_metadata<'a>(
     // Detect if ngOnChanges lifecycle hook is implemented
     // Similar to Angular's: const usesOnChanges = members.some(member => ...)
     // See: packages/compiler-cli/src/ngtsc/annotations/directive/src/shared.ts:315-319
-    metadata.lifecycle.uses_on_changes = has_ng_on_changes_method(class);
+    metadata.lifecycle.uses_on_changes = reflected_method(class, "ngOnChanges").is_some();
+    metadata.control_create = extract_control_create(class);
 
     // Set declaration_list_emit_mode based on standalone flag and raw imports.
     // This matches Angular's local compilation mode logic:
@@ -935,32 +936,6 @@ fn extract_host_directives<'a>(
         result.push(meta);
     }
     result
-}
-
-/// Check if a class has an `ngOnChanges` method.
-///
-/// This is used to determine if the component implements the `OnChanges` interface
-/// and needs the `NgOnChangesFeature` added to its features array.
-///
-/// Per Angular's shared.ts (lines 315-319):
-/// ```typescript
-/// const usesOnChanges = members.some(
-///   (member) =>
-///     !member.isStatic && member.kind === ClassMemberKind.Method && member.name === 'ngOnChanges',
-/// );
-/// ```
-fn has_ng_on_changes_method(class: &Class<'_>) -> bool {
-    class.body.body.iter().any(|element| {
-        if let ClassElement::MethodDefinition(method) = element {
-            // Check: not static, is a method, named "ngOnChanges"
-            // MethodDefinitionKind::Method covers regular methods (not constructor, getter, setter)
-            !method.r#static
-                && method.kind == MethodDefinitionKind::Method
-                && method.key.static_name().is_some_and(|name| name == "ngOnChanges")
-        } else {
-            false
-        }
-    })
 }
 
 /// Extract constructor dependencies from a class.

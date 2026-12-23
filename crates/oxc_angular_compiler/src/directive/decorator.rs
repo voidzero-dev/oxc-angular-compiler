@@ -20,8 +20,8 @@ use super::evaluator::{
     Evaluator, FileScope, Prop, RefKind, Value, evaluate_boolean, transform_error,
 };
 use super::metadata::{
-    R3DirectiveMetadata, R3DirectiveMetadataBuilder, R3HostDirectiveMetadata, R3HostMetadata,
-    R3InputMetadata,
+    ControlCreate, R3DirectiveMetadata, R3DirectiveMetadataBuilder, R3HostDirectiveMetadata,
+    R3HostMetadata, R3InputMetadata,
 };
 use super::property_decorators::{try_unwrap_forward_ref, unwrap_expression};
 use crate::component::AngularVersion;
@@ -208,7 +208,9 @@ pub fn extract_directive_metadata<'a>(
     // Detect if ngOnChanges lifecycle hook is implemented
     // Similar to Angular's: const usesOnChanges = members.some(member => ...)
     // See: packages/compiler-cli/src/ngtsc/annotations/directive/src/shared.ts:315-319
-    builder = builder.uses_on_changes(has_ng_on_changes_method(class));
+    builder = builder
+        .uses_on_changes(reflected_method(class, "ngOnChanges").is_some())
+        .control_create(extract_control_create(class));
 
     // Detect if the directive extends another class
     // Similar to Angular's: const usesInheritance = reflector.hasBaseClass(clazz);
@@ -434,30 +436,44 @@ fn extract_param_token<'a>(
     None
 }
 
-/// Check if a class has an `ngOnChanges` method (non-static).
-///
-/// This is used to determine if the directive implements the `OnChanges` interface
-/// and needs the `NgOnChangesFeature` added to its features array.
-///
-/// Per Angular's shared.ts (lines 315-319):
-/// ```typescript
-/// const usesOnChanges = members.some(
-///   (member) =>
-///     !member.isStatic && member.kind === ClassMemberKind.Method && member.name === 'ngOnChanges',
-/// );
-/// ```
-fn has_ng_on_changes_method(class: &Class<'_>) -> bool {
-    class.body.body.iter().any(|element| {
-        if let ClassElement::MethodDefinition(method) = element {
-            // Check: not static, is a method, named "ngOnChanges"
-            // MethodDefinitionKind::Method covers regular methods (not constructor, getter, setter)
-            !method.r#static
+/// The first method `name() {}` ngtsc's reflection lists for `class`: not a
+/// static one, an accessor or one with a computed key (`['ngOnChanges']() {}`).
+pub(crate) fn reflected_method<'c, 'a>(
+    class: &'c Class<'a>,
+    name: &str,
+) -> Option<&'c MethodDefinition<'a>> {
+    class.body.body.iter().find_map(|element| match element {
+        ClassElement::MethodDefinition(method)
+            if !method.r#static
                 && method.kind == MethodDefinitionKind::Method
-                && method.key.static_name().is_some_and(|name| name == "ngOnChanges")
-        } else {
-            false
+                && !method.key.is_computed()
+                && method.key.static_name().is_some_and(|key| key == name) =>
+        {
+            Some(&**method)
         }
+        _ => None,
     })
+}
+
+/// ngtsc's `extractControlDirectiveDefinition`: a class with a `ɵngControlCreate`
+/// method is a control directive, which may name a pass-through input in the
+/// type of the first parameter (`host: ControlDirectiveHost<'formField'>`).
+pub(crate) fn extract_control_create<'a>(class: &Class<'a>) -> Option<ControlCreate<'a>> {
+    let method = reflected_method(class, "ɵngControlCreate")?;
+    let pass_through_input = || {
+        let param = method.value.params.items.first()?;
+        let TSType::TSTypeReference(ty) = &param.type_annotation.as_ref()?.type_annotation else {
+            return None;
+        };
+        match ty.type_arguments.as_ref()?.params.as_slice() {
+            [TSType::TSLiteralType(literal)] => match &literal.literal {
+                TSLiteral::StringLiteral(name) => name.value.as_str().map(Ident::from),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    Some(ControlCreate { pass_through_input: pass_through_input() })
 }
 
 /// File-scope map of `const NAME = "value"` declarations.
@@ -1723,7 +1739,7 @@ pub(crate) fn directive_flag_error<'a>(
     let (config, decorator_name) = angular_decorator_config(class, consts)?;
     let config = config?;
     // Versions that don't read `signals` don't check it either.
-    let signals = angular_version.map_or(Some("signals"), |_| Some("signals"));
+    let signals = angular_version.is_some_and(|v| v.reads_signals_flag()).then_some("signals");
     std::iter::once("standalone").chain(signals).find_map(|name| {
         let expr = config_property(config, name)?;
         let value = evaluate_boolean(expr, consts).err()?;

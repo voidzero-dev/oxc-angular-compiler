@@ -526,3 +526,47 @@ fn isolated_shadow_dom() {
     let code: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
     assert_contains(&code, linked);
 }
+
+/// `extractControlDirectiveDefinition`: a class with a method `ɵngControlCreate`
+/// gets `ɵɵControlFeature`, after `ɵɵNgOnChangesFeature`, with the name in an
+/// `Array<'name'>` type of its first parameter. A static method or a property
+/// doesn't count.
+#[test]
+fn control_feature() {
+    let source = "import { Component, Directive } from '@angular/core';
+@Directive({ selector: '[a]' }) export class A { ɵngControlCreate(host: any) {} }
+@Component({ selector: 'b-b', template: '' }) export class B { ngOnChanges() {} ɵngControlCreate(host: Array<'formField'>) {} }
+@Directive({ selector: '[c]' }) export class C { 'ɵngControlCreate'(host?: Array<'x'>) {} }
+@Directive({ selector: '[d]' }) export class D { static ɵngControlCreate(host: any) {} }
+@Directive({ selector: '[e]' }) export class E { ɵngControlCreate = (host: any) => {}; }
+@Directive({ selector: '[f]' }) export class F { ɵngControlCreate() {} }
+@Directive({ selector: '[g]' }) export class G { ɵngControlCreate(host: Map<'x', 'y'>) {} }";
+    let code = compile(source);
+    for expected in [
+        r#"type:A,selectors:[["","a",""]],features:[i0.ɵɵControlFeature(null)]}"#,
+        r#"features:[i0.ɵɵNgOnChangesFeature,i0.ɵɵControlFeature("formField")],decls:0"#,
+        r#"type:C,selectors:[["","c",""]],features:[i0.ɵɵControlFeature("x")]}"#,
+        r#"type:D,selectors:[["","d",""]]}"#,
+        r#"type:E,selectors:[["","e",""]]}"#,
+        r#"type:F,selectors:[["","f",""]],features:[i0.ɵɵControlFeature(null)]}"#,
+        r#"type:G,selectors:[["","g",""]],features:[i0.ɵɵControlFeature(null)]}"#,
+    ] {
+        assert_contains(&code, expected);
+    }
+}
+
+/// A computed name names no member to ngtsc's reflection host, whatever its value.
+#[test]
+fn on_changes_feature_needs_a_named_method() {
+    let code = compile(
+        "import { Directive } from '@angular/core';
+@Directive({ selector: '[a]' }) export class A { ['ngOnChanges']() {} }
+@Directive({ selector: '[b]' }) export class B { 'ngOnChanges'() {} }
+@Directive({ selector: '[c]' }) export class C { static ngOnChanges() {} }
+@Directive({ selector: '[d]' }) export class D { get ngOnChanges() { return () => {}; } }",
+    );
+    assert_contains(&code, r#"type:A,selectors:[["","a",""]]}"#);
+    assert_contains(&code, r#"type:B,selectors:[["","b",""]],features:[i0.ɵɵNgOnChangesFeature]}"#);
+    assert_contains(&code, r#"type:C,selectors:[["","c",""]]}"#);
+    assert_contains(&code, r#"type:D,selectors:[["","d",""]]}"#);
+}
