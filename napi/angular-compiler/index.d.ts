@@ -9,6 +9,25 @@
  */
 export declare const __napiBindingTarget: 'native' | 'wasm32-wasi' | 'wasm32-wasip1'
 
+/**
+ * The files imports lead to and what they hold, kept for the next files.
+ *
+ * With `resolveImportedValues`, the compiler looks up and reads the files the
+ * compiled file imports, directly or not. Files compiled with the same
+ * `ModuleCache` share that work; without one, each does it again.
+ *
+ * It is believed as it is: call `clear` when a file changes, appears or goes
+ * away.
+ */
+export declare class ModuleCache {
+  constructor()
+  /**
+   * Forget everything. A file being compiled meanwhile may still use what
+   * was known before.
+   */
+  clear(): void
+}
+
 /** Angular version for version-conditional behavior. */
 export interface AngularVersion {
   /** Major version number (e.g., 19 for Angular 19.0.0). */
@@ -518,12 +537,14 @@ export declare function extractComponentMetadataSync(
  *
  * This is the async version of `extractComponentUrlsSync`. Use this when
  * extracting URLs in a non-blocking context. Pass the `TransformOptions` the
- * file will be transformed with, so the URLs are read the same way.
+ * file will be transformed with, so the URLs are read the same way, and the
+ * `ModuleCache`.
  */
 export declare function extractComponentUrls(
   source: string,
   filename: string,
   options?: TransformOptions | undefined | null,
+  moduleCache?: ModuleCache | undefined | null,
 ): Promise<ComponentUrls>
 
 /** Extracted component metadata from a `@Component` decorator. */
@@ -1072,6 +1093,8 @@ export interface TopLevelDeclarations {
  * * `filename` - The file path (for source maps and error messages)
  * * `options` - Transformation options
  * * `resolved_resources` - Optional pre-resolved external resources
+ * * `module_cache` - Shares what is read of imported files with the other
+ *   files compiled with it
  *
  * # Returns
  *
@@ -1082,6 +1105,7 @@ export declare function transformAngularFile(
   filename: string,
   options?: TransformOptions | undefined | null,
   resolvedResources?: ResolvedResources | undefined | null,
+  moduleCache?: ModuleCache | undefined | null,
 ): Promise<TransformResult>
 
 export declare function transformAngularFileSync(
@@ -1089,6 +1113,7 @@ export declare function transformAngularFileSync(
   filename: string,
   options?: TransformOptions | undefined | null,
   resolvedResources?: ResolvedResources | undefined | null,
+  moduleCache?: ModuleCache | undefined | null,
 ): TransformResult
 
 /** `transformForBrowserSync` on a worker thread */

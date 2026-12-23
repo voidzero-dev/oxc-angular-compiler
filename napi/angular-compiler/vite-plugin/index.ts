@@ -28,9 +28,11 @@ import {
   extractComponentUrls,
   compileComponentHmrUpdate,
   componentHmrFingerprint,
+  ModuleCache,
   type TransformOptions,
   type ResolvedResources,
   type AngularVersion,
+  type TransformResult,
 } from '#binding'
 
 import { asyncDownlevelPlugin } from './angular-async-downlevel-plugin.js'
@@ -347,6 +349,8 @@ const DTS_REGEX = /\.d\.[cm]?ts$/
 // A file the compiler can read a value from: TypeScript or JavaScript, `.d.ts` included.
 const SCRIPT_REGEX = /\.[cm]?[jt]sx?$/
 const ANGULAR_COMPONENT_PREFIX = '@ng/component'
+// How long after the last compiled file the module cache is kept.
+const MODULE_CACHE_IDLE_MS = 250
 
 // Marks the instance `dtsPlugin` adds to tsdown's cjs declaration pass.
 const TSDOWN_CJS_DTS = Symbol('oxc-angular:tsdown-cjs-dts')
@@ -755,9 +759,56 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     compiledStyles.clear()
   }
 
+  // What the compiler finds out about the files compiled files import, shared
+  // by the files of a build or a page load: without it, each file resolves its
+  // imports and checks what they lead to again. It does not look at the disk
+  // for what it knows, so it is cleared on every file event and once nothing
+  // has been compiled for a moment (an event may be late or, for a file
+  // nobody watches, never come).
+  const moduleCache = new ModuleCache()
+  let moduleCacheClears = 0
+  let compiling = 0
+  let idleTimer: ReturnType<typeof setTimeout> | undefined
+
+  function clearModuleCache(): void {
+    moduleCacheClears++
+    moduleCache.clear()
+  }
+
+  // Run a compiler call with the shared module cache. When a file changes
+  // meanwhile, run it again without: the result may hold what was known of
+  // the file before.
+  async function withModuleCache<T>(call: (modules?: ModuleCache) => Promise<T>): Promise<T> {
+    const clears = moduleCacheClears
+    compiling++
+    clearTimeout(idleTimer)
+    try {
+      const result = await call(moduleCache)
+      return clears === moduleCacheClears ? result : await call()
+    } finally {
+      if (--compiling === 0) {
+        idleTimer = setTimeout(clearModuleCache, MODULE_CACHE_IDLE_MS)
+        idleTimer.unref?.()
+      }
+    }
+  }
+
+  function transformFile(
+    code: string,
+    id: string,
+    transformOptions: TransformOptions,
+    resources: ResolvedResources,
+  ): Promise<TransformResult> {
+    return withModuleCache((modules) =>
+      transformAngularFile(code, id, transformOptions, resources, modules),
+    )
+  }
+
   // Drop what is cached from a changed file. Called by `watchChange` and
   // `handleHotUpdate`; running twice for one event is harmless.
   function invalidateCachedFile(file: string): void {
+    clearModuleCache()
+
     // Every file event starts a new HMR cycle for compiled styles, before
     // anything can preprocess one (see `compiledStyles`).
     startStyleCycle()
@@ -967,7 +1018,9 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     id: string,
     transformOptions: TransformOptions,
   ): Promise<{ resources: ResolvedResources; dependencies: string[] }> {
-    const { templateUrls, styleUrls } = await extractComponentUrls(code, id, transformOptions)
+    const { templateUrls, styleUrls } = await withModuleCache((modules) =>
+      extractComponentUrls(code, id, transformOptions, modules),
+    )
     const dir = dirname(id)
     const { resources, dependencies } = emptyResources()
     const { templates, styles } = plainResources(resources)
@@ -1182,6 +1235,10 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         resolvedConfig = config
         pluginOptions.angularVersion = angularVersionFor(config.root ?? workspaceRoot)
         warnStrictInjectionParametersMismatch(config)
+      },
+      // Files may have changed since the last build of this plugin object.
+      buildStart() {
+        clearModuleCache()
       },
       outputOptions(options) {
         outputMinify = options.minify
@@ -1526,7 +1583,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           // Such a file has no component: nothing to resolve or register for HMR.
           if (mayNameSignals) {
             if (tsdownCjsDtsPass) return
-            const result = await transformAngularFile(
+            const result = await transformFile(
               code,
               id,
               transformOptionsFor(id, !!options?.ssr, this as any),
@@ -1581,7 +1638,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             ? await resolveResources(code, id, transformOptions)
             : emptyResources()
 
-          let result = await transformAngularFile(code, id, transformOptions, resources)
+          let result = await transformFile(code, id, transformOptions, resources)
 
           // The compiler reads a key the way the parser does, so a component
           // can still name a resource without the plain text: an escaped key
@@ -1601,7 +1658,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             result.errors.filter(isResourceNotFound).length > result.missingLinkUrls.length
           ) {
             ;({ resources, dependencies } = await resolveResources(code, id, transformOptions))
-            result = await transformAngularFile(code, id, transformOptions, resources)
+            result = await transformFile(code, id, transformOptions, resources)
           }
 
           // A template's `<link rel="stylesheet" href="...">` is one more
@@ -1621,7 +1678,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               }
             }
             if (resolvedAny) {
-              result = await transformAngularFile(code, id, transformOptions, resources)
+              result = await transformFile(code, id, transformOptions, resources)
             }
           }
 

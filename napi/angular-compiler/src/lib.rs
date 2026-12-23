@@ -481,6 +481,8 @@ impl From<TransformOptions> for RustTransformOptions {
                     })
                     .collect()
             }),
+            #[cfg(feature = "cross_file_elision")]
+            module_cache: None,
             // Resolved imports for host directives
             resolved_imports: options.resolved_imports,
             // Class metadata for TestBed support
@@ -1567,17 +1569,16 @@ pub struct ComponentUrls {
 ///
 /// A `ComponentUrls` containing all template and style URLs found.
 pub fn extract_component_urls_sync(
-    source: String,
-    filename: String,
-    options: Option<TransformOptions>,
+    source: &str,
+    filename: &str,
+    options: &RustTransformOptions,
 ) -> ComponentUrls {
     let allocator = Allocator::default();
-    let rust_options: RustTransformOptions = options.unwrap_or_default().into();
     let urls = oxc_angular_compiler::extract_component_resource_urls(
         &allocator,
-        &filename,
-        &source,
-        Some(&rust_options),
+        filename,
+        source,
+        Some(options),
     );
     ComponentUrls { template_urls: urls.template_urls, style_urls: urls.style_urls }
 }
@@ -1586,7 +1587,7 @@ pub fn extract_component_urls_sync(
 pub struct ExtractComponentUrlsTask {
     source: String,
     filename: String,
-    options: Option<TransformOptions>,
+    options: RustTransformOptions,
 }
 
 #[napi]
@@ -1595,11 +1596,7 @@ impl Task for ExtractComponentUrlsTask {
     type Output = ComponentUrls;
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
-        Ok(extract_component_urls_sync(
-            std::mem::take(&mut self.source),
-            std::mem::take(&mut self.filename),
-            self.options.take(),
-        ))
+        Ok(extract_component_urls_sync(&self.source, &self.filename, &self.options))
     }
 
     fn resolve(&mut self, _: napi::Env, result: Self::Output) -> napi::Result<Self::JsValue> {
@@ -1611,13 +1608,16 @@ impl Task for ExtractComponentUrlsTask {
 ///
 /// This is the async version of `extractComponentUrlsSync`. Use this when
 /// extracting URLs in a non-blocking context. Pass the `TransformOptions` the
-/// file will be transformed with, so the URLs are read the same way.
+/// file will be transformed with, so the URLs are read the same way, and the
+/// `ModuleCache`.
 #[napi]
 pub fn extract_component_urls(
     source: String,
     filename: String,
     options: Option<TransformOptions>,
+    module_cache: Option<&ModuleCache>,
 ) -> AsyncTask<ExtractComponentUrlsTask> {
+    let options = ModuleCache::compiler_options(options, module_cache);
     AsyncTask::new(ExtractComponentUrlsTask { source, filename, options })
 }
 
@@ -1878,11 +1878,58 @@ pub struct ResolvedResources {
     pub styles: HashMap<String, Vec<String>>,
 }
 
+/// The files imports lead to and what they hold, kept for the next files.
+///
+/// With `resolveImportedValues`, the compiler looks up and reads the files the
+/// compiled file imports, directly or not. Files compiled with the same
+/// `ModuleCache` share that work; without one, each does it again.
+///
+/// It is believed as it is: call `clear` when a file changes, appears or goes
+/// away.
+#[napi]
+#[derive(Default)]
+pub struct ModuleCache {
+    #[cfg(feature = "cross_file_elision")]
+    modules: oxc_angular_compiler::ModuleCache,
+}
+
+#[napi]
+impl ModuleCache {
+    #[napi(constructor)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Forget everything. A file being compiled meanwhile may still use what
+    /// was known before.
+    #[napi]
+    pub fn clear(&self) {
+        #[cfg(feature = "cross_file_elision")]
+        self.modules.clear();
+    }
+
+    /// `options` for the compiler, with `cache` when there is one.
+    fn compiler_options(
+        options: Option<TransformOptions>,
+        cache: Option<&Self>,
+    ) -> RustTransformOptions {
+        #[cfg_attr(not(feature = "cross_file_elision"), expect(unused_mut))]
+        let mut options: RustTransformOptions = options.unwrap_or_default().into();
+        #[cfg(feature = "cross_file_elision")]
+        {
+            options.module_cache = cache.map(|cache| cache.modules.clone());
+        }
+        #[cfg(not(feature = "cross_file_elision"))]
+        let _ = cache;
+        options
+    }
+}
+
 /// Async task for full Angular file transformation.
 pub struct TransformAngularFileTask {
     source: String,
     filename: String,
-    options: Option<TransformOptions>,
+    options: RustTransformOptions,
     resolved_resources: Option<ResolvedResources>,
 }
 
@@ -1896,8 +1943,6 @@ impl Task for TransformAngularFileTask {
             ResolvedResources as RustResolvedResources, transform_angular_file,
         };
 
-        let rust_options: RustTransformOptions = self.options.take().unwrap_or_default().into();
-
         // Convert resolved resources to Rust types
         let rust_resources = self
             .resolved_resources
@@ -1909,7 +1954,7 @@ impl Task for TransformAngularFileTask {
                 &Allocator::default(),
                 &self.filename,
                 &self.source,
-                Some(&rust_options),
+                Some(&self.options),
                 rust_resources.as_ref(),
             )
         })
@@ -1975,6 +2020,8 @@ impl Task for TransformAngularFileTask {
 /// * `filename` - The file path (for source maps and error messages)
 /// * `options` - Transformation options
 /// * `resolved_resources` - Optional pre-resolved external resources
+/// * `module_cache` - Shares what is read of imported files with the other
+///   files compiled with it
 ///
 /// # Returns
 ///
@@ -1985,7 +2032,9 @@ pub fn transform_angular_file(
     filename: String,
     options: Option<TransformOptions>,
     resolved_resources: Option<ResolvedResources>,
+    module_cache: Option<&ModuleCache>,
 ) -> AsyncTask<TransformAngularFileTask> {
+    let options = ModuleCache::compiler_options(options, module_cache);
     AsyncTask::new(TransformAngularFileTask { source, filename, options, resolved_resources })
 }
 
@@ -1995,7 +2044,9 @@ pub fn transform_angular_file_sync(
     filename: String,
     options: Option<TransformOptions>,
     resolved_resources: Option<ResolvedResources>,
+    module_cache: Option<&ModuleCache>,
 ) -> napi::Result<TransformResult> {
+    let options = ModuleCache::compiler_options(options, module_cache);
     let mut result = TransformAngularFileTask { source, filename, options, resolved_resources };
     result.compute()
 }
@@ -3862,7 +3913,7 @@ mod tests {
         let mut task = TransformAngularFileTask {
             source,
             filename: "a.component.ts".to_string(),
-            options: None,
+            options: RustTransformOptions::default(),
             resolved_resources: None,
         };
         task.compute().unwrap()

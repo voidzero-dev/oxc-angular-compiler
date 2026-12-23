@@ -26,7 +26,9 @@
  *   leaves no import of its file. Serve mode keeps them out of the graph,
  *   and `handleHotUpdate` invalidates every file that read an edited one.
  *   With `server.hmr: false` they join the graph as imports of their
- *   readers, and the watcher event invalidates the readers.
+ *   readers, and the watcher event invalidates the readers. What the compiler
+ *   found out about them is shared by the files compiled together, until one
+ *   changes or nothing is compiled any more.
  */
 import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
@@ -532,6 +534,63 @@ describe('files the compiler read from other modules', () => {
     expect(code).toContain('v = 1 /* E.A */')
     expect(code).not.toContain("'./e'")
     expect(watched).toContain(normalizePath(join(dir, 'e.ts')))
+  })
+
+  describe('are looked up once for the files compiled together', () => {
+    async function setup(name: string, command: 'serve' | 'build') {
+      const dir = join(appDir, `enum-shared-${name}`)
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(join(dir, 'e.ts'), enumFile)
+      const plugin = getAngularPlugin()
+      await setupPlugin(plugin, command)
+      const compile = async () =>
+        (await transform(plugin, component, join(dir, 'enum.component.ts'))).code
+      const edit = (value: number) =>
+        writeFileSync(join(dir, 'e.ts'), `export const enum E { A = ${value} }\n`)
+      const watchChange = () =>
+        callPluginHook(plugin.watchChange, normalizePath(join(dir, 'e.ts')), { event: 'update' })
+      return { plugin, compile, edit, watchChange }
+    }
+
+    it.each(['serve', 'build'] as const)('until one changes (%s)', async (command) => {
+      const { compile, edit, watchChange } = await setup(`change-${command}`, command)
+      expect(await compile()).toContain('v = 1 /* E.A */')
+      edit(22)
+      await watchChange()
+      expect(await compile()).toContain('v = 22 /* E.A */')
+    })
+
+    it('and compiles again what a change overtook', async () => {
+      const { compile, edit, watchChange } = await setup('overtaken', 'serve')
+      const compileFile = spies.transformAngularFile.getMockImplementation()!
+      spies.transformAngularFile.mockImplementationOnce(async (...args: unknown[]) => {
+        const result = await compileFile(...args)
+        edit(22)
+        await watchChange()
+        return result
+      })
+      expect(await compile()).toContain('v = 22 /* E.A */')
+      expect(spies.transformAngularFile).toHaveBeenCalledTimes(2)
+    })
+
+    it('until nothing is compiled any more', async () => {
+      const { compile, edit } = await setup('idle', 'serve')
+      expect(await compile()).toContain('v = 1 /* E.A */')
+      edit(22)
+      // No event tells of the change.
+      await vi.waitFor(async () => expect(await compile()).toContain('v = 22 /* E.A */'), {
+        timeout: 5000,
+        interval: 400,
+      })
+    })
+
+    it('until the next build starts', async () => {
+      const { plugin, compile, edit } = await setup('build-start', 'build')
+      expect(await compile()).toContain('v = 1 /* E.A */')
+      edit(22)
+      await callPluginHook(plugin.buildStart)
+      expect(await compile()).toContain('v = 22 /* E.A */')
+    })
   })
 
   it('stay out of the module graph in serve mode', async () => {
