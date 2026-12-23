@@ -93,7 +93,7 @@ async function watchBuild(root: string, options: PluginOptions = {}) {
         watcher.on('event', listener)
       }),
     /** The `styles` of the only component of the last build. */
-    styles() {
+    styles: () => {
       const [file] = readdirSync(join(root, 'out/assets'))
       return componentStyles([
         { type: 'chunk', code: readFileSync(join(root, 'out/assets', file!), 'utf-8') },

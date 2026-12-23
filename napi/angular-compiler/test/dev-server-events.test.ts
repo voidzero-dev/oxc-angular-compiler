@@ -104,24 +104,24 @@ async function start(
     messages,
     names,
     report,
-    edit(file: string, content: string) {
+    edit: (file: string, content: string) => {
       write(file, content)
       return report('change', file)
     },
-    create(file: string, content: string) {
+    create: (file: string, content: string) => {
       write(file, content)
       return report('add', file)
     },
-    remove(file: string) {
+    remove: (file: string) => {
       unlinkSync(path(file))
       return report('unlink', file)
     },
     /** The code of the module at `url` in an environment. */
-    async code(url: string, environment = 'client'): Promise<string> {
+    code: async (url: string, environment = 'client'): Promise<string> => {
       return (await server.environments[environment]!.transformRequest(url))!.code
     },
     /** What the page gets for an update of the component `id` (`a.ts@A`). */
-    async update(id: string): Promise<string> {
+    update: async (id: string): Promise<string> => {
       const query = `c=${encodeURIComponent(id)}&t=${Date.now()}`
       return (await fetch(`http://127.0.0.1:${port}/@ng/component?${query}`)).text()
     },
