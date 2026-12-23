@@ -670,6 +670,16 @@ fn test_host_context_multiple_permutations() {
 }
 
 #[test]
+fn test_host_context_brace_in_attribute_value() {
+    // Expected value from the ShadowCss of 22.3.4.
+    let result = shim_with_host(":host-context([x=\"{\"], .b) a {}", "contenta", "hosta");
+    assert_css_eq!(
+        result,
+        "[x=\"{\"][hosta] a[contenta], [x=\"{\"] [hosta] a[contenta], .b[hosta] a[contenta], .b [hosta] a[contenta] {}"
+    );
+}
+
+#[test]
 fn test_host_context_comma_separated() {
     // Comma-separated selectors inside :host-context()
     let result = shim_with_host(":host-context(.one,.two) .inner {}", "contenta", "hosta");

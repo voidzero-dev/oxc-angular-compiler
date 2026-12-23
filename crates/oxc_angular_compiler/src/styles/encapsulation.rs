@@ -1413,18 +1413,16 @@ fn convert_colon_host_context_in_selector_part(css: &str) -> String {
         } else {
             0
         };
-        let context_at = if prefix_len > 0 && is_host_context_call(css, at + prefix_len) {
-            Some(at + prefix_len)
-        } else if is_host_context_call(css, at) {
-            Some(at)
-        } else {
-            None
-        };
-        let Some(context_at) = context_at else {
+        let context_at = at + prefix_len;
+        let context = host_context_call_end(css, context_at)
+            .map(|args_end| (context_at, args_end))
+            .or_else(|| host_context_call_end(css, at).map(|args_end| (at, args_end)));
+        let Some((context_at, args_end)) = context else {
             at += 1;
             continue;
         };
-        let end = css[context_at..].find('{').map_or(css.len(), |i| context_at + i);
+        // A `{` in the arguments, as in `:host-context([a="{"])`, does not end the match.
+        let end = css[args_end..].find('{').map_or(css.len(), |i| args_end + i);
         result.push_str(&css[copied..at]);
         result.push_str(&expand_host_context(&css[at..end], &css[at..context_at]));
         copied = end;
@@ -1434,11 +1432,12 @@ fn convert_colon_host_context_in_selector_part(css: &str) -> String {
     result
 }
 
-/// Whether `-shadowcsscontext(...)` (with valid `_parenSuffix` parentheses)
-/// starts at byte `at`, ignoring case.
-fn is_host_context_call(css: &str, at: usize) -> bool {
+/// Where the closing parenthesis of a `-shadowcsscontext(...)` (with valid `_parenSuffix`
+/// parentheses) that starts at byte `at` is, ignoring case.
+fn host_context_call_end(css: &str, at: usize) -> Option<usize> {
     starts_with_ignore_ascii_case(css, at, POLYFILL_HOST_CONTEXT)
-        && match_paren_suffix(css, at + POLYFILL_HOST_CONTEXT.len()).is_some()
+        .then(|| match_paren_suffix(css, at + POLYFILL_HOST_CONTEXT.len()))
+        .flatten()
 }
 
 /// The replacement callback of `_convertColonHostContextInSelectorPart`.
