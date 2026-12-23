@@ -12,7 +12,7 @@
 
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::{
-    CompilationMode, TransformOptions,
+    AngularVersion, CompilationMode, TransformOptions,
     output::emitter::JsEmitter,
     parser::html::HtmlParser,
     pipeline::{emit::compile_template, ingest::ingest_component},
@@ -374,4 +374,37 @@ export class D {
         "got:\n{code}"
     );
     assert!(code.contains("hostVars:2"), "got:\n{code}");
+}
+
+/// Expected value from ngtsc 21.2.28. A safe read before Angular 22 writes its receiver
+/// twice; both copies of an arrow function in it have the same variables, so the file has
+/// one factory for them.
+#[test]
+fn copies_of_an_arrow_function_share_their_variables() {
+    let allocator = Allocator::default();
+    let options = TransformOptions {
+        compilation_mode: CompilationMode::Full,
+        angular_version: Some(AngularVersion::new(21, 2, 28)),
+        ..Default::default()
+    };
+    let source = "import {Component} from '@angular/core';
+@Component({
+  selector: 'app-x',
+  template: '@for (i of a; track i.id) {{{ b[() => i]?.c(() => i)?.d }}}',
+})
+export class X {}
+";
+    let result = transform_angular_file(&allocator, "test.ts", source, Some(&options), None);
+    assert!(!result.has_errors(), "should not have errors, got: {:?}", result.diagnostics);
+    let code: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
+    for expected in [
+        "constarrowFn0=(ctx,view)=>()=>{consti_r1=i0.ɵɵrestoreView(view).$implicit;returni0.ɵɵresetView(i_r1);};",
+        "constarrowFn1=(ctx,view)=>()=>{consti_r2=i0.ɵɵrestoreView(view).$implicit;returni0.ɵɵresetView(i_r2);};",
+        "constctx_r2=i0.ɵɵnextContext();",
+        "(ctx_r2.b[i0.ɵɵarrowFunction(1,arrowFn0,ctx)]==null)?null",
+        "ctx_r2.b[i0.ɵɵarrowFunction(2,arrowFn0,ctx)].c(i0.ɵɵarrowFunction(3,arrowFn1,ctx))",
+    ] {
+        assert!(code.contains(expected), "expected {expected}, got:\n{code}");
+    }
+    assert!(!code.contains("arrowFn2"), "got:\n{code}");
 }
