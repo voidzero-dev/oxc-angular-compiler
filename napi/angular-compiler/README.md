@@ -220,6 +220,7 @@ interface PluginOptions {
   // Vite to strip TypeScript (its `tsconfig` option, Vite 8.3+), so
   // `useDefineForClassFields: false` applies. Its angularCompilerOptions are
   // not applied; see strictInjectionParameters and strictStandalone below.
+  // What ngtsc reports for them (NG4002 to NG4005) fails the build.
   // The compiler reads values from other files (decorator metadata, const
   // enum members, base classes) through its `paths`, `baseUrl` and
   // `customConditions`, from the referenced project that includes the file

@@ -18,6 +18,7 @@ import {
 } from '@oxc-angular/vite/api'
 import ts from 'typescript'
 
+import { angularOptionErrors } from '../../../vite-plugin/utils/angular-options.ts'
 import { composeSourceMaps, type RawSourceMap } from './compose_source_maps.ts'
 import { DiskCopy } from './disk_copy.ts'
 import {
@@ -555,7 +556,16 @@ export function performNgpCompilationSync(params: {
   const diagnostics = [
     ...defaultGatherDiagnostics({
       getTsOptionDiagnostics: () => tsProgram.getOptionsDiagnostics(),
-      getNgOptionDiagnostics: () => [],
+      getNgOptionDiagnostics: () =>
+        angularOptionErrors(options).map(({ code, message }) => ({
+          source: 'angular',
+          category: ts.DiagnosticCategory.Error,
+          code: code === undefined ? 0 : ngErrorCode(Number(code.slice('NG'.length))),
+          messageText: message,
+          file: undefined,
+          start: undefined,
+          length: undefined,
+        })),
       getTsSyntacticDiagnostics: () =>
         forEachFile((file) => tsProgram.getSyntacticDiagnostics(file)),
       getTsSemanticDiagnostics: () =>

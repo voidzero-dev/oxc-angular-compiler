@@ -280,3 +280,30 @@ describe('strictStandalone in the tsconfig', () => {
     ).toEqual([])
   })
 })
+
+describe('errors ngtsc reports for the options in the tsconfig', () => {
+  const root = () =>
+    tempRoot({
+      'tsconfig.json': {
+        files: [],
+        angularCompilerOptions: { strictTemplates: false, extendedDiagnostics: {} },
+      },
+    })
+  const message = 'tsconfig.json: error NG4003: Angular compiler option "extendedDiagnostics" is'
+
+  it('fails a build', async () => {
+    await expect(warnings(root(), {}, 'build')).rejects.toThrow(message)
+  })
+
+  it('logs them for the dev server', async () => {
+    const logger = createLogger('silent')
+    const error = vi.spyOn(logger, 'error')
+    await warnings(root(), {}, 'serve', { customLogger: logger })
+    expect(error).toHaveBeenCalledOnce()
+    expect(error.mock.calls[0]![0]).toContain(message)
+  })
+
+  it('does not report them in JIT mode', async () => {
+    expect(await warnings(root(), { jit: true }, 'build')).toEqual([])
+  })
+})

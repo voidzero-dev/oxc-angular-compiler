@@ -45,6 +45,7 @@ import { fileReplacementsPlugin } from './angular-file-replacements-plugin.js'
 import { jitCompilerPlugin, jitPlugin } from './angular-jit-plugin.js'
 import { angularLinkerPlugin } from './angular-linker-plugin.js'
 import { ssrManifestPlugin } from './angular-ssr-manifest-plugin.js'
+import { angularOptionErrors } from './utils/angular-options.js'
 import { installedAngularVersion } from './utils/angular-version.js'
 import { isFileSystemCaseSensitive } from './utils/case-sensitive.js'
 import { styleTargets } from './utils/css-target.js'
@@ -1413,13 +1414,14 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   }
 
   /**
-   * Warn when the tsconfig sets an Angular compiler option to another value
-   * than the plugin compiles with: the plugin does not apply the tsconfig's
-   * values, so its output (or its errors) would differ from `ng build`'s.
-   * Not in JIT mode, which does not use the options, nor for `vite preview`,
-   * which compiles nothing.
+   * Report what ngtsc does for the `angularCompilerOptions` themselves: a
+   * build fails, a dev server goes on, like `ng serve`. And warn when the
+   * tsconfig sets an option to another value than the plugin compiles with:
+   * the plugin does not apply the tsconfig's values, so its output (or its
+   * errors) would differ from `ng build`'s. Not in JIT mode, which does not
+   * use the options, nor for `vite preview`, which compiles nothing.
    */
-  function warnTsconfigMismatch(config: ResolvedConfig): void {
+  function checkTsconfigOptions(config: ResolvedConfig): void {
     if (pluginOptions.jit || previewOnly) return
     const tsconfig = appTsconfigPath(config)
     if (tsconfig === undefined) return
@@ -1428,6 +1430,19 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     const name = relative(process.cwd(), tsconfig) || tsconfig
     // Tests hand the hook a partial config.
     const logger = config.logger ?? console
+
+    const { compilationMode, forbidOrphanComponents, angularVersion } = pluginOptions
+    const errors = angularOptionErrors(
+      { ...fromTsconfig, compilationMode, forbidOrphanComponents },
+      angularVersion,
+    )
+    if (errors.length > 0) {
+      const message = errors
+        .map((error) => `${name}: error ${error.code ? `${error.code}: ` : ''}${error.message}`)
+        .join('\n\n')
+      if (config.command !== 'serve') throw new Error(message)
+      logger.error(`[@oxc-angular/vite] ${message}`)
+    }
 
     const used: Record<(typeof TSCONFIG_OPTIONS)[number], boolean | string> = {
       preserveWhitespaces: pluginOptions.preserveWhitespaces ?? false,
@@ -1524,7 +1539,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       configResolved(config) {
         resolvedConfig = config
         pluginOptions.angularVersion = angularVersionFor(config.root ?? workspaceRoot)
-        warnTsconfigMismatch(config)
+        checkTsconfigOptions(config)
       },
       // Files may have changed since the last build of this plugin object.
       buildStart() {
