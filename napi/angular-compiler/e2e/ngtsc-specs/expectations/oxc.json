@@ -2974,21 +2974,11 @@
   {
     "id": "compiler-option-checks",
     "category": "DIVERGENCE",
-    "reason": "No errors for options that exclude each other, for an unknown check or category in `extendedDiagnostics` (NG4003-NG4005), or for a TypeScript version that Angular does not support.",
+    "reason": "No error for a TypeScript version that Angular does not support (`disableTypeScriptVersionCheck`): Oxc does not compile with TypeScript.",
     "specs": {
-      "ngtsc/extended_template_diagnostics": [
-        "ngtsc extended template checks handles diagnostic configuration by throwing an error when given a bad category"
-      ],
       "ngtsc/ngtsc": [
         "ngtsc behavioral tests disableTypeScriptVersionCheck produces an error when not supported and version check is enabled",
-        "ngtsc behavioral tests disableTypeScriptVersionCheck produces an error when not supported using default configuration",
-        "ngtsc behavioral tests should error when supportJitMode is false and forbidOrphanComponents is true"
-      ],
-      "ngtsc/template_typecheck": [
-        "ngtsc type checking option compatibility verification should error if \"extendedDiagnostics.checks\" contains an unknown check",
-        "ngtsc type checking option compatibility verification should error if \"extendedDiagnostics.checks\" contains an unknown diagnostic category",
-        "ngtsc type checking option compatibility verification should error if \"extendedDiagnostics.defaultCategory\" is set to an unknown value",
-        "ngtsc type checking option compatibility verification should error if \"strictTemplates\" is false when \"extendedDiagnostics\" is configured"
+        "ngtsc behavioral tests disableTypeScriptVersionCheck produces an error when not supported using default configuration"
       ]
     }
   },
