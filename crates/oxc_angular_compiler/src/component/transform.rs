@@ -253,6 +253,11 @@ pub struct TransformOptions {
     /// final CSS strings that are embedded in component definitions.
     pub minify_component_styles: bool,
 
+    /// The browsers minified component styles have to work in.
+    ///
+    /// Default: `None`, the latest browsers.
+    pub component_style_targets: Option<crate::styles::StyleTargets>,
+
     /// Selects between full Ivy emit (`ɵɵdefine*`) and partial-declaration
     /// emit (`ɵɵngDeclare*`).
     ///
@@ -394,6 +399,7 @@ impl Default for TransformOptions {
             // it; production bundles strip the guarded call via tree-shaking.
             emit_class_metadata: true,
             minify_component_styles: false,
+            component_style_targets: None,
             compilation_mode: crate::CompilationMode::Full,
             enable_i18n_legacy_message_id_format: false,
             forbid_orphan_components: false,

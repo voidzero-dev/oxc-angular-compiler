@@ -174,6 +174,8 @@ interface TransformOptions {
 
   // Final component style output
   minifyComponentStyles?: boolean
+  // Browsers the minified styles have to work in, as Lightning CSS targets
+  componentStyleTargets?: StyleTargets
 
   // Component metadata
   selector?: string
@@ -296,6 +298,8 @@ interface PluginOptions {
 - `"auto"` or `undefined`: follow the resolved Vite minification settings
 
 For `"auto"`, the plugin uses `build.cssMinify` when it is set, otherwise it falls back to `build.minify`. In dev, `"auto"` defaults to `false`.
+
+Minified component styles only use syntax the browsers of `build.cssTarget` support, like the CSS that Vite minifies.
 
 ### Critical CSS in SSR
 

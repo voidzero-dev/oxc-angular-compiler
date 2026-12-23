@@ -341,13 +341,13 @@ fn test_finalize_preserves_unicode() {
     // Full pipeline with Sass-compiled CSS containing actual bullet character
     let css = ".test:after { content: \"\u{2022}\"; }";
     let result =
-        finalize_component_style(css, true, "_ngcontent-%COMP%", "_nghost-%COMP%", true, None);
+        finalize_component_style(css, true, "_ngcontent-%COMP%", "_nghost-%COMP%", true, None, None);
     assert!(result.contains('\u{2022}'), "Bullet lost in full pipeline: {result}");
 
     // With @charset prefix from Sass
     let css = "@charset \"UTF-8\";\n.test:after { content: \"\u{2022}\"; }";
     let result =
-        finalize_component_style(css, true, "_ngcontent-%COMP%", "_nghost-%COMP%", true, None);
+        finalize_component_style(css, true, "_ngcontent-%COMP%", "_nghost-%COMP%", true, None, None);
     assert!(result.contains('\u{2022}'), "Bullet lost with @charset: {result}");
 }
 
@@ -1163,6 +1163,7 @@ fn test_comment_glued_stylesheet_stays_scoped_through_finalize() {
             "_nghost-%COMP%",
             minify,
             None,
+            None,
         );
         assert!(!result.contains("%COMMENT"), "placeholder leaked (minify={minify}):\n{result}");
         for selector in [".probe", ".widget", ".container.sticky-header"] {
@@ -1698,11 +1699,11 @@ fn test_legacy_polyfills_follow_angular_version() {
 fn test_finalize_component_style_threads_angular_version() {
     let css = "x::content y {}";
     assert_eq!(
-        finalize_component_style(css, true, NG_CONTENT, NG_HOST, false, None),
+        finalize_component_style(css, true, NG_CONTENT, NG_HOST, false, None, None),
         "x[_ngcontent-%COMP%]::content   y[_ngcontent-%COMP%] {}"
     );
     assert_css_eq!(
-        finalize_component_style(css, true, NG_CONTENT, NG_HOST, false, V21),
+        finalize_component_style(css, true, NG_CONTENT, NG_HOST, false, None, V21),
         "x[_ngcontent-%COMP%] y[_ngcontent-%COMP%] {}"
     );
 }

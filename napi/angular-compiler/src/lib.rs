@@ -161,6 +161,39 @@ impl From<AngularVersion> for RustAngularVersion {
     }
 }
 
+/// Browser versions, in the format of Lightning CSS's `targets`: the oldest
+/// version of each browser to support, as `major << 16 | minor << 8 | patch`.
+#[derive(Default)]
+#[napi(object)]
+pub struct StyleTargets {
+    pub android: Option<u32>,
+    pub chrome: Option<u32>,
+    pub edge: Option<u32>,
+    pub firefox: Option<u32>,
+    pub ie: Option<u32>,
+    #[napi(js_name = "ios_saf")]
+    pub ios_saf: Option<u32>,
+    pub opera: Option<u32>,
+    pub safari: Option<u32>,
+    pub samsung: Option<u32>,
+}
+
+impl From<StyleTargets> for oxc_angular_compiler::styles::StyleTargets {
+    fn from(targets: StyleTargets) -> Self {
+        Self {
+            android: targets.android,
+            chrome: targets.chrome,
+            edge: targets.edge,
+            firefox: targets.firefox,
+            ie: targets.ie,
+            ios_saf: targets.ios_saf,
+            opera: targets.opera,
+            safari: targets.safari,
+            samsung: targets.samsung,
+        }
+    }
+}
+
 /// Host bindings metadata for a component.
 ///
 /// Contains property bindings, attribute bindings, and event listeners
@@ -412,6 +445,13 @@ pub struct TransformOptions {
     /// final CSS strings that are embedded in generated component definitions.
     pub minify_component_styles: Option<bool>,
 
+    /// The browsers minified component styles have to work in.
+    ///
+    /// The minifier lowers syntax they do not support. By default it uses the
+    /// latest syntax, also where the CSS has an older equivalent
+    /// (`max-width: 1px` becomes `width<=1px`).
+    pub component_style_targets: Option<StyleTargets>,
+
     /// Compilation mode: `"full"` (default) or `"partial"`.
     ///
     /// - `"full"` emits fully-resolved Ivy definitions (`ɵɵdefineComponent`,
@@ -486,6 +526,7 @@ impl From<TransformOptions> for RustTransformOptions {
             // Class metadata for TestBed support
             emit_class_metadata: options.emit_class_metadata.unwrap_or(true),
             minify_component_styles: options.minify_component_styles.unwrap_or(false),
+            component_style_targets: options.component_style_targets.map(Into::into),
             compilation_mode: options
                 .compilation_mode
                 .as_deref()
@@ -1088,6 +1129,7 @@ pub fn compile_for_hmr_sync(
                         "_ngcontent-%COMP%",
                         "_nghost-%COMP%",
                         opts.minify_component_styles,
+                        opts.component_style_targets,
                         opts.angular_version,
                     )
                 })

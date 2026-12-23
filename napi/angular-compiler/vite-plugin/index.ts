@@ -41,6 +41,7 @@ import { angularLinkerPlugin } from './angular-linker-plugin.js'
 import { ssrManifestPlugin } from './angular-ssr-manifest-plugin.js'
 import { installedAngularVersion } from './utils/angular-version.js'
 import { isFileSystemCaseSensitive } from './utils/case-sensitive.js'
+import { styleTargets } from './utils/css-target.js'
 import { describeDiagnostic } from './utils/diagnostic.js'
 import {
   dtsMapSource,
@@ -891,16 +892,21 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   // `dtsPlugin` matches declaration files to, when `getModuleIds` is missing.
   const transformedTsIds = new Set<string>()
 
-  function getMinifyComponentStyles(context?: {
+  function minifyOptionsFor(context?: {
     environment?: { config?: { build?: ResolvedConfig['build'] } }
-  }): boolean {
-    return resolveMinifyComponentStyles(
+  }): Pick<TransformOptions, 'minifyComponentStyles' | 'componentStyleTargets'> {
+    const build = context?.environment?.config?.build ?? resolvedConfig?.build
+    const minifyComponentStyles = resolveMinifyComponentStyles(
       options.minifyComponentStyles,
       !watchMode,
       inlineBuild,
       outputMinify,
-      context?.environment?.config?.build ?? resolvedConfig?.build,
+      build,
     )
+    return {
+      minifyComponentStyles,
+      componentStyleTargets: minifyComponentStyles ? styleTargets(build?.cssTarget) : undefined,
+    }
   }
 
   /**
@@ -910,7 +916,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   function transformOptionsFor(
     id: string,
     isSSR: boolean,
-    context?: Parameters<typeof getMinifyComponentStyles>[0],
+    context?: Parameters<typeof minifyOptionsFor>[0],
   ): TransformOptions {
     return {
       sourcemap: pluginOptions.sourceMap,
@@ -927,7 +933,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       // import has no middleware to answer it, so it fails the run.
       hmr: pluginOptions.liveReload && watchMode && !isSSR && resolvedConfig?.server?.hmr !== false,
       angularVersion: pluginOptions.angularVersion,
-      minifyComponentStyles: getMinifyComponentStyles(context),
+      ...minifyOptionsFor(context),
       emitClassMetadata: pluginOptions.emitClassMetadata,
       compilationMode: pluginOptions.compilationMode,
       preserveWhitespaces: pluginOptions.preserveWhitespaces,

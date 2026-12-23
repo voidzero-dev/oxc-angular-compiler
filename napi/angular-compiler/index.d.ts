@@ -1044,6 +1044,22 @@ export interface ResolvedResources {
   styles: Record<string, string[]>
 }
 
+/**
+ * Browser versions, in the format of Lightning CSS's `targets`: the oldest
+ * version of each browser to support, as `major << 16 | minor << 8 | patch`.
+ */
+export interface StyleTargets {
+  android?: number
+  chrome?: number
+  edge?: number
+  firefox?: number
+  ie?: number
+  ios_saf?: number
+  opera?: number
+  safari?: number
+  samsung?: number
+}
+
 /** Result of compiling an Angular template. */
 export interface TemplateCompileResult {
   /** The compiled template function as JavaScript code. */
@@ -1325,6 +1341,14 @@ export interface TransformOptions {
    * final CSS strings that are embedded in generated component definitions.
    */
   minifyComponentStyles?: boolean
+  /**
+   * The browsers minified component styles have to work in.
+   *
+   * The minifier lowers syntax they do not support. By default it uses the
+   * latest syntax, also where the CSS has an older equivalent
+   * (`max-width: 1px` becomes `width<=1px`).
+   */
+  componentStyleTargets?: StyleTargets
   /**
    * Compilation mode: `"full"` (default) or `"partial"`.
    *
