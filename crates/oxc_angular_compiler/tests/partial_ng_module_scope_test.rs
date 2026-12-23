@@ -679,7 +679,7 @@ export class App {}
     let code = compact(&result.code);
     assert!(
         code.contains(
-            "dependencies:[{kind:\"ngmodule\",type:M},{kind:\"directive\",type:Early,selector:\"[e]\"},{kind:\"directive\",type:i0.forwardRef(()=>Late),selector:\"[l]\"}]"
+            "dependencies:[{kind:\"ngmodule\",type:i0.forwardRef(()=>M)},{kind:\"directive\",type:i0.forwardRef(()=>Early),selector:\"[e]\"},{kind:\"directive\",type:i0.forwardRef(()=>Late),selector:\"[l]\"}]"
         ),
         "{}",
         result.code

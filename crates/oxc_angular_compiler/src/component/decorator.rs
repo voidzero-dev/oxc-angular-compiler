@@ -666,7 +666,17 @@ fn collect_import_refs<'a>(
     }
     let unwrapped = try_unwrap_forward_ref(expr, Some(consts));
     let is_forward_reference = unwrapped.is_some();
-    match unwrapped.unwrap_or(expr) {
+    // The evaluator reads through these.
+    let mut expr = unwrapped.unwrap_or(expr);
+    loop {
+        expr = match expr {
+            Expression::ParenthesizedExpression(e) => &e.expression,
+            Expression::TSAsExpression(e) => &e.expression,
+            Expression::TSNonNullExpression(e) => &e.expression,
+            _ => break,
+        };
+    }
+    match expr {
         Expression::ArrayExpression(arr) => {
             for element in &arr.elements {
                 let element = match element {

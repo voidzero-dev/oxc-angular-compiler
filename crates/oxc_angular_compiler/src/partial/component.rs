@@ -91,10 +91,23 @@ pub struct PartialComponentInputs<'a, 'm> {
     /// the directives and pipes it exports, when cross-file analysis read
     /// them (#655).
     pub import_scopes: &'m [(Ident<'a>, Vec<'a, TemplateDependency<'a>>)],
+    /// The classes of this file that the component's `imports` give it.
+    pub local_imports: &'m [LocalImport<'a>],
     /// Each host directive's reference (`i1.H`, by the module's export
     /// name), in `meta.host_directives` order. A host directive without
     /// one is written by its name in this file.
     pub host_directive_refs: &'m [OutputExpression<'a>],
+}
+
+/// A class of this file in the scope of a component, by its own name or
+/// through an NgModule.
+pub struct LocalImport<'a> {
+    /// The name `imports` or the NgModule knows it by.
+    pub name: Ident<'a>,
+    pub dependency: TemplateDependency<'a>,
+    /// Whether the declaration lists it: the template uses it, and no `@defer`
+    /// block loads it.
+    pub is_used: bool,
 }
 
 /// Emits the `ɵɵngDeclareComponent` call for a component's `ɵcmp` static.
@@ -303,8 +316,12 @@ pub fn compile_declare_component_from_metadata<'a>(
     // Angular CLI's linker emits without its scope.
     // `meta.declarations` holds at most the component itself then, the first
     // entry of its scope.
-    let mut imported =
-        lower_imports_to_declarations(allocator, &meta.import_refs, inputs.import_scopes);
+    let mut imported = lower_imports_to_declarations(
+        allocator,
+        &meta.import_refs,
+        inputs.import_scopes,
+        inputs.local_imports,
+    );
     imported.retain(|import| {
         import.type_namespace.is_some()
             || !meta.declarations.iter().any(|itself| itself.type_name == import.type_name)
@@ -746,7 +763,8 @@ fn create_host_directives_array<'a>(
 /// analyzer left `metadata.declarations` empty (`RuntimeResolved` mode —
 /// see callsite for the why). ngtsc flattens and resolves `imports` the
 /// same way, with the type information to also leave out what the template
-/// doesn't use; a reference listed twice is listed once. Each entry gets
+/// doesn't use; a reference listed twice is listed once. That's known of the
+/// classes of this file (`local_imports`). Each other entry gets
 /// `kind: directive` + placeholder `selector: "*"` matching what
 /// `component/decorator.rs::populate_declarations_from_imports` produces
 /// for Direct mode. The linker reads only the `type` from each entry, so
@@ -756,47 +774,83 @@ fn lower_imports_to_declarations<'a>(
     allocator: &'a Allocator,
     imports: &[ImportRef<'a>],
     import_scopes: &[(Ident<'a>, Vec<'a, TemplateDependency<'a>>)],
+    local_imports: &[LocalImport<'a>],
 ) -> Vec<'a, TemplateDependency<'a>> {
     let mut out: Vec<'a, TemplateDependency<'a>> = Vec::with_capacity_in(imports.len(), &allocator);
+    let mut list = |dependency: &TemplateDependency<'a>, is_forward_reference: bool| {
+        let is_listed = out.iter().any(|listed| {
+            listed.type_namespace == dependency.type_namespace
+                && listed.type_name == dependency.type_name
+        });
+        if !is_listed {
+            let copy =
+                |names: &Vec<'a, Ident<'a>>| Vec::from_iter_in(names.iter().copied(), &allocator);
+            out.push(TemplateDependency {
+                inputs: copy(&dependency.inputs),
+                outputs: copy(&dependency.outputs),
+                export_as: copy(&dependency.export_as),
+                is_forward_reference,
+                ..*dependency
+            });
+        }
+    };
+    let local = |name: Ident<'a>| local_imports.iter().find(|local| local.name == name);
+    // Whether the list has the kind of every class.
+    let mut is_known = true;
     for (index, import) in imports.iter().enumerate() {
         if imports[..index].iter().any(|seen| seen.key == import.key) {
             continue;
         }
         let scope = import_scopes.iter().find(|(key, _)| *key == import.key);
-        let mut dependency = match scope {
-            Some(_) => TemplateDependency {
-                kind: TemplateDependencyKind::NgModule,
-                selector: None,
-                ..TemplateDependency::directive(allocator, import.name, Ident::from("*"), false)
-            },
-            None => TemplateDependency::directive(
-                allocator,
-                import.name,
-                Ident::from("*"),
-                false, // is_component — unknown at this point
-            ),
-        };
-        if let Some(namespace) = import.namespace {
-            dependency = dependency.with_type_namespace(namespace);
+        if let Some(local) = local(import.name).filter(|_| import.namespace.is_none()) {
+            is_known &=
+                local.dependency.kind != TemplateDependencyKind::NgModule || scope.is_some();
+            if local.is_used {
+                list(&local.dependency, import.is_forward_reference);
+            }
+        } else {
+            is_known &= scope.is_some();
+            let mut dependency =
+                TemplateDependency::directive(allocator, import.name, Ident::from("*"), false);
+            if scope.is_some() {
+                dependency.kind = TemplateDependencyKind::NgModule;
+                dependency.selector = None;
+            }
+            dependency.type_namespace = import.namespace;
+            list(&dependency, import.is_forward_reference);
         }
-        if import.is_forward_reference {
-            dependency = dependency.with_forward_reference();
-        }
-        out.push(dependency);
         for exported in scope.iter().flat_map(|(_, exported)| exported) {
-            let is_listed = out.iter().any(|listed| {
-                listed.type_namespace == exported.type_namespace
-                    && listed.type_name == exported.type_name
-            });
-            if !is_listed {
-                out.push(TemplateDependency {
-                    inputs: Vec::new_in(&allocator),
-                    outputs: Vec::new_in(&allocator),
-                    export_as: Vec::new_in(&allocator),
-                    ..*exported
-                });
+            match local(exported.type_name).filter(|_| exported.type_namespace.is_none()) {
+                Some(local) if local.is_used => {
+                    list(&local.dependency, exported.is_forward_reference);
+                }
+                Some(_) => {}
+                None => list(exported, exported.is_forward_reference),
             }
         }
+    }
+    // ngtsc lists the pipes after the rest, by name: the last one of a name is
+    // the one a template gets. The runtime takes the last one too, so an entry
+    // that may be a pipe keeps its place.
+    if is_known {
+        let is_pipe = |dependency: &TemplateDependency<'a>| {
+            matches!(dependency.kind, TemplateDependencyKind::Pipe)
+        };
+        let mut pipes: Vec<'a, TemplateDependency<'a>> = Vec::new_in(&allocator);
+        let mut others = Vec::with_capacity_in(out.len(), &allocator);
+        for dependency in out {
+            if !is_pipe(&dependency) {
+                others.push(dependency);
+            } else if let Some(replaced) =
+                pipes.iter_mut().find(|pipe| pipe.pipe_name == dependency.pipe_name)
+            {
+                *replaced = dependency;
+            } else {
+                pipes.push(dependency);
+            }
+        }
+        others.extend(pipes);
+        return others;
     }
     out
 }

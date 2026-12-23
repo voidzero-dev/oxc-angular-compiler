@@ -448,8 +448,8 @@ export class FooComponent {
 
 /// ngtsc flattens and resolves `imports` before it lists `dependencies`: a
 /// nested array, a namespace member, a spread and a `const` array named by
-/// `imports` all reach it, once per class. `forwardRef` stays a forward
-/// reference.
+/// `imports` all reach it, once per class. One `forwardRef` makes every entry a
+/// forward reference.
 #[test]
 fn partial_dependencies_list_classes_of_every_imports_entry() {
     let allocator = Allocator::default();
@@ -477,10 +477,10 @@ export class ChildC {}
     let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
         compact.contains(
-            "dependencies:[{kind:\"directive\",type:ChildA,selector:\"*\"},\
-             {kind:\"directive\",type:OtherB,selector:\"*\"},\
-             {kind:\"directive\",type:ns.ChildB,selector:\"*\"},\
-             {kind:\"directive\",type:i0.forwardRef(()=>ChildC),selector:\"*\"}]"
+            "dependencies:[{kind:\"directive\",type:i0.forwardRef(()=>ChildA),selector:\"*\"},\
+             {kind:\"directive\",type:i0.forwardRef(()=>OtherB),selector:\"*\"},\
+             {kind:\"directive\",type:i0.forwardRef(()=>ns.ChildB),selector:\"*\"},\
+             {kind:\"component\",type:i0.forwardRef(()=>ChildC),selector:\"child-c\"}]"
         ),
         "got:\n{code}"
     );

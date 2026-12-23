@@ -45,8 +45,11 @@ fn check_full(source: &str, expected: &str) {
 ///
 /// i18n consts are left out: the linker names i18n messages differently (it has no
 /// external message ids), which has nothing to do with boundaries.
+///
+/// `ɵɵdomElementStart` is taken for `ɵɵelementStart`: like ngtsc's, the declaration tells the
+/// linker that a component only has pipes. A full compilation assumes directives.
 fn template_parts(code: &str) -> [String; 4] {
-    let code = strip(code);
+    let code = strip(code).replace("ɵɵdomElement", "ɵɵelement");
     let functions_start = code.find("function").expect("no template function");
     let functions_end = code.find("exportclass").expect("no class");
     let decls = code.find("decls:").expect("no decls");

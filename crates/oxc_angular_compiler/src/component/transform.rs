@@ -2286,13 +2286,14 @@ fn nested_scopes<'a>(
     semantic: &'a oxc_semantic::Semantic<'a>,
     string_consts: &crate::directive::StringConsts<'a>,
     import_map: &ImportMap<'a>,
+    is_partial: bool,
 ) -> NestedScopes<'a> {
     let mut nested = NestedScopes::default();
     let scoping = semantic.scoping();
     let mut bindings = None;
     for site in declared.iter().filter(|site| site.nested) {
         let class = site.class;
-        if !names_enclosing_binding(class, semantic, string_consts) {
+        if !names_enclosing_binding(class, semantic, string_consts, is_partial) {
             continue;
         }
         let Some(scope) = class.scope_id.get().and_then(|id| scoping.scope_parent_id(id)) else {
@@ -2314,11 +2315,13 @@ fn nested_scopes<'a>(
 /// Whether the Angular metadata of a class nested in a function or block (its
 /// decorators, an initializer API's arguments, or the constructor's parameter
 /// types) reads a binding that function, block or namespace declares, other
-/// than a class the output names as is. Only such a class needs its own [`NestedScope`].
+/// than a class the output names as is: a partial declaration (`is_partial`)
+/// describes the classes of `imports`. Only such a class needs its own [`NestedScope`].
 fn names_enclosing_binding(
     class: &oxc_ast::ast::Class<'_>,
     semantic: &oxc_semantic::Semantic<'_>,
     string_consts: &crate::directive::StringConsts<'_>,
+    is_partial: bool,
 ) -> bool {
     use oxc_ast_visit::Visit;
     struct LocalReads<'s> {
@@ -2329,6 +2332,7 @@ fn names_enclosing_binding(
         // Inside a namespace, whose other bodies can declare a name oxc finds
         // no binding for.
         in_namespace: bool,
+        is_partial: bool,
         found: bool,
     }
     impl<'a> Visit<'a> for LocalReads<'_> {
@@ -2352,7 +2356,8 @@ fn names_enclosing_binding(
             {
                 return;
             }
-            if !scoping.symbol_flags(symbol).is_class()
+            if self.is_partial
+                || !scoping.symbol_flags(symbol).is_class()
                 || scoping.get_root_binding(it.name).is_some()
             {
                 self.found = true;
@@ -2384,6 +2389,7 @@ fn names_enclosing_binding(
         in_namespace: class.scope_id.get().is_some_and(|id| {
             scoping.scope_ancestors(id).any(|id| scoping.scope_flags(id).is_ts_module_block())
         }),
+        is_partial,
         found: false,
     };
     for decorator in &class.decorators {
@@ -5752,6 +5758,7 @@ fn transform_angular_file_aot(
         &semantic,
         &string_consts,
         &import_map,
+        options.compilation_mode.is_partial(),
     );
     let file_scope = (&string_consts, &import_map);
     // The classes `compileNonExportedClasses: false` is about.
@@ -6403,6 +6410,13 @@ fn transform_angular_file_aot(
                         _ => options,
                     };
 
+                    let file = FileInfo {
+                        allocator,
+                        source,
+                        consts: string_consts,
+                        implicit_standalone: options.implicit_standalone(),
+                    };
+
                     // 4. Compile the template and generate ɵcmp/ɵfac
                     // Pass the shared pool index to ensure unique constant names
                     // Pass the file-level namespace registry to ensure consistent namespace assignments
@@ -6423,6 +6437,7 @@ fn transform_angular_file_aot(
                         import_selector,
                         can_defer,
                         ng_module_exports,
+                        Some(file),
                         false,
                     ) {
                         Ok(mut compilation_result) => {
@@ -8682,6 +8697,7 @@ pub fn compile_component_hmr_update(
         None,
         None,
         None,
+        None,
         true,
     ) {
         Ok(compiled) => compiled,
@@ -8753,6 +8769,7 @@ fn compile_component_partial<'a>(
     content_queries: &[R3QueryMetadata<'a>],
     defer_block_dependencies: &[Option<OutputExpression<'a>>],
     import_scopes: &[(Ident<'a>, OxcVec<'a, TemplateDependency<'a>>)],
+    local_imports: &[crate::partial::component::LocalImport<'a>],
     angular_version: Option<AngularVersion>,
     pool_starting_index: u32,
     namespace_registry: &mut NamespaceRegistry<'a>,
@@ -8783,6 +8800,7 @@ fn compile_component_partial<'a>(
         view_queries,
         defer_block_dependencies,
         import_scopes,
+        local_imports,
         host_directive_refs: &host_directive_refs,
     };
     let cmp_expr = crate::partial::compile_declare_component_from_metadata(
@@ -9200,6 +9218,118 @@ fn own_dependency<'a>(
     itself
 }
 
+/// The class of this file that `name` in a component's `imports` refers to, as
+/// an entry of the component's `dependencies`, with its span. `None` for a
+/// class of another file, and for one the compiler leaves to the JIT compiler
+/// or doesn't compile.
+fn local_dependency<'a>(
+    name: Ident<'a>,
+    import_map: &ImportMap<'a>,
+    file: FileInfo<'_, 'a>,
+) -> Option<(super::metadata::TemplateDependency<'a>, Span)> {
+    use super::metadata::{TemplateDependency, TemplateDependencyKind};
+    use crate::directive::{Evaluator, RefKind, Value};
+    let FileInfo { allocator, source, consts, implicit_standalone } = file;
+    let value = Evaluator::this_file(consts).evaluate_name(name.as_str());
+    let Value::Reference { kind: RefKind::Class(class), .. } = value else { return None };
+    if find_jit_forced_decorator(class, consts).is_some() {
+        return None;
+    }
+    let source = Some(source);
+    let class_name = class.id.as_ref()?.name;
+    let dependency = if let Some(metadata) = extract_component_metadata(
+        allocator,
+        class,
+        implicit_standalone,
+        import_map,
+        source,
+        consts,
+    ) {
+        own_dependency(allocator, &metadata)
+    } else if let Some(metadata) =
+        extract_directive_metadata(allocator, class, implicit_standalone, source, consts)
+    {
+        let mut directive = TemplateDependency::directive(allocator, class_name, class_name, false);
+        // No template matches one without a selector.
+        directive.selector = metadata.selector;
+        directive.inputs.extend(metadata.inputs.iter().map(|input| input.binding_property_name));
+        directive.outputs.extend(metadata.outputs.iter().map(|(_, binding)| *binding));
+        directive.export_as.extend(metadata.export_as.iter().copied());
+        directive
+    } else if let Some(metadata) =
+        extract_pipe_metadata_in(allocator, class, implicit_standalone, source, Some(consts))
+    {
+        // Without a name, ngtsc has it by that of the class.
+        TemplateDependency::pipe(allocator, class_name, metadata.pipe_name.unwrap_or(class_name))
+    } else if find_ng_module_decorator(&class.decorators, Some(consts)).is_some() {
+        TemplateDependency {
+            kind: TemplateDependencyKind::NgModule,
+            selector: None,
+            ..TemplateDependency::directive(allocator, class_name, class_name, false)
+        }
+    } else {
+        return None;
+    };
+    Some((dependency, class.span))
+}
+
+/// The classes of this file in the scope of a component, for its partial
+/// declaration, and whether its `dependencies` are written as functions
+/// (`handleDependencyCycles` in ngtsc's component `handler.ts`): because one of
+/// `import_refs`, the entries of `imports`, is, or a class the template uses is
+/// declared after the component.
+fn local_imports<'a>(
+    metadata: &ComponentMetadata<'a>,
+    nodes: &[crate::ast::r3::R3Node<'a>],
+    import_refs: &[ImportRef<'a>],
+    import_scopes: &[(Ident<'a>, OxcVec<'a, TemplateDependency<'a>>)],
+    import_map: &ImportMap<'a>,
+    file: Option<FileInfo<'_, 'a>>,
+) -> (std::vec::Vec<crate::partial::component::LocalImport<'a>>, bool) {
+    use super::defer_resolver::{CandidateUse, template_uses};
+    use super::metadata::TemplateDependencyKind;
+    use crate::partial::component::LocalImport;
+    use crate::pipeline::selector::CssSelector;
+    let names = metadata.import_refs.iter().filter(|import| import.namespace.is_none());
+    let exported = import_scopes.iter().flat_map(|(_, scope)| scope);
+    let exported = exported.filter(|exported| exported.type_namespace.is_none());
+    let names = names.map(|import| import.name).chain(exported.map(|exported| exported.type_name));
+    let mut imports: std::vec::Vec<LocalImport<'a>> = std::vec::Vec::new();
+    let mut classes = std::vec::Vec::new();
+    let mut candidates = std::vec::Vec::new();
+    for name in names {
+        if imports.iter().any(|import| import.name == name) {
+            continue;
+        }
+        let found = file.and_then(|file| local_dependency(name, import_map, file));
+        let Some((dependency, class)) = found else { continue };
+        let class_use = match (&dependency.kind, &dependency.selector, &dependency.pipe_name) {
+            (TemplateDependencyKind::Pipe, _, Some(name)) => CandidateUse::Pipe(name.to_string()),
+            (_, selector, _) => CandidateUse::Selectors(
+                selector.map_or_else(std::vec::Vec::new, |selector| CssSelector::parse(&selector)),
+            ),
+        };
+        candidates.push((name, class_use));
+        classes.push(class);
+        imports.push(LocalImport { name, dependency, is_used: true });
+    }
+    // What only `@defer` blocks use and is still in `imports` here is in none of
+    // their functions.
+    for (import, uses) in imports.iter_mut().zip(template_uses(nodes, &candidates)) {
+        import.is_used = matches!(import.dependency.kind, TemplateDependencyKind::NgModule)
+            || uses.eager
+            || uses.deferred
+            || uses.selectorless;
+    }
+    let end = metadata.class_span.end;
+    let is_forward = import_refs.iter().any(|import| import.is_forward_reference)
+        || imports.iter().zip(&classes).any(|(import, class)| import.is_used && class.start >= end)
+        || metadata.import_refs.iter().any(|import| {
+            import.span.start >= end && !imports.iter().any(|local| local.name == import.key)
+        });
+    (imports, is_forward)
+}
+
 /// The class names two or more classes of the file declare (in different
 /// functions or blocks). A `namespace` member never gets HMR code, so it
 /// does not count.
@@ -9554,6 +9684,7 @@ fn compile_component_full<'a>(
     import_selector: Option<ImportSelector<'_>>,
     can_defer: Option<CanDefer<'_>>,
     ng_module_exports: Option<NgModuleExports<'_>>,
+    file: Option<FileInfo<'_, 'a>>,
     hmr_update: bool,
 ) -> Result<FullCompilationResult<'a>, Vec<OxcDiagnostic>> {
     use oxc_allocator::FromIn;
@@ -9716,12 +9847,9 @@ fn compile_component_full<'a>(
     let own_use = own
         .as_ref()
         .map_or_else(Default::default, |own| super::defer_resolver::own_use(&r3_result.nodes, own));
-    // The one function a `deferredImports` array gives every block lists only
-    // the array, so the block needs the component among the eager ones.
-    if own_use.eager
-        || (own_use.deferred
-            && metadata.deferred_imports_form == Some(super::metadata::DeferredImportsForm::Array))
-    {
+    // With `deferredImports`, a block's function lists only what that gives the
+    // block, so the block needs the component among the eager ones.
+    if own_use.eager || (own_use.deferred && metadata.deferred_imports_form.is_some()) {
         let itself = own_dependency(allocator, metadata);
         metadata.declarations.insert(0, itself);
     }
@@ -9853,6 +9981,17 @@ fn compile_component_full<'a>(
                 Some((import.key, dependencies))
             })
             .collect();
+        let (local_imports, is_forward) = local_imports(
+            metadata,
+            &r3_result.nodes,
+            &import_refs,
+            &import_scopes,
+            import_map,
+            file,
+        );
+        if is_forward {
+            metadata.declaration_list_emit_mode = super::metadata::DeclarationListEmitMode::Closure;
+        }
         // ngtsc emits an inline string or template literal as the source node
         // (`inlineTemplateLiteralExpression`), so a template with text outside
         // ASCII keeps its source text rather than being escaped.
@@ -9875,6 +10014,7 @@ fn compile_component_full<'a>(
             &content_queries,
             &defer_block_dependencies,
             &import_scopes,
+            &local_imports,
             options.angular_version,
             pool_starting_index,
             namespace_registry,
