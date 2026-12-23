@@ -596,3 +596,16 @@ fn optional_calls_of_initializer_functions() {
     assert_contains(&code, r#"inputs:{x:[1,"x"],m:[1,"m"]},outputs:{y:"y",m:"mChange"}"#);
     assert_contains(&code, r#"x=input?.(1,/*@ts-ignore*/...(ngDevMode?[{debugName:"x"}]:"#);
 }
+
+/// A template literal without substitutions is a selector list like a string.
+/// Behind `forwardRef` it stays an expression.
+#[test]
+fn template_literals_as_query_selectors() {
+    let code = compile(
+        "import { Component, contentChildren, forwardRef, viewChild } from '@angular/core';
+@Component({ selector: 'a-a', template: '' }) export class A { a = viewChild(`a`); b = contentChildren(`b,c`); c = viewChild(`a${1}`); d = viewChild(forwardRef(() => `b` as any)); }",
+    );
+    assert_contains(&code, r#"const_c0=["b","c"];const_c1=["a"];"#);
+    assert_contains(&code, "i0.ɵɵcontentQuerySignal(dirIndex,ctx.b,_c0,4);");
+    assert_contains(&code, "i0.ɵɵviewQuerySignal(ctx.a,_c1,5)(ctx.c,`a${1}`,5)(ctx.d,`b`,5);");
+}

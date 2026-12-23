@@ -425,19 +425,6 @@ fn get_property_key_name<'a>(key: &PropertyKey<'a>) -> Option<Ident<'a>> {
     }
 }
 
-/// Extract a string value from an expression.
-///
-/// Handles string literals and simple template literals (no expressions).
-fn extract_string_value<'a>(expr: &Expression<'a>) -> Option<Ident<'a>> {
-    match expr {
-        Expression::StringLiteral(lit) => lit.value.as_str().map(Ident::from),
-        Expression::TemplateLiteral(tpl) if tpl.expressions.is_empty() => {
-            tpl.quasis.first().and_then(|q| q.value.cooked?.as_str()).map(Ident::from)
-        }
-        _ => None,
-    }
-}
-
 /// [`extract_string_value`] for a name ngtsc reads like any string: a lone
 /// surrogate (`'\uD800'`) is stored as [`crate::util::lone_surrogate`]
 /// describes.
@@ -1208,37 +1195,34 @@ fn try_parse_signal_query<'a>(
         _ => SignalQueryType::ContentChildren,
     };
 
-    // Parse the predicate from the first argument
-    let predicate_arg = call_expr.arguments.first()?;
+    // The locator is the first argument, or what its `forwardRef` returns;
+    // `is_forward_ref` lets the partial emitter re-wrap a type predicate.
+    let argument = call_expr.arguments.first()?;
+    let unwrapped = argument.as_expression().and_then(|expr| try_unwrap_forward_ref(expr, consts));
     let mut is_forward_ref = false;
-    let predicate = match predicate_arg {
+    let selector = match unwrapped.or(argument.as_expression()) {
+        Some(Expression::StringLiteral(lit)) => Some(lit.value),
+        Some(Expression::TemplateLiteral(tpl)) if tpl.expressions.is_empty() => {
+            tpl.quasis.first().and_then(|quasi| quasi.value.cooked)
+        }
+        _ => None,
+    };
+    let predicate = if let Some(selector) = selector {
         // String selector: viewChild('myRef')
-        Argument::StringLiteral(lit) => {
-            let mut selectors = oxc_allocator::Vec::new_in(&allocator);
-            selectors.push(js_str_to_ident(lit.value, allocator));
-            QueryPredicate::Selectors(selectors)
-        }
-        // Type predicate: viewChild(TemplateRef) or viewChild(forwardRef(() => MyClass))
-        _ => {
-            // ngtsc emits a non-string locator as written (`WrappedNodeExpr`);
-            // a spread (`viewChild(...args)`) isn't an `Expression`, so only
-            // the raw source can stand in for it.
-            let output_expr = match predicate_arg.as_expression() {
-                Some(expr) => {
-                    // Unwrap forwardRef for evaluation; `is_forward_ref`
-                    // records it so the partial emitter can re-wrap the
-                    // predicate.
-                    let unwrapped = try_unwrap_forward_ref(expr, consts);
-                    is_forward_ref = unwrapped.is_some();
-                    let unwrapped_expr = unwrapped.unwrap_or(expr);
-                    convert_oxc_expression(allocator, unwrapped_expr, source_text).or_else(
-                        || make_raw_source(allocator, source_text, unwrapped_expr.span()),
-                    )?
-                }
-                None => make_raw_source(allocator, source_text, predicate_arg.span())?,
-            };
-            QueryPredicate::Type(output_expr)
-        }
+        let mut selectors = oxc_allocator::Vec::new_in(&allocator);
+        selectors.push(js_str_to_ident(selector, allocator));
+        QueryPredicate::Selectors(selectors)
+    } else {
+        // Type predicate: viewChild(TemplateRef) or viewChild(forwardRef(() => MyClass)).
+        // ngtsc emits it as written (`WrappedNodeExpr`); a spread
+        // (`viewChild(...args)`) isn't an `Expression`, so only the raw source
+        // can stand in for it.
+        is_forward_ref = unwrapped.is_some();
+        let span = unwrapped.map_or(argument.span(), GetSpan::span);
+        let converted = unwrapped
+            .or(argument.as_expression())
+            .and_then(|expr| convert_oxc_expression(allocator, expr, source_text));
+        QueryPredicate::Type(converted.or_else(|| make_raw_source(allocator, source_text, span))?)
     };
 
     // Parse options from the second argument if present
