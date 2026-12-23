@@ -1712,9 +1712,10 @@ fn test_legacy_polyfills_follow_angular_version() {
         ng_shim(css),
         "polyfill-unscoped-rule[_ngcontent-%COMP%] {content: '#menu > .bar';color: blue;}"
     );
-    assert_css_eq!(
+    // Angular keeps the rule itself too.
+    assert_eq!(
         shim_css_text_for_version(css, NG_CONTENT, NG_HOST, V21),
-        "#menu > .bar { color: blue; }"
+        "polyfill-unscoped-rule[_ngcontent-%COMP%] {content: '#menu > .bar';color: blue;}\n#menu > .bar {;color: blue;}"
     );
 
     assert_eq!(

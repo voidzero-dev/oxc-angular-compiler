@@ -289,7 +289,6 @@ pub fn shim_css_text_for_version(
         result = insert_polyfill_directives(&result);
         result = insert_polyfill_rules(&result);
         unscoped_rules = extract_unscoped_rules(&result);
-        result = remove_unscoped_rules(&result);
     }
 
     // Step 3: Replace `:host-context(...)` and `:host` with polyfill markers,
@@ -349,7 +348,7 @@ pub fn shim_css_text_for_version(
 
     // Step 8: Append unscoped rules (without scoping)
     if !unscoped_rules.is_empty() {
-        result = result + "\n" + unscoped_rules.trim();
+        result = result + "\n" + &unscoped_rules;
     }
 
     // Step 9: Trim, then restore comments. Angular's `_scopeCssText` trims
@@ -3079,445 +3078,130 @@ fn strip_rule_scoping(rule: &str, mask: &[bool]) -> String {
 // Polyfill Directive Processing
 // ============================================================================
 
-/// Process styles to convert native ShadowDOM rules that will trip up the CSS parser.
-///
-/// Converts polyfill-next-selector rules like:
-/// ```css
-/// polyfill-next-selector { content: ':host menu-item'; }
-/// ::content menu-item { ... }
-/// ```
-///
-/// to:
-/// ```css
-/// :host menu-item { ... }
-/// ```
-fn insert_polyfill_directives(css: &str) -> String {
-    let mut result = String::with_capacity(css.len());
-    let bytes = css.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-
-    while i < len {
-        // Case-insensitive check for "polyfill-next-selector"
-        // Only check if we're at a valid char boundary to avoid panics with UTF-8
-        if i + 22 <= len
-            && css.is_char_boundary(i)
-            && css.is_char_boundary(i + 22)
-            && css[i..i + 22].eq_ignore_ascii_case("polyfill-next-selector")
-        {
-            // Find the content value and the next opening brace
-            if let Some((content, skip_to)) = parse_polyfill_next_selector(&css[i..]) {
-                result.push_str(&content);
-                result.push_str(" {");
-                i += skip_to;
-                continue;
-            }
-        }
-        i += push_utf8_char(&mut result, css, i);
-    }
-
-    result
+/// A match of `_cssContentNextSelectorRe`, `_cssContentRuleRe` or `_cssContentUnscopedRuleRe`.
+#[derive(Debug, PartialEq)]
+struct PolyfillRule {
+    start: usize,
+    /// Where the name ends.
+    name_end: usize,
+    /// `content: 'selector'`
+    content: Range<usize>,
+    selector: Range<usize>,
+    end: usize,
 }
 
-/// Parse a polyfill-next-selector block and return (content_value, chars_to_skip).
-/// The pattern is: polyfill-next-selector { content: 'value'; } ... {
-fn parse_polyfill_next_selector(s: &str) -> Option<(String, usize)> {
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-
-    // Skip "polyfill-next-selector"
-    let mut i = 22;
-
-    // Find the opening brace of the polyfill block
-    while i < len && bytes[i] != b'{' {
-        i += 1;
+impl PolyfillRule {
+    /// Adds the rule of the selector: the text without the name and the `content`.
+    fn push_rule(&self, css: &str, result: &mut String) {
+        result.push_str(&css[self.selector.clone()]);
+        result.push_str(&css[self.name_end..self.end].replacen(&css[self.content.clone()], "", 1));
     }
-    if i >= len {
-        return None;
-    }
-    i += 1; // skip {
+}
 
-    // Find "content:" (case-insensitive)
-    while i + 8 <= len {
-        if bytes[i..i + 7].eq_ignore_ascii_case(b"content") {
-            let after_content = i + 7;
-            // Skip whitespace and colon
-            let mut j = after_content;
-            while j < len && bytes[j].is_ascii_whitespace() {
-                j += 1;
+/// The next rule called `name` at or after `from`, as Angular's regular expressions read it:
+/// `name[^}]*(content:[\s]*(['"])(.*?)\2)` (without case) and then `rule_end`, which gives the
+/// length of the rest from the text after the closing quote.
+fn find_polyfill_rule(
+    css: &str,
+    from: usize,
+    name: &str,
+    rule_end: fn(&str) -> Option<usize>,
+) -> Option<PolyfillRule> {
+    const CONTENT: &[u8] = b"content:";
+    let bytes = css.as_bytes();
+    for start in from..=bytes.len().checked_sub(name.len())? {
+        let name_end = start + name.len();
+        if !bytes[start..name_end].eq_ignore_ascii_case(name.as_bytes()) {
+            continue;
+        }
+        let before_brace = bytes[name_end..].split(|&b| b == b'}').next().unwrap_or_default();
+        // `[^}]*` takes as much as it can, so the last `content:` is tried first.
+        for (at, text) in before_brace.windows(CONTENT.len()).enumerate().rev() {
+            if !text.eq_ignore_ascii_case(CONTENT) {
+                continue;
             }
-            if j < len && bytes[j] == b':' {
-                j += 1;
-                // Skip whitespace after colon
-                while j < len && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-
-                // Extract the quoted content
-                if j < len && (bytes[j] == b'\'' || bytes[j] == b'"') {
-                    let quote = bytes[j];
-                    let content_start = j + 1;
-                    let mut content_end = content_start;
-                    while content_end < len && bytes[content_end] != quote {
-                        content_end += 1;
-                    }
-                    let content = s[content_start..content_end].to_string();
-
-                    // Find the closing brace of polyfill block
-                    let mut k = content_end + 1;
-                    while k < len && bytes[k] != b'}' {
-                        k += 1;
-                    }
-                    if k >= len {
-                        return None;
-                    }
-                    k += 1; // skip }
-
-                    // Find the next opening brace (the actual rule's opening brace)
-                    while k < len && bytes[k] != b'{' {
-                        k += 1;
-                    }
-                    if k >= len {
-                        return None;
-                    }
-                    k += 1; // skip {
-
-                    return Some((content, k));
+            let at = name_end + at;
+            let value = css[at + CONTENT.len()..].trim_start_matches(is_js_space);
+            let Some(quote) = value.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+                continue;
+            };
+            let selector_start = css.len() - value.len() + 1;
+            // `.` reads no line end.
+            let line = css[selector_start..]
+                .split(['\n', '\r', '\u{2028}', '\u{2029}'])
+                .next()
+                .unwrap_or_default();
+            for (length, _) in line.match_indices(quote) {
+                let selector = selector_start..selector_start + length;
+                let content = at..selector.end + 1;
+                if let Some(rest) = rule_end(&css[content.end..]) {
+                    let end = content.end + rest;
+                    return Some(PolyfillRule { start, name_end, content, selector, end });
                 }
             }
         }
-        i += 1;
     }
-
     None
+}
+
+/// `[;\s]*[^}]*}`
+fn polyfill_rule_end(rest: &str) -> Option<usize> {
+    Some(rest.find('}')? + 1)
+}
+
+/// Process styles to convert native ShadowDOM rules that will trip up the CSS parser.
+///
+/// `polyfill-next-selector { content: ':host menu-item'; } ::content menu-item {`
+/// becomes `:host menu-item{`.
+fn insert_polyfill_directives(css: &str) -> String {
+    let mut result = String::with_capacity(css.len());
+    let mut at = 0;
+    // `[;\s]*}([^{]*?){`
+    let rule_end = |rest: &str| {
+        let brace = rest.trim_start_matches(|c| c == ';' || is_js_space(c));
+        let after = brace.strip_prefix('}')?;
+        Some(rest.len() - after.len() + after.find('{')? + 1)
+    };
+    while let Some(rule) = find_polyfill_rule(css, at, "polyfill-next-selector", rule_end) {
+        result.push_str(&css[at..rule.start]);
+        result.push_str(&css[rule.selector]);
+        result.push('{');
+        at = rule.end;
+    }
+    result.push_str(&css[at..]);
+    result
 }
 
 /// Process styles to add rules which will only apply under the polyfill.
 ///
-/// Converts polyfill-rule rules like:
-/// ```css
-/// polyfill-rule {
-///   content: ':host menu-item';
-///   background: blue;
-/// }
-/// ```
-///
-/// to:
-/// ```css
-/// :host menu-item { background: blue; }
-/// ```
+/// `polyfill-rule { content: ':host menu-item'; background: blue; }` becomes
+/// `:host menu-item { ; background: blue; }`.
 fn insert_polyfill_rules(css: &str) -> String {
     let mut result = String::with_capacity(css.len());
-    let bytes = css.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-
-    while i < len {
-        // Case-insensitive check for "polyfill-rule" (but not "polyfill-rule-unscoped")
-        // Only check if we're at a valid char boundary to avoid panics with UTF-8
-        if i + 13 <= len
-            && css.is_char_boundary(i)
-            && css.is_char_boundary(i + 13)
-            && css[i..i + 13].eq_ignore_ascii_case("polyfill-rule")
-            && (i + 13 >= len || !css[i + 13..].to_ascii_lowercase().starts_with("-unscoped"))
-        {
-            // Make sure it's not "polyfill-next-selector"
-            if !css[i..].to_ascii_lowercase().starts_with("polyfill-next-selector") {
-                if let Some((selector, body, skip_to)) = parse_polyfill_rule(&css[i..]) {
-                    let cleaned_body = body.trim().trim_start_matches(';').trim();
-                    result.push_str(&selector);
-                    result.push_str(" { ");
-                    result.push_str(cleaned_body);
-                    result.push_str(" }");
-                    i += skip_to;
-                    continue;
-                }
-            }
-        }
-        i += push_utf8_char(&mut result, css, i);
+    let mut at = 0;
+    while let Some(rule) = find_polyfill_rule(css, at, "polyfill-rule", polyfill_rule_end) {
+        result.push_str(&css[at..rule.start]);
+        rule.push_rule(css, &mut result);
+        at = rule.end;
     }
-
+    result.push_str(&css[at..]);
     result
 }
 
-/// Parse a polyfill-rule block and return (selector, body, chars_to_skip).
-/// The pattern is: polyfill-rule { content: 'selector'; ...body... }
-fn parse_polyfill_rule(s: &str) -> Option<(String, String, usize)> {
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-
-    // Skip "polyfill-rule"
-    let mut i = 13;
-
-    // Find the opening brace
-    while i < len && bytes[i] != b'{' {
-        i += 1;
-    }
-    if i >= len {
-        return None;
-    }
-    i += 1; // skip {
-
-    // Find "content:" (case-insensitive)
-    let mut content_found = false;
-    let mut selector = String::new();
-    let mut body_start = i;
-
-    while i + 8 <= len {
-        if bytes[i..i + 7].eq_ignore_ascii_case(b"content") {
-            let after_content = i + 7;
-            let mut j = after_content;
-            while j < len && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < len && bytes[j] == b':' {
-                j += 1;
-                while j < len && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-
-                if j < len && (bytes[j] == b'\'' || bytes[j] == b'"') {
-                    let quote = bytes[j];
-                    let content_start = j + 1;
-                    let mut content_end = content_start;
-                    while content_end < len && bytes[content_end] != quote {
-                        content_end += 1;
-                    }
-                    if content_end >= len {
-                        // Unterminated quote: Angular's regex needs the closing one.
-                        return None;
-                    }
-                    selector = s[content_start..content_end].to_string();
-                    content_found = true;
-
-                    // Skip past the closing quote and any semicolon/whitespace
-                    body_start = content_end + 1;
-                    while body_start < len
-                        && (bytes[body_start].is_ascii_whitespace() || bytes[body_start] == b';')
-                    {
-                        body_start += 1;
-                    }
-                    break;
-                }
-            }
-        }
-        i += 1;
-    }
-
-    if !content_found {
-        return None;
-    }
-
-    // Find the closing brace
-    let mut body_end = body_start;
-    let mut brace_depth = 1;
-    while body_end < len && brace_depth > 0 {
-        if bytes[body_end] == b'{' {
-            brace_depth += 1;
-        } else if bytes[body_end] == b'}' {
-            brace_depth -= 1;
-        }
-        if brace_depth > 0 {
-            body_end += 1;
-        }
-    }
-
-    let body = s[body_start..body_end].to_string();
-    Some((selector, body, body_end + 1))
-}
-
-/// Extract unscoped rules from CSS text.
+/// The rules which apply under the polyfill and are NOT scoped.
 ///
-/// These are rules that should apply under the polyfill but NOT be scoped.
-///
-/// Converts polyfill-unscoped-rule rules like:
-/// ```css
-/// @polyfill-unscoped-rule {
-///   content: 'menu-item';
-///   background: blue;
-/// }
-/// ```
-///
-/// to:
-/// ```css
-/// menu-item { background: blue; }
-/// ```
-///
-/// Returns the extracted unscoped rules as a string.
+/// `polyfill-unscoped-rule { content: 'menu-item'; background: blue; }` gives
+/// `menu-item { ; background: blue; }`. Like Angular, the rule itself also stays in the text.
 fn extract_unscoped_rules(css: &str) -> String {
     let mut result = String::new();
-    let bytes = css.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-
-    while i < len {
-        // Case-insensitive check for "polyfill-unscoped-rule"
-        // Only check if we're at a valid char boundary to avoid panics with UTF-8
-        if i + 22 <= len
-            && css.is_char_boundary(i)
-            && css.is_char_boundary(i + 22)
-            && css[i..i + 22].eq_ignore_ascii_case("polyfill-unscoped-rule")
-        {
-            if let Some((selector, body, skip_to)) = parse_polyfill_unscoped_rule(&css[i..]) {
-                let cleaned_body = body.trim().trim_start_matches(';').trim();
-                result.push_str(&selector);
-                result.push_str(" { ");
-                result.push_str(cleaned_body);
-                result.push_str(" }\n\n");
-                i += skip_to;
-                continue;
-            }
-        }
-        i += 1;
+    let mut at = 0;
+    while let Some(rule) = find_polyfill_rule(css, at, "polyfill-unscoped-rule", polyfill_rule_end)
+    {
+        rule.push_rule(css, &mut result);
+        result.push_str("\n\n");
+        at = rule.end;
     }
-
     result
-}
-
-/// Parse a polyfill-unscoped-rule block and return (selector, body, chars_to_skip).
-/// The pattern is: polyfill-unscoped-rule { content: 'selector'; ...body... }
-fn parse_polyfill_unscoped_rule(s: &str) -> Option<(String, String, usize)> {
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-
-    // Skip "polyfill-unscoped-rule"
-    let mut i = 22;
-
-    // Find the opening brace
-    while i < len && bytes[i] != b'{' {
-        i += 1;
-    }
-    if i >= len {
-        return None;
-    }
-    i += 1; // skip {
-
-    // Find "content:" (case-insensitive)
-    let mut content_found = false;
-    let mut selector = String::new();
-    let mut body_start = i;
-
-    while i + 8 <= len {
-        if bytes[i..i + 7].eq_ignore_ascii_case(b"content") {
-            let after_content = i + 7;
-            let mut j = after_content;
-            while j < len && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < len && bytes[j] == b':' {
-                j += 1;
-                while j < len && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-
-                if j < len && (bytes[j] == b'\'' || bytes[j] == b'"') {
-                    let quote = bytes[j];
-                    let content_start = j + 1;
-                    let mut content_end = content_start;
-                    while content_end < len && bytes[content_end] != quote {
-                        content_end += 1;
-                    }
-                    if content_end >= len {
-                        // Unterminated quote: Angular's regex needs the closing one.
-                        return None;
-                    }
-                    selector = s[content_start..content_end].to_string();
-                    content_found = true;
-
-                    // Skip past the closing quote and any semicolon/whitespace
-                    body_start = content_end + 1;
-                    while body_start < len
-                        && (bytes[body_start].is_ascii_whitespace() || bytes[body_start] == b';')
-                    {
-                        body_start += 1;
-                    }
-                    break;
-                }
-            }
-        }
-        i += 1;
-    }
-
-    if !content_found {
-        return None;
-    }
-
-    // Find the closing brace
-    let mut body_end = body_start;
-    let mut brace_depth = 1;
-    while body_end < len && brace_depth > 0 {
-        if bytes[body_end] == b'{' {
-            brace_depth += 1;
-        } else if bytes[body_end] == b'}' {
-            brace_depth -= 1;
-        }
-        if brace_depth > 0 {
-            body_end += 1;
-        }
-    }
-
-    let body = s[body_start..body_end].to_string();
-    Some((selector, body, body_end + 1))
-}
-
-/// Remove polyfill-unscoped-rule blocks from CSS text.
-///
-/// This is called after extracting the unscoped rules.
-fn remove_unscoped_rules(css: &str) -> String {
-    let mut result = String::with_capacity(css.len());
-    let bytes = css.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-
-    while i < len {
-        // Case-insensitive check for "polyfill-unscoped-rule"
-        // Only check if we're at a valid char boundary to avoid panics with UTF-8
-        if i + 22 <= len
-            && css.is_char_boundary(i)
-            && css.is_char_boundary(i + 22)
-            && css[i..i + 22].eq_ignore_ascii_case("polyfill-unscoped-rule")
-        {
-            // Skip the entire block
-            if let Some(skip_to) = skip_polyfill_unscoped_rule(&css[i..]) {
-                i += skip_to;
-                continue;
-            }
-        }
-        i += push_utf8_char(&mut result, css, i);
-    }
-
-    result
-}
-
-/// Skip over a polyfill-unscoped-rule block and return chars to skip.
-fn skip_polyfill_unscoped_rule(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-
-    // Skip "polyfill-unscoped-rule"
-    let mut i = 22;
-
-    // Find the opening brace
-    while i < len && bytes[i] != b'{' {
-        i += 1;
-    }
-    if i >= len {
-        return None;
-    }
-    i += 1; // skip {
-
-    // Find the matching closing brace
-    let mut brace_depth = 1;
-    while i < len && brace_depth > 0 {
-        if bytes[i] == b'{' {
-            brace_depth += 1;
-        } else if bytes[i] == b'}' {
-            brace_depth -= 1;
-        }
-        i += 1;
-    }
-
-    Some(i)
 }
 
 #[cfg(test)]
@@ -4702,24 +4386,36 @@ mod tests {
         }
     }
 
+    /// Expected values from ngtsc 19.2.17 and 21.2.28, which give the same.
     #[test]
-    fn test_polyfill_content_scan_on_multibyte_text() {
-        // The `content` search stepped one byte at a time and sliced the
-        // string there, inside `é`.
-        assert_eq!(
-            parse_polyfill_next_selector("polyfill-next-selector {é content: 'x'} y {"),
-            Some(("x".to_string(), 44))
-        );
-        assert!(parse_polyfill_rule("polyfill-rule {é content: 'x'; color: red}").is_some());
-        assert!(
-            parse_polyfill_unscoped_rule("polyfill-unscoped-rule {é content: 'x'; a: b}").is_some()
-        );
-    }
-
-    #[test]
-    fn test_polyfill_unclosed_content_quote_is_no_rule() {
-        // Angular's `(['"])(.*?)\3` needs the closing quote.
-        assert_eq!(parse_polyfill_rule("polyfill-rule {content: \"x"), None);
-        assert_eq!(parse_polyfill_unscoped_rule("polyfill-unscoped-rule{content:'y"), None);
+    fn test_polyfill_rules_keep_their_text() {
+        let shim = |css: &str| shim_v21(css, "c", "h");
+        for (css, expected) in [
+            ("polyfill-rule{content:'a';b:c} d{e:f}", "a[c]{;b:c} d[c]{e:f}"),
+            (r#"polyfill-rule{b:c;CONTENT: ":host .x" ; d:e}"#, "[h]   .x[c]{b:c; ; d:e}"),
+            ("polyfill-rule{b:c}", "polyfill-rule[c]{b:c}"),
+            ("polyfill-rule{content:'a}b';b:c}", "a}b[c]{;b:c}"),
+            ("polyfill-rule{content:'a';content:'b'}", "b[c]{content:'a';}"),
+            ("polyfill-rule{content :'a'}", "polyfill-rule[c]{content :'a'}"),
+            ("polyfill-rule{é content: 'x'; b:c}", "x[c]{é ; b:c}"),
+            (r#"polyfill-rule{content:"x"#, r#"polyfill-rule[c]{content:"x"#),
+            (
+                "polyfill-unscoped-rule{content:'a > b';b:c} d{e:f}",
+                "polyfill-unscoped-rule[c]{content:'a > b';b:c} d[c]{e:f}\na > b{;b:c}",
+            ),
+            ("polyfill-unscoped-rule{b:c}", "polyfill-unscoped-rule[c]{b:c}"),
+            (
+                "polyfill-unscoped-rule{content:'x'}polyfill-unscoped-rule{content:'y'}",
+                "polyfill-unscoped-rule[c]{content:'x'}polyfill-unscoped-rule[c]{content:'y'}\nx{}\n\ny{}",
+            ),
+            ("polyfill-next-selector{content:'a b';} d{b:c}", "a[c]   b[c]{b:c}"),
+            (
+                "polyfill-next-selector{content:'a';x:y} d{b:c}",
+                "polyfill-next-selector[c]{content:'a';x:y} d[c]{b:c}",
+            ),
+            ("polyfill-next-selector{é content:'a'} d,e {b:c}", "a[c]{b:c}"),
+        ] {
+            assert_eq!(shim(css), expected, "{css}");
+        }
     }
 }
