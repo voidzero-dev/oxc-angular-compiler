@@ -80,21 +80,23 @@ impl AngularVersion {
         self.major >= 19
     }
 
-    /// Check if this version supports `ɵɵconditionalCreate`/`ɵɵconditionalBranchCreate` (v20.0.0+).
+    /// Check if this version supports `ɵɵconditionalCreate`/`ɵɵconditionalBranchCreate`
+    /// (v20.0.0-next.4+).
     ///
     /// Angular v20 introduced `ɵɵconditionalCreate` and `ɵɵconditionalBranchCreate`
     /// instructions for `@if`/`@switch` blocks. Earlier versions use `ɵɵtemplate` instead.
     pub fn supports_conditional_create(&self) -> bool {
-        self.major >= 20
+        self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Next(4))).is_ge()
     }
 
-    /// Check if this version supports standalone `ɵɵinterpolate*` instructions (v20.0.0+).
+    /// Check if this version supports standalone `ɵɵinterpolate*` instructions (v20.0.0-rc.2+).
     ///
     /// Angular v20 introduced standalone `ɵɵinterpolate1`–`ɵɵinterpolateV` instructions
     /// used as nested calls within `ɵɵproperty`/`ɵɵattribute`. Earlier versions use
     /// combined `ɵɵpropertyInterpolate*`/`ɵɵattributeInterpolate*` instructions.
+    /// `@angular/compiler@20.0.0-rc.2` itself does so for attributes only, and rc.3 for all.
     pub fn supports_value_interpolation(&self) -> bool {
-        self.major >= 20
+        self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Rc(2))).is_ge()
     }
 
     /// Check if an interpolation call drops a trailing `""` argument when no
@@ -117,12 +119,12 @@ impl AngularVersion {
         self.cmp_release(&Self::new(20, 2, 0).with_prerelease(Prerelease::Next(2))).is_ge()
     }
 
-    /// Check if this version supports `ɵɵdomProperty` (v20.0.0+).
+    /// Check if this version supports `ɵɵdomProperty` (v20.0.0-next.5+).
     ///
     /// Angular v20 introduced `ɵɵdomProperty` for host/DomOnly property bindings.
     /// Earlier versions use `ɵɵhostProperty` instead.
     pub fn supports_dom_property(&self) -> bool {
-        self.major >= 20
+        self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Next(5))).is_ge()
     }
 
     /// Check if this version supports `ɵɵanimateEnter`/`ɵɵanimateLeave` (v20.2.0+).

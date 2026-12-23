@@ -312,3 +312,57 @@ fn pipe_offset_after_singleton_interpolation_19() {
         r#"if((rf&2)){i0.ɵɵstyleMap(i0.ɵɵpipeBind1(1,4,ctx.y));i0.ɵɵproperty("id",i0.ɵɵpipeBind1(2,6,ctx.w));}"#,
     );
 }
+
+// ---------------------------------------------------------------------------
+// Prereleases of 20.0.0
+// ---------------------------------------------------------------------------
+
+/// The instructions of v20 came one by one in its prereleases, and an older runtime does not
+/// export them. Verified against the published @angular/compiler of each version.
+#[test]
+fn instructions_added_in_the_prereleases_of_20_0() {
+    for version in ["19.2.25", "20.0.0-next.0", "20.0.0-next.3"] {
+        assert_lacks(&full("@if (a) {b}", version), "ɵɵconditionalCreate");
+        assert_has(&full("@if (a) {b}", version), "i0.ɵɵtemplate(0,C_Conditional_0_Template,1,0)");
+    }
+    for version in ["20.0.0-next.4", "20.0.0"] {
+        assert_has(&full("@if (a) {b}", version), "i0.ɵɵconditionalCreate(0,");
+    }
+
+    let template = r#"<b title="{{ x }}" lang="a {{ y }}"></b>"#;
+    for version in ["20.0.0-next.2", "20.0.0-rc.0", "20.0.0-rc.1"] {
+        let code = full(template, version);
+        assert_has(&code, "vars:3,");
+        assert_has(&code, r#"i0.ɵɵpropertyInterpolate("title",ctx.x);"#);
+        assert_has(&code, r#"i0.ɵɵpropertyInterpolate1("lang","a",ctx.y);"#);
+    }
+    for version in ["20.0.0-rc.3", "20.0.0"] {
+        let code = full(template, version);
+        assert_has(&code, "vars:4,");
+        assert_has(&code, r#"i0.ɵɵproperty("title",i0.ɵɵinterpolate(ctx.x))"#);
+        assert_has(&code, r#"("lang",i0.ɵɵinterpolate1("a",ctx.y));"#);
+    }
+}
+
+#[test]
+fn host_property_before_20_0_0_next_5() {
+    let host = |version: &str| {
+        let allocator = Allocator::default();
+        let source = "import { Directive } from '@angular/core';
+@Directive({ selector: 'd', host: { '[title]': 'x' } })
+export class D {}";
+        let options = TransformOptions {
+            angular_version: AngularVersion::parse(version),
+            ..Default::default()
+        };
+        let result = transform_angular_file(&allocator, "/x/d.ts", source, Some(&options), None);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        compact(&result.code)
+    };
+    for version in ["19.2.25", "20.0.0-next.0", "20.0.0-next.4"] {
+        assert_has(&host(version), r#"i0.ɵɵhostProperty("title",ctx.x);"#);
+    }
+    for version in ["20.0.0-next.5", "20.0.0"] {
+        assert_has(&host(version), r#"i0.ɵɵdomProperty("title",ctx.x);"#);
+    }
+}
