@@ -1442,11 +1442,12 @@ export interface TransformOptions {
   /**
    * TypeScript's `importHelpers` compiler option.
    *
-   * The helpers of lowered decorators (`__decorate`, `__param`) are imported
-   * from `tslib` when `true`, else declared in each file. For the classes
-   * of JIT mode, and those with `jit: true`. Defaults to the value in the
-   * tsconfig (`tsconfigPath`, with `crossFileElision` or
-   * `resolveImportedValues`), else `false`, as in TypeScript.
+   * The helpers of lowered decorators (`__decorate`, `__param`,
+   * `__metadata`) are imported from `tslib` when `true`, else declared in
+   * each file. For the classes of JIT mode, and those with `jit: true`.
+   * Defaults to the value in the tsconfig (`tsconfigPath`, with
+   * `crossFileElision` or `resolveImportedValues`), else `false`, as in
+   * TypeScript.
    */
   importHelpers?: boolean
   /**

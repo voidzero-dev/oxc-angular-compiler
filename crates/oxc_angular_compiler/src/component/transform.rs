@@ -433,9 +433,9 @@ pub struct TransformOptions {
     pub compile_non_exported_classes: bool,
 
     /// TypeScript's `importHelpers` compiler option: the helpers of lowered
-    /// decorators (`__decorate`, `__param`) are imported from `tslib` when
-    /// `true`, else declared in the file. For the classes of JIT mode, and
-    /// those with `jit: true`.
+    /// decorators (`__decorate`, `__param`, `__metadata`) are imported from
+    /// `tslib` when `true`, else declared in the file. For the classes of JIT
+    /// mode, and those with `jit: true`.
     ///
     /// Default: `None`, the value in the tsconfig (`tsconfig_path`) where
     /// `cross_file_elision` or `resolve_imported_values` reads other files,
