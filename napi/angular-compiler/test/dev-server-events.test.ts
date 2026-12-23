@@ -342,3 +342,30 @@ describe('a file that is created or deleted', () => {
     expect(await remove('b.ts')).toEqual([])
   })
 })
+
+describe('a file that is emptied before it is written', () => {
+  const files = {
+    'a.ts': component("templateUrl: './a.html', styleUrl: './a.scss', styles: ['.i { top: 1px }']"),
+    'a.html': 'text-1',
+    'a.scss': '@use "./partial"; .a { left: partial.$left }',
+    '_partial.scss': '$left: 1px;',
+  }
+
+  it.each([
+    ['a.html', 'text-2', 'text-2'],
+    ['a.scss', '.b { top: 0 }', '.b[_ngcontent-%COMP%]'],
+    ['_partial.scss', '$left: 2px;', 'left: 2px'],
+    ['a.ts', files['a.ts'].replace('1px', '2px'), 'top: 2px'],
+  ])('is read when it has its contents: %s', async (file, content, text) => {
+    const { code, path, report, update } = await start(files)
+    await code('/a.ts')
+    writeFileSync(path(file), '')
+    // The watcher drops the event of the second write.
+    setTimeout(() => writeFileSync(path(file), content), 60)
+    const messages = await report('change', file)
+    expect(messages).toContain(UPDATE)
+    expect(messages).not.toContain('full-reload')
+    expect(await update('a.ts@A')).toContain(text)
+    expect(await code('/a.ts')).toContain(text)
+  })
+})

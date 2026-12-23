@@ -75,6 +75,7 @@ import {
   type DtsClassDeclaration,
 } from './utils/dts.js'
 import { identitySourceMap, prependJitCompilerImport } from './utils/jit-compiler-import.js'
+import { readModifiedFile } from './utils/read-file.js'
 import { styleError } from './utils/style-error.js'
 import { dataUrl, devUrl, rebaseImportedUrls, StyleAssets } from './utils/style-urls.js'
 import { readAngularCompilerOptions } from './utils/tsconfig.js'
@@ -1016,6 +1017,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     }
   }
 
+  // The text of a file that a component is compiled from.
+  function readSource(file: string): Promise<string> {
+    return watchMode ? readModifiedFile(file) : readFile(file, 'utf-8')
+  }
+
   // Preprocess a component stylesheet (SCSS, Less, PostCSS, ...), reusing the
   // output built earlier in this HMR cycle from the same source text. Throws
   // what `preprocessCSS` throws; failures are not cached.
@@ -1132,7 +1138,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     if (!resolvedConfig) return
     let content: string
     try {
-      content = await readFile(stylePath, 'utf-8')
+      content = await readSource(stylePath)
     } catch {
       return
     }
@@ -1327,7 +1333,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       let content = resourceCache.get(normalizedTemplatePath)
       if (!content) {
         try {
-          content = await readFile(templatePath, 'utf-8')
+          content = await readSource(templatePath)
           if (options.templateTransform) {
             content = options.templateTransform(content, templatePath)
           }
@@ -1373,7 +1379,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     let content = resourceCache.get(normalizedStylePath)
     if (!content) {
       try {
-        content = await readFile(stylePath, 'utf-8')
+        content = await readSource(stylePath)
         // Preprocess styles (SCSS, Less, etc.)
         if (resolvedConfig) {
           try {
@@ -1429,7 +1435,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     const context = styleContextFor(plugin, true)
     if (source === undefined) {
       plugin.addWatchFile(stylePath)
-      source = await readFile(stylePath, 'utf-8').catch(() =>
+      source = await readSource(stylePath).catch(() =>
         plugin.error(`Failed to read style: ${stylePath}`),
       )
     }
@@ -1618,6 +1624,9 @@ export function angular(options: PluginOptions = {}): Plugin[] {
    */
   async function updateResourceOwners(file: string, server: ViteDevServer): Promise<boolean> {
     const normalizedFile = normalizePath(file)
+    // It may be empty for a moment. Sass reads what a stylesheet imports itself,
+    // so wait for that before anything is compiled with it.
+    if (readersOf(file).size > 0) await readSource(file).catch(() => {})
     let handled = false
     let reloaded = false
     // Owner files already sent an update during this invocation. The
@@ -1819,12 +1828,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       const cachedFingerprint = componentFingerprintCache.get(ctx.file)
       const isFailed = [ctx.file, ...readersOf(ctx.file)].some((file) => failedFiles.has(file))
       if (cachedFingerprint !== undefined && !isFailed) {
-        let newContent: string
-        try {
-          newContent = readFileSync(ctx.file, 'utf-8')
-        } catch {
-          newContent = ''
-        }
+        const newContent = await readSource(ctx.file).catch(() => '')
         const newFingerprint = fingerprintOf(newContent, ctx.file, fileClassNames)
         if (newFingerprint === cachedFingerprint) {
           debugHmr('inline template/styles-only change, dispatching HMR for %s', ctx.file)
@@ -2075,7 +2079,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             }
 
             try {
-              const source = await readFile(resolvedId, 'utf-8')
+              const source = await readSource(resolvedId)
               const dir = dirname(resolvedId)
 
               // One Rust call parses the file and compiles the class the way
@@ -2110,7 +2114,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               const attempted = new Set<string>()
               const readTemplate = async (url: string) => {
                 const templatePath = resourcePath(dir, url)
-                let content = await readFile(templatePath, 'utf-8')
+                let content = await readSource(templatePath)
                 if (options.templateTransform) {
                   content = options.templateTransform(content, templatePath)
                 }
@@ -2119,7 +2123,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               const readStyle = async (url: string) => {
                 const stylePath = resourcePath(dir, url)
                 try {
-                  let content = await readFile(stylePath, 'utf-8')
+                  let content = await readSource(stylePath)
                   if (resolvedConfig) {
                     content = (await compileStyle(stylePath, content)).code
                   }
@@ -2250,12 +2254,12 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               return
             }
 
-            // Template content was empty or null — either the file is in a
-            // transient state during a multi-step write (truncate phase), or
-            // the template was legitimately removed. In both cases, preserve
-            // the pending entry: a transient empty resolves on the next watcher
-            // event; a permanent removal is bounded — the next successful save
-            // will consume the entry.
+            // Template content was empty or null for longer than `readSource`
+            // waits — either the file is in a transient state during a multi-step
+            // write (truncate phase), or the template was legitimately removed.
+            // In both cases, preserve the pending entry: a transient empty
+            // resolves on the next watcher event; a permanent removal is
+            // bounded — the next successful save will consume the entry.
             res.setHeader('Content-Type', 'text/javascript')
             res.setHeader('Cache-Control', 'no-cache')
             res.end('')
