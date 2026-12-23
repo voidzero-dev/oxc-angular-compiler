@@ -2095,28 +2095,28 @@ impl<'a> HtmlLexer<'a> {
     fn scan_tag_content(&mut self, prefix: &str, name: &str) {
         // The content type depends on the written prefix: `<svg:title>` is parsable, `<title>` is not.
         let ns_prefix = if prefix.is_empty() { None } else { Some(prefix) };
-        match get_html_tag_definition(name).get_content_type(ns_prefix) {
-            TagContentType::RawText => self.scan_raw_text_with_tag_close(prefix, name, false),
-            TagContentType::EscapableRawText => {
-                self.scan_raw_text_with_tag_close(prefix, name, true);
-            }
-            TagContentType::Parsable => {}
-        }
+        let consume_entities = match get_html_tag_definition(name).get_content_type(ns_prefix) {
+            TagContentType::RawText => false,
+            TagContentType::EscapableRawText => true,
+            TagContentType::Parsable => return,
+        };
+        let close = HtmlToken::with_prefix_name(HtmlTokenType::TagClose, prefix, name, 0, 0);
+        self.scan_raw_text_with_tag_close(name, close, consume_entities);
     }
 
     /// Scans raw text content until the closing tag.
     /// For RAW_TEXT (script/style): entities are NOT decoded.
     /// For ESCAPABLE_RAW_TEXT (title/textarea): entities ARE decoded.
     ///
-    /// `tag_name` is the opening tag's local name as written. The closing tag is
-    /// matched against it ignoring case — upstream uses `closingTagName =
-    /// parts[1]` for ordinary elements — and the close token is emitted with the
-    /// opening tag's `[prefix, name]` parts, so `</script>` closes the element
-    /// named `:svg:script`.
+    /// `tag_name` is the name in the closing tag, which is matched against it ignoring case:
+    /// the opening tag's local name as written for ordinary elements — upstream uses
+    /// `closingTagName = parts[1]` — and the full name for components. `close` is the token of
+    /// the closing tag, without its position. It has the opening tag's parts, so `</script>`
+    /// closes the element named `:svg:script`.
     fn scan_raw_text_with_tag_close(
         &mut self,
-        prefix: &str,
         tag_name: &str,
+        close: HtmlToken,
         consume_entities: bool,
     ) {
         let token_type =
@@ -2179,13 +2179,7 @@ impl<'a> HtmlLexer<'a> {
                     // Emit the closing tag with the opening tag's parts, like
                     // upstream's `_endToken(openToken.parts)`.
                     self.advance(); // consume >
-                    self.tokens.push(HtmlToken::with_prefix_name(
-                        HtmlTokenType::TagClose,
-                        prefix,
-                        tag_name,
-                        saved_index,
-                        self.index,
-                    ));
+                    self.tokens.push(HtmlToken { start: saved_index, end: self.index, ..close });
                     return;
                 } else {
                     // Not the matching closing tag - revert and include in content
@@ -2229,7 +2223,6 @@ impl<'a> HtmlLexer<'a> {
                 // Angular's lexer ALWAYS emits a text token before a valid entity, even if empty.
                 // This ensures entities are surrounded by text tokens (like interpolations).
                 // We emit the text token first, then try to scan the entity.
-                // If entity scanning fails, we pop the text token and treat & as regular text.
                 let text = &self.input[text_start as usize..self.index as usize];
                 let normalized = self.normalize_plain_line_endings(text);
                 self.tokens.push(HtmlToken::with_part(
@@ -2258,11 +2251,13 @@ impl<'a> HtmlLexer<'a> {
                     }
                     return;
                 } else {
-                    // Not a valid entity - pop the text token we just emitted and
-                    // treat & as regular text. scan_entity() has reverted index to &.
-                    self.tokens.pop();
-                    // Just advance past & and continue accumulating text
+                    // An `&` that starts no entity is a text token of its own. Only tokens of
+                    // text outside raw text are merged at the end, so it stays one, and the
+                    // parser makes a text node of each. scan_entity() has reverted index to &.
+                    let start = self.index;
                     self.advance();
+                    self.tokens.push(HtmlToken::with_part(token_type, "&", start, self.index));
+                    text_start = self.index;
                 }
             } else {
                 self.advance();
@@ -2338,100 +2333,17 @@ impl<'a> HtmlLexer<'a> {
     /// (`<MyComp:script>`, `<MyComp:title/>`, but not `<MyComp:svg:title>`), as for an element.
     fn scan_component_content(&mut self, component_name: &str, prefix: &str, tag_name: &str) {
         let ns_prefix = if prefix.is_empty() { None } else { Some(prefix) };
-        match get_html_tag_definition(tag_name).get_content_type(ns_prefix) {
-            TagContentType::RawText => {
-                self.scan_component_raw_text(component_name, prefix, tag_name, false);
-            }
-            TagContentType::EscapableRawText => {
-                self.scan_component_raw_text(component_name, prefix, tag_name, true);
-            }
-            TagContentType::Parsable => {}
-        }
-    }
-
-    /// Scans raw text content for a component until its closing tag.
-    fn scan_component_raw_text(
-        &mut self,
-        component_name: &str,
-        prefix: &str,
-        tag_name: &str,
-        consume_entities: bool,
-    ) {
-        let token_type =
-            if consume_entities { HtmlTokenType::EscapableRawText } else { HtmlTokenType::RawText };
-
-        let content_start = self.index;
-
-        loop {
-            // Check if we're at the closing tag
-            if self.peek() == '<' && self.peek_at(1) == '/' {
-                let saved_index = self.index;
-
-                self.advance(); // <
-                self.advance(); // /
-                self.skip_whitespace();
-
-                // Check if closing tag matches: </ComponentName:prefix:tag> or </ComponentName:tag>
-                let close_name_start = self.index;
-                while !chars::is_whitespace(self.peek())
-                    && self.peek() != '>'
-                    && self.peek() != chars::EOF
-                {
-                    self.advance();
-                }
-                let close_name = &self.input[close_name_start as usize..self.index as usize];
-
-                // Build the expected closing tag name
-                let expected_close = if prefix.is_empty() {
-                    format!("{}:{}", component_name, tag_name)
-                } else {
-                    format!("{}:{}:{}", component_name, prefix, tag_name)
-                };
-
-                self.skip_whitespace();
-
-                // Upstream `_consumeRawTextWithTagClose` matches the close with
-                // `_attemptStrCaseInsensitive` for components too.
-                if close_name.eq_ignore_ascii_case(&expected_close) && self.peek() == '>' {
-                    // Found the closing tag - emit content
-                    let content = &self.input[content_start as usize..saved_index as usize];
-                    let normalized = self.normalize_plain_line_endings(content);
-                    self.tokens.push(HtmlToken::with_part(
-                        token_type,
-                        &normalized,
-                        content_start,
-                        saved_index,
-                    ));
-
-                    // Emit the closing component tag
-                    self.advance(); // consume >
-                    self.tokens.push(HtmlToken::new(
-                        HtmlTokenType::ComponentClose,
-                        vec![component_name.to_string(), prefix.to_string(), tag_name.to_string()],
-                        saved_index,
-                        self.index,
-                    ));
-                    return;
-                }
-
-                // Not our closing tag - continue scanning
-            }
-
-            if self.index >= self.length {
-                // EOF reached - emit whatever content we have
-                let content = &self.input[content_start as usize..self.index as usize];
-                let normalized = self.normalize_plain_line_endings(content);
-                self.tokens.push(HtmlToken::with_part(
-                    token_type,
-                    &normalized,
-                    content_start,
-                    self.index,
-                ));
-                return;
-            }
-
-            self.advance();
-        }
+        let consume_entities = match get_html_tag_definition(tag_name).get_content_type(ns_prefix) {
+            TagContentType::RawText => false,
+            TagContentType::EscapableRawText => true,
+            TagContentType::Parsable => return,
+        };
+        let parts = [component_name, prefix, tag_name];
+        let full_name =
+            parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(":");
+        let parts = parts.into_iter().map(str::to_string).collect();
+        let close = HtmlToken::new(HtmlTokenType::ComponentClose, parts, 0, 0);
+        self.scan_raw_text_with_tag_close(&full_name, close, consume_entities);
     }
 
     /// Scans a component name with optional namespace and tag name.

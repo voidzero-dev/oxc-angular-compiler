@@ -3370,3 +3370,43 @@ mod boundary_blocks {
         );
     }
 }
+
+// ============================================================================
+// Tests: What is left of templates with errors
+// ============================================================================
+
+/// The type checker still generates a block for these. The expected values were printed from
+/// Angular's `parseTemplate`.
+mod nodes_with_errors {
+    use super::*;
+
+    use oxc_span::Span;
+
+    /// Calls `check` with the nodes of `template` and the errors of the transform.
+    fn with_nodes(
+        template: &str,
+        angular_version: Option<AngularVersion>,
+        check: impl FnOnce(&[R3Node<'_>], Vec<String>),
+    ) {
+        let allocator = Allocator::default();
+        let template = allocator.alloc_str(template);
+        let html = HtmlParser::with_selectorless(&allocator, template, "test.html").parse();
+        let options = TransformOptions { angular_version, ..Default::default() };
+        let result = HtmlToR3Transform::new(&allocator, template, options).transform(&html.nodes);
+        check(&result.nodes, result.errors.iter().map(|error| error.msg.clone()).collect());
+    }
+
+    #[test]
+    fn has_a_text_for_an_ampersand_in_raw_text() {
+        with_nodes("<textarea>a & b &amp; c</textarea>", None, |nodes, _| {
+            let [R3Node::Element(node)] = nodes else { panic!("{nodes:?}") };
+            let text = |node: &R3Node<'_>| match node {
+                R3Node::Text(text) => (text.value.to_string(), text.source_span),
+                node => panic!("{node:?}"),
+            };
+            let texts: Vec<_> = node.children.iter().map(text).collect();
+            let expected = [("a ", 10, 12), ("&", 12, 13), (" b &", 13, 21), (" c", 21, 23)];
+            assert_eq!(texts, expected.map(|(t, a, b)| (t.to_string(), Span::new(a, b))));
+        });
+    }
+}
