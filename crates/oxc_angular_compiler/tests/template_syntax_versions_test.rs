@@ -221,6 +221,23 @@ fn an_unknown_block_name_is_an_error_before_20_1_1() {
     }
 }
 
+/// The name of a block ends at the first character that is no letter, digit or `_`. An empty one
+/// takes no white space, so the `{` after it opens no block. Expected values from ngtsc of the
+/// versions named here.
+#[test]
+fn the_name_of_a_block_has_only_letters_digits_and_underscores() {
+    const EOF: &str = r#"Unexpected character "EOF" (Do you have an unescaped "{" in your template? Use "{{ '{' }}") to escape it.)"#;
+    const ICU: &str = "Invalid ICU message. Missing '}'.";
+    for version in ["19.2.17", "20.0.7"] {
+        assert_errors("a@ {{ b }}", version, &[r#"Incomplete block ""."#]);
+        assert_errors("a@$ {b}", version, &[EOF, r#"Incomplete block ""."#, ICU]);
+    }
+    for version in ["19.2.17", "20.0.7", "20.3.36", "21.2.28", "22.3.4"] {
+        assert_errors("@if$ (a) {a} b", version, &[EOF, r#"Incomplete block "if"."#, ICU]);
+    }
+    assert_code("a@ {{ b }}", "22.3.4", r#"("a@",ctx.b)"#);
+}
+
 /// `@content` was text between 20.1.1 and 22.1.0-next.0. The error for the block is ngtsc's:
 /// the JIT compiler throws "Unsupported template node: ContentBlock".
 #[test]

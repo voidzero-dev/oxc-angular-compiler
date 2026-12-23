@@ -1490,7 +1490,7 @@ impl<'a> HtmlLexer<'a> {
                 }
                 // Whitespace allowed in name - continue
                 self.advance();
-            } else if chars::is_identifier_part(ch) {
+            } else if ch.is_ascii_alphanumeric() || ch == '_' {
                 spaces_in_name_allowed = true;
                 self.advance();
             } else {
@@ -1528,10 +1528,8 @@ impl<'a> HtmlLexer<'a> {
             self.index,
         ));
 
-        // Skip whitespace
-        self.skip_whitespace();
-
-        // Check for parameters
+        // Check for parameters. The name took the whitespace after it: an empty name, which an `@`
+        // of an older version has, takes none, so `@ {` is an incomplete block.
         let mut params_unclosed = false;
         let has_parameters = self.peek() == '(';
         if has_parameters {
@@ -1545,14 +1543,13 @@ impl<'a> HtmlLexer<'a> {
             // Expect )
             if self.peek() == ')' {
                 self.advance();
+                // Skip whitespace before {
+                self.skip_whitespace();
             } else {
                 // Parameters were not properly closed
                 params_unclosed = true;
             }
         }
-
-        // Skip whitespace before {
-        self.skip_whitespace();
 
         // v22: `@default never;` (optionally `@default never(expr);`) is a switch
         // exhaustive check terminated by `;` rather than a `{ ... }` body. Emit
