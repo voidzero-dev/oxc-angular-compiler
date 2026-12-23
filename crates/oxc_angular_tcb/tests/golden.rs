@@ -17,10 +17,12 @@ use crate::support::compare;
 use crate::support::golden::{self, Directive, Target};
 
 /// The golden files, with their number of cases.
-const FILES: [(&str, usize); 7] = [
+const FILES: [(&str, usize); 9] = [
     ("basic", 3),
     ("components", 19),
     ("diagnostics", 671),
+    ("expressions", 5),
+    ("expressions_loose", 5),
     ("gen400", 2),
     ("host_bindings", 39),
     ("signals", 123),

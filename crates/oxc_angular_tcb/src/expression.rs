@@ -266,7 +266,10 @@ impl<'t, 'a> TcbExprTranslator<'_, 't, 'a> {
                 Comments::NONE
             }
             AngularExpression::ParenthesizedExpression(ast) => {
-                self.print_wrapped(&ast.expression, out);
+                // Upstream makes a new expression here and does not wrap the old one.
+                out.push('(');
+                self.print(&ast.expression, out);
+                out.push(')');
                 Comments::NONE
             }
             AngularExpression::SpreadElement(ast) => {

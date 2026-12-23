@@ -23,6 +23,12 @@
  * components, 400 generated ones and those of Angular Material with their examples. The last two
  * are made with `--lenient --sample 120`.
  *
+ * Those of this crate named `expressions` and `expressions_loose` are of the two configurations of
+ * `tests/golden/project`, copied from the `tcb` directory of `--out`:
+ *
+ *     node crates/oxc_angular_tcb/tools/oracle/main.cjs project \
+ *       crates/oxc_angular_tcb/tests/golden/project/tsconfig.json --out <dir> --name expressions
+ *
  * Needs `pnpm install` and the submodule. A file name in a recording is relative to the project, and
  * for a package it starts at the last `node_modules`.
  */
