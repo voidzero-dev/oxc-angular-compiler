@@ -1587,76 +1587,6 @@
     }
   },
   {
-    "id": "type-only-import-elision",
-    "category": "DIVERGENCE",
-    "reason": "With `emitDecoratorMetadata`, ngtsc keeps imports that only types use on a decorated member or constructor parameter (`QueryList`, `ChangeDetectorRef`); Oxc drops them.",
-    "specs": {
-      "compliance/full": [
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/lifecycle_hooks] local references in nested views",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/pipes] should generate the proper instruction when injecting ChangeDetectorRef into a pipe",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support content queries with directives",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support content queries with forwardRefs",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support content queries with local refs",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support content queries with read tokens specified",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support query emitDistinctChangesOnly flag",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support static content queries",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support static view queries",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support view queries with directives",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support view queries with forwardRefs",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support view queries with local refs",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support view queries with read tokens specified",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/template_variables] should generate correct code for for_of directive",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/value_composition] should not treat ElementRef, ViewContainerRef, or ChangeDetectorRef specially when injecting",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/value_composition] should support structural directives"
-      ],
-      "compliance/full-masked": [
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/lifecycle_hooks] local references in nested views",
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/pipes] should generate the proper instruction when injecting ChangeDetectorRef into a pipe",
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support content queries with directives",
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support content queries with forwardRefs",
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support content queries with local refs",
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support content queries with read tokens specified",
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support query emitDistinctChangesOnly flag",
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support static content queries",
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support static view queries",
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support view queries with directives",
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support view queries with forwardRefs",
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support view queries with local refs",
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support view queries with read tokens specified",
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/template_variables] should generate correct code for for_of directive",
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/value_composition] should not treat ElementRef, ViewContainerRef, or ChangeDetectorRef specially when injecting",
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/value_composition] should support structural directives"
-      ],
-      "compliance/local": [
-        "compliance tests (local compile) [r3_compiler_compliance/class_metadata] should guard unverified constructor parameter types in local compilation"
-      ],
-      "compliance/partial": [
-        "partial compile [r3_compiler_compliance/components_and_directives/lifecycle_hooks] local references in nested views",
-        "partial compile [r3_compiler_compliance/components_and_directives/pipes] should generate the proper instruction when injecting ChangeDetectorRef into a pipe",
-        "partial compile [r3_compiler_compliance/components_and_directives/queries] should support content queries with directives",
-        "partial compile [r3_compiler_compliance/components_and_directives/queries] should support content queries with forwardRefs",
-        "partial compile [r3_compiler_compliance/components_and_directives/queries] should support content queries with local refs",
-        "partial compile [r3_compiler_compliance/components_and_directives/queries] should support content queries with read tokens specified",
-        "partial compile [r3_compiler_compliance/components_and_directives/queries] should support query emitDistinctChangesOnly flag",
-        "partial compile [r3_compiler_compliance/components_and_directives/queries] should support static content queries",
-        "partial compile [r3_compiler_compliance/components_and_directives/queries] should support static view queries",
-        "partial compile [r3_compiler_compliance/components_and_directives/queries] should support view queries with directives",
-        "partial compile [r3_compiler_compliance/components_and_directives/queries] should support view queries with forwardRefs",
-        "partial compile [r3_compiler_compliance/components_and_directives/queries] should support view queries with local refs",
-        "partial compile [r3_compiler_compliance/components_and_directives/queries] should support view queries with read tokens specified",
-        "partial compile [r3_compiler_compliance/components_and_directives/template_variables] should generate correct code for for_of directive",
-        "partial compile [r3_compiler_compliance/components_and_directives/template_variables] should support a let variable and reference",
-        "partial compile [r3_compiler_compliance/components_and_directives/template_variables] should support accessing parent template variables",
-        "partial compile [r3_compiler_compliance/components_and_directives/template_variables] should support embedded views in the SVG namespace",
-        "partial compile [r3_compiler_compliance/components_and_directives/value_composition] should not treat ElementRef, ViewContainerRef, or ChangeDetectorRef specially when injecting",
-        "partial compile [r3_compiler_compliance/components_and_directives/value_composition] should support structural directives"
-      ],
-      "ngtsc/hmr": [
-        "HMR code generation should capture dependencies of non-literal `@Inject` and `@Attribute` arguments"
-      ]
-    }
-  },
-  {
     "id": "jit-classes",
     "category": "DIVERGENCE",
     "reason": "Oxc lowers the decorators of a `jit: true` class itself: `__decorate` comes from `tslib` instead of following `importHelpers`, and `ctorParameters` is a static field where ngtsc assigns it after the class.",
@@ -2519,6 +2449,7 @@
     "reason": "`compilationMode: \"experimental-local\"` is not supported; full mode without looking at other files is the closest. It has other output, and other errors (NG11001, NG11003, NG1005).",
     "specs": {
       "compliance/local": [
+        "compliance tests (local compile) [r3_compiler_compliance/class_metadata] should guard unverified constructor parameter types in local compilation",
         "compliance tests (local compile) [r3_compiler_compliance/ng_modules] should define NgModules with imports and exports",
         "compliance tests (local compile) [r3_compiler_compliance/ng_modules] should exercise all NgModule options in local and optimized mode",
         "compliance tests (local compile) [r3_compiler_compliance/ng_modules] should not pass along empty array fields to the declaration",
