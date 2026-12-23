@@ -86,13 +86,44 @@ fn the_config_is_read_through_parentheses_and_casts() {
 
 #[test]
 fn a_pipe_without_metadata_compiles_from_20_1() {
-    // Named after the class, with a `null` name in the `.d.ts`. Before 20.1.0-next.0
-    // `@Pipe()` was an error (NG1002) and `@Pipe(null!)` one too (NG1001).
+    // Named after the class, with a `null` name in the `.d.ts`.
     for decorator in ["@Pipe()", "@Pipe(null!)"] {
         check(decorator, r#"name:"A",type:A,pure:true"#, "null, true");
         let (code, _) = compile(decorator, Some(AngularVersion::new(20, 1, 0)));
         assert!(code.contains("ɵɵdefinePipe"), "{decorator}:\n{code}");
-        let (code, _) = compile(decorator, Some(AngularVersion::new(20, 0, 0)));
-        assert!(!code.contains("ɵɵdefinePipe"), "{decorator}:\n{code}");
     }
+}
+
+/// Checked with @angular/compiler-cli@19.0.0.
+#[test]
+fn a_pipe_needs_one_literal_argument_before_20_1() {
+    let errors = |decorator: &str, version: &str| -> Vec<String> {
+        let allocator = Allocator::default();
+        let source = format!("{PRELUDE}{decorator} export class A {{}}\n");
+        let options = TransformOptions {
+            angular_version: AngularVersion::parse(version),
+            ..Default::default()
+        };
+        let result = transform_angular_file(&allocator, "a.ts", &source, Some(&options), None);
+        let errors = result.diagnostics.iter().map(|error| {
+            let label = &error.labels[0];
+            let at = &source[label.offset() as usize..][..label.len() as usize];
+            format!("{} {at}", error.message)
+        });
+        errors.collect()
+    };
+    for version in ["19.0.0", "20.0.7"] {
+        for decorator in ["@Pipe()", "@Pipe({name: 'x'}, 1)"] {
+            let expected = format!("@Pipe must have exactly one argument {decorator}");
+            assert_eq!(errors(decorator, version), [expected], "{version}");
+        }
+        assert_eq!(
+            errors("@Pipe(null!)", version),
+            [
+                "@Pipe must have a literal argument. Find more at https://angular.dev/errors/NG1001 null!"
+            ],
+            "{version}"
+        );
+    }
+    assert!(errors("@Pipe({name: 'x'}, 1)", "20.1.0-next.0").is_empty());
 }

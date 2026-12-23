@@ -175,10 +175,9 @@ pub fn convert_oxc_expression<'a>(
         Expression::StringLiteral(lit) => Some(string_literal_expr(allocator, lit)),
 
         // Identifiers
-        Expression::Identifier(id) => Some(OutputExpression::ReadVar(Box::new_in(
-            ReadVarExpr { name: id.name.clone().into(), source_span: None },
-            &allocator,
-        ))),
+        Expression::Identifier(id) => {
+            Some(crate::util::identifier_value(allocator, id, source_text))
+        }
 
         // Array expressions
         Expression::ArrayExpression(arr) => convert_array_expression(allocator, arr, source_text),
@@ -448,6 +447,51 @@ fn convert_object_expression<'a>(
     convert_plain_properties(allocator, obj, source_text)
 }
 
+/// The comments of `gap`, the text between two properties of an object, or between one and a brace,
+/// as [`LiteralMapEntry::comments`] has those before a key. TypeScript prints them all, except
+/// those on the line of the opening brace when the first property is on another line.
+fn comments_in<'a>(
+    allocator: &'a Allocator,
+    source_text: Option<&'a str>,
+    gap: Span,
+    is_first: bool,
+) -> Option<(Ident<'a>, Ident<'a>)> {
+    let gap = source_text?.get(gap.start as usize..gap.end as usize)?;
+    let mut rest = &gap[gap.find('/')?..];
+    if is_first && gap.contains('\n') && !gap[..gap.len() - rest.len()].contains('\n') {
+        // Up to the first line break outside a comment.
+        while let Some(comment) = leading_comment(rest) {
+            rest = &rest[comment.len()..];
+            let blank = rest.find('/').unwrap_or(rest.len());
+            if rest[..blank].contains('\n') {
+                rest = &rest[blank..];
+                break;
+            }
+            rest = &rest[blank..];
+        }
+    }
+    let mut comments = std::string::String::new();
+    while let Some(comment) = leading_comment(rest) {
+        comments.push_str(comment.trim_end());
+        comments.push(if comment.starts_with("//") { '\n' } else { ' ' });
+        rest = &rest[comment.len()..];
+        rest = &rest[rest.find('/').unwrap_or(rest.len())..];
+    }
+    (!comments.is_empty()).then(|| (Ident::from(allocator.alloc_str(&comments)), Ident::from("")))
+}
+
+/// The comment `text` starts with, without the end of its line.
+fn leading_comment(text: &str) -> Option<&str> {
+    let end = if text.starts_with("//") {
+        text.find(['\n', '\r', '\u{2028}', '\u{2029}']).unwrap_or(text.len())
+    } else if text.starts_with("/*") {
+        text[2..].find("*/")? + 4
+    } else {
+        return None;
+    };
+    Some(&text[..end])
+}
+
 /// Whether a property is a `key: value` pair with an identifier, string or number key.
 pub fn is_plain_property(p: &oxc_ast::ast::ObjectProperty<'_>) -> bool {
     !p.key.is_computed()
@@ -470,8 +514,12 @@ pub fn convert_plain_properties<'a>(
     source_text: Option<&'a str>,
 ) -> Option<OutputExpression<'a>> {
     let mut entries = OxcVec::with_capacity_in(obj.properties.len(), &allocator);
+    // Where the comments before the next property start.
+    let mut start = obj.span.start + 1;
 
-    for prop in &obj.properties {
+    for (index, prop) in obj.properties.iter().enumerate() {
+        let gap = Span::new(start, prop.span().start);
+        start = prop.span().end;
         match prop {
             ObjectPropertyKind::ObjectProperty(p) => {
                 if !is_plain_property(p) {
@@ -485,7 +533,10 @@ pub fn convert_plain_properties<'a>(
                     && lit.value.as_str().is_some()
                 {
                     let value = convert_oxc_expression(allocator, &p.value, source_text)?;
-                    entries.push(LiteralMapEntry::with_key_as_written(key, value));
+                    entries.push(LiteralMapEntry {
+                        comments: comments_in(allocator, source_text, gap, index == 0),
+                        ..LiteralMapEntry::with_key_as_written(key, value)
+                    });
                     continue;
                 }
                 let (key, quoted) = match &p.key {
@@ -507,15 +558,28 @@ pub fn convert_plain_properties<'a>(
                 // Convert the value
                 let value = convert_oxc_expression(allocator, &p.value, source_text)?;
 
-                entries.push(LiteralMapEntry::new(key, value, quoted));
+                entries.push(LiteralMapEntry {
+                    shorthand: p.shorthand,
+                    comments: comments_in(allocator, source_text, gap, index == 0),
+                    ..LiteralMapEntry::new(key, value, quoted)
+                });
             }
             // Not a plain property, so left out like the ones above.
             ObjectPropertyKind::MethodProperty(_) => continue,
             ObjectPropertyKind::SpreadProperty(spread) => {
                 let value = convert_oxc_expression(allocator, &spread.argument, source_text)?;
-                entries.push(LiteralMapEntry::spread(value));
+                entries.push(LiteralMapEntry {
+                    comments: comments_in(allocator, source_text, gap, index == 0),
+                    ..LiteralMapEntry::spread(value)
+                });
             }
         }
+    }
+    if let Some(last) = entries.last_mut()
+        && let Some((after, _)) =
+            comments_in(allocator, source_text, Span::new(start, obj.span.end - 1), false)
+    {
+        last.comments = Some((last.comments.map_or(Ident::from(""), |(before, _)| before), after));
     }
 
     Some(OutputExpression::LiteralMap(Box::new_in(

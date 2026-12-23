@@ -786,9 +786,9 @@ impl<'a> R3Visitor<'a> for CandidateMatcher<'_, 'a> {
     }
 }
 
-/// Where a component's template uses the component itself.
+/// Where a component's template uses a component, directive or pipe.
 #[derive(Default)]
-pub(super) struct OwnUse {
+pub(super) struct TemplateUse {
     /// Outside the main content of every `@defer` block.
     pub eager: bool,
     /// In the main content of a `@defer` block.
@@ -799,16 +799,30 @@ pub(super) struct OwnUse {
 }
 
 /// Where `nodes`, parsed from `template`, match the `candidate` the component
-/// itself is, as ngc's `R3TargetBinder` matches a scope's directives: its own
-/// class is the first entry of a standalone component's scope
-/// (`StandaloneComponentScopeReader`).
-pub(super) fn own_use(nodes: &[R3Node<'_>], candidate: &Candidate<'_>) -> OwnUse {
-    let mut matcher = CandidateMatcher::new(std::slice::from_ref(candidate));
+/// itself is: its own class is the first entry of a standalone component's
+/// scope (`StandaloneComponentScopeReader`).
+pub(super) fn own_use(nodes: &[R3Node<'_>], candidate: &Candidate<'_>) -> TemplateUse {
+    template_uses(nodes, std::slice::from_ref(candidate)).pop().unwrap_or_default()
+}
+
+/// Where `nodes` match each of the `candidates`, as ngc's `R3TargetBinder`
+/// matches a scope's directives and pipes.
+pub(super) fn template_uses(
+    nodes: &[R3Node<'_>],
+    candidates: &[Candidate<'_>],
+) -> std::vec::Vec<TemplateUse> {
+    let mut matcher = CandidateMatcher::new(candidates);
     visit_all(&mut matcher, nodes);
-    if matcher.selectorless {
-        return OwnUse { selectorless: true, ..OwnUse::default() };
-    }
-    OwnUse { eager: matcher.eager[0], deferred: matcher.deferred[0], selectorless: false }
+    let CandidateMatcher { eager, deferred, selectorless, .. } = matcher;
+    eager
+        .into_iter()
+        .zip(deferred)
+        .map(|(eager, deferred)| TemplateUse {
+            eager: eager && !selectorless,
+            deferred: deferred && !selectorless,
+            selectorless,
+        })
+        .collect()
 }
 
 /// An element as Angular matches directives against it

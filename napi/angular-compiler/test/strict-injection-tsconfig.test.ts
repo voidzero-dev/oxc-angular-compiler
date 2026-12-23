@@ -190,6 +190,7 @@ describe('other compiler options in the tsconfig', () => {
     onlyExplicitDeferDependencyImports: true,
     forbidOrphanComponents: true,
     strictStandalone: true,
+    compileNonExportedClasses: false,
     enableTemplateSourceLocations: true,
     legacyOptionalChaining: true,
   }
@@ -228,7 +229,7 @@ describe('other compiler options in the tsconfig', () => {
   })
 
   it('compiles with the plugin options', async () => {
-    const compile = async (options: PluginOptions) => {
+    const compile = async (options: PluginOptions, modifier = 'export ') => {
       const plugin = angular({ angularVersion: V22, ...options }).find(
         (candidate) => candidate.name === '@oxc-angular/vite',
       )!
@@ -243,7 +244,7 @@ describe('other compiler options in the tsconfig', () => {
         },
         `import { Component } from '@angular/core';
 @Component({ selector: 'a', standalone: false, template: '{{ a?.b }}' })
-export class A { a?: { b: string } }`,
+${modifier}class A { a?: { b: string } }`,
         '/app/a.ts',
       )
       return result.code as string
@@ -255,6 +256,8 @@ export class A { a?: { b: string } }`,
     await expect(compile({ strictStandalone: true })).rejects.toThrow(
       "Only standalone components/directives are allowed when 'strictStandalone' is enabled.",
     )
+    expect(await compile({}, '')).toContain('defineComponent')
+    expect(await compile({ compileNonExportedClasses: false }, '')).toContain('@Component({')
   })
 })
 
@@ -273,5 +276,32 @@ describe('strictStandalone in the tsconfig', () => {
     expect(
       await warnings(root, { tsconfig, strictStandalone: true }, 'build', {}, 'strictStandalone'),
     ).toEqual([])
+  })
+})
+
+describe('errors ngtsc reports for the options in the tsconfig', () => {
+  const root = () =>
+    tempRoot({
+      'tsconfig.json': {
+        files: [],
+        angularCompilerOptions: { strictTemplates: false, extendedDiagnostics: {} },
+      },
+    })
+  const message = 'tsconfig.json: error NG4003: Angular compiler option "extendedDiagnostics" is'
+
+  it('fails a build', async () => {
+    await expect(warnings(root(), {}, 'build')).rejects.toThrow(message)
+  })
+
+  it('logs them for the dev server', async () => {
+    const logger = createLogger('silent')
+    const error = vi.spyOn(logger, 'error')
+    await warnings(root(), {}, 'serve', { customLogger: logger })
+    expect(error).toHaveBeenCalledOnce()
+    expect(error.mock.calls[0]![0]).toContain(message)
+  })
+
+  it('does not report them in JIT mode', async () => {
+    expect(await warnings(root(), { jit: true }, 'build')).toEqual([])
   })
 })

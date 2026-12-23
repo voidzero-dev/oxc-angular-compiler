@@ -20,6 +20,7 @@ mod hoist;
 mod host_directive_errors;
 mod import_elision;
 pub(crate) mod lib_type_names;
+mod merged_namespaces;
 mod metadata;
 mod namespace_registry;
 mod scope_errors;

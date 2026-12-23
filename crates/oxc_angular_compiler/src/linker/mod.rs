@@ -60,6 +60,7 @@ use crate::output::ast::{
 use crate::output::emitter::escape_string_for_linker;
 use crate::output::emitter::is_left_hand_side_source;
 use crate::output::emitter::{JsEmitter, ts_ignore_comment};
+use crate::parser::InterpolationMarkers;
 use crate::pipeline::constant_pool::{ConstantPool, SharedPool};
 use crate::pipeline::emit::declare_pooled_constants_from;
 use crate::pipeline::phases::parse_extracted_styles::parse_style_string;
@@ -143,6 +144,11 @@ pub struct LinkOptions {
 
     /// Generate a source map from the linked code back to `code`.
     pub sourcemap: bool,
+
+    /// Write the `declarations`, `imports` and `exports` of an NgModule for JIT compilation, as
+    /// Angular's linker does with this option: as arrays, unless one of them holds a forward
+    /// declaration. Without it, Angular's linker leaves them out and Oxc writes functions.
+    pub linker_jit_mode: bool,
 
     /// What to do about a declaration that needs a newer Angular than `angular_version`.
     /// Without a version there is nothing to compare, and all are linked.
@@ -239,6 +245,7 @@ fn collect_declaration_edits<'a>(
         scoping,
         constant_scopes: FxHashMap::default(),
         method: None,
+        linked_around: None,
         emit_scopes: FxHashMap::default(),
     };
     collector.visit_program(program);
@@ -319,6 +326,8 @@ struct DeclarationCollector<'s, 'a> {
     constant_scopes: FxHashMap<ScopeId, u32>,
     /// The function of the method being visited
     method: Option<Span>,
+    /// The linked code of the declaration whose arguments are being visited (see [`Self::link_nested`])
+    linked_around: Option<String>,
     emit_scopes: FxHashMap<ScopeId, EmitScope<'a>>,
 }
 
@@ -380,6 +389,28 @@ impl<'a> DeclarationCollector<'_, 'a> {
         }
     }
 
+    /// Links the declarations in the arguments of `call` that `linked`, its own linked code, has
+    /// copied: Angular's plugin visits the code it puts in as well.
+    fn link_nested(&mut self, call: &CallExpression<'a>, linked: String) -> String {
+        if !linked.contains("ngDeclare") {
+            return linked;
+        }
+        let edits = std::mem::take(self.edits);
+        let around = self.linked_around.replace(linked);
+        let statement_start = self.statement_start.take();
+        let decorator = self.decorator.take();
+        walk::walk_arguments(self, &call.arguments);
+        self.decorator = decorator;
+        self.statement_start = statement_start;
+        let linked = std::mem::replace(&mut self.linked_around, around).unwrap_or_default();
+        let mut nested = std::mem::replace(self.edits, edits);
+        // A longer one can have the text of a shorter one in it
+        nested.sort_by_key(|edit| std::cmp::Reverse(edit.end - edit.start));
+        nested.into_iter().fold(linked, |linked, edit| {
+            linked.replace(&self.source[edit.start as usize..edit.end as usize], &edit.replacement)
+        })
+    }
+
     /// Links a declaration, with the pool of its constant scope or one of its own.
     fn link_call(&mut self, name: &str, call: &CallExpression<'a>) -> Result<Edit, LinkError> {
         let [argument] = call.arguments.as_slice() else {
@@ -417,7 +448,7 @@ impl<'a> DeclarationCollector<'_, 'a> {
                 // The IIFE only declares the constants and child template functions
                 // of the pure define call, so it is pure too: without the annotation
                 // bundlers would keep unused classes
-                format!("/*@__PURE__*/ (() => {{\n{statements}\nreturn {definition};\n}})()")
+                format!("/*@__PURE__*/ (function () {{\n{statements}\nreturn {definition};\n}})()")
             };
             return Ok(linked_call(call, replacement));
         };
@@ -543,7 +574,9 @@ impl<'a> Visit<'a> for DeclarationCollector<'_, 'a> {
     }
 
     fn visit_function(&mut self, func: &Function<'a>, flags: ScopeFlags) {
+        // The text of a function in a declaration is replaced with it, so no constants go there
         if self.method != Some(func.span)
+            && self.linked_around.is_none()
             && let Some(body) = &func.body
             && let Some(scope) = func.scope_id.get()
         {
@@ -589,8 +622,12 @@ impl<'a> Visit<'a> for DeclarationCollector<'_, 'a> {
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         if let Some(name) = get_declare_name(call)
+            && self.linked_around.as_ref().is_none_or(|linked| {
+                linked.contains(&self.source[call.span.start as usize..call.span.end as usize])
+            })
             && let Some(mut edit) = self.link(name, call)
         {
+            edit.replacement = self.link_nested(call, edit.replacement);
             // A linked factory is a `function` expression: where it starts a longer statement, such as
             // `ɵɵngDeclareFactory(…).name;`, it would be read as a declaration, so it gets parentheses (and, in a
             // statement list, a `;` so that they do not call the line before)
@@ -604,8 +641,6 @@ impl<'a> Visit<'a> for DeclarationCollector<'_, 'a> {
                 let semicolon = if is_statement { ";" } else { "" };
                 edit.replacement = format!("{semicolon}({})", edit.replacement);
             }
-            // The edit replaces the whole call, so a declaration nested in its arguments
-            // must not get an overlapping edit of its own.
             self.edits.push(edit);
             return;
         }
@@ -908,7 +943,7 @@ fn link_declaration<'a>(
         DECLARE_INJECTABLE => link_injectable(meta, source, ns, ts_ignore),
         DECLARE_SERVICE => link_service(meta, source, ns),
         DECLARE_INJECTOR => link_injector(meta, source, ns),
-        DECLARE_NG_MODULE => link_ng_module(meta, source, ns),
+        DECLARE_NG_MODULE => link_ng_module(meta, source, ns, options.linker_jit_mode),
         DECLARE_PIPE => link_pipe(meta, source, ns, &version),
         DECLARE_CLASS_METADATA => link_class_metadata(meta, source, ns),
         DECLARE_CLASS_METADATA_ASYNC => link_class_metadata_async(meta, source, ns),
@@ -1124,10 +1159,15 @@ fn link_injector(meta: AstObject<'_>, source: &str, ns: &str) -> Result<String, 
 /// The OXC linker always emits inline scope (equivalent to `selectorScopeMode: Inline`)
 /// since it operates on FESM bundles without full AOT scope resolution context.
 ///
-/// declarations, imports and exports are always `() => [...]`. bootstrap is too when any
-/// of the four is wrapped in a function (forward declaration), matching the TS
-/// compiler's `containsForwardDecls` behavior.
-fn link_ng_module(meta: AstObject<'_>, source: &str, ns: &str) -> Result<String, LinkError> {
+/// declarations, imports and exports are `() => [...]`, with `jit_mode` only when any of
+/// the four is wrapped in a function (forward declaration), matching the TS compiler's
+/// `containsForwardDecls` behavior. bootstrap is always written like that.
+fn link_ng_module(
+    meta: AstObject<'_>,
+    source: &str,
+    ns: &str,
+    jit_mode: bool,
+) -> Result<String, LinkError> {
     let type_source = meta.value("type")?.source(source);
     let mut parts = vec![format!("type: {type_source}")];
 
@@ -1156,14 +1196,14 @@ fn link_ng_module(meta: AstObject<'_>, source: &str, ns: &str) -> Result<String,
         ("exports", list("exports")?),
     ];
 
+    let arrow = |is_lazy: bool| if is_lazy { "() => " } else { "" };
     // Bootstrap is always emitted inline (not affected by selectorScopeMode).
     if let Some(bootstrap) = bootstrap {
-        let arrow = if contains_forward_decls { "() => " } else { "" };
-        parts.push(format!("bootstrap: {arrow}{bootstrap}"));
+        parts.push(format!("bootstrap: {}{bootstrap}", arrow(contains_forward_decls)));
     }
     for (field, list) in scope {
         if let Some(list) = list {
-            parts.push(format!("{field}: () => {list}"));
+            parts.push(format!("{field}: {}{list}", arrow(contains_forward_decls || !jit_mode)));
         }
     }
     if let Some(schemas) = meta.get("schemas")
@@ -1180,7 +1220,7 @@ fn link_ng_module(meta: AstObject<'_>, source: &str, ns: &str) -> Result<String,
         format!("/*@__PURE__*/ {ns}.\u{0275}\u{0275}defineNgModule({{ {} }})", parts.join(", "));
     Ok(match id {
         Some(id) => format!(
-            "(() => {{ {ns}.\u{0275}\u{0275}registerNgModuleType({type_source}, {id}); return {define_call}; }})()"
+            "(function () {{ {ns}.\u{0275}\u{0275}registerNgModuleType({type_source}, {id}); return {define_call}; }})()"
         ),
         None => define_call,
     })
@@ -2123,6 +2163,30 @@ fn check_directive_dependency(directive: AstObject<'_>) -> Result<(), LinkError>
     Ok(())
 }
 
+/// The markers of a component's `interpolation` (`parseInterpolationConfig`), which the linkers
+/// before Angular 21.0.0-next.6 read.
+fn read_interpolation<'a>(
+    meta: AstObject<'_>,
+    options: &LinkOptions,
+    allocator: &'a Allocator,
+) -> Result<Option<InterpolationMarkers<'a>>, LinkError> {
+    if !options.angular_version.is_some_and(|v| v.reads_interpolation_markers()) {
+        return Ok(None);
+    }
+    let Some(value) = meta.get("interpolation") else { return Ok(None) };
+    let markers =
+        value.array()?.into_iter().map(AstValue::string).collect::<Result<Vec<_>, _>>()?;
+    let [start, end] = markers.as_slice() else {
+        return Err(LinkError::new(
+            "Unsupported interpolation config, expected an array containing exactly two strings",
+            value.span(),
+        ));
+    };
+    let markers =
+        InterpolationMarkers { start: allocator.alloc_str(start), end: allocator.alloc_str(end) };
+    markers.error().map_or(Ok(Some(markers)), |message| Err(LinkError::new(message, value.span())))
+}
+
 /// The value of the `ViewEncapsulation` member an `encapsulation` reads.
 fn read_encapsulation(value: AstValue<'_>) -> Result<u32, LinkError> {
     match value.symbol_name() {
@@ -2187,6 +2251,7 @@ fn link_component<'a>(
         preserve_whitespaces: meta.boolean("preserveWhitespaces")?.unwrap_or(false),
         blocks: version.is_since(17, 0),
         let_declarations: version.is_since(18, 1),
+        interpolation: read_interpolation(meta, options, allocator)?,
     };
     let dependencies = Dependencies::read(meta, source)?;
 
@@ -4288,7 +4353,7 @@ MyModule.ɵmod = i0.ɵɵngDeclareNgModule({ minVersion: "14.0.0", version: "20.0
             result.code
         );
         assert!(
-            result.code.contains("(() => {") && result.code.contains("})()"),
+            result.code.contains("(function () {") && result.code.contains("})()"),
             "Should be wrapped in an IIFE when id is present, got:\n{}",
             result.code
         );

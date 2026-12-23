@@ -32,7 +32,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::defer_resolver::{ClassUse, declared_class_selector, decorated_class_selector};
 use super::{FileInfo, ImportedName};
 use crate::directive::{
-    Budget, Evaluator, ForeignRef, ImportValueResolver, RefKind, StaticValue, StringConsts, Value,
+    Budget, Evaluator, ForeignRef, ImportValueResolver, RefKind, StaticValue, StringConsts,
+    TransformFunction, Value,
 };
 pub use modules::ModuleCache;
 use modules::{FileFacts, FileSet, Modules};
@@ -267,6 +268,10 @@ impl ImportValueResolver for ParsedFileResolver {
     ) -> Option<super::HostDirective> {
         self.inner.upgrade()?.host_directive(target, implicit_standalone, depth)
     }
+
+    fn transform_function(&self, target: &ForeignRef) -> Option<TransformFunction> {
+        self.inner.upgrade()?.transform_function(target)
+    }
 }
 
 /// An [`ImportValueResolver`] bound to the file whose imports it resolves:
@@ -321,6 +326,10 @@ impl ImportValueResolver for CrossFileResolver {
         depth: u32,
     ) -> Option<super::HostDirective> {
         self.inner.host_directive(target, implicit_standalone, depth)
+    }
+
+    fn transform_function(&self, target: &ForeignRef) -> Option<TransformFunction> {
+        self.inner.transform_function(target)
     }
 }
 
@@ -605,6 +614,14 @@ impl CrossFileAnalyzer {
             .modules
             .tsconfig()
             .is_some_and(|tsconfig| tsconfig.compiler_options.verbatim_module_syntax == Some(true))
+    }
+
+    /// Whether the project of the compiled file sets `emitDecoratorMetadata`, and then whether it
+    /// has `strictNullChecks`, by default `strict_by_default`.
+    pub(crate) fn emits_decorator_metadata(&self, strict_by_default: bool) -> Option<bool> {
+        let options = &self.inner.modules.tsconfig()?.compiler_options;
+        (options.emit_decorator_metadata == Some(true))
+            .then(|| options.strict_null_checks.or(options.strict).unwrap_or(strict_by_default))
     }
 
     /// Whether each file is compiled on its own (`getIsolatedModules`):
@@ -1206,6 +1223,15 @@ impl Inner {
             let evaluator = Evaluator::with_forward_refs(consts);
             let callee = declaration_value(&evaluator, allocator, program, &target.path)?;
             evaluator.call_with(&callee, args, budget)?.as_static(&target.file, consts)
+        })
+    }
+
+    /// See [`ImportValueResolver::transform_function`].
+    fn transform_function(&self, target: &ForeignRef) -> Option<TransformFunction> {
+        self.parsed_file(&target.file)?.with(|allocator, program, consts| {
+            let evaluator = Evaluator::new(consts);
+            let value = declaration_value(&evaluator, allocator, program, &target.path)?;
+            TransformFunction::of(&value, consts)
         })
     }
 
@@ -2445,13 +2471,15 @@ export { doSomething } from './utils';
         let main_file = dir.path().join("main.ts");
         let analyzer = CrossFileAnalyzer::new(dir.path(), None, true);
 
-        // Missing file, missing export, declare-only, function expressions,
-        // and package imports all stay opaque (None → the import-reference error).
+        // Missing file, missing export, declare-only and package imports all
+        // stay opaque (None → the import-reference error).
         assert!(resolve(&analyzer, &main_file, "./missing", "X").is_none());
         assert!(resolve(&analyzer, &main_file, "./other", "NOPE").is_none());
         assert!(resolve(&analyzer, &main_file, "./other", "DECLARED").is_none());
-        assert!(resolve(&analyzer, &main_file, "./other", "FN").is_none());
         assert!(resolve(&analyzer, &main_file, "rxjs", "of").is_none());
+        // ngtsc finds the function and has no value for it.
+        let function = resolve(&analyzer, &main_file, "./other", "FN");
+        assert!(matches!(function, Some(StaticValue::Dynamic)), "{function:?}");
     }
 
     #[test]

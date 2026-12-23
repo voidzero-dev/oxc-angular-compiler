@@ -12,7 +12,7 @@ use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::{GetSpan, Span};
 
 use super::class_errors::{
-    LocalImport, is_certain, reference_origin, schemas_error, written_elements,
+    LocalImport, is_certain, reference_origin, schemas_error, source_elements, written_elements,
 };
 use crate::diagnostics::{ErrorCode, FatalError, ng_error, ng_warning};
 use crate::directive::{
@@ -20,6 +20,7 @@ use crate::directive::{
     angular_core_decorator, angular_member_decorator, class_decorator_config, config_property,
     decorator_written_name, evaluate_boolean, unwrap_expression, value_error, value_node_span,
 };
+use crate::pipe::pipe_has_no_metadata;
 
 /// The decorator that decides what ngtsc compiles `class` to, with its name:
 /// `@Component`, `@Directive`, `@Pipe` or `@NgModule`. `Err` when the class has
@@ -163,11 +164,19 @@ pub(super) fn pipe_error<'a>(
     consts: &StringConsts<'a>,
 ) -> Option<FatalError> {
     let Some(arguments) = arguments(decorator) else { return Some(not_called("Pipe", decorator)) };
-    let argument = arguments.first()?;
-    // `@Pipe(null!)` stands for a pipe without a name.
-    if matches!(argument, Argument::TSNonNullExpression(e) if e.expression.is_null()) {
-        return None;
+    if consts.angular_version().is_none_or(|v| v.supports_pipe_without_metadata()) {
+        // `@Pipe()` and `@Pipe(null!)` stand for a pipe without a name.
+        if pipe_has_no_metadata(decorator) {
+            return None;
+        }
+    } else if arguments.len() != 1 {
+        return Some(FatalError::new(
+            ErrorCode::DecoratorArityWrong,
+            "@Pipe must have exactly one argument",
+            decorator.span,
+        ));
     }
+    let argument = arguments.first()?;
     let span = unwrapped_span(argument);
     let Some(config) = class_decorator_config(decorator) else {
         return Some(FatalError::new(
@@ -376,12 +385,18 @@ impl<'a> ReadList<'_, 'a> {
         &mut self,
         values: &[Value<'a>],
         written: Option<&'a Expression<'a>>,
+        source: Option<&'a Expression<'a>>,
     ) -> Result<(), FatalError> {
         let written = written
             .map(|written| written_elements(written, self.evaluator))
             .filter(|written| written.len() == values.len());
+        let sources = source
+            .filter(|_| values.iter().any(|value| value.is_dynamic() || value.is_array()))
+            .map(|source| source_elements(source, self.evaluator, self.consts))
+            .filter(|sources| sources.len() == values.len());
         for (index, value) in values.iter().enumerate() {
             let mut written = written.as_ref().and_then(|written| written[index]);
+            let source = sources.as_ref().and_then(|sources| sources[index]);
             let mut value = value;
             // A `ModuleWithProviders` of this file.
             if let Some(module) = value.prop("ngModule") {
@@ -396,7 +411,7 @@ impl<'a> ReadList<'_, 'a> {
             }
             match value {
                 Value::Array(values) => {
-                    self.read(values, written)?;
+                    self.read(values, written, source)?;
                     continue;
                 }
                 Value::Reference { kind: RefKind::Class(class), .. } => {
@@ -404,7 +419,7 @@ impl<'a> ReadList<'_, 'a> {
                     let origin = origin.unwrap_or_else(|| self.expr.span());
                     self.list.classes.push(LocalImport { class, origin });
                 }
-                value if !is_certain(value, written) => {
+                value if !is_certain(value, source, self.consts) => {
                     self.list.has_others |= !is_from_angular(value, self.consts);
                 }
                 Value::Reference { .. } => {
@@ -476,8 +491,8 @@ pub(super) fn ng_module_errors<'a>(
         let mut read =
             ReadList { consts, evaluator: &evaluator, expr, name, class_name, index: 0, list };
         match evaluator.evaluate(expr) {
-            Value::Array(values) => read.read(&values, Some(expr))?,
-            value if is_certain(&value, Some(expr)) => {
+            Value::Array(values) => read.read(&values, Some(expr), Some(expr))?,
+            value if is_certain(&value, Some(expr), consts) => {
                 let message =
                     format!("Expected array when reading the NgModule.{name} of {class_name}");
                 return Err(value.wrong_type_error(&message, expr.span(), consts.scope()));

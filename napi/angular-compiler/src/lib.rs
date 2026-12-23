@@ -33,6 +33,7 @@ use oxc_angular_compiler::{
     compile_template_for_hmr, compile_template_to_js_with_options,
     encapsulate_style_for_version as rust_encapsulate_style_for_version,
     generate_hmr_update_module, generate_hmr_update_module_from_js, generate_style_update_module,
+    styles::minify_component_style as rust_minify_component_style,
 };
 use oxc_diagnostics::{
     GraphicalReportHandler, GraphicalTheme, LabeledSpan, NamedSource, OxcDiagnostic,
@@ -397,6 +398,23 @@ pub struct TransformOptions {
     /// ngtsc.
     pub strict_standalone: Option<bool>,
 
+    /// The `compileNonExportedClasses` Angular compiler option
+    /// (`angularCompilerOptions.compileNonExportedClasses` in `tsconfig.json`).
+    ///
+    /// When `false`, a class that the file doesn't export keeps its decorators
+    /// and is not compiled, unless it is a standalone component, directive or
+    /// pipe. Not used in JIT mode. Defaults to `true`, as in ngtsc.
+    pub compile_non_exported_classes: Option<bool>,
+
+    /// TypeScript's `importHelpers` compiler option.
+    ///
+    /// The helpers of lowered decorators (`__decorate`, `__param`) are imported
+    /// from `tslib` when `true`, else declared in each file. For the classes
+    /// of JIT mode, and those with `jit: true`. Defaults to the value in the
+    /// tsconfig (`tsconfigPath`, with `crossFileElision` or
+    /// `resolveImportedValues`), else `false`, as in TypeScript.
+    pub import_helpers: Option<bool>,
+
     // Component metadata fields for full compilation testing
     // These mirror Angular's @Component decorator options.
     /// The CSS selector that identifies this component in a template.
@@ -548,6 +566,8 @@ impl From<TransformOptions> for RustTransformOptions {
             use_case_sensitive_file_names: options.use_case_sensitive_file_names.unwrap_or(true),
             strict_injection_parameters: options.strict_injection_parameters.unwrap_or(false),
             strict_standalone: options.strict_standalone.unwrap_or(false),
+            compile_non_exported_classes: options.compile_non_exported_classes.unwrap_or(true),
+            import_helpers: options.import_helpers,
             // Component metadata overrides
             selector: options.selector,
             standalone: options.standalone,
@@ -613,7 +633,8 @@ enum Source<'s> {
 /// [`line_and_column`]) counts the column in UTF-16 units and also ends lines at
 /// U+2028 and U+2029. So each header line is read back into the byte offset the
 /// renderer meant and printed again with [`line_and_column`]. The message, the
-/// snippet, the carets and the label offsets (still bytes) are not changed.
+/// snippet and the carets are not changed. The label offsets, which are bytes in
+/// oxc_diagnostics, are given in UTF-16 units: they index a JS string.
 ///
 /// `source` is a whole file ([`Source::File`]: a leading BOM takes no column, as
 /// TypeScript drops it) or a template string ([`Source::Template`]: it counts).
@@ -660,6 +681,7 @@ fn js_errors(
             frame
         });
     }
+    label_offsets_to_utf16(&mut errors, source);
     errors
 }
 
@@ -785,6 +807,28 @@ fn floor_char_boundary(text: &str, mut offset: usize) -> usize {
         offset -= 1;
     }
     offset
+}
+
+/// Turns the label offsets of `errors` from UTF-8 bytes of `source` into UTF-16
+/// units, in one pass over `source`. Both are the same in ASCII.
+fn label_offsets_to_utf16(errors: &mut [OxcError], source: &str) {
+    if errors.iter().all(|error| error.labels.is_empty()) || source.is_ascii() {
+        return;
+    }
+    let labels = errors.iter_mut().flat_map(|error| &mut error.labels);
+    let mut offsets: Vec<&mut u32> =
+        labels.flat_map(|label| [&mut label.start, &mut label.end]).collect();
+    offsets.sort_unstable_by_key(|offset| **offset);
+    let (mut byte, mut units) = (0, 0);
+    for offset in offsets {
+        let mut end = (*offset as usize).min(source.len());
+        while !source.is_char_boundary(end) {
+            end -= 1;
+        }
+        units += source[byte..end].chars().map(char::len_utf16).sum::<usize>();
+        byte = end;
+        *offset = u32::try_from(units).unwrap_or(*offset);
+    }
 }
 
 /// The byte offset where each line of `source` starts, with lines split the
@@ -1787,6 +1831,31 @@ pub fn encapsulate_style(
     // Nested CSS rules are scoped recursively.
     compile_guarded(|| rust_encapsulate_style_for_version(&css, &component_id, angular_version))
         .map_err(|no_thread| napi::Error::from_reason(no_thread.message()))
+}
+
+/// Minify a component's stylesheet that is not compiled into a component definition: in JIT mode,
+/// the component imports it and Angular scopes it at run time.
+///
+/// # Arguments
+///
+/// * `css` - The CSS to minify
+/// * `targets` - The browsers to support, as in `TransformOptions.componentStyleTargets`
+///
+/// # Returns
+///
+/// The minified CSS, or `css` as it is when it cannot be parsed.
+///
+/// # Errors
+///
+/// Throws when the CSS nests too deep to minify on the calling thread and a
+/// thread with a larger stack could not be started.
+#[napi]
+pub fn minify_component_style(css: String, targets: Option<StyleTargets>) -> napi::Result<String> {
+    let targets = targets.map(Into::into);
+    // Nested CSS rules are minified recursively.
+    let minified = compile_guarded(|| rust_minify_component_style(&css, targets))
+        .map_err(|no_thread| napi::Error::from_reason(no_thread.message()))?;
+    Ok(minified.unwrap_or(css))
 }
 
 /// URLs extracted from @Component decorators in a file.
@@ -4045,6 +4114,7 @@ pub fn link_angular_package_sync(
     let rust_options = RustLinkOptions {
         angular_version: options.angular_version.map(Into::into),
         sourcemap: options.sourcemap.unwrap_or(false),
+        linker_jit_mode: options.linker_jit_mode.unwrap_or(false),
         unknown_declaration_version_handling: match options
             .unknown_declaration_version_handling
             .as_deref()
@@ -4088,6 +4158,12 @@ pub struct LinkOptions {
     /// Generate a source map from the linked code back to the input.
     /// Default: false
     pub sourcemap: Option<bool>,
+
+    /// Write the lists of an NgModule for JIT compilation: `declarations`,
+    /// `imports` and `exports` as arrays, unless one of them holds a forward
+    /// declaration.
+    /// Default: false, which writes them as functions
+    pub linker_jit_mode: Option<bool>,
 
     /// What to do about a declaration that needs a newer Angular than
     /// `angularVersion` (its `minVersion`): report an error and leave it
@@ -4279,6 +4355,14 @@ mod tests {
         let css = ".a { .b {} }".to_string();
         let shallow = without_compile_thread(|| encapsulate_style(css.clone(), "abc".into(), None));
         assert_eq!(shallow.unwrap(), rust_encapsulate_style_for_version(&css, "abc", None));
+    }
+
+    #[test]
+    fn minify_component_style_reports_a_missing_thread() {
+        let css = deep_css();
+        assert!(minify_component_style(css.clone(), None).is_ok());
+        let error = without_compile_thread(|| minify_component_style(css, None)).unwrap_err();
+        assert!(error.reason.contains(NO_THREAD), "{}", error.reason);
     }
 
     #[test]

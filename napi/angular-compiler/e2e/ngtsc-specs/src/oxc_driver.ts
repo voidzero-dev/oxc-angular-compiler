@@ -18,6 +18,7 @@ import {
 } from '@oxc-angular/vite/api'
 import ts from 'typescript'
 
+import { angularOptionErrors } from '../../../vite-plugin/utils/angular-options.ts'
 import { composeSourceMaps, type RawSourceMap } from './compose_source_maps.ts'
 import { DiskCopy } from './disk_copy.ts'
 import {
@@ -78,6 +79,7 @@ function toTransformOptions(
     crossFileElision: !isLocal,
     resolveImportedValues: !isLocal,
     baseDir: dirname(file),
+    compileNonExportedClasses: options['compileNonExportedClasses'] !== false,
     rootDirs,
     tsconfigPath,
     emitClassMetadata: options['supportTestBed'] !== false,
@@ -147,7 +149,8 @@ class OxcProgram {
 
   /** The compliance suites have no tsconfig.json; this is what theirs would say. */
   private writeTsconfig(): void {
-    const { baseUrl, emitDecoratorMetadata, lib, paths, rootDirs, target } = this.options
+    const { baseUrl, emitDecoratorMetadata, importHelpers, lib, paths, rootDirs, target } =
+      this.options
     const config = {
       compilerOptions: {
         ...(baseUrl !== undefined && { baseUrl: this.disk.toDisk(baseUrl) }),
@@ -156,6 +159,7 @@ class OxcProgram {
         ...(lib && { lib: lib.map((file: string) => file.replace(/^lib\.|\.d\.ts$/g, '')) }),
         emitDecoratorMetadata,
         experimentalDecorators: true,
+        importHelpers,
         paths,
       },
     }
@@ -281,11 +285,9 @@ class OxcProgram {
     let start: number | undefined
     let length: number | undefined
     const [label, ...related] = error.labels
-    // Labels count bytes.
-    const bytes = Buffer.from(source.text)
-    const spanOf = (span: { start: number; end: number }) => ({
-      start: bytes.toString('utf8', 0, span.start).length,
-      length: bytes.toString('utf8', span.start, span.end).length,
+    const spanOf = ({ start, end }: { start: number; end: number }) => ({
+      start,
+      length: end - start,
     })
     // `file:line:column`, the position ngc prints. It is the only one for external templates.
     const position = /^(.+):(\d+):(\d+)$/.exec(error.helpMessage ?? '')
@@ -558,7 +560,16 @@ export function performNgpCompilationSync(params: {
   const diagnostics = [
     ...defaultGatherDiagnostics({
       getTsOptionDiagnostics: () => tsProgram.getOptionsDiagnostics(),
-      getNgOptionDiagnostics: () => [],
+      getNgOptionDiagnostics: () =>
+        angularOptionErrors(options).map(({ code, message }) => ({
+          source: 'angular',
+          category: ts.DiagnosticCategory.Error,
+          code: code === undefined ? 0 : ngErrorCode(Number(code.slice('NG'.length))),
+          messageText: message,
+          file: undefined,
+          start: undefined,
+          length: undefined,
+        })),
       getTsSyntacticDiagnostics: () =>
         forEachFile((file) => tsProgram.getSyntacticDiagnostics(file)),
       getTsSemanticDiagnostics: () =>

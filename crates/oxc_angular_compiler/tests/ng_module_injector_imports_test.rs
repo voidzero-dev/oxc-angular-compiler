@@ -477,26 +477,66 @@ const MODS2 = [StandaloneDir, LocalMod];
 }
 
 #[test]
+fn lists_with_a_value_are_written_like_ngtsc() {
+    // A member of an object or a condition, by the classes its value holds.
+    // `Early` exists when the injector is created, so it needs no `forwardRef`;
+    // for `Late` ngtsc writes `[Late]`, which reads it too early.
+    assert_module_imports(
+        "app.ts",
+        r"
+import { Component, Directive, NgModule, forwardRef } from '@angular/core';
+@NgModule({}) export class Early {}
+@NgModule({ providers: [] }) export class P {}
+@Component({ selector: 'a', template: '' }) export class Bare {}
+@Component({ selector: 'b', template: '', imports: [P] }) export class WithProviders {}
+@Directive({ selector: '[d]' }) export class Dir {}
+const OBJ = { list: [Early, Bare, Dir], M: Early, d: Dir, nested: { l: [WithProviders] } };
+const cond = true;
+@NgModule({ imports: [OBJ.list, OBJ.M, OBJ.d, OBJ.nested.l] }) export class M1 {}
+@NgModule({ imports: [...OBJ.list], exports: [OBJ.list] }) export class M2 {}
+@NgModule({ imports: [cond ? Early : P, cond && Bare, cond ? [Bare, Early] : []] }) export class M3 {}
+@NgModule({ imports: [cond ? Bare : Early] }) export class M4 {}
+@NgModule({ imports: [forwardRef(() => [Early, Dir])] }) export class M5 {}
+@NgModule({ imports: [forwardRef(() => [Late, Dir])] }) export class M6 {}
+@NgModule({}) export class Late {}
+",
+        &[
+            ("Early", None),
+            ("P", None),
+            ("M1", Some("Early,OBJ.M,OBJ.nested.l")),
+            ("M2", Some("Early,Early")),
+            ("M3", Some("(cond?Early:P),Early")),
+            ("M4", None),
+            ("M5", Some("Early")),
+            ("M6", Some("forwardRef(()=>[Late,Dir])")),
+            ("Late", None),
+        ],
+        &TransformOptions::default(),
+    );
+}
+
+#[test]
 fn a_component_whose_providers_cannot_be_read_keeps_its_entry() {
-    // ngtsc reads `mods()` and `FLAG`, finds no providers and leaves both
-    // lists out (`ɵinj` without `imports`). Oxc can't read either, so the
-    // lists stay as written rather than turning into `[UCmp]` / `[FCmp]`.
+    // ngtsc reads `mods()`, finds no providers and leaves the list out
+    // (`ɵinj` without `imports`). Oxc doesn't read a component of a file it
+    // wasn't given, so that list stays as written.
     assert_module_imports(
         "app.ts",
         r"
 import { Component, Directive, NgModule } from '@angular/core';
+import { Unknown } from './unknown';
 const FLAG = true;
 @Directive({ selector: '[d]' }) export class Dir {}
 @NgModule({}) export class PlainModule {}
 function mods() { return [PlainModule]; }
 @Component({ selector: 'u', template: '', imports: [mods()] }) export class UCmp {}
 @Component({ selector: 'f', template: '', standalone: FLAG }) export class FCmp {}
-const L = [Dir, UCmp];
-const LF = [Dir, FCmp];
-@NgModule({ imports: [...L] }) export class M1 {}
-@NgModule({ imports: [...LF] }) export class M2 {}
+@Component({ selector: 'i', template: '', imports: [Unknown] }) export class ICmp {}
+@NgModule({ imports: [...[Dir, UCmp]] }) export class M1 {}
+@NgModule({ imports: [...[Dir, FCmp]] }) export class M2 {}
+@NgModule({ imports: [...[Dir, ICmp]] }) export class M3 {}
 ",
-        &[("PlainModule", None), ("M1", Some("...L")), ("M2", Some("...LF"))],
+        &[("PlainModule", None), ("M1", None), ("M2", None), ("M3", Some("...[Dir,ICmp]"))],
         &TransformOptions::default(),
     );
 }
@@ -597,6 +637,48 @@ import { Directive, Pipe, NgModule, Component } from '@angular/core';
 export const DIRS = [StandaloneDir, StandalonePipe];
 export const MIXED = [StandaloneDir, PlainModule];
 ",
+        );
+    }
+
+    #[test]
+    fn member_lists_of_another_file_are_written_like_ngtsc() {
+        // The classes an object of the other file holds are imported from it,
+        // and `deep.Tip`, a directive read through a re-exported namespace, is
+        // left out.
+        let dir = TempDir::new().unwrap();
+        dep(&dir);
+        write(
+            &dir,
+            "src/objects.ts",
+            r"
+import { NonStdDir, PlainModule, StandaloneCmp, StandaloneDir } from './dep';
+import * as deep from './dep';
+export { deep };
+export const OBJ = { M: PlainModule, list: [PlainModule, StandaloneCmp], d: StandaloneDir };
+",
+        );
+        check_modules(
+            &dir,
+            r"
+import { NgModule, ModuleWithProviders } from '@angular/core';
+import { OBJ, deep } from './objects';
+import * as objects from './objects';
+@NgModule({}) export class Holder {
+  static forRoot(o: any): ModuleWithProviders<Holder> { return { ngModule: Holder, providers: [] }; }
+}
+@NgModule({ imports: [OBJ.M, OBJ.list, OBJ.d] }) export class M1 {}
+@NgModule({ imports: [...objects.OBJ.list] }) export class M2 {}
+@NgModule({ imports: [deep.StandaloneDir, deep.PlainModule], exports: [deep.StandaloneDir] })
+export class M3 {}
+@NgModule({ imports: [Holder.forRoot({ deep })] }) export class M4 {}
+",
+            &[
+                ("Holder", None),
+                ("M1", Some("OBJ.M,i1.PlainModule")),
+                ("M2", Some("i1.PlainModule")),
+                ("M3", Some("deep.PlainModule")),
+                ("M4", Some("Holder.forRoot({deep})")),
+            ],
         );
     }
 

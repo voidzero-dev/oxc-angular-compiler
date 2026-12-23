@@ -117,6 +117,9 @@ pub struct SignalDebugNames {
     /// inlines (`D.X` -> `5 /* D.X */`), by span, with their value for the
     /// metadata printed from the AST (see [`inlined_const_enum`]).
     inlined_reads: rustc_hash::FxHashMap<(u32, u32), oxc_syntax::constant_value::ConstantValue>,
+    /// The names that are read from a merged namespace (see
+    /// `merged_namespaces`), by span, with that namespace.
+    namespaced_reads: rustc_hash::FxHashMap<(u32, u32), Box<str>>,
 }
 
 impl SignalDebugNames {
@@ -130,6 +133,20 @@ impl SignalDebugNames {
     ) {
         self.edits.push((span, Edit::replace(span.start, span.end, text)));
         self.inlined_reads.insert((span.start, span.end), value);
+    }
+
+    /// Read the name at `span` from `namespace`: `text` in the file and in
+    /// every slice of it printed elsewhere, if that needs a change.
+    pub(crate) fn add_namespaced_read(
+        &mut self,
+        span: Span,
+        namespace: &str,
+        text: Option<String>,
+    ) {
+        if let Some(text) = text {
+            self.edits.push((span, Edit::replace(span.start, span.end, text)));
+        }
+        self.namespaced_reads.insert((span.start, span.end), namespace.into());
     }
 
     /// Remove the top-level statement at `span`.
@@ -251,6 +268,18 @@ pub(crate) fn inlined_const_enum(
     FILE_DEBUG_NAMES.with(|file| match &*file.borrow() {
         Some((key, names)) if *key == source_key(source) => {
             names.inlined_reads.get(&(span.start, span.end)).cloned()
+        }
+        _ => None,
+    })
+}
+
+/// The namespace that the name at `span` of `source` is read from (see
+/// [`SignalDebugNames::add_namespaced_read`]), for an expression printed from
+/// the AST.
+pub(crate) fn namespace_of_read(source: &str, span: Span) -> Option<String> {
+    FILE_DEBUG_NAMES.with(|file| match &*file.borrow() {
+        Some((key, names)) if !names.namespaced_reads.is_empty() && *key == source_key(source) => {
+            names.namespaced_reads.get(&(span.start, span.end)).map(|name| name.to_string())
         }
         _ => None,
     })

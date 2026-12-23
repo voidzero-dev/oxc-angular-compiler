@@ -965,6 +965,13 @@ export interface LinkOptions {
    */
   sourcemap?: boolean
   /**
+   * Write the lists of an NgModule for JIT compilation: `declarations`,
+   * `imports` and `exports` as arrays, unless one of them holds a forward
+   * declaration.
+   * Default: false, which writes them as functions
+   */
+  linkerJitMode?: boolean
+  /**
    * What to do about a declaration that needs a newer Angular than
    * `angularVersion` (its `minVersion`): report an error and leave it
    * unlinked, or link it, with a warning or without.
@@ -994,6 +1001,29 @@ export interface LinkResult {
    */
   warnings: Array<OxcError>
 }
+
+/**
+ * Minify a component's stylesheet that is not compiled into a component definition: in JIT mode,
+ * the component imports it and Angular scopes it at run time.
+ *
+ * # Arguments
+ *
+ * * `css` - The CSS to minify
+ * * `targets` - The browsers to support, as in `TransformOptions.componentStyleTargets`
+ *
+ * # Returns
+ *
+ * The minified CSS, or `css` as it is when it cannot be parsed.
+ *
+ * # Errors
+ *
+ * Throws when the CSS nests too deep to minify on the calling thread and a
+ * thread with a larger stack could not be started.
+ */
+export declare function minifyComponentStyle(
+  css: string,
+  targets?: StyleTargets | undefined | null,
+): string
 
 /**
  * Optimize an Angular package file for better tree-shaking (async).
@@ -1365,6 +1395,25 @@ export interface TransformOptions {
    * ngtsc.
    */
   strictStandalone?: boolean
+  /**
+   * The `compileNonExportedClasses` Angular compiler option
+   * (`angularCompilerOptions.compileNonExportedClasses` in `tsconfig.json`).
+   *
+   * When `false`, a class that the file doesn't export keeps its decorators
+   * and is not compiled, unless it is a standalone component, directive or
+   * pipe. Not used in JIT mode. Defaults to `true`, as in ngtsc.
+   */
+  compileNonExportedClasses?: boolean
+  /**
+   * TypeScript's `importHelpers` compiler option.
+   *
+   * The helpers of lowered decorators (`__decorate`, `__param`) are imported
+   * from `tslib` when `true`, else declared in each file. For the classes
+   * of JIT mode, and those with `jit: true`. Defaults to the value in the
+   * tsconfig (`tsconfigPath`, with `crossFileElision` or
+   * `resolveImportedValues`), else `false`, as in TypeScript.
+   */
+  importHelpers?: boolean
   /** The CSS selector that identifies this component in a template. */
   selector?: string
   /**
@@ -1573,7 +1622,9 @@ export interface Comment {
 
 export interface ErrorLabel {
   message: string | null
+  /** Where the label starts, as an index into the source string (UTF-16 units). */
   start: number
+  /** Where it ends (exclusive), counted in the same way. */
   end: number
 }
 

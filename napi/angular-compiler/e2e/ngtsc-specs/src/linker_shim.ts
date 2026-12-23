@@ -28,10 +28,13 @@ const forgetWrittenStrings: PluginObject = {
   },
 }
 
+/** The option of the last plugin made: a spec makes one and then links its files with it. */
+let linkerJitMode: boolean | undefined
+
 export function createEs2015LinkerPlugin(
   options: Parameters<typeof createNgtscLinkerPlugin>[0],
 ): unknown {
-  // Oxc's linker has no options for what this configures. A spec that needs one fails.
+  linkerJitMode = options.linkerJitMode
   return isNgpTestMode() ? forgetWrittenStrings : createNgtscLinkerPlugin(options)
 }
 
@@ -44,6 +47,7 @@ export function transformSync(
   const { code, map, errors } = linkAngularPackageSync(source, options.filename, {
     angularVersion: parseVersion(ANGULAR_VERSION),
     sourcemap: Boolean(options.sourceMaps),
+    linkerJitMode,
   })
   if (errors.length > 0) throw new Error(errors.map(({ message }) => message).join('\n'))
   return babelTransformSync(code, {

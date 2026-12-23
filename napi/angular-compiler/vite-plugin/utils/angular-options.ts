@@ -1,0 +1,147 @@
+import type { AngularVersion } from '#binding'
+
+import type { AngularCompilerOptions } from './tsconfig.js'
+
+/** What ngtsc reports for the options themselves, before it compiles a file. */
+export interface OptionError {
+  /** `NG4003`; ngtsc throws the errors without one. */
+  code?: string
+  message: string
+}
+
+const CATEGORIES = ['warning', 'error', 'suppress']
+
+/** The names `extendedDiagnostics.checks` can have, with the Angular that added each after 19.0. */
+const CHECKS: Record<string, [major: number, minor: number] | undefined> = {
+  controlFlowPreventingContentProjection: undefined,
+  unusedStandaloneImports: undefined,
+  invalidBananaInBox: undefined,
+  numericCssPropertyRequiresUnit: [22, 3],
+  missingControlFlowDirective: undefined,
+  textAttributeNotBinding: undefined,
+  missingNgForOfLet: undefined,
+  missingStructuralDirective: [20, 0],
+  suffixNotSupported: undefined,
+  interpolatedSignalNotInvoked: undefined,
+  uninvokedFunctionInEventBinding: undefined,
+  unusedLetDeclaration: undefined,
+  skipHydrationNotStatic: undefined,
+  unparenthesizedNullishCoalescing: [20, 0],
+  deferTriggerMisconfiguration: [21, 0],
+  uninvokedTrackFunction: [20, 0],
+  nullishCoalescingNotNullable: undefined,
+  optionalChainNotNullable: undefined,
+  uninvokedFunctionInTextInterpolation: [20, 2],
+}
+/** The last Angular whose checks are all in `CHECKS`. */
+const CHECKS_KNOWN_UNTIL = [22, 3] as const
+
+function isBefore(
+  version: AngularVersion | undefined,
+  [major, minor]: readonly [number, number],
+): boolean {
+  return (
+    version !== undefined &&
+    (version.major < major || (version.major === major && version.minor < minor))
+  )
+}
+
+/**
+ * The errors ngtsc reports for `options` (`verifyCompatibleTypeCheckOptions` and
+ * `makeCompilation` in `compiler-cli/src/ngtsc/core/src/compiler.ts`). `version` is the Angular
+ * version of the project, the latest without one.
+ */
+export function angularOptionErrors(
+  options: AngularCompilerOptions,
+  version?: AngularVersion,
+): OptionError[] {
+  const errors: OptionError[] = []
+  // 22.0.0-next.7 removed `fullTemplateTypeCheck`.
+  if (
+    isBefore(version, [22, 0]) &&
+    options.fullTemplateTypeCheck === false &&
+    options.strictTemplates === true
+  ) {
+    errors.push({
+      code: 'NG4002',
+      message: `Angular compiler option "strictTemplates" is enabled, however "fullTemplateTypeCheck" is disabled.
+
+Having the "strictTemplates" flag enabled implies that "fullTemplateTypeCheck" is also enabled, so
+the latter can not be explicitly disabled.
+
+One of the following actions is required:
+1. Remove the "fullTemplateTypeCheck" option.
+2. Remove "strictTemplates" or set it to 'false'.
+
+More information about the template type checking compiler options can be found in the documentation:
+https://angular.dev/tools/cli/template-typecheck`,
+    })
+  }
+
+  if (options.extendedDiagnostics && options.strictTemplates === false) {
+    errors.push({
+      code: 'NG4003',
+      message: `Angular compiler option "extendedDiagnostics" is configured, however "strictTemplates" is disabled.
+
+Using "extendedDiagnostics" requires that "strictTemplates" is also enabled.
+
+One of the following actions is required:
+1. Remove "strictTemplates: false" to enable it.
+2. Remove "extendedDiagnostics" configuration to disable them.`,
+    })
+  }
+  const { defaultCategory, checks } = (options.extendedDiagnostics ?? {}) as {
+    defaultCategory?: string
+    checks?: Record<string, string>
+  }
+  if (defaultCategory && !CATEGORIES.includes(defaultCategory)) {
+    errors.push({
+      code: 'NG4004',
+      message: `Angular compiler option "extendedDiagnostics.defaultCategory" has an unknown diagnostic category: "${defaultCategory}".
+
+Allowed diagnostic categories are:
+${CATEGORIES.join('\n')}`,
+    })
+  }
+  const names = Object.keys(CHECKS).filter((name) => !isBefore(version, CHECKS[name] ?? [0, 0]))
+  // A later Angular may have checks this list does not.
+  const areNamesKnown =
+    version === undefined ||
+    !isBefore({ major: CHECKS_KNOWN_UNTIL[0], minor: CHECKS_KNOWN_UNTIL[1], patch: 0 }, [
+      version.major,
+      version.minor,
+    ])
+  for (const [name, category] of Object.entries(checks ?? {})) {
+    if (areNamesKnown && !names.includes(name)) {
+      errors.push({
+        code: 'NG4005',
+        message: `Angular compiler option "extendedDiagnostics.checks" has an unknown check: "${name}".
+
+Allowed check names are:
+${names.join('\n')}`,
+      })
+    }
+    if (!CATEGORIES.includes(category)) {
+      errors.push({
+        code: 'NG4004',
+        message: `Angular compiler option "extendedDiagnostics.checks['${name}']" has an unknown diagnostic category: "${category}".
+
+Allowed diagnostic categories are:
+${CATEGORIES.join('\n')}`,
+      })
+    }
+  }
+
+  const isPartial = options.compilationMode === 'partial'
+  // ngtsc throws the first of these.
+  const message =
+    options.supportTestBed === false && isPartial
+      ? 'TestBed support ("supportTestBed" option) cannot be disabled in partial compilation mode.'
+      : options.supportJitMode === false && isPartial
+        ? 'JIT mode support ("supportJitMode" option) cannot be disabled in partial compilation mode.'
+        : options.supportJitMode === false && options.forbidOrphanComponents
+          ? 'JIT mode support ("supportJitMode" option) cannot be disabled when forbidOrphanComponents is set to true'
+          : undefined
+  if (message !== undefined) errors.push({ message })
+  return errors
+}

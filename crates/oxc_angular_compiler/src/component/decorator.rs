@@ -6,7 +6,8 @@
 use oxc_allocator::{Allocator, Vec};
 use oxc_ast::ast::{
     ArrayExpressionElement, BindingPattern, Class, ClassElement, Declaration, Decorator,
-    Expression, MethodDefinitionKind, ObjectExpression, ObjectPropertyKind, PropertyKey, Statement,
+    Expression, IdentifierReference, MethodDefinitionKind, ObjectExpression, ObjectPropertyKind,
+    PropertyKey, Statement,
 };
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::{GetSpan, Span};
@@ -29,6 +30,7 @@ use crate::directive::{
 };
 use crate::factory::ParamDecorators;
 use crate::output::oxc_converter::convert_oxc_expression;
+use crate::parser::InterpolationMarkers;
 use crate::util::chars::js_trim;
 
 /// Extract component metadata from a class with decorators.
@@ -212,6 +214,17 @@ pub fn extract_component_metadata<'a>(
             "preserveWhitespaces" => {
                 metadata.preserve_whitespaces =
                     Some(evaluate_boolean(&prop.value, consts).unwrap_or(false));
+            }
+            "interpolation"
+                if consts.angular_version().is_some_and(|v| v.reads_interpolation_markers()) =>
+            {
+                metadata.interpolation = interpolation_markers(
+                    &Evaluator::new(consts).evaluate(&prop.value),
+                )
+                .map(|markers| InterpolationMarkers {
+                    start: allocator.alloc_str(markers.start),
+                    end: allocator.alloc_str(markers.end),
+                });
             }
             "animations" => {
                 // Extract animations expression as full OutputExpression
@@ -653,7 +666,17 @@ fn collect_import_refs<'a>(
     }
     let unwrapped = try_unwrap_forward_ref(expr, Some(consts));
     let is_forward_reference = unwrapped.is_some();
-    match unwrapped.unwrap_or(expr) {
+    // The evaluator reads through these.
+    let mut expr = unwrapped.unwrap_or(expr);
+    loop {
+        expr = match expr {
+            Expression::ParenthesizedExpression(e) => &e.expression,
+            Expression::TSAsExpression(e) => &e.expression,
+            Expression::TSNonNullExpression(e) => &e.expression,
+            _ => break,
+        };
+    }
+    match expr {
         Expression::ArrayExpression(arr) => {
             for element in &arr.elements {
                 let element = match element {
@@ -800,6 +823,13 @@ impl ComponentErrors<'_> {
     }
 }
 
+/// The markers of an `interpolation`, an array of two strings.
+fn interpolation_markers<'v>(value: &'v Value<'_>) -> Option<InterpolationMarkers<'v>> {
+    let Value::Array(markers) = value else { return None };
+    let [start, end] = markers.as_slice() else { return None };
+    Some(InterpolationMarkers { start: start.as_str()?, end: end.as_str()? })
+}
+
 /// The errors of ngtsc's component handler for the fields it reads after
 /// `extractDirectiveMetadata`, in its order: `encapsulation`,
 /// `changeDetection`, `imports`, `schemas`, the template, the style URLs, the
@@ -813,11 +843,12 @@ pub(crate) fn component_errors<'a>(
         return ComponentErrors::default();
     };
     let missing_template = || {
-        ng_error(
-            ErrorCode::ComponentMissingTemplate,
-            "@Component is missing a template. Add either a `template` or `templateUrl`",
-        )
-        .with_label(decorator.span)
+        let message = if angular_version.is_none_or(|v| v.names_template_fields()) {
+            "@Component is missing a template. Add either a `template` or `templateUrl`"
+        } else {
+            "component is missing a template"
+        };
+        ng_error(ErrorCode::ComponentMissingTemplate, message).with_label(decorator.span)
     };
     let Some(config) = crate::directive::class_decorator_config(decorator) else {
         let errors = vec![missing_template()];
@@ -884,14 +915,15 @@ pub(crate) fn component_errors<'a>(
         }
         if let Some(expr) = property("interpolation") {
             let value = Evaluator::new(consts).evaluate(expr);
-            let is_pair = matches!(
-                &value,
-                Value::Array(marks)
-                    if marks.len() == 2 && marks.iter().all(|mark| mark.as_str().is_some())
-            );
-            if !is_pair {
+            let Some(markers) = interpolation_markers(&value) else {
                 let message = "interpolation must be an array with 2 elements of string type";
                 return Some(wrong_type(expr, "interpolation", message, &value).into());
+            };
+            // ngtsc throws this instead of reporting it.
+            if angular_version.is_some_and(|v| v.reads_interpolation_markers())
+                && let Some(message) = markers.error()
+            {
+                return Some(OxcDiagnostic::error(message).with_label(expr.span()));
             }
         }
         let (name, expr) = match (property("templateUrl"), property("template")) {
@@ -1172,7 +1204,7 @@ fn extract_param_dependency<'a>(
     let from_decorator = decorators.token.is_some();
     let token_name = match decorators.token {
         Some(token) => extract_token_name(allocator, token, source_text),
-        None => extract_param_token(allocator, param),
+        None => extract_param_token(allocator, param, source_text),
     };
     let token_expr = match (&token_name, decorators.token) {
         (None, Some(token)) => convert_oxc_expression(allocator, token, source_text)
@@ -1259,7 +1291,27 @@ fn extract_token_name<'a>(
     }
     let Expression::Identifier(id) = expr else { return None };
     members.reverse();
-    Some((id.name, allocator.alloc_slice_copy(&members)))
+    Some(token_path(allocator, id, &members, source_text))
+}
+
+/// `id` with the `members` read off it, as a name and members: `Svc` is
+/// `(NS, [Svc])` when another body of the namespace `NS` exports it (see
+/// `merged_namespaces`).
+fn token_path<'a>(
+    allocator: &'a Allocator,
+    id: &IdentifierReference<'a>,
+    members: &[Ident<'a>],
+    source_text: Option<&str>,
+) -> (Ident<'a>, &'a [Ident<'a>]) {
+    let namespace = source_text
+        .and_then(|source| crate::component::signal_debug_name::namespace_of_read(source, id.span));
+    match namespace {
+        Some(namespace) => (
+            Ident::from(allocator.alloc_str(&namespace)),
+            allocator.alloc_slice_copy(&[&[id.name], members].concat()),
+        ),
+        None => (id.name, allocator.alloc_slice_copy(members)),
+    }
 }
 
 /// Extract the injection token from a parameter's type annotation: its
@@ -1267,14 +1319,15 @@ fn extract_token_name<'a>(
 fn extract_param_token<'a>(
     allocator: &'a Allocator,
     param: crate::util::CtorParam<'a, 'a>,
+    source_text: Option<&str>,
 ) -> Option<(Ident<'a>, &'a [Ident<'a>])> {
     // `SomeClass`, or a qualified `ns.SomeClass`. Any other type (a primitive, `this`,
     // `(SomeClass)`) gives no token: an invalid dependency.
     let type_ref =
         crate::class_metadata::param_type_reference(&param.type_annotation?.type_annotation)?;
     let path = crate::class_metadata::entity_path(&type_ref.type_name)?;
-    let (root, members) = path.split_first()?;
-    Some((*root, allocator.alloc_slice_copy(members)))
+    let root = type_ref.type_name.get_identifier_reference()?;
+    Some(token_path(allocator, root, &path[1..], source_text))
 }
 
 // =============================================================================

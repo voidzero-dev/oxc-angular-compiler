@@ -151,7 +151,8 @@ pub fn extract_pipe_metadata<'a>(
 ///
 /// `@Pipe()` and `@Pipe(null!)` give a pipe without a name. Angular only
 /// compiles them from 20.1.0-next.0 on (see
-/// `AngularVersion::supports_pipe_without_metadata`); callers check that.
+/// `AngularVersion::supports_pipe_without_metadata`); callers check that
+/// (`pipe_error`).
 pub fn extract_pipe_metadata_in<'a>(
     allocator: &'a Allocator,
     class: &'a Class<'a>,

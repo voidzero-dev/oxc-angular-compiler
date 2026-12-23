@@ -9,6 +9,7 @@ use oxc_str::Ident;
 use super::dependency::R3DependencyMetadata;
 use crate::directive::R3InputMetadata;
 use crate::output::ast::OutputExpression;
+use crate::parser::InterpolationMarkers;
 
 /// Angular prerelease tag (`-next.N` / `-rc.N` in the published version).
 ///
@@ -249,6 +250,30 @@ impl AngularVersion {
     /// exactly one argument" and `@angular/compiler` has no fallback name.
     pub fn supports_pipe_without_metadata(&self) -> bool {
         self.cmp_release(&Self::new(20, 1, 0).with_prerelease(Prerelease::Next(0))).is_ge()
+    }
+
+    /// Check if `@Component.interpolation` and the `interpolation` of a partial
+    /// declaration set the markers of the template's interpolations (before
+    /// v21.0.0-next.6).
+    pub fn reads_interpolation_markers(&self) -> bool {
+        self.cmp_release(&Self::new(21, 0, 0).with_prerelease(Prerelease::Next(6))).is_lt()
+    }
+
+    /// Check if a component without a template is told which fields it can have
+    /// (v21.1.0-rc.0+). Before, ngtsc says "component is missing a template".
+    pub fn names_template_fields(&self) -> bool {
+        self.cmp_release(&Self::new(21, 1, 0).with_prerelease(Prerelease::Rc(0))).is_ge()
+    }
+
+    /// Check if `ɵsetClassMetadata` lists signal members (`input()`,
+    /// `viewChild()`, ...) as if they had decorators
+    /// (`UndecoratedMetadataExtractor` in compiler-cli): since 20.3.5 and
+    /// 21.0.0-next.8. Before, it lists decorated members only.
+    pub fn lists_signal_members_in_class_metadata(&self) -> bool {
+        if self.major == 20 {
+            return self.cmp_release(&Self::new(20, 3, 5)).is_ge();
+        }
+        self.cmp_release(&Self::new(21, 0, 0).with_prerelease(Prerelease::Next(8))).is_ge()
     }
 
     /// Check if the `.d.ts` types `ɵprov` as `ɵɵInjectableDeclaration<any>`
@@ -1123,6 +1148,9 @@ pub struct ComponentMetadata<'a> {
     /// applies.
     pub preserve_whitespaces: Option<bool>,
 
+    /// The decorator's `interpolation`, for a version that reads it.
+    pub interpolation: Option<InterpolationMarkers<'a>>,
+
     /// Constructor parameter dependencies for DI.
     ///
     /// - `Some(deps)`: Constructor exists, deps contains parameters to inject
@@ -1633,6 +1661,7 @@ impl<'a> ComponentMetadata<'a> {
             import_refs: Vec::new_in(&allocator),
             export_as: Vec::new_in(&allocator),
             preserve_whitespaces: None,
+            interpolation: None,
             constructor_deps: None,
             inputs: Vec::new_in(&allocator),
             outputs: Vec::new_in(&allocator),

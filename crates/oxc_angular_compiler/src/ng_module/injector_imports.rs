@@ -23,8 +23,9 @@
 //! file alone ([`InjectorEntries::local_plans`]), or with cross-file analysis
 //! (`CrossFileAnalyzer::injector_plans`). Anything unknown stays as written.
 //! An entry also stays as written when a class it keeps is read through a
-//! `forwardRef`: written by itself, a class declared later would be read
-//! before it exists (ngtsc's output throws there).
+//! `forwardRef`, unless this file declares the class before the module: written
+//! by itself, a class declared later would be read before it exists (ngtsc's
+//! output throws there).
 
 use std::borrow::Cow;
 
@@ -39,7 +40,7 @@ use rustc_hash::FxHashSet;
 use super::decorator::{NgModuleMetadata, find_ng_module_decorator};
 use super::module_with_providers::{MwpModule, static_method_ng_module, top_level_const_init};
 use crate::component::ImportedName;
-use crate::directive::{StringConsts, find_angular_class_decorator};
+use crate::directive::{Evaluator, RefKind, StringConsts, Value, find_angular_class_decorator};
 use crate::output::ast::{LiteralArrayExpr, OutputExpression, ReadPropExpr, ReadVarExpr};
 
 /// How deep `const` lists and imports are followed in this file.
@@ -166,7 +167,7 @@ pub struct InjectorEntries<'s> {
 /// when it has none or its argument is not an object literal.
 pub fn injector_entries<'s>(
     class: &'s Class<'s>,
-    consts: &StringConsts<'_>,
+    consts: &StringConsts<'s>,
 ) -> Option<InjectorEntries<'s>> {
     let decorator = find_ng_module_decorator(&class.decorators, Some(consts))?;
     let Expression::CallExpression(call) = &decorator.expression else { return None };
@@ -332,19 +333,48 @@ struct LocalRef<'s> {
 
 /// The classes and `const` lists of the compiled file. Anything that leaves
 /// the file is not known.
-struct LocalGraph<'s, 'c, 'k> {
+struct LocalGraph<'s, 'c> {
     program: &'s Program<'s>,
-    consts: &'c StringConsts<'k>,
+    consts: &'c StringConsts<'s>,
 }
 
-impl<'s> LocalGraph<'s, '_, '_> {
+impl<'s> LocalGraph<'s, '_> {
     /// The classes of this file `expr` names, with `const` lists, a
-    /// `forwardRef` and a `ModuleWithProviders` read through. `None` when
-    /// any part of it is not a class of this file.
+    /// `forwardRef` and a `ModuleWithProviders` read through, or those of its
+    /// value (`OBJ.list`, `flag ? [A] : []`). `None` when any part of it is
+    /// not a class of this file.
     fn refs(&self, expr: &'s Expression<'s>) -> Option<Vec<LocalRef<'s>>> {
         let mut out = Vec::new();
-        self.collect(expr, false, false, &mut Vec::new(), &mut out, 0)?;
+        if self.collect(expr, false, false, &mut Vec::new(), &mut out, 0).is_some() {
+            return Some(out);
+        }
+        out.clear();
+        let value = Evaluator::this_file(self.consts).evaluate(expr);
+        self.collect_value(&value, false, false, &mut out)?;
         Some(out)
+    }
+
+    fn collect_value(
+        &self,
+        value: &Value<'s>,
+        is_mwp: bool,
+        forward: bool,
+        out: &mut Vec<LocalRef<'s>>,
+    ) -> Option<()> {
+        match value {
+            Value::Array(items) => {
+                items.iter().try_for_each(|item| self.collect_value(item, is_mwp, forward, out))
+            }
+            Value::Object(_) => {
+                self.collect_value(&value.prop("ngModule")?.value, true, forward, out)
+            }
+            Value::Forward(target) => self.collect_value(target, is_mwp, true, out),
+            Value::Reference { name, kind: RefKind::Class(found) } => {
+                let class = top_level_class(self.program, name)?;
+                std::ptr::eq(class, *found).then(|| out.push(LocalRef { class, is_mwp, forward }))
+            }
+            _ => None,
+        }
     }
 
     fn collect(
@@ -459,10 +489,11 @@ impl<'s> LocalGraph<'s, '_, '_> {
             if is_component {
                 // A component that is not standalone is an error in
                 // `imports`: keep it.
-                match field(&fields, "standalone").map(Expression::get_inner_expression) {
-                    None => {}
-                    Some(Expression::BooleanLiteral(b)) if b.value => {}
-                    Some(Expression::BooleanLiteral(_)) => return Some(true),
+                match field(&fields, "standalone")
+                    .map(|value| Evaluator::this_file(self.consts).evaluate(value))
+                {
+                    None | Some(Value::Bool(true)) => {}
+                    Some(Value::Bool(false)) => return Some(true),
                     Some(_) => {
                         unknown = true;
                         continue;
@@ -482,9 +513,11 @@ impl<'s> LocalGraph<'s, '_, '_> {
     }
 
     /// `refs` as `ɵinj` sees them, `kept` telling what stays of a class
-    /// whose kind is known.
+    /// whose kind is known. A `forwardRef` doesn't matter for a class
+    /// declared before `module`.
     fn resolved(
         &self,
+        module: &Class<'s>,
         refs: &[LocalRef<'s>],
         kept: impl Fn(&LocalRef<'s>, LocalKind<'s>) -> Option<bool>,
     ) -> Vec<ResolvedRef> {
@@ -493,7 +526,7 @@ impl<'s> LocalGraph<'s, '_, '_> {
                 kept: local_kind(r.class, self.consts).and_then(|kind| kept(r, kind)),
                 name: r.class.id.as_ref().map(|id| ImportedName::Local(id.name.to_string())),
                 is_mwp: r.is_mwp,
-                forward: r.forward,
+                forward: r.forward && r.class.span.start >= module.span.start,
             })
             .collect()
     }
@@ -521,8 +554,9 @@ impl<'s> InjectorEntries<'s> {
     /// providers may be needed.
     pub(crate) fn local_plans(
         &self,
+        module: &Class<'s>,
         program: &'s Program<'s>,
-        consts: &StringConsts<'_>,
+        consts: &StringConsts<'s>,
     ) -> InjectorPlans {
         let graph = LocalGraph { program, consts };
         let refs = |entry: &Option<InjectorEntry<'s>>| graph.refs(entry.as_ref()?.expr);
@@ -532,7 +566,7 @@ impl<'s> InjectorEntries<'s> {
             .iter()
             .map(|entry| {
                 let resolved = refs(entry).map(|refs| {
-                    graph.resolved(&refs, |r, kind| match kind {
+                    graph.resolved(module, &refs, |r, kind| match kind {
                         LocalKind::DirectiveOrPipe => Some(false),
                         LocalKind::Component(_) => graph.may_export_providers(r.class),
                         LocalKind::NgModule(_) => Some(true),
@@ -560,7 +594,7 @@ impl<'s> InjectorEntries<'s> {
                     return EntryPlan::Drop;
                 }
                 let resolved = refs(entry).map(|refs| {
-                    graph.resolved(&refs, |r, kind| match kind {
+                    graph.resolved(module, &refs, |r, kind| match kind {
                         LocalKind::DirectiveOrPipe => Some(false),
                         LocalKind::Component(_) => Some(!in_scope.contains(&r.class.span.start)),
                         LocalKind::NgModule(_) => Some(true),

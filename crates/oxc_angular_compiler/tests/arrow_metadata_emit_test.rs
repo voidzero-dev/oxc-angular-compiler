@@ -156,3 +156,25 @@ export class D {
         result.code
     );
 }
+
+/// ngtsc copies an object as written, so a shorthand property stays one.
+#[test]
+fn shorthand_properties_stay_shorthand() {
+    let source = "import { NgModule } from '@angular/core';
+import { imported } from './other';
+const provide = 'T';
+@NgModule({
+  providers: [
+    { provide, useValue: { imported, M, a: a, 'provide': provide } },
+    { provide: 'F', useFactory: (child: any) => ({ child }) },
+  ],
+})
+export class M {}
+";
+    for mode in [CompilationMode::Full, CompilationMode::Partial] {
+        let code = compile(source, mode);
+        let providers = "providers:[{provide,useValue:{imported,M,a:a,\"provide\":provide}},\
+                         {provide:\"F\",useFactory:(child)=>({child})}]";
+        assert_eq!(code.matches(providers).count(), 2, "{code}");
+    }
+}

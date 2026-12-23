@@ -173,3 +173,83 @@ fn an_ambient_const_enum_is_inlined_under_isolated_modules() {
         assert!(statements.is_empty() && code.contains("a = 4 /* DCE.A */;"), "{tsconfig}\n{code}");
     }
 }
+
+/// `emitDecoratorMetadata` writes the types of decorated members and of their parameters as
+/// values (`__metadata("design:type", V)`), so TypeScript keeps their imports, also those that
+/// only Angular's decorators would name.
+#[test]
+fn emit_decorator_metadata_keeps_the_types_of_decorated_members() {
+    let strict = "{ \"emitDecoratorMetadata\": true, \"strict\": true }";
+    let loose = "{ \"emitDecoratorMetadata\": true, \"strict\": false }";
+    let class = |members: &str| {
+        format!(
+            "import {{ I, T, V, CE, DCE, E, TN }} from './t';
+declare function P(...args: any[]): any;
+export class A<TN> {{ {members} }}"
+        )
+    };
+    for (tsconfig, members, kept) in [
+        // The type a member or parameter is written with.
+        (strict, "@P() a: V;", "V"),
+        (strict, "@P() a: (V & V); b: E", "V"),
+        (strict, "@P() a: V | never;", "V"),
+        (strict, "@P() a: 1 extends 2 ? V : V;", "V"),
+        (strict, "@P() a: V | null;", ""),
+        (strict, "@P() a: V | undefined;", ""),
+        (loose, "@P() a: V | null; @P() b: undefined | E;", "V, E"),
+        (
+            "{ \"emitDecoratorMetadata\": true, \"strictNullChecks\": false }",
+            "@P() a: V | null;",
+            "V",
+        ),
+        (strict, "@P() a: V | E;", ""),
+        (strict, "@P() a: V[]; @P() b: Promise<E>; @P() c: typeof V; @P() d: () => E;", ""),
+        // Only names with a value.
+        (strict, "@P() a: E; @P() b: I; @P() c: T; @P() d: CE; @P() e: DCE;", "E"),
+        // A type parameter of the class.
+        (strict, "@P() a: TN;", ""),
+        // Methods and accessors.
+        (strict, "@P() m(a: V): E { return null!; }", "V, E"),
+        (strict, "@P() m(...a: V[]) {} @P() n(...a: Array<E>) {}", "V, E"),
+        (strict, "m(@P() a: string, b: V): E { return null!; }", "V, E"),
+        (strict, "m(a: V): E { return null!; }", ""),
+        (strict, "@P() get a(): V { return null!; } set a(b: E) {}", "V"),
+        (strict, "@P() get a() { return null!; } set a(b: E) {}", "E"),
+        (strict, "get a(): V { return null!; } @P() set a(b) {}", "V"),
+        (strict, "constructor(@P() a: string, private b: V) {}", "V"),
+        (strict, "constructor(a: V) {}", ""),
+        ("{ \"emitDecoratorMetadata\": false }", "@P() a: V;", ""),
+        ("{}", "@P() a: V;", ""),
+    ] {
+        let (statements, code) = compile(&class(members), Some(tsconfig), false);
+        let expected: Vec<_> = (!kept.is_empty())
+            .then(|| format!("import {{ {kept} }} from './t'"))
+            .into_iter()
+            .collect();
+        assert_eq!(statements, expected, "{tsconfig}: {members}\n{code}");
+    }
+
+    let source = "import D, * as ns from './t';
+import type { V } from './t';
+import { type E, V as W } from './t';
+import { Missing } from './missing';
+import * as angular from '@angular/core';
+declare function P(...args: any[]): any;
+@Component({ selector: 'a', template: '' })
+export class A {
+  @P() a: D;
+  @P() b: ns.V;
+  @P() c: V;
+  @P() d: E;
+  @angular.Input() e: W;
+  @P() f: Missing;
+}";
+    let (statements, code) = compile(source, Some(strict), false);
+    let expected = [
+        "import * as ns from './t'",
+        "import type { V } from './t'",
+        "import { V as W } from './t'",
+        "import { Missing } from './missing'",
+    ];
+    assert_eq!(statements, expected, "{code}");
+}

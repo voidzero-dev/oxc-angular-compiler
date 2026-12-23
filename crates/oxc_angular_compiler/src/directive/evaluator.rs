@@ -1497,6 +1497,11 @@ pub(crate) enum StaticValue {
     Reference(std::rc::Rc<ForeignRef>),
     /// `forwardRef(() => X)`, with the reference `X` (see [`Value::Forward`]).
     Forward(std::rc::Rc<ForeignRef>),
+    /// A value ngtsc can't evaluate either (`DynamicValue`), such as an arrow
+    /// function.
+    Dynamic,
+    /// A standard global that isn't a function (`Boolean`), by its name.
+    Global(String),
     /// A part the reader's file can't evaluate.
     Unknown,
 }
@@ -1517,9 +1522,8 @@ pub(crate) struct ForeignRef {
 #[cfg(feature = "cross_file_elision")]
 impl StaticValue {
     /// `value` as a [`StaticValue`]. A part that can't leave its file (a
-    /// function expression, a value ngtsc can't evaluate either) is
-    /// [`Self::Unknown`]. `file` is the one `consts` was collected from, when
-    /// its name is known.
+    /// global, a computed import) is [`Self::Unknown`]. `file` is the one
+    /// `consts` was collected from, when its name is known.
     fn to_static(value: &Value<'_>, file: Option<&str>, consts: &super::StringConsts<'_>) -> Self {
         let part = |value: &Value<'_>| Self::to_static(value, file, consts);
         match value {
@@ -1553,6 +1557,12 @@ impl StaticValue {
                 .resolver()
                 .and_then(|resolver| resolver.module(specifier))
                 .map_or(Self::Unknown, |target| Self::Reference(std::rc::Rc::new(target))),
+            Value::Function(_) | Value::Dynamic => Self::Dynamic,
+            Value::Reference { name, kind: RefKind::Global }
+                if es_global_function_param(name).is_none() =>
+            {
+                Self::Global(name.clone())
+            }
             _ => file
                 .zip(consts.scope().path_of(value))
                 .map(|(file, path)| ForeignRef { file: file.to_string(), path, owner: None })
@@ -1609,6 +1619,8 @@ impl StaticValue {
             Self::Forward(target) => {
                 Value::Forward(Box::new(Self::Reference(std::rc::Rc::clone(target)).to_value(name)))
             }
+            Self::Dynamic => Value::Dynamic,
+            Self::Global(name) => Value::Reference { name: name.clone(), kind: RefKind::Global },
             Self::Unknown => foreign_value(name, None),
         }
     }
@@ -1691,6 +1703,13 @@ pub(crate) trait ImportValueResolver {
         None
     }
 
+    /// What the class or function `target` is to an input `transform`. `None`
+    /// when it can't be read.
+    fn transform_function(&self, target: &ForeignRef) -> Option<TransformFunction> {
+        let _ = target;
+        None
+    }
+
     /// Every value `module` exports, like `ResolvedModule.getExports()`: the
     /// only way `{ ...ns }` (`import * as ns`) can be evaluated, since
     /// [`Self::resolve`] answers per-name lookups. `None` for an export whose
@@ -1759,6 +1778,11 @@ impl<'a> Value<'a> {
         matches!(self, Value::Reference { kind: RefKind::Import { .. }, .. })
     }
 
+    /// Whether this is a value from another file that no resolver found.
+    pub(crate) fn is_unread_import(&self) -> bool {
+        matches!(self, Value::Reference { kind: RefKind::Import { target: None, .. }, .. })
+    }
+
     /// A value computed from this one, when it's an import: it stands for
     /// something in another file that has no name here.
     pub(crate) fn computed(self) -> Self {
@@ -1798,6 +1822,10 @@ impl<'a> Value<'a> {
             self,
             Value::Dynamic | Value::Forward(_) | Value::Reference { kind: RefKind::Ambient, .. }
         )
+    }
+
+    pub(crate) fn is_array(&self) -> bool {
+        matches!(self, Value::Array(_))
     }
 
     /// ngtsc's `describeResolvedType`, one level deep like its diagnostics.
@@ -3464,6 +3492,64 @@ impl<'s, 'a> Evaluator<'s, 'a> {
 // Input transforms
 // =============================================================================
 
+/// What ngtsc checks of the function an input `transform` names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransformFunction {
+    /// Not a function: a class.
+    No,
+    Generic,
+    Overloaded,
+    UntypedParameter,
+    SpreadParameter,
+    Valid,
+}
+
+impl TransformFunction {
+    fn read(def: FnDef<'_>, signatures: usize) -> Self {
+        if def.is_generic() {
+            return Self::Generic;
+        }
+        if signatures > 1 {
+            return Self::Overloaded;
+        }
+        match def.first_param_type() {
+            Err(()) => Self::UntypedParameter,
+            Ok(Some(_)) if def.params().items.is_empty() => Self::SpreadParameter,
+            Ok(_) => Self::Valid,
+        }
+    }
+
+    /// The one that `value`, declared in the file of `consts`, names.
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn of(value: &Value<'_>, consts: &super::StringConsts<'_>) -> Option<Self> {
+        match value {
+            Value::Reference { kind: RefKind::Class(_), .. } => Some(Self::No),
+            Value::Reference { name, kind: RefKind::Function(function, overloads) } => {
+                let def = FnDef::Function(consts.scope().first_declaration(name, function));
+                Some(Self::read(def, *overloads))
+            }
+            _ => None,
+        }
+    }
+
+    /// ngtsc's error, with whether it comes before the checks that look at
+    /// the class of the input.
+    fn error(self) -> Option<(&'static str, bool)> {
+        Some(match self {
+            Self::No => ("Input transform must be a function", true),
+            Self::Generic => ("Input transform function cannot be generic", true),
+            Self::Overloaded => ("Input transform function cannot have multiple signatures", true),
+            Self::UntypedParameter => {
+                ("Input transform function first parameter must have a type", false)
+            }
+            Self::SpreadParameter => {
+                ("Input transform function first parameter cannot be a spread parameter", false)
+            }
+            Self::Valid => return None,
+        })
+    }
+}
+
 /// ngtsc's checks on an input `transform`
 /// (`parseDecoratorInputTransformFunction` in
 /// packages/compiler-cli/src/ngtsc/annotations/directive/src/shared.ts), with
@@ -3516,26 +3602,30 @@ pub(crate) fn transform_error<'a>(
         Value::Reference { name, kind: RefKind::Function(function, _) } => {
             FnDef::Function(scope.first_declaration(name, function))
         }
-        // An imported function can't be inspected from this file, so whether
-        // it's generic or overloaded is unknown; the name clash is checked
-        // after those. Only the import itself is assumed to be a function, not
-        // a value computed from it (`!FLAG`, `make()`), which the caller
-        // reports as imported.
-        Value::Reference {
-            kind: RefKind::Import { namespace_member: false, local: Some(_), .. },
-            ..
-        } => {
-            return clash();
-        }
-        // `ns.f`, unless ngtsc can't name it in the compiled file.
-        Value::Reference {
-            kind: RefKind::Import { namespace_member: true, nameable, .. }, ..
-        } => {
+        // An imported function is read by the resolver. Without one, whether
+        // it's generic or overloaded is unknown, and only the import itself is
+        // assumed to be a function, not a value computed from it (`!FLAG`,
+        // `make()`), which the caller reports as imported. `ns.f` and `OBJ.f`
+        // are functions ngtsc can't name in the compiled file.
+        Value::Reference { kind: RefKind::Import { local, nameable, target, .. }, .. } => {
+            #[cfg(feature = "cross_file_elision")]
+            let error = target
+                .as_ref()
+                .zip(consts.resolver())
+                .and_then(|(target, resolver)| resolver.transform_function(target)?.error());
+            #[cfg(not(feature = "cross_file_elision"))]
+            let error: Option<(&str, bool)> = {
+                let _ = target;
+                None
+            };
+            if let Some((message, true)) = error {
+                return wrong_type(message, node());
+            }
             return clash().or_else(|| {
-                if *nameable {
-                    return None;
+                if local.is_none() && !nameable {
+                    return wrong_type("Input transform function could not be referenced", node());
                 }
-                wrong_type("Input transform function could not be referenced", node())
+                error.and_then(|(message, _)| wrong_type(message, node()))
             });
         }
         // A `declare function` of TypeScript's library: neither generic nor
@@ -3561,24 +3651,22 @@ pub(crate) fn transform_error<'a>(
             return wrong_type(&message, container);
         }
     };
-    if def.is_generic() {
-        return wrong_type("Input transform function cannot be generic", node());
-    }
-    if let Value::Reference { kind: RefKind::Function(_, overloads), .. } = value
-        && (*overloads).max(1) > 1
-    {
-        return wrong_type("Input transform function cannot have multiple signatures", node());
+    let signatures = match value {
+        Value::Reference { kind: RefKind::Function(_, overloads), .. } => *overloads,
+        _ => 1,
+    };
+    let error = TransformFunction::read(def, signatures).error();
+    if let Some((message, true)) = error {
+        return wrong_type(message, node());
     }
     if let Some(error) = clash() {
         return Some(error);
     }
+    if let Some((message, _)) = error {
+        return wrong_type(message, node());
+    }
     match def.first_param_type() {
-        Ok(None) => None,
-        Err(()) => wrong_type("Input transform function first parameter must have a type", node()),
-        Ok(Some(_)) if def.params().items.is_empty() => wrong_type(
-            "Input transform function first parameter cannot be a spread parameter",
-            node(),
-        ),
+        Ok(None) | Err(()) => None,
         Ok(Some(ty)) => {
             // An arrow written in a member's `@Input` sees the class's type
             // parameters.

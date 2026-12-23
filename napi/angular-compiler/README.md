@@ -202,6 +202,13 @@ interface TransformOptions {
   // Name the files of styleUrls and stylesheet `<link>`s in ɵɵExternalStylesFeature
   // instead of inlining them, for a dev server that serves component styles
   externalRuntimeStyles?: boolean
+  // false leaves a class the file doesn't export as written, unless it is
+  // standalone (default: true)
+  compileNonExportedClasses?: boolean
+  // TypeScript's option, for the classes of JIT mode and those with `jit: true`:
+  // import __decorate and __param from tslib, not declare them in each file
+  // (default: the tsconfig's value where other files are read, else false)
+  importHelpers?: boolean
   // Roots that ɵsetClassDebugInfo's filePath and source locations are relative to
   rootDirs?: string[]
   // ts.sys.useCaseSensitiveFileNames; false lowercases those paths, like ngtsc
@@ -226,6 +233,7 @@ interface PluginOptions {
   // Vite to strip TypeScript (its `tsconfig` option, Vite 8.3+), so
   // `useDefineForClassFields: false` applies. Its angularCompilerOptions are
   // not applied; see strictInjectionParameters and strictStandalone below.
+  // What ngtsc reports for them (NG4002 to NG4005) fails the build.
   // The compiler reads values from other files (decorator metadata, const
   // enum members, base classes) through its `paths`, `baseUrl` and
   // `customConditions`, from the referenced project that includes the file
@@ -287,6 +295,9 @@ interface PluginOptions {
   strictStandalone?: boolean
   // `@defer` loads only the classes of `deferredImports` lazily, none of `imports`
   onlyExplicitDeferDependencyImports?: boolean
+  // false leaves a class its file doesn't export as written, unless it is
+  // standalone (default: true)
+  compileNonExportedClasses?: boolean
   // NG2003 for an @Injectable whose constructor has a parameter with no DI
   // token, NG2016 for an @Injectable/@Component/@Directive inheriting one
   // from a base class in this or another file (not from a .d.ts or node_modules)

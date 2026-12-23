@@ -393,23 +393,22 @@ impl CrossFileAnalyzer {
     /// standalone component that brings in no providers. In `exports`, so
     /// is a component of the module's compilation scope, where it stays
     /// reachable through `imports`. An entry that doesn't resolve stays.
-    pub(crate) fn injector_plans(
+    pub(crate) fn injector_plans<'s>(
         &self,
         file: &Path,
         source: &str,
         class_name: &str,
-        consts: &StringConsts<'_>,
-        imports: &[Option<InjectorEntry<'_>>],
-        exports: &[Option<InjectorEntry<'_>>],
+        consts: &StringConsts<'s>,
+        imports: &[Option<InjectorEntry<'s>>],
+        exports: &[Option<InjectorEntry<'s>>],
     ) -> InjectorPlans {
         let file = self.inner.set_compiled_source(file, source);
         let inner = &self.inner;
         let module = Decl { file: file.clone(), name: class_name.into() };
         let scope = OnceCell::new();
         // The classes `entry` names, `kept` telling which stay.
-        let resolve = |entry: &InjectorEntry<'_>, kept: &dyn Fn(&Flat) -> Option<bool>| {
-            let mut raws = Vec::new();
-            collect_refs(entry.expr, consts, &file, &mut raws, 0, false, false)?;
+        let resolve = |entry: &InjectorEntry<'s>, kept: &dyn Fn(&Flat) -> Option<bool>| {
+            let raws = list_refs(entry.expr, consts, &file)?;
             let refs = inner
                 .flatten(&raws, None, 0, false, true)?
                 .iter()
@@ -1114,7 +1113,12 @@ impl Inner {
     /// else its name when `file` declares it, else an import of it.
     fn injector_name(&self, flat: &Flat, file: &str) -> Option<ImportedName> {
         let raw = &flat.raw;
-        if raw.file == file && raw.namespace.is_none() && raw.method.is_none() && !raw.is_mwp {
+        if raw.file == file
+            && raw.namespace.is_none()
+            && raw.method.is_none()
+            && raw.target.is_none()
+            && !raw.is_mwp
+        {
             return Some(ImportedName::Local(raw.name.clone()));
         }
         let class = &flat.class;
@@ -1747,9 +1751,9 @@ fn read_decorator<'a>(
         "Component" => {
             // A component that is not standalone is an error in `imports`:
             // it is kept.
-            let standalone = match field("standalone").map(Expression::get_inner_expression) {
+            let standalone = match field("standalone").map(|v| Evaluator::new(consts).evaluate(v)) {
                 None => Some(true),
-                Some(Expression::BooleanLiteral(b)) => Some(b.value),
+                Some(Value::Bool(standalone)) => Some(standalone),
                 Some(_) => None,
             };
             let imports = match standalone {

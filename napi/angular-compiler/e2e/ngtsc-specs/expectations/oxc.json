@@ -1404,10 +1404,9 @@
   {
     "id": "imports-diagnostics",
     "category": "DIVERGENCE",
-    "reason": "No error for an entry of `imports` that is no class but that Oxc cannot read: a function in an array, or a constant of a `.d.ts` file (NG1010); a `ModuleWithProviders` from a function of another file (NG2012).",
+    "reason": "No error for an entry of `imports` that is no class, but in a `.d.ts` file: a constant (NG1010); a `ModuleWithProviders` from a function of another file (NG2012).",
     "specs": {
       "ngtsc/ngtsc": [
-        "ngtsc behavioral tests should report diagnostic on the exact element in the `imports` array",
         "ngtsc behavioral tests should report imports diagnostic for declaration file in original expression"
       ],
       "ngtsc/scope": [
@@ -1544,92 +1543,10 @@
     }
   },
   {
-    "id": "type-only-import-elision",
-    "category": "DIVERGENCE",
-    "reason": "With `emitDecoratorMetadata`, ngtsc keeps imports that only types use on a decorated member or constructor parameter (`QueryList`, `ChangeDetectorRef`); Oxc drops them.",
-    "specs": {
-      "compliance/full": [
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/lifecycle_hooks] local references in nested views",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/pipes] should generate the proper instruction when injecting ChangeDetectorRef into a pipe",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support content queries with directives",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support content queries with forwardRefs",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support content queries with local refs",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support content queries with read tokens specified",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support query emitDistinctChangesOnly flag",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support static content queries",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support static view queries",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support view queries with directives",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support view queries with forwardRefs",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support view queries with local refs",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support view queries with read tokens specified",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/template_variables] should generate correct code for for_of directive",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/value_composition] should not treat ElementRef, ViewContainerRef, or ChangeDetectorRef specially when injecting",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/value_composition] should support structural directives"
-      ],
-      "compliance/full-masked": [
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/lifecycle_hooks] local references in nested views",
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/pipes] should generate the proper instruction when injecting ChangeDetectorRef into a pipe",
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support content queries with directives",
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support content queries with forwardRefs",
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support content queries with local refs",
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support content queries with read tokens specified",
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support query emitDistinctChangesOnly flag",
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support static content queries",
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support static view queries",
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support view queries with directives",
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support view queries with forwardRefs",
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support view queries with local refs",
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/queries] should support view queries with read tokens specified",
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/template_variables] should generate correct code for for_of directive",
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/value_composition] should not treat ElementRef, ViewContainerRef, or ChangeDetectorRef specially when injecting",
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/value_composition] should support structural directives"
-      ],
-      "compliance/local": [
-        "compliance tests (local compile) [r3_compiler_compliance/class_metadata] should guard unverified constructor parameter types in local compilation"
-      ],
-      "compliance/partial": [
-        "partial compile [r3_compiler_compliance/components_and_directives/lifecycle_hooks] local references in nested views",
-        "partial compile [r3_compiler_compliance/components_and_directives/pipes] should generate the proper instruction when injecting ChangeDetectorRef into a pipe",
-        "partial compile [r3_compiler_compliance/components_and_directives/queries] should support content queries with directives",
-        "partial compile [r3_compiler_compliance/components_and_directives/queries] should support content queries with forwardRefs",
-        "partial compile [r3_compiler_compliance/components_and_directives/queries] should support content queries with local refs",
-        "partial compile [r3_compiler_compliance/components_and_directives/queries] should support content queries with read tokens specified",
-        "partial compile [r3_compiler_compliance/components_and_directives/queries] should support query emitDistinctChangesOnly flag",
-        "partial compile [r3_compiler_compliance/components_and_directives/queries] should support static content queries",
-        "partial compile [r3_compiler_compliance/components_and_directives/queries] should support static view queries",
-        "partial compile [r3_compiler_compliance/components_and_directives/queries] should support view queries with directives",
-        "partial compile [r3_compiler_compliance/components_and_directives/queries] should support view queries with forwardRefs",
-        "partial compile [r3_compiler_compliance/components_and_directives/queries] should support view queries with local refs",
-        "partial compile [r3_compiler_compliance/components_and_directives/queries] should support view queries with read tokens specified",
-        "partial compile [r3_compiler_compliance/components_and_directives/template_variables] should generate correct code for for_of directive",
-        "partial compile [r3_compiler_compliance/components_and_directives/template_variables] should support a let variable and reference",
-        "partial compile [r3_compiler_compliance/components_and_directives/template_variables] should support accessing parent template variables",
-        "partial compile [r3_compiler_compliance/components_and_directives/template_variables] should support embedded views in the SVG namespace",
-        "partial compile [r3_compiler_compliance/components_and_directives/value_composition] should not treat ElementRef, ViewContainerRef, or ChangeDetectorRef specially when injecting",
-        "partial compile [r3_compiler_compliance/components_and_directives/value_composition] should support structural directives"
-      ],
-      "ngtsc/hmr": [
-        "HMR code generation should capture dependencies of non-literal `@Inject` and `@Attribute` arguments"
-      ]
-    }
-  },
-  {
     "id": "jit-classes",
     "category": "DIVERGENCE",
-    "reason": "Oxc lowers the decorators of a `jit: true` class itself: `__decorate` comes from `tslib` instead of following `importHelpers`, and `ctorParameters` is a static field where ngtsc assigns it after the class.",
+    "reason": "The specs compile for ES2015. There TypeScript assigns the static `ctorParameters`, which ngtsc and Oxc add to a `jit: true` class, after the class (`A.ctorParameters = …`); Oxc's transformer, which the driver lowers with, writes `A = (_a = class A {}, _a.ctorParameters = …, _a)`. For ES2022, which Angular CLI sets, both keep it in the class.",
     "specs": {
-      "compliance/full": [
-        "compliance tests (full compile) [r3_compiler_compliance/ng_modules] should not process NgModules that are marked `jit`"
-      ],
-      "compliance/full-masked": [
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/ng_modules] should not process NgModules that are marked `jit`"
-      ],
-      "compliance/local": [
-        "compliance tests (local compile) [r3_compiler_compliance/ng_modules] should not process NgModules that are marked `jit`"
-      ],
-      "compliance/partial": [
-        "partial compile [r3_compiler_compliance/ng_modules] should not process NgModules that are marked `jit`"
-      ],
       "ngtsc/ngtsc": [
         "ngtsc behavioral tests should run JIT transform for `NgModule` marked as `jit: true`",
         "ngtsc behavioral tests should synthesize boxed primitive/built-in types and null for untyped params in `jit: true` ctorParameters"
@@ -1801,70 +1718,10 @@
   {
     "id": "partial-dependencies",
     "category": "DIVERGENCE",
-    "reason": "The `dependencies` in partial output list every class of `imports`, as `{ kind: \"directive\", selector: \"*\" }` unless it comes from an NgModule there; ngtsc lists what the template uses, with `kind`, `selector` or `name`, `inputs` and `outputs`.",
+    "reason": "The `dependencies` in partial output list a class of another file that `imports` names as `{ kind: \"directive\", selector: \"*\" }`, whether or not the template uses it; ngtsc lists it only when it does, with `kind`, `selector` or `name`, `inputs` and `outputs`. This spec's components are in two files, and TypeScript writes a `/* @ts-ignore */` before the `import()`s, which Oxc doesn't.",
     "specs": {
       "compliance/partial": [
-        "partial compile [r3_compiler_compliance/components_and_directives/signals] should properly compile a signal component",
-        "partial compile [r3_compiler_compliance/components_and_directives/standalone] should generate dependencies array from imports",
-        "partial compile [r3_compiler_compliance/components_and_directives/standalone] should handle a forwardRef in the imports of a standalone component",
-        "partial compile [r3_compiler_compliance/components_and_directives/standalone] should properly compile a standalone component",
-        "partial compile [r3_compiler_compliance/components_and_directives/value_composition] should support tagged template literals",
-        "partial compile [r3_compiler_compliance/components_and_directives/value_composition] should support template literals",
-        "partial compile [r3_view_compiler/animations] should generate animate enter instructions on element with a structural directive",
-        "partial compile [r3_view_compiler/animations] should generate animate enter instructions with host binding and event",
-        "partial compile [r3_view_compiler/animations] should generate animate enter instructions with host binding and simple string",
-        "partial compile [r3_view_compiler/animations] should generate animate leave instructions with host binding and event",
-        "partial compile [r3_view_compiler/animations] should generate animate leave instructions with host binding and simple string",
-        "partial compile [r3_view_compiler] should handle binary and unary operators",
-        "partial compile [r3_view_compiler] should handle binary and unary operators with legacyOptionalChaining",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow function that is passed into a pipe",
-        "partial compile [r3_view_compiler_bindings/control_bindings] should generate control instruction for `field` property bindings",
-        "partial compile [r3_view_compiler_bindings/control_bindings] should generate control instruction for `field` property bindings on radio inputs and execute it after the value",
-        "partial compile [r3_view_compiler_bindings/property_bindings] should generate ariaProperty instructions for ARIA bindings",
-        "partial compile [r3_view_compiler_bindings/property_bindings] should maintain the binding order between one-way and two-way properties",
-        "partial compile [r3_view_compiler_bindings] should emit bindings in the correct order",
-        "partial compile [r3_view_compiler_control_flow] should generate a for block with an element root node",
-        "partial compile [r3_view_compiler_control_flow] should generate a for block with an element root node preceded by non-element node",
-        "partial compile [r3_view_compiler_control_flow] should generate a for block with an ng-template root node",
-        "partial compile [r3_view_compiler_control_flow] should generate a switch block with cases that have element root nodes",
-        "partial compile [r3_view_compiler_control_flow] should generate a switch block with cases that have element root nodes preceded by non-element node",
-        "partial compile [r3_view_compiler_control_flow] should generate a switch block with cases that have ng-template root nodes",
-        "partial compile [r3_view_compiler_control_flow] should generate an for loop block using a pipe in its expression",
-        "partial compile [r3_view_compiler_control_flow] should generate an if block using pipes in its conditions",
-        "partial compile [r3_view_compiler_control_flow] should generate an if block with an element root node",
-        "partial compile [r3_view_compiler_control_flow] should generate an if block with an element root node preceded by non-element node",
-        "partial compile [r3_view_compiler_control_flow] should generate an if block with an ng-template root node",
-        "partial compile [r3_view_compiler_control_flow] should generate switch block with a pipe in its expression",
-        "partial compile [r3_view_compiler_deferred] should generate a deferred block with a `when` trigger that has a pipe",
-        "partial compile [r3_view_compiler_deferred] should generate a deferred block with external dependencies",
-        "partial compile [r3_view_compiler_deferred] should generate a deferred block with local dependencies",
-        "partial compile [r3_view_compiler_let] should create a let using a pipe",
-        "partial compile [r3_view_compiler_let] should not optimize away declareLet if expression is using a pipe",
-        "partial compile [r3_view_compiler_listener] should generate a two-way binding to a $any expression",
-        "partial compile [r3_view_compiler_listener] should generate a two-way binding to a @for loop variable that is a signal",
-        "partial compile [r3_view_compiler_listener] should maintain the binding order between plain listeners and listeners part of a two-way binding",
-        "partial compile [r3_view_compiler_template] should handle self-closing structural directives"
-      ]
-    }
-  },
-  {
-    "id": "linker-functions",
-    "category": "DIVERGENCE",
-    "reason": "The linker wraps the `ɵmod` of an NgModule with an `id` in an arrow function; ngtsc writes `function () { … }`.",
-    "specs": {
-      "compliance/linked": [
-        "compliance tests (linked compile) [r3_compiler_compliance/ng_modules] should define a basic NgModule (linked)"
-      ]
-    }
-  },
-  {
-    "id": "linker-jit-mode",
-    "category": "DIVERGENCE",
-    "reason": "The linker does not support `linkerJitMode`, which keeps the lists of `ɵɵdefineNgModule` as arrays instead of functions.",
-    "specs": {
-      "compliance/linked": [
-        "compliance tests (linked compile) [r3_compiler_compliance/ng_modules] should define NgModules with imports and exports (jit mode)",
-        "compliance tests (linked compile) [r3_compiler_compliance/ng_modules] should define an NgModule with declarations and bootstrap (jit mode)"
+        "partial compile [r3_view_compiler_deferred] should generate a deferred block with external dependencies"
       ]
     }
   },
@@ -1881,46 +1738,12 @@
     }
   },
   {
-    "id": "class-metadata-comments",
-    "category": "DIVERGENCE",
-    "reason": "The comments inside the decorator are missing from `ɵɵngDeclareClassMetadata`.",
-    "specs": {
-      "compliance/partial": [
-        "partial compile [r3_compiler_compliance/components_and_directives/signals] should properly compile a signal component",
-        "partial compile [r3_compiler_compliance/components_and_directives/signals] should properly compile a signal directive",
-        "partial compile [r3_compiler_compliance/components_and_directives/standalone] should support recursivity in templates",
-        "partial compile [r3_view_compiler_i18n/line_ending_normalization] should compute normalized legacy ids for messages in inline templates where i18nNormalizeLineEndingsInICUs is false",
-        "partial compile [r3_view_compiler_i18n/line_ending_normalization] should compute normalized legacy ids for messages in inline templates where i18nNormalizeLineEndingsInICUs is true",
-        "partial compile [r3_view_compiler_i18n/line_ending_normalization] should normalize line breaks for non-legacy messages in 'inline templates' where i18nNormalizeLineEndingsInICUs is false",
-        "partial compile [r3_view_compiler_i18n/line_ending_normalization] should normalize line breaks for non-legacy messages in 'inline templates' where i18nNormalizeLineEndingsInICUs is true"
-      ]
-    }
-  },
-  {
-    "id": "shorthand-properties",
-    "category": "DIVERGENCE",
-    "reason": "A shorthand property in user code (`{ child }`) is written out (`{ child: child }`), which has the same value.",
-    "specs": {
-      "compliance/full": [
-        "compliance tests (full compile) [r3_compiler_compliance/ng_modules] should define an NgModule and injector with providers"
-      ],
-      "compliance/full-masked": [
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/ng_modules] should define an NgModule and injector with providers"
-      ],
-      "compliance/local": [
-        "compliance tests (local compile) [r3_compiler_compliance/ng_modules] should define an NgModule and injector with providers"
-      ],
-      "compliance/partial": [
-        "partial compile [r3_compiler_compliance/ng_modules] should define an NgModule and injector with providers"
-      ]
-    }
-  },
-  {
     "id": "experimental-local-compilation",
     "category": "DIVERGENCE",
     "reason": "`compilationMode: \"experimental-local\"` is not supported; full mode without looking at other files is the closest. It has other output, and other errors (NG11001, NG11003, NG1005).",
     "specs": {
       "compliance/local": [
+        "compliance tests (local compile) [r3_compiler_compliance/class_metadata] should guard unverified constructor parameter types in local compilation",
         "compliance tests (local compile) [r3_compiler_compliance/ng_modules] should define NgModules with imports and exports",
         "compliance tests (local compile) [r3_compiler_compliance/ng_modules] should exercise all NgModule options in local and optimized mode",
         "compliance tests (local compile) [r3_compiler_compliance/ng_modules] should not pass along empty array fields to the declaration",
@@ -2427,36 +2250,13 @@
     }
   },
   {
-    "id": "non-exported-classes-option",
-    "category": "DIVERGENCE",
-    "reason": "`compileNonExportedClasses: false` is not supported.",
-    "specs": {
-      "ngtsc/ngtsc": [
-        "ngtsc behavioral tests non-exported classes should not emit component definitions for non-exported classes if configured",
-        "ngtsc behavioral tests non-exported classes should not emit directive definitions for non-exported classes if configured",
-        "ngtsc behavioral tests non-exported classes should not emit module definitions for non-exported classes if configured",
-        "ngtsc behavioral tests non-exported classes should not emit pipe definitions for non-exported classes if configured"
-      ]
-    }
-  },
-  {
     "id": "compiler-option-checks",
     "category": "DIVERGENCE",
-    "reason": "No errors for options that exclude each other, for an unknown check or category in `extendedDiagnostics` (NG4003-NG4005), or for a TypeScript version that Angular does not support.",
+    "reason": "No error for a TypeScript version that Angular does not support (`disableTypeScriptVersionCheck`): Oxc does not compile with TypeScript.",
     "specs": {
-      "ngtsc/extended_template_diagnostics": [
-        "ngtsc extended template checks handles diagnostic configuration by throwing an error when given a bad category"
-      ],
       "ngtsc/ngtsc": [
         "ngtsc behavioral tests disableTypeScriptVersionCheck produces an error when not supported and version check is enabled",
-        "ngtsc behavioral tests disableTypeScriptVersionCheck produces an error when not supported using default configuration",
-        "ngtsc behavioral tests should error when supportJitMode is false and forbidOrphanComponents is true"
-      ],
-      "ngtsc/template_typecheck": [
-        "ngtsc type checking option compatibility verification should error if \"extendedDiagnostics.checks\" contains an unknown check",
-        "ngtsc type checking option compatibility verification should error if \"extendedDiagnostics.checks\" contains an unknown diagnostic category",
-        "ngtsc type checking option compatibility verification should error if \"extendedDiagnostics.defaultCategory\" is set to an unknown value",
-        "ngtsc type checking option compatibility verification should error if \"strictTemplates\" is false when \"extendedDiagnostics\" is configured"
+        "ngtsc behavioral tests disableTypeScriptVersionCheck produces an error when not supported using default configuration"
       ]
     }
   },

@@ -546,7 +546,7 @@ i0.ɵɵngDeclareClassMetadata({ minVersion: "12.0.0", version: "21.0.0", ngImpor
     // `registerNgModuleType` is a side effect: only the define call inside the IIFE is pure.
     assert!(
         result.code.contains(
-            r#"(() => { i0.ɵɵregisterNgModuleType(Mod, "foo"); return /*@__PURE__*/ i0.ɵɵdefineNgModule("#
+            r#"(function () { i0.ɵɵregisterNgModuleType(Mod, "foo"); return /*@__PURE__*/ i0.ɵɵdefineNgModule("#
         ),
         "{}",
         result.code
@@ -572,8 +572,8 @@ class D {
 })(core);
 "#;
     let result = link(&allocator, code, "test.mjs");
-    assert!(result.code.contains("static ɵcmp = /*@__PURE__*/ (() => {"), "{}", result.code);
-    assert!(result.code.contains("static ɵdir = /*@__PURE__*/ (() => {"), "{}", result.code);
+    assert!(result.code.contains("static ɵcmp = /*@__PURE__*/ (function () {"), "{}", result.code);
+    assert!(result.code.contains("static ɵdir = /*@__PURE__*/ (function () {"), "{}", result.code);
     assert!(result.code.contains("return /*@__PURE__*/ i0.ɵɵdefineComponent("), "{}", result.code);
     assert!(result.code.contains("return /*@__PURE__*/ i0.ɵɵdefineDirective("), "{}", result.code);
 }
@@ -909,7 +909,7 @@ fn test_link_shares_constants_across_a_module() {
         };
         last += at + expected.len();
     }
-    assert!(!code.contains("(() =>"), "no IIFE:\n{code}");
+    assert!(!code.contains("(function ()"), "no IIFE:\n{code}");
 }
 
 /// A long style is inline on its first use and shared from its second, across the
@@ -991,8 +991,8 @@ fn test_link_constant_scopes() {
         "classB{}B.ɵcmp=/*@__PURE__*/i0.ɵɵdefineComponent(",
         "i0.ɵɵpureFunction0(1,_c0)",
         "constf=function(i0){const_c0=()=>[1,2];classF{}F.ɵcmp=/*@__PURE__*/i0.ɵɵdefineComponent(",
-        "constg=(i0)=>{classG{}G.ɵcmp=/*@__PURE__*/(()=>{const_c0=()=>[1,2];",
-        "classE{m(i0){classM{}M.ɵcmp=/*@__PURE__*/(()=>{const_c0=()=>[1,2];",
+        "constg=(i0)=>{classG{}G.ɵcmp=/*@__PURE__*/(function(){const_c0=()=>[1,2];",
+        "classE{m(i0){classM{}M.ɵcmp=/*@__PURE__*/(function(){const_c0=()=>[1,2];",
     ] {
         let Some(at) = linked[last..].find(expected) else {
             panic!("missing `{expected}` after byte {last} in\n{code}");
@@ -1054,7 +1054,7 @@ B.ɵcmp = i0.ɵɵngDeclareComponent({ minVersion: "17.0.0", version: "22.2.2", t
     let mut last = 0;
     for expected in [
         r#"import*asi0from"@angular/core";constB_Defer_1_DepsFn=()=>[import("./c").then(m=>m.C)];"#,
-        "exportfunctionmake(){classChild{}classA{}A.ɵcmp=/*@__PURE__*/(()=>{constA_Defer_2_DepsFn=()=>[Child];",
+        "exportfunctionmake(){classChild{}classA{}A.ɵcmp=/*@__PURE__*/(function(){constA_Defer_2_DepsFn=()=>[Child];",
         "i0.ɵɵdefer(2,0,A_Defer_2_DepsFn,null,1);",
         "exportclassB{}B.ɵcmp=/*@__PURE__*/i0.ɵɵdefineComponent(",
         "i0.ɵɵdefer(1,0,B_Defer_1_DepsFn);",
@@ -1877,4 +1877,94 @@ fn test_link_reports_host_binding_errors() {
         assert!(result.errors.is_empty(), "{kind}: {:?}", result.errors);
         assert!(!result.code.contains("ɵɵngDeclare"), "{kind}: not linked");
     }
+}
+
+/// `parseInterpolationConfig` of Angular's linker, which 21.0.0-next.6 dropped. Compared with the
+/// linkers of 20.3.36 and 22.3.0.
+#[test]
+fn links_custom_interpolation_markers_before_21() {
+    let link_with = |interpolation: &str, template: &str, version: AngularVersion| {
+        let code = format!(
+            r#"import * as i0 from "@angular/core";
+class C {{}}
+C.ɵcmp = i0.ɵɵngDeclareComponent({{ minVersion: "14.0.0", version: "19.0.0", type: C, selector: "c", ngImport: i0, template: "{template}", isInline: true, interpolation: {interpolation} }});"#
+        );
+        let allocator = Allocator::default();
+        let options = LinkOptions { angular_version: Some(version), ..LinkOptions::default() };
+        let result = link_with_options(&allocator, &code, "lib.mjs", &options);
+        let errors: Vec<String> = result.errors.iter().map(|e| e.message.to_string()).collect();
+        (result.code, errors.join("\n"))
+    };
+    let next = |patch| AngularVersion::new(21, 0, 0).with_prerelease(Prerelease::Next(patch));
+    for (version, expected) in [
+        (AngularVersion::new(19, 0, 0), r#"i0.ɵɵtextInterpolate1("a ",ctx.a,"")"#),
+        (AngularVersion::new(20, 3, 0), r#"i0.ɵɵtextInterpolate1("a ",ctx.a)"#),
+        (next(5), r#"i0.ɵɵtextInterpolate1("a ",ctx.a)"#),
+        (next(6), r#"i0.ɵɵtext(0,"a [[a]]")"#),
+        (AngularVersion::new(22, 3, 0), r#"i0.ɵɵtext(0,"a [[a]]")"#),
+    ] {
+        let (code, errors) = link_with(r#"["[[", "]]"]"#, "a [[a]]", version);
+        assert_eq!(errors, "", "{version:?}");
+        assert!(code.contains(expected), "{version:?}: {code}");
+    }
+    for (interpolation, message) in [
+        (
+            r#"["[["]"#,
+            "Unsupported interpolation config, expected an array containing exactly two strings",
+        ),
+        (r#"[1, "]]"]"#, "Unsupported syntax, expected a string literal."),
+        (r#""x""#, "Unsupported syntax, expected an array literal."),
+        (r#"["<", ">"]"#, "['<', '>'] contains unusable interpolation symbol."),
+        (r#"["", ""]"#, "['', ''] contains unusable interpolation symbol."),
+        (r#"["{", "}"]"#, "['{', '}'] contains unusable interpolation symbol."),
+        (r#"["&amp", "&"]"#, "['&amp', '&'] contains unusable interpolation symbol."),
+    ] {
+        let (_, errors) = link_with(interpolation, "a", AngularVersion::new(20, 3, 0));
+        assert_eq!(errors, message, "{interpolation}");
+        assert_eq!(link_with(interpolation, "a", AngularVersion::new(21, 0, 0)).1, "");
+    }
+}
+
+/// Angular's plugin visits the code it puts in, so it links the declarations the arguments of
+/// another one have. Compared with the linker of 22.3.0.
+#[test]
+fn links_declarations_nested_in_another_one() {
+    let declare = |kind: &str, fields: &str| {
+        format!(
+            r#"i0.ɵɵngDeclare{kind}({{ minVersion: "12.0.0", version: "19.0.0", ngImport: i0, {fields} }})"#
+        )
+    };
+    let factory = declare("Factory", "type: C, deps: [], target: i0.ɵɵFactoryTarget.Component");
+    let injector = declare("Injector", "type: C, providers: [1]");
+    let nested = declare("Injectable", &format!("type: C, useFactory: () => {injector}"));
+    // Not in the linked code, so its error isn't one.
+    let dropped = declare("Pipe", "type: C");
+    let component = declare(
+        "Component",
+        &format!(
+            r#"type: C, selector: "c", template: "", unknown: {dropped}, viewProviders: [{{ provide: C, useValue: {factory} }}]"#
+        ),
+    );
+    let metadata = declare(
+        "ClassMetadata",
+        &format!(
+            "type: C, decorators: [{{ type: C, args: [{injector}, {nested}, () => {{ {factory}.name; }}] }}]"
+        ),
+    );
+    let code =
+        format!("import * as i0 from '@angular/core';\nclass C {{}}\n{component};\n{metadata};\n");
+    let allocator = Allocator::default();
+    let result = link(&allocator, &code, "lib.mjs");
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert!(!result.code.contains("ngDeclare"), "{}", result.code);
+    for expected in [
+        "useValue: function C_Factory(__ngFactoryType__) {",
+        "factory: () => (() => /*@__PURE__*/ i0.ɵɵdefineInjector({ providers: [1] }))()",
+        "args: [/*@__PURE__*/ i0.ɵɵdefineInjector({ providers: [1] }), /*@__PURE__*/ i0.ɵɵdefineInjectable(",
+        "() => { ;(function C_Factory(__ngFactoryType__) {",
+    ] {
+        assert!(result.code.contains(expected), "missing `{expected}` in:\n{}", result.code);
+    }
+    let parsed = Parser::new(&allocator, &result.code, SourceType::mjs()).parse();
+    assert!(parsed.diagnostics.is_empty(), "{:?}\n{}", parsed.diagnostics, result.code);
 }

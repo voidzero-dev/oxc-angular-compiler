@@ -14,6 +14,7 @@ use oxc_angular_compiler::linker::{
 const LATEST: LinkOptions = LinkOptions {
     angular_version: Some(AngularVersion::new(22, 3, 4)),
     sourcemap: false,
+    linker_jit_mode: false,
     unknown_declaration_version_handling: UnknownDeclarationVersionHandling::Error,
 };
 
@@ -568,4 +569,30 @@ class D {}
     assert!(source_of("class C {}").1.starts_with("class C {}"));
     assert!(source_of("class D {}").1.starts_with("class D {}"));
     assert_eq!(source_of("after()"), (6, "after();".to_string()));
+}
+
+/// `linkerJitMode` lists what the runtime compiler reads, as arrays where Angular's linker writes
+/// them so. Without it they are functions, which Angular's linker leaves out.
+#[test]
+fn jit_mode_writes_ng_module_lists_as_arrays() {
+    let jit = LinkOptions { linker_jit_mode: true, ..LATEST };
+    let lists = "bootstrap: [C], declarations: [C, D], imports: [M], exports: [C, M]";
+    let forward = "bootstrap: [C], declarations: function () { return [C, D]; }, imports: [M], exports: [C, M]";
+    let functions = "declarations: () => [C, D], imports: () => [M], exports: () => [C, M]";
+    for (options, lists, expected) in [
+        (&jit, lists, lists.to_string()),
+        (&jit, forward, format!("bootstrap: () => [C], {functions}")),
+        (&LATEST, lists, format!("bootstrap: [C], {functions}")),
+        (&LATEST, forward, format!("bootstrap: () => [C], {functions}")),
+        (&jit, "schemas: [S]", "schemas: [S]".to_string()),
+    ] {
+        let result = link_file(
+            &format!("C.ɵmod = i0.ɵɵngDeclareNgModule({{ {HEADER}, {lists} }});"),
+            options,
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        let expected =
+            format!("C.ɵmod = /*@__PURE__*/ i0.ɵɵdefineNgModule({{ type: C, {expected} }});");
+        assert!(result.code.contains(&expected), "expected {expected} in\n{}", result.code);
+    }
 }

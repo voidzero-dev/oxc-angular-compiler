@@ -375,6 +375,8 @@ fn clone_expression<'a>(
                     quoted: entry.quoted,
                     is_spread: entry.is_spread,
                     key_as_written: entry.key_as_written,
+                    shorthand: entry.shorthand,
+                    comments: entry.comments,
                 });
             }
             OutputExpression::LiteralMap(Box::new_in(

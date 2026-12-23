@@ -849,3 +849,105 @@ fn keeps_hmr_for_a_component_a_namespace_member_shadows() {
     assert!(result.code.contains("App_HmrLoad"), "{}", result.code);
     assert_eq!(result.template_updates.keys().collect::<Vec<_>>(), ["test.ts@App"]);
 }
+
+const MERGED_NAMESPACES: &str = r"
+import { Directive, Inject, Injectable, InjectionToken, viewChild } from '@angular/core';
+@Injectable() export class Svc {}
+export namespace A {
+  export namespace NS {
+    @Injectable() export class Svc {}
+    export const TOK = new InjectionToken('x');
+    export enum En { V }
+    class Hidden {}
+  }
+}
+export namespace A.NS {
+  @Directive({
+    selector: 'x',
+    providers: [Svc, { provide: En.V, useValue: { Svc } }, { provide: 1, useFactory: (Svc: any) => Svc }],
+  })
+  export class C {
+    constructor(@Inject(TOK) t: any, s: Svc) {}
+    q = viewChild(Svc);
+  }
+  @Directive({ selector: 'y' }) export class Sub extends C {}
+  export function f() {
+    @Injectable() class In { constructor(s: Svc, c: C) {} }
+    return new Svc();
+  }
+}
+export namespace B {
+  @Injectable() export class E { constructor(s: Svc) {} }
+}
+";
+
+#[test]
+fn reads_what_another_body_of_a_namespace_exports_through_it() {
+    // Each body is a function of its own, so ngtsc prints `NS.Svc` in the
+    // definitions as in the rest of the code. `C`, of the same body, keeps
+    // its name, and so does the file's `Svc` in `B`.
+    let code = transform(MERGED_NAMESPACES);
+    assert_contains_all(
+        &code,
+        &[
+            "(__ngFactoryType__||C)(i0.ɵɵdirectiveInject(NS.TOK),i0.ɵɵdirectiveInject(NS.Svc))",
+            "i0.ɵɵviewQuerySignal(ctx.q,NS.Svc,5)",
+            "i0.ɵɵProvidersFeature([NS.Svc,{provide:NS.En.V,useValue:{Svc:NS.Svc}},{provide:1,useFactory:(Svc)=>Svc}])",
+            "q=viewChild(NS.Svc",
+            "classSubextendsC{",
+            "(__ngFactoryType__||In)(i0.ɵɵinject(NS.Svc),i0.ɵɵinject(C))",
+            "()=>[{type:NS.Svc},{type:C}]",
+            "returnnewNS.Svc()",
+            "(__ngFactoryType__||E)(i0.ɵɵinject(Svc))",
+        ],
+    );
+}
+
+#[test]
+fn reads_what_another_body_of_a_namespace_exports_through_it_in_jit() {
+    // oxc's lowering of the namespaces leaves these names unbound.
+    let code =
+        transform_with(MERGED_NAMESPACES, &TransformOptions { jit: true, ..Default::default() })
+            .code;
+    assert_contains_all(
+        &code,
+        &[
+            "decorators:[{type:Inject,args:[NS.TOK]}]},{type:NS.Svc}]",
+            "providers:[NS.Svc,{provide:NS.En.V,useValue:{Svc:NS.Svc}},{provide:1,useFactory:(Svc)=>Svc}]",
+            "[{type:NS.Svc},{type:C}]",
+            "returnnewNS.Svc()",
+            "[{type:Svc}]",
+        ],
+    );
+}
+
+#[test]
+fn compiles_a_class_of_a_case_clause_without_statements_after_it() {
+    // ngtsc adds statements to a block or the file only. The class in the
+    // braces is in a block.
+    let source = r"
+import { Component, Injectable } from '@angular/core';
+export function f(x: number) {
+  switch (x) {
+    case 1:
+      @Component({ selector: 'a', template: '<b></b>' }) class C {}
+      return C;
+    case 2: {
+      @Injectable() class InBlock {}
+      return InBlock;
+    }
+    default:
+      @Injectable() class S {}
+      return S;
+  }
+}
+";
+    let options = TransformOptions { hmr: true, ..TransformOptions::default() };
+    for options in [&TransformOptions::default(), &options] {
+        let code = transform_with(source, options).code;
+        assert_contains_all(&code, &["C_Factory", "InBlock_Factory", "S_Factory", "type:C,"]);
+        assert_eq!(code.matches("ɵsetClassMetadata(").count(), 1, "{code}");
+        assert!(code.contains("ɵsetClassMetadata(InBlock,"), "{code}");
+        assert!(!code.contains("ɵsetClassDebugInfo(") && !code.contains("HmrLoad"), "{code}");
+    }
+}

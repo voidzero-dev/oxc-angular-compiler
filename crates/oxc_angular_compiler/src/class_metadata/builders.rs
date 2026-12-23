@@ -147,6 +147,12 @@ pub fn build_decorator_metadata_array<'a>(
                 _ => convert_oxc_expression(allocator, obj, source_text),
             };
             if let Some(converted) = &mut converted {
+                // They are new properties there, without the comments of the source.
+                if let OutputExpression::LiteralMap(map) = converted {
+                    for entry in &mut map.entries {
+                        entry.comments = None;
+                    }
+                }
                 inline_component_resources(&allocator, converted, inlined_template, inlined_styles);
                 // Drop config fields whose value is a template literal with an
                 // unresolvable `${…}` interpolation, matching the AOT `ɵcmp` path
@@ -557,7 +563,9 @@ pub fn build_prop_decorators_metadata<'a>(
 /// imported from `@angular/core` by name, under any alias, or through a
 /// namespace import. A signal member (`input()`, `viewChild()`, ...) gets a
 /// synthetic decorator only when it calls Angular's function, imported the
-/// same way (`outputFromObservable` from `@angular/core/rxjs-interop`).
+/// same way (`outputFromObservable` from `@angular/core/rxjs-interop`), and
+/// only for a version that lists such members (see
+/// [`AngularVersion::lists_signal_members_in_class_metadata`](crate::AngularVersion::lists_signal_members_in_class_metadata)).
 pub fn build_prop_decorators_metadata_in<'a>(
     allocator: &'a Allocator,
     class: &'a Class<'a>,
@@ -576,6 +584,9 @@ pub fn build_prop_decorators_metadata_in<'a>(
         "ContentChildren",
     ];
 
+    let lists_signal_members = consts
+        .and_then(StringConsts::angular_version)
+        .is_none_or(|version| version.lists_signal_members_in_class_metadata());
     let mut prop_entries = AllocVec::new_in(&allocator);
 
     for element in &class.body.body {
@@ -649,7 +660,8 @@ pub fn build_prop_decorators_metadata_in<'a>(
         // the AOT `ɵcmp`, which the JIT recompile discards. Mirrors Angular's
         // compiler-cli `initializer_api_transforms` (applied by the Angular CLI in test
         // builds); without it, `setInput`/router-binding fail with NG0315/NG0303/NG0950.
-        if let Some(value) = value
+        if lists_signal_members
+            && let Some(value) = value
             && let Some(decorators_array) = build_initializer_api_prop_decorators(
                 &allocator,
                 value,
@@ -1093,14 +1105,8 @@ fn build_param_type_expression<'a>(
     {
         return None;
     }
-    Some(read_prop_path(
-        allocator,
-        OutputExpression::ReadVar(Box::new_in(
-            ReadVarExpr { name: leftmost, source_span: None },
-            &allocator,
-        )),
-        &path[1..],
-    ))
+    let source_text = consts.and_then(StringConsts::program).map(|program| program.source_text);
+    crate::util::type_name_to_value_expr(allocator, &type_ref.type_name, source_text)
 }
 
 /// Whether `class` is declared in `program`'s body, not in a function, block

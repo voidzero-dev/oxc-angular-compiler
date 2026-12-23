@@ -60,8 +60,10 @@ impl<'a> ImportsCheck<'_, 'a> {
 
     fn check(&mut self, expr: &'a Expression<'a>) {
         match self.evaluator.evaluate(expr) {
-            Value::Array(values) => self.check_array(&values, expr.into(), Some(expr)),
-            value if is_certain(&value, Some(expr)) => self.wrong_type(&value, expr.span()),
+            Value::Array(values) => self.check_array(&values, expr.into(), Some(expr), Some(expr)),
+            value if is_certain(&value, Some(expr), self.consts) => {
+                self.wrong_type(&value, expr.span());
+            }
             _ => {}
         }
     }
@@ -88,9 +90,9 @@ impl<'a> ImportsCheck<'_, 'a> {
                     let written = block_dependencies(expr, &block.key).unwrap_or(expr);
                     match &block.value {
                         Value::Array(values) => {
-                            self.check_array(values, written.into(), Some(written));
+                            self.check_array(values, written.into(), Some(written), Some(written));
                         }
-                        value if is_certain(value, Some(written)) => {
+                        value if is_certain(value, Some(written), self.consts) => {
                             self.wrong_type(value, written.span());
                         }
                         _ => {}
@@ -98,19 +100,23 @@ impl<'a> ImportsCheck<'_, 'a> {
                 }
             }
             Value::Array(values) if !needs_blocks => {
-                self.check_array(&values, expr.into(), Some(expr));
+                self.check_array(&values, expr.into(), Some(expr), Some(expr));
             }
-            value if is_certain(&value, Some(expr)) => self.wrong_type(&value, expr.span()),
+            value if is_certain(&value, Some(expr), self.consts) => {
+                self.wrong_type(&value, expr.span());
+            }
             _ => {}
         }
     }
 
-    /// The `values` of the array at `container`, which is `written` there.
+    /// The `values` of the array at `container`, which is `written` there. It
+    /// may name a constant: `source` is what has the values.
     fn check_array(
         &mut self,
         values: &[Value<'a>],
         container: Node<'a>,
         written: Option<&'a Expression<'a>>,
+        source: Option<&'a Expression<'a>>,
     ) {
         // The elements as written, when there's one for each value.
         let elements = match container.expr {
@@ -122,8 +128,13 @@ impl<'a> ImportsCheck<'_, 'a> {
         let written = written
             .map(|written| written_elements(written, &self.evaluator))
             .filter(|written| written.len() == values.len());
+        let sources = source
+            .filter(|_| values.iter().any(|value| value.is_dynamic() || value.is_array()))
+            .map(|source| source_elements(source, &self.evaluator, self.consts))
+            .filter(|sources| sources.len() == values.len());
         for (index, value) in values.iter().enumerate() {
             let written = written.as_ref().and_then(|written| written[index]);
+            let source = sources.as_ref().and_then(|sources| sources[index]);
             let element = elements.map(|elements| match &elements[index] {
                 ArrayExpressionElement::SpreadElement(spread) => {
                     Node { span: spread.span, expr: None }
@@ -137,7 +148,7 @@ impl<'a> ImportsCheck<'_, 'a> {
             };
             match value {
                 Value::Array(values) => {
-                    self.check_array(values, element.unwrap_or(container), written);
+                    self.check_array(values, element.unwrap_or(container), written, source);
                 }
                 Value::Reference { kind: RefKind::Import { .. } | RefKind::Ambient, .. } => {}
                 Value::Reference { kind, .. } => {
@@ -159,14 +170,14 @@ impl<'a> ImportsCheck<'_, 'a> {
                     )
                     .with_label(container.span),
                 ),
-                value => match element {
-                    Some(element) if is_certain(value, element.expr) => {
-                        self.wrong_type(value, element.span);
-                    }
-                    None if is_certain(value, None) => {
+                value if !is_certain(value, source, self.consts) => {}
+                // ngtsc knows where a dynamic value is written.
+                value => match (element, written.filter(|_| value.is_dynamic())) {
+                    (_, Some(written)) => self.wrong_type(value, written.span()),
+                    (Some(element), None) => self.wrong_type(value, element.span),
+                    (None, None) => {
                         self.wrong_type(&Value::Array(values.to_vec()), container.span);
                     }
-                    _ => {}
                 },
             }
         }
@@ -179,22 +190,33 @@ pub(super) fn written_elements<'a>(
     expr: &'a Expression<'a>,
     evaluator: &Evaluator<'_, 'a>,
 ) -> std::vec::Vec<Option<&'a Expression<'a>>> {
-    let elements = match expr {
-        Expression::ParenthesizedExpression(e) => {
-            return written_elements(&e.expression, evaluator);
-        }
-        Expression::TSAsExpression(e) => return written_elements(&e.expression, evaluator),
-        Expression::TSNonNullExpression(e) => return written_elements(&e.expression, evaluator),
-        Expression::ArrayExpression(array) => &array.elements,
-        _ => return std::vec::Vec::new(),
-    };
+    elements_with(expr, evaluator, &unwrapped)
+}
+
+/// How each value of the array `expr` is written, there or in the constants of
+/// this file it names (see [`source`]).
+pub(super) fn source_elements<'a>(
+    expr: &'a Expression<'a>,
+    evaluator: &Evaluator<'_, 'a>,
+    consts: &StringConsts<'a>,
+) -> std::vec::Vec<Option<&'a Expression<'a>>> {
+    elements_with(expr, evaluator, &|expr| source(expr, consts))
+}
+
+fn elements_with<'a>(
+    expr: &'a Expression<'a>,
+    evaluator: &Evaluator<'_, 'a>,
+    read: &dyn Fn(&'a Expression<'a>) -> &'a Expression<'a>,
+) -> std::vec::Vec<Option<&'a Expression<'a>>> {
+    let Expression::ArrayExpression(array) = read(expr) else { return std::vec::Vec::new() };
+    let elements = &array.elements;
     let mut written = std::vec::Vec::with_capacity(elements.len());
     for element in elements {
         match element {
             ArrayExpressionElement::SpreadElement(spread) => {
                 match evaluator.evaluate(&spread.argument) {
                     Value::Array(values) => {
-                        let mut inner = written_elements(&spread.argument, evaluator);
+                        let mut inner = elements_with(&spread.argument, evaluator, read);
                         inner.resize(values.len(), None);
                         written.extend(inner);
                     }
@@ -205,6 +227,30 @@ pub(super) fn written_elements<'a>(
         }
     }
     written
+}
+
+/// `expr` without what ngtsc evaluates as the expression inside it.
+fn unwrapped<'a>(expr: &'a Expression<'a>) -> &'a Expression<'a> {
+    match expr {
+        Expression::ParenthesizedExpression(e) => unwrapped(&e.expression),
+        Expression::TSAsExpression(e) => unwrapped(&e.expression),
+        Expression::TSNonNullExpression(e) => unwrapped(&e.expression),
+        _ => expr,
+    }
+}
+
+/// Where the value of `expr` comes from: the initializer of the variable of
+/// this file that it names, or `expr` itself.
+fn source<'a>(expr: &'a Expression<'a>, consts: &StringConsts<'a>) -> &'a Expression<'a> {
+    // Variables can name each other in a circle.
+    const LIMIT: usize = 16;
+    let mut expr = unwrapped(expr);
+    for _ in 0..LIMIT {
+        let Expression::Identifier(id) = expr else { break };
+        let Some(init) = consts.scope().initializer(&id.name) else { break };
+        expr = unwrapped(init);
+    }
+    expr
 }
 
 /// The value `deferredImports` is written with for the block `name`.
@@ -221,28 +267,28 @@ fn block_dependencies<'a>(expr: &'a Expression<'a>, name: &str) -> Option<&'a Ex
 /// Whether ngtsc has the same `value` for `written`, whatever the other files
 /// are. The evaluator gives a dynamic value to what it can't read here, which
 /// ngtsc may; only for an expression ngtsc doesn't evaluate is it one there too.
-pub(super) fn is_certain(value: &Value<'_>, written: Option<&Expression<'_>>) -> bool {
-    fn is_never_evaluated(expr: &Expression<'_>) -> bool {
-        match expr {
-            Expression::ParenthesizedExpression(e) => is_never_evaluated(&e.expression),
-            Expression::TSAsExpression(e) => is_never_evaluated(&e.expression),
-            Expression::TSNonNullExpression(e) => is_never_evaluated(&e.expression),
-            Expression::NewExpression(_)
-            | Expression::ArrowFunctionExpression(_)
-            | Expression::FunctionExpression(_)
-            | Expression::ClassExpression(_)
-            | Expression::TSSatisfiesExpression(_)
-            | Expression::TSTypeAssertion(_)
-            | Expression::RegExpLiteral(_)
-            | Expression::TaggedTemplateExpression(_) => true,
-            _ => false,
-        }
+pub(super) fn is_certain<'a>(
+    value: &Value<'a>,
+    written: Option<&'a Expression<'a>>,
+    consts: &StringConsts<'a>,
+) -> bool {
+    if value.is_import() {
+        return false;
     }
-    match value {
-        value if value.is_import() => false,
-        value if value.is_dynamic() => written.is_some_and(is_never_evaluated),
-        _ => true,
-    }
+    !value.is_dynamic()
+        || written.is_some_and(|written| {
+            matches!(
+                source(written, consts),
+                Expression::NewExpression(_)
+                    | Expression::ArrowFunctionExpression(_)
+                    | Expression::FunctionExpression(_)
+                    | Expression::ClassExpression(_)
+                    | Expression::TSSatisfiesExpression(_)
+                    | Expression::TSTypeAssertion(_)
+                    | Expression::RegExpLiteral(_)
+                    | Expression::TaggedTemplateExpression(_)
+            )
+        })
 }
 
 /// ngtsc's `Reference.getOriginForDiagnostics`: the identifier in `expr` that
@@ -310,7 +356,8 @@ pub(crate) fn schemas_error<'a>(
     context: &str,
     consts: &StringConsts<'a>,
 ) -> Option<FatalError> {
-    let value = Evaluator::this_file(consts).evaluate(expr);
+    let evaluator = Evaluator::this_file(consts);
+    let value = evaluator.evaluate(expr);
     let error = |message: &str, value: &Value<'a>| {
         Some(value.wrong_type_error(message, expr.span(), consts.scope()))
     };
@@ -324,13 +371,14 @@ pub(crate) fn schemas_error<'a>(
             Value::Reference { kind: RefKind::Import { local, namespace, .. }, .. } => {
                 is_angular(local.or(*namespace))
             }
-            value => is_certain(value, Some(expr)),
+            value => is_certain(value, Some(expr), consts),
         };
         return is_known
             .then(|| error(&format!("{context}.schemas must be an array"), &value))
             .flatten();
     };
-    for schema in schemas {
+    let mut sources = None;
+    for (index, schema) in schemas.iter().enumerate() {
         match schema {
             Value::Reference { name, kind: RefKind::Import { local, namespace, .. } } => {
                 // Another file may export one of Angular's.
@@ -342,7 +390,15 @@ pub(crate) fn schemas_error<'a>(
                     return error(&message, schema);
                 }
             }
-            schema if schema.is_dynamic() => return None,
+            schema
+                if schema.is_dynamic() && {
+                    let sources =
+                        sources.get_or_insert_with(|| source_elements(expr, &evaluator, consts));
+                    !is_certain(schema, sources.get(index).copied().flatten(), consts)
+                } =>
+            {
+                return None;
+            }
             _ => return error(&format!("{context}.schemas must be an array of schemas"), &value),
         }
     }
@@ -397,6 +453,18 @@ pub(super) fn local_kind<'a>(
         };
     }
     Some(found)
+}
+
+/// Whether `class` is a standalone component, directive or pipe, as far as this file shows.
+pub(super) fn is_standalone_declarable<'a>(
+    class: &'a Class<'a>,
+    consts: &StringConsts<'a>,
+    implicit_standalone: bool,
+) -> bool {
+    matches!(
+        local_kind(class, consts, implicit_standalone),
+        Some(LocalKind::Declarable { standalone: true, .. })
+    )
 }
 
 /// Whether `class` is a standalone component, as far as this file shows.
