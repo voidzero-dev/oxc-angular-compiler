@@ -3680,22 +3680,10 @@ fn ingest_defer_block<'a>(
     // This matches Angular's ingestDeferBlock behavior (ingest.ts lines 663-672)
     let own_resolver_fn = match &mut job.defer_meta {
         DeferMetadata::PerBlock { blocks } => {
-            // In PerBlock mode, look up the resolver from the blocks map using source_span
-            // Use remove() to take ownership (move) since we can't clone OutputExpression
-            // TypeScript throws if the block is not in the map at all
-            match blocks.remove(&defer_block.source_span) {
-                Some(value) => {
-                    // Key exists - value may be None (no lazy deps) or Some (has deps)
-                    value
-                }
-                None => {
-                    // TypeScript: throw Error(`AssertionError: unable to find a dependency function for this deferred block`)
-                    job.diagnostics.push(OxcDiagnostic::error(
-                        "AssertionError: unable to find a dependency function for this deferred block",
-                    ).with_label(defer_block.source_span));
-                    None
-                }
-            }
+            // In PerBlock mode, look up the resolver from the blocks map using source_span.
+            // A block that has nothing to load lazily is not in the map (Angular has `null`
+            // for it, and throws for a missing block).
+            blocks.remove(&defer_block.source_span).flatten()
         }
         DeferMetadata::PerComponent { .. } => {
             // In PerComponent mode, own_resolver_fn is null

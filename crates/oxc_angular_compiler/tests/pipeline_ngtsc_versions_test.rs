@@ -484,3 +484,11 @@ fn implicit_is_not_a_name_of_the_tracked_item() {
         &["function_forTrack0($index,$item){returnthis.$implicit;}"],
     );
 }
+
+#[test]
+fn an_error_of_the_pipeline_is_reported() {
+    assert_eq!(
+        compile(LATEST, "@defer (on hover) {x}", ""),
+        Err(vec!["defer on trigger with no target name must have a placeholder block".to_string()])
+    );
+}

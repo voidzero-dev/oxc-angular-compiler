@@ -1007,7 +1007,7 @@ pub fn collect_element_consts_for_host(job: &mut HostBindingCompilationJob<'_>) 
                 // }
                 if attr.target != root_xref {
                     job.diagnostics.push(OxcDiagnostic::error(
-                        "Host binding attribute should target root xref",
+                        "An attribute would be const collected into the host binding's template function, but is not associated with the root xref.",
                     ));
                 }
                 attrs.add_for_host(attr);

@@ -6179,6 +6179,7 @@ fn transform_angular_file_aot(
 
                     // Update shared_pool_index for the next compilation
                     shared_pool_index = definitions.next_pool_index;
+                    result.diagnostics.extend(definitions.errors);
 
                     // Use JsEmitter to emit the expressions
                     let emitter = JsEmitter::new();
@@ -9094,12 +9095,14 @@ fn compile_component_full<'a>(
     let (host_binding_result, host_binding_next_pool_index, host_binding_declarations) =
         match host_binding_output {
             Some(output) => {
+                job.emit_errors.extend(output.result.errors);
                 let declarations = output.result.declarations;
                 let result = HostBindingCompilationResult {
                     host_binding_fn: output.result.host_binding_fn,
                     host_attrs: output.result.host_attrs,
                     host_vars: output.result.host_vars,
                     declarations: OxcVec::new_in(&allocator),
+                    errors: Vec::new(),
                 };
                 (Some(result), Some(output.next_pool_index), declarations)
             }
@@ -9785,7 +9788,7 @@ pub fn compile_template_to_js_with_options<'a>(
     // runs `baseDirectiveFields` first, with one pool): their constants come
     // first, and the template reuses equal ones.
     let mut component_pool = job.pool.take_shared();
-    let host_output = options.host.as_ref().and_then(|host_input| {
+    let mut host_output = options.host.as_ref().and_then(|host_input| {
         compile_host_bindings_from_input(
             allocator,
             crate::r3::CORE_ALIAS,
@@ -9799,8 +9802,9 @@ pub fn compile_template_to_js_with_options<'a>(
         )
     });
     job.pool.inherit_shared(component_pool);
-    if let Some((_, next_pool_index)) = &host_output {
+    if let Some((host_result, next_pool_index)) = &mut host_output {
         job.pool.continue_from(*next_pool_index);
+        job.emit_errors.append(&mut host_result.errors);
     }
 
     let compiled = compile_template(&mut job);

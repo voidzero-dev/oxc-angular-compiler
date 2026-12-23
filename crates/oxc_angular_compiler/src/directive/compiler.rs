@@ -15,6 +15,7 @@
 //! ```
 
 use oxc_allocator::{Allocator, Box, Vec};
+use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::Span;
 use oxc_str::Ident;
 
@@ -52,6 +53,9 @@ pub struct DirectiveCompileResult<'a> {
     /// The next available pool index after compilation.
     /// Used to track constant pool usage across multiple directives in the same file.
     pub next_pool_index: u32,
+
+    /// What Angular throws while it compiles the host bindings.
+    pub errors: std::vec::Vec<OxcDiagnostic>,
 }
 
 /// Compiles a directive from its metadata.
@@ -91,7 +95,7 @@ pub fn compile_directive_from_metadata<'a>(
     angular_version: Option<crate::AngularVersion>,
 ) -> DirectiveCompileResult<'a> {
     // Build the base directive fields, passing pool_starting_index for host bindings
-    let (definition_map, next_pool_index, host_declarations) = build_base_directive_fields(
+    let (definition_map, next_pool_index, host_declarations, errors) = build_base_directive_fields(
         allocator,
         core_namespace,
         metadata,
@@ -113,16 +117,17 @@ pub fn compile_directive_from_metadata<'a>(
         statements.push(decl);
     }
 
-    DirectiveCompileResult { expression, statements, next_pool_index }
+    DirectiveCompileResult { expression, statements, next_pool_index, errors }
 }
 
 /// Builds the base directive definition map.
 ///
 /// Corresponds to `baseDirectiveFields()` in Angular's compiler.
 ///
-/// Returns a tuple of (entries, next_pool_index, host_declarations) where next_pool_index is the
-/// next available constant pool index after host binding compilation, and host_declarations
-/// contains any pooled constants (pure functions) from host binding compilation.
+/// Returns a tuple of (entries, next_pool_index, host_declarations, errors) where next_pool_index
+/// is the next available constant pool index after host binding compilation, host_declarations
+/// contains any pooled constants (pure functions) from host binding compilation, and errors are
+/// what Angular throws in it.
 fn build_base_directive_fields<'a>(
     allocator: &'a Allocator,
     core_namespace: &'a str,
@@ -130,9 +135,15 @@ fn build_base_directive_fields<'a>(
     pool_starting_index: u32,
     shared_pool: &mut SharedPool<'a>,
     angular_version: Option<crate::AngularVersion>,
-) -> (Vec<'a, LiteralMapEntry<'a>>, u32, oxc_allocator::Vec<'a, OutputStatement<'a>>) {
+) -> (
+    Vec<'a, LiteralMapEntry<'a>>,
+    u32,
+    oxc_allocator::Vec<'a, OutputStatement<'a>>,
+    std::vec::Vec<OxcDiagnostic>,
+) {
     let mut entries = Vec::new_in(&allocator);
     let mut host_declarations = oxc_allocator::Vec::new_in(&allocator);
+    let mut errors = std::vec::Vec::new();
 
     // type: MyDirective
     entries.push(LiteralMapEntry::new(
@@ -217,6 +228,7 @@ fn build_base_directive_fields<'a>(
             angular_version,
         ) {
             next_pool_index = new_pool_index;
+            errors = result.errors;
 
             // hostAttrs: [...] - static host attributes
             // Note: Property/TwoWayProperty bindings are excluded from hostAttrs
@@ -311,7 +323,7 @@ fn build_base_directive_fields<'a>(
         ));
     }
 
-    (entries, next_pool_index, host_declarations)
+    (entries, next_pool_index, host_declarations, errors)
 }
 
 /// Adds features to the definition map.

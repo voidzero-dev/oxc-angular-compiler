@@ -13,8 +13,9 @@
 //! - Manage directive lifecycle
 
 use oxc_allocator::{Allocator, Vec};
+use oxc_diagnostics::OxcDiagnostic;
 
-use super::compiler::compile_directive_from_metadata;
+use super::compiler::{DirectiveCompileResult, compile_directive_from_metadata};
 use super::metadata::R3DirectiveMetadata;
 use crate::CompilationMode;
 use crate::factory::{
@@ -41,6 +42,9 @@ pub struct DirectiveDefinitions<'a> {
 
     /// Constants the host bindings refer to, to be declared before the class.
     pub statements: oxc_allocator::Vec<'a, OutputStatement<'a>>,
+
+    /// What Angular throws while it compiles the host bindings.
+    pub errors: std::vec::Vec<OxcDiagnostic>,
 }
 
 /// Generate ɵdir and ɵfac definitions for a directive.
@@ -93,7 +97,7 @@ pub fn generate_directive_definitions<'a>(
     match compilation_mode {
         CompilationMode::Full => {
             let fac_definition = generate_fac_definition(allocator, core_namespace, metadata);
-            let (dir_definition, next_pool_index, statements) = generate_dir_definition(
+            let dir = generate_dir_definition(
                 allocator,
                 core_namespace,
                 metadata,
@@ -101,7 +105,13 @@ pub fn generate_directive_definitions<'a>(
                 shared_pool,
                 angular_version,
             );
-            DirectiveDefinitions { dir_definition, fac_definition, next_pool_index, statements }
+            DirectiveDefinitions {
+                dir_definition: dir.expression,
+                fac_definition,
+                next_pool_index: dir.next_pool_index,
+                statements: dir.statements,
+                errors: dir.errors,
+            }
         }
         CompilationMode::Partial => {
             // Partial mode doesn't use the constant pool — the linker does
@@ -124,6 +134,7 @@ pub fn generate_directive_definitions<'a>(
                 fac_definition,
                 next_pool_index: pool_starting_index,
                 statements: oxc_allocator::Vec::new_in(&allocator),
+                errors: std::vec::Vec::new(),
             }
         }
     }
@@ -142,8 +153,6 @@ pub fn generate_directive_definitions<'a>(
 ///   features: [i0.ɵɵNgOnChangesFeature]
 /// })
 /// ```
-///
-/// Returns a tuple of (expression, next_pool_index).
 fn generate_dir_definition<'a>(
     allocator: &'a Allocator,
     core_namespace: &'a str,
@@ -151,16 +160,15 @@ fn generate_dir_definition<'a>(
     pool_starting_index: u32,
     shared_pool: &mut SharedPool<'a>,
     angular_version: Option<crate::AngularVersion>,
-) -> (OutputExpression<'a>, u32, oxc_allocator::Vec<'a, OutputStatement<'a>>) {
-    let result = compile_directive_from_metadata(
+) -> DirectiveCompileResult<'a> {
+    compile_directive_from_metadata(
         allocator,
         core_namespace,
         metadata,
         pool_starting_index,
         shared_pool,
         angular_version,
-    );
-    (result.expression, result.next_pool_index, result.statements)
+    )
 }
 
 /// Generate the ɵfac factory function.
@@ -461,14 +469,15 @@ mod tests {
         let allocator = Allocator::default();
         let metadata = create_test_metadata(&allocator);
 
-        let (dir, _next_pool_index, _statements) = generate_dir_definition(
+        let dir = generate_dir_definition(
             &allocator,
             "i0",
             &metadata,
             0,
             &mut SharedPool::default(),
             None,
-        );
+        )
+        .expression;
 
         let emitter = JsEmitter::new();
         let js = emitter.emit_expression(&dir);

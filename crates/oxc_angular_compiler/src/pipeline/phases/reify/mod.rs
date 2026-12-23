@@ -1465,8 +1465,7 @@ fn reify_update_op<'a>(
             let expr = if let Some(ref processed) = cond.processed {
                 convert_ir_expression(allocator, core_namespace, processed, expressions, root_xref)
             } else {
-                diagnostics
-                    .push(OxcDiagnostic::error("AssertionError: Conditional test was not set."));
+                diagnostics.push(OxcDiagnostic::error("Conditional test was not set."));
                 return None;
             };
             let context_value = cond.context_value.as_ref().map(|cv| {

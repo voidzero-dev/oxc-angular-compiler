@@ -6,6 +6,7 @@
 //! Ported from Angular's `template/pipeline/src/emit.ts`.
 
 use oxc_allocator::{Allocator, Vec as OxcVec};
+use oxc_diagnostics::{OxcDiagnostic, Severity};
 
 use crate::ir::expression::IrExpression;
 use crate::output::ast::{
@@ -274,8 +275,17 @@ pub fn compile_template<'a>(
 
     // Collect declarations from job.pool constants and statements
     let declarations = take_pool_declarations(&mut job.pool);
+    job.emit_errors.extend(take_errors(&mut job.diagnostics));
 
     TemplateCompilationResult { template_fn, declarations }
+}
+
+/// Takes the errors out of a job's `diagnostics`. Angular throws where a phase reports one,
+/// so the class has no definition then.
+fn take_errors(
+    diagnostics: &mut std::vec::Vec<OxcDiagnostic>,
+) -> impl Iterator<Item = OxcDiagnostic> {
+    diagnostics.extract_if(.., |diagnostic| diagnostic.severity == Severity::Error)
 }
 
 /// Declares the pooled constants and moves the statements (shared and child
@@ -1655,6 +1665,8 @@ pub struct HostBindingCompilationResult<'a> {
     /// In Angular TS, template and host binding share the same ConstantPool,
     /// so host binding constants get emitted alongside template constants.
     pub declarations: OxcVec<'a, OutputStatement<'a>>,
+    /// What Angular throws while it compiles the bindings.
+    pub errors: std::vec::Vec<OxcDiagnostic>,
 }
 
 /// Compile host bindings from start to finish.
@@ -1687,8 +1699,9 @@ pub fn compile_host_bindings<'a>(
     // In Angular TS, template and host binding share the same ConstantPool,
     // so host binding pure functions get emitted alongside template constants.
     let declarations = take_pool_declarations(&mut job.pool);
+    let errors = take_errors(&mut job.diagnostics).collect();
 
-    HostBindingCompilationResult { host_binding_fn, host_attrs, host_vars, declarations }
+    HostBindingCompilationResult { host_binding_fn, host_attrs, host_vars, declarations, errors }
 }
 
 /// Converts an IR binary operator to an output binary operator.
