@@ -595,8 +595,10 @@ fn test_defer_with_loading() {
 
 #[test]
 fn test_defer_on_viewport() {
-    let js =
-        compile_template_to_js(r"@defer (on viewport) { <heavy-component /> }", "TestComponent");
+    let js = compile_template_to_js(
+        r"@defer (on viewport) { <heavy-component /> } @placeholder { <p></p> }",
+        "TestComponent",
+    );
     insta::assert_snapshot!("defer_on_viewport", js);
 }
 
@@ -1346,9 +1348,9 @@ fn test_template_literal_pipe_in_child_view() {
 // ============================================================================
 
 #[test]
-fn test_let_self_reference_replaced_with_undefined() {
+fn test_let_self_reference_replaced_with_invalid() {
     // A @let that references itself (self-reference) should have that reference
-    // replaced with `undefined`, matching Angular's behavior.
+    // replaced with `ɵɵinvalid()`, matching Angular's behavior.
     // Angular walks backward from the declaration op and replaces LexicalRead
     // in the declaration op itself.
     let js = compile_template_to_js(r"@let x = x + 1; <div>{{x}}</div>", "TestComponent");
@@ -1893,10 +1895,9 @@ fn test_nested_for_loops() {
 
 #[test]
 fn test_nested_for_with_outer_scope_track() {
-    // Reproduces the bug where inner @for track expression captures outer-scope variable.
-    // The inner @for's `track group.id` references `group` from the outer @for.
-    // Angular generates `function _forTrack1($index,$item) { return this.group.id; }` with
-    // usesComponentInstance=true, NOT an arrow function with an out-of-scope identifier.
+    // The inner @for's `track group.id` references `group` from the outer @for, which a
+    // tracking function cannot read. Angular generates
+    // `const _forTrack1 = ($index,$item) => i0.ɵɵinvalid().id`.
     let js = compile_template_to_js(
         r"@for (group of groups; track group.id) { @for (item of group.items; track group.id) { <span>{{item.name}}</span> } }",
         "TestComponent",
@@ -7960,6 +7961,8 @@ fn test_defer_loading_timer_consts_after_i18n_consts() {
   <div>Deferred content</div>
 } @loading (minimum 100ms) {
   <div>Loading...</div>
+} @placeholder {
+  <p></p>
 }"#,
         "TestComponent",
     );
