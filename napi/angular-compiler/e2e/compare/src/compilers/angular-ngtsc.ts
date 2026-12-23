@@ -456,10 +456,10 @@ function getOrCreateCachedConfig(tsconfigPath: string, mode: NgtscMode): CachedP
     skipLibCheck: true,
     // Force ESNext target to eliminate ES transform differences (__awaiter, etc.)
     target: ts.ScriptTarget.ESNext,
-    // Disable decorator metadata and experimental decorators to prevent __decorate emission
-    // Angular's own decorators are handled by ngtsc, custom decorators are left as-is
     emitDecoratorMetadata: false,
-    experimentalDecorators: false,
+    // As in every Angular project. Without it TypeScript rejects parameter decorators (TS1206)
+    // and drops the `Inject` import that `setClassMetadata` reads.
+    experimentalDecorators: true,
     // Disable importHelpers to prevent tslib imports for decorator helpers
     importHelpers: false,
   } as CompilerOptions
@@ -561,7 +561,8 @@ function createCompilerOptions(rootDir: string): ts.CompilerOptions {
     lib: ['lib.es2022.d.ts', 'lib.dom.d.ts'],
     declaration: false,
     emitDecoratorMetadata: false,
-    experimentalDecorators: false,
+    // See `getOrCreateCachedConfig`.
+    experimentalDecorators: true,
     importHelpers: false,
     strict: true,
     noEmitOnError: false,
