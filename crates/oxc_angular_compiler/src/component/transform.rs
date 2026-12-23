@@ -11576,7 +11576,9 @@ fn compile_component_host_bindings<'a>(
 
     // Get component name and selector
     let component_name = metadata.class_name.clone();
-    let component_selector = metadata.selector.clone().unwrap_or_else(|| Ident::from(""));
+    // ngtsc gives a component without a selector this one (`defaultSelector`).
+    let component_selector =
+        metadata.selector.clone().unwrap_or_else(|| Ident::from("ng-component"));
 
     // Convert HostMetadata to HostBindingInput
     let input = convert_host_metadata_to_input(
@@ -11846,7 +11848,7 @@ fn compile_host_bindings_from_input<'a>(
     // Get component name and selector as atoms
     let component_name_atom = Ident::from_in(component_name, &allocator);
     let component_selector =
-        selector.map(|s| Ident::from_in(s, &allocator)).unwrap_or_else(|| Ident::from(""));
+        selector.map_or_else(|| Ident::from("ng-component"), |s| Ident::from_in(s, &allocator));
 
     // Convert to HostBindingInput and compile
     let input = convert_host_metadata_to_input(

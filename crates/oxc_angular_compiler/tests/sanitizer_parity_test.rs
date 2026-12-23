@@ -126,6 +126,28 @@ fn host_bindings_are_sanitized_for_any_concrete_host() {
     );
 }
 
+/// ngtsc gives a component without a selector `ng-component`, which is no element with a URL sink.
+#[test]
+fn a_component_without_a_selector_is_an_ng_component() {
+    let host = "{ '[attr.href]': 'u', '[src]': 'u' }";
+    let source = format!(
+        "import {{ Component }} from '@angular/core';\n\
+         @Component({{ host: {host}, template: '' }})\n\
+         export class C {{ u = 'x'; }}\n"
+    );
+    let with = ["20.3.36", "21.2.28", "22.1.8"];
+    let before = ["19.2.17", "20.3.0", "21.0.9", "21.1.6", "21.2.0", "22.0.8"];
+    for (needle, without) in [
+        (r#"Property("src",ctx.u,i0.ɵɵsanitizeUrlOrResourceUrl);"#, r#"Property("src",ctx.u);"#),
+        (
+            r#"ɵɵattribute("href",ctx.u,i0.ɵɵsanitizeUrlOrResourceUrl);"#,
+            r#"ɵɵattribute("href",ctx.u);"#,
+        ),
+    ] {
+        assert_gated(&source, needle, without, &with, &before);
+    }
+}
+
 #[test]
 fn any_mathml_element_href_is_a_url() {
     assert_gated(
