@@ -450,6 +450,18 @@ fn a_two_way_binding_keeps_the_safe_reads_in_its_key() {
 }
 
 #[test]
+fn a_variadic_pipe_before_a_safe_read_runs_twice() {
+    check_with_deps(
+        "21.2.10",
+        "{{ (a | p:1:2:3:4)?.b }}{{ (a | p:1:2:3)?.b }}",
+        &[
+            "((i0.ɵɵpipeBindV(1,2,i0.ɵɵpureFunction1(19,_c0,ctx.a))==null)?null:i0.ɵɵpipeBindV(1,8,i0.ɵɵpureFunction1(21,_c0,ctx.a)).b)",
+            "(((tmp_0_0=i0.ɵɵpipeBind4(2,14,ctx.a,1,2,3))==null)?null:tmp_0_0.b)",
+        ],
+    );
+}
+
+#[test]
 fn a_statement_keeps_the_parentheses_it_requires() {
     check(
         LATEST,
