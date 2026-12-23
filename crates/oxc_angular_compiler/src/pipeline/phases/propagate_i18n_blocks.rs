@@ -26,6 +26,8 @@ fn propagate_i18n_blocks_to_templates(
     // Collect operations we need to process
     // We need to do this in two passes to avoid borrow checker issues
     // The tuple contains: (kind, view_xref, has_placeholder, extra_view, extra_has_placeholder)
+    // `i18n_starts` holds the root and the message of each I18nStart
+    let mut i18n_starts: Vec<(XrefId, Option<u32>)> = Vec::new();
     let ops_info: Vec<(OpKind, XrefId, Option<bool>, Option<XrefId>, Option<bool>)> = {
         let view = match job.view(view_xref) {
             Some(v) => v,
@@ -35,7 +37,12 @@ fn propagate_i18n_blocks_to_templates(
         view.create
             .iter()
             .map(|op| match op {
-                CreateOp::I18nStart(i18n_op) => (OpKind::I18nStart, i18n_op.xref, None, None, None),
+                CreateOp::I18nStart(i18n_op) => {
+                    // The root xref - use existing root or self for root-level
+                    let root_xref = i18n_op.root.unwrap_or(i18n_op.xref);
+                    i18n_starts.push((root_xref, i18n_op.message));
+                    (OpKind::I18nStart, i18n_op.xref, None, None, None)
+                }
                 CreateOp::I18nEnd(_) => (OpKind::I18nEnd, XrefId::new(0), None, None, None),
                 CreateOp::Template(template_op) => (
                     OpKind::Template,
@@ -80,29 +87,17 @@ fn propagate_i18n_blocks_to_templates(
     // Track the current i18n block: (root_xref, message, sub_template_index)
     // root_xref is always the root of the i18n block tree (same for nested blocks)
     let mut i18n_block: Option<(XrefId, Option<u32>, Option<u32>)> = None;
+    let mut i18n_starts = i18n_starts.into_iter();
+    // The sub-template index of each I18nStart, set below
+    let mut sub_template_indices: Vec<Option<u32>> = Vec::with_capacity(i18n_starts.len());
 
     for (kind, xref, has_placeholder, extra_view, extra_has_placeholder) in ops_info {
         match kind {
             OpKind::I18nStart => {
-                // Update sub_template_index on the I18nStart op
-                if let Some(view) = job.view_mut(view_xref) {
-                    for op in view.create.iter_mut() {
-                        if let CreateOp::I18nStart(i18n_op) = op {
-                            if i18n_op.xref == xref {
-                                i18n_op.sub_template_index = if sub_template_index == 0 {
-                                    None
-                                } else {
-                                    Some(sub_template_index)
-                                };
-                                // Get the root xref - use existing root or self for root-level
-                                let root_xref = i18n_op.root.unwrap_or(xref);
-                                i18n_block =
-                                    Some((root_xref, i18n_op.message, i18n_op.sub_template_index));
-                                break;
-                            }
-                        }
-                    }
-                }
+                let index = if sub_template_index == 0 { None } else { Some(sub_template_index) };
+                sub_template_indices.push(index);
+                i18n_block =
+                    i18n_starts.next().map(|(root_xref, message)| (root_xref, message, index));
             }
             OpKind::I18nEnd => {
                 // When we exit a root-level i18n block, reset the sub-template index counter
@@ -163,6 +158,20 @@ fn propagate_i18n_blocks_to_templates(
                 }
             }
             _ => {}
+        }
+    }
+
+    // Update sub_template_index on the I18nStart ops
+    if !sub_template_indices.is_empty()
+        && let Some(view) = job.view_mut(view_xref)
+    {
+        let mut sub_template_indices = sub_template_indices.into_iter();
+        for op in view.create.iter_mut() {
+            if let CreateOp::I18nStart(i18n_op) = op
+                && let Some(index) = sub_template_indices.next()
+            {
+                i18n_op.sub_template_index = index;
+            }
         }
     }
 
