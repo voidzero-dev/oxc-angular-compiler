@@ -12011,7 +12011,7 @@ export class DataService {
 
     // Should have ɵprov
     assert!(
-        decl.members.contains("static ɵprov: i0.ɵɵInjectableDeclaration<DataService>;"),
+        decl.members.contains("static ɵprov: i0.ɵɵInjectableDeclaration<any>;"),
         "Should contain ɵprov. Got:\n{}",
         decl.members
     );
@@ -12046,11 +12046,10 @@ export class GenericService<T, U> {
         decl.members
     );
 
-    // Should have ɵprov with type parameters filled as `any`
+    // `ɵprov` doesn't name the class (`<any>` since 22.2.0)
     assert!(
-        decl.members
-            .contains("static ɵprov: i0.ɵɵInjectableDeclaration<GenericService<any, any>>;"),
-        "Should contain ɵprov with generic params. Got:\n{}",
+        decl.members.contains("static ɵprov: i0.ɵɵInjectableDeclaration<any>;"),
+        "Should contain ɵprov. Got:\n{}",
         decl.members
     );
 }
@@ -17214,8 +17213,8 @@ export class I3 {}
 ",
     );
     for expected in [
-        "return (() => { const q = 1; return { v: q }; })();",
-        "return (async () => ({ v: 2 }))();",
+        "factory:() =>(() => { const q = 1; return { v: q }; })()",
+        "factory:() =>(async () => ({ v: 2 }))()",
         "factory:() =>(() => { const q = 3; return { v: q }; })()",
         "((d) => { const q = d + 4; return { v: q }; })(i0.ɵɵinject(DEP))",
         // ngtsc leaves a called function expression bare.
@@ -17283,7 +17282,7 @@ export class F6 {}
     );
     for expected in [
         "factory:() =>(Maybe?.make)(),",
-        "return (Maybe?.make)();",
+        "factory:() =>(Maybe?.make)()}",
         "(Maybe?.make)(i0.ɵɵinject(DEP))",
         "factory:() =>(Maybe?.a.b?.())(),",
         "factory:() =>(Maybe?.a).b(),",
@@ -17752,7 +17751,7 @@ export class CounterService {}
     // .d.ts reuses the InjectableDeclaration type per upstream
     // service_compiler.ts:55 (createInjectableType).
     assert!(
-        decl.members.contains("static ɵprov: i0.ɵɵInjectableDeclaration<CounterService>;"),
+        decl.members.contains("static ɵprov: i0.ɵɵInjectableDeclaration<any>;"),
         "Should contain ɵprov. Got:\n{}",
         decl.members
     );
