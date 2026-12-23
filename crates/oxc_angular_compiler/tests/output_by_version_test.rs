@@ -72,3 +72,24 @@ fn change_detection_is_named_by_its_value() {
         assert!(code.contains(&expected), "{version:?}\n{code}");
     }
 }
+
+/// A message's Closure name comes from the path relative to the root dir, so
+/// the output doesn't depend on where the project is.
+#[test]
+fn closure_messages_are_named_by_the_relative_path() {
+    let source = "import {Component} from '@angular/core';
+@Component({selector: 'a', template: '<b i18n>x</b>'}) export class A {}";
+    let name = |path: &str, root_dirs: Option<&[&str]>| {
+        let options = TransformOptions {
+            root_dirs: root_dirs.map(|roots| roots.iter().map(ToString::to_string).collect()),
+            ..TransformOptions::default()
+        };
+        let code = compile(path, source, &options);
+        let (_, name) = code.split_once("$$").unwrap();
+        name.split_once(' ').unwrap().0.to_string()
+    };
+    assert_eq!(name("/work/app/src/a.b.ts", Some(&["/work/app"])), "SRC_A_B_TS_0");
+    assert_eq!(name("/work/app/src/a.ts", Some(&["/work", "/work/app/src"])), "A_TS_0");
+    assert_eq!(name("/work/lib/a.ts", Some(&["/work/app"])), "___LIB_A_TS_0");
+    assert_eq!(name("/work/a.ts", None), "_WORK_A_TS_0");
+}

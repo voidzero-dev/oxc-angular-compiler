@@ -9125,7 +9125,12 @@ fn compile_component_full<'a>(
     let enable_debug_locations = template_source.is_some();
     let (relative_template_path, template_source) = template_source.unzip();
 
-    let relative_context_file_path = Some(Ident::from_in(file_path, &allocator));
+    // Only a message's name reads it.
+    let relative_context_file_path = template.contains("i18n").then(|| {
+        let path =
+            super::source_locations::context_file_path(file_path, options.root_dirs.as_deref());
+        Ident::from_in(path.as_str(), &allocator)
+    });
 
     let ingest_options = IngestOptions {
         mode,

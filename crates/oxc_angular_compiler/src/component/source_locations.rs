@@ -59,6 +59,20 @@ fn project_relative_path_in(
     })
 }
 
+/// The name of `file` in its Closure messages (`MSG_EXTERNAL_<id>$$<name>_0`):
+/// its shortest path relative to one of `root_dirs`, which may lead out of
+/// it, as `ComponentDecoratorHandler.analyze` finds `relativeContextFilePath`.
+/// Without root dirs it's `file` as given.
+pub(super) fn context_file_path(file: &str, root_dirs: Option<&[String]>) -> String {
+    let cwd = || std::env::current_dir().ok().map(|cwd| cwd.to_string_lossy().into_owned());
+    root_dirs
+        .into_iter()
+        .flatten()
+        .map(|root| relative(&resolve(root, &cwd), &resolve(file, &cwd)))
+        .min_by_key(String::len)
+        .unwrap_or_else(|| file.to_string())
+}
+
 /// TypeScript's `toFileNameLowerCase`, the `getCanonicalFileName` of its
 /// compiler host on a case-insensitive file system. Only runs of characters
 /// other than `İ`, `ı`, `ß`, `a-z`, `0-9`, `\`, `/`, `:`, `-`, `_`, `.` and
