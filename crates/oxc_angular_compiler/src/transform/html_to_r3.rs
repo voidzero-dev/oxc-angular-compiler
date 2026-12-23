@@ -26,6 +26,7 @@ use crate::ast::r3::{
     R3ParseResult, R3Reference, R3SwitchBlock, R3Template, R3TemplateAttr, R3Text, R3TextAttribute,
     R3Variable, SecurityContext,
 };
+use crate::directive::parse_event_target;
 use crate::i18n::parser::{
     I18nMessageFactory, extract_placeholder_name, start_block_placeholder_signature,
     start_tag_placeholder_signature,
@@ -4747,14 +4748,11 @@ impl<'a> HtmlToR3Transform<'a> {
             ParsedEventType::Regular
         };
 
-        // Parse target:event syntax
-        let (event_name, target) = if let Some(colon_pos) = name.find(':') {
-            let target = &name[..colon_pos];
-            let event = &name[colon_pos + 1..];
-            (event, Some(Ident::from(self.allocator.alloc_str(target))))
-        } else {
-            (name, None)
-        };
+        // Only a regular event has a target.
+        let (event_name, target) = parse_event_target(name);
+        let target = target
+            .filter(|_| event_type == ParsedEventType::Regular)
+            .map(|target| Ident::from(self.allocator.alloc_str(target)));
 
         let name_atom = Ident::from(self.allocator.alloc_str(event_name));
 
@@ -4878,7 +4876,8 @@ impl<'a> HtmlToR3Transform<'a> {
             return self.create_legacy_animation_event(anim_name, attr, key_span);
         }
         let handler_span = attr.value_span.unwrap_or(attr.span);
-        let name_atom = Ident::from(self.allocator.alloc_str(name));
+        // `[(a:b)]` writes to the event `bChange`: `a` is read as a target, and dropped.
+        let name_atom = Ident::from(self.allocator.alloc_str(parse_event_target(name).0));
         let errors_before = self.errors.len();
 
         // From v20.2 `animate.xChange` is an animation event, as Angular's

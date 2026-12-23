@@ -49,8 +49,8 @@ use crate::directive::collect_string_consts;
 use crate::directive::{
     R3QueryMetadata, StrictScope, create_content_queries_function, create_view_queries_function,
     decorator_io_errors, extract_class_queries, extract_directive_metadata,
-    find_directive_decorator, generate_directive_definitions, inherited_ctor_errors,
-    injectable_param_token_error, param_decorator_errors, param_token_error,
+    find_directive_decorator, generate_directive_definitions, host_event_target_error,
+    inherited_ctor_errors, injectable_param_token_error, param_decorator_errors, param_token_error,
     parse_host_property_name, styles_error,
 };
 use crate::dts;
@@ -6165,6 +6165,13 @@ fn transform_angular_file_aot(
                         &mut file_namespace_registry,
                     );
 
+                    if !matches!(options.compilation_mode, crate::CompilationMode::Partial) {
+                        let listeners = &directive_metadata.host.listeners;
+                        let listeners = listeners.iter().map(|(name, _)| name.as_str());
+                        let error = host_event_target_error(listeners, options.angular_version);
+                        result.diagnostics.extend(error.map(OxcDiagnostic::error));
+                    }
+
                     // Compile directive and generate definitions
                     // Pass shared_pool_index to ensure unique constant names across the file
                     let definitions = generate_directive_definitions(
@@ -8092,8 +8099,33 @@ fn html_parse_error_diagnostic(
     if error.span.start.file.content.is_empty() {
         return diagnostic;
     }
-    let (start, end) = (error.span.start.offset, error.span.end.offset);
-    let template = &*error.span.start.file.content;
+    let span = Span::new(error.span.start.offset, error.span.end.offset);
+    located_in_template(diagnostic, &error.span.start.file.content, span, origin)
+}
+
+/// The errors Angular throws when it emits a template, located at their label, which is a span
+/// in `template`, as [`html_parse_error_diagnostic`] does.
+fn emit_error_diagnostics(
+    errors: Vec<OxcDiagnostic>,
+    template: &str,
+    origin: &TemplateOrigin<'_>,
+) -> impl Iterator<Item = OxcDiagnostic> {
+    errors.into_iter().map(|error| {
+        let Some(label) = error.labels.first() else { return error };
+        let start = label.offset() as u32;
+        let span = Span::new(start, start + label.len() as u32);
+        located_in_template(OxcDiagnostic::error(error.message.clone()), template, span, origin)
+    })
+}
+
+/// `diagnostic` at `span`, a span in `template`.
+fn located_in_template(
+    diagnostic: OxcDiagnostic,
+    template: &str,
+    span: Span,
+    origin: &TemplateOrigin<'_>,
+) -> OxcDiagnostic {
+    let Span { start, end, .. } = span;
     match origin {
         TemplateOrigin::InSource { path, source, offset, raw_offsets, whole_file } => {
             // A template offset past the end maps to the end of the literal.
@@ -9079,6 +9111,11 @@ fn compile_component_full<'a>(
     // template's pool from theirs, as both are one pool in Angular.
     let query_constant_count = job.pool.len();
     let mut component_pool = job.pool.take_shared();
+    if let Some(host) = &metadata.host {
+        let listeners = host.listeners.iter().map(|(name, _)| name.as_str());
+        let error = host_event_target_error(listeners, options.angular_version);
+        job.emit_errors.extend(error.map(OxcDiagnostic::error));
+    }
     let host_binding_output = compile_component_host_bindings(
         &allocator,
         job.core_namespace.as_str(),
@@ -9123,7 +9160,9 @@ fn compile_component_full<'a>(
     let compiled = compile_template(&mut job);
 
     if !job.emit_errors.is_empty() {
-        diagnostics.append(&mut job.emit_errors);
+        let template_origin =
+            TemplateOrigin::of_component(metadata, template, file_path, source, resolved_resources);
+        diagnostics.extend(emit_error_diagnostics(job.emit_errors, template, &template_origin));
         return Err(diagnostics);
     }
 
@@ -9633,7 +9672,8 @@ pub fn compile_component_template<'a>(
     diagnostics.extend(job.diagnostics.into_iter());
 
     if !job.emit_errors.is_empty() {
-        diagnostics.append(&mut job.emit_errors);
+        let template_origin = TemplateOrigin::Unknown;
+        diagnostics.extend(emit_error_diagnostics(job.emit_errors, template, &template_origin));
         return Err(diagnostics);
     }
 
@@ -9786,6 +9826,9 @@ pub fn compile_template_to_js_with_options<'a>(
     // first, and the template reuses equal ones.
     let mut component_pool = job.pool.take_shared();
     let host_output = options.host.as_ref().and_then(|host_input| {
+        let listeners = host_input.listeners.iter().map(|(name, _)| name.as_str());
+        let error = host_event_target_error(listeners, options.angular_version);
+        job.emit_errors.extend(error.map(OxcDiagnostic::error));
         compile_host_bindings_from_input(
             allocator,
             crate::r3::CORE_ALIAS,
@@ -9809,7 +9852,14 @@ pub fn compile_template_to_js_with_options<'a>(
     diagnostics.extend(job.diagnostics.into_iter());
 
     if !job.emit_errors.is_empty() {
-        diagnostics.append(&mut job.emit_errors);
+        let template_origin = TemplateOrigin::InSource {
+            path: file_path,
+            source: template,
+            offset: 0,
+            raw_offsets: None,
+            whole_file: false,
+        };
+        diagnostics.extend(emit_error_diagnostics(job.emit_errors, template, &template_origin));
         return Err(diagnostics);
     }
 
@@ -9996,7 +10046,8 @@ pub fn compile_template_for_hmr<'a>(
     diagnostics.extend(job.diagnostics.into_iter());
 
     if !job.emit_errors.is_empty() {
-        diagnostics.append(&mut job.emit_errors);
+        let template_origin = TemplateOrigin::Unknown;
+        diagnostics.extend(emit_error_diagnostics(job.emit_errors, template, &template_origin));
         return Err(diagnostics);
     }
 
@@ -10704,7 +10755,8 @@ pub fn compile_template_for_linker<'a>(
     diagnostics.extend(job.diagnostics.into_iter());
 
     if !job.emit_errors.is_empty() {
-        diagnostics.append(&mut job.emit_errors);
+        let template_origin = TemplateOrigin::Unknown;
+        diagnostics.extend(emit_error_diagnostics(job.emit_errors, template, &template_origin));
         return Err(diagnostics);
     }
 

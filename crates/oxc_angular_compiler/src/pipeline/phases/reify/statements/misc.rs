@@ -43,6 +43,17 @@ impl GlobalEventTarget {
     }
 }
 
+/// The error Angular's `reify` throws for a listener on a global target it does not know
+/// (`windows` in `(windows:resize)`). An empty target (`(:resize)`) is none.
+pub(crate) fn unknown_event_target_error(target: &str, event: &str) -> Option<String> {
+    if target.is_empty() || GlobalEventTarget::from_str(target).is_some() {
+        return None;
+    }
+    Some(format!(
+        "Unexpected global target '{target}' defined for '{event}' event. Supported list of global targets: window,document,body."
+    ))
+}
+
 /// Creates an ɵɵlistener() call statement with a handler function.
 ///
 /// If an `event_target` is provided (window, document, or body), the listener

@@ -34,10 +34,12 @@ use crate::pipeline::emit::{
     HostBindingCompilationResult, compile_host_bindings, emit_pooled_constant_value,
 };
 use crate::pipeline::ingest::{HostAttributes, HostBindingInput, ingest_host_binding_with_version};
+use crate::pipeline::phases::reify::unknown_event_target_error;
 use crate::pipeline::selector::{
     parse_selector_to_r3_selector as parse_css_to_r3, r3_selector_to_output_expr,
 };
 use crate::r3::Identifiers;
+use crate::util::chars::js_trim;
 use crate::util::legacy_animation::split_legacy_animation_event_name;
 
 /// Result of compiling a directive.
@@ -869,17 +871,32 @@ pub(crate) fn classify_host_event(
     (name, event_type, None, target)
 }
 
-/// Parse an event name to extract target prefix (window:, document:, body:).
-fn parse_event_target(event_name: &str) -> (&str, Option<&str>) {
-    if let Some(rest) = event_name.strip_prefix("window:") {
-        (rest, Some("window"))
-    } else if let Some(rest) = event_name.strip_prefix("document:") {
-        (rest, Some("document"))
-    } else if let Some(rest) = event_name.strip_prefix("body:") {
-        (rest, Some("body"))
-    } else {
-        (event_name, None)
+/// The event name and the target of an event binding's name: `window:resize` is `resize` on
+/// `window`. Any text before a `:` is a target, as in Angular's `parseEventListenerName`.
+pub(crate) fn parse_event_target(event_name: &str) -> (&str, Option<&str>) {
+    match event_name.split_once(':') {
+        Some((target, name)) => (js_trim(name), Some(js_trim(target))),
+        None => (event_name, None),
     }
+}
+
+/// The error Angular throws when it emits the host listeners of a class (`(windows:resize)`
+/// or `windows:resize`): for the first one on a global target it does not know.
+pub(crate) fn host_event_target_error<'n>(
+    mut listeners: impl Iterator<Item = &'n str>,
+    angular_version: Option<crate::AngularVersion>,
+) -> Option<String> {
+    listeners.find_map(|name| {
+        let name = name.strip_prefix('(').and_then(|n| n.strip_suffix(')')).unwrap_or(name);
+        let (event, event_type, _, target) = classify_host_event(name);
+        // An animation listener has no target.
+        if event_type == ParsedEventType::Animation
+            && angular_version.is_none_or(|v| v.supports_animate_instructions())
+        {
+            return None;
+        }
+        unknown_event_target_error(target?, event)
+    })
 }
 
 /// Creates a feature call expression: ns.FeatureName(args)

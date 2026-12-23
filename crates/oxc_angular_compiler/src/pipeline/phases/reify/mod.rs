@@ -42,6 +42,7 @@ use crate::r3::Identifiers;
 
 use angular_expression::convert_angular_expression;
 use ir_expression::convert_ir_expression;
+pub(crate) use statements::unknown_event_target_error;
 use statements::*;
 
 use crate::output::ast::ExpressionStatement;
@@ -195,6 +196,8 @@ struct ReifyContext<'a> {
     options: UpdateReifyOptions,
     /// Namespace identifier for `@angular/core` runtime imports (`i0.ɵɵ*`).
     core_namespace: &'a str,
+    /// The first error Angular throws while reifying.
+    emit_error: RefCell<Option<OxcDiagnostic>>,
 }
 
 /// Reifies IR expressions to Output AST.
@@ -233,6 +236,7 @@ pub fn reify(job: &mut ComponentCompilationJob<'_>) {
         supports_conditional_create,
         options,
         core_namespace: job.core_namespace.as_str(),
+        emit_error: RefCell::new(None),
     };
 
     // Collect xrefs of embedded views (excluding root) before splitting borrows
@@ -275,6 +279,10 @@ pub fn reify(job: &mut ComponentCompilationJob<'_>) {
     }
 
     job.diagnostics.extend(diagnostics);
+    // Angular throws only once, so skip if an error is already there.
+    if job.emit_errors.is_empty() {
+        job.emit_errors.extend(ctx.emit_error.into_inner());
+    }
 }
 
 /// Settings shared by every operation reified for one compilation job.
@@ -665,6 +673,17 @@ fn reify_create_op<'a>(
                 .event_target
                 .as_ref()
                 .and_then(|target| GlobalEventTarget::from_str(target.as_str()));
+            if let Some(target) = &listener.event_target
+                && let Some(message) = unknown_event_target_error(target, &listener.name)
+            {
+                ctx.emit_error.borrow_mut().get_or_insert_with(|| {
+                    let error = OxcDiagnostic::error(message);
+                    match listener.base.source_span {
+                        Some(span) => error.with_label(span),
+                        None => error,
+                    }
+                });
+            }
             // Use domListener in DomOnly mode when not a host listener or animation listener
             let use_dom_listener =
                 is_dom_only && !listener.host_listener && !listener.is_animation_listener;

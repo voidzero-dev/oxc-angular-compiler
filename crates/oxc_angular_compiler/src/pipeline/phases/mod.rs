@@ -56,7 +56,7 @@ mod propagate_i18n_blocks;
 mod pure_function_extraction;
 mod pure_literal_structures;
 mod regular_expression_optimization;
-mod reify;
+pub(crate) mod reify;
 mod remove_empty_bindings;
 mod remove_i18n_contexts;
 mod remove_illegal_let_references;

@@ -2528,22 +2528,29 @@ fn has_directive_dependencies(meta: &ObjectExpression<'_>) -> bool {
 /// The listeners include the `@HostListener` names, which ngtsc merges into the
 /// partial `host.listeners` without checking them, so `@HostListener('@fade')`
 /// compiles with ngtsc but fails to link.
+///
+/// In every version, a listener on an unknown global target (`(windows:resize)`) makes the
+/// linker throw when it emits the declaration.
 fn host_errors(
     meta: &ObjectExpression<'_>,
     source: &str,
     filename: &str,
     options: &LinkOptions,
 ) -> Option<OxcDiagnostic> {
-    if !options.angular_version.is_none_or(|v| v.links_with_host_binding_checks()) {
-        return None;
-    }
     let host_obj = get_object_property(meta, "host")?;
     let input = extract_host_metadata_input(host_obj, None);
-    let keys = input.listeners.iter().chain(&input.properties).map(|(key, _)| key.as_str());
+    let listeners = input.listeners.iter().map(|(key, _)| key.as_str());
+    let target_error =
+        || crate::directive::host_event_target_error(listeners.clone(), options.angular_version);
+    let keys = listeners.clone().chain(input.properties.iter().map(|(key, _)| key.as_str()));
     // `parseEvent` / `parsePropertyBinding` report a missing name in every version;
     // only ngtsc's `parseHostBindings` once kept `()` / `[]` as attributes. The
     // linker check and the namespaced event check both start in 22.3.0-rc.0.
-    let message = crate::directive::host_key_errors(keys, true, true)?;
+    let checks_keys = options.angular_version.is_none_or(|v| v.links_with_host_binding_checks());
+    let message = checks_keys
+        .then(|| crate::directive::host_key_errors(keys, true, true))
+        .flatten()
+        .or_else(target_error)?;
     let span = get_property_expression(meta, "host").map(GetSpan::span);
     Some(located_error(message, span, source, filename))
 }
