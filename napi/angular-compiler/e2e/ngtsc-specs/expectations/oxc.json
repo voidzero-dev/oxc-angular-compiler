@@ -2530,25 +2530,6 @@
     }
   },
   {
-    "id": "shorthand-properties",
-    "category": "DIVERGENCE",
-    "reason": "A shorthand property in user code (`{ child }`) is written out (`{ child: child }`), which has the same value.",
-    "specs": {
-      "compliance/full": [
-        "compliance tests (full compile) [r3_compiler_compliance/ng_modules] should define an NgModule and injector with providers"
-      ],
-      "compliance/full-masked": [
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/ng_modules] should define an NgModule and injector with providers"
-      ],
-      "compliance/local": [
-        "compliance tests (local compile) [r3_compiler_compliance/ng_modules] should define an NgModule and injector with providers"
-      ],
-      "compliance/partial": [
-        "partial compile [r3_compiler_compliance/ng_modules] should define an NgModule and injector with providers"
-      ]
-    }
-  },
-  {
     "id": "experimental-local-compilation",
     "category": "DIVERGENCE",
     "reason": "`compilationMode: \"experimental-local\"` is not supported; full mode without looking at other files is the closest. It has other output, and other errors (NG11001, NG11003, NG1005).",

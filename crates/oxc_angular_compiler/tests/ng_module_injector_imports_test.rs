@@ -670,14 +670,14 @@ import * as objects from './objects';
 @NgModule({ imports: [...objects.OBJ.list] }) export class M2 {}
 @NgModule({ imports: [deep.StandaloneDir, deep.PlainModule], exports: [deep.StandaloneDir] })
 export class M3 {}
-@NgModule({ imports: [Holder.forRoot({ deep: deep })] }) export class M4 {}
+@NgModule({ imports: [Holder.forRoot({ deep })] }) export class M4 {}
 ",
             &[
                 ("Holder", None),
                 ("M1", Some("OBJ.M,i1.PlainModule")),
                 ("M2", Some("i1.PlainModule")),
                 ("M3", Some("deep.PlainModule")),
-                ("M4", Some("Holder.forRoot({deep:deep})")),
+                ("M4", Some("Holder.forRoot({deep})")),
             ],
         );
     }

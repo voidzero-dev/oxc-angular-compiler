@@ -1003,6 +1003,8 @@ impl JsEmitter {
             if entry.is_spread {
                 ctx.print("...");
                 self.visit_expression(&entry.value, ctx);
+            } else if entry.is_shorthand() {
+                self.visit_expression(&entry.value, ctx);
             } else {
                 if entry.key_as_written {
                     ctx.print(&entry.key);

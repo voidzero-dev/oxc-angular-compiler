@@ -517,20 +517,30 @@ pub struct LiteralMapEntry<'a> {
     /// object from the source as written, so a quoted key with text outside ASCII
     /// (`'é-x'`) keeps its source form instead of being escaped.
     pub key_as_written: bool,
+    /// A shorthand property (`{ value }`) of the source, which ngtsc copies as written. It is
+    /// printed as one only while `value` is still the variable of that name.
+    pub shorthand: bool,
 }
 
 impl<'a> LiteralMapEntry<'a> {
     pub fn new(key: Ident<'a>, value: OutputExpression<'a>, quoted: bool) -> Self {
-        Self { key, value, quoted, is_spread: false, key_as_written: false }
+        Self { key, value, quoted, is_spread: false, key_as_written: false, shorthand: false }
     }
 
     pub fn spread(value: OutputExpression<'a>) -> Self {
-        Self { key: Ident::from(""), value, quoted: false, is_spread: true, key_as_written: false }
+        Self { is_spread: true, ..Self::new(Ident::from(""), value, false) }
     }
 
     /// An entry whose key is a quoted key as written in the source.
     pub fn with_key_as_written(key: Ident<'a>, value: OutputExpression<'a>) -> Self {
-        Self { key, value, quoted: true, is_spread: false, key_as_written: true }
+        Self { key_as_written: true, ..Self::new(key, value, true) }
+    }
+
+    /// Whether the entry prints as a shorthand property: it was one in the source, and nothing
+    /// replaced the variable by another expression.
+    pub fn is_shorthand(&self) -> bool {
+        self.shorthand
+            && matches!(&self.value, OutputExpression::ReadVar(var) if var.name == self.key)
     }
 }
 
@@ -1219,6 +1229,7 @@ impl<'a> OutputExpression<'a> {
                         quoted: entry.quoted,
                         is_spread: entry.is_spread,
                         key_as_written: entry.key_as_written,
+                        shorthand: entry.shorthand,
                     });
                 }
                 OutputExpression::LiteralMap(Box::new_in(

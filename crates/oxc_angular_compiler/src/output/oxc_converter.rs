@@ -506,7 +506,10 @@ pub fn convert_plain_properties<'a>(
                 // Convert the value
                 let value = convert_oxc_expression(allocator, &p.value, source_text)?;
 
-                entries.push(LiteralMapEntry::new(key, value, quoted));
+                entries.push(LiteralMapEntry {
+                    shorthand: p.shorthand,
+                    ..LiteralMapEntry::new(key, value, quoted)
+                });
             }
             // Not a plain property, so left out like the ones above.
             ObjectPropertyKind::MethodProperty(_) => continue,
