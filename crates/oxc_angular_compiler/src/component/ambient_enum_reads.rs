@@ -513,7 +513,7 @@ fn reference_symbol(id: &IdentifierReference<'_>, scoping: &Scoping) -> Option<S
 
 /// The members of `e` whose value `scoping` (built with enum evaluation)
 /// holds.
-fn enum_members(e: &TSEnumDeclaration<'_>, scoping: &Scoping) -> EnumMembers {
+pub(super) fn enum_members(e: &TSEnumDeclaration<'_>, scoping: &Scoping) -> EnumMembers {
     let mut members = EnumMembers::default();
     let Some(scope) = e.body.scope_id.get() else { return members };
     for member in &e.body.members {

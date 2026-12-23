@@ -310,7 +310,7 @@ fn create_factory_function<'a>(
 }
 
 /// Creates a useFactory wrapper: `() => factory()`
-fn create_use_factory_wrapper<'a>(
+pub(crate) fn create_use_factory_wrapper<'a>(
     allocator: &'a Allocator,
     factory: &OutputExpression<'a>,
 ) -> OutputExpression<'a> {

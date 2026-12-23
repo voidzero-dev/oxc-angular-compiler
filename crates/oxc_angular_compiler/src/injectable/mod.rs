@@ -16,6 +16,7 @@ mod decorator;
 mod definition;
 mod metadata;
 
+pub(crate) use compiler::create_use_factory_wrapper;
 pub use compiler::{InjectableCompileResult, compile_injectable, compile_injectable_from_metadata};
 pub use decorator::{
     DependencyMetadata, InjectableMetadata, ProvidedInValue, UseClassMetadata, UseExistingMetadata,
