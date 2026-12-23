@@ -589,8 +589,8 @@ fn host_directives_name_the_declaring_file() {
     create_test_file(
         dir.path(),
         "app/defs.ts",
-        "import { Directive } from '@angular/core';
-@Directive({ selector: '[tip]' }) export class Tip {}
+        "import { Directive, Input } from '@angular/core';
+@Directive({ selector: '[tip]' }) export class Tip { @Input() tip: any; }
 @Directive({ selector: '[d2]' }) class Hidden {}
 export { Hidden as Shown };
 export const H = { hidden: Hidden };

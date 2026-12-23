@@ -6075,7 +6075,7 @@ fn test_full_mode_used_when_imports_are_not_provably_empty() {
         let source = format!(
             "import {{ Component, forwardRef }} from '@angular/core';\n\
              const SHARED: any[] = [];\n\
-             class Other {{}}\n\
+             @Component({{ selector: 'other', template: '' }}) class Other {{}}\n\
              @Component({{ selector: 'app-test', {config} template: '<div>@defer {{ <p>x</p> }}</div>' }})\n\
              export class TestComponent {{}}\n"
         );
@@ -10994,20 +10994,16 @@ fn test_class_metadata_lists_any_angular_core_decorator() {
     // Issue #538: `setClassMetadata`'s `ctorParameters` and `propDecorators`
     // filter member/param decorators by the `@angular/core` import alone
     // (`metadata.ts:174-176` and `:190-191` — `isAngularDecorator`), not by a
-    // decorator-name list. A member decorated `@Component()` and a parameter
-    // decorated `@Injectable()` (both imported from `@angular/core`) are
-    // listed; a same-named decorator from another module is not.
-    //
-    // Note: ngtsc rejects a non-DI `@angular/core` decorator on a ctor param
-    // in DI analysis (`Unexpected decorator Injectable on parameter.`),
-    // which oxc now reports too (#550); the metadata emit assertion below
-    // still verifies the filter's own semantics on the emitted code.
+    // decorator-name list. A member decorated `@Component()` (imported from
+    // `@angular/core`) is listed; a same-named decorator from another module
+    // is not.
     let allocator = Allocator::default();
     let source = r"
-import { Component, Inject, Injectable } from '@angular/core';
+import { Component, Inject } from '@angular/core';
 import { Inject as ForeignInject } from 'not-angular';
 
 const TOKEN = 'token';
+class Dep {}
 
 @Component({ selector: 'app-test', template: '' })
 export class TestComponent {
@@ -11022,8 +11018,7 @@ export class TestComponent {
 
     constructor(
         @Inject(TOKEN) known: any,
-        @Injectable() customDec: any,
-        @ForeignInject(TOKEN) foreign: any,
+        @ForeignInject(TOKEN) foreign: Dep,
     ) {}
 }
 ";
@@ -11031,14 +11026,7 @@ export class TestComponent {
     let options = ComponentTransformOptions::default();
     let result =
         transform_angular_file(&allocator, "test.component.ts", source, Some(&options), None);
-    assert!(
-        result
-            .diagnostics
-            .iter()
-            .any(|d| format!("{d}").contains("Unexpected decorator Injectable on parameter.")),
-        "Should report DECORATOR_UNEXPECTED for @Injectable on a ctor param: {:?}",
-        result.diagnostics
-    );
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
 
     let compact: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
 
@@ -11068,14 +11056,29 @@ export class TestComponent {
     assert!(
         compact.contains(
             "{type:undefined,decorators:[{type:Inject,args:[TOKEN]}]},\
-             {type:undefined,decorators:[{type:Injectable}]},\
-             {type:undefined,decorators:[]}"
+             {type:Dep,decorators:[]}"
         ),
         "ctorParameters should list @angular/core decorators and [] for the foreign one. Got:\n{}",
         result.code
     );
 
     insta::assert_snapshot!("class_metadata_angular_core_decorators", result.code);
+
+    // ngtsc rejects a non-DI `@angular/core` decorator on a ctor param (#550),
+    // so it emits no metadata for the class.
+    let source = source.replace("@Inject(TOKEN) known: any,", "@Injectable() customDec: any,");
+    let source = source.replace("{ Component, Inject }", "{ Component, Inject, Injectable }");
+    let result =
+        transform_angular_file(&allocator, "test.component.ts", &source, Some(&options), None);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| format!("{d}").contains("Unexpected decorator Injectable on parameter.")),
+        "Should report DECORATOR_UNEXPECTED for @Injectable on a ctor param: {:?}",
+        result.diagnostics
+    );
+    assert!(!result.code.contains("setClassMetadata"), "Output:\n{}", result.code);
 }
 
 // =========================================================================
@@ -11913,16 +11916,9 @@ export class MyPipe implements PipeTransform {
 
     let result = transform_angular_file(&allocator, "my.pipe.ts", source, None, None);
 
-    assert_eq!(result.dts_declarations.len(), 1);
-    let decl = &result.dts_declarations[0];
-    assert_eq!(decl.class_name, "MyPipe");
-
-    // When pipe name is None, should emit `null` (not `""`)
-    assert!(
-        decl.members.contains("static ɵpipe: i0.ɵɵPipeDeclaration<MyPipe, null, true>;"),
-        "Should use null for missing pipe name. Got:\n{}",
-        decl.members
-    );
+    let codes: Vec<_> = result.diagnostics.iter().map(|d| d.code.to_string()).collect();
+    assert_eq!(codes, ["NG2002"]);
+    assert!(result.dts_declarations.is_empty());
 }
 
 #[test]
@@ -14207,17 +14203,10 @@ export class AppComponent {}
 
 /// An interpolated `${...}` whose identifier is NOT a known const is a
 /// non-string selector upstream (`createValueHasWrongTypeError`, shared.ts:
-/// `selector must be a string` for components too): the diagnostic is
-/// reported while the emitted `ɵcmp` still falls back to `ng-component`.
-///
-/// Scope: this test asserts ONLY on the diagnostic and the `ɵcmp` selectors
-/// field. Since #299 turned `emit_class_metadata` on by default, the raw
-/// `${UNRESOLVED}-tag` template literal is intentionally preserved verbatim
-/// inside `ɵsetClassMetadata(..., [{ type: Component, args: [...] }], ...)`
-/// to mirror ngc's behavior — that's metadata for runtime tooling and is not
-/// the compiled selector itself.
+/// `selector must be a string` for components too), so ngc doesn't compile the
+/// class.
 #[test]
-fn component_template_literal_unresolved_identifier_drops_field() {
+fn component_template_literal_unresolved_identifier_is_an_error() {
     let allocator = Allocator::default();
     let source = r#"
 import { Component } from '@angular/core';
@@ -14230,7 +14219,6 @@ import { Component } from '@angular/core';
 export class UnresolvedComponent {}
 "#;
     let result = transform_angular_file(&allocator, "u.component.ts", source, None, None);
-    // The unresolved interpolation is reported — but the pipeline still emits.
     assert!(
         result.diagnostics.iter().any(|d| format!("{d}")
             == "selector must be a string Value could not be determined statically."),
@@ -14238,30 +14226,13 @@ export class UnresolvedComponent {}
         result.diagnostics
     );
 
-    // The unresolved interpolation must not appear inside the `ɵcmp`'s
-    // `selectors:` slot — that's the compiled selector that actually drives
-    // template matching.
-    let cmp_start = result.code.find("ɵɵdefineComponent({").expect("ɵcmp missing");
-    let cmp_section = &result.code[cmp_start..];
-    let cmp_end = cmp_section.find("})").expect("ɵcmp not terminated");
-    let cmp_def = &cmp_section[..cmp_end];
-    assert!(
-        !cmp_def.contains("${UNRESOLVED}-tag"),
-        "Unresolved interpolation must not leak verbatim into ɵcmp.\nɵcmp:\n{cmp_def}"
-    );
-    // And the compiled selector must fall back to the default tag, matching
-    // ngc's behavior when a metadata interpolation can't be resolved.
-    assert!(
-        cmp_def.contains(r#"selectors:[["ng-component"]]"#),
-        "Selector should fall back to `ng-component`.\nɵcmp:\n{cmp_def}"
-    );
+    assert!(!result.code.contains("ɵcmp"), "ɵcmp:\n{}", result.code);
 }
 
 /// The same `selector must be a string` check for a resolved non-string:
-/// `selector: 42` on @Component errors, and the `ɵcmp` still emits the
-/// `ng-component` fallback.
+/// `selector: 42` on @Component errors.
 #[test]
-fn component_non_string_selector_reports_error_and_falls_back() {
+fn component_non_string_selector_is_an_error() {
     let allocator = Allocator::default();
     let source = r#"
 import { Component } from '@angular/core';
@@ -14276,14 +14247,7 @@ export class C {}
         result.diagnostics
     );
 
-    let cmp_start = result.code.find("ɵɵdefineComponent({").expect("ɵcmp missing");
-    let cmp_section = &result.code[cmp_start..];
-    let cmp_end = cmp_section.find("})").expect("ɵcmp not terminated");
-    let cmp_def = &cmp_section[..cmp_end];
-    assert!(
-        cmp_def.contains(r#"selectors:[["ng-component"]]"#),
-        "Selector should fall back to `ng-component`.\nɵcmp:\n{cmp_def}"
-    );
+    assert!(!result.code.contains("ɵcmp"), "ɵcmp:\n{}", result.code);
 }
 
 // =============================================================================
@@ -14292,9 +14256,7 @@ export class C {}
 // ngtsc maps `selector: ''` to the default selector (`resolved === '' ?
 // defaultSelector : resolved` in annotations/directive/src/shared.ts). For
 // components the default is `ng-component`, identical to a missing selector;
-// for directives the default is `null`, which raises NG2004 (directive
-// diagnostics are tracked separately — OXC emits no `selectors` entry here,
-// which is also the closest non-error output).
+// for directives the default is `null`, which raises NG2004.
 
 #[test]
 fn component_empty_selector_falls_back_to_ng_component() {
@@ -14327,7 +14289,7 @@ export class C {}
 }
 
 #[test]
-fn directive_empty_selector_emits_no_invalid_selectors() {
+fn directive_empty_selector_is_an_error() {
     // Upstream, `selector: ''` on @Directive resolves to the `null` default
     // selector and raises NG2004 (DIRECTIVE_MISSING_SELECTOR). It must NOT
     // fall back to `ng-component` (that fallback is component-only).
@@ -14348,18 +14310,7 @@ export class D {}
         result.diagnostics
     );
 
-    let dir_start = result.code.find("ɵɵdefineDirective({").expect("ɵdir missing");
-    let dir_section = &result.code[dir_start..];
-    let dir_end = dir_section.find("})").expect("ɵdir not terminated");
-    let dir_def = &dir_section[..dir_end];
-    assert!(
-        !dir_def.contains("selectors"),
-        "Empty directive selector must not emit `selectors`.\nɵdir:\n{dir_def}"
-    );
-    assert!(
-        !dir_def.contains("ng-component"),
-        "Directives must not get the component default selector.\nɵdir:\n{dir_def}"
-    );
+    assert!(!result.code.contains("ɵdir"), "ɵdir:\n{}", result.code);
 }
 
 // =============================================================================
@@ -14641,19 +14592,19 @@ fn angular_core_service_decorator_hoists_referenced_const() {
     let allocator = Allocator::default();
     let source = r#"
 import { Service } from '@angular/core';
-@Service({ autoProvided: FLAG })
+@Service({ factory: FACTORY })
 export class MyService {}
-const FLAG = false;
+const FACTORY = () => new MyService();
 "#;
     let result = transform_angular_file(&allocator, "my.service.ts", source, None, None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
 
-    let flag_pos = result.code.find("const FLAG").expect("FLAG missing");
+    let factory_pos = result.code.find("const FACTORY").expect("FACTORY missing");
     let class_pos = result.code.find("class MyService").expect("class missing");
     assert!(
-        flag_pos < class_pos,
-        "@angular/core @Service must hoist `const FLAG` above the class. \
-         flag@{flag_pos} class@{class_pos}\nCode:\n{}",
+        factory_pos < class_pos,
+        "@angular/core @Service must hoist `const FACTORY` above the class. \
+         factory@{factory_pos} class@{class_pos}\nCode:\n{}",
         result.code
     );
 }
@@ -16739,10 +16690,10 @@ const TOKEN = 'tok';
 /// runtime DI token.
 ///
 /// A type-only import is erased at runtime, so neither a namespace import for
-/// the module nor a `directiveInject(i1.MyService)` call may be generated. The
-/// factory body must instead be `ɵɵinvalidFactory()`.
+/// the module nor a `directiveInject(i1.MyService)` call may be generated. ngtsc
+/// reports it and doesn't compile the class.
 #[test]
-fn test_component_type_only_import_emits_invalid_factory() {
+fn test_component_type_only_import_is_an_error() {
     let allocator = Allocator::default();
 
     let source = r"
@@ -16786,18 +16737,13 @@ export class X {
         "Must not emit a bare `directiveInject(MyService)` for a type-only import.\nOutput:\n{code}"
     );
 
-    let factory_section =
-        code.split("ɵfac").nth(1).expect("Should have a factory definition (ɵfac)");
-    assert!(
-        factory_section.contains("ɵɵinvalidFactory()"),
-        "Type-only DI param must produce `ɵɵinvalidFactory()`. Factory:\n{factory_section}"
-    );
+    assert!(!code.contains("ɵfac"), "The class must not be compiled.\nOutput:\n{code}");
 }
 
 /// Issue #288: `import { type MyService }` (inline type specifier) must behave
 /// the same as a declaration-level `import type`.
 #[test]
-fn test_component_inline_type_specifier_emits_invalid_factory() {
+fn test_component_inline_type_specifier_is_an_error() {
     let allocator = Allocator::default();
 
     let source = r"
@@ -16835,16 +16781,11 @@ export class X {
         "Must not emit namespace-prefixed `i1.MyService` for a type-only specifier.\nOutput:\n{code}"
     );
 
-    let factory_section =
-        code.split("ɵfac").nth(1).expect("Should have a factory definition (ɵfac)");
-    assert!(
-        factory_section.contains("ɵɵinvalidFactory()"),
-        "Inline `type` specifier DI param must produce `ɵɵinvalidFactory()`. Factory:\n{factory_section}"
-    );
+    assert!(!code.contains("ɵfac"), "The class must not be compiled.\nOutput:\n{code}");
 }
 
-/// Issue #288: directives with type-only DI tokens must also emit
-/// `ɵɵinvalidFactory()` instead of a runtime namespace reference.
+/// Issue #288: directives with type-only DI tokens must also not emit a runtime
+/// namespace reference. One without a selector has `ɵɵinvalidFactory()`.
 #[test]
 fn test_directive_type_only_import_emits_invalid_factory() {
     let allocator = Allocator::default();
@@ -16872,6 +16813,12 @@ export class XDirective {
           Find more at https://angular.dev/errors/NG2003"]
     );
 
+    assert!(!result.code.contains("ɵfac"), "The class must not be compiled:\n{}", result.code);
+
+    // Without a selector it may be a base class, so ngtsc doesn't check it.
+    let source = source.replace("selector: '[appX]',", "");
+    let result = transform_angular_file(&allocator, "x.directive.ts", &source, None, None);
+    assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
     let code = &result.code;
 
     assert!(
