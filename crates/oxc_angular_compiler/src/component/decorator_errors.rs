@@ -18,7 +18,8 @@ use crate::diagnostics::{ErrorCode, FatalError, ng_error, ng_warning};
 use crate::directive::{
     CtorKind, Evaluator, InheritedCtor, RefKind, StringConsts, Value, angular_class_decorator,
     angular_core_decorator, angular_member_decorator, class_decorator_config, config_property,
-    decorator_written_name, evaluate_boolean, unwrap_expression, value_error, value_node_span,
+    decorator_written_name, evaluate_boolean, member_name, unwrap_expression, value_error,
+    value_node_span,
 };
 use crate::pipe::pipe_has_no_metadata;
 
@@ -61,7 +62,8 @@ const LIFECYCLE_HOOKS: &[&str] = &[
 
 /// NG2007 for a class without any decorator that has a lifecycle hook or a
 /// member with one of Angular's decorators
-/// (`DirectiveDecoratorHandler.findClassFieldWithAngularFeatures`).
+/// (`DirectiveDecoratorHandler.findClassFieldWithAngularFeatures`). A member
+/// without a name for ngtsc, such as `['ngOnInit']() {}`, doesn't count.
 pub(super) fn undecorated_class_error<'a>(
     class: &'a Class<'a>,
     consts: &StringConsts<'a>,
@@ -71,18 +73,20 @@ pub(super) fn undecorated_class_error<'a>(
         return None;
     }
     let uses_angular = class.body.body.iter().any(|member| {
-        let is_hook = matches!(member, ClassElement::MethodDefinition(method)
-            if !method.r#static && method.kind == MethodDefinitionKind::Method)
-            && member
-                .static_name()
-                .is_some_and(|name| LIFECYCLE_HOOKS.iter().any(|hook| name == *hook));
+        let is_hook = || {
+            matches!(member, ClassElement::MethodDefinition(method)
+                if !method.r#static && method.kind == MethodDefinitionKind::Method)
+                && member_name(member).is_some_and(|name| LIFECYCLE_HOOKS.contains(&&*name))
+        };
         let decorators = match member {
             ClassElement::MethodDefinition(member) => &member.decorators,
             ClassElement::PropertyDefinition(member) => &member.decorators,
             ClassElement::AccessorProperty(member) => &member.decorators,
             _ => return false,
         };
-        is_hook || decorators.iter().any(|d| angular_member_decorator(d, Some(consts)).is_some())
+        is_hook()
+            || (decorators.iter().any(|d| angular_member_decorator(d, Some(consts)).is_some())
+                && member_name(member).is_some())
     });
     uses_angular.then(|| {
         ng_error(

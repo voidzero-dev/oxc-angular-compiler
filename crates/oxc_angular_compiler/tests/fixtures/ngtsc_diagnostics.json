@@ -2393,6 +2393,34 @@
         "lib.ts": "import { Directive } from '@angular/core';\n@Directive({ selector: '[o]' }) export class Other {}\nexport const LIST = [Other];\nexport function make() { return Other; }\n"
       },
       "errors": []
+    },
+    {
+      "name": "undecorated_member_names",
+      "files": {
+        "undecorated_member_names.ts": "import {Directive, HostBinding, Input} from '@angular/core';\nexport class Hook { ngOnInit() {} }\nexport class StringHook { 'ngOnInit'() {} }\nexport class ComputedHook { ['ngOnInit']() {} }\nexport class Named { @Input() a = 1; }\nexport class StringNamed { @Input() 'a-b' = 1; }\nexport class NumberNamed { @Input() 1 = 2; }\nexport class ComputedNamed { @Input() ['a'] = 2; }\nexport class TemplateNamed { @HostBinding('title') [`a`] = 2; }\n@Directive() export class D { @Input() [`a`] = 2; }\n"
+      },
+      "errors": [
+        {
+          "code": "NG2007",
+          "at": "2:14+4",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "3:14+10",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "5:14+5",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "6:14+11",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        }
+      ]
     }
   ]
 }

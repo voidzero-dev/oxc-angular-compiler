@@ -81,7 +81,7 @@ pub(crate) use metadata::{
 };
 pub(crate) use property_decorators::{
     IO_ACCESS, QUERY_ACCESS, initializer_api_access_error, literal_alias, member_access_level,
-    signal_query_call_error,
+    member_name, signal_query_call_error,
 };
 pub(crate) use property_decorators::{
     angular_class_decorator, angular_core_decorator, angular_core_identifier,
