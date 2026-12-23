@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
-import { normalizePath, resolveConfig, type InlineConfig } from 'vite'
+import { build, normalizePath, resolveConfig, type InlineConfig, type Rolldown } from 'vite'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import { buildOptimizerPlugin } from '../vite-plugin/angular-build-optimizer-plugin.js'
@@ -34,8 +34,10 @@ function createPlugin() {
 async function optimize(file: string, plugin = createPlugin()) {
   // Vite passes forward-slash ids to transform hooks, also on Windows.
   const id = normalizePath(join(root, 'node_modules', file))
-  const result = await (plugin as any).transform.handler.call({}, readFileSync(id, 'utf-8'), id)
-  return result.code as string
+  const code = readFileSync(id, 'utf-8')
+  // Nothing is returned for a file the optimizer does not change.
+  const result = await (plugin as any).transform.handler.call({}, code, id)
+  return (result?.code ?? code) as string
 }
 
 const ZONE = `var Zone2 = loadZone();
@@ -44,6 +46,10 @@ patchCommon(Zone2);
 const PUBLISH_FACADE = `publishFacade(_global);
 `
 const TOKEN = `const TOKEN = new InjectionToken('TOKEN');
+const VERSION = new Version('22.0.0');
+`
+// `TOKEN` in a file that may have side effects. `new InjectionToken()` has none in any file.
+const ONLY_TOKEN_MARKED = `const TOKEN = /* @__PURE__ */ new InjectionToken('TOKEN');
 const VERSION = new Version('22.0.0');
 `
 const STATIC_MEMBERS = `let Service = class Service {};
@@ -106,6 +112,109 @@ describe('build optimizer: source maps', () => {
   })
 })
 
+describe('build optimizer: which files', () => {
+  // As in the Angular CLI, whose loader optimizes every script of the bundle.
+  it('optimizes application code and libraries of any layout', async () => {
+    const lib = (unused: string) => `import * as i0 from '@angular/core';
+import { InjectionToken } from '@angular/core';
+export const TOKEN_${unused} = new InjectionToken('${unused}');
+export class Service_${unused} {}
+Service_${unused}.ɵfac = () => new Service_${unused}();
+Service_${unused}.ctorParameters = () => [{ type: i0.Injector }];
+(() => { i0.ɵsetClassMetadata(Service_${unused}, [], null, null); })();
+`
+    writePackage('fesm2022-less', undefined, { 'dist/index.js': lib('UnusedLib') })
+    writePackage('plain', undefined, { 'index.js': 'globalThis.plain = unusedCall();\n' })
+    writePackage('@angular/plain', false, { 'index.js': 'export const p = angularCall();\n' })
+    const file = (name: string, code: string) => writeFileSync(join(root, name), code)
+    file(
+      'main.ts',
+      `import 'plain';
+import '@angular/plain';
+import { used } from './tokens';
+import 'fesm2022-less/dist/index.js';
+globalThis.used = used;
+`,
+    )
+    file(
+      'tokens.ts',
+      `import { InjectionToken } from '@angular/core';
+export const unused = new InjectionToken<string>('UnusedToken', { factory: () => '' });
+export const used: string = 'used';
+export enum UnusedEnum { InjectionToken = 1 }
+`,
+    )
+
+    const optimizer = createPlugin() as any
+    const seen: string[] = []
+    const { handler } = optimizer.transform
+    optimizer.transform.handler = function (code: string, id: string) {
+      seen.push(normalizePath(id).slice(normalizePath(root).length + 1))
+      return handler.call(this, code, id)
+    }
+    const result = (await build({
+      root,
+      configFile: false,
+      logLevel: 'silent',
+      mode: 'production',
+      plugins: [optimizer],
+      build: {
+        write: false,
+        minify: false,
+        lib: { entry: join(root, 'main.ts'), formats: ['es'] },
+        rolldownOptions: { external: ['@angular/core'], treeshake: { moduleSideEffects: true } },
+      },
+    })) as Rolldown.RolldownOutput[]
+    const { code } = [result].flat()[0]!.output[0]!
+
+    expect(code).toContain('unusedCall()')
+    expect(code).toContain('globalThis.used = ')
+    for (const unused of ['UnusedLib', 'UnusedToken', 'UnusedEnum', 'angularCall']) {
+      expect(code).not.toContain(unused)
+    }
+    // `main.ts` and `plain` have nothing for it.
+    expect(seen.sort()).toEqual([
+      'node_modules/@angular/plain/index.js',
+      'node_modules/fesm2022-less/dist/index.js',
+      'tokens.ts',
+    ])
+  })
+
+  it('returns nothing for code it does not change, to keep its source map', async () => {
+    const plugin = createPlugin()
+    const run = (code: string) => (plugin as any).transform.handler.call({}, code, '/repo/a.ts')
+    expect(await run('export const decorators = []; foo();')).toBeUndefined()
+    expect((await run('new InjectionToken("a");')).code).toBe(
+      '/* @__PURE__ */ new InjectionToken("a");',
+    )
+  })
+
+  it('leaves JIT builds alone, which read the metadata it removes', async () => {
+    const plugin = buildOptimizerPlugin({
+      jit: true,
+      sourcemap: false,
+      thirdPartySourcemaps: false,
+    })
+    ;(plugin as any).config({ mode: 'production' })
+    expect(await (plugin as any).transform.handler.call({}, STATIC_MEMBERS, '/a.js')).toBe(
+      undefined,
+    )
+  })
+
+  it('wraps classes with __decorate calls in packages without side effects', async () => {
+    const code = `let Store = class Store {};
+Store = __decorate([Injectable()], Store);
+export { Store };
+`
+    writePackage('decorated', undefined, { 'index.js': code })
+    writePackage('decorated-pure', false, { 'index.js': code })
+    expect(await optimize('decorated/index.js')).toBe(code)
+    expect(await optimize('decorated-pure/index.js')).toContain(
+      'let Store = /* @__PURE__ */ (() => {',
+    )
+  })
+})
+
 describe('build optimizer: package sideEffects', () => {
   it('keeps top-level calls of zone.js, which is not an @angular package', async () => {
     const code = await optimize('zone.js/fesm2015/zone.js')
@@ -145,10 +254,10 @@ describe('build optimizer: package sideEffects', () => {
     expect(code).toContain("/* @__PURE__ */ new InjectionToken('TOKEN')")
   })
 
-  it('only marks top-level calls pure in @angular packages, like the Angular CLI', async () => {
+  it('only marks all top-level calls pure in @angular packages, like the Angular CLI', async () => {
     const code = await optimize('@ngrx/store/fesm2022/ngrx-store.mjs')
 
-    expect(code).not.toContain('__PURE__')
+    expect(code).toBe(ONLY_TOKEN_MARKED)
   })
 
   it('still wraps static members of packages with side effects', async () => {
@@ -160,13 +269,13 @@ describe('build optimizer: package sideEffects', () => {
   it('keeps top-level calls of an @angular package without a sideEffects field', async () => {
     const code = await optimize('@angular/build/fesm2022/build.mjs')
 
-    expect(code).not.toContain('__PURE__')
+    expect(code).toBe(ONLY_TOKEN_MARKED)
   })
 
   it('keeps top-level calls of an @angular package with sideEffects: true', async () => {
     const code = await optimize('@angular/upgrade/fesm2022/upgrade.mjs')
 
-    expect(code).not.toContain('__PURE__')
+    expect(code).toBe(ONLY_TOKEN_MARKED)
   })
 
   it('ignores sideEffects array entries that are not strings', async () => {
@@ -185,7 +294,7 @@ describe('build optimizer: package sideEffects', () => {
   it('treats an invalid package.json as having side effects and still runs the other passes', async () => {
     const code = await optimize('@angular/broken/fesm2022/broken.mjs')
 
-    expect(code).not.toContain("/* @__PURE__ */ new InjectionToken('TOKEN')")
+    expect(code).toContain("const VERSION = new Version('22.0.0')")
     expect(code).toMatch(/let Service = \/\*\s*[@#]__PURE__\s*\*\/ \(\(\) => \{/)
   })
 
@@ -197,7 +306,7 @@ describe('build optimizer: package sideEffects', () => {
       '__PURE__',
     )
     expect(await optimize('@angular/compiler/fesm2022/other.mjs', plugin)).toContain('__PURE__')
-    expect(await optimize('@angular/build/fesm2022/build.mjs', plugin)).not.toContain('__PURE__')
+    expect(await optimize('@angular/build/fesm2022/build.mjs', plugin)).toBe(ONLY_TOKEN_MARKED)
   })
 })
 
