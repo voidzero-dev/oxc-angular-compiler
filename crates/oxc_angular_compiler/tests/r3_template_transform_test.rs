@@ -3382,6 +3382,7 @@ mod boundary_blocks {
 mod nodes_with_errors {
     use super::*;
 
+    use oxc_angular_compiler::ast::r3::R3TemplateAttr;
     use oxc_span::Span;
 
     /// Calls `check` with the nodes of `template` and the errors of the transform.
@@ -3412,6 +3413,40 @@ mod nodes_with_errors {
         with_nodes(template, Some(AngularVersion::new(21, 2, 0)), |nodes, errors| {
             assert_eq!(errors, ["@for loop must have a \"track\" expression"]);
             assert!(nodes.is_empty(), "{nodes:?}");
+        });
+    }
+
+    #[test]
+    fn reads_every_structural_directive() {
+        let template = r#"<p *a="x" *b *c="let d = e"></p>"#;
+        with_nodes(template, None, |nodes, errors| {
+            let error = "Can't have multiple template bindings on one element. \
+                         Use only one attribute prefixed with *";
+            assert_eq!(errors, [error, error]);
+            let [R3Node::Template(node)] = nodes else { panic!("{nodes:?}") };
+            let attribute = |attribute: &R3TemplateAttr<'_>| match attribute {
+                R3TemplateAttr::Text(it) => {
+                    format!("{} {}", it.name, &template[span(it.source_span)])
+                }
+                R3TemplateAttr::Bound(it) => {
+                    format!("[{}] {}", it.name, &template[span(it.source_span)])
+                }
+            };
+            let attributes: Vec<_> = node.template_attrs.iter().map(attribute).collect();
+            assert_eq!(attributes, ["b b", "c c", "[a] a=\"x"]);
+            let [variable] = node.variables.as_slice() else { panic!("{:?}", node.variables) };
+            assert_eq!((variable.name.as_str(), variable.value.as_str()), ("d", "e"));
+        });
+    }
+
+    #[test]
+    fn hoists_the_attributes_of_a_component() {
+        with_nodes(r#"<Comp *a="x" b (c)="d" [e]="f" />"#, None, |nodes, errors| {
+            assert!(errors.is_empty(), "{errors:?}");
+            let [R3Node::Template(node)] = nodes else { panic!("{nodes:?}") };
+            assert_eq!(node.attributes[0].name, "b");
+            assert_eq!(node.outputs[0].name, "c");
+            assert_eq!(node.inputs[0].name, "e");
         });
     }
 
@@ -3458,5 +3493,9 @@ mod nodes_with_errors {
             );
             assert!(nodes.is_empty(), "{nodes:?}");
         });
+    }
+
+    fn span(span: Span) -> std::ops::Range<usize> {
+        span.start as usize..span.end as usize
     }
 }
