@@ -2088,6 +2088,96 @@
           "message": "Duplicate decorated properties found on class 'A9': g"
         }
       ]
+    },
+    {
+      "name": "strict_standalone",
+      "options": {
+        "strictStandalone": true
+      },
+      "files": {
+        "strict_standalone.ts": "import { Component, Directive, NgModule, Pipe } from '@angular/core';\nconst no = false;\n@Component({ selector: 'a-1', template: '', standalone: false }) export class A1 {}\n@Directive({ selector: '[a-2]', standalone: no }) export class A2 {}\n@Pipe({ name: 'a3', standalone: false }) export class A3 { transform() {} }\n@Component({ selector: 'a-4', template: '{{a b}}', standalone: false }) export class A4 {}\n@Component({ selector: 'a-5', standalone: false }) export class A5 {}\n@Component({ selector: 'a-6', template: '', standalone: false, imports: [] }) export class A6 {}\n@Component({ selector: 'a-7', template: '', standalone: false, encapsulation: 9 as any }) export class A7 {}\n@Directive({ selector: ':not(', standalone: false }) export class A8 {}\n@Pipe({ name: 1 as any, standalone: false }) export class A9 { transform() {} }\n@NgModule({ declarations: [A2, A3, A6] }) export class M1 {}\n@NgModule({ declarations: [A3] }) export class M2 {}\n// Fine ones.\n@Component({ selector: 'v-1', template: '' }) export class V1 {}\n@Directive({ selector: '[v-2]', standalone: true }) export class V2 {}\n@Pipe({ name: 'v3', standalone: !no }) export class V3 { transform() {} }\n"
+      },
+      "errors": [
+        {
+          "code": "NG2023",
+          "at": "3:57+5",
+          "message": "Only standalone components/directives are allowed when 'strictStandalone' is enabled"
+        },
+        {
+          "code": "NG2023",
+          "at": "4:45+2",
+          "message": "Only standalone components/directives are allowed when 'strictStandalone' is enabled"
+        },
+        {
+          "code": "NG2023",
+          "at": "5:33+5",
+          "message": "Only standalone pipes are allowed when 'strictStandalone' is enabled"
+        },
+        {
+          "code": "NG6007",
+          "at": "5:55+2",
+          "message": "The Pipe 'A3' is declared by more than one NgModule",
+          "related": [
+            "12:32+2 'A3' is listed in the declarations of the NgModule 'M1'",
+            "13:28+2 'A3' is listed in the declarations of the NgModule 'M2'"
+          ]
+        },
+        {
+          "code": "NG5002",
+          "at": "6:42+7",
+          "message": "Unexpected token 'b' at column 3 in [a b]"
+        },
+        {
+          "code": "NG2023",
+          "at": "6:64+5",
+          "message": "Only standalone components/directives are allowed when 'strictStandalone' is enabled"
+        },
+        {
+          "code": "NG2001",
+          "at": "7:1+50",
+          "message": "@Component is missing a template. Add either a `template` or `templateUrl`"
+        },
+        {
+          "code": "NG2023",
+          "at": "7:43+5",
+          "message": "Only standalone components/directives are allowed when 'strictStandalone' is enabled"
+        },
+        {
+          "code": "NG2023",
+          "at": "8:57+5",
+          "message": "Only standalone components/directives are allowed when 'strictStandalone' is enabled"
+        },
+        {
+          "code": "NG2010",
+          "at": "8:73+2",
+          "message": "'imports' is only valid on a component that is standalone",
+          "related": [
+            "8:92+2 Did you forget to add 'standalone: true' to this @Component?"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "9:79+8",
+          "message": "encapsulation must be a member of ViewEncapsulation enum from @angular/core Value is of type 'number'"
+        },
+        {
+          "code": "NG2023",
+          "at": "10:45+5",
+          "message": "Only standalone components/directives are allowed when 'strictStandalone' is enabled"
+        },
+        {
+          "code": "NG1010",
+          "at": "11:15+8",
+          "message": "@Pipe.name must be a string Value is of type 'number'"
+        }
+      ]
+    },
+    {
+      "name": "without_strict_standalone",
+      "files": {
+        "without_strict_standalone.ts": "import { Component, Directive, Pipe } from '@angular/core';\n@Component({ selector: 'a-1', template: '', standalone: false }) export class A1 {}\n@Directive({ selector: '[a-2]', standalone: false }) export class A2 {}\n@Pipe({ name: 'a3', standalone: false }) export class A3 { transform() {} }\n"
+      },
+      "errors": []
     }
   ]
 }

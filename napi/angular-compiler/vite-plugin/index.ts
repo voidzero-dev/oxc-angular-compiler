@@ -287,6 +287,16 @@ export interface PluginOptions {
   strictInjectionParameters?: boolean
 
   /**
+   * Angular's `strictStandalone` compiler option: a component, directive or
+   * pipe with `standalone: false` fails the build (NG2023). Not used with
+   * `jit`. This option is the value used, not the one in the tsconfig, and the
+   * plugin warns about a different one, as for `strictInjectionParameters`.
+   *
+   * Default: `false`, as in ngtsc.
+   */
+  strictStandalone?: boolean
+
+  /**
    * Angular's `enableTemplateSourceLocations` compiler option: each template view
    * calls `ɵɵattachSourceLocations`, which puts a `data-ng-source-location`
    * attribute (`path@o:offset,l:line,c:column`) on every element. The call is not
@@ -519,6 +529,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     enableI18nLegacyMessageIdFormat: options.enableI18nLegacyMessageIdFormat ?? false,
     forbidOrphanComponents: options.forbidOrphanComponents ?? false,
     strictInjectionParameters: options.strictInjectionParameters ?? false,
+    strictStandalone: options.strictStandalone ?? false,
     enableTemplateSourceLocations: options.enableTemplateSourceLocations ?? false,
     rootDirs: options.rootDirs?.map((dir) => resolve(workspaceRoot, dir)),
   }
@@ -940,6 +951,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       enableI18nLegacyMessageIdFormat: pluginOptions.enableI18nLegacyMessageIdFormat,
       forbidOrphanComponents: pluginOptions.forbidOrphanComponents,
       strictInjectionParameters: pluginOptions.strictInjectionParameters,
+      strictStandalone: pluginOptions.strictStandalone,
       enableTemplateSourceLocations: pluginOptions.enableTemplateSourceLocations,
       // ngtsc makes output paths relative to its root dirs (`rootDir`, else the
       // working directory); `workspaceRoot` (the working directory by default)
@@ -1080,7 +1092,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
    * Vite's `tsconfig` (Vite 8.3+, from Vite's root), else the
    * `tsconfig.json` in Vite's root (the one Vite strips TypeScript with
    * there) when that file exists. The compiler reads module aliases from it
-   * and `strictInjectionParameters` is compared with it. Without a resolved
+   * and `strictInjectionParameters` and `strictStandalone` are compared with it. Without a resolved
    * Vite config (plain Rolldown, tsdown), the root is `workspaceRoot`.
    */
   function appTsconfigPath(config: ResolvedConfig | undefined): string | undefined {
@@ -1107,30 +1119,33 @@ export function angular(options: PluginOptions = {}): Plugin[] {
 
   /**
    * Warn once when the tsconfig's `angularCompilerOptions` set
-   * `strictInjectionParameters` to another value than the plugin compiles
-   * with: the plugin does not apply the tsconfig's value, so the build would
-   * accept (or reject) constructors that `ng build` rejects (or accepts).
-   * Not in JIT mode, which does not use the option, nor for `vite preview`,
-   * which compiles nothing.
+   * `strictInjectionParameters` or `strictStandalone` to another value than the
+   * plugin compiles with: the plugin does not apply the tsconfig's value, so
+   * the build would accept (or reject) classes that `ng build` rejects (or
+   * accepts). Not in JIT mode, which does not use the options, nor for
+   * `vite preview`, which compiles nothing.
    */
-  function warnStrictInjectionParametersMismatch(config: ResolvedConfig): void {
+  function warnStrictOptionMismatch(config: ResolvedConfig): void {
     if (pluginOptions.jit || previewOnly) return
     const tsconfig = appTsconfigPath(config)
     if (tsconfig === undefined) return
-    const fromTsconfig = readAngularCompilerOptions(tsconfig)?.strictInjectionParameters
-    const used = pluginOptions.strictInjectionParameters
-    if (typeof fromTsconfig !== 'boolean' || fromTsconfig === used) return
-    const name = relative(process.cwd(), tsconfig) || tsconfig
-    // Tests hand the hook a partial config.
-    const logger = config.logger ?? console
-    logger.warn(
-      `[@oxc-angular/vite] ${name} sets angularCompilerOptions.strictInjectionParameters ` +
-        `to ${fromTsconfig}, but the plugin's strictInjectionParameters option is ${used}` +
-        `${options.strictInjectionParameters === undefined ? ' (its default)' : ''}. ` +
-        `The plugin does not apply the tsconfig's value: this build uses ${used}. ` +
-        `To align them, pass \`strictInjectionParameters: ${fromTsconfig}\` to angular() ` +
-        `(or change the tsconfig).`,
-    )
+    const angularOptions = readAngularCompilerOptions(tsconfig)
+    for (const option of ['strictInjectionParameters', 'strictStandalone'] as const) {
+      const fromTsconfig = angularOptions?.[option]
+      const used = pluginOptions[option]
+      if (typeof fromTsconfig !== 'boolean' || fromTsconfig === used) continue
+      const name = relative(process.cwd(), tsconfig) || tsconfig
+      // Tests hand the hook a partial config.
+      const logger = config.logger ?? console
+      logger.warn(
+        `[@oxc-angular/vite] ${name} sets angularCompilerOptions.${option} ` +
+          `to ${fromTsconfig}, but the plugin's ${option} option is ${used}` +
+          `${options[option] === undefined ? ' (its default)' : ''}. ` +
+          `The plugin does not apply the tsconfig's value: this build uses ${used}. ` +
+          `To align them, pass \`${option}: ${fromTsconfig}\` to angular() ` +
+          `(or change the tsconfig).`,
+      )
+    }
   }
 
   /**
@@ -1187,7 +1202,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       configResolved(config) {
         resolvedConfig = config
         pluginOptions.angularVersion = angularVersionFor(config.root ?? workspaceRoot)
-        warnStrictInjectionParametersMismatch(config)
+        warnStrictOptionMismatch(config)
       },
       outputOptions(options) {
         outputMinify = options.minify

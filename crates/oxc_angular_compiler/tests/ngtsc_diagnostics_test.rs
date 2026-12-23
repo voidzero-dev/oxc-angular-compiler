@@ -56,6 +56,7 @@ fn reports_the_errors_of_ngtsc() {
         }
         let options = TransformOptions {
             strict_injection_parameters: flag(case, "strictInjectionParameters"),
+            strict_standalone: flag(case, "strictStandalone"),
             resolve_imported_values: several,
             ..TransformOptions::default()
         };

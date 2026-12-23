@@ -34,7 +34,7 @@ use super::decorator::{
 };
 use super::decorator_errors::{
     directive_argument_error, find_service_decorator, injectable_error, ng_module_errors,
-    pipe_error, primary_decorator, service_error, undecorated_class_error,
+    pipe_error, primary_decorator, service_error, strict_standalone_error, undecorated_class_error,
 };
 use super::definition::{const_value_to_expression, generate_component_definitions};
 use super::hoist::{collect_hoist_edits, program_has_angular_decorated_class};
@@ -346,6 +346,13 @@ pub struct TransformOptions {
     /// Default: `false`, as in ngtsc (the Angular CLI turns it on in new
     /// projects' `tsconfig.json`).
     pub strict_injection_parameters: bool,
+
+    /// Angular's `strictStandalone` compiler option: report NG2023 for a
+    /// component, directive or pipe with `standalone: false`. Not used in JIT
+    /// mode.
+    ///
+    /// Default: `false`, as in ngtsc.
+    pub strict_standalone: bool,
 }
 
 /// Input for host metadata when passed via TransformOptions.
@@ -409,6 +416,7 @@ impl Default for TransformOptions {
             root_dirs: None,
             use_case_sensitive_file_names: true,
             strict_injection_parameters: false,
+            strict_standalone: false,
         }
     }
 }
@@ -5627,6 +5635,13 @@ fn transform_angular_file_aot(
                                 stops = true;
                                 is_analyzed = false;
                             } else {
+                                if options.strict_standalone && !found.is_fatal {
+                                    result.diagnostics.extend(primary.and_then(
+                                        |(kind, decorator)| {
+                                            strict_standalone_error(kind, decorator, string_consts)
+                                        },
+                                    ));
+                                }
                                 result.diagnostics.extend(found.errors);
                                 result.diagnostics.append(&mut module_errors);
                             }

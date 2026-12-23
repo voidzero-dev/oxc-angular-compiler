@@ -136,6 +136,27 @@ pub(super) fn directive_argument_error<'a>(decorator: &'a Decorator<'a>) -> Opti
     }
 }
 
+/// NG2023 for a component, directive or pipe with `standalone: false`, which
+/// `strictStandalone` forbids. It doesn't end the analysis of the class.
+pub(super) fn strict_standalone_error<'a>(
+    kind: &str,
+    decorator: &'a Decorator<'a>,
+    consts: &StringConsts<'a>,
+) -> Option<OxcDiagnostic> {
+    let allowed = match kind {
+        "Component" | "Directive" => "components/directives",
+        "Pipe" => "pipes",
+        _ => return None,
+    };
+    let expr = config_property(class_decorator_config(decorator)?, "standalone")?;
+    if !matches!(evaluate_boolean(expr, consts), Ok(false)) {
+        return None;
+    }
+    let message =
+        format!("Only standalone {allowed} are allowed when 'strictStandalone' is enabled.");
+    Some(ng_error(ErrorCode::NonStandaloneNotAllowed, message).with_label(expr.span()))
+}
+
 /// The first error of a `@Pipe` and its fields (`PipeDecoratorHandler.analyze`).
 pub(super) fn pipe_error<'a>(
     decorator: &'a Decorator<'a>,
