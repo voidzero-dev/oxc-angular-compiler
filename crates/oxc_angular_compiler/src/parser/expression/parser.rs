@@ -2843,23 +2843,16 @@ impl<'a> Parser<'a> {
                 self.absolute_offset + name_start,
                 self.absolute_offset + name_end,
             );
-            let pipe_type =
-                if self.direct_pipe_references && name.starts_with(|c| matches!(c, '_' | 'A'..='Z'))
-                {
-                    BindingPipeType::ReferencedDirectly
-                } else {
-                    BindingPipeType::ReferencedByName
-                };
-
-            let pipe = BindingPipe {
-                span,
-                source_span,
-                name_span,
-                exp: result,
-                name,
-                args,
-                pipe_type,
+            let pipe_type = if self.direct_pipe_references
+                && name.starts_with(|c| matches!(c, '_' | 'A'..='Z'))
+            {
+                BindingPipeType::ReferencedDirectly
+            } else {
+                BindingPipeType::ReferencedByName
             };
+
+            let pipe =
+                BindingPipe { span, source_span, name_span, exp: result, name, args, pipe_type };
             result = AngularExpression::BindingPipe(Box::new_in(pipe, &self.allocator));
 
             // Continue if there's another pipe
