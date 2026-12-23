@@ -205,6 +205,8 @@ pub struct ConditionalParams<'a> {
     pub expression_alias: Option<R3Variable<'a>>,
     /// Parse errors.
     pub errors: std::vec::Vec<BlockParamError>,
+    /// The errors of the expression, which Angular's binding parser reports.
+    pub expression_errors: std::vec::Vec<BlockParamError>,
 }
 
 /// Parses the parameters of an @if or @else if block.
@@ -220,13 +222,19 @@ pub fn parse_conditional_params<'a>(
     block_name: &str,
 ) -> ConditionalParams<'a> {
     let mut errors = std::vec::Vec::new();
+    let mut expression_errors = std::vec::Vec::new();
 
     if parameters.is_empty() {
         errors.push(BlockParamError::new(
             block_start_span,
             "Conditional block does not have an expression",
         ));
-        return ConditionalParams { expression: None, expression_alias: None, errors };
+        return ConditionalParams {
+            expression: None,
+            expression_alias: None,
+            errors,
+            expression_errors,
+        };
     }
 
     // First parameter is the condition expression
@@ -244,7 +252,7 @@ pub fn parse_conditional_params<'a>(
         expr_str,
         first_param.span,
         0, // No prefix in conditional expression
-        &mut errors,
+        &mut expression_errors,
     ));
 
     // Process additional parameters for "as" alias
@@ -306,7 +314,7 @@ pub fn parse_conditional_params<'a>(
         }
     }
 
-    ConditionalParams { expression, expression_alias, errors }
+    ConditionalParams { expression, expression_alias, errors, expression_errors }
 }
 
 /// Result of parsing @for loop parameters.
@@ -321,6 +329,8 @@ pub struct ForLoopParams<'a> {
     pub context_variables: Vec<'a, R3Variable<'a>>,
     /// Parse errors.
     pub errors: std::vec::Vec<BlockParamError>,
+    /// The errors of the expressions, which Angular's binding parser reports.
+    pub expression_errors: std::vec::Vec<BlockParamError>,
     /// Whether the core expression failed to parse (no parameters, unclosed parens, or missing "of").
     /// When true, secondary validations like missing track should be skipped.
     pub expression_parse_failed: bool,
@@ -344,6 +354,7 @@ pub fn parse_for_loop_parameters<'a>(
     block_start_span: Span,
 ) -> ForLoopParams<'a> {
     let mut errors = std::vec::Vec::new();
+    let mut expression_errors = std::vec::Vec::new();
 
     if parameters.is_empty() {
         errors
@@ -354,6 +365,7 @@ pub fn parse_for_loop_parameters<'a>(
             track_by: None,
             context_variables: create_default_context_variables(allocator, block_start_span),
             errors,
+            expression_errors,
             expression_parse_failed: true,
         };
     }
@@ -378,6 +390,7 @@ pub fn parse_for_loop_parameters<'a>(
             track_by: None,
             context_variables: create_default_context_variables(allocator, block_start_span),
             errors,
+            expression_errors,
             expression_parse_failed: true,
         };
     };
@@ -423,7 +436,7 @@ pub fn parse_for_loop_parameters<'a>(
         raw_expression_alloc,
         expression_param.span,
         expression_offset,
-        &mut errors,
+        &mut expression_errors,
     );
 
     // Create default context variables
@@ -455,7 +468,7 @@ pub fn parse_for_loop_parameters<'a>(
                     track_expr_str,
                     param.span,
                     track_offset,
-                    &mut errors,
+                    &mut expression_errors,
                 );
 
                 // Calculate keyword span (the "track" part)
@@ -466,14 +479,6 @@ pub fn parse_for_loop_parameters<'a>(
                     errors.push(BlockParamError::new(
                         block_start_span,
                         "@for loop must have a \"track\" expression",
-                    ));
-                }
-
-                // Validate no pipes in track expression
-                if contains_pipe(&track_expression.ast) {
-                    errors.push(BlockParamError::new(
-                        keyword_span,
-                        "Cannot use pipes in track expressions",
                     ));
                 }
 
@@ -515,6 +520,7 @@ pub fn parse_for_loop_parameters<'a>(
         track_by,
         context_variables,
         errors,
+        expression_errors,
         expression_parse_failed: false,
     }
 }
@@ -773,7 +779,7 @@ fn strip_optional_parentheses<'s>(
 }
 
 /// Checks if an expression contains a pipe (full recursive traversal matching Angular's visitor).
-fn contains_pipe(expr: &AngularExpression<'_>) -> bool {
+pub fn contains_pipe(expr: &AngularExpression<'_>) -> bool {
     match expr {
         AngularExpression::BindingPipe(_) => true,
         AngularExpression::Binary(b) => contains_pipe(&b.left) || contains_pipe(&b.right),
@@ -838,10 +844,12 @@ pub struct DeferTriggerParseResult<'a> {
     pub defined_name: Option<&'a str>,
     /// Parse errors, in the order Angular reports them.
     pub errors: std::vec::Vec<DeferTriggerError>,
+    /// The errors of the triggers' expressions (`when` conditions and `viewport` options),
+    /// which Angular's binding parser reports.
+    pub expression_errors: std::vec::Vec<DeferTriggerError>,
 }
 
-/// An error produced while parsing `@defer` triggers, a trigger expression's
-/// (`when` condition or `viewport` options) included.
+/// An error produced while parsing the parameters of `@defer`.
 pub struct DeferTriggerError {
     /// Where the error is reported (an absolute template span).
     pub span: Span,
@@ -903,6 +911,63 @@ fn get_trigger_parameters_start(value: &str, start_position: usize) -> Option<us
     None
 }
 
+/// The `minimum` time of a `@placeholder` block, from its parameters.
+///
+/// The error is the one Angular's `parsePlaceholderBlock` throws: `createDeferredBlock`
+/// reports it at the start of the block, and then leaves the block out.
+pub fn parse_placeholder_parameters(
+    parameters: &[HtmlBlockParameter<'_>],
+) -> Result<Option<u32>, String> {
+    let mut minimum = None;
+    for param in parameters {
+        let expr = param.expression.as_str();
+        if !starts_with_keyword(expr, "minimum") {
+            return Err(format!("Unrecognized parameter in @placeholder block: \"{expr}\""));
+        }
+        set_deferred_time("placeholder", "minimum", expr, &mut minimum)?;
+    }
+    Ok(minimum)
+}
+
+/// The `after` and `minimum` times of a `@loading` block, like
+/// [`parse_placeholder_parameters`] (Angular's `parseLoadingBlock`).
+pub fn parse_loading_parameters(
+    parameters: &[HtmlBlockParameter<'_>],
+) -> Result<(Option<u32>, Option<u32>), String> {
+    let mut after = None;
+    let mut minimum = None;
+    for param in parameters {
+        let expr = param.expression.as_str();
+        if starts_with_keyword(expr, "after") {
+            set_deferred_time("loading", "after", expr, &mut after)?;
+        } else if starts_with_keyword(expr, "minimum") {
+            set_deferred_time("loading", "minimum", expr, &mut minimum)?;
+        } else {
+            return Err(format!("Unrecognized parameter in @loading block: \"{expr}\""));
+        }
+    }
+    Ok((after, minimum))
+}
+
+/// Sets `time` to the time in the parameter `expr` (`minimum 500ms`), named `name`, of a
+/// `block` block. It can only be set once.
+fn set_deferred_time(
+    block: &str,
+    name: &str,
+    expr: &str,
+    time: &mut Option<u32>,
+) -> Result<(), String> {
+    if time.is_some() {
+        return Err(format!("@{block} block can only have one \"{name}\" parameter"));
+    }
+    let start = get_trigger_parameters_start(expr, 0);
+    *time = start.and_then(|start| crate::util::parse_deferred_time(&expr[start..]));
+    if time.is_none() {
+        return Err(format!("Could not parse time value of parameter \"{name}\""));
+    }
+    Ok(())
+}
+
 /// Parses all triggers from @defer block parameters.
 /// Reference: Angular's r3_deferred_blocks.ts parsePrimaryTriggers function
 ///
@@ -923,11 +988,22 @@ pub fn parse_defer_triggers<'a>(
     let mut prefetch_triggers = R3DeferredBlockTriggers::default();
     let mut hydrate_triggers = R3DeferredBlockTriggers::default();
     let mut errors = std::vec::Vec::new();
-    let on_trigger = |param: &TriggerParameter<'a>,
-                      triggers: &mut R3DeferredBlockTriggers<'a>,
-                      errors: &mut std::vec::Vec<DeferTriggerError>| {
-        parse_on_trigger(allocator, param, binding_parser, triggers, errors, supports_idle_timeout);
-    };
+    let mut expression_errors = std::vec::Vec::new();
+    let on_trigger =
+        |param: &TriggerParameter<'a>,
+         triggers: &mut R3DeferredBlockTriggers<'a>,
+         errors: &mut std::vec::Vec<DeferTriggerError>,
+         expression_errors: &mut std::vec::Vec<DeferTriggerError>| {
+            parse_on_trigger(
+                allocator,
+                param,
+                binding_parser,
+                triggers,
+                errors,
+                expression_errors,
+                supports_idle_timeout,
+            );
+        };
 
     for param in parameters {
         let expr = param.expression.as_str();
@@ -937,17 +1013,35 @@ pub fn parse_defer_triggers<'a>(
         // Match against patterns in the same order as Angular's TypeScript implementation
         // Reference: r3_deferred_blocks.ts parsePrimaryTriggers
         if starts_with_keyword(expr, "when") {
-            parse_when_trigger(&param, binding_parser, &mut triggers, &mut errors);
+            parse_when_trigger(
+                &param,
+                binding_parser,
+                &mut triggers,
+                &mut errors,
+                &mut expression_errors,
+            );
         } else if starts_with_keyword(expr, "on") {
-            on_trigger(&param, &mut triggers, &mut errors);
+            on_trigger(&param, &mut triggers, &mut errors, &mut expression_errors);
         } else if starts_with_keyword_pair(expr, "prefetch", "when") {
-            parse_when_trigger(&param, binding_parser, &mut prefetch_triggers, &mut errors);
+            parse_when_trigger(
+                &param,
+                binding_parser,
+                &mut prefetch_triggers,
+                &mut errors,
+                &mut expression_errors,
+            );
         } else if starts_with_keyword_pair(expr, "prefetch", "on") {
-            on_trigger(&param, &mut prefetch_triggers, &mut errors);
+            on_trigger(&param, &mut prefetch_triggers, &mut errors, &mut expression_errors);
         } else if starts_with_keyword_pair(expr, "hydrate", "when") {
-            parse_when_trigger(&param, binding_parser, &mut hydrate_triggers, &mut errors);
+            parse_when_trigger(
+                &param,
+                binding_parser,
+                &mut hydrate_triggers,
+                &mut errors,
+                &mut expression_errors,
+            );
         } else if starts_with_keyword_pair(expr, "hydrate", "on") {
-            on_trigger(&param, &mut hydrate_triggers, &mut errors);
+            on_trigger(&param, &mut hydrate_triggers, &mut errors, &mut expression_errors);
         } else if is_hydrate_never_pattern(expr) {
             parse_never_trigger(&param, &mut hydrate_triggers, &mut errors);
         } else if supports_name && starts_with_keyword(expr, "name") {
@@ -984,7 +1078,14 @@ pub fn parse_defer_triggers<'a>(
         ));
     }
 
-    DeferTriggerParseResult { triggers, prefetch_triggers, hydrate_triggers, defined_name, errors }
+    DeferTriggerParseResult {
+        triggers,
+        prefetch_triggers,
+        hydrate_triggers,
+        defined_name,
+        errors,
+        expression_errors,
+    }
 }
 
 /// A `@defer` block name: `^[a-zA-Z_$][a-zA-Z0-9_$]*$`.
@@ -1088,6 +1189,7 @@ fn parse_when_trigger<'a>(
     binding_parser: &BindingParser<'a>,
     triggers: &mut R3DeferredBlockTriggers<'a>,
     errors: &mut std::vec::Vec<DeferTriggerError>,
+    expression_errors: &mut std::vec::Vec<DeferTriggerError>,
 ) {
     // This is here just to be safe, we shouldn't enter this function
     // in the first place if a block doesn't have the "when" keyword.
@@ -1110,7 +1212,8 @@ fn parse_when_trigger<'a>(
     let parsed = binding_parser
         .parse_binding(condition, Span::new(param.span.start + start as u32, param.span.end));
     // Angular reports the condition's errors at the whole parameter (`when cond`).
-    errors.extend(parsed.errors.into_iter().map(|e| DeferTriggerError::new(param.span, e.msg)));
+    expression_errors
+        .extend(parsed.errors.into_iter().map(|e| DeferTriggerError::new(param.span, e.msg)));
 
     let trigger = R3BoundDeferredTrigger {
         value: parsed.ast,
@@ -1129,6 +1232,7 @@ fn parse_on_trigger<'a>(
     binding_parser: &BindingParser<'a>,
     triggers: &mut R3DeferredBlockTriggers<'a>,
     errors: &mut std::vec::Vec<DeferTriggerError>,
+    expression_errors: &mut std::vec::Vec<DeferTriggerError>,
     supports_idle_timeout: bool,
 ) {
     // This is here just to be safe, we shouldn't enter this function
@@ -1158,6 +1262,7 @@ fn parse_on_trigger<'a>(
         index: 0,
         triggers,
         errors,
+        expression_errors,
         is_hydration_trigger,
         supports_idle_timeout,
         prefetch_span: param.prefetch_span(),
@@ -1195,6 +1300,7 @@ struct OnTriggerParser<'p, 'a> {
     index: usize,
     triggers: &'p mut R3DeferredBlockTriggers<'a>,
     errors: &'p mut std::vec::Vec<DeferTriggerError>,
+    expression_errors: &'p mut std::vec::Vec<DeferTriggerError>,
     is_hydration_trigger: bool,
     /// Whether `idle` accepts a timeout parameter (Angular v22+).
     supports_idle_timeout: bool,
@@ -1525,7 +1631,7 @@ impl<'a> OnTriggerParser<'_, 'a> {
                     Span::new(offset, offset + param.expression.len() as u32),
                 );
                 // Angular reports their errors at the trigger.
-                self.errors.extend(
+                self.expression_errors.extend(
                     parsed.errors.into_iter().map(|e| DeferTriggerError::new(source_span, e.msg)),
                 );
 

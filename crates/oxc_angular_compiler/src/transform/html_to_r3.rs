@@ -15,8 +15,8 @@ use crate::ast::expression::{
     AbsoluteSourceSpan, AngularExpression, BindingType, ParseSpan, ParsedEventType, TemplateBinding,
 };
 use crate::ast::html::{
-    BlockType, HtmlAttribute, HtmlBlock, HtmlComponent, HtmlDirective, HtmlElement, HtmlExpansion,
-    HtmlNode, HtmlText, InterpolatedToken, InterpolatedTokenType,
+    BlockType, HtmlAttribute, HtmlBlock, HtmlBlockParameter, HtmlComponent, HtmlDirective,
+    HtmlElement, HtmlExpansion, HtmlNode, HtmlText, InterpolatedToken, InterpolatedTokenType,
 };
 use crate::ast::r3::{
     I18nBlockPlaceholder, I18nContainer, I18nIcu, I18nIcuPlaceholder, I18nMessage, I18nMeta,
@@ -42,7 +42,8 @@ use crate::schema::{
     strips_namespaced_svg_script, strips_namespaced_svg_style, uses_namespaced_schema,
 };
 use crate::transform::control_flow::{
-    DeferTriggerError, parse_conditional_params, parse_defer_triggers,
+    parse_conditional_params, parse_defer_triggers, parse_loading_parameters,
+    parse_placeholder_parameters,
 };
 use crate::util::chars::js_trim;
 use crate::util::legacy_animation::{
@@ -291,6 +292,17 @@ fn source_offset_after(source: &str, value: &str, value_start: u32, index: usize
 /// binding. They are reported once the element's children are visited, where
 /// Angular's `categorizePropertyAttributes` runs.
 type PropertyNameErrors = std::vec::Vec<(String, Span)>;
+
+/// The errors of a block, which Angular's `visitBlock` reports once it has created the block:
+/// after the errors of its children.
+type BlockErrors = std::vec::Vec<(String, Span)>;
+
+/// A position in the reported errors (see [`HtmlToR3Transform::move_errors`]).
+#[derive(Debug, Clone, Copy)]
+struct ErrorMark {
+    binding: usize,
+    transform: usize,
+}
 
 /// Angular's error for a legacy animation attribute with a value (`@fade="x"`).
 /// Reference: binding_parser.ts (`parseLiteralAttr`)
@@ -544,6 +556,8 @@ struct TemplateAttrInfo<'a> {
     name_span: Span,
     /// The span of the attribute value (if present).
     value_span: Option<Span>,
+    /// Where Angular reports the errors of the value: with those of the other attributes.
+    errors_at: ErrorMark,
 }
 
 /// Options for the HTML to R3 transformation.
@@ -593,8 +607,14 @@ pub struct HtmlToR3Transform<'a> {
     source_text: &'a str,
     /// Binding parser for parsing expressions.
     binding_parser: BindingParser<'a>,
-    /// Parse errors.
+    /// The errors of Angular's `I18nMetaVisitor`. With one, ngtsc does not transform the
+    /// template, so no other error is reported.
     /// Uses std::vec::Vec since ParseError contains Drop types (Arc, String).
+    i18n_errors: std::vec::Vec<ParseError>,
+    /// The errors of Angular's binding parser. All of a template's come before `errors`
+    /// (`bindingParser.errors.concat(transformer.errors)`).
+    binding_errors: std::vec::Vec<ParseError>,
+    /// The errors of the transform itself.
     errors: std::vec::Vec<ParseError>,
     /// The start of the first `@switch` with more cases than the template depth
     /// limit: it is left out, and reported if the template has no other errors.
@@ -760,6 +780,8 @@ impl<'a> HtmlToR3Transform<'a> {
             allocator,
             source_text,
             binding_parser: BindingParser::new(allocator),
+            i18n_errors: std::vec::Vec::new(),
+            binding_errors: std::vec::Vec::new(),
             errors: std::vec::Vec::new(),
             too_many_cases: None,
             styles: Vec::new_in(&allocator),
@@ -861,7 +883,7 @@ impl<'a> HtmlToR3Transform<'a> {
     /// Reports the errors [`Self::check_property_name`] collected.
     fn report_property_name_errors(&mut self, errors: PropertyNameErrors) {
         for (msg, span) in errors {
-            self.report_error(&msg, span);
+            self.report_binding_error(&msg, span);
         }
     }
 
@@ -897,17 +919,21 @@ impl<'a> HtmlToR3Transform<'a> {
             self.binding_parser.parse_template_bindings(template_key, value, key_span, value_span);
         // Reported at the whole attribute, as for an element.
         for error in result.errors {
-            self.report_error(&error, attr.span);
+            self.report_binding_error(&error, attr.span);
         }
     }
 
-    /// Reports the errors [`Self::check_property_name`] collected for an element's
-    /// selectorless directives where Angular's `extractDirectives` reports them:
-    /// before the errors of the element's children, which start at `index`.
-    fn insert_property_name_errors(&mut self, index: usize, errors: PropertyNameErrors) {
-        let count = errors.len();
-        self.report_property_name_errors(errors);
-        self.errors[index..].rotate_right(count);
+    fn error_mark(&self) -> ErrorMark {
+        ErrorMark { binding: self.binding_errors.len(), transform: self.errors.len() }
+    }
+
+    /// Moves the errors reported since `from` back to `to`, for what Angular visits earlier
+    /// than we do.
+    fn move_errors(&mut self, from: ErrorMark, to: ErrorMark) {
+        let count = self.binding_errors.len() - from.binding;
+        self.binding_errors[to.binding..].rotate_right(count);
+        let count = self.errors.len() - from.transform;
+        self.errors[to.transform..].rotate_right(count);
     }
 
     /// Reports the errors of the bound template properties, as Angular's
@@ -929,7 +955,7 @@ impl<'a> HtmlToR3Transform<'a> {
             {
                 let span = Span::new(expr.source_span.start, expr.source_span.end);
                 let span = template_binding_span(self.source_text, value, value_start, span);
-                self.report_error(&msg, span);
+                self.report_binding_error(&msg, span);
             }
         }
     }
@@ -1036,14 +1062,22 @@ impl<'a> HtmlToR3Transform<'a> {
         // ngc's stack overflows on such a `@switch` only when it prints the compiled
         // output, which it does only for a template without errors.
         if let Some(start) = self.too_many_cases
+            && self.i18n_errors.is_empty()
+            && self.binding_errors.is_empty()
             && self.errors.is_empty()
         {
             self.report_error(MAX_CALL_STACK_ERROR, Span::new(start, start));
         }
 
+        let errors = if self.i18n_errors.is_empty() {
+            self.binding_errors.append(&mut self.errors);
+            self.binding_errors
+        } else {
+            self.i18n_errors
+        };
         R3ParseResult {
             nodes,
-            errors: self.errors,
+            errors,
             styles: self.styles,
             style_urls: self.style_urls,
             ng_content_selectors: self.ng_content_selectors,
@@ -1338,7 +1372,7 @@ impl<'a> HtmlToR3Transform<'a> {
         // Visit children
         let in_i18n_message = std::mem::replace(&mut self.in_i18n_message, has_i18n);
         // Angular's `extractDirectives` runs before the children are visited.
-        let errors_before_children = self.errors.len();
+        let before_children = self.error_mark();
         let children = self.visit_children(&element.children);
         self.in_i18n_message = in_i18n_message;
         // Consumed by the ICU child, if any; do not leak it to a later ICU.
@@ -1376,20 +1410,14 @@ impl<'a> HtmlToR3Transform<'a> {
 
         // Angular's `categorizePropertyAttributes` checks the bound property names
         // after the children are visited, for every element but `<ng-content>`.
-        // They come before the directive errors that Angular's transformer reports
-        // (its binding parser's errors come first).
         if !is_ng_content {
             self.report_property_name_errors(property_errors);
         }
 
         // Transform selectorless directives from HTML AST
-        let mut directive_name_errors = PropertyNameErrors::new();
-        let directives = self.transform_directives(
-            &element.directives,
-            &security_name,
-            &mut directive_name_errors,
-        );
-        self.insert_property_name_errors(errors_before_children, directive_name_errors);
+        let after_children = self.error_mark();
+        let directives = self.transform_directives(&element.directives, &security_name);
+        self.move_errors(after_children, before_children);
 
         // Determine if element is self-closing (explicitly closed with />)
         let is_self_closing = element.is_self_closing;
@@ -1603,7 +1631,7 @@ impl<'a> HtmlToR3Transform<'a> {
         // Visit children
         let in_i18n_message = std::mem::replace(&mut self.in_i18n_message, has_i18n);
         // Angular's `extractDirectives` runs before the children are visited.
-        let errors_before_children = self.errors.len();
+        let before_children = self.error_mark();
         let children = self.visit_children(&component.children);
         self.in_i18n_message = in_i18n_message;
 
@@ -1617,19 +1645,14 @@ impl<'a> HtmlToR3Transform<'a> {
             self.i18n_depth -= 1;
         }
 
-        // `categorizePropertyAttributes`, after the children, before the errors of
-        // Angular's transformer.
+        // `categorizePropertyAttributes`, after the children.
         self.report_property_name_errors(property_errors);
 
         // Transform selectorless directives from HTML AST
         // `security_name` is empty when the host tag is `tagName === null`.
-        let mut directive_name_errors = PropertyNameErrors::new();
-        let directives = self.transform_directives(
-            &component.directives,
-            &security_name,
-            &mut directive_name_errors,
-        );
-        self.insert_property_name_errors(errors_before_children, directive_name_errors);
+        let after_children = self.error_mark();
+        let directives = self.transform_directives(&component.directives, &security_name);
+        self.move_errors(after_children, before_children);
 
         // Validate selectorless references
         self.validate_selectorless_references(&references);
@@ -1694,15 +1717,10 @@ impl<'a> HtmlToR3Transform<'a> {
 
     /// Transforms HTML directives to R3 directives.
     /// Implements validation from Angular's `extractDirectives()` and `validateSelectorlessReferences()`.
-    ///
-    /// The errors of the directives' bound property names go to `name_errors`:
-    /// Angular reports them before the element's children (see
-    /// [`Self::insert_property_name_errors`]).
     fn transform_directives(
         &mut self,
         html_directives: &[HtmlDirective<'a>],
         element_name: &str,
-        name_errors: &mut PropertyNameErrors,
     ) -> Vec<'a, R3Directive<'a>> {
         let mut directives = Vec::new_in(&self.allocator);
         let mut seen_directives: FxHashSet<&str> = FxHashSet::default();
@@ -1756,6 +1774,7 @@ impl<'a> HtmlToR3Transform<'a> {
             // Inside ngNonBindable, `NonBindableVisitor` extracts no directives, so
             // nothing is checked (the element that carries ngNonBindable still is:
             // the depth is back down when its directives are transformed).
+            let mut name_errors = PropertyNameErrors::new();
             let attrs_to_check: &[_] =
                 if self.non_bindable_depth == 0 { &html_dir.attrs } else { &[] };
             for attr in attrs_to_check {
@@ -1772,7 +1791,7 @@ impl<'a> HtmlToR3Transform<'a> {
                     },
                 };
                 if let Some(name) = prop_name {
-                    self.check_property_name(name_errors, name, attr.span);
+                    self.check_property_name(&mut name_errors, name, attr.span);
                 }
             }
 
@@ -1783,6 +1802,8 @@ impl<'a> HtmlToR3Transform<'a> {
             let mut references = Vec::new_in(&self.allocator);
             let mut seen_reference_names: FxHashSet<&str> = FxHashSet::default();
             let mut has_inline_template = false;
+            // Reported after the attributes are parsed.
+            let mut unsupported_inputs = std::vec::Vec::new();
 
             for attr in &html_dir.attrs {
                 let raw_name = attr.name.as_str();
@@ -1857,11 +1878,15 @@ impl<'a> HtmlToR3Transform<'a> {
                     if rest.is_empty() {
                         match prefix {
                             BindingPrefix::Bind | BindingPrefix::BindOn => {
-                                self.report_error("Property name is missing in binding", attr.span);
+                                self.report_binding_error(
+                                    "Property name is missing in binding",
+                                    attr.span,
+                                );
                             }
-                            BindingPrefix::On => {
-                                self.report_error("Event name is missing in binding", attr.span)
-                            }
+                            BindingPrefix::On => self.report_binding_error(
+                                "Event name is missing in binding",
+                                attr.span,
+                            ),
                             _ => {}
                         }
                     }
@@ -1872,7 +1897,7 @@ impl<'a> HtmlToR3Transform<'a> {
                             // which a directive does not support.
                             if let Some(anim_name) = legacy_animation_property_name(rest) {
                                 self.reject_directive_legacy_animation_input(anim_name, attr);
-                                invalid = true;
+                                unsupported_inputs.push(attr.span);
                                 continue;
                             }
                             let (prop_name, binding_type) = (rest, BindingType::Property);
@@ -1882,11 +1907,7 @@ impl<'a> HtmlToR3Transform<'a> {
                                 || prop_name.starts_with("class.")
                                 || prop_name.starts_with("style.")
                             {
-                                self.report_error(
-                                    "Binding is not supported in a directive context",
-                                    attr.span,
-                                );
-                                invalid = true;
+                                unsupported_inputs.push(attr.span);
                                 continue;
                             }
 
@@ -1925,7 +1946,7 @@ impl<'a> HtmlToR3Transform<'a> {
                                 self.reject_directive_legacy_animation_two_way(
                                     anim_name, rest, attr, key_span,
                                 );
-                                invalid = true;
+                                unsupported_inputs.push(attr.span);
                                 continue;
                             }
                             // bindon-prop="value" - two-way binding
@@ -1966,10 +1987,10 @@ impl<'a> HtmlToR3Transform<'a> {
                             // @trigger - a legacy animation input, which a directive does
                             // not support (`parseLiteralAttr`, then `extractDirectives`)
                             if !attr_value.is_empty() {
-                                self.report_error(LEGACY_ANIMATION_ATTR_VALUE, attr.span);
+                                self.report_binding_error(LEGACY_ANIMATION_ATTR_VALUE, attr.span);
                             }
                             self.reject_directive_legacy_animation_input(rest, attr);
-                            invalid = true;
+                            unsupported_inputs.push(attr.span);
                         }
                         BindingPrefix::Ref | BindingPrefix::Let => {
                             // Already handled above
@@ -1989,7 +2010,7 @@ impl<'a> HtmlToR3Transform<'a> {
                         self.reject_directive_legacy_animation_two_way(
                             anim_name, prop_name, attr, key_span,
                         );
-                        invalid = true;
+                        unsupported_inputs.push(attr.span);
                         continue;
                     }
                     let value_str = self.allocator.alloc_str(attr_value);
@@ -2030,33 +2051,21 @@ impl<'a> HtmlToR3Transform<'a> {
                     // Check for non-property bindings which are not allowed
                     // Reference: r3_template_transform.ts lines 946-951
                     if prop_name.starts_with("attr.") {
-                        self.report_error(
-                            "Binding is not supported in a directive context",
-                            attr.span,
-                        );
-                        invalid = true;
+                        unsupported_inputs.push(attr.span);
                         continue;
                     }
                     if prop_name.starts_with("class.") {
-                        self.report_error(
-                            "Binding is not supported in a directive context",
-                            attr.span,
-                        );
-                        invalid = true;
+                        unsupported_inputs.push(attr.span);
                         continue;
                     }
                     if prop_name.starts_with("style.") {
-                        self.report_error(
-                            "Binding is not supported in a directive context",
-                            attr.span,
-                        );
-                        invalid = true;
+                        unsupported_inputs.push(attr.span);
                         continue;
                     }
                     // [@prop] / [animate-prop]: a legacy animation input
                     if let Some(anim_name) = legacy_animation_property_name(prop_name) {
                         self.reject_directive_legacy_animation_input(anim_name, attr);
-                        invalid = true;
+                        unsupported_inputs.push(attr.span);
                         continue;
                     }
 
@@ -2119,6 +2128,11 @@ impl<'a> HtmlToR3Transform<'a> {
                         i18n: None,
                     });
                 }
+            }
+            self.report_property_name_errors(name_errors);
+            for span in unsupported_inputs {
+                invalid = true;
+                self.report_error("Binding is not supported in a directive context", span);
             }
 
             // Skip this directive if validation failed
@@ -3163,6 +3177,27 @@ impl<'a> HtmlToR3Transform<'a> {
             return None;
         }
         let mut branches = Vec::new_in(&self.allocator);
+        // Angular's `validateIfConnectedBlocks`, before anything is parsed.
+        let mut errors = BlockErrors::new();
+        let mut has_else = false;
+        for (i, connected) in connected_blocks.iter().enumerate() {
+            let msg = match connected.block_type {
+                BlockType::ElseIf => continue,
+                BlockType::Else => {
+                    if std::mem::replace(&mut has_else, true) {
+                        "Conditional can only have one @else block".to_string()
+                    } else if i + 1 < connected_blocks.len() {
+                        "@else block must be last inside the conditional".to_string()
+                    } else if !connected.parameters.is_empty() {
+                        "@else block cannot have parameters".to_string()
+                    } else {
+                        continue;
+                    }
+                }
+                _ => format!("Unrecognized conditional block @{}", connected.name),
+            };
+            errors.push((msg, connected.start_span));
+        }
 
         // Parse the main @if branch parameters (condition and optional "as" alias)
         let main_params = parse_conditional_params(
@@ -3173,10 +3208,10 @@ impl<'a> HtmlToR3Transform<'a> {
             "if",
         );
 
-        // Report any parse errors
-        for error in main_params.errors {
-            self.report_error(&error.msg, error.span);
+        for error in main_params.expression_errors {
+            self.report_binding_error(&error.msg, error.span);
         }
+        errors.extend(main_params.errors.into_iter().map(|error| (error.msg, error.span)));
 
         // Match Angular's createIfBlock: only push the main branch when
         // parseConditionalBlockParameters succeeds (returns non-null).
@@ -3206,10 +3241,8 @@ impl<'a> HtmlToR3Transform<'a> {
             branches.push(main_branch);
         }
 
-        // Validate connected blocks and process @else if and @else blocks
-        let mut has_else = false;
-
-        for (i, connected) in connected_blocks.iter().enumerate() {
+        // Process @else if and @else blocks
+        for connected in connected_blocks {
             match connected.block_type {
                 BlockType::ElseIf => {
                     // Parse @else if parameters (condition and optional "as" alias)
@@ -3221,10 +3254,10 @@ impl<'a> HtmlToR3Transform<'a> {
                         "else if",
                     );
 
-                    // Report any parse errors
-                    for error in params.errors {
-                        self.report_error(&error.msg, error.span);
+                    for error in params.expression_errors {
+                        self.report_binding_error(&error.msg, error.span);
                     }
+                    errors.extend(params.errors.into_iter().map(|error| (error.msg, error.span)));
 
                     // Match Angular: only push the branch when params are non-null
                     // (i.e., when an expression was successfully parsed).
@@ -3254,29 +3287,6 @@ impl<'a> HtmlToR3Transform<'a> {
                     }
                 }
                 BlockType::Else => {
-                    // Validation: check for duplicate @else
-                    if has_else {
-                        self.report_error(
-                            "Conditional can only have one @else block",
-                            connected.start_span,
-                        );
-                    }
-                    // Validation: @else must be the last block
-                    else if connected_blocks.len() > 1 && i < connected_blocks.len() - 1 {
-                        self.report_error(
-                            "@else block must be last inside the conditional",
-                            connected.start_span,
-                        );
-                    }
-                    // Validation: @else cannot have parameters
-                    else if !connected.parameters.is_empty() {
-                        self.report_error(
-                            "@else block cannot have parameters",
-                            connected.start_span,
-                        );
-                    }
-                    has_else = true;
-
                     // @else has no condition (null expression) and no alias
                     let children = self.visit_children(&connected.children);
 
@@ -3302,15 +3312,10 @@ impl<'a> HtmlToR3Transform<'a> {
                     };
                     branches.push(branch);
                 }
-                _ => {
-                    // Unrecognized block
-                    self.report_error(
-                        &format!("Unrecognized conditional block @{}", connected.name.as_str()),
-                        connected.start_span,
-                    );
-                }
+                _ => {}
             }
         }
+        self.report_block_errors(errors);
 
         // Calculate the outer span to encompass all branches
         let end_source_span =
@@ -3339,7 +3344,7 @@ impl<'a> HtmlToR3Transform<'a> {
         connected_blocks: &[&HtmlBlock<'a>],
     ) -> Option<R3Node<'a>> {
         use crate::ast::r3::R3ForLoopBlockEmpty;
-        use crate::transform::control_flow::parse_for_loop_parameters;
+        use crate::transform::control_flow::{contains_pipe, parse_for_loop_parameters};
 
         // Parse loop parameters using the control flow parser
         let params = parse_for_loop_parameters(
@@ -3352,10 +3357,11 @@ impl<'a> HtmlToR3Transform<'a> {
         // Track whether the core expression failed to parse (to skip track validation).
         let expression_parse_failed = params.expression_parse_failed;
 
-        // Add any parse errors
-        for error in params.errors {
-            self.report_error(&error.msg, error.span);
+        for error in params.expression_errors {
+            self.report_binding_error(&error.msg, error.span);
         }
+        let mut errors: BlockErrors =
+            params.errors.into_iter().map(|error| (error.msg, error.span)).collect();
 
         // Process and validate connected @empty block.
         // Angular processes connected blocks before checking params, so we do too.
@@ -3366,14 +3372,13 @@ impl<'a> HtmlToR3Transform<'a> {
                 BlockType::Empty => {
                     // Validation: check for duplicate @empty
                     if empty.is_some() {
-                        self.report_error(
-                            "@for loop can only have one @empty block",
-                            connected.span,
-                        );
+                        let msg = "@for loop can only have one @empty block".to_string();
+                        errors.push((msg, connected.span));
                     }
                     // Validation: @empty cannot have parameters
                     else if !connected.parameters.is_empty() {
-                        self.report_error("@empty block cannot have parameters", connected.span);
+                        let msg = "@empty block cannot have parameters".to_string();
+                        errors.push((msg, connected.span));
                     } else {
                         let empty_children = self.visit_children(&connected.children);
                         // Create i18n placeholder for @empty block if inside i18n context
@@ -3396,10 +3401,8 @@ impl<'a> HtmlToR3Transform<'a> {
                 }
                 _ => {
                     // Unrecognized block
-                    self.report_error(
-                        &format!("Unrecognized @for loop block \"{}\"", connected.name.as_str()),
-                        connected.span,
-                    );
+                    let msg = format!("Unrecognized @for loop block \"{}\"", connected.name);
+                    errors.push((msg, connected.span));
                 }
             }
         }
@@ -3407,6 +3410,7 @@ impl<'a> HtmlToR3Transform<'a> {
         // Match Angular's createForLoop: if expression parsing failed entirely
         // (params === null in Angular), return None — no ForLoopBlock is emitted.
         if expression_parse_failed {
+            self.report_block_errors(errors);
             return None;
         }
 
@@ -3414,17 +3418,25 @@ impl<'a> HtmlToR3Transform<'a> {
         let expression = params.expression;
         let context_variables = params.context_variables;
 
-        // Match Angular's createForLoop: if track is missing and expression parsed OK,
-        // report the error and return None (Angular only creates the node when
-        // params !== null AND params.trackBy !== null).
-        let (track_by, track_keyword_span) = if let Some(track_info) = params.track_by {
-            (track_info.expression, track_info.keyword_span)
-        } else {
-            self.report_error("@for loop must have a \"track\" expression", block.start_span);
+        // A missing track is an error. From v22 Angular still creates the block (without a
+        // track), so the errors of its children are reported too.
+        let Some(track_info) = params.track_by else {
+            let msg = "@for loop must have a \"track\" expression".to_string();
+            errors.push((msg, block.start_span));
+            if self.angular_version.is_none_or(|v| v.major >= 22) {
+                self.visit_children(&block.children);
+            }
+            self.report_block_errors(errors);
             return None;
         };
+        let (track_by, track_keyword_span) = (track_info.expression, track_info.keyword_span);
+        // Before 20.3.5 ngtsc throws "Pipes are not allowed in this context" when it emits this.
+        if contains_pipe(&track_by.ast) {
+            errors.push(("Cannot use pipes in track expressions".to_string(), track_keyword_span));
+        }
 
         let children = self.visit_children(&block.children);
+        self.report_block_errors(errors);
 
         // Calculate the outer span to encompass @empty block if present
         let end_source_span =
@@ -3463,6 +3475,60 @@ impl<'a> HtmlToR3Transform<'a> {
         Some(R3Node::ForLoopBlock(Box::new_in(for_block, &self.allocator)))
     }
 
+    /// The expression of a block's parameter (Angular's `parseBlockParameterToBinding`).
+    fn parse_block_parameter(
+        &mut self,
+        parameter: &HtmlBlockParameter<'a>,
+    ) -> AngularExpression<'a> {
+        let parsed =
+            self.binding_parser.parse_binding(parameter.expression.as_str(), parameter.span);
+        self.report_expression_errors(parsed.errors, parameter.span);
+        parsed.ast
+    }
+
+    /// The errors of Angular's `validateSwitchBlock`, which runs before the block is created.
+    fn switch_block_errors(&self, block: &HtmlBlock<'_>) -> BlockErrors {
+        let mut errors = BlockErrors::new();
+        if block.parameters.len() != 1 {
+            let msg = "@switch block must have exactly one parameter".to_string();
+            errors.push((msg, block.start_span));
+            return errors;
+        }
+
+        let mut has_default = false;
+        for child in &block.children {
+            let (msg, span) = match child {
+                HtmlNode::Comment(_) => continue,
+                HtmlNode::Text(text) if js_trim(&text.value).is_empty() => continue,
+                HtmlNode::Block(child)
+                    if child.block_type == BlockType::Default || child.name == "default never" =>
+                {
+                    if std::mem::replace(&mut has_default, true) {
+                        ("@switch block can only have one @default block", child.start_span)
+                    } else if child.block_type == BlockType::Default && !child.parameters.is_empty()
+                    {
+                        ("@default block cannot have parameters", child.start_span)
+                    } else {
+                        continue;
+                    }
+                }
+                HtmlNode::Block(child) if child.block_type == BlockType::Case => {
+                    if child.parameters.len() == 1 {
+                        continue;
+                    }
+                    ("@case block must have exactly one parameter", child.start_span)
+                }
+                // A text starts after its leading white space.
+                _ => {
+                    let msg = "@switch block can only contain @case and @default blocks";
+                    (msg, self.without_leading_trivia(child.span()))
+                }
+            };
+            errors.push((msg.to_string(), span));
+        }
+        errors
+    }
+
     /// Visits a @switch block.
     ///
     /// This implements case grouping logic from Angular's `createSwitchBlock` in r3_control_flow.ts.
@@ -3485,18 +3551,11 @@ impl<'a> HtmlToR3Transform<'a> {
             self.too_many_cases.get_or_insert(block.span.start);
         }
 
-        // Validation: @switch must have exactly one parameter.
-        // Match Angular's createSwitchBlock: always parse the first parameter when present
-        // (even if there are extra parameters), only use empty when there are no parameters.
-        // Validation errors are reported by validateSwitchBlock in Angular; we report inline.
-        if block.parameters.len() != 1 {
-            self.report_error("@switch block must have exactly one parameter", block.start_span);
-        }
-        let expression = if !block.parameters.is_empty() {
-            let expr_str = block.parameters[0].expression.as_str();
-            let parsed = self.binding_parser.parse_binding(expr_str, block.parameters[0].span);
-            self.report_expression_errors(parsed.errors, block.parameters[0].span);
-            parsed.ast
+        let mut errors = self.switch_block_errors(block);
+
+        // The first parameter is parsed, also if there are more.
+        let expression = if let Some(parameter) = block.parameters.first() {
+            self.parse_block_parameter(parameter)
         } else {
             self.binding_parser.parse_binding("", block.span).ast
         };
@@ -3505,102 +3564,20 @@ impl<'a> HtmlToR3Transform<'a> {
         let mut unknown_blocks = Vec::new_in(&self.allocator);
         let mut collected_cases: std::vec::Vec<R3SwitchBlockCase<'a>> = std::vec::Vec::new();
         let mut first_case_start: Option<Span> = None;
-        let mut has_default = false;
         let mut exhaustive_check: Option<R3SwitchExhaustiveCheck<'a>> = None;
 
         for child in &block.children {
-            // Skip comments and whitespace-only text nodes (same as Angular)
-            match child {
-                HtmlNode::Comment(_) => continue,
-                HtmlNode::Text(t) if js_trim(&t.value).is_empty() => continue,
-                _ => {}
-            }
+            // Anything else is reported by `switch_block_errors`.
+            let HtmlNode::Block(child_block) = child else { continue };
 
-            // Non-block children (elements, non-whitespace text, etc.) are invalid
-            let child_block = if let HtmlNode::Block(b) = child {
-                b
-            } else {
-                self.report_error(
-                    "@switch block can only contain @case and @default blocks",
-                    child.span(),
-                );
-                continue;
-            };
-
-            // v22: `@default never;` is an exhaustive check, not a case. Its block
-            // name is the literal "default never". It carries an optional expression
-            // (`@default never(expr);`), no body, and produces no runtime output.
-            if child_block.name.as_str() == "default never" {
-                let check_expression = if child_block.parameters.is_empty() {
-                    None
-                } else {
-                    let expr_str = child_block.parameters[0].expression.as_str();
-                    let parsed =
-                        self.binding_parser.parse_binding(expr_str, child_block.parameters[0].span);
-                    self.report_expression_errors(parsed.errors, child_block.parameters[0].span);
-                    Some(parsed.ast)
-                };
-                if exhaustive_check.is_some() {
-                    self.report_error(
-                        "@default block with \"never\" parameter must be the last case in a switch",
-                        child_block.span,
-                    );
-                } else {
-                    exhaustive_check = Some(R3SwitchExhaustiveCheck {
-                        expression: check_expression,
-                        source_span: child_block.span,
-                        start_source_span: child_block.start_span,
-                        end_source_span: child_block.end_span,
-                        name_span: child_block.name_span,
-                    });
-                }
-                continue;
-            }
-
-            // Validate: only @case and @default are allowed inside @switch
-            if child_block.block_type != BlockType::Case
-                && child_block.block_type != BlockType::Default
-            {
-                self.report_error(
-                    "@switch block can only contain @case and @default blocks",
-                    child_block.span,
-                );
-                unknown_blocks.push(crate::ast::r3::R3UnknownBlock {
-                    name: child_block.name,
-                    source_span: child_block.span,
-                    name_span: child_block.name_span,
-                });
-                continue;
-            }
-
-            let is_default = child_block.block_type == BlockType::Default;
-
-            // Validate @default
-            if is_default {
-                if has_default {
-                    self.report_error(
-                        "@switch block can only have one @default block",
-                        child_block.start_span,
-                    );
-                } else if !child_block.parameters.is_empty() {
-                    self.report_error(
-                        "@default block cannot have parameters",
-                        child_block.start_span,
-                    );
-                }
-                has_default = true;
-            }
-
-            // Validate @case: must have exactly one parameter
-            // Reference: r3_control_flow.ts line 242, 250, 589
-            // Angular pushes @case with 0 params into unknownBlocks, but @case with >1 params
-            // still gets parsed using the first parameter (only a validation error is reported).
             let is_case = child_block.block_type == BlockType::Case;
-            if is_case && child_block.parameters.is_empty() {
-                self.report_error(
-                    "@case block must have exactly one parameter",
-                    child_block.start_span,
-                );
+            // `@default never;` is an exhaustive check, not a case. Its block name is the
+            // literal "default never".
+            let is_check = child_block.name.as_str() == "default never";
+            if !is_check
+                && child_block.block_type != BlockType::Default
+                && (!is_case || child_block.parameters.is_empty())
+            {
                 unknown_blocks.push(crate::ast::r3::R3UnknownBlock {
                     name: child_block.name,
                     source_span: child_block.span,
@@ -3609,36 +3586,42 @@ impl<'a> HtmlToR3Transform<'a> {
                 continue;
             }
 
-            // The `@default never;` exhaustive marker must be the last case in the
-            // switch. Any recognized @case/@default that follows it is an error
-            // (reference: r3_control_flow.ts reports this for every block once the
-            // exhaustive check has been seen). A second `@default never;` is rejected
-            // in its own branch above.
             if exhaustive_check.is_some() {
-                self.report_error(
-                    "@default block with \"never\" parameter must be the last case in a switch",
-                    child_block.span,
-                );
+                let msg =
+                    "@default block with \"never\" parameter must be the last case in a switch";
+                errors.push((msg.to_string(), child_block.span));
             }
 
-            if is_case && child_block.parameters.len() > 1 {
-                self.report_error(
-                    "@case block must have exactly one parameter",
-                    child_block.start_span,
-                );
-                // Continue parsing with the first parameter (matching Angular behavior)
-            }
-
-            // Parse expression for @case blocks
-            let case_expression = if is_case {
-                let expr_str = child_block.parameters[0].expression.as_str();
-                let parsed =
-                    self.binding_parser.parse_binding(expr_str, child_block.parameters[0].span);
-                self.report_expression_errors(parsed.errors, child_block.parameters[0].span);
-                Some(parsed.ast)
-            } else {
-                None
+            // `@default never(expr);` has an optional expression.
+            let case_expression = match child_block.parameters.first() {
+                Some(parameter) if is_case || is_check => {
+                    Some(self.parse_block_parameter(parameter))
+                }
+                _ => None,
             };
+            let has_no_body = child_block.children.is_empty()
+                && child_block.end_span.is_some_and(|end_span| end_span.start == end_span.end);
+
+            if is_check {
+                if !child_block.children.is_empty()
+                    || child_block.end_span.is_some_and(|end_span| end_span.start != end_span.end)
+                {
+                    let msg = "@default block with \"never\" parameter cannot have a body";
+                    errors.push((msg.to_string(), child_block.span));
+                }
+                if !collected_cases.is_empty() {
+                    let msg = "A @case block with no body cannot be followed by a @default block with \"never\" parameter";
+                    errors.push((msg.to_string(), child_block.span));
+                }
+                exhaustive_check = Some(R3SwitchExhaustiveCheck {
+                    expression: case_expression,
+                    source_span: child_block.span,
+                    start_source_span: child_block.start_span,
+                    end_source_span: child_block.end_span,
+                    name_span: child_block.name_span,
+                });
+                continue;
+            }
 
             // Create the SwitchBlockCase (without children - those go in the group)
             let switch_case = R3SwitchBlockCase {
@@ -3652,10 +3635,7 @@ impl<'a> HtmlToR3Transform<'a> {
 
             // Check if this case has an empty body (fallthrough case)
             // Empty body = no children AND end_span is zero-length (start == end)
-            let case_without_body = child_block.children.is_empty()
-                && child_block.end_span.is_some_and(|end_span| end_span.start == end_span.end);
-
-            if case_without_body {
+            if has_no_body {
                 // Track the start of the first case in this group
                 if first_case_start.is_none() {
                     first_case_start = Some(child_block.span);
@@ -3710,6 +3690,7 @@ impl<'a> HtmlToR3Transform<'a> {
             // Reset for next group
             first_case_start = None;
         }
+        self.report_block_errors(errors);
 
         let switch_block = R3SwitchBlock {
             expression,
@@ -3741,7 +3722,7 @@ impl<'a> HtmlToR3Transform<'a> {
         use crate::ast::r3::{R3BoundaryBlock, R3BoundaryErrorBlock};
         use crate::transform::boundaries::parse_boundary_error_params;
 
-        let mut errors: std::vec::Vec<(String, Span)> = std::vec::Vec::new();
+        let mut errors = BlockErrors::new();
         if !block.parameters.is_empty() {
             errors.push(("@boundary block cannot have parameters".to_string(), block.span));
         }
@@ -3757,7 +3738,7 @@ impl<'a> HtmlToR3Transform<'a> {
             );
             errors.extend(params.errors.into_iter().map(|e| (e.msg, e.span)));
             for error in params.expression_errors {
-                self.report_error(&error.msg, error.span);
+                self.report_binding_error(&error.msg, error.span);
             }
 
             let children = self.visit_children(&connected.children);
@@ -3816,9 +3797,7 @@ impl<'a> HtmlToR3Transform<'a> {
             block.end_span,
         );
 
-        for (msg, span) in errors {
-            self.report_error(&msg, span);
-        }
+        self.report_block_errors(errors);
 
         Some(R3Node::BoundaryBlock(Box::new_in(
             R3BoundaryBlock {
@@ -3844,214 +3823,108 @@ impl<'a> HtmlToR3Transform<'a> {
             R3DeferredBlockError, R3DeferredBlockLoading, R3DeferredBlockPlaceholder,
         };
 
-        // Process connected blocks with validation
+        // Process connected blocks with validation. A block with an error is left out, and its
+        // children are not visited.
         // Reference: r3_deferred_blocks.ts parseConnectedBlocks (lines 106-164)
+        let mut errors = BlockErrors::new();
         let mut placeholder = None;
         let mut loading = None;
         let mut error = None;
 
         for connected in connected_blocks {
-            let connected_children = self.visit_children(&connected.children);
-
+            let start_span = connected.start_span;
             match connected.block_type {
                 BlockType::Placeholder => {
                     if placeholder.is_some() {
-                        // Reference: r3_deferred_blocks.ts:124-131
-                        self.report_error(
-                            "@defer block can only have one @placeholder block",
-                            connected.start_span,
-                        );
-                    } else {
-                        // Parse and validate placeholder parameters
-                        // Reference: r3_deferred_blocks.ts parsePlaceholderBlock (lines 167-198)
-                        // Angular throws on a bad parameter and parseConnectedBlocks reports
-                        // it at the block start, so these errors use `connected.start_span`.
-                        let mut minimum_time = None;
-                        let mut has_minimum = false;
-                        for param in &connected.parameters {
-                            let expr = param.expression.as_str();
-                            if expr.trim_start().starts_with("minimum")
-                                && expr.trim_start().get(7..8).is_none_or(|c| {
-                                    c.chars().next().is_none_or(char::is_whitespace)
-                                })
-                            {
-                                if has_minimum {
-                                    self.report_error(
-                                        "@placeholder block can only have one \"minimum\" parameter",
-                                        connected.start_span,
-                                    );
-                                } else {
-                                    has_minimum = true;
-                                    let time_str =
-                                        &expr[crate::util::get_trigger_parameters_start(expr)..];
-                                    let parsed = crate::util::parse_deferred_time(time_str);
-                                    if parsed.is_none() {
-                                        self.report_error(
-                                            "Could not parse time value of parameter \"minimum\"",
-                                            connected.start_span,
-                                        );
-                                    }
-                                    minimum_time = parsed;
-                                }
-                            } else {
-                                self.report_error(
-                                    &format!(
-                                        "Unrecognized parameter in @placeholder block: \"{expr}\""
-                                    ),
-                                    connected.start_span,
-                                );
-                            }
-                        }
-
-                        // Create i18n placeholder if inside an i18n context
-                        let i18n = self.create_block_placeholder(
-                            "placeholder",
-                            &[],
-                            connected.span,
-                            connected.start_span,
-                            connected.end_span,
-                        );
-
-                        placeholder = Some(R3DeferredBlockPlaceholder {
-                            children: connected_children,
-                            minimum_time,
-                            source_span: connected.span,
-                            name_span: connected.name_span,
-                            start_source_span: connected.start_span,
-                            end_source_span: connected.end_span,
-                            i18n,
-                        });
+                        let msg = "@defer block can only have one @placeholder block".to_string();
+                        errors.push((msg, start_span));
+                        continue;
                     }
+                    let minimum_time = match parse_placeholder_parameters(&connected.parameters) {
+                        Ok(minimum_time) => minimum_time,
+                        Err(msg) => {
+                            errors.push((msg, start_span));
+                            continue;
+                        }
+                    };
+                    let children = self.visit_children(&connected.children);
+                    let i18n = self.create_block_placeholder(
+                        "placeholder",
+                        &[],
+                        connected.span,
+                        start_span,
+                        connected.end_span,
+                    );
+                    placeholder = Some(R3DeferredBlockPlaceholder {
+                        children,
+                        minimum_time,
+                        source_span: connected.span,
+                        name_span: connected.name_span,
+                        start_source_span: start_span,
+                        end_source_span: connected.end_span,
+                        i18n,
+                    });
                 }
                 BlockType::Loading => {
                     if loading.is_some() {
-                        // Reference: r3_deferred_blocks.ts:137-143
-                        self.report_error(
-                            "@defer block can only have one @loading block",
-                            connected.start_span,
-                        );
-                    } else {
-                        // Parse and validate loading parameters
-                        // Reference: r3_deferred_blocks.ts parseLoadingBlock (lines 201-248)
-                        // Errors use `connected.start_span`, as for @placeholder above.
-                        let mut after_time = None;
-                        let mut has_after = false;
-                        let mut minimum_time = None;
-                        let mut has_minimum = false;
-                        for param in &connected.parameters {
-                            let expr = param.expression.as_str();
-                            let trimmed = expr.trim_start();
-                            if trimmed.starts_with("after")
-                                && trimmed.get(5..6).is_none_or(|c| {
-                                    c.chars().next().is_none_or(char::is_whitespace)
-                                })
-                            {
-                                if has_after {
-                                    self.report_error(
-                                        "@loading block can only have one \"after\" parameter",
-                                        connected.start_span,
-                                    );
-                                } else {
-                                    has_after = true;
-                                    let time_str =
-                                        &expr[crate::util::get_trigger_parameters_start(expr)..];
-                                    let parsed = crate::util::parse_deferred_time(time_str);
-                                    if parsed.is_none() {
-                                        self.report_error(
-                                            "Could not parse time value of parameter \"after\"",
-                                            connected.start_span,
-                                        );
-                                    }
-                                    after_time = parsed;
-                                }
-                            } else if trimmed.starts_with("minimum")
-                                && trimmed.get(7..8).is_none_or(|c| {
-                                    c.chars().next().is_none_or(char::is_whitespace)
-                                })
-                            {
-                                if has_minimum {
-                                    self.report_error(
-                                        "@loading block can only have one \"minimum\" parameter",
-                                        connected.start_span,
-                                    );
-                                } else {
-                                    has_minimum = true;
-                                    let time_str =
-                                        &expr[crate::util::get_trigger_parameters_start(expr)..];
-                                    let parsed = crate::util::parse_deferred_time(time_str);
-                                    if parsed.is_none() {
-                                        self.report_error(
-                                            "Could not parse time value of parameter \"minimum\"",
-                                            connected.start_span,
-                                        );
-                                    }
-                                    minimum_time = parsed;
-                                }
-                            } else {
-                                self.report_error(
-                                    &format!(
-                                        "Unrecognized parameter in @loading block: \"{expr}\""
-                                    ),
-                                    connected.start_span,
-                                );
-                            }
-                        }
-
-                        // Create i18n placeholder if inside an i18n context
-                        let i18n = self.create_block_placeholder(
-                            "loading",
-                            &[],
-                            connected.span,
-                            connected.start_span,
-                            connected.end_span,
-                        );
-
-                        loading = Some(R3DeferredBlockLoading {
-                            children: connected_children,
-                            after_time,
-                            minimum_time,
-                            source_span: connected.span,
-                            name_span: connected.name_span,
-                            start_source_span: connected.start_span,
-                            end_source_span: connected.end_span,
-                            i18n,
-                        });
+                        let msg = "@defer block can only have one @loading block".to_string();
+                        errors.push((msg, start_span));
+                        continue;
                     }
+                    let (after_time, minimum_time) =
+                        match parse_loading_parameters(&connected.parameters) {
+                            Ok(times) => times,
+                            Err(msg) => {
+                                errors.push((msg, start_span));
+                                continue;
+                            }
+                        };
+                    let children = self.visit_children(&connected.children);
+                    let i18n = self.create_block_placeholder(
+                        "loading",
+                        &[],
+                        connected.span,
+                        start_span,
+                        connected.end_span,
+                    );
+                    loading = Some(R3DeferredBlockLoading {
+                        children,
+                        after_time,
+                        minimum_time,
+                        source_span: connected.span,
+                        name_span: connected.name_span,
+                        start_source_span: start_span,
+                        end_source_span: connected.end_span,
+                        i18n,
+                    });
                 }
                 BlockType::Error => {
                     if error.is_some() {
-                        // Reference: r3_deferred_blocks.ts:149-152
-                        self.report_error(
-                            "@defer block can only have one @error block",
-                            connected.start_span,
-                        );
-                    } else {
-                        // Reference: r3_deferred_blocks.ts:252-253
-                        if !connected.parameters.is_empty() {
-                            self.report_error(
-                                "@error block cannot have parameters",
-                                connected.start_span,
-                            );
-                        }
-
-                        // Create i18n placeholder if inside an i18n context
-                        let i18n = self.create_block_placeholder(
-                            "error",
-                            &[],
-                            connected.span,
-                            connected.start_span,
-                            connected.end_span,
-                        );
-
-                        error = Some(R3DeferredBlockError {
-                            children: connected_children,
-                            source_span: connected.span,
-                            name_span: connected.name_span,
-                            start_source_span: connected.start_span,
-                            end_source_span: connected.end_span,
-                            i18n,
-                        });
+                        let msg = "@defer block can only have one @error block".to_string();
+                        errors.push((msg, start_span));
+                        continue;
                     }
+                    if !connected.parameters.is_empty() {
+                        errors
+                            .push(("@error block cannot have parameters".to_string(), start_span));
+                        continue;
+                    }
+                    let children = self.visit_children(&connected.children);
+                    let i18n = self.create_block_placeholder(
+                        "error",
+                        &[],
+                        connected.span,
+                        start_span,
+                        connected.end_span,
+                    );
+                    error = Some(R3DeferredBlockError {
+                        children,
+                        source_span: connected.span,
+                        name_span: connected.name_span,
+                        start_source_span: start_span,
+                        end_source_span: connected.end_span,
+                        i18n,
+                    });
                 }
                 _ => {}
             }
@@ -4068,15 +3941,13 @@ impl<'a> HtmlToR3Transform<'a> {
             self.angular_version.is_none_or(|v| v.supports_named_deferred_imports()),
         );
 
-        // Report trigger parsing errors via diagnostics
-        for error in trigger_result.errors {
-            let DeferTriggerError { span, msg } = error;
-            self.report_error(&msg, span);
+        for error in trigger_result.expression_errors {
+            self.report_binding_error(&error.msg, error.span);
         }
+        errors.extend(trigger_result.errors.into_iter().map(|error| (error.msg, error.span)));
 
-        // Like Angular's `createDeferredBlock`, the connected blocks and the triggers
-        // are parsed before the main block's children, so their errors come first.
         let children = self.visit_children(&block.children);
+        self.report_block_errors(errors);
 
         // Calculate the outer span to encompass all connected blocks
         let end_source_span =
@@ -4158,12 +4029,12 @@ impl<'a> HtmlToR3Transform<'a> {
                 if i18n_element_name.is_some_and(|element_name| {
                     is_trusted_types_sink_at(element_name, target_attr, self.angular_version)
                 }) {
-                    self.report_error(
+                    self.i18n_errors.push(self.error(
                         &format!(
                             "Translating attribute '{target_attr}' is disallowed for security reasons."
                         ),
                         attr.span,
-                    );
+                    ));
                     continue;
                 }
                 attrs_meta.insert(target_attr, attr.value.as_str());
@@ -4248,6 +4119,7 @@ impl<'a> HtmlToR3Transform<'a> {
                         span: attr.span,
                         name_span: Span::new(name_start, name_start + name.len() as u32),
                         value_span: attr.value_span,
+                        errors_at: self.error_mark(),
                     });
                 }
                 continue;
@@ -4265,10 +4137,13 @@ impl<'a> HtmlToR3Transform<'a> {
                 if rest.is_empty() {
                     match prefix {
                         BindingPrefix::Bind | BindingPrefix::BindOn => {
-                            self.report_error("Property name is missing in binding", attr.span);
+                            self.report_binding_error(
+                                "Property name is missing in binding",
+                                attr.span,
+                            );
                         }
                         BindingPrefix::On => {
-                            self.report_error("Event name is missing in binding", attr.span)
+                            self.report_binding_error("Event name is missing in binding", attr.span)
                         }
                         _ => {}
                     }
@@ -4355,7 +4230,7 @@ impl<'a> HtmlToR3Transform<'a> {
                         // Legacy animation trigger syntax (@prop)
                         // If there's a value, report an error - expressions require [@prop]
                         if !attr.value.is_empty() {
-                            self.report_error(LEGACY_ANIMATION_ATTR_VALUE, attr.span);
+                            self.report_binding_error(LEGACY_ANIMATION_ATTR_VALUE, attr.span);
                         }
                         // Still create as a legacy animation input for error recovery
                         // Use create_legacy_animation_attribute to default empty values to "undefined"
@@ -4705,7 +4580,7 @@ impl<'a> HtmlToR3Transform<'a> {
     ) -> R3BoundAttribute<'a> {
         // Reference: binding_parser.ts (`_parseLegacyAnimation`)
         if property_name.is_empty() {
-            self.report_error("Animation trigger is missing", attr.span);
+            self.report_binding_error("Animation trigger is missing", attr.span);
         }
         let value_span = attr.value_span.unwrap_or(attr.span);
         // For legacy animation triggers, parse "undefined" when there's no expression.
@@ -4768,18 +4643,17 @@ impl<'a> HtmlToR3Transform<'a> {
         }
     }
 
-    /// Reports the errors of a legacy animation input (`[@x]`, `bind-@x`, `@x`) on a
-    /// selectorless directive: an empty trigger name, then that a directive does not
-    /// support it (`extractDirectives` accepts only property and two-way inputs).
+    /// Reports the binding error of a legacy animation input (`[@x]`, `bind-@x`, `@x`) on a
+    /// selectorless directive, an empty trigger name. The directive does not support the
+    /// input either (`extractDirectives` accepts only property and two-way inputs).
     fn reject_directive_legacy_animation_input(
         &mut self,
         anim_name: &str,
         attr: &HtmlAttribute<'a>,
     ) {
         if anim_name.is_empty() {
-            self.report_error("Animation trigger is missing", attr.span);
+            self.report_binding_error("Animation trigger is missing", attr.span);
         }
-        self.report_error("Binding is not supported in a directive context", attr.span);
     }
 
     /// Like [`Self::reject_directive_legacy_animation_input`], for `[(@x)]` /
@@ -4792,14 +4666,13 @@ impl<'a> HtmlToR3Transform<'a> {
         key_span: Span,
     ) {
         if anim_name.is_empty() {
-            self.report_error("Animation trigger is missing", attr.span);
+            self.report_binding_error("Animation trigger is missing", attr.span);
         }
         let event_name = format!("{prop_name}Change");
         if let Some(event_anim_name) = event_name.strip_prefix('@') {
             let key_span = event_key_span(&event_name, key_span);
             self.create_legacy_animation_event(event_anim_name, attr, key_span);
         }
-        self.report_error("Binding is not supported in a directive context", attr.span);
     }
 
     /// Creates a legacy animation event binding for `(@name)` or `(@name.phase)` syntax
@@ -4821,7 +4694,7 @@ impl<'a> HtmlToR3Transform<'a> {
 
         let (event_name, phase) = split_legacy_animation_event_name(name);
         for error in legacy_animation_event_errors(event_name, phase.as_deref()) {
-            self.report_error(&error, attr.span);
+            self.report_binding_error(&error, attr.span);
         }
 
         R3BoundEvent {
@@ -4878,7 +4751,7 @@ impl<'a> HtmlToR3Transform<'a> {
         let handler_span = attr.value_span.unwrap_or(attr.span);
         // `[(a:b)]` writes to the event `bChange`: `a` is read as a target, and dropped.
         let name_atom = Ident::from(self.allocator.alloc_str(parse_event_target(name).0));
-        let errors_before = self.errors.len();
+        let errors_before = self.binding_errors.len();
 
         // From v20.2 `animate.xChange` is an animation event, as Angular's
         // `_parseRegularEvent` gives it that type over two-way. Its handler is
@@ -4891,13 +4764,13 @@ impl<'a> HtmlToR3Transform<'a> {
         let handler = self.parse_event_expression(&attr.value, handler_span);
         // A target that `$event` cannot be written to (`a + b`, `a?.b`) is an error, unless
         // parsing already reported one (`isValid` upstream).
-        if self.errors.len() == errors_before
+        if self.binding_errors.len() == errors_before
             && !is_allowed_assignment_event(
                 &handler,
                 AssignmentTargetRules::new(self.angular_version),
             )
         {
-            self.report_error("Unsupported expression in a two-way binding", attr.span);
+            self.report_binding_error("Unsupported expression in a two-way binding", attr.span);
         }
 
         R3BoundEvent {
@@ -4921,14 +4794,14 @@ impl<'a> HtmlToR3Transform<'a> {
     fn parse_event_expression(&mut self, value: &Ident<'a>, span: Span) -> AngularExpression<'a> {
         let value_str = value.as_str();
         if value_str.is_empty() {
-            self.report_error(EMPTY_EXPRESSION, span);
+            self.report_binding_error(EMPTY_EXPRESSION, span);
             return self.create_empty_expression(span);
         }
 
         let result = self.binding_parser.parse_event(value_str, span);
         self.report_expression_errors(result.errors, span);
         if matches!(result.ast, AngularExpression::Empty(_)) {
-            self.report_error(EMPTY_EXPRESSION, span);
+            self.report_binding_error(EMPTY_EXPRESSION, span);
         }
 
         result.ast
@@ -5033,6 +4906,7 @@ impl<'a> HtmlToR3Transform<'a> {
         let value_str = template_attr.value.as_str();
         if !value_str.is_empty() {
             // Parse the structural directive value
+            let mark = self.error_mark();
             let result = self.binding_parser.parse_template_bindings(
                 directive_name,
                 value_str,
@@ -5042,17 +4916,18 @@ impl<'a> HtmlToR3Transform<'a> {
 
             // Angular reports them at the whole attribute.
             for error in result.errors {
-                self.report_error(&error, template_attr.span);
+                self.report_binding_error(&error, template_attr.span);
             }
 
             // Forward warnings from template binding parsing
             for warning in result.warnings {
-                self.errors.push(crate::util::ParseError {
+                self.binding_errors.push(crate::util::ParseError {
                     span: self.error_span(value_span),
                     msg: warning,
                     level: crate::util::ParseErrorLevel::Warning,
                 });
             }
+            self.move_errors(mark, template_attr.errors_at);
 
             self.check_template_binding_names(&result.bindings, value_str, value_span.start);
 
@@ -5167,6 +5042,7 @@ impl<'a> HtmlToR3Transform<'a> {
 
         let value_str = template_attr.value.as_str();
         if !value_str.is_empty() {
+            let mark = self.error_mark();
             let result = self.binding_parser.parse_template_bindings(
                 directive_name,
                 value_str,
@@ -5176,16 +5052,17 @@ impl<'a> HtmlToR3Transform<'a> {
 
             // Angular reports them at the whole attribute.
             for error in result.errors {
-                self.report_error(&error, template_attr.span);
+                self.report_binding_error(&error, template_attr.span);
             }
 
             for warning in result.warnings {
-                self.errors.push(crate::util::ParseError {
+                self.binding_errors.push(crate::util::ParseError {
                     span: self.error_span(value_span),
                     msg: warning,
                     level: crate::util::ParseErrorLevel::Warning,
                 });
             }
+            self.move_errors(mark, template_attr.errors_at);
 
             self.check_template_binding_names(&result.bindings, value_str, value_span.start);
 
@@ -5836,28 +5713,50 @@ impl<'a> HtmlToR3Transform<'a> {
         errors: std::vec::Vec<crate::util::ParseError>,
         span: Span,
     ) {
+        let span = self.without_leading_trivia(span);
+        for error in errors {
+            if !error.span.start.file.content.is_empty() {
+                self.binding_errors.push(error);
+                continue;
+            }
+            let (start, end) = (error.span.start.offset, error.span.end.offset);
+            let span = if start < end { Span::new(start, end) } else { span };
+            self.report_binding_error(&error.msg, span);
+        }
+    }
+
+    /// `span` without its leading spaces, tabs and line breaks.
+    fn without_leading_trivia(&self, span: Span) -> Span {
         let bytes = self.source_text.as_bytes();
         let start = (span.start..span.end)
             .find(|&i| !matches!(bytes.get(i as usize), Some(b' ' | b'\n' | b'\r' | b'\t')))
             .unwrap_or(span.end);
-        let span = Span::new(start, span.end);
-        for error in errors {
-            if !error.span.start.file.content.is_empty() {
-                self.errors.push(error);
-                continue;
-            }
-            let (start, end) = (error.span.start.offset, error.span.end.offset);
-            self.report_error(&error.msg, if start < end { Span::new(start, end) } else { span });
-        }
+        Span::new(start, span.end)
     }
 
-    /// Reports a parse error at the given span.
-    fn report_error(&mut self, msg: &str, span: Span) {
-        self.errors.push(crate::util::ParseError {
+    fn error(&self, msg: &str, span: Span) -> ParseError {
+        ParseError {
             span: self.error_span(span),
             msg: msg.to_string(),
             level: crate::util::ParseErrorLevel::Error,
-        });
+        }
+    }
+
+    /// Reports an error of the transform at the given span.
+    fn report_error(&mut self, msg: &str, span: Span) {
+        self.errors.push(self.error(msg, span));
+    }
+
+    /// Reports an error that Angular's binding parser reports (see `binding_errors`).
+    fn report_binding_error(&mut self, msg: &str, span: Span) {
+        self.binding_errors.push(self.error(msg, span));
+    }
+
+    /// Reports the errors of a block, once its children are visited.
+    fn report_block_errors(&mut self, errors: BlockErrors) {
+        for (msg, span) in errors {
+            self.report_error(&msg, span);
+        }
     }
 
     /// Validates references for selectorless components.

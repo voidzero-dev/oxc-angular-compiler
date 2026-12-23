@@ -713,3 +713,208 @@ fn blank_is_what_javascript_trims() {
         ),
     ]);
 }
+
+/// The errors of all bindings come before the others, and a structural directive is parsed with the
+/// other attributes of its element.
+#[test]
+fn order_of_template_errors() {
+    assert_errors(&[
+        (
+            "<b #a-b></b>@empty {}<b (click)=\"a +\"></b>",
+            &[
+                (33, "Unexpected end of expression: a + at the end of the expression [a +]"),
+                (3, "\"-\" is not allowed in reference names"),
+                (12, "@empty block can only be used after an @for block."),
+            ],
+        ),
+        (
+            "<b [a]=\"a +\" *foo=\"b +\" [c]=\"c +\">{{ d + }}</b>",
+            &[
+                (8, "Unexpected end of expression: a + at the end of the expression [a +]"),
+                (13, "Unexpected end of expression: b + at the end of the expression [b +]"),
+                (29, "Unexpected end of expression: c + at the end of the expression [c +]"),
+                (34, "Unexpected end of expression:  d +  at the end of the expression [ d + ]"),
+            ],
+        ),
+        (
+            "<b [a]=\"a +\" *foo=\"b; c: c +\" [:x]=\"d\" #a-b>{{ e + }}</b>",
+            &[
+                (8, "Unexpected end of expression: a + at the end of the expression [a +]"),
+                (
+                    13,
+                    "Unexpected end of expression: b; c: c + at the end of the expression [b; c: c +]",
+                ),
+                (44, "Unexpected end of expression:  e +  at the end of the expression [ e + ]"),
+                (30, "Invalid property name ':x'. Property names cannot start with a colon."),
+                (39, "\"-\" is not allowed in reference names"),
+            ],
+        ),
+        (
+            "<b [:x]=\"b\" *foo><b [:y]=\"c\" (x)=\"d +\"></b></b>",
+            &[
+                (34, "Unexpected end of expression: d + at the end of the expression [d +]"),
+                (20, "Invalid property name ':y'. Property names cannot start with a colon."),
+                (3, "Invalid property name ':x'. Property names cannot start with a colon."),
+            ],
+        ),
+        (
+            "<ng-template [a]=\"a +\" *foo=\"b +\" [c]=\"c +\">{{ d + }}</ng-template>",
+            &[
+                (18, "Unexpected end of expression: a + at the end of the expression [a +]"),
+                (23, "Unexpected end of expression: b + at the end of the expression [b +]"),
+                (39, "Unexpected end of expression: c + at the end of the expression [c +]"),
+                (44, "Unexpected end of expression:  d +  at the end of the expression [ d + ]"),
+            ],
+        ),
+        (
+            "@let a = ;<b #a-b [(x)]=\"a + b\"></b>",
+            &[
+                (18, "Unsupported expression in a two-way binding"),
+                (9, "@let declaration value cannot be empty"),
+                (13, "\"-\" is not allowed in reference names"),
+            ],
+        ),
+    ]);
+}
+
+/// The errors of a block come after those of its children. The children of a block that is left out
+/// are not visited.
+#[test]
+fn order_of_block_errors() {
+    assert_errors(&[
+        (
+            "@if (a; foo) {<b #a-b></b>} @else (c) {<b #c-d></b>}",
+            &[
+                (17, "\"-\" is not allowed in reference names"),
+                (42, "\"-\" is not allowed in reference names"),
+                (28, "@else block cannot have parameters"),
+                (8, "Unrecognized conditional parameter \"foo\""),
+            ],
+        ),
+        (
+            "@for (a of b; track a | p; foo) {<b #a-b></b>} @empty (x) {<b #c-d></b>}",
+            &[
+                (36, "\"-\" is not allowed in reference names"),
+                (27, "Unrecognized @for loop parameter \"foo\""),
+                (47, "@empty block cannot have parameters"),
+                (14, "Cannot use pipes in track expressions"),
+            ],
+        ),
+        (
+            "@for (a of b) {<b #a-b></b>} @empty {<b #c-d></b>} @empty {<b #e-f></b>}",
+            &[
+                (40, "\"-\" is not allowed in reference names"),
+                (18, "\"-\" is not allowed in reference names"),
+                (51, "@for loop can only have one @empty block"),
+                (0, "@for loop must have a \"track\" expression"),
+            ],
+        ),
+        (
+            "@for (a) {<b #a-b></b>} @empty {<b #c-d></b>}",
+            &[
+                (35, "\"-\" is not allowed in reference names"),
+                (
+                    6,
+                    "Cannot parse expression. @for loop expression must match the pattern \"<identifier> of <expression>\"",
+                ),
+            ],
+        ),
+        (
+            "@defer (on foo; when a +) {<b #a-b></b>} @placeholder (x; y) {<b #c-d></b>}",
+            &[
+                (16, "Unexpected end of expression: a + at the end of the expression [a +]"),
+                (30, "\"-\" is not allowed in reference names"),
+                (41, "Unrecognized parameter in @placeholder block: \"x\""),
+                (11, "Unrecognized trigger type \"foo\""),
+            ],
+        ),
+        (
+            "@defer {<b #a-b></b>} @loading (after 1; after 2; foo) {<b #c-d></b>} @loading {<b #e-f></b>} @loading {{{ a + }}}",
+            &[
+                (83, "\"-\" is not allowed in reference names"),
+                (11, "\"-\" is not allowed in reference names"),
+                (22, "@loading block can only have one \"after\" parameter"),
+                (94, "@defer block can only have one @loading block"),
+            ],
+        ),
+        (
+            "@defer {<b #a-b></b>} @error (x) {<b #c-d></b>} @error {<b #e-f></b>}",
+            &[
+                (59, "\"-\" is not allowed in reference names"),
+                (11, "\"-\" is not allowed in reference names"),
+                (22, "@error block cannot have parameters"),
+            ],
+        ),
+        (
+            "@boundary (x) {<b #a-b></b>} @error (c) {<b #c-d></b>}",
+            &[
+                (44, "\"-\" is not allowed in reference names"),
+                (18, "\"-\" is not allowed in reference names"),
+                (0, "@boundary block cannot have parameters"),
+                (37, "Unrecognized @error block parameter \"c\""),
+            ],
+        ),
+    ]);
+}
+
+/// The cases are checked before anything in them is parsed, and only if `@switch` has its parameter.
+#[test]
+fn errors_of_a_switch() {
+    assert_errors(&[
+        (
+            "@switch (a) {@case {x} @case (1; 2) {<b #a-b></b>} t}",
+            &[
+                (40, "\"-\" is not allowed in reference names"),
+                (13, "@case block must have exactly one parameter"),
+                (23, "@case block must have exactly one parameter"),
+                (51, "@switch block can only contain @case and @default blocks"),
+            ],
+        ),
+        ("@switch (a; b) {@case {x} t}", &[(0, "@switch block must have exactly one parameter")]),
+        (
+            "@switch (a) {@default (x) {<b #a-b></b>} @default {} @empty {}}",
+            &[
+                (30, "\"-\" is not allowed in reference names"),
+                (13, "@default block cannot have parameters"),
+                (41, "@switch block can only have one @default block"),
+                (53, "@switch block can only contain @case and @default blocks"),
+            ],
+        ),
+        (
+            "@switch (a) {@default {} @default never;}",
+            &[(25, "@switch block can only have one @default block")],
+        ),
+        (
+            "@switch (a) {@default never; @default never(b +); @case (1) {x}}",
+            &[
+                (44, "Unexpected end of expression: b + at the end of the expression [b +]"),
+                (29, "@switch block can only have one @default block"),
+                (29, "@default block with \"never\" parameter must be the last case in a switch"),
+                (50, "@default block with \"never\" parameter must be the last case in a switch"),
+            ],
+        ),
+        (
+            "@switch (a) {@case (1) @default never;}",
+            &[(
+                23,
+                "A @case block with no body cannot be followed by a @default block with \"never\" parameter",
+            )],
+        ),
+        (
+            "@switch (a) {@default never {x}}",
+            &[(13, "@default block with \"never\" parameter cannot have a body")],
+        ),
+    ]);
+}
+
+/// ngtsc does not transform a template with one.
+#[test]
+fn an_i18n_error_hides_the_others() {
+    assert_errors(&[(
+        "{{ a + }}<b i18n-innerHTML=\"x\" innerHTML=\"{{ b + }}\" #a-b></b><b i18n-outerHTML=\"y\" outerHTML=\"z\"></b>",
+        &[
+            (12, "Translating attribute 'innerHTML' is disallowed for security reasons."),
+            (65, "Translating attribute 'outerHTML' is disallowed for security reasons."),
+        ],
+    )]);
+}
