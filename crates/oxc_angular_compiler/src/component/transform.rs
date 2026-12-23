@@ -4478,11 +4478,13 @@ fn transform_angular_file_jit(
     let scope = JitDecoratorScope { scoping: Some(semantic.scoping()), nested: &[] };
 
     // ngtsc's source-file rules (validation/): initializer APIs used outside a
-    // class member initializer (UNSUPPORTED_INITIALIZER_API_USAGE).
+    // class member initializer (UNSUPPORTED_INITIALIZER_API_USAGE), and required
+    // ones read too early (FORBIDDEN_REQUIRED_INITIALIZER_INVOCATION).
     result.diagnostics.extend(crate::validation::initializer_api_usage_errors_with_semantic(
         &parser_ret.program,
         &string_consts,
         &semantic,
+        options.angular_version,
     ));
 
     // Build an import map so `find_angular_decorator` can verify that a bare
@@ -5039,11 +5041,13 @@ fn transform_angular_file_aot(
             .with_iterator_value(iterator_value);
 
     // ngtsc's source-file rules (validation/): initializer APIs used outside a
-    // class member initializer (UNSUPPORTED_INITIALIZER_API_USAGE).
+    // class member initializer (UNSUPPORTED_INITIALIZER_API_USAGE), and required
+    // ones read too early (FORBIDDEN_REQUIRED_INITIALIZER_INVOCATION).
     result.diagnostics.extend(crate::validation::initializer_api_usage_errors_with_semantic(
         &parser_ret.program,
         &string_consts,
         &semantic,
+        options.angular_version,
     ));
 
     #[cfg(feature = "cross_file_elision")]

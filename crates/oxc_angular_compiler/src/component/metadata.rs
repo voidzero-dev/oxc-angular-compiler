@@ -177,6 +177,15 @@ impl AngularVersion {
         self.cmp_release(&Self::new(21, 0, 0).with_prerelease(Prerelease::Next(9))).is_ge()
     }
 
+    /// Check if a field initializer or the constructor can't call a required
+    /// input, model or query (v20.3.1+ / v21.0.0-next.4+).
+    pub fn rejects_required_initializer_invocations(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(20, 3, 1),
+            Self::new(21, 0, 0).with_prerelease(Prerelease::Next(4)),
+        ])
+    }
+
     /// Check if this version supports the `@Service` decorator (v22.0.0+).
     ///
     /// Angular v22 introduced the `@Service` decorator as a lighter alternative to

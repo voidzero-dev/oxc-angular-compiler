@@ -1907,6 +1907,124 @@
           "message": "Argument needs to be an object literal"
         }
       ]
+    },
+    {
+      "name": "required_initializers",
+      "files": {
+        "required_initializers.ts": "import * as core from '@angular/core';\nimport { Directive, contentChild, effect, input, input as inp, model, output, viewChild, viewChildren } from '@angular/core';\ndeclare function use(...args: any[]): any;\n@Directive() export class A1 { a = input.required<string>(); b = this.a(); }\n@Directive() export class A2 { b = this.a(); a = model.required<string>(); }\n@Directive() export class A3 { a = viewChild.required('x'); constructor() { use(this.a()); } }\n@Directive() export class A4 { a = contentChild.required('x'); constructor(public x = this.a()) { } }\n@Directive() export class A5 { a = core.input.required<string>(); b = use(1, [this.a()], { c: this.a() }); }\n@Directive() export class A6 { a = inp.required<string>(); b = this.a?.(); c = this?.a(); static d = (this as any).a(); }\n@Directive() export class A7 { a = input.required<string>() as any; b = (input.required<string>()); c = this.a(); d = this.b(); }\n@Directive() export class A8 { a = input.required<string>(); b = { m() { return (this as any).a(); }, n() { return this.a(); } } as any; }\n@Directive() export class A9 { a = input.required<string>(); b = new (class { x = this.a(); declare a: any; })(); }\n@Directive() export class A10 { a = input.required<string>(); constructor() { function f(this: any) { return this.a(); } use(f); if (this.a()) { for (const x of this.a()) {} } } }\nexport class NoDecorator { a = input.required<string>(); b = this.a(); }\n@Directive() export class A12 { a = input.required<string>(); b = this.a().length; c = `${this.a()}`; accessor d = this.a(); [this.a()] = 1; }\n@Directive() export class A13 { a = input.required<string>(); b = this.a()(); constructor() { class Inner { constructor() { use(this.a()); } a() {} } use(Inner); } }\n// Fine ones.\n@Directive() export class V1 { a = input.required<string>(); b = () => this.a(); c = effect(() => use(this.a())); d = this.a; e = use(this.a); }\n@Directive() export class V2 { a = input.required<string>(); m() { return this.a(); } get g() { return this.a(); } b = function (this: any) { return this.a(); }; }\n@Directive() export class V3 { a = input<string>(); b = this.a(); q = viewChild('x'); r = this.q(); s = viewChildren('x'); t = this.s(); o = output(); }\n@Directive() export class V4 { a = input.required<string>(); b = (this.a)(); c = this.a!(); d = (this as any).a(); e = this['a'](); f = new (this.a as any)(); }\n@Directive() export class V5 { a = input.required<string>(); constructor() { effect(() => { use(this.a()); }); queueMicrotask(function (this: any) { this.a(); }); } }\n@Directive() export class V6 { 'a' = input.required<string>(); b = this.a(); }\nfunction shadow(input: any) { class S { a = input.required(); b = this.a(); } return S; }\n"
+      },
+      "errors": [
+        {
+          "code": "NG8118",
+          "at": "4:66+6",
+          "message": "`a` is a required `input` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "5:36+6",
+          "message": "`a` is a required `model` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "6:81+6",
+          "message": "`a` is a required `viewChild` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "7:87+6",
+          "message": "`a` is a required `contentChild` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "8:79+6",
+          "message": "`a` is a required `core.input` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "8:95+6",
+          "message": "`a` is a required `core.input` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "9:64+6",
+          "message": "`a` is a required `inp` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "9:80+7",
+          "message": "`a` is a required `inp` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "10:105+6",
+          "message": "`a` is a required `input.required` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "10:119+6",
+          "message": "`b` is a required `input.required` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "11:116+6",
+          "message": "`a` is a required `input` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "12:83+6",
+          "message": "`a` is a required `input` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "13:110+6",
+          "message": "`a` is a required `input` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "13:134+6",
+          "message": "`a` is a required `input` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "13:162+6",
+          "message": "`a` is a required `input` and does not have a value in this context"
+        },
+        {
+          "code": "NG8110",
+          "at": "14:32+24",
+          "message": "Unsupported call to the input.required function. This function can only be used as the initializer of a property on a @Component or @Directive class"
+        },
+        {
+          "code": "NG8118",
+          "at": "14:62+6",
+          "message": "`a` is a required `input` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "15:67+6",
+          "message": "`a` is a required `input` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "15:91+6",
+          "message": "`a` is a required `input` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "15:116+6",
+          "message": "`a` is a required `input` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "16:67+6",
+          "message": "`a` is a required `input` and does not have a value in this context"
+        },
+        {
+          "code": "NG8118",
+          "at": "16:129+6",
+          "message": "`a` is a required `input` and does not have a value in this context"
+        }
+      ]
     }
   ]
 }

@@ -143,9 +143,13 @@ fn checks_only_what_the_version_checks() {
     let mixed_animations = "import { Component } from '@angular/core';
         @Component({ animations: [], template: '<p animate.enter=\"x\"></p>' })
         export class A {}";
-    for (source, code, before, since) in
-        [(mixed_animations, "NG2027", "21.0.0-next.8", "21.0.0-next.9")]
-    {
+    let early_read = "import { Directive, input } from '@angular/core';
+        @Directive() export class A { a = input.required<string>(); b = this.a(); }";
+    for (source, code, before, since) in [
+        (mixed_animations, "NG2027", "21.0.0-next.8", "21.0.0-next.9"),
+        (early_read, "NG8118", "20.3.0", "20.3.1"),
+        (early_read, "NG8118", "21.0.0-next.3", "21.0.0-next.4"),
+    ] {
         assert_eq!(codes_with_version(source, before), Vec::<String>::new(), "{before}");
         assert_eq!(codes_with_version(source, since), [code], "{since}");
     }
