@@ -36,7 +36,6 @@
         "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/standalone] should generate dependencies array from imports",
         "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/standalone] should handle a forwardRef in the imports of a standalone component",
         "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/standalone] should properly compile a standalone component",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/standalone] should support recursivity in templates",
         "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/template_variables] should support a let variable and reference",
         "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/template_variables] should support accessing parent template variables",
         "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/template_variables] should support embedded views in the SVG namespace",
@@ -488,7 +487,6 @@
         "ngtsc compilation of standalone types NgModule-side should allow a standalone pipe to be imported by an NgModule",
         "ngtsc compilation of standalone types component-side should allow nested arrays in standalone component imports",
         "ngtsc compilation of standalone types component-side should compile a basic standalone component",
-        "ngtsc compilation of standalone types component-side should compile a recursive standalone component",
         "ngtsc compilation of standalone types component-side should compile a standalone component even in the presence of cycles",
         "ngtsc compilation of standalone types component-side should compile a standalone component in a cycle with its module",
         "ngtsc compilation of standalone types component-side should compile a standalone component that imports an NgModule",
@@ -850,27 +848,16 @@
         "compliance tests (full compile) [r3_view_compiler_styling/interpolations] should generate the proper update instructions for interpolated style properties"
       ],
       "compliance/full-masked": [
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/value_composition] should support 9+ bindings in array literals",
-        "without documented differences: compliance tests (full compile) [r3_view_compiler/interpolations] should generate a correct call to `ɵɵtextInterpolateV()` with more than 8 interpolations",
         "without documented differences: compliance tests (full compile) [r3_view_compiler] should handle binary and unary operators",
-        "without documented differences: compliance tests (full compile) [r3_view_compiler] should handle binary and unary operators with legacyOptionalChaining",
-        "without documented differences: compliance tests (full compile) [r3_view_compiler_bindings/attribute_bindings] should generate the proper update instructions for interpolated attributes",
-        "without documented differences: compliance tests (full compile) [r3_view_compiler_bindings/property_bindings] should generate the proper update instructions for interpolated properties",
-        "without documented differences: compliance tests (full compile) [r3_view_compiler_styling/host_bindings] should support class interpolation",
-        "without documented differences: compliance tests (full compile) [r3_view_compiler_styling/host_bindings] should support style interpolation",
-        "without documented differences: compliance tests (full compile) [r3_view_compiler_styling/interpolations] should generate the proper update instructions for interpolated classes",
-        "without documented differences: compliance tests (full compile) [r3_view_compiler_styling/interpolations] should generate the proper update instructions for interpolated style properties"
+        "without documented differences: compliance tests (full compile) [r3_view_compiler] should handle binary and unary operators with legacyOptionalChaining"
       ],
       "compliance/linked": [
         "compliance tests (linked compile) [r3_compiler_compliance/components_and_directives/value_composition] should support 9+ bindings in array literals",
         "compliance tests (linked compile) [r3_view_compiler/interpolations] should generate a correct call to `ɵɵtextInterpolateV()` with more than 8 interpolations",
-        "compliance tests (linked compile) [r3_view_compiler] should handle binary and unary operators",
         "compliance tests (linked compile) [r3_view_compiler_bindings/attribute_bindings] should generate the proper update instructions for interpolated attributes",
         "compliance tests (linked compile) [r3_view_compiler_bindings/property_bindings] should generate the proper update instructions for interpolated properties",
         "compliance tests (linked compile) [r3_view_compiler_styling/host_bindings] should support class interpolation",
-        "compliance tests (linked compile) [r3_view_compiler_styling/host_bindings] should support style interpolation",
-        "compliance tests (linked compile) [r3_view_compiler_styling/interpolations] should generate the proper update instructions for interpolated classes",
-        "compliance tests (linked compile) [r3_view_compiler_styling/interpolations] should generate the proper update instructions for interpolated style properties"
+        "compliance tests (linked compile) [r3_view_compiler_styling/host_bindings] should support style interpolation"
       ]
     }
   },
@@ -881,9 +868,6 @@
     "specs": {
       "compliance/full": [
         "compliance tests (full compile) [r3_view_compiler_listener] should not assume that $event is referring to an event object inside a property"
-      ],
-      "compliance/full-masked": [
-        "without documented differences: compliance tests (full compile) [r3_view_compiler_listener] should not assume that $event is referring to an event object inside a property"
       ],
       "compliance/linked": [
         "compliance tests (linked compile) [r3_view_compiler_listener] should not assume that $event is referring to an event object inside a property"
@@ -897,9 +881,6 @@
     "specs": {
       "compliance/full": [
         "compliance tests (full compile) [r3_view_compiler_styling/component_styles] should pass in the component metadata styles into the component definition and shim them using style encapsulation (2)"
-      ],
-      "compliance/full-masked": [
-        "without documented differences: compliance tests (full compile) [r3_view_compiler_styling/component_styles] should pass in the component metadata styles into the component definition and shim them using style encapsulation (2)"
       ],
       "compliance/partial": [
         "partial compile [r3_view_compiler_styling/component_styles] should pass in the component metadata styles into the component definition and shim them using style encapsulation (2)"
@@ -920,55 +901,6 @@
     }
   },
   {
-    "id": "nameless-pipe",
-    "category": "DIVERGENCE",
-    "reason": "`@Pipe()` and `@Pipe(null)` stay uncompiled, although a pipe needs no name.",
-    "specs": {
-      "compliance/declaration-only": [
-        "compliance tests (declaration-only emit) [r3_compiler_compliance/components_and_directives/pipes] should handle a pipe that does not have a name"
-      ],
-      "compliance/full": [
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/pipes] should handle a pipe that does not have a name"
-      ],
-      "compliance/full-masked": [
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/pipes] should handle a pipe that does not have a name"
-      ],
-      "compliance/partial": [
-        "partial compile [r3_compiler_compliance/components_and_directives/pipes] should handle a pipe that does not have a name"
-      ],
-      "ngtsc/selectorless": ["selectorless should generate metadata for a pipe without a name"]
-    }
-  },
-  {
-    "id": "class-interpolation-error",
-    "category": "DIVERGENCE",
-    "reason": "`class.foo=\"{{x}}\"` compiles; ngtsc throws \"Unexpected interpolation\".",
-    "specs": {
-      "compliance/declaration-only": [
-        "compliance tests (declaration-only emit) [r3_view_compiler_styling/invalid] should throw for interpolations inside individual class bindings"
-      ],
-      "compliance/full": [
-        "compliance tests (full compile) [r3_view_compiler_styling/invalid] should throw for interpolations inside individual class bindings"
-      ],
-      "compliance/full-masked": [
-        "without documented differences: compliance tests (full compile) [r3_view_compiler_styling/invalid] should throw for interpolations inside individual class bindings"
-      ],
-      "compliance/partial": [
-        "partial compile [r3_view_compiler_styling/invalid] should throw for interpolations inside individual class bindings"
-      ]
-    }
-  },
-  {
-    "id": "global-event-target",
-    "category": "DIVERGENCE",
-    "reason": "A host listener on an unknown global target (`(UnknownTarget:event)`) gives no error.",
-    "specs": {
-      "ngtsc/ngtsc": [
-        "ngtsc behavioral tests should throw in case unknown global target is provided"
-      ]
-    }
-  },
-  {
     "id": "dynamic-injection-token",
     "category": "DIVERGENCE",
     "reason": "The argument of `@Attribute` is not a literal, a call for example: the factory is `ɵɵinvalidFactory()`, or the declaration has `null` where ngtsc has `{ attribute: unknown; }`.",
@@ -984,9 +916,6 @@
       ],
       "compliance/partial": [
         "partial compile [r3_view_compiler_di/di] should create factory methods"
-      ],
-      "ngtsc/ngtsc": [
-        "ngtsc behavioral tests should include constructor dependency metadata for directives/components/pipes"
       ]
     }
   },
@@ -995,21 +924,11 @@
     "category": "DIVERGENCE",
     "reason": "`@NgModule()` without an argument stays uncompiled.",
     "specs": {
-      "compliance/declaration-only": [
-        "compliance tests (declaration-only emit) [r3_view_compiler_di/di] should support forward refs in a providedIn clause"
-      ],
       "compliance/full": [
         "compliance tests (full compile) [r3_view_compiler_di/di] should support forward refs in a providedIn clause"
       ],
       "compliance/full-masked": [
         "without documented differences: compliance tests (full compile) [r3_view_compiler_di/di] should support forward refs in a providedIn clause"
-      ],
-      "compliance/partial": [
-        "partial compile [r3_compiler_compliance/ng_modules] should handle NgModules with forward refs",
-        "partial compile [r3_view_compiler_di/di] should support forward refs in a providedIn clause"
-      ],
-      "ngtsc/ngtsc": [
-        "ngtsc behavioral tests unwrapping ModuleWithProviders functions should use a local ModuleWithProviders-annotated return type if a function is not statically analyzable"
       ]
     }
   },
@@ -1021,19 +940,7 @@
       "ngtsc/ngtsc": [
         "ngtsc behavioral tests unwrapping ModuleWithProviders functions should extract the generic type if it is provided as qualified type name",
         "ngtsc behavioral tests unwrapping ModuleWithProviders functions should extract the generic type if it is provided as qualified type name from another package",
-        "ngtsc behavioral tests unwrapping ModuleWithProviders functions should throw if ModuleWithProviders is missing its generic type argument",
-        "ngtsc behavioral tests unwrapping ModuleWithProviders functions should use a local ModuleWithProviders-annotated return type if a function is not statically analyzable"
-      ]
-    }
-  },
-  {
-    "id": "forwarded-declarations",
-    "category": "DIVERGENCE",
-    "reason": "A declaration named through a constant of another file (`useFoo = forwardRef(() => Foo)`) is emitted by the name of the constant, in the declaration file too; ngtsc imports `Foo`.",
-    "specs": {
-      "ngtsc/ngtsc": [
-        "ngtsc behavioral tests should use absolute import for forward references that were resolved from an absolute file",
-        "ngtsc behavioral tests should use relative import for forward references that were resolved from a relative file"
+        "ngtsc behavioral tests unwrapping ModuleWithProviders functions should throw if ModuleWithProviders is missing its generic type argument"
       ]
     }
   },
@@ -1062,22 +969,6 @@
     }
   },
   {
-    "id": "duplicate-bindings",
-    "category": "DIVERGENCE",
-    "reason": "An attribute, class or style that is set twice is emitted twice; ngtsc keeps the last one.",
-    "specs": {
-      "compliance/full": [
-        "compliance tests (full compile) [r3_view_compiler_bindings/attribute_bindings] should handle duplicate bindings"
-      ],
-      "compliance/full-masked": [
-        "without documented differences: compliance tests (full compile) [r3_view_compiler_bindings/attribute_bindings] should handle duplicate bindings"
-      ],
-      "compliance/linked": [
-        "compliance tests (linked compile) [r3_view_compiler_bindings/attribute_bindings] should handle duplicate bindings"
-      ]
-    }
-  },
-  {
     "id": "empty-class-style-binding",
     "category": "DIVERGENCE",
     "reason": "`[class.]` and `[style.]` get no entry in `consts`, which ngtsc emits.",
@@ -1086,60 +977,9 @@
         "compliance tests (full compile) [r3_view_compiler_styling/class_bindings] should not create instructions for empty class bindings",
         "compliance tests (full compile) [r3_view_compiler_styling/style_bindings] should not create instructions for empty style bindings"
       ],
-      "compliance/full-masked": [
-        "without documented differences: compliance tests (full compile) [r3_view_compiler_styling/class_bindings] should not create instructions for empty class bindings",
-        "without documented differences: compliance tests (full compile) [r3_view_compiler_styling/style_bindings] should not create instructions for empty style bindings"
-      ],
       "compliance/linked": [
         "compliance tests (linked compile) [r3_view_compiler_styling/class_bindings] should not create instructions for empty class bindings",
         "compliance tests (linked compile) [r3_view_compiler_styling/style_bindings] should not create instructions for empty style bindings"
-      ]
-    }
-  },
-  {
-    "id": "let-slots",
-    "category": "DIVERGENCE",
-    "reason": "A `@let` that nothing reads keeps `ɵɵdeclareLet` and `ɵɵstoreLet`; ngtsc removes them and the slot.",
-    "specs": {
-      "compliance/full": [
-        "compliance tests (full compile) [r3_view_compiler_let] should give precedence to local @let definition over one from a parent view",
-        "compliance tests (full compile) [r3_view_compiler_let] should not remove let declarations that are only used in a child view",
-        "compliance tests (full compile) [r3_view_compiler_let] should not remove let declarations that are only used in an event listener",
-        "compliance tests (full compile) [r3_view_compiler_let] should remove a chain of unused let declarations",
-        "compliance tests (full compile) [r3_view_compiler_let] should remove a single unused let declaration",
-        "compliance tests (full compile) [r3_view_compiler_let] should remove only the unused let declarations from the middle of a chain of declarations"
-      ],
-      "compliance/full-masked": [
-        "without documented differences: compliance tests (full compile) [r3_view_compiler_let] should give precedence to local @let definition over one from a parent view",
-        "without documented differences: compliance tests (full compile) [r3_view_compiler_let] should not remove let declarations that are only used in a child view",
-        "without documented differences: compliance tests (full compile) [r3_view_compiler_let] should not remove let declarations that are only used in an event listener",
-        "without documented differences: compliance tests (full compile) [r3_view_compiler_let] should remove a chain of unused let declarations",
-        "without documented differences: compliance tests (full compile) [r3_view_compiler_let] should remove a single unused let declaration",
-        "without documented differences: compliance tests (full compile) [r3_view_compiler_let] should remove only the unused let declarations from the middle of a chain of declarations"
-      ],
-      "compliance/linked": [
-        "compliance tests (linked compile) [r3_view_compiler_let] should give precedence to local @let definition over one from a parent view",
-        "compliance tests (linked compile) [r3_view_compiler_let] should not remove let declarations that are only used in a child view",
-        "compliance tests (linked compile) [r3_view_compiler_let] should not remove let declarations that are only used in an event listener",
-        "compliance tests (linked compile) [r3_view_compiler_let] should remove a chain of unused let declarations",
-        "compliance tests (linked compile) [r3_view_compiler_let] should remove a single unused let declaration",
-        "compliance tests (linked compile) [r3_view_compiler_let] should remove only the unused let declarations from the middle of a chain of declarations"
-      ]
-    }
-  },
-  {
-    "id": "let-invalid-reference",
-    "category": "DIVERGENCE",
-    "reason": "A `@let` read before its declaration gives `undefined` where ngtsc emits `ɵɵinvalid()`.",
-    "specs": {
-      "compliance/full": [
-        "compliance tests (full compile) [r3_view_compiler_let] should transform an invalid let reference to a placeholder"
-      ],
-      "compliance/full-masked": [
-        "without documented differences: compliance tests (full compile) [r3_view_compiler_let] should transform an invalid let reference to a placeholder"
-      ],
-      "compliance/linked": [
-        "compliance tests (linked compile) [r3_view_compiler_let] should transform an invalid let reference to a placeholder"
       ]
     }
   },
@@ -1165,32 +1005,7 @@
     "reason": "The implied `ɵɵdeferOnIdle()` comes before the prefetch triggers; ngtsc puts it after them.",
     "specs": {
       "compliance/full": [
-        "compliance tests (full compile) [r3_view_compiler_deferred] should generate a defer block with a `prefetch on viewport` trigger that has options",
         "compliance tests (full compile) [r3_view_compiler_deferred] should generate a deferred block with prefetch triggers"
-      ],
-      "compliance/full-masked": [
-        "without documented differences: compliance tests (full compile) [r3_view_compiler_deferred] should generate a defer block with a `prefetch on viewport` trigger that has options",
-        "without documented differences: compliance tests (full compile) [r3_view_compiler_deferred] should generate a deferred block with prefetch triggers"
-      ],
-      "compliance/linked": [
-        "compliance tests (linked compile) [r3_view_compiler_deferred] should generate a defer block with a `prefetch on viewport` trigger that has options",
-        "compliance tests (linked compile) [r3_view_compiler_deferred] should generate a deferred block with prefetch triggers"
-      ]
-    }
-  },
-  {
-    "id": "regular-expression-constants",
-    "category": "DIVERGENCE",
-    "reason": "A regular expression without the `g` flag is created on each run; ngtsc moves it to a constant.",
-    "specs": {
-      "compliance/full": [
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/value_composition] should optimize regular expressions without flags"
-      ],
-      "compliance/full-masked": [
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/value_composition] should optimize regular expressions without flags"
-      ],
-      "compliance/linked": [
-        "compliance tests (linked compile) [r3_compiler_compliance/components_and_directives/value_composition] should optimize regular expressions without flags"
       ]
     }
   },
@@ -1218,43 +1033,8 @@
     "category": "DIVERGENCE",
     "reason": "`ɵinj` keeps `providers: []`, which ngtsc leaves out.",
     "specs": {
-      "compliance/full": [
-        "compliance tests (full compile) [r3_compiler_compliance/ng_modules] should not pass along empty array fields to the declaration"
-      ],
-      "compliance/full-masked": [
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/ng_modules] should not pass along empty array fields to the declaration"
-      ],
       "compliance/local": [
         "compliance tests (local compile) [r3_compiler_compliance/ng_modules] should not pass along empty array fields to the declaration"
-      ],
-      "compliance/partial": [
-        "partial compile [r3_compiler_compliance/ng_modules] should not pass along empty array fields to the declaration"
-      ]
-    }
-  },
-  {
-    "id": "service-factory-function",
-    "category": "DIVERGENCE",
-    "reason": "The factory of `@Service` is a function; ngtsc keeps the arrow function.",
-    "specs": {
-      "compliance/full": [
-        "compliance tests (full compile) [service_decorator] should compile a service with a factory"
-      ],
-      "compliance/full-masked": [
-        "without documented differences: compliance tests (full compile) [service_decorator] should compile a service with a factory"
-      ]
-    }
-  },
-  {
-    "id": "mixed-query-advance",
-    "category": "DIVERGENCE",
-    "reason": "With signal and decorator queries in one class, `let _t` is declared before `ɵɵqueryAdvance()`, not after.",
-    "specs": {
-      "compliance/full": [
-        "compliance tests (full compile) [signal_queries] should handle a mix of decorator-based and signal-based queries"
-      ],
-      "compliance/full-masked": [
-        "without documented differences: compliance tests (full compile) [signal_queries] should handle a mix of decorator-based and signal-based queries"
       ]
     }
   },
@@ -1263,15 +1043,6 @@
     "category": "DIVERGENCE",
     "reason": "`signals: true` of `@Directive` (internal) is ignored: `ɵdir`, its declaration and partial output (`isSignal`) miss it.",
     "specs": {
-      "compliance/declaration-only": [
-        "compliance tests (declaration-only emit) [r3_compiler_compliance/components_and_directives/signals] should properly compile a signal directive"
-      ],
-      "compliance/full": [
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/signals] should properly compile a signal directive"
-      ],
-      "compliance/full-masked": [
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/components_and_directives/signals] should properly compile a signal directive"
-      ],
       "compliance/partial": [
         "partial compile [r3_compiler_compliance/components_and_directives/signals] should properly compile a signal directive"
       ]
@@ -1283,11 +1054,7 @@
     "reason": "`ngAcceptInputType_x` is `unknown` where ngtsc writes the type of the transform's parameter, if that comes from a named function or needs an import.",
     "specs": {
       "ngtsc/ngtsc": [
-        "ngtsc behavioral tests input transforms should compile an input referencing an imported function with literal types",
-        "ngtsc behavioral tests input transforms should compile an input with a transform function that contains a generic parameter",
-        "ngtsc behavioral tests input transforms should compile an input with a transform function that contains nested generic parameters",
         "ngtsc behavioral tests input transforms should compile an input with an external transform function",
-        "ngtsc behavioral tests input transforms should compile an input with an inline transform function",
         "ngtsc behavioral tests input transforms should compile an input with using an ambient type in the transform function"
       ]
     }
@@ -1375,12 +1142,6 @@
       ],
       "compliance/full-masked": [
         "without documented differences: compliance tests (full compile) [r3_view_compiler_di/di] should support forward refs in a providedIn clause"
-      ],
-      "compliance/linked": [
-        "compliance tests (linked compile) [r3_view_compiler_di/di] should support forward refs in a providedIn clause"
-      ],
-      "compliance/partial": [
-        "partial compile [r3_view_compiler_di/di] should support forward refs in a providedIn clause"
       ]
     }
   },
@@ -1403,7 +1164,6 @@
       ],
       "ngtsc/ngtsc": [
         "ngtsc behavioral tests should run JIT transform for `NgModule` marked as `jit: true`",
-        "ngtsc behavioral tests should run JIT transform for components marked as `jit: true`",
         "ngtsc behavioral tests should synthesize boxed primitive/built-in types and null for untyped params in `jit: true` ctorParameters"
       ]
     }
@@ -1719,7 +1479,6 @@
         "compliance tests (linked compile) [r3_compiler_compliance/components_and_directives/value_composition] should support structural directives",
         "compliance tests (linked compile) [r3_view_compiler_di/di] should create factory methods",
         "compliance tests (linked compile) [r3_view_compiler_di/di] should have the pipe factory take precedence over the injectable factory, if a class has multiple decorators",
-        "compliance tests (linked compile) [r3_view_compiler_di/di] should support forward refs in a providedIn clause",
         "compliance tests (linked compile) [r3_view_compiler_i18n/blocks] should support @defer blocks",
         "compliance tests (linked compile) [r3_view_compiler_i18n/blocks] should support @for blocks",
         "compliance tests (linked compile) [r3_view_compiler_i18n/blocks] should support @if blocks",
@@ -1839,7 +1598,6 @@
     "specs": {
       "compliance/full": [
         "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/signals] should properly compile a signal component",
-        "compliance tests (full compile) [r3_compiler_compliance/components_and_directives/standalone] should support recursivity in templates",
         "compliance tests (full compile) [r3_view_compiler_i18n/line_ending_normalization] should compute normalized legacy ids for messages in inline templates where i18nNormalizeLineEndingsInICUs is false",
         "compliance tests (full compile) [r3_view_compiler_i18n/line_ending_normalization] should compute normalized legacy ids for messages in inline templates where i18nNormalizeLineEndingsInICUs is true",
         "compliance tests (full compile) [r3_view_compiler_i18n/line_ending_normalization] should normalize line breaks for non-legacy messages in 'inline templates' where i18nNormalizeLineEndingsInICUs is false",
@@ -1868,55 +1626,14 @@
     "reason": "The declaration of `ɵprov` is `ɵɵInjectableDeclaration<T>`, where ngtsc writes `<any>`.",
     "specs": {
       "compliance/declaration-only": [
-        "compliance tests (declaration-only emit) [r3_compiler_compliance/class_metadata] should capture constructor parameters",
-        "compliance tests (declaration-only emit) [r3_compiler_compliance/ng_modules] should define an NgModule and injector with providers",
-        "compliance tests (declaration-only emit) [r3_compiler_compliance/ng_modules] should handle NgModules that extend other classes",
-        "compliance tests (declaration-only emit) [r3_view_compiler_di/di] should create a factory definition for an injectable",
-        "compliance tests (declaration-only emit) [r3_view_compiler_di/di] should create a factory definition for an injectable with an overloaded constructor",
         "compliance tests (declaration-only emit) [r3_view_compiler_di/di] should create factory methods",
-        "compliance tests (declaration-only emit) [r3_view_compiler_di/di] should delegate directly to the alternate class factory when setting `useClass` without `deps`",
-        "compliance tests (declaration-only emit) [r3_view_compiler_di/di] should delegate directly to the alternate factory when setting `useFactory` without `deps`",
-        "compliance tests (declaration-only emit) [r3_view_compiler_di/di] should have the pipe factory take precedence over the injectable factory, if a class has multiple decorators",
-        "compliance tests (declaration-only emit) [r3_view_compiler_di/di] should not delegate directly to the alternate class when setting `useClass` with `deps`",
-        "compliance tests (declaration-only emit) [r3_view_compiler_di/di] should not delegate directly to the alternate factory when setting `useFactory` with `deps`",
-        "compliance tests (declaration-only emit) [r3_view_compiler_di/di] should support forward refs in a providedIn clause",
-        "compliance tests (declaration-only emit) [service_decorator] should compile a basic service",
-        "compliance tests (declaration-only emit) [service_decorator] should compile a service with `autoProvided: false`",
-        "compliance tests (declaration-only emit) [service_decorator] should compile a service with `autoProvided: true`",
-        "compliance tests (declaration-only emit) [service_decorator] should compile a service with a factory",
-        "compliance tests (declaration-only emit) [service_decorator] should compile a service with generic arguments"
+        "compliance tests (declaration-only emit) [r3_view_compiler_di/di] should have the pipe factory take precedence over the injectable factory, if a class has multiple decorators"
       ],
       "compliance/partial": [
-        "partial compile [r3_compiler_compliance/class_metadata] should capture Angular class decorators",
-        "partial compile [r3_compiler_compliance/class_metadata] should capture constructor parameters",
         "partial compile [r3_compiler_compliance/ng_modules] should define an NgModule and injector with providers",
-        "partial compile [r3_compiler_compliance/ng_modules] should handle NgModules that extend other classes",
-        "partial compile [r3_view_compiler_di/di] should create a factory definition for an injectable",
-        "partial compile [r3_view_compiler_di/di] should create a factory definition for an injectable with an overloaded constructor",
         "partial compile [r3_view_compiler_di/di] should create factory methods",
-        "partial compile [r3_view_compiler_di/di] should delegate directly to the alternate class factory when setting `useClass` without `deps`",
-        "partial compile [r3_view_compiler_di/di] should delegate directly to the alternate factory when setting `useFactory` without `deps`",
-        "partial compile [r3_view_compiler_di/di] should have the pipe factory take precedence over the injectable factory, if a class has multiple decorators",
-        "partial compile [r3_view_compiler_di/di] should not delegate directly to the alternate class when setting `useClass` with `deps`",
-        "partial compile [r3_view_compiler_di/di] should not delegate directly to the alternate factory when setting `useFactory` with `deps`",
-        "partial compile [r3_view_compiler_di/di] should support forward refs in a providedIn clause",
-        "partial compile [service_decorator] should compile a basic service",
-        "partial compile [service_decorator] should compile a service with `autoProvided: false`",
-        "partial compile [service_decorator] should compile a service with `autoProvided: true`",
-        "partial compile [service_decorator] should compile a service with a factory",
-        "partial compile [service_decorator] should compile a service with generic arguments"
-      ],
-      "ngtsc/ngtsc": [
-        "ngtsc behavioral tests multiple decorators on classes should compile @Injectable on Components, Directives, Pipes, and Modules",
-        "ngtsc behavioral tests should compile Injectables with a generic service",
-        "ngtsc behavioral tests should compile Injectables with providedIn and factory with deps with array literal tokens",
-        "ngtsc behavioral tests should compile Injectables with providedIn and factory with deps without errors",
-        "ngtsc behavioral tests should compile Injectables with providedIn and factory without errors",
-        "ngtsc behavioral tests should compile Injectables with providedIn using forwardRef without errors",
-        "ngtsc behavioral tests should compile Injectables with providedIn without errors",
-        "ngtsc behavioral tests should compile Injectables without errors"
-      ],
-      "ngtsc/service": ["@Service decorator should compile an @Service class"]
+        "partial compile [r3_view_compiler_di/di] should have the pipe factory take precedence over the injectable factory, if a class has multiple decorators"
+      ]
     }
   },
   {
@@ -2121,9 +1838,6 @@
         "without documented differences: compliance tests (full compile) [source_mapping/inline_templates] should create simple i18n message source-mapping (full compile)",
         "without documented differences: compliance tests (full compile) [source_mapping/inline_templates] should create tag (container) placeholder i18n message source-mappings (full compile)",
         "without documented differences: compliance tests (full compile) [source_mapping/inline_templates] should handle encoded entities in i18n message source-mappings (full compile)"
-      ],
-      "ngtsc/ngtsc": [
-        "ngtsc behavioral tests should use proper default value for i18nUseExternalIds config param"
       ]
     }
   },
@@ -3185,101 +2899,26 @@
     "reason": "`isStandalone: true` is missing from partial output.",
     "specs": {
       "compliance/partial": [
-        "partial compile [model_inputs] should capture input/output pair in a component definition",
-        "partial compile [model_inputs] should capture input/output pair in a directive definition",
-        "partial compile [model_inputs] should handle a mix of zone and model inputs",
-        "partial compile [output_function] should generate an output mapping for the component",
-        "partial compile [output_function] should generate an output mapping for the directive",
-        "partial compile [output_function] should handle a mix of decorator-based and initializer-based outputs",
-        "partial compile [r3_compiler_compliance/class_metadata] should capture Angular class decorators",
-        "partial compile [r3_compiler_compliance/class_metadata] should capture Angular property decorators",
-        "partial compile [r3_compiler_compliance/components_and_directives/content_projection] should support fallback content in ng-content",
         "partial compile [r3_compiler_compliance/components_and_directives/signals] should properly compile a signal component",
         "partial compile [r3_compiler_compliance/components_and_directives/standalone] should generate dependencies array from imports",
         "partial compile [r3_compiler_compliance/components_and_directives/standalone] should handle a forwardRef in the imports of a standalone component",
-        "partial compile [r3_compiler_compliance/components_and_directives/standalone] should optimize injector imports",
         "partial compile [r3_compiler_compliance/components_and_directives/standalone] should properly compile a standalone component",
-        "partial compile [r3_compiler_compliance/components_and_directives/standalone] should properly compile a standalone directive",
-        "partial compile [r3_compiler_compliance/components_and_directives/standalone] should properly compile a standalone pipe",
         "partial compile [r3_compiler_compliance/components_and_directives/standalone] should support recursivity in templates",
-        "partial compile [r3_compiler_compliance/components_and_directives/value_composition] should not optimize global regular expressions",
-        "partial compile [r3_compiler_compliance/components_and_directives/value_composition] should not optimize sticky regular expressions",
-        "partial compile [r3_compiler_compliance/components_and_directives/value_composition] should optimize regular expressions without flags",
-        "partial compile [r3_compiler_compliance/components_and_directives/value_composition] should support inline access of an object literal",
-        "partial compile [r3_compiler_compliance/components_and_directives/value_composition] should support object literals with spread assignments",
-        "partial compile [r3_compiler_compliance/components_and_directives/value_composition] should support rest arguments in a function call",
-        "partial compile [r3_compiler_compliance/components_and_directives/value_composition] should support spread elements in array literals",
         "partial compile [r3_compiler_compliance/components_and_directives/value_composition] should support tagged template literals",
         "partial compile [r3_compiler_compliance/components_and_directives/value_composition] should support template literals",
-        "partial compile [r3_compiler_compliance/components_and_directives] should emit a valid setClassMetadata call in ES5 if a class with a custom decorator is referencing itself inside its own metadata",
-        "partial compile [r3_compiler_compliance/components_and_directives] should generate debug info statement for component",
-        "partial compile [r3_compiler_compliance/components_and_directives] should not generate a selectors array if the directive does not have a selector",
-        "partial compile [r3_compiler_compliance/components_and_directives] should support abstract directives",
-        "partial compile [r3_compiler_compliance/components_and_directives] should support host binding with animate.enter",
-        "partial compile [r3_compiler_compliance/components_and_directives] should support nested component declarations",
-        "partial compile [r3_compiler_compliance/elements] should support namespaces on attributes",
-        "partial compile [r3_view_compiler/animations] should generate animate enter instructions on element with a binding",
-        "partial compile [r3_view_compiler/animations] should generate animate enter instructions on element with a simple string",
         "partial compile [r3_view_compiler/animations] should generate animate enter instructions on element with a structural directive",
-        "partial compile [r3_view_compiler/animations] should generate animate enter instructions on element with an event binding",
         "partial compile [r3_view_compiler/animations] should generate animate enter instructions with host binding and event",
         "partial compile [r3_view_compiler/animations] should generate animate enter instructions with host binding and simple string",
-        "partial compile [r3_view_compiler/animations] should generate animate leave instructions on element with a binding",
-        "partial compile [r3_view_compiler/animations] should generate animate leave instructions on element with a simple string",
-        "partial compile [r3_view_compiler/animations] should generate animate leave instructions on element with an event binding",
         "partial compile [r3_view_compiler/animations] should generate animate leave instructions with host binding and event",
         "partial compile [r3_view_compiler/animations] should generate animate leave instructions with host binding and simple string",
-        "partial compile [r3_view_compiler/animations] should not generate animate leave when using 'animate' as a binding prefix",
-        "partial compile [r3_view_compiler/nullish_coalescing] should preserve required parentheses for nullish coalescing",
-        "partial compile [r3_view_compiler/nullish_coalescing] should preserve required parentheses for nullish coalescing with legacyOptionalChaining",
         "partial compile [r3_view_compiler] should handle binary and unary operators",
         "partial compile [r3_view_compiler] should handle binary and unary operators with legacyOptionalChaining",
-        "partial compile [r3_view_compiler_arrow_functions] should be able to use arrow functions inside pure values",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow function inside a host binding",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow function inside a host listener",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow function returning another arrow function with access across multiple contexts",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow function returning another arrow function with no context access",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow function returning another arrow function with only top-level context access",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow function that access context in parent views, inside event listeners",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow function that accesses @let declarations across view boundaries",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow function that has a `this` access with same name as parameter",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow function that is defined inside a @let and used within the template",
         "partial compile [r3_view_compiler_arrow_functions] should handle arrow function that is passed into a pipe",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow function that only accesses the top-level context",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow function using $event",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow function using loop variables",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow function with optional reads",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow function with optional reads in nested views",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow function with optional reads in nested views with legacyOptionalChaining",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow function with optional reads with legacyOptionalChaining",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow functions that do not depend on context",
-        "partial compile [r3_view_compiler_arrow_functions] should not produce pure functions for arrow function return values",
-        "partial compile [r3_view_compiler_bindings/attribute_bindings] should handle duplicate bindings",
         "partial compile [r3_view_compiler_bindings/control_bindings] should generate control instruction for `field` property bindings",
         "partial compile [r3_view_compiler_bindings/control_bindings] should generate control instruction for `field` property bindings on radio inputs and execute it after the value",
-        "partial compile [r3_view_compiler_bindings/host_bindings] should handle deceptive attribute names",
-        "partial compile [r3_view_compiler_bindings/host_bindings] should handle security-sensitive constant attributes",
-        "partial compile [r3_view_compiler_bindings/host_bindings] should handle security-sensitive style bindings",
-        "partial compile [r3_view_compiler_bindings/host_bindings] should properly compiler host bindings that read a TS wrapped node",
-        "partial compile [r3_view_compiler_bindings/host_bindings] should properly compiler host listeners with an argument",
-        "partial compile [r3_view_compiler_bindings/host_bindings] should sanitize dangerous bindings",
-        "partial compile [r3_view_compiler_bindings/host_bindings] should support host bindings to ARIA attributes",
-        "partial compile [r3_view_compiler_bindings/host_bindings] should support host class bindings with temporary expressions",
-        "partial compile [r3_view_compiler_bindings/host_bindings] should support host style bindings with temporary expressions",
         "partial compile [r3_view_compiler_bindings/property_bindings] should generate ariaProperty instructions for ARIA bindings",
-        "partial compile [r3_view_compiler_bindings/property_bindings] should generate attribute instructions for DOM-only ARIA bindings",
-        "partial compile [r3_view_compiler_bindings/property_bindings] should generate synthetic bindings and listeners on structural directives",
         "partial compile [r3_view_compiler_bindings/property_bindings] should maintain the binding order between one-way and two-way properties",
-        "partial compile [r3_view_compiler_bindings/property_bindings] should remap special property names when outputting domProperty instructions",
-        "partial compile [r3_view_compiler_bindings/property_bindings] should sanitize dangerous bindings",
         "partial compile [r3_view_compiler_bindings] should emit bindings in the correct order",
-        "partial compile [r3_view_compiler_boundaries] should generate boundary and error blocks",
-        "partial compile [r3_view_compiler_boundaries] should support let declaration of the error",
-        "partial compile [r3_view_compiler_boundaries] should support multiple error blocks",
-        "partial compile [r3_view_compiler_boundaries] should support nested boundaries",
-        "partial compile [r3_view_compiler_boundaries] should support retry function alias",
-        "partial compile [r3_view_compiler_boundaries] should support retry implicitly",
-        "partial compile [r3_view_compiler_boundaries] should support when conditions",
         "partial compile [r3_view_compiler_control_flow] should generate a for block with an element root node",
         "partial compile [r3_view_compiler_control_flow] should generate a for block with an element root node preceded by non-element node",
         "partial compile [r3_view_compiler_control_flow] should generate a for block with an ng-template root node",
@@ -3291,94 +2930,21 @@
         "partial compile [r3_view_compiler_control_flow] should generate an if block with an element root node",
         "partial compile [r3_view_compiler_control_flow] should generate an if block with an element root node preceded by non-element node",
         "partial compile [r3_view_compiler_control_flow] should generate an if block with an ng-template root node",
-        "partial compile [r3_view_compiler_control_flow] should generate an if block with namespaced element root nodes",
         "partial compile [r3_view_compiler_control_flow] should generate switch block with a pipe in its expression",
-        "partial compile [r3_view_compiler_control_flow] should support `@else if` with same alias as `@if`",
-        "partial compile [r3_view_compiler_control_flow] should support `as` expression on `@else if` block",
-        "partial compile [r3_view_compiler_control_flow] should support `as` on multiple conditional branches",
-        "partial compile [r3_view_compiler_control_flow] should support expressions requiring temporary variables inside `track`",
-        "partial compile [r3_view_compiler_control_flow] should support expressions requiring temporary variables inside `track` with legacyOptionalChaining",
-        "partial compile [r3_view_compiler_control_flow] should support nested `@else if` with aliases",
         "partial compile [r3_view_compiler_deferred] Defer alias re-export/import",
-        "partial compile [r3_view_compiler_deferred] should emit `ɵɵenableIncrementalHydrationRuntime` only once per view, even when multiple sibling `@defer` blocks use hydrate triggers",
-        "partial compile [r3_view_compiler_deferred] should generate a defer block with a `hydrate on viewport` trigger that has options",
-        "partial compile [r3_view_compiler_deferred] should generate a defer block with a `on viewport` trigger that has options",
-        "partial compile [r3_view_compiler_deferred] should generate a defer block with a `prefetch on viewport` trigger that has options",
-        "partial compile [r3_view_compiler_deferred] should generate a defer block with an `on idle` trigger that has a timeout",
         "partial compile [r3_view_compiler_deferred] should generate a deferred block with a `when` trigger that has a pipe",
         "partial compile [r3_view_compiler_deferred] should generate a deferred block with default imports",
         "partial compile [r3_view_compiler_deferred] should generate a deferred block with external dependencies",
-        "partial compile [r3_view_compiler_deferred] should generate a deferred block with hydrate triggers",
         "partial compile [r3_view_compiler_deferred] should generate a deferred block with implicit trigger references (2)",
         "partial compile [r3_view_compiler_deferred] should generate a deferred block with local dependencies",
-        "partial compile [r3_view_compiler_deferred] should generate a deferred block with no dependencies followed by one that has dependencies",
-        "partial compile [r3_view_compiler_deferred] should generate a lazy deferred block with empty and placeholder",
         "partial compile [r3_view_compiler_deferred] should handle a component with deferred blocks that share the same dependency",
-        "partial compile [r3_view_compiler_deferred] should insert hydrate triggers before all other triggers",
-        "partial compile [r3_view_compiler_deferred] should not drop static import when a sibling symbol is referenced in a class extends clause",
         "partial compile [r3_view_compiler_deferred] should wire incremental hydration only on the component whose template uses hydrate triggers, when a hydrating `@defer` lives inside a deferred-loaded child component",
-        "partial compile [r3_view_compiler_directives/host_directives] should create a basic hostDirectives definition",
-        "partial compile [r3_view_compiler_directives/host_directives] should create hostDirective definitions for a chain of host directives",
-        "partial compile [r3_view_compiler_directives/host_directives] should handle a forwardRef used in hostDirectives",
-        "partial compile [r3_view_compiler_directives/host_directives] should handle aliases to aliased `inputs` and `outputs` of a host directive",
-        "partial compile [r3_view_compiler_directives/host_directives] should handle the `inputs` and `outputs` options in host directives",
-        "partial compile [r3_view_compiler_dom_only] should use the DOM-only instruction set in full compilation but the full instruction set in local compilation",
-        "partial compile [r3_view_compiler_i18n/icu_logic] should handle ICUs with element tags, as the root message",
-        "partial compile [r3_view_compiler_i18n/icu_logic] should handles ICUs with html content that has interpolated attributes",
-        "partial compile [r3_view_compiler_i18n/nested_nodes] should handle ng-content in i18n block",
-        "partial compile [r3_view_compiler_i18n/nested_nodes] should handle ng-content in i18n block (2)",
-        "partial compile [r3_view_compiler_i18n/nested_nodes] should handle ng-content with i18n children",
-        "partial compile [r3_view_compiler_i18n/ng-container_ng-template] should handle templates in sibling i18n blocks",
-        "partial compile [r3_view_compiler_i18n] should handle a component with many i18n attributes",
-        "partial compile [r3_view_compiler_i18n] should handle a component with many i18n elements",
-        "partial compile [r3_view_compiler_i18n] should support i18n nodes with ICUs inside",
-        "partial compile [r3_view_compiler_let] should be able to use for loop variables in let declarations",
-        "partial compile [r3_view_compiler_let] should be able to use forward references defined after the let declaration",
-        "partial compile [r3_view_compiler_let] should be able to use let declarations in child views",
-        "partial compile [r3_view_compiler_let] should be able to use let declarations in event listeners",
-        "partial compile [r3_view_compiler_let] should be able to use let declarations in event listeners inside child views",
-        "partial compile [r3_view_compiler_let] should be able to use local references in let declarations",
         "partial compile [r3_view_compiler_let] should create a let using a pipe",
-        "partial compile [r3_view_compiler_let] should create a simple @let declaration",
-        "partial compile [r3_view_compiler_let] should create multiple @let declarations that depend on each other",
-        "partial compile [r3_view_compiler_let] should give precedence to local @let definition over one from a parent view",
-        "partial compile [r3_view_compiler_let] should handle an @let preceded by an element with i18n",
-        "partial compile [r3_view_compiler_let] should handle an @let referenced inside a child view inside i18n",
-        "partial compile [r3_view_compiler_let] should handle an @let referenced inside i18n and in a child view",
-        "partial compile [r3_view_compiler_let] should handle an @let used only directly inside i18n",
         "partial compile [r3_view_compiler_let] should not optimize away declareLet if expression is using a pipe",
-        "partial compile [r3_view_compiler_let] should not remove let declarations that are only used in a child view",
-        "partial compile [r3_view_compiler_let] should not remove let declarations that are only used in an event listener",
-        "partial compile [r3_view_compiler_let] should remove a chain of unused let declarations",
-        "partial compile [r3_view_compiler_let] should remove a single unused let declaration",
-        "partial compile [r3_view_compiler_let] should remove only the unused let declarations from the middle of a chain of declarations",
-        "partial compile [r3_view_compiler_let] should share let declarations between parent and child views",
-        "partial compile [r3_view_compiler_let] should transform an invalid let reference to a placeholder",
         "partial compile [r3_view_compiler_listener] should generate a two-way binding to a $any expression",
         "partial compile [r3_view_compiler_listener] should generate a two-way binding to a @for loop variable that is a signal",
-        "partial compile [r3_view_compiler_listener] should generate host listeners for a decorator on a property holding a function",
-        "partial compile [r3_view_compiler_listener] should generate listener with multiple statements",
-        "partial compile [r3_view_compiler_listener] should generate the $event argument if it is being used in a host listener",
         "partial compile [r3_view_compiler_listener] should maintain the binding order between plain listeners and listeners part of a two-way binding",
-        "partial compile [r3_view_compiler_listener] should not generate restore/reset view when listener does not use @let in the same scope",
-        "partial compile [r3_view_compiler_styling/class_bindings] should handle bindings to classes with special characters in a host context",
-        "partial compile [r3_view_compiler_styling/class_bindings] should handle bindings to classes with special characters in a template",
-        "partial compile [r3_view_compiler_styling/class_bindings] should handle class that shares its name with other const array items",
-        "partial compile [r3_view_compiler_styling/class_bindings] should support class bindings on structural elements",
-        "partial compile [r3_view_compiler_styling/style_bindings] should handle duplicate style bindings",
-        "partial compile [r3_view_compiler_styling/style_bindings] should support style bindings with a colon at the start of the applied style",
-        "partial compile [r3_view_compiler_template] should handle a bindings on plain ng-template elements",
-        "partial compile [r3_view_compiler_template] should handle implict contezt in ng-template",
-        "partial compile [r3_view_compiler_template] should handle self-closing structural directives",
-        "partial compile [r3_view_compiler_template] should handle structural directive on ng-template",
-        "partial compile [signal_inputs] should capture signal based input flag in component definition",
-        "partial compile [signal_inputs] should capture signal based input flag in directive definition",
-        "partial compile [signal_inputs] should handle a mix of zone and signal inputs",
-        "partial compile [signal_inputs] should not capture the transform function in the compiled JS for signal inputs",
-        "partial compile [signal_inputs] should support complex transform functions (unlike the requirements with @Input)",
-        "partial compile [signal_queries] should generate signal based query instructions for a component",
-        "partial compile [signal_queries] should generate signal based query instructions for a directive",
-        "partial compile [signal_queries] should handle a mix of decorator-based and signal-based queries"
+        "partial compile [r3_view_compiler_template] should handle self-closing structural directives"
       ]
     }
   },
@@ -3388,32 +2954,18 @@
     "reason": "`selector: \"ng-component\"` is missing from partial output of components without a selector.",
     "specs": {
       "compliance/partial": [
-        "partial compile [model_inputs] should capture input/output pair in a component definition",
-        "partial compile [output_function] should generate an output mapping for the component",
         "partial compile [r3_compiler_compliance/components_and_directives/content_projection] should support content projection in both the root and nested templates",
         "partial compile [r3_compiler_compliance/components_and_directives/content_projection] should support content projection in nested templates",
         "partial compile [r3_compiler_compliance/components_and_directives/content_projection] should support multi-slot content projection with multiple wildcard slots",
         "partial compile [r3_compiler_compliance/components_and_directives/signals] should properly compile a signal component",
         "partial compile [r3_compiler_compliance/components_and_directives/standalone] should properly compile a standalone component",
-        "partial compile [r3_compiler_compliance/components_and_directives/value_composition] should not optimize global regular expressions",
-        "partial compile [r3_compiler_compliance/components_and_directives/value_composition] should not optimize sticky regular expressions",
-        "partial compile [r3_compiler_compliance/components_and_directives/value_composition] should optimize regular expressions without flags",
         "partial compile [r3_compiler_compliance/components_and_directives/value_composition] should support components without selector",
-        "partial compile [r3_compiler_compliance/components_and_directives/value_composition] should support inline access of an object literal",
-        "partial compile [r3_compiler_compliance/components_and_directives/value_composition] should support object literals with spread assignments",
-        "partial compile [r3_compiler_compliance/components_and_directives/value_composition] should support rest arguments in a function call",
-        "partial compile [r3_compiler_compliance/components_and_directives/value_composition] should support spread elements in array literals",
-        "partial compile [r3_compiler_compliance/components_and_directives] should emit a valid setClassMetadata call in ES5 if a class with a custom decorator is referencing itself inside its own metadata",
         "partial compile [r3_compiler_compliance/components_and_directives] should generate a pure function for constant array literals",
         "partial compile [r3_compiler_compliance/components_and_directives] should generate a pure function for constant object literals",
-        "partial compile [r3_compiler_compliance/components_and_directives] should generate debug info statement for component",
         "partial compile [r3_compiler_compliance/components_and_directives] should not share pure functions between null and array literals",
         "partial compile [r3_compiler_compliance/components_and_directives] should not share pure functions between null and function calls",
         "partial compile [r3_compiler_compliance/components_and_directives] should not share pure functions between null and object literals",
         "partial compile [r3_compiler_compliance/components_and_directives] should not use reexport names inside declarations when a direct export is available",
-        "partial compile [r3_compiler_compliance/components_and_directives] should support nested component declarations",
-        "partial compile [r3_view_compiler/any] should preserve $any if it is accessed through `this`",
-        "partial compile [r3_view_compiler/any] should strip out $any wrappers",
         "partial compile [r3_view_compiler/safe_access] should handle deep safe property reads inside templates",
         "partial compile [r3_view_compiler/safe_access] should handle deep safe property reads inside templates with legacyOptionalChaining",
         "partial compile [r3_view_compiler/safe_access] should handle non-null assertions after a safe access",
@@ -3424,192 +2976,44 @@
         "partial compile [r3_view_compiler/safe_access] should handle safe calls inside templates with legacyOptionalChaining",
         "partial compile [r3_view_compiler/safe_access] should handle safe keyed reads inside templates",
         "partial compile [r3_view_compiler/safe_access] should handle safe keyed reads inside templates with legacyOptionalChaining",
-        "partial compile [r3_view_compiler/safe_access] should handle safe method calls inside templates",
-        "partial compile [r3_view_compiler/safe_access] should handle safe method calls inside templates with legacyOptionalChaining",
         "partial compile [r3_view_compiler] should handle binary and unary operators",
         "partial compile [r3_view_compiler] should handle binary and unary operators with legacyOptionalChaining",
-        "partial compile [r3_view_compiler_arrow_functions] should be able to use arrow functions inside pure values",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow function returning another arrow function with access across multiple contexts",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow function returning another arrow function with no context access",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow function returning another arrow function with only top-level context access",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow function that access context in parent views, inside event listeners",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow function that accesses @let declarations across view boundaries",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow function that has a `this` access with same name as parameter",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow function that is defined inside a @let and used within the template",
         "partial compile [r3_view_compiler_arrow_functions] should handle arrow function that is passed into a pipe",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow function that only accesses the top-level context",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow function using $event",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow function using loop variables",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow function with optional reads",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow function with optional reads in nested views",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow function with optional reads in nested views with legacyOptionalChaining",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow function with optional reads with legacyOptionalChaining",
-        "partial compile [r3_view_compiler_arrow_functions] should handle arrow functions that do not depend on context",
-        "partial compile [r3_view_compiler_arrow_functions] should not produce pure functions for arrow function return values",
-        "partial compile [r3_view_compiler_bindings/attribute_bindings] should chain attribute bindings in the presence of other bindings",
-        "partial compile [r3_view_compiler_bindings/attribute_bindings] should chain multiple attribute bindings into a single instruction",
-        "partial compile [r3_view_compiler_bindings/attribute_bindings] should chain multiple attribute bindings when there are child elements",
         "partial compile [r3_view_compiler_bindings/attribute_bindings] should chain multiple attribute bindings when there are multiple elements",
-        "partial compile [r3_view_compiler_bindings/attribute_bindings] should chain multiple single-interpolation attribute bindings into one instruction",
-        "partial compile [r3_view_compiler_bindings/attribute_bindings] should not add interpolated attributes to the attribute instruction chain",
         "partial compile [r3_view_compiler_bindings/control_bindings] should generate control instruction for `field` property bindings",
         "partial compile [r3_view_compiler_bindings/control_bindings] should generate control instruction for `field` property bindings on radio inputs and execute it after the value",
-        "partial compile [r3_view_compiler_bindings/host_bindings] should support host bindings to ARIA attributes",
-        "partial compile [r3_view_compiler_bindings/property_bindings] should chain multiple property bindings into a single instruction",
-        "partial compile [r3_view_compiler_bindings/property_bindings] should chain multiple property bindings on an ng-template",
         "partial compile [r3_view_compiler_bindings/property_bindings] should chain multiple property bindings when there are child elements",
         "partial compile [r3_view_compiler_bindings/property_bindings] should chain multiple property bindings when there are multiple elements",
         "partial compile [r3_view_compiler_bindings/property_bindings] should chain property bindings in the presence of other bindings",
-        "partial compile [r3_view_compiler_bindings/property_bindings] should chain synthetic property bindings together with regular property bindings",
         "partial compile [r3_view_compiler_bindings/property_bindings] should emit temporary evaluation within the binding expression for in-order execution",
         "partial compile [r3_view_compiler_bindings/property_bindings] should emit temporary evaluation within the binding expression for in-order execution with legacyOptionalChaining",
         "partial compile [r3_view_compiler_bindings/property_bindings] should generate ariaProperty instructions for ARIA bindings",
-        "partial compile [r3_view_compiler_bindings/property_bindings] should generate attribute instructions for DOM-only ARIA bindings",
         "partial compile [r3_view_compiler_bindings/property_bindings] should maintain the binding order between one-way and two-way properties",
         "partial compile [r3_view_compiler_bindings/property_bindings] should not add interpolated properties to the property instruction chain",
-        "partial compile [r3_view_compiler_bindings/property_bindings] should remap special property names when outputting domProperty instructions",
-        "partial compile [r3_view_compiler_boundaries] should generate boundary and error blocks",
-        "partial compile [r3_view_compiler_boundaries] should support let declaration of the error",
-        "partial compile [r3_view_compiler_boundaries] should support multiple error blocks",
-        "partial compile [r3_view_compiler_boundaries] should support nested boundaries",
-        "partial compile [r3_view_compiler_boundaries] should support retry function alias",
-        "partial compile [r3_view_compiler_boundaries] should support retry implicitly",
-        "partial compile [r3_view_compiler_boundaries] should support when conditions",
-        "partial compile [r3_view_compiler_control_flow] should be able to refer to aliased template variables in nested for blocks",
-        "partial compile [r3_view_compiler_control_flow] should be able to use for loop variables in an event listener",
-        "partial compile [r3_view_compiler_control_flow] should expose the alias to nested conditional blocks",
-        "partial compile [r3_view_compiler_control_flow] should expose the alias to nested event listeners",
-        "partial compile [r3_view_compiler_control_flow] should generate a basic for block",
-        "partial compile [r3_view_compiler_control_flow] should generate a basic if block",
-        "partial compile [r3_view_compiler_control_flow] should generate a basic if/else block",
-        "partial compile [r3_view_compiler_control_flow] should generate a basic if/else if block",
-        "partial compile [r3_view_compiler_control_flow] should generate a basic switch block",
-        "partial compile [r3_view_compiler_control_flow] should generate a for block that tracks by a field on the item",
-        "partial compile [r3_view_compiler_control_flow] should generate a for block that tracks by index",
-        "partial compile [r3_view_compiler_control_flow] should generate a for block with aliased template variables",
         "partial compile [r3_view_compiler_control_flow] should generate a for block with an element root node",
         "partial compile [r3_view_compiler_control_flow] should generate a for block with an element root node preceded by non-element node",
-        "partial compile [r3_view_compiler_control_flow] should generate a for block with an empty block",
         "partial compile [r3_view_compiler_control_flow] should generate a for block with an ng-template root node",
-        "partial compile [r3_view_compiler_control_flow] should generate a for block with references both to original and aliased template variables",
-        "partial compile [r3_view_compiler_control_flow] should generate a for block with template variables",
-        "partial compile [r3_view_compiler_control_flow] should generate a nested for block",
-        "partial compile [r3_view_compiler_control_flow] should generate a nested if block",
         "partial compile [r3_view_compiler_control_flow] should generate a switch block with cases that have element root nodes",
         "partial compile [r3_view_compiler_control_flow] should generate a switch block with cases that have element root nodes preceded by non-element node",
         "partial compile [r3_view_compiler_control_flow] should generate a switch block with cases that have ng-template root nodes",
-        "partial compile [r3_view_compiler_control_flow] should generate a switch block with multiple/consecutive case expressions",
-        "partial compile [r3_view_compiler_control_flow] should generate a switch block without a default block",
         "partial compile [r3_view_compiler_control_flow] should generate an for loop block using a pipe in its expression",
         "partial compile [r3_view_compiler_control_flow] should generate an if block using pipes in its conditions",
-        "partial compile [r3_view_compiler_control_flow] should generate an if block with an aliased expression",
         "partial compile [r3_view_compiler_control_flow] should generate an if block with an element root node",
         "partial compile [r3_view_compiler_control_flow] should generate an if block with an element root node preceded by non-element node",
         "partial compile [r3_view_compiler_control_flow] should generate an if block with an ng-template root node",
-        "partial compile [r3_view_compiler_control_flow] should generate an if block with namespaced element root nodes",
-        "partial compile [r3_view_compiler_control_flow] should generate computed for loop variables that depend on shadowed $index and $count",
-        "partial compile [r3_view_compiler_control_flow] should generate computed for loop variables that depend on shadowed $index and $count inside of listeners",
-        "partial compile [r3_view_compiler_control_flow] should generate nested switch blocks",
         "partial compile [r3_view_compiler_control_flow] should generate switch block with a pipe in its expression",
-        "partial compile [r3_view_compiler_control_flow] should generate tracking function in a nested for loop",
-        "partial compile [r3_view_compiler_control_flow] should implicitly allocate data slots for primary and empty block",
-        "partial compile [r3_view_compiler_control_flow] should not expose for loop variables to the surrounding scope",
-        "partial compile [r3_view_compiler_control_flow] should not generate code for empty switch blocks",
-        "partial compile [r3_view_compiler_control_flow] should optimize tracking function that calls a method on the component only with $index from the root template",
-        "partial compile [r3_view_compiler_control_flow] should optimize tracking function that calls a method on the component with $index and the item from a nested template",
-        "partial compile [r3_view_compiler_control_flow] should optimize tracking function that calls a method on the component with $index and the item from the root template",
-        "partial compile [r3_view_compiler_control_flow] should parenthesize context variables used in an expression",
-        "partial compile [r3_view_compiler_control_flow] should preserve object and array literals inside tracking expressions",
-        "partial compile [r3_view_compiler_control_flow] should reuse identical impure tracking functions",
-        "partial compile [r3_view_compiler_control_flow] should reuse identical pure tracking functions",
-        "partial compile [r3_view_compiler_control_flow] should support `@else if` with same alias as `@if`",
-        "partial compile [r3_view_compiler_control_flow] should support `as` expression on `@else if` block",
-        "partial compile [r3_view_compiler_control_flow] should support `as` on multiple conditional branches",
-        "partial compile [r3_view_compiler_control_flow] should support expressions requiring temporary variables inside `track`",
-        "partial compile [r3_view_compiler_control_flow] should support expressions requiring temporary variables inside `track` with legacyOptionalChaining",
-        "partial compile [r3_view_compiler_control_flow] should support multiple control flow components with same name",
-        "partial compile [r3_view_compiler_control_flow] should support nested `@else if` with aliases",
-        "partial compile [r3_view_compiler_deferred] should emit `ɵɵenableIncrementalHydrationRuntime` only once per view, even when multiple sibling `@defer` blocks use hydrate triggers",
-        "partial compile [r3_view_compiler_deferred] should generate a basic deferred block",
-        "partial compile [r3_view_compiler_deferred] should generate a defer block with a `hydrate on viewport` trigger that has options",
-        "partial compile [r3_view_compiler_deferred] should generate a defer block with a `on viewport` trigger that has options",
-        "partial compile [r3_view_compiler_deferred] should generate a defer block with a `prefetch on viewport` trigger that has options",
-        "partial compile [r3_view_compiler_deferred] should generate a defer block with an `on idle` trigger that has a timeout",
         "partial compile [r3_view_compiler_deferred] should generate a deferred block with a `when` trigger that has a pipe",
-        "partial compile [r3_view_compiler_deferred] should generate a deferred block with an interaction trigger in a parent view",
-        "partial compile [r3_view_compiler_deferred] should generate a deferred block with an interaction trigger in the same view",
-        "partial compile [r3_view_compiler_deferred] should generate a deferred block with an interaction trigger inside the placeholder",
         "partial compile [r3_view_compiler_deferred] should generate a deferred block with external dependencies",
-        "partial compile [r3_view_compiler_deferred] should generate a deferred block with hydrate triggers",
-        "partial compile [r3_view_compiler_deferred] should generate a deferred block with implicit trigger references",
-        "partial compile [r3_view_compiler_deferred] should generate a deferred block with loading block parameters",
         "partial compile [r3_view_compiler_deferred] should generate a deferred block with local dependencies",
-        "partial compile [r3_view_compiler_deferred] should generate a deferred block with no dependencies followed by one that has dependencies",
-        "partial compile [r3_view_compiler_deferred] should generate a deferred block with placeholder block parameters",
-        "partial compile [r3_view_compiler_deferred] should generate a deferred block with prefetch triggers",
-        "partial compile [r3_view_compiler_deferred] should generate a deferred block with secondary blocks",
-        "partial compile [r3_view_compiler_deferred] should generate a deferred block with triggers",
         "partial compile [r3_view_compiler_deferred] should handle a component with deferred blocks that share the same dependency",
-        "partial compile [r3_view_compiler_deferred] should insert hydrate triggers before all other triggers",
-        "partial compile [r3_view_compiler_deferred] should not drop static import when a sibling symbol is referenced in a class extends clause",
-        "partial compile [r3_view_compiler_dom_only] should use the DOM-only instruction set in full compilation but the full instruction set in local compilation",
-        "partial compile [r3_view_compiler_i18n/blocks] should support @defer blocks",
-        "partial compile [r3_view_compiler_i18n/blocks] should support @for blocks",
-        "partial compile [r3_view_compiler_i18n/blocks] should support @if blocks",
-        "partial compile [r3_view_compiler_i18n/blocks] should support @switch blocks",
-        "partial compile [r3_view_compiler_i18n] should handle a component with many i18n attributes",
-        "partial compile [r3_view_compiler_i18n] should handle a component with many i18n elements",
-        "partial compile [r3_view_compiler_let] should be able to use for loop variables in let declarations",
-        "partial compile [r3_view_compiler_let] should be able to use forward references defined after the let declaration",
-        "partial compile [r3_view_compiler_let] should be able to use let declarations in child views",
-        "partial compile [r3_view_compiler_let] should be able to use let declarations in event listeners",
-        "partial compile [r3_view_compiler_let] should be able to use let declarations in event listeners inside child views",
-        "partial compile [r3_view_compiler_let] should be able to use local references in let declarations",
         "partial compile [r3_view_compiler_let] should create a let using a pipe",
-        "partial compile [r3_view_compiler_let] should create a simple @let declaration",
-        "partial compile [r3_view_compiler_let] should create multiple @let declarations that depend on each other",
-        "partial compile [r3_view_compiler_let] should give precedence to local @let definition over one from a parent view",
-        "partial compile [r3_view_compiler_let] should handle an @let preceded by an element with i18n",
-        "partial compile [r3_view_compiler_let] should handle an @let referenced inside a child view inside i18n",
-        "partial compile [r3_view_compiler_let] should handle an @let referenced inside i18n and in a child view",
-        "partial compile [r3_view_compiler_let] should handle an @let used only directly inside i18n",
         "partial compile [r3_view_compiler_let] should not optimize away declareLet if expression is using a pipe",
-        "partial compile [r3_view_compiler_let] should not remove let declarations that are only used in a child view",
-        "partial compile [r3_view_compiler_let] should not remove let declarations that are only used in an event listener",
-        "partial compile [r3_view_compiler_let] should remove a chain of unused let declarations",
-        "partial compile [r3_view_compiler_let] should remove a single unused let declaration",
-        "partial compile [r3_view_compiler_let] should remove only the unused let declarations from the middle of a chain of declarations",
-        "partial compile [r3_view_compiler_let] should share let declarations between parent and child views",
-        "partial compile [r3_view_compiler_let] should transform an invalid let reference to a placeholder",
-        "partial compile [r3_view_compiler_listener] should assume $event is referring to the event variable in a listener by default",
         "partial compile [r3_view_compiler_listener] should generate a two-way binding to a @for loop variable that is a signal",
         "partial compile [r3_view_compiler_listener] should maintain the binding order between plain listeners and listeners part of a two-way binding",
         "partial compile [r3_view_compiler_listener] should not assume that $event is referring to an event object inside a property",
-        "partial compile [r3_view_compiler_listener] should not generate restore/reset view when listener does not use @let in the same scope",
-        "partial compile [r3_view_compiler_listener] should not generate the $event argument if it is not being used in a host listener",
-        "partial compile [r3_view_compiler_listener] should not generate the $event argument if it is not being used in a template",
-        "partial compile [r3_view_compiler_listener] should preserve accesses to $event if it is done through `this` in a listener",
-        "partial compile [r3_view_compiler_styling/chaining] should break into multiple chains if there are other styling instructions in between",
-        "partial compile [r3_view_compiler_styling/chaining] should break into multiple chains if there are other styling interpolation instructions in between",
-        "partial compile [r3_view_compiler_styling/chaining] should chain classProp instruction calls",
-        "partial compile [r3_view_compiler_styling/chaining] should chain mixed styleProp and classProp calls",
-        "partial compile [r3_view_compiler_styling/chaining] should chain style interpolations of multiple kinds",
-        "partial compile [r3_view_compiler_styling/chaining] should chain style interpolations of the same kind",
-        "partial compile [r3_view_compiler_styling/chaining] should chain styleProp instruction calls",
-        "partial compile [r3_view_compiler_styling/chaining] should chain styling instructions inside host bindings",
-        "partial compile [r3_view_compiler_styling/class_bindings] should handle bindings to classes with special characters in a host context",
-        "partial compile [r3_view_compiler_styling/class_bindings] should handle bindings to classes with special characters in a template",
-        "partial compile [r3_view_compiler_styling/interpolations] should generate the proper update instructions for interpolated classes",
-        "partial compile [r3_view_compiler_styling/interpolations] should generate the proper update instructions for interpolated style properties",
-        "partial compile [r3_view_compiler_styling/interpolations] should generate update instructions for interpolated style properties with !important",
-        "partial compile [r3_view_compiler_styling/interpolations] should generate update instructions for interpolated style properties with a sanitizer",
-        "partial compile [r3_view_compiler_styling/interpolations] should generate update instructions for interpolated style properties with a suffix",
-        "partial compile [r3_view_compiler_styling/invalid] should throw for interpolations inside individual class bindings",
         "partial compile [r3_view_compiler_template] should allow self-closing custom elements in templates",
         "partial compile [r3_view_compiler_template] should handle shorthand property declarations in templates",
-        "partial compile [r3_view_compiler_template] should not confuse self-closing tag for an end tag",
-        "partial compile [signal_inputs] should capture signal based input flag in component definition",
-        "partial compile [signal_queries] should generate signal based query instructions for a component"
+        "partial compile [r3_view_compiler_template] should not confuse self-closing tag for an end tag"
       ]
     }
   },
@@ -3619,16 +3023,12 @@
     "reason": "The declaration of a component has no `ngContentSelectors` in partial mode.",
     "specs": {
       "compliance/partial": [
-        "partial compile [r3_compiler_compliance/components_and_directives/content_projection] should capture the node name of ng-content with a structural directive",
         "partial compile [r3_compiler_compliance/components_and_directives/content_projection] should parse the selector that is passed into ngProjectAs",
         "partial compile [r3_compiler_compliance/components_and_directives/content_projection] should support content projection in root template",
-        "partial compile [r3_compiler_compliance/components_and_directives/content_projection] should support fallback content in ng-content",
         "partial compile [r3_compiler_compliance/components_and_directives/content_projection] should take the first selector if multiple values are passed into ngProjectAs",
         "partial compile [r3_compiler_compliance/components_and_directives/queries] should support content queries with directives",
         "partial compile [r3_compiler_compliance/components_and_directives/queries] should support content queries with forwardRefs",
         "partial compile [r3_compiler_compliance/components_and_directives/queries] should support static content queries",
-        "partial compile [r3_view_compiler_i18n/nested_nodes] should handle ng-content in i18n block",
-        "partial compile [r3_view_compiler_i18n/nested_nodes] should handle ng-content with i18n children",
         "partial compile [r3_view_compiler_template] should create unique template function names for ng-content templates",
         "partial compile [r3_view_compiler_template] should handle self-closing structural directives",
         "partial compile [source_mapping/inline_templates] should map default and selected projection (full compile)",
@@ -3644,10 +3044,7 @@
       "compliance/partial": [
         "partial compile [r3_compiler_compliance/components_and_directives/queries] should support content queries with forwardRefs",
         "partial compile [r3_compiler_compliance/components_and_directives/queries] should support view queries with forwardRefs",
-        "partial compile [r3_compiler_compliance/components_and_directives/standalone] should handle a forwardRef in the imports of a standalone component",
-        "partial compile [r3_view_compiler_di/di] should unwrap forward refs when delegating to a different class",
-        "partial compile [r3_view_compiler_directives/host_directives] should handle a forwardRef used in hostDirectives",
-        "partial compile [signal_queries] should generate signal based query instructions for a directive"
+        "partial compile [r3_compiler_compliance/components_and_directives/standalone] should handle a forwardRef in the imports of a standalone component"
       ]
     }
   },
@@ -3924,41 +3321,11 @@
     }
   },
   {
-    "id": "linker-inputs",
-    "category": "DIVERGENCE",
-    "reason": "The linker writes `[1, \"name\", \"name\"]` for an input with flags; ngtsc leaves the repeated name out.",
-    "specs": {
-      "compliance/linked": [
-        "compliance tests (linked compile) [model_inputs] should capture input/output pair in a component definition",
-        "compliance tests (linked compile) [model_inputs] should capture input/output pair in a directive definition",
-        "compliance tests (linked compile) [model_inputs] should handle a mix of zone and model inputs",
-        "compliance tests (linked compile) [r3_compiler_compliance/components_and_directives/value_composition] should support inline access of an object literal",
-        "compliance tests (linked compile) [r3_view_compiler_bindings/control_bindings] should generate control instruction for `field` property bindings",
-        "compliance tests (linked compile) [r3_view_compiler_bindings/control_bindings] should generate control instruction for `field` property bindings on radio inputs and execute it after the value",
-        "compliance tests (linked compile) [r3_view_compiler_listener] should generate a two-way binding to a $any expression",
-        "compliance tests (linked compile) [r3_view_compiler_listener] should generate a two-way binding to a @for loop variable that is a signal",
-        "compliance tests (linked compile) [signal_inputs] should capture signal based input flag in component definition",
-        "compliance tests (linked compile) [signal_inputs] should capture signal based input flag in directive definition",
-        "compliance tests (linked compile) [signal_inputs] should handle a mix of zone and signal inputs",
-        "compliance tests (linked compile) [signal_inputs] should not capture the transform function in the compiled JS for signal inputs",
-        "compliance tests (linked compile) [signal_inputs] should support complex transform functions (unlike the requirements with @Input)"
-      ]
-    }
-  },
-  {
     "id": "linker-standalone-order",
     "category": "DIVERGENCE",
     "reason": "The linker puts `standalone` before the host bindings; ngtsc puts it after them.",
     "specs": {
       "compliance/linked": [
-        "compliance tests (linked compile) [r3_view_compiler_bindings/host_bindings] should chain both host attributes in the decorator and on the class",
-        "compliance tests (linked compile) [r3_view_compiler_bindings/host_bindings] should chain both host properties in the decorator and on the class",
-        "compliance tests (linked compile) [r3_view_compiler_bindings/host_bindings] should chain multiple host attribute bindings in the presence of other bindings",
-        "compliance tests (linked compile) [r3_view_compiler_bindings/host_bindings] should chain multiple host attribute bindings into a single instruction",
-        "compliance tests (linked compile) [r3_view_compiler_bindings/host_bindings] should chain multiple host listeners into a single instruction",
-        "compliance tests (linked compile) [r3_view_compiler_bindings/host_bindings] should chain multiple host property bindings in the presence of other bindings",
-        "compliance tests (linked compile) [r3_view_compiler_bindings/host_bindings] should chain multiple host property bindings into a single instruction",
-        "compliance tests (linked compile) [r3_view_compiler_bindings/host_bindings] should chain multiple synthetic properties into a single instruction call",
         "compliance tests (linked compile) [r3_view_compiler_bindings/host_bindings] should handle host bindings with quoted names",
         "compliance tests (linked compile) [r3_view_compiler_bindings/host_bindings] should handle host bindings with the same name as a primitive value",
         "compliance tests (linked compile) [r3_view_compiler_bindings/host_bindings] should support host attribute bindings",
@@ -3966,13 +3333,9 @@
         "compliance tests (linked compile) [r3_view_compiler_bindings/host_bindings] should support host attributes together with host classes and styles",
         "compliance tests (linked compile) [r3_view_compiler_bindings/host_bindings] should support host bindings",
         "compliance tests (linked compile) [r3_view_compiler_bindings/host_bindings] should support host bindings with temporary expressions",
-        "compliance tests (linked compile) [r3_view_compiler_listener] should assume $event is referring to the event variable in a listener by default inside a host binding",
-        "compliance tests (linked compile) [r3_view_compiler_listener] should preserve accesses to $event if it is done through `this` in a listener inside a host binding",
-        "compliance tests (linked compile) [r3_view_compiler_styling/binding_slots] should count only non-style and non-class host bindings on Directives",
         "compliance tests (linked compile) [r3_view_compiler_styling/binding_slots] should generate the correct amount of host bindings when styling is present",
         "compliance tests (linked compile) [r3_view_compiler_styling/component_animations] should generate animation host binding and listener code for directives",
-        "compliance tests (linked compile) [r3_view_compiler_styling/host_bindings] should generate styling instructions for multiple directives that contain host binding definitions",
-        "compliance tests (linked compile) [r3_view_compiler_styling/host_bindings] should not mangle css custom property names"
+        "compliance tests (linked compile) [r3_view_compiler_styling/host_bindings] should generate styling instructions for multiple directives that contain host binding definitions"
       ]
     }
   },
@@ -3982,9 +3345,7 @@
     "reason": "The linker writes the factory of a `useClass` provider as a function and the wrapper of an NgModule with an `id` as an arrow function; ngtsc does it the other way round.",
     "specs": {
       "compliance/linked": [
-        "compliance tests (linked compile) [r3_compiler_compliance/ng_modules] should define a basic NgModule (linked)",
-        "compliance tests (linked compile) [r3_view_compiler_di/di] should delegate directly to the alternate class factory when setting `useClass` without `deps`",
-        "compliance tests (linked compile) [r3_view_compiler_di/di] should unwrap forward refs when delegating to a different class"
+        "compliance tests (linked compile) [r3_compiler_compliance/ng_modules] should define a basic NgModule (linked)"
       ]
     }
   },
@@ -4050,6 +3411,7 @@
         "local compilation extra imports generation should not include extra import and remote scope runtime for the local component dependencies when cycle is produced",
         "local compilation extra imports generation should only include NgModule external import as global import",
         "local compilation host directives should generate component hostDirectives definition for externally imported directives with input and output",
+        "local compilation host directives should generate component hostDirectives definition for local directives with input and output",
         "local compilation host directives should generate component hostDirectives definition without input and output",
         "local compilation host directives should generate directive hostDirectives definitions",
         "local compilation host directives should produce fatal diagnostics for host directives with forward references of externally imported directive",
@@ -4064,9 +3426,7 @@
         "local compilation ng module injector def should include non-array raw module imports as it is in the injector def imports",
         "local compilation ng module injector def should include raw module exports array elements (including forward refs) in the injector def imports",
         "local compilation ng module injector def should include raw module imports array elements (including forward refs) in the injector def imports",
-        "local compilation should produce no TS semantic diagnostics",
-        "local compilation template diagnostics should show correct error message for syntatic template errors - case of external template",
-        "local compilation template diagnostics should show correct error message for syntatic template errors - case of inline template"
+        "local compilation should produce no TS semantic diagnostics"
       ]
     }
   },
@@ -4354,7 +3714,6 @@
         "declaration-only emission should emit type declarations when using a property access expression resolving to an indirect external reference in host directive object on a directive",
         "declaration-only emission should emit type declarations when using an @Input decorator with a transform function",
         "declaration-only emission should produce a diagnostic when an unsupported expression is used in NgModule imports",
-        "declaration-only emission should produce a diagnostic when using an @Input decorator with an inline transform function missing a parameter type",
         "declaration-only emission should resolve local function in NgModule imports and emit concrete references",
         "declaration-only emission should resolve mixed array in NgModule imports",
         "declaration-only emission should show correct error message when using an expression resolving to an external reference in a simple host directive on a component",
@@ -4390,7 +3749,6 @@
         "selectorless should defer selectorless symbols",
         "selectorless should emit references to selectorless dependencies defined in the same function",
         "selectorless should emit references to selectorless symbols",
-        "selectorless should generate metadata for a pipe without a name",
         "selectorless should import capitalized pipes from external modules implicitly",
         "selectorless should import capitalized pipes implicitly",
         "selectorless should not allow a `deferredImports` object in a selectorless component",
@@ -4430,6 +3788,7 @@
       "ngtsc/template_typecheck": [
         "ngtsc type checking foreign component template semantics should allow @content (children, let ...) with parameters",
         "ngtsc type checking foreign component template semantics should allow @content block when used as a direct child of a foreign component",
+        "ngtsc type checking foreign component template semantics should allow static attributes and property bindings on a foreign component",
         "ngtsc type checking foreign component template semantics should allow the same @content block name under different foreign components",
         "ngtsc type checking foreign component template semantics should detect @content block nested inside a block (like @if) within a foreign component",
         "ngtsc type checking foreign component template semantics should detect @content block nested inside a foreign component but not as a direct child",
@@ -4445,7 +3804,8 @@
         "ngtsc type checking foreign component template semantics should detect duplicate @content blocks in an external template",
         "ngtsc type checking foreign component template semantics should detect duplicate @content blocks under the same foreign component",
         "ngtsc type checking foreign component template semantics should detect unnecessary @content (children) block on a foreign component",
-        "ngtsc type checking foreign component template semantics should detect unsupported non-property bindings on a foreign component"
+        "ngtsc type checking foreign component template semantics should detect unsupported non-property bindings on a foreign component",
+        "ngtsc type checking foreign component template semantics should support import aliases for matching foreign components"
       ]
     }
   },
@@ -4543,19 +3903,6 @@
     }
   },
   {
-    "id": "strict-standalone-option",
-    "category": "DIVERGENCE",
-    "reason": "`strictStandalone` is not supported (NG2023).",
-    "specs": {
-      "ngtsc/standalone": [
-        "strictStandalone flag should not allow a non-standalone component",
-        "strictStandalone flag should not allow a non-standalone directive",
-        "strictStandalone flag should not allow a non-standalone pipe",
-        "strictStandalone flag should retain metadata for non-standalone declarations"
-      ]
-    }
-  },
-  {
     "id": "compiler-option-checks",
     "category": "DIVERGENCE",
     "reason": "No errors for an unsupported TypeScript version or for options that exclude each other.",
@@ -4568,137 +3915,12 @@
     }
   },
   {
-    "id": "diagnostic-codes",
+    "id": "parser-error-prefix",
     "category": "DIVERGENCE",
-    "reason": "Oxc reports the error, but without its NG code: `OxcError.code` is always null.",
+    "reason": "The error of an expression in a template that does not parse has no \"Parser Error: \" in front, and no \"in file@line:column\" behind.",
     "specs": {
-      "ngtsc/declaration_only_emission": [
-        "declaration-only emission should produce a diagnostic when using an @Input decorator with an inline transform function missing a parameter type"
-      ],
-      "ngtsc/defer": [
-        "ngtsc @defer block @Component.deferredImports block-specific deferredImports mapping should report error when name parameter is used but component has no deferredImports in local compilation",
-        "ngtsc @defer block @Component.deferredImports block-specific deferredImports mapping should report error when name parameter is used but component has no deferredImports in standard compilation"
-      ],
-      "ngtsc/local_compilation": [
-        "local compilation template diagnostics should show correct error message for syntatic template errors - case of external template",
-        "local compilation template diagnostics should show correct error message for syntatic template errors - case of inline template"
-      ],
       "ngtsc/ngtsc": [
-        "ngtsc behavioral tests compiling invalid @Injectables with strictInjectionParameters = true should give a compile-time error if an invalid @Injectable is used with an argument",
-        "ngtsc behavioral tests compiling invalid @Injectables with strictInjectionParameters = true should give a compile-time error if an invalid @Injectable is used with no arguments",
-        "ngtsc behavioral tests compiling invalid @Injectables with strictInjectionParameters = true should give a compile-time error when a derived Directive inherits an invalid constructor",
-        "ngtsc behavioral tests compiling invalid @Injectables with strictInjectionParameters = true should give a compile-time error when a derived Injectable inherits an invalid constructor",
-        "ngtsc behavioral tests compiling invalid @Injectables with strictInjectionParameters = true should report an error when no type is present",
-        "ngtsc behavioral tests compiling invalid @Injectables with strictInjectionParameters = true should report an error when using a primitive type as injection token",
-        "ngtsc behavioral tests compiling invalid @Injectables with strictInjectionParameters = true should report an error when using a symbol from a type-only import clause as injection token",
-        "ngtsc behavioral tests compiling invalid @Injectables with strictInjectionParameters = true should report an error when using a symbol from a type-only import specifier as injection token",
-        "ngtsc behavioral tests compiling invalid @Injectables with strictInjectionParameters = true should report an error when using a union type as injection token",
-        "ngtsc behavioral tests compiling invalid @Injectables with strictInjectionParameters = true should report an error when using an interface as injection token",
-        "ngtsc behavioral tests error handling should produce a diagnostic if the transform value in the inputs array is not a function",
-        "ngtsc behavioral tests error handling should produce a diagnostic if the transform value is not a function",
-        "ngtsc behavioral tests error handling should produce a diangostic if a transform function has multiple signatures",
-        "ngtsc behavioral tests error handling should produce a diangostic if the first parameter of a transform is a spread",
-        "ngtsc behavioral tests error handling should produce a diangostic if the transform function first parameter has no arguments",
-        "ngtsc behavioral tests error handling should produce a diangostic if the transform function is generic",
-        "ngtsc behavioral tests error handling should produce a diangostic if the transform value is not a function",
-        "ngtsc behavioral tests error handling should produce a diangostic if there is a conflicting coercion member",
-        "ngtsc behavioral tests error handling should produce a diangostic if transform type is not exported",
-        "ngtsc behavioral tests error handling should report a diagnostic instead of crashing when a host property binding has a non-static value",
-        "ngtsc behavioral tests error handling should throw error if @ContentChild has too many arguments",
-        "ngtsc behavioral tests error handling should throw error if @ContentChild predicate argument has wrong type",
-        "ngtsc behavioral tests error handling should throw error if @ContentChildren has too many arguments",
-        "ngtsc behavioral tests error handling should throw error if @ContentChildren predicate argument has wrong type",
-        "ngtsc behavioral tests error handling should throw error if @Directive.host field has wrong type",
-        "ngtsc behavioral tests error handling should throw error if @Directive.host field is an object with values that have wrong types",
-        "ngtsc behavioral tests error handling should throw error if @Directive.inputs has wrong type",
-        "ngtsc behavioral tests error handling should throw error if @Directive.outputs has wrong type",
-        "ngtsc behavioral tests error handling should throw error if @Directive.queries field has wrong type",
-        "ngtsc behavioral tests error handling should throw error if @Directive.queries object has incorrect values",
-        "ngtsc behavioral tests error handling should throw error if @Directive.queries object has incorrect values (refs to other decorators)",
-        "ngtsc behavioral tests error handling should throw error if @Input decorator argument has unsupported type",
-        "ngtsc behavioral tests error handling should throw error if @Input decorator has too many arguments",
-        "ngtsc behavioral tests error handling should throw error if @Output decorator argument has unsupported type",
-        "ngtsc behavioral tests error handling should throw error if @Output decorator has too many arguments",
-        "ngtsc behavioral tests error handling should throw error if @ViewChild has too many arguments",
-        "ngtsc behavioral tests error handling should throw error if @ViewChild predicate argument has wrong type",
-        "ngtsc behavioral tests error handling should throw error if @ViewChildren has too many arguments",
-        "ngtsc behavioral tests error handling should throw error if @ViewChildren predicate argument has wrong type",
-        "ngtsc behavioral tests error handling should throw error if one of @ContentChild's predicate has wrong type",
-        "ngtsc behavioral tests error handling should throw error if one of @ContentChildren's predicate has wrong type",
-        "ngtsc behavioral tests error handling should throw error if one of @ViewChild's predicate has wrong type",
-        "ngtsc behavioral tests error handling should throw error if one of @ViewChildren's predicate has wrong type",
-        "ngtsc behavioral tests error handling should throw if @ContentChild is used on non property-type member",
-        "ngtsc behavioral tests error handling should throw if @ContentChildren is used on non property-type member",
-        "ngtsc behavioral tests error handling should throw if @Input and @ContentChild decorators are applied to the same property",
-        "ngtsc behavioral tests error handling should throw if @Input and @ContentChildren decorators are applied to the same property",
-        "ngtsc behavioral tests error handling should throw if @Input and @ViewChild decorators are applied to the same property",
-        "ngtsc behavioral tests error handling should throw if @Input and @ViewChildren decorators are applied to the same property",
-        "ngtsc behavioral tests error handling should throw if @ViewChild is used on non property-type member",
-        "ngtsc behavioral tests error handling should throw if @ViewChildren is used on non property-type member",
-        "ngtsc behavioral tests error handling should throw if `descendants` field of @ContentChild's options argument has wrong type",
-        "ngtsc behavioral tests error handling should throw if `descendants` field of @ContentChildren's options argument has wrong type",
-        "ngtsc behavioral tests error handling should throw if invalid options are provided in ContentChild",
-        "ngtsc behavioral tests error handling should throw if invalid options are provided in ContentChildren",
-        "ngtsc behavioral tests error handling should throw if invalid options are provided in ViewChild",
-        "ngtsc behavioral tests error handling should throw if invalid options are provided in ViewChildren",
-        "ngtsc behavioral tests error handling should throw if multiple query decorators are used on the same field",
-        "ngtsc behavioral tests undecorated providers template parsing diagnostics should emit both type-check diagnostics and parse error diagnostics",
         "ngtsc behavioral tests undecorated providers template parsing diagnostics should report a parse error for unexpected tokens in a template literal interpolation"
-      ],
-      "ngtsc/service": [
-        "@Service decorator should report if an @Service class has another Angular decorator"
-      ],
-      "ngtsc/template_typecheck": [
-        "ngtsc type checking for loop blocks should type check a @for loop without a `track` expression"
-      ]
-    }
-  },
-  {
-    "id": "service-decorator-collision",
-    "category": "DIVERGENCE",
-    "reason": "The error for a second decorator on a `@Service` class (NG1006) names that decorator and has no position.",
-    "specs": {
-      "ngtsc/service": [
-        "@Service decorator should report if an @Service class has another Angular decorator"
-      ]
-    }
-  },
-  {
-    "id": "undecorated-class-diagnostics",
-    "category": "DIVERGENCE",
-    "reason": "No error for a class that uses Angular features without a decorator (NG2007).",
-    "specs": {
-      "ngtsc/ngtsc": [
-        "ngtsc behavioral tests undecorated classes using Angular features should error if @ContentChild has been discovered",
-        "ngtsc behavioral tests undecorated classes using Angular features should error if @HostBinding has been discovered",
-        "ngtsc behavioral tests undecorated classes using Angular features should error if @HostListener has been discovered",
-        "ngtsc behavioral tests undecorated classes using Angular features should error if @Input has been discovered",
-        "ngtsc behavioral tests undecorated classes using Angular features should error if @Output has been discovered",
-        "ngtsc behavioral tests undecorated classes using Angular features should error if @ViewChild has been discovered",
-        "ngtsc behavioral tests undecorated classes using Angular features should error if @ViewChildren has been discovered",
-        "ngtsc behavioral tests undecorated classes using Angular features should error if ngAfterContentChecked lifecycle hook has been discovered",
-        "ngtsc behavioral tests undecorated classes using Angular features should error if ngAfterContentInit lifecycle hook has been discovered",
-        "ngtsc behavioral tests undecorated classes using Angular features should error if ngAfterViewChecked lifecycle hook has been discovered",
-        "ngtsc behavioral tests undecorated classes using Angular features should error if ngAfterViewInit lifecycle hook has been discovered",
-        "ngtsc behavioral tests undecorated classes using Angular features should error if ngDoCheck lifecycle hook has been discovered",
-        "ngtsc behavioral tests undecorated classes using Angular features should error if ngOnChanges lifecycle hook has been discovered",
-        "ngtsc behavioral tests undecorated classes using Angular features should error if ngOnDestroy lifecycle hook has been discovered",
-        "ngtsc behavioral tests undecorated classes using Angular features should error if ngOnInit lifecycle hook has been discovered"
-      ]
-    }
-  },
-  {
-    "id": "undecorated-provider-diagnostics",
-    "category": "DIVERGENCE",
-    "reason": "No error for a provider without an Angular decorator (NG2005).",
-    "specs": {
-      "ngtsc/ngtsc": [
-        "ngtsc behavioral tests undecorated providers should error when an undecorated class is provided to a component",
-        "ngtsc behavioral tests undecorated providers should error when an undecorated class is provided to a component via viewProviders",
-        "ngtsc behavioral tests undecorated providers should error when an undecorated class is provided to a directive",
-        "ngtsc behavioral tests undecorated providers should error when an undecorated class is provided via an array",
-        "ngtsc behavioral tests undecorated providers should error when an undecorated class is provided via useClass",
-        "ngtsc behavioral tests undecorated providers should error when an undecorated class, with a non-trivial constructor, is provided directly in a module"
       ]
     }
   },
@@ -4708,37 +3930,7 @@
     "reason": "No error for a constructor inherited from a class without a decorator (NG2006), or one of a `@Service` (NG2028).",
     "specs": {
       "ngtsc/ngtsc": [
-        "ngtsc behavioral tests compiling invalid @Injectables with strictInjectionParameters = false should give a compile-time error when a derived Directive inherits from a non-decorated class",
-        "ngtsc behavioral tests compiling invalid @Injectables with strictInjectionParameters = true should give a compile-time error when a derived Directive inherits from a non-decorated class",
-        "ngtsc behavioral tests inherited directives should error when inheriting a constructor from an undecorated class",
-        "ngtsc behavioral tests inherited directives should error when inheriting a constructor from an undecorated class in a .d.ts file",
-        "ngtsc behavioral tests inherited directives should error when inheriting a constructor from undecorated grand grand super class",
-        "ngtsc behavioral tests inherited directives should error when inheriting a constructor from undecorated grand super class"
-      ],
-      "ngtsc/service": [
-        "@Service decorator should report if an @Service class uses constructor-based DI from an inherited constructor"
-      ]
-    }
-  },
-  {
-    "id": "host-directive-diagnostics",
-    "category": "DIVERGENCE",
-    "reason": "No errors for wrong host directives and their inputs and outputs (NG2013-NG2019).",
-    "specs": {
-      "ngtsc/host_directives": [
-        "ngtsc host directives compilation validations should only produce a diagnostic once in a chain of directives",
-        "ngtsc host directives compilation validations should produce a diagnostic if a host directive input alias does not exist",
-        "ngtsc host directives compilation validations should produce a diagnostic if a host directive input does not exist",
-        "ngtsc host directives compilation validations should produce a diagnostic if a host directive is a component",
-        "ngtsc host directives compilation validations should produce a diagnostic if a host directive is not a directive",
-        "ngtsc host directives compilation validations should produce a diagnostic if a host directive is not standalone",
-        "ngtsc host directives compilation validations should produce a diagnostic if a host directive output alias does not exist",
-        "ngtsc host directives compilation validations should produce a diagnostic if a host directive output does not exist",
-        "ngtsc host directives compilation validations should produce a diagnostic if a host directive tries to alias to an existing input",
-        "ngtsc host directives compilation validations should produce a diagnostic if a host directive tries to alias to an existing input alias",
-        "ngtsc host directives compilation validations should produce a diagnostic if a host directive tries to alias to an existing output alias",
-        "ngtsc host directives compilation validations should produce a diagnostic if a required input is not exposed on the host",
-        "ngtsc host directives compilation validations should use the public name when producing diagnostics about missing required inputs"
+        "ngtsc behavioral tests inherited directives should error when inheriting a constructor from an undecorated class in a .d.ts file"
       ]
     }
   },
@@ -4747,26 +3939,11 @@
     "category": "DIVERGENCE",
     "reason": "No errors for wrong `imports` of a component (NG2010-NG2012, NG2022).",
     "specs": {
-      "ngtsc/defer": [
-        "ngtsc @defer block @Component.deferredImports error handling should produce an error when unsupported type (@Injectable) is used in `deferredImports`",
-        "ngtsc @defer block @Component.deferredImports error handling should produce an error when unsupported type (@NgModule) is used in `deferredImports`"
-      ],
-      "ngtsc/ngtsc": [
-        "ngtsc behavioral tests standalone by default opt-out should disable standalone by default on versions older than 19",
-        "ngtsc behavioral tests standalone by default opt-out should not recurse when a non-standalone component is both declared and imported"
-      ],
       "ngtsc/selectorless": [
         "selectorless should check that the component using selectorless syntax is standalone"
       ],
       "ngtsc/standalone": [
-        "ngtsc compilation of standalone types NgModule-side should error when a non-standalone entity is imported into an NgModule",
-        "ngtsc compilation of standalone types component-side should error when a non-standalone component tries to use imports",
-        "ngtsc compilation of standalone types component-side should error when a non-standalone component tries to use schemas",
-        "ngtsc compilation of standalone types component-side should error when a standalone component imports a ModuleWithProviders",
-        "ngtsc compilation of standalone types component-side should error when a standalone component imports a ModuleWithProviders using a foreign function",
-        "ngtsc compilation of standalone types component-side should error when a standalone component imports a non-standalone entity",
-        "ngtsc compilation of standalone types component-side should error when a standalone component imports a non-standalone entity, with a specific error when that entity is not exported",
-        "ngtsc compilation of standalone types component-side should not spam errors if imports is misconfigured"
+        "ngtsc compilation of standalone types component-side should error when a standalone component imports a ModuleWithProviders using a foreign function"
       ]
     }
   },
@@ -4779,64 +3956,15 @@
         "ngtsc behavioral tests NgModule invalid import/export errors should provide a hint when importing an invalid NgModule from a local library",
         "ngtsc behavioral tests NgModule invalid import/export errors should provide a hint when importing an invalid NgModule from node_modules",
         "ngtsc behavioral tests NgModule invalid import/export errors should provide a hint when importing an invalid NgModule in the current program",
-        "ngtsc behavioral tests NgModule invalid import/export errors should report if an NgModule exports itself",
-        "ngtsc behavioral tests NgModule invalid import/export errors should report if an NgModule imports itself",
         "ngtsc behavioral tests NgModule invalid import/export errors should report if an NgModule imports itself transitively",
-        "ngtsc behavioral tests NgModule invalid import/export errors should report if an NgModule imports itself via a forwardRef",
-        "ngtsc behavioral tests NgModule invalid import/export errors should report if an NgModule imports itself via a forwardRef (nested)",
         "ngtsc behavioral tests aliasing re-exports should error when two directives with the same declared name are exported from the same NgModule",
-        "ngtsc behavioral tests empty and missing selectors should not allow directives with no selector that are in NgModules",
         "ngtsc behavioral tests should not throw, but issue a diagnostic when an `NgModule` from `d.ts` references non-existent classes",
-        "ngtsc behavioral tests should produce an error when standalone component is used in @NgModule.bootstrap",
-        "ngtsc behavioral tests should produce an error when standalone component wrapped in `forwardRef` is used in @NgModule.bootstrap",
-        "ngtsc behavioral tests should warn when an NgModule id is defined as module.id, and not emit it",
-        "ngtsc behavioral tests standalone by default opt-out should consider declarations as standalone by default",
-        "ngtsc behavioral tests standalone by default opt-out should consider declarations as standalone by default in v19 pre-release versions",
         "ngtsc behavioral tests unwrapping ModuleWithProviders functions should throw if ModuleWithProviders is missing its generic type argument"
       ],
       "ngtsc/scope": [
-        "ngtsc module scopes diagnostics declarations should detect when a declaration is shared between two modules",
-        "ngtsc module scopes diagnostics declarations should detect when a declaration is shared between two modules, and is repeated within them",
         "ngtsc module scopes diagnostics declarations should detect when a declaration lives outside the current compilation",
-        "ngtsc module scopes diagnostics declarations should detect when a random class is declared",
-        "ngtsc module scopes diagnostics exports should produce a transitive error when an invalid NgModule is exported",
-        "ngtsc module scopes diagnostics exports should produce an error when a non-NgModule class is exported",
         "ngtsc module scopes diagnostics imports ReturnType failures should produce an error when `ReturnType` references a function returning an invalid type",
-        "ngtsc module scopes diagnostics imports ReturnType failures should produce an error when `ReturnType` references a non-function",
-        "ngtsc module scopes diagnostics imports should produce an error when an invalid class is imported",
-        "ngtsc module scopes diagnostics re-exports should produce an error when a non-declared/imported class is re-exported"
-      ],
-      "ngtsc/standalone": [
-        "ngtsc compilation of standalone types NgModule-side should error when a standalone entity is exported by an NgModule without importing it first",
-        "ngtsc compilation of standalone types NgModule-side should not allow a standalone component to be declared in an NgModule",
-        "ngtsc compilation of standalone types NgModule-side should not allow a standalone pipe to be declared in an NgModule"
-      ]
-    }
-  },
-  {
-    "id": "shadow-dom-selector-diagnostics",
-    "category": "DIVERGENCE",
-    "reason": "No error for a selector that Shadow DOM does not allow (NG2009).",
-    "specs": {
-      "ngtsc/ngtsc": [
-        "ngtsc behavioral tests undecorated providers shadow DOM selector diagnostics should emit a diagnostic when a selector does not include a hyphen",
-        "ngtsc behavioral tests undecorated providers shadow DOM selector diagnostics should emit a diagnostic when a selector includes uppercase letters",
-        "ngtsc behavioral tests undecorated providers shadow DOM selector diagnostics should emit a diagnostic when a selector starts with a digit",
-        "ngtsc behavioral tests undecorated providers shadow DOM selector diagnostics should emit a diagnostic when a selector starts with a hyphen"
-      ]
-    }
-  },
-  {
-    "id": "component-definition-diagnostics",
-    "category": "DIVERGENCE",
-    "reason": "No error for a component without a template (NG2001), with both `styleUrl` and `styleUrls` (NG2021), or with two kinds of animations (NG2027).",
-    "specs": {
-      "ngtsc/ngtsc": [
-        "ngtsc behavioral tests animate.enter should throw an error when legacy animations are used with animate.enter",
-        "ngtsc behavioral tests animate.enter should throw an error when legacy animations are used with animate.leave",
-        "ngtsc behavioral tests inline resources should produce a diagnostic if both `styleUrls` and `styleUrl` are defined",
-        "ngtsc behavioral tests preanalysis phase checks [async] should throw if @Component is missing a template",
-        "ngtsc behavioral tests preanalysis phase checks [sync] should throw if @Component is missing a template"
+        "ngtsc module scopes diagnostics imports ReturnType failures should produce an error when `ReturnType` references a non-function"
       ]
     }
   },
@@ -4867,7 +3995,6 @@
     "specs": {
       "ngtsc/defer": [
         "ngtsc @defer block @Component.deferredImports block-specific deferredImports mapping should report exactly one error (no duplicates) when an import is used in deferredImports but also provides eager symbols",
-        "ngtsc @defer block @Component.deferredImports error handling should produce an error the same component is referenced in both `deferredImports` and `imports`",
         "ngtsc @defer block @Component.deferredImports error handling should produce an error when components from `deferredImports` are used outside of defer blocks",
         "ngtsc @defer block @Component.deferredImports error handling should produce an error when pipes from `deferredImports` are used outside of defer blocks",
         "ngtsc @defer block block-specific deferredImports type checking should report an error in nested defer block when using a component from an unassociated block",
@@ -4886,9 +4013,6 @@
     "category": "DIVERGENCE",
     "reason": "No error for the wrong argument of a decorator (NG1001-NG1054).",
     "specs": {
-      "ngtsc/authoring_queries": [
-        "signal-based queries diagnostics should report an error when `read` option is complex"
-      ],
       "ngtsc/declaration_only_emission": [
         "declaration-only emission should show correct error message when using custom decorators"
       ],
@@ -4901,36 +4025,11 @@
         "local compilation custom decorator should produce diagnostic for each custom decorator"
       ],
       "ngtsc/ngtsc": [
-        "ngtsc behavioral tests error handling should throw error if @HostBinding decorator argument has unsupported type",
-        "ngtsc behavioral tests error handling should throw error if @HostBinding decorator has too many arguments",
-        "ngtsc behavioral tests error handling should throw error if @Injectable has incorrect argument",
-        "ngtsc behavioral tests error handling should throw if invalid arguments are provided in @NgModule",
-        "ngtsc behavioral tests multiple decorators on classes should not compile a component and a directive annotation on the same class",
-        "ngtsc behavioral tests preanalysis phase checks [async] should throw if `styleUrls` is defined incorrectly in @Component",
-        "ngtsc behavioral tests preanalysis phase checks [sync] should throw if `styleUrls` is defined incorrectly in @Component",
         "ngtsc behavioral tests should report diagnostic on the exact element in the `imports` array",
-        "ngtsc behavioral tests should report imports diagnostic for declaration file in original expression",
-        "ngtsc behavioral tests should throw if `changeDetection` contains invalid value",
-        "ngtsc behavioral tests should throw if `encapsulation` contains invalid value"
+        "ngtsc behavioral tests should report imports diagnostic for declaration file in original expression"
       ],
       "ngtsc/scope": [
         "ngtsc module scopes diagnostics imports should produce an error when a non-class is imported from a .d.ts dependency"
-      ]
-    }
-  },
-  {
-    "id": "resource-diagnostics",
-    "category": "DIVERGENCE",
-    "reason": "The error for a missing template or style file has other words than NG2008 and no position.",
-    "specs": {
-      "ngtsc/incremental": [
-        "ngtsc incremental compilation missing resource files should re-analyze a component if a template file becomes available later",
-        "ngtsc incremental compilation missing resource files should re-analyze if component style file becomes available later"
-      ],
-      "ngtsc/ngtsc": [
-        "ngtsc behavioral tests reports a COMPONENT_RESOURCE_NOT_FOUND for a component with a style url defined in a spread that points to a non-existent file",
-        "ngtsc behavioral tests reports a COMPONENT_RESOURCE_NOT_FOUND for a component with a templateUrl that points to a non-existent file",
-        "ngtsc behavioral tests reports a COMPONENT_RESOURCE_NOT_FOUND when style sheet link in a component's template does not exist"
       ]
     }
   },
@@ -4940,12 +4039,7 @@
     "reason": "A pipe in a host binding or listener gives no error (NG5001), and nested i18n gives one about placeholders without a value (NG5002).",
     "specs": {
       "ngtsc/ngtsc": [
-        "ngtsc behavioral tests should provide error location for invalid host properties",
-        "ngtsc behavioral tests should throw in case pipes are used in host bindings (defined as `value | pipe`)",
-        "ngtsc behavioral tests should throw in case pipes are used in host listeners",
-        "ngtsc behavioral tests undecorated providers i18n errors reports a diagnostic on nested i18n sections represented with <ng-continers>s",
-        "ngtsc behavioral tests undecorated providers i18n errors reports a diagnostic on nested i18n sections with tags in between",
-        "ngtsc behavioral tests undecorated providers i18n errors reports a diagnostics on nested i18n sections"
+        "ngtsc behavioral tests should provide error location for invalid host properties"
       ]
     }
   },
@@ -5417,13 +4511,6 @@
     "category": "needs-type-checker",
     "reason": "Expects a warning of the extended template checks or an unused import (NG81xx), or an error in their options (NG400x).",
     "specs": {
-      "ngtsc/authoring_diagnostics": [
-        "authoring API diagnostics required initializer functions validation should report required input being invoked inside a constructor",
-        "authoring API diagnostics required initializer functions validation should report required input being used as property initialized",
-        "authoring API diagnostics required initializer functions validation should report required model being invoked in a constructor despite being set before hand",
-        "authoring API diagnostics required initializer functions validation should report required model being used as property initialized",
-        "authoring API diagnostics required initializer functions validation should report required viewChild being used as property initialized"
-      ],
       "ngtsc/extended_template_diagnostics": [
         "ngtsc extended template checks handles diagnostic configuration by emitting diagnostics configured as `warning`",
         "ngtsc extended template checks handles diagnostic configuration by emitting diagnostics with the default category",
