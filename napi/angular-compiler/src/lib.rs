@@ -415,6 +415,18 @@ pub struct TransformOptions {
     /// `resolveImportedValues`), else `false`, as in TypeScript.
     pub import_helpers: Option<bool>,
 
+    /// TypeScript's `useDefineForClassFields` compiler option.
+    ///
+    /// For JIT mode, whose output is JavaScript: when `false`, a field's
+    /// initializer runs in the constructor, after the parameter properties are
+    /// assigned, and a field without one is dropped, as `tsc` does. Else fields
+    /// stay class fields, whose initializers can't read a parameter property.
+    /// AOT output is TypeScript: the transform that strips the types lowers its
+    /// fields. Defaults to the value in the tsconfig (`tsconfigPath`, with
+    /// `crossFileElision` or `resolveImportedValues`; without it there, whether
+    /// its `target` is ES2022 or newer), else `true`.
+    pub use_define_for_class_fields: Option<bool>,
+
     // Component metadata fields for full compilation testing
     // These mirror Angular's @Component decorator options.
     /// The CSS selector that identifies this component in a template.
@@ -568,6 +580,7 @@ impl From<TransformOptions> for RustTransformOptions {
             strict_standalone: options.strict_standalone.unwrap_or(false),
             compile_non_exported_classes: options.compile_non_exported_classes.unwrap_or(true),
             import_helpers: options.import_helpers,
+            use_define_for_class_fields: options.use_define_for_class_fields,
             // Component metadata overrides
             selector: options.selector,
             standalone: options.standalone,

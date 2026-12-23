@@ -1414,6 +1414,19 @@ export interface TransformOptions {
    * `resolveImportedValues`), else `false`, as in TypeScript.
    */
   importHelpers?: boolean
+  /**
+   * TypeScript's `useDefineForClassFields` compiler option.
+   *
+   * For JIT mode, whose output is JavaScript: when `false`, a field's
+   * initializer runs in the constructor, after the parameter properties are
+   * assigned, and a field without one is dropped, as `tsc` does. Else fields
+   * stay class fields, whose initializers can't read a parameter property.
+   * AOT output is TypeScript: the transform that strips the types lowers its
+   * fields. Defaults to the value in the tsconfig (`tsconfigPath`, with
+   * `crossFileElision` or `resolveImportedValues`; without it there, whether
+   * its `target` is ES2022 or newer), else `true`.
+   */
+  useDefineForClassFields?: boolean
   /** The CSS selector that identifies this component in a template. */
   selector?: string
   /**

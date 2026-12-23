@@ -209,6 +209,10 @@ interface TransformOptions {
   // import __decorate and __param from tslib, not declare them in each file
   // (default: the tsconfig's value where other files are read, else false)
   importHelpers?: boolean
+  // TypeScript's option, for JIT mode, whose output is JavaScript: false runs the
+  // field initializers after the parameter properties are assigned (default: the
+  // tsconfig's value where other files are read, else true)
+  useDefineForClassFields?: boolean
   // Roots that ɵsetClassDebugInfo's filePath and source locations are relative to
   rootDirs?: string[]
   // ts.sys.useCaseSensitiveFileNames; false lowercases those paths, like ngtsc

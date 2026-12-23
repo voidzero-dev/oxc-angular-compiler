@@ -431,6 +431,19 @@ pub struct TransformOptions {
     /// `cross_file_elision` or `resolve_imported_values` reads other files,
     /// else `false`, as in TypeScript.
     pub import_helpers: Option<bool>,
+
+    /// TypeScript's `useDefineForClassFields` compiler option. For JIT mode,
+    /// whose output is JavaScript: when `false`, a field's initializer runs in
+    /// the constructor, after the parameter properties are assigned, and a
+    /// field without one is dropped, as `tsc` does. Else fields stay class
+    /// fields, whose initializers can't read a parameter property. AOT output
+    /// is TypeScript: the transform that strips the types lowers its fields.
+    ///
+    /// Default: `None`, the value in the tsconfig (`tsconfig_path`) where
+    /// `cross_file_elision` or `resolve_imported_values` reads other files
+    /// (without it there, whether its `target` is ES2022 or newer), else
+    /// `true`.
+    pub use_define_for_class_fields: Option<bool>,
 }
 
 /// Input for host metadata when passed via TransformOptions.
@@ -505,6 +518,7 @@ impl Default for TransformOptions {
             strict_standalone: false,
             compile_non_exported_classes: true,
             import_helpers: None,
+            use_define_for_class_fields: None,
         }
     }
 }
@@ -3456,128 +3470,6 @@ fn apply_jit_decorator_text_edits(
     result
 }
 
-/// Collect names of constructor parameters that have modifiers (parameter properties).
-/// These will generate field declarations in oxc 0.129.0 which we need to remove.
-fn collect_parameter_property_names(
-    program: &oxc_ast::ast::Program,
-) -> rustc_hash::FxHashSet<String> {
-    use oxc_ast::ast::{ClassElement, Statement};
-    use rustc_hash::FxHashSet;
-
-    let mut names = FxHashSet::default();
-
-    fn visit_class(class: &oxc_ast::ast::Class, names: &mut FxHashSet<String>) {
-        for element in &class.body.body {
-            if let ClassElement::MethodDefinition(method) = element {
-                if method.kind.is_constructor() {
-                    for param in &method.value.params.items {
-                        if param.accessibility.is_some() || param.readonly || param.r#override {
-                            if let Some(ident) = param.pattern.get_identifier_name() {
-                                names.insert(ident.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    for stmt in &program.body {
-        match stmt {
-            Statement::ClassDeclaration(class_decl) => {
-                visit_class(class_decl, &mut names);
-            }
-            Statement::ExportDeclaration(export) => {
-                if let oxc_ast::ast::Declaration::ClassDeclaration(class_decl) = &export.declaration
-                {
-                    visit_class(class_decl, &mut names);
-                }
-            }
-            Statement::ExportDefaultDeclaration(export) => {
-                if let oxc_ast::ast::ExportDefaultDeclarationKind::ClassDeclaration(class_decl) =
-                    &export.declaration
-                {
-                    visit_class(class_decl, &mut names);
-                }
-            }
-            Statement::VariableDeclaration(var_decl) => {
-                // Handle: let AppComponent = class AppComponent { ... }
-                for declarator in &var_decl.declarations {
-                    if let Some(oxc_ast::ast::Expression::ClassExpression(class_expr)) =
-                        &declarator.init
-                    {
-                        visit_class(class_expr, &mut names);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    names
-}
-
-/// Remove field declarations that were generated from parameter properties.
-/// oxc 0.129.0 generates field declarations for parameter properties, but we don't want them in JIT mode.
-fn remove_parameter_property_fields(
-    program: &mut oxc_ast::ast::Program,
-    param_names: &rustc_hash::FxHashSet<String>,
-) {
-    use oxc_ast::ast::{ClassElement, Statement};
-
-    fn visit_class(class: &mut oxc_ast::ast::Class, param_names: &rustc_hash::FxHashSet<String>) {
-        class.body.body.retain(|element| {
-            if let ClassElement::PropertyDefinition(prop) = element {
-                // Remove field if it:
-                // 1. Has no initializer
-                // 2. Has no decorators
-                // 3. Matches a parameter property name
-                if prop.value.is_none() && prop.decorators.is_empty() {
-                    if let oxc_ast::ast::PropertyKey::StaticIdentifier(ident) = &prop.key {
-                        if param_names.contains(ident.name.as_str()) {
-                            return false; // Remove this field
-                        }
-                    }
-                }
-            }
-            true // Keep this element
-        });
-    }
-
-    for stmt in &mut program.body {
-        match stmt {
-            Statement::ClassDeclaration(class_decl) => {
-                visit_class(class_decl, param_names);
-            }
-            Statement::ExportDeclaration(export) => {
-                if let oxc_ast::ast::Declaration::ClassDeclaration(class_decl) =
-                    &mut export.declaration
-                {
-                    visit_class(class_decl, param_names);
-                }
-            }
-            Statement::ExportDefaultDeclaration(export) => {
-                if let oxc_ast::ast::ExportDefaultDeclarationKind::ClassDeclaration(class_decl) =
-                    &mut export.declaration
-                {
-                    visit_class(class_decl, param_names);
-                }
-            }
-            Statement::VariableDeclaration(var_decl) => {
-                // Handle: let AppComponent = class AppComponent { ... }
-                for declarator in &mut var_decl.declarations {
-                    if let Some(oxc_ast::ast::Expression::ClassExpression(class_expr)) =
-                        &mut declarator.init
-                    {
-                        visit_class(class_expr, param_names);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
 /// Transform an Angular TypeScript file in JIT (Just-In-Time) compilation mode.
 ///
 /// Strip TypeScript syntax from JIT output using oxc_transformer.
@@ -3591,6 +3483,10 @@ fn remove_parameter_property_fields(
 /// `namespace_param_placeholder` names the namespace exports that go through
 /// the parameter of the namespace's function (see [`namespace_name_is_shadowed`]):
 /// each one is renamed to that parameter once the namespace is lowered.
+///
+/// Without `use_define`, class fields become assignments (see
+/// [`TransformOptions::use_define_for_class_fields`]).
+#[allow(clippy::too_many_arguments)]
 fn strip_typescript(
     allocator: &Allocator,
     path: &str,
@@ -3598,6 +3494,7 @@ fn strip_typescript(
     sourcemap: bool,
     namespace_param_placeholder: Option<&str>,
     imported_enum_reads: Option<&super::ambient_enum_reads::ImportedEnumReads>,
+    use_define: bool,
 ) -> (String, Option<String>) {
     let source_type = SourceType::from_path(path).unwrap_or_default();
     let parser_ret = Parser::new(allocator, code, source_type).parse();
@@ -3606,10 +3503,6 @@ fn strip_typescript(
     }
 
     let mut program = parser_ret.program;
-
-    // Collect parameter property names before oxc transforms them.
-    // In oxc 0.129.0, parameter properties generate field declarations which we need to remove.
-    let param_property_names = collect_parameter_property_names(&program);
 
     // An import whose specifiers all carry inline `type` modifiers has no runtime
     // bindings. Promote it to `import type` so `only_remove_type_imports` elides
@@ -3730,19 +3623,31 @@ fn strip_typescript(
     let ts_options = oxc_transformer::TypeScriptOptions {
         only_remove_type_imports: true,
         optimize_const_enums: true,
+        remove_class_fields_without_initializer: !use_define,
         ..Default::default()
     };
 
-    let transform_options =
-        oxc_transformer::TransformOptions { typescript: ts_options, ..Default::default() };
+    // This alone moves the fields into the constructor, and the static ones
+    // into static blocks, as `tsc` does: the class properties plugin would
+    // lower `#private` members too.
+    let assumptions = oxc_transformer::CompilerAssumptions {
+        set_public_class_fields: !use_define,
+        ..Default::default()
+    };
+    // Auto-accessors take part in the order of the initializers. The legacy
+    // decorators transform lowers them as `tsc` does; without it they stay, and
+    // so do the fields before them. No decorator is left to lower.
+    let decorator = oxc_transformer::DecoratorOptions { legacy: !use_define, ..Default::default() };
+    let transform_options = oxc_transformer::TransformOptions {
+        typescript: ts_options,
+        assumptions,
+        decorator,
+        ..Default::default()
+    };
 
     let transformer =
         oxc_transformer::Transformer::new(allocator, Path::new(path), &transform_options);
     transformer.build_with_scoping(scoping, &mut program);
-
-    // Remove field declarations that were generated from parameter properties.
-    // oxc 0.129.0 adds field declarations for parameter properties, but we don't want them in JIT mode.
-    remove_parameter_property_fields(&mut program, &param_property_names);
 
     if let Some(placeholder) = namespace_param_placeholder {
         let mut renamer = NamespaceParamRenamer { placeholder, params: std::vec::Vec::new() };
@@ -4772,7 +4677,7 @@ fn jit_class_edits(
         after_class.push_str(&format!(
             "{}([{}], {}, {}, {});\n",
             helpers.decorate,
-            member_dec.decorator_texts.join(", "),
+            decorators.join(", "),
             target,
             key,
             desc
@@ -5262,6 +5167,7 @@ fn transform_angular_file_jit(
         options.sourcemap,
         namespace_param_placeholder.as_deref(),
         imported_enum_reads.as_ref(),
+        uses_define_for_class_fields(options, path),
     );
     if let (Some(edit_map), Some(codegen_map)) = (&result.map, &codegen_map) {
         result.map = Some(compose_sourcemaps(codegen_map, edit_map));
@@ -8438,6 +8344,20 @@ fn imports_helpers(options: &TransformOptions, path: &str) -> bool {
         None
     };
     options.import_helpers.or_else(in_tsconfig).unwrap_or(false)
+}
+
+/// Whether class fields stay class fields in JIT mode (see
+/// [`TransformOptions::use_define_for_class_fields`]).
+fn uses_define_for_class_fields(options: &TransformOptions, path: &str) -> bool {
+    #[cfg(feature = "cross_file_elision")]
+    let in_tsconfig =
+        || read_tsconfig(options, path, super::tsconfig_lib::use_define_for_class_fields).flatten();
+    #[cfg(not(feature = "cross_file_elision"))]
+    let in_tsconfig = || {
+        let _ = path;
+        None
+    };
+    options.use_define_for_class_fields.or_else(in_tsconfig).unwrap_or(true)
 }
 
 /// The compiled file a project's `files` / `include` are matched against:
