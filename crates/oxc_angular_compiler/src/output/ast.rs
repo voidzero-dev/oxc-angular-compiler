@@ -1560,7 +1560,7 @@ fn literal_value_equivalent(a: &LiteralValue<'_>, b: &LiteralValue<'_>) -> bool 
 }
 
 /// Check if two output statements are equivalent for deduplication.
-fn statement_is_equivalent(a: &OutputStatement<'_>, b: &OutputStatement<'_>) -> bool {
+pub(crate) fn statement_is_equivalent(a: &OutputStatement<'_>, b: &OutputStatement<'_>) -> bool {
     match (a, b) {
         (OutputStatement::Return(ra), OutputStatement::Return(rb)) => {
             ra.value.is_equivalent(&rb.value)

@@ -2299,6 +2299,11 @@ fn reify_track_by<'a>(
             || !matches!(statements.first(), Some(OutputStatement::Return(_)));
 
         if use_function {
+            // The type of `this` is not declared.
+            if matches!(statements.last(), Some(OutputStatement::Return(_))) {
+                let last = statements.len() - 1;
+                statements.insert(last, OutputStatement::TsIgnore);
+            }
             OutputExpression::Function(Box::new_in(
                 FunctionExpr { name: None, params, statements, source_span: None },
                 &allocator,

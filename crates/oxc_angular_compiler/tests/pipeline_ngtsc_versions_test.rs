@@ -565,7 +565,7 @@ fn implicit_is_not_a_name_of_the_tracked_item() {
     check(
         LATEST,
         "@for (i of items; track $implicit) {}",
-        &["function_forTrack0($index,$item){returnthis.$implicit;}"],
+        &["function_forTrack0($index,$item){/*@ts-ignore*/returnthis.$implicit;}"],
     );
 }
 
@@ -966,6 +966,25 @@ fn what_may_have_type_errors_ignores_them_since_v22() {
         assert!(!code.contains("@ts-ignore"), "{version}: {code}");
         let expected = expected.map(|part| part.replace("/*@ts-ignore*/", ""));
         assert_contains(Ok(code), version, &expected.each_ref().map(String::as_str));
+    }
+}
+
+/// The type of `this` in a track function is not declared.
+#[test]
+fn a_track_function_ignores_type_errors_since_v22() {
+    for (version, comment) in [
+        ("21.2.0", ""),
+        ("22.0.0-next.3", ""),
+        ("22.0.0-next.4", "/*@ts-ignore*/"),
+        (LATEST, "/*@ts-ignore*/"),
+    ] {
+        let expected =
+            format!("function_forTrack0($index,$item){{{comment}returnthis.f($item,1);}}");
+        check(version, "@for (i of items; track f(i, 1)) {}", &[&expected]);
+        let twice = "@for (i of items; track f(i, 1)) {} @for (i of more; track f(i, 1)) {}";
+        assert!(!compile(version, twice, "").unwrap().contains("_forTrack1"), "{version}");
+        let arrow = "const_forTrack0=($index,$item)=>($item.a+1);";
+        check(version, "@for (i of items; track i.a + 1) {}", &[arrow]);
     }
 }
 
