@@ -573,6 +573,11 @@ impl<'a> StringConsts<'a> {
         self
     }
 
+    /// The Angular version to evaluate for, `None` for the newest one.
+    pub(crate) fn angular_version(&self) -> Option<AngularVersion> {
+        self.angular_version
+    }
+
     /// See [`AngularVersion::names_namespace_members`].
     pub(crate) fn names_namespace_members(&self) -> bool {
         self.angular_version.is_none_or(|v| v.names_namespace_members())

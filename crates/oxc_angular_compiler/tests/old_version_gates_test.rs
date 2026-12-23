@@ -477,6 +477,31 @@ fn host_expressions_have_the_syntax_of_the_version() {
     }
 }
 
+/// `ɵsetClassMetadata` lists signal members since 20.3.5 and 21.0.0-next.8, and only decorated
+/// members before. Compared with @angular/compiler-cli@19.0.0, 19.2.17, 20.3.0, 20.3.5, 21.0.0
+/// and 22.3.4.
+#[test]
+fn signal_members_in_class_metadata_since_20_3_5() {
+    let source =
+        "import { Directive, Input, contentChild, input, model, output } from '@angular/core';
+@Directive({ selector: 'a' }) export class A {
+  q = contentChild('a'); i = input(1); o = output(); m = model(2);
+  @Input() z: any;
+}
+@Directive({ selector: 'b' }) export class B { q = contentChild('a'); }";
+    for version in ["19.0.0", "19.2.17", "20.3.4", "21.0.0-next.7"] {
+        let code = definitions(source, version);
+        assert_has(&code, r#"args:[{selector:"a"}]}],null,{z:[{type:Input}]}));"#);
+        assert_has(&code, r#"args:[{selector:"b"}]}],null,null));"#);
+    }
+    for version in ["20.3.5", "21.0.0-next.8", "21.0.0", "22.3.4"] {
+        let code = definitions(source, version);
+        assert_has(&code, r#"q:[{type:i0.ContentChild,args:["a",{isSignal:true}]}],i:["#);
+        assert_has(&code, r#"],z:[{type:Input}]}));"#);
+        assert_has(&code, r#",null,{q:[{type:i0.ContentChild,args:["a",{isSignal:true}]}]}));"#);
+    }
+}
+
 /// Compared with @angular/compiler-cli@19.0.0, 20.3.0, 21.0.0 and 22.3.3; the text changed
 /// between 21.1.0-next.4 and 21.1.0-rc.0.
 #[test]

@@ -247,6 +247,17 @@ impl AngularVersion {
         self.cmp_release(&Self::new(21, 1, 0).with_prerelease(Prerelease::Rc(0))).is_ge()
     }
 
+    /// Check if `ɵsetClassMetadata` lists signal members (`input()`,
+    /// `viewChild()`, ...) as if they had decorators
+    /// (`UndecoratedMetadataExtractor` in compiler-cli): since 20.3.5 and
+    /// 21.0.0-next.8. Before, it lists decorated members only.
+    pub fn lists_signal_members_in_class_metadata(&self) -> bool {
+        if self.major == 20 {
+            return self.cmp_release(&Self::new(20, 3, 5)).is_ge();
+        }
+        self.cmp_release(&Self::new(21, 0, 0).with_prerelease(Prerelease::Next(8))).is_ge()
+    }
+
     /// Check if the `.d.ts` types `ɵprov` as `ɵɵInjectableDeclaration<any>`
     /// (`createInjectableType`), first in 22.2.0-next.6. Every older version,
     /// 22.2.0-next.5 included, writes the class (published
