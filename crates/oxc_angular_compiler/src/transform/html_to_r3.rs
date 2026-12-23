@@ -3580,6 +3580,15 @@ impl<'a> HtmlToR3Transform<'a> {
         }
         self.report_block_errors(errors);
 
+        // Before consecutive cases were allowed, Angular put the `@default` block last.
+        if !self.binding_parser.syntax().consecutive_cases
+            && let Some(index) = groups.iter().position(|group: &R3SwitchBlockCaseGroup<'_>| {
+                group.cases.iter().any(|case| case.expression.is_none())
+            })
+        {
+            groups[index..].rotate_left(1);
+        }
+
         let switch_block = R3SwitchBlock {
             expression,
             groups,

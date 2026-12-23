@@ -785,3 +785,28 @@ fn a_legacy_animation_of_a_host_without_a_value_is_undefined() {
     check_host("19.2.14", host, &[r#"ɵɵsyntheticHostProperty("@a",undefined)"#]);
     check_host(LATEST, host, &[r#"ɵɵsyntheticHostProperty("@a",undefined)"#]);
 }
+
+/// Before 21.1.0-rc.0 the `@default` block was the last case, wherever it is written.
+#[test]
+fn a_default_block_before_a_case() {
+    for template in [
+        "@switch (a) {@default {c} @case (1) {a} @case (2) {b}}",
+        "@switch (a) {@case (1) {a} @default {c} @case (2) {b}}",
+    ] {
+        for version in ["19.2.14", "20.3.7", "21.0.0", "21.1.0-next.4"] {
+            check(
+                version,
+                template,
+                &[
+                    r#"X_Case_0_Template(rf,ctx){if((rf&1)){i0.ɵɵtext(0,"a");}}"#,
+                    r#"X_Case_2_Template(rf,ctx){if((rf&1)){i0.ɵɵtext(0,"c");}}"#,
+                    "===1)?0:((tmp_0_0===2)?1:2))",
+                ],
+            );
+        }
+    }
+    let template = "@switch (a) {@default {c} @case (1) {a} @case (2) {b}}";
+    for version in ["21.1.0-rc.0", LATEST] {
+        check(version, template, &["===1)?1:((tmp_0_0===2)?2:0))"]);
+    }
+}
