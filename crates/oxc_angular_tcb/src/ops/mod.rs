@@ -1,6 +1,4 @@
 //! Ported from `@angular/compiler`, `src/typecheck/ops/*.ts`, one module each.
-//!
-//! A module with a heading only is still to be ported.
 
 pub mod base;
 pub mod bindings;

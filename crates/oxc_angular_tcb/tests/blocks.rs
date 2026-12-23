@@ -119,7 +119,6 @@ fn generate<'t>(
 }
 
 #[test]
-#[ignore = "generateTypeCheckBlock is not ported yet"]
 fn generates_the_text_of_upstream() {
     let mut comparison = Comparison::default();
     let mut allocator = Allocator::default();

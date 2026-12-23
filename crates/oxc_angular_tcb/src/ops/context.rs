@@ -1,10 +1,13 @@
 //! Ported from `@angular/compiler`, `src/typecheck/ops/context.ts`, with the bound target of
 //! `compiler-cli/src/ngtsc/typecheck/src/tcb_adapter.ts`.
 
+use std::rc::Rc;
+
 use oxc_angular_binder::dom_element_schema::SchemaMetadata;
-use oxc_angular_binder::offsets::OffsetMap;
+use oxc_angular_binder::nodes::NodeKey;
+use oxc_angular_binder::offsets::{OffsetMap, SourceRange};
 use oxc_angular_binder::t2_api::{
-    BindingConsumer, BindingNode, DirectiveOwner, ElementOrTemplate, ReferenceTarget,
+    BindingConsumer, BindingNode, DirectiveId, DirectiveOwner, ElementOrTemplate, ReferenceTarget,
 };
 use oxc_angular_binder::t2_binder::R3BoundTarget;
 use oxc_angular_compiler::ast::r3::R3Reference;
@@ -15,6 +18,8 @@ use crate::api::{
     TypeCheckingConfig,
 };
 use crate::oob::OutOfBandDiagnosticRecorder;
+use crate::ops::codegen::{Comments, TcbIdentifier, push_span};
+use crate::ops::scope::{OpIndex, ScopeData};
 use crate::schema::DomSchemaChecker;
 
 /// Controls how generics for the component context class will be handled during TCB generation.
@@ -35,6 +40,9 @@ pub enum TcbGenericContextBehavior {
     /// Produces a less useful type, but is always safe to use.
     FallbackToAny,
 }
+
+/// The converted directives of a node. It is never empty.
+pub(crate) type TcbDirectives<'t> = Rc<[&'t TcbDirectiveMetadata<'t>]>;
 
 /// A [`ReferenceTarget`] with the converted directive.
 #[derive(Clone, Copy, Debug)]
@@ -92,6 +100,17 @@ pub struct Context<'c, 't, 'a> {
     pub template_offsets: &'t OffsetMap,
     /// Where the nodes of the host element are in the class's file.
     pub host_offsets: &'t OffsetMap,
+    /// Where the nodes that are being translated are: one of the two maps above.
+    pub(crate) offsets: &'t OffsetMap,
+    /// All scopes. A [`Scope`](crate::ops::scope::Scope) is an index into them.
+    pub(crate) scopes: Vec<ScopeData<'t, 'a>>,
+    /// The operation whose result stands for a node. Upstream has a map for each kind of node in
+    /// each scope, but no node is in two scopes.
+    pub(crate) node_ops: FxHashMap<NodeKey, OpIndex>,
+    /// The operation whose result stands for a directive on a node.
+    pub(crate) directive_ops: FxHashMap<(NodeKey, DirectiveId), OpIndex>,
+    /// The spans of the variables that are written with parentheses, by their numbers.
+    wrapped_variables: FxHashMap<u32, SourceRange>,
     pipes: Option<&'t FxHashMap<&'t str, TcbPipeMetadata<'t>>>,
     next_id: u32,
 }
@@ -116,6 +135,11 @@ impl<'c, 't, 'a> Context<'c, 't, 'a> {
             host_preserve_whitespaces: meta.preserve_whitespaces,
             template_offsets: meta.template_offsets,
             host_offsets: meta.host_offsets,
+            offsets: meta.template_offsets,
+            scopes: Vec::new(),
+            node_ops: FxHashMap::default(),
+            directive_ops: FxHashMap::default(),
+            wrapped_variables: FxHashMap::default(),
             pipes: meta.pipes,
             next_id: 1,
         }
@@ -125,10 +149,31 @@ impl<'c, 't, 'a> Context<'c, 't, 'a> {
     ///
     /// Currently this uses a monotonically increasing counter, but in the future the variable name
     /// might change depending on the type of data being stored.
-    pub fn allocate_id(&mut self) -> String {
+    pub fn allocate_id(&mut self) -> TcbIdentifier {
         let id = self.next_id;
         self.next_id += 1;
-        format!("_t{id}")
+        TcbIdentifier::Variable(id)
+    }
+
+    /// See [`ExpressionResolver::wrapped`](crate::expression::ExpressionResolver::wrapped).
+    pub(crate) fn wrapped(&mut self, comments: Comments) {
+        if let Comments { declared_variable: Some(variable), span: Some(span), .. } = comments {
+            self.wrapped_variables.insert(variable, span);
+        }
+    }
+
+    /// Appends the variable of a template entity to `out`.
+    pub(crate) fn push_entity_variable(&self, variable: TcbIdentifier, out: &mut String) {
+        if let TcbIdentifier::Variable(id) = variable
+            && let Some(&span) = self.wrapped_variables.get(&id)
+        {
+            out.push('(');
+            variable.push_to(out);
+            push_span(out, span);
+            out.push(')');
+        } else {
+            variable.push_to(out);
+        }
     }
 
     /// The pipe that a name in the template stands for.
@@ -136,13 +181,14 @@ impl<'c, 't, 'a> Context<'c, 't, 'a> {
         self.pipes?.get(name)
     }
 
-    /// The directives which matched a node, if any (`boundTarget.getDirectivesOfNode`).
-    pub fn get_directives_of_node(
+    /// The directives which matched a node, or `None` if there are none
+    /// (`boundTarget.getDirectivesOfNode`).
+    pub(crate) fn get_directives_of_node(
         &mut self,
         node: DirectiveOwner<'t, 'a>,
-    ) -> Option<Vec<&'t TcbDirectiveMetadata<'t>>> {
+    ) -> Option<TcbDirectives<'t>> {
         let ids = self.bound_target.get_directives_of_node(node)?;
-        Some(ids.iter().map(|&id| self.env.directive(id)).collect())
+        (!ids.is_empty()).then(|| ids.iter().map(|&id| self.env.directive(id)).collect())
     }
 
     /// What a `#reference` refers to (`boundTarget.getReferenceTarget`).
