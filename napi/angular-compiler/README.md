@@ -172,6 +172,7 @@ interface TransformOptions {
   i18NUseExternalIds?: boolean
   enableI18nLegacyMessageIdFormat?: boolean
   i18nPreserveWhitespaceForLegacyExtraction?: boolean // default: true
+  i18nNormalizeLineEndingsInICUs?: boolean
 
   // Final component style output
   minifyComponentStyles?: boolean
@@ -196,6 +197,11 @@ interface TransformOptions {
   strictInjectionParameters?: boolean
   // NG2023 for a component, directive or pipe with `standalone: false`
   strictStandalone?: boolean
+  // `@defer` loads only the classes of `deferredImports` lazily, none of `imports`
+  onlyExplicitDeferDependencyImports?: boolean
+  // Name the files of styleUrls and stylesheet `<link>`s in ɵɵExternalStylesFeature
+  // instead of inlining them, for a dev server that serves component styles
+  externalRuntimeStyles?: boolean
   // Roots that ɵsetClassDebugInfo's filePath and source locations are relative to
   rootDirs?: string[]
   // ts.sys.useCaseSensitiveFileNames; false lowercases those paths, like ngtsc
@@ -279,6 +285,8 @@ interface PluginOptions {
   enableTemplateSourceLocations?: boolean
   // NG2023 for a component, directive or pipe with `standalone: false`
   strictStandalone?: boolean
+  // `@defer` loads only the classes of `deferredImports` lazily, none of `imports`
+  onlyExplicitDeferDependencyImports?: boolean
   // NG2003 for an @Injectable whose constructor has a parameter with no DI
   // token, NG2016 for an @Injectable/@Component/@Directive inheriting one
   // from a base class in this or another file (not from a .d.ts or node_modules)
@@ -556,8 +564,8 @@ Angular, and the types of `@angular/core` do not have it. A component that uses 
   in the `tsconfig.json` that `ng new` generates.
 - `i18nPreserveWhitespaceForLegacyExtraction: false` (also a Vite plugin option) computes message
   IDs without insignificant whitespace, for translations extracted with that option.
-
-Not supported: `i18nNormalizeLineEndingsInICUs`.
+- `i18nNormalizeLineEndingsInICUs: true` (also a Vite plugin option) reads CRLF in the switch value
+  of an ICU of a `templateUrl` file as LF, for translations extracted with that option.
 
 ## Platform Support
 

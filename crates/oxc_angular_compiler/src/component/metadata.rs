@@ -203,6 +203,16 @@ impl AngularVersion {
         self.cmp_release(&Self::new(20, 1, 0).with_prerelease(Prerelease::Next(0))).is_ge()
     }
 
+    /// Check if the variables of an `[animate.enter]` or `[animate.leave]` are counted once
+    /// (v21.2.0-next.0+).
+    ///
+    /// Before, `countVariables` visited each expression of the handler twice, with the
+    /// instruction and as one of `unit.ops()`, and the second visit decided its offset (verified
+    /// against ngtsc 20.3.0, 20.3.7, 21.0.0 and 21.2.10).
+    pub fn counts_animation_variables_once(&self) -> bool {
+        self.cmp_release(&Self::new(21, 2, 0).with_prerelease(Prerelease::Next(0))).is_ge()
+    }
+
     /// Check if a listener that doesn't need its view loses its
     /// `ɵɵrestoreView()`/`ɵɵresetView()` pair (v21.2.0-next.0+).
     ///
@@ -690,6 +700,22 @@ impl AngularVersion {
         ])
     }
 
+    /// Check if generated code that may have type errors has a `/* @ts-ignore */` (v22+): a
+    /// factory with dependencies, the `import()` of a deferred dependency, `$localize`, ...
+    ///
+    /// First in 22.0.0-next.4 (`tsIgnoreComment` of the published `@angular/compiler` packages).
+    pub fn emits_ts_ignore_comments(&self) -> bool {
+        self.fixed_since(&[Self::new(22, 0, 0).with_prerelease(Prerelease::Next(4))])
+    }
+
+    /// Check if the messages of a template after the first 250 are in functions of their own
+    /// (v22.1.8+ / v22.2.0+), for the limits of TypeScript's control flow analysis.
+    ///
+    /// The first of the published `@angular/compiler` packages with `MESSAGE_EXTRACTION_LIMIT`.
+    pub fn extracts_i18n_messages(&self) -> bool {
+        self.fixed_since(&[Self::new(22, 1, 8), Self::new(22, 2, 0)])
+    }
+
     /// Check if the parser drops the leading colon of a tag or attribute name (before
     /// v22.3.0-rc.0): `<b :foo>` has the attribute `foo`. Later versions keep and reject it.
     pub fn drops_leading_colon_of_names(&self) -> bool {
@@ -803,6 +829,14 @@ impl AngularVersion {
             && self.cmp_release(&Self::new(20, 2, 0).with_prerelease(Prerelease::Next(2))).is_ge()
     }
 
+    /// Check if this version's constant pool has a key for `void a`. Before, Angular throws for
+    /// one in an array or object literal of a template (`[a, void 1]`).
+    ///
+    /// First in 22.3.0-rc.0 (`GenericKeyFn` of the published `@angular/compiler` packages).
+    pub fn pools_void_expressions(&self) -> bool {
+        self.fixed_since(&[Self::new(22, 3, 0).with_prerelease(Prerelease::Rc(0))])
+    }
+
     /// Check if this version reports a `[]` / `()` host key ("Property name
     /// is missing in binding" / "Event name is missing in binding").
     ///
@@ -820,7 +854,8 @@ impl AngularVersion {
     /// Check if this version rejects a template binding to an event attribute
     /// (`[attr.onclick]`, `bind-attr.onclick`, `attr.onclick="{{x}}"`,
     /// `*attr.onclick="x"`): "Binding to event attribute 'onclick' is disallowed
-    /// for security reasons, please use (click)=...".
+    /// for security reasons, please use (click)=...". The same versions check the `host`
+    /// (`[onclick]`, `[attr.onclick]`).
     ///
     /// First in 20.3.20, 21.2.13 and 22.0.0-next.12; not in 20.3.19, 21.2.12,
     /// 22.0.0-next.11 or any 19.x, 20.0-20.2 or 21.0-21.1 release (published

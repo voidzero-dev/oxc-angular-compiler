@@ -921,6 +921,9 @@ pub enum OutputStatement<'a> {
     Return(Box<'a, ReturnStatement<'a>>),
     /// If statement.
     If(Box<'a, IfStmt<'a>>),
+    /// The comment `/* @ts-ignore */` before the next statement, printed for the versions of
+    /// Angular that write it (see [`JsEmitter::for_version`](super::emitter::JsEmitter::for_version)).
+    TsIgnore,
 }
 
 /// Variable declaration statement.
@@ -952,12 +955,10 @@ pub enum LeadingComment<'a> {
 /// JSDoc comment for Closure Compiler compatibility.
 #[derive(Debug, Clone)]
 pub struct JsDocComment<'a> {
-    /// Description tag (@desc).
+    /// Description tag (`@desc`). Without one, the comment has `@suppress {msgDescriptions}`.
     pub description: Option<Ident<'a>>,
     /// Meaning tag (@meaning).
     pub meaning: Option<Ident<'a>>,
-    /// Suppress warnings (@suppress {msgDescriptions}).
-    pub suppress_msg_descriptions: bool,
 }
 
 /// Function declaration statement.
@@ -1559,7 +1560,7 @@ fn literal_value_equivalent(a: &LiteralValue<'_>, b: &LiteralValue<'_>) -> bool 
 }
 
 /// Check if two output statements are equivalent for deduplication.
-fn statement_is_equivalent(a: &OutputStatement<'_>, b: &OutputStatement<'_>) -> bool {
+pub(crate) fn statement_is_equivalent(a: &OutputStatement<'_>, b: &OutputStatement<'_>) -> bool {
     match (a, b) {
         (OutputStatement::Return(ra), OutputStatement::Return(rb)) => {
             ra.value.is_equivalent(&rb.value)
@@ -1588,6 +1589,7 @@ fn statement_is_equivalent(a: &OutputStatement<'_>, b: &OutputStatement<'_>) -> 
                     .zip(fb.statements.iter())
                     .all(|(x, y)| statement_is_equivalent(x, y))
         }
+        (OutputStatement::TsIgnore, OutputStatement::TsIgnore) => true,
         (OutputStatement::If(ia), OutputStatement::If(ib)) => {
             ia.condition.is_equivalent(&ib.condition)
                 && ia.true_case.len() == ib.true_case.len()
@@ -1653,6 +1655,7 @@ pub fn clone_output_statement<'a>(
             },
             &allocator,
         )),
+        OutputStatement::TsIgnore => OutputStatement::TsIgnore,
         OutputStatement::DeclareFunction(s) => {
             let mut params = Vec::with_capacity_in(s.params.len(), &allocator);
             for param in s.params.iter() {
@@ -1955,6 +1958,9 @@ pub trait RecursiveOutputAstVisitor<'a> {
         self.visit_expression(&expr.expr);
     }
 
+    /// Visit an expression printed from the source of the file: text, with no sub-expressions.
+    fn visit_raw_source(&mut self, _expr: &RawSourceExpr<'a>) {}
+
     /// Visit any output expression (dispatches to specific visit methods).
     fn visit_expression(&mut self, expr: &OutputExpression<'a>) {
         match expr {
@@ -1985,9 +1991,7 @@ pub trait RecursiveOutputAstVisitor<'a> {
             OutputExpression::WrappedNode(e) => self.visit_wrapped_node(e),
             OutputExpression::WrappedIrNode(e) => self.visit_wrapped_ir_node(e),
             OutputExpression::SpreadElement(e) => self.visit_spread_element(e),
-            OutputExpression::RawSource(_) => {
-                // Raw source is opaque — no sub-expressions to visit
-            }
+            OutputExpression::RawSource(e) => self.visit_raw_source(e),
         }
     }
 
@@ -2034,6 +2038,7 @@ pub trait RecursiveOutputAstVisitor<'a> {
             OutputStatement::Expression(s) => self.visit_expression_statement(s),
             OutputStatement::Return(s) => self.visit_return_statement(s),
             OutputStatement::If(s) => self.visit_if_statement(s),
+            OutputStatement::TsIgnore => {}
         }
     }
 }

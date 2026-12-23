@@ -1595,6 +1595,25 @@ pub enum IrBinaryOperator {
     NullishCoalesceAssignment,
 }
 
+impl IrBinaryOperator {
+    /// Whether this is `=` or a compound assignment.
+    pub fn is_assignment(self) -> bool {
+        matches!(
+            self,
+            Self::Assign
+                | Self::AdditionAssignment
+                | Self::SubtractionAssignment
+                | Self::MultiplicationAssignment
+                | Self::DivisionAssignment
+                | Self::RemainderAssignment
+                | Self::ExponentiationAssignment
+                | Self::AndAssignment
+                | Self::OrAssignment
+                | Self::NullishCoalesceAssignment
+        )
+    }
+}
+
 /// Unary operators for IR expressions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IrUnaryOperator {
@@ -2290,7 +2309,7 @@ fn transform_expressions_in_output_statement<'a, F>(
                 transform_expressions_in_output_statement(stmt, transform, flags);
             }
         }
-        OutputStatement::DeclareFunction(_) => {
+        OutputStatement::DeclareFunction(_) | OutputStatement::TsIgnore => {
             // Function declarations don't contain IrExpressions to transform
         }
     }
@@ -2663,7 +2682,7 @@ fn visit_expressions_in_output_statement<'a, F>(
                 visit_expressions_in_output_statement(stmt, visitor, flags);
             }
         }
-        OutputStatement::DeclareFunction(_) => {
+        OutputStatement::DeclareFunction(_) | OutputStatement::TsIgnore => {
             // Function declarations don't contain IrExpressions to visit
         }
     }

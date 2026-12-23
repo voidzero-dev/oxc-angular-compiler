@@ -21,7 +21,7 @@ use std::cell::RefCell;
 
 use crate::AngularVersion;
 use crate::ast::expression::AngularExpression;
-use crate::ir::enums::BindingKind;
+use crate::ir::enums::{BindingKind, DeferOpModifierKind, DeferTriggerKind};
 use crate::ir::expression::{
     IrExpression, VisitorContextFlag, transform_expressions_in_create_op,
     transform_expressions_in_update_op,
@@ -32,6 +32,7 @@ use crate::output::ast::{
     LiteralArrayExpr, LiteralExpr, LiteralValue, OutputExpression, OutputStatement, ReadPropExpr,
     ReadVarExpr, ReturnStatement, clone_output_statement,
 };
+use crate::parser::TemplateSyntax;
 use crate::pipeline::compilation::{
     ComponentCompilationJob, HostBindingCompilationJob, TemplateCompilationMode,
     ViewCompilationUnit,
@@ -86,7 +87,8 @@ fn convert_statement_ir_nodes<'a>(
         // Other statement types pass through (they don't contain WrappedIrNode)
         OutputStatement::DeclareVar(_)
         | OutputStatement::DeclareFunction(_)
-        | OutputStatement::If(_) => {
+        | OutputStatement::If(_)
+        | OutputStatement::TsIgnore => {
             // These shouldn't appear in listener handler_ops.
             // Emit a warning for unexpected statement types.
             diagnostics.push(OxcDiagnostic::warn(
@@ -135,6 +137,9 @@ struct ReifyOptions {
     /// Whether `ɵɵlistener` takes `useCapture` before the global event target
     /// (before v20.0.0-next.3).
     listener_takes_use_capture: bool,
+    /// Whether a trigger without the element it names (`on hover(a)`) compiles, to `null`. It
+    /// came with triggers that need no `@placeholder` (v20.0.1+ / v20.1.0-next.0+).
+    unresolved_triggers: bool,
 }
 
 impl ReifyOptions {
@@ -148,6 +153,7 @@ impl ReifyOptions {
             aria: AriaBindings::new(version),
             supports_dom_template: version.is_none_or(|v| v.supports_dom_only_templates()),
             listener_takes_use_capture: version.is_some_and(|v| !v.listener_drops_use_capture()),
+            unresolved_triggers: TemplateSyntax::of(version).triggers_without_placeholder,
         }
     }
 }
@@ -223,6 +229,20 @@ fn reject_empty(
         diagnostics.push(OxcDiagnostic::error(
             "AssertionError: Unsupported reification of ir.Expression kind: EmptyExpr",
         ));
+    }
+}
+
+/// [`reject_empty`] for the value that the callback of an `[animate.*]` binding returns.
+fn reject_empty_result(
+    op: &UpdateOp<'_>,
+    expressions: &ExpressionStore<'_>,
+    diagnostics: &mut Vec<OxcDiagnostic>,
+) {
+    if let UpdateOp::Statement(op) = op
+        && let OutputStatement::Return(statement) = &op.statement
+        && let OutputExpression::WrappedIrNode(expr) = &statement.value
+    {
+        reject_empty(&expr.node, expressions, diagnostics);
     }
 }
 
@@ -911,6 +931,21 @@ fn reify_create_op<'a>(
             ))
         }
         CreateOp::DeferOn(defer_on) => {
+            if !ctx.options.unresolved_triggers
+                && defer_on.modifier != DeferOpModifierKind::Hydrate
+                && matches!(
+                    defer_on.trigger,
+                    DeferTriggerKind::Hover
+                        | DeferTriggerKind::Interaction
+                        | DeferTriggerKind::Viewport
+                )
+                && (defer_on.target_slot.is_none() || defer_on.target_slot_view_steps.is_none())
+            {
+                diagnostics.push(OxcDiagnostic::error(format!(
+                    "Slot or view steps not set in trigger reification for trigger kind {}",
+                    defer_on.trigger as u32
+                )));
+            }
             // Emit deferOn instruction based on trigger kind
             let options = defer_on.options.as_ref().map(|expr| {
                 convert_ir_expression(allocator, core_namespace, expr, expressions, root_xref)
@@ -1055,12 +1090,7 @@ fn reify_create_op<'a>(
             // The handler_ops contain a return statement with the expression
             let mut handler_stmts = OxcVec::new_in(&allocator);
             for handler_op in anim.handler_ops.iter() {
-                if let UpdateOp::Statement(op) = handler_op
-                    && let OutputStatement::Return(statement) = &op.statement
-                    && let OutputExpression::WrappedIrNode(expr) = &statement.value
-                {
-                    reject_empty(&expr.node, expressions, diagnostics);
-                }
+                reject_empty_result(handler_op, expressions, diagnostics);
                 if let Some(stmt) = reify_update_op(
                     &allocator,
                     core_namespace,
@@ -1859,7 +1889,10 @@ pub fn reify_host(job: &mut HostBindingCompilationJob<'_>) {
         for op in job.root.update.iter_mut() {
             transform_expressions_in_update_op(
                 op,
-                &|expr, _flags| reifier.reify(expr),
+                &|expr, _flags| {
+                    reject_empty(expr, &job.expressions, &mut reifier.diagnostics.borrow_mut());
+                    reifier.reify(expr);
+                },
                 VisitorContextFlag::NONE,
             );
         }
@@ -2066,6 +2099,7 @@ fn reify_host_create_op<'a>(
             // host bindings (Angular reify.ts: `ng.animation(op.animationKind, ...)`).
             let mut handler_stmts = OxcVec::new_in(&allocator);
             for handler_op in anim.handler_ops.iter() {
+                reject_empty_result(handler_op, expressions, diagnostics);
                 // Host bindings use Full mode (not DomOnly)
                 if let Some(stmt) = reify_update_op(
                     &allocator,
@@ -2265,6 +2299,11 @@ fn reify_track_by<'a>(
             || !matches!(statements.first(), Some(OutputStatement::Return(_)));
 
         if use_function {
+            // The type of `this` is not declared.
+            if matches!(statements.last(), Some(OutputStatement::Return(_))) {
+                let last = statements.len() - 1;
+                statements.insert(last, OutputStatement::TsIgnore);
+            }
             OutputExpression::Function(Box::new_in(
                 FunctionExpr { name: None, params, statements, source_span: None },
                 &allocator,

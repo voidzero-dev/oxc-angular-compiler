@@ -3,11 +3,15 @@
 //! the parser reports each one when it reaches it, as Angular's does (so the count and
 //! the order follow the parse). Numbers and strings read as Angular reads them.
 
+#[path = "utils/parser_error.rs"]
+mod parser_error;
+
 use std::collections::HashMap;
 
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::parser::expression::{Lexer, TokenType};
 use oxc_angular_compiler::{ResolvedResources, TransformOptions, transform_angular_file};
+use parser_error::without_parser_position;
 
 /// A template and each error it gives: the message (without Angular's `Parser Error: `
 /// prefix and ` in file@line:col` suffix) and the `line:column` in the `templateUrl` file.
@@ -784,7 +788,7 @@ export class Cut { value = 1 }
         .map(|diagnostic| {
             let help = diagnostic.help.as_deref().unwrap_or_default();
             let position = help.strip_prefix("./cut.html:").unwrap_or(help);
-            (diagnostic.message.to_string(), position.to_string())
+            (without_parser_position(&diagnostic.message), position.to_string())
         })
         .collect()
 }

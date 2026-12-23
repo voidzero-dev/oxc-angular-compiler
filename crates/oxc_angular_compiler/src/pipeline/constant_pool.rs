@@ -12,7 +12,7 @@ use rustc_hash::FxHashMap;
 use crate::ir::expression::IrExpression;
 use crate::output::ast::{
     DeclareFunctionStmt, DeclareVarStmt, FunctionExpr, LiteralValue, OutputExpression,
-    OutputStatement, ReadVarExpr, StmtModifier, clone_output_statement,
+    OutputStatement, ReadVarExpr, StmtModifier, clone_output_statement, statement_is_equivalent,
 };
 
 /// Strings at least this long (in UTF-16 code units, like JS `length`) are
@@ -743,30 +743,7 @@ fn fn_decl_is_equivalent(func: &FunctionExpr<'_>, decl: &DeclareFunctionStmt<'_>
     if func.statements.len() != decl.statements.len() {
         return false;
     }
-    // Compare statements using the output AST's statement comparison
-    func.statements.iter().zip(decl.statements.iter()).all(|(x, y)| output_stmt_is_equivalent(x, y))
-}
-
-/// Compare two output statements for equivalence.
-///
-/// Simplified version for comparing function bodies. Handles the common
-/// cases of return statements and expression statements.
-fn output_stmt_is_equivalent(a: &OutputStatement<'_>, b: &OutputStatement<'_>) -> bool {
-    use crate::output::ast::OutputStatement as OS;
-
-    match (a, b) {
-        (OS::Return(ra), OS::Return(rb)) => ra.value.is_equivalent(&rb.value),
-        (OS::Expression(ea), OS::Expression(eb)) => ea.expr.is_equivalent(&eb.expr),
-        (OS::DeclareVar(da), OS::DeclareVar(db)) => {
-            da.name == db.name
-                && match (&da.value, &db.value) {
-                    (Some(va), Some(vb)) => va.is_equivalent(vb),
-                    (None, None) => true,
-                    _ => false,
-                }
-        }
-        _ => false,
-    }
+    func.statements.iter().zip(decl.statements.iter()).all(|(x, y)| statement_is_equivalent(x, y))
 }
 
 #[cfg(test)]

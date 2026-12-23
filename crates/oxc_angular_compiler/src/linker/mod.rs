@@ -50,15 +50,16 @@ use oxc_syntax::scope::{ScopeFlags, ScopeId};
 use rustc_hash::FxHashMap;
 
 use crate::AngularVersion;
+use crate::diagnostics::with_parser_position;
 use crate::directive::split_query_predicate;
 use crate::optimizer::Edit;
 use crate::output::ast::{
     DeclareVarStmt, LiteralArrayExpr, LiteralExpr, LiteralValue, OutputExpression, OutputStatement,
     StmtModifier,
 };
-use crate::output::emitter::JsEmitter;
 use crate::output::emitter::escape_string_for_linker;
 use crate::output::emitter::is_left_hand_side_source;
+use crate::output::emitter::{JsEmitter, ts_ignore_comment};
 use crate::pipeline::constant_pool::{ConstantPool, SharedPool};
 use crate::pipeline::emit::declare_pooled_constants_from;
 use crate::pipeline::phases::parse_extracted_styles::parse_style_string;
@@ -900,10 +901,11 @@ fn link_declaration<'a>(
 ) -> Result<(String, String), LinkError> {
     let ns = &*parenthesize_left_side_of_access(ng_import, source);
     let version = DeclarationVersion::parse(&meta.value("version")?.string()?);
+    let ts_ignore = ts_ignore_comment(options.angular_version);
 
     let replacement = match name {
-        DECLARE_FACTORY => link_factory(meta, source, ns),
-        DECLARE_INJECTABLE => link_injectable(meta, source, ns),
+        DECLARE_FACTORY => link_factory(meta, source, ns, ts_ignore),
+        DECLARE_INJECTABLE => link_injectable(meta, source, ns, ts_ignore),
         DECLARE_SERVICE => link_service(meta, source, ns),
         DECLARE_INJECTOR => link_injector(meta, source, ns),
         DECLARE_NG_MODULE => link_ng_module(meta, source, ns),
@@ -911,7 +913,7 @@ fn link_declaration<'a>(
         DECLARE_CLASS_METADATA => link_class_metadata(meta, source, ns),
         DECLARE_CLASS_METADATA_ASYNC => link_class_metadata_async(meta, source, ns),
         DECLARE_DIRECTIVE => {
-            return link_directive(meta, source, ns, &version, options, allocator, pool);
+            return link_directive(meta, source, filename, ns, &version, options, allocator, pool);
         }
         _ => {
             return link_component(meta, source, filename, ns, &version, options, allocator, pool);
@@ -922,7 +924,12 @@ fn link_declaration<'a>(
 }
 
 /// Link ɵɵngDeclareFactory → factory function.
-fn link_factory(meta: AstObject<'_>, source: &str, ns: &str) -> Result<String, LinkError> {
+fn link_factory(
+    meta: AstObject<'_>,
+    source: &str,
+    ns: &str,
+    ts_ignore: &str,
+) -> Result<String, LinkError> {
     let ty = DeclaredType::read(meta, source)?;
     let DeclaredType { name, source: type_source } = ty;
     let target = FactoryTarget::read(meta.value("target")?)?;
@@ -932,9 +939,10 @@ fn link_factory(meta: AstObject<'_>, source: &str, ns: &str) -> Result<String, L
         // `deps: [...]` means explicit dependencies → generate inject calls
         Some(deps) if deps.is_array() => {
             let deps = link_deps(&deps.array()?, source, ns, target)?;
+            let ts_ignore = if deps.is_empty() { "" } else { ts_ignore };
             format!(
                 "function {name}_Factory(__ngFactoryType__) {{\n\
-                return new (__ngFactoryType__ || {type_source})({deps});\n\
+                {ts_ignore}return new (__ngFactoryType__ || {type_source})({deps});\n\
                 }}"
             )
         }
@@ -976,9 +984,14 @@ fn parenthesize_left_side_of_access<'a>(value: AstValue<'a>, source: &'a str) ->
 /// Generate the conditional factory pattern used by Angular for injectable linking.
 /// `ctor_type` is used in the if-branch: `new (ctor_type)()`.
 /// `non_ctor_expr` is used in the else-branch.
-fn format_conditional_factory(type_name: &str, ctor_type: &str, non_ctor_expr: &str) -> String {
+fn format_conditional_factory(
+    type_name: &str,
+    ctor_type: &str,
+    non_ctor_expr: &str,
+    ts_ignore: &str,
+) -> String {
     format!(
-        "function {type_name}_Factory(__ngFactoryType__) {{ let __ngConditionalFactory__ = null; if (__ngFactoryType__) {{ __ngConditionalFactory__ = new ({ctor_type})(); }} else {{ __ngConditionalFactory__ = {non_ctor_expr}; }} return __ngConditionalFactory__; }}"
+        "function {type_name}_Factory(__ngFactoryType__) {{ let __ngConditionalFactory__ = null; if (__ngFactoryType__) {{ __ngConditionalFactory__ = new ({ctor_type})(); }} else {{ {ts_ignore}__ngConditionalFactory__ = {non_ctor_expr}; }} return __ngConditionalFactory__; }}"
     )
 }
 
@@ -990,7 +1003,12 @@ fn format_conditional_factory(type_name: &str, ctor_type: &str, non_ctor_expr: &
 ///
 /// Aligns with TS linker's `PartialInjectableLinkerVersion1`: unwraps `forwardRef()` on
 /// `providedIn`, `useClass`, `useExisting`, and `useValue` (but NOT `useFactory`).
-fn link_injectable(meta: AstObject<'_>, source: &str, ns: &str) -> Result<String, LinkError> {
+fn link_injectable(
+    meta: AstObject<'_>,
+    source: &str,
+    ns: &str,
+    ts_ignore: &str,
+) -> Result<String, LinkError> {
     let DeclaredType { name, source: type_source } = DeclaredType::read(meta, source)?;
     let unwrap_forward_ref =
         |name: &str| meta.get(name).map(AstValue::unwrap_forward_ref).transpose();
@@ -1017,7 +1035,7 @@ fn link_injectable(meta: AstObject<'_>, source: &str, ns: &str) -> Result<String
         if let Some(deps) = deps {
             // useClass with deps — delegated conditional factory
             let non_ctor_expr = format!("new ({})({deps})", use_class.source(source));
-            format_conditional_factory(name, "__ngFactoryType__", &non_ctor_expr)
+            format_conditional_factory(name, "__ngFactoryType__", &non_ctor_expr, ts_ignore)
         } else {
             // useClass without deps: delegate to useClass's own factory, also when that is the
             // declaration's class (Angular compares the nodes, which are never the same here)
@@ -1028,7 +1046,7 @@ fn link_injectable(meta: AstObject<'_>, source: &str, ns: &str) -> Result<String
         if let Some(deps) = deps {
             // useFactory with deps — delegated conditional factory
             let non_ctor_expr = format!("({use_factory})({deps})");
-            format_conditional_factory(name, "__ngFactoryType__", &non_ctor_expr)
+            format_conditional_factory(name, "__ngFactoryType__", &non_ctor_expr, ts_ignore)
         } else {
             // useFactory without deps — wrap in arrow function
             format!("() => ({use_factory})()")
@@ -1036,12 +1054,12 @@ fn link_injectable(meta: AstObject<'_>, source: &str, ns: &str) -> Result<String
     } else if let Some((value, _)) = use_value {
         // useValue — expression conditional factory
         let ctor_type = format!("__ngFactoryType__ || {type_source}");
-        format_conditional_factory(name, &ctor_type, &value.source(source))
+        format_conditional_factory(name, &ctor_type, &value.source(source), ts_ignore)
     } else if let Some((use_existing, _)) = use_existing {
         // useExisting — expression conditional factory
         let non_ctor_expr = format!("{ns}.\u{0275}\u{0275}inject({})", use_existing.source(source));
         let ctor_type = format!("__ngFactoryType__ || {type_source}");
-        format_conditional_factory(name, &ctor_type, &non_ctor_expr)
+        format_conditional_factory(name, &ctor_type, &non_ctor_expr, ts_ignore)
     } else {
         // Default: use the class factory
         format!("{type_source}.\u{0275}fac")
@@ -1332,16 +1350,19 @@ fn link_export_as(meta: AstObject<'_>) -> Result<Option<String>, LinkError> {
 }
 
 /// Link ɵɵngDeclareDirective → ɵɵdefineDirective.
+#[expect(clippy::too_many_arguments)]
 fn link_directive<'a>(
     meta: AstObject<'_>,
     source: &str,
+    filename: &str,
     ns: &str,
     version: &DeclarationVersion,
     options: &LinkOptions,
     allocator: &'a Allocator,
     pool: &mut LinkPool<'a>,
 ) -> Result<(String, String), LinkError> {
-    let fields = link_directive_fields(meta, source, ns, version, options, allocator, pool)?;
+    let fields =
+        link_directive_fields(meta, source, filename, ns, version, options, allocator, pool)?;
     let mut parts = fields.parts;
     if let Some(features) = build_features(
         meta,
@@ -1377,9 +1398,11 @@ struct DirectiveFields<'m> {
 /// The fields a directive and a component share, up to the features, like Angular's
 /// `toR3DirectiveMeta` and `baseDirectiveFields`. The queries' predicates are pooled first, then
 /// the host bindings' constants.
+#[expect(clippy::too_many_arguments)]
 fn link_directive_fields<'a, 'm>(
     meta: AstObject<'m>,
     source: &'m str,
+    filename: &str,
     ns: &str,
     version: &DeclarationVersion,
     options: &LinkOptions,
@@ -1395,7 +1418,7 @@ fn link_directive_fields<'a, 'm>(
     let ty = DeclaredType::read(meta, source)?;
     let host = DeclaredHost::read(meta)?;
     if let Some(host) = &host {
-        check_host(host, options)?;
+        check_host(host, source, filename, options)?;
     }
     let selector = meta.string("selector")?;
     let legacy_optional_chaining = uses_legacy_optional_chaining(version, angular_version);
@@ -1972,7 +1995,12 @@ fn has_animate_leave_host(host: &DeclaredHost<'_>) -> bool {
 ///
 /// What Angular throws when it emits the host bindings, such as for a listener on an unknown
 /// global target, is reported by [`host_pipeline_error`].
-fn check_host(host: &DeclaredHost<'_>, options: &LinkOptions) -> Result<(), LinkError> {
+fn check_host(
+    host: &DeclaredHost<'_>,
+    source: &str,
+    filename: &str,
+    options: &LinkOptions,
+) -> Result<(), LinkError> {
     if !options.angular_version.is_none_or(|v| v.links_with_host_binding_checks()) {
         return Ok(());
     }
@@ -1984,6 +2012,11 @@ fn check_host(host: &DeclaredHost<'_>, options: &LinkOptions) -> Result<(), Link
     if errors.is_empty() {
         return Ok(());
     }
+    let (line, column) = crate::util::file_line_and_column(source, host.span.start);
+    let errors: Vec<String> = errors
+        .iter()
+        .map(|error| with_parser_position(error, filename, line - 1, column - 1))
+        .collect();
     Err(LinkError::new(errors.join("\n"), host.span))
 }
 
@@ -2178,7 +2211,7 @@ fn link_component<'a>(
         has_input_transform,
         mut parts,
         declarations_js: directive_declarations_js,
-    } = link_directive_fields(meta, source, ns, version, options, allocator, pool)?;
+    } = link_directive_fields(meta, source, filename, ns, version, options, allocator, pool)?;
 
     // Pool the `attrs` const when the first selector has attributes, after the
     // host bindings and before the template. Only Angular before
@@ -2201,6 +2234,7 @@ fn link_component<'a>(
     let template_output = crate::component::compile_template_for_linker(
         allocator,
         allocator.alloc_str(&template),
+        (source, template_value.span()),
         ty.name,
         filename,
         &syntax,

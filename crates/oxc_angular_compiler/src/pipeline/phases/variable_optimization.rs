@@ -2926,7 +2926,7 @@ fn transform_expressions_in_output_statement<'a, F>(
                 transform_expressions_in_output_statement(stmt, &allocator, transform);
             }
         }
-        OutputStatement::DeclareFunction(_) => {
+        OutputStatement::DeclareFunction(_) | OutputStatement::TsIgnore => {
             // Function declarations don't contain IrExpressions to transform
         }
     }

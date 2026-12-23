@@ -123,7 +123,7 @@ Cut.ɵcmp = i0.ɵɵngDeclareComponent({ minVersion: '14.0.0', version: '22.3.0',
     const template = `@switch (a) {@case (0) {{{ a b }}}${cases}}`
     const result = transformAngularFileSync(source, '/x/cut.ts', {}, resources(template))
     expect(result.errors.map((e) => e.message)).toEqual([
-      "Unexpected token 'b' at column 4 in [ a b ]",
+      "Parser Error: Unexpected token 'b' at column 4 in [ a b ] in /x/cut.html@0:24",
     ])
     expect(result.errors[0].codeframe).toContain('cut.html:1:25')
   }, 60_000)

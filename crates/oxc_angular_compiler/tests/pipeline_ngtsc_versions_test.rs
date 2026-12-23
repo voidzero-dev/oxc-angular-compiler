@@ -7,6 +7,7 @@
 #![expect(clippy::literal_string_with_formatting_args)]
 
 use oxc_allocator::Allocator;
+use oxc_angular_compiler::linker::{LinkOptions, link, link_with_options};
 use oxc_angular_compiler::{AngularVersion, TransformOptions, transform_angular_file};
 
 /// The newest minor version the expected outputs were taken from.
@@ -201,6 +202,20 @@ fn only_the_last_class_map_and_style_map_is_kept() {
     );
 }
 
+/// The pipe itself has no slot in ngtsc's output, so it does not work there either.
+#[test]
+fn the_variables_of_an_animation_are_counted_twice_before_v21_2() {
+    let template = r#"<b [animate.enter]="x | p:y"></b>{{ x | p }}"#;
+    for (version, vars, enter, text) in
+        [("20.3.0", 9, 4, 7), ("21.0.0", 9, 4, 7), ("21.2.10", 6, 1, 4), (LATEST, 6, 1, 4)]
+    {
+        let vars = format!("vars:{vars},");
+        let enter = format!("ɵɵpipeBind2(null,{enter},ctx.x,ctx.y)");
+        let text = format!("ɵɵpipeBind1(2,{text},ctx.x)");
+        check_with_deps(version, template, &[&vars, &enter, &text]);
+    }
+}
+
 #[test]
 fn an_unused_let_declaration_is_removed() {
     check(
@@ -350,6 +365,75 @@ fn parentheses_do_not_stop_a_safe_chain_before_v20() {
 }
 
 #[test]
+fn a_property_behind_a_safe_read_is_assigned_before_v22() {
+    // Before v20.1 the receiver is the safe chain, since then the whole target. ngtsc prints the
+    // latter as `ctx.a == null ? null : ctx.a.b.c = 1`.
+    for (statement, v19, v20) in [
+        (
+            "a?.b.c = 1",
+            "return(((ctx.a==null)?null:ctx.a.b).c=1);",
+            "return((ctx.a==null)?null:(ctx.a.b.c=1));",
+        ),
+        (
+            "a?.b[0] = x",
+            "return(((ctx.a==null)?null:ctx.a.b)[0]=ctx.x);",
+            "return((ctx.a==null)?null:(ctx.a.b[0]=ctx.x));",
+        ),
+        (
+            "a?.b?.c.d = 1",
+            "return(((ctx.a==null)?null:((ctx.a.b==null)?null:ctx.a.b.c)).d=1);",
+            "return((ctx.a==null)?null:((ctx.a.b==null)?null:(ctx.a.b.c.d=1)));",
+        ),
+        (
+            "a.b(1)?.c.d = x",
+            "return((((tmp_0_0=ctx.a.b(1))==null)?null:tmp_0_0.c).d=ctx.x);",
+            "return(((tmp_0_0=ctx.a.b(1))==null)?null:(tmp_0_0.c.d=ctx.x));",
+        ),
+        // Parentheses end the chain since v20.
+        (
+            "(a?.b).c.d = 1",
+            "return(((ctx.a==null)?null:ctx.a.b.c).d=1);",
+            "return(((ctx.a==null)?null:ctx.a.b).c.d=1);",
+        ),
+        (
+            "f(a?.b.c = 1)",
+            "returnctx.f((((ctx.a==null)?null:ctx.a.b).c=1));",
+            "returnctx.f(((ctx.a==null)?null:(ctx.a.b.c=1)));",
+        ),
+        (
+            "x && (a?.b.c = 1)",
+            "return(ctx.x&&(((ctx.a==null)?null:ctx.a.b).c=1));",
+            "return(ctx.x&&((ctx.a==null)?null:(ctx.a.b.c=1)));",
+        ),
+    ] {
+        let template = format!(r#"<b (click)="{statement}"></b>"#);
+        check("19.2.14", &template, &[v19]);
+        check("20.3.7", &template, &[v20]);
+        check("21.2.10", &template, &[v20]);
+    }
+    check(
+        "21.2.10",
+        r#"<b (click)="a?.b.c += 1; a?.b[x?.y] ??= 1"></b>"#,
+        &[
+            "((ctx.a==null)?null:(ctx.a.b.c+=1));return((ctx.a==null)?null:(ctx.a.b[((ctx.x==null)?null:ctx.x.y)]??=1));",
+        ],
+    );
+    check_host(
+        "21.2.10",
+        "{'(click)': 'a?.b.c = 1'}",
+        &["return((ctx.a==null)?null:(ctx.a.b.c=1));"],
+    );
+    // As the target of a two-way binding it is an error since v20.1.4.
+    check(
+        "19.2.14",
+        r#"<b [(x)]="a?.b.c"></b>"#,
+        &[
+            "(i0.ɵɵtwoWayBindingSet(((ctx.a==null)?null:ctx.a.b.c),$event)||(((ctx.a==null)?null:ctx.a.b).c=$event));",
+        ],
+    );
+}
+
+#[test]
 fn a_statement_keeps_the_parentheses_it_requires() {
     check(
         LATEST,
@@ -481,7 +565,7 @@ fn implicit_is_not_a_name_of_the_tracked_item() {
     check(
         LATEST,
         "@for (i of items; track $implicit) {}",
-        &["function_forTrack0($index,$item){returnthis.$implicit;}"],
+        &["function_forTrack0($index,$item){/*@ts-ignore*/returnthis.$implicit;}"],
     );
 }
 
@@ -501,6 +585,8 @@ fn builtin_functions_have_one_argument() {
         ("{{ $any(a, b) }}", any),
         (r#"<b (click)="$any()"></b>"#, any),
         ("{{ $safeNavigationMigration() }}", migration),
+        ("{{ $any?.(a, b) }}", any),
+        ("{{ $safeNavigationMigration?.() }}", migration),
     ] {
         assert_eq!(compile(LATEST, template, ""), Err(vec![message.to_string()]), "{template}");
     }
@@ -510,6 +596,25 @@ fn builtin_functions_have_one_argument() {
         "21.2.0",
         "{{ $safeNavigationMigration() }}",
         &["ɵɵtextInterpolate(ctx.$safeNavigationMigration())"],
+    );
+}
+
+#[test]
+fn an_optional_call_of_a_builtin_function_is_removed_since_v22() {
+    check(
+        LATEST,
+        r#"<b (click)="$safeNavigationMigration?.(a?.b)"></b>{{ $any?.(a) }}{{ $any?.(a)?.b }}{{ $safeNavigationMigration?.(a?.b) }}"#,
+        &[
+            "return((ctx.a==null)?null:ctx.a.b);",
+            r#"ɵɵtextInterpolate3("",ctx.a,"",ctx.a?.b,"",((ctx.a==null)?null:ctx.a.b))"#,
+        ],
+    );
+    check_host(LATEST, "{'[title]': '$any?.(a)'}", &[r#"ɵɵdomProperty("title",ctx.a)"#]);
+    // Before, only the plain call was the builtin.
+    check(
+        "21.2.0",
+        "{{ $any?.(a) }}",
+        &["ɵɵtextInterpolate(((ctx.$any==null)?null:ctx.$any(ctx.a)))"],
     );
 }
 
@@ -587,4 +692,371 @@ fn an_assigned_name_was_a_component_property_before_v20_1() {
         &["ctx_r2.y=(ctx_r2.r=1)", "i0.ɵɵresetView((y_r2.z=2));"],
     );
     check_host("19.2.14", "{'(click)': '$event = 1'}", &["(ctx.$event=1);"]);
+}
+
+const EMPTY_VALUE: &str =
+    "AssertionError: Unsupported reification of ir.Expression kind: EmptyExpr";
+const NO_ELEMENT: &str = "All attributes should have an element-like target.";
+
+/// Angular removes such a binding from a template only.
+#[test]
+fn a_host_binding_without_a_value_is_an_error() {
+    for (host, error) in [
+        ("{'[title]': ''}", EMPTY_VALUE),
+        ("{'[title]': ' '}", EMPTY_VALUE),
+        ("{'[attr.x]': '// c'}", EMPTY_VALUE),
+        ("{'[class]': ''}", EMPTY_VALUE),
+        ("{'[style]': ''}", EMPTY_VALUE),
+        ("{'[class.x]': ''}", NO_ELEMENT),
+        ("{'[style.x.px]': ' '}", NO_ELEMENT),
+        ("{'[title]': '', '[style.x]': ''}", NO_ELEMENT),
+    ] {
+        for version in ["19.2.14", LATEST] {
+            for class in ["Component({template: '', ", "Directive({"] {
+                let source = format!(
+                    "import {{Component, Directive}} from '@angular/core';\n@{class}selector: '[x]', host: {host}}})\nexport class X {{}}\n"
+                );
+                assert_eq!(
+                    compile_source(version, &source),
+                    Err(vec![error.to_string()]),
+                    "{version} {class} {host}"
+                );
+            }
+        }
+    }
+    let animation = "{'[animate.enter]': ''}";
+    assert_eq!(
+        compile(LATEST, "", &format!("host: {animation}")),
+        Err(vec![EMPTY_VALUE.to_string()])
+    );
+}
+
+#[test]
+fn the_linker_reports_a_host_binding_without_a_value() {
+    for (properties, error) in
+        [(r#"{ "title": "" }"#, EMPTY_VALUE), (r#"{ "class.x": "" }"#, NO_ELEMENT)]
+    {
+        for (kind, field, template) in
+            [("Directive", "dir", ""), ("Component", "cmp", r#"template: "", "#)]
+        {
+            let code = format!(
+                "import * as i0 from \"@angular/core\";\nclass X {{\n}}\nX.ɵ{field} = i0.ɵɵngDeclare{kind}({{ minVersion: \"14.0.0\", version: \"22.3.0\", type: X, isStandalone: true, selector: \"[x]\", {template}host: {{ properties: {properties} }}, ngImport: i0 }});\n"
+            );
+            let allocator = Allocator::default();
+            let linked = link(&allocator, &code, "x.mjs");
+            let messages: Vec<&str> = linked.errors.iter().map(|e| e.message.as_ref()).collect();
+            assert_eq!(messages, [error], "{kind} {properties}");
+        }
+    }
+}
+
+#[test]
+fn legacy_optional_chaining_applies_to_host_bindings() {
+    for class in ["Component({template: '', ", "Directive({"] {
+        let source = format!(
+            "import {{Component, Directive}} from '@angular/core';\n@{class}selector: '[x]', host: {{'[id]': 'getData()?.id'}}}})\nexport class X {{ getData: any; }}\n"
+        );
+        for (legacy_optional_chaining, expected) in [
+            (None, r#"ɵɵdomProperty("id",ctx.getData()?.id)"#),
+            (Some(false), r#"ɵɵdomProperty("id",ctx.getData()?.id)"#),
+            (
+                Some(true),
+                r#"ɵɵdomProperty("id",(((tmp_0_0=ctx.getData())==null)?null:tmp_0_0.id))"#,
+            ),
+        ] {
+            let allocator = Allocator::default();
+            let options = TransformOptions {
+                angular_version: AngularVersion::parse(LATEST),
+                legacy_optional_chaining,
+                ..Default::default()
+            };
+            let result = transform_angular_file(&allocator, "x.ts", &source, Some(&options), None);
+            let code: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
+            assert!(code.contains(expected), "{class}: {code}");
+        }
+    }
+}
+
+/// Before 21.2.8 and 22.0.0-next.7 the brackets of a host key needed a name between them.
+#[test]
+fn a_host_key_without_a_name_was_an_attribute() {
+    for version in ["19.2.14", "20.3.7"] {
+        for (host, expected) in [
+            ("{'[]': 'a'}", r#"hostAttrs:["[]","a"]"#),
+            ("{'()': 'a()'}", r#"hostAttrs:["()","a()"]"#),
+            ("{'(())': 'a()'}", r#"hostAttrs:["(())","a()"]"#),
+            ("{'[title]x': 'a'}", r#"("title",ctx.a)"#),
+            ("{'x(click)': 'a()'}", r#"ɵɵlistener("click","#),
+        ] {
+            check_host(version, host, &[expected]);
+        }
+    }
+    check_host(LATEST, "{'[title]x': 'a'}", &[r#"hostAttrs:["[title]x","a"]"#]);
+}
+
+#[test]
+fn a_legacy_animation_of_a_host_without_a_value_is_undefined() {
+    let host = "{'[@a]': ''}";
+    check_host("19.2.14", host, &[r#"ɵɵsyntheticHostProperty("@a",undefined)"#]);
+    check_host(LATEST, host, &[r#"ɵɵsyntheticHostProperty("@a",undefined)"#]);
+}
+
+/// Before 21.1.0-rc.0 the `@default` block was the last case, wherever it is written.
+#[test]
+fn a_default_block_before_a_case() {
+    for template in [
+        "@switch (a) {@default {c} @case (1) {a} @case (2) {b}}",
+        "@switch (a) {@case (1) {a} @default {c} @case (2) {b}}",
+    ] {
+        for version in ["19.2.14", "20.3.7", "21.0.0", "21.1.0-next.4"] {
+            check(
+                version,
+                template,
+                &[
+                    r#"X_Case_0_Template(rf,ctx){if((rf&1)){i0.ɵɵtext(0,"a");}}"#,
+                    r#"X_Case_2_Template(rf,ctx){if((rf&1)){i0.ɵɵtext(0,"c");}}"#,
+                    "===1)?0:((tmp_0_0===2)?1:2))",
+                ],
+            );
+        }
+    }
+    let template = "@switch (a) {@default {c} @case (1) {a} @case (2) {b}}";
+    for version in ["21.1.0-rc.0", LATEST] {
+        check(version, template, &["===1)?1:((tmp_0_0===2)?2:0))"]);
+    }
+}
+
+#[test]
+fn a_trigger_without_the_element_it_names_was_an_error() {
+    for (template, kind) in [
+        ("@defer (on viewport(nope)) {a}", 5),
+        ("@defer (on interaction(nope)) {a} @placeholder {<i></i>}", 4),
+        ("@defer (on hover(nope); prefetch on interaction(nope)) {a} @placeholder {<i></i>}", 3),
+    ] {
+        let error =
+            format!("Slot or view steps not set in trigger reification for trigger kind {kind}");
+        for version in ["19.2.14", "20.0.0"] {
+            assert_eq!(compile(version, template, ""), Err(vec![error.clone()]), "{template}");
+        }
+        for version in ["20.0.1", LATEST] {
+            check(version, template, &["(null,null);"]);
+        }
+    }
+    check("19.2.14", "@defer (hydrate on hover) {a}", &["i0.ɵɵdeferHydrateOnHover();"]);
+}
+
+#[test]
+fn void_in_a_literal_is_supported_since_22_3() {
+    for expression in ["[a, void 1]", "{a: a, b: void 1}", "[void 1]", "[a, [void 1]]"] {
+        let template = format!("{{{{ {expression} }}}}");
+        let error = "PureFunctionConstant does not handle expressions of type VoidExpr";
+        for version in ["20.3.7", "21.2.10", "22.2.4", "22.3.0-next.4"] {
+            assert_eq!(
+                compile(version, &template, ""),
+                Err(vec![error.to_string()]),
+                "{version} {template}"
+            );
+        }
+        for version in ["22.3.0-rc.0", LATEST] {
+            check(version, &template, &["void1"]);
+        }
+        // A listener keeps the literal as it is.
+        check("20.3.7", &format!(r#"<b (x)="f({expression})"></b>"#), &["void1"]);
+    }
+    check(LATEST, "{{ [void 1] }}{{ [void 2] }}", &["=>[void1]", "=>[void2]"]);
+}
+
+#[test]
+fn a_property_name_of_one_leading_colon_is_an_error() {
+    for (template, name) in [
+        (r#"<b [:foo]="x"></b>"#, ":foo"),
+        (r#"<b [(:foo)]="x"></b>"#, ":foo"),
+        (r#"<b bind-:foo="x"></b>"#, ":foo"),
+        (r#"<b *:foo="x"></b>"#, ":foo"),
+        (r#"<ng-template [:foo]="x"></ng-template>"#, ":foo"),
+        (r#"<b [:onclick]="x"></b>"#, ":onclick"),
+        (r#"<b [attr.::foo]="x"></b>"#, ":foo"),
+        (r#"<b attr.::foo="{{x}}"></b>"#, ":foo"),
+    ] {
+        let error = format!(r#"Unsupported format "{name}" expecting ":namespace:name""#);
+        for version in ["19.2.14", "20.3.7", "21.2.10", "22.2.4"] {
+            assert_eq!(
+                compile(version, template, ""),
+                Err(vec![error.clone()]),
+                "{version} {template}"
+            );
+        }
+    }
+    for template in [
+        r#"<b [:a:foo]="x"></b>"#,
+        r#"<b [::foo]="x"></b>"#,
+        r#"<b [attr.:foo]="x"></b>"#,
+        r#"<b [attr.:::foo]="x"></b>"#,
+        r#"<b [class.:foo]="x"></b>"#,
+        r#"<b (:foo)="x"></b>"#,
+        r#"<ng-content [:foo]="x" />"#,
+    ] {
+        check("22.2.4", template, &[]);
+    }
+}
+
+#[test]
+fn a_message_without_a_description_suppresses_the_warning_about_it() {
+    for (i18n, comment) in [
+        ("", "@suppress{msgDescriptions}"),
+        ("=\"@@id\"", "@suppress{msgDescriptions}"),
+        ("=\"m|\"", "@suppress{msgDescriptions}@meaningm"),
+        ("=\"d\"", "@descd"),
+        ("=\"m|d\"", "@descd@meaningm"),
+    ] {
+        for version in ["19.2.14", LATEST] {
+            check(
+                version,
+                &format!("<p i18n{i18n}>a</p>"),
+                &[&format!("ngI18nClosureMode)){{/**{comment}*/constMSG_")],
+            );
+        }
+    }
+}
+
+const TYPE_ERRORS: &str = "import {Component, Inject, Injectable} from '@angular/core';
+@Component({selector: 'x', template: '<p i18n>a</p>'})
+export class X { constructor(@Inject('a') a: any) {} }
+@Component({selector: 'y', template: ''})
+export class Y { constructor() {} }
+@Injectable({providedIn: 'root', useFactory: (b: any) => 1, deps: ['b']})
+export class S { constructor(@Inject('a') a: any) {} }
+@Injectable({providedIn: 'root', useFactory: (b: any) => 1, deps: ['b']})
+export class T { constructor(a: string) {} }
+";
+
+#[test]
+fn a_dynamic_import_ignores_type_errors_since_v22() {
+    let source = "import {Component} from '@angular/core';
+import {L} from './l';
+@Component({selector: 'x', template: '@defer {<l/>}', deferredImports: [L]})
+export class X {}
+";
+    for (version, comment) in
+        [("21.2.0", ""), ("22.0.0-next.3", ""), ("22.0.0-next.4", "/*@ts-ignore*/")]
+    {
+        let expected = format!("ɵɵdefer(1,0,()=>[{comment}import(\"./l\").then((m)=>m.L)]);");
+        assert_contains(compile_source(version, source), version, &[&expected]);
+    }
+}
+
+/// The code Angular prints may be type-checked, where these may have errors.
+#[test]
+fn what_may_have_type_errors_ignores_them_since_v22() {
+    let expected = [
+        "_TS_0=/*@ts-ignore*/goog.getMsg(\"a\");",
+        "else{/*@ts-ignore*/(i18n_0=$localize`a`);}",
+        "X_Factory(__ngFactoryType__){/*@ts-ignore*/returnnew(__ngFactoryType__||X)(",
+        "Y_Factory(__ngFactoryType__){returnnew(__ngFactoryType__||Y)();}",
+        "S_Factory(__ngFactoryType__){/*@ts-ignore*/returnnew(__ngFactoryType__||S)(",
+        "if(__ngFactoryType__){(__ngConditionalFactory__=new__ngFactoryType__());}\
+         else{/*@ts-ignore*/(__ngConditionalFactory__=((b)=>1)(i0.ɵɵinject(\"b\")));}",
+        "T_Factory(__ngFactoryType__){i0.ɵɵinvalidFactory();}",
+    ];
+    for version in [LATEST, "22.0.0", "22.0.0-next.4"] {
+        assert_contains(compile_source(version, TYPE_ERRORS), version, &expected);
+    }
+    for version in ["19.2.14", "21.2.0", "22.0.0-next.3"] {
+        let code = compile_source(version, TYPE_ERRORS).unwrap();
+        assert!(!code.contains("@ts-ignore"), "{version}: {code}");
+        let expected = expected.map(|part| part.replace("/*@ts-ignore*/", ""));
+        assert_contains(Ok(code), version, &expected.each_ref().map(String::as_str));
+    }
+}
+
+/// The type of `this` in a track function is not declared.
+#[test]
+fn a_track_function_ignores_type_errors_since_v22() {
+    for (version, comment) in [
+        ("21.2.0", ""),
+        ("22.0.0-next.3", ""),
+        ("22.0.0-next.4", "/*@ts-ignore*/"),
+        (LATEST, "/*@ts-ignore*/"),
+    ] {
+        let expected =
+            format!("function_forTrack0($index,$item){{{comment}returnthis.f($item,1);}}");
+        check(version, "@for (i of items; track f(i, 1)) {}", &[&expected]);
+        let twice = "@for (i of items; track f(i, 1)) {} @for (i of more; track f(i, 1)) {}";
+        assert!(!compile(version, twice, "").unwrap().contains("_forTrack1"), "{version}");
+        let arrow = "const_forTrack0=($index,$item)=>($item.a+1);";
+        check(version, "@for (i of items; track i.a + 1) {}", &[arrow]);
+    }
+}
+
+#[test]
+fn the_linker_ignores_type_errors_of_factories_since_v22() {
+    let source = r#"import * as i0 from "@angular/core";
+export class S {}
+S.ɵfac = i0.ɵɵngDeclareFactory({ minVersion: "12.0.0", version: "22.3.0", ngImport: i0, type: S, deps: [{ token: "a", attribute: true }], target: i0.ɵɵFactoryTarget.Injectable });
+S.ɵprov = i0.ɵɵngDeclareInjectable({ minVersion: "12.0.0", version: "22.3.0", ngImport: i0, type: S, useFactory: () => 1, deps: [{ token: "b" }] });
+export class T {}
+T.ɵfac = i0.ɵɵngDeclareFactory({ minVersion: "12.0.0", version: "22.3.0", ngImport: i0, type: T, deps: [], target: i0.ɵɵFactoryTarget.Injectable });
+"#;
+    let linked = |version: &str| -> String {
+        let allocator = Allocator::default();
+        let options = LinkOptions {
+            angular_version: AngularVersion::parse(version),
+            ..LinkOptions::default()
+        };
+        let result = link_with_options(&allocator, source, "x.mjs", &options);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        result.code.chars().filter(|c| !c.is_whitespace()).collect()
+    };
+    let expected = [
+        "S_Factory(__ngFactoryType__){/*@ts-ignore*/returnnew(__ngFactoryType__||S)(",
+        "else{/*@ts-ignore*/__ngConditionalFactory__=",
+        "T_Factory(__ngFactoryType__){returnnew(__ngFactoryType__||T)();}",
+    ];
+    assert_contains(Ok(linked(LATEST)), LATEST, &expected);
+    let code = linked("21.2.0");
+    assert!(!code.contains("@ts-ignore"), "{code}");
+    let expected = expected.map(|part| part.replace("/*@ts-ignore*/", ""));
+    assert_contains(Ok(code), "21.2.0", &expected.each_ref().map(String::as_str));
+}
+
+/// TypeScript's control flow analysis does not get through very many `if`s in one function.
+#[test]
+fn the_messages_after_the_first_250_have_functions() {
+    let paragraphs =
+        |count: usize| -> String { (0..count).map(|i| format!("<p i18n>m{i}</p>")).collect() };
+    let template = format!(
+        "{}<p i18n-title=\"d\" title=\"t {{{{a}}}}\" i18n>{{a, plural, =1 {{<b>x</b>}}}} y</p>",
+        paragraphs(249)
+    );
+    let expected = [
+        "functioni18n_251(){letmsg;if(((typeofngI18nClosureMode!==\"undefined\")&&ngI18nClosureMode)){\
+         /**@suppress{msgDescriptions}*/const",
+        "=/*@ts-ignore*/goog.getMsg(\"{$icu}y\",{\"icu\":i18n_250()},{original_code:",
+        "}else{/*@ts-ignore*/(msg=$localize`${i18n_250()}:ICU@@4390972007136397182:y`);}returnmsg;}",
+        "(msg=i0.ɵɵi18nPostprocess(msg,{",
+        "/**@descd*/const",
+        "return[i18n_1,i18n_2,",
+        "i18n_248,i18n_249,i18n_251(),[\"title\",i18n_0],[6,\"title\"]];}",
+    ];
+    for version in [LATEST, "22.2.0", "22.1.8"] {
+        check(version, &template, &expected);
+        let code = compile(version, &paragraphs(250), "").unwrap();
+        assert!(!code.contains("functioni18n_"), "{version}");
+    }
+    for version in ["19.2.14", "22.0.0", "22.1.7", "22.2.0-rc.0"] {
+        let code = compile(version, &template, "").unwrap();
+        assert!(!code.contains("functioni18n_"), "{version}");
+    }
+}
+
+#[test]
+fn a_host_may_bind_to_an_event_property_before_20_3_20() {
+    let host = "{'[onclick]': 'a', '[attr.onload]': 'b'}";
+    for version in ["19.2.14", "20.3.19", "21.2.12", "22.0.0-next.11"] {
+        assert!(compile(version, "x", &format!("host: {host}")).is_ok(), "{version}");
+    }
+    for version in ["20.3.20", "21.2.13", "22.0.0-next.12", LATEST] {
+        let errors = compile(version, "x", &format!("host: {host}")).unwrap_err();
+        assert!(errors[0].starts_with("Binding to event property 'onclick' is"), "{version}");
+    }
 }

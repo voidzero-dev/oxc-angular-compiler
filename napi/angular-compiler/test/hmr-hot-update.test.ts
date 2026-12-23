@@ -222,6 +222,14 @@ async function transformComponent(plugin: Plugin) {
   return watched
 }
 
+/** The update defines the component again without styles, which clears the live ones. */
+function expectNoStyles(body: string) {
+  expect(body).toMatch(/\.ɵcmp = \/\*@__PURE__\*\/ ɵhmr0\.ɵɵdefineComponent\(/)
+  const definition = body.slice(body.indexOf('ɵɵdefineComponent('), body.indexOf('ɵsetClass'))
+  expect(definition).not.toMatch(/\bstyles\b/)
+  expect(definition).toMatch(/\bencapsulation:\s*2\b/)
+}
+
 /**
  * Invoke the Angular component middleware with a synthetic req/res pair and
  * return the response body. Resolves once `res.end()` is called.
@@ -2101,12 +2109,11 @@ describe('@ng/component endpoint resolves the styles per class', () => {
     )
     expect(body).not.toBe('')
     expect(body).not.toContain('PS_BARE_SIBLING_MARKER')
-    // Served an explicitly EMPTY array, not silence. Omitting the key would
-    // also keep the sibling's CSS off this class, but only because the module
-    // spreads `...\u0275cmp` and leaves whatever was there — which is the
-    // #457 bug: a class that declares nothing must be able to CLEAR styles it
-    // used to have, not merely avoid gaining new ones.
-    expect(body).toContain('styles: []')
+    // Served a new definition without styles. A copy of the live one would also
+    // keep the sibling's CSS off this class, but only because it leaves whatever
+    // was there — which is the #457 bug: a class that declares nothing must be
+    // able to CLEAR styles it used to have, not merely avoid gaining new ones.
+    expectNoStyles(body)
   })
 
   it('serves both inline styles and styleUrls when a class declares both', async () => {
@@ -2333,7 +2340,7 @@ describe('@ng/component endpoint resolves the styles per class', () => {
     expect(body).not.toBe('')
     expect(body).not.toContain('PS_EMPTYURLS_SIB_MARKER')
     // Definitive and empty: the module clears the class's styles outright.
-    expect(body).toContain('styles: []')
+    expectNoStyles(body)
   })
 
   it('serves no styles for an explicitly empty inline `styles` array', async () => {
@@ -2377,7 +2384,7 @@ describe('@ng/component endpoint resolves the styles per class', () => {
     expect(body).not.toBe('')
     expect(body).not.toContain('PS_EMPTYINLINE_SIB_MARKER')
     // Definitive and empty: the module clears the class's styles outright.
-    expect(body).toContain('styles: []')
+    expectNoStyles(body)
   })
 
   // Vite hands `transform` forward-slash ids on every platform. The endpoint
@@ -2415,7 +2422,36 @@ describe('@ng/component endpoint resolves the styles per class', () => {
       `${posixPath}@PosixComponent`,
     )
     expect(body).toContain('function PosixComponent_UpdateMetadata(PosixComponent')
-    expect(body).toContain('styles: []')
+    expectNoStyles(body)
+  })
+
+  // Like ngtsc, the initializer names the file relative to `rootDirs`, and the
+  // browser asks for the update under that name.
+  it('knows a component by the path from the root', async () => {
+    const plugin = getAngularPlugin({ liveReload: true, rootDirs: [appDir] })
+    const mockServer = await setupPluginWithRealConfig(plugin)
+
+    const htmlPath = normalizePath(join(appDir, 'ps-root.component.html'))
+    const rootPath = normalizePath(join(appDir, 'ps-root.component.ts'))
+    writeFileSync(htmlPath, '<p>one</p>')
+    const source = `
+      import { Component } from '@angular/core';
+      @Component({ selector: 'app-ps-root', templateUrl: './ps-root.component.html' })
+      export class RootComponent {}
+    `
+    writeFileSync(rootPath, source)
+    const transformed = await transformSource(plugin, source, rootPath)
+    const id = 'ps-root.component.ts@RootComponent'
+    expect(transformed?.code).toContain(`"${encodeURIComponent(id)}"`)
+
+    writeFileSync(htmlPath, '<p>two</p>')
+    const ctx = createMockHmrContext(htmlPath, [{ id: htmlPath }], mockServer)
+    await callHandleHotUpdate(plugin, ctx)
+    expectDispatched(mockServer, id)
+
+    const body = await invokeAngularMiddleware(getMiddleware(mockServer), id)
+    expect(body).toContain('function RootComponent_UpdateMetadata(RootComponent')
+    expect(body).toContain('two')
   })
 
   it('serves both entries of a `styleUrls` array mixing a constant with a literal', async () => {
@@ -2880,7 +2916,7 @@ describe('@ng/component endpoint resolves the styles per class', () => {
   // The HMR module opens with `...ClassName.\u0275cmp`, so any property it
   // does not emit keeps its previous value. Omitting `styles` therefore
   // leaves the old CSS applied until a full reload. An empty answer has to
-  // travel all the way to an explicit `styles: []`.
+  // travel all the way to a definition without styles.
   //
   // The counterweight is that a FAILED read is not an empty one: an editor's
   // atomic write leaves a window where the stylesheet is missing, and
@@ -2904,7 +2940,7 @@ describe('@ng/component endpoint resolves the styles per class', () => {
     writeFileSync(inlineDropPath, source)
     await transformSource(plugin, source, inlineDropPath)
 
-    // The last inline style is removed. `styles: []` is a definitive answer.
+    // The last inline style is removed. No styles is a definitive answer.
     const edited = source.replace(`['.PS457_INLINE_MARKER { color: red; }']`, '[]')
     writeFileSync(inlineDropPath, edited)
     const ctx = createMockHmrContext(inlineDropPath, [{ id: inlineDropPath }], mockServer)
@@ -2917,7 +2953,7 @@ describe('@ng/component endpoint resolves the styles per class', () => {
     )
     expect(body).not.toBe('')
     expect(body).not.toContain('PS457_INLINE_MARKER')
-    expect(body).toContain('styles: []')
+    expectNoStyles(body)
   })
 
   it('clears the styles of a class whose only stylesheet became empty', async () => {
@@ -2955,7 +2991,7 @@ describe('@ng/component endpoint resolves the styles per class', () => {
     )
     expect(body).not.toBe('')
     expect(body).not.toContain('PS457_EMPTY_MARKER')
-    expect(body).toContain('styles: []')
+    expectNoStyles(body)
   })
 
   it('clears the styles of a class whose only stylesheet became whitespace', async () => {
@@ -2994,7 +3030,7 @@ describe('@ng/component endpoint resolves the styles per class', () => {
     )
     expect(body).not.toBe('')
     expect(body).not.toContain('PS457_WS_MARKER')
-    expect(body).toContain('styles: []')
+    expectNoStyles(body)
   })
 
   it('keeps the styles of a class whose stylesheet cannot be read', async () => {
@@ -3781,7 +3817,7 @@ describe('@ng/component endpoint resolves the styles per class', () => {
     )
     expect(body).not.toBe('')
     expect(body).toContain('two')
-    expect(body, 'a definitively styleless class must still be cleared').toContain('styles: []')
+    expectNoStyles(body)
   })
 })
 

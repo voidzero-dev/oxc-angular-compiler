@@ -59,13 +59,28 @@ async function loadUpdateModule(code: string): Promise<(...args: unknown[]) => v
   return (await import(/* @vite-ignore */ pathToFileURL(file).href)).default
 }
 
-/** Compiles `code` with the transform and loads the class. */
-async function compile(code: string, options: TransformOptions): Promise<any> {
-  const result = transformAngularFileSync(code, FILE, options)
-  expect(result.errors).toEqual([])
-  const file = join(TMP, `component-${nextFile++}.mjs`)
-  writeFileSync(file, result.code)
-  return (await import(/* @vite-ignore */ pathToFileURL(file).href)).X
+/**
+ * Compiles `code` with the transform and loads the class, and the namespaces and
+ * locals that the HMR initializer passes to an update.
+ */
+async function compile(
+  code: string,
+  options: TransformOptions,
+): Promise<{ X: any; namespaces: unknown[]; locals: unknown[] }> {
+  // Loaded without the HMR initializer, which would fetch `/@ng/component`; but
+  // for the functions of `@defer`, `hmr` changes nothing in the ɵcmp.
+  const withoutHmr = transformAngularFileSync(code, FILE, { ...options, hmr: false })
+  expect(withoutHmr.errors).toEqual([])
+  const { code: withHmr } = transformAngularFileSync(code, FILE, options)
+  const passed = /ɵɵreplaceMetadata\(X,\s*m\.default,\s*(\[[^\]]*\]),\s*(\[[^\]]*\]),/.exec(
+    withHmr,
+  )!
+  const file = join(TMP, `component-${nextFile++}.ts`)
+  writeFileSync(
+    file,
+    `${withoutHmr.code}\nexport const namespaces = ${passed[1]}, locals = ${passed[2]};\n`,
+  )
+  return await import(/* @vite-ignore */ pathToFileURL(file).href)
 }
 
 /**
@@ -89,7 +104,7 @@ function squash(code: string): string {
 /**
  * Compiles `code` with the transform and the HMR update from the same source
  * and options: the update's template function is the one in the transform's
- * output. Then applies the update to a loaded component and checks that the
+ * output, but for the name of `@angular/core`. Then applies the update to a loaded component and checks that the
  * definition's template fields are the transform's.
  */
 async function expectUpdateMatchesTransform(code: string, options: TransformOptions = {}) {
@@ -99,23 +114,20 @@ async function expectUpdateMatchesTransform(code: string, options: TransformOpti
   const result = await compileComponentHmrUpdate(code, FILE, 'X', options)
   expect(result.errors).toEqual([])
   expect(result.hmrModule).not.toBe('')
-  expect(squash(transformed.code)).toContain(squash(result.templateJs))
+  expect(squash(transformed.code)).toContain(squash(result.templateJs.replaceAll('ɵhmr0.', 'i0.')))
 
-  // Loaded without the HMR initializer, which would fetch `/@ng/component`;
-  // `hmr` changes nothing in the ɵcmp.
-  const loadOptions = { ...options, hmr: false }
-  const fresh = await compile(code, loadOptions)
-  const type = await compile(code, loadOptions)
+  const { X: fresh } = await compile(code, options)
+  const { X: type, namespaces, locals } = await compile(code, options)
   type.ɵcmp.tView ??= {}
   const applyMetadata = await loadUpdateModule(result.hmrModule)
-  ;(core as any).ɵɵreplaceMetadata(type, applyMetadata, [core], [])
-  expect(templateSource(type.ɵcmp.template)).toBe(templateSource(result.templateJs))
+  ;(core as any).ɵɵreplaceMetadata(type, applyMetadata, namespaces, locals)
+  expect(squash(templateSource(type.ɵcmp.template))).toBe(squash(templateSource(result.templateJs)))
   expect(type.ɵcmp.decls).toBe(fresh.ɵcmp.decls)
   expect(type.ɵcmp.vars).toBe(fresh.ɵcmp.vars)
   expect(consts(type)).toEqual(consts(fresh))
   expect(type.ɵcmp.styles).toEqual(fresh.ɵcmp.styles)
   expect(type.ɵcmp.tView).toBeNull()
-  return result
+  return { ...result, type }
 }
 
 describe('compileComponentHmrUpdate', () => {
@@ -128,6 +140,34 @@ describe('compileComponentHmrUpdate', () => {
     // The template-only compile does not see the decorator.
     const old = compileForHmrSync(template, 'X', FILE, null, { hmr: true })
     expect(templateSource(old.templateJs)).not.toBe(templateSource(result.templateJs))
+  })
+
+  it('passes the update what the definition reads', async () => {
+    const code = `import { Component, Injector, InjectionToken, ViewEncapsulation } from '@angular/core';
+
+const TOKEN = new InjectionToken('TOKEN');
+const parts = { a: 'a', unused: 'b' };
+const unread = 1;
+
+@Component({
+  selector: 'x-cmp',
+  template: '{{ value }}',
+  encapsulation: ViewEncapsulation.None,
+  providers: [{ provide: TOKEN, useFactory: () => parts.a }],
+})
+export class X {
+  value = unread;
+  constructor(readonly injector: Injector) {}
+}
+`
+    const { hmrModule, type } = await expectUpdateMatchesTransform(code)
+    expect(hmrModule).toMatch(
+      /function X_UpdateMetadata\(X, ɵɵnamespaces, TOKEN, parts, Component, ViewEncapsulation\) \{\n {2}const ɵhmr0 = ɵɵnamespaces\[0\];\n/,
+    )
+    const injector = core.Injector.create({ providers: [] })
+    const component = core.runInInjectionContext(injector, () => type.ɵfac())
+    expect(component).toBeInstanceOf(type)
+    expect(component.injector).toBe(injector)
   })
 
   it('names i18n messages after the component file', async () => {

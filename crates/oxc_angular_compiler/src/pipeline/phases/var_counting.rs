@@ -10,6 +10,7 @@
 
 use rustc_hash::FxHashMap;
 
+use crate::AngularVersion;
 use crate::ir::expression::IrExpression;
 use crate::ir::ops::{CreateOp, UpdateOp, XrefId};
 use crate::pipeline::compilation::{ComponentCompilationJob, HostBindingCompilationJob};
@@ -34,6 +35,7 @@ pub fn count_variables(job: &mut ComponentCompilationJob<'_>) {
     // `ɵɵinterpolate*` instructions (verified against the published
     // @angular/compiler@20.0.0-rc.2 and @20.0.0-rc.3).
     let singleton_slot = job.supports_value_interpolation();
+    let animation_visits = animation_visits(job.angular_version);
     let mut root_var_count = count_vars_in_view_base(
         &job.root.create,
         &job.root.update,
@@ -43,11 +45,21 @@ pub fn count_variables(job: &mut ComponentCompilationJob<'_>) {
 
     // Pass 2: Assign var_offset to non-PureFunction expressions in ALL ops (create + update)
     // TypeScript's unit.ops() iterates both create and update ops
-    assign_var_offsets_in_create_ops(&mut job.root.create, &mut root_var_count, false);
+    assign_var_offsets_in_create_ops(
+        &mut job.root.create,
+        &mut root_var_count,
+        animation_visits,
+        false,
+    );
     assign_var_offsets_in_update_ops(&mut job.root.update, &mut root_var_count, false);
 
     // Pass 3: Assign var_offset to PureFunction expressions only
-    assign_var_offsets_in_create_ops(&mut job.root.create, &mut root_var_count, true);
+    assign_var_offsets_in_create_ops(
+        &mut job.root.create,
+        &mut root_var_count,
+        animation_visits,
+        true,
+    );
     assign_var_offsets_in_update_ops(&mut job.root.update, &mut root_var_count, true);
 
     job.root.vars = Some(root_var_count);
@@ -67,11 +79,21 @@ pub fn count_variables(job: &mut ComponentCompilationJob<'_>) {
             let mut var_count = base_count;
 
             // Pass 2: Assign var_offset to non-PureFunction expressions in ALL ops
-            assign_var_offsets_in_create_ops(&mut view.create, &mut var_count, false);
+            assign_var_offsets_in_create_ops(
+                &mut view.create,
+                &mut var_count,
+                animation_visits,
+                false,
+            );
             assign_var_offsets_in_update_ops(&mut view.update, &mut var_count, false);
 
             // Pass 3: Assign var_offset to PureFunction expressions only
-            assign_var_offsets_in_create_ops(&mut view.create, &mut var_count, true);
+            assign_var_offsets_in_create_ops(
+                &mut view.create,
+                &mut var_count,
+                animation_visits,
+                true,
+            );
             assign_var_offsets_in_update_ops(&mut view.update, &mut var_count, true);
 
             view.vars = Some(var_count);
@@ -128,10 +150,11 @@ fn assign_var_offsets_in_update_ops<'a>(
 fn assign_var_offsets_in_create_ops<'a>(
     create_ops: &mut crate::ir::list::CreateOpList<'a>,
     var_count: &mut u32,
+    animation_visits: u8,
     pure_functions_only: bool,
 ) {
     for op in create_ops.iter_mut() {
-        assign_var_offsets_in_create_op(op, var_count, pure_functions_only);
+        assign_var_offsets_in_create_op(op, var_count, animation_visits, pure_functions_only);
     }
 }
 
@@ -142,6 +165,7 @@ fn assign_var_offsets_in_create_ops<'a>(
 fn assign_var_offsets_in_create_op(
     op: &mut CreateOp<'_>,
     var_count: &mut u32,
+    animation_visits: u8,
     pure_functions_only: bool,
 ) {
     match op {
@@ -151,8 +175,10 @@ fn assign_var_offsets_in_create_op(
         }
         CreateOp::Animation(anim) => {
             // The pipes of an `[animate.enter]`
-            for handler_op in anim.handler_ops.iter_mut() {
-                assign_var_offsets_in_op(handler_op, var_count, pure_functions_only);
+            for _ in 0..animation_visits {
+                for handler_op in anim.handler_ops.iter_mut() {
+                    assign_var_offsets_in_op(handler_op, var_count, pure_functions_only);
+                }
             }
         }
         // Most create operations don't have expressions that consume vars
@@ -717,6 +743,7 @@ fn assign_var_offsets_in_output_statement(
                 assign_var_offsets_in_output_expression(value, var_count, pure_functions_only);
             }
         }
+        OutputStatement::TsIgnore => {}
         OutputStatement::DeclareFunction(func) => {
             for stmt in func.statements.iter_mut() {
                 assign_var_offsets_in_output_statement(stmt, var_count, pure_functions_only);
@@ -949,6 +976,12 @@ fn propagate_vars_in_ops<'a>(
     }
 }
 
+/// How often the handler of an animation is visited
+/// (see [`AngularVersion::counts_animation_variables_once`]).
+fn animation_visits(version: Option<AngularVersion>) -> u8 {
+    if version.is_none_or(|version| version.counts_animation_variables_once()) { 1 } else { 2 }
+}
+
 /// Counts variables for host binding compilation.
 ///
 /// Host version - only processes the root unit (no embedded views).
@@ -958,13 +991,14 @@ pub fn count_variables_for_host(job: &mut HostBindingCompilationJob<'_>) {
     let base_count =
         count_vars_in_view_base(&job.root.create, &job.root.update, &job.expressions, true);
     let mut var_count = base_count;
+    let animation_visits = animation_visits(job.angular_version);
 
     // Pass 2: Assign var_offset to non-PureFunction expressions in ALL ops
-    assign_var_offsets_in_create_ops(&mut job.root.create, &mut var_count, false);
+    assign_var_offsets_in_create_ops(&mut job.root.create, &mut var_count, animation_visits, false);
     assign_var_offsets_in_update_ops(&mut job.root.update, &mut var_count, false);
 
     // Pass 3: Assign var_offset to PureFunction expressions only
-    assign_var_offsets_in_create_ops(&mut job.root.create, &mut var_count, true);
+    assign_var_offsets_in_create_ops(&mut job.root.create, &mut var_count, animation_visits, true);
     assign_var_offsets_in_update_ops(&mut job.root.update, &mut var_count, true);
 
     job.root.vars = Some(var_count);

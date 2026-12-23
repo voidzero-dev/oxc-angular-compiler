@@ -22,10 +22,12 @@ use oxc_diagnostics::OxcDiagnostic;
 
 use crate::AngularVersion;
 use crate::ir::expression::{
-    EmptyExpr, IrExpression, SafeNavigationMigrationExpr, VisitorContextFlag,
+    IrExpression, SafeNavigationMigrationExpr, VisitorContextFlag,
     transform_expressions_in_create_op, transform_expressions_in_update_op,
 };
 use crate::pipeline::compilation::{ComponentCompilationJob, HostBindingCompilationJob};
+
+use super::any_cast::builtin_call_args;
 
 /// Replaces `$safeNavigationMigration(arg)` calls with a `SafeNavigationMigration`
 /// wrapper around `arg`.
@@ -74,42 +76,25 @@ fn argument_count_error() -> OxcDiagnostic {
 
 /// Convert a single `$safeNavigationMigration(arg)` call into a wrapper node.
 ///
-/// Matches calls whose receiver is a `LexicalRead` named `$safeNavigationMigration` (the
-/// unqualified builtin on the implicit receiver, not `obj.$safeNavigationMigration`).
-///
-/// Mirrors Angular's `convertSafeNavigationMigrationCall`, which checks
-/// `e.fn instanceof ir.LexicalReadExpr && e.fn.name === '$safeNavigationMigration'`.
-/// A call without exactly one argument sets `wrong_argument_count`.
+/// Mirrors Angular's `convertSafeNavigationMigrationCall`. A call without exactly one argument
+/// sets `wrong_argument_count`.
 fn convert_marker<'a>(
     expr: &mut IrExpression<'a>,
     allocator: &'a oxc_allocator::Allocator,
     wrong_argument_count: &Cell<bool>,
 ) {
-    let is_marker = match expr {
-        IrExpression::ResolvedCall(call) => {
-            matches!(
-                call.receiver.as_ref(),
-                IrExpression::LexicalRead(lr) if lr.name.as_str() == "$safeNavigationMigration"
-            )
-        }
-        _ => false,
-    };
-    if !is_marker {
-        return;
-    }
-
-    let IrExpression::ResolvedCall(call) = expr else { return };
-    if call.args.len() != 1 {
+    // The optional call is one too in every version that has the function.
+    let Some(args) = builtin_call_args(expr, "$safeNavigationMigration", true) else { return };
+    if args.len() != 1 {
         wrong_argument_count.set(true);
         return;
     }
-    let source_span = call.source_span;
-    // Take the single argument out; the surrounding `ResolvedCall` is dropped when we
-    // overwrite `*expr` below, so the placeholder left behind is never observed.
-    let arg = std::mem::replace(
-        &mut call.args[0],
-        IrExpression::Empty(ArenaBox::new_in(EmptyExpr { source_span: None }, &allocator)),
-    );
+    let Some(arg) = args.pop() else { return };
+    let source_span = match expr {
+        IrExpression::ResolvedCall(call) => call.source_span,
+        IrExpression::SafeInvokeFunction(call) => call.source_span,
+        _ => None,
+    };
     *expr = IrExpression::SafeNavigationMigration(ArenaBox::new_in(
         SafeNavigationMigrationExpr { expr: ArenaBox::new_in(arg, &allocator), source_span },
         &allocator,

@@ -6,6 +6,9 @@
 
 mod utils;
 
+#[path = "utils/parser_error.rs"]
+mod parser_error;
+
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::ast::expression::BindingType;
 use oxc_angular_compiler::ast::r3::R3Node;
@@ -13,6 +16,7 @@ use oxc_angular_compiler::parser::html::HtmlParser;
 use oxc_angular_compiler::transform::html_to_r3::{HtmlToR3Transform, TransformOptions};
 use oxc_angular_compiler::{AngularVersion, Prerelease};
 
+use parser_error::without_parser_position;
 use utils::unparse;
 
 // ============================================================================
@@ -831,7 +835,7 @@ fn get_transform_errors(html: &str) -> Vec<String> {
     let transformer = HtmlToR3Transform::new(allocator_ref, html, options);
     let r3_result = transformer.transform(&html_result.nodes);
 
-    r3_result.errors.iter().map(|e| e.msg.clone()).collect()
+    r3_result.errors.iter().map(|e| without_parser_position(&e.msg)).collect()
 }
 
 /// Like `get_transform_errors`, targeting an Angular version.
@@ -844,7 +848,7 @@ fn get_transform_errors_with_version(html: &str, version: AngularVersion) -> Vec
         ..Default::default()
     };
     let r3_result = HtmlToR3Transform::new(&allocator, html, options).transform(&html_result.nodes);
-    r3_result.errors.iter().map(|e| e.msg.clone()).collect()
+    r3_result.errors.iter().map(|e| without_parser_position(&e.msg)).collect()
 }
 
 // ============================================================================
@@ -2293,7 +2297,7 @@ fn get_selectorless_transform_errors(html: &str) -> Vec<String> {
     let html_result = HtmlParser::with_selectorless(&allocator, html, "test.html").parse();
     let options = TransformOptions { collect_comment_nodes: false, ..Default::default() };
     let r3_result = HtmlToR3Transform::new(&allocator, html, options).transform(&html_result.nodes);
-    r3_result.errors.iter().map(|e| e.msg.clone()).collect()
+    r3_result.errors.iter().map(|e| without_parser_position(&e.msg)).collect()
 }
 
 /// #726: a legacy animation event needs a trigger name and a `start` / `done` phase,

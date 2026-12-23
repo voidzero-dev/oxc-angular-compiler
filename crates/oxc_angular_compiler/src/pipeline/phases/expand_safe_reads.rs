@@ -74,11 +74,12 @@ use oxc_allocator::{Allocator, Box as ArenaBox, Vec as ArenaVec};
 use oxc_span::Span;
 use oxc_str::Ident;
 
+use crate::AngularVersion;
 use crate::ir::expression::{
-    AssignTemporaryExpr, IrExpression, IrUnaryOperator, ReadTemporaryExpr, ResolvedCallExpr,
-    ResolvedKeyedReadExpr, ResolvedPropertyReadExpr, SafeTernaryExpr, VisitorContextFlag,
-    transform_expressions_in_create_op, transform_expressions_in_expression,
-    transform_expressions_in_update_op,
+    AssignTemporaryExpr, BinaryExpr, IrBinaryOperator, IrExpression, IrUnaryOperator,
+    ReadTemporaryExpr, ResolvedCallExpr, ResolvedKeyedReadExpr, ResolvedPropertyReadExpr,
+    SafeTernaryExpr, VisitorContextFlag, transform_expressions_in_create_op,
+    transform_expressions_in_expression, transform_expressions_in_update_op,
 };
 use crate::ir::ops::XrefId;
 use crate::pipeline::compilation::{ComponentCompilationJob, HostBindingCompilationJob};
@@ -86,6 +87,8 @@ use crate::pipeline::compilation::{ComponentCompilationJob, HostBindingCompilati
 /// Context for safe read expansion, providing access to the allocator and xref allocation.
 struct SafeTransformContext<'a> {
     allocator: &'a Allocator,
+    /// Whether the target of an assignment is a read like any other (v20.1+).
+    assigns_through_chains: bool,
     /// Counter for generating unique xref IDs (inner value of XrefId)
     next_xref: RefCell<u32>,
 }
@@ -127,10 +130,15 @@ pub fn expand_safe_reads(job: &mut ComponentCompilationJob<'_>) {
     // and sync back at the end
     let starting_xref = job.allocate_xref_id().0;
     let xref_counter = RefCell::new(starting_xref);
+    let assigns_through_chains = assigns_through_chains(job.angular_version);
 
     // Process all views
     for view in job.all_views_mut() {
-        let ctx = SafeTransformContext { allocator, next_xref: xref_counter.clone() };
+        let ctx = SafeTransformContext {
+            allocator,
+            assigns_through_chains,
+            next_xref: xref_counter.clone(),
+        };
 
         // Expand each safe access per the resolved mode, unwrapping any
         // `$safeNavigationMigration(...)` wrapper as it is reached. Nodes inside a
@@ -177,6 +185,25 @@ fn expand_safe_access<'a>(
         let inner = std::mem::replace(m.expr.as_mut(), make_placeholder(ctx.allocator));
         *expr = inner;
         return;
+    }
+
+    // Only the legacy expansion makes a `SafeTernary`, so these two never apply to native `?.`,
+    // whose chains can't be assigned to.
+    match expr {
+        IrExpression::Binary(binary)
+            if matches!(binary.lhs.as_ref(), IrExpression::SafeTernary(_))
+                && binary.operator.is_assignment() =>
+        {
+            assign_to_safe_ternary(expr, ctx);
+            return;
+        }
+        IrExpression::TwoWayBindingSet(set)
+            if matches!(set.target.as_ref(), IrExpression::SafeTernary(_)) =>
+        {
+            add_two_way_assignment(expr, ctx);
+            return;
+        }
+        _ => {}
     }
 
     let use_null_semantics =
@@ -652,6 +679,73 @@ fn modify_deepest_safe_ternary<'a>(
     old_expr
 }
 
+/// Whether the target of an assignment is a read like any other. Before v20.1.0-next.0 it was a
+/// `PropertyWrite` or `KeyedWrite`, which are no part of a safe chain.
+fn assigns_through_chains(version: Option<AngularVersion>) -> bool {
+    version.is_none_or(|v| v.resolves_assigned_names())
+}
+
+/// Expands `a?.b.c = 1`, whose target has become `a == null ? null : a.b.c`.
+///
+/// Angular prints that target without parentheses: `a == null ? null : a.b.c = 1`, which assigns
+/// in the last branch. The assignment is moved there, so that the tree is what the text says.
+/// Before v20.1 only the receiver was a chain: `(a == null ? null : a.b).c = 1`.
+fn assign_to_safe_ternary<'a>(expr: &mut IrExpression<'a>, ctx: &SafeTransformContext<'a>) {
+    let allocator = ctx.allocator;
+    let mut assignment = std::mem::replace(expr, make_placeholder(allocator));
+    let IrExpression::Binary(binary) = &mut assignment else { return };
+    let mut chain = std::mem::replace(binary.lhs.as_mut(), make_placeholder(allocator));
+    let mut target =
+        modify_deepest_safe_ternary(&mut chain, make_placeholder(allocator), allocator);
+
+    if ctx.assigns_through_chains {
+        *binary.lhs = target;
+        modify_deepest_safe_ternary(&mut chain, assignment, allocator);
+        *expr = chain;
+        return;
+    }
+    // The parser only lets a property or a key be assigned to.
+    let receiver = match &mut target {
+        IrExpression::ResolvedPropertyRead(read) => Some(read.receiver.as_mut()),
+        IrExpression::ResolvedKeyedRead(read) => Some(read.receiver.as_mut()),
+        _ => None,
+    };
+    if let Some(receiver) = receiver {
+        let inner = std::mem::replace(receiver, make_placeholder(allocator));
+        modify_deepest_safe_ternary(&mut chain, inner, allocator);
+        *receiver = chain;
+    }
+    *binary.lhs = target;
+    *expr = assignment;
+}
+
+/// Adds the assignment of `[(x)]="a?.b.c"`: `ɵɵtwoWayBindingSet(target, $event) || (target =
+/// $event)`. Versions with such a target (before v20.1.4) add it before they expand safe reads,
+/// so it is expanded as one. For any other target it is added in the reify phase.
+fn add_two_way_assignment<'a>(expr: &mut IrExpression<'a>, ctx: &SafeTransformContext<'a>) {
+    let allocator = ctx.allocator;
+    let IrExpression::TwoWayBindingSet(set) = &*expr else { return };
+    let binary = |operator, lhs, rhs| {
+        IrExpression::Binary(ArenaBox::new_in(
+            BinaryExpr {
+                operator,
+                lhs: ArenaBox::new_in(lhs, &allocator),
+                rhs: ArenaBox::new_in(rhs, &allocator),
+                source_span: None,
+            },
+            &allocator,
+        ))
+    };
+    let mut assignment = binary(
+        IrBinaryOperator::Assign,
+        set.target.clone_in(allocator),
+        set.value.clone_in(allocator),
+    );
+    assign_to_safe_ternary(&mut assignment, ctx);
+    let set = std::mem::replace(expr, make_placeholder(allocator));
+    *expr = binary(IrBinaryOperator::Or, set, assignment);
+}
+
 /// Transform safe access expressions to SafeTernary.
 ///
 /// This transforms:
@@ -735,7 +829,11 @@ pub fn expand_safe_reads_for_host(job: &mut HostBindingCompilationJob<'_>) {
     // Get the current xref counter value
     let starting_xref = job.allocate_xref_id().0;
     let xref_counter = RefCell::new(starting_xref);
-    let ctx = SafeTransformContext { allocator, next_xref: xref_counter };
+    let ctx = SafeTransformContext {
+        allocator,
+        assigns_through_chains: assigns_through_chains(job.angular_version),
+        next_xref: xref_counter,
+    };
 
     // Expand each safe access per the resolved mode, unwrapping any
     // `$safeNavigationMigration(...)` wrapper as it is reached.

@@ -486,17 +486,13 @@ fn case_is_kept_by_default() {
 }
 
 #[test]
-fn the_hmr_id_and_i18n_names_keep_their_case() {
-    // The Vite plugin finds a component by its HMR id, so the id stays the path
-    // given to the transform. The i18n name has the path relative to the root,
-    // as ngtsc writes it on a case-sensitive file system. On another one it
-    // lowercases the root only and writes `$$___MYAPP_SRC_APP_COMPONENT_TS_0`.
+fn the_hmr_id_loses_its_case_and_i18n_names_keep_theirs() {
+    // The i18n name has the path relative to the root, as ngtsc writes it on a
+    // case-sensitive file system. On another one it lowercases the root only and
+    // writes `$$___MYAPP_SRC_APP_COMPONENT_TS_0`.
     let options = TransformOptions { hmr: true, ..insensitive(&["/w/MyApp"]) };
     let code = compile_with(MY_APP, MY_APP_SRC, &options, None);
-    assert!(
-        code.contains(r#"constid="%2Fw%2FMyApp%2FSrc%2FApp.Component.ts%40AppComponent""#),
-        "{code}"
-    );
+    assert!(code.contains(r#"constid="src%2Fapp.component.ts%40AppComponent""#), "{code}");
     assert!(code.contains("$$SRC_APP_COMPONENT_TS_0"), "{code}");
 }
 

@@ -147,19 +147,27 @@ fn binding_delims(name: &str) -> Option<(&'static str, &str)> {
 /// template cannot set an inline event handler. A plain `[onclick]` is not
 /// checked here, since it may be a directive input.
 ///
-/// Before 20.3.20 / 21.2.13 / 22.0.0-next.12 nothing is checked. Up to
-/// 22.3.0-next.4 only `attr.` names whose rest starts with `on` (ignoring
-/// case) are rejected. From 22.3.0-rc.0 the check reads the local name after
-/// the last `:` (`attr.xlink:onclick`, `:xlink:onclick`) and also rejects a
-/// name that starts with a colon (`attr.:foo`, `:foo`).
+/// Before 20.3.20 / 21.2.13 / 22.0.0-next.12 no event attribute is checked. Up to
+/// 22.3.0-next.4 only `attr.` names whose rest starts with `on` (ignoring case) are
+/// rejected, and Angular throws where it splits a name of one leading colon (`:foo`,
+/// `attr.::foo`) into its namespace and local name. From 22.3.0-rc.0 the check reads
+/// the local name after the last `:` (`attr.xlink:onclick`, `:xlink:onclick`) and also
+/// rejects a name that starts with a colon (`attr.:foo`, `:foo`).
 /// Reference: r3_template_transform.ts (`categorizePropertyAttributes`),
 /// binding_parser.ts (`createBoundElementProperty`) and
 /// dom_element_schema_registry.ts (`validateAttribute` / `validateProperty`).
 fn bound_property_name_error(name: &str, version: Option<AngularVersion>) -> Option<String> {
+    let namespaced = version.is_none_or(|v| v.rejects_namespaced_event_attribute_bindings());
+    if !namespaced {
+        // The first colon of an attribute's name ends its namespace, here an empty one.
+        let split = name.strip_prefix("attr.:").unwrap_or(name);
+        if split.starts_with(':') && !split[1..].contains(':') {
+            return Some(format!("Unsupported format \"{split}\" expecting \":namespace:name\""));
+        }
+    }
     if version.is_some_and(|v| !v.rejects_template_event_attribute_bindings()) {
         return None;
     }
-    let namespaced = version.is_none_or(|v| v.rejects_namespaced_event_attribute_bindings());
     if let Some(attr_name) = name.strip_prefix("attr.") {
         if namespaced {
             return validate_attribute_name(attr_name);
@@ -397,7 +405,8 @@ fn event_key_span(name: &str, key_span: Span) -> Span {
 /// `index`th expression: at token `2 * index + 1` of the text or attribute value
 /// (`interpolatedTokens[i * 2 + 1]`). That token is the interpolation's `{{ }}` unless
 /// an HTML entity comes before it (`&amp; {{ a + }}` is reported at the `&amp;`).
-/// `None` when there is no such token: then the errors are at the whole value, and print it.
+/// `None` when there is no such token: then the errors are at the whole value, and print it, as
+/// all were before [`TemplateSyntax::interpolation_error_spans`].
 fn interpolation_error_span(tokens: &[InterpolatedToken<'_>], index: usize) -> Option<Span> {
     tokens.get(2 * index + 1).map(|token| token.span)
 }
@@ -3580,6 +3589,15 @@ impl<'a> HtmlToR3Transform<'a> {
         }
         self.report_block_errors(errors);
 
+        // Before consecutive cases were allowed, Angular put the `@default` block last.
+        if !self.binding_parser.syntax().consecutive_cases
+            && let Some(index) = groups.iter().position(|group: &R3SwitchBlockCaseGroup<'_>| {
+                group.cases.iter().any(|case| case.expression.is_none())
+            })
+        {
+            groups[index..].rotate_left(1);
+        }
+
         let switch_block = R3SwitchBlock {
             expression,
             groups,
@@ -5324,8 +5342,11 @@ impl<'a> HtmlToR3Transform<'a> {
         span: Span,
         tokens: &[InterpolatedToken<'a>],
     ) -> Option<AngularExpression<'a>> {
-        let interpolation_spans =
-            tokens.iter().skip(1).step_by(2).map(|token| token.span).collect();
+        let interpolation_spans = if self.binding_parser.syntax().interpolation_error_spans {
+            tokens.iter().skip(1).step_by(2).map(|token| token.span).collect()
+        } else {
+            std::vec::Vec::new()
+        };
         if let Some(result) =
             self.binding_parser.parse_default_interpolation(text, span, interpolation_spans)
         {
@@ -5449,7 +5470,11 @@ impl<'a> HtmlToR3Transform<'a> {
 
             let offset = index_map.get_or_insert_with(|| TemplateIndexMap::new(tokens)).get(column)
                 + START.len();
-            let at = interpolation_error_span(tokens, expressions.len());
+            let at = if self.binding_parser.syntax().interpolation_error_spans {
+                interpolation_error_span(tokens, expressions.len())
+            } else {
+                None
+            };
             let parse_result = self.binding_parser.parse_interpolation_part(
                 expr_text,
                 expr_span(full_start, expr_start, expr_end),
@@ -6446,15 +6471,19 @@ mod template_parser_tests {
         for source in ["<p>a {{ }}</p>", r#"<p title="a {{}}"></p>"#, "<p>&amp; {{ }}</p>"] {
             let (_, errors) = transform(source);
             assert!(
-                errors.iter().any(|msg| msg
-                    .starts_with("Blank expressions are not allowed in interpolated strings")),
+                errors.iter().any(|msg| msg.starts_with(
+                    "Parser Error: Blank expressions are not allowed in interpolated strings"
+                )),
                 "{source}: {errors:?}"
             );
         }
         let (_, errors) = transform("<p>a {{ }}</p>");
         assert_eq!(
             errors,
-            ["Blank expressions are not allowed in interpolated strings at column 2 in [a {{ }}]"]
+            [
+                "Parser Error: Blank expressions are not allowed in interpolated strings at column 2 \
+              in [a {{ }}]"
+            ]
         );
     }
 }

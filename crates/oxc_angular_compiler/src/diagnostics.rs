@@ -197,6 +197,25 @@ pub fn ng_warning(code: ErrorCode, message: impl Into<Cow<'static, str>>) -> Oxc
     OxcDiagnostic::warn(message).with_error_code_num(code.as_str())
 }
 
+/// Starts the message of an error of the expression parser.
+pub(crate) const PARSER_ERROR: &str = "Parser Error: ";
+
+/// The message of an error, with the position of the expression at the end when it is one of the
+/// expression parser: `Parser Error: ... in file.ts@7:17`. Port of `getParseError`, where the
+/// parser adds it.
+pub(crate) fn with_parser_position(
+    message: &str,
+    file: &str,
+    line: usize,
+    column: usize,
+) -> String {
+    if message.starts_with(PARSER_ERROR) {
+        format!("{message} in {file}@{line}:{column}")
+    } else {
+        message.to_string()
+    }
+}
+
 /// An error found while a class is read, at one node of the source. Port of
 /// `FatalDiagnosticError`: the class is not read any further.
 #[derive(Debug, Clone)]

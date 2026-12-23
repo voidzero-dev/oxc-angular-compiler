@@ -25,7 +25,7 @@ use super::metadata::{
 use super::property_decorators::{try_unwrap_forward_ref, unwrap_expression};
 use crate::ast::expression::AngularExpression;
 use crate::component::AngularVersion;
-use crate::diagnostics::{ErrorCode, FatalError, ng_error};
+use crate::diagnostics::{ErrorCode, FatalError, PARSER_ERROR, ng_error, with_parser_position};
 use crate::factory::extract_constructor_deps;
 use crate::output::ast::{ExternalExpr, ExternalReference, OutputAstBuilder, OutputExpression};
 use crate::output::oxc_converter::{convert_oxc_expression, make_raw_source};
@@ -323,6 +323,8 @@ pub(crate) fn extract_control_create<'a>(class: &Class<'a>) -> Option<ControlCre
 pub struct StringConsts<'a> {
     strings: HashMap<&'a str, Ident<'a>>,
     program: Option<&'a Program<'a>>,
+    /// The file's path, for the messages of the expression parser.
+    path: &'a str,
     /// Built on first use: most files have no decorator metadata to evaluate.
     scope: std::cell::OnceCell<FileScope<'a>>,
     /// The file's type and value declarations, built on first use and shared
@@ -354,7 +356,7 @@ pub struct StringConsts<'a> {
     /// [`Self::iterator_value_known`]).
     iterator_value_known: bool,
     /// The Angular version compiled for (`None`: the latest).
-    angular_version: Option<AngularVersion>,
+    pub(crate) angular_version: Option<AngularVersion>,
     /// `host:` expressions already run through [`parse_host_metadata`],
     /// keyed by the expression's address and the decorator's name: the
     /// diagnostic pass (`decorator_io_errors`) and the metadata extraction
@@ -393,6 +395,7 @@ impl<'a> StringConsts<'a> {
         Self {
             strings: HashMap::default(),
             program: Some(program),
+            path: "",
             scope: std::cell::OnceCell::new(),
             local_decls: std::cell::OnceCell::new(),
             #[cfg(feature = "cross_file_elision")]
@@ -428,6 +431,7 @@ impl<'a> StringConsts<'a> {
         let mut nested = Self {
             strings,
             program: self.program,
+            path: self.path,
             scope: scope.into(),
             local_decls: decls.map(Into::into).unwrap_or_default(),
             #[cfg(feature = "cross_file_elision")]
@@ -573,6 +577,12 @@ impl<'a> StringConsts<'a> {
         self
     }
 
+    /// Set the path of the file.
+    pub(crate) fn with_path(mut self, path: &'a str) -> Self {
+        self.path = path;
+        self
+    }
+
     /// See [`AngularVersion::names_namespace_members`].
     pub(crate) fn names_namespace_members(&self) -> bool {
         self.angular_version.is_none_or(|v| v.names_namespace_members())
@@ -652,6 +662,7 @@ pub fn collect_string_consts<'a>(
     let mut map = StringConsts {
         strings: HashMap::default(),
         program: Some(program),
+        path: "",
         scope: std::cell::OnceCell::new(),
         local_decls: std::cell::OnceCell::new(),
         #[cfg(feature = "cross_file_elision")]
@@ -2941,18 +2952,36 @@ pub(crate) enum HostKey {
 }
 
 impl HostKey {
-    pub(crate) fn of(key: &str) -> Self {
-        if key.starts_with('[') && key.ends_with(']') {
-            Self::Property
-        } else if key.starts_with('(') && key.ends_with(')') {
-            Self::Listener
-        } else {
-            match key {
-                "class" => Self::Class,
-                "style" => Self::Style,
-                _ => Self::Attribute,
+    /// The kind of `key`, and the part of it that binds.
+    ///
+    /// Before [`AngularVersion::reports_empty_host_binding_names`], Angular matched
+    /// `/^(?:\[([^\]]+)\])|(?:\(([^\)]+)\))$/`: brackets need a name between them, a text after
+    /// `[name]` and before `(name)` is ignored, and `[]`, `()` and `((a))` are attributes.
+    pub(crate) fn of(key: &str, angular_version: Option<AngularVersion>) -> (Self, &str) {
+        if angular_version.is_none_or(|v| v.reports_empty_host_binding_names()) {
+            if key.starts_with('[') && key.ends_with(']') {
+                return (Self::Property, key);
+            } else if key.starts_with('(') && key.ends_with(')') {
+                return (Self::Listener, key);
+            }
+        } else if key.starts_with('[')
+            && let Some(end) = key.find(']').filter(|end| *end > 1)
+        {
+            return (Self::Property, &key[..=end]);
+        } else if let Some(inner) = key.strip_suffix(')') {
+            let start = inner.rfind(')').map_or(0, |end| end + 1);
+            if let Some(open) = inner[start..].find('(').map(|open| start + open)
+                && open + 1 < inner.len()
+            {
+                return (Self::Listener, &key[open..]);
             }
         }
+        let kind = match key {
+            "class" => Self::Class,
+            "style" => Self::Style,
+            _ => Self::Attribute,
+        };
+        (kind, key)
     }
 }
 
@@ -3065,7 +3094,10 @@ fn evaluate_host_metadata_uncached<'a>(
             // A plain attribute's dynamic value is emitted as it is written
             // (`hostAttrs: ["role", make()]`).
             _ if dynamic
-                && matches!(HostKey::of(&prop.key), HostKey::Attribute)
+                && matches!(
+                    HostKey::of(&prop.key, consts.angular_version).0,
+                    HostKey::Attribute
+                )
                 && let Some(origin) = last.origin =>
             {
                 entries.push((alloc(&prop.key), HostValue::Expression(origin)));
@@ -3077,7 +3109,7 @@ fn evaluate_host_metadata_uncached<'a>(
                     let error = |message: &str| {
                         FatalError::new(ErrorCode::HostBindingParseError, message, expr.span())
                     };
-                    parse_error = Some(match HostKey::of(&prop.key) {
+                    parse_error = Some(match HostKey::of(&prop.key, consts.angular_version).0 {
                         HostKey::Property => error("Property binding must be string"),
                         HostKey::Listener => error("Event binding must be string"),
                         HostKey::Class => error("Class binding must be string"),
@@ -3138,15 +3170,14 @@ fn host_binding_errors<'a>(
 /// `[prop]`, `attr`) and its expression. Also used by the linker for a partial
 /// declaration's host.
 ///
-/// Not every version checks a `[]` / `()` key (see
-/// [`AngularVersion::reports_empty_host_binding_names`]) and reads namespaced
-/// names (see [`AngularVersion::verifies_namespaced_host_bindings`]).
+/// Not every version has a binding for a `[]` / `()` key (see [`HostKey::of`])
+/// and reads namespaced names (see
+/// [`AngularVersion::verifies_namespaced_host_bindings`]).
 pub(crate) fn host_errors<'k, 'a: 'k>(
     allocator: &'a Allocator,
     entries: impl Iterator<Item = (&'k str, &'k str)> + Clone,
     angular_version: Option<AngularVersion>,
 ) -> std::vec::Vec<String> {
-    let check_empty_names = angular_version.is_none_or(|v| v.reports_empty_host_binding_names());
     let namespaced = angular_version.is_none_or(|v| v.verifies_namespaced_host_bindings());
     let syntax = TemplateSyntax::of(angular_version);
     // `verifyHostBindings` (compiler.ts) collects every error, in this order,
@@ -3157,22 +3188,22 @@ pub(crate) fn host_errors<'k, 'a: 'k>(
     // 2. `createBoundHostProperties`, for each property in key order: `[]` has no
     //    property name; `[@]` / `[animate-]` has no animation trigger name.
     // 3. `validateNoEventBindings`: binding a host property or attribute to an
-    //    event (`[onclick]`, `[attr.onload]`) is disallowed.
+    //    event (`[onclick]`, `[attr.onload]`) is disallowed, in the versions that
+    //    check it in a template too.
     // Steps 1 and 2 also parse the binding's expression ([`host_expression_errors`]).
     // Only the name inside the brackets is checked, so `[ ]` and `( )` are not
     // errors.
     let mut errors: std::vec::Vec<String> = std::vec::Vec::new();
-    for (key, expression) in entries.clone() {
-        if !matches!(HostKey::of(key), HostKey::Listener) {
+    let entries = entries.map(|(key, expression)| {
+        let (kind, key) = HostKey::of(key, angular_version);
+        (kind, key, expression)
+    });
+    for (kind, key, expression) in entries.clone() {
+        if !matches!(kind, HostKey::Listener) {
             continue;
         }
         let name = &key[1..key.len() - 1];
         if name.is_empty() {
-            // Angular versions that don't report it have no such listener:
-            // `()` is an attribute there.
-            if !check_empty_names {
-                continue;
-            }
             errors.push("Event name is missing in binding".to_string());
         }
         errors.extend(host_expression_errors(
@@ -3188,20 +3219,20 @@ pub(crate) fn host_errors<'k, 'a: 'k>(
             errors.extend(legacy_animation_event_errors(trigger, phase.as_deref()));
         }
     }
-    let properties = entries.filter(|(key, _)| matches!(HostKey::of(key), HostKey::Property));
-    let properties = properties.map(|(key, expression)| (&key[1..key.len() - 1], expression));
+    let properties = entries.filter(|(kind, ..)| matches!(kind, HostKey::Property));
+    let properties = properties.map(|(_, key, expression)| (&key[1..key.len() - 1], expression));
     for (prop, expression) in properties.clone() {
-        if prop.is_empty() && !check_empty_names {
-            continue;
-        }
-        errors.extend(host_property_name_error(prop, check_empty_names));
+        errors.extend(host_property_name_error(prop));
         // `_parseLegacyAnimation` reads an empty expression as `undefined`, and
         // allows a pipe.
         let is_animation = prop.starts_with('@') || prop.starts_with("animate-");
         let kind = if is_animation { HostExpression::Animation } else { HostExpression::Property };
         errors.extend(host_expression_errors(allocator, expression, kind, syntax));
     }
-    errors.extend(properties.filter_map(|(prop, _)| host_property_event_error(prop, namespaced)));
+    if angular_version.is_none_or(|v| v.rejects_template_event_attribute_bindings()) {
+        errors
+            .extend(properties.filter_map(|(prop, _)| host_property_event_error(prop, namespaced)));
+    }
     errors
 }
 
@@ -3217,8 +3248,7 @@ enum HostExpression {
 }
 
 /// The errors Angular's `BindingParser` has for the expression of a `host`
-/// binding, without the `Parser Error: ` prefix and the ` in file@line:column`
-/// suffix, as for a template.
+/// binding, without the ` in file@line:column` at the end (see [`with_parser_position`]).
 fn host_expression_errors(
     allocator: &Allocator,
     expression: &str,
@@ -3246,8 +3276,10 @@ fn host_expression_errors(
         HostExpression::Property => {
             let forbidden = SimpleExpressionChecker::check(&result.ast);
             if !forbidden.is_empty() {
+                // (Before v20.1.0-next.3 the position was in the place of the location in the
+                // expression, and `undefined` in its place.)
                 errors.push(format!(
-                    "Host binding expression cannot contain {}[{expression}]",
+                    "{PARSER_ERROR}Host binding expression cannot contain {}[{expression}]",
                     forbidden.join(" ")
                 ));
             }
@@ -3272,11 +3304,11 @@ fn is_member_or_call(expression: &str) -> bool {
 }
 
 /// `parsePropertyBinding`'s error for a host property name (`prop` in `[prop]`):
-/// `[]` has no name (only when `check_empty_names` is set); a legacy animation
-/// property (`[@]`, `[animate-]`) has no trigger name.
-fn host_property_name_error(prop: &str, check_empty_names: bool) -> Option<String> {
+/// `[]` has no name; a legacy animation property (`[@]`, `[animate-]`) has no
+/// trigger name.
+fn host_property_name_error(prop: &str) -> Option<String> {
     if prop.is_empty() {
-        check_empty_names.then(|| "Property name is missing in binding".to_string())
+        Some("Property name is missing in binding".to_string())
     } else if prop == "@" || prop == "animate-" {
         Some("Animation trigger is missing".to_string())
     } else {
@@ -3327,7 +3359,7 @@ fn host_property_event_error(prop: &str, namespaced: bool) -> Option<String> {
 /// `prop` (its argument, or the member name): from 22.3.0-rc.0 it runs
 /// `verifyHostBindings` for each one, with `prop` as its only property.
 pub(crate) fn host_binding_decorator_error(prop: &str) -> Option<String> {
-    let errors: std::vec::Vec<String> = host_property_name_error(prop, true)
+    let errors: std::vec::Vec<String> = host_property_name_error(prop)
         .into_iter()
         .chain(host_property_event_error(prop, true))
         .collect();
@@ -3351,6 +3383,11 @@ fn host_metadata_error<'a>(
     let errors = host_binding_errors(allocator, &entries, angular_version);
     let first = errors.first()?;
     let span = host_error_span(first, expr);
+    // The parser is told that the text is at the start of the `host` value.
+    let source = consts.program().map_or("", |program| program.source_text);
+    let (line, column) = crate::util::file_line_and_column(source, expr.span().start);
+    let errors: std::vec::Vec<String> =
+        errors.iter().map(|error| with_parser_position(error, consts.path, line, column)).collect();
     Some(FatalError::new(ErrorCode::HostBindingParseError, errors.join("\n"), span))
 }
 
@@ -3387,7 +3424,8 @@ fn extract_host_metadata<'a>(
 
     let mut host = R3HostMetadata::new(allocator);
     for (key, value) in entries {
-        let kind = HostKey::of(key.as_str());
+        let (kind, key) = HostKey::of(key.as_str(), consts.angular_version);
+        let key = Ident::from(key);
         if matches!(kind, HostKey::Attribute) {
             host.attributes.push((key, value.to_output(allocator, source_text)?));
             continue;

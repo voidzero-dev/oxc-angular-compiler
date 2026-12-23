@@ -276,6 +276,21 @@ export interface PluginOptions {
   i18nPreserveWhitespaceForLegacyExtraction?: boolean
 
   /**
+   * Angular's `i18nNormalizeLineEndingsInICUs` compiler option. When `true`,
+   * CRLF in the switch value of an ICU of a `templateUrl` file is read as LF,
+   * as everywhere else in a template. Set it to the value that the
+   * translations were extracted with. Default: `false`, as in ngtsc.
+   */
+  i18nNormalizeLineEndingsInICUs?: boolean
+
+  /**
+   * Angular's `onlyExplicitDeferDependencyImports` compiler option. When
+   * `true`, `@defer` loads only the classes of `deferredImports` with a dynamic
+   * `import()`, none of `imports`. Default: `false`, as in ngtsc.
+   */
+  onlyExplicitDeferDependencyImports?: boolean
+
+  /**
    * Angular's `forbidOrphanComponents` compiler option: each component's
    * `ɵsetClassDebugInfo` call gets `forbidOrphanRendering: true`, so in dev mode
    * (with JIT support) the runtime throws NG0981 when a non-standalone component
@@ -404,6 +419,8 @@ const TSCONFIG_OPTIONS = [
   'preserveWhitespaces',
   'enableI18nLegacyMessageIdFormat',
   'i18nPreserveWhitespaceForLegacyExtraction',
+  'i18nNormalizeLineEndingsInICUs',
+  'onlyExplicitDeferDependencyImports',
   'forbidOrphanComponents',
   'strictInjectionParameters',
   'strictStandalone',
@@ -594,6 +611,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     enableI18nLegacyMessageIdFormat: options.enableI18nLegacyMessageIdFormat ?? false,
     i18nPreserveWhitespaceForLegacyExtraction:
       options.i18nPreserveWhitespaceForLegacyExtraction ?? true,
+    i18nNormalizeLineEndingsInICUs: options.i18nNormalizeLineEndingsInICUs ?? false,
+    onlyExplicitDeferDependencyImports: options.onlyExplicitDeferDependencyImports ?? false,
     forbidOrphanComponents: options.forbidOrphanComponents ?? false,
     strictInjectionParameters: options.strictInjectionParameters ?? false,
     strictStandalone: options.strictStandalone ?? false,
@@ -1102,6 +1121,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   // it to decide whether to serve the update module or an empty response.
   const pendingHmrUpdates = new Set<string>()
 
+  // The id that each component (`filePath@ClassName`) has in its HMR code, and the
+  // component of each id: like ngtsc's, it has the file relative to `rootDirs`.
+  const hmrIds = new Map<string, string>()
+  const componentOfHmrId = new Map<string, string>()
+
   // The HMR fingerprint of each component .ts file: a hash of its source with
   // the compiled components' inline `template:` / `styles:` values left out
   // (`TransformResult.hmrFingerprint`). If the fingerprint is the same before
@@ -1188,6 +1212,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       enableI18nLegacyMessageIdFormat: pluginOptions.enableI18nLegacyMessageIdFormat,
       i18nPreserveWhitespaceForLegacyExtraction:
         pluginOptions.i18nPreserveWhitespaceForLegacyExtraction,
+      i18nNormalizeLineEndingsInICUs: pluginOptions.i18nNormalizeLineEndingsInICUs,
+      onlyExplicitDeferDependencyImports: pluginOptions.onlyExplicitDeferDependencyImports,
       forbidOrphanComponents: pluginOptions.forbidOrphanComponents,
       strictInjectionParameters: pluginOptions.strictInjectionParameters,
       strictStandalone: pluginOptions.strictStandalone,
@@ -1431,6 +1457,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       enableI18nLegacyMessageIdFormat: pluginOptions.enableI18nLegacyMessageIdFormat,
       i18nPreserveWhitespaceForLegacyExtraction:
         pluginOptions.i18nPreserveWhitespaceForLegacyExtraction,
+      i18nNormalizeLineEndingsInICUs: pluginOptions.i18nNormalizeLineEndingsInICUs,
+      onlyExplicitDeferDependencyImports: pluginOptions.onlyExplicitDeferDependencyImports,
       forbidOrphanComponents: pluginOptions.forbidOrphanComponents,
       strictInjectionParameters: pluginOptions.strictInjectionParameters,
       strictStandalone: pluginOptions.strictStandalone,
@@ -1456,13 +1484,6 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           `The plugin does not apply the tsconfig's value: this build uses ${used[option]}. ` +
           `To align them, pass \`${option}: ${suggested}\` to angular() ` +
           `(or change the tsconfig).`,
-      )
-    }
-    if (fromTsconfig.i18nNormalizeLineEndingsInICUs === true) {
-      logger.warn(
-        `[@oxc-angular/vite] ${name} sets angularCompilerOptions.i18nNormalizeLineEndingsInICUs ` +
-          `to true, which the plugin does not support: a CRLF line ending in the ` +
-          `expression of an ICU stays in the message.`,
       )
     }
   }
@@ -1595,14 +1616,15 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             // initializer put in `id`; a second decodeURIComponent would
             // corrupt ids containing a literal `%` (e.g. `a%2Fb.ts`, or a
             // bare `%` which throws URIError).
-            const componentId = requestUrl.searchParams.get('c')
+            const hmrId = requestUrl.searchParams.get('c')
 
-            if (!componentId) {
+            if (!hmrId) {
               res.statusCode = 400
               res.end()
               return
             }
 
+            const componentId = componentOfHmrId.get(hmrId) ?? hmrId
             const atIndex = componentId.lastIndexOf('@')
 
             // Validate component ID format: should be "filePath@ClassName"
@@ -1655,7 +1677,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               // message names, the Angular version and the file path behind
               // error locations match), same metadata evaluation (imported
               // values included), same style finishing. A class the transform
-              // did not compile, or whose template is empty (the truncate
+              // did not compile, or whose template file is empty (the truncate
               // phase of an atomic write), gets no module.
               //
               // The compiler cannot read files, so it names the resources it
@@ -1813,7 +1835,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               server.ws.send({
                 type: 'custom',
                 event: 'angular:invalidate',
-                data: { id: encodeURIComponent(componentId), message: errorMessage, error: true },
+                data: { id: encodeURIComponent(hmrId), message: errorMessage, error: true },
               })
 
               res.setHeader('Content-Type', 'text/javascript')
@@ -2179,7 +2201,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
 
           // Track component IDs for HMR — one entry per @Component class.
           if (pluginOptions.liveReload) {
-            // templateUpdates is keyed by `filePath@ClassName` (NAPI HashMap → JS object).
+            // templateUpdates is keyed by HMR id (NAPI HashMap → JS object).
             const templateUpdateKeys = Object.keys(result.templateUpdates)
             debugTransform(
               'transform %s templateUpdates=%O deps=%O',
@@ -2188,10 +2210,13 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               dependencies,
             )
             const classNamesInFile = new Set<string>()
-            for (const componentId of templateUpdateKeys) {
-              const atIdx = componentId.lastIndexOf('@')
+            for (const hmrId of templateUpdateKeys) {
+              const atIdx = hmrId.lastIndexOf('@')
               if (atIdx === -1) continue
-              classNamesInFile.add(componentId.slice(atIdx + 1))
+              const className = hmrId.slice(atIdx + 1)
+              classNamesInFile.add(className)
+              hmrIds.set(`${id}@${className}`, hmrId)
+              componentOfHmrId.set(hmrId, `${id}@${className}`)
             }
             // Prune pending updates for components that USED to be in this
             // file but no longer are (e.g. a class was renamed or removed).
@@ -2318,7 +2343,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           const mod = ctx.server.moduleGraph.getModuleById(componentFile)
           if (mod) ctx.server.moduleGraph.invalidateModule(mod)
 
-          const encodedId = encodeURIComponent(componentId)
+          const encodedId = encodeURIComponent(hmrIds.get(componentId) ?? componentId)
           debugHmr('sending angular:component-update id=%s', encodedId)
           ctx.server.ws.send({
             type: 'custom',

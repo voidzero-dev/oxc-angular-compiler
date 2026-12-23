@@ -4,8 +4,12 @@
 //! instructions of the newer output. Every expectation comes from the published
 //! `@angular/compiler` of the version it names (JIT facade).
 
+#[path = "utils/parser_error.rs"]
+mod parser_error;
+
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::{AngularVersion, TransformOptions, transform_angular_file};
+use parser_error::without_parser_position;
 
 /// The code of a component with this template without white space, or the errors.
 fn compile(template: &str, version: &str) -> Result<String, Vec<String>> {
@@ -22,7 +26,7 @@ export class C {{}}"
     if result.diagnostics.is_empty() {
         Ok(result.code.chars().filter(|c| !c.is_whitespace()).collect())
     } else {
-        Err(result.diagnostics.iter().map(|d| d.message.to_string()).collect())
+        Err(result.diagnostics.iter().map(|d| without_parser_position(&d.message)).collect())
     }
 }
 
@@ -418,4 +422,53 @@ fn trigger_without_placeholder_is_an_error_before_20_0_1() {
     }
     let template = "@defer (on hover) {a} @placeholder {b}";
     assert_code(template, "20.0.1", "ɵɵdeferOnHover(null");
+}
+
+#[test]
+fn interpolation_errors_are_at_the_whole_text_before_20_1() {
+    let errors = |version: &str| {
+        let allocator = Allocator::default();
+        let source = "import { Component } from '@angular/core';
+@Component({ selector: 'c', template: `<p title=\"x {{ a b }}\">x {{ c d }} {{ e( }}</p>` })
+export class C {}";
+        let options = TransformOptions {
+            angular_version: AngularVersion::parse(version),
+            ..Default::default()
+        };
+        transform_angular_file(&allocator, "/x/c.ts", source, Some(&options), None)
+            .diagnostics
+            .iter()
+            .map(|d| {
+                let message = without_parser_position(&d.message);
+                format!("{} {message}", d.help.as_deref().unwrap_or_default())
+            })
+            .collect::<Vec<_>>()
+    };
+    for version in ["19.0.0", "19.2.20", "20.0.7", "20.1.0-next.3"] {
+        assert_eq!(
+            errors(version),
+            [
+                "/x/c.ts:2:50 Unexpected token 'b' at column 4 in [x {{ a b }}]",
+                "/x/c.ts:2:63 Unexpected token 'd' at column 4 in [x {{ c d }} {{ e( }}]",
+                "/x/c.ts:2:63 Unexpected end of expression: x {{ c d }} {{ e( }} at the end of the \
+                 expression [x {{ c d }} {{ e( }}]",
+                "/x/c.ts:2:63 Missing expected ) at the end of the expression \
+                 [x {{ c d }} {{ e( }}]",
+            ],
+            "{version}"
+        );
+    }
+    for version in ["20.1.0-rc.0", "20.3.0", "22.3.0"] {
+        assert_eq!(
+            errors(version),
+            [
+                "/x/c.ts:2:52 Unexpected token 'b' at column 4 in [ a b ]",
+                "/x/c.ts:2:65 Unexpected token 'd' at column 4 in [ c d ]",
+                "/x/c.ts:2:75 Unexpected end of expression:  e(  at the end of the expression \
+                 [ e( ]",
+                "/x/c.ts:2:75 Missing expected ) at the end of the expression [ e( ]",
+            ],
+            "{version}"
+        );
+    }
 }

@@ -273,8 +273,8 @@ export interface ComponentHmrUpdateOptions {
 export interface ComponentHmrUpdateResult {
   /**
    * The update module, or an empty string when there is nothing to send:
-   * the class is not a compiled `@Component`, its template is empty, its
-   * `templateUrl` is missing from the resources (see `missingTemplateUrl`),
+   * the class is not a compiled `@Component`, its `templateUrl` is empty or
+   * missing from the resources (see `missingTemplateUrl`),
    * or compiling failed (see `errors`).
    */
   hmrModule: string
@@ -1275,6 +1275,31 @@ export interface TransformOptions {
    */
   i18nPreserveWhitespaceForLegacyExtraction?: boolean
   /**
+   * The `i18nNormalizeLineEndingsInICUs` Angular compiler option.
+   *
+   * When `true`, `\r\n` in the switch value of an ICU of a `templateUrl` file is read as `\n`,
+   * as everywhere else in a template, which changes the ids of the messages with such an ICU.
+   * Set it to the value that the translations were extracted with. Defaults to `false`.
+   */
+  i18nNormalizeLineEndingsInICUs?: boolean
+  /**
+   * The `externalRuntimeStyles` Angular compiler option, for a development server that serves
+   * the stylesheets itself.
+   *
+   * When `true`, the files of `styleUrl`, `styleUrls` and the template's stylesheet `<link>`s
+   * need no `resolvedResources`: the component names them, resolved against its file, in
+   * `ɵɵExternalStylesFeature`, and the runtime loads them. Inline styles stay in the
+   * component. Defaults to `false`.
+   */
+  externalRuntimeStyles?: boolean
+  /**
+   * The `onlyExplicitDeferDependencyImports` Angular compiler option.
+   *
+   * When `true`, `@defer` loads only the classes of `deferredImports` with a dynamic
+   * `import()`, none of `imports`. Defaults to `false`.
+   */
+  onlyExplicitDeferDependencyImports?: boolean
+  /**
    * The `forbidOrphanComponents` Angular compiler option
    * (`angularCompilerOptions.forbidOrphanComponents` in `tsconfig.json`).
    *
@@ -1299,17 +1324,18 @@ export interface TransformOptions {
    * resolve against the working directory.
    *
    * When set, `ɵsetClassDebugInfo`'s `filePath` is relative to the first
-   * root that contains the file (and left out when none does). The names of
-   * `goog.getMsg` messages contain the shortest path relative to a root.
-   * When unset, both have the path given to the transform.
+   * root that contains the file (and left out when none does), and so is the
+   * path in the component IDs of HMR. The names of `goog.getMsg` messages
+   * contain the shortest path relative to a root. When unset, all have the
+   * path given to the transform.
    */
   rootDirs?: Array<string>
   /**
    * TypeScript's `ts.sys.useCaseSensitiveFileNames`. When `false` (macOS
    * and Windows by default), the paths made relative to `rootDirs` are
-   * lowercased, like ngtsc does: `ɵsetClassDebugInfo`'s `filePath` and the
-   * `ɵɵattachSourceLocations` path. The HMR id keeps its case. Defaults to
-   * `true`.
+   * lowercased, like ngtsc does: `ɵsetClassDebugInfo`'s `filePath`, the
+   * `ɵɵattachSourceLocations` path and the component IDs of HMR. Defaults
+   * to `true`.
    */
   useCaseSensitiveFileNames?: boolean
   /**

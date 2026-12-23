@@ -23,13 +23,15 @@ use crate::util::chars::js_trim;
 
 use super::lexer::{Lexer, Token};
 use super::{TemplateBindingParseResult, is_comment_only, strip_comments};
+use crate::diagnostics::PARSER_ERROR;
 use crate::parser::{MAX_CALL_STACK_ERROR, TemplateSyntax, depth_limit_reached, depth_limits};
 
 /// Angular's error for an interpolation with a blank expression (`{{ }}`), raised by
 /// `splitInterpolation`; `column` is the offset of the `{{` in `input`.
 pub fn blank_interpolation_error(column: usize, input: &str) -> String {
     format!(
-        "Blank expressions are not allowed in interpolated strings at column {column} in [{input}]"
+        "{PARSER_ERROR}Blank expressions are not allowed in interpolated strings at column {column} \
+         in [{input}]"
     )
 }
 
@@ -38,7 +40,8 @@ pub fn blank_interpolation_error(column: usize, input: &str) -> String {
 /// in `input`.
 pub fn comment_only_interpolation_error(column: usize, input: &str) -> String {
     format!(
-        "Interpolation expression cannot only contain a comment at column {column} in [{input}]"
+        "{PARSER_ERROR}Interpolation expression cannot only contain a comment at column {column} \
+         in [{input}]"
     )
 }
 
@@ -255,7 +258,8 @@ impl<'a> Parser<'a> {
         {
             // `{{{{` and `}}}}` give `{{` and `}}`.
             let error_msg = format!(
-                "Got interpolation ({{{{}}}}) where expression was expected at column 0 in [{}]",
+                "{PARSER_ERROR}Got interpolation ({{{{}}}}) where expression was expected at \
+                 column 0 in [{}]",
                 self.source
             );
             self.errors.push(ParseError::new(Default::default(), error_msg));
@@ -968,10 +972,11 @@ impl<'a> Parser<'a> {
     }
 
     /// Records an error located at the token with index `token_index`, without
-    /// skipping. Angular's message: `{message} {location} [{input}]`.
+    /// skipping. Angular's message: `Parser Error: {message} {location} [{input}]`, which
+    /// [`with_parser_position`](crate::diagnostics::with_parser_position) ends.
     fn push_error_at_token(&mut self, message: &str, token_index: usize) {
         let location = self.location_text(token_index);
-        let error_msg = format!("{message} {location} [{}]", self.error_input());
+        let error_msg = format!("{PARSER_ERROR}{message} {location} [{}]", self.error_input());
         self.errors.push(ParseError::new(Default::default(), error_msg));
     }
 

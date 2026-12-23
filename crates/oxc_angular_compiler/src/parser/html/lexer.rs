@@ -548,6 +548,9 @@ pub struct HtmlLexer<'a> {
     entity_error: Option<EntityError>,
     /// Enable escape sequence processing (for inline template strings).
     escaped_string: bool,
+    /// Whether the line endings in the switch value of an ICU are normalized
+    /// (`i18nNormalizeLineEndingsInICUs`).
+    normalize_icu_line_endings: bool,
     /// Enable block tokenization (default: true).
     /// When enabled, standalone `}` characters become BLOCK_CLOSE tokens.
     tokenize_blocks: bool,
@@ -594,6 +597,7 @@ impl<'a> HtmlLexer<'a> {
             tag_stopped: false,
             entity_error: None,
             escaped_string: false,
+            normalize_icu_line_endings: false,
             tokenize_blocks: true, // default to true like Angular
             tokenize_let: true,    // default to true like Angular
             syntax: TemplateSyntax::LATEST,
@@ -629,6 +633,12 @@ impl<'a> HtmlLexer<'a> {
     /// Enables escape sequence processing (for inline template strings).
     pub fn with_escaped_string(mut self, enabled: bool) -> Self {
         self.escaped_string = enabled;
+        self
+    }
+
+    /// Normalizes the line endings in the switch value of an ICU, as everywhere else in a template.
+    pub fn with_normalized_icu_line_endings(mut self, enabled: bool) -> Self {
+        self.normalize_icu_line_endings = enabled;
         self
     }
 
@@ -752,7 +762,7 @@ impl<'a> HtmlLexer<'a> {
                             let icu_switch = before(1) == Some(HtmlTokenType::ExpansionFormStart);
                             let icu_type = before(1) == Some(HtmlTokenType::RawText)
                                 && before(2) == Some(HtmlTokenType::ExpansionFormStart);
-                            !icu_switch && !icu_type
+                            !(icu_switch && !self.normalize_icu_line_endings) && !icu_type
                         }
                         _ => false,
                     }
@@ -3539,6 +3549,11 @@ impl<'a> HtmlLexer<'a> {
             self.error("Unexpected character \"EOF\"");
             return;
         }
+        let condition = if self.normalize_icu_line_endings {
+            self.normalize_plain_line_endings(&condition)
+        } else {
+            condition
+        };
         self.tokens.push(HtmlToken::with_part(
             HtmlTokenType::RawText,
             &condition,

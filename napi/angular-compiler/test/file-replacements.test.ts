@@ -360,9 +360,7 @@ describe('fileReplacements', () => {
       const component = await server.transformRequest('/src/replacements/app.component.prod.ts')
       expect(component?.code).toContain('angular:component-update')
       expect(component?.code).toContain(
-        encodeURIComponent(
-          `${normalizePath(join(root, 'src/replacements/app.component.prod.ts'))}@AppComponent`,
-        ),
+        encodeURIComponent('src/replacements/app.component.prod.ts@AppComponent'),
       )
     } finally {
       await server.close()

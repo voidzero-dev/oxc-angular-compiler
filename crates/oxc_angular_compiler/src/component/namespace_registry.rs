@@ -23,6 +23,8 @@ pub struct NamespaceRegistry<'a> {
     /// newly assigned alias is uniquified against this set (and against
     /// aliases the registry itself assigned earlier).
     used_names: FxHashSet<String>,
+    /// What the aliases start with.
+    prefix: &'static str,
     /// Counter for next alias index (starts at 1, since i0 is reserved for @angular/core)
     next_index: usize,
     /// The allocator for creating atoms
@@ -37,6 +39,12 @@ impl<'a> NamespaceRegistry<'a> {
         Self::with_file_scope(allocator, None, None)
     }
 
+    /// Creates the registry of an HMR update function, which declares the modules it is passed
+    /// as `ɵhmr0`, `ɵhmr1`, ..., like ngtsc's (`extractHmrDependencies`).
+    pub fn for_hmr_update(allocator: &'a Allocator) -> Self {
+        Self::with_prefix(allocator, "ɵhmr", None, None)
+    }
+
     /// Creates a namespace registry that is aware of the file's existing names.
     ///
     /// `reused_core_alias` is the local name of an existing
@@ -49,7 +57,17 @@ impl<'a> NamespaceRegistry<'a> {
         reused_core_alias: Option<Ident<'a>>,
         used_names: Option<FxHashSet<String>>,
     ) -> Self {
+        Self::with_prefix(allocator, "i", reused_core_alias, used_names)
+    }
+
+    fn with_prefix(
+        allocator: &'a Allocator,
+        prefix: &'static str,
+        reused_core_alias: Option<Ident<'a>>,
+        used_names: Option<FxHashSet<String>>,
+    ) -> Self {
         let mut registry = Self {
+            prefix,
             modules: FxHashMap::default(),
             reused_modules: FxHashSet::default(),
             used_names: used_names.unwrap_or_default(),
@@ -63,7 +81,7 @@ impl<'a> NamespaceRegistry<'a> {
                 registry.reused_modules.insert(core_module);
                 alias
             }
-            None => registry.unique_name(crate::r3::identifiers::CORE_ALIAS),
+            None => registry.unique_name(&format!("{prefix}0")),
         };
         registry.modules.insert(core_module, core_alias);
         registry
@@ -102,10 +120,15 @@ impl<'a> NamespaceRegistry<'a> {
 
         // Assign new alias. `next_index` is consumed even when the name needs
         // a uniquifying suffix, matching ImportManager's `nextUniqueIndex++`.
-        let alias = self.unique_name(&format!("i{}", self.next_index));
+        let alias = self.unique_name(&format!("{}{}", self.prefix, self.next_index));
         self.next_index += 1;
         self.modules.insert(*module_path, alias);
         alias
+    }
+
+    /// The module `alias` stands for.
+    pub fn module_of(&self, alias: &str) -> Option<Ident<'a>> {
+        self.modules.iter().find(|(_, name)| name.as_str() == alias).map(|(module, _)| *module)
     }
 
     /// Get all registered modules and their aliases.

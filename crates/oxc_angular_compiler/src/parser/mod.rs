@@ -145,6 +145,10 @@ pub struct ParseTemplateOptions {
     /// Whether to tokenize ICU expansion forms.
     pub tokenize_expansion_forms: bool,
 
+    /// Whether the line endings in the switch value of an ICU are normalized: for an inline
+    /// template, or with `i18nNormalizeLineEndingsInICUs`.
+    pub i18n_normalize_line_endings_in_icus: bool,
+
     /// The syntax the target Angular version reads.
     pub syntax: TemplateSyntax,
 

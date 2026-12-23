@@ -3,11 +3,13 @@
 pub mod chars;
 mod deferred_time;
 pub(crate) mod legacy_animation;
+mod line_index;
 pub(crate) mod lone_surrogate;
 mod parse_util;
 mod type_extract;
 
 pub use deferred_time::*;
+pub use line_index::LineIndex;
 pub use parse_util::*;
 pub use type_extract::*;
 
@@ -28,17 +30,7 @@ pub fn plain_run(text: &[u8]) -> usize {
 /// `getLineAndCharacterOfPosition` (which `ngc` reports) and Babel count them: a
 /// column counts UTF-16 code units, and a line ends at LF, CR, CRLF, U+2028 or U+2029.
 pub fn line_and_column(text: &str, offset: u32) -> (usize, usize) {
-    let end = (offset as usize).min(text.len());
-    let (mut line, mut column) = (1, 1);
-    for (i, ch) in text[..end].char_indices() {
-        match ch {
-            // The LF of a CRLF ends the line.
-            '\r' if text[i + 1..].starts_with('\n') => column += 1,
-            '\n' | '\r' | '\u{2028}' | '\u{2029}' => (line, column) = (line + 1, 1),
-            _ => column += ch.len_utf16(),
-        }
-    }
-    (line, column)
+    line_index::count(text, 0, (offset as usize).min(text.len()), (1, 1))
 }
 
 /// [`line_and_column`] of a byte offset in the text of a whole file, which may start

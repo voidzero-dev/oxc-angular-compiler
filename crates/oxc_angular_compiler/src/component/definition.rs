@@ -407,7 +407,7 @@ fn generate_cmp_definition<'a>(
     // - For Emulated mode: apply CSS scoping via compileStyles/encapsulate_style
     // - For None/ShadowDom: use styles as-is
     // - If no styles and Emulated: downgrade encapsulation to None
-    let mut has_styles = false;
+    let mut has_styles = !metadata.external_styles.is_empty();
     let mut effective_encapsulation = metadata.encapsulation;
 
     // CSS scoping uses %COMP% as a placeholder that Angular's runtime replaces
@@ -698,6 +698,9 @@ fn generate_constructor_factory<'a>(
     ));
 
     // return new (__ngFactoryType__ || ComponentClass)(deps...);
+    if !deps.is_empty() {
+        statements.push(OutputStatement::TsIgnore);
+    }
     statements.push(OutputStatement::Return(Box::new_in(
         ReturnStatement { value: new_expr, source_span: None },
         &allocator,
