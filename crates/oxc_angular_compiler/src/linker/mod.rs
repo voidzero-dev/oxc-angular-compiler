@@ -1233,9 +1233,12 @@ fn link_class_metadata_async(
 ///   - `propertyName: [InputFlags, "publicName", "declaredName"?, transform?]` (array format)
 ///
 /// InputFlags: None=0, SignalBased=1, HasDecoratorInputTransform=2
-fn link_inputs(meta: AstObject<'_>, source: &str) -> Result<Option<String>, LinkError> {
-    let Some(inputs) = meta.object("inputs")? else { return Ok(None) };
+///
+/// Also tells whether an input has a transform.
+fn link_inputs(meta: AstObject<'_>, source: &str) -> Result<(Option<String>, bool), LinkError> {
+    let Some(inputs) = meta.object("inputs")? else { return Ok((None, false)) };
     let mut entries: Vec<String> = Vec::new();
+    let mut has_transform = false;
 
     for (key, value) in inputs.literal_entries() {
         let (public_name, declared_name, is_signal, transform) = if value.is_object() {
@@ -1274,6 +1277,7 @@ fn link_inputs(meta: AstObject<'_>, source: &str) -> Result<Option<String>, Link
         let key = quote_key(&key);
         let public = escape_string_for_linker(&public_name);
         let declared = || escape_string_for_linker(&declared_name);
+        has_transform |= transform.is_some();
         entries.push(if let Some(transform) = transform {
             format!("{key}: [{flags}, {public}, {}, {}]", declared(), transform.source(source))
         } else if public_name != declared_name {
@@ -1285,7 +1289,7 @@ fn link_inputs(meta: AstObject<'_>, source: &str) -> Result<Option<String>, Link
         });
     }
 
-    Ok((!entries.is_empty()).then(|| format!("{{ {} }}", entries.join(", "))))
+    Ok(((!entries.is_empty()).then(|| format!("{{ {} }}", entries.join(", "))), has_transform))
 }
 
 /// A directive's `outputs` for the definition. The Angular linker reads each
@@ -1326,9 +1330,15 @@ fn link_directive<'a>(
 ) -> Result<(String, String), LinkError> {
     let fields = link_directive_fields(meta, source, ns, version, options, allocator, pool)?;
     let mut parts = fields.parts;
-    if let Some(features) =
-        build_features(meta, fields.host.as_ref(), source, ns, options.angular_version, false)?
-    {
+    if let Some(features) = build_features(
+        meta,
+        fields.host.as_ref(),
+        fields.has_input_transform,
+        source,
+        ns,
+        options.angular_version,
+        false,
+    )? {
         parts.push(format!("features: {features}"));
     }
 
@@ -1344,6 +1354,7 @@ struct DirectiveFields<'m> {
     host: Option<DeclaredHost<'m>>,
     is_standalone: bool,
     legacy_optional_chaining: bool,
+    has_input_transform: bool,
     /// The properties of the definition, in Angular's order.
     parts: Vec<String>,
     /// The declarations of the constants they use, as JS.
@@ -1421,7 +1432,8 @@ fn link_directive_fields<'a, 'm>(
         }
     }
 
-    if let Some(inputs) = link_inputs(meta, source)? {
+    let (inputs, has_input_transform) = link_inputs(meta, source)?;
+    if let Some(inputs) = inputs {
         parts.push(format!("inputs: {inputs}"));
     }
     if let Some(outputs) = link_outputs(meta)? {
@@ -1435,7 +1447,7 @@ fn link_directive_fields<'a, 'm>(
     if !is_standalone {
         parts.push("standalone: false".to_string());
     }
-    if angular_version.is_some_and(|v| v.supports_signals_flag())
+    if angular_version.is_some_and(|v| v.reads_signals_flag())
         && meta.boolean("isSignal")? == Some(true)
     {
         parts.push("signals: true".to_string());
@@ -1447,6 +1459,7 @@ fn link_directive_fields<'a, 'm>(
         host,
         is_standalone,
         legacy_optional_chaining,
+        has_input_transform,
         parts,
         declarations_js,
     })
@@ -1780,11 +1793,12 @@ fn declare_pooled_constants_js(pool: &mut ConstantPool<'_>, ns: &str) -> String 
 /// - `usesInheritance: true` → `ns.ɵɵInheritDefinitionFeature`
 /// - `usesOnChanges: true` → `ns.ɵɵNgOnChangesFeature`
 /// - `controlCreate: { passThroughInput }` → `ns.ɵɵControlFeature(passThroughInput)`
-/// Order is important: ProvidersFeature → HostDirectivesFeature → InheritDefinitionFeature → NgOnChangesFeature → ControlFeature
+/// Order is important: ProvidersFeature → InputTransformsFeature → HostDirectivesFeature → InheritDefinitionFeature → NgOnChangesFeature → ControlFeature
 /// (see packages/compiler/src/render3/view/compiler.ts:119-161)
 fn build_features(
     meta: AstObject<'_>,
     host: Option<&DeclaredHost<'_>>,
+    has_input_transform: bool,
     source: &str,
     ns: &str,
     angular_version: Option<AngularVersion>,
@@ -1808,6 +1822,11 @@ fn build_features(
         (None, None) => {}
     }
 
+    // InputTransformsFeature — before v19.1.7, for an input with a transform
+    if has_input_transform && angular_version.is_some_and(|v| v.needs_input_transforms_feature()) {
+        features.push(format!("{ns}.\u{0275}\u{0275}InputTransformsFeature"));
+    }
+
     // 2. HostDirectivesFeature — must come before InheritDefinitionFeature
     if let Some(host_directives) = host_directives_feature_arg(meta, source)? {
         features.push(format!("{ns}.\u{0275}\u{0275}HostDirectivesFeature({host_directives})"));
@@ -1825,8 +1844,11 @@ fn build_features(
 
     // 5. ControlFeature — for signal form directives declaring controlCreate
     //    `controlCreate: { passThroughInput: "formField" | null }`
-    //    emits `ɵɵControlFeature("formField")` or `ɵɵControlFeature(null)`
-    if let Some(control_create) = meta.object("controlCreate")? {
+    //    emits `ɵɵControlFeature("formField")` or `ɵɵControlFeature(null)`,
+    //    which an older core doesn't have and an older linker doesn't read
+    if angular_version.is_none_or(|v| v.supports_control_feature())
+        && let Some(control_create) = meta.object("controlCreate")?
+    {
         let pass_through = control_create.value("passThroughInput")?;
         let pass_through = if pass_through.is_null() {
             "null".to_string()
@@ -2129,6 +2151,7 @@ fn link_component<'a>(
         host,
         is_standalone,
         legacy_optional_chaining,
+        has_input_transform,
         mut parts,
         declarations_js: directive_declarations_js,
     } = link_directive_fields(meta, source, ns, version, options, allocator, pool)?;
@@ -2172,6 +2195,7 @@ fn link_component<'a>(
     if let Some(features) = build_features(
         meta,
         host.as_ref(),
+        has_input_transform,
         source,
         ns,
         options.angular_version,

@@ -474,3 +474,43 @@ fn a_declaration_for_a_newer_angular_is_an_error() {
     let body = "C.ɵpipe = i0.ɵɵngDeclarePipe({ minVersion: \"99.0.0\", version: \"99.0.0\", ngImport: i0, type: C, name: \"c\" });";
     assert!(link_file(body, &LinkOptions::default()).linked);
 }
+
+/// Up to 19.1.6 the runtime runs input transforms only through a feature, and before 21.2 it has no
+/// `ɵɵControlFeature`.
+#[test]
+fn features_follow_the_application_version() {
+    let link = |body: &str, app: &str| {
+        let options =
+            LinkOptions { angular_version: AngularVersion::parse(app), ..LinkOptions::default() };
+        let result = link_file(body, &options);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        result.code
+    };
+    let transform = directive(
+        "inputs: { a: [\"a\", \"a\", t] }, hostDirectives: [{ directive: H }], providers: []",
+    )
+    .replace("22.0.0", "18.0.0");
+    for (app, has_feature) in
+        [("19.0.0", true), ("19.1.6", true), ("19.1.7", false), ("22.3.4", false)]
+    {
+        let code = link(&transform, app);
+        assert_eq!(
+            code.contains("features: [i0.ɵɵProvidersFeature([]), i0.ɵɵInputTransformsFeature, i0.ɵɵHostDirectivesFeature([H])]"),
+            has_feature,
+            "{app}:\n{code}"
+        );
+        assert_eq!(code.contains("InputTransformsFeature"), has_feature, "{app}:\n{code}");
+    }
+    let signal = r#"C.ɵcmp = i0.ɵɵngDeclareComponent({ minVersion: "17.1.0", version: "18.0.0", ngImport: i0, type: C, selector: "c", template: "", inputs: { a: { classPropertyName: "a", publicName: "a", isSignal: true, isRequired: false, transformFunction: null } } });"#;
+    assert!(!link(signal, "19.0.0").contains("features"));
+
+    let control = directive("controlCreate: { passThroughInput: null }");
+    for (app, has_feature) in [("21.1.0", false), ("21.2.0", true), ("22.3.4", true)] {
+        let code = link(&control, app);
+        assert_eq!(
+            code.contains("features: [i0.ɵɵControlFeature(null)]"),
+            has_feature,
+            "{app}:\n{code}"
+        );
+    }
+}
