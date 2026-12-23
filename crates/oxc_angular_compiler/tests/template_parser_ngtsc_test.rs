@@ -1,0 +1,227 @@
+//! What the template parser makes of unusual markup, checked against ngtsc.
+//!
+//! Every expected template function, message and offset is what
+//! `@angular/compiler-cli` 22.3.3 gives for the same inline template.
+
+use oxc_allocator::Allocator;
+use oxc_angular_compiler::{TransformOptions, TransformResult, transform_angular_file};
+
+const PREFIX: &str = "import { Component } from '@angular/core';\n\
+     @Component({ selector: 'x', standalone: false, template: `";
+
+fn transform(template: &str) -> TransformResult {
+    let source = format!("{PREFIX}{template}` }})\nexport class X {{ [k: string]: any }}\n");
+    let allocator = Allocator::default();
+    transform_angular_file(&allocator, "x.ts", &source, Some(&TransformOptions::default()), None)
+}
+
+/// `code` without the whitespace outside its strings, and without the parentheses this emitter
+/// puts directly inside other ones.
+fn compact(code: &str) -> String {
+    let mut out: Vec<char> = Vec::with_capacity(code.len());
+    let mut quote = None;
+    // The start of each open pair of parentheses, and of the pair that ended last.
+    let mut open = Vec::new();
+    let mut last_pair = None;
+    let mut chars = code.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(_) if c == '\\' => {
+                out.push(c);
+                out.extend(chars.next());
+                continue;
+            }
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if matches!(c, '"' | '\'' | '`') => quote = Some(c),
+            None if c.is_whitespace() => continue,
+            None if c == '(' => open.push(out.len()),
+            None if c == ')' => {
+                let start = open.pop().expect("balanced parentheses");
+                if last_pair == Some((start + 1, out.len())) {
+                    out.pop();
+                    out.remove(start);
+                }
+                last_pair = Some((start, out.len() + 1));
+            }
+            None => {}
+        }
+        out.push(c);
+    }
+    out.into_iter().collect()
+}
+
+/// Checks the body of the template function of each `(template, body)`, written without
+/// whitespace and without the `i0.ɵɵ` of the instructions.
+#[track_caller]
+fn assert_output(cases: &[(&str, &str)]) {
+    for (template, expected) in cases {
+        let result = transform(template);
+        assert!(result.diagnostics.is_empty(), "`{template}`: {:?}", result.diagnostics);
+        let code = compact(&result.code);
+        let start = code.find("functionX_Template(").expect("a template function");
+        let start = start + code[start..].find('{').expect("a body") + 1;
+        let end = start + code[start..].find("},dependencies:").expect("the end of the body");
+        assert_eq!(&code[start..end].replace("i0.ɵɵ", ""), expected, "`{template}`");
+    }
+}
+
+/// Checks the errors of each `(template, [(offset, message)])`, in order. A `...` in a message
+/// stands for the hint Angular gives with an unexpected closing tag.
+#[track_caller]
+fn assert_errors(cases: &[(&str, &[(usize, &str)])]) {
+    const HINT: &str = " It may happen when the tag has already been closed by another tag. For more info see https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags";
+    for (template, expected) in cases {
+        let diagnostics = transform(template).diagnostics;
+        let errors: Vec<(usize, String)> = diagnostics
+            .iter()
+            .map(|d| {
+                let label = d.labels.first().unwrap_or_else(|| panic!("expected a label: {d:?}"));
+                (label.offset() as usize - PREFIX.len(), d.message.replace(HINT, "..."))
+            })
+            .collect();
+        let errors: Vec<(usize, &str)> = errors.iter().map(|(at, m)| (*at, m.as_str())).collect();
+        assert_eq!(&errors, expected, "`{template}`");
+    }
+}
+
+/// A void element is open like any other until the next text, comment, block, `@let` or tag
+/// closes it, so its parent is not closed by that tag.
+#[test]
+fn void_elements_are_open_until_the_next_node() {
+    assert_output(&[
+        (
+            "<ul><li>a<br><li>b</ul>",
+            "if(rf&1){elementStart(0,\"ul\")(1,\"li\");text(2,\"a\");element(3,\"br\");elementStart(4,\"li\");text(5,\"b\");elementEnd()()();}",
+        ),
+        (
+            "<p>a<img><div>b</div></p>",
+            "if(rf&1){elementStart(0,\"p\");text(1,\"a\");element(2,\"img\");elementStart(3,\"div\");text(4,\"b\");elementEnd()();}",
+        ),
+        ("<br><!-- c --><br>x", "if(rf&1){element(0,\"br\")(1,\"br\");text(2,\"x\");}"),
+        (
+            "<br>@if (a) {<hr>}<br>",
+            "if(rf&1){element(0,\"br\");conditionalCreate(1,X_Conditional_1_Template,1,0,\"hr\");element(2,\"br\");}if(rf&2){advance();conditional(ctx.a?1:-1);}",
+        ),
+        (
+            "@if (a) {<br>}<br>@let v = a;{{ v }}",
+            "if(rf&1){conditionalCreate(0,X_Conditional_0_Template,1,0,\"br\");element(1,\"br\");text(2);}if(rf&2){conditional(ctx.a?0:-1);constv_r1=ctx.a;advance(2);textInterpolate(v_r1);}",
+        ),
+        ("<br><![CDATA[x]]>", "if(rf&1){element(0,\"br\");text(1,\"x\");}"),
+        ("<p><input></p>", "if(rf&1){elementStart(0,\"p\");element(1,\"input\");elementEnd();}"),
+    ]);
+    assert_errors(&[
+        ("<p>a<img> <div>b</div></p>", &[(22, "Unexpected closing tag \"p\"....")]),
+        ("<br></br>", &[(4, "Void elements do not have end tags \"br\"")]),
+    ]);
+}
+
+/// A start tag closes the innermost element only, even if it could close the next one too.
+#[test]
+fn an_implied_end_tag_closes_one_element() {
+    assert_output(&[
+        (
+            "<select><optgroup><option>a<optgroup><option>b</select>",
+            "if(rf&1){elementStart(0,\"select\")(1,\"optgroup\")(2,\"option\");text(3,\"a\");elementEnd();elementStart(4,\"optgroup\")(5,\"option\");text(6,\"b\");elementEnd()()()();}",
+        ),
+        (
+            "<ruby><rtc><rt>a<rb>b</ruby>",
+            "if(rf&1){elementStart(0,\"ruby\")(1,\"rtc\")(2,\"rt\");text(3,\"a\");elementEnd();elementStart(4,\"rb\");text(5,\"b\");elementEnd()()();}",
+        ),
+        (
+            "<p>a<p>b<p>c",
+            "if(rf&1){elementStart(0,\"p\");text(1,\"a\");elementEnd();elementStart(2,\"p\");text(3,\"b\");elementEnd();elementStart(4,\"p\");text(5,\"c\");elementEnd();}",
+        ),
+    ]);
+}
+
+/// Tag definitions are looked up by the full name: `:svg:p` is closed by no child or parent, keeps
+/// its first line feed, and `:svg:pre` is not exempt from whitespace removal.
+#[test]
+fn elements_in_a_namespace_have_no_html_tag_definition() {
+    assert_output(&[
+        (
+            "<svg><p>a<div>b</div></p></svg>",
+            "if(rf&1){namespaceSVG();elementStart(0,\"svg\")(1,\"p\");text(2,\"a\");elementStart(3,\"div\");text(4,\"b\");elementEnd()()();}",
+        ),
+        (
+            "<svg><li>a<li>b</li></li></svg>",
+            "if(rf&1){namespaceSVG();elementStart(0,\"svg\")(1,\"li\");text(2,\"a\");elementStart(3,\"li\");text(4,\"b\");elementEnd()()();}",
+        ),
+        (
+            "<svg><br>x</br></svg>",
+            "if(rf&1){namespaceSVG();elementStart(0,\"svg\")(1,\"br\");text(2,\"x\");elementEnd()();}",
+        ),
+        (
+            "<svg><g><pre>\nx</pre></g></svg>",
+            "if(rf&1){namespaceSVG();elementStart(0,\"svg\")(1,\"g\")(2,\"pre\");text(3,\"\\nx\");elementEnd()()();}",
+        ),
+        (
+            "<svg><pre>  a  b </pre></svg>",
+            "if(rf&1){namespaceSVG();elementStart(0,\"svg\")(1,\"pre\");text(2,\" a b \");elementEnd()();}",
+        ),
+        ("<pre>\nx</pre>", "if(rf&1){elementStart(0,\"pre\");text(1,\"x\");elementEnd();}"),
+        (
+            "<pre>  a  b </pre>",
+            "if(rf&1){elementStart(0,\"pre\");text(1,\"  a  b \");elementEnd();}",
+        ),
+    ]);
+    assert_errors(&[("<svg><li>a</svg>", &[(10, "Unexpected closing tag \":svg:svg\"....")])]);
+}
+
+/// An end tag takes the namespace of the element it is in, as a start tag does.
+#[test]
+fn end_tags_match_the_full_name() {
+    assert_output(&[
+        (
+            "<svg:rect>x</rect>",
+            "if(rf&1){namespaceSVG();elementStart(0,\"rect\");text(1,\"x\");elementEnd();}",
+        ),
+        (
+            "<svg:g><rect></rect></g>",
+            "if(rf&1){namespaceSVG();elementStart(0,\"g\");element(1,\"rect\");elementEnd();}",
+        ),
+        (
+            "<svg><g></svg:g></svg>",
+            "if(rf&1){namespaceSVG();elementStart(0,\"svg\");element(1,\"g\");elementEnd();}",
+        ),
+        (
+            "<svg:foreignObject><p>a</p></svg:foreignObject>",
+            "if(rf&1){namespaceSVG();elementStart(0,\"foreignObject\");namespaceHTML();elementStart(1,\"p\");text(2,\"a\");elementEnd()();}",
+        ),
+    ]);
+    assert_errors(&[(
+        "<div><svg:rect>a</div>b</div>",
+        &[
+            (16, "Unexpected closing tag \":svg:div\"...."),
+            (23, "Unexpected closing tag \":svg:div\"...."),
+        ],
+    )]);
+}
+
+/// The first line feed in `<pre>`, `<textarea>` and `<listing>` is dropped, but not one written as
+/// an entity. A CDATA section is read as any text.
+#[test]
+fn only_a_written_first_line_feed_is_dropped() {
+    assert_output(&[
+        ("<pre>&#10;x</pre>", "if(rf&1){elementStart(0,\"pre\");text(1,\"\\nx\");elementEnd();}"),
+        (
+            "<textarea>&#10;x</textarea>",
+            "if(rf&1){elementStart(0,\"textarea\");text(1,\"\\n\");text(2,\"x\");elementEnd();}",
+        ),
+        (
+            "<listing>&#10;x</listing>",
+            "if(rf&1){elementStart(0,\"listing\");text(1,\"\\nx\");elementEnd();}",
+        ),
+        ("<pre>\n&#10;x</pre>", "if(rf&1){elementStart(0,\"pre\");text(1,\"\\nx\");elementEnd();}"),
+        (
+            "<pre>\n{{ a }}</pre>",
+            "if(rf&1){elementStart(0,\"pre\");text(1);elementEnd();}if(rf&2){advance();textInterpolate(ctx.a);}",
+        ),
+        (
+            "<pre><![CDATA[\nx]]></pre>",
+            "if(rf&1){elementStart(0,\"pre\");text(1,\"x\");elementEnd();}",
+        ),
+        ("<b><![CDATA[]]></b>", "if(rf&1){element(0,\"b\");}"),
+    ]);
+}

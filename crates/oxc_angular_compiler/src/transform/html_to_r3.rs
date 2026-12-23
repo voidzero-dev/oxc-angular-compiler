@@ -27,14 +27,14 @@ use crate::ast::r3::{
     R3Variable, SecurityContext,
 };
 use crate::i18n::parser::{
-    I18nMessageFactory, element_full_name, extract_placeholder_name,
-    start_block_placeholder_signature, start_tag_placeholder_signature,
+    I18nMessageFactory, extract_placeholder_name, start_block_placeholder_signature,
+    start_tag_placeholder_signature,
 };
 use crate::i18n::placeholder::PlaceholderRegistry;
 use crate::parser::expression::{
     BindingParser, blank_interpolation_error, comment_only_interpolation_error, is_comment_only,
 };
-use crate::parser::html::{decode_entities_in_string, get_html_tag_definition, split_ns_name};
+use crate::parser::html::{decode_entities_in_string, split_ns_name};
 use crate::parser::{MAX_CALL_STACK_ERROR, depth_limit_reached, depth_limits};
 use crate::schema::{
     element_security_context_for, is_known_element, is_trusted_types_sink_at,
@@ -594,9 +594,6 @@ pub struct HtmlToR3Transform<'a> {
     ng_content_selectors: Vec<'a, Ident<'a>>,
     comment_nodes: Option<Vec<'a, R3Comment<'a>>>,
     processed_nodes: FxHashSet<usize>,
-    /// Prefix each open element passes to its children (`svg`, `math`, `xml`,
-    /// or empty), matching `getNsPrefix(parentName)` in `_getPrefix`.
-    namespace_stack: std::vec::Vec<String>,
     /// Depth counter for ngNonBindable. When > 0, bindings are suppressed.
     non_bindable_depth: u32,
     /// Depth counter for i18n context. When > 0, ICU expansions are emitted.
@@ -626,8 +623,6 @@ pub struct HtmlToR3Transform<'a> {
     message_names: MessagePlaceholderNames,
     /// Placeholder names from the message of the ICU being visited.
     icu_names: IcuPlaceholderNames,
-    /// Full names (`:svg:svg`) of the enclosing elements, for i18n placeholder names.
-    element_full_names: std::vec::Vec<String>,
     /// Whether i18n messages get legacy ids (`enableI18nLegacyMessageIdFormat`).
     legacy_message_ids: bool,
     /// The children of each element as parsed, before whitespace removal, keyed by the
@@ -762,7 +757,6 @@ impl<'a> HtmlToR3Transform<'a> {
             ng_content_selectors: Vec::new_in(&allocator),
             comment_nodes,
             processed_nodes: FxHashSet::default(),
-            namespace_stack: std::vec::Vec::new(),
             non_bindable_depth: 0,
             i18n_depth: 0,
             block_placeholder_counter: 0,
@@ -773,7 +767,6 @@ impl<'a> HtmlToR3Transform<'a> {
             sole_icu_message: None,
             message_names: MessagePlaceholderNames::default(),
             icu_names: IcuPlaceholderNames::default(),
-            element_full_names: std::vec::Vec::new(),
             legacy_message_ids: options.enable_i18n_legacy_message_id_format,
             untrimmed_children: FxHashMap::default(),
             in_i18n_message: false,
@@ -1139,30 +1132,15 @@ impl<'a> HtmlToR3Transform<'a> {
     fn visit_element(&mut self, element: &HtmlElement<'a>) -> Option<R3Node<'a>> {
         let raw_name = element.name.as_str();
 
-        // Angular's parser bakes the namespace into the element name with
-        // `_getPrefix` + `mergeNsAndName` (`:svg:rect`, `:xml:div`). The parser
-        // here keeps the local name plus an explicit `:ns:` prefix, so the
-        // upstream name is reconstructed and the inherited prefix is tracked
-        // on a stack.
-        let parent_prefix = self.current_prefix();
         // `<MyComp:iframe>` keeps the class in `name`. The host tag is what
         // `isTrustedTypesSink` and the binding security lookup see, including an
         // explicit prefix and a prefix inherited from the parent
         // (`:svg:ng-component`, `:svg:iframe`). No prefix and no local tag is
         // `tagName === null`.
-        let host_tag = if element.is_component {
-            Self::selectorless_host_tag(element, parent_prefix)
-        } else {
-            None
-        };
-        // `_getPrefix`: the explicit `:ns:` prefix wins, then the tag's implicit
-        // namespace (`svg`, `math`, `foreignObject`), then the parent's prefix —
-        // kept verbatim, so arbitrary prefixes like `:xml:` inherit too.
-        let resolved_name = if element.is_component {
-            String::new()
-        } else {
-            Self::resolve_element_name(raw_name, parent_prefix)
-        };
+        let host_tag = if element.is_component { element.host_tag() } else { None };
+        // Angular's parser bakes the namespace into the element name (`:svg:rect`, `:xml:div`).
+        let resolved_name =
+            if element.is_component { String::new() } else { element.full_name().into_owned() };
         let security_name = if element.is_component {
             Self::component_security_name(host_tag.as_deref(), self.angular_version)
         } else {
@@ -1173,15 +1151,6 @@ impl<'a> HtmlToR3Transform<'a> {
         };
         // Trusted Types and the script/style sets use the parser's full name.
         let qualified_name = resolved_name.to_ascii_lowercase();
-        // Children inherit this element's own resolved prefix, or nothing when
-        // its tag definition prevents namespace inheritance (`foreignObject`) or
-        // the host tag is `tagName === null`.
-        let child_prefix = if element.is_component {
-            Self::component_child_prefix(host_tag.as_deref())
-        } else {
-            Self::inheritable_prefix(&resolved_name)
-        };
-
         if element.is_component {
             // `visitComponent` does not run the element preparser. A class named
             // `Script` is not an HTML script. Unsupported hosts are the host tag
@@ -1253,10 +1222,6 @@ impl<'a> HtmlToR3Transform<'a> {
                 split_ns_name(raw_name).1 == "ng-template",
             );
 
-        // `child_prefix` is what children inherit; `foreignObject` already
-        // resolves to `:svg:foreignObject` and passes nothing on.
-        self.namespace_stack.push(child_prefix);
-
         // Check if element has ngNonBindable attribute
         let has_non_bindable =
             element.attrs.iter().any(|attr| attr.name.as_str() == "ngNonBindable");
@@ -1277,11 +1242,8 @@ impl<'a> HtmlToR3Transform<'a> {
                 let factory = I18nMessageFactory::new(false, true);
                 let source_file = self.i18n_source_file();
                 let meta = parse_i18n_meta(attr.value.as_str());
-                let element_name = self.element_i18n_name(&resolved_name, host_tag.as_deref());
-
                 let message = factory.create_message(
                     &element.children,
-                    Some(element_name),
                     Some(meta.meaning),
                     Some(meta.description),
                     Some(meta.custom_id),
@@ -1297,7 +1259,6 @@ impl<'a> HtmlToR3Transform<'a> {
                     {
                         Some(factory.create_message(
                             children,
-                            Some(element_name),
                             Some(meta.meaning),
                             Some(meta.description),
                             Some(meta.custom_id),
@@ -1365,14 +1326,11 @@ impl<'a> HtmlToR3Transform<'a> {
         }
 
         // Visit children
-        self.element_full_names
-            .push(self.element_i18n_name(&resolved_name, host_tag.as_deref()).to_string());
         let in_i18n_message = std::mem::replace(&mut self.in_i18n_message, has_i18n);
         // Angular's `extractDirectives` runs before the children are visited.
         let errors_before_children = self.errors.len();
         let children = self.visit_children(&element.children);
         self.in_i18n_message = in_i18n_message;
-        self.element_full_names.pop();
         // Consumed by the ICU child, if any; do not leak it to a later ICU.
         self.sole_icu_message = None;
 
@@ -1385,8 +1343,6 @@ impl<'a> HtmlToR3Transform<'a> {
         if has_i18n {
             self.i18n_depth -= 1;
         }
-
-        self.namespace_stack.pop();
 
         // Angular's `visitElement` and `visitComponent` collect the comments of the start tag after those of the
         // children; `NonBindableVisitor` collects none.
@@ -1538,20 +1494,10 @@ impl<'a> HtmlToR3Transform<'a> {
 
             // `tagName` is the resolved host tag (`_getComponentTagName`), so it
             // carries an explicit, implicit, or inherited prefix.
-            let tag_name = host_tag.map(|tag| Ident::from_in(tag.as_str(), &self.allocator));
+            let tag_name = host_tag.map(|tag| Ident::from_in(tag, &self.allocator));
 
-            // Compute full_name: "ComponentName:prefix:tag_name" or "ComponentName:tag_name"
-            let full_name = match &tag_name {
-                Some(tag) if tag.starts_with(':') => {
-                    // Namespace format: "MyComp:svg:rect" (tag_name already has :prefix:)
-                    Ident::from_in(&format!("{}{}", element.name, tag), &self.allocator)
-                }
-                Some(tag) => {
-                    // Simple format: "MyComp:div"
-                    Ident::from_in(&format!("{}:{}", element.name, tag), &self.allocator)
-                }
-                None => element.name,
-            };
+            // "ComponentName:prefix:tag_name" or "ComponentName:tag_name"
+            let full_name = Ident::from_in(element.full_name(), &self.allocator);
 
             // Create R3Component for uppercase element names
             let r3_component = R3Component {
@@ -1604,8 +1550,7 @@ impl<'a> HtmlToR3Transform<'a> {
 
     /// Visits an HTML component (selectorless component AST node).
     fn visit_html_component(&mut self, component: &HtmlComponent<'a>) -> Option<R3Node<'a>> {
-        let parent_prefix = self.current_prefix();
-        let host_tag = Self::component_node_host_tag(component, parent_prefix);
+        let host_tag = component.tag_name.as_ref().map(Ident::as_str);
         if let Some(tag) = host_tag.as_deref()
             && UNSUPPORTED_SELECTORLESS_TAGS.contains(&tag)
         {
@@ -1622,11 +1567,6 @@ impl<'a> HtmlToR3Transform<'a> {
             Self::component_security_name(host_tag.as_deref(), self.angular_version);
         let (attributes, inputs, outputs, references, _variables, template_attr, property_errors) =
             self.parse_attributes(&component.attrs, &security_name, i18n_element_name, false);
-
-        // Children inherit the host tag's prefix verbatim (`_getPrefix` uses
-        // `component.tagName` as the parent name), honoring
-        // `preventNamespaceInheritance` on hosts like `foreignObject`.
-        self.namespace_stack.push(Self::component_child_prefix(host_tag.as_deref()));
 
         // Check if component has ngNonBindable attribute
         let has_non_bindable =
@@ -1666,8 +1606,6 @@ impl<'a> HtmlToR3Transform<'a> {
         if has_i18n {
             self.i18n_depth -= 1;
         }
-
-        self.namespace_stack.pop();
 
         // `categorizePropertyAttributes`, after the children, before the errors of
         // Angular's transformer.
@@ -1711,104 +1649,6 @@ impl<'a> HtmlToR3Transform<'a> {
         }
 
         Some(result)
-    }
-
-    /// The name Angular's i18n placeholders are built from: the resolved element name
-    /// (`:svg:circle`), or the host tag for a selectorless component.
-    fn element_i18n_name<'n>(&self, resolved_name: &'n str, host_tag: Option<&'n str>) -> &'n str {
-        if resolved_name.is_empty() { host_tag.unwrap_or("") } else { resolved_name }
-    }
-
-    /// Prefix inherited from the innermost open element (`""` at the root).
-    fn current_prefix(&self) -> &str {
-        self.namespace_stack.last().map_or("", String::as_str)
-    }
-
-    /// `_getPrefix` + `mergeNsAndName`: explicit `:ns:` prefix, then the tag's
-    /// `implicitNamespacePrefix`, then the parent's prefix kept verbatim so
-    /// arbitrary prefixes (`:xml:div`) inherit.
-    fn resolve_element_name(raw_name: &str, parent_prefix: &str) -> String {
-        let (explicit_ns, local) = split_ns_name(raw_name);
-        if let Some(prefix) = explicit_ns {
-            return format!(":{prefix}:{local}");
-        }
-        let prefix = get_html_tag_definition(local)
-            .implicit_namespace_prefix
-            .map_or_else(|| parent_prefix.to_string(), str::to_string);
-        if prefix.is_empty() { local.to_string() } else { format!(":{prefix}:{local}") }
-    }
-
-    /// Prefix this element passes on to its children. `foreignObject` (and any
-    /// other tag with `preventNamespaceInheritance`) passes nothing.
-    fn inheritable_prefix(resolved_name: &str) -> String {
-        let (ns, local) = split_ns_name(resolved_name);
-        if get_html_tag_definition(local).prevent_namespace_inheritance {
-            return String::new();
-        }
-        ns.unwrap_or("").to_string()
-    }
-
-    /// Host tag of a selectorless component, matching Angular's `tagName`.
-    ///
-    /// Prefix order matches `_getPrefix`: explicit prefix, then the host tag's
-    /// implicit namespace (`svg`, `math`, `foreignObject`), then the parent's
-    /// prefix verbatim. A prefix with no local tag becomes `ng-component`. No
-    /// prefix and no local tag is `tagName === null`.
-    fn selectorless_host_tag(element: &HtmlElement<'a>, parent_prefix: &str) -> Option<String> {
-        Self::canonical_host_tag(
-            element.component_prefix.as_ref().map(|prefix| prefix.as_str()),
-            element.component_tag_name.as_ref().map(|tag| tag.as_str()),
-            parent_prefix,
-        )
-    }
-
-    /// `HtmlComponent.tag_name` is either already `:ns:local` or a local name.
-    fn component_node_host_tag(
-        component: &HtmlComponent<'a>,
-        parent_prefix: &str,
-    ) -> Option<String> {
-        match component.tag_name.as_ref().map(|tag| tag.as_str()) {
-            Some(tag) if tag.starts_with(':') => Some(tag.to_string()),
-            other => Self::canonical_host_tag(None, other, parent_prefix),
-        }
-    }
-
-    fn canonical_host_tag(
-        explicit_prefix: Option<&str>,
-        local_tag: Option<&str>,
-        parent_prefix: &str,
-    ) -> Option<String> {
-        let mut prefix = explicit_prefix.unwrap_or("").to_string();
-        if prefix.is_empty()
-            && let Some(tag) = local_tag
-            && let Some(implicit) = get_html_tag_definition(tag).implicit_namespace_prefix
-        {
-            prefix = implicit.to_string();
-        }
-        if prefix.is_empty() {
-            prefix = parent_prefix.to_string();
-        }
-        match (prefix.is_empty(), local_tag) {
-            (true, None) => None,
-            (true, Some(tag)) => Some(tag.to_string()),
-            (false, local) => {
-                let local = local.unwrap_or("ng-component");
-                Some(format!(":{prefix}:{local}"))
-            }
-        }
-    }
-
-    /// Prefix a selectorless component passes to its children. `tagName ===
-    /// null` and hosts with `preventNamespaceInheritance` pass nothing.
-    fn component_child_prefix(host_tag: Option<&str>) -> String {
-        let Some(tag) = host_tag else {
-            return String::new();
-        };
-        let (ns, local) = split_ns_name(tag);
-        if get_html_tag_definition(local).prevent_namespace_inheritance {
-            return String::new();
-        }
-        ns.unwrap_or("").to_string()
     }
 
     /// Security-schema name for a selectorless component, matching
@@ -2361,11 +2201,8 @@ impl<'a> HtmlToR3Transform<'a> {
         // child of an i18n element shares that element's message, so it is the message rather
         // than a sub-message of it.
         let source_file = self.i18n_source_file();
-        let mut icu_message = I18nMessageFactory::new(false, true).create_icu_message(
-            expansion,
-            self.element_full_names.last().map(String::as_str),
-            source_file,
-        );
+        let mut icu_message =
+            I18nMessageFactory::new(false, true).create_icu_message(expansion, source_file);
         let message_string = icu_message.serialize();
         // Angular's meta visitor gives an ICU sub-message no meaning.
         let associated_message_id = crate::i18n::compute_msg_id(
@@ -2458,14 +2295,12 @@ impl<'a> HtmlToR3Transform<'a> {
         // Ported from Angular's i18n_parser.ts:137-159
         let mut placeholders = Vec::new_in(&self.allocator);
         let mut icu_errors = IcuPlaceholderErrors::default();
-        let parent = self.element_full_names.last().cloned();
         for case in &expansion.cases {
             self.extract_placeholders_from_nodes(
                 &case.expansion,
                 &mut placeholders,
                 &mut vars,
                 &mut icu_errors,
-                parent.as_deref(),
             );
         }
         for (name, placeholder) in tags {
@@ -2533,7 +2368,6 @@ impl<'a> HtmlToR3Transform<'a> {
         placeholders: &mut Vec<'a, (Ident<'a>, R3IcuPlaceholder<'a>)>,
         vars: &mut Vec<'a, (Ident<'a>, R3BoundText<'a>)>,
         icu_errors: &mut IcuPlaceholderErrors,
-        parent: Option<&str>,
     ) {
         for node in nodes {
             match node {
@@ -2576,7 +2410,6 @@ impl<'a> HtmlToR3Transform<'a> {
                             placeholders,
                             vars,
                             icu_errors,
-                            parent,
                         );
                     }
 
@@ -2604,13 +2437,11 @@ impl<'a> HtmlToR3Transform<'a> {
                     // Angular's i18n_parser.ts visitElement recursively visits children,
                     // so interpolations inside elements are correctly registered as
                     // placeholders. Without this recursion, these interpolations are lost.
-                    let full_name = element_full_name(element.name.as_str(), parent).into_owned();
                     self.extract_placeholders_from_nodes(
                         &element.children,
                         placeholders,
                         vars,
                         icu_errors,
-                        Some(&full_name),
                     );
                     // Then the start tag, whose raw source Angular parses as an
                     // interpolation with no tokens.
@@ -2624,7 +2455,7 @@ impl<'a> HtmlToR3Transform<'a> {
                         .map(|result| result.errors)
                         .unwrap_or_default();
                     icu_errors.set(
-                        Some(start_tag_placeholder_signature(element, &full_name)),
+                        Some(start_tag_placeholder_signature(element, &element.full_name())),
                         element.start_span,
                         errors,
                     );

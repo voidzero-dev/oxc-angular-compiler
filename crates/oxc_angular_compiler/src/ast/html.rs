@@ -3,6 +3,8 @@
 //! This module contains AST node types for HTML templates,
 //! ported from Angular's `ml_parser/ast.ts`.
 
+use std::borrow::Cow;
+
 use oxc_allocator::{Box, Vec};
 use oxc_span::Span;
 use oxc_str::Ident;
@@ -102,6 +104,11 @@ pub struct HtmlElement<'a> {
     /// For regular elements: the tag name (e.g., "div", ":svg:rect").
     /// For selectorless components: the component name (e.g., "MyComp").
     pub name: Ident<'a>,
+    /// The namespace of the element, or of the host tag of a selectorless component: its own
+    /// prefix, the one its name implies (`svg`), or the one it takes from the element it is in.
+    /// `name` holds a written prefix only, so a `<rect>` in `<svg>` is `rect` here with the
+    /// namespace `svg`; Angular names it `:svg:rect`.
+    pub namespace: Option<Ident<'a>>,
     /// For selectorless components: the namespace prefix (e.g., "svg" in `<ng-component:MyComp:svg:rect>`).
     /// None for regular elements or selectorless components without namespace.
     pub component_prefix: Option<Ident<'a>>,
@@ -130,6 +137,40 @@ pub struct HtmlElement<'a> {
     pub is_component: bool,
     /// The `// ...` and `/* ... */` comments between the attributes of the start tag.
     pub comments: Vec<'a, HtmlStartTagComment<'a>>,
+}
+
+impl<'a> HtmlElement<'a> {
+    /// The name Angular gives the element: `:svg:rect` for a `<rect>` in `<svg>`
+    /// (`_getElementFullName`), `MyComp:button` or `MyComp:svg:rect` for a selectorless
+    /// component (`_getComponentFullName`).
+    pub fn full_name(&self) -> Cow<'a, str> {
+        let name = self.name.as_str();
+        if self.is_component {
+            return match self.host_tag() {
+                Some(tag) if tag.starts_with(':') => Cow::Owned(format!("{name}{tag}")),
+                Some(tag) => Cow::Owned(format!("{name}:{tag}")),
+                None => Cow::Borrowed(name),
+            };
+        }
+        match &self.namespace {
+            // A written prefix is part of `name`.
+            Some(namespace) if !name.starts_with(':') => Cow::Owned(format!(":{namespace}:{name}")),
+            _ => Cow::Borrowed(name),
+        }
+    }
+
+    /// The full name of the host element of a selectorless component, as Angular's
+    /// `_getComponentTagName`: `button`, `:svg:rect`, or `:svg:ng-component` in a namespace when
+    /// the tag names none. None when Angular's `tagName` is null.
+    pub fn host_tag(&self) -> Option<Cow<'a, str>> {
+        let tag_name = self.component_tag_name.as_ref().map(Ident::as_str);
+        match &self.namespace {
+            Some(namespace) => {
+                Some(Cow::Owned(format!(":{namespace}:{}", tag_name.unwrap_or("ng-component"))))
+            }
+            None => tag_name.map(Cow::Borrowed),
+        }
+    }
 }
 
 /// A comment between the attributes of a start tag, as Angular's `StartTagComment`: `<div // ...` up to a newline,
@@ -529,6 +570,7 @@ mod tests {
         // Create a simple tree: root element with two child elements
         let child1 = HtmlElement {
             name: Ident::from("span"),
+            namespace: None,
             component_prefix: None,
             component_tag_name: None,
             attrs: Vec::new_in(&&allocator),
@@ -545,6 +587,7 @@ mod tests {
 
         let child2 = HtmlElement {
             name: Ident::from("p"),
+            namespace: None,
             component_prefix: None,
             component_tag_name: None,
             attrs: Vec::new_in(&&allocator),
@@ -565,6 +608,7 @@ mod tests {
 
         let root = HtmlElement {
             name: Ident::from("div"),
+            namespace: None,
             component_prefix: None,
             component_tag_name: None,
             attrs: Vec::new_in(&&allocator),

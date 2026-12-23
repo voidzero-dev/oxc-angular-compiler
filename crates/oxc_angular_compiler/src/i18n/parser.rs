@@ -4,7 +4,6 @@
 //!
 //! Ported from Angular's `i18n/i18n_parser.ts`.
 
-use std::borrow::Cow;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -38,9 +37,6 @@ pub struct I18nVisitorContext {
     pub placeholder_to_message: FxHashMap<String, Message>,
     /// Source file for span conversion.
     pub source_file: Arc<ParseSourceFile>,
-    /// Full name (`:svg:svg`) of the element whose children are being visited, from which
-    /// child elements inherit their namespace.
-    pub parent_element: Option<String>,
 }
 
 impl I18nVisitorContext {
@@ -52,7 +48,6 @@ impl I18nVisitorContext {
             placeholders: FxHashMap::default(),
             placeholder_to_message: FxHashMap::default(),
             source_file,
-            parent_element: None,
         }
     }
 }
@@ -81,14 +76,9 @@ impl I18nMessageFactory {
     }
 
     /// Converts HTML nodes to an i18n Message.
-    ///
-    /// `parent_element` is the full name (such as `:svg:text`) of the element whose children
-    /// these nodes are, from which child elements inherit their namespace.
-    #[expect(clippy::too_many_arguments)]
     pub fn create_message(
         &self,
         nodes: &[HtmlNode<'_>],
-        parent_element: Option<&str>,
         meaning: Option<&str>,
         description: Option<&str>,
         custom_id: Option<&str>,
@@ -96,7 +86,6 @@ impl I18nMessageFactory {
         source_file: Arc<ParseSourceFile>,
     ) -> Message {
         let mut context = I18nVisitorContext::new(source_file);
-        context.parent_element = parent_element.map(str::to_string);
         let visit_fn = visit_node_fn.unwrap_or(noop_visit_node);
 
         // Check if this is a single ICU expression
@@ -143,11 +132,9 @@ impl I18nMessageFactory {
     pub fn create_icu_message(
         &self,
         expansion: &HtmlExpansion<'_>,
-        parent_element: Option<&str>,
         source_file: Arc<ParseSourceFile>,
     ) -> Message {
         let mut context = I18nVisitorContext::new(source_file);
-        context.parent_element = parent_element.map(str::to_string);
         context.is_icu = true;
         let nodes =
             self.visit_expansion(expansion, &mut context, noop_visit_node).into_iter().collect();
@@ -597,16 +584,14 @@ impl I18nMessageFactory {
         visit_fn: VisitNodeFn,
     ) -> Option<Node> {
         // Angular names placeholders from the element's full name (`:svg:circle`).
-        let full_name = element_full_name(element.name.as_str(), context.parent_element.as_deref());
+        let full_name = element.full_name();
         let tag_name: &str = &full_name;
-        let is_void = is_void_element(tag_name);
+        let is_void = element.is_void;
 
         let attrs = tag_placeholder_attrs(element);
 
         // Visit children first: Angular names nested tags before their parent.
-        let parent = context.parent_element.replace(full_name.to_string());
         let children = self.visit_all(&element.children, context, visit_fn);
-        context.parent_element = parent;
 
         // Generate placeholder names for the tag
         let start_name =
@@ -878,27 +863,6 @@ pub(crate) fn start_block_placeholder_signature(block: &HtmlBlock<'_>) -> Option
     Some(PlaceholderRegistry::hash_block(name, &parameters))
 }
 
-/// An element's full name with its namespace prefix: explicit (`:xhtml:div`), implicit for the
-/// tag (`:svg:svg`) or inherited from its parent (`:svg:circle`), as Angular's HTML parser
-/// computes it in `_getElementFullName`.
-pub(crate) fn element_full_name<'a>(name: &'a str, parent: Option<&str>) -> Cow<'a, str> {
-    use crate::parser::html::{get_html_tag_definition, get_ns_prefix, split_ns_name};
-    if name.starts_with(':') {
-        return Cow::Borrowed(name);
-    }
-    let mut prefix = get_html_tag_definition(name).implicit_namespace_prefix;
-    if prefix.is_none()
-        && let Some(parent) = parent.filter(|parent| parent.starts_with(':'))
-        && !get_html_tag_definition(split_ns_name(parent).1).prevent_namespace_inheritance
-    {
-        prefix = get_ns_prefix(parent);
-    }
-    match prefix {
-        Some(prefix) => Cow::Owned(format!(":{prefix}:{name}")),
-        None => Cow::Borrowed(name),
-    }
-}
-
 /// Extracts a custom placeholder name from an expression if present.
 /// Looks for a trailing comment like `// i18n(ph="CUSTOM_NAME")` in the expression, allowing
 /// whitespace between the parts (`// i18n(ph = 'name')`), as Angular's `_CUSTOM_PH_EXP` does.
@@ -932,7 +896,7 @@ mod tests {
     fn test_create_simple_message() {
         let factory = create_i18n_message_factory(false, false);
         let source_file = Arc::new(ParseSourceFile::new("", "<test>"));
-        let message = factory.create_message(&[], None, None, None, None, None, source_file);
+        let message = factory.create_message(&[], None, None, None, None, source_file);
         assert!(message.nodes.is_empty());
     }
 
@@ -957,7 +921,7 @@ mod tests {
 
         let nodes = vec![HtmlNode::Text(Box::new_in(text, &&allocator))];
         let source_file = Arc::new(ParseSourceFile::new("Hello {{name}}!", "<test>"));
-        let message = factory.create_message(&nodes, None, None, None, None, None, source_file);
+        let message = factory.create_message(&nodes, None, None, None, None, source_file);
 
         // Should have one Container with Text, Placeholder, Text inside
         assert_eq!(message.nodes.len(), 1);
@@ -988,7 +952,7 @@ mod tests {
 
         let nodes = vec![HtmlNode::Text(Box::new_in(text, &&allocator))];
         let source_file = Arc::new(ParseSourceFile::new("Hello World", "<test>"));
-        let message = factory.create_message(&nodes, None, None, None, None, None, source_file);
+        let message = factory.create_message(&nodes, None, None, None, None, source_file);
 
         // Should have one Text node
         assert_eq!(message.nodes.len(), 1);
@@ -1009,7 +973,7 @@ mod tests {
 
         let nodes = vec![HtmlNode::Text(Box::new_in(text, &&allocator))];
         let source_file = Arc::new(ParseSourceFile::new("{{greeting}} {{name}}!", "<test>"));
-        let message = factory.create_message(&nodes, None, None, None, None, None, source_file);
+        let message = factory.create_message(&nodes, None, None, None, None, source_file);
 
         // Should have Container with multiple placeholders
         assert_eq!(message.nodes.len(), 1);
