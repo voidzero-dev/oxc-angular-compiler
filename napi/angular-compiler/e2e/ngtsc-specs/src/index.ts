@@ -136,6 +136,23 @@ function printSpecs(title: string, specs: { suite: string; name: string; message
   }
 }
 
+/** How many specs fail for each reason. */
+function printGroups(groups: KnownFailures[], results: SpecResult[]): void {
+  const failing = new Set(
+    results
+      .filter(({ status }) => status === 'failed')
+      .map(({ suite, name }) => keyOf(suite, name)),
+  )
+  const rows = groups
+    .map(({ id, category, specs }) => {
+      const count = keysOf(specs).filter((key) => failing.has(key)).length
+      return [id, { category, specs: count }] as const
+    })
+    .filter(([, { specs }]) => specs > 0)
+    .sort(([, a], [, b]) => b.specs - a.specs)
+  if (rows.length > 0) console.table(Object.fromEntries(rows))
+}
+
 /** Compares the results with the known failures. Returns whether they match. */
 function check(backend: Backend, results: SpecResult[]): boolean {
   const groups = readExpectations(backend)
@@ -184,6 +201,7 @@ function check(backend: Backend, results: SpecResult[]): boolean {
   const { total, ...rows } = table
   console.log(`\n${backend}`)
   console.table({ ...rows, total })
+  printGroups(groups, results)
 
   if (args.update) {
     const updated = updateExpectations(

@@ -72,8 +72,8 @@ groups when it has several causes. Each group has a category:
   should be able to rule them out.
 
 After a fix, `pnpm specs oxc --update` removes what passes now. New failures land in an
-`untriaged` group, and runs fail until each has a cause. The table a run prints counts a spec once
-per category.
+`untriaged` group, and runs fail until each has a cause. The first table a run prints counts a spec
+once per category, the second one lists how many specs fail for each reason.
 
 ## How it runs
 
