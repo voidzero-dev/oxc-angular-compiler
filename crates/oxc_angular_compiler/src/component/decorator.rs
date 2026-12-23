@@ -1445,6 +1445,8 @@ pub fn collect_all_member_decorator_spans(class: &Class<'_>, spans: &mut std::ve
                 if method.kind == MethodDefinitionKind::Constructor {
                     continue;
                 }
+                let params = crate::util::ctor_params(&method.value.params);
+                spans.extend(params.flat_map(|param| param.decorators).map(|d| d.span));
                 &method.decorators
             }
             ClassElement::AccessorProperty(accessor) => &accessor.decorators,

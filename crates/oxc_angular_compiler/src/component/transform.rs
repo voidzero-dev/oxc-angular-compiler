@@ -1453,6 +1453,17 @@ struct JitClassInfo {
     self_alias: Option<JitSelfAlias>,
 }
 
+impl JitClassInfo {
+    /// Whether it needs `__param`.
+    fn has_param_decorators(&self) -> bool {
+        !self.param_decorator_texts.is_empty()
+            || self
+                .non_angular_member_decorators
+                .iter()
+                .any(|m| !m.param_decorator_texts.is_empty())
+    }
+}
+
 /// The variable a decorated class reads itself through (`A_1`), as in
 /// TypeScript's emit: inside `class A {}`, `A` is the undecorated class, and a
 /// class decorator may return another one.
@@ -1641,6 +1652,8 @@ struct JitNonAngularMemberDecorator {
     is_property: bool,
     /// The decorator expression texts (e.g., "Selector()", "Action(AddTodo)").
     decorator_texts: std::vec::Vec<String>,
+    /// The decorators of a method's parameters, by the parameter's index.
+    param_decorator_texts: std::vec::Vec<(usize, String)>,
 }
 
 /// How a member's `__decorate` call names the member, as TypeScript's
@@ -1922,6 +1935,23 @@ fn extract_all_jit_member_decorators(
                 }
                 _ => continue,
             };
+        // TypeScript lowers these, Angular's too: ngtsc only reads those of a
+        // constructor. Those of a setter without other decorators are dropped.
+        let mut param_decorator_texts = std::vec::Vec::new();
+        let is_setter =
+            matches!(element, ClassElement::MethodDefinition(method) if method.kind.is_set());
+        if let ClassElement::MethodDefinition(method) = element
+            && !bodyless
+        {
+            for (index, param) in crate::util::ctor_params(&method.value.params).enumerate() {
+                param_decorator_texts.extend(
+                    param
+                        .decorators
+                        .iter()
+                        .map(|decorator| (index, scope.text(source, decorator.expression.span()))),
+                );
+            }
+        }
         // The initializer, if ngtsc looks for an initializer API in it.
         let signal_initializer = initializer.filter(|init| {
             synthesize_signal_apis
@@ -1962,7 +1992,9 @@ fn extract_all_jit_member_decorators(
                 // decorator of the member to TypeScript's own `__decorate`
                 // emit, and there are no initializer API decorators
                 // (`reflectClassMember` gives no member).
-                if decorators.is_empty() || bodyless {
+                if decorators.is_empty() && (param_decorator_texts.is_empty() || is_setter)
+                    || bodyless
+                {
                     continue;
                 }
                 // A literal key, or any key of an `ambient` member, is emitted
@@ -1990,6 +2022,7 @@ fn extract_all_jit_member_decorators(
                         .iter()
                         .map(|decorator| scope.text(source, decorator.expression.span()))
                         .collect(),
+                    param_decorator_texts,
                 });
                 continue;
             }
@@ -2096,7 +2129,7 @@ fn extract_all_jit_member_decorators(
             .filter(|(_, read)| !bodyless && (*read || !lowers_angular))
             .map(|(text, _)| text)
             .collect();
-        if !decorator_texts.is_empty() {
+        if !decorator_texts.is_empty() || !(param_decorator_texts.is_empty() || is_setter) {
             // ngtsc rebuilds a member it lowers Angular decorators of, and
             // TypeScript then emits a `declare` one as a field that keeps
             // `static`: the other decorators target the class.
@@ -2108,6 +2141,7 @@ fn extract_all_jit_member_decorators(
                 is_static,
                 is_property,
                 decorator_texts,
+                param_decorator_texts,
             });
         }
     }
@@ -4082,6 +4116,11 @@ impl JitHelperNames {
         .with_priority(20)
     }
 
+    /// The `__param(0, decorator)` of parameter decorators.
+    fn param_calls(&self, decorators: &[(usize, String)]) -> impl Iterator<Item = String> {
+        decorators.iter().map(|(index, text)| format!("{}({index}, {text})", self.param))
+    }
+
     /// The `import { __decorate, __param } from "tslib";` line, with
     /// `__param` only when `needs_param`.
     fn tslib_import(&self, needs_param: bool) -> String {
@@ -4728,6 +4767,8 @@ fn jit_class_edits(
         // TypeScript uses `null` for methods/accessors (reads existing descriptor)
         // and `void 0` for properties (no existing descriptor).
         let desc = if member_dec.is_property { "void 0" } else { "null" };
+        let mut decorators = member_dec.decorator_texts.clone();
+        decorators.extend(helpers.param_calls(&member_dec.param_decorator_texts));
         after_class.push_str(&format!(
             "{}([{}], {}, {}, {});\n",
             helpers.decorate,
@@ -4739,10 +4780,7 @@ fn jit_class_edits(
     }
 
     // Emit class-level __decorate() with ALL class decorators
-    let param_decorator_texts = jit_info
-        .param_decorator_texts
-        .iter()
-        .map(|(index, text)| format!("{}({index}, {text})", helpers.param));
+    let param_decorator_texts = helpers.param_calls(&jit_info.param_decorator_texts);
     let all_decorator_text = jit_info
         .all_class_decorator_texts
         .iter()
@@ -5009,6 +5047,7 @@ fn transform_angular_file_jit(
     // The name a namespace's export goes through when the namespace's own
     // name is shadowed in its body (see `namespace` below).
     let mut namespace_param_placeholder: Option<String> = None;
+    let mut has_angular_class = false;
 
     for site in collector.classes {
         let class = site.class;
@@ -5072,8 +5111,17 @@ fn transform_angular_file_jit(
         );
 
         // Without an Angular class decorator, ngtsc leaves a class that gets
-        // neither `ctorParameters` nor `propDecorators` unchanged.
-        if angular.is_none() && info.ctor_params.is_none() && info.member_decorators.is_empty() {
+        // neither `ctorParameters` nor `propDecorators` unchanged, and
+        // TypeScript lowers its decorators. In a file with no other class, the
+        // transform that strips the types does that.
+        let is_angular =
+            angular.is_some() || info.ctor_params.is_some() || !info.member_decorators.is_empty();
+        has_angular_class |= is_angular;
+        if !is_angular
+            && info.all_class_decorator_texts.is_empty()
+            && info.non_angular_member_decorators.is_empty()
+            && info.param_decorator_texts.is_empty()
+        {
             continue;
         }
         info.namespace = namespace;
@@ -5097,7 +5145,7 @@ fn transform_angular_file_jit(
         jit_class_nodes.push(class);
     }
 
-    if jit_classes.is_empty() {
+    if !has_angular_class {
         // No Angular classes found, return source as-is
         if options.sourcemap {
             let (code, map) = apply_edits_with_sourcemap(source, vec![], path);
@@ -5118,7 +5166,7 @@ fn transform_angular_file_jit(
     let mut additional_imports = String::new();
     // `__param` lowers a parameter decorator that isn't Angular's.
     let helpers = JitHelperNames::new(&parser_ret.program);
-    let needs_param = jit_classes.iter().any(|c| !c.param_decorator_texts.is_empty());
+    let needs_param = jit_classes.iter().any(JitClassInfo::has_param_decorators);
     if imports_helpers(options, path) {
         additional_imports.push_str(&helpers.tslib_import(needs_param));
     } else {
@@ -7702,7 +7750,7 @@ fn transform_angular_file_aot(
     let mut additional_imports = String::new();
     let mut jit_needs_core_ns = false;
     if let Some(helpers) = jit_helpers.as_ref().filter(|_| !jit_classes.is_empty()) {
-        let needs_param = jit_classes.iter().any(|c| !c.param_decorator_texts.is_empty());
+        let needs_param = jit_classes.iter().any(JitClassInfo::has_param_decorators);
         if imports_helpers(options, path) {
             additional_imports.push_str(&helpers.tslib_import(needs_param));
         } else {
