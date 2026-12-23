@@ -251,6 +251,14 @@ export interface PluginOptions {
   enableI18nLegacyMessageIdFormat?: boolean
 
   /**
+   * Angular's `i18nPreserveWhitespaceForLegacyExtraction` compiler option. When
+   * `false`, message ids do not change with insignificant whitespace in the
+   * template. Set it to the value that the translations were extracted with.
+   * Default: `true`, as in ngtsc.
+   */
+  i18nPreserveWhitespaceForLegacyExtraction?: boolean
+
+  /**
    * Angular's `forbidOrphanComponents` compiler option: each component's
    * `ɵsetClassDebugInfo` call gets `forbidOrphanRendering: true`, so in dev mode
    * (with JIT support) the runtime throws NG0981 when a non-standalone component
@@ -511,6 +519,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     compilationMode: options.compilationMode ?? 'full',
     preserveWhitespaces: options.preserveWhitespaces,
     enableI18nLegacyMessageIdFormat: options.enableI18nLegacyMessageIdFormat ?? false,
+    i18nPreserveWhitespaceForLegacyExtraction:
+      options.i18nPreserveWhitespaceForLegacyExtraction ?? true,
     forbidOrphanComponents: options.forbidOrphanComponents ?? false,
     strictInjectionParameters: options.strictInjectionParameters ?? false,
     enableTemplateSourceLocations: options.enableTemplateSourceLocations ?? false,
@@ -932,6 +942,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       compilationMode: pluginOptions.compilationMode,
       preserveWhitespaces: pluginOptions.preserveWhitespaces,
       enableI18nLegacyMessageIdFormat: pluginOptions.enableI18nLegacyMessageIdFormat,
+      i18nPreserveWhitespaceForLegacyExtraction:
+        pluginOptions.i18nPreserveWhitespaceForLegacyExtraction,
       forbidOrphanComponents: pluginOptions.forbidOrphanComponents,
       strictInjectionParameters: pluginOptions.strictInjectionParameters,
       enableTemplateSourceLocations: pluginOptions.enableTemplateSourceLocations,

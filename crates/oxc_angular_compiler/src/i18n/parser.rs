@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use indexmap::IndexMap;
+use oxc_allocator::Allocator;
 use oxc_span::Span;
 use rustc_hash::FxHashMap;
 
@@ -14,11 +15,13 @@ use crate::ast::html::{
     HtmlAttribute, HtmlBlock, HtmlComponent, HtmlElement, HtmlExpansion, HtmlNode, HtmlText,
     InterpolatedToken, InterpolatedTokenType,
 };
+use crate::component::AngularVersion;
 use crate::i18n::ast::{
     BlockPlaceholder, Container, Icu, IcuPlaceholder, Message, MessagePlaceholder,
     MessagePlaceholders, Node, Placeholder, TagPlaceholder, Text, set_js_property,
 };
 use crate::i18n::placeholder::PlaceholderRegistry;
+use crate::parser::expression::{BindingParser, serialize_expression};
 use crate::util::lone_surrogate::push_joined;
 use crate::util::{ParseSourceFile, ParseSourceSpan};
 
@@ -67,12 +70,21 @@ pub struct I18nMessageFactory {
     retain_empty_tokens: bool,
     /// Whether to preserve expression whitespace.
     preserve_expression_whitespace: bool,
+    /// The version that expressions are normalized as (`None` is the latest).
+    angular_version: Option<AngularVersion>,
 }
 
 impl I18nMessageFactory {
     /// Creates a new message factory.
     pub fn new(retain_empty_tokens: bool, preserve_expression_whitespace: bool) -> Self {
-        Self { retain_empty_tokens, preserve_expression_whitespace }
+        Self { retain_empty_tokens, preserve_expression_whitespace, angular_version: None }
+    }
+
+    /// Normalizes expressions as the given version of Angular does.
+    #[must_use]
+    pub fn with_angular_version(mut self, angular_version: Option<AngularVersion>) -> Self {
+        self.angular_version = angular_version;
+        self
     }
 
     /// Converts HTML nodes to an i18n Message.
@@ -391,18 +403,18 @@ impl I18nMessageFactory {
                     let expression = token.parts.get(1).map(|a| a.as_str()).unwrap_or("");
                     let end_marker = token.parts.get(2).map(|a| a.as_str()).unwrap_or("}}");
 
+                    // Extract placeholder name from expression or use default
+                    let custom_name = extract_placeholder_name(expression);
+                    let base_name = custom_name.as_deref().unwrap_or("INTERPOLATION");
+                    let ph_name =
+                        context.placeholder_registry.get_placeholder_name(base_name, expression);
+
                     // Normalize expression if not preserving whitespace
                     let normalized = if self.preserve_expression_whitespace {
                         expression.to_string()
                     } else {
-                        expression.trim().to_string()
+                        normalize_expression(expression, self.angular_version)
                     };
-
-                    // Extract placeholder name from expression or use default
-                    let custom_name = extract_placeholder_name(&normalized);
-                    let base_name = custom_name.as_deref().unwrap_or("INTERPOLATION");
-                    let ph_name =
-                        context.placeholder_registry.get_placeholder_name(base_name, &normalized);
 
                     // Record placeholder content
                     let placeholder_text = if self.preserve_expression_whitespace {
@@ -804,6 +816,15 @@ pub fn create_i18n_message_factory(
     preserve_expression_whitespace: bool,
 ) -> I18nMessageFactory {
     I18nMessageFactory::new(retain_empty_tokens, preserve_expression_whitespace)
+}
+
+/// Normalizes the whitespace of an expression by parsing and serializing it, which makes message
+/// ids stable when only the whitespace of the expression changes.
+fn normalize_expression(expression: &str, angular_version: Option<AngularVersion>) -> String {
+    let allocator = Allocator::default();
+    let parsed = BindingParser::new(&allocator)
+        .parse_binding(allocator.alloc_str(expression), Span::default());
+    serialize_expression(&parsed.ast, angular_version)
 }
 
 /// The attributes an element's start tag placeholder is named by.

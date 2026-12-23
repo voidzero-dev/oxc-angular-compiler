@@ -163,6 +163,12 @@ impl AngularVersion {
         self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Next(2))).is_ge()
     }
 
+    /// Check if the expression serializer prints `- -a` with its space, not as `--a`
+    /// (v22.3.0-next.0+, which has the `--` operator).
+    pub fn separates_unary_operators(&self) -> bool {
+        self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Next(0))).is_ge()
+    }
+
     /// Check if `animate.leave` needs `ɵɵAnimationsFeature()` (v20.2.0 to v20.3.0).
     ///
     /// In those versions only that feature sets up the registry `ɵɵanimateLeave`

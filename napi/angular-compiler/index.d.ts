@@ -1159,6 +1159,13 @@ export interface TransformOptions {
    */
   enableI18nLegacyMessageIdFormat?: boolean
   /**
+   * The `i18nPreserveWhitespaceForLegacyExtraction` Angular compiler option.
+   *
+   * When `false`, message ids do not change with insignificant whitespace in the template.
+   * Set it to the value that the translations were extracted with. Defaults to `true`.
+   */
+  i18nPreserveWhitespaceForLegacyExtraction?: boolean
+  /**
    * The `forbidOrphanComponents` Angular compiler option
    * (`angularCompilerOptions.forbidOrphanComponents` in `tsconfig.json`).
    *

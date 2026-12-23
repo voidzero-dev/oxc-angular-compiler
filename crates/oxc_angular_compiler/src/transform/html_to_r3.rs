@@ -34,7 +34,10 @@ use crate::i18n::placeholder::PlaceholderRegistry;
 use crate::parser::expression::{
     BindingParser, blank_interpolation_error, comment_only_interpolation_error, is_comment_only,
 };
-use crate::parser::html::{decode_entities_in_string, merge_ns_and_name, split_ns_name};
+use crate::parser::html::{
+    decode_entities_in_string, merge_ns_and_name, split_ns_name, trim_icu_whitespace,
+    trim_message_whitespace,
+};
 use crate::parser::{MAX_CALL_STACK_ERROR, depth_limit_reached, depth_limits};
 use crate::schema::{
     element_security_context_for, is_known_element, is_stripped_script, is_trusted_types_sink_at,
@@ -569,6 +572,9 @@ pub struct TransformOptions {
     /// Angular's `enableI18nLegacyMessageIdFormat`: give each i18n message its legacy ids
     /// (`computeDigest`, `computeDecimalDigest`), which `$localize` metadata then carries.
     pub enable_i18n_legacy_message_id_format: bool,
+    /// Angular's `i18nPreserveWhitespaceForLegacyExtraction: false`: message ids and legacy ids
+    /// ignore insignificant whitespace.
+    pub i18n_trims_message_ids: bool,
 }
 
 /// Inserts or updates a var entry in an ordered Vec, preserving first-insertion order.
@@ -637,10 +643,17 @@ pub struct HtmlToR3Transform<'a> {
     message_names: MessagePlaceholderNames,
     /// Whether i18n messages get legacy ids (`enableI18nLegacyMessageIdFormat`).
     legacy_message_ids: bool,
+    /// Whether message ids ignore insignificant whitespace
+    /// (`i18nPreserveWhitespaceForLegacyExtraction: false`).
+    trims_message_ids: bool,
     /// The children of each element as parsed, before whitespace removal, keyed by the
     /// element's start offset. Angular computes message ids and legacy ids on the untrimmed
     /// template.
     untrimmed_children: FxHashMap<u32, &'a [HtmlNode<'a>]>,
+    /// The first of the untrimmed nodes.
+    untrimmed_nodes: Option<*const HtmlNode<'a>>,
+    /// Whether whitespace was removed: `I18nMetaVisitor` then runs a second time, after it.
+    removed_whitespace: bool,
     /// The literal of an inline template, when it differs from the template.
     raw_literal: Option<RawLiteral<'a>>,
     /// The offset in `raw_literal` of each byte of the template, built on first use.
@@ -711,7 +724,10 @@ impl<'a> HtmlToR3Transform<'a> {
             sole_icu_message: None,
             message_names: MessagePlaceholderNames::default(),
             legacy_message_ids: options.enable_i18n_legacy_message_id_format,
+            trims_message_ids: options.i18n_trims_message_ids,
             untrimmed_children: FxHashMap::default(),
+            untrimmed_nodes: None,
+            removed_whitespace: false,
             raw_literal: None,
             raw_offsets: std::cell::OnceCell::new(),
             in_i18n_message: false,
@@ -746,6 +762,7 @@ impl<'a> HtmlToR3Transform<'a> {
             }
         }
         index(&mut self.untrimmed_children, nodes);
+        self.untrimmed_nodes = Some(nodes.as_ptr());
         self
     }
 
@@ -1033,6 +1050,8 @@ impl<'a> HtmlToR3Transform<'a> {
 
     /// Transforms HTML nodes to R3 nodes.
     pub fn transform(mut self, html_nodes: &[HtmlNode<'a>]) -> R3ParseResult<'a> {
+        self.removed_whitespace =
+            self.untrimmed_nodes.is_some_and(|untrimmed| untrimmed != html_nodes.as_ptr());
         let nodes = self.visit_siblings(html_nodes);
 
         let has_errors =
@@ -1199,6 +1218,25 @@ impl<'a> HtmlToR3Transform<'a> {
         }
     }
 
+    /// The factory of the messages that ids are computed on, those of Angular's first
+    /// `I18nMetaVisitor` pass.
+    fn first_pass_factory(&self) -> I18nMessageFactory {
+        I18nMessageFactory::new(self.trims_message_ids, !self.trims_message_ids)
+            .with_angular_version(self.angular_version)
+    }
+
+    /// The nodes of an element's message in Angular's first `I18nMetaVisitor` pass, given its
+    /// children before whitespace removal.
+    fn first_pass_nodes<'n>(&self, children: &'n [HtmlNode<'a>]) -> &'n [HtmlNode<'a>]
+    where
+        'a: 'n,
+    {
+        if !self.trims_message_ids {
+            return children;
+        }
+        self.allocator.alloc(trim_message_whitespace(self.allocator, children))
+    }
+
     /// Reports what Angular does for the i18n attributes of an element that it then leaves out,
     /// such as a `<script>`.
     fn check_dropped_element(&mut self, element: &HtmlElement<'a>, name: Option<&str>) {
@@ -1218,8 +1256,16 @@ impl<'a> HtmlToR3Transform<'a> {
     /// Whether an i18n message of `nodes` has any content.
     fn has_message_content(&self, nodes: &[HtmlNode<'a>]) -> bool {
         !nodes.is_empty()
-            && !I18nMessageFactory::new(false, true)
-                .create_message(nodes, None, None, None, None, self.i18n_source_file())
+            && !self
+                .first_pass_factory()
+                .create_message(
+                    self.first_pass_nodes(nodes),
+                    None,
+                    None,
+                    None,
+                    None,
+                    self.i18n_source_file(),
+                )
                 .nodes
                 .is_empty()
     }
@@ -1356,11 +1402,15 @@ impl<'a> HtmlToR3Transform<'a> {
                 (String::new(), Vec::new_in(&self.allocator), Ident::from(""))
             } else {
                 // Use I18nMessageFactory to convert children to i18n AST and serialize
-                let factory = I18nMessageFactory::new(false, true);
                 let source_file = self.i18n_source_file();
                 let meta = parse_i18n_meta(attr.value.as_str());
+                let (children, factory) = if self.removed_whitespace {
+                    (element.children.as_slice(), I18nMessageFactory::new(false, true))
+                } else {
+                    (self.first_pass_nodes(&element.children), self.first_pass_factory())
+                };
                 let message = factory.create_message(
-                    &element.children,
+                    children,
                     Some(meta.meaning),
                     Some(meta.description),
                     Some(meta.custom_id),
@@ -1374,13 +1424,13 @@ impl<'a> HtmlToR3Transform<'a> {
                 collect_placeholder_names(&message.nodes, &mut self.message_names);
                 placeholder_sources = self.placeholder_sources(&message);
                 // The message id and legacy ids are computed before whitespace removal.
-                let untrimmed = match self.untrimmed_children.get(&element.span.start) {
+                let first_pass = match self.untrimmed_children.get(&element.span.start) {
                     Some(children)
-                        if children.as_ptr() != element.children.as_ptr()
+                        if self.removed_whitespace
                             && (meta.custom_id.is_empty() || self.legacy_message_ids) =>
                     {
-                        Some(factory.create_message(
-                            children,
+                        Some(self.first_pass_factory().create_message(
+                            self.first_pass_nodes(children),
                             Some(meta.meaning),
                             Some(meta.description),
                             Some(meta.custom_id),
@@ -1390,7 +1440,7 @@ impl<'a> HtmlToR3Transform<'a> {
                     }
                     _ => None,
                 };
-                let first_pass = untrimmed.as_ref().unwrap_or(&message);
+                let first_pass = first_pass.as_ref().unwrap_or(&message);
                 (message.serialize(), self.legacy_ids(first_pass), self.message_id(first_pass))
             }
         } else {
@@ -2282,14 +2332,32 @@ impl<'a> HtmlToR3Transform<'a> {
         // child of an i18n element shares that element's message, so it is the message rather
         // than a sub-message of it.
         let source_file = self.i18n_source_file();
-        let mut icu_message =
-            I18nMessageFactory::new(false, true).create_icu_message(expansion, source_file);
+        let mut icu_message = I18nMessageFactory::new(false, true)
+            .create_icu_message(expansion, std::sync::Arc::clone(&source_file));
         let message_string = icu_message.serialize();
         // Angular's meta visitor gives an ICU sub-message no meaning.
-        let associated_message_id = crate::i18n::compute_msg_id(
-            &crate::i18n::ast::serialize_message_for_id(&icu_message.nodes),
-            "",
-        );
+        let sub_message_id = |message: &crate::i18n::ast::Message| {
+            let text = crate::i18n::ast::serialize_message_for_id(&message.nodes);
+            crate::i18n::compute_msg_id(&text, "")
+        };
+        let associated_message_id = if self.trims_message_ids
+            && !self.removed_whitespace
+            && !self.in_i18n_message
+            && let Some(trimmed) = trim_icu_whitespace(self.allocator, expansion)
+        {
+            // Not visited with `currentMessage`, so `placeholderToMessage` keeps the message
+            // made for the element, of its trimmed nodes.
+            sub_message_id(&self.first_pass_factory().create_message(
+                &[trimmed],
+                None,
+                None,
+                None,
+                None,
+                std::sync::Arc::clone(&source_file),
+            ))
+        } else {
+            sub_message_id(&icu_message)
+        };
         let (meta_value, instance_id, element_message_id) = match self.sole_icu_message.take() {
             Some((meta_value, instance_id, id)) => (meta_value, instance_id, Some(id)),
             None => (String::new(), self.allocate_i18n_message_instance_id(), None),
@@ -2300,9 +2368,27 @@ impl<'a> HtmlToR3Transform<'a> {
         if !is_sub_message {
             icu_message.meaning = parse_i18n_meta(&meta_value).meaning.to_string();
         }
-        let legacy_ids = self.legacy_ids(&icu_message);
+        let (legacy_ids, message_id) = if self.trims_message_ids {
+            let message = |factory: I18nMessageFactory| {
+                let mut message =
+                    factory.create_icu_message(expansion, std::sync::Arc::clone(&source_file));
+                message.meaning.clone_from(&icu_message.meaning);
+                message
+            };
+            let first_pass = message(self.first_pass_factory());
+            // The second pass takes the legacy ids of an ICU in a message from the first one, but
+            // computes its id again, with the expressions as written.
+            let id = if self.removed_whitespace && self.i18n_depth > 0 {
+                self.message_id(&message(I18nMessageFactory::new(true, true)))
+            } else {
+                self.message_id(&first_pass)
+            };
+            (self.legacy_ids(&first_pass), id)
+        } else {
+            (self.legacy_ids(&icu_message), self.message_id(&icu_message))
+        };
         // A sole ICU has its element's message id.
-        let message_id = element_message_id.unwrap_or_else(|| self.message_id(&icu_message));
+        let message_id = element_message_id.unwrap_or(message_id);
         let I18nMeta::Message(mut i18n_message) =
             parse_i18n_meta_with_message(self.allocator, &meta_value, instance_id, &message_string)
         else {
@@ -4156,6 +4242,11 @@ impl<'a> HtmlToR3Transform<'a> {
         instance_id: u32,
     ) -> I18nMeta<'a> {
         let (message_string, nodes, mut legacy_message) = self.create_attribute_i18n_message(attr);
+        let placeholder_sources = self.placeholder_sources(&legacy_message);
+        if self.trims_message_ids {
+            legacy_message =
+                self.first_pass_factory().create_attribute_message(attr, self.i18n_source_file());
+        }
         let mut meta =
             parse_i18n_meta_with_message(self.allocator, meta_value, instance_id, &message_string);
         if let I18nMeta::Message(message) = &mut meta {
@@ -4163,7 +4254,7 @@ impl<'a> HtmlToR3Transform<'a> {
             legacy_message.meaning = message.meaning.to_string();
             legacy_message.custom_id = message.custom_id.to_string();
             legacy_message.id = legacy_message.custom_id.clone();
-            message.placeholder_sources = self.placeholder_sources(&legacy_message);
+            message.placeholder_sources = placeholder_sources;
             message.legacy_ids = self.legacy_ids(&legacy_message);
             message.id = self.message_id(&legacy_message);
         }

@@ -171,6 +171,7 @@ interface TransformOptions {
   // i18n (note the capital N, as the N-API bindings generate it)
   i18NUseExternalIds?: boolean
   enableI18nLegacyMessageIdFormat?: boolean
+  i18nPreserveWhitespaceForLegacyExtraction?: boolean // default: true
 
   // Final component style output
   minifyComponentStyles?: boolean
@@ -535,6 +536,8 @@ The Vite plugin consists of these sub-plugins:
 - Legacy message IDs: `enableI18nLegacyMessageIdFormat: true` (also a Vite plugin option) makes
   `$localize` messages carry them, for translation files keyed by legacy IDs. Off by default, as
   in the `tsconfig.json` that `ng new` generates.
+- `i18nPreserveWhitespaceForLegacyExtraction: false` (also a Vite plugin option) computes message
+  IDs without insignificant whitespace, for translations extracted with that option.
 
 Not supported: `i18nNormalizeLineEndingsInICUs`.
 

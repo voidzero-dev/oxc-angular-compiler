@@ -268,6 +268,14 @@ pub struct TransformOptions {
     /// defaults to `true` when the option is not set.
     pub enable_i18n_legacy_message_id_format: bool,
 
+    /// Angular's `i18nPreserveWhitespaceForLegacyExtraction` compiler option. When `false`,
+    /// message ids are computed on the message without insignificant whitespace, as `ng
+    /// extract-i18n` does with the option, so that they do not change with the formatting of the
+    /// template.
+    ///
+    /// Default: `true`, as in ngtsc.
+    pub i18n_preserve_whitespace_for_legacy_extraction: bool,
+
     /// Angular's `forbidOrphanComponents` compiler option: every component's
     /// `ɵsetClassDebugInfo` call gets `forbidOrphanRendering: true`, so that in dev
     /// mode (with JIT support) the runtime throws NG0981 when a non-standalone
@@ -398,6 +406,7 @@ impl Default for TransformOptions {
             minify_component_styles: false,
             compilation_mode: crate::CompilationMode::Full,
             enable_i18n_legacy_message_id_format: false,
+            i18n_preserve_whitespace_for_legacy_extraction: true,
             forbid_orphan_components: false,
             enable_template_source_locations: false,
             root_dirs: None,
@@ -8421,6 +8430,7 @@ fn component_deferrable_marks<'a>(
         collect_comment_nodes: parse_options.collect_comment_nodes,
         angular_version: options.angular_version,
         enable_i18n_legacy_message_id_format: options.enable_i18n_legacy_message_id_format,
+        i18n_trims_message_ids: !options.i18n_preserve_whitespace_for_legacy_extraction,
     };
     let r3_result = HtmlToR3Transform::new(allocator, template, r3_transform_options)
         .with_untrimmed_nodes(untrimmed)
@@ -8713,6 +8723,7 @@ fn compile_component_full<'a>(
         collect_comment_nodes: parse_options.collect_comment_nodes,
         angular_version: options.angular_version,
         enable_i18n_legacy_message_id_format: options.enable_i18n_legacy_message_id_format,
+        i18n_trims_message_ids: !options.i18n_preserve_whitespace_for_legacy_extraction,
     };
     let transformer = HtmlToR3Transform::new(allocator, template, r3_transform_options)
         .with_untrimmed_nodes(untrimmed)
@@ -9813,6 +9824,7 @@ pub fn compile_template_to_js_with_options<'a>(
         collect_comment_nodes: parse_options.collect_comment_nodes,
         angular_version: options.angular_version,
         enable_i18n_legacy_message_id_format: options.enable_i18n_legacy_message_id_format,
+        i18n_trims_message_ids: !options.i18n_preserve_whitespace_for_legacy_extraction,
     };
     let transformer = HtmlToR3Transform::new(allocator, template, r3_transform_options)
         .with_untrimmed_nodes(untrimmed);
@@ -10036,6 +10048,7 @@ pub fn compile_template_for_hmr<'a>(
         collect_comment_nodes: parse_options.collect_comment_nodes,
         angular_version: options.angular_version,
         enable_i18n_legacy_message_id_format: options.enable_i18n_legacy_message_id_format,
+        i18n_trims_message_ids: !options.i18n_preserve_whitespace_for_legacy_extraction,
     };
     let transformer = HtmlToR3Transform::new(allocator, template, r3_transform_options)
         .with_untrimmed_nodes(untrimmed);

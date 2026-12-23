@@ -11,10 +11,12 @@
 
 mod lexer;
 mod parser;
+mod serializer;
 mod simple_checker;
 
 pub use lexer::*;
 pub use parser::*;
+pub use serializer::serialize_expression;
 pub use simple_checker::*;
 
 use oxc_allocator::Allocator;

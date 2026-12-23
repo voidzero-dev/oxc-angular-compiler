@@ -496,3 +496,74 @@ fn the_name_of_a_closure_message_has_the_shortest_path_relative_to_a_root() {
     assert_eq!(name(&["/p/src/lib"]), "___APP_X_TS_0");
     assert_eq!(name(&[]), "_P_SRC_APP_X_TS_0");
 }
+
+/// The ids of the messages with `i18nPreserveWhitespaceForLegacyExtraction: false`: the names
+/// of the `goog.getMsg` variables, and the legacy ids of the `$localize` messages.
+fn trimmed_ids(version: &str, template: &str, preserve_whitespaces: bool) -> Vec<String> {
+    let source = format!("{PREFIX}{template}` }})\nexport class X {{ [k: string]: any }}\n");
+    let allocator = Allocator::default();
+    let options = TransformOptions {
+        angular_version: AngularVersion::parse(version),
+        enable_i18n_legacy_message_id_format: true,
+        i18n_preserve_whitespace_for_legacy_extraction: false,
+        preserve_whitespaces: Some(preserve_whitespaces),
+        ..Default::default()
+    };
+    let result = transform_angular_file(&allocator, "x.ts", &source, Some(&options), None);
+    assert!(result.diagnostics.is_empty(), "`{template}`: {:?}", result.diagnostics);
+    let names = result.code.split("const MSG_EXTERNAL_").skip(1).map(|s| s.split("$$").next());
+    let legacy = result.code.split("$localize `:").skip(1).map(|s| s.split(':').next());
+    names.zip(legacy).map(|(name, ids)| format!("{} {}", name.unwrap(), ids.unwrap())).collect()
+}
+
+#[test]
+fn message_ids_without_insignificant_whitespace() {
+    let check = |template: &str, expected: &[&str]| {
+        assert_eq!(trimmed_ids(LATEST, template, false), expected, "`{template}`");
+    };
+    // Those of `<div i18n>hello {{a}} <b>x</b></div>`.
+    let id = "6091719173405964279 ␟22bccba2bebd44936838e4dcf95369147e6e739b␟6091719173405964279";
+    check("<div i18n>\n  hello   {{ a }}\n  <b> x </b>\n</div>", &[id]);
+    // The text of an attribute is not trimmed, but its expressions are normalized.
+    check(
+        r#"<b title="  a  {{ x+1 }}  b " i18n-title></b>"#,
+        &["614109761691073782 ␟ebd244318e3ca3100fa45cb4d434650d4fb14bdb␟614109761691073782"],
+    );
+    // An ICU has the id of its element.
+    check(
+        "<div i18n>{n, plural, =1 { one  {{ x }} } other { <b>  y  </b> }}</div>",
+        &["4333612809999824382 ␟e2fdd8a3e55a9b3907c391c6c5ef42f8455b12dd␟4333612809999824382"],
+    );
+    // The second pass of `I18nMetaVisitor` computes the id of an ICU inside of a message again,
+    // but takes the legacy ids of the first one.
+    check(
+        "<div i18n>\n {n, plural, =1 { one  {{ x }} } other { <b>  y  </b> }}\n</div>",
+        &[
+            "581801643918728622 ␟a06d6dbb2dc8dfab0d9b5c2e1ea6b61cd44cbdad␟1912318877295318091",
+            "1552402458618347599 ␟2ee83c09cc42c496b82959cf7f039a167afd9c14␟1552402458618347599",
+        ],
+    );
+}
+
+#[test]
+fn a_message_with_preserved_whitespace_is_trimmed_for_its_id_and_text() {
+    // Angular keeps the message of its only pass.
+    let template = "<div i18n>\n  hello   {{ a }}\n  <b> x </b>\n</div>";
+    let id = "6091719173405964279 ␟22bccba2bebd44936838e4dcf95369147e6e739b␟6091719173405964279";
+    assert_eq!(trimmed_ids(LATEST, template, true), [id]);
+}
+
+#[test]
+fn an_expression_in_a_message_id_is_normalized_as_the_version_does() {
+    let id = |version, template| {
+        let ids = trimmed_ids(version, template, false);
+        ids[0].split(' ').next().unwrap().to_string()
+    };
+    let parenthesized = "<div i18n>{{ (a + b) * c }}</div>";
+    assert_eq!(id("19.2.14", parenthesized), "3663680327876521");
+    assert_eq!(id("20.3.7", parenthesized), "2947988653771573039");
+    assert_eq!(id(LATEST, parenthesized), "2947988653771573039");
+    let negated = "<div i18n>{{ - -a }}</div>";
+    assert_eq!(id("22.2.4", negated), "6745377633027201042");
+    assert_eq!(id(LATEST, negated), "515645197342707484");
+}
