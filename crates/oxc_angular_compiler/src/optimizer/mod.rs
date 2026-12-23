@@ -538,6 +538,32 @@ impl<'a> LineColCursor<'a> {
     }
 }
 
+/// What an ASCII character is for the mappings of a segment.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Character {
+    Word,
+    Space,
+    Punctuation,
+    /// One that ends a line, and any that is not ASCII.
+    Other,
+}
+
+const CHARACTERS: [Character; 256] = {
+    let mut characters = [Character::Other; 256];
+    let mut byte = 0u8;
+    while byte.is_ascii() {
+        characters[byte as usize] = match byte {
+            b'\n' | b'\r' => Character::Other,
+            b'_' | b'$' => Character::Word,
+            b' ' | b'\t' | b'\x0B' | b'\x0C' => Character::Space,
+            _ if byte.is_ascii_alphanumeric() => Character::Word,
+            _ => Character::Punctuation,
+        };
+        byte += 1;
+    }
+    characters
+};
+
 /// Add source map mappings for an unchanged segment of source code.
 ///
 /// Adds a mapping at the start of the segment, at the beginning of each new line inside it,
@@ -575,19 +601,27 @@ fn add_line_mappings_for_segment(
     let bytes = segment.as_bytes();
     let mut at = 0;
     while at < bytes.len() {
-        let byte = bytes[at];
-        // An ASCII character that ends no line, which most are: one column wide.
-        if byte.is_ascii() && !matches!(byte, b'\n' | b'\r') {
-            let is_word = byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$');
-            let is_space = matches!(byte, b' ' | b'\t' | b'\x0B' | b'\x0C');
+        // ASCII characters that end no line, which most are: one column wide.
+        let class = CHARACTERS[bytes[at] as usize];
+        if class != Character::Other {
+            let is_word = class == Character::Word;
+            let is_space = class == Character::Space;
             if !(mapped_here || is_space || (is_word && previous_is_word)) {
                 builder.add_token(out_line, out_col, src_line, src_col, Some(0), None);
             }
             previous_is_word = is_word;
             mapped_here = false;
-            out_col += 1;
-            src_col += 1;
+            // The rest of a word or of white space has no mapping.
+            let start = at;
             at += 1;
+            if is_word || is_space {
+                while bytes.get(at).is_some_and(|&byte| CHARACTERS[byte as usize] == class) {
+                    at += 1;
+                }
+            }
+            let width = (at - start) as u32;
+            out_col += width;
+            src_col += width;
             continue;
         }
 

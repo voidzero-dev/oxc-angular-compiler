@@ -1,22 +1,21 @@
 //! The line and column of many offsets in one text.
 
-use std::cell::OnceCell;
+use std::cell::RefCell;
 
 use super::{is_line_break, plain_run};
 
-/// How far from the start an offset is counted without reading the rest of the text.
-const NEAR: usize = 1024;
-
 /// Answers [`line_and_column`](super::line_and_column) for many offsets of the same text, which it
-/// reads once, at the first offset that is not near the start.
+/// reads once, and only up to the last of them.
 pub struct LineIndex<'t> {
     text: &'t str,
     /// Where counting starts: past the BOM of a file.
     start: usize,
-    lines: OnceCell<Lines>,
+    lines: RefCell<Lines>,
 }
 
 struct Lines {
+    /// Up to where the text was read: a character starts there.
+    read: usize,
     /// Where each line starts.
     starts: Vec<usize>,
     /// The end of each character with more UTF-8 bytes than UTF-16 code units, and how many more
@@ -27,13 +26,17 @@ struct Lines {
 impl<'t> LineIndex<'t> {
     /// An index for [`line_and_column`](super::line_and_column).
     pub fn of_text(text: &'t str) -> Self {
-        Self { text, start: 0, lines: OnceCell::new() }
+        Self::from(text, 0)
     }
 
     /// An index for [`file_line_and_column`](super::file_line_and_column).
     pub fn of_file(text: &'t str) -> Self {
-        let start = if text.starts_with('\u{FEFF}') { 3 } else { 0 };
-        Self { text, start, lines: OnceCell::new() }
+        Self::from(text, if text.starts_with('\u{FEFF}') { 3 } else { 0 })
+    }
+
+    fn from(text: &'t str, start: usize) -> Self {
+        let lines = Lines { read: start, starts: vec![start], wide: Vec::new() };
+        Self { text, start, lines: RefCell::new(lines) }
     }
 
     /// The indexed text.
@@ -48,33 +51,30 @@ impl<'t> LineIndex<'t> {
             offset -= 1;
         }
         let offset = offset.max(self.start);
-        let near = offset - self.start;
-        if near <= NEAR && self.lines.get().is_none() {
-            return super::line_and_column(&self.text[self.start..], near as u32);
-        }
-        let lines = self.lines.get_or_init(|| Lines::new(self.text, self.start));
+        let mut lines = self.lines.borrow_mut();
+        lines.read_to(self.text, offset);
         let line = lines.starts.partition_point(|start| *start <= offset);
         (line, lines.units(offset) - lines.units(lines.starts[line - 1]) + 1)
     }
 }
 
 impl Lines {
-    fn new(text: &str, start: usize) -> Self {
-        let mut lines = Self { starts: vec![start], wide: Vec::new() };
-        let mut offset = start;
-        let mut surplus = 0;
-        loop {
+    fn read_to(&mut self, text: &str, end: usize) {
+        while self.read < end {
             // Most characters are one column wide and end no line.
-            offset += plain_run(&text.as_bytes()[offset..]);
-            let mut chars = text[offset..].chars();
-            let Some(ch) = chars.next() else { return lines };
-            offset += ch.len_utf8();
+            self.read += plain_run(&text.as_bytes()[self.read..end]);
+            if self.read == end {
+                return;
+            }
+            let mut chars = text[self.read..].chars();
+            let Some(ch) = chars.next() else { return };
+            self.read += ch.len_utf8();
             if ch.len_utf8() > ch.len_utf16() {
-                surplus += ch.len_utf8() - ch.len_utf16();
-                lines.wide.push((offset, surplus));
+                let surplus = self.wide.last().map_or(0, |last| last.1);
+                self.wide.push((self.read, surplus + ch.len_utf8() - ch.len_utf16()));
             }
             if is_line_break(ch, chars.next()) {
-                lines.starts.push(offset);
+                self.starts.push(self.read);
             }
         }
     }
