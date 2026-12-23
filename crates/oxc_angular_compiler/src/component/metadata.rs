@@ -277,11 +277,14 @@ impl AngularVersion {
     }
 
     /// Check if the `.d.ts` types `ɵprov` as `ɵɵInjectableDeclaration<any>`
-    /// (`createInjectableType`), first in 22.2.0-next.6. Every older version,
-    /// 22.2.0-next.5 included, writes the class (published
+    /// (`createInjectableType`): since 22.1.6 and 22.2.0-next.6. Before,
+    /// 22.1.5 and 22.2.0-next.5 included, it writes the class (published
     /// `@angular/compiler` packages).
     pub fn types_injectables_as_any(&self) -> bool {
-        self.cmp_release(&Self::new(22, 2, 0).with_prerelease(Prerelease::Next(6))).is_ge()
+        self.fixed_since(&[
+            Self::new(22, 1, 6),
+            Self::new(22, 2, 0).with_prerelease(Prerelease::Next(6)),
+        ])
     }
 
     /// Check if a constructor parameter's type is written through the file's own
