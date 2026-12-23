@@ -1948,7 +1948,17 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         // Every Vite-supported stylesheet language (CSS, Sass/SCSS, Less,
         // Stylus, PostCSS, SugarSS) plus HTML templates: preprocessCSS reports
         // deps for all of them, and their partials must reach this branch.
-        if (/\.(html?|css|scss|sass|less|styl|stylus|pcss|postcss|sss)$/.test(ctx.file)) {
+        // A template or style can have any other name (`templateUrl:
+        // './icon.svg'`), and a style can be built from a script
+        // (`tailwind.config.js`). A `.ts` one is left to the branches below:
+        // it may be a component that Tailwind scans for class names.
+        const isTsFile = ANGULAR_TS_REGEX.test(ctx.file)
+        if (
+          /\.(html?|css|scss|sass|less|styl|stylus|pcss|postcss|sss)$/.test(ctx.file) ||
+          directTemplateUrls.has(normalizedFile) ||
+          directStyleUrls.has(normalizedFile) ||
+          (!isTsFile && styleDepOwners.has(normalizedFile))
+        ) {
           let handled = false
           // Owner files already sent an update during this invocation. The
           // `ws.send` in `dispatchComponentUpdate` is not idempotent, so an
@@ -2087,23 +2097,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         //   (b) anything else (class body, imports, other decorator metadata)
         //       → full reload, since Angular's runtime can't safely hot-swap
         //       class definitions.
-        const isTsFile = ANGULAR_TS_REGEX.test(ctx.file)
         if (isTsFile && componentsByFile.has(ctx.file)) {
-          // If a pending update is already queued for ANY component in this
-          // file (e.g. an external template change just invalidated the .ts
-          // module via the graph), the resource branch has it covered.
           const fileClassNames = componentsByFile.get(ctx.file)!
-          let alreadyPending = false
-          for (const className of fileClassNames) {
-            if (pendingHmrUpdates.has(`${ctx.file}@${className}`)) {
-              alreadyPending = true
-              break
-            }
-          }
-          if (alreadyPending) {
-            debugHmr('component .ts: pending HMR already queued, skip')
-            return []
-          }
 
           // Fingerprint check: if the source with EVERY compiled component's
           // `template:` and `styles:` values left out hashes the same as the
@@ -2133,7 +2128,13 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             }
           }
 
-          // Anything else in a component .ts is a full reload.
+          // Anything else in a component .ts is a full reload. Also when an
+          // update is pending (the template was saved just before the class):
+          // it has the new template only, for a class that lacks what the
+          // template now binds to. The reload brings both.
+          for (const className of fileClassNames) {
+            pendingHmrUpdates.delete(`${ctx.file}@${className}`)
+          }
           debugHmr('component .ts: triggering full reload for %s', ctx.file)
           const componentModule = ctx.server.moduleGraph.getModuleById(ctx.file)
           if (componentModule) ctx.server.moduleGraph.invalidateModule(componentModule)

@@ -688,6 +688,36 @@ describe('pendingHmrUpdates race condition', () => {
     expect(fullReload, 'expected a full-reload event').toBeDefined()
   })
 
+  // An editor's "save all" writes the template and the class one right after the other.
+  it('triggers full reload for a class change while a template update is pending', async () => {
+    const plugin = getAngularPlugin()
+    const mockServer = await setupPluginWithServer(plugin)
+    await transformComponent(plugin)
+    const component = normalizePath(componentPath)
+    const template = normalizePath(templatePath)
+    const save = (file: string) =>
+      callHandleHotUpdate(plugin, createMockHmrContext(file, [{ id: file }], mockServer))
+    const updates = () => mockServer._wsMessages.map((m: any) => m.event ?? m.type)
+    try {
+      await save(template)
+      expect(updates()).toEqual(['angular:component-update'])
+
+      // Saved with the same class: no reload.
+      await save(component)
+      expect(updates()).not.toContain('full-reload')
+
+      writeFileSync(componentPath, COMPONENT_SOURCE.replace('{}', '{ added = 1 }'))
+      expect(await save(component)).toEqual([])
+      expect(updates().at(-1)).toBe('full-reload')
+
+      // The reload compiles the new template, so no update is left to serve.
+      const middleware = (mockServer.middlewares.use as ReturnType<typeof vi.fn>).mock.calls[0]![0]
+      expect(await invokeAngularMiddleware(middleware, `${componentPath}@AppComponent`)).toBe('')
+    } finally {
+      writeFileSync(componentPath, COMPONENT_SOURCE)
+    }
+  })
+
   it("triggers full reload when only another library's @Component template changes", async () => {
     const plugin = getAngularPlugin()
     const mockServer = await setupPluginWithServer(plugin)
@@ -1233,6 +1263,37 @@ describe('handleHotUpdate for a templateUrl shared across component files - Issu
     expect(componentIds).toContain(`${alphaPath}@AlphaComponent`)
     expect(componentIds).toContain(`${betaPath}@BetaComponent`)
   })
+
+  it.each(['svg', 'htm', 'txt', 'xhtml'])(
+    'dispatches HMR for an edited .%s templateUrl and compiles it again',
+    async (extension) => {
+      const plugin = getAngularPlugin()
+      const mockServer = await setupPluginWithServer(plugin)
+      const template = join(appDir, `icon.${extension}`)
+      const owner = join(appDir, `icon-${extension}.component.ts`)
+      const source = componentSource('app-icon', 'IconComponent', `icon.${extension}`)
+      writeFileSync(template, '<svg><title>before</title></svg>')
+      writeFileSync(owner, source)
+      await transformSharedComponent(plugin, source, owner)
+
+      writeFileSync(template, '<svg><title>after</title></svg>')
+      const file = normalizePath(template)
+      // An import of the file (`import url from './icon.svg'`) still gets Vite's update.
+      const { module, clientModule } = createMockTemplateModule(`${file}?url`, file)
+      const modules = await callHandleHotUpdate(
+        plugin,
+        createMockHmrContext(file, [module], mockServer),
+      )
+      expect(modules).toEqual([module])
+      expect(clientModule.isSelfAccepting).toBe(false)
+      expect(componentUpdateIds(mockServer)).toEqual([`${owner}@IconComponent`])
+
+      const middleware = (mockServer.middlewares.use as ReturnType<typeof vi.fn>).mock.calls[0]![0]
+      const update = await invokeAngularMiddleware(middleware, `${owner}@IconComponent`)
+      expect(update).toContain('after')
+      expect(update).not.toContain('before')
+    },
+  )
 
   it('dispatches HMR for a templateUrl that does not end in .html', async () => {
     const plugin = getAngularPlugin()
