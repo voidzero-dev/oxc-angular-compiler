@@ -4801,7 +4801,7 @@ impl<'a> HtmlToR3Transform<'a> {
         let result = self.binding_parser.parse_event(value_str, span);
         self.report_expression_errors(result.errors, span);
         if matches!(result.ast, AngularExpression::Empty(_)) {
-            self.report_binding_error(EMPTY_EXPRESSION, span);
+            self.report_binding_error(EMPTY_EXPRESSION, self.without_leading_trivia(span));
         }
 
         result.ast

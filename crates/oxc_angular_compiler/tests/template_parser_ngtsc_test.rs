@@ -918,3 +918,15 @@ fn an_i18n_error_hides_the_others() {
         ],
     )]);
 }
+
+/// The error is after the white space of the value.
+#[test]
+fn events_without_a_handler() {
+    assert_errors(&[
+        ("<b (click)=\"\"></b>", &[(12, "Empty expressions are not allowed")]),
+        ("<b (click)=\"  \"></b>", &[(14, "Empty expressions are not allowed")]),
+        ("<b [(x)]=\" \\n \"></b>", &[(14, "Empty expressions are not allowed")]),
+        ("<b (click)=\" // c\"></b>", &[(13, "Empty expressions are not allowed")]),
+        ("<b on-x></b>", &[(3, "Empty expressions are not allowed")]),
+    ]);
+}
