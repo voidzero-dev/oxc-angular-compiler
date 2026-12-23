@@ -8,12 +8,19 @@ import { linkAngularPackageSync } from '@oxc-angular/vite/api'
 
 import { createEs2015LinkerPlugin as createNgtscLinkerPlugin } from '../../../../../crates/oxc_angular_compiler/angular/packages/compiler-cli/linker/babel/index.ts'
 import { isNgpTestMode } from './oxc_driver.ts'
+import { breakJsDocTags } from './print.ts'
 import { ANGULAR_VERSION, parseVersion } from './versions.ts'
 
 export { needsLinking } from '../../../../../crates/oxc_angular_compiler/angular/packages/compiler-cli/linker/index.ts'
 
-/** Makes Babel print strings like it prints the ones a plugin creates: with its own escapes. */
+/**
+ * Makes Babel print strings like it prints the ones a plugin creates, with its own escapes, and
+ * the tags of a comment like ngtsc writes them.
+ */
 const forgetWrittenStrings: PluginObject = {
+  pre(file) {
+    for (const comment of file.ast.comments ?? []) comment.value = breakJsDocTags(comment.value)
+  },
   visitor: {
     StringLiteral(path) {
       path.node.extra = undefined

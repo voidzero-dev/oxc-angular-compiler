@@ -43,7 +43,7 @@ export class CopiedCode {
 }
 
 /** ngtsc writes the tags of a JSDoc comment on lines of their own. */
-const breakJsDocTags = (comment: string): string =>
+export const breakJsDocTags = (comment: string): string =>
   comment.includes('\n') || !/^\*\s*@/.test(comment)
     ? comment
     : `*\n${comment
