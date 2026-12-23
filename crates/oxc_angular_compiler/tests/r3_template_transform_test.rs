@@ -3416,6 +3416,18 @@ mod nodes_with_errors {
     }
 
     #[test]
+    fn has_the_spans_of_blocks() {
+        with_nodes("@if (a) {b} @else {c}", None, |nodes, _| {
+            let [R3Node::IfBlock(node)] = nodes else { panic!("{nodes:?}") };
+            assert_eq!(node.source_span, Span::new(0, 21));
+        });
+        with_nodes("@for (v of a; track v) {b} @empty {c}", None, |nodes, _| {
+            let [R3Node::ForLoopBlock(node)] = nodes else { panic!("{nodes:?}") };
+            assert_eq!(node.source_span, Span::new(0, 37));
+        });
+    }
+
+    #[test]
     fn has_a_text_for_an_ampersand_in_raw_text() {
         with_nodes("<textarea>a & b &amp; c</textarea>", None, |nodes, _| {
             let [R3Node::Element(node)] = nodes else { panic!("{nodes:?}") };

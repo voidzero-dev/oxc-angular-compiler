@@ -373,11 +373,13 @@ pub fn parse_for_loop_parameters<'a>(
     }
 
     // Create item variable - use the allocator to intern the string
-    // Calculate a span that only covers the item name (not "of items.foo.bar")
+    // Calculate a span that only covers the item name (not "of items.foo.bar"). Angular takes the
+    // text up to the first space, which includes an opening parenthesis (`(item of items)`).
     let item_name_atom = Ident::from(allocator.alloc_str(&item_name_owned));
+    let declaration = expr_str.split(' ').next().unwrap_or_default();
     let item_name_span = Span::new(
         expression_param.span.start,
-        expression_param.span.start + item_name_str.len() as u32,
+        expression_param.span.start + declaration.len() as u32,
     );
     let item = R3Variable {
         name: item_name_atom,
@@ -1178,11 +1180,12 @@ fn parse_when_trigger<'a>(
     // Angular slices from index -1 and parses the trailing whitespace into an empty
     // `when` trigger, which it then fails to compile ("Unsupported reification of
     // ir.Expression kind: EmptyExpr").
-    let start = get_trigger_parameters_start(param.expression, when_index + 1)
-        .unwrap_or(param.expression.len());
-    let condition = &param.expression[start..];
-    let parsed = binding_parser
-        .parse_binding(condition, Span::new(param.span.start + start as u32, param.span.end));
+    // It takes the whitespace to be before the parameter.
+    let (condition, start) = match get_trigger_parameters_start(param.expression, when_index + 1) {
+        Some(start) => (&param.expression[start..], param.span.start + start as u32),
+        None => (" ", param.span.start.saturating_sub(1)),
+    };
+    let parsed = binding_parser.parse_binding(condition, Span::new(start, param.span.end));
     // Angular reports the condition's errors at the whole parameter (`when cond`).
     expression_errors
         .extend(parsed.errors.into_iter().map(|e| DeferTriggerError::new(param.span, e.msg)));

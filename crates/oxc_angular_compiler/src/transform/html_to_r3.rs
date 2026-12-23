@@ -3203,14 +3203,14 @@ impl<'a> HtmlToR3Transform<'a> {
         }
         self.report_block_errors(errors);
 
-        // Calculate the outer span to encompass all branches
-        let end_source_span =
-            if let Some(last) = connected_blocks.last() { last.end_span } else { block.end_span };
-
-        let source_span = if let Some(last) = connected_blocks.last() {
-            Span::new(block.span.start, last.span.end)
-        } else {
-            block.span
+        // Calculate the outer span to encompass all branches. One with an error in its parameters
+        // is not among them.
+        let (source_span, end_source_span) = match (branches.first(), branches.last()) {
+            (Some(first), Some(last)) => (
+                Span::new(first.start_source_span.start, last.source_span.end),
+                last.end_source_span,
+            ),
+            _ => (block.span, block.end_span),
         };
 
         let if_block = R3IfBlock {
@@ -3329,13 +3329,9 @@ impl<'a> HtmlToR3Transform<'a> {
 
         // Calculate the outer span to encompass @empty block if present
         let end_source_span =
-            if let Some(last) = connected_blocks.last() { last.end_span } else { block.end_span };
-
-        let source_span = if let Some(last) = connected_blocks.last() {
-            Span::new(block.span.start, last.span.end)
-        } else {
-            block.span
-        };
+            empty.as_ref().and_then(|empty| empty.end_source_span).or(block.end_span);
+        let source_span =
+            Span::new(block.span.start, end_source_span.map_or(block.span.end, |span| span.end));
 
         // Create i18n placeholder for @for block if inside i18n context
         let i18n = self.create_block_placeholder(
@@ -3451,7 +3447,8 @@ impl<'a> HtmlToR3Transform<'a> {
         let expression = if let Some(parameter) = block.parameters.first() {
             self.parse_block_parameter(parameter)
         } else {
-            self.binding_parser.parse_binding("", block.span).ast
+            // Angular gives this one the offset 0, although no expression can start there.
+            self.binding_parser.parse_binding("", Span::empty(0)).ast
         };
 
         let mut groups = Vec::new_in(&self.allocator);
