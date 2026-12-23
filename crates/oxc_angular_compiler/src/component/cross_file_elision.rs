@@ -616,6 +616,14 @@ impl CrossFileAnalyzer {
             .is_some_and(|tsconfig| tsconfig.compiler_options.verbatim_module_syntax == Some(true))
     }
 
+    /// Whether the project of the compiled file sets `emitDecoratorMetadata`, and then whether it
+    /// has `strictNullChecks`, by default `strict_by_default`.
+    pub(crate) fn emits_decorator_metadata(&self, strict_by_default: bool) -> Option<bool> {
+        let options = &self.inner.modules.tsconfig()?.compiler_options;
+        (options.emit_decorator_metadata == Some(true))
+            .then(|| options.strict_null_checks.or(options.strict).unwrap_or(strict_by_default))
+    }
+
     /// Whether each file is compiled on its own (`getIsolatedModules`):
     /// TypeScript then inlines no read of another file's `const enum`.
     pub(crate) fn isolated_modules(&self) -> bool {

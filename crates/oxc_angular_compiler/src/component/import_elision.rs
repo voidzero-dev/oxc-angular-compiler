@@ -76,6 +76,166 @@ pub struct ImportElisionAnalyzer<'a> {
     elided_exports: FxHashSet<(Option<String>, String)>,
 }
 
+/// Calls `read` with each type that `emitDecoratorMetadata` describes for the decorators of
+/// `class`, of its members and of their parameters.
+#[cfg(feature = "cross_file_elision")]
+fn decorated_types<'p, 'a>(
+    class: &'p oxc_ast::ast::Class<'a>,
+    read: &mut impl FnMut(&'p TSType<'a>),
+) {
+    use oxc_ast::ast::{FormalParameters, MethodDefinitionKind, TSTypeAnnotation};
+    fn params<'p, 'a>(params: &'p FormalParameters<'a>, read: &mut impl FnMut(&'p TSType<'a>)) {
+        for param in crate::util::ctor_params(params) {
+            let Some(annotation) = param.type_annotation else { continue };
+            // A rest parameter is described by its element type.
+            let ty = match &annotation.type_annotation {
+                ty if !param.is_rest => Some(ty),
+                TSType::TSArrayType(array) => Some(&array.element_type),
+                TSType::TSTypeReference(reference) => match reference.type_arguments.as_deref() {
+                    Some(arguments) if arguments.params.len() == 1 => arguments.params.first(),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(ty) = ty {
+                read(ty);
+            }
+        }
+    }
+    let has_decorated_param = |params: &FormalParameters<'a>| {
+        crate::util::ctor_params(params).any(|param| !param.decorators.is_empty())
+    };
+
+    if let Some(constructor) = crate::util::find_constructor(class)
+        && (!class.decorators.is_empty() || has_decorated_param(&constructor.value.params))
+    {
+        params(&constructor.value.params, read);
+    }
+    for element in &class.body.body {
+        let method = match element {
+            ClassElement::PropertyDefinition(property) => {
+                if !property.decorators.is_empty()
+                    && let Some(annotation) = &property.type_annotation
+                {
+                    read(&annotation.type_annotation);
+                }
+                continue;
+            }
+            ClassElement::AccessorProperty(property) => {
+                if !property.decorators.is_empty()
+                    && let Some(annotation) = &property.type_annotation
+                {
+                    read(&annotation.type_annotation);
+                }
+                continue;
+            }
+            ClassElement::MethodDefinition(method) if method.value.body.is_some() => method,
+            _ => continue,
+        };
+        let has_decorated_param = has_decorated_param(&method.value.params);
+        if method.decorators.is_empty() && !has_decorated_param {
+            continue;
+        }
+        let returned: Option<&'p TSTypeAnnotation<'a>> = method.value.return_type.as_deref();
+        match method.kind {
+            MethodDefinitionKind::Constructor => {}
+            MethodDefinitionKind::Method => {
+                params(&method.value.params, read);
+                returned.into_iter().for_each(|returned| read(&returned.type_annotation));
+            }
+            // An accessor without a type has the one of its other half.
+            MethodDefinitionKind::Get | MethodDefinitionKind::Set => {
+                let written = |method: &'p oxc_ast::ast::MethodDefinition<'a>| {
+                    if method.kind.is_get() {
+                        method.value.return_type.as_deref()
+                    } else {
+                        method.value.params.items.first()?.type_annotation.as_deref()
+                    }
+                };
+                let other = || {
+                    let name = method.key.static_name()?;
+                    class.body.body.iter().find_map(|element| match element {
+                        ClassElement::MethodDefinition(other)
+                            if other.kind.is_accessor()
+                                && other.kind != method.kind
+                                && other.r#static == method.r#static
+                                && other.key.static_name().as_ref() == Some(&name) =>
+                        {
+                            written(other)
+                        }
+                        _ => None,
+                    })
+                };
+                if let Some(annotation) = written(method).or_else(other) {
+                    read(&annotation.type_annotation);
+                }
+            }
+        }
+    }
+}
+
+/// The name `emitDecoratorMetadata` describes `ty` with: that of a type reference, also in
+/// parentheses, or the one name all members of a union, an intersection or a conditional type have.
+///
+/// See: `getEntityNameForDecoratorMetadata` in TypeScript's `compiler/checker.ts`
+#[cfg(feature = "cross_file_elision")]
+fn metadata_type_name<'p, 'a>(
+    ty: &'p TSType<'a>,
+    strict_null_checks: bool,
+) -> Option<&'p oxc_ast::ast::TSTypeName<'a>> {
+    use oxc_ast::ast::TSTypeName;
+    fn common<'p, 'a: 'p>(
+        types: impl Iterator<Item = &'p TSType<'a>>,
+        strict_null_checks: bool,
+    ) -> Option<&'p TSTypeName<'a>> {
+        let mut common: Option<&TSTypeName<'a>> = None;
+        for ty in types {
+            match ty.without_parenthesized() {
+                TSType::TSNeverKeyword(_) => continue,
+                TSType::TSNullKeyword(_) | TSType::TSUndefinedKeyword(_) if !strict_null_checks => {
+                    continue;
+                }
+                ty => {
+                    let name = metadata_type_name(ty, strict_null_checks)?;
+                    match (common, name) {
+                        (None, _) => common = Some(name),
+                        (
+                            Some(TSTypeName::IdentifierReference(common)),
+                            TSTypeName::IdentifierReference(name),
+                        ) if common.name == name.name => {}
+                        _ => return None,
+                    }
+                }
+            }
+        }
+        common
+    }
+    match ty.without_parenthesized() {
+        TSType::TSTypeReference(reference) => Some(&reference.type_name),
+        TSType::TSUnionType(union) => common(union.types.iter(), strict_null_checks),
+        TSType::TSIntersectionType(types) => common(types.types.iter(), strict_null_checks),
+        TSType::TSConditionalType(ty) => {
+            common([&ty.true_type, &ty.false_type].into_iter(), strict_null_checks)
+        }
+        _ => None,
+    }
+}
+
+/// `a` of the type name `a.b.c`.
+#[cfg(feature = "cross_file_elision")]
+fn first_identifier<'p, 'a>(
+    mut name: &'p oxc_ast::ast::TSTypeName<'a>,
+) -> Option<&'p oxc_ast::ast::IdentifierReference<'a>> {
+    use oxc_ast::ast::TSTypeName;
+    loop {
+        match name {
+            TSTypeName::IdentifierReference(root) => return Some(root),
+            TSTypeName::QualifiedName(qualified) => name = &qualified.left,
+            TSTypeName::ThisExpression(_) => return None,
+        }
+    }
+}
+
 impl<'a> ImportElisionAnalyzer<'a> {
     /// Analyze a program to determine which imports are type-only.
     ///
@@ -243,6 +403,65 @@ impl<'a> ImportElisionAnalyzer<'a> {
             !written.contains_key(name) || value_uses.get(name).is_some_and(|uses| *uses > 0)
         });
         self.kept_for_ctor_types.clear();
+    }
+
+    /// Keep the imports whose names `emitDecoratorMetadata` writes for the types of members,
+    /// constructor parameters and method parameters with decorators. TypeScript decides so before
+    /// ngtsc removes Angular's decorators, so those of `@Input()` members stay too.
+    ///
+    /// `is_value` tells whether an export (`"default"` for a default import) of a module has a
+    /// value or can't be found.
+    ///
+    /// See: `markDecoratorAliasReferenced` in TypeScript's `compiler/checker.ts`
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn keep_decorator_metadata_types(
+        &mut self,
+        program: &'a Program<'a>,
+        scoping: &oxc_semantic::Scoping,
+        strict_null_checks: bool,
+        is_value: impl Fn(&str, &str) -> bool,
+    ) {
+        if self.type_only_specifiers.is_empty() {
+            return;
+        }
+        let mut named = FxHashSet::default();
+        for site in crate::util::declared_classes(program) {
+            decorated_types(site.class, &mut |ty| {
+                let symbol = metadata_type_name(ty, strict_null_checks)
+                    .and_then(first_identifier)
+                    .and_then(|root| scoping.get_reference(root.reference_id()).symbol_id());
+                named.extend(symbol);
+            });
+        }
+        if named.is_empty() {
+            return;
+        }
+        for statement in &program.body {
+            let Statement::ImportDeclaration(import) = statement else { continue };
+            let Some(source) = import.source.value.as_str() else { continue };
+            for specifier in import.specifiers.iter().flatten() {
+                let local = specifier.local();
+                if !named.contains(&local.symbol_id())
+                    || !self.declaration_of.contains_key(&local.name)
+                    || !self.type_only_specifiers.contains(&local.name)
+                {
+                    continue;
+                }
+                let is_value = match specifier {
+                    ImportDeclarationSpecifier::ImportSpecifier(specifier) => {
+                        is_value(source, specifier.imported.name().as_str())
+                    }
+                    ImportDeclarationSpecifier::ImportDefaultSpecifier(_) => {
+                        is_value(source, "default")
+                    }
+                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => true,
+                };
+                if is_value {
+                    self.type_only_specifiers.remove(&local.name);
+                    self.kept_for_ctor_types.remove(&local.name);
+                }
+            }
+        }
     }
 
     /// Remove again the default imports kept only for a ctor param type

@@ -5349,6 +5349,22 @@ fn transform_angular_file_aot(
     #[cfg(feature = "cross_file_elision")]
     if verbatim_module_syntax {
         import_elision_mut.keep_type_uses();
+    } else if let Some(analyzer) = &cross_file_analyzer
+        // TypeScript 6, which Angular 22 needs, is strict by default.
+        && let Some(strict_null_checks) = analyzer
+            .emits_decorator_metadata(options.angular_version.is_none_or(|version| version.major >= 22))
+    {
+        import_elision_mut.keep_decorator_metadata_types(
+            &parser_ret.program,
+            semantic.scoping(),
+            strict_null_checks,
+            |source, name| {
+                use super::cross_file_elision::PathEnd;
+                let (end, type_only) =
+                    analyzer.export_end(source, &[name], std::path::Path::new(path));
+                !type_only && matches!(end, PathEnd::Value | PathEnd::Unknown)
+            },
+        );
     }
     // A default import kept only for such a `type:` is not needed now.
     #[cfg(feature = "cross_file_elision")]
