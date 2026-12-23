@@ -162,9 +162,7 @@ fn bound_property_name_error(name: &str, version: Option<AngularVersion>) -> Opt
         // The first colon of an attribute's name ends its namespace, here an empty one.
         let split = name.strip_prefix("attr.:").unwrap_or(name);
         if split.starts_with(':') && !split[1..].contains(':') {
-            return Some(format!(
-                "Unsupported format \"{split}\" expecting \":namespace:name\""
-            ));
+            return Some(format!("Unsupported format \"{split}\" expecting \":namespace:name\""));
         }
     }
     if version.is_some_and(|v| !v.rejects_template_event_attribute_bindings()) {
@@ -407,7 +405,8 @@ fn event_key_span(name: &str, key_span: Span) -> Span {
 /// `index`th expression: at token `2 * index + 1` of the text or attribute value
 /// (`interpolatedTokens[i * 2 + 1]`). That token is the interpolation's `{{ }}` unless
 /// an HTML entity comes before it (`&amp; {{ a + }}` is reported at the `&amp;`).
-/// `None` when there is no such token: then the errors are at the whole value, and print it.
+/// `None` when there is no such token: then the errors are at the whole value, and print it, as
+/// all were before [`TemplateSyntax::interpolation_error_spans`].
 fn interpolation_error_span(tokens: &[InterpolatedToken<'_>], index: usize) -> Option<Span> {
     tokens.get(2 * index + 1).map(|token| token.span)
 }
@@ -5343,8 +5342,11 @@ impl<'a> HtmlToR3Transform<'a> {
         span: Span,
         tokens: &[InterpolatedToken<'a>],
     ) -> Option<AngularExpression<'a>> {
-        let interpolation_spans =
-            tokens.iter().skip(1).step_by(2).map(|token| token.span).collect();
+        let interpolation_spans = if self.binding_parser.syntax().interpolation_error_spans {
+            tokens.iter().skip(1).step_by(2).map(|token| token.span).collect()
+        } else {
+            std::vec::Vec::new()
+        };
         if let Some(result) =
             self.binding_parser.parse_default_interpolation(text, span, interpolation_spans)
         {
@@ -5468,7 +5470,11 @@ impl<'a> HtmlToR3Transform<'a> {
 
             let offset = index_map.get_or_insert_with(|| TemplateIndexMap::new(tokens)).get(column)
                 + START.len();
-            let at = interpolation_error_span(tokens, expressions.len());
+            let at = if self.binding_parser.syntax().interpolation_error_spans {
+                interpolation_error_span(tokens, expressions.len())
+            } else {
+                None
+            };
             let parse_result = self.binding_parser.parse_interpolation_part(
                 expr_text,
                 expr_span(full_start, expr_start, expr_end),

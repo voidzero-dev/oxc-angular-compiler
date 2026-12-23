@@ -44,6 +44,10 @@ pub struct TemplateSyntax {
     /// "Missing expected )".
     pub reports_missing_parentheses: bool,
 
+    /// An error in one `{{ }}` of a text is reported at it and prints its expression (v20.1.0-rc.0+).
+    /// Before, it was reported at the whole text, and printed all of it.
+    pub interpolation_error_spans: bool,
+
     /// An `@` that starts no known block or `@let` is text (v20.1.1+ / v20.2.0-next.1+). Before,
     /// every `@` started a block, so `me@example.com` was an incomplete block.
     pub text_at_signs: bool,
@@ -100,6 +104,7 @@ impl TemplateSyntax {
         increment_and_decrement: true,
         checks_template_literal_expressions: true,
         reports_missing_parentheses: true,
+        interpolation_error_spans: true,
         text_at_signs: true,
         content_blocks: true,
         boundary_blocks: true,
@@ -147,6 +152,7 @@ impl TemplateSyntax {
                 next(22, 3, 3),
             ]),
             reports_missing_parentheses: since(&[AngularVersion::new(20, 0, 1), next(20, 1, 0)]),
+            interpolation_error_spans: since(&[rc(20, 1, 0)]),
             text_at_signs: since(&[AngularVersion::new(20, 1, 1), next(20, 2, 1)]),
             content_blocks: since(&[next(22, 1, 0)]),
             boundary_blocks: since(&[next(22, 2, 6)]),
