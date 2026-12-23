@@ -2084,10 +2084,10 @@ describe('@ng/component endpoint resolves the styles per class', () => {
     expect(body).not.toBe('')
     expect(body).toContain('PS_MERGE_INLINE_MARKER')
     expect(body).toContain('PS_MERGE_EXTERNAL_MARKER')
-    // Angular's order: the decorator's own inline `styles` first, then the
-    // resolved `styleUrl(s)` content appended (see `resolve_styles`).
-    expect(body.indexOf('PS_MERGE_INLINE_MARKER')).toBeLessThan(
-      body.indexOf('PS_MERGE_EXTERNAL_MARKER'),
+    // ngtsc's order: the `styleUrl(s)` content first, then the decorator's own
+    // inline `styles` (see `resolve_styles`).
+    expect(body.indexOf('PS_MERGE_EXTERNAL_MARKER')).toBeLessThan(
+      body.indexOf('PS_MERGE_INLINE_MARKER'),
     )
   })
 
@@ -3626,8 +3626,8 @@ describe('@ng/component endpoint resolves the styles per class', () => {
     expect(body).toContain('two')
     const inline = body.indexOf('.PS458_MIX_MARKER[_ngcontent-%COMP%]')
     const external = body.indexOf('.PS458_MIX_EXT[_ngcontent-%COMP%]')
-    expect(inline).toBeGreaterThan(-1)
-    expect(external).toBeGreaterThan(inline)
+    expect(external).toBeGreaterThan(-1)
+    expect(inline).toBeGreaterThan(external)
   })
 
   it('serves the styles of a class whose disk `styles` is a `.concat(...)` call', async () => {
