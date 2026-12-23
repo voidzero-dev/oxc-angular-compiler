@@ -129,8 +129,8 @@ fn parse_track_expression(s: &str) -> Option<&str> {
     Some(expr)
 }
 
-/// Parse "let" expression pattern: `^let\s+([\S\s]+)`
-/// Returns the expression after "let " if matched.
+/// Parse "let" expression pattern: `^let\s+([\S\s]*)`
+/// Returns the expression after "let " if matched, which may be empty.
 fn parse_let_expression(s: &str) -> Option<&str> {
     if !s.starts_with("let") {
         return None;
@@ -139,11 +139,7 @@ fn parse_let_expression(s: &str) -> Option<&str> {
     if after_let.is_empty() || !after_let.chars().next().is_some_and(is_js_whitespace) {
         return None;
     }
-    let expr = after_let.trim_start_matches(is_js_whitespace);
-    if expr.is_empty() {
-        return None;
-    }
-    Some(expr)
+    Some(after_let.trim_start_matches(is_js_whitespace))
 }
 
 /// An error in the parameters of an `@if`, `@else if` or `@for` block.

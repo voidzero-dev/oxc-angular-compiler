@@ -220,3 +220,14 @@ fn deferred_times_are_not_rounded() {
         &["Could not parse time value of parameter \"minimum\""],
     );
 }
+
+#[test]
+fn an_empty_let_of_a_for_block_is_a_let_parameter() {
+    check_errors(
+        LATEST,
+        "@for (x of items; track x; let ) { a }",
+        &[
+            r#"Invalid @for loop "let" parameter. Parameter should match the pattern "<name> = <variable name>""#,
+        ],
+    );
+}
