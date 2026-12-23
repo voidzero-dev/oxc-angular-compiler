@@ -423,6 +423,11 @@ const KEYWORDS: &[&str] = &[
     "instanceof",
 ];
 
+/// Whether `text` is a keyword of the expression language.
+pub(crate) fn is_keyword(text: &str) -> bool {
+    KEYWORDS.contains(&text)
+}
+
 /// What a `{` on the lexer's brace stack opened: a plain brace (an object literal), or the
 /// `${` of a template literal, whose `}` resumes the template literal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -854,7 +859,7 @@ impl<'a> Lexer<'a> {
             self.advance();
         }
         let text = &self.input[start as usize..self.index as usize];
-        if KEYWORDS.contains(&text) {
+        if is_keyword(text) {
             Token::new_keyword(start, self.index, text, self.allocator)
         } else {
             Token::new_identifier(start, self.index, text, self.allocator)

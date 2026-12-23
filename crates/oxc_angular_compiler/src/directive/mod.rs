@@ -31,7 +31,7 @@ pub(crate) use compiler::{
     parse_host_property_name,
 };
 pub(crate) use decorator::find_directive_decorator;
-pub(crate) use decorator::host_key_errors;
+pub(crate) use decorator::host_errors;
 pub(crate) use decorator::{
     HostKey, HostValue, angular_decorator_config, directive_flag_error, evaluate_host_metadata,
     evaluate_string_value, evaluate_style_urls, evaluate_styles, styles_error,

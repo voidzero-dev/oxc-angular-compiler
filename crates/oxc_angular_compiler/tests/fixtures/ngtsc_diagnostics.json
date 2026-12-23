@@ -1,0 +1,98 @@
+{
+  "compilerCli": "22.3.3",
+  "cases": [
+    {
+      "name": "host_expressions",
+      "files": {
+        "host_expressions.ts": "import { Component, Directive } from '@angular/core';\nconst SHARED = { '[id]': 'a b' };\n// A binding's expression.\n@Directive({ selector: '[a]', host: { '[id]': 'a b' } }) export class A1 { a: any }\n@Directive({ selector: '[a]', host: { role: 'x', '[id]': 'a | b' } }) export class A2 { a: any }\n@Directive({ selector: '[a]', host: { '[id]': 'a; b' } }) export class A3 { a: any }\n@Directive({ selector: '[a]', host: { '[id]': 'a = 1' } }) export class A4 { a: any }\n@Directive({ selector: '[a]', host: { '[id]': '{{a}}' } }) export class A5 { a: any }\n@Component({ selector: 'a', template: '', host: { '[id]': 'a b' } }) export class A6 { a: any }\n@Component({ selector: 'a', template: '', host: { '[id]': 'f(a | b) + (a | c)' } }) export class A7 { a: any }\n// A listener's.\n@Directive({ selector: '[a]', host: { '(click)': 'a |' } }) export class B1 { a: any }\n@Directive({ selector: '[a]', host: { '(click)': '' } }) export class B2 { a: any }\n@Directive({ selector: '[a]', host: { '(click)': 'a(' } }) export class B3 { a: any }\n@Directive({ selector: '[a]', host: { '(click)': 'a = ' } }) export class B4 { a: any }\n@Directive({ selector: '[a]', host: { '(click)': `if` } }) export class B5 { a: any }\n@Directive({ selector: '[a]', host: { '()': 'a b' } }) export class B6 { a: any }\n// Every error, listeners first; the position is the first one's.\n@Directive({ selector: '[a]', host: { '[id]': 'a b', '(click)': 'a +', '[onclick]': 'a' } }) export class C1 { a: any }\n@Directive({ selector: '[a]', host: SHARED }) export class C2 { a: any }\n@Directive({ selector: '[a]', host: { ...SHARED } }) export class C3 { a: any }\n@Directive({ selector: '[a]', host: { '(@t)': 'a b', '[@]': 'a |' } }) export class C4 { a: any }\n// Valid ones. A legacy animation takes a pipe, and an attribute has no expression.\n@Directive({\n  selector: '[a]',\n  host: {\n    '[id]': 'a', '[title]': '', '[@t]': 'a | b', '[@u]': '', id: 'a b', class: '{{', '[attr.x]': 'a // b c',\n    '(click)': 'a = 1; b()', '(x)': 'a ? b() : c($event.target!)', '(window:resize)': 'f($event)', '(@t.done)': 'f()',\n    '[class.a]': `!a && (b ?? c)`, '[style.width.px]': 'a?.b[0]', '(blur)': 'void f()', '[lang]': 'this.a',\n  },\n}) export class D1 { a: any; b: any; c: any; f: any }\n"
+      },
+      "errors": [
+        {
+          "code": "NG5001",
+          "at": "4:47+5",
+          "message": "Unexpected token 'b' at column 3 in [a b]"
+        },
+        {
+          "code": "NG5001",
+          "at": "5:58+7",
+          "message": "Host binding expression cannot contain pipes[a | b]"
+        },
+        {
+          "code": "NG5001",
+          "at": "6:47+6",
+          "message": "Binding expression cannot contain chained expression at column 4 in [a; b]"
+        },
+        {
+          "code": "NG5001",
+          "at": "7:47+7",
+          "message": "Bindings cannot contain assignments at column 5 in [a = 1]"
+        },
+        {
+          "code": "NG5001",
+          "at": "8:47+7",
+          "message": "Got interpolation ({{}}) where expression was expected at column 0 in [{{a}}] Unexpected token {, expected identifier, keyword, or string at column 2 in [{{a}}] Unexpected token '}' at column 5 in [{{a}}]"
+        },
+        {
+          "code": "NG5001",
+          "at": "9:59+5",
+          "message": "Unexpected token 'b' at column 3 in [a b]"
+        },
+        {
+          "code": "NG5001",
+          "at": "10:59+20",
+          "message": "Host binding expression cannot contain pipes pipes[f(a | b) + (a | c)]"
+        },
+        {
+          "code": "NG5001",
+          "at": "12:50+5",
+          "message": "Cannot have a pipe in an action expression at the end of the expression [a |] Unexpected end of input, expected identifier or keyword at the end of the expression [a |]"
+        },
+        {
+          "code": "NG5001",
+          "at": "13:37+17",
+          "message": "Empty expressions are not allowed"
+        },
+        {
+          "code": "NG5001",
+          "at": "14:50+4",
+          "message": "Unexpected end of expression: a( at the end of the expression [a(] Missing expected ) at the end of the expression [a(]"
+        },
+        {
+          "code": "NG5001",
+          "at": "15:50+6",
+          "message": "Unexpected end of expression: a = at the end of the expression [a = ]"
+        },
+        {
+          "code": "NG5001",
+          "at": "16:50+4",
+          "message": "Unexpected token if at column 1 in [if] Empty expressions are not allowed"
+        },
+        {
+          "code": "NG5001",
+          "at": "17:37+15",
+          "message": "Event name is missing in binding Unexpected token 'b' at column 3 in [a b]"
+        },
+        {
+          "code": "NG5001",
+          "at": "19:65+5",
+          "message": "Unexpected end of expression: a + at the end of the expression [a +] Unexpected token 'b' at column 3 in [a b] Binding to event property 'onclick' is disallowed for security reasons, please use (click)=... If 'onclick' is a directive input, make sure the directive is imported by the current module"
+        },
+        {
+          "code": "NG5001",
+          "at": "20:37+6",
+          "message": "Unexpected token 'b' at column 3 in [a b]"
+        },
+        {
+          "code": "NG5001",
+          "at": "21:37+13",
+          "message": "Unexpected token 'b' at column 3 in [a b]"
+        },
+        {
+          "code": "NG5001",
+          "at": "22:47+5",
+          "message": "Unexpected token 'b' at column 3 in [a b] The animation trigger output event (@t) is missing its phase value name (start or done are currently supported) Animation trigger is missing Unexpected end of input, expected identifier or keyword at the end of the expression [a |]"
+        }
+      ]
+    }
+  ]
+}

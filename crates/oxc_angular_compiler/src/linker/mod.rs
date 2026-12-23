@@ -2521,9 +2521,7 @@ fn has_directive_dependencies(meta: &ObjectExpression<'_>) -> bool {
 /// the `FatalLinkerError` Angular's `toR3DirectiveMeta` throws from 22.3.0-rc.0
 /// (see [`AngularVersion::links_with_host_binding_checks`]; before, the linker
 /// ignores these errors): the errors of `verifyHostBindings`, joined with "\n",
-/// at the `host` object. The declaration stays as it is. Only the binding names
-/// are checked, as for `host:` metadata (`host_binding_errors`); the expressions
-/// are not parsed for errors.
+/// at the `host` object. The declaration stays as it is.
 ///
 /// The listeners include the `@HostListener` names, which ngtsc merges into the
 /// partial `host.listeners` without checking them, so `@HostListener('@fade')`
@@ -2539,13 +2537,17 @@ fn host_errors(
     }
     let host_obj = get_object_property(meta, "host")?;
     let input = extract_host_metadata_input(host_obj, None);
-    let keys = input.listeners.iter().chain(&input.properties).map(|(key, _)| key.as_str());
+    let entries = input.listeners.iter().chain(&input.properties);
+    let entries = entries.map(|(key, value)| (key.as_str(), value.as_str()));
     // `parseEvent` / `parsePropertyBinding` report a missing name in every version;
     // only ngtsc's `parseHostBindings` once kept `()` / `[]` as attributes. The
     // linker check and the namespaced event check both start in 22.3.0-rc.0.
-    let message = crate::directive::host_key_errors(keys, true, true)?;
+    let errors = crate::directive::host_errors(&Allocator::default(), entries, true, true);
+    if errors.is_empty() {
+        return None;
+    }
     let span = get_property_expression(meta, "host").map(GetSpan::span);
-    Some(located_error(message, span, source, filename))
+    Some(located_error(errors.join("\n"), span, source, filename))
 }
 
 /// An error with the label `span` and its `file:line:column` as help.

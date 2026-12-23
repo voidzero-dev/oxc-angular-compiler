@@ -24,11 +24,13 @@ use super::metadata::{
     R3HostMetadata, R3InputMetadata,
 };
 use super::property_decorators::{try_unwrap_forward_ref, unwrap_expression};
+use crate::ast::expression::AngularExpression;
 use crate::component::AngularVersion;
 use crate::diagnostics::{ErrorCode, FatalError, ng_error};
 use crate::factory::R3DependencyMetadata;
 use crate::output::ast::{ExternalExpr, ExternalReference, OutputAstBuilder, OutputExpression};
 use crate::output::oxc_converter::{convert_oxc_expression, make_raw_source};
+use crate::parser::expression::{BindingParser, SimpleExpressionChecker, is_keyword};
 use crate::r3::CORE;
 use crate::util::chars::js_trim;
 use crate::util::legacy_animation::{
@@ -2971,8 +2973,9 @@ impl<'a> HostValue<'a> {
     }
 }
 
-/// The entries of the `host` metadata `expr` evaluates to, in order, or the error ngtsc
-/// reports for it (on `expr`).
+/// The entries of the `host` metadata `expr` evaluates to, in order, or the error
+/// ngtsc's `parseHostBindings` reports for it (on `expr`). The checks of
+/// `verifyHostBindings` are left to [`host_binding_errors`].
 ///
 /// Like ngtsc, the expression is evaluated statically rather than read as a literal, so
 /// a spread (`{ ...SHARED, role: 'x' }`) or a constant (`host: HOST`) gives the same
@@ -2989,24 +2992,6 @@ pub(crate) fn evaluate_host_metadata<'a>(
     decorator_name: &str,
     consts: &StringConsts<'a>,
 ) -> Result<std::vec::Vec<(Ident<'a>, HostValue<'a>)>, FatalError> {
-    let entries = parse_host_metadata(allocator, expr, decorator_name, consts)?;
-    match host_binding_errors(&entries, false, false) {
-        Some(message) => {
-            Err(FatalError::new(ErrorCode::HostBindingParseError, message, expr.span()))
-        }
-        None => Ok(entries),
-    }
-}
-
-/// The entries of the `host` metadata `expr` evaluates to, or the error
-/// ngtsc's `parseHostBindings` reports for it. The checks of
-/// `verifyHostBindings` are left to [`host_binding_errors`].
-fn parse_host_metadata<'a>(
-    allocator: &'a Allocator,
-    expr: &'a Expression<'a>,
-    decorator_name: &str,
-    consts: &StringConsts<'a>,
-) -> Result<std::vec::Vec<(Ident<'a>, HostValue<'a>)>, FatalError> {
     // This runs twice per decorated class — the diagnostic checks it and the
     // metadata extraction reads the entries — so each `host:` expression is
     // evaluated once and the result shared (`StringConsts::host_values`).
@@ -3014,12 +2999,12 @@ fn parse_host_metadata<'a>(
     if let Some(cached) = consts.host_values.borrow().get(&key) {
         return cached.clone();
     }
-    let result = parse_host_metadata_uncached(allocator, expr, decorator_name, consts);
+    let result = evaluate_host_metadata_uncached(allocator, expr, decorator_name, consts);
     consts.host_values.borrow_mut().insert(key, result.clone());
     result
 }
 
-fn parse_host_metadata_uncached<'a>(
+fn evaluate_host_metadata_uncached<'a>(
     allocator: &'a Allocator,
     expr: &'a Expression<'a>,
     decorator_name: &str,
@@ -3126,27 +3111,35 @@ fn parse_host_metadata_uncached<'a>(
     Ok(entries)
 }
 
-/// The error ngtsc's `verifyHostBindings` reports for the parsed `host`
-/// `entries`, if any. The checks for a `[]` / `()` key run only when
+/// The errors ngtsc's `verifyHostBindings` reports for the parsed `host`
+/// `entries`. The checks for a `[]` / `()` key run only when
 /// `check_empty_names` is set (see
 /// [`AngularVersion::reports_empty_host_binding_names`]), and the event check
 /// reads namespaced names when `namespaced` is set (see
 /// [`AngularVersion::verifies_namespaced_host_bindings`]).
-fn host_binding_errors(
-    entries: &[(Ident<'_>, HostValue<'_>)],
+fn host_binding_errors<'a>(
+    allocator: &'a Allocator,
+    entries: &[(Ident<'a>, HostValue<'a>)],
     check_empty_names: bool,
     namespaced: bool,
-) -> Option<String> {
-    host_key_errors(entries.iter().map(|(key, _)| key.as_str()), check_empty_names, namespaced)
+) -> std::vec::Vec<String> {
+    let entries = entries.iter().filter_map(|(key, value)| match value {
+        HostValue::String(value) => Some((key.as_str(), value.as_str())),
+        // Only a plain attribute has an expression value.
+        HostValue::Expression(_) => None,
+    });
+    host_errors(allocator, entries, check_empty_names, namespaced)
 }
 
-/// [`host_binding_errors`] for the `host:`-style keys `keys` (`(click)`,
-/// `[prop]`, `attr`), also used by the linker for a partial declaration's host.
-pub(crate) fn host_key_errors<'k>(
-    keys: impl Iterator<Item = &'k str> + Clone,
+/// [`host_binding_errors`] for the `host:`-style `entries`: a key (`(click)`,
+/// `[prop]`, `attr`) and its expression. Also used by the linker for a partial
+/// declaration's host.
+pub(crate) fn host_errors<'k, 'a: 'k>(
+    allocator: &'a Allocator,
+    entries: impl Iterator<Item = (&'k str, &'k str)> + Clone,
     check_empty_names: bool,
     namespaced: bool,
-) -> Option<String> {
+) -> std::vec::Vec<String> {
     // `verifyHostBindings` (compiler.ts) collects every error, in this order,
     // and ngtsc joins their messages with "\n" into one NG5001:
     // 1. `createDirectiveHostEventAsts`, for each listener in key order: `()` has
@@ -3156,36 +3149,111 @@ pub(crate) fn host_key_errors<'k>(
     //    property name; `[@]` / `[animate-]` has no animation trigger name.
     // 3. `validateNoEventBindings`: binding a host property or attribute to an
     //    event (`[onclick]`, `[attr.onload]`) is disallowed.
-    // The other errors these steps report come from parsing the binding
-    // expressions, which oxc doesn't do. Only the name inside the brackets is
-    // checked, so `[ ]` and `( )` are not errors.
+    // Steps 1 and 2 also parse the binding's expression ([`host_expression_errors`]).
+    // Only the name inside the brackets is checked, so `[ ]` and `( )` are not
+    // errors.
     let mut errors: std::vec::Vec<String> = std::vec::Vec::new();
-    for key in keys.clone() {
+    for (key, expression) in entries.clone() {
         if !matches!(HostKey::of(key), HostKey::Listener) {
             continue;
         }
         let name = &key[1..key.len() - 1];
         if name.is_empty() {
-            if check_empty_names {
-                errors.push("Event name is missing in binding".to_string());
+            // Angular versions that don't report it have no such listener:
+            // `()` is an attribute there.
+            if !check_empty_names {
+                continue;
             }
-        } else if let Some(anim_name) = name.strip_prefix('@') {
+            errors.push("Event name is missing in binding".to_string());
+        }
+        errors.extend(host_expression_errors(allocator, expression, HostExpression::Action));
+        if let Some(anim_name) = name.strip_prefix('@') {
             // The `@` is checked before a `window:` / `document:` target is
             // split off, so `(window:@fade)` is a regular event.
             let (trigger, phase) = split_legacy_animation_event_name(anim_name);
             errors.extend(legacy_animation_event_errors(trigger, phase.as_deref()));
         }
     }
-    // `createBoundHostProperties` (`parsePropertyBinding`), for each property in key
-    // order: `[]` has no name; a legacy animation property (`[@]`, `[animate-]`) has
-    // no trigger name.
-    let properties = keys.filter(|key| matches!(HostKey::of(key), HostKey::Property));
-    let properties = properties.map(|key| &key[1..key.len() - 1]);
-    errors.extend(
-        properties.clone().filter_map(|prop| host_property_name_error(prop, check_empty_names)),
-    );
-    errors.extend(properties.filter_map(|prop| host_property_event_error(prop, namespaced)));
-    (!errors.is_empty()).then(|| errors.join("\n"))
+    let properties = entries.filter(|(key, _)| matches!(HostKey::of(key), HostKey::Property));
+    let properties = properties.map(|(key, expression)| (&key[1..key.len() - 1], expression));
+    for (prop, expression) in properties.clone() {
+        if prop.is_empty() && !check_empty_names {
+            continue;
+        }
+        errors.extend(host_property_name_error(prop, check_empty_names));
+        // `_parseLegacyAnimation` reads an empty expression as `undefined`, and
+        // allows a pipe.
+        let is_animation = prop.starts_with('@') || prop.starts_with("animate-");
+        let kind = if is_animation { HostExpression::Animation } else { HostExpression::Property };
+        errors.extend(host_expression_errors(allocator, expression, kind));
+    }
+    errors.extend(properties.filter_map(|(prop, _)| host_property_event_error(prop, namespaced)));
+    errors
+}
+
+/// How Angular's `BindingParser` parses the expression of a `host` binding.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostExpression {
+    /// A listener's, by `_parseAction`.
+    Action,
+    /// A property's, by `parseSimpleBinding`, which rejects a pipe.
+    Property,
+    /// A legacy animation property's (`[@fade]`), by `parseBinding`.
+    Animation,
+}
+
+/// The errors Angular's `BindingParser` has for the expression of a `host`
+/// binding, without the `Parser Error: ` prefix and the ` in file@line:column`
+/// suffix, as for a template.
+fn host_expression_errors(
+    allocator: &Allocator,
+    expression: &str,
+    kind: HostExpression,
+) -> std::vec::Vec<String> {
+    if is_member_or_call(expression) {
+        return std::vec::Vec::new();
+    }
+    let parser = BindingParser::new(allocator);
+    let expression = allocator.alloc_str(expression);
+    let span = Span::empty(0);
+    let result = match kind {
+        HostExpression::Action => parser.parse_event(expression, span),
+        HostExpression::Property | HostExpression::Animation => {
+            parser.parse_binding(expression, span)
+        }
+    };
+    let mut errors: std::vec::Vec<String> =
+        result.errors.into_iter().map(|error| error.msg).collect();
+    match kind {
+        HostExpression::Action if matches!(result.ast, AngularExpression::Empty(_)) => {
+            errors.push("Empty expressions are not allowed".to_string());
+        }
+        HostExpression::Property => {
+            let forbidden = SimpleExpressionChecker::check(&result.ast);
+            if !forbidden.is_empty() {
+                errors.push(format!(
+                    "Host binding expression cannot contain {}[{expression}]",
+                    forbidden.join(" ")
+                ));
+            }
+        }
+        _ => {}
+    }
+    errors
+}
+
+/// Whether `expression` is only a name that starts with `_`, `$` or a letter
+/// and is no keyword, or a call of one with no argument or `$event`: most
+/// `host` expressions, which need no parse to be known as valid.
+fn is_member_or_call(expression: &str) -> bool {
+    let name = expression
+        .strip_suffix("()")
+        .or_else(|| expression.strip_suffix("($event)"))
+        .unwrap_or(expression);
+    let mut bytes = name.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'$'))
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
+        && !is_keyword(name)
 }
 
 /// `parsePropertyBinding`'s error for a host property name (`prop` in `[prop]`):
@@ -3263,11 +3331,33 @@ fn host_metadata_error<'a>(
     let expr = config_property(config?, "host")?;
     let check_empty_names = angular_version.is_none_or(|v| v.reports_empty_host_binding_names());
     let namespaced = angular_version.is_none_or(|v| v.verifies_namespaced_host_bindings());
-    match parse_host_metadata(allocator, expr, decorator_name, consts) {
-        Ok(entries) => host_binding_errors(&entries, check_empty_names, namespaced)
-            .map(|message| FatalError::new(ErrorCode::HostBindingParseError, message, expr.span())),
-        Err(error) => Some(error),
-    }
+    let entries = match evaluate_host_metadata(allocator, expr, decorator_name, consts) {
+        Ok(entries) => entries,
+        Err(error) => return Some(error),
+    };
+    let errors = host_binding_errors(allocator, &entries, check_empty_names, namespaced);
+    let first = errors.first()?;
+    let span = host_error_span(first, expr);
+    Some(FatalError::new(ErrorCode::HostBindingParseError, errors.join("\n"), span))
+}
+
+/// Where ngtsc reports the errors of the `host` value `host`, the first of
+/// which is `error` (`getHostBindingErrorNode`): the string in the object
+/// literal whose text `error` quotes, or `host`.
+fn host_error_span(error: &str, host: &Expression<'_>) -> Span {
+    let Expression::ObjectExpression(object) = host else { return host.span() };
+    let quoted = object.properties.iter().find_map(|property| {
+        let ObjectPropertyKind::ObjectProperty(property) = property else { return None };
+        let text = match &property.value {
+            Expression::StringLiteral(string) => string.value.as_str()?,
+            Expression::TemplateLiteral(template) => {
+                template.single_quasi().and_then(|quasi| quasi.as_str())?
+            }
+            _ => return None,
+        };
+        error.contains(&format!("[{text}]")).then(|| property.value.span())
+    });
+    quoted.unwrap_or_else(|| host.span())
 }
 
 /// Extract host metadata from a host expression.
