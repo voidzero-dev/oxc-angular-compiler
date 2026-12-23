@@ -476,6 +476,26 @@ fn a_variadic_pipe_before_a_safe_read_runs_twice() {
 }
 
 #[test]
+fn boundary_aliases_do_not_keep_a_context_apart() {
+    check(
+        LATEST,
+        "@boundary {} @error (let e = $error) {@if (a) {@let l = e(); {{l}} @let m = a; {{m}}}}",
+        &["constl_r1=i0.ɵɵnextContext().$error();", "constm_r2=i0.ɵɵnextContext().a;"],
+    );
+    check(
+        LATEST,
+        "@boundary {} @error (let e = $error) {@if (a) {@let l = [e, a]; {{l}}}}",
+        &["constl_r1=i0.ɵɵpureFunction2(1,_c0,i0.ɵɵnextContext().$error,i0.ɵɵnextContext().a);"],
+    );
+    // The context of `e` comes first, so it is not read after the one of `a`.
+    check(
+        LATEST,
+        "@boundary {} @error (let e = $error) {@if (a) {@let l = a + e(); {{l}}}}",
+        &["constctx_r0=i0.ɵɵnextContext();constl_r2=(i0.ɵɵnextContext().a+ctx_r0.$error());"],
+    );
+}
+
+#[test]
 fn a_statement_keeps_the_parentheses_it_requires() {
     check(
         LATEST,
