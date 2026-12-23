@@ -8,7 +8,7 @@
  * - Hot Module Replacement (HMR)
  */
 
-import { readFileSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
 import { ServerResponse } from 'node:http'
 import { createRequire } from 'node:module'
@@ -958,7 +958,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   // template edit must still rebuild the styles the endpoint serves, as it
   // always has.
   const compiledStyles = new Map<string, CompiledStyle>()
-  // Called when a file was created or deleted, see `renewStyleImports`.
+  // Called when a file was created or deleted, or may have been since the last
+  // build, see `renewStyleImports`.
   let renewImports: (() => void) | undefined
   // Bumped with every clear, so a compile that started in an earlier cycle
   // cannot store its (possibly stale) output in the new one.
@@ -1185,6 +1186,22 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     const known = styleDepsCache.get(normalizePath(stylePath)) ?? []
     registerStyleDeps(stylePath, loc ? [...known, loc.file] : known)
     if (watchMode && loc) watchFile(loc.file)
+  }
+
+  // Build again (`vite build --watch`) when one of `files` that is missing is
+  // created. The bundler does not watch a file that does not exist, but tells
+  // about new files in a directory.
+  function watchForMissing(
+    files: string[],
+    plugin: Pick<Rolldown.PluginContext, 'addWatchFile'>,
+  ): void {
+    if (watchMode || !resolvedConfig?.build?.watch) return
+    for (const file of files) {
+      if (existsSync(file)) continue
+      let dir = dirname(file)
+      while (!existsSync(dir) && dir !== dirname(dir)) dir = dirname(dir)
+      plugin.addWatchFile(dir)
+    }
   }
 
   // Register template stylesheet `<link>`s found by an HMR template compile
@@ -1493,9 +1510,10 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     const context = styleContextFor(plugin, true)
     if (source === undefined) {
       plugin.addWatchFile(stylePath)
-      source = await readSource(stylePath).catch(() =>
-        plugin.error(`Failed to read style: ${stylePath}`),
-      )
+      source = await readSource(stylePath).catch(() => {
+        watchForMissing([stylePath], plugin)
+        plugin.error(`Failed to read style: ${stylePath}`)
+      })
     }
     let css = source
     if (resolvedConfig) {
@@ -2018,6 +2036,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       // Files may have changed since the last build of this plugin object.
       buildStart() {
         clearModuleCache()
+        renewImports?.()
       },
       outputOptions(options) {
         outputMinify = options.minify
@@ -2656,6 +2675,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           )
           if (error) {
             failedFiles.add(id)
+            watchForMissing(dependencies, this)
             this.error(error)
           }
           failedFiles.delete(id)

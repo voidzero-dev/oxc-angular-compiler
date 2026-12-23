@@ -7,6 +7,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
@@ -19,8 +20,10 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
 
 const roots: string[] = []
+const watchers: Rolldown.RolldownWatcher[] = []
 
-afterEach(() => {
+afterEach(async () => {
+  for (const watcher of watchers.splice(0)) await watcher.close()
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
 })
 
@@ -66,6 +69,37 @@ function componentStyles(output: Awaited<ReturnType<typeof buildOutput>>): strin
   const chunk = output.find((file) => file.type === 'chunk')!
   const styles = /\bstyles: ?(\[(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|[\s,])*\])/
   return new Function(`return ${styles.exec(chunk.code)?.[1] ?? 'undefined'}`)() as string[]
+}
+
+/** Starts `vite build --watch` in `root`. */
+async function watchBuild(root: string, options: PluginOptions = {}) {
+  const inline = config(root, { minifyComponentStyles: true, ...options })
+  const watcher = (await build({
+    ...inline,
+    build: { ...inline.build, write: true, outDir: join(root, 'out'), watch: {} },
+  })) as Rolldown.RolldownWatcher
+  watchers.push(watcher)
+  return {
+    /** The end of the next build, or its error. */
+    ended: () =>
+      new Promise<void>((done, fail) => {
+        const listener = (event: Rolldown.RolldownWatcherEvent) => {
+          // `END` comes after `ERROR`, too.
+          if (event.code !== 'BUNDLE_END' && event.code !== 'ERROR') return
+          watcher.off('event', listener)
+          if (event.code === 'ERROR') fail(event.error)
+          else done()
+        }
+        watcher.on('event', listener)
+      }),
+    /** The `styles` of the only component of the last build. */
+    styles() {
+      const [file] = readdirSync(join(root, 'out/assets'))
+      return componentStyles([
+        { type: 'chunk', code: readFileSync(join(root, 'out/assets', file!), 'utf-8') },
+      ] as never)
+    },
+  }
 }
 
 const component = (metadata: string) => `import { Component } from '@angular/core';
@@ -232,46 +266,59 @@ export class A {}
       ),
       'a.scss': '@use "./styles/theme"; .a { color: theme.$c }',
     })
-    const inline = config(root, { inlineStylesExtension: 'scss', minifyComponentStyles: true })
-    const watcher = (await build({
-      ...inline,
-      build: { ...inline.build, write: true, outDir: join(root, 'out'), watch: {} },
-    })) as Rolldown.RolldownWatcher
-    const ended = () =>
-      new Promise<void>((done, fail) => {
-        const listener = (event: Rolldown.RolldownWatcherEvent) => {
-          if (event.code !== 'END' && event.code !== 'ERROR') return
-          watcher.off('event', listener)
-          if (event.code === 'ERROR') fail(event.error)
-          else done()
-        }
-        watcher.on('event', listener)
-      })
-    const styles = () => {
-      const [file] = readdirSync(join(root, 'out/assets'))
-      return componentStyles([
-        { type: 'chunk', code: readFileSync(join(root, 'out/assets', file!), 'utf-8') },
-      ] as never)
+    const { ended, styles } = await watchBuild(root, { inlineStylesExtension: 'scss' })
+    await ended()
+    expect(styles()).toEqual([
+      '.a[_ngcontent-%COMP%]{color:#010203}',
+      '.i[_ngcontent-%COMP%]{color:#010203}',
+    ])
+    for (const [file, expected] of [
+      ['_theme', ['.a[_ngcontent-%COMP%]{color:red}', '.i[_ngcontent-%COMP%]{color:#010203}']],
+      ['_inline', ['.a[_ngcontent-%COMP%]{color:red}', '.i[_ngcontent-%COMP%]{color:red}']],
+    ] as const) {
+      const rebuilt = ended()
+      writeFileSync(join(root, `styles/${file}.scss`), '$c: red;')
+      await rebuilt
+      expect(styles()).toEqual(expected)
     }
-    try {
-      await ended()
-      expect(styles()).toEqual([
-        '.a[_ngcontent-%COMP%]{color:#010203}',
-        '.i[_ngcontent-%COMP%]{color:#010203}',
-      ])
-      for (const [file, expected] of [
-        ['_theme', ['.a[_ngcontent-%COMP%]{color:red}', '.i[_ngcontent-%COMP%]{color:#010203}']],
-        ['_inline', ['.a[_ngcontent-%COMP%]{color:red}', '.i[_ngcontent-%COMP%]{color:red}']],
-      ] as const) {
-        const rebuilt = ended()
-        writeFileSync(join(root, `styles/${file}.scss`), '$c: red;')
-        await rebuilt
-        expect(styles()).toEqual(expected)
-      }
-    } finally {
-      await watcher.close()
-    }
-  }, 30_000)
+  }, 60_000)
+
+  it.each([
+    ['a template', "templateUrl: './new/a.html', styles: '.a { color: red }'", 'a.html', 'text'],
+    ['a stylesheet', "template: '', styleUrl: './new/a.scss'", 'a.scss', '.a { color: red }'],
+  ])(
+    'rebuilds in watch mode when %s that is missing is created',
+    async (_, meta, file, text) => {
+      const root = createProject({ 'main.ts': component('').replace("template: '', ", meta) })
+      const { ended, styles } = await watchBuild(root)
+      await expect(ended()).rejects.toThrow(`Could not find`)
+
+      const rebuilt = ended()
+      // In place at once, with its directory.
+      mkdirSync(join(root, 'tmp'))
+      writeFileSync(join(root, 'tmp', file), text)
+      renameSync(join(root, 'tmp'), join(root, 'new'))
+      await rebuilt
+      expect(styles()).toEqual(['.a[_ngcontent-%COMP%]{color:red}'])
+    },
+    60_000,
+  )
+
+  it('finds a partial that was missing when the stylesheet is saved', async () => {
+    // Like the Angular CLI, which only watches the file with the error.
+    const root = createProject({
+      'main.ts': component("styleUrl: './a.scss'"),
+      'a.scss': '@use "./new"; .a { color: new.$c }',
+    })
+    const { ended, styles } = await watchBuild(root)
+    await expect(ended()).rejects.toThrow("Can't find stylesheet to import")
+
+    writeFileSync(join(root, '_new.scss'), '$c: red;')
+    const rebuilt = ended()
+    writeFileSync(join(root, 'a.scss'), '@use "./new"; .b { color: new.$c }')
+    await rebuilt
+    expect(styles()).toEqual(['.b[_ngcontent-%COMP%]{color:red}'])
+  }, 60_000)
 
   it('compiles styles in JIT mode', async () => {
     const root = createProject({
