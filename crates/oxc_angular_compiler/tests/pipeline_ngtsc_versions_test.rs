@@ -512,3 +512,22 @@ fn builtin_functions_have_one_argument() {
         &["ɵɵtextInterpolate(ctx.$safeNavigationMigration())"],
     );
 }
+
+#[test]
+fn attribute_namespaces_are_an_argument_in_templates_only() {
+    check(
+        LATEST,
+        r#"<b [attr.xlink:href]="a" [attr.x:y]="b" attr.x:z="c{{d}}"></b>"#,
+        &[
+            r#"i0.ɵɵattribute("z",i0.ɵɵinterpolate1("c",ctx.d),null,"x")("href",ctx.a,null,"xlink")("y",ctx.b,null,"x");"#,
+        ],
+    );
+    check_host(
+        LATEST,
+        "{'[attr.xlink:href]': 'w', 'xlink:href': 'q', 'xml:lang': 'q'}",
+        &[
+            r#"hostAttrs:["xlink:href","q","xml:lang","q"]"#,
+            r#"i0.ɵɵattribute("xlink:href",ctx.w,i0.ɵɵsanitizeUrlOrResourceUrl);"#,
+        ],
+    );
+}

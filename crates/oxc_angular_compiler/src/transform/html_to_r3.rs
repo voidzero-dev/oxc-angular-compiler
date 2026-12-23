@@ -34,7 +34,9 @@ use crate::i18n::placeholder::PlaceholderRegistry;
 use crate::parser::expression::{
     BindingParser, blank_interpolation_error, comment_only_interpolation_error, is_comment_only,
 };
-use crate::parser::html::{decode_entities_in_string, get_html_tag_definition, split_ns_name};
+use crate::parser::html::{
+    decode_entities_in_string, get_html_tag_definition, merge_ns_and_name, split_ns_name,
+};
 use crate::parser::{MAX_CALL_STACK_ERROR, depth_limit_reached, depth_limits};
 use crate::schema::{
     element_security_context_for, is_known_element, is_trusted_types_sink_at,
@@ -935,12 +937,12 @@ impl<'a> HtmlToR3Transform<'a> {
     /// interpolated attribute) into its binding type, the name it binds and a
     /// unit, as Angular's `createBoundElementProperty` does: `attr.x`,
     /// `class.x`, `style.x`, `style.x.unit`, `animate.x`, or a plain property.
-    fn split_property_name<'s>(
-        &self,
-        prop_name: &'s str,
-    ) -> (BindingType, &'s str, Option<&'s str>) {
+    fn split_property_name<'s>(&self, prop_name: &'s str) -> (BindingType, &'s str, Option<&'s str>)
+    where
+        'a: 's,
+    {
         if let Some(stripped) = prop_name.strip_prefix("attr.") {
-            (BindingType::Attribute, stripped, None)
+            (BindingType::Attribute, self.merge_attribute_namespace(stripped), None)
         } else if let Some(stripped) = prop_name.strip_prefix("class.") {
             (BindingType::Class, self.class_binding_name(stripped), None)
         } else if let Some(stripped) = prop_name.strip_prefix("style.") {
@@ -954,6 +956,20 @@ impl<'a> HtmlToR3Transform<'a> {
             (BindingType::Attribute, prop_name, None)
         } else {
             (BindingType::Property, prop_name, None)
+        }
+    }
+
+    /// The attribute an `[attr.ns:name]` binding binds, as `:ns:name`. Whatever stands
+    /// before the first `:` is a namespace, known or not.
+    fn merge_attribute_namespace<'s>(&self, name: &'s str) -> &'s str
+    where
+        'a: 's,
+    {
+        match name.split_once(':') {
+            Some((ns, local_name)) => {
+                self.allocator.alloc_str(&merge_ns_and_name(Some(ns), local_name))
+            }
+            None => name,
         }
     }
 
@@ -4770,12 +4786,10 @@ impl<'a> HtmlToR3Transform<'a> {
         let value = self.parse_binding_expression(&attr.value, value_span);
         let name_atom = Ident::from(self.bound_name(binding_type, property_name));
 
-        // Look up security context based on element and property. For `[:xlink:href]`,
-        // 22.3.0-rc.0's `checkSecurityContext` drops the leading colons, so it has the
-        // context of `[attr.xlink:href]`.
-        let security_name = if binding_type == BindingType::Attribute
-            && self.is_namespaced_attribute(property_name)
-        {
+        // Look up security context based on element and property. `[attr.xlink:href]`
+        // has that of `xlink:href`, and so has `[:xlink:href]`, as 22.3.0-rc.0's
+        // `checkSecurityContext` drops the leading colons.
+        let security_name = if binding_type == BindingType::Attribute {
             property_name.trim_start_matches(':')
         } else {
             property_name
@@ -6165,7 +6179,8 @@ impl<'a> HtmlToR3Transform<'a> {
             if let Some(stripped) = name.strip_prefix("attr.") {
                 // Attribute bindings use the attribute security context
                 let security_context = self.security_context(element_name, stripped);
-                (BindingType::Attribute, stripped, None, security_context)
+                let name = self.merge_attribute_namespace(stripped);
+                (BindingType::Attribute, name, None, security_context)
             } else if let Some(stripped) = name.strip_prefix("class.") {
                 (BindingType::Class, self.class_binding_name(stripped), None, SecurityContext::None)
             } else if let Some(stripped) = name.strip_prefix("style.") {
