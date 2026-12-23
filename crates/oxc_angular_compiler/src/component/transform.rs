@@ -51,7 +51,7 @@ use crate::directive::{
     decorator_io_errors, extract_class_queries, extract_directive_metadata,
     find_directive_decorator, generate_directive_definitions, inherited_ctor_errors,
     injectable_param_token_error, param_decorator_errors, param_token_error,
-    parse_host_property_name, styles_error,
+    parse_host_property_name, style_urls_error, styles_error,
 };
 use crate::dts;
 use crate::injectable::{
@@ -5658,7 +5658,9 @@ fn transform_angular_file_aot(
                         // `styles` resolves in the component handler, after
                         // `extractDirectiveMetadata` — including the constructor
                         // checks above — has passed.
-                        result.diagnostics.extend(styles_error(class, &string_consts));
+                        let styles_error = style_urls_error(class, &string_consts)
+                            .or_else(|| styles_error(class, &string_consts));
+                        result.diagnostics.extend(styles_error);
                     }
                 }
             }

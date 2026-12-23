@@ -22,6 +22,7 @@ use super::metadata::{
 };
 use super::property_decorators::try_unwrap_forward_ref;
 use crate::component::AngularVersion;
+use crate::diagnostics::{ErrorCode, ng_error};
 use crate::factory::R3DependencyMetadata;
 use crate::output::ast::{OutputAstBuilder, OutputExpression};
 use crate::output::oxc_converter::{convert_oxc_expression, make_raw_source};
@@ -1723,6 +1724,80 @@ pub fn styles_error<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>) -> Opti
     evaluate_styles(expr, consts)
         .err()
         .map(|message| OxcDiagnostic::error(message).with_label(expr.span()))
+}
+
+/// The error of ngtsc's `extractComponentStyleUrls` for the `styleUrls` and
+/// `styleUrl` of a `@Component`. The component handler reads them before
+/// `styles`, see [`styles_error`].
+pub fn style_urls_error<'a>(
+    class: &'a Class<'a>,
+    consts: &StringConsts<'a>,
+) -> Option<OxcDiagnostic> {
+    let (config, decorator_name) = angular_decorator_config(class, consts)?;
+    let config = config.filter(|_| decorator_name == "Component")?;
+    let style_urls = config_property(config, "styleUrls", consts);
+    let style_url = config_property(config, "styleUrl", consts);
+    match (style_urls, style_url) {
+        (Some(_), Some(style_url)) => Some(
+            ng_error(
+                ErrorCode::ComponentInvalidStyleUrls,
+                "@Component cannot define both `styleUrl` and `styleUrls`. Use `styleUrl` if the \
+                 component has one stylesheet, or `styleUrls` if it has multiple",
+            )
+            .with_label(style_url.span()),
+        ),
+        (Some(style_urls), None) => style_url_list_error(style_urls, consts),
+        (None, Some(style_url)) => style_url_error(style_url, consts),
+        (None, None) => None,
+    }
+}
+
+/// ngtsc's `extractStyleUrlsFromExpression`: an array literal is checked entry
+/// by entry, anything else as a whole.
+fn style_url_list_error<'a>(
+    expr: &'a Expression<'a>,
+    consts: &StringConsts<'a>,
+) -> Option<OxcDiagnostic> {
+    if let Expression::ArrayExpression(array) = expr {
+        return array.elements.iter().find_map(|element| match element {
+            ArrayExpressionElement::SpreadElement(spread) => {
+                style_url_list_error(&spread.argument, consts)
+            }
+            element => style_url_error(element.as_expression()?, consts),
+        });
+    }
+    let value = Evaluator::new(consts).evaluate(expr);
+    if let Value::Array(entries) = &value {
+        // The value describes the entry that another module declares.
+        let other = entries.iter().find(|entry| !matches!(entry, Value::String(_)))?;
+        let value = if other.is_import() { other } else { &value };
+        return Some(style_urls_type_error(expr, "styleUrls must be an array of strings", value));
+    }
+    Some(style_urls_type_error(expr, "styleUrls must be an array of strings", &value))
+}
+
+fn style_url_error<'a>(
+    expr: &'a Expression<'a>,
+    consts: &StringConsts<'a>,
+) -> Option<OxcDiagnostic> {
+    // The usual entry needs no evaluator.
+    if matches!(expr, Expression::StringLiteral(_)) {
+        return None;
+    }
+    match Evaluator::new(consts).evaluate(expr) {
+        Value::String(_) => None,
+        value => Some(style_urls_type_error(expr, "styleUrl must be a string", &value)),
+    }
+}
+
+fn style_urls_type_error(expr: &Expression<'_>, message: &str, value: &Value<'_>) -> OxcDiagnostic {
+    let message = value_error("@Component.styleUrls", || message.to_string(), value);
+    let error = if value.is_import() {
+        OxcDiagnostic::error(message)
+    } else {
+        ng_error(ErrorCode::ValueHasWrongType, message)
+    };
+    error.with_label(expr.span())
 }
 
 /// ngtsc's `parseDirectiveStyles`: the `styles` of a `@Component`, evaluated
