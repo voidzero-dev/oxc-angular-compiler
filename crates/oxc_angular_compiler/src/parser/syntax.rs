@@ -50,6 +50,9 @@ pub struct TemplateSyntax {
     /// error's column, so mostly "at the end of the expression" (v20.1.0-next.3+). Before, it was
     /// located at the error itself.
     pub misplaces_skipped_lexer_errors: bool,
+    /// `()` is not the empty expression (v20.0.0-next.2+,
+    /// [`AngularVersion::keeps_parenthesized_expressions`]). Before, `a[()]` was an empty key too.
+    pub empty_parentheses: bool,
     /// `(a` is "Missing closing parentheses" (v20.0.1+ / v20.1.0-next.0+), not
     /// "Missing expected )".
     pub reports_missing_parentheses: bool,
@@ -120,6 +123,7 @@ impl TemplateSyntax {
         checks_template_literal_expressions: true,
         escapes_before_comments: true,
         misplaces_skipped_lexer_errors: true,
+        empty_parentheses: true,
         reports_missing_parentheses: true,
         interpolation_error_spans: true,
         text_at_signs: true,
@@ -171,6 +175,7 @@ impl TemplateSyntax {
             ]),
             escapes_before_comments: since(&[AngularVersion::new(22, 2, 4), next(22, 3, 3)]),
             misplaces_skipped_lexer_errors: since(&[next(20, 1, 3)]),
+            empty_parentheses: since(&[next(20, 0, 2)]),
             reports_missing_parentheses: since(&[AngularVersion::new(20, 0, 1), next(20, 1, 0)]),
             interpolation_error_spans: since(&[rc(20, 1, 0)]),
             text_at_signs: since(&[AngularVersion::new(20, 1, 1), next(20, 2, 1)]),

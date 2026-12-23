@@ -205,6 +205,26 @@ fn an_error_before_a_template_literal() {
     }
 }
 
+/// Before 20.0.0-next.2 `()` is an empty expression after its error too. Expected values from
+/// ngtsc of the versions named here.
+#[test]
+fn empty_parentheses() {
+    const LOOP: &str = "@for loop must have a \"track\" expression";
+    let cases = [
+        ("{{ b[()] }}", "column 5", "Key access cannot be empty at column 6"),
+        ("{{ b[(())] }}", "column 6", "Key access cannot be empty at column 8"),
+        (r#"<b (click)="()"></b>"#, "column 2", "Empty expressions are not allowed"),
+        ("@for (i of a; track ()) {x}", "column 2", LOOP),
+    ];
+    for (template, column, empty) in cases {
+        let token = format!("Unexpected token ) at {column}");
+        assert_errors(template, "19.2.17", &[&token, empty]);
+        for version in ["20.0.7", "22.3.4"] {
+            assert_errors(template, version, &[&token]);
+        }
+    }
+}
+
 /// Where a lexer error is located when it is skipped after another error. Expected values from
 /// ngtsc of the versions named here.
 #[test]

@@ -2243,6 +2243,9 @@ impl<'a> Parser<'a> {
             let end = self.current_end_index();
             let span = ParseSpan::new(start, end);
             let source_span = span.to_absolute(self.absolute_offset);
+            if !self.syntax.empty_parentheses && matches!(expression, AngularExpression::Empty(_)) {
+                return expression;
+            }
             let paren = ParenthesizedExpression { span, source_span, expression };
             return AngularExpression::ParenthesizedExpression(Box::new_in(paren, &self.allocator));
         }
