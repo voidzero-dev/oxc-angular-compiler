@@ -1408,6 +1408,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       // Register as a direct template regardless of read outcome, mirroring
       // `directStyleUrls`: ownership is by role, not extension.
       directTemplateUrls.add(normalizedTemplatePath)
+      const cycle = styleCycle
       let content = resourceCache.get(normalizedTemplatePath)
       if (!content) {
         try {
@@ -1415,7 +1416,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           if (options.templateTransform) {
             content = options.templateTransform(content, templatePath)
           }
-          resourceCache.set(normalizedTemplatePath, content)
+          if (cycle === styleCycle) resourceCache.set(normalizedTemplatePath, content)
         } catch {
           console.warn(`Failed to read template: ${templatePath}`)
           continue
@@ -1454,6 +1455,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     directStyleUrls.add(normalizedStylePath)
     dependencies.push(stylePath)
 
+    // Not cached if a file changes in the meantime, see `compileStyle`.
+    const cycle = styleCycle
     let content = resourceCache.get(normalizedStylePath)
     if (!content) {
       try {
@@ -1473,7 +1476,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             return true
           }
         }
-        resourceCache.set(normalizedStylePath, content)
+        if (cycle === styleCycle) resourceCache.set(normalizedStylePath, content)
       } catch {
         console.warn(`Failed to read style: ${stylePath}`)
         return false

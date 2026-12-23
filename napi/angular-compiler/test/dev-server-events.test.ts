@@ -499,6 +499,52 @@ describe('a file that is emptied before it is written', () => {
   })
 })
 
+describe('a file that is saved while a component is compiled', () => {
+  it('is in what the component gives after that', async () => {
+    let started = () => {}
+    let wait: Promise<void> | undefined
+    const { code, edit } = await start(
+      {
+        'a.ts': component("template: '', styleUrl: './a.scss'"),
+        'a.scss': '@use "./partial"; .a { left: partial.$left }',
+        '_partial.scss': '$left: 1px;',
+      },
+      // The update of an open page would compile the styles before the test does.
+      { liveReload: false },
+      {
+        css: {
+          postcss: {
+            plugins: [
+              {
+                postcssPlugin: 'wait',
+                async Once() {
+                  started()
+                  await wait
+                },
+              },
+            ],
+          },
+        },
+      },
+    )
+    await code('/a.ts')
+    await edit('_partial.scss', '$left: 2px;')
+
+    // The partial is read, but the stylesheet not compiled yet.
+    let end = () => {}
+    wait = new Promise((resolve) => (end = resolve))
+    const isStarted = new Promise<void>((resolve) => (started = resolve))
+    const first = code('/a.ts')
+    await isStarted
+    const edited = edit('_partial.scss', '$left: 3px;')
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    end()
+    await first
+    await edited
+    expect(await code('/a.ts')).toContain('left: 3px')
+  })
+})
+
 describe('with `liveReload: false`', () => {
   const files = {
     'a.ts': component(
