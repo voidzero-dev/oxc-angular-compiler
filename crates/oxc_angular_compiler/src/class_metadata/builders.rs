@@ -469,12 +469,14 @@ pub fn build_ctor_params_metadata_in<'a>(
         // references for imported types when constructor dependency info is available.
         let type_expr = build_param_type_expression(
             &allocator,
+            class,
             param,
             namespace_registry,
             import_map,
             &class_type_params,
             local_decls,
-            const_enums_visible.then_some(consts).flatten(),
+            consts,
+            const_enums_visible,
         )
         .unwrap_or_else(|| {
             OutputExpression::Literal(Box::new_in(
@@ -969,19 +971,21 @@ fn string_literal<'a>(allocator: &'a Allocator, value: Ident<'a>) -> OutputExpre
 /// `noValueDeclaration` for a `ConstEnum` symbol, so `type:` is `undefined`.
 /// That holds for one declared in the file and for an import the cross-file
 /// analysis followed to one ([`crate::ImportInfo::is_const_enum`],
-/// [`StringConsts::is_imported_const_enum`]). `const_enum_scope` holds the
-/// file's consts when the class sees the file-scope names (`None` for a
-/// class nested in a function or block).
+/// [`StringConsts::is_imported_const_enum`]). `const_enums_visible` is whether
+/// the class sees the file-scope names (not one nested in a function or
+/// block).
 fn build_param_type_expression<'a>(
     allocator: &'a Allocator,
+    class: &Class<'_>,
     param: crate::util::CtorParam<'_, 'a>,
     namespace_registry: &mut NamespaceRegistry<'a>,
     import_map: &ImportMap<'a>,
     type_params: &FxHashSet<Ident<'a>>,
     local_decls: Option<&LocalDecls<'a>>,
-    const_enum_scope: Option<&StringConsts<'a>>,
+    consts: Option<&StringConsts<'a>>,
+    const_enums_visible: bool,
 ) -> Option<OutputExpression<'a>> {
-    let const_enums_visible = const_enum_scope.is_some();
+    let const_enum_scope = consts.filter(|_| const_enums_visible);
     // Upstream's getConstructorParameters first narrows `T | null` to `T`
     // (typescript.ts); `typeToValue` then requires a bare `TypeReferenceNode`
     // — `(X)`, `X | undefined`, `X | Y`, `typeof`, `this`, primitives are
@@ -1026,8 +1030,11 @@ fn build_param_type_expression<'a>(
         // `import Foo from 'm'`: upstream emits the local name itself (LOCAL
         // with a `defaultImportStatement`), never `i1.default`. The specifier
         // kind matters — `import { default as Foo }` is IMPORTED and emits
-        // `i1.default`, which the named-import path below produces.
-        if import_info.is_default_import {
+        // `i1.default`, which the named-import path below produces. A reused
+        // import is written as in the file too.
+        if import_info.is_default_import
+            || consts.is_some_and(|consts| consts.reuses_import(&path, class))
+        {
             return Some(read_prop_path(
                 allocator,
                 OutputExpression::ReadVar(Box::new_in(

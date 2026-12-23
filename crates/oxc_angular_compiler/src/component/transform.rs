@@ -866,8 +866,9 @@ fn module_export_name_to_str<'a>(name: &ModuleExportName<'a>) -> Option<&'a str>
 /// Only type-annotation tokens are rewritten. Like ngtsc's `getConstructorDependencies`
 /// (`annotations/common/src/di.ts`), an `@Inject(TOKEN)` or `@Attribute(NAME)` token is
 /// the expression as written, and a default import (`import Foo from './foo'`) stays `Foo`
-/// (`typeToValue`'s LOCAL reference with a `defaultImportStatement`). Import elision
-/// keeps both imports.
+/// (`typeToValue`'s LOCAL reference with a `defaultImportStatement`), as does a type
+/// written through its own import (`StringConsts::reuses_import`). Import elision keeps
+/// these imports.
 ///
 /// A type that names no value gives no token, so the dep is invalid.
 fn resolve_factory_dep_namespaces<'a>(
@@ -900,8 +901,8 @@ fn resolve_factory_dep_namespaces<'a>(
         // import), an interface, a type alias or a `const enum` (#653).
         let names_no_value = !from_decorator
             && (!is_member_chain && type_params.contains(&name)
-                || path.is_some_and(|path| {
-                    string_consts.type_names_no_value(&path, class, import_info.is_some())
+                || path.as_ref().is_some_and(|path| {
+                    string_consts.type_names_no_value(path, class, import_info.is_some())
                 }));
         // Type-only imports (`import type { X }` / `import { type X }`) are erased at runtime,
         // so they cannot be used as DI tokens either (#288). Flag the dep so the factory
@@ -913,7 +914,10 @@ fn resolve_factory_dep_namespaces<'a>(
             continue;
         }
         let Some(import_info) = import_info else { continue };
-        if from_decorator || import_info.is_default_import {
+        if from_decorator
+            || import_info.is_default_import
+            || path.is_some_and(|path| string_consts.reuses_import(&path, class))
+        {
             continue;
         }
         // Replace with namespace-prefixed reference: i1.Store instead of Store
@@ -4454,10 +4458,10 @@ fn transform_angular_file_jit(
     #[cfg(feature = "cross_file_elision")]
     let string_consts = match &cross_file_analyzer {
         Some(analyzer) => {
-            let (const_enums, no_values) =
-                imported_type_ends(&parser_ret.program, &mut import_map, analyzer, path);
+            let ends =
+                imported_type_ends(&parser_ret.program, &mut import_map, analyzer, path, None);
             result.dependencies.extend(analyzer.take_value_dependencies());
-            string_consts.with_imported_const_enums(const_enums).with_imported_no_values(no_values)
+            ends.record(string_consts)
         }
         None => string_consts,
     };
@@ -5030,9 +5034,17 @@ fn transform_angular_file_aot(
     #[cfg(feature = "cross_file_elision")]
     let string_consts = match &cross_file_analyzer {
         Some(analyzer) if options.resolve_imported_values => {
-            let (const_enums, no_values) =
-                imported_type_ends(&parser_ret.program, &mut import_map, analyzer, path);
-            string_consts.with_imported_const_enums(const_enums).with_imported_no_values(no_values)
+            let ends = imported_type_ends(
+                &parser_ret.program,
+                &mut import_map,
+                analyzer,
+                path,
+                options
+                    .angular_version
+                    .is_some_and(|version| version.reuses_constructor_type_imports())
+                    .then(|| semantic.scoping()),
+            );
+            ends.record(string_consts)
         }
         _ => string_consts,
     };
@@ -5047,6 +5059,12 @@ fn transform_angular_file_aot(
     // A default import kept only for such a `type:` is not needed now.
     #[cfg(feature = "cross_file_elision")]
     import_elision_mut.release_const_enum_ctor_types(
+        &parser_ret.program,
+        &string_consts,
+        options.emit_class_metadata && !options.advanced_optimizations,
+    );
+    #[cfg(feature = "cross_file_elision")]
+    import_elision_mut.keep_reused_ctor_types(
         &parser_ret.program,
         &string_consts,
         options.emit_class_metadata && !options.advanced_optimizations,
@@ -7397,10 +7415,41 @@ fn set_component_scope_statement<'a>(
     )
 }
 
+/// What [`imported_type_ends`] found for the constructor parameter types of
+/// a file, each as written.
+#[cfg(feature = "cross_file_elision")]
+#[derive(Default)]
+pub(crate) struct ImportedTypeEnds<'a> {
+    /// The types that end at a `const enum`.
+    const_enums: rustc_hash::FxHashSet<Vec<Ident<'a>>>,
+    /// The types with no value: an interface or type alias.
+    no_values: rustc_hash::FxHashSet<Vec<Ident<'a>>>,
+    /// The types written through the file's own import.
+    reused: rustc_hash::FxHashSet<Vec<Ident<'a>>>,
+    /// The names of imports that a class, by its start, can't read.
+    hidden: rustc_hash::FxHashSet<(u32, Ident<'a>)>,
+}
+
+#[cfg(feature = "cross_file_elision")]
+impl<'a> ImportedTypeEnds<'a> {
+    pub(crate) fn record(
+        self,
+        consts: crate::directive::StringConsts<'a>,
+    ) -> crate::directive::StringConsts<'a> {
+        consts
+            .with_imported_const_enums(self.const_enums)
+            .with_imported_no_values(self.no_values)
+            .with_reused_imports(self.reused, self.hidden)
+    }
+}
+
 /// The constructor parameter types of `program` (`kc: KeyCodes`,
 /// `k.KeyCodes`, `NS.Inner`, after `T | null` narrowing) that start at an
-/// import and that `analyzer` follows to a `const enum` (`.0`) or to a name
-/// with no value, an interface or type alias (`.1`), as written. Also sets
+/// import and that `analyzer` follows to a `const enum`, to a name with no
+/// value or, with `reuse_in` (the file's scoping), to a value the file's own
+/// import can name: compiler-cli's `isReusableImport` and `hasValueExport`.
+/// That import has to be what its name means at the class, and not a name the
+/// factory binds (`<Class>_Factory`, `__ngFactoryType__`). Also sets
 /// [`ImportInfo::is_const_enum`] on an import used as the whole type of a
 /// `const enum`. A type-only import is looked up too: its `type:` is
 /// `undefined` anyway, but NG2003 then says the type has no value, as
@@ -7411,11 +7460,11 @@ pub(crate) fn imported_type_ends<'a>(
     import_map: &mut ImportMap<'a>,
     analyzer: &CrossFileAnalyzer,
     path: &str,
-) -> (rustc_hash::FxHashSet<Vec<Ident<'a>>>, rustc_hash::FxHashSet<Vec<Ident<'a>>>) {
+    reuse_in: Option<&oxc_semantic::Scoping>,
+) -> ImportedTypeEnds<'a> {
     use super::cross_file_elision::PathEnd;
     let mut checked: rustc_hash::FxHashSet<Vec<Ident<'a>>> = rustc_hash::FxHashSet::default();
-    let mut const_enums = rustc_hash::FxHashSet::default();
-    let mut no_values = rustc_hash::FxHashSet::default();
+    let mut ends = ImportedTypeEnds::default();
     for site in crate::util::declared_classes(program) {
         let Some(ctor) = crate::util::find_constructor(site.class) else { continue };
         // With no decorator on the class or a parameter, nothing reads the
@@ -7437,6 +7486,11 @@ pub(crate) fn imported_type_ends<'a>(
             else {
                 continue;
             };
+            if let Some(scoping) = reuse_in
+                && !names_import_at(scoping, site.class, &type_path[0])
+            {
+                ends.hidden.insert((site.class.span.start, type_path[0]));
+            }
             if !checked.insert(type_path.clone()) {
                 continue;
             }
@@ -7451,25 +7505,50 @@ pub(crate) fn imported_type_ends<'a>(
             if export_path.is_empty() {
                 continue;
             }
-            match analyzer.type_path_end(
+            let (end, type_only) = analyzer.export_end(
                 info.source_module.as_str(),
                 &export_path,
                 std::path::Path::new(path),
-            ) {
+            );
+            match end {
                 PathEnd::ConstEnum => {
                     if type_path.len() == 1 && !info.is_type_only {
                         info.is_const_enum = true;
                     }
-                    const_enums.insert(type_path);
+                    ends.const_enums.insert(type_path);
                 }
                 PathEnd::NoValue => {
-                    no_values.insert(type_path);
+                    ends.no_values.insert(type_path);
+                }
+                PathEnd::Value if reuse_in.is_some() && !type_only && !info.is_type_only => {
+                    ends.reused.insert(type_path);
                 }
                 PathEnd::Value | PathEnd::Unknown => {}
             }
         }
     }
-    (const_enums, no_values)
+    ends
+}
+
+/// Whether the import `name` is what its name means in `class`'s factory
+/// (compiler-cli's `isReusableImport`).
+#[cfg(feature = "cross_file_elision")]
+fn names_import_at(
+    scoping: &oxc_semantic::Scoping,
+    class: &oxc_ast::ast::Class<'_>,
+    name: &str,
+) -> bool {
+    if matches!(name, "__ngFactoryType__" | "__ngConditionalFactory__")
+        || class
+            .id
+            .as_ref()
+            .is_some_and(|id| name.strip_suffix("_Factory") == Some(id.name.as_str()))
+    {
+        return false;
+    }
+    class.scope_id.get().is_some_and(|scope| {
+        scoping.find_binding(scope, name.into()) == scoping.get_root_binding(name.into())
+    })
 }
 
 /// Whether the global `Iterator` has a value under the `lib` and `target`

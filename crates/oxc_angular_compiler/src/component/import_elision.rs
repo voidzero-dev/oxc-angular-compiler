@@ -273,6 +273,25 @@ impl<'a> ImportElisionAnalyzer<'a> {
         });
     }
 
+    /// Keep the imports that the compiled classes write their constructor
+    /// parameter types through (see [`crate::directive::StringConsts::reuses_import`]).
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn keep_reused_ctor_types(
+        &mut self,
+        program: &'a Program<'a>,
+        consts: &crate::directive::StringConsts<'a>,
+        emit_metadata: bool,
+    ) {
+        let imports: FxHashSet<&'a str> =
+            consts.reused_import_names().map(|name| name.as_str()).collect();
+        if imports.is_empty() {
+            return;
+        }
+        for name in Self::collect_ctor_type_uses(program, &imports, true, consts, emit_metadata) {
+            self.preserve(name.as_str());
+        }
+    }
+
     /// Local names of **default imports** that a decorated class's constructor
     /// parameter annotation references bare (`x: Foo` after `T | null`
     /// narrowing, not shadowed by a class type parameter) — the names
@@ -309,14 +328,27 @@ impl<'a> ImportElisionAnalyzer<'a> {
         if default_imports.is_empty() {
             return FxHashSet::default();
         }
+        Self::collect_ctor_type_uses(program, &default_imports, false, consts, emit_metadata)
+    }
 
+    /// The names of `imports` that the output writes for the constructor
+    /// parameter types of the compiled classes, with `reused_only` those of
+    /// [`crate::directive::StringConsts::reuses_import`].
+    fn collect_ctor_type_uses(
+        program: &'a Program<'a>,
+        imports: &FxHashSet<&'a str>,
+        reused_only: bool,
+        consts: &crate::directive::StringConsts<'a>,
+        emit_metadata: bool,
+    ) -> FxHashSet<Ident<'a>> {
         // Classes nested in a function body or block compile too.
         let mut names = FxHashSet::default();
         for declared in crate::util::declared_classes(program) {
             Self::collect_ctor_type_uses_from_class(
                 declared.class,
                 !declared.nested,
-                &default_imports,
+                imports,
+                reused_only,
                 consts,
                 emit_metadata,
                 &mut names,
@@ -326,13 +358,14 @@ impl<'a> ImportElisionAnalyzer<'a> {
     }
 
     /// For a class with an `@angular/core` decorator (the only classes that
-    /// get `ɵsetClassMetadata`), collect ctor-param type names that hit a
-    /// default import — matching `build_param_type_expression`'s decision to
+    /// get `ɵsetClassMetadata`), collect ctor-param type names that hit one of
+    /// `imports` — matching `build_param_type_expression`'s decision to
     /// emit the local name.
     fn collect_ctor_type_uses_from_class(
         class: &'a oxc_ast::ast::Class<'a>,
         top_level: bool,
-        default_imports: &FxHashSet<&'a str>,
+        imports: &FxHashSet<&'a str>,
+        reused_only: bool,
         consts: &crate::directive::StringConsts<'a>,
         emit_metadata: bool,
         names: &mut FxHashSet<Ident<'a>>,
@@ -385,7 +418,10 @@ impl<'a> ImportElisionAnalyzer<'a> {
                 if top_level && consts.is_imported_no_value(&path) {
                     continue;
                 }
-                if !type_params.contains(leftmost) && default_imports.contains(leftmost.as_str()) {
+                if !type_params.contains(leftmost)
+                    && imports.contains(leftmost.as_str())
+                    && (!reused_only || consts.reuses_import(&path, class))
+                {
                     names.insert(*leftmost);
                 }
             }

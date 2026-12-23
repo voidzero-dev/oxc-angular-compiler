@@ -186,6 +186,14 @@ impl AngularVersion {
         self.cmp_release(&Self::new(22, 2, 0).with_prerelease(Prerelease::Next(6))).is_ge()
     }
 
+    /// Check if a constructor parameter's type is written through the file's own
+    /// import (`ɵɵinject(Svc)`), not a generated one (`ɵɵinject(i1.Svc)`): since
+    /// 22.3.2 (`reusableImport` in compiler-cli's `typeToValue`; there is no
+    /// 22.3.1).
+    pub fn reuses_constructor_type_imports(&self) -> bool {
+        self.cmp_release(&Self::new(22, 3, 2)).is_ge()
+    }
+
     /// Check if this version supports the `@Service` decorator (v22.0.0+).
     ///
     /// Angular v22 introduced the `@Service` decorator as a lighter alternative to

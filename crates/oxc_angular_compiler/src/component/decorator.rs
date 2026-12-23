@@ -967,13 +967,13 @@ fn extract_param_dependency<'a>(
     // cross-file analysis followed, or a type-only import (ngtsc's `typeToValue` in
     // reflection/src/type_to_value.ts).
     let import_info = token.as_ref().and_then(|name| import_map.get(name));
-    let names_no_value = !from_decorator
-        && token.is_some_and(|name| {
-            let path: std::vec::Vec<Ident<'a>> =
-                std::iter::once(name).chain(member_path.iter().copied()).collect();
-            path.len() == 1 && crate::class_metadata::type_param_names_of(class).contains(&name)
-                || consts.type_names_no_value(&path, class, import_info.is_some())
-        });
+    let type_path: Option<std::vec::Vec<Ident<'a>>> = token
+        .filter(|_| !from_decorator)
+        .map(|name| std::iter::once(name).chain(member_path.iter().copied()).collect());
+    let names_no_value = type_path.as_ref().is_some_and(|path| {
+        path.len() == 1 && crate::class_metadata::type_param_names_of(class).contains(&path[0])
+            || consts.type_names_no_value(path, class, import_info.is_some())
+    });
 
     // Build the dependency metadata
     let mut dep = match (&token, import_info) {
@@ -1000,7 +1000,10 @@ fn extract_param_dependency<'a>(
             // Type-annotation tokens use namespace imports (`i1.X`). Like ngtsc,
             // an `@Inject(TOKEN)` token keeps the expression as written and a
             // default import keeps its local name; import elision keeps both.
-            d.has_named_import = from_decorator || import_info.is_default_import;
+            // So does a type written through its own import.
+            d.has_named_import = from_decorator
+                || import_info.is_default_import
+                || type_path.is_some_and(|path| consts.reuses_import(&path, class));
             d
         }
     };

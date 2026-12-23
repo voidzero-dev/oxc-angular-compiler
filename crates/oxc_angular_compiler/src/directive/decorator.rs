@@ -328,6 +328,12 @@ pub struct StringConsts<'a> {
     /// cross-file analysis followed to an interface or type alias (see
     /// [`Self::is_imported_no_value`]).
     imported_no_values: rustc_hash::FxHashSet<std::vec::Vec<Ident<'a>>>,
+    /// The constructor parameter types, as written, that are written through
+    /// the file's own import (see [`Self::reuses_import`]).
+    reused_imports: rustc_hash::FxHashSet<std::vec::Vec<Ident<'a>>>,
+    /// The names of [`Self::reused_imports`] that mean something else in a
+    /// class, by the class's start.
+    hidden_imports: rustc_hash::FxHashSet<(u32, Ident<'a>)>,
     /// Whether the project's lib gives the global `Iterator` a value (see
     /// [`Self::iterator_has_value`]).
     iterator_has_value: bool,
@@ -378,6 +384,8 @@ impl<'a> StringConsts<'a> {
             resolver: None,
             imported_const_enums: rustc_hash::FxHashSet::default(),
             imported_no_values: rustc_hash::FxHashSet::default(),
+            reused_imports: rustc_hash::FxHashSet::default(),
+            hidden_imports: rustc_hash::FxHashSet::default(),
             iterator_has_value: false,
             iterator_value_known: false,
             host_values: std::cell::RefCell::new(HashMap::default()),
@@ -435,6 +443,35 @@ impl<'a> StringConsts<'a> {
     /// `noValueDeclaration` for it.
     pub(crate) fn is_imported_no_value(&self, path: &[Ident<'_>]) -> bool {
         contains_path(&self.imported_no_values, path)
+    }
+
+    /// Record the imported types written through the file's own import, but
+    /// for the `hidden` names of a class (by its start; see
+    /// [`Self::reuses_import`]).
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn with_reused_imports(
+        mut self,
+        paths: rustc_hash::FxHashSet<std::vec::Vec<Ident<'a>>>,
+        hidden: rustc_hash::FxHashSet<(u32, Ident<'a>)>,
+    ) -> Self {
+        self.reused_imports = paths;
+        self.hidden_imports = hidden;
+        self
+    }
+
+    /// Whether the type `path` of a parameter of `class`'s constructor, which
+    /// starts at an import, is written as in the file (`Svc`, `ns.Svc`), as
+    /// ngtsc's `reusableImport` is. Only when the cross-file analysis found
+    /// the value the import names: importing a type by its name doesn't link.
+    pub(crate) fn reuses_import(&self, path: &[Ident<'a>], class: &Class<'_>) -> bool {
+        contains_path(&self.reused_imports, path)
+            && !self.hidden_imports.contains(&(class.span.start, path[0]))
+    }
+
+    /// The imports the types of [`Self::reuses_import`] start at.
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn reused_import_names(&self) -> impl Iterator<Item = Ident<'a>> + '_ {
+        self.reused_imports.iter().filter_map(|path| path.first().copied())
     }
 
     /// Whether the type `path` (`["ns", .., "Name"]`) of a parameter of `class`'s constructor
@@ -548,6 +585,8 @@ pub fn collect_string_consts<'a>(
         resolver: None,
         imported_const_enums: rustc_hash::FxHashSet::default(),
         imported_no_values: rustc_hash::FxHashSet::default(),
+        reused_imports: rustc_hash::FxHashSet::default(),
+        hidden_imports: rustc_hash::FxHashSet::default(),
         iterator_has_value: false,
         iterator_value_known: false,
         host_values: std::cell::RefCell::new(HashMap::default()),
