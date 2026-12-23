@@ -2309,7 +2309,7 @@ fn transform_expressions_in_output_statement<'a, F>(
                 transform_expressions_in_output_statement(stmt, transform, flags);
             }
         }
-        OutputStatement::DeclareFunction(_) => {
+        OutputStatement::DeclareFunction(_) | OutputStatement::TsIgnore => {
             // Function declarations don't contain IrExpressions to transform
         }
     }
@@ -2682,7 +2682,7 @@ fn visit_expressions_in_output_statement<'a, F>(
                 visit_expressions_in_output_statement(stmt, visitor, flags);
             }
         }
-        OutputStatement::DeclareFunction(_) => {
+        OutputStatement::DeclareFunction(_) | OutputStatement::TsIgnore => {
             // Function declarations don't contain IrExpressions to visit
         }
     }

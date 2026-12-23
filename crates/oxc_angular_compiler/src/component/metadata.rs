@@ -690,6 +690,14 @@ impl AngularVersion {
         ])
     }
 
+    /// Check if generated code that may have type errors has a `/* @ts-ignore */` (v22+): a
+    /// factory with dependencies, the `import()` of a deferred dependency, `$localize`, ...
+    ///
+    /// First in 22.0.0-next.4 (`tsIgnoreComment` of the published `@angular/compiler` packages).
+    pub fn emits_ts_ignore_comments(&self) -> bool {
+        self.fixed_since(&[Self::new(22, 0, 0).with_prerelease(Prerelease::Next(4))])
+    }
+
     /// Check if the parser drops the leading colon of a tag or attribute name (before
     /// v22.3.0-rc.0): `<b :foo>` has the attribute `foo`. Later versions keep and reject it.
     pub fn drops_leading_colon_of_names(&self) -> bool {

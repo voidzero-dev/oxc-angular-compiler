@@ -7,7 +7,7 @@
 #![expect(clippy::literal_string_with_formatting_args)]
 
 use oxc_allocator::Allocator;
-use oxc_angular_compiler::linker::link;
+use oxc_angular_compiler::linker::{LinkOptions, link, link_with_options};
 use oxc_angular_compiler::{AngularVersion, TransformOptions, transform_angular_file};
 
 /// The newest minor version the expected outputs were taken from.
@@ -680,7 +680,8 @@ fn an_assigned_name_was_a_component_property_before_v20_1() {
     check_host("19.2.14", "{'(click)': '$event = 1'}", &["(ctx.$event=1);"]);
 }
 
-const EMPTY_VALUE: &str = "AssertionError: Unsupported reification of ir.Expression kind: EmptyExpr";
+const EMPTY_VALUE: &str =
+    "AssertionError: Unsupported reification of ir.Expression kind: EmptyExpr";
 const NO_ELEMENT: &str = "All attributes should have an element-like target.";
 
 /// Angular removes such a binding from a template only.
@@ -902,4 +903,85 @@ fn a_message_without_a_description_suppresses_the_warning_about_it() {
             );
         }
     }
+}
+
+const TYPE_ERRORS: &str = "import {Component, Inject, Injectable} from '@angular/core';
+@Component({selector: 'x', template: '<p i18n>a</p>'})
+export class X { constructor(@Inject('a') a: any) {} }
+@Component({selector: 'y', template: ''})
+export class Y { constructor() {} }
+@Injectable({providedIn: 'root', useFactory: (b: any) => 1, deps: ['b']})
+export class S { constructor(@Inject('a') a: any) {} }
+@Injectable({providedIn: 'root', useFactory: (b: any) => 1, deps: ['b']})
+export class T { constructor(a: string) {} }
+";
+
+#[test]
+fn a_dynamic_import_ignores_type_errors_since_v22() {
+    let source = "import {Component} from '@angular/core';
+import {L} from './l';
+@Component({selector: 'x', template: '@defer {<l/>}', deferredImports: [L]})
+export class X {}
+";
+    for (version, comment) in
+        [("21.2.0", ""), ("22.0.0-next.3", ""), ("22.0.0-next.4", "/*@ts-ignore*/")]
+    {
+        let expected = format!("ɵɵdefer(1,0,()=>[{comment}import(\"./l\").then((m)=>m.L)]);");
+        assert_contains(compile_source(version, source), version, &[&expected]);
+    }
+}
+
+/// The code Angular prints may be type-checked, where these may have errors.
+#[test]
+fn what_may_have_type_errors_ignores_them_since_v22() {
+    let expected = [
+        "_TS_0=/*@ts-ignore*/goog.getMsg(\"a\");",
+        "else{/*@ts-ignore*/(i18n_0=$localize`a`);}",
+        "X_Factory(__ngFactoryType__){/*@ts-ignore*/returnnew(__ngFactoryType__||X)(",
+        "Y_Factory(__ngFactoryType__){returnnew(__ngFactoryType__||Y)();}",
+        "S_Factory(__ngFactoryType__){/*@ts-ignore*/returnnew(__ngFactoryType__||S)(",
+        "if(__ngFactoryType__){(__ngConditionalFactory__=new__ngFactoryType__());}\
+         else{/*@ts-ignore*/(__ngConditionalFactory__=((b)=>1)(i0.ɵɵinject(\"b\")));}",
+        "T_Factory(__ngFactoryType__){i0.ɵɵinvalidFactory();}",
+    ];
+    for version in [LATEST, "22.0.0", "22.0.0-next.4"] {
+        assert_contains(compile_source(version, TYPE_ERRORS), version, &expected);
+    }
+    for version in ["19.2.14", "21.2.0", "22.0.0-next.3"] {
+        let code = compile_source(version, TYPE_ERRORS).unwrap();
+        assert!(!code.contains("@ts-ignore"), "{version}: {code}");
+        let expected = expected.map(|part| part.replace("/*@ts-ignore*/", ""));
+        assert_contains(Ok(code), version, &expected.each_ref().map(String::as_str));
+    }
+}
+
+#[test]
+fn the_linker_ignores_type_errors_of_factories_since_v22() {
+    let source = r#"import * as i0 from "@angular/core";
+export class S {}
+S.ɵfac = i0.ɵɵngDeclareFactory({ minVersion: "12.0.0", version: "22.3.0", ngImport: i0, type: S, deps: [{ token: "a", attribute: true }], target: i0.ɵɵFactoryTarget.Injectable });
+S.ɵprov = i0.ɵɵngDeclareInjectable({ minVersion: "12.0.0", version: "22.3.0", ngImport: i0, type: S, useFactory: () => 1, deps: [{ token: "b" }] });
+export class T {}
+T.ɵfac = i0.ɵɵngDeclareFactory({ minVersion: "12.0.0", version: "22.3.0", ngImport: i0, type: T, deps: [], target: i0.ɵɵFactoryTarget.Injectable });
+"#;
+    let linked = |version: &str| -> String {
+        let allocator = Allocator::default();
+        let options = LinkOptions {
+            angular_version: AngularVersion::parse(version),
+            ..LinkOptions::default()
+        };
+        let result = link_with_options(&allocator, source, "x.mjs", &options);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        result.code.chars().filter(|c| !c.is_whitespace()).collect()
+    };
+    let expected = [
+        "S_Factory(__ngFactoryType__){/*@ts-ignore*/returnnew(__ngFactoryType__||S)(",
+        "else{/*@ts-ignore*/__ngConditionalFactory__=",
+        "T_Factory(__ngFactoryType__){returnnew(__ngFactoryType__||T)();}",
+    ];
+    assert_contains(Ok(linked(LATEST)), LATEST, &expected);
+    let code = linked("21.2.0");
+    assert!(!code.contains("@ts-ignore"), "{code}");
+    let expected = expected.map(|part| part.replace("/*@ts-ignore*/", ""));
+    assert_contains(Ok(code), "21.2.0", &expected.each_ref().map(String::as_str));
 }

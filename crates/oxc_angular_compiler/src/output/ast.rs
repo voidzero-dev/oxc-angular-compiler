@@ -921,6 +921,9 @@ pub enum OutputStatement<'a> {
     Return(Box<'a, ReturnStatement<'a>>),
     /// If statement.
     If(Box<'a, IfStmt<'a>>),
+    /// The comment `/* @ts-ignore */` before the next statement, printed for the versions of
+    /// Angular that write it (see [`JsEmitter::for_version`](super::emitter::JsEmitter::for_version)).
+    TsIgnore,
 }
 
 /// Variable declaration statement.
@@ -1586,6 +1589,7 @@ fn statement_is_equivalent(a: &OutputStatement<'_>, b: &OutputStatement<'_>) -> 
                     .zip(fb.statements.iter())
                     .all(|(x, y)| statement_is_equivalent(x, y))
         }
+        (OutputStatement::TsIgnore, OutputStatement::TsIgnore) => true,
         (OutputStatement::If(ia), OutputStatement::If(ib)) => {
             ia.condition.is_equivalent(&ib.condition)
                 && ia.true_case.len() == ib.true_case.len()
@@ -1651,6 +1655,7 @@ pub fn clone_output_statement<'a>(
             },
             &allocator,
         )),
+        OutputStatement::TsIgnore => OutputStatement::TsIgnore,
         OutputStatement::DeclareFunction(s) => {
             let mut params = Vec::with_capacity_in(s.params.len(), &allocator);
             for param in s.params.iter() {
@@ -2032,6 +2037,7 @@ pub trait RecursiveOutputAstVisitor<'a> {
             OutputStatement::Expression(s) => self.visit_expression_statement(s),
             OutputStatement::Return(s) => self.visit_return_statement(s),
             OutputStatement::If(s) => self.visit_if_statement(s),
+            OutputStatement::TsIgnore => {}
         }
     }
 }

@@ -56,8 +56,8 @@ fn component(config: &str, template: &str) -> String {
     )
 }
 
-const LAZY_A: &str = "import(\"./a\").then((m)=>m.A)";
-const LAZY_B: &str = "import(\"./b\").then((m)=>m.B)";
+const LAZY_A: &str = "/*@ts-ignore*/import(\"./a\").then((m)=>m.A)";
+const LAZY_B: &str = "/*@ts-ignore*/import(\"./b\").then((m)=>m.B)";
 
 #[test]
 fn each_named_block_gets_its_own_dependency_function() {

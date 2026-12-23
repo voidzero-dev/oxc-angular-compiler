@@ -56,9 +56,9 @@ use crate::output::ast::{
     DeclareVarStmt, LiteralArrayExpr, LiteralExpr, LiteralValue, OutputExpression, OutputStatement,
     StmtModifier,
 };
-use crate::output::emitter::JsEmitter;
 use crate::output::emitter::escape_string_for_linker;
 use crate::output::emitter::is_left_hand_side_source;
+use crate::output::emitter::{JsEmitter, ts_ignore_comment};
 use crate::pipeline::constant_pool::{ConstantPool, SharedPool};
 use crate::pipeline::emit::declare_pooled_constants_from;
 use crate::pipeline::phases::parse_extracted_styles::parse_style_string;
@@ -900,10 +900,11 @@ fn link_declaration<'a>(
 ) -> Result<(String, String), LinkError> {
     let ns = &*parenthesize_left_side_of_access(ng_import, source);
     let version = DeclarationVersion::parse(&meta.value("version")?.string()?);
+    let ts_ignore = ts_ignore_comment(options.angular_version);
 
     let replacement = match name {
-        DECLARE_FACTORY => link_factory(meta, source, ns),
-        DECLARE_INJECTABLE => link_injectable(meta, source, ns),
+        DECLARE_FACTORY => link_factory(meta, source, ns, ts_ignore),
+        DECLARE_INJECTABLE => link_injectable(meta, source, ns, ts_ignore),
         DECLARE_SERVICE => link_service(meta, source, ns),
         DECLARE_INJECTOR => link_injector(meta, source, ns),
         DECLARE_NG_MODULE => link_ng_module(meta, source, ns),
@@ -922,7 +923,12 @@ fn link_declaration<'a>(
 }
 
 /// Link ɵɵngDeclareFactory → factory function.
-fn link_factory(meta: AstObject<'_>, source: &str, ns: &str) -> Result<String, LinkError> {
+fn link_factory(
+    meta: AstObject<'_>,
+    source: &str,
+    ns: &str,
+    ts_ignore: &str,
+) -> Result<String, LinkError> {
     let ty = DeclaredType::read(meta, source)?;
     let DeclaredType { name, source: type_source } = ty;
     let target = FactoryTarget::read(meta.value("target")?)?;
@@ -932,9 +938,10 @@ fn link_factory(meta: AstObject<'_>, source: &str, ns: &str) -> Result<String, L
         // `deps: [...]` means explicit dependencies → generate inject calls
         Some(deps) if deps.is_array() => {
             let deps = link_deps(&deps.array()?, source, ns, target)?;
+            let ts_ignore = if deps.is_empty() { "" } else { ts_ignore };
             format!(
                 "function {name}_Factory(__ngFactoryType__) {{\n\
-                return new (__ngFactoryType__ || {type_source})({deps});\n\
+                {ts_ignore}return new (__ngFactoryType__ || {type_source})({deps});\n\
                 }}"
             )
         }
@@ -976,9 +983,14 @@ fn parenthesize_left_side_of_access<'a>(value: AstValue<'a>, source: &'a str) ->
 /// Generate the conditional factory pattern used by Angular for injectable linking.
 /// `ctor_type` is used in the if-branch: `new (ctor_type)()`.
 /// `non_ctor_expr` is used in the else-branch.
-fn format_conditional_factory(type_name: &str, ctor_type: &str, non_ctor_expr: &str) -> String {
+fn format_conditional_factory(
+    type_name: &str,
+    ctor_type: &str,
+    non_ctor_expr: &str,
+    ts_ignore: &str,
+) -> String {
     format!(
-        "function {type_name}_Factory(__ngFactoryType__) {{ let __ngConditionalFactory__ = null; if (__ngFactoryType__) {{ __ngConditionalFactory__ = new ({ctor_type})(); }} else {{ __ngConditionalFactory__ = {non_ctor_expr}; }} return __ngConditionalFactory__; }}"
+        "function {type_name}_Factory(__ngFactoryType__) {{ let __ngConditionalFactory__ = null; if (__ngFactoryType__) {{ __ngConditionalFactory__ = new ({ctor_type})(); }} else {{ {ts_ignore}__ngConditionalFactory__ = {non_ctor_expr}; }} return __ngConditionalFactory__; }}"
     )
 }
 
@@ -990,7 +1002,12 @@ fn format_conditional_factory(type_name: &str, ctor_type: &str, non_ctor_expr: &
 ///
 /// Aligns with TS linker's `PartialInjectableLinkerVersion1`: unwraps `forwardRef()` on
 /// `providedIn`, `useClass`, `useExisting`, and `useValue` (but NOT `useFactory`).
-fn link_injectable(meta: AstObject<'_>, source: &str, ns: &str) -> Result<String, LinkError> {
+fn link_injectable(
+    meta: AstObject<'_>,
+    source: &str,
+    ns: &str,
+    ts_ignore: &str,
+) -> Result<String, LinkError> {
     let DeclaredType { name, source: type_source } = DeclaredType::read(meta, source)?;
     let unwrap_forward_ref =
         |name: &str| meta.get(name).map(AstValue::unwrap_forward_ref).transpose();
@@ -1017,7 +1034,7 @@ fn link_injectable(meta: AstObject<'_>, source: &str, ns: &str) -> Result<String
         if let Some(deps) = deps {
             // useClass with deps — delegated conditional factory
             let non_ctor_expr = format!("new ({})({deps})", use_class.source(source));
-            format_conditional_factory(name, "__ngFactoryType__", &non_ctor_expr)
+            format_conditional_factory(name, "__ngFactoryType__", &non_ctor_expr, ts_ignore)
         } else {
             // useClass without deps: delegate to useClass's own factory, also when that is the
             // declaration's class (Angular compares the nodes, which are never the same here)
@@ -1028,7 +1045,7 @@ fn link_injectable(meta: AstObject<'_>, source: &str, ns: &str) -> Result<String
         if let Some(deps) = deps {
             // useFactory with deps — delegated conditional factory
             let non_ctor_expr = format!("({use_factory})({deps})");
-            format_conditional_factory(name, "__ngFactoryType__", &non_ctor_expr)
+            format_conditional_factory(name, "__ngFactoryType__", &non_ctor_expr, ts_ignore)
         } else {
             // useFactory without deps — wrap in arrow function
             format!("() => ({use_factory})()")
@@ -1036,12 +1053,12 @@ fn link_injectable(meta: AstObject<'_>, source: &str, ns: &str) -> Result<String
     } else if let Some((value, _)) = use_value {
         // useValue — expression conditional factory
         let ctor_type = format!("__ngFactoryType__ || {type_source}");
-        format_conditional_factory(name, &ctor_type, &value.source(source))
+        format_conditional_factory(name, &ctor_type, &value.source(source), ts_ignore)
     } else if let Some((use_existing, _)) = use_existing {
         // useExisting — expression conditional factory
         let non_ctor_expr = format!("{ns}.\u{0275}\u{0275}inject({})", use_existing.source(source));
         let ctor_type = format!("__ngFactoryType__ || {type_source}");
-        format_conditional_factory(name, &ctor_type, &non_ctor_expr)
+        format_conditional_factory(name, &ctor_type, &non_ctor_expr, ts_ignore)
     } else {
         // Default: use the class factory
         format!("{type_source}.\u{0275}fac")

@@ -742,6 +742,7 @@ fn clone_statement<'a>(
                 &allocator,
             ))
         }
+        OutputStatement::TsIgnore => OutputStatement::TsIgnore,
         OutputStatement::DeclareFunction(func) => {
             let mut params = oxc_allocator::Vec::new_in(&allocator);
             for param in func.params.iter() {

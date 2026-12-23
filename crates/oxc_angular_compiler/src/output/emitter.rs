@@ -24,6 +24,7 @@ use super::ast::{
     ArrowFunctionBody, BinaryOperator, DeclareVarStmt, DynamicImportUrl, FnParam, LeadingComment,
     LiteralValue, OutputExpression, OutputStatement, UnaryOperator,
 };
+use crate::AngularVersion;
 use crate::util::lone_surrogate::{Piece, has_lone_surrogate, pieces, split_first_piece};
 use crate::util::{ParseSourceFile, ParseSourceSpan};
 
@@ -375,19 +376,34 @@ pub struct JsEmitter {
     core_namespace: Option<String>,
     /// How string literals print text outside ASCII.
     non_ascii: NonAscii,
+    /// What to print before code that may have type errors ([`ts_ignore_comment`]).
+    ts_ignore: &'static str,
+}
+
+const TS_IGNORE: &str = "/* @ts-ignore */ ";
+
+/// What `version` of Angular (`None`: the latest) writes before generated code that may have
+/// type errors, if it does ([`AngularVersion::emits_ts_ignore_comments`]).
+pub(crate) fn ts_ignore_comment(version: Option<AngularVersion>) -> &'static str {
+    if version.is_none_or(|v| v.emits_ts_ignore_comments()) { TS_IGNORE } else { "" }
 }
 
 impl JsEmitter {
     /// Create a new JavaScript emitter. Strings print like ngtsc prints them: text
     /// outside ASCII as `\uXXXX` escapes (see [`escape_string`]).
     pub fn new() -> Self {
-        Self { escape_dollar_in_strings: false, core_namespace: None, non_ascii: NonAscii::Escape }
+        Self {
+            escape_dollar_in_strings: false,
+            core_namespace: None,
+            non_ascii: NonAscii::Escape,
+            ts_ignore: TS_IGNORE,
+        }
     }
 
     /// An emitter for linker output: strings print like the Angular linker's Babel
     /// generator prints them (see [`escape_string_for_linker`]).
     pub fn for_linker() -> Self {
-        Self { escape_dollar_in_strings: false, core_namespace: None, non_ascii: NonAscii::Linker }
+        Self { non_ascii: NonAscii::Linker, ..Self::new() }
     }
 
     /// A linker emitter (see [`JsEmitter::for_linker`]) that prints `ns` instead of `i0`
@@ -395,6 +411,14 @@ impl JsEmitter {
     /// `@angular/core` under any name.
     pub fn with_core_namespace(ns: &str) -> Self {
         Self { core_namespace: Some(ns.to_string()), ..Self::for_linker() }
+    }
+
+    /// This emitter for the output of `version` (`None`: the latest), which decides about
+    /// [`ts_ignore_comment`].
+    #[must_use]
+    pub fn for_version(mut self, version: Option<AngularVersion>) -> Self {
+        self.ts_ignore = ts_ignore_comment(version);
+        self
     }
 
     /// `s` as a quoted string literal, in this emitter's style.
@@ -464,6 +488,7 @@ impl JsEmitter {
             OutputStatement::Expression(s) => self.visit_expression_stmt(&s.expr, ctx),
             OutputStatement::Return(s) => self.visit_return_stmt(&s.value, ctx),
             OutputStatement::If(s) => self.visit_if_stmt(s, ctx),
+            OutputStatement::TsIgnore => ctx.print(self.ts_ignore),
         }
     }
 
@@ -514,6 +539,10 @@ impl JsEmitter {
         ctx.print(&stmt.name);
         if let Some(ref value) = stmt.value {
             ctx.print(" = ");
+            // `goog` of a message for Closure may not be declared.
+            if matches!(stmt.leading_comment, Some(LeadingComment::JSDoc(_))) {
+                ctx.print(self.ts_ignore);
+            }
             self.visit_expression(value, ctx);
         }
         ctx.println(";");
@@ -877,6 +906,10 @@ impl JsEmitter {
                 ctx.print(")");
             }
             OutputExpression::DynamicImport(e) => {
+                // TypeScript may want an extension in the path of a deferred dependency.
+                if matches!(e.url, DynamicImportUrl::String(_)) {
+                    ctx.print(self.ts_ignore);
+                }
                 ctx.print("import(");
                 // Emit url_comment if present (e.g., /* @vite-ignore */)
                 if let Some(comment) = &e.url_comment {

@@ -698,6 +698,9 @@ fn generate_constructor_factory<'a>(
     ));
 
     // return new (__ngFactoryType__ || ComponentClass)(deps...);
+    if !deps.is_empty() {
+        statements.push(OutputStatement::TsIgnore);
+    }
     statements.push(OutputStatement::Return(Box::new_in(
         ReturnStatement { value: new_expr, source_span: None },
         &allocator,

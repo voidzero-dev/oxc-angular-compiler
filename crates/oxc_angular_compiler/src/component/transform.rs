@@ -1331,7 +1331,7 @@ fn build_set_class_metadata_decls<'a>(
             &class_metadata,
         ),
     };
-    let emitter = JsEmitter::new();
+    let emitter = JsEmitter::new().for_version(options.angular_version);
     format!("{};", emitter.emit_expression(&metadata_expr))
 }
 
@@ -5793,7 +5793,7 @@ fn transform_angular_file_aot(
                         options.angular_version,
                     ) {
                         jit_emitted_i0_statics = true;
-                        let emitter = JsEmitter::new();
+                        let emitter = JsEmitter::new().for_version(options.angular_version);
                         extra_statics = format!(
                             "static ɵfac = {};\nstatic ɵprov = {};",
                             emitter.emit_expression(&inj_def.fac_definition),
@@ -6318,7 +6318,8 @@ fn transform_angular_file_aot(
                                     options.compilation_mode,
                                     options.angular_version,
                                 ) {
-                                    let emitter = JsEmitter::new();
+                                    let emitter =
+                                        JsEmitter::new().for_version(options.angular_version);
                                     property_assignments.push_str(&format!(
                                         "\nstatic ɵprov = {};",
                                         emitter.emit_expression(&inj_def.prov_definition)
@@ -6358,7 +6359,8 @@ fn transform_angular_file_aot(
                                     })
                                     .collect();
                                 if !angular_decorators.is_empty() {
-                                    let emitter = JsEmitter::new();
+                                    let emitter =
+                                        JsEmitter::new().for_version(options.angular_version);
 
                                     // Build the type expression: reference to the class
                                     let type_expr = crate::output::ast::OutputExpression::ReadVar(
@@ -6694,7 +6696,7 @@ fn transform_angular_file_aot(
                     result.diagnostics.extend(definitions.errors);
 
                     // Use JsEmitter to emit the expressions
-                    let emitter = JsEmitter::new();
+                    let emitter = JsEmitter::new().for_version(options.angular_version);
                     let class_name = directive_metadata.name.to_string();
                     // Order: ɵfac BEFORE ɵdir (Angular convention)
                     // ES2022 style: static fields INSIDE the class body
@@ -6842,7 +6844,7 @@ fn transform_angular_file_aot(
                         options.angular_version,
                     ) {
                         // Use JsEmitter to emit both expressions
-                        let emitter = JsEmitter::new();
+                        let emitter = JsEmitter::new().for_version(options.angular_version);
                         let class_name = pipe_metadata.class_name.to_string();
                         // Order: ɵfac BEFORE ɵpipe (Angular convention)
                         // ES2022 style: static fields INSIDE the class body
@@ -7020,7 +7022,7 @@ fn transform_angular_file_aot(
                         options.compilation_mode,
                         options.angular_version,
                     ) {
-                        let emitter = JsEmitter::new();
+                        let emitter = JsEmitter::new().for_version(options.angular_version);
                         let class_name = ng_module_metadata.class_name.to_string();
 
                         // Generate static field definitions
@@ -7201,7 +7203,7 @@ fn transform_angular_file_aot(
                             options.angular_version,
                         );
 
-                        let emitter = JsEmitter::new();
+                        let emitter = JsEmitter::new().for_version(options.angular_version);
                         let class_name = service_metadata.class_name.to_string();
 
                         let property_assignments = format!(
@@ -7281,7 +7283,7 @@ fn transform_angular_file_aot(
                         options.compilation_mode,
                         options.angular_version,
                     ) {
-                        let emitter = JsEmitter::new();
+                        let emitter = JsEmitter::new().for_version(options.angular_version);
                         let class_name = injectable_metadata.class_name.to_string();
 
                         // ES2022 style: static fields INSIDE the class body
@@ -8558,7 +8560,7 @@ fn compile_component_partial<'a>(
     // so err on the side of detection.
     let has_defer_block = template.contains("@defer");
 
-    let emitter = JsEmitter::new();
+    let emitter = JsEmitter::new().for_version(angular_version);
     FullCompilationResult {
         template_js: None,
         cmp_js: emitter.emit_expression(&cmp_expr),
@@ -9371,8 +9373,7 @@ fn compile_component_full<'a>(
     if !html_result.errors.is_empty() {
         let template_origin =
             TemplateOrigin::of_component(metadata, template, file_path, source, resolved_resources);
-        diagnostics
-            .extend(html_parse_error_diagnostics(&html_result.errors, &template_origin));
+        diagnostics.extend(html_parse_error_diagnostics(&html_result.errors, &template_origin));
         return Err(diagnostics);
     }
 
@@ -9438,8 +9439,7 @@ fn compile_component_full<'a>(
         if !diagnostics.is_empty() {
             return Err(diagnostics);
         }
-        diagnostics
-            .extend(html_parse_error_diagnostics(&r3_result.errors, &template_origin));
+        diagnostics.extend(html_parse_error_diagnostics(&r3_result.errors, &template_origin));
         if !diagnostics.is_empty() {
             return Err(diagnostics);
         }
@@ -9988,7 +9988,7 @@ fn compile_component_full<'a>(
     );
 
     // Emit JavaScript
-    let emitter = JsEmitter::new();
+    let emitter = JsEmitter::new().for_version(options.angular_version);
 
     // Emit declarations in the order they were pooled: the query predicates
     // (the template pool's first constants), the host bindings' constants,
@@ -10434,8 +10434,7 @@ pub fn compile_component_template<'a>(
         // positions stay template-relative (same as `compile_template_for_hmr`
         // and `compile_template_for_linker`).
         let template_origin = TemplateOrigin::Unknown;
-        diagnostics
-            .extend(html_parse_error_diagnostics(&html_result.errors, &template_origin));
+        diagnostics.extend(html_parse_error_diagnostics(&html_result.errors, &template_origin));
         return Err(diagnostics);
     }
 
@@ -10460,8 +10459,7 @@ pub fn compile_component_template<'a>(
 
     if !r3_result.errors.is_empty() {
         let template_origin = TemplateOrigin::Unknown;
-        diagnostics
-            .extend(html_parse_error_diagnostics(&r3_result.errors, &template_origin));
+        diagnostics.extend(html_parse_error_diagnostics(&r3_result.errors, &template_origin));
         return Err(diagnostics);
     }
 
@@ -10549,8 +10547,7 @@ pub fn compile_template_to_js_with_options<'a>(
             raw_offsets: None,
             whole_file: false,
         };
-        diagnostics
-            .extend(html_parse_error_diagnostics(&html_result.errors, &template_origin));
+        diagnostics.extend(html_parse_error_diagnostics(&html_result.errors, &template_origin));
         return Err(diagnostics);
     }
 
@@ -10582,8 +10579,7 @@ pub fn compile_template_to_js_with_options<'a>(
             raw_offsets: None,
             whole_file: false,
         };
-        diagnostics
-            .extend(html_parse_error_diagnostics(&r3_result.errors, &template_origin));
+        diagnostics.extend(html_parse_error_diagnostics(&r3_result.errors, &template_origin));
         return Err(diagnostics);
     }
 
@@ -10665,7 +10661,7 @@ pub fn compile_template_to_js_with_options<'a>(
         return Err(diagnostics);
     }
 
-    let emitter = JsEmitter::new();
+    let emitter = JsEmitter::new().for_version(options.angular_version);
 
     // Build a list of all statements to emit:
     // 1. Declarations (child view functions, pooled constants)
@@ -10767,8 +10763,7 @@ pub fn compile_template_for_hmr<'a>(
         // locatable origin (same as `compile_component_template` /
         // `compile_template_for_linker`) and positions stay template-relative.
         let template_origin = TemplateOrigin::Unknown;
-        diagnostics
-            .extend(html_parse_error_diagnostics(&html_result.errors, &template_origin));
+        diagnostics.extend(html_parse_error_diagnostics(&html_result.errors, &template_origin));
         return Err(diagnostics);
     }
 
@@ -10794,8 +10789,7 @@ pub fn compile_template_for_hmr<'a>(
 
     if !r3_result.errors.is_empty() {
         let template_origin = TemplateOrigin::Unknown;
-        diagnostics
-            .extend(html_parse_error_diagnostics(&r3_result.errors, &template_origin));
+        diagnostics.extend(html_parse_error_diagnostics(&r3_result.errors, &template_origin));
         return Err(diagnostics);
     }
 
@@ -10862,7 +10856,7 @@ pub fn compile_template_for_hmr<'a>(
         return Err(diagnostics);
     }
 
-    let emitter = JsEmitter::new();
+    let emitter = JsEmitter::new().for_version(options.angular_version);
 
     // Emit the template function
     let fn_expr = OutputExpression::Function(Box::new_in(compiled.template_fn, &allocator));
@@ -11490,8 +11484,7 @@ pub fn compile_template_for_linker<'a>(
 
     if !html_result.errors.is_empty() {
         let template_origin = TemplateOrigin::Unknown;
-        diagnostics
-            .extend(html_parse_error_diagnostics(&html_result.errors, &template_origin));
+        diagnostics.extend(html_parse_error_diagnostics(&html_result.errors, &template_origin));
         return Err(diagnostics);
     }
 
@@ -11514,8 +11507,7 @@ pub fn compile_template_for_linker<'a>(
 
     if !r3_result.errors.is_empty() {
         let template_origin = TemplateOrigin::Unknown;
-        diagnostics
-            .extend(html_parse_error_diagnostics(&r3_result.errors, &template_origin));
+        diagnostics.extend(html_parse_error_diagnostics(&r3_result.errors, &template_origin));
         return Err(diagnostics);
     }
 
@@ -11594,7 +11586,7 @@ pub fn compile_template_for_linker<'a>(
     let decls = job.root.decl_count.unwrap_or(0);
     let vars = job.root.vars.unwrap_or(0);
 
-    let emitter = JsEmitter::with_core_namespace(core_namespace);
+    let emitter = JsEmitter::with_core_namespace(core_namespace).for_version(angular_version);
 
     // Emit consts array as JS expression
     let consts_js = if !job.consts.is_empty() {

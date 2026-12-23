@@ -74,7 +74,7 @@ fn an_attribute_name_can_be_any_expression() {
         );
         assert_eq!(
             full,
-            "returnnew(__ngFactoryType__||C)(i0.ɵɵinjectAttribute(NM),i0.ɵɵinjectAttribute(`t`),\
+            "/*@ts-ignore*/returnnew(__ngFactoryType__||C)(i0.ɵɵinjectAttribute(NM),i0.ɵɵinjectAttribute(`t`),\
              i0.ɵɵinjectAttribute(\"l\"),i0.ɵɵinjectAttribute((\"a\"+\"b\")),\
              i0.ɵɵinjectAttribute(NS.a),i0.ɵɵinjectAttribute(IMPORTED));",
             "{kind}"
@@ -105,7 +105,7 @@ fn an_attribute_with_an_inject_is_an_attribute() {
         );
         assert_eq!(
             full,
-            "returnnew(__ngFactoryType__||C)(i0.ɵɵinjectAttribute(Svc),i0.ɵɵinjectAttribute(\"x\"));",
+            "/*@ts-ignore*/returnnew(__ngFactoryType__||C)(i0.ɵɵinjectAttribute(Svc),i0.ɵɵinjectAttribute(\"x\"));",
             "{kind}"
         );
         assert_eq!(partial, "[{token:Svc,attribute:true},{token:\"x\",attribute:true}]", "{kind}");
@@ -117,7 +117,10 @@ fn an_attribute_with_an_inject_is_an_attribute() {
 fn an_optional_attribute_keeps_its_flag() {
     for (kind, _) in KINDS {
         let (full, partial, dts) = factory(kind, "@Optional() @Attribute('y') a: any");
-        assert_eq!(full, "returnnew(__ngFactoryType__||C)(i0.ɵɵinjectAttribute(\"y\"));", "{kind}");
+        assert_eq!(
+            full, "/*@ts-ignore*/returnnew(__ngFactoryType__||C)(i0.ɵɵinjectAttribute(\"y\"));",
+            "{kind}"
+        );
         assert_eq!(partial, "[{token:\"y\",attribute:true,optional:true}]", "{kind}");
         assert_eq!(dts, "[{attribute:\"y\";optional:true;}]", "{kind}");
     }
@@ -143,7 +146,9 @@ fn an_injected_token_can_be_any_expression() {
             let flags = if kind.starts_with("@Pipe") { ",16" } else { "" };
             assert_eq!(
                 full,
-                format!("returnnew(__ngFactoryType__||C)({inject}({expected}{flags}));"),
+                format!(
+                    "/*@ts-ignore*/returnnew(__ngFactoryType__||C)({inject}({expected}{flags}));"
+                ),
                 "{kind}"
             );
             assert_eq!(partial, format!("[{{token:{expected}}}]"), "{kind}");
@@ -161,7 +166,7 @@ fn a_type_in_parentheses_is_no_token() {
         assert_eq!(partial, "\"invalid\"", "{written}");
     }
     let (full, partial, _) = factory("@Injectable()", "a: Svc | null");
-    assert_eq!(full, "returnnew(__ngFactoryType__||C)(i0.ɵɵinject(Svc));");
+    assert_eq!(full, "/*@ts-ignore*/returnnew(__ngFactoryType__||C)(i0.ɵɵinject(Svc));");
     assert_eq!(partial, "[{token:Svc}]");
 }
 

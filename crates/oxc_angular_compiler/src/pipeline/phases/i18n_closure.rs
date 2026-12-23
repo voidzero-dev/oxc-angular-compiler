@@ -345,6 +345,8 @@ pub fn create_localize_statements<'a>(
         },
         &allocator,
     ));
+    // `$localize` may not be declared.
+    statements.push(OutputStatement::TsIgnore);
     statements.push(OutputStatement::Expression(AllocBox::new_in(
         ExpressionStatement { expr: assignment, source_span: None },
         &allocator,

@@ -148,15 +148,16 @@ export class MixD { @Input() n = 0 }";
         squeeze(&result.code)
     };
     let full = compile(CompilationMode::Full);
-    assert!(full.contains("()=>[import(\"./la\").then((m)=>m.LA)];"), "{full}");
-    assert!(full.contains("()=>[MixD,import(\"./la\").then((m)=>m.LA)];"), "{full}");
+    assert!(full.contains("()=>[/*@ts-ignore*/import(\"./la\").then((m)=>m.LA)];"), "{full}");
+    assert!(full.contains("()=>[MixD,/*@ts-ignore*/import(\"./la\").then((m)=>m.LA)];"), "{full}");
     // `Mix` is used eagerly, `MixD` only in its block.
     assert_eq!(full.matches("dependencies").count(), 1, "{full}");
     assert!(full.contains("dependencies:[Mix],"), "{full}");
     let partial = compile(CompilationMode::Partial);
-    let expected = r#"dependencies:[{kind:"component",type:Mix,selector:"mix-c",inputs:["n"]}],deferBlockDependencies:[()=>[import("./la").then((m)=>m.LA)]]"#;
+    let expected = r#"dependencies:[{kind:"component",type:Mix,selector:"mix-c",inputs:["n"]}],deferBlockDependencies:[()=>[/*@ts-ignore*/import("./la").then((m)=>m.LA)]]"#;
     assert!(partial.contains(expected), "expected {expected} in\n{partial}");
-    let expected = r#"deferBlockDependencies:[()=>[MixD,import("./la").then((m)=>m.LA)]]"#;
+    let expected =
+        r#"deferBlockDependencies:[()=>[MixD,/*@ts-ignore*/import("./la").then((m)=>m.LA)]]"#;
     assert!(partial.contains(expected), "expected {expected} in\n{partial}");
     assert!(!partial.contains("type:MixD,selector:\"mix-d\",inputs:[\"n\"]"), "{partial}");
 }

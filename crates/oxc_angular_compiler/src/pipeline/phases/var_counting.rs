@@ -717,6 +717,7 @@ fn assign_var_offsets_in_output_statement(
                 assign_var_offsets_in_output_expression(value, var_count, pure_functions_only);
             }
         }
+        OutputStatement::TsIgnore => {}
         OutputStatement::DeclareFunction(func) => {
             for stmt in func.statements.iter_mut() {
                 assign_var_offsets_in_output_statement(stmt, var_count, pure_functions_only);

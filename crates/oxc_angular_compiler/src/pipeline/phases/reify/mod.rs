@@ -87,7 +87,8 @@ fn convert_statement_ir_nodes<'a>(
         // Other statement types pass through (they don't contain WrappedIrNode)
         OutputStatement::DeclareVar(_)
         | OutputStatement::DeclareFunction(_)
-        | OutputStatement::If(_) => {
+        | OutputStatement::If(_)
+        | OutputStatement::TsIgnore => {
             // These shouldn't appear in listener handler_ops.
             // Emit a warning for unexpected statement types.
             diagnostics.push(OxcDiagnostic::warn(

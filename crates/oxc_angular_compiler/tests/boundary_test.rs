@@ -1344,18 +1344,20 @@ static ɵcmp = /*@__PURE__*/ i0.ɵɵdefineComponent({type:App,selectors:[["app"]
   let i18n_0;
   if (((typeof ngI18nClosureMode !== "undefined") && ngI18nClosureMode)) {
     /** @suppress {msgDescriptions} */
-    const MSG_EXTERNAL_7178488294910539188$$APP_TS_0 = goog.getMsg("Hi {$interpolation}",
+    const MSG_EXTERNAL_7178488294910539188$$APP_TS_0 = /* @ts-ignore */ goog.getMsg("Hi {$interpolation}",
         {"interpolation":"\uFFFD0\uFFFD"},{original_code:{"interpolation":"{{a}}"}});
     (i18n_0 = MSG_EXTERNAL_7178488294910539188$$APP_TS_0);
   } else {
+    /* @ts-ignore */
     (i18n_0 = $localize `Hi ${"\uFFFD0\uFFFD"}:INTERPOLATION:`);
   }
   let i18n_1;
   if (((typeof ngI18nClosureMode !== "undefined") && ngI18nClosureMode)) {
     /** @suppress {msgDescriptions} */
-    const MSG_EXTERNAL_7872557156040593774$$APP_TS_1 = goog.getMsg("Oops");
+    const MSG_EXTERNAL_7872557156040593774$$APP_TS_1 = /* @ts-ignore */ goog.getMsg("Oops");
     (i18n_1 = MSG_EXTERNAL_7872557156040593774$$APP_TS_1);
   } else {
+    /* @ts-ignore */
     (i18n_1 = $localize `Oops`);
   }
   return [i18n_0,i18n_1];
