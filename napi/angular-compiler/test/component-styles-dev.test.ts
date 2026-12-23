@@ -186,4 +186,28 @@ describe('url()', () => {
     await edit('app/c/css/a.css', '.a { top: 0; background: url(./a.svg#id) }')
     expect(await update('app/c/a.ts@A')).toContain(urls[0])
   })
+
+  it('is relative to the imported stylesheet that has it', async () => {
+    const { code, edit, update } = await start(
+      {
+        'app/a.ts': component(`styleUrl: './a.css', styles: ['@import "./theme/inline.css";']`),
+        'app/a.css': '@import "./theme/theme.css"; .a { background: url(./own.png) }',
+        'app/theme/theme.css': '.t { background: url(./own.png), url(only.png) }',
+        'app/theme/inline.css': '.i { background: url("./only.png") }',
+        'app/own.png': '1',
+        'app/theme/own.png': '2',
+        'app/theme/only.png': '3',
+      },
+      { emitClassMetadata: false },
+    )
+    const urls = async (js: Promise<string>) =>
+      (await js).match(/url\([^)]*\)/g)!.map((url) => url.replaceAll('\\', ''))
+    const [own, themeOwn, only] = ['/own.png', '/theme/own.png', '/theme/only.png'].map(
+      (url) => `url("${url}")`,
+    )
+    expect(await urls(code('/a.ts'))).toEqual([themeOwn, only, own, only])
+
+    await edit('app/theme/theme.css', '.t { background: url(only.png), url(./own.png) }')
+    expect(await urls(update('app/a.ts@A'))).toEqual([only, themeOwn, own, only])
+  })
 })

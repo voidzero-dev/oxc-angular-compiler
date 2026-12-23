@@ -419,6 +419,50 @@ describe('component styles: url()', () => {
     }
   })
 
+  // As in Vite's own CSS, and in the Angular CLI: next to the file that has the `url()`.
+  it('finds the files of stylesheets that are imported', async () => {
+    const files: Record<string, string> = {
+      'main.ts': component("styleUrls: ['./css/a.css', './css/b.scss']"),
+      'css/a.css':
+        '@import "../theme/theme.css";\n@import "lib/index.css";\n@import "../theme/x.scss";\n.a { background: url(own.png) }',
+      'css/b.scss':
+        '@use "../theme/part"; @use "../theme/plain"; @import url("../theme/theme.css");\n.b { .c { background: url(own.png) } }',
+      'theme/theme.css':
+        '@import "./deep/deep.css";\n.t { background: url(./both.png), url("theme only.png") }',
+      'theme/deep/deep.css': '.d { background: url(../deep.png?v=1) }',
+      'theme/x.scss': '$v: "./x.png"; .x { .y { background: url($v) } }',
+      'theme/_part.scss': '.p { background: url(./part.png) }',
+      'theme/plain.css': '.q { background: url(./plain.png) }',
+      'node_modules/lib/index.css': '.l { src: url("./fonts/lib.woff") }',
+      // Not the ones to use.
+      'css/both.png': `wrong${LARGE}`,
+      'css/part.png': `wrong${LARGE}`,
+      'css/plain.png': `wrong${LARGE}`,
+    }
+    const used = [
+      'css/own.png',
+      'theme/both.png',
+      'theme/theme only.png',
+      'theme/deep.png',
+      'theme/x.png',
+      'theme/part.png',
+      'theme/plain.png',
+      'node_modules/lib/fonts/lib.woff',
+    ]
+    for (const file of used) files[file] = `${file}${LARGE}`
+    for (const transformer of ['postcss', 'lightningcss'] as const) {
+      for (const jit of [false, true]) {
+        const root = createProject(files)
+        const inline = config(root, { jit })
+        const output = await buildOutput({ ...inline, css: { transformer } })
+        const emitted = output.filter((file) => file.type === 'asset').map((file) => file.source)
+        expect(emitted.map((source) => String(source).replace(LARGE, '')).sort()).toEqual(
+          [...used].sort(),
+        )
+      }
+    }
+  })
+
   it('leaves other URLs as they are', async () => {
     const urls = [
       'url(/public.png)',

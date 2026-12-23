@@ -1,8 +1,9 @@
-import { existsSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import { dirname, extname, isAbsolute, join, posix } from 'node:path'
+import { SourceMap, type SourceMapPayload } from 'node:module'
+import { dirname, extname, isAbsolute, join, posix, relative } from 'node:path'
 
-import { normalizePath } from 'vite'
+import { normalizePath, preprocessCSS, type ResolvedConfig } from 'vite'
 
 /** Where `url()`s of component styles are looked up, and what becomes of them. */
 export interface StyleAssetHost {
@@ -47,16 +48,13 @@ export class StyleAssets {
 
   /** `css` of the stylesheet `importer` with its relative `url()`s replaced. */
   async rewrite(css: string, importer: string): Promise<string> {
-    if (!/url\(/i.test(css)) return css
     let result = ''
     let end = 0
-    for (const match of css.matchAll(CSS_URL_REGEX)) {
-      const text = match[1] ?? match[2] ?? match[3]
-      if (text === undefined || NOT_RELATIVE_REGEX.test(text)) continue
-      const url = await this.#urlFor(text.replace(/\\(\W)/g, '$1'), importer)
+    for (const { text, index, length } of relativeUrls(css)) {
+      const url = await this.#urlFor(text, importer)
       if (url === undefined) continue
-      result += `${css.slice(end, match.index)}url("${url}")`
-      end = match.index + match[0].length
+      result += `${css.slice(end, index)}url("${url}")`
+      end = index + length
     }
     return result + css.slice(end)
   }
@@ -114,17 +112,131 @@ export class StyleAssets {
   }
 
   async #findFile(path: string, importer: string): Promise<string | undefined> {
-    let decoded = path
-    try {
-      decoded = decodeURI(path)
-    } catch {
-      // Not encoded, as `100%.png`.
-    }
-    const nextToIt = join(dirname(importer), decoded)
+    const name = decoded(path)
+    const nextToIt = join(dirname(importer), name)
     if (isFile(nextToIt)) return nextToIt
-    const resolved = await this.host.resolve(decoded, importer)
+    const resolved = await this.host.resolve(name, importer)
     const file = resolved?.replace(/[?#].*$/, '')
     return file !== undefined && isAbsolute(file) && isFile(file) ? file : undefined
+  }
+}
+
+/** The `url()`s of `css` that are relative to its stylesheet, with their `text` unescaped. */
+function relativeUrls(css: string): { text: string; index: number; length: number }[] {
+  if (!/url\(/i.test(css)) return []
+  return [...css.matchAll(CSS_URL_REGEX)].flatMap((match) => {
+    const text = match[1] ?? match[2] ?? match[3]
+    if (text === undefined || NOT_RELATIVE_REGEX.test(text)) return []
+    return { text: text.replace(/\\(\W)/g, '$1'), index: match.index, length: match[0].length }
+  })
+}
+
+/** Stylesheets that a CSS `@import` can add to a stylesheet that a preprocessor compiled. */
+const PLAIN_STYLE_REGEX = /\.(?:css|pcss|postcss|sss)$/
+const PREPROCESSED_STYLE_REGEX = /\.(?:scss|sass|less|styl|stylus)$/
+
+const tracingConfigs = new WeakMap<ResolvedConfig, ResolvedConfig>()
+
+/** `config` with source maps of styles. One for each, as Vite caches what it finds for a config. */
+function tracingConfig(config: ResolvedConfig): ResolvedConfig {
+  let tracing = tracingConfigs.get(config)
+  if (!tracing) {
+    tracing = {
+      ...config,
+      css: {
+        ...config.css,
+        devSourcemap: true,
+        // Lightning CSS mixes up the files in the source map of a bundle.
+        ...(config.css?.transformer === 'lightningcss' && {
+          transformer: 'postcss',
+          postcss: { plugins: [] },
+        }),
+      },
+    }
+    tracingConfigs.set(config, tracing)
+  }
+  return tracing
+}
+
+/**
+ * `css`, which `preprocessCSS` made of the `source` of `stylesheet` and its `deps`, with every
+ * relative `url()` made relative to `stylesheet`.
+ *
+ * A `url()` is relative to the file it is in, for esbuild (the Angular CLI) and for the CSS that
+ * Vite bundles itself. `preprocessCSS` does that for the files a preprocessor loads, but inlines a
+ * plain CSS `@import` as it is. Where a `url()` comes from is only in the source map, so a style
+ * that may have such a `url()` is compiled once more, with one.
+ */
+export async function rebaseImportedUrls(
+  css: string,
+  source: string,
+  stylesheet: string,
+  deps: Iterable<string>,
+  config: ResolvedConfig,
+): Promise<string> {
+  const isPreprocessed = PREPROCESSED_STYLE_REGEX.test(stylesheet)
+  const mayBeImported = (file: string) =>
+    PLAIN_STYLE_REGEX.test(file) || (!isPreprocessed && PREPROCESSED_STYLE_REGEX.test(file))
+  if (![...deps].some(mayBeImported)) return css
+  const urls = relativeUrls(css)
+  if (urls.length === 0) return css
+
+  const traced = await preprocessCSS(source, stylesheet, tracingConfig(config))
+  const map = traced.map as SourceMapPayload | undefined
+  const tracedUrls = relativeUrls(traced.code)
+  if (
+    !map?.mappings ||
+    tracedUrls.length !== urls.length ||
+    tracedUrls.some(({ text }, index) => text !== urls[index]!.text)
+  ) {
+    return css
+  }
+
+  const entry = normalizePath(stylesheet)
+  // Of a preprocessed stylesheet, only the files the preprocessor did not load: it has them with
+  // the `url()`s that Vite changed already.
+  const isImported = (file: string) =>
+    file !== entry &&
+    mayBeImported(file) &&
+    (!isPreprocessed || map.sourcesContent[map.sources.indexOf(file)] === readText(file))
+
+  const sourceMap = new SourceMap(map)
+  const lineStarts = [0]
+  for (const { index } of traced.code.matchAll(/\n/g)) lineStarts.push(index + 1)
+  let result = ''
+  let end = 0
+  let line = 0
+  for (const [index, { text, index: start, length }] of urls.entries()) {
+    const position = tracedUrls[index]!.index
+    while (line + 1 < lineStarts.length && lineStarts[line + 1]! <= position) line++
+    const origin = sourceMap.findEntry(line, position - lineStarts[line]!)
+    if (!('originalSource' in origin) || !isImported(origin.originalSource)) continue
+    const dir = dirname(origin.originalSource)
+    // Without a dot, it can also name a package or an alias.
+    if (!text.startsWith('.') && !isFile(join(dir, decoded(text.replace(/[?#].*$/s, ''))))) continue
+    const prefix = encodeURI(normalizePath(relative(dirname(entry), dir)))
+    const path = posix.join(prefix.replace(/[?#]/g, encodeURIComponent), text)
+    const url = path.startsWith('.') ? path : `./${path}`
+    result += `${css.slice(end, start)}url("${url.replace(/["\\\n]/g, '\\$&')}")`
+    end = start + length
+  }
+  return result + css.slice(end)
+}
+
+function readText(file: string): string | undefined {
+  try {
+    return readFileSync(file, 'utf-8')
+  } catch {
+    return undefined
+  }
+}
+
+function decoded(url: string): string {
+  try {
+    return decodeURI(url)
+  } catch {
+    // Not encoded, as `100%.png`.
+    return url
   }
 }
 

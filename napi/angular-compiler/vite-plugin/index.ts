@@ -68,7 +68,7 @@ import {
 } from './utils/dts.js'
 import { identitySourceMap, prependJitCompilerImport } from './utils/jit-compiler-import.js'
 import { styleError } from './utils/style-error.js'
-import { dataUrl, devUrl, StyleAssets } from './utils/style-urls.js'
+import { dataUrl, devUrl, rebaseImportedUrls, StyleAssets } from './utils/style-urls.js'
 import { readAngularCompilerOptions } from './utils/tsconfig.js'
 
 /**
@@ -985,11 +985,12 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     const cached = compiledStyles.get(key)
     if (cached && cached.source === source) return cached
     const cycle = styleCycle
-    const processed = await preprocessCSS(source, stylePath, resolvedConfig as any)
+    const config = resolvedConfig as ResolvedConfig
+    const { code, deps } = await preprocessCSS(source, stylePath, config)
     const compiled: CompiledStyle = {
       source,
-      code: processed.code,
-      deps: processed.deps ? Array.from(processed.deps) : undefined,
+      code: deps ? await rebaseImportedUrls(code, source, stylePath, deps, config) : code,
+      deps: deps ? Array.from(deps) : undefined,
     }
     // Builds never start a cycle and `resourceCache` already serves their
     // repeat reads, so only the dev server keeps entries.
