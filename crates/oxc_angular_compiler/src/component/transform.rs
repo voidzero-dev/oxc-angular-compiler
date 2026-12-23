@@ -5624,6 +5624,24 @@ fn transform_angular_file_aot(
             }
             let has_errors = result.diagnostics.len() > errors_before;
             result.diagnostics.extend(strict_errors(has_errors));
+            if has_errors {
+                // ngtsc compiles no class whose decorator it can't analyze,
+                // nor reports the errors of its template. A build tool still
+                // has to watch the files the component names.
+                if let Some(metadata) = extract_component_metadata(
+                    allocator,
+                    class,
+                    implicit_standalone,
+                    import_map,
+                    Some(source),
+                    string_consts,
+                ) {
+                    let template_url = metadata.template_url.iter();
+                    let urls = template_url.chain(&metadata.style_urls);
+                    result.dependencies.extend(urls.map(ToString::to_string));
+                }
+                continue;
+            }
 
             if let Some(mut metadata) = extract_component_metadata(
                 &allocator,
@@ -5662,10 +5680,8 @@ fn transform_angular_file_aot(
                 let class_name = metadata.class_name.to_string();
 
                 // Resources were provided but a templateUrl or styleUrl was
-                // not among them (#314). ngtsc stops at an earlier error of
-                // the class.
-                if !has_errors && (missing_template_url.is_some() || !missing_style_urls.is_empty())
-                {
+                // not among them (#314).
+                if missing_template_url.is_some() || !missing_style_urls.is_empty() {
                     let template = missing_template_url.as_deref().map(MissingResource::Template);
                     let styles =
                         missing_style_urls.iter().map(|url| MissingResource::Stylesheet(url));

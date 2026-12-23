@@ -310,7 +310,8 @@ fn the_last_styles_property_wins() {
     let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(compact.contains(r#"styles:[".a[_ngcontent-%COMP%]{color:red}"]"#), "{compact}");
 
-    // A good `styles` a later bad one shadows is fully replaced, error and all.
+    // A good `styles` a later bad one shadows is never read: the class has the
+    // bad one's error, and ngtsc doesn't compile it.
     let (code, diagnostics) = compile(&source("", "styles: ['.a { color: red }'], styles: 1"));
     let [diagnostic] = diagnostics.as_slice() else {
         panic!("expected one diagnostic, got {diagnostics:?}");
@@ -320,8 +321,5 @@ fn the_last_styles_property_wins() {
         "Failed to resolve @Component.styles to a string or an array of strings Value is of type \
          'number'.",
     );
-    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
-    let definition = &compact[compact.find("i0.ɵɵdefineComponent(").expect("definition")..];
-    let definition = &definition[..definition.find("(()=>{").unwrap_or(definition.len())];
-    assert!(!definition.contains("styles:"), "{compact}");
+    assert!(!code.contains("ɵɵdefineComponent"), "{code}");
 }

@@ -101,7 +101,12 @@ fn reports_the_errors_of_ngtsc() {
                     });
                     let kind = if d.severity == Severity::Error { "" } else { " (warning)" };
                     let related = related.collect::<String>();
-                    (start, format!("{at} {}{kind} {}{related}", d.code, message(&d.message)))
+                    // The rest of ngtsc's message, unless it is a position.
+                    let help = d.help.as_deref().unwrap_or_default();
+                    let help = if help.ends_with(|c: char| c.is_ascii_digit()) { "" } else { help };
+                    let text = format!("{}. {help}", message(&d.message));
+                    let text = message(text.strip_suffix(". ").unwrap_or(&text));
+                    (start, format!("{at} {}{kind} {text}{related}", d.code))
                 })
                 .collect();
             actual.sort_by_key(|(start, _)| *start);

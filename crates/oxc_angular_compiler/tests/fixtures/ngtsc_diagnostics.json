@@ -93,6 +93,52 @@
           "message": "Unexpected token 'b' at column 3 in [a b] The animation trigger output event (@t) is missing its phase value name (start or done are currently supported) Animation trigger is missing Unexpected end of input, expected identifier or keyword at the end of the expression [a |]"
         }
       ]
+    },
+    {
+      "name": "fatal_error_stops_the_class",
+      "files": {
+        "fatal_error_stops_the_class.ts": "import { Component, ContentChild, Input } from '@angular/core';\n// The class is not compiled, so the errors of its template are not reported.\n@Component({ selector: 'a', template: '{{ a b }}', encapsulation: 7 as any }) export class A1 {}\n@Component({ selector: 'a', template: '{{ a b }}', inputs: 1 as any }) export class A2 {}\n@Component({ selector: 'a', template: '{{ a b }}', host: { '(x)': '' } }) export class A3 {}\n@Component({ selector: 'a', template: '{{ a b }}', styles: 1 as any }) export class A4 {}\n@Component({ selector: 'a', template: '{{ a b }}' }) export class A5 { constructor(s: string) {} }\n@Component({ selector: 'a', template: '{{ a b }}' }) export class A6 { @Input({ transform: 1 as any }) a: any; }\n@Component({ selector: 'a', template: '{{ a b }}' }) export class A7 { a: any; }\n@Component({ selector: 'a', template: '{{ a }}' }) export class A8 { a: any; }\n"
+      },
+      "errors": [
+        {
+          "code": "NG1010",
+          "at": "3:67+8",
+          "message": "encapsulation must be a member of ViewEncapsulation enum from @angular/core Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "4:60+8",
+          "message": "Failed to resolve @Directive.inputs to an array Value is of type 'number'"
+        },
+        {
+          "code": "NG5001",
+          "at": "5:58+13",
+          "message": "Empty expressions are not allowed"
+        },
+        {
+          "code": "NG1010",
+          "at": "6:60+8",
+          "message": "Failed to resolve @Component.styles to a string or an array of strings Value is of type 'number'"
+        },
+        {
+          "code": "NG2003",
+          "at": "7:84+1",
+          "message": "No suitable injection token for parameter 's' of class 'A5'. Consider using the @Inject decorator to specify an injection token",
+          "related": [
+            "7:87+6 This type is not supported as injection token"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "8:79+23",
+          "message": "Input transform must be a function Value is of type 'number'"
+        },
+        {
+          "code": "NG5002",
+          "at": "9:40+9",
+          "message": "Unexpected token 'b' at column 4 in [ a b ]"
+        }
+      ]
     }
   ]
 }

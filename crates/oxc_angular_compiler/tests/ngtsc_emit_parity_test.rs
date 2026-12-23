@@ -97,12 +97,6 @@ export class S { constructor(o: Ok, s: string) {} }",
 @Directive()
 export class D { constructor(s: string) {} }",
     ),
-    (
-        "component",
-        "import { Component } from '@angular/core';
-@Component({ selector: 'c', template: '' })
-export class C { constructor(s: string) {} }",
-    ),
     // A type declared in the file has no value to inject (#653).
     (
         "same-file interface",
@@ -131,34 +125,6 @@ export class S { constructor(f: Foo) {} }",
 namespace ns { export interface Foo { a: number } }
 @Injectable()
 export class S { constructor(f: ns.Foo) {} }",
-    ),
-    (
-        "same-file interface on a directive",
-        "import { Directive } from '@angular/core';
-interface Foo { a: number }
-@Directive({ selector: '[d]' })
-export class D { constructor(f: Foo) {} }",
-    ),
-    (
-        "same-file interface on a pipe",
-        "import { Pipe } from '@angular/core';
-interface Foo { a: number }
-@Pipe({ name: 'p' })
-export class P { constructor(f: Foo) {} transform() {} }",
-    ),
-    (
-        "same-file interface on an NgModule",
-        "import { NgModule } from '@angular/core';
-interface Foo { a: number }
-@NgModule({})
-export class M { constructor(f: Foo) {} }",
-    ),
-    (
-        "same-file interface on a component",
-        "import { Component } from '@angular/core';
-interface Foo { a: number }
-@Component({ selector: 'c', template: '' })
-export class C { constructor(f: Foo) {} }",
     ),
 ];
 
@@ -306,6 +272,31 @@ fn invalid_ctor_dep_makes_the_partial_deps_invalid() {
         let code = compile_invalid_deps(source, CompilationMode::Partial);
         assert!(code.contains("deps:\"invalid\""), "{name}:\n{code}");
         assert!(!code.contains("token:null"), "{name}:\n{code}");
+    }
+}
+
+/// NG2003 is fatal for these classes: ngtsc doesn't compile them, and they
+/// keep their decorator.
+#[test]
+fn class_that_needs_valid_ctor_deps_is_not_compiled_without() {
+    for decorator in [
+        "Component({ selector: 'c', template: '' })",
+        "Directive({ selector: 'c' })",
+        "Pipe({ name: 'p' })",
+        "NgModule({})",
+    ] {
+        let name = decorator.split('(').next().unwrap();
+        let source = format!(
+            "import {{ {name} }} from '@angular/core';
+interface Foo {{ a: number }}
+@{decorator} export class C {{ constructor(f: Foo) {{}} }}"
+        );
+        for mode in [CompilationMode::Full, CompilationMode::Partial] {
+            let code = compile_invalid_deps(&source, mode);
+            let decorator: String = decorator.chars().filter(|c| !c.is_whitespace()).collect();
+            assert!(code.contains(&format!("@{decorator}exportclassC{{")), "{code}");
+            assert!(!code.contains("ɵ"), "{code}");
+        }
     }
 }
 
