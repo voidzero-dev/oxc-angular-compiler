@@ -324,3 +324,36 @@ fn the_default_idle_trigger_follows_the_other_triggers() {
         ],
     );
 }
+
+#[test]
+fn parentheses_do_not_stop_a_safe_chain_before_v20() {
+    let template = "{{ (a?.b)?.c }}{{ (a?.b()).c }}{{ (a?.[0])[1] }}{{ ((a)) }}";
+    check(
+        "19.0.0",
+        template,
+        &[
+            r#""",((ctx.a==null)?null:((ctx.a.b==null)?null:ctx.a.b.c)),"",((ctx.a==null)?null:ctx.a.b().c),"",((ctx.a==null)?null:ctx.a[0][1]),"",ctx.a,"""#,
+        ],
+    );
+    check(
+        "20.3.0",
+        template,
+        &[
+            r#"((((ctx.a==null)?null:ctx.a.b)==null)?null:((ctx.a==null)?null:ctx.a.b).c)"#,
+            r#"((ctx.a==null)?null:ctx.a.b()).c,"",((ctx.a==null)?null:ctx.a[0])[1],"",ctx.a)"#,
+        ],
+    );
+    check(LATEST, template, &[r#"("",ctx.a?.b?.c,"",ctx.a?.b().c,"",ctx.a?.[0][1],"",ctx.a)"#]);
+    check_host("19.0.0", "{'[title]': '(a?.b).c'}", &["((ctx.a==null)?null:ctx.a.b.c)"]);
+    check_host("20.3.0", "{'[title]': '(a?.b).c'}", &["((ctx.a==null)?null:ctx.a.b).c"]);
+    check_host(LATEST, "{'[title]': '(a?.b).c'}", &["ctx.a?.b.c"]);
+}
+
+#[test]
+fn a_statement_keeps_the_parentheses_it_requires() {
+    check(
+        LATEST,
+        r#"<b (click)="x = (a ?? b) || c; y()"></b><b (click)="(a ?? b) || c"></b>"#,
+        &["{(ctx.x=((ctx.a??ctx.b)||ctx.c));returnctx.y();}", "{return((ctx.a??ctx.b)||ctx.c);}"],
+    );
+}

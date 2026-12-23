@@ -16,6 +16,7 @@
 //!
 //! Ported from Angular's `template/pipeline/src/phases/strip_nonrequired_parentheses.ts`.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 
 use oxc_allocator::{Allocator, Box as ArenaBox};
@@ -23,8 +24,10 @@ use oxc_allocator::{Allocator, Box as ArenaBox};
 use crate::ast::expression::{AngularExpression, BinaryOperator};
 use crate::ir::expression::{
     IrBinaryOperator, IrExpression, VisitorContextFlag, transform_expressions_in_create_op,
-    transform_expressions_in_update_op,
+    transform_expressions_in_update_op, visit_expressions_in_create_op,
+    visit_expressions_in_update_op,
 };
+use crate::ir::list::{CreateOpList, UpdateOpList};
 use crate::pipeline::compilation::{ComponentCompilationJob, HostBindingCompilationJob};
 
 /// Strips unnecessary parentheses from expressions.
@@ -40,14 +43,7 @@ pub fn strip_nonrequired_parentheses(job: &mut ComponentCompilationJob<'_>) {
     // Process all views
     for view in job.all_views_mut() {
         // Pass 1: Find required parentheses
-        let mut required_parens: HashSet<*const ()> = HashSet::new();
-
-        for op in view.create.iter() {
-            visit_expressions_for_required_parens(op, &mut required_parens);
-        }
-        for op in view.update.iter() {
-            visit_update_expressions_for_required_parens(op, &mut required_parens);
-        }
+        let required_parens = find_required_parens(&view.create, &view.update);
 
         // Pass 2: Strip non-required parentheses
         for op in view.create.iter_mut() {
@@ -71,168 +67,26 @@ pub fn strip_nonrequired_parentheses(job: &mut ComponentCompilationJob<'_>) {
     }
 }
 
-/// Visit expressions in a create op to find required parentheses.
-fn visit_expressions_for_required_parens(
-    op: &crate::ir::ops::CreateOp<'_>,
-    required: &mut HashSet<*const ()>,
-) {
-    use crate::ir::ops::CreateOp;
-
-    match op {
-        CreateOp::Variable(v) => {
-            check_ir_expression_for_required_parens(&v.initializer, required);
-        }
-        CreateOp::Listener(l) => {
-            if let Some(handler) = &l.handler_expression {
-                check_ir_expression_for_required_parens(handler, required);
-            }
-            for handler_op in l.handler_ops.iter() {
-                visit_update_expressions_for_required_parens(handler_op, required);
-            }
-        }
-        CreateOp::Conditional(_c) => {
-            // ConditionalOp (CREATE) no longer has test/branches.
-            // Those are now on ConditionalUpdateOp (UPDATE) and handled there.
-        }
-        CreateOp::RepeaterCreate(r) => {
-            check_ir_expression_for_required_parens(&r.track, required);
-        }
-        CreateOp::I18nMessage(_) => {
-            // I18nMessage params are now formatted strings (Ident), not expressions
-            // No expressions to check here
-        }
-        CreateOp::I18nContext(_) => {
-            // I18nContext params are I18nParamValue, not IrExpressions
-            // No expressions to check here
-        }
-        CreateOp::ExtractedAttribute(e) => {
-            if let Some(value) = &e.value {
-                check_ir_expression_for_required_parens(value, required);
-            }
-        }
-        CreateOp::TwoWayListener(t) => {
-            for handler_op in t.handler_ops.iter() {
-                visit_update_expressions_for_required_parens(handler_op, required);
-            }
-        }
-        CreateOp::AnimationListener(a) => {
-            for handler_op in a.handler_ops.iter() {
-                visit_update_expressions_for_required_parens(handler_op, required);
-            }
-        }
-        CreateOp::Animation(a) => {
-            for handler_op in a.handler_ops.iter() {
-                visit_update_expressions_for_required_parens(handler_op, required);
-            }
-        }
-        CreateOp::AnimationString(a) => {
-            check_ir_expression_for_required_parens(&a.expression, required);
-        }
-        CreateOp::DeferOn(d) => {
-            if let Some(options) = &d.options {
-                check_ir_expression_for_required_parens(options, required);
-            }
-        }
-        _ => {
-            // Other create ops don't have expressions to check
-        }
+/// Finds the required parentheses in a unit's ops.
+fn find_required_parens<'a>(
+    create: &CreateOpList<'a>,
+    update: &UpdateOpList<'a>,
+) -> HashSet<*const ()> {
+    let required = RefCell::new(HashSet::new());
+    let check = |expr: &IrExpression<'a>, _flags: VisitorContextFlag| {
+        check_ir_expression_for_required_parens(expr, &mut required.borrow_mut());
+    };
+    for op in create.iter() {
+        visit_expressions_in_create_op(op, &check, VisitorContextFlag::NONE);
     }
+    for op in update.iter() {
+        visit_expressions_in_update_op(op, &check, VisitorContextFlag::NONE);
+    }
+    required.into_inner()
 }
 
-/// Visit expressions in an update op to find required parentheses.
-fn visit_update_expressions_for_required_parens(
-    op: &crate::ir::ops::UpdateOp<'_>,
-    required: &mut HashSet<*const ()>,
-) {
-    use crate::ir::ops::UpdateOp;
-
-    match op {
-        UpdateOp::Property(p) => {
-            check_ir_expression_for_required_parens(&p.expression, required);
-        }
-        UpdateOp::InterpolateText(i) => {
-            check_ir_expression_for_required_parens(&i.interpolation, required);
-        }
-        UpdateOp::Attribute(a) => {
-            check_ir_expression_for_required_parens(&a.expression, required);
-        }
-        UpdateOp::StyleProp(s) => {
-            check_ir_expression_for_required_parens(&s.expression, required);
-        }
-        UpdateOp::ClassProp(c) => {
-            check_ir_expression_for_required_parens(&c.expression, required);
-        }
-        UpdateOp::StyleMap(s) => {
-            check_ir_expression_for_required_parens(&s.expression, required);
-        }
-        UpdateOp::ClassMap(c) => {
-            check_ir_expression_for_required_parens(&c.expression, required);
-        }
-        UpdateOp::DomProperty(d) => {
-            check_ir_expression_for_required_parens(&d.expression, required);
-        }
-        UpdateOp::Conditional(c) => {
-            if let Some(test) = &c.test {
-                check_ir_expression_for_required_parens(test, required);
-            }
-            // Also check conditions (branch expressions)
-            for condition in c.conditions.iter() {
-                if let Some(expr) = &condition.expr {
-                    check_ir_expression_for_required_parens(expr, required);
-                }
-            }
-            if let Some(processed) = &c.processed {
-                check_ir_expression_for_required_parens(processed, required);
-            }
-            if let Some(ctx_val) = &c.context_value {
-                check_ir_expression_for_required_parens(ctx_val, required);
-            }
-        }
-        UpdateOp::Boundary(b) => {
-            for expr in b.when_exprs() {
-                check_ir_expression_for_required_parens(expr, required);
-            }
-            if let Some(processed) = &b.processed {
-                check_ir_expression_for_required_parens(processed, required);
-            }
-        }
-        UpdateOp::Repeater(r) => {
-            check_ir_expression_for_required_parens(&r.collection, required);
-        }
-        UpdateOp::Binding(b) => {
-            check_ir_expression_for_required_parens(&b.expression, required);
-        }
-        UpdateOp::I18nExpression(i) => {
-            check_ir_expression_for_required_parens(&i.expression, required);
-        }
-        UpdateOp::AnimationBinding(a) => {
-            check_ir_expression_for_required_parens(&a.expression, required);
-        }
-        UpdateOp::Variable(v) => {
-            check_ir_expression_for_required_parens(&v.initializer, required);
-        }
-        UpdateOp::Control(c) => {
-            check_ir_expression_for_required_parens(&c.expression, required);
-        }
-        UpdateOp::TwoWayProperty(t) => {
-            check_ir_expression_for_required_parens(&t.expression, required);
-        }
-        UpdateOp::StoreLet(s) => {
-            check_ir_expression_for_required_parens(&s.value, required);
-        }
-        UpdateOp::DeferWhen(d) => {
-            check_ir_expression_for_required_parens(&d.condition, required);
-        }
-        UpdateOp::ListEnd(_)
-        | UpdateOp::Advance(_)
-        | UpdateOp::I18nApply(_)
-        | UpdateOp::Statement(_) => {
-            // These ops don't have expressions to check
-        }
-    }
-}
-
-/// Check an IR expression for binary operators that require parentheses.
+/// Checks whether the operands of an IR expression (not of the ones inside it) require
+/// parentheses.
 fn check_ir_expression_for_required_parens(
     expr: &IrExpression<'_>,
     required: &mut HashSet<*const ()>,
@@ -241,188 +95,19 @@ fn check_ir_expression_for_required_parens(
         IrExpression::Ast(ast_expr) => {
             check_ast_expression_for_required_parens(ast_expr, required);
         }
-        IrExpression::SafeNavigationMigration(m) => {
-            check_ir_expression_for_required_parens(&m.expr, required);
-        }
-        IrExpression::SafeTernary(st) => {
-            check_ir_expression_for_required_parens(&st.guard, required);
-            check_ir_expression_for_required_parens(&st.expr, required);
-        }
-        IrExpression::Ternary(t) => {
-            check_ir_expression_for_required_parens(&t.condition, required);
-            check_ir_expression_for_required_parens(&t.true_expr, required);
-            check_ir_expression_for_required_parens(&t.false_expr, required);
-        }
-        IrExpression::AssignTemporary(at) => {
-            check_ir_expression_for_required_parens(&at.expr, required);
-        }
-        IrExpression::SafePropertyRead(sp) => {
-            check_ir_expression_for_required_parens(&sp.receiver, required);
-        }
-        IrExpression::SafeKeyedRead(sk) => {
-            check_ir_expression_for_required_parens(&sk.receiver, required);
-            check_ir_expression_for_required_parens(&sk.index, required);
-        }
-        IrExpression::SafeInvokeFunction(sf) => {
-            check_ir_expression_for_required_parens(&sf.receiver, required);
-            for arg in sf.args.iter() {
-                check_ir_expression_for_required_parens(arg, required);
+        // IR-level binaries need the same "required parens" marking as
+        // upstream's `o.BinaryOperatorExpr` walk.
+        IrExpression::Binary(binary) => match binary.operator {
+            IrBinaryOperator::Exponentiation => check_ir_exponentiation_parens(binary, required),
+            IrBinaryOperator::NullishCoalesce => {
+                check_ir_nullish_coalescing_parens(binary, required);
             }
-        }
-        IrExpression::PipeBinding(pb) => {
-            for arg in pb.args.iter() {
-                check_ir_expression_for_required_parens(arg, required);
+            IrBinaryOperator::And | IrBinaryOperator::Or => {
+                check_ir_and_or_parens(binary, required);
             }
-        }
-        IrExpression::PipeBindingVariadic(pbv) => {
-            check_ir_expression_for_required_parens(&pbv.args, required);
-        }
-        IrExpression::PureFunction(pf) => {
-            for arg in pf.args.iter() {
-                check_ir_expression_for_required_parens(arg, required);
-            }
-        }
-        IrExpression::Interpolation(i) => {
-            for expr in i.expressions.iter() {
-                check_ir_expression_for_required_parens(expr, required);
-            }
-        }
-        IrExpression::RestoreView(rv) => {
-            use crate::ir::expression::RestoreViewTarget;
-            if let RestoreViewTarget::Dynamic(expr) = &rv.view {
-                check_ir_expression_for_required_parens(expr, required);
-            }
-        }
-        IrExpression::ResetView(rv) => {
-            check_ir_expression_for_required_parens(&rv.expr, required);
-        }
-        IrExpression::ConditionalCase(cc) => {
-            if let Some(expr) = &cc.expr {
-                check_ir_expression_for_required_parens(expr, required);
-            }
-        }
-        IrExpression::TwoWayBindingSet(tbs) => {
-            check_ir_expression_for_required_parens(&tbs.target, required);
-            check_ir_expression_for_required_parens(&tbs.value, required);
-        }
-        IrExpression::StoreLet(sl) => {
-            check_ir_expression_for_required_parens(&sl.value, required);
-        }
-        IrExpression::ConstCollected(cc) => {
-            check_ir_expression_for_required_parens(&cc.expr, required);
-        }
-        IrExpression::Binary(binary) => {
-            // IR-level binaries need the same "required parens" marking as
-            // upstream's `o.BinaryOperatorExpr` walk — pipe-bearing operands
-            // become IrExpressions, so `(| pipe)`-adjacent parens live here.
-            match binary.operator {
-                IrBinaryOperator::Exponentiation => {
-                    check_ir_exponentiation_parens(binary, required);
-                }
-                IrBinaryOperator::NullishCoalesce => {
-                    check_ir_nullish_coalescing_parens(binary, required);
-                }
-                IrBinaryOperator::And | IrBinaryOperator::Or => {
-                    check_ir_and_or_parens(binary, required);
-                }
-                _ => {}
-            }
-            check_ir_expression_for_required_parens(&binary.lhs, required);
-            check_ir_expression_for_required_parens(&binary.rhs, required);
-        }
-        IrExpression::ResolvedPropertyRead(rpr) => {
-            check_ir_expression_for_required_parens(&rpr.receiver, required);
-        }
-        IrExpression::ResolvedBinary(rb) => {
-            check_ir_expression_for_required_parens(&rb.left, required);
-            check_ir_expression_for_required_parens(&rb.right, required);
-        }
-        IrExpression::ResolvedCall(rc) => {
-            check_ir_expression_for_required_parens(&rc.receiver, required);
-            for arg in rc.args.iter() {
-                check_ir_expression_for_required_parens(arg, required);
-            }
-        }
-        IrExpression::ResolvedKeyedRead(rkr) => {
-            check_ir_expression_for_required_parens(&rkr.receiver, required);
-            check_ir_expression_for_required_parens(&rkr.key, required);
-        }
-        IrExpression::ResolvedSafePropertyRead(rspr) => {
-            check_ir_expression_for_required_parens(&rspr.receiver, required);
-        }
-        IrExpression::DerivedLiteralArray(arr) => {
-            for entry in arr.entries.iter() {
-                check_ir_expression_for_required_parens(entry, required);
-            }
-        }
-        IrExpression::DerivedLiteralMap(map) => {
-            for value in map.values.iter() {
-                check_ir_expression_for_required_parens(value, required);
-            }
-        }
-        IrExpression::LiteralArray(arr) => {
-            for elem in arr.elements.iter() {
-                check_ir_expression_for_required_parens(elem, required);
-            }
-        }
-        IrExpression::LiteralMap(map) => {
-            for value in map.values.iter() {
-                check_ir_expression_for_required_parens(value, required);
-            }
-        }
-        // Leaf IR expressions - no nested expressions to check
-        IrExpression::LexicalRead(_)
-        | IrExpression::Reference(_)
-        | IrExpression::Context(_)
-        | IrExpression::BoundaryState(_)
-        | IrExpression::GetBoundary(_)
-        | IrExpression::NextContext(_)
-        | IrExpression::GetCurrentView(_)
-        | IrExpression::ReadVariable(_)
-        | IrExpression::PureFunctionParameter(_)
-        | IrExpression::Empty(_)
-        | IrExpression::ReadTemporary(_)
-        | IrExpression::SlotLiteral(_)
-        | IrExpression::ConstReference(_)
-        | IrExpression::ContextLetReference(_)
-        | IrExpression::TrackContext(_)
-        | IrExpression::ExpressionRef(_)
-        | IrExpression::OutputExpr(_) => {
-            // These don't contain nested expressions
-        }
-        IrExpression::Not(n) => {
-            check_ir_expression_for_required_parens(&n.expr, required);
-        }
-        IrExpression::Unary(u) => {
-            check_ir_expression_for_required_parens(&u.expr, required);
-        }
-        IrExpression::Typeof(t) => {
-            check_ir_expression_for_required_parens(&t.expr, required);
-        }
-        IrExpression::Void(v) => {
-            check_ir_expression_for_required_parens(&v.expr, required);
-        }
-        IrExpression::ResolvedTemplateLiteral(rtl) => {
-            for e in rtl.expressions.iter() {
-                check_ir_expression_for_required_parens(e, required);
-            }
-        }
-        IrExpression::TaggedTemplateLiteral(ttl) => {
-            check_ir_expression_for_required_parens(&ttl.tag, required);
-            for e in ttl.expressions.iter() {
-                check_ir_expression_for_required_parens(e, required);
-            }
-        }
-        IrExpression::SpreadElement(spread) => {
-            check_ir_expression_for_required_parens(&spread.expr, required);
-        }
-
-        IrExpression::ArrowFunction(arrow_fn) => {
-            check_ir_expression_for_required_parens(&arrow_fn.body, required);
-        }
-        IrExpression::Parenthesized(paren) => {
-            check_ir_expression_for_required_parens(&paren.expr, required);
-        }
+            _ => {}
+        },
+        _ => {}
     }
 }
 
@@ -782,14 +467,7 @@ pub fn strip_nonrequired_parentheses_for_host(job: &mut HostBindingCompilationJo
     let allocator = job.allocator;
 
     // Pass 1: Find required parentheses
-    let mut required_parens: HashSet<*const ()> = HashSet::new();
-
-    for op in job.root.create.iter() {
-        visit_expressions_for_required_parens(op, &mut required_parens);
-    }
-    for op in job.root.update.iter() {
-        visit_update_expressions_for_required_parens(op, &mut required_parens);
-    }
+    let required_parens = find_required_parens(&job.root.create, &job.root.update);
 
     // Pass 2: Strip non-required parentheses
     for op in job.root.create.iter_mut() {

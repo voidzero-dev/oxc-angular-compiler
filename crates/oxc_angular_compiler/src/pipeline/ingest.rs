@@ -172,6 +172,12 @@ fn store_and_ref_expr<'a>(
     Box::new_in(IrExpression::ExpressionRef(id), &job.allocator)
 }
 
+/// Whether the parser of this version returned the inner expression of `(a)`. Parentheses
+/// then do not end a safe access: `(a?.b).c` is `null` for a nullish `a`.
+fn drops_parens(version: Option<crate::AngularVersion>) -> bool {
+    version.is_some_and(|v| !v.keeps_parenthesized_expressions())
+}
+
 /// Converts an Angular expression to an IR expression during ingestion.
 ///
 /// This function directly converts pipe expressions to their IR equivalents,
@@ -381,6 +387,9 @@ fn convert_ast_to_ir<'a>(
         AngularExpression::ParenthesizedExpression(paren) => {
             let paren = paren.unbox();
             let inner = convert_ast_to_ir(job, paren.expression);
+            if drops_parens(job.angular_version) {
+                return inner;
+            }
             Box::new_in(
                 IrExpression::Parenthesized(Box::new_in(
                     crate::ir::expression::IrParenthesizedExpr { expr: inner, source_span: None },
@@ -4178,7 +4187,17 @@ fn host_convert_ast_to_ir<'a>(
         // Convert ParenthesizedExpression - recursively convert inner expression to preserve pipes
         AngularExpression::ParenthesizedExpression(paren) => {
             let paren = paren.unbox();
-            host_convert_ast_to_ir(job, paren.expression)
+            let inner = host_convert_ast_to_ir(job, paren.expression);
+            if drops_parens(job.angular_version) {
+                return inner;
+            }
+            Box::new_in(
+                IrExpression::Parenthesized(Box::new_in(
+                    crate::ir::expression::IrParenthesizedExpr { expr: inner, source_span: None },
+                    &allocator,
+                )),
+                &allocator,
+            )
         }
 
         // Convert Conditional expression (ternary) - recursively convert operands to preserve pipes
