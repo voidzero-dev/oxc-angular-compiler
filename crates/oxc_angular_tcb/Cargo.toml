@@ -27,10 +27,10 @@ oxc_allocator = { workspace = true }
 oxc_angular_binder = { path = "../oxc_angular_binder" }
 oxc_angular_compiler = { workspace = true }
 oxc_span = { workspace = true }
+oxc_str = { workspace = true }
 rustc-hash = { workspace = true }
 
 [dev-dependencies]
-oxc_str = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 similar = { workspace = true }

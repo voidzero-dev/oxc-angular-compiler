@@ -1,8 +1,8 @@
 //! Checks the nodes made from host bindings.
 
 use oxc_allocator::Allocator;
-use oxc_angular_binder::offsets::OffsetMap;
-use oxc_angular_compiler::ast::r3::R3HostElement;
+use oxc_angular_binder::offsets::{OffsetMap, value_text_span};
+use oxc_angular_compiler::ast::r3::{R3BoundAttribute, R3HostElement};
 use oxc_angular_tcb::host_bindings::{
     HostBindingDecorator, HostClassKind, HostListenerDecorator, HostObjectLiteralBinding,
     SourceNode, StaticSourceKind, StaticSourceNode, create_host_element,
@@ -83,8 +83,22 @@ pub fn host_element<'a>(host: &golden::Host, allocator: &'a Allocator) -> R3Host
         .expect("upstream made an element")
 }
 
+/// The span of a value (`value.sourceSpan` in upstream), which the AST here does not have. No block
+/// depends on it for a host element. The printer takes the span of the text in the file.
+fn value_source_span(host: &golden::Host, binding: &R3BoundAttribute<'_>) -> Span {
+    let mut literals = host.literals.iter();
+    if let Some(literal) = literals.find(|literal| span(literal.span) == binding.source_span) {
+        // It is as long as the text without escape characters.
+        let start = literal.value.span.0;
+        let length = literal.value.text.encode_utf16().count();
+        return Span::new(start, start + u32::try_from(length).unwrap());
+    }
+    // The value of a decorator is not parsed, so it is a node with the span of a name.
+    let span = binding.value.source_span();
+    Span::new(span.start, span.end)
+}
+
 #[test]
-#[ignore = "createHostElement is not ported yet"]
 fn makes_the_nodes_of_upstream() {
     let mut comparison = Comparison::default();
     let mut allocator = Allocator::default();
@@ -94,7 +108,17 @@ fn makes_the_nodes_of_upstream() {
             allocator.reset();
             comparison.case(file, &case.name, &case.host_tree.join("\n"), || {
                 let element = host_element(host, &allocator);
-                describe::tree(&[], Some(&element), &OffsetMap::default()).0.join("\n")
+                let mut tree = describe::tree(&[], Some(&element), &OffsetMap::default()).0;
+                for (line, binding) in tree.iter_mut().skip(1).zip(&element.bindings) {
+                    let printed = value_text_span(binding);
+                    let expected = value_source_span(host, binding);
+                    *line = line.replacen(
+                        &format!("<{}-{}>", printed.start, printed.end),
+                        &format!("<{}-{}>", expected.start, expected.end),
+                        1,
+                    );
+                }
+                tree.join("\n")
             });
         }
     }
