@@ -3028,6 +3028,8 @@ pub fn clone_angular_expression<'a>(
                 keys.push(match key {
                     LiteralMapKey::Property(prop) => {
                         LiteralMapKey::Property(LiteralMapPropertyKey {
+                            span: prop.span,
+                            source_span: prop.source_span,
                             key: prop.key.clone(),
                             quoted: prop.quoted,
                             is_shorthand_initialized: prop.is_shorthand_initialized,

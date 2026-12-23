@@ -2675,10 +2675,14 @@ impl<'a> Parser<'a> {
         }
 
         if let Some(token) = self.peek().cloned() {
+            let span = ParseSpan::new(token.index, token.end);
+            let source_span = span.to_absolute(self.absolute_offset);
             // String key
             if token.is_string() {
                 self.advance();
                 let key = LiteralMapKey::Property(LiteralMapPropertyKey {
+                    span,
+                    source_span,
                     key: token.str_value.clone(),
                     quoted: true,
                     is_shorthand_initialized: false,
@@ -2698,13 +2702,13 @@ impl<'a> Parser<'a> {
                 // Check for shorthand
                 if !self.peek().map(|t| t.is_character(':')).unwrap_or(false) {
                     let key = LiteralMapKey::Property(LiteralMapPropertyKey {
+                        span,
+                        source_span,
                         key: key_name.clone(),
                         quoted: false,
                         is_shorthand_initialized: true,
                     });
                     // Create property read for shorthand
-                    let span = ParseSpan::new(token.index, token.end);
-                    let source_span = span.to_absolute(self.absolute_offset);
                     // ImplicitReceiver spans from previous token end to current token start
                     // This covers any whitespace between tokens (Angular behavior)
                     let implicit_span = ParseSpan::new(prev_end, token.index);
@@ -2721,6 +2725,8 @@ impl<'a> Parser<'a> {
                 }
 
                 let key = LiteralMapKey::Property(LiteralMapPropertyKey {
+                    span,
+                    source_span,
                     key: key_name,
                     quoted: false,
                     is_shorthand_initialized: false,
@@ -2736,7 +2742,11 @@ impl<'a> Parser<'a> {
         // follows only after a `:`.
         let key_start = self.input_index();
         self.expect_identifier_or_keyword_or_string();
+        let span = self.make_span(key_start, self.current_end_index());
+        let source_span = span.to_absolute(self.absolute_offset);
         let key = LiteralMapKey::Property(LiteralMapPropertyKey {
+            span,
+            source_span,
             key: Ident::from_in("", &self.allocator),
             quoted: false,
             is_shorthand_initialized: false,
@@ -2744,8 +2754,6 @@ impl<'a> Parser<'a> {
         if self.optional_character(':') {
             return (key, self.parse_pipe());
         }
-        let span = self.make_span(key_start, self.current_end_index());
-        let source_span = span.to_absolute(self.absolute_offset);
         let empty = EmptyExpr { span, source_span };
         (key, AngularExpression::Empty(Box::new_in(empty, &self.allocator)))
     }

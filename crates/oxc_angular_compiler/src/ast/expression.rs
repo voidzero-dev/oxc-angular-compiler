@@ -388,6 +388,8 @@ impl<'a> AngularExpression<'a> {
                     keys.push(match key {
                         LiteralMapKey::Property(prop) => {
                             LiteralMapKey::Property(LiteralMapPropertyKey {
+                                span: prop.span,
+                                source_span: prop.source_span,
                                 key: prop.key.clone(),
                                 quoted: prop.quoted,
                                 is_shorthand_initialized: prop.is_shorthand_initialized,
@@ -837,6 +839,10 @@ pub enum LiteralMapKey<'a> {
 /// A property key in a literal map.
 #[derive(Debug)]
 pub struct LiteralMapPropertyKey<'a> {
+    /// The span of the key.
+    pub span: ParseSpan,
+    /// The absolute source span.
+    pub source_span: AbsoluteSourceSpan,
     /// The key string.
     pub key: Ident<'a>,
     /// Whether the key is quoted.
