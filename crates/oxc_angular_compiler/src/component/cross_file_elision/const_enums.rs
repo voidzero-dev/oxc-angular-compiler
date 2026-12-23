@@ -18,6 +18,7 @@
 //! (`@angular/core` reads about 670 KB), and a dev server or watch build
 //! compiles the files importing one project file again and again.
 
+use std::cell::OnceCell;
 use std::path::Path;
 
 use oxc_ast::ast::{
@@ -268,17 +269,28 @@ impl Inner {
 
 /// The [`EnumShape`] of `program`, a file of `source_type`.
 pub(super) fn enum_shape_of(program: &Program<'_>, source_type: SourceType) -> EnumShape {
-    // The member values: only a file with a `const enum` needs them.
-    let scoping = program.source_text.contains("enum").then(|| {
-        SemanticBuilder::new().with_enum_eval(true).build(program).semantic.into_scoping()
-    });
-    collect_enum_shape(program, source_type.is_typescript_definition(), scoping.as_ref())
+    collect_enum_shape(program, source_type.is_typescript_definition())
+}
+
+/// The scoping of a file with its enum members evaluated, built for the
+/// first `const enum`: few files have one.
+struct EnumValues<'p, 'a> {
+    program: &'p Program<'a>,
+    scoping: OnceCell<Scoping>,
+}
+
+impl EnumValues<'_, '_> {
+    fn scoping(&self) -> &Scoping {
+        self.scoping.get_or_init(|| {
+            SemanticBuilder::new().with_enum_eval(true).build(self.program).semantic.into_scoping()
+        })
+    }
 }
 
 /// The members of the `const enum` `e` that `scoping` evaluated.
-fn enum_members(e: &TSEnumDeclaration<'_>, scoping: Option<&Scoping>) -> EnumMembers {
+fn enum_members(e: &TSEnumDeclaration<'_>, scoping: &Scoping) -> EnumMembers {
     let mut members = EnumMembers::default();
-    let (Some(scoping), Some(scope)) = (scoping, e.body.scope_id.get()) else { return members };
+    let Some(scope) = e.body.scope_id.get() else { return members };
     for member in &e.body.members {
         let Some(name) = member.id.static_name().as_str() else { continue };
         if let Some(value) = scoping
@@ -297,7 +309,7 @@ fn add_const_enum(
     binding: &mut Binding,
     e: &TSEnumDeclaration<'_>,
     ambient: bool,
-    scoping: Option<&Scoping>,
+    scoping: &Scoping,
 ) {
     binding.const_enum = true;
     binding.concrete_enum |= !(ambient || e.declare);
@@ -375,11 +387,7 @@ impl Binding {
 /// `.d.ts` file: without `export {}`, `export ... from`, `export *`,
 /// `export =` or `export default <expr>`, its top-level declarations are
 /// exported even without `export` (TypeScript's `ExportContext`).
-fn collect_enum_shape(
-    program: &Program<'_>,
-    declaration_file: bool,
-    scoping: Option<&Scoping>,
-) -> EnumShape {
+fn collect_enum_shape(program: &Program<'_>, declaration_file: bool) -> EnumShape {
     let export_context = declaration_file
         && !program.body.iter().any(|stmt| match stmt {
             Statement::ExportNamedDeclaration(_)
@@ -390,7 +398,8 @@ fn collect_enum_shape(
             _ => false,
         });
     let mut shape = EnumShape::default();
-    let mut walk = Walk { scoping, next_block: 0, blocks: Vec::new() };
+    let values = &EnumValues { program, scoping: OnceCell::new() };
+    let mut walk = Walk { values, next_block: 0, blocks: Vec::new() };
     for stmt in &program.body {
         match stmt {
             Statement::ImportDeclaration(import) => {
@@ -518,7 +527,7 @@ fn declare_in(
         Declaration::TSEnumDeclaration(e) => {
             let binding = bind(scope, names, &e.id.name);
             if e.r#const {
-                add_const_enum(binding, e, ambient, walk.scoping);
+                add_const_enum(binding, e, ambient, walk.values.scoping());
             } else {
                 binding.value_decl = true;
             }
@@ -569,7 +578,7 @@ const MANY_BLOCKS: u32 = u32::MAX;
 
 /// State while reading a file's declarations.
 struct Walk<'s> {
-    scoping: Option<&'s Scoping>,
+    values: &'s EnumValues<'s, 's>,
     /// The id the next namespace block gets.
     next_block: u32,
     /// The namespace blocks being read, outermost first.
