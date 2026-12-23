@@ -2,6 +2,7 @@
 
 pub mod chars;
 mod deferred_time;
+pub(crate) mod file_stamp;
 pub(crate) mod legacy_animation;
 mod line_index;
 pub(crate) mod lone_surrogate;

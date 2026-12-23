@@ -8,7 +8,7 @@
 //!    │             `(directory, specifier)`, each file's links
 //!    ▼
 //! FILE_FACTS       what one parse of a file gives, for the whole process,
-//!                  while the file keeps its modification time and size
+//!                  while the file keeps its stamp (modification time and size)
 //! ```
 //!
 //! [`Modules`] believes what it once read or looked up: an analyzer makes
@@ -20,7 +20,6 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock};
-use std::time::SystemTime;
 
 use oxc_allocator::Allocator;
 use oxc_parser::Parser;
@@ -33,6 +32,7 @@ use super::ng_module_scope::{
     ExportNames, FileExports, ReadDeclaration, collect_file_exports, in_node_modules,
 };
 use super::{CrossFileAnalyzer, ExportInfo, dts_lookup, exports_of, real_path};
+use crate::util::file_stamp::FileStamp;
 
 /// The facts of the files (package and project files alike) any analyzer
 /// has read, by the path the resolver gives (a real path), with the
@@ -40,13 +40,12 @@ use super::{CrossFileAnalyzer, ExportInfo, dts_lookup, exports_of, real_path};
 /// again, and one that can't be read any more is forgotten.
 static FILE_FACTS: LazyLock<Mutex<StampedFacts>> = LazyLock::new(Mutex::default);
 
-type StampedFacts = FxHashMap<String, (FileStamp, Arc<FileFacts>)>;
-
-/// When a file was last changed, and its size.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
-    modified: Option<SystemTime>,
-    len: u64,
+#[derive(Default)]
+struct StampedFacts {
+    files: FxHashMap<String, (FileStamp, Arc<FileFacts>)>,
+    /// How often [`ModuleCache::clear`] forgot them. What was read before the
+    /// last time is not kept.
+    cleared: u64,
 }
 
 /// What the analyzer reads of a file on disk, from one parse. The parse
@@ -66,21 +65,22 @@ impl FileFacts {
     /// `None` when it can't be read.
     fn read(file: &str) -> Option<Arc<Self>> {
         let lock = || FILE_FACTS.lock().unwrap_or_else(PoisonError::into_inner);
-        let Ok(meta) = std::fs::metadata(file) else {
-            lock().remove(file);
+        let Some(stamp) = FileStamp::of(Path::new(file)) else {
+            lock().files.remove(file);
             return None;
         };
-        let stamp = FileStamp { modified: meta.modified().ok(), len: meta.len() };
-        let cached = lock()
-            .get(file)
-            .filter(|(read_at, _)| *read_at == stamp)
-            .map(|(_, facts)| Arc::clone(facts));
-        if cached.is_some() {
-            return cached;
-        }
+        let cleared = {
+            let known = lock();
+            if let Some((read_at, facts)) = known.files.get(file)
+                && *read_at == stamp
+            {
+                return Some(Arc::clone(facts));
+            }
+            known.cleared
+        };
         // Read without the lock: another thread may read the same file too.
         let Ok(source) = std::fs::read_to_string(file) else {
-            lock().remove(file);
+            lock().files.remove(file);
             return None;
         };
         let allocator = Allocator::default();
@@ -92,7 +92,10 @@ impl FileFacts {
             bindings: collect_file_exports(program),
             shape: (!parsed.fatal_error).then(|| enum_shape_of(program, source_type)),
         });
-        lock().insert(file.to_string(), (stamp, Arc::clone(&facts)));
+        let mut known = lock();
+        if known.cleared == cleared {
+            known.files.insert(file.to_string(), (stamp, Arc::clone(&facts)));
+        }
         Some(facts)
     }
 }
@@ -524,9 +527,14 @@ struct CachedModules {
 }
 
 impl ModuleCache {
-    /// Forget everything. A file being compiled keeps what it uses.
+    /// Forget everything, also what was read of the files without this cache:
+    /// a file can change and keep its stamp. A file being compiled keeps what
+    /// it uses.
     pub fn clear(&self) {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        let mut known = FILE_FACTS.lock().unwrap_or_else(PoisonError::into_inner);
+        known.files.clear();
+        known.cleared += 1;
     }
 
     /// The modules under `tsconfig` and `replacements`, from `new()` the
@@ -600,5 +608,22 @@ impl FileSet {
                 .filter(move |bit| word & (1 << bit) != 0)
                 .map(move |bit| FileId(index * 64 + bit))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cleared_cache_forgets_the_facts_of_all_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("a.ts");
+        std::fs::write(&path, "export const a = 1;").unwrap();
+        let path = path.to_str().unwrap();
+        let before = FileFacts::read(path).unwrap();
+        ModuleCache::default().clear();
+        let after = FileFacts::read(path).unwrap();
+        assert!(!Arc::ptr_eq(&before, &after), "read again");
     }
 }

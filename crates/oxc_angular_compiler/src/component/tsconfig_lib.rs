@@ -20,12 +20,13 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, PoisonError};
-use std::time::SystemTime;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Expression, ObjectExpression, ObjectPropertyKind, PropertyKey};
 use oxc_span::SourceType;
 use rustc_hash::FxHashMap;
+
+use crate::util::file_stamp::FileStamp;
 
 /// The libs in which `Iterator` has a value (TypeScript 6.0.3's `libMap`
 /// maps `esnext.iterator` to `lib.es2025.iterator.d.ts`).
@@ -35,18 +36,11 @@ const ITERATOR_VALUE_LIBS: [&str; 6] =
 /// Bounds the `extends` chain followed.
 const MAX_EXTENDS: usize = 32;
 
-/// When a file was last changed, and its size; `None` when it can't be read.
-type FileStamp = Option<(Option<SystemTime>, u64)>;
-
-fn stamp(path: &Path) -> FileStamp {
-    std::fs::metadata(path).ok().map(|meta| (meta.modified().ok(), meta.len()))
-}
-
 /// What one read of a tsconfig chain found, and each file it read with its
 /// [`FileStamp`] then.
 struct Entry {
     values: Values,
-    files: Vec<(PathBuf, FileStamp)>,
+    files: Vec<(PathBuf, Option<FileStamp>)>,
 }
 
 /// Tsconfig path -> what its chain gave, so each transform doesn't read the
@@ -93,7 +87,7 @@ pub(crate) fn import_helpers(path: &Path) -> bool {
 
 fn options_of(path: &Path) -> Values {
     if let Some(entry) = CACHE.lock().unwrap_or_else(PoisonError::into_inner).get(path)
-        && entry.files.iter().all(|(file, read_at)| stamp(file) == *read_at)
+        && entry.files.iter().all(|(file, read_at)| FileStamp::of(file) == *read_at)
     {
         return entry.values;
     }
@@ -138,7 +132,7 @@ struct LibOptions {
 /// can't be read or parsed, or an `extends` entry can't be resolved), and the
 /// files read with their stamps before reading, or `None` when an `extends`
 /// names no file: no stamp would see that file appear.
-fn read_options(path: &Path) -> (LibOptions, bool, Option<Vec<(PathBuf, FileStamp)>>) {
+fn read_options(path: &Path) -> (LibOptions, bool, Option<Vec<(PathBuf, Option<FileStamp>)>>) {
     let mut options = LibOptions::default();
     let mut complete = true;
     let mut files = Some(Vec::new());
@@ -155,7 +149,7 @@ fn read_options(path: &Path) -> (LibOptions, bool, Option<Vec<(PathBuf, FileStam
             break;
         }
         // Stamped before reading: an edit made while reading is seen next time.
-        let read_at = stamp(&file);
+        let read_at = FileStamp::of(&file);
         let text = std::fs::read_to_string(&file);
         if let Some(files) = &mut files {
             files.push((file.clone(), read_at));
@@ -379,7 +373,7 @@ mod tests {
         assert!(!iterator_has_value(&child).has_value);
         // Same size: a later modification time.
         let b = write("b.json", "{ \"compilerOptions\": { \"lib\": [\"es2025\"] } }");
-        let later = SystemTime::now() + std::time::Duration::from_secs(10);
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
         std::fs::File::options().write(true).open(&b).unwrap().set_modified(later).unwrap();
         assert!(iterator_has_value(&child).has_value);
     }

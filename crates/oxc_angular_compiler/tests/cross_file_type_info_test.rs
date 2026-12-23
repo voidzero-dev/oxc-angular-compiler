@@ -1105,6 +1105,48 @@ fn module_cache_is_believed_until_cleared() {
     assert_contains(&compile(a, Some(&cache), false), "v=22/*E.A*/;");
 }
 
+/// A tool can write a file with another content of the same size and set the
+/// modification time back.
+#[test]
+fn a_change_that_keeps_size_and_time_is_seen() {
+    const SOURCE: &str = "import { Component } from '@angular/core';\n\
+         import { E } from './e';\n\
+         @Component({ template: '' }) export class A { v = E.A; }\n";
+    let dir = TempDir::new().unwrap();
+    let main = write(&dir, "a.ts", SOURCE);
+    let cache = ModuleCache::default();
+    let compile = |cache: Option<&ModuleCache>| {
+        let options = TransformOptions {
+            resolve_imported_values: true,
+            module_cache: cache.cloned(),
+            ..Default::default()
+        };
+        let allocator = Allocator::default();
+        oxc_angular_compiler::transform_angular_file(
+            &allocator,
+            &main,
+            SOURCE,
+            Some(&options),
+            None,
+        )
+        .code
+    };
+    let time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let write_at_time = |value: u32| {
+        let path = write(&dir, "e.ts", &format!("export const enum E {{ A = {value} }}\n"));
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+    };
+    write_at_time(1);
+    assert_contains(&compile(Some(&cache)), "v = 1");
+    write_at_time(2);
+    // The change time of the file tells it, where there is one.
+    #[cfg(unix)]
+    assert_contains(&compile(None), "v = 2");
+    // A caller that knows says so.
+    cache.clear();
+    assert_contains(&compile(Some(&cache)), "v = 2");
+}
+
 /// The tsconfig's `lib` is read through its `extends` chain each time a
 /// file of the chain changes: editing only the base config, in the same
 /// process, turns `type: undefined` (ES2022) into `type: Iterator` (ESNext),
