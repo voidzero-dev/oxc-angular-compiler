@@ -3476,8 +3476,8 @@ pub fn extract_angular_component_by_ast(
 
 /// Options for the Angular build optimizer.
 ///
-/// The optimizer applies transformations to pre-compiled Angular packages
-/// (from node_modules/@angular/*) to enable better tree-shaking.
+/// The optimizer applies transformations to compiled Angular code (packages such
+/// as node_modules/@angular/*, and applications) to enable better tree-shaking.
 #[derive(Default)]
 #[napi(object)]
 pub struct OptimizeOptions {
@@ -3492,23 +3492,35 @@ pub struct OptimizeOptions {
     /// Default: true
     pub wrap_static_members: Option<bool>,
 
-    /// Add `@__PURE__` annotations to top-level calls.
+    /// Also wrap classes that TypeScript's `__decorate` helper is called for.
+    /// Decorators can have side effects, so set it only for files known to have
+    /// none (`sideEffects: false` in their `package.json`).
+    /// Default: false
+    pub wrap_decorators: Option<bool>,
+
+    /// Add `@__PURE__` annotations to top-level calls. Any call can have side
+    /// effects, so set it to false for files not known to have none.
     /// Default: true
     pub mark_pure: Option<bool>,
+
+    /// Add `@__PURE__` annotations to top-level `new InjectionToken()`
+    /// expressions, which have no side effects in any file.
+    /// Default: true
+    pub mark_injection_tokens: Option<bool>,
 
     /// Optimize TypeScript enum patterns to IIFEs.
     /// Default: true
     pub adjust_enums: Option<bool>,
 }
 
-/// Result of optimizing an Angular package file.
+/// Result of optimizing a compiled Angular file.
 #[derive(Default)]
 #[napi(object)]
 pub struct OptimizeResult {
     /// The optimized code.
     pub code: String,
 
-    /// Source map (if sourcemap option was enabled).
+    /// Source map (if sourcemap option was enabled and the code changed).
     pub map: Option<String>,
 }
 
@@ -3566,7 +3578,9 @@ pub fn optimize_angular_package_sync(
         sourcemap: options.sourcemap.unwrap_or(false),
         elide_metadata: options.elide_metadata.unwrap_or(true),
         wrap_static_members: options.wrap_static_members.unwrap_or(true),
+        wrap_decorators: options.wrap_decorators.unwrap_or(false),
         mark_pure: options.mark_pure.unwrap_or(true),
+        mark_injection_tokens: options.mark_injection_tokens.unwrap_or(true),
         adjust_enums: options.adjust_enums.unwrap_or(true),
     };
 

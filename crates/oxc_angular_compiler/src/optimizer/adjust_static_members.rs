@@ -26,7 +26,7 @@
 //!
 //! ## Static Members
 //!
-//! Angular static fields that trigger wrapping:
+//! Angular static fields that trigger wrapping, whatever their value:
 //! - `ɵcmp` - Component definition
 //! - `ɵdir` - Directive definition
 //! - `ɵfac` - Factory function
@@ -36,19 +36,26 @@
 //! - `ɵprov` - Provider definition
 //! - `INJECTOR_KEY` - Injector key
 //!
-//! Static members that should be elided (not wrapped):
+//! Any other static field triggers it too when its value is pure. In a file without side effects
+//! (`sideEffects: false` in its `package.json`), so do the `__decorate` calls TypeScript emits.
+//!
+//! Static members that are removed (the decorator metadata of older library builds):
 //! - `ctorParameters` - Constructor parameters metadata
 //! - `decorators` - Class decorators metadata
 //! - `propDecorators` - Property decorators metadata
 
 use oxc_ast::ast::{
-    AssignmentTarget, BindingPattern, Class, ClassElement, Declaration, Expression,
-    ObjectMethodKind, ObjectPropertyKind, Program, PropertyKey, Statement, VariableDeclarationKind,
+    AssignmentTarget, BindingPattern, CallExpression, Class, ClassElement, Declaration,
+    ExportDefaultDeclarationKind, Expression, PropertyKey, Statement, VariableDeclarationKind,
 };
-use oxc_span::{GetSpan, Span};
-use rustc_hash::FxHashSet;
+use oxc_span::GetSpan;
 
-use super::Edit;
+use super::{
+    Edit, PURE_ANNOTATION,
+    purity::{
+        has_static_pure_comment, is_pure_member_key, is_pure_static_value, is_pure_superclass,
+    },
+};
 
 /// Angular static fields that should trigger wrapping in a pure IIFE.
 const ANGULAR_STATICS_TO_WRAP: &[&str] = &[
@@ -62,255 +69,212 @@ const ANGULAR_STATICS_TO_WRAP: &[&str] = &[
     "INJECTOR_KEY", // Injector key
 ];
 
-/// Angular static fields that should be completely elided.
-#[allow(dead_code)]
-const ANGULAR_STATICS_TO_ELIDE: &[&str] = &[
-    "ctorParameters", // Constructor parameters metadata
-    "decorators",     // Class decorators metadata
-    "propDecorators", // Property decorators metadata
-];
-
-/// Transformer that wraps Angular classes and their static members in pure IIFEs.
-pub struct AdjustStaticMembersTransformer;
-
-/// How a class is declared at the top level
+/// How a class is declared in its statement list.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DeclarationKind {
-    /// `let X = class X {}` (or const/var): wrapped as `<keyword> X = (() => { let X = class X {}; …; return X; })()`
-    Variable(&'static str),
+    /// `let X = class X {}` (or const/var): wrapped as `let X = (() => { let X = class X {}; …; return X; })()`
+    Variable,
     /// `class X {}`, or `export class X {}`: wrapped as `[export] let X = (() => { class X {} …; return X; })()`
     Declaration,
+    /// `export default class X {}`: wrapped like a declaration, and exported after it
+    DefaultExport,
 }
 
-/// A class declaration and the static member assignments that follow it.
-struct ClassGroup<'a> {
-    class_name: &'a str,
+/// A class that a statement declares.
+struct DeclaredClass<'a> {
+    name: &'a str,
     kind: DeclarationKind,
     class: &'a Class<'a>,
-    /// Where the wrapper starts: the statement for a variable, the class itself for a (possibly exported) declaration
+    /// Where the statement starts, without its `export`.
     start: u32,
-    /// Spans of the Angular static member assignments that follow the class.
-    static_members: Vec<Span>,
-    /// End of the last statement in this group.
+    /// Where the statement ends.
     end: u32,
-    /// A later statement assigns a member of the class with possible side effects: wrapping would not let it go
+}
+
+/// Collect the edits for the classes of one statement list. `wrap_decorators` is set for a file
+/// without side effects.
+pub(super) fn adjust_static_members(
+    statements: &[Statement<'_>],
+    source: &str,
+    wrap_decorators: bool,
+    edits: &mut Vec<Edit>,
+) {
+    for (index, statement) in statements.iter().enumerate() {
+        let Some(declared) = declared_class(statement) else { continue };
+        let siblings =
+            class_siblings(&statements[index + 1..], declared.name, source, wrap_decorators, edits);
+        // decorators run when the class is defined, and `@dec export let X = …` would not parse
+        if siblings.side_effects || !declared.class.decorators.is_empty() {
+            continue;
+        }
+        // Like the Angular CLI: static members after the class, or inside it, that are all safe to wrap
+        let wrap = match class_static_members_wrappable(declared.class, source) {
+            Some(members_wrap) => siblings.end.is_some() || members_wrap,
+            None => false,
+        };
+        if wrap {
+            wrap_class(&declared, siblings.end, source, edits);
+        } else if declared.kind == DeclarationKind::DefaultExport {
+            // The CLI splits these too, wrapped or not.
+            edits.push(Edit::delete(declared.start, declared.class.span.start));
+            let export = format!("\nexport {{ {} as default }};", declared.name);
+            edits.push(Edit::insert(declared.end, export).with_priority(1));
+        }
+    }
+}
+
+/// The class a statement declares, if any.
+fn declared_class<'a>(statement: &'a Statement<'a>) -> Option<DeclaredClass<'a>> {
+    let declaration = |class: &'a Class<'a>, kind, start| {
+        let name = class.id.as_ref()?.name.as_str();
+        Some(DeclaredClass { name, kind, class, start, end: class.span.end })
+    };
+    match statement {
+        Statement::VariableDeclaration(variable) => {
+            let [declarator] = variable.declarations.as_slice() else { return None };
+            let (BindingPattern::BindingIdentifier(id), Some(Expression::ClassExpression(class))) =
+                (&declarator.id, &declarator.init)
+            else {
+                return None;
+            };
+            // `using X = class {}` calls `X[Symbol.dispose]`
+            if !matches!(
+                variable.kind,
+                VariableDeclarationKind::Let
+                    | VariableDeclarationKind::Const
+                    | VariableDeclarationKind::Var
+            ) {
+                return None;
+            }
+            Some(DeclaredClass {
+                name: id.name.as_str(),
+                kind: DeclarationKind::Variable,
+                class,
+                start: variable.span.start,
+                end: variable.span.end,
+            })
+        }
+        Statement::ClassDeclaration(class) => {
+            declaration(class, DeclarationKind::Declaration, class.span.start)
+        }
+        Statement::ExportDeclaration(export) => {
+            let Declaration::ClassDeclaration(class) = &export.declaration else { return None };
+            declaration(class, DeclarationKind::Declaration, class.span.start)
+        }
+        Statement::ExportDefaultDeclaration(export) => {
+            let ExportDefaultDeclarationKind::ClassDeclaration(class) = &export.declaration else {
+                return None;
+            };
+            declaration(class, DeclarationKind::DefaultExport, export.span.start)
+        }
+        _ => None,
+    }
+}
+
+/// What the statements after a class do to it.
+#[derive(Default)]
+struct ClassSiblings {
+    /// End of the last statement that belongs inside the wrapper.
+    end: Option<u32>,
+    /// One of them can have side effects: wrapping would let it go with an unused class.
     side_effects: bool,
 }
 
-impl AdjustStaticMembersTransformer {
-    /// Create a new static members transformer.
-    pub fn new() -> Self {
-        Self
-    }
-
-    /// Transform the program by collecting edits to wrap classes.
-    pub fn transform(&self, program: &Program<'_>, source: &str) -> Vec<Edit> {
-        let bindings = top_level_bindings(program);
-        let mut edits = Vec::new();
-        for group in self.find_class_groups(program, &bindings, source) {
-            // decorators run when the class is defined, and `@dec export let X = …` would not parse
-            if group.side_effects || !group.class.decorators.is_empty() {
-                continue;
-            }
-            let Some(members_wrap) = class_static_members_wrappable(group.class, &bindings, source)
-            else {
-                continue;
-            };
-            // Like the Angular CLI's adjust-static-class-members: downleveled Angular statics after the class, or
-            // static members inside it that are all safe to wrap
-            if !group.static_members.is_empty() || members_wrap {
-                edits.extend(self.wrap_class_group(&group, source));
-            }
-        }
-        edits
-    }
-
-    /// Find groups of class declarations with their subsequent static member assignments.
-    fn find_class_groups<'a>(
-        &self,
-        program: &'a Program<'a>,
-        bindings: &FxHashSet<&str>,
-        source: &str,
-    ) -> Vec<ClassGroup<'a>> {
-        let mut groups: Vec<ClassGroup<'a>> = Vec::new();
-        let mut current: Option<ClassGroup<'a>> = None;
-
-        for stmt in &program.body {
-            if let Some(group) = self.get_class_declaration_info(stmt) {
-                if let Some(done) = current.take() {
-                    groups.push(done);
-                }
-                current = Some(group);
-                continue;
-            }
-            let Some(group) = current.as_mut() else { continue };
-            // the CLI's analyzeClassSiblings: Angular statics and pure values join the class; any other value
-            // assigned to it is a possible side effect, and another kind of statement ends the group
-            match self.get_static_member_assignment(stmt, group.class_name) {
-                Some((member, span, _)) if ANGULAR_STATICS_TO_WRAP.contains(&member) => {
-                    group.static_members.push(span);
-                    group.end = span.end;
-                }
-                Some((member, span, value))
-                    if can_wrap_property(member, value, bindings, source) =>
+/// The Angular CLI's scan of the statements after a class: assignments of its members and
+/// `__decorate` calls belong to it, and any other statement ends the scan. Pushes the edits that
+/// remove decorator metadata.
+fn class_siblings(
+    statements: &[Statement<'_>],
+    class_name: &str,
+    source: &str,
+    wrap_decorators: bool,
+    edits: &mut Vec<Edit>,
+) -> ClassSiblings {
+    let mut siblings = ClassSiblings::default();
+    for statement in statements {
+        let Statement::ExpressionStatement(statement) = statement else { break };
+        let safe = match &statement.expression {
+            // `__decorate([…], X.prototype, "member", null);`
+            Expression::CallExpression(call) if is_decorate_call(call) => wrap_decorators,
+            Expression::AssignmentExpression(assignment) => match &assignment.left {
+                // `X = __decorate([…], X);`
+                AssignmentTarget::AssignmentTargetIdentifier(id)
+                    if id.name == class_name
+                        && matches!(&assignment.right, Expression::CallExpression(call) if is_decorate_call(call)) =>
                 {
-                    group.end = span.end;
+                    wrap_decorators
                 }
-                Some(_) => {
-                    group.side_effects = true;
-                    groups.extend(current.take());
+                // `X.member = …;`
+                AssignmentTarget::StaticMemberExpression(member) if matches!(&member.object, Expression::Identifier(id) if id.name == class_name) =>
+                {
+                    let name = member.property.name.as_str();
+                    if is_decorator_metadata(name, &assignment.right) {
+                        edits.push(Edit::delete(statement.span.start, statement.span.end));
+                        continue;
+                    }
+                    can_wrap_property(name, &assignment.right, source)
                 }
-                None => groups.extend(current.take()),
-            }
-        }
-        groups.extend(current);
-        groups
-    }
-
-    /// The class a top-level statement declares, if any
-    fn get_class_declaration_info<'a>(&self, stmt: &'a Statement<'a>) -> Option<ClassGroup<'a>> {
-        let group = |class_name, kind, class, start, end| ClassGroup {
-            class_name,
-            kind,
-            class,
-            start,
-            static_members: Vec::new(),
-            end,
-            side_effects: false,
+                _ => break,
+            },
+            _ => break,
         };
-        match stmt {
-            Statement::VariableDeclaration(var_decl) if var_decl.declarations.len() == 1 => {
-                let decl = &var_decl.declarations[0];
-                let (
-                    BindingPattern::BindingIdentifier(ident),
-                    Some(Expression::ClassExpression(class)),
-                ) = (&decl.id, &decl.init)
-                else {
-                    return None;
-                };
-                let keyword = match var_decl.kind {
-                    VariableDeclarationKind::Let => "let",
-                    VariableDeclarationKind::Const => "const",
-                    VariableDeclarationKind::Var => "var",
-                    _ => return None,
-                };
-                Some(group(
-                    ident.name.as_str(),
-                    DeclarationKind::Variable(keyword),
-                    &**class,
-                    var_decl.span.start,
-                    var_decl.span.end,
-                ))
-            }
-            Statement::ClassDeclaration(class) => {
-                let ident = class.id.as_ref()?;
-                Some(group(
-                    ident.name.as_str(),
-                    DeclarationKind::Declaration,
-                    &**class,
-                    class.span.start,
-                    class.span.end,
-                ))
-            }
-            Statement::ExportDeclaration(export) => {
-                let Declaration::ClassDeclaration(class) = &export.declaration else { return None };
-                let ident = class.id.as_ref()?;
-                Some(group(
-                    ident.name.as_str(),
-                    DeclarationKind::Declaration,
-                    &**class,
-                    class.span.start,
-                    class.span.end,
-                ))
-            }
-            _ => None,
-        }
-    }
-
-    /// Get the static member name if this is a static member assignment for the given class.
-    fn get_static_member_assignment<'a>(
-        &self,
-        stmt: &'a Statement<'a>,
-        class_name: &str,
-    ) -> Option<(&'a str, Span, &'a Expression<'a>)> {
-        let Statement::ExpressionStatement(expr_stmt) = stmt else { return None };
-        let Expression::AssignmentExpression(assign) = &expr_stmt.expression else { return None };
-        let AssignmentTarget::StaticMemberExpression(member) = &assign.left else { return None };
-        match &member.object {
-            Expression::Identifier(obj) if obj.name.as_str() == class_name => {
-                Some((member.property.name.as_str(), expr_stmt.span, &assign.right))
-            }
-            _ => None,
-        }
-    }
-
-    /// Wrap a class group in a pure IIFE, by inserting around it: other passes' edits inside it stay valid
-    fn wrap_class_group(&self, group: &ClassGroup<'_>, source: &str) -> Vec<Edit> {
-        let name = group.class_name;
-        let keyword = match group.kind {
-            DeclarationKind::Variable(keyword) => keyword,
-            DeclarationKind::Declaration => "let",
-        };
-        let mut end = group.end;
-        // a variable statement keeps its own `;` inside the arrow function
-        let tail = if source.as_bytes().get(end as usize - 1) == Some(&b';')
-            || group.kind == DeclarationKind::Declaration
-        {
-            format!("\n  return {name};\n}})();")
+        if safe {
+            siblings.end = Some(statement.span.end);
         } else {
-            format!(";\n  return {name};\n}})();")
-        };
-        // nothing after the group on its last line belongs inside
-        if end as usize > source.len() {
-            end = source.len() as u32;
+            siblings.side_effects = true;
         }
-        vec![
-            Edit::insert(group.start, format!("{keyword} {name} = /* @__PURE__ */ (() => {{\n")),
-            Edit { start: end, end, replacement: tail, priority: 1 },
-        ]
+    }
+    siblings
+}
+
+fn is_decorate_call(call: &CallExpression<'_>) -> bool {
+    matches!(&call.callee, Expression::Identifier(id) if id.name == "__decorate")
+}
+
+/// The Angular CLI's `angularStaticsToElide`: decorator metadata that only the JIT compiler reads.
+fn is_decorator_metadata(name: &str, value: &Expression<'_>) -> bool {
+    match name {
+        "ctorParameters" => matches!(
+            value,
+            Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_)
+        ),
+        "decorators" => matches!(value, Expression::ArrayExpression(_)),
+        "propDecorators" => matches!(value, Expression::ObjectExpression(_)),
+        _ => false,
     }
 }
 
-/// Names declared at the top level (imports, functions, classes, variables): an identifier bound there is pure to
-/// read, as Babel's `scope.isPure` sees one with a binding
-fn top_level_bindings<'a>(program: &'a Program<'a>) -> FxHashSet<&'a str> {
-    let mut names = FxHashSet::default();
-    let add_pattern = |p: &'a BindingPattern<'a>, names: &mut FxHashSet<&'a str>| {
-        if let BindingPattern::BindingIdentifier(id) = p {
-            names.insert(id.name.as_str());
-        }
+/// Wrap a class, and the statements after it up to `siblings_end`, in a pure IIFE. Only inserts
+/// around them, so other edits inside stay valid.
+fn wrap_class(
+    declared: &DeclaredClass<'_>,
+    siblings_end: Option<u32>,
+    source: &str,
+    edits: &mut Vec<Edit>,
+) {
+    let name = declared.name;
+    let is_variable = declared.kind == DeclarationKind::Variable;
+    let class_start = declared.class.span.start;
+    edits.push(if is_variable {
+        Edit::insert(class_start, format!("{PURE_ANNOTATION}(() => {{\nlet {name} = "))
+    } else {
+        // The start differs from the class's for `export default` only, which goes to the end.
+        let head = format!("let {name} = {PURE_ANNOTATION}(() => {{\n");
+        Edit::replace(declared.start, class_start, head)
+    });
+
+    let end = siblings_end.unwrap_or(declared.end);
+    // a variable statement keeps its own `;` inside the arrow function
+    let separator = if is_variable && !source[..end as usize].ends_with(';') { ";" } else { "" };
+    let export = if declared.kind == DeclarationKind::DefaultExport {
+        format!("\nexport {{ {name} as default }};")
+    } else {
+        String::new()
     };
-    for stmt in &program.body {
-        let decl: Option<&Declaration> = match stmt {
-            Statement::ImportDeclaration(import) => {
-                for spec in import.specifiers.iter().flatten() {
-                    names.insert(spec.local().name.as_str());
-                }
-                None
-            }
-            Statement::ExportDeclaration(export) => Some(&export.declaration),
-            other => other.as_declaration(),
-        };
-        match decl {
-            Some(Declaration::VariableDeclaration(v)) => {
-                for d in &v.declarations {
-                    add_pattern(&d.id, &mut names);
-                }
-            }
-            Some(Declaration::FunctionDeclaration(f)) => {
-                if let Some(id) = &f.id {
-                    names.insert(id.name.as_str());
-                }
-            }
-            Some(Declaration::ClassDeclaration(c)) => {
-                if let Some(id) = &c.id {
-                    names.insert(id.name.as_str());
-                }
-            }
-            _ => {}
-        }
-    }
-    names
+    edits.push(
+        Edit::insert(end, format!("{separator}\n  return {name};\n}})();{export}"))
+            .with_priority(1),
+    );
 }
 
 /// The Angular CLI's `analyzeClassStaticProperties`, run for every class: `None` when defining the class can have
@@ -318,14 +282,10 @@ fn top_level_bindings<'a>(program: &'a Program<'a>) -> FxHashSet<&'a str> {
 /// `this.<name> = …` holding an Angular definition or a value without side effects. Private and computed static
 /// fields and other static blocks are not wrapped. Unlike the CLI, an impure superclass or computed key also keeps
 /// the class out: both run when the class is defined, and the pure wrapper would let them be dropped.
-fn class_static_members_wrappable(
-    class: &Class<'_>,
-    bindings: &FxHashSet<&str>,
-    source: &str,
-) -> Option<bool> {
+fn class_static_members_wrappable(class: &Class<'_>, source: &str) -> Option<bool> {
     if class.heritage.as_ref().is_some_and(|h| {
-        !has_pure_annotation(h.expression.span(), source)
-            && !is_pure_superclass(&h.expression, bindings)
+        !has_static_pure_comment(source, h.expression.span().start)
+            && !is_pure_superclass(&h.expression)
     }) {
         return None;
     }
@@ -335,7 +295,7 @@ fn class_static_members_wrappable(
             && element
                 .property_key()
                 .and_then(PropertyKey::as_expression)
-                .is_none_or(|key| !is_pure_key(key, bindings))
+                .is_none_or(|key| !is_pure_member_key(key))
         {
             return None;
         }
@@ -354,10 +314,8 @@ fn class_static_members_wrappable(
                 let PropertyKey::StaticIdentifier(key) = &prop.key else { return None };
                 match &prop.value {
                     None => should_wrap = true,
-                    Some(value)
-                        if can_wrap_property(key.name.as_str(), value, bindings, source) =>
-                    {
-                        should_wrap = true
+                    Some(value) if can_wrap_property(key.name.as_str(), value, source) => {
+                        should_wrap = true;
                     }
                     Some(_) => return None,
                 }
@@ -377,8 +335,7 @@ fn class_static_members_wrappable(
                 if !matches!(member.object, Expression::ThisExpression(_)) {
                     return None;
                 }
-                if can_wrap_property(member.property.name.as_str(), &assign.right, bindings, source)
-                {
+                if can_wrap_property(member.property.name.as_str(), &assign.right, source) {
                     should_wrap = true;
                 } else {
                     return None;
@@ -397,140 +354,21 @@ fn class_static_members_wrappable(
 }
 
 /// The Angular CLI's `canWrapProperty`: an Angular definition, a value marked pure, or a pure expression
-fn can_wrap_property(
-    name: &str,
-    value: &Expression<'_>,
-    bindings: &FxHashSet<&str>,
-    source: &str,
-) -> bool {
+fn can_wrap_property(name: &str, value: &Expression<'_>, source: &str) -> bool {
     ANGULAR_STATICS_TO_WRAP.contains(&name)
-        || has_pure_annotation(value.span(), source)
-        || is_pure(value, bindings)
-}
-
-/// A `/* @__PURE__ */`, `/* #__PURE__ */` or `@pureOrBreakMyCode` comment right before the expression
-fn has_pure_annotation(span: Span, source: &str) -> bool {
-    let before = source[..span.start as usize].trim_end();
-    let Some(body) = before.strip_suffix("*/") else { return false };
-    let Some(open) = body.rfind("/*") else { return false };
-    let comment = &body[open..];
-    comment.contains("@__PURE__")
-        || comment.contains("#__PURE__")
-        || comment.contains("@pureOrBreakMyCode")
-}
-
-/// A superclass the CLI would not check at all: a declared name, `null` or a pure class expression. Reading a
-/// member could run a getter, so `ns.Base` does not count.
-fn is_pure_superclass(expr: &Expression<'_>, bindings: &FxHashSet<&str>) -> bool {
-    match expr {
-        Expression::Identifier(id) => bindings.contains(id.name.as_str()),
-        Expression::NullLiteral(_) | Expression::ClassExpression(_) => is_pure(expr, bindings),
-        Expression::ParenthesizedExpression(p) => is_pure_superclass(&p.expression, bindings),
-        _ => false,
-    }
-}
-
-/// A computed key the CLI would not check at all. The key is turned into a property key, which can call
-/// `toString` on an object, so only literals, declared names (such as a `const` holding a `Symbol()`) and
-/// well-known symbols such as `Symbol.iterator` count.
-fn is_pure_key(expr: &Expression<'_>, bindings: &FxHashSet<&str>) -> bool {
-    match expr {
-        Expression::StringLiteral(_)
-        | Expression::NumericLiteral(_)
-        | Expression::BigIntLiteral(_) => true,
-        Expression::Identifier(id) => bindings.contains(id.name.as_str()),
-        Expression::TemplateLiteral(t) => t.expressions.is_empty(),
-        Expression::StaticMemberExpression(m) => {
-            matches!(&m.object, Expression::Identifier(id) if id.name == "Symbol" && !bindings.contains("Symbol"))
-        }
-        Expression::ParenthesizedExpression(p) => is_pure_key(&p.expression, bindings),
-        _ => false,
-    }
-}
-
-/// Globals that can be read without side effects
-const PURE_GLOBALS: &[&str] = &["undefined", "NaN", "Infinity", "Symbol"];
-
-/// Babel's `scope.isPure`, for what static members hold: literals, functions, classes, bound identifiers, and
-/// arrays, objects, templates and operators made of those
-fn is_pure(expr: &Expression<'_>, bindings: &FxHashSet<&str>) -> bool {
-    match expr {
-        Expression::BooleanLiteral(_)
-        | Expression::NullLiteral(_)
-        | Expression::NumericLiteral(_)
-        | Expression::BigIntLiteral(_)
-        | Expression::RegExpLiteral(_)
-        | Expression::StringLiteral(_)
-        | Expression::FunctionExpression(_)
-        | Expression::ArrowFunctionExpression(_) => true,
-        Expression::Identifier(id) => {
-            bindings.contains(id.name.as_str()) || PURE_GLOBALS.contains(&id.name.as_str())
-        }
-        Expression::LogicalExpression(l) => {
-            is_pure(&l.left, bindings) && is_pure(&l.right, bindings)
-        }
-        Expression::TemplateLiteral(t) => t.expressions.iter().all(|e| is_pure(e, bindings)),
-        Expression::ArrayExpression(a) => a.elements.iter().all(|el| match el {
-            oxc_ast::ast::ArrayExpressionElement::SpreadElement(_) => false,
-            oxc_ast::ast::ArrayExpressionElement::Elision(_) => true,
-            other => other.as_expression().is_some_and(|e| is_pure(e, bindings)),
-        }),
-        Expression::ObjectExpression(o) => o.properties.iter().all(|p| match p {
-            ObjectPropertyKind::SpreadProperty(_) => false,
-            ObjectPropertyKind::ObjectProperty(prop) => {
-                let key_pure = !prop.key.is_computed()
-                    || prop.key.as_expression().is_some_and(|k| is_pure(k, bindings));
-                key_pure && is_pure(&prop.value, bindings)
-            }
-            // `a() {}` is pure when its key is; `get a() {}` / `set a(v) {}` are not.
-            ObjectPropertyKind::MethodProperty(method) => {
-                method.kind == ObjectMethodKind::Method
-                    && (!method.key.is_computed()
-                        || method.key.as_expression().is_some_and(|k| is_pure(k, bindings)))
-            }
-        }),
-        Expression::UnaryExpression(u) => is_pure(&u.argument, bindings),
-        Expression::BinaryExpression(b) => {
-            is_pure(&b.left, bindings) && is_pure(&b.right, bindings)
-        }
-        Expression::ParenthesizedExpression(p) => is_pure(&p.expression, bindings),
-        Expression::ClassExpression(c) => {
-            c.heritage.as_ref().is_none_or(|h| is_pure(&h.expression, bindings))
-                && c.body.body.iter().all(|el| match el {
-                    ClassElement::MethodDefinition(m) => !m.key.is_computed(),
-                    ClassElement::PropertyDefinition(p) => {
-                        !p.key.is_computed()
-                            && p.value.as_ref().is_none_or(|v| is_pure(v, bindings))
-                    }
-                    _ => false,
-                })
-        }
-        _ => false,
-    }
-}
-
-impl Default for AdjustStaticMembersTransformer {
-    fn default() -> Self {
-        Self::new()
-    }
+        || has_static_pure_comment(source, value.span().start)
+        || is_pure_static_value(value)
 }
 
 #[cfg(test)]
 mod tests {
     use oxc_allocator::Allocator;
-    use oxc_parser::Parser;
-    use oxc_span::SourceType;
 
-    use super::*;
-    use crate::optimizer::apply_edits;
+    use crate::optimizer::{OptimizeOptions, optimize};
 
     fn transform(code: &str) -> String {
-        let allocator = Allocator::default();
-        let source_type = SourceType::mjs();
-        let result = Parser::new(&allocator, code, source_type).parse();
-        let transformer = AdjustStaticMembersTransformer::new();
-        let edits = transformer.transform(&result.program, code);
-        apply_edits(code, edits)
+        let options = OptimizeOptions { wrap_static_members: true, ..OptimizeOptions::default() };
+        optimize(&Allocator::default(), code, "x.mjs", options).code
     }
 
     #[test]
@@ -545,14 +383,19 @@ MyComponent.ɵfac = (t) => new (t || MyComponent)();"#;
         assert!(result.contains("})()"));
     }
 
+    /// Any static member with a pure value makes the class worth wrapping, as in the CLI.
     #[test]
-    fn test_no_wrap_without_angular_statics() {
-        let code = r#"let MyClass = class MyClass {};
-MyClass.someOtherStatic = 123;"#;
-
-        let result = transform(code);
-        // Should not wrap because `someOtherStatic` is not an Angular static
-        assert!(!result.contains("/* @__PURE__ */"));
+    fn wraps_class_with_pure_static_member_after_it() {
+        assert_eq!(
+            transform("let MyClass = class MyClass {};\nMyClass.someOtherStatic = 123;"),
+            "let MyClass = /* @__PURE__ */ (() => {\nlet MyClass = class MyClass {};\nMyClass.someOtherStatic = 123;\n  return MyClass;\n})();"
+        );
+        assert_eq!(
+            transform("class A {}\nA.decorators = other;"),
+            "let A = /* @__PURE__ */ (() => {\nclass A {}\nA.decorators = other;\n  return A;\n})();"
+        );
+        let code = "class A {}\nA.someOtherStatic = 123;\nA.other = register();";
+        assert_eq!(transform(code), code);
     }
 
     #[test]
@@ -636,8 +479,22 @@ export { ButtonComponent };"#;
             "class A {\n    static { window.a = 1; }\n}",
             "class A {\n    static x = sideEffect();\n}",
             "class A {\n    static [key] = 1;\n}",
-            "class A {\n    static x = undeclaredGlobal;\n}",
         ] {
+            assert_eq!(transform(code), code, "must not wrap: {code}");
+        }
+    }
+
+    /// Reads of names and members are pure for the CLI
+    #[test]
+    fn wraps_static_members_that_read_names_and_members() {
+        for code in [
+            "class A {\n    static x = undeclaredGlobal;\n}",
+            "import { registry } from 'x';\nclass A { static x = registry.value; }",
+            "class A { static x = a.b['c'][d]; static y = { [k]: a.b }; }",
+        ] {
+            assert!(transform(code).contains("let A = /* @__PURE__ */ (() => {"), "{code}");
+        }
+        for code in ["class A { static x = a[f()]; }", "class A { static x = { [f()]: 1 }; }"] {
             assert_eq!(transform(code), code, "must not wrap: {code}");
         }
     }
@@ -673,12 +530,11 @@ export { ButtonComponent };"#;
             "class A extends registerBase() {}\nA.ɵfac = f;",
             "class A {\n    static x = register();\n}\nA.ɵfac = f;",
             "class A {\n    static { register(A); }\n}\nA.ɵfac = f;",
-            // a member read could run a getter, a computed key could call `toString`, a member decorator runs
+            // a member read could run a getter, a computed key could call `toString`, a member decorator runs.
+            // The CLI wraps the first two: it checks neither superclasses nor keys.
             "import * as ns from 'x';\nclass A extends ns.Base { static x = 0; }",
             "class A { static x = 0; [{ toString() { register(); return 'm'; } }]() {} }",
             "class A { @register method() {} static x = 0; }",
-            // a member read could run a getter
-            "import { registry } from 'x';\nclass A { static x = registry.value; }",
         ] {
             assert_eq!(transform(code), code, "{code}");
         }
@@ -700,5 +556,78 @@ export { ButtonComponent };"#;
     fn plain_classes_stay() {
         let code = "class A {\n    method() { return 1; }\n}";
         assert_eq!(transform(code), code);
+    }
+
+    #[test]
+    fn removes_decorator_metadata() {
+        assert_eq!(
+            transform(
+                "class A {}\nA.ɵfac = f;\nA.ctorParameters = () => [];\nA.decorators = [{ type: Pipe }];\nA.propDecorators = { x: [{ type: Input }] };\nfoo();"
+            ),
+            "let A = /* @__PURE__ */ (() => {\nclass A {}\nA.ɵfac = f;\n  return A;\n})();\n\n\n\nfoo();"
+        );
+        // also when the class stays as it is
+        assert_eq!(
+            transform("class A {}\nA.decorators = [{ type: Pipe }];\nA.x = foo();"),
+            "class A {}\n\nA.x = foo();"
+        );
+    }
+
+    #[test]
+    fn wraps_default_exported_classes() {
+        assert_eq!(
+            transform("export default class A {}\nA.ɵfac = f;"),
+            "let A = /* @__PURE__ */ (() => {\nclass A {}\nA.ɵfac = f;\n  return A;\n})();\nexport { A as default };"
+        );
+        assert_eq!(transform("export default class A {}"), "class A {}\nexport { A as default };");
+        for code in ["export default class A {}\nA.x = foo();", "export default class {}"] {
+            assert_eq!(transform(code), code);
+        }
+    }
+
+    #[test]
+    fn keeps_the_keyword_of_a_variable() {
+        assert_eq!(
+            transform("const A = class {};\nA.ɵfac = f;"),
+            "const A = /* @__PURE__ */ (() => {\nlet A = class {};\nA.ɵfac = f;\n  return A;\n})();"
+        );
+        assert_eq!(
+            transform("var A = class { static ɵfac = f }"),
+            "var A = /* @__PURE__ */ (() => {\nlet A = class { static ɵfac = f };\n  return A;\n})();"
+        );
+    }
+
+    #[test]
+    fn wraps_classes_in_functions_and_blocks() {
+        assert_eq!(
+            transform(
+                "function f() { class A {}\nA.ɵfac = f; if (x) { class B {}\nB.ɵfac = f; } return A; }"
+            ),
+            "function f() { let A = /* @__PURE__ */ (() => {\nclass A {}\nA.ɵfac = f;\n  return A;\n})(); if (x) { let B = /* @__PURE__ */ (() => {\nclass B {}\nB.ɵfac = f;\n  return B;\n})(); } return A; }"
+        );
+    }
+
+    /// Nothing between two wrapped classes: the end of the first comes before the start of the next
+    #[test]
+    fn wraps_adjacent_classes() {
+        assert_eq!(
+            transform("class A{static ɵfac=1}class B{static ɵfac=2}"),
+            "let A = /* @__PURE__ */ (() => {\nclass A{static ɵfac=1}\n  return A;\n})();let B = /* @__PURE__ */ (() => {\nclass B{static ɵfac=2}\n  return B;\n})();"
+        );
+    }
+
+    #[test]
+    fn wraps_decorated_classes_only_without_side_effects() {
+        let code = "let A = class A {};\n__decorate([Input()], A.prototype, \"x\", void 0);\nA = __decorate([Dec()], A);";
+        assert_eq!(transform(code), code);
+        let options = OptimizeOptions {
+            wrap_static_members: true,
+            wrap_decorators: true,
+            ..OptimizeOptions::default()
+        };
+        assert_eq!(
+            optimize(&Allocator::default(), code, "x.mjs", options).code,
+            format!("let A = /* @__PURE__ */ (() => {{\n{code}\n  return A;\n}})();")
+        );
     }
 }

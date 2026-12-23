@@ -954,8 +954,8 @@ export declare function optimizeAngularPackage(
 /**
  * Options for the Angular build optimizer.
  *
- * The optimizer applies transformations to pre-compiled Angular packages
- * (from node_modules/@angular/*) to enable better tree-shaking.
+ * The optimizer applies transformations to compiled Angular code (packages such
+ * as node_modules/@angular/*, and applications) to enable better tree-shaking.
  */
 export interface OptimizeOptions {
   /** Generate source maps. */
@@ -971,10 +971,24 @@ export interface OptimizeOptions {
    */
   wrapStaticMembers?: boolean
   /**
-   * Add `@__PURE__` annotations to top-level calls.
+   * Also wrap classes that TypeScript's `__decorate` helper is called for.
+   * Decorators can have side effects, so set it only for files known to have
+   * none (`sideEffects: false` in their `package.json`).
+   * Default: false
+   */
+  wrapDecorators?: boolean
+  /**
+   * Add `@__PURE__` annotations to top-level calls. Any call can have side
+   * effects, so set it to false for files not known to have none.
    * Default: true
    */
   markPure?: boolean
+  /**
+   * Add `@__PURE__` annotations to top-level `new InjectionToken()`
+   * expressions, which have no side effects in any file.
+   * Default: true
+   */
+  markInjectionTokens?: boolean
   /**
    * Optimize TypeScript enum patterns to IIFEs.
    * Default: true
@@ -982,11 +996,11 @@ export interface OptimizeOptions {
   adjustEnums?: boolean
 }
 
-/** Result of optimizing an Angular package file. */
+/** Result of optimizing a compiled Angular file. */
 export interface OptimizeResult {
   /** The optimized code. */
   code: string
-  /** Source map (if sourcemap option was enabled). */
+  /** Source map (if sourcemap option was enabled and the code changed). */
   map?: string
 }
 

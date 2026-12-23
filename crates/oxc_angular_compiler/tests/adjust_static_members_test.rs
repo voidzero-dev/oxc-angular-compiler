@@ -1,10 +1,5 @@
 //! Tests for adjust-static-class-members transformation.
 //! Tests focused on Angular-specific static fields (ɵcmp, ɵfac, ɵdir, etc.)
-//!
-//! Note: The full Angular CLI plugin also handles:
-//! - Eliding decorator-related fields (ctorParameters, decorators, propDecorators)
-//! - Wrapping classes with any pure static fields
-//! These features are not yet implemented in this Rust version.
 
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::optimizer::{OptimizeOptions, optimize};
@@ -347,16 +342,22 @@ __decorate([
 ], ExampleClass.prototype, "method", null);
 "#;
 
-    // Note: In the current implementation, we may or may not wrap this
-    // depending on whether wrapDecorators is enabled. For now, we test
-    // the basic behavior.
-    let allocator = Allocator::default();
+    assert_wraps_decorated_class(input, "ExampleClass");
+}
+
+/// A decorated class is wrapped in a file without side effects only.
+fn assert_wraps_decorated_class(input: &str, name: &str) {
     let options = OptimizeOptions { wrap_static_members: true, ..OptimizeOptions::default() };
+    assert_eq!(optimize(&Allocator::default(), input, "test.js", options.clone()).code, input);
 
-    let result = optimize(&allocator, input, "test.js", options);
-
-    // The code should compile without errors
-    assert!(result.code.contains("ExampleClass"), "Expected ExampleClass to be in output");
+    let options = OptimizeOptions { wrap_decorators: true, ..options };
+    let result = optimize(&Allocator::default(), input, "test.js", options);
+    assert!(result.code.contains(" = /* @__PURE__ */ (() => {"), "{}", result.code);
+    assert!(
+        result.code.trim_end().ends_with(&format!("return {name};\n}})();")),
+        "{}",
+        result.code
+    );
 }
 
 #[test]
@@ -369,13 +370,7 @@ SomeClass = __decorate([
 ], SomeClass);
 ";
 
-    // Test that the code compiles - decorator wrapping may vary based on options
-    let allocator = Allocator::default();
-    let options = OptimizeOptions { wrap_static_members: true, ..OptimizeOptions::default() };
-
-    let result = optimize(&allocator, input, "test.js", options);
-
-    assert!(result.code.contains("SomeClass"), "Expected SomeClass to be in output");
+    assert_wraps_decorated_class(input, "SomeClass");
 }
 
 // ============================================================================
