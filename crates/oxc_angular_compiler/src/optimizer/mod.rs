@@ -336,6 +336,7 @@ impl Edit {
     }
 
     /// Set the [`Edit::origins`].
+    #[must_use]
     pub fn with_origins(mut self, origins: Vec<(usize, u32)>) -> Self {
         self.origins = origins;
         self

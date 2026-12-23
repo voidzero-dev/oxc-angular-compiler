@@ -176,7 +176,7 @@ fn assign_var_offsets_in_create_op(
         CreateOp::Animation(anim) => {
             // The pipes of an `[animate.enter]`
             for _ in 0..animation_visits {
-                for handler_op in anim.handler_ops.iter_mut() {
+                for handler_op in &mut anim.handler_ops {
                     assign_var_offsets_in_op(handler_op, var_count, pure_functions_only);
                 }
             }

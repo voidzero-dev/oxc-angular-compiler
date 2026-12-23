@@ -420,7 +420,7 @@ impl<'a> WhitespaceVisitor<'a> {
     fn clone_element_shallow(&self, el: &HtmlElement<'a>) -> HtmlElement<'a> {
         HtmlElement {
             name: el.name.clone(),
-            namespace: el.namespace.clone(),
+            namespace: el.namespace,
             component_prefix: el.component_prefix.clone(),
             component_tag_name: el.component_tag_name.clone(),
             is_component: el.is_component,
@@ -644,7 +644,7 @@ impl<'a> WhitespaceVisitor<'a> {
             return Some(HtmlNode::Element(Box::new_in(
                 HtmlElement {
                     name: element.name.clone(),
-                    namespace: element.namespace.clone(),
+                    namespace: element.namespace,
                     component_prefix: element.component_prefix.clone(),
                     component_tag_name: element.component_tag_name.clone(),
                     is_component: element.is_component,
@@ -668,7 +668,7 @@ impl<'a> WhitespaceVisitor<'a> {
         Some(HtmlNode::Element(Box::new_in(
             HtmlElement {
                 name: element.name.clone(),
-                namespace: element.namespace.clone(),
+                namespace: element.namespace,
                 component_prefix: element.component_prefix.clone(),
                 component_tag_name: element.component_tag_name.clone(),
                 is_component: element.is_component,

@@ -143,8 +143,9 @@ pub fn extract_pipe_metadata<'a>(
     extract_pipe_metadata_in(allocator, class, implicit_standalone, source_text, None)
 }
 
-/// [`extract_pipe_metadata`] for a class in the file `consts` was collected
-/// from: only Angular's `@Pipe` (imported from `@angular/core`, see
+/// [`extract_pipe_metadata`] for a class in the file `consts` was collected from.
+///
+/// Only Angular's `@Pipe` (imported from `@angular/core`, see
 /// [`crate::directive::find_angular_class_decorator`]) counts, and `name`,
 /// `pure` and `standalone` are evaluated like ngtsc's
 /// `PipeDecoratorHandler.analyze` does (`name: NAME`, `pure: !true`).

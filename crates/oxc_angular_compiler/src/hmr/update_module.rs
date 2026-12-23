@@ -6,6 +6,8 @@
 //! The generated modules export a function that Angular's `ɵɵreplaceMetadata`
 //! can call to apply the updated component definition.
 
+use std::fmt::Write;
+
 /// The fields of a component definition that its template decides, from a compile of
 /// the new template.
 #[derive(Debug, Clone, Copy)]
@@ -150,10 +152,10 @@ impl<'a> HmrUpdateFunction<'a> {
     ) -> String {
         let class_name = self.class_name;
         let mut output = self.open(Some(declarations_js));
-        output.push_str(&format!("  {class_name}.ɵfac = {fac_js};\n"));
-        output.push_str(&format!("  {class_name}.ɵcmp = {cmp_js};\n"));
+        let _ = writeln!(output, "  {class_name}.ɵfac = {fac_js};");
+        let _ = writeln!(output, "  {class_name}.ɵcmp = {cmp_js};");
         for statement in statements {
-            output.push_str(&format!("  {statement};\n"));
+            let _ = writeln!(output, "  {statement};");
         }
         output.push_str("}\n");
         output
@@ -239,7 +241,7 @@ impl<'a> HmrUpdateFunction<'a> {
             }
             if emulated_encapsulation {
                 let encapsulation = if styles.is_empty() { 2 } else { 0 };
-                output.push_str(&format!("    encapsulation: {encapsulation},\n"));
+                let _ = writeln!(output, "    encapsulation: {encapsulation},");
             }
         }
 
@@ -249,7 +251,7 @@ impl<'a> HmrUpdateFunction<'a> {
         output.push_str("  };\n");
         if animations_feature {
             let core = self.namespaces[0];
-            output.push_str(&format!("  {core}.ɵɵAnimationsFeature()({class_name}.ɵcmp);\n"));
+            let _ = writeln!(output, "  {core}.ɵɵAnimationsFeature()({class_name}.ɵcmp);");
         }
         output.push_str("}\n");
 
@@ -263,7 +265,7 @@ impl<'a> HmrUpdateFunction<'a> {
         let mut output = String::new();
 
         // Add comment with component ID
-        output.push_str(&format!("// HMR update for: {}\n", self.component_id));
+        let _ = writeln!(output, "// HMR update for: {}", self.component_id);
 
         // Export a function that Angular's ɵɵreplaceMetadata will call
         // The function signature matches what compileHmrUpdateCallback generates:
@@ -278,7 +280,7 @@ impl<'a> HmrUpdateFunction<'a> {
         output.push_str(") {\n");
 
         for (index, namespace) in self.namespaces.iter().enumerate() {
-            output.push_str(&format!("  const {namespace} = ɵɵnamespaces[{index}];\n"));
+            let _ = writeln!(output, "  const {namespace} = ɵɵnamespaces[{index}];");
         }
 
         // Add constant declarations (child view functions, pooled constants)

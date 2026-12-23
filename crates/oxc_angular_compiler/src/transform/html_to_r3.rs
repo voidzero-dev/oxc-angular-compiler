@@ -1707,10 +1707,10 @@ impl<'a> HtmlToR3Transform<'a> {
 
             // `tagName` is the resolved host tag (`_getComponentTagName`), so it
             // carries an explicit, implicit, or inherited prefix.
-            let tag_name = host_tag.map(|tag| Ident::from_in(tag, &self.allocator));
+            let tag_name = host_tag.map(|tag| Ident::from_in(tag, self.allocator));
 
             // "ComponentName:prefix:tag_name" or "ComponentName:tag_name"
-            let full_name = Ident::from_in(element.full_name(), &self.allocator);
+            let full_name = Ident::from_in(element.full_name(), self.allocator);
 
             // Create R3Component for uppercase element names
             let r3_component = R3Component {
@@ -1764,7 +1764,7 @@ impl<'a> HtmlToR3Transform<'a> {
     /// Visits an HTML component (selectorless component AST node).
     fn visit_html_component(&mut self, component: &HtmlComponent<'a>) -> Option<R3Node<'a>> {
         let host_tag = component.tag_name.as_ref().map(Ident::as_str);
-        if let Some(tag) = host_tag.as_deref()
+        if let Some(tag) = host_tag
             && UNSUPPORTED_SELECTORLESS_TAGS.contains(&tag)
         {
             self.report_error(
@@ -1775,9 +1775,8 @@ impl<'a> HtmlToR3Transform<'a> {
         }
 
         // `tagName === null` is not a Trusted Types sink. `full_name` is the class.
-        let i18n_element_name = host_tag.as_deref();
-        let security_name =
-            Self::component_security_name(host_tag.as_deref(), self.angular_version);
+        let i18n_element_name = host_tag;
+        let security_name = Self::component_security_name(host_tag, self.angular_version);
         let (attributes, inputs, outputs, references, _variables, template_attr, property_errors) =
             self.parse_attributes(&component.attrs, &security_name, i18n_element_name, false);
 
@@ -4084,7 +4083,10 @@ impl<'a> HtmlToR3Transform<'a> {
                             );
                         }
                         BindingPrefix::On => {
-                            self.report_binding_error("Event name is missing in binding", attr.span)
+                            self.report_binding_error(
+                                "Event name is missing in binding",
+                                attr.span,
+                            );
                         }
                         _ => {}
                     }

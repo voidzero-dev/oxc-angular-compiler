@@ -342,7 +342,7 @@ impl<'a> AstObject<'a> {
 
 /// Orders entries as the properties of a JavaScript object: array indices come first, in numeric
 /// order.
-pub(super) fn into_object_order<'a, T>(entries: &mut [(Cow<'a, str>, T)]) {
+pub(super) fn into_object_order<T>(entries: &mut [(Cow<'_, str>, T)]) {
     let index = |key: &str| {
         let canonical =
             key == "0" || (!key.starts_with('0') && key.bytes().all(|b| b.is_ascii_digit()));

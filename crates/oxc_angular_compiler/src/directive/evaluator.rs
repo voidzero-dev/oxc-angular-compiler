@@ -1547,7 +1547,7 @@ impl StaticValue {
                 },
             },
             Value::Reference { kind: RefKind::Import { target: Some(target), .. }, .. } => {
-                Self::Reference(target.clone())
+                Self::Reference(std::rc::Rc::clone(target))
             }
             Value::Forward(value) => match part(value) {
                 Self::Reference(target) => Self::Forward(target),
@@ -3368,7 +3368,8 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             Value::String(s) if matches!(key, Key::Str("concat")) => {
                 Value::Builtin(Builtin::StringConcat(s))
             }
-            Value::Module { specifier: _specifier, local } => {
+            #[cfg_attr(not(feature = "cross_file_elision"), expect(unused_variables))]
+            Value::Module { specifier, local } => {
                 // `ns.x`: the resolver answers with `x`'s value in `module`,
                 // like the identifier path does for `import { x }`.
                 #[cfg(not(feature = "cross_file_elision"))]
@@ -3376,8 +3377,8 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                 #[cfg(feature = "cross_file_elision")]
                 let target = match self
                     .resolver()
-                    .filter(|_| core_enum(_specifier, &key_str()).is_none())
-                    .and_then(|resolver| resolver.resolve(_specifier, &key_str()))
+                    .filter(|_| core_enum(specifier, &key_str()).is_none())
+                    .and_then(|resolver| resolver.resolve(specifier, &key_str()))
                 {
                     Some(StaticValue::Reference(target)) => Some(target),
                     Some(value) => return value.to_value(&key_str()),
@@ -3855,8 +3856,6 @@ impl<'a> Visit<'a> for Mentions<'a> {
     }
 }
 
-/// An arrow or function expression written in place, which ngtsc can analyze
-/// as an input transform.
 /// What `function`, with `overloads` body-less declarations, returns when its
 /// body is just a `return`: the only one ngtsc evaluates. A body-less first
 /// declaration (an overload, `declare function`) isn't.
@@ -3869,6 +3868,8 @@ fn returned<'a>(
     body.directives.is_empty().then_some(ret.argument.as_ref())
 }
 
+/// An arrow or function expression written in place, which ngtsc can analyze
+/// as an input transform.
 fn function_value<'a>(expr: &'a Expression<'a>) -> Option<Value<'a>> {
     match expr {
         Expression::ArrowFunctionExpression(f) => Some(Value::Function(FnDef::Arrow(f))),

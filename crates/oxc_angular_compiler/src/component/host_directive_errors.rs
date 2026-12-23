@@ -121,15 +121,12 @@ impl Binding {
     /// `ClassPropertyMapping.merge`: keyed by class property.
     fn merge(list: &mut std::vec::Vec<Self>, name: &str, public_name: &str, is_required: bool) {
         let public_name = public_name.to_string();
-        match list.iter_mut().find(|other| other.class_property_name == name) {
-            Some(other) => {
-                other.public_name = public_name;
-                other.is_required = is_required;
-            }
-            None => {
-                let class_property_name = name.to_string();
-                list.push(Self { class_property_name, public_name, is_required });
-            }
+        if let Some(other) = list.iter_mut().find(|other| other.class_property_name == name) {
+            other.public_name = public_name;
+            other.is_required = is_required;
+        } else {
+            let class_property_name = name.to_string();
+            list.push(Self { class_property_name, public_name, is_required });
         }
     }
 }

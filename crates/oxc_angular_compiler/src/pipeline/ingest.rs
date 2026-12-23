@@ -1174,7 +1174,7 @@ fn record_i18n_message_metadata<'a>(
 /// i18n context is allocated later in create_i18n_contexts.
 fn record_binding_i18n_message<'a>(
     job: &mut ComponentCompilationJob<'a>,
-    i18n: &Option<I18nMeta<'a>>,
+    i18n: Option<&I18nMeta<'a>>,
 ) -> Option<u32> {
     match i18n {
         Some(I18nMeta::Message(message)) => Some(record_i18n_message_metadata(job, message)),
@@ -1863,7 +1863,7 @@ fn ingest_binding_owned<'a>(
         convert_ast_to_ir(job, input.value)
     };
 
-    let i18n_message = record_binding_i18n_message(job, &input.i18n);
+    let i18n_message = record_binding_i18n_message(job, input.i18n.as_ref());
 
     // Create a generic Binding op that will be specialized during binding_specialization phase
     let op = UpdateOp::Binding(BindingOp {
@@ -2385,7 +2385,7 @@ fn ingest_template<'a>(
                 BindingType::Property | BindingType::Class | BindingType::Style => {
                     // Create ExtractedAttributeOp only - no update op.
                     // The actual binding will be created on the child element inside the embedded view.
-                    let i18n_message = record_binding_i18n_message(job, &input.i18n);
+                    let i18n_message = record_binding_i18n_message(job, input.i18n.as_ref());
                     let extracted = ExtractedAttributeOp {
                         base: CreateOpBase {
                             source_span: Some(input.source_span),
@@ -2408,7 +2408,7 @@ fn ingest_template<'a>(
                 }
                 BindingType::TwoWay => {
                     // Create ExtractedAttributeOp with TwoWayProperty kind - no update op.
-                    let i18n_message = record_binding_i18n_message(job, &input.i18n);
+                    let i18n_message = record_binding_i18n_message(job, input.i18n.as_ref());
                     let extracted = ExtractedAttributeOp {
                         base: CreateOpBase {
                             source_span: Some(input.source_span),

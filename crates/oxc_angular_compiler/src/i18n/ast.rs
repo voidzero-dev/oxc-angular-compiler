@@ -38,7 +38,9 @@ pub struct MessageSpan {
 /// (JavaScript object key order, see [`set_js_property`]).
 pub type MessagePlaceholders = IndexMap<String, MessagePlaceholder, FxBuildHasher>;
 
-/// Sets `map[key] = value` on a map with the key order of a JavaScript object: the array
+/// Sets `map[key] = value` on a map with the key order of a JavaScript object.
+///
+/// The array
 /// indexes (`1`, `10`) come first, in ascending order, then the other keys in the order they
 /// were added. Angular keeps the cases and the placeholders of a message in such objects.
 pub fn set_js_property<V, S: BuildHasher>(map: &mut IndexMap<String, V, S>, key: String, value: V) {

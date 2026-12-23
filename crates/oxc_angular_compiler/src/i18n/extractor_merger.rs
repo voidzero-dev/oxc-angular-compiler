@@ -1197,8 +1197,14 @@ impl<'a> I18nVisitor<'a> {
         let nodes =
             vec![I18nNode::Text(I18nText::new(value.to_string(), self.to_parse_span(span)))];
 
-        let message =
-            Message::new(nodes, Default::default(), FxHashMap::default(), meaning, description, id);
+        let message = Message::new(
+            nodes,
+            MessagePlaceholders::default(),
+            FxHashMap::default(),
+            meaning,
+            description,
+            id,
+        );
 
         translations.get(&message)
     }
@@ -1489,7 +1495,7 @@ impl<'a> I18nVisitor<'a> {
 
         let message = Message::new(
             i18n_nodes,
-            Default::default(),
+            MessagePlaceholders::default(),
             FxHashMap::default(),
             meaning,
             description,
@@ -1606,8 +1612,14 @@ impl<'a> I18nVisitor<'a> {
         let nodes =
             vec![I18nNode::Text(I18nText::new(value.to_string(), self.to_parse_span(span)))];
 
-        let mut message =
-            Message::new(nodes, Default::default(), FxHashMap::default(), meaning, description, id);
+        let mut message = Message::new(
+            nodes,
+            MessagePlaceholders::default(),
+            FxHashMap::default(),
+            meaning,
+            description,
+            id,
+        );
 
         let source_span = self.to_parse_span(span);
         message.sources = vec![MessageSpan {
@@ -1631,7 +1643,7 @@ impl<'a> I18nVisitor<'a> {
 
         let message = Message::new(
             std::mem::take(&mut self.block_children),
-            Default::default(),
+            MessagePlaceholders::default(),
             FxHashMap::default(),
             meaning,
             description,
@@ -1680,7 +1692,7 @@ impl<'a> I18nVisitor<'a> {
 
         let message = Message::new(
             vec![I18nNode::Icu(icu)],
-            Default::default(),
+            MessagePlaceholders::default(),
             FxHashMap::default(),
             String::new(),
             String::new(),

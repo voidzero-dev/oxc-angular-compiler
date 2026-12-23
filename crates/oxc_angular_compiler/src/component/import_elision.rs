@@ -141,7 +141,9 @@ fn decorated_types<'p, 'a>(
             MethodDefinitionKind::Constructor => {}
             MethodDefinitionKind::Method => {
                 params(&method.value.params, read);
-                returned.into_iter().for_each(|returned| read(&returned.type_annotation));
+                if let Some(returned) = returned {
+                    read(&returned.type_annotation);
+                }
             }
             // An accessor without a type has the one of its other half.
             MethodDefinitionKind::Get | MethodDefinitionKind::Set => {
@@ -191,9 +193,8 @@ fn metadata_type_name<'p, 'a>(
         let mut common: Option<&TSTypeName<'a>> = None;
         for ty in types {
             match ty.without_parenthesized() {
-                TSType::TSNeverKeyword(_) => continue,
+                TSType::TSNeverKeyword(_) => {}
                 TSType::TSNullKeyword(_) | TSType::TSUndefinedKeyword(_) if !strict_null_checks => {
-                    continue;
                 }
                 ty => {
                     let name = metadata_type_name(ty, strict_null_checks)?;

@@ -77,7 +77,7 @@ pub fn resolve_names(job: &mut ComponentCompilationJob<'_>) {
                 transform_expressions_in_update_op(
                     op,
                     &|expr, _flags| {
-                        resolve_leaf(expr, &scope, root_xref, None, &allocator, expressions);
+                        resolve_leaf(expr, &scope, root_xref, None, allocator, expressions);
                     },
                     VisitorContextFlag::NONE,
                 );
@@ -1503,7 +1503,7 @@ pub fn resolve_names_for_host(job: &mut HostBindingCompilationJob<'_>) {
             transform_expressions_in_update_op(
                 op,
                 &|expr, _flags| {
-                    resolve_leaf(expr, &scope, root_xref, None, &allocator, expressions);
+                    resolve_leaf(expr, &scope, root_xref, None, allocator, expressions);
                 },
                 VisitorContextFlag::NONE,
             );

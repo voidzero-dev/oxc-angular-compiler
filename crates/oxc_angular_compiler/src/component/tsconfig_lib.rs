@@ -36,11 +36,14 @@ const ITERATOR_VALUE_LIBS: [&str; 6] =
 /// Bounds the `extends` chain followed.
 const MAX_EXTENDS: usize = 32;
 
+/// Files, each with its [`FileStamp`] when it was read.
+type StampedPaths = Vec<(PathBuf, Option<FileStamp>)>;
+
 /// What one read of a tsconfig chain found, and each file it read with its
 /// [`FileStamp`] then.
 struct Entry {
     values: Values,
-    files: Vec<(PathBuf, Option<FileStamp>)>,
+    files: StampedPaths,
 }
 
 /// Tsconfig path -> what its chain gave, so each transform doesn't read the
@@ -132,7 +135,7 @@ struct LibOptions {
 /// can't be read or parsed, or an `extends` entry can't be resolved), and the
 /// files read with their stamps before reading, or `None` when an `extends`
 /// names no file: no stamp would see that file appear.
-fn read_options(path: &Path) -> (LibOptions, bool, Option<Vec<(PathBuf, Option<FileStamp>)>>) {
+fn read_options(path: &Path) -> (LibOptions, bool, Option<StampedPaths>) {
     let mut options = LibOptions::default();
     let mut complete = true;
     let mut files = Some(Vec::new());

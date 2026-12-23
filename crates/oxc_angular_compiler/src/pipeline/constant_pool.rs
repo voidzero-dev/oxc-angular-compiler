@@ -42,9 +42,10 @@ pub struct SharedPool<'a> {
     last: PooledNames<'a>,
 }
 
-impl<'a> SharedPool<'a> {
+impl SharedPool<'_> {
     /// What the classes so far pooled, for a class that may fail to compile:
     /// `self` keeps it too.
+    #[must_use]
     pub fn share(&mut self) -> Self {
         let last = std::mem::take(&mut self.last);
         match &mut self.earlier {

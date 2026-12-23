@@ -199,18 +199,18 @@ pub fn extract_i18n_messages(job: &mut ComponentCompilationJob<'_>) {
 
                                     if let Some(&(_, root_ctx)) = i18n_blocks.get(&actual_root_xref)
                                     {
-                                        if let Some(root_ctx_xref) = root_ctx {
-                                            if let (Some(&root_message), Some(&sub_message)) = (
+                                        if let Some(root_ctx_xref) = root_ctx
+                                            && let (Some(&root_message), Some(&sub_message)) = (
                                                 i18n_messages_by_context.get(&root_ctx_xref),
                                                 i18n_messages_by_context.get(&ctx_xref),
-                                            ) {
-                                                sub_messages
-                                                    .entry(root_message)
-                                                    .or_default()
-                                                    .push(sub_message);
-                                                message_placeholders
-                                                    .insert(sub_message, icu_op.icu_placeholder);
-                                            }
+                                            )
+                                        {
+                                            sub_messages
+                                                .entry(root_message)
+                                                .or_default()
+                                                .push(sub_message);
+                                            message_placeholders
+                                                .insert(sub_message, icu_op.icu_placeholder);
                                         }
                                     }
                                 }

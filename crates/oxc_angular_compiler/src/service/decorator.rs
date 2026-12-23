@@ -89,7 +89,7 @@ pub fn extract_service_metadata<'a>(
         // With the signal `debugName`s inside it.
         |(src, value)| match crate::component::signal_debug_name::source_text(src, value.span()) {
             Cow::Borrowed(text) => text,
-            Cow::Owned(text) => &*allocator.alloc_str(&text),
+            Cow::Owned(text) => allocator.alloc_str(&text),
         },
     );
 

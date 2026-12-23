@@ -175,10 +175,7 @@ pub fn collect_i18n_consts(job: &mut ComponentCompilationJob<'_>) {
     let view_xrefs_for_messages: Vec<XrefId> = job.all_views().map(|v| v.xref).collect();
 
     // First collect all the info we need from views (immutable borrow)
-    struct MessageToProcess<'a> {
-        msg_info: MessageInfo<'a>,
-    }
-    let mut messages_to_process: Vec<MessageToProcess<'_>> = Vec::new();
+    let mut messages_to_process: Vec<MessageInfo<'_>> = Vec::new();
 
     for view_xref in &view_xrefs_for_messages {
         if let Some(view) = job.view(*view_xref) {
@@ -191,7 +188,7 @@ pub fn collect_i18n_consts(job: &mut ComponentCompilationJob<'_>) {
 
                     // Get the pre-collected message info
                     if let Some(msg_info) = messages.get(&msg_op.xref) {
-                        messages_to_process.push(MessageToProcess { msg_info: msg_info.clone() });
+                        messages_to_process.push(msg_info.clone());
                     }
                 }
             }
@@ -199,9 +196,7 @@ pub fn collect_i18n_consts(job: &mut ComponentCompilationJob<'_>) {
     }
 
     // Now process collected messages and mutate job (mutable borrow)
-    for msg_to_process in messages_to_process {
-        let msg_info = msg_to_process.msg_info;
-
+    for msg_info in messages_to_process {
         // Collect messages recursively and generate statements
         let (value, statements) = collect_message(
             &allocator,

@@ -1101,6 +1101,11 @@ pub struct DtsInjectDeclaration {
 /// and emits the namespace imports they reference, canonicalized one alias
 /// per module identity. See `dts_inject` in `oxc_angular_compiler` for the
 /// full contract.
+///
+/// # Errors
+///
+/// Throws when the source nests too deep for the calling thread and a thread with a
+/// larger stack could not be started.
 #[napi]
 pub fn inject_dts_declarations(
     source: String,
@@ -1138,6 +1143,11 @@ pub struct DtsInjectResult {
 /// existing declaration map to fit the new code. Original tokens keep their
 /// mapping, injected text is unmapped. Nothing injected gives `mappings`
 /// back as is; bad VLQ gives no `mappings`.
+///
+/// # Errors
+///
+/// Throws when the source nests too deep for the calling thread and a thread with a
+/// larger stack could not be started.
 #[napi]
 pub fn inject_dts_declarations_with_map(
     source: String,
@@ -1158,6 +1168,11 @@ pub fn inject_dts_declarations_with_map(
 /// [`inject_dts_declarations`], plus `mappings` from the new code back to
 /// `source` (source index 0), e.g. for a bundler `transform` hook. Injected
 /// text is unmapped. Nothing injected gives no `mappings`.
+///
+/// # Errors
+///
+/// Throws when the source nests too deep for the calling thread and a thread with a
+/// larger stack could not be started.
 #[napi]
 pub fn inject_dts_declarations_with_identity_map(
     source: String,
@@ -1971,6 +1986,11 @@ pub struct ComponentHmrFingerprint {
 /// The result equals `TransformResult.hmrFingerprint` for the same source
 /// and class names, so a build tool can compare the two to decide between an
 /// HMR update (equal: only those values changed) and a full reload.
+///
+/// # Errors
+///
+/// Throws when the source nests too deep for the calling thread and a thread with a
+/// larger stack could not be started.
 #[napi]
 pub fn component_hmr_fingerprint(
     source: String,
@@ -2805,6 +2825,11 @@ pub struct ExtractedComponentMetadata {
 /// # Returns
 ///
 /// A vector of `ExtractedComponentMetadata` for each component found.
+///
+/// # Errors
+///
+/// Throws when the source nests deeper than 5000 levels, or too deep for the calling
+/// thread when a thread with a larger stack could not be started.
 #[napi]
 pub fn extract_component_metadata_sync(
     source: String,
@@ -2827,11 +2852,11 @@ fn read_component_metadata(source: &str, file_path: &str) -> Vec<ExtractedCompon
     use oxc_span::SourceType;
 
     let allocator = Allocator::default();
-    let source_type = SourceType::from_path(&file_path).unwrap_or_default();
+    let source_type = SourceType::from_path(file_path).unwrap_or_default();
     // Use implicit_standalone=true (v19+ default)
     let implicit_standalone = true;
 
-    let parser_ret = Parser::new(&allocator, &source, source_type).parse();
+    let parser_ret = Parser::new(&allocator, source, source_type).parse();
     let program = &parser_ret.program;
 
     // Build import map for component metadata extraction
@@ -2863,7 +2888,7 @@ fn read_component_metadata(source: &str, file_path: &str) -> Vec<ExtractedCompon
                 class,
                 implicit_standalone,
                 &import_map,
-                Some(&source),
+                Some(source),
                 &string_consts,
             ) {
                 // Convert encapsulation to string
@@ -2951,7 +2976,7 @@ fn read_component_metadata(source: &str, file_path: &str) -> Vec<ExtractedCompon
                 let rust_inputs = extract_input_metadata_in(
                     &allocator,
                     class,
-                    Some(&source),
+                    Some(source),
                     Some(&string_consts),
                 );
                 let inputs: Option<Vec<ExtractedInputMetadata>> = if rust_inputs.is_empty() {
@@ -3010,7 +3035,7 @@ fn read_component_metadata(source: &str, file_path: &str) -> Vec<ExtractedCompon
                 // View and content queries exactly as the component is compiled
                 // (member queries, then `queries:` metadata).
                 let (rust_view_queries, rust_content_queries) =
-                    extract_class_queries(&allocator, class, Some(&source), &string_consts);
+                    extract_class_queries(&allocator, class, Some(source), &string_consts);
                 let view_queries: Option<Vec<ExtractedQueryMetadata>> =
                     if rust_view_queries.is_empty() {
                         None
@@ -3721,6 +3746,11 @@ pub struct ComponentExtractionResult {
 /// # Returns
 ///
 /// A `ComponentExtractionResult` containing all found elements.
+///
+/// # Errors
+///
+/// Throws when the source nests deeper than 5000 levels, or too deep for the calling
+/// thread when a thread with a larger stack could not be started.
 #[napi]
 pub fn extract_angular_component_by_ast(
     source: String,
@@ -3750,7 +3780,7 @@ fn read_component_definition(source: &str, class_name: &str) -> ComponentExtract
     // Parse as JavaScript module
     let source_type = SourceType::mjs();
 
-    let parser_ret = Parser::new(&allocator, &source, source_type).parse();
+    let parser_ret = Parser::new(&allocator, source, source_type).parse();
     let program = &parser_ret.program;
 
     let mut consts: Vec<String> = Vec::new();
@@ -4261,6 +4291,11 @@ pub struct BrowserTransformResult {
 /// TypeScript stripped as `tsc` does it with Angular's settings (`experimentalDecorators`,
 /// `useDefineForClassFields: false`, target ES2022) and `async` downleveled to generators, which zone.js needs;
 /// JavaScript gets only the downleveling. Runtime helpers are imported from `@oxc-project/runtime`.
+///
+/// # Errors
+///
+/// Throws when the source nests too deep for the calling thread and a thread with a
+/// larger stack could not be started.
 #[napi]
 pub fn transform_for_browser_sync(
     code: String,

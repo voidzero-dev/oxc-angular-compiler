@@ -637,6 +637,7 @@ impl<'a> HtmlLexer<'a> {
     }
 
     /// Normalizes the line endings in the switch value of an ICU, as everywhere else in a template.
+    #[must_use]
     pub fn with_normalized_icu_line_endings(mut self, enabled: bool) -> Self {
         self.normalize_icu_line_endings = enabled;
         self
@@ -655,6 +656,7 @@ impl<'a> HtmlLexer<'a> {
     }
 
     /// Sets the syntax to read (default: that of the latest Angular version).
+    #[must_use]
     pub fn with_syntax(mut self, syntax: TemplateSyntax) -> Self {
         self.syntax = syntax;
         self
@@ -762,7 +764,7 @@ impl<'a> HtmlLexer<'a> {
                             let icu_switch = before(1) == Some(HtmlTokenType::ExpansionFormStart);
                             let icu_type = before(1) == Some(HtmlTokenType::RawText)
                                 && before(2) == Some(HtmlTokenType::ExpansionFormStart);
-                            !(icu_switch && !self.normalize_icu_line_endings) && !icu_type
+                            (!icu_switch || self.normalize_icu_line_endings) && !icu_type
                         }
                         _ => false,
                     }

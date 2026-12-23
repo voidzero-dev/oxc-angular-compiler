@@ -679,6 +679,7 @@ impl<'a> R3DirectiveMetadataBuilder<'a> {
     }
 
     /// Set the control directive definition.
+    #[must_use]
     pub fn control_create(mut self, control_create: Option<ControlCreate<'a>>) -> Self {
         self.control_create = control_create;
         self

@@ -594,7 +594,7 @@ fn serialize_attributes_to_array_expr<'a>(
         } else {
             // Angular's `literalOrArrayLiteral(undefined)` for an empty ngProjectAs.
             for value in [
-                LiteralValue::Number(AttributeMarker::ProjectAs as i32 as f64),
+                LiteralValue::Number(f64::from(AttributeMarker::ProjectAs as i32)),
                 LiteralValue::Undefined,
             ] {
                 entries.push(OutputExpression::Literal(Box::new_in(

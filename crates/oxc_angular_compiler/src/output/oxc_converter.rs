@@ -484,10 +484,8 @@ fn comments_in<'a>(
 fn leading_comment(text: &str) -> Option<&str> {
     let end = if text.starts_with("//") {
         text.find(['\n', '\r', '\u{2028}', '\u{2029}']).unwrap_or(text.len())
-    } else if text.starts_with("/*") {
-        text[2..].find("*/")? + 4
     } else {
-        return None;
+        text.strip_prefix("/*")?.find("*/")? + 4
     };
     Some(&text[..end])
 }

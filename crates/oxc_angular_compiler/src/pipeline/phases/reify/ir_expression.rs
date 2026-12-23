@@ -195,7 +195,7 @@ pub fn convert_ir_expression<'a>(
             let slot = pipe
                 .target_slot
                 .slot
-                .map_or(LiteralValue::Null, |slot| LiteralValue::Number(slot.0 as f64));
+                .map_or(LiteralValue::Null, |slot| LiteralValue::Number(f64::from(slot.0)));
             args.push(OutputExpression::Literal(Box::new_in(
                 LiteralExpr { value: slot, source_span: None },
                 &allocator,

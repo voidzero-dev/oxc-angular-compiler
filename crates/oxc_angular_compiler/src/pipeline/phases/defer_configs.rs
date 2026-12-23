@@ -33,6 +33,9 @@ struct DeferTimingConfig {
     loading_after_time: Option<f64>,
 }
 
+/// The `placeholderConfig` and the `loadingConfig` of a defer block.
+type ConfigExprs<'a> = (Option<Box<'a, IrExpression<'a>>>, Option<Box<'a, IrExpression<'a>>>);
+
 /// Configures defer instructions with trigger and dependency information.
 ///
 /// This phase:
@@ -68,10 +71,7 @@ pub fn configure_defer_instructions(job: &mut ComponentCompilationJob<'_>) {
     //
     // This matches Angular TS's defer_configs.ts which uses:
     //   op.loadingConfig = new ir.ConstCollectedExpr(literalOrArrayLiteral([...]))
-    let mut config_exprs: FxHashMap<
-        XrefId,
-        (Option<Box<'_, IrExpression<'_>>>, Option<Box<'_, IrExpression<'_>>>),
-    > = FxHashMap::default();
+    let mut config_exprs: FxHashMap<XrefId, ConfigExprs<'_>> = FxHashMap::default();
 
     let span = ParseSpan { start: 0, end: 0 };
     let source_span = AbsoluteSourceSpan { start: 0, end: 0 };

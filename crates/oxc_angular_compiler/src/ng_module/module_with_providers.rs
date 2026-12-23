@@ -983,8 +983,8 @@ impl<'a, B: Fn(&str) -> Binding> Walker<'a, '_, '_, B> {
             return self.ask_import(name, Use::Call);
         };
         let module = match function_ng_module(function)? {
-            MwpModule::Value(Expression::Identifier(id)) => id.name.as_str(),
-            MwpModule::Type(TSTypeName::IdentifierReference(id)) => id.name.as_str(),
+            MwpModule::Value(Expression::Identifier(id))
+            | MwpModule::Type(TSTypeName::IdentifierReference(id)) => id.name.as_str(),
             MwpModule::Call { namespace, class, method, .. } => {
                 return self
                     .read_at(function.span.start, |this| this.mwp_call(namespace, class, method));

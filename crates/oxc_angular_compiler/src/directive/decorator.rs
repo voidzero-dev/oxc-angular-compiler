@@ -1212,7 +1212,7 @@ pub(crate) fn declared_bindings<'a>(
     consts: &StringConsts<'a>,
 ) -> Option<DeclaredBindings<'a>> {
     let (config, _) = angular_decorator_config(class, consts)?;
-    let name: Ident<'a> = class.id.as_ref()?.name.into();
+    let name: Ident<'a> = class.id.as_ref()?.name;
     let fields = R3DirectiveMetadataBuilder::new(allocator)
         .name(name)
         .r#type(OutputAstBuilder::variable(allocator, name))
@@ -3404,7 +3404,7 @@ fn host_error_span(error: &str, host: &Expression<'_>) -> Span {
         let text = match &property.value {
             Expression::StringLiteral(string) => string.value.as_str()?,
             Expression::TemplateLiteral(template) => {
-                template.single_quasi().and_then(|quasi| quasi.as_str())?
+                template.single_quasi().and_then(oxc_str::JSStr::as_str)?
             }
             _ => return None,
         };

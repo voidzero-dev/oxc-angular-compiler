@@ -877,8 +877,10 @@ fn get_trigger_parameters_start(value: &str, start_position: usize) -> Option<us
 
 /// The `minimum` time of a `@placeholder` block, from its parameters.
 ///
-/// The error is the one Angular's `parsePlaceholderBlock` throws: `createDeferredBlock`
-/// reports it at the start of the block, and then leaves the block out.
+/// # Errors
+///
+/// With the one Angular's `parsePlaceholderBlock` throws: `createDeferredBlock` reports it at
+/// the start of the block, and then leaves the block out.
 pub fn parse_placeholder_parameters(
     parameters: &[HtmlBlockParameter<'_>],
 ) -> Result<Option<f64>, String> {
@@ -895,6 +897,10 @@ pub fn parse_placeholder_parameters(
 
 /// The `after` and `minimum` times of a `@loading` block, like
 /// [`parse_placeholder_parameters`] (Angular's `parseLoadingBlock`).
+///
+/// # Errors
+///
+/// With the one `parseLoadingBlock` throws.
 pub fn parse_loading_parameters(
     parameters: &[HtmlBlockParameter<'_>],
 ) -> Result<(Option<f64>, Option<f64>), String> {

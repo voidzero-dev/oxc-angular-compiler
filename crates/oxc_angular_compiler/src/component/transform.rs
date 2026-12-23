@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+use std::fmt::Write as _;
 use std::path::Path;
 
 use oxc_allocator::{Allocator, FromIn, TakeIn, Vec as OxcVec};
@@ -591,7 +592,7 @@ fn use_processed_styles<'a>(
                 && known.style.template_url.as_deref() == template_url
         });
         if let Some(known) = known {
-            *style = Ident::from_in(known.css.as_str(), &allocator);
+            *style = Ident::from_in(known.css.as_str(), allocator);
         } else {
             unprocessed.push(InlineStyle {
                 source: style.to_string(),
@@ -1470,8 +1471,8 @@ impl JitSelfAlias {
     /// The alias for `class`, when it has a decorator that isn't Angular's and
     /// reads itself. Angular's return the class they get, so without another
     /// one `A` is the same class everywhere.
-    fn new<'a>(
-        class: &oxc_ast::ast::Class<'a>,
+    fn new(
+        class: &oxc_ast::ast::Class<'_>,
         program: &Program<'_>,
         scoping: &oxc_semantic::Scoping,
         string_consts: &crate::directive::StringConsts<'_>,
@@ -4062,18 +4063,17 @@ impl JitHelperNames {
         let mut text =
             format!("var {} = (this && this.__decorate){DECORATE_HELPER}", self.decorate);
         if needs_param {
-            text.push_str(&format!("var {} = (this && this.__param){PARAM_HELPER}", self.param));
+            let _ = write!(text, "var {} = (this && this.__param){PARAM_HELPER}", self.param);
         }
         let last_directive = program.directives.last().map(|directive| directive.span.end);
         let above = last_directive
             .or_else(|| detached_comments_end(source, program))
             .or_else(|| Some(program.hashbang.as_ref()?.span.end));
-        match above {
-            Some(end) => Edit::insert(end, format!("\n{}", text.trim_end())),
-            None => {
-                let bom = if source.starts_with('\u{FEFF}') { '\u{FEFF}'.len_utf8() } else { 0 };
-                Edit::insert(bom as u32, text)
-            }
+        if let Some(end) = above {
+            Edit::insert(end, format!("\n{}", text.trim_end()))
+        } else {
+            let bom = if source.starts_with('\u{FEFF}') { '\u{FEFF}'.len_utf8() } else { 0 };
+            Edit::insert(bom as u32, text)
         }
         .with_priority(20)
     }
@@ -4706,7 +4706,7 @@ fn jit_class_edits(
     let temps: std::vec::Vec<&str> =
         jit_info.key_temps.iter().map(String::as_str).chain(alias).collect();
     if !temps.is_empty() {
-        after_class.push_str(&format!("var {};\n", temps.join(", ")));
+        let _ = writeln!(after_class, "var {};", temps.join(", "));
     }
 
     // Emit __decorate() for non-Angular member decorators (before class __decorate).
@@ -6597,7 +6597,7 @@ fn transform_angular_file_aot(
                                             .to_string(),
                                     );
                                 }
-                                hmr_compiled_classes.push(class_name.clone());
+                                hmr_compiled_classes.push(class_name);
                             }
 
                             // Track the decorator span to remove
@@ -8663,7 +8663,7 @@ impl HmrUpdateCompile<'_> {
             component_id: &update.component_id,
             class_name: self.class_name,
             namespaces: parameters.namespaces.iter().map(|n| n.assigned_name.as_str()).collect(),
-            locals: parameters.locals.iter().map(|name| name.as_str()).collect(),
+            locals: parameters.locals.iter().map(oxc_str::Ident::as_str).collect(),
         };
         update.module = Some(if complete && metadata.styles_resolved {
             function.with_definitions(
@@ -9100,8 +9100,8 @@ fn emit_error_diagnostics<'t>(
     let mut locator = TemplateLocator::new(origin);
     errors.into_iter().map(move |error| {
         let Some(label) = error.labels.first() else { return error };
-        let start = label.offset() as u32;
-        let span = Span::new(start, start + label.len() as u32);
+        let start = label.offset();
+        let span = Span::new(start, start + label.len());
         locator.locate(OxcDiagnostic::error(error.message.clone()), template, span)
     })
 }
@@ -10054,7 +10054,7 @@ fn compile_component_full<'a>(
         for style_url in &r3_result.style_urls {
             if let Some(style_contents) = resources.styles.get(style_url.as_str()) {
                 // Read like `templateUrl` files: without a leading BOM.
-                let read = |style: &String| Ident::from_in(strip_bom(style), &allocator);
+                let read = |style: &String| Ident::from_in(strip_bom(style), allocator);
                 linked.extend(style_contents.iter().map(read));
             } else {
                 missing_link_urls.push(style_url.to_string());
@@ -10948,7 +10948,7 @@ fn add_external_styles<'a>(
     let root_dirs = options.root_dirs.as_deref();
     metadata.external_styles.extend(urls.into_iter().map(|url| {
         let file = super::source_locations::resource_path(path, url.as_str(), root_dirs);
-        Ident::from(&*allocator.alloc_str(&file))
+        Ident::from(allocator.alloc_str(&file))
     }));
 }
 

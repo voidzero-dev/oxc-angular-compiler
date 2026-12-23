@@ -160,6 +160,7 @@ impl<'a> R3InjectableMetadataBuilder<'a> {
     }
 
     /// Set providedIn to a module named through `forwardRef`.
+    #[must_use]
     pub fn provided_in_forward_ref(mut self, module: OutputExpression<'a>) -> Self {
         self.provided_in = ProvidedIn::ForwardRef(module);
         self
@@ -205,6 +206,7 @@ impl<'a> R3InjectableMetadataBuilder<'a> {
     }
 
     /// Set provider to useValue, with a value unwrapped from `forwardRef`.
+    #[must_use]
     pub fn use_value_forward_ref(mut self, value: OutputExpression<'a>) -> Self {
         self.provider = InjectableProvider::UseValue { value, is_forward_ref: true };
         self

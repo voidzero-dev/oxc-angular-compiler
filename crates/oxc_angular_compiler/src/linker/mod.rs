@@ -391,7 +391,7 @@ impl<'a> DeclarationCollector<'_, 'a> {
     /// Links a declaration, or reports why it can't be.
     fn link(&mut self, name: &str, call: &CallExpression<'a>) -> Option<Edit> {
         // Angular's plugin only takes a call whose arguments are all expressions
-        if call.arguments.iter().any(|argument| argument.is_spread()) {
+        if call.arguments.iter().any(oxc_ast::ast::Argument::is_spread) {
             return None;
         }
         match self.link_call(name, call) {
@@ -1891,6 +1891,7 @@ fn declare_pooled_constants_js(pool: &mut ConstantPool<'_>, ns: &str) -> String 
 /// - `usesInheritance: true` → `ns.ɵɵInheritDefinitionFeature`
 /// - `usesOnChanges: true` → `ns.ɵɵNgOnChangesFeature`
 /// - `controlCreate: { passThroughInput }` → `ns.ɵɵControlFeature(passThroughInput)`
+///
 /// Order is important: ProvidersFeature → InputTransformsFeature → HostDirectivesFeature → InheritDefinitionFeature → NgOnChangesFeature → ControlFeature
 /// (see packages/compiler/src/render3/view/compiler.ts:119-161)
 fn build_features(
@@ -1992,7 +1993,7 @@ fn host_directives_feature_arg(
         has_forward_ref |= is_forward_ref;
         let mut mappings = Vec::new();
         for key in ["inputs", "outputs"] {
-            let mapping = host_directive_binding_mapping(host_directive.array(key)?)?;
+            let mapping = host_directive_binding_mapping(&host_directive.array(key)?)?;
             if !mapping.is_empty() {
                 let pairs: Vec<String> = mapping
                     .iter()
@@ -2013,16 +2014,19 @@ fn host_directives_feature_arg(
     Ok(Some(if has_forward_ref { format!("function () {{ return {list}; }}") } else { list }))
 }
 
+/// The fields of a host directive's `inputs` or `outputs`, each with its alias.
+type BindingMapping<'a> = Vec<(Cow<'a, str>, Cow<'a, str>)>;
+
 /// A partial host directive `inputs` / `outputs` array read like Angular's
 /// `getHostDirectiveBindingMapping`: pairs collected into an object, so a
 /// trailing odd element is dropped, a field listed twice keeps its first
 /// place and its last alias, and array-index fields come first.
-fn host_directive_binding_mapping(
-    names: Vec<AstValue<'_>>,
-) -> Result<Vec<(Cow<'_, str>, Cow<'_, str>)>, LinkError> {
-    let mut mapping: Vec<(Cow<'_, str>, Cow<'_, str>)> = Vec::new();
-    for pair in names.chunks_exact(2) {
-        let (field, alias) = (pair[0].string()?, pair[1].string()?);
+fn host_directive_binding_mapping<'a>(
+    names: &[AstValue<'a>],
+) -> Result<BindingMapping<'a>, LinkError> {
+    let mut mapping = BindingMapping::new();
+    for [field, alias] in names.as_chunks::<2>().0 {
+        let (field, alias) = (field.string()?, alias.string()?);
         match mapping.iter_mut().find(|(f, _)| *f == field) {
             Some(entry) => entry.1 = alias,
             None => mapping.push((field, alias)),
