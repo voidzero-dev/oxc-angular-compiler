@@ -3293,8 +3293,9 @@ fn strip_typescript(
         oxc_ast::builder::AstBuilder::new(allocator),
         imported_enum_reads,
     );
-    let has_dropped_imports =
-        imported_enum_reads.is_some_and(|reads| !reads.dropped_imports.is_empty());
+    let has_dropped_imports = imported_enum_reads.is_some_and(|reads| {
+        !reads.dropped_imports.is_empty() || !reads.dropped_exports.is_empty()
+    });
     if !ambient_reads.is_empty() || has_dropped_imports {
         oxc_ast_visit::VisitMut::visit_program(&mut ambient_reads, &mut program);
         ambient_reads.drop_imports(&mut program);
@@ -6869,6 +6870,7 @@ fn transform_angular_file_aot(
         for name in &reads.dropped_imports {
             import_elision_mut.force_elide(Ident::from_in(name.as_str(), allocator));
         }
+        import_elision_mut.elide_exports(std::mem::take(&mut reads.dropped_exports));
     }
     let elision_edits = import_elision_edits(source, &parser_ret.program, &import_elision_mut);
 
