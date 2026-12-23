@@ -2857,7 +2857,10 @@ mod interpolation_comment_and_no_tokens {
 
     fn errors_and_count(text: &str) -> (Vec<String>, usize) {
         let allocator = Allocator::default();
+        // As in a template, each interpolation has a token.
+        let spans = vec![Span::empty(0); text.matches("{{").count()];
         let result = Parser::for_interpolation(&allocator, text, 0)
+            .with_interpolation_spans(spans)
             .parse_interpolation("{{", "}}")
             .expect("an interpolation");
         let count = match &result.ast {

@@ -377,11 +377,11 @@ fn event_key_span(name: &str, key_span: Span) -> Span {
 
 /// Where Angular's `parseInterpolation` reports the errors of an interpolation's
 /// `index`th expression: at token `2 * index + 1` of the text or attribute value
-/// (`interpolatedTokens[i * 2 + 1]`), else at `span`, the whole value. That token is
-/// the interpolation's `{{ }}` unless an HTML entity comes before it (`&amp; {{ a + }}`
-/// is reported at the `&amp;`).
-fn interpolation_error_span(tokens: &[InterpolatedToken<'_>], index: usize, span: Span) -> Span {
-    tokens.get(2 * index + 1).map_or(span, |token| token.span)
+/// (`interpolatedTokens[i * 2 + 1]`). That token is the interpolation's `{{ }}` unless
+/// an HTML entity comes before it (`&amp; {{ a + }}` is reported at the `&amp;`).
+/// `None` when there is no such token: then the errors are at the whole value, and print it.
+fn interpolation_error_span(tokens: &[InterpolatedToken<'_>], index: usize) -> Option<Span> {
+    tokens.get(2 * index + 1).map(|token| token.span)
 }
 
 /// Angular's `getIndexMapForOriginalTemplate(tokens)`: for each token end, the UTF-16
@@ -5930,13 +5930,14 @@ impl<'a> HtmlToR3Transform<'a> {
 
             let offset = index_map.get_or_insert_with(|| TemplateIndexMap::new(tokens)).get(column)
                 + START.len();
+            let at = interpolation_error_span(tokens, expressions.len());
             let parse_result = self.binding_parser.parse_interpolation_part(
                 expr_text,
                 expr_span(full_start, expr_start, expr_end),
                 offset,
+                at.is_none().then_some(input),
             );
-            let at = interpolation_error_span(tokens, expressions.len(), span);
-            errors.push((parse_result.errors, at));
+            errors.push((parse_result.errors, at.unwrap_or(span)));
             expressions.push(parse_result.ast);
         }
 

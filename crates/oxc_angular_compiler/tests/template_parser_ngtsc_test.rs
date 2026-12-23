@@ -347,3 +347,48 @@ fn an_open_bracket_in_an_attribute_name() {
         ("<div><b [a=\"b\">x</b></div>", &[(26, "Unexpected character \"EOF\"")]),
     ]);
 }
+
+/// The character after each `//` in an interpolation is part of it, so a `}}` there does not end
+/// it. An expression that has no token of its own is reported at the whole text.
+#[test]
+fn comments_in_interpolations() {
+    assert_output(&[
+        ("{{ a //}} b }}", "if(rf&1){text(0);}if(rf&2){textInterpolate1(\"\",ctx.a,\" b }}\");}"),
+        (
+            "{{ a // b //}} c }}",
+            "if(rf&1){text(0);}if(rf&2){textInterpolate1(\"\",ctx.a,\" c }}\");}",
+        ),
+        (
+            "<b title=\"{{ a //}} b }}\"></b>",
+            "if(rf&1){element(0,\"b\",0);}if(rf&2){property(\"title\",interpolate1(\"\",ctx.a,\" b }}\"));}",
+        ),
+    ]);
+    assert_errors(&[
+        (
+            "{{ a //}} y {{ >= }}",
+            &[(0, "Unexpected token >= at column 2 in [{{ a //}} y {{ >= }}]")],
+        ),
+        ("&amp;{{ a //}} y {{ >= }}", &[(5, "Unexpected token >= at column 2 in [ >= ]")]),
+        (
+            "<b title=\"{{ a //}} y {{ >= }}\"></b>",
+            &[(10, "Unexpected token >= at column 2 in [{{ a //}} y {{ >= }}]")],
+        ),
+        ("{{ a //", &[(7, "Unexpected character \"EOF\"")]),
+        ("<b title=\"{{ a //\"></b>", &[(23, "Unexpected character \"EOF\"")]),
+        ("<b title={{a//}}y>x</b>", &[(0, "Opening tag \"b\" not terminated.")]),
+    ]);
+}
+
+/// As in a text, an interpolation in an attribute value ends at a tag start, but the value is read
+/// as a whole.
+#[test]
+fn a_tag_start_ends_an_interpolation_in_an_attribute() {
+    assert_output(&[(
+        "<b title=\"{{ a <b }}\"></b>",
+        "if(rf&1){element(0,\"b\",0);}if(rf&2){property(\"title\",interpolate(ctx.a<ctx.b));}",
+    )]);
+    assert_errors(&[(
+        "<b title=\"{{ a <b >= }}\"></b>",
+        &[(10, "Unexpected end of expression:  a <b >=  at the end of the expression [ a <b >= ]")],
+    )]);
+}

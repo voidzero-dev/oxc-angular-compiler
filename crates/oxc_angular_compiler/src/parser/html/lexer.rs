@@ -1363,7 +1363,7 @@ impl<'a> HtmlLexer<'a> {
             if needs_text_before {
                 self.tokens.push(HtmlToken::with_part(HtmlTokenType::Text, "", start, start));
             }
-            self.scan_interpolation(start);
+            self.scan_interpolation(HtmlTokenType::Interpolation, false, |_| false);
             // Emit empty Text token after interpolation
             let after_interp = self.index;
             self.tokens.push(HtmlToken::with_part(
@@ -1839,114 +1839,90 @@ impl<'a> HtmlLexer<'a> {
         }
     }
 
-    /// Scans an interpolation.
-    fn scan_interpolation(&mut self, start: u32) {
-        // Skip start delimiter
-        for _ in 0..self.interpolation_start.len() {
+    /// Scans an interpolation, whose start marker is at the cursor, as Angular's `_consumeInterpolation`: up to its
+    /// end marker outside quotes, or before a tag start (kept by Angular for backward compatibility), a NUL (which
+    /// its cursor peeks as EOF) or where `ends` says. Once in a `//` comment, no quote starts, but the end marker
+    /// still counts.
+    ///
+    /// Returns false when Angular's cursor throws, with the interpolation lost: at the end of the input after a `//`
+    /// or a backslash, or in a tag (`in_tag`) at a bad escape.
+    fn scan_interpolation(
+        &mut self,
+        token_type: HtmlTokenType,
+        in_tag: bool,
+        ends: impl Fn(&Self) -> bool,
+    ) -> bool {
+        let start = self.index;
+        for _ in 0..self.interpolation_start.chars().count() {
             self.advance();
         }
-
-        // Find end delimiter, handling quoted strings and comments
-        // Angular behavior:
-        // - `}}` ends the interpolation unless we're inside a quoted string
-        // - `//` starts a comment that lasts until `}}` (quotes in comments are ignored)
-        // - Mismatched quotes will capture everything up to EOF
         let expr_start = self.index;
+        let mut expr_end = None;
         let mut in_quote: Option<char> = None;
         let mut in_comment = false;
-
-        // A NUL ends the interpolation, even inside a quote, as in Angular.
-        while self.index < self.length && self.peek() != chars::EOF {
-            let ch = self.peek();
-
-            // Check for tag start - break out of interpolation
-            // (This is for backward compatibility with Angular's behavior)
-            if self.is_tag_start() {
-                // End interpolation token without the closing marker
-                let expr = &self.input[expr_start as usize..self.index as usize];
-                let normalized_expr = self.normalize_plain_line_endings(expr);
-                let parts = vec![self.interpolation_start.to_string(), normalized_expr];
-                self.tokens.push(HtmlToken::new(
-                    HtmlTokenType::Interpolation,
-                    parts,
-                    start,
-                    self.index,
-                ));
-                return;
+        while self.index < self.length && self.peek() != chars::EOF && !ends(self) {
+            if in_tag && self.stop_attr_value_at_bad_escape(expr_start, expr_start) {
+                return false;
             }
-
-            // When not in a quote, check for end delimiter first
-            // (comments don't prevent }} from ending the interpolation)
-            if in_quote.is_none() && self.starts_with(self.interpolation_end) {
+            if self.is_tag_start() {
                 break;
             }
-
-            // Handle escape sequences - skip the escaped char
-            if ch == '\\' {
-                self.advance(); // skip backslash
-                if self.index < self.length {
-                    self.advance(); // skip escaped char
+            if in_quote.is_none() {
+                if self.starts_with(self.interpolation_end) {
+                    expr_end = Some(self.index);
+                    for _ in 0..self.interpolation_end.chars().count() {
+                        self.advance();
+                    }
+                    // Moving past the end onto a bad escape throws before the interpolation token is made.
+                    if in_tag && self.stop_attr_value_at_bad_escape(self.index, self.index) {
+                        return false;
+                    }
+                    break;
                 }
-                continue;
-            }
-
-            // If we're in a quote, check for quote end
-            if let Some(quote_char) = in_quote {
-                if ch == quote_char {
-                    in_quote = None;
-                }
-                self.advance();
-                continue;
-            }
-
-            // Not in a quote - check for // comment start
-            // (once in comment, quotes are ignored until we hit }})
-            if !in_comment && self.starts_with("//") {
-                in_comment = true;
-                self.advance();
-                self.advance();
-                // Like Angular, also take the character after `//` before checking again.
-                if self.peek() == '\\' {
+                // The character after the `//` is read below, so an end marker or a quote right after it does not count.
+                if self.starts_with("//") {
+                    in_comment = true;
                     self.advance();
+                    self.advance();
+                    if self.stop_interpolation_at_end(in_tag) {
+                        return false;
+                    }
+                }
+            }
+            let ch = self.advance();
+            if ch == '\\' {
+                // The next character is escaped.
+                if self.stop_interpolation_at_end(in_tag) {
+                    return false;
                 }
                 self.advance();
-                continue;
-            }
-
-            // Check for quote start (only when not in a comment)
-            if !in_comment && (ch == '"' || ch == '\'' || ch == '`') {
+            } else if Some(ch) == in_quote {
+                in_quote = None;
+            } else if !in_comment && in_quote.is_none() && matches!(ch, '"' | '\'' | '`') {
                 in_quote = Some(ch);
-                self.advance();
-                continue;
-            }
-
-            self.advance();
-        }
-
-        let expr = &self.input[expr_start as usize..self.index as usize];
-
-        // Skip end delimiter if present
-        let has_end = self.starts_with(self.interpolation_end);
-        if has_end {
-            for _ in 0..self.interpolation_end.len() {
-                self.advance();
             }
         }
 
-        // Create interpolation token with parts: [startMarker, expression, endMarker]
-        // Normalize line endings in the expression (CRLF -> LF, CR -> LF)
-        let normalized_expr = self.normalize_plain_line_endings(expr);
-        let parts = if has_end {
-            vec![
-                self.interpolation_start.to_string(),
-                normalized_expr,
-                self.interpolation_end.to_string(),
-            ]
-        } else {
-            vec![self.interpolation_start.to_string(), normalized_expr]
-        };
+        // The parts are [start marker, expression, end marker], without the end marker when there is none.
+        let expr = &self.input[expr_start as usize..expr_end.unwrap_or(self.index) as usize];
+        let mut parts =
+            vec![self.interpolation_start.to_string(), self.normalize_plain_line_endings(expr)];
+        if expr_end.is_some() {
+            parts.push(self.interpolation_end.to_string());
+        }
+        self.tokens.push(HtmlToken::new(token_type, parts, start, self.index));
+        true
+    }
 
-        self.tokens.push(HtmlToken::new(HtmlTokenType::Interpolation, parts, start, self.index));
+    /// At the end of the input, reports what Angular's cursor throws when `_consumeInterpolation` moves past it, which
+    /// also stops the tag it is in. Returns whether the cursor was there.
+    fn stop_interpolation_at_end(&mut self, in_tag: bool) -> bool {
+        if self.index < self.length {
+            return false;
+        }
+        self.error(EOF_ERROR);
+        self.tag_stopped |= in_tag;
+        true
     }
 
     /// Scans a tag.
@@ -3002,7 +2978,8 @@ impl<'a> HtmlLexer<'a> {
                 }
                 if self.starts_with(self.interpolation_start) {
                     self.push_attr_value_text(text_start, self.index);
-                    if !self.scan_unquoted_value_interpolation() {
+                    let ends = |lexer: &Self| Self::is_name_end(lexer.peek());
+                    if !self.scan_interpolation(HtmlTokenType::AttrValueInterpolation, true, ends) {
                         return;
                     }
                     text_start = self.index;
@@ -3031,62 +3008,6 @@ impl<'a> HtmlLexer<'a> {
             // Angular ends the text token it is in, so an empty value has one too.
             self.push_attr_value_text(text_start, self.index);
         }
-    }
-
-    /// Scans an interpolation in an unquoted attribute value, as Angular's `_consumeInterpolation` with `isNameEnd`
-    /// as the premature end: it stops at the interpolation end, or before a character that ends the value. A
-    /// backslash makes it skip the next character, and in a backtick string the interpolation end does not count.
-    /// Returns false when it stopped at a bad escape, with the interpolation lost.
-    fn scan_unquoted_value_interpolation(&mut self) -> bool {
-        let interp_start = self.index;
-        for _ in 0..self.interpolation_start.chars().count() {
-            self.advance();
-        }
-        let expr_start = self.index;
-        let mut in_quote = false;
-        let mut has_end = false;
-        let mut expr_end = self.index;
-        while !Self::is_name_end(self.peek()) {
-            if self.stop_attr_value_at_bad_escape(expr_start, expr_start) {
-                return false;
-            }
-            if !in_quote && self.starts_with(self.interpolation_end) {
-                expr_end = self.index;
-                for _ in 0..self.interpolation_end.chars().count() {
-                    self.advance();
-                }
-                // Moving past the end onto a bad escape throws before the interpolation token is made.
-                if self.stop_attr_value_at_bad_escape(self.index, self.index) {
-                    return false;
-                }
-                has_end = true;
-                break;
-            }
-            let ch = self.advance();
-            if ch == '\\' {
-                if self.index < self.length {
-                    self.advance();
-                }
-            } else if ch == '`' {
-                in_quote = !in_quote;
-            }
-        }
-        if !has_end {
-            expr_end = self.index;
-        }
-        let expr = &self.input[expr_start as usize..expr_end as usize];
-        let mut parts =
-            vec![self.interpolation_start.to_string(), self.normalize_plain_line_endings(expr)];
-        if has_end {
-            parts.push(self.interpolation_end.to_string());
-        }
-        self.tokens.push(HtmlToken::new(
-            HtmlTokenType::AttrValueInterpolation,
-            parts,
-            interp_start,
-            self.index,
-        ));
-        true
     }
 
     /// In a tag, Angular's cursor throws a `CursorError` when it moves onto a bad escape, which `_consumeTagOpen`
@@ -3176,81 +3097,10 @@ impl<'a> HtmlLexer<'a> {
                 // Emit any accumulated text first (or empty text token if at start of interpolation)
                 self.push_attr_value_text(text_start, self.index);
 
-                // Handle interpolation inside attribute value
-                let interp_start = self.index;
-                for _ in 0..self.interpolation_start.len() {
-                    self.advance();
+                let ends = |lexer: &Self| lexer.peek() == quote;
+                if !self.scan_interpolation(HtmlTokenType::AttrValueInterpolation, true, ends) {
+                    return;
                 }
-
-                // Track quote state inside interpolation (Angular's _consumeInterpolation logic)
-                let mut in_interp_quote: Option<char> = None;
-                let expr_start = self.index;
-
-                // Angular's loop structure:
-                // - prematureEndPredicate (attribute quote check) is in the while condition
-                // - interpolation end `}}` is only checked when NOT in a quote
-                while self.peek() != chars::EOF && self.peek() != quote {
-                    if self.stop_attr_value_at_bad_escape(expr_start, expr_start) {
-                        return;
-                    }
-                    // Check for interpolation end ONLY when not in a quote
-                    if in_interp_quote.is_none() && self.starts_with(self.interpolation_end) {
-                        break;
-                    }
-
-                    // Read character and advance (matches Angular's flow)
-                    let ch = self.advance();
-
-                    // Handle backslash escapes - ALWAYS skip next char after backslash
-                    // This matches Angular's behavior at lines 1222-1224 of lexer.ts
-                    if ch == '\\' {
-                        if self.index < self.length {
-                            self.advance(); // skip escaped char
-                        }
-                        continue;
-                    }
-
-                    // Track quote state
-                    if let Some(q) = in_interp_quote {
-                        if ch == q {
-                            in_interp_quote = None;
-                        }
-                    } else if ch == '"' || ch == '\'' || ch == '`' {
-                        // Entering a new quoted string
-                        in_interp_quote = Some(ch);
-                    }
-                }
-                let expr = &self.input[expr_start as usize..self.index as usize];
-
-                let has_end = self.starts_with(self.interpolation_end);
-                if has_end {
-                    for _ in 0..self.interpolation_end.len() {
-                        self.advance();
-                    }
-                    // Moving past the end onto a bad escape throws before the interpolation token is made.
-                    if self.stop_attr_value_at_bad_escape(self.index, self.index) {
-                        return;
-                    }
-                }
-
-                // For interpolations that are cut off by the quote but have the closing marker,
-                // include the closing marker in parts
-                let parts = if has_end {
-                    vec![
-                        self.interpolation_start.to_string(),
-                        expr.to_string(),
-                        self.interpolation_end.to_string(),
-                    ]
-                } else {
-                    vec![self.interpolation_start.to_string(), expr.to_string()]
-                };
-
-                self.tokens.push(HtmlToken::new(
-                    HtmlTokenType::AttrValueInterpolation,
-                    parts,
-                    interp_start,
-                    self.index,
-                ));
 
                 // Emit empty text token after interpolation
                 text_start = self.index;

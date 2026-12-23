@@ -162,14 +162,17 @@ impl<'a> BindingParser<'a> {
 
     /// Parses one expression of an interpolation as `parse_binding` does, with Angular's
     /// `offset` of the expression in the template text (the UTF-16 index just past its
-    /// `{{`), which some error locations use.
+    /// `{{`), which some error locations use. Errors print `error_input`, if any,
+    /// instead of `value`.
     pub fn parse_interpolation_part(
         &self,
         value: &'a str,
         span: Span,
         interpolation_offset: usize,
+        error_input: Option<&'a str>,
     ) -> ParseResult<'a> {
         Parser::with_offset(self.allocator, value, span.start)
+            .with_error_input(error_input)
             .with_interpolation_offset(interpolation_offset)
             .parse_simple_binding()
     }
@@ -227,9 +230,7 @@ impl<'a> BindingParser<'a> {
         value: &'a str,
         span: Span,
     ) -> Option<ParseResult<'a>> {
-        Parser::for_interpolation(self.allocator, value, span.start)
-            .without_tokens()
-            .parse_interpolation("{{", "}}")
+        self.parse_default_interpolation(value, span, std::vec::Vec::new())
     }
 
     /// Parses an interpolation with default delimiters (`{{` and `}}`).

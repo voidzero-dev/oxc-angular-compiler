@@ -127,12 +127,9 @@ pub struct Parser<'a> {
     /// text: Angular's `offset`, which its "Expected identifier for property access"
     /// location adds to a span end. 0 elsewhere.
     interpolation_offset: usize,
-    /// The input that error messages print, when it is not `source`: Angular's
-    /// interpolation parsed without tokens prints the whole text, not the expression.
+    /// The input that error messages print, when it is not `source`: for an expression
+    /// of an interpolation without a token, Angular prints the whole text.
     error_input: Option<&'a str>,
-    /// For `parse_interpolation`: parse as Angular does without interpolation tokens,
-    /// so the expressions' errors print the whole input.
-    without_tokens: bool,
     /// How deep an expression may nest: `MAX_EXPRESSION_DEPTH`, or the lower limit
     /// of `with_depth_limits`.
     max_depth: usize,
@@ -167,7 +164,6 @@ impl<'a> Parser<'a> {
             interpolation_spans: std::vec::Vec::new(),
             interpolation_offset: 0,
             error_input: None,
-            without_tokens: false,
             max_depth: depth_limits().expression,
             nesting: 0,
             too_deep: false,
@@ -202,7 +198,6 @@ impl<'a> Parser<'a> {
             interpolation_spans: std::vec::Vec::new(),
             interpolation_offset: 0,
             error_input: None,
-            without_tokens: false,
             max_depth: depth_limits().expression,
             nesting: 0,
             too_deep: false,
@@ -211,19 +206,18 @@ impl<'a> Parser<'a> {
 
     /// Sets the template spans of the interpolations in the input (the interpolation
     /// tokens'), so that `parse_interpolation` reports an expression's errors at its
-    /// `{{ }}`, as Angular does when given the tokens.
+    /// `{{ }}`, as Angular does when given the tokens. The errors of an expression that
+    /// has none print the whole input.
     #[must_use]
     pub fn with_interpolation_spans(mut self, spans: std::vec::Vec<oxc_span::Span>) -> Self {
         self.interpolation_spans = spans;
         self
     }
 
-    /// Makes `parse_interpolation` work as Angular's `parseInterpolation` with no
-    /// interpolation tokens (ICU placeholders): the expressions' errors print the whole
-    /// input, with columns still counted in the expression.
+    /// Sets the input that error messages print, with columns still counted in `source`.
     #[must_use]
-    pub fn without_tokens(mut self) -> Self {
-        self.without_tokens = true;
+    pub fn with_error_input(mut self, input: Option<&'a str>) -> Self {
+        self.error_input = input;
         self
     }
 
@@ -1026,7 +1020,8 @@ impl<'a> Parser<'a> {
                     );
                     utf16_cursor.0 = expr_start;
                     expr_parser.interpolation_offset = utf16_cursor.1;
-                    if self.without_tokens {
+                    let interpolation_span = self.interpolation_spans.get(expressions.len());
+                    if interpolation_span.is_none() {
                         expr_parser.error_input = Some(self.source);
                     }
                     let result = expr_parser.parse_simple_binding();
@@ -1038,7 +1033,7 @@ impl<'a> Parser<'a> {
                     // With the interpolation's span known, its errors are placed
                     // there: only the offsets, as the error has no file to point into.
                     let mut errors = result.errors;
-                    if let Some(span) = self.interpolation_spans.get(expressions.len()) {
+                    if let Some(span) = interpolation_span {
                         for error in &mut errors {
                             error.span.start.offset = span.start;
                             error.span.full_start.offset = span.start;
