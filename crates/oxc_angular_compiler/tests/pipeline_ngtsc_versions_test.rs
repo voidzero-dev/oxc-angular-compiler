@@ -137,6 +137,20 @@ fn a_regular_expression_with_state_is_not_shared() {
 }
 
 #[test]
+fn a_regular_expression_in_a_switch_is_not_shared() {
+    check(
+        LATEST,
+        "@switch (/a/.test(x)) {@case (true) {x}}",
+        &["ɵɵconditional((((tmp_0_0=/a/.test(ctx.x))===true)?0:-1))"],
+    );
+    check(
+        LATEST,
+        "@switch (x) {@case (/a/) {x}}",
+        &["const_c0=/a/;", "ɵɵconditional((((tmp_0_0=ctx.x)===_c0)?0:-1))"],
+    );
+}
+
+#[test]
 fn the_sticky_flag_was_shared_before_22_0_1() {
     let template = "{{ /a/y.test(x) }}{{ /a/g.test(x) }}";
     check(
