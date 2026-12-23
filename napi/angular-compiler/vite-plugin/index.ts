@@ -276,6 +276,21 @@ export interface PluginOptions {
   i18nPreserveWhitespaceForLegacyExtraction?: boolean
 
   /**
+   * Angular's `i18nNormalizeLineEndingsInICUs` compiler option. When `true`,
+   * CRLF in the switch value of an ICU of a `templateUrl` file is read as LF,
+   * as everywhere else in a template. Set it to the value that the
+   * translations were extracted with. Default: `false`, as in ngtsc.
+   */
+  i18nNormalizeLineEndingsInICUs?: boolean
+
+  /**
+   * Angular's `onlyExplicitDeferDependencyImports` compiler option. When
+   * `true`, `@defer` loads only the classes of `deferredImports` with a dynamic
+   * `import()`, none of `imports`. Default: `false`, as in ngtsc.
+   */
+  onlyExplicitDeferDependencyImports?: boolean
+
+  /**
    * Angular's `forbidOrphanComponents` compiler option: each component's
    * `ɵsetClassDebugInfo` call gets `forbidOrphanRendering: true`, so in dev mode
    * (with JIT support) the runtime throws NG0981 when a non-standalone component
@@ -404,6 +419,8 @@ const TSCONFIG_OPTIONS = [
   'preserveWhitespaces',
   'enableI18nLegacyMessageIdFormat',
   'i18nPreserveWhitespaceForLegacyExtraction',
+  'i18nNormalizeLineEndingsInICUs',
+  'onlyExplicitDeferDependencyImports',
   'forbidOrphanComponents',
   'strictInjectionParameters',
   'strictStandalone',
@@ -594,6 +611,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     enableI18nLegacyMessageIdFormat: options.enableI18nLegacyMessageIdFormat ?? false,
     i18nPreserveWhitespaceForLegacyExtraction:
       options.i18nPreserveWhitespaceForLegacyExtraction ?? true,
+    i18nNormalizeLineEndingsInICUs: options.i18nNormalizeLineEndingsInICUs ?? false,
+    onlyExplicitDeferDependencyImports: options.onlyExplicitDeferDependencyImports ?? false,
     forbidOrphanComponents: options.forbidOrphanComponents ?? false,
     strictInjectionParameters: options.strictInjectionParameters ?? false,
     strictStandalone: options.strictStandalone ?? false,
@@ -1188,6 +1207,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       enableI18nLegacyMessageIdFormat: pluginOptions.enableI18nLegacyMessageIdFormat,
       i18nPreserveWhitespaceForLegacyExtraction:
         pluginOptions.i18nPreserveWhitespaceForLegacyExtraction,
+      i18nNormalizeLineEndingsInICUs: pluginOptions.i18nNormalizeLineEndingsInICUs,
+      onlyExplicitDeferDependencyImports: pluginOptions.onlyExplicitDeferDependencyImports,
       forbidOrphanComponents: pluginOptions.forbidOrphanComponents,
       strictInjectionParameters: pluginOptions.strictInjectionParameters,
       strictStandalone: pluginOptions.strictStandalone,
@@ -1431,6 +1452,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       enableI18nLegacyMessageIdFormat: pluginOptions.enableI18nLegacyMessageIdFormat,
       i18nPreserveWhitespaceForLegacyExtraction:
         pluginOptions.i18nPreserveWhitespaceForLegacyExtraction,
+      i18nNormalizeLineEndingsInICUs: pluginOptions.i18nNormalizeLineEndingsInICUs,
+      onlyExplicitDeferDependencyImports: pluginOptions.onlyExplicitDeferDependencyImports,
       forbidOrphanComponents: pluginOptions.forbidOrphanComponents,
       strictInjectionParameters: pluginOptions.strictInjectionParameters,
       strictStandalone: pluginOptions.strictStandalone,
@@ -1456,13 +1479,6 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           `The plugin does not apply the tsconfig's value: this build uses ${used[option]}. ` +
           `To align them, pass \`${option}: ${suggested}\` to angular() ` +
           `(or change the tsconfig).`,
-      )
-    }
-    if (fromTsconfig.i18nNormalizeLineEndingsInICUs === true) {
-      logger.warn(
-        `[@oxc-angular/vite] ${name} sets angularCompilerOptions.i18nNormalizeLineEndingsInICUs ` +
-          `to true, which the plugin does not support: a CRLF line ending in the ` +
-          `expression of an ICU stays in the message.`,
       )
     }
   }

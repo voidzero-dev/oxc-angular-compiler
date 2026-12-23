@@ -1275,6 +1275,31 @@ export interface TransformOptions {
    */
   i18nPreserveWhitespaceForLegacyExtraction?: boolean
   /**
+   * The `i18nNormalizeLineEndingsInICUs` Angular compiler option.
+   *
+   * When `true`, `\r\n` in the switch value of an ICU of a `templateUrl` file is read as `\n`,
+   * as everywhere else in a template, which changes the ids of the messages with such an ICU.
+   * Set it to the value that the translations were extracted with. Defaults to `false`.
+   */
+  i18nNormalizeLineEndingsInICUs?: boolean
+  /**
+   * The `externalRuntimeStyles` Angular compiler option, for a development server that serves
+   * the stylesheets itself.
+   *
+   * When `true`, the files of `styleUrl`, `styleUrls` and the template's stylesheet `<link>`s
+   * need no `resolvedResources`: the component names them, resolved against its file, in
+   * `ɵɵExternalStylesFeature`, and the runtime loads them. Inline styles stay in the
+   * component. Defaults to `false`.
+   */
+  externalRuntimeStyles?: boolean
+  /**
+   * The `onlyExplicitDeferDependencyImports` Angular compiler option.
+   *
+   * When `true`, `@defer` loads only the classes of `deferredImports` with a dynamic
+   * `import()`, none of `imports`. Defaults to `false`.
+   */
+  onlyExplicitDeferDependencyImports?: boolean
+  /**
    * The `forbidOrphanComponents` Angular compiler option
    * (`angularCompilerOptions.forbidOrphanComponents` in `tsconfig.json`).
    *

@@ -186,6 +186,8 @@ describe('other compiler options in the tsconfig', () => {
     preserveWhitespaces: true,
     enableI18nLegacyMessageIdFormat: true,
     i18nPreserveWhitespaceForLegacyExtraction: false,
+    i18nNormalizeLineEndingsInICUs: true,
+    onlyExplicitDeferDependencyImports: true,
     forbidOrphanComponents: true,
     strictStandalone: true,
     enableTemplateSourceLocations: true,
@@ -223,13 +225,6 @@ describe('other compiler options in the tsconfig', () => {
     expect(message).toContain("pass `compilationMode: 'partial'` to angular()")
     expect(await about(root, {}, 'serve')).toEqual([])
     expect(await about(root, { compilationMode: 'partial' })).toEqual([])
-  })
-
-  it('names an option the plugin does not have', async () => {
-    const root = project({ i18nNormalizeLineEndingsInICUs: true })
-    expect(await about(root, {})).toEqual([
-      expect.stringContaining('i18nNormalizeLineEndingsInICUs to true, which the plugin does not'),
-    ])
   })
 
   it('compiles with the plugin options', async () => {

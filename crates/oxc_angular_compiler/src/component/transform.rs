@@ -311,6 +311,27 @@ pub struct TransformOptions {
     /// Default: `true`, as in ngtsc.
     pub i18n_preserve_whitespace_for_legacy_extraction: bool,
 
+    /// Angular's `i18nNormalizeLineEndingsInICUs` compiler option: read `\r\n` in the switch value
+    /// of an ICU of a `templateUrl` file as `\n`, as everywhere else in a template. It changes the
+    /// ids of the messages with such an ICU. An inline template is always read that way.
+    ///
+    /// Default: `false`, as in ngtsc.
+    pub i18n_normalize_line_endings_in_icus: bool,
+
+    /// ngtsc's `externalRuntimeStyles` option, for a development server that serves the stylesheets:
+    /// the files of `styleUrl`, `styleUrls` and the template's `<link rel="stylesheet">`s are not
+    /// read. The component names them, resolved against its file, in
+    /// `ɵɵExternalStylesFeature`, and the runtime loads them. Inline styles stay in the component.
+    ///
+    /// Default: `false`, as in ngtsc.
+    pub external_runtime_styles: bool,
+
+    /// Angular's `onlyExplicitDeferDependencyImports` compiler option: `@defer` loads only the
+    /// classes of `deferredImports` with a dynamic `import()`, none of `imports`.
+    ///
+    /// Default: `false`, as in ngtsc.
+    pub only_explicit_defer_dependency_imports: bool,
+
     /// Angular's `forbidOrphanComponents` compiler option: every component's
     /// `ɵsetClassDebugInfo` call gets `forbidOrphanRendering: true`, so that in dev
     /// mode (with JIT support) the runtime throws NG0981 when a non-standalone
@@ -453,6 +474,9 @@ impl Default for TransformOptions {
             compilation_mode: crate::CompilationMode::Full,
             enable_i18n_legacy_message_id_format: false,
             i18n_preserve_whitespace_for_legacy_extraction: true,
+            i18n_normalize_line_endings_in_icus: false,
+            external_runtime_styles: false,
+            only_explicit_defer_dependency_imports: false,
             forbid_orphan_components: false,
             enable_template_source_locations: false,
             root_dirs: None,
@@ -6047,8 +6071,10 @@ fn transform_angular_file_aot(
                 if let Some(template_url) = &metadata.template_url {
                     result.dependencies.push(template_url.to_string());
                 }
-                for style_url in &metadata.style_urls {
-                    result.dependencies.push(style_url.to_string());
+                if !options.external_runtime_styles {
+                    for style_url in &metadata.style_urls {
+                        result.dependencies.push(style_url.to_string());
+                    }
                 }
 
                 result.unprocessed_styles.extend(use_processed_styles(
@@ -6060,7 +6086,7 @@ fn transform_angular_file_aot(
 
                 // 3. Resolve external styles and merge into metadata
                 let missing_style_urls =
-                    resolve_styles(allocator, &mut metadata, resolved_resources);
+                    resolve_styles(allocator, &mut metadata, resolved_resources, path, options);
 
                 // 4. Resolve template from inline or external source
                 let (template_source, missing_template_url) =
@@ -8409,7 +8435,8 @@ pub fn compile_component_hmr_update(
     let styles_known = metadata.styles_resolved;
     update.unprocessed_styles =
         use_processed_styles(allocator, &mut metadata.styles, None, options);
-    update.missing_style_urls = resolve_styles(allocator, &mut metadata, Some(resources));
+    update.missing_style_urls =
+        resolve_styles(allocator, &mut metadata, Some(resources), path, options);
     let (template, missing_template_url) = resolve_template(&metadata, Some(resources));
     if missing_template_url.is_some() {
         update.missing_template_url = missing_template_url;
@@ -9116,7 +9143,8 @@ type DeferBlockDependencies<'a> = std::vec::Vec<(Span, std::vec::Vec<Ident<'a>>)
 /// and partial compilations (#313). Returns what each block uses, keyed by the
 /// block's span, when the blocks get their own dependency functions, and the
 /// names now lazy-loaded, which join `metadata.deferred_imports`. Needs
-/// cross-file analysis for the selectors; skipped under HMR, like ngc.
+/// cross-file analysis for the selectors. Under HMR the blocks' functions name
+/// eager dependencies only, like ngc's (`canDeferDeps`).
 ///
 /// `own` is the component itself when a `@defer` block uses it: with nothing
 /// else to resolve, its blocks still get a function that lists it.
@@ -9146,7 +9174,6 @@ fn resolve_implicit_defer<'a>(
     }
     if let Some(import_selector) = import_selector
         && let Some(can_defer) = can_defer
-        && !options.hmr
         && let Some(DeferCandidates { candidates, block_only, marked }) =
             implicit_defer_candidates(metadata, nodes, own, import_selector)
     {
@@ -9156,9 +9183,12 @@ fn resolve_implicit_defer<'a>(
         // class two entries name is listed once (`seenDeps` in
         // `resolveAllDeferredDependencies`).
         let mut deferred = std::vec::Vec::new();
-        for &name in &block_only {
-            if !deferred.contains(&name) && marked.contains(&name) && can_defer(&name, &marked) {
-                deferred.push(name);
+        if !options.hmr && !options.only_explicit_defer_dependency_imports {
+            for &name in &block_only {
+                if !deferred.contains(&name) && marked.contains(&name) && can_defer(&name, &marked)
+                {
+                    deferred.push(name);
+                }
             }
         }
         // ngc's full compilation gives each `@defer` block its own dependency
@@ -9186,7 +9216,12 @@ fn resolve_implicit_defer<'a>(
         // dependency function per block, an entry used only inside `@defer`
         // blocks leaves it even when it can't be lazy-loaded: the blocks'
         // functions provide it. Otherwise only the deferred entries leave.
-        let removed = if defer_block_dependencies.is_some() { &block_only } else { &deferred };
+        // With HMR all stay: they have to fit whatever template comes next.
+        let removed = if defer_block_dependencies.is_some() && !options.hmr {
+            &block_only
+        } else {
+            &deferred
+        };
         if !removed.is_empty() {
             let is_removed = |name: &str| removed.iter().any(|d| d.as_str() == name);
             metadata.imports.retain(|name| !is_removed(name.as_str()));
@@ -9395,6 +9430,8 @@ fn compile_component_full<'a>(
         enable_let_syntax: true,
         // Always enable ICU expansion forms - Angular forces this in template.ts:152
         tokenize_expansion_forms: true,
+        i18n_normalize_line_endings_in_icus: options.i18n_normalize_line_endings_in_icus
+            || (metadata.template_url.is_none() && metadata.template_span.is_some()),
         syntax,
         ..Default::default()
     };
@@ -9532,9 +9569,21 @@ fn compile_component_full<'a>(
     // `resourceLoader`), so they come right after those. The template's `<style>`s come
     // last, after the decorator's `styles`.
     let mut missing_link_urls = Vec::new();
-    let template_style_urls: Vec<String> =
-        r3_result.style_urls.iter().map(ToString::to_string).collect();
-    if let Some(resources) = resolved_resources {
+    let template_style_urls: Vec<String> = if options.external_runtime_styles {
+        add_external_styles(
+            allocator,
+            metadata,
+            r3_result.style_urls.iter().copied(),
+            file_path,
+            options,
+        );
+        Vec::new()
+    } else {
+        r3_result.style_urls.iter().map(ToString::to_string).collect()
+    };
+    if let Some(resources) = resolved_resources
+        && !options.external_runtime_styles
+    {
         let mut linked = std::vec::Vec::new();
         for style_url in &r3_result.style_urls {
             if let Some(style_contents) = resources.styles.get(style_url.as_str()) {
@@ -10396,10 +10445,18 @@ fn resolve_styles<'a>(
     allocator: &'a Allocator,
     metadata: &mut ComponentMetadata<'a>,
     resources: Option<&ResolvedResources>,
+    path: &str,
+    options: &TransformOptions,
 ) -> Vec<String> {
     use oxc_allocator::FromIn;
 
     let mut missing = Vec::new();
+
+    if options.external_runtime_styles {
+        let urls: std::vec::Vec<_> = metadata.style_urls.iter().copied().collect();
+        add_external_styles(allocator, metadata, urls, path, options);
+        return missing;
+    }
 
     if let Some(resources) = resources {
         let own = std::mem::replace(&mut metadata.styles, OxcVec::new_in(&allocator));
@@ -10420,6 +10477,22 @@ fn resolve_styles<'a>(
     }
 
     missing
+}
+
+/// Adds the stylesheets `urls` of the component in the file `path` to those the runtime loads
+/// (`externalRuntimeStyles`).
+fn add_external_styles<'a>(
+    allocator: &'a Allocator,
+    metadata: &mut ComponentMetadata<'a>,
+    urls: impl IntoIterator<Item = Ident<'a>>,
+    path: &str,
+    options: &TransformOptions,
+) {
+    let root_dirs = options.root_dirs.as_deref();
+    metadata.external_styles.extend(urls.into_iter().map(|url| {
+        let file = super::source_locations::resource_path(path, url.as_str(), root_dirs);
+        Ident::from(&*allocator.alloc_str(&file))
+    }));
 }
 
 /// Compile a component template to JavaScript.
@@ -10559,6 +10632,7 @@ pub fn compile_template_to_js_with_options<'a>(
     let parse_options = ParseTemplateOptions {
         // Use preserve_whitespaces from options, defaulting to false (Angular's default)
         preserve_whitespaces: options.preserve_whitespaces.unwrap_or(false),
+        i18n_normalize_line_endings_in_icus: options.i18n_normalize_line_endings_in_icus,
         // Enable modern syntax features (block syntax, let declarations)
         enable_block_syntax: true,
         enable_let_syntax: true,
@@ -10779,6 +10853,7 @@ pub fn compile_template_for_hmr<'a>(
     let parse_options = ParseTemplateOptions {
         // Use preserve_whitespaces from options, defaulting to false (Angular's default)
         preserve_whitespaces: options.preserve_whitespaces.unwrap_or(false),
+        i18n_normalize_line_endings_in_icus: options.i18n_normalize_line_endings_in_icus,
         enable_block_syntax: true,
         enable_let_syntax: true,
         tokenize_expansion_forms: true,
@@ -11521,7 +11596,7 @@ pub fn compile_template_for_linker<'a>(
     let html_result = parser.parse();
 
     if !html_result.errors.is_empty() {
-        let template_origin = TemplateOrigin::Unknown;
+        let template_origin = template_origin();
         diagnostics.extend(html_parse_error_diagnostics(&html_result.errors, &template_origin));
         return Err(diagnostics);
     }
@@ -11544,7 +11619,7 @@ pub fn compile_template_for_linker<'a>(
     let r3_result = transformer.transform(nodes);
 
     if !r3_result.errors.is_empty() {
-        let template_origin = TemplateOrigin::Unknown;
+        let template_origin = template_origin();
         diagnostics.extend(html_parse_error_diagnostics(&r3_result.errors, &template_origin));
         return Err(diagnostics);
     }
@@ -11615,7 +11690,7 @@ pub fn compile_template_for_linker<'a>(
     diagnostics.extend(job.diagnostics.into_iter());
 
     if !job.emit_errors.is_empty() {
-        let template_origin = TemplateOrigin::Unknown;
+        let template_origin = template_origin();
         diagnostics.extend(emit_error_diagnostics(job.emit_errors, template, &template_origin));
         return Err(diagnostics);
     }

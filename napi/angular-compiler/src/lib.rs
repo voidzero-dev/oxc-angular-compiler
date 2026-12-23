@@ -314,6 +314,29 @@ pub struct TransformOptions {
     #[napi(js_name = "i18nPreserveWhitespaceForLegacyExtraction")]
     pub i18n_preserve_whitespace_for_legacy_extraction: Option<bool>,
 
+    /// The `i18nNormalizeLineEndingsInICUs` Angular compiler option.
+    ///
+    /// When `true`, `\r\n` in the switch value of an ICU of a `templateUrl` file is read as `\n`,
+    /// as everywhere else in a template, which changes the ids of the messages with such an ICU.
+    /// Set it to the value that the translations were extracted with. Defaults to `false`.
+    #[napi(js_name = "i18nNormalizeLineEndingsInICUs")]
+    pub i18n_normalize_line_endings_in_icus: Option<bool>,
+
+    /// The `externalRuntimeStyles` Angular compiler option, for a development server that serves
+    /// the stylesheets itself.
+    ///
+    /// When `true`, the files of `styleUrl`, `styleUrls` and the template's stylesheet `<link>`s
+    /// need no `resolvedResources`: the component names them, resolved against its file, in
+    /// `ɵɵExternalStylesFeature`, and the runtime loads them. Inline styles stay in the
+    /// component. Defaults to `false`.
+    pub external_runtime_styles: Option<bool>,
+
+    /// The `onlyExplicitDeferDependencyImports` Angular compiler option.
+    ///
+    /// When `true`, `@defer` loads only the classes of `deferredImports` with a dynamic
+    /// `import()`, none of `imports`. Defaults to `false`.
+    pub only_explicit_defer_dependency_imports: Option<bool>,
+
     /// The `forbidOrphanComponents` Angular compiler option
     /// (`angularCompilerOptions.forbidOrphanComponents` in `tsconfig.json`).
     ///
@@ -509,6 +532,13 @@ impl From<TransformOptions> for RustTransformOptions {
             i18n_preserve_whitespace_for_legacy_extraction: options
                 .i18n_preserve_whitespace_for_legacy_extraction
                 .unwrap_or(true),
+            i18n_normalize_line_endings_in_icus: options
+                .i18n_normalize_line_endings_in_icus
+                .unwrap_or(false),
+            external_runtime_styles: options.external_runtime_styles.unwrap_or(false),
+            only_explicit_defer_dependency_imports: options
+                .only_explicit_defer_dependency_imports
+                .unwrap_or(false),
             forbid_orphan_components: options.forbid_orphan_components.unwrap_or(false),
             enable_template_source_locations: options
                 .enable_template_source_locations

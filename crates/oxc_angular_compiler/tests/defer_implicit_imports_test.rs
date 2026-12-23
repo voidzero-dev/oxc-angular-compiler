@@ -3112,3 +3112,36 @@ fn package_typings_listed_in_file_replacements_are_read_from_the_replacement() {
         result.dependencies
     );
 }
+
+/// With `onlyExplicitDeferDependencyImports`, or HMR, the function of a block names the classes it
+/// uses without loading them. Under HMR they stay in `dependencies`, too: the live component must
+/// fit whatever template comes next.
+#[test]
+fn implicit_dependencies_can_stay_eager() {
+    let dir = TempDir::new().unwrap();
+    lazy_cmp(&dir);
+    let source = r#"
+import { Component } from '@angular/core';
+import { LazyCmp } from './lazy';
+
+@Component({
+    selector: 'app-parent',
+    imports: [LazyCmp],
+    template: '@defer { <app-lazy/> }',
+})
+export class Parent {}
+"#;
+    for (options, dependencies) in [
+        (TransformOptions { only_explicit_defer_dependency_imports: true, ..options() }, false),
+        (TransformOptions { hmr: true, ..options() }, true),
+    ] {
+        let code = transform_with(&dir, source, &options).code;
+        assert_eager(&code, "./lazy");
+        assert!(code.contains("import { LazyCmp } from './lazy'"), "{code}");
+        let compact = compact(&code);
+        assert!(compact.contains("constParent_Defer_1_DepsFn=()=>[LazyCmp];"), "{code}");
+        assert!(compact.contains("ɵɵdefer(1,0,Parent_Defer_1_DepsFn)"), "{code}");
+        assert!(!compact.contains("ɵsetClassMetadataAsync"), "{code}");
+        assert_eq!(compact.contains("dependencies:"), dependencies, "{code}");
+    }
+}
