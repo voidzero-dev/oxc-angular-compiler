@@ -15,7 +15,9 @@ use crate::ir::expression::{
     IrExpression, TrackContextExpr, VisitorContextFlag, transform_expressions_in_expression,
 };
 use crate::ir::ops::{CreateOp, StatementOp, UpdateOp, UpdateOpBase, XrefId};
-use crate::output::ast::{OutputExpression, OutputStatement, ReturnStatement, WrappedIrExpr};
+use crate::output::ast::{
+    OutputExpression, OutputStatement, ReadVarExpr, ReturnStatement, WrappedIrExpr,
+};
 use crate::pipeline::compilation::ComponentCompilationJob;
 use crate::r3::Identifiers;
 
@@ -29,6 +31,10 @@ use crate::r3::Identifiers;
 pub fn optimize_track_fns(job: &mut ComponentCompilationJob<'_>) {
     let allocator = job.allocator;
     let root_xref = job.root.xref;
+    // Since v22 a safe call is ingested as a plain call with an `optional` flag, which
+    // Angular's check does not read. The runtime then calls the method without a null check.
+    let matches_safe_calls =
+        job.angular_version.is_none_or(|v| v.supports_modern_optional_chaining());
 
     // Get a pointer to the expression store for looking up ExpressionRef values
     let expression_store_ptr =
@@ -44,7 +50,14 @@ pub fn optimize_track_fns(job: &mut ComponentCompilationJob<'_>) {
                 if let CreateOp::RepeaterCreate(rep) = op {
                     // SAFETY: We're only reading from expression_store, not modifying it
                     let expressions = unsafe { &*expression_store_ptr };
-                    optimize_track_expression(allocator, rep, root_xref, view_xref, expressions);
+                    optimize_track_expression(
+                        allocator,
+                        rep,
+                        root_xref,
+                        view_xref,
+                        matches_safe_calls,
+                        expressions,
+                    );
                 }
             }
         }
@@ -57,6 +70,7 @@ fn optimize_track_expression<'a>(
     rep: &mut crate::ir::ops::RepeaterCreateOp<'a>,
     root_xref: XrefId,
     view_xref: XrefId,
+    matches_safe_calls: bool,
     expressions: &crate::pipeline::expression_store::ExpressionStore<'a>,
 ) {
     // Check for simple $index or $item tracking
@@ -69,7 +83,7 @@ fn optimize_track_expression<'a>(
     // Check for method call pattern: this.fn($index) or this.fn($index, $item)
     // These can be passed directly to the repeater runtime.
     if let Some((method_name, is_root_context)) =
-        check_track_by_function_call(&rep.track, root_xref)
+        check_track_by_function_call(&rep.track, root_xref, matches_safe_calls)
     {
         rep.uses_component_instance = true;
         if is_root_context && view_xref == root_xref {
@@ -84,6 +98,15 @@ fn optimize_track_expression<'a>(
             let fn_name = format!("{}().{}", Identifiers::COMPONENT_INSTANCE, method_name);
             let name_str = allocator.alloc_str(&fn_name);
             rep.track_fn_name = Some(Ident::from(name_str));
+            // The view has no variable for the root context. Angular overwrites the track
+            // expression, which is not used anymore, so that nothing tries to resolve it.
+            *rep.track = IrExpression::OutputExpr(oxc_allocator::Box::new_in(
+                OutputExpression::ReadVar(oxc_allocator::Box::new_in(
+                    ReadVarExpr { name: Ident::from(name_str), source_span: None },
+                    &allocator,
+                )),
+                &allocator,
+            ));
         }
         return;
     }
@@ -217,11 +240,19 @@ fn check_ast_for_simple_track_variable(
 fn check_track_by_function_call(
     track: &IrExpression<'_>,
     root_xref: XrefId,
+    matches_safe_calls: bool,
 ) -> Option<(String, bool)> {
     // Handle ResolvedCall expressions (created by resolveNames phase)
-    if let IrExpression::ResolvedCall(rc) = track {
+    let call = match track {
+        IrExpression::ResolvedCall(call) => Some((&call.receiver, &call.args)),
+        IrExpression::SafeInvokeFunction(call) if matches_safe_calls => {
+            Some((&call.receiver, &call.args))
+        }
+        _ => None,
+    };
+    if let Some((receiver, args)) = call {
         // Must have 1 or 2 arguments
-        if rc.args.is_empty() || rc.args.len() > 2 {
+        if args.is_empty() || args.len() > 2 {
             return None;
         }
 
@@ -231,12 +262,12 @@ fn check_track_by_function_call(
         //
         // Other patterns like trackByFn($item) need a wrapper function because the runtime
         // signature is (index, item) but the method only takes (item).
-        let args_valid = if rc.args.len() == 1 {
+        let args_valid = if args.len() == 1 {
             // Single argument: must be $index only
-            is_index_variable(&rc.args[0])
+            is_index_variable(&args[0])
         } else {
             // Two arguments: must be ($index, $item) in that order
-            is_index_variable(&rc.args[0]) && is_item_variable(&rc.args[1])
+            is_index_variable(&args[0]) && is_item_variable(&args[1])
         };
 
         if !args_valid {
@@ -246,7 +277,7 @@ fn check_track_by_function_call(
         // Check receiver: must be a ResolvedPropertyRead on Context whose view is the root view.
         // Angular's isTrackByFunctionCall (track_fn_optimization.ts:96-100) requires
         // receiver.receiver.view === rootView, rejecting non-root-view contexts.
-        if let IrExpression::ResolvedPropertyRead(rp) = rc.receiver.as_ref() {
+        if let IrExpression::ResolvedPropertyRead(rp) = receiver.as_ref() {
             if let IrExpression::Context(ctx) = rp.receiver.as_ref() {
                 if ctx.view == root_xref {
                     return Some((rp.name.to_string(), true));
@@ -300,7 +331,6 @@ mod tests {
     use super::*;
     use crate::ir::expression::{ContextExpr, ResolvedCallExpr, ResolvedPropertyReadExpr};
     use crate::ir::ops::XrefId;
-    use crate::output::ast::ReadVarExpr;
     use oxc_allocator::Allocator;
 
     /// Build a ResolvedCall IR expression representing `ctx.methodName($index)`,
@@ -349,7 +379,7 @@ mod tests {
         let root_xref = XrefId(0);
         let track = make_track_method_call(&alloc, "trackByFn", root_xref);
 
-        let result = check_track_by_function_call(&track, root_xref);
+        let result = check_track_by_function_call(&track, root_xref, true);
         assert_eq!(result, Some(("trackByFn".to_string(), true)));
     }
 
@@ -362,7 +392,7 @@ mod tests {
 
         // Before the fix, this would return Some — incorrectly accepting a
         // non-root context. After the fix, it returns None.
-        let result = check_track_by_function_call(&track, root_xref);
+        let result = check_track_by_function_call(&track, root_xref, true);
         assert_eq!(result, None, "non-root context should NOT be optimized");
     }
 }

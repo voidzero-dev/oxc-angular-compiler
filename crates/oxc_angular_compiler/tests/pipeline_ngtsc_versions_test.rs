@@ -455,3 +455,32 @@ fn nullish_coalescing_is_expanded_before_v20() {
     check_host("19.0.0", "{'[title]': 'a ?? b'}", &["if((rf&2)){lettmp_0_0;", ":ctx.b));"]);
     check("20.3.0", "{{x ?? y}}", &["ɵɵtextInterpolate((ctx.x??ctx.y))"]);
 }
+
+#[test]
+fn a_safe_track_call_passes_the_method_since_v22() {
+    let template = "@for (i of items; track fn?.($index, i)) {}";
+    check(LATEST, template, &["null,null,ctx.fn,true);"]);
+    check(
+        "21.2.0",
+        template,
+        &["function_forTrack0($index,$item){return((this.fn==null)?null:this.fn($index,$item));}"],
+    );
+}
+
+#[test]
+fn a_track_method_in_an_embedded_view_is_read_from_the_component() {
+    check(
+        LATEST,
+        "@if (a) {@for (i of items; track fn($index, i)) {}}",
+        &["null,null,i0.ɵɵcomponentInstance().fn,true);"],
+    );
+}
+
+#[test]
+fn implicit_is_not_a_name_of_the_tracked_item() {
+    check(
+        LATEST,
+        "@for (i of items; track $implicit) {}",
+        &["function_forTrack0($index,$item){returnthis.$implicit;}"],
+    );
+}
