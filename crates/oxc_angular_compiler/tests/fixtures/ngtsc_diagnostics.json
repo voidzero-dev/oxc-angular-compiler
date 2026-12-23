@@ -124,9 +124,7 @@
           "code": "NG2003",
           "at": "7:84+1",
           "message": "No suitable injection token for parameter 's' of class 'A5'. Consider using the @Inject decorator to specify an injection token",
-          "related": [
-            "7:87+6 This type is not supported as injection token"
-          ]
+          "related": ["7:87+6 This type is not supported as injection token"]
         },
         {
           "code": "NG1010",
@@ -230,9 +228,7 @@
           "code": "NG2010",
           "at": "22:55+2",
           "message": "'imports' is only valid on a component that is standalone",
-          "related": [
-            "22:94+2 Did you forget to add 'standalone: true' to this @Component?"
-          ]
+          "related": ["22:94+2 Did you forget to add 'standalone: true' to this @Component?"]
         },
         {
           "code": "NG2010",
@@ -304,9 +300,7 @@
           "code": "NG1010",
           "at": "21:37+8",
           "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is a reference to 'D'",
-          "related": [
-            "5:46+1 Reference is declared here"
-          ]
+          "related": ["5:46+1 Reference is declared here"]
         },
         {
           "code": "NG1010",
@@ -347,17 +341,13 @@
           "code": "NG1010",
           "at": "25:38+2",
           "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is a reference to 'fn'",
-          "related": [
-            "14:17+2 Reference is declared here"
-          ]
+          "related": ["14:17+2 Reference is declared here"]
         },
         {
           "code": "NG1010",
           "at": "25:43+4",
           "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is a reference to 'cond'",
-          "related": [
-            "18:15+4 Reference is declared here"
-          ]
+          "related": ["18:15+4 Reference is declared here"]
         },
         {
           "code": "NG1010",
@@ -408,9 +398,7 @@
           "code": "NG2011",
           "at": "35:38+13",
           "message": "The directive 'NotStandalone' appears in 'imports', but is not standalone and cannot be imported directly",
-          "related": [
-            "11:14+1 It can be imported using its 'M' NgModule instead"
-          ]
+          "related": ["11:14+1 It can be imported using its 'M' NgModule instead"]
         },
         {
           "code": "NG2011",
@@ -447,33 +435,25 @@
           "code": "NG2011",
           "at": "37:37+14",
           "message": "The directive 'NotStandalone' appears in 'imports', but is not standalone and cannot be imported directly",
-          "related": [
-            "11:14+1 It can be imported using its 'M' NgModule instead"
-          ]
+          "related": ["11:14+1 It can be imported using its 'M' NgModule instead"]
         },
         {
           "code": "NG2011",
           "at": "38:37+39",
           "message": "The directive 'NotStandalone' appears in 'imports', but is not standalone and cannot be imported directly",
-          "related": [
-            "11:14+1 It can be imported using its 'M' NgModule instead"
-          ]
+          "related": ["11:14+1 It can be imported using its 'M' NgModule instead"]
         },
         {
           "code": "NG2011",
           "at": "38:42+13",
           "message": "The directive 'NotStandalone' appears in 'imports', but is not standalone and cannot be imported directly",
-          "related": [
-            "11:14+1 It can be imported using its 'M' NgModule instead"
-          ]
+          "related": ["11:14+1 It can be imported using its 'M' NgModule instead"]
         },
         {
           "code": "NG2011",
           "at": "39:55+13",
           "message": "The directive 'NotStandalone' appears in 'imports', but is not standalone and cannot be imported directly",
-          "related": [
-            "11:14+1 It can be imported using its 'M' NgModule instead"
-          ]
+          "related": ["11:14+1 It can be imported using its 'M' NgModule instead"]
         },
         {
           "code": "NG2011",
@@ -494,9 +474,7 @@
           "code": "NG2010",
           "at": "44:56+3",
           "message": "'imports' is only valid on a component that is standalone",
-          "related": [
-            "44:76+2 Did you forget to add 'standalone: true' to this @Component?"
-          ]
+          "related": ["44:76+2 Did you forget to add 'standalone: true' to this @Component?"]
         },
         {
           "code": "NG2010",
@@ -507,9 +485,7 @@
           "code": "NG2010",
           "at": "46:65+8",
           "message": "'imports' is only valid on a component that is standalone",
-          "related": [
-            "46:109+2 Did you forget to add 'standalone: true' to this @Component?"
-          ]
+          "related": ["46:109+2 Did you forget to add 'standalone: true' to this @Component?"]
         },
         {
           "code": "NG2010",
@@ -530,9 +506,7 @@
           "code": "NG2010",
           "at": "48:64+9",
           "message": "'deferredImports' is only valid on a component that is standalone",
-          "related": [
-            "48:97+2 Did you forget to add 'standalone: true' to this @Component?"
-          ]
+          "related": ["48:97+2 Did you forget to add 'standalone: true' to this @Component?"]
         },
         {
           "code": "NG1010",
@@ -581,9 +555,7 @@
           "code": "NG1010",
           "at": "7:45+1",
           "message": "'deferredImports' must be an object mapping block names to dependency arrays. Value is a reference to 'D'",
-          "related": [
-            "2:46+1 Reference is declared here"
-          ]
+          "related": ["2:46+1 Reference is declared here"]
         },
         {
           "code": "NG1010",
@@ -594,9 +566,7 @@
           "code": "NG1010",
           "at": "8:50+1",
           "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is a reference to 'D'",
-          "related": [
-            "2:46+1 Reference is declared here"
-          ]
+          "related": ["2:46+1 Reference is declared here"]
         },
         {
           "code": "NG1010",
@@ -854,9 +824,7 @@
           "code": "NG1010",
           "at": "13:26+2",
           "message": "@Pipe.pure must be a boolean Value is a reference to 'no'",
-          "related": [
-            "5:15+2 Reference is declared here"
-          ]
+          "related": ["5:15+2 Reference is declared here"]
         },
         {
           "code": "NG1010",
@@ -948,17 +916,13 @@
           "code": "NG1010",
           "at": "9:1+23",
           "message": "Value at position 0 in the NgModule.declarations of A9 is not a class Value is a reference to 'fn'",
-          "related": [
-            "9:17+2 Reference is declared here"
-          ]
+          "related": ["9:17+2 Reference is declared here"]
         },
         {
           "code": "NG1010",
           "at": "10:15+13",
           "message": "Value at position 0 in the NgModule.imports of A16 is not a class Value is a reference to 'external'",
-          "related": [
-            "10:15+8 Reference is declared here"
-          ]
+          "related": ["10:15+8 Reference is declared here"]
         },
         {
           "code": "NG1002",
@@ -994,9 +958,7 @@
           "code": "NG1010",
           "at": "18:24+1",
           "message": "Expected array when reading the NgModule.bootstrap of A7 Value is a reference to 'C'",
-          "related": [
-            "7:79+1 Reference is declared here"
-          ]
+          "related": ["7:79+1 Reference is declared here"]
         },
         {
           "code": "NG1010",
@@ -1033,9 +995,7 @@
           "code": "NG6009",
           "at": "25:25+10",
           "message": "The `Standalone` class is a standalone component, which can not be used in the `@NgModule.bootstrap` array. Use the `bootstrapApplication` function for bootstrap instead",
-          "related": [
-            "25:1+77 The 'bootstrap' array is present on this NgModule"
-          ]
+          "related": ["25:1+77 The 'bootstrap' array is present on this NgModule"]
         },
         {
           "code": "NG1010",
@@ -1046,9 +1006,7 @@
           "code": "NG2003",
           "at": "26:71+1",
           "message": "No suitable injection token for parameter 'x' of class 'A15'. Consider using the @Inject decorator to specify an injection token",
-          "related": [
-            "26:74+6 This type is not supported as injection token"
-          ]
+          "related": ["26:74+6 This type is not supported as injection token"]
         },
         {
           "code": "NG6100",
@@ -1367,25 +1325,19 @@
           "code": "NG6001",
           "at": "17:28+5",
           "message": "The class 'Plain' is listed in the declarations of the NgModule 'A2', but is not a directive, a component, or a pipe. Either remove it from the NgModule's declarations, or add an appropriate Angular decorator",
-          "related": [
-            "12:14+5 'Plain' is declared here"
-          ]
+          "related": ["12:14+5 'Plain' is declared here"]
         },
         {
           "code": "NG6001",
           "at": "17:35+3",
           "message": "The class 'Srv' is listed in the declarations of the NgModule 'A2', but is not a directive, a component, or a pipe. Either remove it from the NgModule's declarations, or add an appropriate Angular decorator",
-          "related": [
-            "13:28+3 'Srv' is declared here"
-          ]
+          "related": ["13:28+3 'Srv' is declared here"]
         },
         {
           "code": "NG6001",
           "at": "17:40+4",
           "message": "The class 'Good' is listed in the declarations of the NgModule 'A2', but is not a directive, a component, or a pipe. Either remove it from the NgModule's declarations, or add an appropriate Angular decorator",
-          "related": [
-            "15:73+4 'Good' is declared here"
-          ]
+          "related": ["15:73+4 'Good' is declared here"]
         },
         {
           "code": "NG6008",
@@ -1396,49 +1348,37 @@
           "code": "NG6001",
           "at": "18:27+4",
           "message": "The class 'Plain' is listed in the declarations of the NgModule 'A3', but is not a directive, a component, or a pipe. Either remove it from the NgModule's declarations, or add an appropriate Angular decorator",
-          "related": [
-            "12:14+5 'Plain' is declared here"
-          ]
+          "related": ["12:14+5 'Plain' is declared here"]
         },
         {
           "code": "NG2011",
           "at": "19:23+1",
           "message": "The component 'C' appears in 'imports', but is not standalone and cannot be imported directly",
-          "related": [
-            "15:73+4 It can be imported using its 'Good' NgModule instead"
-          ]
+          "related": ["15:73+4 It can be imported using its 'Good' NgModule instead"]
         },
         {
           "code": "NG2011",
           "at": "19:26+1",
           "message": "The directive 'D' appears in 'imports', but is not standalone and cannot be imported directly",
-          "related": [
-            "15:73+4 It can be imported using its 'Good' NgModule instead"
-          ]
+          "related": ["15:73+4 It can be imported using its 'Good' NgModule instead"]
         },
         {
           "code": "NG2011",
           "at": "19:29+1",
           "message": "The pipe 'P' appears in 'imports', but is not standalone and cannot be imported directly",
-          "related": [
-            "15:73+4 It can be imported using its 'Good' NgModule instead"
-          ]
+          "related": ["15:73+4 It can be imported using its 'Good' NgModule instead"]
         },
         {
           "code": "NG6002",
           "at": "20:23+5",
           "message": "'Plain' does not appear to be an NgModule class",
-          "related": [
-            "12:14+5 Is it missing an @NgModule annotation?"
-          ]
+          "related": ["12:14+5 Is it missing an @NgModule annotation?"]
         },
         {
           "code": "NG6002",
           "at": "20:30+3",
           "message": "'Srv' does not appear to be an NgModule class",
-          "related": [
-            "13:28+3 Is it missing an @NgModule annotation?"
-          ]
+          "related": ["13:28+3 Is it missing an @NgModule annotation?"]
         },
         {
           "code": "NG6002",
@@ -1479,17 +1419,13 @@
           "code": "NG6003",
           "at": "24:30+5",
           "message": "'Plain' does not appear to be an NgModule, Component, Directive, or Pipe class",
-          "related": [
-            "12:14+5 Is it missing an Angular annotation?"
-          ]
+          "related": ["12:14+5 Is it missing an Angular annotation?"]
         },
         {
           "code": "NG6003",
           "at": "24:37+3",
           "message": "'Srv' does not appear to be an NgModule, Component, Directive, or Pipe class",
-          "related": [
-            "13:28+3 Is it missing an Angular annotation?"
-          ]
+          "related": ["13:28+3 Is it missing an Angular annotation?"]
         },
         {
           "code": "NG6004",
@@ -1525,9 +1461,7 @@
           "code": "NG6002",
           "at": "31:52+5",
           "message": "'Plain' does not appear to be an NgModule class",
-          "related": [
-            "12:14+5 Is it missing an @NgModule annotation?"
-          ]
+          "related": ["12:14+5 Is it missing an @NgModule annotation?"]
         }
       ]
     },
@@ -1573,81 +1507,61 @@
           "code": "NG2005",
           "at": "15:26+11",
           "message": "The class 'Undecorated' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Undecorated', or configure a different provider (such as a provider with 'useFactory')",
-          "related": [
-            "4:1+63 'Undecorated' is declared here"
-          ]
+          "related": ["4:1+63 'Undecorated' is declared here"]
         },
         {
           "code": "NG2005",
           "at": "16:25+4",
           "message": "The class 'Undecorated' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Undecorated', or configure a different provider (such as a provider with 'useFactory')",
-          "related": [
-            "4:1+63 'Undecorated' is declared here"
-          ]
+          "related": ["4:1+63 'Undecorated' is declared here"]
         },
         {
           "code": "NG2005",
           "at": "17:25+11",
           "message": "The class 'Undecorated' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Undecorated', or configure a different provider (such as a provider with 'useFactory')",
-          "related": [
-            "4:1+63 'Undecorated' is declared here"
-          ]
+          "related": ["4:1+63 'Undecorated' is declared here"]
         },
         {
           "code": "NG2005",
           "at": "17:25+11",
           "message": "The class 'Undecorated' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Undecorated', or configure a different provider (such as a provider with 'useFactory')",
-          "related": [
-            "4:1+63 'Undecorated' is declared here"
-          ]
+          "related": ["4:1+63 'Undecorated' is declared here"]
         },
         {
           "code": "NG2005",
           "at": "18:50+11",
           "message": "The class 'Undecorated' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Undecorated', or configure a different provider (such as a provider with 'useFactory')",
-          "related": [
-            "4:1+63 'Undecorated' is declared here"
-          ]
+          "related": ["4:1+63 'Undecorated' is declared here"]
         },
         {
           "code": "NG2005",
           "at": "18:66+5",
           "message": "The class 'Undecorated' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Undecorated', or configure a different provider (such as a provider with 'useFactory')",
-          "related": [
-            "4:1+63 'Undecorated' is declared here"
-          ]
+          "related": ["4:1+63 'Undecorated' is declared here"]
         },
         {
           "code": "NG2005",
           "at": "19:51+11",
           "message": "The class 'Undecorated' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Undecorated', or configure a different provider (such as a provider with 'useFactory')",
-          "related": [
-            "4:1+63 'Undecorated' is declared here"
-          ]
+          "related": ["4:1+63 'Undecorated' is declared here"]
         },
         {
           "code": "NG2005",
           "at": "19:77+11",
           "message": "The class 'Undecorated' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Undecorated', or configure a different provider (such as a provider with 'useFactory')",
-          "related": [
-            "4:1+63 'Undecorated' is declared here"
-          ]
+          "related": ["4:1+63 'Undecorated' is declared here"]
         },
         {
           "code": "NG2005",
           "at": "20:24+30",
           "message": "The class 'Undecorated' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Undecorated', or configure a different provider (such as a provider with 'useFactory')",
-          "related": [
-            "4:1+63 'Undecorated' is declared here"
-          ]
+          "related": ["4:1+63 'Undecorated' is declared here"]
         },
         {
           "code": "NG2005",
           "at": "20:33+11",
           "message": "The class 'Undecorated' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Undecorated', or configure a different provider (such as a provider with 'useFactory')",
-          "related": [
-            "4:1+63 'Undecorated' is declared here"
-          ]
+          "related": ["4:1+63 'Undecorated' is declared here"]
         }
       ]
     },
@@ -1661,9 +1575,7 @@
           "code": "NG1010",
           "at": "19:30+12",
           "message": "hostDirectives must be an array Value is a reference to 'Plain'",
-          "related": [
-            "14:14+5 Reference is declared here"
-          ]
+          "related": ["14:14+5 Reference is declared here"]
         },
         {
           "code": "NG1010",
@@ -1674,9 +1586,7 @@
           "code": "NG1010",
           "at": "21:30+11",
           "message": "Host directive reference must be a class Value is a reference to 'fn'",
-          "related": [
-            "15:17+2 Reference is declared here"
-          ]
+          "related": ["15:17+2 Reference is declared here"]
         },
         {
           "code": "NG2013",
@@ -2151,9 +2061,7 @@
           "code": "NG2010",
           "at": "8:73+2",
           "message": "'imports' is only valid on a component that is standalone",
-          "related": [
-            "8:92+2 Did you forget to add 'standalone: true' to this @Component?"
-          ]
+          "related": ["8:92+2 Did you forget to add 'standalone: true' to this @Component?"]
         },
         {
           "code": "NG1010",
