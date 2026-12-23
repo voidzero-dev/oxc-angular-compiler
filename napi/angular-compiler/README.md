@@ -341,7 +341,7 @@ For `"auto"`, the plugin uses `build.cssMinify` when it is set, otherwise it fal
 
 Minified component styles only use syntax the browsers of `build.cssTarget` support, like the CSS that Vite minifies.
 
-Files that component styles refer to with a relative `url()` are emitted or inlined like Vite's other assets. In `compilationMode: 'partial'` they are always inlined, as ng-packagr does.
+Files that component styles refer to with a relative `url()` are emitted or inlined like Vite's other assets. The URL is relative to the file that contains it, which can be one that the stylesheet imports. In `compilationMode: 'partial'` they are always inlined, as ng-packagr does.
 
 ### Critical CSS in SSR
 
