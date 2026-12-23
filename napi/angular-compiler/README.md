@@ -521,6 +521,9 @@ The Vite plugin consists of these sub-plugins:
 - View encapsulation modes
 - Change detection strategies
 
+Not supported: `foreignImports` (components of other frameworks in a template). It is internal to
+Angular, and the types of `@angular/core` do not have it. A component that uses it is an error.
+
 ### Styles
 
 - Inline styles

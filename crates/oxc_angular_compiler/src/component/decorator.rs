@@ -215,6 +215,10 @@ pub fn extract_component_metadata<'a>(
                     // cross-file selector info OXC doesn't have).
                     read_deferred_imports(allocator, &prop.value, consts, &mut metadata);
                 }
+                "foreignImports" => {
+                    metadata.foreign_imports =
+                        (!is_empty_array_literal(&prop.value)).then_some(prop.span);
+                }
                 "exportAs" => {
                     // exportAs can be comma-separated: "foo, bar"
                     if let Some(export_as) =

@@ -8696,6 +8696,18 @@ fn compile_component_full<'a>(
 
     let mut diagnostics = Vec::new();
 
+    // Without this, the elements of foreign components would compile to plain elements.
+    let syntax = TemplateSyntax::of(options.angular_version);
+    if let Some(span) = metadata.foreign_imports.filter(|_| syntax.content_blocks) {
+        diagnostics.push(
+            OxcDiagnostic::error("'foreignImports' is not supported.").with_label(span).with_help(
+                "Foreign components are an internal feature of Angular, which the types of \
+                     '@angular/core' do not have.",
+            ),
+        );
+        return Err(diagnostics);
+    }
+
     // The decorator's `preserveWhitespaces` wins over the project-wide option
     // (`parseTemplateDeclaration` in ngtsc's component resources.ts). Written
     // back so the partial declaration carries the resolved value too.
@@ -8713,7 +8725,7 @@ fn compile_component_full<'a>(
         enable_let_syntax: true,
         // Always enable ICU expansion forms - Angular forces this in template.ts:152
         tokenize_expansion_forms: true,
-        syntax: TemplateSyntax::of(options.angular_version),
+        syntax,
         ..Default::default()
     };
     let parser = HtmlParser::with_options(allocator, template, file_path, &parse_options);
@@ -8778,7 +8790,9 @@ fn compile_component_full<'a>(
         for error in &r3_result.errors {
             diagnostics.push(html_parse_error_diagnostic(error, &template_origin));
         }
-        return Err(diagnostics);
+        if !diagnostics.is_empty() {
+            return Err(diagnostics);
+        }
     }
 
     // `@defer` blocks with their `name`, outer blocks first.

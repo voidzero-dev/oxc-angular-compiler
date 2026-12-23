@@ -1036,6 +1036,10 @@ pub struct ComponentMetadata<'a> {
     /// Which literal `@Component.deferredImports` is written as, if any.
     pub deferred_imports_form: Option<DeferredImportsForm>,
 
+    /// Where `@Component.foreignImports` (components of other frameworks) is, unless it is
+    /// empty. The compiler does not support it.
+    pub foreign_imports: Option<Span>,
+
     /// The object form of `@Component.deferredImports` (Angular v22.2+):
     /// each block name with the classes its list names, in source order.
     /// `deferred_imports` lists them all once. Like ngtsc's local
@@ -1432,6 +1436,7 @@ impl<'a> ComponentMetadata<'a> {
             raw_imports: None,
             deferred_imports: Vec::new_in(&allocator),
             deferred_imports_form: None,
+            foreign_imports: None,
             deferred_imports_by_block: Vec::new_in(&allocator),
             deferred_import_refs: Vec::new_in(&allocator),
             deferred_import_mentions: Vec::new_in(&allocator),

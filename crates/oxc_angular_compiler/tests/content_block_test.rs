@@ -1,9 +1,11 @@
-//! `@content` blocks, which are only valid in foreign components.
+//! `@content` blocks, which are only valid in foreign components, and `foreignImports`.
 //!
 //! Expected errors are ngtsc 22.3's.
 
 use oxc_allocator::Allocator;
-use oxc_angular_compiler::{CompilationMode, TransformOptions, transform_angular_file};
+use oxc_angular_compiler::{
+    AngularVersion, CompilationMode, TransformOptions, transform_angular_file,
+};
 
 const MISPLACED: &str = "@content blocks are only valid as direct children of foreign components.";
 
@@ -97,4 +99,40 @@ fn reports_invalid_parameters_of_content_blocks() {
 #[test]
 fn content_block_in_ng_non_bindable_is_text() {
     assert_errors("<b ngNonBindable>@content (a) {x}</b>", "", &[]);
+}
+
+/// Public types of `@angular/core` do not have `foreignImports`, so ngtsc reports TS2353.
+/// Oxc does not check types: it would compile a foreign component to a plain element.
+#[test]
+fn foreign_imports_are_not_supported() {
+    let source = |imports: &str| {
+        format!(
+            "import {{ Component }} from '@angular/core';
+@Component({{ selector: 'app', template: `<b></b>@content (a) {{x}}`, foreignImports: {imports} }})
+export class App {{}}"
+        )
+    };
+    let errors = errors_of(&source("[f(X)]"), CompilationMode::Full);
+    let error = ("'foreignImports' is not supported.", "foreignImports: [f(X)]");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!((&*errors[0].1, &*errors[0].2), error);
+
+    // Without foreign components, as without the property.
+    let errors = errors_of(&source("[]"), CompilationMode::Full);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].0, "NG8026");
+}
+
+#[test]
+fn foreign_imports_are_ignored_before_22_1() {
+    let allocator = Allocator::default();
+    let source = "import { Component } from '@angular/core';
+@Component({ selector: 'app', template: `<b></b>`, foreignImports: [f(X)] })
+export class App {}";
+    let options = TransformOptions {
+        angular_version: Some(AngularVersion::new(22, 0, 0)),
+        ..Default::default()
+    };
+    let result = transform_angular_file(&allocator, "app.ts", source, Some(&options), None);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
 }
