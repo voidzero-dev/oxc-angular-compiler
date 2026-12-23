@@ -200,7 +200,7 @@ pub fn find_angular_class_decorator<'a>(
 /// Find one of Angular's member decorators (`name`) in a list of decorators
 /// (see [`angular_member_decorator`]). Returns the first match.
 fn find_decorator_by_name<'a>(
-    decorators: &'a oxc_allocator::Vec<'a, Decorator<'a>>,
+    decorators: &'a [Decorator<'a>],
     name: &str,
     consts: Option<&super::StringConsts<'_>>,
 ) -> Option<&'a Decorator<'a>> {
@@ -798,6 +798,20 @@ pub(crate) fn try_parse_signal_input<'a>(
     })
 }
 
+/// The decorators of a class member and the initializer of a field, an
+/// auto-accessor (`accessor x = input()`) included, as ngtsc's
+/// `reflectClassMember` reports them.
+fn field_parts<'c, 'a>(
+    element: &'c ClassElement<'a>,
+) -> Option<(&'c [Decorator<'a>], Option<&'c Expression<'a>>)> {
+    match element {
+        ClassElement::PropertyDefinition(prop) => Some((&prop.decorators, prop.value.as_ref())),
+        ClassElement::AccessorProperty(prop) => Some((&prop.decorators, prop.value.as_ref())),
+        ClassElement::MethodDefinition(method) => Some((&method.decorators, None)),
+        _ => None,
+    }
+}
+
 /// Extract @Input metadata from all properties in a class.
 ///
 /// This function handles both:
@@ -838,96 +852,32 @@ pub fn extract_input_metadata_in<'a>(
     let file = evaluator.as_ref().zip(consts);
 
     for element in &class.body.body {
-        match element {
-            ClassElement::PropertyDefinition(prop) => {
-                // First check for @Input decorator
-                if let Some(decorator) = find_decorator_by_name(&prop.decorators, "Input", consts) {
-                    let Some(class_property_name) = member_name_ident(allocator, element) else {
-                        continue;
-                    };
-
-                    let config = parse_input_config(allocator, decorator, source_text, file);
-
-                    let binding_property_name =
-                        config.alias.unwrap_or_else(|| class_property_name.clone());
-
-                    inputs.push(R3InputMetadata {
-                        class_property_name,
-                        binding_property_name,
-                        required: config.required,
-                        is_signal: false,
-                        transform_function: config.transform,
-                    });
-                }
-                // Then check for signal-based input (input(), input.required(), model(), model.required())
-                else if let Some(value) = &prop.value {
-                    if let Some(property_name) = member_name_ident(allocator, element) {
-                        // Check for model() first since it also creates an input
-                        if let Some(model_mapping) =
-                            try_parse_signal_model(allocator, value, property_name.clone(), consts)
-                        {
-                            inputs.push(model_mapping.input);
-                        }
-                        // Then check for input()
-                        else if let Some(signal_input) =
-                            try_parse_signal_input(allocator, value, property_name, consts)
-                        {
-                            inputs.push(signal_input);
-                        }
-                    }
-                }
-            }
-
-            ClassElement::AccessorProperty(prop) => {
-                let Some(decorator) = find_decorator_by_name(&prop.decorators, "Input", consts)
-                else {
-                    continue;
-                };
-
-                let Some(class_property_name) = member_name_ident(allocator, element) else {
-                    continue;
-                };
-
-                let config = parse_input_config(allocator, decorator, source_text, file);
-
-                let binding_property_name =
-                    config.alias.unwrap_or_else(|| class_property_name.clone());
-
-                inputs.push(R3InputMetadata {
-                    class_property_name,
-                    binding_property_name,
-                    required: config.required,
-                    is_signal: false,
-                    transform_function: config.transform,
-                });
-            }
-
-            // Methods with @Input decorator (setter-based inputs)
-            ClassElement::MethodDefinition(method) => {
-                let Some(decorator) = find_decorator_by_name(&method.decorators, "Input", consts)
-                else {
-                    continue;
-                };
-
-                let Some(class_property_name) = member_name_ident(allocator, element) else {
-                    continue;
-                };
-
-                let config = parse_input_config(allocator, decorator, source_text, file);
-
-                let binding_property_name =
-                    config.alias.unwrap_or_else(|| class_property_name.clone());
-
-                inputs.push(R3InputMetadata {
-                    class_property_name,
-                    binding_property_name,
-                    required: config.required,
-                    is_signal: false,
-                    transform_function: config.transform,
-                });
-            }
-
-            _ => {}
+        let Some((decorators, value)) = field_parts(element) else { continue };
+        let decorator = find_decorator_by_name(decorators, "Input", consts);
+        if decorator.is_none() && value.is_none() {
+            continue;
+        }
+        let Some(class_property_name) = member_name_ident(allocator, element) else {
+            continue;
+        };
+        if let Some(decorator) = decorator {
+            let config = parse_input_config(allocator, decorator, source_text, file);
+            let binding_property_name = config.alias.unwrap_or(class_property_name);
+            inputs.push(R3InputMetadata {
+                class_property_name,
+                binding_property_name,
+                required: config.required,
+                is_signal: false,
+                transform_function: config.transform,
+            });
+        } else if let Some(value) = value {
+            // `model()` first, since it also creates an input, then `input()`.
+            let model = try_parse_signal_model(allocator, value, class_property_name, consts);
+            inputs.extend(
+                model.map(|model| model.input).or_else(|| {
+                    try_parse_signal_input(allocator, value, class_property_name, consts)
+                }),
+            );
         }
     }
 
@@ -1018,80 +968,26 @@ pub fn extract_output_metadata_in<'a>(
     let evaluator = consts.map(Evaluator::new);
 
     for element in &class.body.body {
-        match element {
-            ClassElement::PropertyDefinition(prop) => {
-                // First check for @Output decorator
-                if let Some(decorator) = find_decorator_by_name(&prop.decorators, "Output", consts)
-                {
-                    let Some(class_property_name) = member_name_ident(allocator, element) else {
-                        continue;
-                    };
-
-                    let config = parse_output_config(allocator, decorator, evaluator.as_ref());
-
-                    let binding_property_name =
-                        config.alias.unwrap_or_else(|| class_property_name.clone());
-
-                    outputs.push((class_property_name, binding_property_name));
-                }
-                // Then check for signal-based outputs (output(), model())
-                else if let Some(value) = &prop.value {
-                    if let Some(property_name) = member_name_ident(allocator, element) {
-                        // Check for output() signal first
-                        if let Some(output_mapping) =
-                            try_parse_signal_output(allocator, value, property_name.clone(), consts)
-                        {
-                            outputs.push(output_mapping);
-                        }
-                        // Then check for model() signal which also creates an output
-                        else if let Some(model_mapping) =
-                            try_parse_signal_model(allocator, value, property_name, consts)
-                        {
-                            outputs.push(model_mapping.output);
-                        }
-                    }
-                }
-            }
-
-            ClassElement::AccessorProperty(prop) => {
-                let Some(decorator) = find_decorator_by_name(&prop.decorators, "Output", consts)
-                else {
-                    continue;
-                };
-
-                let Some(class_property_name) = member_name_ident(allocator, element) else {
-                    continue;
-                };
-
-                let config = parse_output_config(allocator, decorator, evaluator.as_ref());
-
-                let binding_property_name =
-                    config.alias.unwrap_or_else(|| class_property_name.clone());
-
-                outputs.push((class_property_name, binding_property_name));
-            }
-
-            // `tryParseDecoratorOutput` accepts any member kind, so a
-            // decorated setter, getter or method is an output too.
-            ClassElement::MethodDefinition(method) => {
-                let Some(decorator) = find_decorator_by_name(&method.decorators, "Output", consts)
-                else {
-                    continue;
-                };
-
-                let Some(class_property_name) = member_name_ident(allocator, element) else {
-                    continue;
-                };
-
-                let config = parse_output_config(allocator, decorator, evaluator.as_ref());
-
-                let binding_property_name =
-                    config.alias.unwrap_or_else(|| class_property_name.clone());
-
-                outputs.push((class_property_name, binding_property_name));
-            }
-
-            _ => {}
+        // `tryParseDecoratorOutput` accepts any member kind, so a decorated
+        // setter, getter or method is an output too.
+        let Some((decorators, value)) = field_parts(element) else { continue };
+        let decorator = find_decorator_by_name(decorators, "Output", consts);
+        if decorator.is_none() && value.is_none() {
+            continue;
+        }
+        let Some(class_property_name) = member_name_ident(allocator, element) else {
+            continue;
+        };
+        if let Some(decorator) = decorator {
+            let config = parse_output_config(allocator, decorator, evaluator.as_ref());
+            outputs.push((class_property_name, config.alias.unwrap_or(class_property_name)));
+        } else if let Some(value) = value {
+            // `output()` first, then `model()`, which also creates an output.
+            let output = try_parse_signal_output(allocator, value, class_property_name, consts);
+            outputs.extend(output.or_else(|| {
+                try_parse_signal_model(allocator, value, class_property_name, consts)
+                    .map(|model| model.output)
+            }));
         }
     }
 

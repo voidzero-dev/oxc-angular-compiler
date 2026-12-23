@@ -570,3 +570,17 @@ fn on_changes_feature_needs_a_named_method() {
     assert_contains(&code, r#"type:C,selectors:[["","c",""]]}"#);
     assert_contains(&code, r#"type:D,selectors:[["","d",""]]}"#);
 }
+
+/// An `accessor` field declares inputs and outputs like a property.
+#[test]
+fn signal_inputs_and_outputs_on_accessors() {
+    let code = compile(
+        "import { Directive, input, model, output } from '@angular/core';
+@Directive({ selector: '[a]' }) export class A { accessor x = input(1); accessor y = model(2); accessor z = output(); }",
+    );
+    assert_contains(&code, r#"inputs:{x:[1,"x"],y:[1,"y"]},outputs:{y:"yChange",z:"z"}"#);
+    assert_contains(
+        &code,
+        r#"null,{x:[{type:i0.Input,args:[{isSignal:true,alias:"x",required:false}]}],y:[{type:i0.Input,args:[{isSignal:true,alias:"y",required:false}]},{type:i0.Output,args:["yChange"]}],z:[{type:i0.Output,args:["z"]}]}"#,
+    );
+}
