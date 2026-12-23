@@ -13,6 +13,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { runInThisContext } from 'node:vm'
 
 import { build, normalizePath, type InlineConfig, type Plugin, type Rolldown } from 'vite'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -68,7 +69,7 @@ async function buildOutput(inline: InlineConfig) {
 function componentStyles(output: Awaited<ReturnType<typeof buildOutput>>): string[] {
   const chunk = output.find((file) => file.type === 'chunk')!
   const styles = /\bstyles: ?(\[(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|[\s,])*\])/
-  return new Function(`return ${styles.exec(chunk.code)?.[1] ?? 'undefined'}`)() as string[]
+  return runInThisContext(styles.exec(chunk.code)?.[1] ?? 'undefined') as string[]
 }
 
 /** Starts `vite build --watch` in `root`. */

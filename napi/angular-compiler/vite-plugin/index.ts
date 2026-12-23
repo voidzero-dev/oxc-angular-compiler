@@ -1076,7 +1076,9 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   ): StyleContext {
     const errors: ReportedError[] = []
     if (!resolvedConfig) return { errors }
-    const { root = workspaceRoot, base = '/', server } = resolvedConfig
+    const { server } = resolvedConfig
+    const root = resolvedConfig.root ?? workspaceRoot
+    const base = resolvedConfig.base ?? '/'
     return {
       errors,
       assets: new StyleAssets({

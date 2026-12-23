@@ -26,11 +26,11 @@ export interface JitPluginOptions {
    * The module of the stylesheet `stylePath`, or of a style of the component file `inline.file`
    * as if it were in the file `stylePath`.
    */
-  loadStyle(
+  loadStyle: (
     plugin: Rolldown.PluginContext,
     stylePath: string,
     inline: InlineStyle | undefined,
-  ): Promise<string>
+  ) => Promise<string>
 }
 
 /**

@@ -59,11 +59,9 @@ async function start(
   return {
     root,
     /** The code of the module at `url`, or its error. */
-    async code(url: string): Promise<string> {
-      return (await server.transformRequest(url))!.code
-    },
+    code: async (url: string) => (await server.transformRequest(url))!.code,
     /** Edits `file` as the watcher reports it and returns what the page is told. */
-    async edit(file: string, content: string): Promise<string[]> {
+    edit: async (file: string, content: string): Promise<string[]> => {
       sent.mockClear()
       writeFileSync(join(root, file), content)
       server.watcher.emit('change', normalizePath(join(root, file)))
