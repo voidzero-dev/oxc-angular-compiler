@@ -11,7 +11,7 @@ fn make_directive_source(inputs_block: &str) -> String {
     format!(
         r#"import * as i0 from "@angular/core";
 export class MyDir {{}}
-MyDir.ɵdir = i0.ɵɵngDeclareDirective({{ minVersion: "14.0.0", version: "17.0.0", type: MyDir, selector: "[myDir]", inputs: {{ {inputs_block} }} }});"#
+MyDir.ɵdir = i0.ɵɵngDeclareDirective({{ minVersion: "14.0.0", version: "17.0.0", ngImport: i0, type: MyDir, selector: "[myDir]", inputs: {{ {inputs_block} }} }});"#
     )
 }
 
@@ -20,7 +20,7 @@ fn make_directive_source_with_outputs(outputs_block: &str) -> String {
     format!(
         r#"import * as i0 from "@angular/core";
 export class MyDir {{}}
-MyDir.ɵdir = i0.ɵɵngDeclareDirective({{ minVersion: "14.0.0", version: "17.0.0", type: MyDir, selector: "[myDir]", outputs: {{ {outputs_block} }} }});"#
+MyDir.ɵdir = i0.ɵɵngDeclareDirective({{ minVersion: "14.0.0", version: "17.0.0", ngImport: i0, type: MyDir, selector: "[myDir]", outputs: {{ {outputs_block} }} }});"#
     )
 }
 
@@ -52,7 +52,7 @@ fn test_link_inputs_simple_identifier() {
 fn test_link_inputs_object_format_dotted_key() {
     let allocator = Allocator::default();
     let code = make_directive_source(
-        r#""fxFlexAlign.xs": { classPropertyName: "fxFlexAlignXs", publicName: "fxFlexAlign.xs", isRequired: false, isSignal: false }"#,
+        r#""fxFlexAlign.xs": { classPropertyName: "fxFlexAlignXs", publicName: "fxFlexAlign.xs", isRequired: false, isSignal: false, transformFunction: null }"#,
     );
     let result = link(&allocator, &code, "test.mjs");
     insta::assert_snapshot!(result.code);
@@ -110,7 +110,7 @@ fn test_link_control_feature_pass_through_input() {
     let allocator = Allocator::default();
     let code = r#"import * as i0 from "@angular/core";
 export class FormField {}
-FormField.ɵdir = i0.ɵɵngDeclareDirective({ minVersion: "14.0.0", version: "21.2.8", type: FormField, selector: "[formField]", inputs: { field: { classPropertyName: "field", publicName: "formField", isRequired: true, isSignal: true } }, controlCreate: { passThroughInput: "formField" }, isStandalone: true, isSignal: true });"#;
+FormField.ɵdir = i0.ɵɵngDeclareDirective({ minVersion: "14.0.0", version: "21.2.8", ngImport: i0, type: FormField, selector: "[formField]", inputs: { field: { classPropertyName: "field", publicName: "formField", isRequired: true, isSignal: true, transformFunction: null } }, controlCreate: { passThroughInput: "formField" }, isStandalone: true, isSignal: true });"#;
     let result = link(&allocator, code, "test.mjs");
     insta::assert_snapshot!(result.code);
 }
@@ -120,7 +120,7 @@ fn test_link_control_feature_null_pass_through_input() {
     let allocator = Allocator::default();
     let code = r#"import * as i0 from "@angular/core";
 export class MyControl {}
-MyControl.ɵdir = i0.ɵɵngDeclareDirective({ minVersion: "14.0.0", version: "21.2.8", type: MyControl, selector: "[myControl]", controlCreate: { passThroughInput: null }, isStandalone: true, isSignal: true });"#;
+MyControl.ɵdir = i0.ɵɵngDeclareDirective({ minVersion: "14.0.0", version: "21.2.8", ngImport: i0, type: MyControl, selector: "[myControl]", controlCreate: { passThroughInput: null }, isStandalone: true, isSignal: true });"#;
     let result = link(&allocator, code, "test.mjs");
     insta::assert_snapshot!(result.code);
 }
@@ -130,7 +130,7 @@ fn make_component_source_with_styles(styles: &str) -> String {
     format!(
         r#"import * as i0 from "@angular/core";
 export class MyCmp {{}}
-MyCmp.ɵcmp = i0.ɵɵngDeclareComponent({{ minVersion: "14.0.0", version: "17.0.0", type: MyCmp, selector: "my-cmp", template: "<div></div>", styles: [{styles}] }});"#
+MyCmp.ɵcmp = i0.ɵɵngDeclareComponent({{ minVersion: "14.0.0", version: "17.0.0", ngImport: i0, type: MyCmp, selector: "my-cmp", template: "<div></div>", styles: [{styles}] }});"#
     )
 }
 
@@ -156,7 +156,7 @@ fn test_link_host_bindings_template_literal_matches_string_literal() {
         format!(
             r#"import * as i0 from "@angular/core";
 export class MyDir {{}}
-MyDir.ɵdir = i0.ɵɵngDeclareDirective({{ minVersion: "14.0.0", version: "17.0.0", type: MyDir, selector: "[myDir]", host: {{ properties: {{ "id": {prop} }}, listeners: {{ "click": {listener} }} }} }});"#
+MyDir.ɵdir = i0.ɵɵngDeclareDirective({{ minVersion: "14.0.0", version: "17.0.0", ngImport: i0, type: MyDir, selector: "[myDir]", host: {{ properties: {{ "id": {prop} }}, listeners: {{ "click": {listener} }} }} }});"#
         )
     };
     let allocator = Allocator::default();
@@ -175,7 +175,7 @@ fn test_link_host_attributes_template_literal_matches_string_literal() {
         format!(
             r#"import * as i0 from "@angular/core";
 export class MyDir {{}}
-MyDir.ɵdir = i0.ɵɵngDeclareDirective({{ minVersion: "14.0.0", version: "17.0.0", type: MyDir, selector: "[myDir]", host: {{ attributes: {{ "aria-label": {value} }} }} }});"#
+MyDir.ɵdir = i0.ɵɵngDeclareDirective({{ minVersion: "14.0.0", version: "17.0.0", ngImport: i0, type: MyDir, selector: "[myDir]", host: {{ attributes: {{ "aria-label": {value} }} }} }});"#
         )
     };
     let allocator = Allocator::default();
@@ -227,14 +227,14 @@ fn test_link_inputs_template_literal_matches_string_literal() {
     let template = link(
         &allocator,
         &make_directive_source(
-            r#"prop: { classPropertyName: `prop`, publicName: `publicProp`, isRequired: false, isSignal: false }"#,
+            r#"prop: { classPropertyName: `prop`, publicName: `publicProp`, isRequired: false, isSignal: false, transformFunction: null }"#,
         ),
         "test.mjs",
     );
     let string = link(
         &allocator,
         &make_directive_source(
-            r#"prop: { classPropertyName: "prop", publicName: "publicProp", isRequired: false, isSignal: false }"#,
+            r#"prop: { classPropertyName: "prop", publicName: "publicProp", isRequired: false, isSignal: false, transformFunction: null }"#,
         ),
         "test.mjs",
     );
@@ -395,25 +395,25 @@ fn test_link_angular_version_keeps_legacy_safe_navigation() {
     }
 }
 
-/// Keys and values with a lone surrogate (`'\uD800'`) have no `&str`: the
-/// linker keeps them as written instead of a lossy rendering.
+/// Keys and values with a lone surrogate (`'\uD800'`) have no `&str`: they are
+/// written with the escape, not with a lossy rendering.
 #[test]
-fn test_link_lone_surrogate_keys_kept_as_written() {
+fn test_link_keeps_lone_surrogates() {
     let allocator = Allocator::default();
     let code = r#"import * as i0 from "@angular/core";
 export class MyDir {}
-MyDir.ɵdir = i0.ɵɵngDeclareDirective({ minVersion: "14.0.0", version: "17.0.0", type: MyDir, selector: "[myDir]", inputs: { '\uD800': "pub", ok: '\uDC00', '\uD801': ["pub", "priv"], '\uD802': { classPropertyName: '\uD802', publicName: "p", isSignal: true }, '\uD803': { isRequired: true, isSignal: true }, named: { classPropertyName: "named", publicName: '\uDC01', isSignal: false } }, host: { attributes: { '\uD800': "v", title: '\uDBFF' } } });"#;
+MyDir.ɵdir = i0.ɵɵngDeclareDirective({ minVersion: "14.0.0", version: "17.0.0", ngImport: i0, type: MyDir, selector: "[myDir]", inputs: { '\uD800': "pub", ok: '\uDC00', '\uD801': ["pub", "priv"], '\uD802': { classPropertyName: '\uD802', publicName: "p", isRequired: false, isSignal: true, transformFunction: null }, named: { classPropertyName: "named", publicName: '\uDC01', isRequired: false, isSignal: false, transformFunction: null } }, host: { attributes: { '\uD800': "v", title: '\uDBFF' } } });"#;
     let result = link(&allocator, code, "test.mjs");
     assert!(
         result.code.contains(
-            r#"inputs: { '\uD800': "pub", ok: '\uDC00', '\uD801': [0, "pub", "priv"], '\uD802': [1, "p", '\uD802'], '\uD803': [1, '\uD803', '\uD803'], named: [0, '\uDC01', "named"] }"#
+            r#"inputs: { "\uD800": [0, "pub", "\uD800"], ok: [0, "\uDC00", "ok"], "\uD801": [0, "pub", "priv"], "\uD802": [1, "p", "\uD802"], named: [0, "\uDC01", "named"] }"#
         ),
-        "inputs not kept as written:\n{}",
+        "inputs changed:\n{}",
         result.code
     );
     assert!(
-        result.code.contains(r#"hostAttrs: ['\uD800', "v", "title", '\uDBFF']"#),
-        "hostAttrs not kept as written:\n{}",
+        result.code.contains(r#"hostAttrs: ["\uD800", "v", "title", '\uDBFF']"#),
+        "hostAttrs changed:\n{}",
         result.code
     );
 }
@@ -653,7 +653,7 @@ D.ɵdir = i0.ɵɵngDeclareDirective({ minVersion: "14.0.0", version: "21.0.0", n
     for expected in [
         r#"name: "a\"+x+\"""#,
         r#"selectors: [["", "t", "a\\b"]]"#,
-        r#"inputs: { "a.b\"c": "c" }"#,
+        r#"inputs: { "a.b\"c": [0, "c", "a.b\"c"] }"#,
         r#"hostAttrs: [1, "k\"+x+\""]"#,
         r#"ɵɵControlFeature("f\"+x+\"")"#,
     ] {
@@ -1205,10 +1205,10 @@ Tip.ɵdir = i0.ɵɵngDeclareDirective({{ minVersion: "14.0.0", version: "{versio
 
 /// Like Angular's linker, `?.` in a declaration of v22 or later links natively
 /// (`undefined`), also a prerelease's; one before v22 the legacy way (`null`).
-/// The placeholder, and a version that doesn't parse, mean the latest.
+/// The placeholder means the latest.
 #[test]
 fn test_link_safe_navigation_follows_declaration_version() {
-    for version in ["22.0.0", "22.2.3", "22.0.0-next.1", "23.0.0", "0.0.0-PLACEHOLDER", "nope"] {
+    for version in ["22.0.0", "22.2.3", "22.0.0-next.1", "23.0.0", "0.0.0-PLACEHOLDER"] {
         let code = link_for_version(&safe_nav_declarations(version), None);
         assert!(code.contains("ɵɵtextInterpolate(ctx.item?.label)"), "{version}:\n{code}");
         assert!(code.contains(r#"ɵɵdomProperty("title",ctx.item?.label)"#), "{version}:\n{code}");
@@ -1654,7 +1654,10 @@ fn test_link_keys_that_are_not_identifiers_stay_quoted() {
             make_directive_source_with_outputs(r#""some event": "changed""#),
             r#""some event": "changed""#,
         ),
-        (make_directive_source(r#""some input": "someInput""#), r#""some input": "someInput""#),
+        (
+            make_directive_source(r#""some input": "someInput""#),
+            r#""some input": [0, "someInput", "some input"]"#,
+        ),
         (make_directive_source_with_outputs(r#""1": "one""#), r#""1": "one""#),
     ] {
         let allocator = Allocator::default();

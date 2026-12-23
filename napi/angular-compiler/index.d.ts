@@ -921,6 +921,13 @@ export interface LinkOptions {
    * Default: false
    */
   sourcemap?: boolean
+  /**
+   * What to do about a declaration that needs a newer Angular than
+   * `angularVersion` (its `minVersion`): report an error and leave it
+   * unlinked, or link it, with a warning or without.
+   * Default: `'error'`, as in Angular's linker
+   */
+  unknownDeclarationVersionHandling?: 'ignore' | 'warn' | 'error'
 }
 
 /** Result of linking Angular partial declarations. */
@@ -932,11 +939,17 @@ export interface LinkResult {
   /** Whether any declarations were linked. */
   linked: boolean
   /**
-   * The errors of each component whose template has errors. That component
-   * is left as it is; a build should fail on them, as Angular's linker
-   * throws for them.
+   * The error of each declaration that can't be linked, such as a component
+   * whose template has errors or one that needs a newer Angular. That
+   * declaration is left as it is; a build should fail on them, as Angular's
+   * linker throws for them.
    */
   errors: Array<OxcError>
+  /**
+   * The declarations that need a newer Angular, with
+   * `unknownDeclarationVersionHandling: 'warn'`. They are linked.
+   */
+  warnings: Array<OxcError>
 }
 
 /**

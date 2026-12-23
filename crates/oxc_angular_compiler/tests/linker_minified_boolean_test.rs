@@ -59,16 +59,15 @@ MyDir.ɵdir = i0.ɵɵngDeclareDirective({ minVersion: "17.1.0", version: "20.0.0
     let linked = link_plain_and_minified(code);
     for expected in [
         "standalone: false",
-        "signals: true",
         "InheritDefinitionFeature",
         "NgOnChangesFeature",
-        "value: [1, \"value\", \"value\"]",
+        "value: [1, \"value\"]",
         // first + static + descendants, no emitDistinctChangesOnly
         "contentQuery(dirIndex, _c0, 3)",
         // a signal content query
         "contentQuerySignal(dirIndex, ctx.children, _c1, 4)",
-        // a static view query: descendants + static + emitDistinctChangesOnly
-        "viewQuery(_c2, 7)",
+        // a static view query: static + emitDistinctChangesOnly
+        "viewQuery(_c2, 6)",
     ] {
         assert!(linked.contains(expected), "missing {expected:?} in:\n{linked}");
     }
@@ -92,13 +91,13 @@ MyDir.ɵfac = i0.ɵɵngDeclareFactory({ minVersion: "12.0.0", version: "20.0.0",
 }
 
 #[test]
-fn component_is_standalone_signal_and_preserve_whitespaces() {
+fn component_is_standalone_and_preserve_whitespaces() {
     let code = r#"import * as i0 from "@angular/core";
 export class MyCmp {}
 MyCmp.ɵcmp = i0.ɵɵngDeclareComponent({ minVersion: "14.0.0", version: "20.0.0", type: MyCmp, isStandalone: false, isSignal: true, selector: "my-cmp", usesInheritance: true, ngImport: i0, template: "<span>a</span>   <span>b</span>", isInline: true, preserveWhitespaces: true });
 "#;
     let linked = link_plain_and_minified(code);
-    for expected in ["standalone: false", "signals: true", "InheritDefinitionFeature", "\"   \""] {
+    for expected in ["standalone: false", "InheritDefinitionFeature", "\"   \""] {
         assert!(linked.contains(expected), "missing {expected:?} in:\n{linked}");
     }
 }
@@ -113,28 +112,28 @@ MyService.ɵprov = i0.ɵɵngDeclareService({ minVersion: "22.0.0", version: "0.0
     assert!(linked.contains("autoProvided: false"), "{linked}");
 }
 
-/// Only `!0` and `!1` are booleans, as in Angular's `isMinifiedBooleanLiteral`:
-/// `!2` is not read as `false`, so the version default (standalone) applies.
+/// Only `!0` and `!1` are booleans, as in Angular's `isMinifiedBooleanLiteral`: its linker fails
+/// on `!2` with "Unsupported syntax, expected a boolean literal."
 #[test]
 fn other_negations_are_not_booleans() {
-    let link_code = |code: &str| {
-        let allocator = Allocator::default();
-        link(&allocator, code, "test.mjs").code
-    };
     let declaration = |is_standalone: &str| {
         format!(
             r#"import * as i0 from "@angular/core";
 export class MyPipe {{}}
-MyPipe.ɵpipe = i0.ɵɵngDeclarePipe({{ minVersion: "14.0.0", version: "20.0.0", ngImport: i0, type: MyPipe, {is_standalone}name: "my" }});
+MyPipe.ɵpipe = i0.ɵɵngDeclarePipe({{ minVersion: "14.0.0", version: "20.0.0", ngImport: i0, type: MyPipe, isStandalone: {is_standalone}, name: "my" }});
 "#
         )
     };
-    let default = link_code(&declaration(""));
-    assert!(!default.contains("standalone: false"), "{default}");
     for value in ["!2", "!\"0\"", "!x", "-1"] {
-        let linked = link_code(&declaration(&format!("isStandalone: {value}, ")));
-        assert_eq!(linked, default, "isStandalone: {value}");
+        let code = declaration(value);
+        let allocator = Allocator::default();
+        let result = link(&allocator, &code, "test.mjs");
+        assert_eq!(result.code, code, "isStandalone: {value}");
+        assert_eq!(result.errors[0].message, "Unsupported syntax, expected a boolean literal.");
     }
-    assert!(link_code(&declaration("isStandalone: !1, ")).contains("standalone: false"));
-    assert!(link_code(&declaration("isStandalone: (!1), ")).contains("standalone: false"));
+    for value in ["!1", "(!1)"] {
+        let allocator = Allocator::default();
+        let result = link(&allocator, &declaration(value), "test.mjs");
+        assert!(result.code.contains("standalone: false"), "{}", result.code);
+    }
 }

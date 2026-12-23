@@ -3627,10 +3627,14 @@ pub struct LinkResult {
     pub map: Option<String>,
     /// Whether any declarations were linked.
     pub linked: bool,
-    /// The errors of each component whose template has errors. That component
-    /// is left as it is; a build should fail on them, as Angular's linker
-    /// throws for them.
+    /// The error of each declaration that can't be linked, such as a component
+    /// whose template has errors or one that needs a newer Angular. That
+    /// declaration is left as it is; a build should fail on them, as Angular's
+    /// linker throws for them.
     pub errors: Vec<OxcError>,
+    /// The declarations that need a newer Angular, with
+    /// `unknownDeclarationVersionHandling: 'warn'`. They are linked.
+    pub warnings: Vec<OxcError>,
 }
 
 /// Link Angular partial declarations in a JavaScript file (sync).
@@ -3652,7 +3656,7 @@ pub struct LinkResult {
 ///
 /// A `LinkResult` containing the linked code. If no partial declarations
 /// were found, the original code is returned with `linked: false`. A
-/// component whose template has errors is left as it is and reported in
+/// declaration that can't be linked is left as it is and reported in
 /// `errors`.
 #[napi]
 pub fn link_angular_package_sync(
@@ -3660,12 +3664,22 @@ pub fn link_angular_package_sync(
     filename: String,
     options: Option<LinkOptions>,
 ) -> LinkResult {
-    use oxc_angular_compiler::linker::{LinkOptions as RustLinkOptions, link_with_options};
+    use oxc_angular_compiler::linker::{
+        LinkOptions as RustLinkOptions, UnknownDeclarationVersionHandling, link_with_options,
+    };
 
     let options = options.unwrap_or_default();
     let rust_options = RustLinkOptions {
         angular_version: options.angular_version.map(Into::into),
         sourcemap: options.sourcemap.unwrap_or(false),
+        unknown_declaration_version_handling: match options
+            .unknown_declaration_version_handling
+            .as_deref()
+        {
+            Some("ignore") => UnknownDeclarationVersionHandling::Ignore,
+            Some("warn") => UnknownDeclarationVersionHandling::Warn,
+            _ => UnknownDeclarationVersionHandling::Error,
+        },
     };
     let result = compile_guarded(|| {
         link_with_options(&Allocator::default(), &code, &filename, &rust_options)
@@ -3683,7 +3697,8 @@ pub fn link_angular_package_sync(
     });
 
     let errors = js_errors(&filename, Source::File(&code), result.errors);
-    LinkResult { code: result.code, map: result.map, linked: result.linked, errors }
+    let warnings = js_errors(&filename, Source::File(&code), result.warnings);
+    LinkResult { code: result.code, map: result.map, linked: result.linked, errors, warnings }
 }
 
 /// Options for linking Angular partial declarations.
@@ -3700,6 +3715,13 @@ pub struct LinkOptions {
     /// Generate a source map from the linked code back to the input.
     /// Default: false
     pub sourcemap: Option<bool>,
+
+    /// What to do about a declaration that needs a newer Angular than
+    /// `angularVersion` (its `minVersion`): report an error and leave it
+    /// unlinked, or link it, with a warning or without.
+    /// Default: `'error'`, as in Angular's linker
+    #[napi(ts_type = "'ignore' | 'warn' | 'error'")]
+    pub unknown_declaration_version_handling: Option<String>,
 }
 
 /// Async task for Angular linking.

@@ -189,7 +189,9 @@ pub use dts_inject::{
 };
 
 // Re-export linker types
-pub use linker::{LinkOptions, LinkResult, link, link_with_options};
+pub use linker::{
+    LinkOptions, LinkResult, UnknownDeclarationVersionHandling, link, link_with_options,
+};
 
 // Re-export optimizer types
 pub use optimizer::{OptimizeOptions, OptimizeResult, optimize};

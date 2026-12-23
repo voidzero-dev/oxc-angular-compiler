@@ -10657,6 +10657,17 @@ pub struct LinkerTemplateOutput {
     pub animations_feature: bool,
 }
 
+/// How the linker parses a template, which depends on the version its library was compiled with.
+#[derive(Debug, Clone, Copy)]
+pub struct LinkerTemplateSyntax {
+    /// The component's `preserveWhitespaces`.
+    pub preserve_whitespaces: bool,
+    /// Whether `@if (…) {…}` is a block rather than text.
+    pub blocks: bool,
+    /// Whether `@let x = …;` is a declaration rather than text.
+    pub let_declarations: bool,
+}
+
 /// Compile a template for the linker, returning all data needed to build a `defineComponent` call.
 ///
 /// This is similar to `compile_template_to_js_with_options` but returns a richer result
@@ -10677,10 +10688,10 @@ pub fn compile_template_for_linker<'a>(
     template: &'a str,
     component_name: &str,
     file_path: &str,
-    preserve_whitespaces: bool,
+    syntax: &LinkerTemplateSyntax,
     core_namespace: &str,
     angular_version: Option<crate::AngularVersion>,
-    defer_block_deps: &[Option<&str>],
+    defer_block_deps: &[Option<std::borrow::Cow<'_, str>>],
     has_directive_dependencies: bool,
     legacy_optional_chaining: bool,
     pool_starting_index: u32,
@@ -10693,9 +10704,9 @@ pub fn compile_template_for_linker<'a>(
 
     // Stage 1: Parse HTML
     let parse_options = ParseTemplateOptions {
-        preserve_whitespaces,
-        enable_block_syntax: true,
-        enable_let_syntax: true,
+        preserve_whitespaces: syntax.preserve_whitespaces,
+        enable_block_syntax: syntax.blocks,
+        enable_let_syntax: syntax.let_declarations,
         tokenize_expansion_forms: true,
         ..Default::default()
     };
@@ -10745,7 +10756,7 @@ pub fn compile_template_for_linker<'a>(
         .into_iter()
         .enumerate()
         .map(|(i, span)| {
-            let deps_fn = defer_block_deps.get(i).copied().flatten().map(|source| {
+            let deps_fn = defer_block_deps.get(i).and_then(Option::as_deref).map(|source| {
                 OutputExpression::RawSource(oxc_allocator::Box::new_in(
                     RawSourceExpr { source: Ident::from_in(source, &allocator), source_span: None },
                     &allocator,

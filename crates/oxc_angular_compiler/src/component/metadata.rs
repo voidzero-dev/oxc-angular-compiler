@@ -726,6 +726,13 @@ impl AngularVersion {
         self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Rc(0))).is_ge()
     }
 
+    /// Check if a definition says `signals: true` for a directive declared with
+    /// the internal `signals: true` (before 22.3.0-rc.0, whose compiler and
+    /// linker no longer read it).
+    pub fn supports_signals_flag(&self) -> bool {
+        self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Rc(0))).is_lt()
+    }
+
     /// Whether a fix is in this version, given the first fixed release on
     /// each release line, oldest line first.
     ///
