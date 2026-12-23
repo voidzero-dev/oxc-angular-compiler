@@ -6060,8 +6060,9 @@ export class TestComponent {}
 }
 
 /// Anything Oxc cannot prove empty keeps Full mode: imports through an
-/// identifier, a spread, `forwardRef`, `deferredImports`, or a spread in the
-/// decorator object that could add them.
+/// identifier, a spread, `forwardRef` or `deferredImports`. A spread in the
+/// decorator object can't add them, since ngtsc's `reflectObjectLiteral`
+/// reads only `key: value` properties.
 #[test]
 fn test_full_mode_used_when_imports_are_not_provably_empty() {
     for config in [
@@ -6070,12 +6071,10 @@ fn test_full_mode_used_when_imports_are_not_provably_empty() {
         "imports: [forwardRef(() => Other)],",
         "deferredImports: [Other],",
         "imports: [] as any[],",
-        "...BASE,",
     ] {
         let source = format!(
             "import {{ Component, forwardRef }} from '@angular/core';\n\
              const SHARED: any[] = [];\n\
-             const BASE = {{}};\n\
              class Other {{}}\n\
              @Component({{ selector: 'app-test', {config} template: '<div>@defer {{ <p>x</p> }}</div>' }})\n\
              export class TestComponent {{}}\n"
@@ -6087,6 +6086,13 @@ fn test_full_mode_used_when_imports_are_not_provably_empty() {
         };
         assert!(!compiles_dom_only(&source, Some(&options)), "`{config}` should keep Full mode");
     }
+    let spread = r"
+import { Component } from '@angular/core';
+const BASE = { imports: [] };
+@Component({ selector: 'app-test', ...BASE, template: '<div>@defer { <p>x</p> }</div>' })
+export class TestComponent {}
+";
+    assert!(compiles_dom_only(spread, None));
 }
 
 /// A standalone scope holds the component itself, so a template that uses its
@@ -16757,7 +16763,11 @@ export class X {
 
     // ngtsc rejects the class with NG2003 (checked against @angular/compiler-cli 22.3.0).
     let messages: Vec<String> = result.diagnostics.iter().map(|d| d.message.to_string()).collect();
-    assert_eq!(messages, ["No suitable injection token for parameter 'svc' of class 'X'."]);
+    assert_eq!(
+        messages,
+        ["No suitable injection token for parameter 'svc' of class 'X'. \
+          Find more at https://angular.dev/errors/NG2003"]
+    );
 
     let code = &result.code;
 
@@ -16808,7 +16818,11 @@ export class X {
 
     // ngtsc rejects the class with NG2003 (checked against @angular/compiler-cli 22.3.0).
     let messages: Vec<String> = result.diagnostics.iter().map(|d| d.message.to_string()).collect();
-    assert_eq!(messages, ["No suitable injection token for parameter 'svc' of class 'X'."]);
+    assert_eq!(
+        messages,
+        ["No suitable injection token for parameter 'svc' of class 'X'. \
+          Find more at https://angular.dev/errors/NG2003"]
+    );
 
     let code = &result.code;
 
@@ -16854,7 +16868,8 @@ export class XDirective {
     let messages: Vec<String> = result.diagnostics.iter().map(|d| d.message.to_string()).collect();
     assert_eq!(
         messages,
-        ["No suitable injection token for parameter 'svc' of class 'XDirective'."]
+        ["No suitable injection token for parameter 'svc' of class 'XDirective'. \
+          Find more at https://angular.dev/errors/NG2003"]
     );
 
     let code = &result.code;
@@ -17396,6 +17411,13 @@ export class CounterService {}
     );
 }
 
+const SERVICE_COLLISION: &str =
+    "NG1006 Cannot apply more than one Angular decorator on an @Service class.";
+
+fn service_errors(result: &oxc_angular_compiler::TransformResult) -> Vec<String> {
+    result.diagnostics.iter().map(|d| format!("{} {}", d.code, d.message)).collect()
+}
+
 #[test]
 fn test_aot_service_decorator_collision_with_injectable() {
     // Upstream service.ts:101-116 rejects @Service co-located with any other
@@ -17416,14 +17438,8 @@ export class CounterService {}
         "Combining @Service with another Angular decorator should produce a diagnostic. Got none.\n{}",
         result.code
     );
-    assert!(
-        result.diagnostics.iter().any(|d| {
-            let s = d.to_string();
-            s.contains("@Service") && s.contains("Injectable")
-        }),
-        "Diagnostic should call out both @Service and the conflicting Injectable. Got: {:?}",
-        result.diagnostics
-    );
+    // ngtsc's message, which names only `@Service`.
+    assert_eq!(service_errors(&result), [SERVICE_COLLISION]);
     assert!(
         !result.code.contains("ɵɵdefineService"),
         "Should NOT emit ɵɵdefineService when the collision rule fires. Got:\n{}",
@@ -17454,14 +17470,7 @@ export class CounterService {}
         "@Service + @Component should produce a collision diagnostic. Got none.\n{}",
         result.code
     );
-    assert!(
-        result.diagnostics.iter().any(|d| {
-            let s = d.to_string();
-            s.contains("@Service") && s.contains("Component")
-        }),
-        "Diagnostic should call out @Service and Component. Got: {:?}",
-        result.diagnostics
-    );
+    assert_eq!(service_errors(&result), [SERVICE_COLLISION]);
     assert!(
         !result.code.contains("ɵɵdefineComponent"),
         "Should NOT emit component definition when the collision rule fires. Got:\n{}",
@@ -19607,8 +19616,9 @@ fn test_lone_surrogate_input_alias_is_compiled() {
 #[test]
 fn test_lone_surrogate_host_listener_argument_is_diagnostic() {
     // A `@HostListener` argument with a lone surrogate (`'\uD800'`) can't be
-    // read. It is reported, and the call never shifts the later arguments
-    // into its place.
+    // read. It is reported, and the listener is left out: ngtsc doesn't get
+    // past it either ("Unsupported reification of ir.Expression kind:
+    // EmptyExpr"). It must never be called with the later arguments shifted.
     let result = expect_result(
         "import { Directive, HostListener } from '@angular/core';\n\
          @Directive({ selector: '[d]' })\n\
@@ -19623,8 +19633,7 @@ fn test_lone_surrogate_host_listener_argument_is_diagnostic() {
         ["Failed to resolve @HostListener.args at position 1 to a string Value could not be \
              determined statically."]
     );
-    assert!(!result.code.contains("ctx.onClick($event.a,$event.c)"), "{}", result.code);
-    assert!(result.code.contains("ctx.onClick()"), "{}", result.code);
+    assert!(!result.code.contains("ctx.onClick("), "{}", result.code);
 
     for (member, expected) in [
         (
