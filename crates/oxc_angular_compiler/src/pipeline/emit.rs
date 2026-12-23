@@ -1484,6 +1484,30 @@ fn convert_ast_for_pure_function_body<'a>(
             LiteralExpr { value: LiteralValue::Undefined, source_span: None },
             &allocator,
         )),
+        AngularExpression::TypeofExpression(e) => OutputExpression::Typeof(Box::new_in(
+            crate::output::ast::TypeofExpr {
+                expr: Box::new_in(
+                    convert_ast_for_pure_function_body(allocator, &e.expression, params),
+                    &allocator,
+                ),
+                source_span: None,
+            },
+            &allocator,
+        )),
+        AngularExpression::VoidExpression(e) => OutputExpression::Void(Box::new_in(
+            crate::output::ast::VoidExpr {
+                expr: Box::new_in(
+                    convert_ast_for_pure_function_body(allocator, &e.expression, params),
+                    &allocator,
+                ),
+                source_span: None,
+            },
+            &allocator,
+        )),
+        // Angular strips the parentheses, which no constant needs
+        AngularExpression::ParenthesizedExpression(e) => {
+            convert_ast_for_pure_function_body(allocator, &e.expression, params)
+        }
         // For property reads on implicit receiver, convert to ctx.property
         AngularExpression::PropertyRead(prop) => {
             if matches!(&prop.receiver, AngularExpression::ImplicitReceiver(_)) {

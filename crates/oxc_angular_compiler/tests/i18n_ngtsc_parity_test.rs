@@ -231,3 +231,15 @@ fn an_empty_let_of_a_for_block_is_a_let_parameter() {
         ],
     );
 }
+
+#[test]
+fn an_operator_on_a_constant_is_constant_in_a_literal() {
+    check(
+        LATEST,
+        r#"<b [title]="f([a, void 1, (1), typeof 'x', (undefined), {k: (2)}])"></b>"#,
+        &[
+            r#"const_c0=()=>({k:2});const_c1=(a0,a1)=>[a0,void1,1,typeof"x",undefined,a1];"#,
+            r#"ɵɵdomProperty("title",ctx.f(i0.ɵɵpureFunction2(2,_c1,ctx.a,i0.ɵɵpureFunction0(1,_c0))));"#,
+        ],
+    );
+}

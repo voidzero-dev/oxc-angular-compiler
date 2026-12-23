@@ -23,7 +23,7 @@ use crate::ast::expression::{AngularExpression, LiteralMap};
 use crate::ir::expression::{
     DerivedLiteralArrayExpr, DerivedLiteralMapExpr, IrExpression, PureFunctionExpr,
     PureFunctionParameterExpr, VisitorContextFlag, clone_angular_expression,
-    transform_expressions_in_update_op,
+    transform_expressions_in_expression, transform_expressions_in_update_op,
 };
 use crate::pipeline::compilation::{ComponentCompilationJob, HostBindingCompilationJob};
 use crate::pipeline::expression_store::ExpressionStore;
@@ -157,6 +157,10 @@ fn is_constant_expression(expr: &AngularExpression<'_>) -> bool {
         AngularExpression::LiteralArray(arr) => arr.expressions.iter().all(is_constant_expression),
         // Nested maps are constant if all values are constant
         AngularExpression::LiteralMap(map) => map.values.iter().all(is_constant_expression),
+        // `typeof`, `void` and parentheses are constant if their operand is
+        AngularExpression::TypeofExpression(e) => is_constant_expression(&e.expression),
+        AngularExpression::VoidExpression(e) => is_constant_expression(&e.expression),
+        AngularExpression::ParenthesizedExpression(e) => is_constant_expression(&e.expression),
         // Everything else is non-constant (variables, function calls, etc.)
         _ => false,
     }
@@ -187,29 +191,33 @@ fn is_constant_ir_expression(expr: &IrExpression<'_>, expressions: &ExpressionSt
         IrExpression::DerivedLiteralMap(map) => {
             map.values.iter().all(|v| is_constant_ir_expression(v, expressions))
         }
+        IrExpression::Typeof(e) => is_constant_ir_expression(&e.expr, expressions),
+        IrExpression::Void(e) => is_constant_ir_expression(&e.expr, expressions),
+        IrExpression::Parenthesized(e) => is_constant_ir_expression(&e.expr, expressions),
         // Everything else is non-constant (pipes, property reads, etc.)
         _ => false,
     }
 }
 
-/// Resolve ExpressionRef to actual expression for pure function body.
-/// If the expression is an ExpressionRef, look up the referenced Angular expression
-/// and wrap it in IrExpression::Ast for proper emission.
+/// Clones a constant for the pure function body, with the Angular expression in place of each
+/// reference to one, as in `void 1` or a nested literal.
 fn resolve_expression_for_body<'a>(
     expr: &IrExpression<'a>,
     allocator: &'a oxc_allocator::Allocator,
     expressions: &ExpressionStore<'a>,
 ) -> IrExpression<'a> {
-    match expr {
-        IrExpression::ExpressionRef(id) => {
-            // Resolve the reference to the actual Angular expression and wrap in Ast
-            let angular_expr = expressions.get(*id);
-            let cloned = clone_angular_expression(angular_expr, &allocator);
-            IrExpression::Ast(AllocBox::new_in(cloned, &allocator))
-        }
-        // For other expressions, just clone
-        _ => expr.clone_in(allocator),
-    }
+    let mut expr = expr.clone_in(allocator);
+    transform_expressions_in_expression(
+        &mut expr,
+        &|expr, _| {
+            if let IrExpression::ExpressionRef(id) = expr {
+                let angular_expr = clone_angular_expression(expressions.get(*id), &allocator);
+                *expr = IrExpression::Ast(AllocBox::new_in(angular_expr, &allocator));
+            }
+        },
+        VisitorContextFlag::NONE,
+    );
+    expr
 }
 
 /// Create a PureFunctionExpr for a derived literal array with IR expression entries.
