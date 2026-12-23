@@ -280,8 +280,7 @@ pub fn compile_declare_component_from_metadata<'a>(
     // populate `meta.declarations` — full mode emits
     // `ɵɵgetComponentDepsFactory(MyComponent, [imports])` at runtime
     // instead. Partial mode can't do that (the linker re-emits a static
-    // `dependencies: [...]` array), so when declarations is empty but
-    // imports is non-empty we lower each import to a synthetic
+    // `dependencies: [...]` array), so we lower each import to a synthetic
     // directive-shape dependency on the fly. Mirrors the lowering at
     // `decorator.rs::populate_declarations_from_imports` that only runs
     // in Direct mode. The linker reads only the `type` expression from
@@ -291,22 +290,21 @@ pub fn compile_declare_component_from_metadata<'a>(
     // exports were read is an `ngmodule` entry followed by those, like
     // ngtsc's: the runtime can't read them from the module, which the
     // Angular CLI's linker emits without its scope.
-    let synthetic_declarations = if meta.declarations.is_empty() && !meta.import_refs.is_empty() {
-        Some(lower_imports_to_declarations(allocator, &meta.import_refs, inputs.import_scopes))
-    } else {
-        None
-    };
-    let declarations_to_emit = match &synthetic_declarations {
-        Some(d) => d.as_slice(),
-        None => meta.declarations.as_slice(),
-    };
-    if !declarations_to_emit.is_empty() {
+    // `meta.declarations` holds at most the component itself then, the first
+    // entry of its scope.
+    let mut imported =
+        lower_imports_to_declarations(allocator, &meta.import_refs, inputs.import_scopes);
+    imported.retain(|import| {
+        import.type_namespace.is_some()
+            || !meta.declarations.iter().any(|itself| itself.type_name == import.type_name)
+    });
+    if !meta.declarations.is_empty() || !imported.is_empty() {
         entries.push(LiteralMapEntry::new(
             Ident::from("dependencies"),
-            create_dependencies_array_from_slice(
+            create_dependencies_array(
                 &allocator,
                 core_namespace,
-                declarations_to_emit,
+                meta.declarations.iter().chain(&imported),
                 meta.declaration_list_emit_mode,
             ),
             false,
@@ -768,10 +766,10 @@ fn lower_imports_to_declarations<'a>(
     out
 }
 
-fn create_dependencies_array_from_slice<'a>(
+fn create_dependencies_array<'a: 'd, 'd>(
     allocator: &'a Allocator,
     core_namespace: &'a str,
-    deps: &[TemplateDependency<'a>],
+    deps: impl Iterator<Item = &'d TemplateDependency<'a>>,
     emit_mode: DeclarationListEmitMode,
 ) -> OutputExpression<'a> {
     let wrap_in_forward_ref = matches!(
@@ -779,7 +777,7 @@ fn create_dependencies_array_from_slice<'a>(
         DeclarationListEmitMode::Closure | DeclarationListEmitMode::ClosureResolved
     );
 
-    let mut entries: Vec<'a, OutputExpression<'a>> = Vec::with_capacity_in(deps.len(), &allocator);
+    let mut entries: Vec<'a, OutputExpression<'a>> = Vec::new_in(&allocator);
     for dep in deps {
         let mut dep_map: Vec<'a, LiteralMapEntry<'a>> = Vec::new_in(&allocator);
         let kind = match dep.kind {

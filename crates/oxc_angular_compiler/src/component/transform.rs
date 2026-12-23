@@ -7314,9 +7314,9 @@ fn resolve_ng_module_lists<'a>(
         resolve_imported,
     )?;
     metadata.contains_forward_decls = lists.wrap;
-    // In the order ngtsc lists them (declarations, imports, exports), so
-    // namespaces are numbered like ngtsc's. In full mode this comes after
-    // the factory and before ɵinj, as in ngtsc.
+    // In the order ngtsc lists them (bootstrap, declarations, imports,
+    // exports), so namespaces are numbered like ngtsc's. In full mode this
+    // comes after the factory and before ɵinj, as in ngtsc.
     let mut namespace_of =
         |specifier: &str| registry.get_or_assign(&Ident::from(allocator.alloc_str(specifier)));
     let mut emit = |key: ListKey, written: &Option<_>| {
@@ -8175,10 +8175,12 @@ struct DeferCandidates<'a> {
 /// spread, a nested array, `ns.Cmp`) is never marked, as ngc's
 /// `registerDeferrableCandidate` skips anything but an identifier, and the
 /// classes it brings in stay eager, like the classes of a `const` array
-/// (`imports: IMPORTS`).
+/// (`imports: IMPORTS`). `own` is the component itself, the first candidate:
+/// its class comes first in ngc's scope.
 fn implicit_defer_candidates<'a>(
     metadata: &ComponentMetadata<'a>,
     nodes: &[crate::ast::r3::R3Node<'a>],
+    own: Option<super::defer_resolver::Candidate<'a>>,
     import_selector: ImportSelector<'_>,
 ) -> Option<DeferCandidates<'a>> {
     if let Some(OutputExpression::LiteralArray(raw_imports)) = &metadata.raw_imports
@@ -8194,6 +8196,10 @@ fn implicit_defer_candidates<'a>(
     // scope does; an identifier naming it may still lazy-load it.
     let mut candidates: std::vec::Vec<super::defer_resolver::Candidate<'a>> = std::vec::Vec::new();
     let mut declarations = std::vec::Vec::new();
+    if let Some(own) = own {
+        declarations.push((String::new(), own.0.to_string()));
+        candidates.push(own);
+    }
     for import in &metadata.import_refs {
         let Some(class) = import_selector(import) else { continue };
         if class.is_imported {
@@ -8225,6 +8231,24 @@ fn implicit_defer_candidates<'a>(
         .filter(|name| block_only.contains(name) && imported.contains(name))
         .collect();
     Some(DeferCandidates { candidates, block_only, marked })
+}
+
+/// A component as an entry of its own `dependencies`
+/// (`componentDependenciesToDeclarations` in ngtsc's component `handler.ts`).
+fn own_dependency<'a>(
+    allocator: &'a Allocator,
+    metadata: &ComponentMetadata<'a>,
+) -> super::metadata::TemplateDependency<'a> {
+    let mut itself = super::metadata::TemplateDependency::directive(
+        allocator,
+        metadata.class_name,
+        metadata.selector.unwrap_or_else(|| Ident::from("ng-component")),
+        true,
+    );
+    itself.inputs.extend(metadata.inputs.iter().map(|input| input.binding_property_name));
+    itself.outputs.extend(metadata.outputs.iter().map(|(_, binding)| *binding));
+    itself.export_as.extend(metadata.export_as.iter().copied());
+    itself
 }
 
 /// The class names two or more classes of the file declare (in different
@@ -8321,7 +8345,7 @@ fn component_deferrable_marks<'a>(
     if !r3_result.errors.is_empty() {
         return std::vec::Vec::new();
     }
-    implicit_defer_candidates(&metadata, &r3_result.nodes, import_selector)
+    implicit_defer_candidates(&metadata, &r3_result.nodes, None, import_selector)
         .map_or_else(std::vec::Vec::new, |candidates| candidates.marked)
 }
 
@@ -8334,9 +8358,13 @@ type DeferBlockDependencies<'a> = std::vec::Vec<(Span, std::vec::Vec<Ident<'a>>)
 /// block's span, when the blocks get their own dependency functions, and the
 /// names now lazy-loaded, which join `metadata.deferred_imports`. Needs
 /// cross-file analysis for the selectors; skipped under HMR, like ngc.
+///
+/// `own` is the component itself when a `@defer` block uses it: with nothing
+/// else to resolve, its blocks still get a function that lists it.
 fn resolve_implicit_defer<'a>(
     metadata: &mut ComponentMetadata<'a>,
     nodes: &[crate::ast::r3::R3Node<'a>],
+    own: Option<super::defer_resolver::Candidate<'a>>,
     options: &TransformOptions,
     import_selector: Option<ImportSelector<'_>>,
     can_defer: Option<CanDefer<'_>>,
@@ -8345,11 +8373,23 @@ fn resolve_implicit_defer<'a>(
     // What each `@defer` block uses, keyed by the block's span, when its own
     // dependency function can be built (see below).
     let mut defer_block_dependencies = None;
+    // Without block functions the blocks read `dependencies`. The runtime
+    // finds the component itself there when it resolves `imports`.
+    if let Some(own) = &own
+        && metadata.deferred_imports.is_empty()
+        && !options.jit
+        && (options.compilation_mode.is_partial()
+            || metadata.declaration_list_emit_mode
+                == super::metadata::DeclarationListEmitMode::Direct)
+    {
+        defer_block_dependencies =
+            super::defer_resolver::defer_block_dependencies(nodes, std::slice::from_ref(own));
+    }
     if let Some(import_selector) = import_selector
         && let Some(can_defer) = can_defer
         && !options.hmr
         && let Some(DeferCandidates { candidates, block_only, marked }) =
-            implicit_defer_candidates(metadata, nodes, import_selector)
+            implicit_defer_candidates(metadata, nodes, own, import_selector)
     {
         // ngc's `DeferredSymbolTracker.canDefer`, over the whole file: the
         // `imports` entries this component marks are handed over with the
@@ -8398,7 +8438,8 @@ fn resolve_implicit_defer<'a>(
                     !classes.next().copied().flatten().is_some_and(|(name, _)| is_removed(&name))
                 });
                 // Nothing left to resolve at runtime: like a standalone
-                // component without `imports`, it gets no `dependencies`.
+                // component without `imports`, it gets no `dependencies`
+                // but itself.
                 if raw_imports.entries.is_empty()
                     && defer_block_dependencies.is_some()
                     && metadata.standalone
@@ -8640,6 +8681,34 @@ fn compile_component_full<'a>(
     let explicitly_deferred_imports =
         explicitly_deferred_imports(metadata, !defer_blocks.is_empty(), options, import_map);
 
+    // A standalone component is the first entry of its own scope, with its
+    // selector, or `ng-component` when it has none
+    // (`StandaloneComponentScopeReader`): it is a dependency when its template
+    // uses it. At runtime `ɵɵgetComponentDepsFactory` adds it to `imports`.
+    let own = (metadata.standalone
+        && (options.compilation_mode.is_partial()
+            || metadata.raw_imports.is_none()
+            || metadata.imports_provably_empty
+            || !defer_blocks.is_empty()))
+    .then(|| {
+        let selector = metadata.selector.as_ref().map_or("ng-component", |s| s.as_str());
+        let selectors = crate::pipeline::selector::CssSelector::parse(selector);
+        (metadata.class_name, super::defer_resolver::CandidateUse::Selectors(selectors))
+    });
+    let own_use = own
+        .as_ref()
+        .map_or_else(Default::default, |own| super::defer_resolver::own_use(&r3_result.nodes, own));
+    // The one function a `deferredImports` array gives every block lists only
+    // the array, so the block needs the component among the eager ones.
+    if own_use.eager
+        || (own_use.deferred
+            && metadata.deferred_imports_form == Some(super::metadata::DeferredImportsForm::Array))
+    {
+        let itself = own_dependency(allocator, metadata);
+        metadata.declarations.insert(0, itself);
+    }
+    let own = own.filter(|_| own_use.deferred);
+
     // Partial mode stops here. Its declaration carries the template as a
     // verbatim string for the linker to compile at consumer build time, but
     // ngtsc still parses it first: its template errors are reported and
@@ -8658,6 +8727,7 @@ fn compile_component_full<'a>(
             None => resolve_implicit_defer(
                 metadata,
                 &r3_result.nodes,
+                own,
                 options,
                 import_selector,
                 can_defer,
@@ -8800,22 +8870,18 @@ fn compile_component_full<'a>(
     // read by `compileComponentFromMetadata`). Its local mode assumes
     // dependencies, since it cannot see the imported classes. OXC can prove
     // the scope empty only when `imports` and `deferredImports` are absent or
-    // `[]`: a standalone scope then holds just the component itself
-    // (`StandaloneComponentScopeReader`), with its selector, or
-    // `ng-component` when it has none. Anything less certain stays Full,
-    // which works for every template.
+    // `[]`: a standalone scope then holds just the component itself (`own_use`
+    // above). Anything less certain stays Full, which works for every template.
     //
     // Note: DomOnly mode is always used for host bindings (separate code path).
     let mode = if metadata.standalone
         && metadata.imports_provably_empty
         && !options.jit
         && options.angular_version.is_none_or(|v| v.supports_dom_only_templates())
-        && !super::defer_resolver::template_may_match_selectors(
-            &r3_result.nodes,
-            &crate::pipeline::selector::CssSelector::parse(
-                metadata.selector.as_ref().map_or("ng-component", |s| s.as_str()),
-            ),
-        ) {
+        && !own_use.eager
+        && !own_use.deferred
+        && !own_use.selectorless
+    {
         TemplateCompilationMode::DomOnly
     } else {
         TemplateCompilationMode::Full
@@ -8849,9 +8915,14 @@ fn compile_component_full<'a>(
         metadata.import_refs.iter().chain(&metadata.deferred_import_refs).copied().collect();
     let (defer_block_dependencies, implicitly_deferred_imports) = match named_defer_blocks {
         Some(blocks) => (blocks, std::vec::Vec::new()),
-        None => {
-            resolve_implicit_defer(metadata, &r3_result.nodes, options, import_selector, can_defer)
-        }
+        None => resolve_implicit_defer(
+            metadata,
+            &r3_result.nodes,
+            own,
+            options,
+            import_selector,
+            can_defer,
+        ),
     };
 
     // Build the deferrable-dependencies resolver from
