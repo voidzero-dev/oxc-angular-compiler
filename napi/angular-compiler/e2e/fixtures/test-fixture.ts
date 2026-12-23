@@ -8,6 +8,13 @@ const __dirname = fileURLToPath(new URL('.', import.meta.url))
 const FIXTURE_APP = join(__dirname, '../app/src/app')
 
 /**
+ * The dev server's watcher drops a change that follows another change to the
+ * same file within 50ms, and a hot swap or an error can be on screen sooner
+ * than that. Wait this long before editing a file a second time.
+ */
+export const WATCHER_THROTTLE_MS = 200
+
+/**
  * Write strategies that mimic how different tools / editors save files.
  * Used to guard against watcher implementations that miss certain patterns
  * (e.g., a per-file `node:fs.watch` on macOS dropping single fast in-place

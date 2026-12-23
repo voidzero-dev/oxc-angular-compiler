@@ -1,4 +1,4 @@
-import { test, expect } from '../fixtures/test-fixture.js'
+import { test, expect, WATCHER_THROTTLE_MS } from '../fixtures/test-fixture.js'
 
 // Like the Angular CLI, which shows the errors of a failed build over the page and leaves the page
 // as it is until a build succeeds.
@@ -26,6 +26,7 @@ test.describe('Errors in an update', () => {
     await expect(overlay.locator('.frame')).toContainText('</h2>')
     await expect(heading).toHaveText(text!)
 
+    await page.waitForTimeout(WATCHER_THROTTLE_MS)
     await fileModifier.modifyFile('app.html', (content) => content.replace('</h2></h1>', '</h1>'))
     await expect(heading).toHaveText(`${text}!`)
     await expect(overlay).toHaveCount(0)
@@ -47,6 +48,7 @@ test.describe('Errors in an update', () => {
     await expect(heading).toHaveCSS('color', color)
     expect(await hmrDetector.sentinelExists(sentinelId)).toBe(true)
 
+    await page.waitForTimeout(WATCHER_THROTTLE_MS)
     await fileModifier.modifyFile(
       'app.css',
       (content) =>
