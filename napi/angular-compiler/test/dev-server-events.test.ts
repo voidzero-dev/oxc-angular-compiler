@@ -287,6 +287,131 @@ export class Derived extends Base {}
   })
 })
 
+/**
+ * The Angular CLI sends the page an `error` message when a build fails, and none of its updates. The
+ * page shows the error on top of the app, until the next build succeeds.
+ */
+describe('an update that fails', () => {
+  const files = {
+    'a.ts': component("templateUrl: './a.html', styleUrl: './a.scss', styles: ['.i { top: 1px }']"),
+    'a.html': '<p>text-1</p>',
+    'a.scss': '@use "./partial"; .a { left: partial.$left }',
+    '_partial.scss': '$left: 1px;',
+    'b.ts': component("template: '', styleUrl: './b.scss'"),
+    'b.scss': '@use "./partial"; .b { left: partial.$left }',
+  }
+  const options: PluginOptions = { inlineStylesExtension: 'scss' }
+
+  it.each([
+    ['a.html', '\n<b></p>', 'NG5002', { line: 2, column: 3 }, '<p>text-2</p>', 'text-2'],
+    ['a.scss', '\n.a { left: $no }', 'Undefined variable', { line: 2 }, '.c {top: 0}', '.c['],
+    [
+      '_partial.scss',
+      '\n$left: $no;',
+      'Undefined variable',
+      { line: 2 },
+      '$left: 2px;',
+      'left: 2px',
+    ],
+    [
+      'a.ts',
+      files['a.ts'].replace('1px', '$no'),
+      'Undefined variable',
+      undefined,
+      files['a.ts'].replace('1px', '2px'),
+      'top: 2px',
+    ],
+  ])('shows the error of %s until it is fixed', async (file, broken, message, loc, fixed, text) => {
+    const { code, edit, messages, names, path, update } = await start(files, options)
+    await code('/a.ts')
+
+    expect(await edit(file, broken)).toContain(UPDATE)
+    expect(await update('a.ts@A')).toBe('')
+    expect(names()).not.toContain('angular:invalidate')
+    expect(names()).not.toContain('full-reload')
+    const error = messages().at(-1)
+    expect(error).toMatchObject({
+      type: 'error',
+      err: { message: expect.stringContaining(message), plugin: '@oxc-angular/vite', stack: '' },
+    })
+    if (loc) {
+      expect(error).toMatchObject({ err: { loc: { ...loc, file: normalizePath(path(file)) } } })
+    }
+
+    expect(await edit(file, fixed)).toContain(UPDATE)
+    expect(await update('a.ts@A')).toContain(text)
+    // What the Angular CLI sends to remove it.
+    expect(messages().at(-1)).toEqual({ type: 'update', updates: [] })
+
+    // Only once.
+    await edit(file, fixed)
+    await update('a.ts@A')
+    expect(messages()).not.toContainEqual({ type: 'update', updates: [] })
+  })
+
+  it('shows one error for all components of a stylesheet, and then what is left', async () => {
+    const { code, edit, messages, names, update } = await start(files, options)
+    await code('/a.ts')
+    await code('/b.ts')
+    const errors = () => messages().filter((message) => message.type === 'error')
+
+    await edit('_partial.scss', '$left: $no;')
+    expect(await update('a.ts@A')).toBe('')
+    expect(await update('b.ts@A')).toBe('')
+    expect(errors()).toHaveLength(1)
+
+    // The other component still has it.
+    await edit('a.scss', '.a { top: 0 }')
+    expect(await update('a.ts@A')).toContain('top: 0')
+    expect(errors()).toHaveLength(1)
+
+    await edit('_partial.scss', '$left: 2px;')
+    expect(await update('b.ts@A')).toContain('left: 2px')
+    expect(names().at(-1)).toBe('update')
+  })
+
+  it.each([
+    ['a template', 'a.ts', files['a.ts'].replace('a.html', 'new.html'), 'new.html', 'text-2'],
+    [
+      'a stylesheet',
+      'a.ts',
+      files['a.ts'].replace('a.scss', 'n.scss'),
+      'n.scss',
+      '.text-2 {top: 0}',
+    ],
+    ['a partial', 'a.scss', '@use "./new";', '_new.scss', '.text-2 {top: 0}'],
+  ])(
+    'is made again when %s that is missing is created',
+    async (_, file, content, created, text) => {
+      const { code, create, edit, messages, update } = await start(files, options)
+      await code('/a.ts')
+      const told = await edit(file, content)
+      if (!told.includes(UPDATE)) {
+        // The edit of the metadata reloads the page, which shows the error then.
+        expect(told).toContain('full-reload')
+        await expect(code('/a.ts')).rejects.toThrow('Could not find')
+        expect(await create(created, text)).toContain('full-reload')
+        expect(await code('/a.ts')).toContain('text-2')
+        return
+      }
+      expect(await update('a.ts@A')).toBe('')
+      expect(messages().at(-1)).toMatchObject({ type: 'error' })
+      expect(await create(created, text)).toContain(UPDATE)
+      expect(await update('a.ts@A')).toContain('text-2')
+      expect(messages().at(-1)).toEqual({ type: 'update', updates: [] })
+    },
+  )
+
+  it('is not one that a page asks for twice', async () => {
+    const { code, edit, names, update } = await start(files, options)
+    await code('/a.ts')
+    await edit('a.html', '<b></p>')
+    // Two tabs.
+    expect(await Promise.all([update('a.ts@A'), update('a.ts@A')])).toEqual(['', ''])
+    expect(names().filter((name) => name === 'error')).toHaveLength(1)
+  })
+})
+
 describe('a file that is created or deleted', () => {
   it('is read again by the components compiled from it', async () => {
     const { code, create, remove, update } = await start({

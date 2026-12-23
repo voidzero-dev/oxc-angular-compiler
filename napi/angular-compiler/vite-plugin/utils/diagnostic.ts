@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { dirname, isAbsolute, join } from 'node:path'
 
-import type { Rolldown } from 'vite'
+import type { ErrorPayload, Rolldown } from 'vite'
 
 interface Diagnostic {
   message: string
@@ -78,9 +78,16 @@ export function combineErrors(
   }
 }
 
+/** `errors` as what shows them in the error overlay of a page that is open. */
+export function overlayError(errors: ReportedError[], plugin: string): ErrorPayload {
+  const { message, id, loc } = combineErrors(errors)!
+  const frame = errors.find((error) => error.loc)?.framed ? undefined : codeFrame(loc)
+  return { type: 'error', err: { message, stack: '', id, loc, frame, plugin } }
+}
+
 /** The lines around `loc`, in the format Vite's code frames have. */
-function codeFrame(loc: ReportedError['loc']): string | undefined {
-  if (!loc) return undefined
+function codeFrame(loc: Rolldown.RollupError['loc']): string | undefined {
+  if (!loc?.file) return undefined
   let lines: string[]
   try {
     lines = readFileSync(loc.file, 'utf-8').split(/\r?\n/)

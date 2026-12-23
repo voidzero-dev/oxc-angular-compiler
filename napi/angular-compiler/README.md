@@ -146,6 +146,11 @@ A template, stylesheet or script of a component that is created or deleted
 counts as an edit of it. Module runners of server environments (SSR) take no
 component updates: they load the app again for each of these changes.
 
+An update with an error (in the template, a stylesheet or a file they need)
+changes nothing on the page: it keeps the component as it is and shows Vite's
+error overlay, until an update succeeds. A page that is loaded with an error is
+reloaded when the error is fixed.
+
 Set `liveReload: false` to disable both HMR and reloads: the plugin sends no
 event, and an edit that Vite would reload the page for is not reported to it.
 The next page load gets the new code. Vite still updates what accepts its

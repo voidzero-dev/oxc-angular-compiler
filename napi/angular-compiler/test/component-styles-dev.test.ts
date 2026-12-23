@@ -122,11 +122,10 @@ describe('a stylesheet that fails to compile', () => {
     })
     expect(await code('/a.ts')).toContain('color: red')
 
-    // The styles on the page stay.
+    // The styles on the page stay, see 'an update that fails' in
+    // dev-server-events.test.ts.
     expect(await edit('app/a.scss', '.a { color: $nope }')).toEqual(['angular:component-update'])
-    const module = await update('app/a.ts@A')
-    expect(module).toContain('ɵcmp')
-    expect(module).not.toContain('styles:')
+    expect(await update('app/a.ts@A')).toBe('')
     await expect(code('/a.ts')).rejects.toThrow('Undefined variable.')
 
     expect(await edit('app/a.scss', '.a { color: blue }')).toContain('full-reload')

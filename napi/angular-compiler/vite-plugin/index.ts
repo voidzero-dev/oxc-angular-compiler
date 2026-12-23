@@ -19,6 +19,7 @@ import { createDebug } from 'obug'
 import type {
   Connect,
   EnvironmentModuleNode,
+  ErrorPayload,
   HmrContext,
   ModuleNode,
   Plugin,
@@ -60,7 +61,7 @@ import { isFileSystemCaseSensitive } from './utils/case-sensitive.js'
 import { styleTargets } from './utils/css-target.js'
 import {
   combineErrors,
-  describeDiagnostic,
+  overlayError,
   reportedDiagnostic,
   type ReportedError,
 } from './utils/diagnostic.js'
@@ -1173,8 +1174,17 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         for (const dep of processed.deps) watchFile(dep)
       }
     } catch (e) {
-      console.warn(`Failed to preprocess style: ${stylePath}`, e)
+      // Whatever compiles the component next reports the error.
+      registerFailedStyle(stylePath, styleError(e, stylePath))
     }
+  }
+
+  // The partial with an error may have never compiled: watch it, too, so that
+  // fixing it compiles the components again.
+  function registerFailedStyle(stylePath: string, { loc }: ReportedError): void {
+    const known = styleDepsCache.get(normalizePath(stylePath)) ?? []
+    registerStyleDeps(stylePath, loc ? [...known, loc.file] : known)
+    if (watchMode && loc) watchFile(loc.file)
   }
 
   // Register template stylesheet `<link>`s found by an HMR template compile
@@ -1201,6 +1211,37 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   // is detected, and consumed by the `@ng/component` HTTP endpoint, which reads
   // it to decide whether to serve the update module or an empty response.
   const pendingHmrUpdates = new Set<string>()
+
+  // The error of each component whose last update failed. The page keeps the
+  // component as it was and shows the error, like that of the Angular CLI.
+  const updateErrors = new Map<string, ErrorPayload>()
+  let showsUpdateError = false
+
+  // Show the errors of the update of a component, unless another one with an
+  // error at the same place (of a shared stylesheet) did.
+  function failUpdate(server: ViteDevServer, componentId: string, errors: ReportedError[]): void {
+    const payload = overlayError(errors, '@oxc-angular/vite')
+    const { message, frame } = payload.err
+    const place = ({ err }: ErrorPayload) => (err.loc ? JSON.stringify(err.loc) : err.message)
+    const isShown = [...updateErrors.values()].some((shown) => place(shown) === place(payload))
+    updateErrors.set(componentId, payload)
+    if (isShown) return
+    showsUpdateError = true
+    const text = [`[Angular HMR] Failed to update ${componentId}: ${message}`, frame]
+    const logger = resolvedConfig?.logger ?? console
+    logger.error(text.filter(Boolean).join('\n'))
+    server.ws.send(payload)
+  }
+
+  // Remove the error of an update that failed before from the page. An update
+  // of Vite may have removed that of another component, which it still has.
+  function clearUpdateError(server: ViteDevServer, componentId: string): void {
+    updateErrors.delete(componentId)
+    if (!showsUpdateError) return
+    const [remaining] = updateErrors.values()
+    showsUpdateError = remaining !== undefined
+    server.ws.send(remaining ?? { type: 'update', updates: [] })
+  }
 
   // The id that each component (`filePath@ClassName`) has in its HMR code, and the
   // component of each id: like ngtsc's, it has the file relative to `rootDirs`.
@@ -1407,13 +1448,10 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             content = processed.code
             registerStyleDeps(stylePath, processed.deps)
           } catch (e) {
-            // Not cached. The partial with the error may have never compiled:
-            // watch it, too, so that fixing it compiles the component again.
+            // Not cached.
             const error = styleError(e, stylePath)
             context.errors.push(error)
-            const known = styleDepsCache.get(normalizedStylePath) ?? []
-            registerStyleDeps(stylePath, error.loc ? [...known, error.loc.file] : known)
-            if (watchMode && error.loc) watchFile(error.loc.file)
+            registerFailedStyle(stylePath, error)
             styles[styleUrl] = ['']
             return true
           }
@@ -1605,6 +1643,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     // The HMR HTTP endpoint reads this set to decide whether to serve
     // the update module or an empty response.
     pendingHmrUpdates.add(componentId)
+    updateErrors.delete(componentId)
 
     // Invalidate the component's module so the next request reads fresh
     // template/style content. Module is per-file; safe to invalidate
@@ -2100,6 +2139,17 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               return
             }
 
+            // Show the errors in the page, which goes on with the component it
+            // has, like the Angular CLI's. Consume the pending slot to prevent
+            // repeated failed compilations on every subsequent browser request.
+            const fail = (errors: ReportedError[]) => {
+              pendingHmrUpdates.delete(componentId)
+              failUpdate(server, componentId, errors)
+              res.setHeader('Content-Type', 'text/javascript')
+              res.setHeader('Cache-Control', 'no-cache')
+              res.end('')
+            }
+
             try {
               const source = await readSource(resolvedId)
               const dir = dirname(resolvedId)
@@ -2121,18 +2171,19 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               // The URLs the last update needed are read up front, so a
               // repeat edit compiles once.
               //
-              // A stylesheet that cannot be read stays missing. That is not
-              // proof the component has no styles, so the compiler will not
-              // turn it into a definitive `styles: []` that wipes live CSS;
-              // nor will it for a disk source that is not the one `transform`
-              // compiled (another plugin's `load` / `transform`): the
-              // fingerprints differ then.
+              // A stylesheet that cannot be read stays missing, and like any
+              // other error fails the update: the page keeps the component as
+              // it is. The compiler will not turn a disk source that is not
+              // the one `transform` compiled (another plugin's `load` /
+              // `transform`) into a definitive `styles: []` that wipes live CSS
+              // either: the fingerprints differ then.
               const resources: PlainResources = {
                 templates: {},
                 styles: {},
                 processedStyles: resolvedConfig && [],
               }
               const styleContext = styleContextFor()
+              const { errors } = styleContext
               const attempted = new Set<string>()
               const readTemplate = async (url: string) => {
                 const templatePath = resourcePath(dir, url)
@@ -2144,16 +2195,22 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               }
               const readStyle = async (url: string) => {
                 const stylePath = resourcePath(dir, url)
+                let content: string
                 try {
-                  let content = await readSource(stylePath)
+                  content = await readSource(stylePath)
+                } catch {
+                  return
+                }
+                try {
                   if (resolvedConfig) {
                     content = (await compileStyle(stylePath, content)).code
                   }
                   content = (await styleContext.assets?.rewrite(content, stylePath)) ?? content
-                  resources.styles[url] = [content]
-                } catch {
-                  // Missing, unreadable, or failed to preprocess: unknown.
+                } catch (e) {
+                  errors.push(styleError(e, stylePath))
+                  content = ''
                 }
+                resources.styles[url] = [content]
               }
               const known = hmrResourceUrls.get(componentId)
               if (known) {
@@ -2177,7 +2234,6 @@ export function angular(options: PluginOptions = {}): Plugin[] {
                   },
                 )
               // The class's inline styles, new ones or with a changed import.
-              // A failed one reloads the page, which then shows the error.
               const compileInlineStyles = async (inline: InlineStyle[]) => {
                 if (inline.length === 0) return false
                 const { processed, changed, deps } = await processInlineStyles(
@@ -2185,8 +2241,6 @@ export function angular(options: PluginOptions = {}): Plugin[] {
                   inline,
                   styleContext,
                 )
-                const error = combineErrors(styleContext.errors)
-                if (error) throw new Error(error.message)
                 resources.processedStyles!.push(...processed)
                 const key = inlineStylesKey(fileId)
                 registerStyleDeps(key, new Set([...(styleDepsCache.get(key) ?? []), ...deps]))
@@ -2202,11 +2256,9 @@ export function angular(options: PluginOptions = {}): Plugin[] {
                 const readsTemplate = templateUrl != null && !attempted.has(`t:${templateUrl}`)
                 const stylesChanged = await compileInlineStyles(result.unprocessedStyles)
                 if (!readsTemplate && styleUrls.length === 0 && !stylesChanged) break
-                // A template that cannot be read throws: the update fails
-                // and the page reloads (the catch below).
                 if (readsTemplate) {
                   attempted.add(`t:${templateUrl}`)
-                  await readTemplate(templateUrl)
+                  await readTemplate(templateUrl).catch(() => {})
                 }
                 for (const url of styleUrls) {
                   attempted.add(`s:${url}`)
@@ -2215,15 +2267,23 @@ export function angular(options: PluginOptions = {}): Plugin[] {
                 result = await compile()
               }
 
+              // As `transform` reports them.
+              if (result.missingTemplateUrl != null) {
+                const message = `NG2008: Could not find template file '${result.missingTemplateUrl}'.`
+                errors.push({ message })
+              }
+              for (const url of new Set(result.missingStyleUrls)) {
+                errors.push({ message: `NG2008: Could not find stylesheet file '${url}'.` })
+              }
+              for (const error of result.errors) {
+                if (error.severity === 'Error') errors.push(reportedDiagnostic(error, fileId))
+              }
               // A failed compile must not be served as an (empty) update
               // module — that would call `ɵɵreplaceMetadata` with no
-              // callback and throw inside the listener. Fall back to the
-              // `angular:invalidate` full-reload path in the catch below.
-              const hmrErrors = result.errors.filter((e) => e.severity === 'Error')
-              if (hmrErrors.length > 0) {
-                // Keep the help text (`file:line:column` for template parse
-                // errors) so the invalidation message says where it is.
-                throw new Error(hmrErrors.map(describeDiagnostic).join('\n'))
+              // callback and throw inside the listener.
+              if (errors.length > 0) {
+                fail(errors)
+                return
               }
 
               if (result.hmrModule) {
@@ -2245,34 +2305,14 @@ export function angular(options: PluginOptions = {}): Plugin[] {
                 // Linux), the next inotify event's request would find no
                 // pending entry and deliver no HMR.
                 pendingHmrUpdates.delete(componentId)
+                clearUpdateError(server, componentId)
                 res.setHeader('Content-Type', 'text/javascript')
                 res.setHeader('Cache-Control', 'no-cache')
                 res.end(result.hmrModule)
                 return
               }
             } catch (e) {
-              const error = e as Error
-              const errorMessage = error.message + (error.stack ? '\n' + error.stack : '')
-              console.error('[Angular HMR] Update failed:', errorMessage)
-
-              // Consume the pending slot on error to prevent repeated failed
-              // compilations on every subsequent browser request.
-              pendingHmrUpdates.delete(componentId)
-
-              // Send angular:invalidate event to trigger graceful full reload
-              // This matches Angular's HMR error fallback pattern. The client
-              // compares `d.id` against the ENCODED id literal in its
-              // initializer, so the id must go out encoded — sending it raw
-              // makes the comparison never match and drops the reload.
-              server.ws.send({
-                type: 'custom',
-                event: 'angular:invalidate',
-                data: { id: encodeURIComponent(hmrId), message: errorMessage, error: true },
-              })
-
-              res.setHeader('Content-Type', 'text/javascript')
-              res.setHeader('Cache-Control', 'no-cache')
-              res.end('')
+              fail([{ message: (e as Error).message }])
               return
             }
 
@@ -2655,6 +2695,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               const className = hmrId.slice(atIdx + 1)
               classNamesInFile.add(className)
               hmrIds.set(`${id}@${className}`, hmrId)
+              updateErrors.delete(`${id}@${className}`)
               componentOfHmrId.set(hmrId, `${id}@${className}`)
             }
             // Prune pending updates for components that USED to be in this
@@ -2802,18 +2843,26 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       async hotUpdate({ type, file, modules, server }) {
         // Once, not in each environment.
         if (type === 'update' || this.environment.name !== 'client') return
-        const mayFixError = type === 'create' && failedFiles.size > 0
+        // Any file may be the one that an error is about, as for Vite when an
+        // import could not be resolved.
+        const failedUpdates = type === 'create' ? [...updateErrors.keys()] : []
+        const mayFixPage = type === 'create' && failedFiles.size > 0
         const readers = readersOf(file)
         if (!pluginOptions.liveReload) {
           modules = modulesWithoutReload(file, modules)
-        } else if (scriptDepReaders.has(file) || mayFixError) {
-          // Any file may be the one that an error is about, as for Vite when
-          // an import could not be resolved.
+        } else if (scriptDepReaders.has(file) || mayFixPage) {
           debugHmr('%s of %s: triggering full reload', type, file)
           server.ws.send({ type: 'full-reload', path: '*' })
-        } else if (await updateResourceOwners(file, server)) {
-          // As for an edited template, see `updatePage`.
-          for (const mod of modules) if (mod.id === file) mod.isSelfAccepting = true
+        } else {
+          if (await updateResourceOwners(file, server)) {
+            // As for an edited template, see `updatePage`.
+            for (const mod of modules) if (mod.id === file) mod.isSelfAccepting = true
+          }
+          for (const id of failedUpdates) {
+            if (!updateErrors.has(id)) continue
+            const at = id.lastIndexOf('@')
+            dispatchComponentUpdate(server, id.slice(0, at), id.slice(at + 1))
+          }
         }
         reloadServers(readers, server)
         return modules
