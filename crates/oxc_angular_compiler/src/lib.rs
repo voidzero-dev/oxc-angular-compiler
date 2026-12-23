@@ -33,6 +33,7 @@ pub mod class_debug_info;
 pub mod class_metadata;
 pub mod compilation_mode;
 pub mod component;
+pub mod diagnostics;
 pub mod directive;
 pub mod dts;
 pub mod dts_inject;

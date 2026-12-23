@@ -12,6 +12,7 @@ use oxc_ast_visit::Visit;
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_semantic::{AstNode, Semantic};
 
+use crate::diagnostics::{ErrorCode, ng_error};
 use crate::directive::{
     INPUT_API, InitializerApi, MODEL_API, OUTPUT_API, OUTPUT_FROM_OBSERVABLE_API, QUERY_APIS,
     StringConsts, decorator_written_name, initializer_api,
@@ -218,11 +219,14 @@ impl<'a> InitializerApiUsage<'_, 'a> {
                 });
                 if !is_component_or_directive {
                     self.diagnostics.push(
-                        OxcDiagnostic::error(format!(
-                            "Unsupported call to the {function_name} function. \
+                        ng_error(
+                            ErrorCode::UnsupportedInitializerApiUsage,
+                            format!(
+                                "Unsupported call to the {function_name} function. \
                              This function can only be used as the initializer \
                              of a property on a @Component or @Directive class."
-                        ))
+                            ),
+                        )
                         .with_label(call.span),
                     );
                 }
@@ -230,10 +234,13 @@ impl<'a> InitializerApiUsage<'_, 'a> {
             }
         }
         self.diagnostics.push(
-            OxcDiagnostic::error(format!(
-                "Unsupported call to the {function_name} function. \
+            ng_error(
+                ErrorCode::UnsupportedInitializerApiUsage,
+                format!(
+                    "Unsupported call to the {function_name} function. \
                  This function can only be called in the initializer of a class member."
-            ))
+                ),
+            )
             .with_label(call.span),
         );
     }

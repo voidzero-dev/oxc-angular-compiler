@@ -44,6 +44,7 @@ use crate::class_metadata::{
     build_decorator_metadata_array, build_prop_decorators_metadata_in, compile_class_metadata,
     compile_component_class_metadata,
 };
+use crate::diagnostics::{ErrorCode, add_guide_links, ng_error};
 use crate::directive::collect_string_consts;
 use crate::directive::{
     R3QueryMetadata, StrictScope, create_content_queries_function, create_view_queries_function,
@@ -4784,12 +4785,25 @@ pub fn transform_angular_file(
     resolved_resources: Option<&ResolvedResources>,
 ) -> TransformResult {
     let default_options = TransformOptions::default();
-    let options = options.unwrap_or_else(|| &default_options);
+    let options = options.unwrap_or(&default_options);
     // JIT mode uses a completely different code path
-    if options.jit {
-        return transform_angular_file_jit(allocator, path, source, options);
-    }
+    let mut result = if options.jit {
+        transform_angular_file_jit(allocator, path, source, options)
+    } else {
+        transform_angular_file_aot(allocator, path, source, options, resolved_resources)
+    };
+    add_guide_links(&mut result.diagnostics, options.angular_version);
+    result
+}
 
+/// [`transform_angular_file`] when `options.jit` is off.
+fn transform_angular_file_aot(
+    allocator: &Allocator,
+    path: &str,
+    source: &str,
+    options: &TransformOptions,
+    resolved_resources: Option<&ResolvedResources>,
+) -> TransformResult {
     let mut result = TransformResult::new();
 
     // 1. Parse the TypeScript file
@@ -7852,6 +7866,7 @@ pub fn compile_component_hmr_update(
         Ok(compiled) => compiled,
         Err(diagnostics) => {
             update.diagnostics = diagnostics;
+            add_guide_links(&mut update.diagnostics, options.angular_version);
             return update;
         }
     };
@@ -8068,8 +8083,10 @@ fn html_parse_error_diagnostic(
 ) -> OxcDiagnostic {
     // A message quoting template text with a lone surrogate (`\uD83D`) shows it
     // as U+FFFD, as ngc's message reads once it is written out as UTF-8.
-    let diagnostic =
-        OxcDiagnostic::error(crate::util::lone_surrogate::lossy(&error.msg).into_owned());
+    let diagnostic = ng_error(
+        ErrorCode::TemplateParseError,
+        crate::util::lone_surrogate::lossy(&error.msg).into_owned(),
+    );
     // An error with an empty default span has no position. The transform places
     // expression parser errors where Angular reports them, so this is a fallback.
     if error.span.start.file.content.is_empty() {
