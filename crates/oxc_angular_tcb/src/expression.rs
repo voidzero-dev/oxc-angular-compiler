@@ -13,7 +13,7 @@ use oxc_angular_compiler::ast::expression::{
 use oxc_angular_compiler::output::emitter::format_number_like_js;
 
 use crate::api::TypeCheckingConfig;
-use crate::ops::codegen::{Comments, TcbExpr, push_quoted, push_span};
+use crate::ops::codegen::{Comments, push_quoted, push_span};
 
 /// Translates the nodes that stand for something in the template, such as a variable
 /// (`maybeResolve`).
@@ -32,23 +32,11 @@ pub trait ExpressionResolver<'t, 'a> {
     fn wrapped(&mut self, comments: Comments);
 }
 
-/// Convert an expression to a `TcbExpr` directly, without going through an intermediate
-/// `Expression` AST.
+/// Converts an expression directly, without going through an intermediate `Expression` AST
+/// (`astToTcbExpr`): appends its text to `out`, and returns its comments.
 ///
 /// `resolver` is asked first for each node. `offsets` are those of the template or of the host
 /// element, whichever has the expression.
-pub fn ast_to_tcb_expr<'t, 'a>(
-    ast: &'t AngularExpression<'a>,
-    resolver: &mut dyn ExpressionResolver<'t, 'a>,
-    config: &TypeCheckingConfig,
-    offsets: &OffsetMap,
-) -> TcbExpr {
-    let mut source = String::with_capacity(64);
-    let comments = push_tcb_expr(ast, &mut source, resolver, config, offsets);
-    TcbExpr::with_comments(source, comments)
-}
-
-/// Appends the text of an expression to `out`, and returns its comments.
 pub(crate) fn push_tcb_expr<'t, 'a>(
     ast: &'t AngularExpression<'a>,
     out: &mut String,

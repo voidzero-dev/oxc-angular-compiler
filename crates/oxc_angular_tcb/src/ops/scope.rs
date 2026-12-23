@@ -937,8 +937,8 @@ fn offset(index: usize) -> u32 {
 /// Executes the operation of a node and returns its result.
 ///
 /// Upstream throws if there is no operation, or no result. That happens for a reference on a
-/// component that is not one, which is reported when it is appended: its variable gets the least
-/// narrow type here.
+/// component that is not one, which is reported when it is appended, and for a reference to a host
+/// directive that two matched directives have: its variable gets the least narrow type here.
 fn resolve_op(tcb: &mut Context<'_, '_, '_>, op: Option<OpIndex>) -> TcbIdentifier {
     op.and_then(|op| execute_op(tcb, op, false)).unwrap_or(TcbIdentifier::CircularFallback)
 }

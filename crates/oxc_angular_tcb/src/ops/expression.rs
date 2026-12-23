@@ -285,11 +285,9 @@ impl<'r, 'c, 't, 'a> TcbExpressionTranslator<'r, 'c, 't, 'a> {
         args: &'t [AngularExpression<'a>],
         out: &mut String,
     ) -> Option<Comments> {
-        let (object, name, name_span) = match receiver {
-            AngularExpression::PropertyRead(read) => (&read.receiver, &read.name, read.name_span),
-            AngularExpression::SafePropertyRead(read) => {
-                (&read.receiver, &read.name, read.name_span)
-            }
+        let (object, name) = match receiver {
+            AngularExpression::PropertyRead(read) => (&read.receiver, &read.name),
+            AngularExpression::SafePropertyRead(read) => (&read.receiver, &read.name),
             _ => return None,
         };
 
@@ -318,25 +316,9 @@ impl<'r, 'c, 't, 'a> TcbExpressionTranslator<'r, 'c, 't, 'a> {
             }
         }
 
-        // Attempt to resolve a bound target for the method, and generate the method call if a
-        // target could be resolved. If no target is available, then the method is referencing the
-        // top-level component context, in which case `None` is returned to let the
-        // `ImplicitReceiver` being resolved to the component context.
-        let target = self.tcb.bound_target.get_expression_target(ast)?;
-        out.push('(');
-        let declared_variable = self.scope.push_entity(self.tcb, target, out);
-        let comments = Comments { declared_variable, ..self.span(name_span) };
-        comments.push_to(out);
-        self.tcb.wrapped(comments);
-        out.push_str(")(");
-        for (index, arg) in args.iter().enumerate() {
-            if index > 0 {
-                out.push_str(", ");
-            }
-            self.print(arg, out);
-        }
-        out.push(')');
-        Some(self.span(ast.source_span()))
+        // Upstream goes on to look for a bound target of the call. The binder only maps property
+        // reads, so there is none: the receiver is resolved as one.
+        None
     }
 
     fn is_valid_let_declaration_access(
