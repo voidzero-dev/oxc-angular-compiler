@@ -28,6 +28,7 @@ import {
   extractComponentUrls,
   compileComponentHmrUpdate,
   componentHmrFingerprint,
+  minifyComponentStyle,
   ModuleCache,
   type InlineStyle,
   type ProcessedStyle,
@@ -1361,6 +1362,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       }
     }
     css = (await context.assets?.rewrite(css, stylePath)) ?? css
+    const { minifyComponentStyles, componentStyleTargets } = minifyOptionsFor(plugin)
+    if (minifyComponentStyles) css = minifyComponentStyle(css, componentStyleTargets)
     const code = `export default ${JSON.stringify(css)};`
     return context.assets?.apply(code) ?? code
   }

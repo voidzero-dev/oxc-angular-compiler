@@ -928,6 +928,7 @@ const {
   injectDtsDeclarationsWithMap,
   linkAngularPackage,
   linkAngularPackageSync,
+  minifyComponentStyle,
   optimizeAngularPackage,
   parseComponentId,
   transformAngularFile,
@@ -958,6 +959,7 @@ export { injectDtsDeclarationsWithIdentityMap }
 export { injectDtsDeclarationsWithMap }
 export { linkAngularPackage }
 export { linkAngularPackageSync }
+export { minifyComponentStyle }
 export { optimizeAngularPackage }
 export { parseComponentId }
 export { transformAngularFile }

@@ -276,6 +276,34 @@ export class A {}
     expect(code).toContain(JSON.stringify('.i .j {\n  content: "`${x}";\n}'))
   })
 
+  it.each([
+    [{}, {}, true],
+    [{ minify: false }, {}, false],
+    [{ cssMinify: false }, {}, false],
+    [{ minify: false }, { minifyComponentStyles: true }, true],
+  ])('minifies styles in JIT mode, build: %j, options: %j', async (build, options, minifies) => {
+    const root = createProject({
+      'main.ts': component("styleUrl: './a.css', styles: [':host ::ng-deep .i { color: red; }']"),
+      'a.css': '@media (max-width: 600px) { :host(.a) .b { color: red; } }',
+    })
+    const inline = config(root, { jit: true, ...options })
+    const output = await buildOutput({
+      ...inline,
+      build: { ...inline.build, cssTarget: 'safari15', ...build },
+    })
+    const { code } = output.find((file) => file.type === 'chunk')!
+    const styles = minifies
+      ? [
+          '@media (max-width:600px){:host(.a) .b{color:red}}',
+          ':host ::ng-deep .i{color:red}',
+        ]
+      : [
+          '@media (max-width: 600px) { :host(.a) .b { color: red; } }',
+          ':host ::ng-deep .i { color: red; }',
+        ]
+    for (const style of styles) expect(code).toContain(style)
+  })
+
   it('fails a JIT build for an error in a style', async () => {
     for (const [metadata, name] of [
       ["styleUrl: './a.scss'", 'style: %/a.scss'],

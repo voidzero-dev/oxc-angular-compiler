@@ -33,7 +33,7 @@ use oxc_angular_compiler::{
     compile_template_for_hmr, compile_template_to_js_with_options,
     encapsulate_style_for_version as rust_encapsulate_style_for_version, file_line_and_column,
     generate_hmr_update_module, generate_hmr_update_module_from_js, generate_style_update_module,
-    line_and_column,
+    line_and_column, styles::minify_component_style as rust_minify_component_style,
 };
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_napi::OxcError;
@@ -1612,6 +1612,31 @@ pub fn encapsulate_style(
     // Nested CSS rules are scoped recursively.
     compile_guarded(|| rust_encapsulate_style_for_version(&css, &component_id, angular_version))
         .map_err(|no_thread| napi::Error::from_reason(no_thread.message()))
+}
+
+/// Minify a component's stylesheet that is not compiled into a component definition: in JIT mode,
+/// the component imports it and Angular scopes it at run time.
+///
+/// # Arguments
+///
+/// * `css` - The CSS to minify
+/// * `targets` - The browsers to support, as in `TransformOptions.componentStyleTargets`
+///
+/// # Returns
+///
+/// The minified CSS, or `css` as it is when it cannot be parsed.
+///
+/// # Errors
+///
+/// Throws when the CSS nests too deep to minify on the calling thread and a
+/// thread with a larger stack could not be started.
+#[napi]
+pub fn minify_component_style(css: String, targets: Option<StyleTargets>) -> napi::Result<String> {
+    let targets = targets.map(Into::into);
+    // Nested CSS rules are minified recursively.
+    let minified = compile_guarded(|| rust_minify_component_style(&css, targets))
+        .map_err(|no_thread| napi::Error::from_reason(no_thread.message()))?;
+    Ok(minified.unwrap_or(css))
 }
 
 /// URLs extracted from @Component decorators in a file.
@@ -4104,6 +4129,14 @@ mod tests {
         let css = ".a { .b {} }".to_string();
         let shallow = without_compile_thread(|| encapsulate_style(css.clone(), "abc".into(), None));
         assert_eq!(shallow.unwrap(), rust_encapsulate_style_for_version(&css, "abc", None));
+    }
+
+    #[test]
+    fn minify_component_style_reports_a_missing_thread() {
+        let css = deep_css();
+        assert!(minify_component_style(css.clone(), None).is_ok());
+        let error = without_compile_thread(|| minify_component_style(css, None)).unwrap_err();
+        assert!(error.reason.contains(NO_THREAD), "{}", error.reason);
     }
 
     #[test]

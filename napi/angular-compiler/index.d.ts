@@ -996,6 +996,29 @@ export interface LinkResult {
 }
 
 /**
+ * Minify a component's stylesheet that is not compiled into a component definition: in JIT mode,
+ * the component imports it and Angular scopes it at run time.
+ *
+ * # Arguments
+ *
+ * * `css` - The CSS to minify
+ * * `targets` - The browsers to support, as in `TransformOptions.componentStyleTargets`
+ *
+ * # Returns
+ *
+ * The minified CSS, or `css` as it is when it cannot be parsed.
+ *
+ * # Errors
+ *
+ * Throws when the CSS nests too deep to minify on the calling thread and a
+ * thread with a larger stack could not be started.
+ */
+export declare function minifyComponentStyle(
+  css: string,
+  targets?: StyleTargets | undefined | null,
+): string
+
+/**
  * Optimize an Angular package file for better tree-shaking (async).
  *
  * This is the async version of `optimizeAngularPackageSync`. Use this when
