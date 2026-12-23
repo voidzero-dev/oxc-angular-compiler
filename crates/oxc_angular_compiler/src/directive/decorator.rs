@@ -27,6 +27,7 @@ use crate::ast::expression::AngularExpression;
 use crate::component::AngularVersion;
 use crate::diagnostics::{ErrorCode, FatalError, PARSER_ERROR, ng_error, with_parser_position};
 use crate::factory::extract_constructor_deps;
+use crate::ng_module::module_with_providers::evaluated;
 use crate::output::ast::{ExternalExpr, ExternalReference, OutputAstBuilder, OutputExpression};
 use crate::output::oxc_converter::{convert_oxc_expression, make_raw_source};
 use crate::parser::TemplateSyntax;
@@ -3539,7 +3540,7 @@ fn read_host_directives<'a>(
     // Each element's value, with the expression it was written as when that's
     // in the array literal.
     let mut elements: std::vec::Vec<(Value<'a>, Option<&'a Expression<'a>>)> = std::vec::Vec::new();
-    match expr.get_inner_expression() {
+    match evaluated(expr) {
         Expression::ArrayExpression(literal) => {
             for element in &literal.elements {
                 match element {

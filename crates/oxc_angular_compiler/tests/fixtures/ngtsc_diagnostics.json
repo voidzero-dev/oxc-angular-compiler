@@ -2421,6 +2421,26 @@
           "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
         }
       ]
+    },
+    {
+      "name": "host_directives_wrapped",
+      "files": {
+        "host_directives_wrapped.ts": "import {Directive} from '@angular/core';\n@Directive({selector: 'a', hostDirectives: [] as any}) export class A {}\n@Directive({selector: 'b', hostDirectives: ([])!}) export class B {}\n@Directive({selector: 'c', hostDirectives: [] satisfies any}) export class C {}\n@Directive({selector: 'd', hostDirectives: <any>[]}) export class D {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG1010",
+          "at": "4:44+16",
+          "message": "hostDirectives must be an array Value could not be determined statically",
+          "related": ["4:44+16 This syntax is not supported"]
+        },
+        {
+          "code": "NG1010",
+          "at": "5:44+7",
+          "message": "hostDirectives must be an array Value could not be determined statically",
+          "related": ["5:44+7 This syntax is not supported"]
+        }
+      ]
     }
   ]
 }
