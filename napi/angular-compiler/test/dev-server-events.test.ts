@@ -282,3 +282,63 @@ export class Derived extends Base {}
     expect(await edit('a.ts', files['a.ts']!.replace('text-1', 'text-3'))).toEqual([UPDATE])
   })
 })
+
+describe('a file that is created or deleted', () => {
+  it('is read again by the components compiled from it', async () => {
+    const { code, create, remove, update } = await start({
+      'a.ts': component(
+        "templateUrl: './a.html', styleUrl: './a.scss', host: { id: ID }",
+        "import { ID } from './id';",
+      ),
+      'a.html': 'text-1',
+      'a.scss': '@use "./partial"; .a { left: partial.$left }',
+      '_partial.scss': '$left: 1px;',
+      'id.ts': "export const ID = 'id-1';",
+    })
+    expect(await code('/a.ts')).toContain('id-1')
+
+    expect(await remove('id.ts')).toEqual(['full-reload'])
+    await expect(code('/a.ts')).rejects.toThrow("depends on 'ID'")
+    expect(await create('id.ts', "export const ID = 'id-2';")).toEqual(['full-reload'])
+    expect(await code('/a.ts')).toContain('id-2')
+
+    // Deleted and written again, as by `git checkout`.
+    for (const [file, content, text] of [
+      ['a.html', 'text-2', 'text-2'],
+      ['a.scss', '@use "./partial"; .b { left: partial.$left }', '.b[_ngcontent-%COMP%]'],
+      ['_partial.scss', '$left: 2px;', 'left: 2px'],
+    ] as const) {
+      expect(await remove(file)).toContain(UPDATE)
+      const messages = await create(file, content)
+      expect(messages).toContain(UPDATE)
+      expect(messages).not.toContain('full-reload')
+      expect(await update('a.ts@A')).toContain(text)
+      expect(await code('/a.ts')).toContain(text)
+    }
+  })
+
+  it.each([
+    ['a template', "templateUrl: './b.html'", 'b.html', 'text-1'],
+    ['a stylesheet', "template: '', styleUrl: './b.scss'", 'b.scss', '.text-1 { top: 0 }'],
+    ['a partial', "template: '', styleUrl: './a.scss'", '_b.scss', '.text-1 { top: 0 }'],
+    ['an import', "template: '', styleUrl: './a.css'", 'b.css', '.text-1 { top: 0 }'],
+  ])('reloads a page with an error for %s that was missing', async (_, metadata, file, content) => {
+    const { code, create } = await start({
+      'a.ts': component(metadata),
+      'a.scss': '@use "./b";',
+      'a.css': '@import "./b.css";',
+    })
+    await expect(code('/a.ts')).rejects.toThrow(/Could not find|Can't find|ENOENT/)
+    // Vite reloads for a new `.html` file as well.
+    expect(new Set(await create(file, content))).toEqual(new Set(['full-reload']))
+    expect(await code('/a.ts')).toContain('text-1')
+  })
+
+  it('does nothing for one that no component uses', async () => {
+    const { code, create, remove } = await start({ 'a.ts': component("template: ''") })
+    await code('/a.ts')
+    expect(await create('b.ts', '')).toEqual([])
+    expect(await create('b.scss', '')).toEqual([])
+    expect(await remove('b.ts')).toEqual([])
+  })
+})
