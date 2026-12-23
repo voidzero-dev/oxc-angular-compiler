@@ -253,3 +253,17 @@ fn the_fallback_of_ng_content_comes_before_the_projection() {
         &["constɵ$index_2_r1=i0.ɵɵnextContext().$index;"],
     );
 }
+
+#[test]
+fn an_attribute_binding_on_ng_container_is_an_error_since_20_3_3() {
+    let template = r#"<ng-container [attr.x]="y"></ng-container>"#;
+    let error =
+        "Attribute bindings are not supported on ng-container. Use property bindings instead.";
+    for version in ["20.3.3", "21.0.0", LATEST] {
+        check_errors(version, template, &[error]);
+    }
+    for version in ["19.2.25", "20.3.2", "21.0.0-next.5"] {
+        check_errors(version, template, &[]);
+    }
+    check_errors(LATEST, r#"<svg><ng-container [attr.x]="y"><g/></ng-container></svg>"#, &[]);
+}

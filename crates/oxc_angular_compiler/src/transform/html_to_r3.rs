@@ -1446,7 +1446,10 @@ impl<'a> HtmlToR3Transform<'a> {
 
         // Validate ng-container attribute bindings
         // Reference: r3_template_transform.ts lines 238-247
-        if raw_name == "ng-container" {
+        // The name is `:svg:ng-container` inside `<svg>`, where Angular reports nothing.
+        if resolved_name == "ng-container"
+            && self.angular_version.is_none_or(|v| v.rejects_ng_container_attribute_bindings())
+        {
             use crate::ast::expression::BindingType;
             for input in &inputs {
                 if input.binding_type == BindingType::Attribute {

@@ -515,6 +515,15 @@ impl AngularVersion {
         ])
     }
 
+    /// Check if an attribute binding on `<ng-container>` is an error (v20.3.3+ /
+    /// v21.0.0-next.6+; not in the 19.x line).
+    pub fn rejects_ng_container_attribute_bindings(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(20, 3, 3),
+            Self::new(21, 0, 0).with_prerelease(Prerelease::Next(6)),
+        ])
+    }
+
     /// Check if this version sanitizes two-way property bindings
     /// (`[(innerHTML)]`, `[(href)]`, ...).
     ///
