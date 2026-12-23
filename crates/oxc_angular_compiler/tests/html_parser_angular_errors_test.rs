@@ -176,6 +176,12 @@ const CASES: &[(&str, &[(&str, &str)])] = &[
     ("{a, select, x {a<b>b@iffy</b>}}", &[]),
     ("{a, select, x {a@error.com}}", &[]),
     ("{a, select, x {a@letter}}", &[]),
+    ("{n, plural, other {{{ name }}@forum.com}}", &[]),
+    ("{n, plural, other {{{ name }}@let c = 1; {{ c }}@if (a)}}", &[]),
+    (
+        "{n, plural, other {{{ name }}@if (a) {{{ b }}}<b></b>}",
+        &[("Invalid ICU message. Missing '}'.", "<b")],
+    ),
     (
         "{a, select, x {{b, select, y {</i>}}}}",
         &[(

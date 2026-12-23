@@ -1439,6 +1439,11 @@ impl<'a> HtmlLexer<'a> {
                 after_interp,
                 after_interp,
             ));
+            // The text goes on after it. Angular's `_isTextEnd` ends a text in a case of an ICU at
+            // no `@`, so what looks like a block or a `@let` there is text.
+            if self.peek() == '@' && self.is_in_expansion_case() {
+                self.scan_text(after_interp);
+            }
             return;
         }
 
