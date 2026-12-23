@@ -110,6 +110,8 @@ pub struct Parser<'a> {
     source: &'a str,
     /// The syntax to read.
     syntax: TemplateSyntax,
+    /// Whether a pipe with a capitalized name is a reference to its class.
+    direct_pipe_references: bool,
     /// Parsing errors.
     errors: std::vec::Vec<ParseError>,
     /// Absolute offset in the template.
@@ -208,6 +210,7 @@ impl<'a> Parser<'a> {
             index: 0,
             source,
             syntax,
+            direct_pipe_references: false,
             errors: std::vec::Vec::new(),
             absolute_offset: offset,
             rparens_expected: 0,
@@ -318,6 +321,13 @@ impl<'a> Parser<'a> {
         let ast = self.wrap_literal_primitive(Some("ERROR"), "", self.absolute_offset).ast;
         let error = ParseError::new(crate::util::ParseSourceSpan::default(), MAX_CALL_STACK_ERROR);
         ParseResult { ast, errors: vec![error] }
+    }
+
+    /// See `BindingParser::with_direct_pipe_references`.
+    #[must_use]
+    pub(super) fn with_direct_pipe_references(mut self, enabled: bool) -> Self {
+        self.direct_pipe_references = enabled;
+        self
     }
 
     /// Sets Angular's `offset` of an interpolation's expression (the UTF-16 index just
@@ -778,7 +788,8 @@ impl<'a> Parser<'a> {
                         expr_text,
                         self.absolute_offset + expr_start as u32,
                         self.syntax,
-                    );
+                    )
+                    .with_direct_pipe_references(self.direct_pipe_references);
                     // Counted on from the previous interpolation, not from the start
                     // of the text, so many interpolations stay linear.
                     utf16_cursor.1 += crate::util::lone_surrogate::utf16_len(
@@ -2829,6 +2840,13 @@ impl<'a> Parser<'a> {
                 self.absolute_offset + name_start,
                 self.absolute_offset + name_end,
             );
+            let pipe_type =
+                if self.direct_pipe_references && name.starts_with(|c| matches!(c, '_' | 'A'..='Z'))
+                {
+                    BindingPipeType::ReferencedDirectly
+                } else {
+                    BindingPipeType::ReferencedByName
+                };
 
             let pipe = BindingPipe {
                 span,
@@ -2837,7 +2855,7 @@ impl<'a> Parser<'a> {
                 exp: result,
                 name,
                 args,
-                pipe_type: BindingPipeType::ReferencedByName,
+                pipe_type,
             };
             result = AngularExpression::BindingPipe(Box::new_in(pipe, &self.allocator));
 

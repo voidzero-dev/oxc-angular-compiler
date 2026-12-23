@@ -739,6 +739,13 @@ impl<'a> HtmlToR3Transform<'a> {
         }
     }
 
+    /// Whether the template is selectorless, where a pipe with a capitalized name is a class.
+    #[must_use]
+    pub fn with_selectorless(mut self, enabled: bool) -> Self {
+        self.binding_parser = self.binding_parser.with_direct_pipe_references(enabled);
+        self
+    }
+
     /// Gives the transformer the literal of an inline template: the `original_code` of
     /// `goog.getMsg` quotes the source as written, as Angular's `ParseSourceSpan.toString` does.
     #[must_use]

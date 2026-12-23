@@ -135,6 +135,7 @@ pub struct SplitInterpolation {
 pub struct BindingParser<'a> {
     allocator: &'a Allocator,
     syntax: TemplateSyntax,
+    direct_pipe_references: bool,
 }
 
 impl<'a> BindingParser<'a> {
@@ -145,7 +146,15 @@ impl<'a> BindingParser<'a> {
 
     /// Creates a new binding parser for the given syntax.
     pub fn with_syntax(allocator: &'a Allocator, syntax: TemplateSyntax) -> Self {
-        Self { allocator, syntax }
+        Self { allocator, syntax, direct_pipe_references: false }
+    }
+
+    /// Reads a pipe with a capitalized name as a reference to its class, as Angular does in a
+    /// selectorless template.
+    #[must_use]
+    pub fn with_direct_pipe_references(mut self, enabled: bool) -> Self {
+        self.direct_pipe_references = enabled;
+        self
     }
 
     /// The syntax this parser reads.
@@ -155,6 +164,7 @@ impl<'a> BindingParser<'a> {
 
     fn parser(&self, value: &'a str, span: Span) -> Parser<'a> {
         Parser::with_syntax(self.allocator, value, span.start, self.syntax)
+            .with_direct_pipe_references(self.direct_pipe_references)
     }
 
     /// Parses a property binding expression.
@@ -234,6 +244,7 @@ impl<'a> BindingParser<'a> {
         // Use for_interpolation to avoid tokenizing the full input including
         // literal text like "/ " before interpolations.
         let parser = Parser::for_interpolation(self.allocator, value, span.start, self.syntax)
+            .with_direct_pipe_references(self.direct_pipe_references)
             .with_interpolation_spans(interpolation_spans);
         parser.parse_interpolation(start_delimiter, end_delimiter)
     }
@@ -295,7 +306,8 @@ impl<'a> BindingParser<'a> {
             template_value,
             value_span.start,
             self.syntax,
-        );
+        )
+        .with_direct_pipe_references(self.direct_pipe_references);
         let key_identifier = TemplateBindingIdentifier {
             source: Ident::from(template_key),
             span: AbsoluteSourceSpan::new(key_span.start, key_span.end),
