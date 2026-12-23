@@ -188,6 +188,23 @@ fn keywords_are_names_before_the_version_that_added_them() {
     assert_errors("{{ in }}", "22.0.0-next.0", &["Unexpected token in"]);
 }
 
+/// After an error in an object literal the parser goes on at the first `}`, which can be the one of
+/// a `${`. What follows it is then a tagged template literal: no error of its own. Before v20.3.3 the
+/// `}` of a `${` was no brace. Expected values from ngtsc of the versions named here.
+#[test]
+fn an_error_before_a_template_literal() {
+    const KEY: &str = "Unexpected token 1, expected identifier, keyword, or string at column 2";
+    let template = r#"<b [a]="{1: `${a}`, 'w': a}"></b>"#;
+    for version in ["19.2.17", "20.0.7", "20.3.0"] {
+        assert_errors(template, version, &[KEY]);
+    }
+    let middle = r#"<b [a]="{1: `a${b}c${d}e`, w: a}"></b>"#;
+    for version in ["20.3.36", "21.0.0", "21.2.28", "22.0.8", "22.3.4"] {
+        assert_errors(template, version, &[KEY, "Unexpected token ',' at column 11"]);
+        assert_errors(middle, version, &[KEY, "Unexpected token ',' at column 18"]);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // HTML
 // ---------------------------------------------------------------------------

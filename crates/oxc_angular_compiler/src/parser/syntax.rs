@@ -18,6 +18,9 @@ pub struct TemplateSyntax {
     /// A `}` closes the `{` or `${` opened last (v19.2.14+ / v20.0.0-rc.3+). Before, it closed
     /// a `${` only when no `{` at all was open, so `` {a: `${b}`} `` was an error.
     pub nested_template_literals: bool,
+    /// The parser goes on at the `}` of a `${` after an error in it (v20.3.3+ / v21.0.0-next.6+).
+    /// Before, that `}` was no brace but an operator, which no error stopped at.
+    pub recovers_at_template_braces: bool,
     /// `**`, and `void` as an operator, not a name (v20.0.0-next.0+).
     pub exponentiation_and_void: bool,
     /// Tagged template literals: `` tag`a` `` (v20.0.0-next.1+).
@@ -100,6 +103,7 @@ impl TemplateSyntax {
     pub const LATEST: Self = Self {
         template_literals: true,
         nested_template_literals: true,
+        recovers_at_template_braces: true,
         exponentiation_and_void: true,
         tagged_templates: true,
         in_operator: true,
@@ -146,6 +150,7 @@ impl TemplateSyntax {
         Self {
             template_literals: since(&[next(19, 2, 0)]),
             nested_template_literals: since(&[AngularVersion::new(19, 2, 14), rc(20, 0, 3)]),
+            recovers_at_template_braces: since(&[AngularVersion::new(20, 3, 3), next(21, 0, 6)]),
             exponentiation_and_void: since(&[next(20, 0, 0)]),
             tagged_templates: since(&[next(20, 0, 1)]),
             in_operator,
