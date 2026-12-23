@@ -6,7 +6,7 @@
 
 use super::entities::{decode_code_point, decode_entity, get_named_entities};
 use super::tags::{TagContentType, get_html_tag_definition};
-use crate::util::chars;
+use crate::util::chars::{self, is_js_whitespace, js_trim};
 
 /// Supported block keywords for Angular control flow.
 /// Matches Angular's SUPPORTED_BLOCKS array from lexer.ts.
@@ -346,17 +346,6 @@ fn offsets_to_positions(input: &str, offsets: &[u32]) -> Vec<(u32, u32)> {
         positions[i] = (line, col);
     }
     positions
-}
-
-/// Whether JavaScript's `String.prototype.trim` and `parseInt` skip `ch` as whitespace: Rust's whitespace but
-/// U+0085, which JavaScript does not count, and U+FEFF, which it does.
-fn is_js_whitespace(ch: char) -> bool {
-    (ch.is_whitespace() && ch != '\u{85}') || ch == '\u{feff}'
-}
-
-/// `text` without the whitespace JavaScript's `String.prototype.trim` removes at its ends.
-fn js_trim(text: &str) -> &str {
-    text.trim_matches(is_js_whitespace)
 }
 
 /// The value JavaScript's `parseInt(digits, radix)` gives, for the values a character can have: leading whitespace

@@ -19,6 +19,7 @@ use crate::ast::expression::{
     VoidExpression,
 };
 use crate::util::ParseError;
+use crate::util::chars::js_trim;
 
 use super::lexer::{Lexer, Token};
 use super::{TemplateBindingParseResult, is_comment_only, strip_comments};
@@ -717,7 +718,7 @@ impl<'a> Parser<'a> {
                     let expr_text = &self.source[expr_start..expr_start + end_idx];
                     // Angular's `splitInterpolation` reports `{{ }}` and still parses it
                     // (to an empty expression).
-                    if expr_text.trim().is_empty() {
+                    if js_trim(expr_text).is_empty() {
                         blank_errors.push(ParseError::new(
                             Default::default(),
                             blank_interpolation_error(self.utf16_index(abs_start), self.source),

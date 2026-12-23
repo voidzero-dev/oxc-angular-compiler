@@ -11,7 +11,7 @@ use crate::ast::expression::AngularExpression;
 use crate::ast::html::HtmlBlockParameter;
 use crate::ast::r3::R3Variable;
 use crate::parser::expression::BindingParser;
-use crate::util::chars::is_js_whitespace;
+use crate::util::chars::{is_js_whitespace, js_trim};
 
 /// An error reported while parsing `@error` block parameters.
 pub struct BoundaryParamError {
@@ -32,11 +32,6 @@ pub struct BoundaryErrorParams<'a> {
     /// Errors from parsing the `when` expression, at the parameter as Angular reports
     /// them.
     pub expression_errors: std::vec::Vec<BoundaryParamError>,
-}
-
-/// `String.prototype.trim`.
-fn js_trim(s: &str) -> &str {
-    s.trim_matches(is_js_whitespace)
 }
 
 /// Matches `IDENTIFIER_PATTERN` (`/^[$A-Z_][0-9A-Z_$]*$/i`).

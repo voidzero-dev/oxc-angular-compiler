@@ -43,6 +43,7 @@ use crate::schema::{
 use crate::transform::control_flow::{
     DeferTriggerError, parse_conditional_params, parse_defer_triggers,
 };
+use crate::util::chars::js_trim;
 use crate::util::legacy_animation::{
     legacy_animation_event_errors, split_legacy_animation_event_name,
 };
@@ -2166,7 +2167,7 @@ impl<'a> HtmlToR3Transform<'a> {
         match self.icu_names.vars.remove(&start) {
             // Angular's visitExpansion trims the key: `{count, select , ...}` is named
             // "VAR_SELECT " in the message but the var is VAR_SELECT.
-            Some(name) => name.trim().to_string(),
+            Some(name) => js_trim(&name).to_string(),
             None => self.generate_unique_icu_placeholder(base_name),
         }
     }
@@ -3019,7 +3020,7 @@ impl<'a> HtmlToR3Transform<'a> {
 
             // Skip empty text nodes between blocks and mark them as consumed
             if let HtmlNode::Text(text) = node
-                && text.value.trim().is_empty()
+                && js_trim(&text.value).is_empty()
             {
                 whitespace_indices.push(i);
                 continue;
@@ -3510,7 +3511,7 @@ impl<'a> HtmlToR3Transform<'a> {
             // Skip comments and whitespace-only text nodes (same as Angular)
             match child {
                 HtmlNode::Comment(_) => continue,
-                HtmlNode::Text(t) if t.value.trim().is_empty() => continue,
+                HtmlNode::Text(t) if js_trim(&t.value).is_empty() => continue,
                 _ => {}
             }
 
@@ -5685,7 +5686,7 @@ impl<'a> HtmlToR3Transform<'a> {
             // Angular's `splitInterpolation` reports `{{ }}` and still parses it;
             // `parseInterpolation` reports an expression that is only a comment.
             // Both are reported at the whole value.
-            if expr_text.trim().is_empty() {
+            if js_trim(expr_text).is_empty() {
                 blank_errors.push(ParseError::new(
                     crate::util::ParseSourceSpan::default(),
                     blank_interpolation_error(column, input),

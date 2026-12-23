@@ -645,3 +645,71 @@ fn the_text_of_an_incomplete_conditional() {
         ),
     ]);
 }
+
+/// U+FEFF is a blank, as in `String.prototype.trim`, and U+0085 is not.
+#[test]
+fn blank_is_what_javascript_trims() {
+    assert_output(&[
+        (
+            "@if (a) {x}\u{feff}@else {y}",
+            "if(rf&1){conditionalCreate(0,X_Conditional_0_Template,1,0)(1,X_Conditional_1_Template,1,0);}if(rf&2){conditional(ctx.a?0:1);}",
+        ),
+        (
+            "@for (a of b; track a; let i\u{feff}=\u{feff}$index) {{{ i }}}",
+            "if(rf&1){repeaterCreate(0,X_For_1_Template,1,1,null,null,repeaterTrackByIdentity);}if(rf&2){repeater(ctx.b);}",
+        ),
+    ]);
+    assert_errors(&[
+        (
+            "{{\u{feff}}}",
+            &[
+                (
+                    0,
+                    "Blank expressions are not allowed in interpolated strings at column 0 in [{{\u{feff}}}]",
+                ),
+                (
+                    0,
+                    "Unexpected token Lexer Error: Unexpected character [\u{feff}] at column 1 in expression [\u{feff}] at column 2 in [\u{feff}]",
+                ),
+                (
+                    0,
+                    "Lexer Error: Unexpected character [\u{feff}] at column 1 in expression [\u{feff}] at the end of the expression [\u{feff}]",
+                ),
+            ],
+        ),
+        (
+            "{{\u{85}}}",
+            &[
+                (
+                    0,
+                    "Unexpected token Lexer Error: Unexpected character [\u{85}] at column 1 in expression [\u{85}] at column 2 in [\u{85}]",
+                ),
+                (
+                    0,
+                    "Lexer Error: Unexpected character [\u{85}] at column 1 in expression [\u{85}] at the end of the expression [\u{85}]",
+                ),
+            ],
+        ),
+        (
+            "&amp;{{\u{feff}}}",
+            &[
+                (
+                    0,
+                    "Blank expressions are not allowed in interpolated strings at column 1 in [&{{\u{feff}}}]",
+                ),
+                (
+                    0,
+                    "Unexpected token Lexer Error: Unexpected character [\u{feff}] at column 1 in expression [\u{feff}] at column 2 in [\u{feff}]",
+                ),
+                (
+                    0,
+                    "Lexer Error: Unexpected character [\u{feff}] at column 1 in expression [\u{feff}] at the end of the expression [\u{feff}]",
+                ),
+            ],
+        ),
+        (
+            "@if (a) {x}\u{85}@else {y}",
+            &[(13, "@else block can only be used after an @if or @else if block.")],
+        ),
+    ]);
+}

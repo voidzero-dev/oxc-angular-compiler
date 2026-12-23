@@ -15,6 +15,7 @@ use crate::ast::expression::{ASTWithSource, AngularExpression};
 use crate::ast::html::HtmlBlockParameter;
 use crate::ast::r3::R3Variable;
 use crate::parser::expression::BindingParser;
+use crate::util::chars::{is_js_whitespace, js_trim};
 
 /// Allowed context variables in a @for loop.
 pub const ALLOWED_FOR_LOOP_LET_VARIABLES: &[&str] =
@@ -32,10 +33,10 @@ fn parse_as_alias(s: &str) -> Option<&str> {
         return None;
     }
     let after_as = &s[2..];
-    if after_as.is_empty() || !after_as.chars().next()?.is_whitespace() {
+    if after_as.is_empty() || !after_as.chars().next().is_some_and(is_js_whitespace) {
         return None;
     }
-    let value = after_as.trim_start();
+    let value = after_as.trim_start_matches(is_js_whitespace);
     let end = value.find(['\n', '\r', '\u{2028}', '\u{2029}']).unwrap_or(value.len());
     Some(&value[..end])
 }
@@ -53,7 +54,7 @@ pub fn is_else_if_pattern(s: &str) -> bool {
     // `trim_start` skips newlines too, so `else\nif` matches here where the
     // upstream regex rejects it — `get_block_name` already collapsed the
     // newline to a space, so callers never see it (documented divergence).
-    let trimmed = after_else.trim_start();
+    let trimmed = after_else.trim_start_matches(is_js_whitespace);
     // Must have whitespace between "else" and "if"
     trimmed.len() < after_else.len() && trimmed.starts_with("if")
 }
@@ -71,7 +72,7 @@ fn is_valid_js_identifier(s: &str) -> bool {
 /// Parse for-loop expression pattern: `^\s*([0-9A-Za-z_$]+)\s+of\s+([\S\s]+)`
 /// Returns (variable_name, collection_expression) if matched.
 fn parse_for_of_expression(s: &str) -> Option<(&str, &str)> {
-    let trimmed = s.trim_start();
+    let trimmed = s.trim_start_matches(is_js_whitespace);
 
     // Find the variable name (identifier)
     let var_end = trimmed
@@ -88,7 +89,7 @@ fn parse_for_of_expression(s: &str) -> Option<(&str, &str)> {
     let after_var = &trimmed[var_end..];
 
     // Must have whitespace, then "of", then whitespace
-    let trimmed_after = after_var.trim_start();
+    let trimmed_after = after_var.trim_start_matches(is_js_whitespace);
     if trimmed_after.len() == after_var.len() {
         return None; // No whitespace after variable
     }
@@ -98,13 +99,13 @@ fn parse_for_of_expression(s: &str) -> Option<(&str, &str)> {
     }
 
     let after_of = &trimmed_after[2..];
-    if after_of.is_empty() || !after_of.chars().next()?.is_whitespace() {
+    if after_of.is_empty() || !after_of.chars().next().is_some_and(is_js_whitespace) {
         return None; // No whitespace after "of"
     }
 
     // As `match[2].trim().length === 0` in Angular's `parseForLoopParameters`.
-    let expression = after_of.trim_start();
-    if expression.trim_end().is_empty() {
+    let expression = after_of.trim_start_matches(is_js_whitespace);
+    if js_trim(expression).is_empty() {
         return None;
     }
 
@@ -120,10 +121,10 @@ fn parse_track_expression(s: &str) -> Option<&str> {
         return None;
     }
     let after_track = &s[5..];
-    if after_track.is_empty() || !after_track.chars().next()?.is_whitespace() {
+    if after_track.is_empty() || !after_track.chars().next().is_some_and(is_js_whitespace) {
         return None;
     }
-    let expr = after_track.trim_start();
+    let expr = after_track.trim_start_matches(is_js_whitespace);
     Some(expr)
 }
 
@@ -134,10 +135,10 @@ fn parse_let_expression(s: &str) -> Option<&str> {
         return None;
     }
     let after_let = &s[3..];
-    if after_let.is_empty() || !after_let.chars().next()?.is_whitespace() {
+    if after_let.is_empty() || !after_let.chars().next().is_some_and(is_js_whitespace) {
         return None;
     }
-    let expr = after_let.trim_start();
+    let expr = after_let.trim_start_matches(is_js_whitespace);
     if expr.is_empty() {
         return None;
     }
@@ -273,7 +274,7 @@ pub fn parse_conditional_params<'a>(
                 continue;
             }
 
-            let name_str = alias_value.trim();
+            let name_str = js_trim(alias_value);
 
             if is_valid_js_identifier(name_str) {
                 // Create the alias variable
@@ -543,7 +544,7 @@ fn parse_let_parameter<'a>(
 
         // An empty part (as in `let i = $index,`) has no name, so it fails the
         // pattern check below, like in Angular.
-        let trimmed = part.trim();
+        let trimmed = js_trim(part);
 
         // Use full split (not splitn) to detect malformed patterns like "a=b=c"
         // which has 3 segments. Angular checks expressionParts.length === 2.
@@ -557,8 +558,8 @@ fn parse_let_parameter<'a>(
             continue;
         }
 
-        let name = parts[0].trim();
-        let variable_name = parts[1].trim();
+        let name = js_trim(parts[0]);
+        let variable_name = js_trim(parts[1]);
 
         if name.is_empty() || variable_name.is_empty() {
             errors.push(BlockParamError::new(
@@ -615,7 +616,9 @@ fn parse_let_parameter<'a>(
         let eq_pos_in_trimmed = trimmed.find('=').map_or(0, |pos| pos as u32);
         let value_text_start_in_trimmed = eq_pos_in_trimmed + 1; // after '='
         let value_leading_ws = trimmed[(value_text_start_in_trimmed as usize)..].len()
-            - trimmed[(value_text_start_in_trimmed as usize)..].trim_start().len();
+            - trimmed[(value_text_start_in_trimmed as usize)..]
+                .trim_start_matches(is_js_whitespace)
+                .len();
         let value_start = name_start + eq_pos_in_trimmed + 1 + value_leading_ws as u32;
         let value_span = Span::new(value_start, value_start + variable_name.len() as u32);
 
@@ -738,7 +741,7 @@ fn strip_optional_parentheses<'s>(
         if c == '(' {
             open_parens += 1;
             start = i + 1;
-        } else if !c.is_whitespace() {
+        } else if !is_js_whitespace(c) {
             break;
         }
     }
@@ -755,7 +758,7 @@ fn strip_optional_parentheses<'s>(
             if open_parens == 0 {
                 break;
             }
-        } else if !c.is_whitespace() {
+        } else if !is_js_whitespace(c) {
             break;
         }
     }
@@ -858,7 +861,7 @@ impl DeferTriggerError {
 
 /// Pattern `^keyword\s`.
 fn starts_with_keyword(s: &str, keyword: &str) -> bool {
-    s.strip_prefix(keyword).is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    s.strip_prefix(keyword).is_some_and(|rest| rest.starts_with(is_js_whitespace))
 }
 
 /// Pattern `^first\s+second\s`.
@@ -866,7 +869,7 @@ fn starts_with_keyword_pair(s: &str, first: &str, second: &str) -> bool {
     let Some(after_first) = s.strip_prefix(first) else {
         return false;
     };
-    let trimmed = after_first.trim_start();
+    let trimmed = after_first.trim_start_matches(is_js_whitespace);
     // Must have at least one whitespace after the first keyword
     trimmed.len() != after_first.len() && starts_with_keyword(trimmed, second)
 }
@@ -876,11 +879,11 @@ fn is_hydrate_never_pattern(s: &str) -> bool {
     let Some(after_hydrate) = s.strip_prefix("hydrate") else {
         return false;
     };
-    let trimmed = after_hydrate.trim_start();
+    let trimmed = after_hydrate.trim_start_matches(is_js_whitespace);
     if trimmed.len() == after_hydrate.len() {
         return false; // No whitespace after "hydrate"
     }
-    trimmed.strip_prefix("never").is_some_and(|rest| rest.trim().is_empty())
+    trimmed.strip_prefix("never").is_some_and(|rest| js_trim(rest).is_empty())
 }
 
 /// Gets the index within an expression at which the trigger parameters start.
@@ -890,7 +893,7 @@ fn get_trigger_parameters_start(value: &str, start_position: usize) -> Option<us
     let mut has_found_separator = false;
 
     for (i, ch) in value.char_indices().skip_while(|(i, _)| *i < start_position) {
-        if ch.is_whitespace() {
+        if is_js_whitespace(ch) {
             has_found_separator = true;
         } else if has_found_separator {
             return Some(i);
@@ -953,7 +956,7 @@ pub fn parse_defer_triggers<'a>(
                 errors
                     .push(DeferTriggerError::new(span, "Cannot specify multiple name parameters"));
             } else {
-                let name = expr[4..].trim();
+                let name = js_trim(&expr[4..]);
                 if name.starts_with(['\'', '"']) || name.ends_with(['\'', '"']) {
                     errors.push(DeferTriggerError::new(
                         span,
