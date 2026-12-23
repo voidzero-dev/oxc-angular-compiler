@@ -117,9 +117,9 @@ fn convert_output_expr_ir_nodes<'a>(
     }
 }
 
-/// Version-dependent choices for reifying update ops.
+/// Version-dependent choices for reifying ops.
 #[derive(Debug, Clone, Copy)]
-struct UpdateReifyOptions {
+struct ReifyOptions {
     /// Whether to use standalone `ɵɵinterpolate*` (Angular 20+) or combined
     /// `ɵɵpropertyInterpolate*`/`ɵɵattributeInterpolate*` (Angular 19-).
     supports_value_interpolation: bool,
@@ -130,9 +130,14 @@ struct UpdateReifyOptions {
     keeps_trailing_empty_string: bool,
     /// Which template property names are ARIA bindings.
     aria: AriaBindings,
+    /// Whether `ɵɵdomTemplate` exists (v20.1.0-next.3+).
+    supports_dom_template: bool,
+    /// Whether `ɵɵlistener` takes `useCapture` before the global event target
+    /// (before v20.0.0-next.3).
+    listener_takes_use_capture: bool,
 }
 
-impl UpdateReifyOptions {
+impl ReifyOptions {
     /// The options for `version`; `None` means the latest version.
     fn new(version: Option<AngularVersion>) -> Self {
         Self {
@@ -141,6 +146,8 @@ impl UpdateReifyOptions {
             keeps_trailing_empty_string: version
                 .is_some_and(|v| !v.drops_trailing_empty_interpolation_string()),
             aria: AriaBindings::new(version),
+            supports_dom_template: version.is_none_or(|v| v.supports_dom_only_templates()),
+            listener_takes_use_capture: version.is_some_and(|v| !v.listener_drops_use_capture()),
         }
     }
 }
@@ -192,7 +199,7 @@ struct ReifyContext<'a> {
     /// Whether to use `ɵɵconditionalCreate` (Angular 20+) or `ɵɵtemplate` (Angular 19-).
     supports_conditional_create: bool,
     /// Version-dependent choices for update ops.
-    options: UpdateReifyOptions,
+    options: ReifyOptions,
     /// Namespace identifier for `@angular/core` runtime imports (`i0.ɵɵ*`).
     core_namespace: &'a str,
 }
@@ -224,7 +231,7 @@ pub fn reify(job: &mut ComponentCompilationJob<'_>) {
         }
     }
     let supports_conditional_create = job.supports_conditional_create();
-    let options = UpdateReifyOptions::new(job.angular_version);
+    let options = ReifyOptions::new(job.angular_version);
     let ctx = ReifyContext {
         view_fn_names,
         view_decls,
@@ -284,7 +291,7 @@ struct ArrowFunctionReifier<'a, 'b> {
     expressions: &'b ExpressionStore<'a>,
     root_xref: XrefId,
     mode: TemplateCompilationMode,
-    options: UpdateReifyOptions,
+    options: ReifyOptions,
     pool: RefCell<&'b mut ConstantPool<'a>>,
     diagnostics: RefCell<&'b mut Vec<OxcDiagnostic>>,
 }
@@ -579,12 +586,13 @@ fn reify_create_op<'a>(
             let tag = tmpl.tag.as_ref();
             let attributes = tmpl.attributes;
             let local_refs_index = tmpl.local_refs_index;
-            // Block templates can't have directives so we can always generate them as DOM-only.
+            // Block templates can't have directives so we can always generate them as DOM-only,
+            // in the versions that have the instruction.
             // In DomOnly mode, all templates use domTemplate because there are no directive deps.
             // This matches Angular's reify.ts:
             //   op.templateKind === ir.TemplateKind.Block || unit.job.mode === TemplateCompilationMode.DomOnly
-            let use_dom_template =
-                tmpl.template_kind == crate::ir::enums::TemplateKind::Block || is_dom_only;
+            let is_block = tmpl.template_kind == crate::ir::enums::TemplateKind::Block;
+            let use_dom_template = is_dom_only || (is_block && ctx.options.supports_dom_template);
             if use_dom_template {
                 Some(create_dom_template_stmt(
                     &allocator,
@@ -668,8 +676,6 @@ fn reify_create_op<'a>(
             // Use domListener in DomOnly mode when not a host listener or animation listener
             let use_dom_listener =
                 is_dom_only && !listener.host_listener && !listener.is_animation_listener;
-            // use_capture is true when both host_listener and is_animation_listener are true
-            let use_capture = listener.host_listener && listener.is_animation_listener;
             if use_dom_listener {
                 Some(create_dom_listener_stmt_with_handler(
                     &allocator,
@@ -687,7 +693,7 @@ fn reify_create_op<'a>(
                     &listener.name,
                     handler_stmts,
                     event_target,
-                    use_capture,
+                    ctx.options.listener_takes_use_capture,
                     listener.handler_fn_name.as_ref(),
                     listener.consumes_dollar_event,
                 ))
@@ -1199,14 +1205,15 @@ fn reify_update_op<'a>(
     root_xref: XrefId,
     mode: TemplateCompilationMode,
     diagnostics: &mut Vec<OxcDiagnostic>,
-    options: UpdateReifyOptions,
+    options: ReifyOptions,
 ) -> Option<OutputStatement<'a>> {
     let is_dom_only = mode == TemplateCompilationMode::DomOnly;
-    let UpdateReifyOptions {
+    let ReifyOptions {
         supports_value_interpolation,
         supports_dom_property,
         keeps_trailing_empty_string,
         aria,
+        ..
     } = options;
 
     match op {
@@ -1792,7 +1799,7 @@ fn reify_interpolation<'a>(
 pub fn reify_host(job: &mut HostBindingCompilationJob<'_>) {
     let allocator = job.allocator;
     let root_xref = job.root.xref;
-    let options = UpdateReifyOptions::new(job.angular_version);
+    let options = ReifyOptions::new(job.angular_version);
     let core_namespace = job.core_namespace.as_str();
     let mut diagnostics = Vec::new();
 
@@ -1890,7 +1897,7 @@ fn reify_host_create_op<'a>(
     expressions: &ExpressionStore<'a>,
     root_xref: XrefId,
     diagnostics: &mut Vec<OxcDiagnostic>,
-    options: UpdateReifyOptions,
+    options: ReifyOptions,
 ) -> Option<OutputStatement<'a>> {
     match op {
         CreateOp::Listener(listener) => {
@@ -1961,21 +1968,13 @@ fn reify_host_create_op<'a>(
                     listener.consumes_dollar_event,
                 ))
             } else {
-                // Plain ɵɵlistener path. Angular's reify (compiler/src/template/pipeline/
-                // src/phases/reify.ts) only differentiates synthetic vs non-synthetic via
-                // the function-name swap above; it does not pass a useCapture argument.
-                // After the ingest fix that aligns is_animation_listener with Angular's
-                // isLegacyAnimationListener (= phase != null), this expression is
-                // structurally always false here — kept for defence-in-depth and to make
-                // the relationship to the synthetic branch explicit.
-                let use_capture = listener.host_listener && listener.is_animation_listener;
                 Some(create_listener_stmt_with_handler(
                     &allocator,
                     core_namespace,
                     &listener.name,
                     handler_stmts,
                     event_target,
-                    use_capture,
+                    options.listener_takes_use_capture,
                     listener.handler_fn_name.as_ref(),
                     listener.consumes_dollar_event,
                 ))
@@ -2207,7 +2206,7 @@ fn reify_track_by<'a>(
                 root_xref,
                 TemplateCompilationMode::Full,
                 diagnostics,
-                UpdateReifyOptions::new(None),
+                ReifyOptions::new(None),
             ) {
                 statements.push(stmt);
             }

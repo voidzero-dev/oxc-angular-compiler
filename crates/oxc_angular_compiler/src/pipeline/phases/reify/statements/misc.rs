@@ -47,9 +47,8 @@ impl GlobalEventTarget {
 ///
 /// If an `event_target` is provided (window, document, or body), the listener
 /// will include a resolver function as the third argument to target that global object.
-///
-/// The `use_capture` flag is used for legacy host animation listeners and adds
-/// a fourth boolean argument to the listener call.
+/// With `takes_use_capture` (before v20.0.0-next.3) the instruction has a `useCapture`
+/// argument there, always `false`, and the resolver is the fourth one.
 ///
 /// The `handler_fn_name` parameter sets the name of the handler function expression.
 /// The `consumes_dollar_event` parameter controls whether the `$event` parameter is included.
@@ -59,7 +58,7 @@ pub fn create_listener_stmt_with_handler<'a>(
     name: &Ident<'a>,
     handler_stmts: OxcVec<'a, OutputStatement<'a>>,
     event_target: Option<GlobalEventTarget>,
-    use_capture: bool,
+    takes_use_capture: bool,
     handler_fn_name: Option<&Ident<'a>>,
     consumes_dollar_event: bool,
 ) -> OutputStatement<'a> {
@@ -90,6 +89,12 @@ pub fn create_listener_stmt_with_handler<'a>(
     // Optional global target resolver (e.g., ɵɵresolveWindow, ɵɵresolveDocument, ɵɵresolveBody)
     // These are Angular runtime functions and need the i0. namespace prefix
     if let Some(target) = event_target {
+        if takes_use_capture {
+            args.push(OutputExpression::Literal(Box::new_in(
+                LiteralExpr { value: LiteralValue::Boolean(false), source_span: None },
+                &allocator,
+            )));
+        }
         args.push(OutputExpression::ReadProp(Box::new_in(
             crate::output::ast::ReadPropExpr {
                 receiver: Box::new_in(
@@ -106,20 +111,6 @@ pub fn create_listener_stmt_with_handler<'a>(
                 optional: false,
                 source_span: None,
             },
-            &allocator,
-        )));
-    } else if use_capture {
-        // If we need use_capture but no event_target, add null as placeholder
-        args.push(OutputExpression::Literal(Box::new_in(
-            LiteralExpr { value: LiteralValue::Null, source_span: None },
-            &allocator,
-        )));
-    }
-
-    // Add use_capture flag if true (for host animation listeners)
-    if use_capture {
-        args.push(OutputExpression::Literal(Box::new_in(
-            LiteralExpr { value: LiteralValue::Boolean(true), source_span: None },
             &allocator,
         )));
     }

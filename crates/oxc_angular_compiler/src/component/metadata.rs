@@ -163,6 +163,16 @@ impl AngularVersion {
         self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Next(2))).is_ge()
     }
 
+    /// Check if `ɵɵlistener` takes the global event target right after the
+    /// handler (v20.0.0-next.3+).
+    ///
+    /// Before, its signature was `ɵɵlistener(name, fn, useCapture, targetResolver)`
+    /// and the compiler passed `false` before the resolver (verified against the
+    /// published `@angular/compiler@20.0.0-next.2` and `@20.0.0-next.3`).
+    pub fn listener_drops_use_capture(&self) -> bool {
+        self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Next(3))).is_ge()
+    }
+
     /// Check if a `@let` that only its own view reads loses its `ɵɵdeclareLet`,
     /// and with it its slot (v20.0.0-rc.1+).
     ///

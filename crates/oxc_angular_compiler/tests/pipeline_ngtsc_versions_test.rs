@@ -384,3 +384,42 @@ fn a_let_declaration_read_before_its_position_is_invalid() {
     check(LATEST, template, &[r#"i0.ɵɵtextInterpolate1("",i0.ɵɵinvalid(),"");"#]);
     check("21.2.0", template, &[r#"i0.ɵɵtextInterpolate1("",undefined,"");"#]);
 }
+
+#[test]
+fn dom_template_exists_since_20_1() {
+    let template = "<ng-template><b></b></ng-template>";
+    let old = r#"i0.ɵɵtemplate(0,X_ng_template_0_Template,1,0,"ng-template");"#;
+    let new = r#"i0.ɵɵdomTemplate(0,X_ng_template_0_Template,1,0,"ng-template");"#;
+    check("19.0.0", template, &[old]);
+    check("20.0.0", template, &[old]);
+    check("20.3.0", template, &[new]);
+    check(LATEST, template, &[new]);
+}
+
+#[test]
+fn a_global_listener_has_a_use_capture_argument_before_v20() {
+    let template = r#"<b (window:resize)="f()" (document:click)="g()" (click)="h()"></b>"#;
+    check(
+        "19.0.0",
+        template,
+        &[
+            "{returnctx.f();},false,i0.ɵɵresolveWindow)",
+            "{returnctx.g();},false,i0.ɵɵresolveDocument)",
+            "{returnctx.h();});",
+        ],
+    );
+    check(
+        "20.3.0",
+        template,
+        &["{returnctx.f();},i0.ɵɵresolveWindow)", "{returnctx.g();},i0.ɵɵresolveDocument)"],
+    );
+
+    let host = "{'(window:resize)': 'f()', '(click)': 'h()'}";
+    let listeners = |target: &str| {
+        format!(
+            r#"i0.ɵɵlistener("resize",functionX_resize_HostBindingHandler(){{returnctx.f();}},{target})("click",functionX_click_HostBindingHandler(){{returnctx.h();}});"#
+        )
+    };
+    check_host("19.0.0", host, &[&listeners("false,i0.ɵɵresolveWindow")]);
+    check_host("20.3.0", host, &[&listeners("i0.ɵɵresolveWindow")]);
+}
