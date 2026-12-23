@@ -330,3 +330,20 @@ fn numeric_character_references() {
         ),
     ]);
 }
+
+/// With a `[` left open, an attribute name ends at a newline only. Without one, the lexer runs into
+/// the end of the input.
+#[test]
+fn an_open_bracket_in_an_attribute_name() {
+    assert_output(&[
+        ("<b [a\n>x</b>", "if(rf&1){elementStart(0,\"b\",0);text(1,\"x\");elementEnd();}"),
+        (
+            "<b [a[b]\n=\"c\">x</b>",
+            "if(rf&1){elementStart(0,\"b\",0);text(1,\"x\");elementEnd();}if(rf&2){property(\"a[b\",ctx.c);}",
+        ),
+    ]);
+    assert_errors(&[
+        ("<b [a>x</b>", &[(11, "Unexpected character \"EOF\"")]),
+        ("<div><b [a=\"b\">x</b></div>", &[(26, "Unexpected character \"EOF\"")]),
+    ]);
+}

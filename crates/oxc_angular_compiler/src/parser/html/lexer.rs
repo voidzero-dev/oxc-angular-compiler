@@ -2831,11 +2831,12 @@ impl<'a> HtmlLexer<'a> {
                 break;
             }
 
-            // If we started with `[` but have unbalanced brackets (open_brackets > 0),
-            // the tag is incomplete because a newline interrupted the attribute name
-            if starts_with_bracket && open_brackets > 0 {
-                // Mark the tag as incomplete
-                self.mark_tag_incomplete();
+            // With a `[` left open, only a newline ends the name: at the end of the input, Angular's cursor throws out
+            // of `_consumeTagOpen`. The name is lost, the tag left as it is.
+            if starts_with_bracket && open_brackets > 0 && self.index >= self.length {
+                self.error(EOF_ERROR);
+                self.tag_stopped = true;
+                return;
             }
 
             let (prefix, name) = self.split_prefix(attr_start, self.index);
