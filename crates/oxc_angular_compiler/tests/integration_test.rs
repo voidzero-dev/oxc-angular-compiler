@@ -9863,6 +9863,15 @@ export class CounterService {}
         "Diagnostic should mention @Service and v22. Got: {:?}",
         result.diagnostics
     );
+    let labelled = |diagnostics: &[oxc_diagnostics::OxcDiagnostic]| {
+        let label = &diagnostics[0].labels[0];
+        source[label.offset() as usize..][..label.len() as usize].to_string()
+    };
+    assert_eq!(labelled(&result.diagnostics), "@Service()");
+    let aot_options = ComponentTransformOptions { jit: false, ..options };
+    let aot =
+        transform_angular_file(&allocator, "counter.service.ts", source, Some(&aot_options), None);
+    assert_eq!(labelled(&aot.diagnostics), "@Service()");
 
     // The decorator should remain in the source (pass-through, not downleveled).
     assert!(

@@ -4874,6 +4874,18 @@ impl<'a> oxc_ast_visit::Visit<'a> for JitClassCollector<'a> {
     }
 }
 
+/// The error for a `@Service` that the target version doesn't have. ngtsc has
+/// none: there TypeScript finds no such export in `@angular/core`.
+fn service_version_error(
+    class_name: &str,
+    decorator: &oxc_ast::ast::Decorator<'_>,
+) -> OxcDiagnostic {
+    OxcDiagnostic::error(format!(
+        "The @Service decorator on '{class_name}' requires Angular v22 or later."
+    ))
+    .with_label(decorator.span)
+}
+
 /// JIT mode produces output compatible with Angular's JIT runtime compiler:
 /// - Decorators are downleveled using TypeScript's `__decorate`
 /// - `templateUrl` is replaced with `angular:jit:template:file;` imports
@@ -5032,13 +5044,10 @@ fn transform_angular_file_jit(
         // older version, surface the gap and leave the decorator unchanged (pass-through)
         // so the JIT downlevel pipeline doesn't emit metadata the runtime can't consume.
         // When the version is unknown, assume support (matches the `map_or(true, …)` pattern).
-        if matches!(angular, Some((AngularDecoratorKind::Service, _)))
+        if let Some((AngularDecoratorKind::Service, decorator)) = &angular
             && !options.angular_version.map_or(true, |v| v.supports_service_decorator())
         {
-            result.diagnostics.push(OxcDiagnostic::error(format!(
-                "The @Service decorator on '{}' requires Angular v22 or later.",
-                class_name
-            )));
+            result.diagnostics.push(service_version_error(&class_name, decorator));
             continue;
         }
 
@@ -5977,10 +5986,8 @@ fn transform_angular_file_aot(
                     && primary.is_none()
                     && find_injectable_decorator(&class.decorators, Some(string_consts)).is_none()
                 {
-                    Some(OxcDiagnostic::error(format!(
-                        "The @Service decorator on '{}' requires Angular v22 or later.",
-                        class.id.as_ref().map_or("", |id| id.name.as_str())
-                    )))
+                    let name = class.id.as_ref().map_or("", |id| id.name.as_str());
+                    Some(service_version_error(name, decorator))
                 } else {
                     service_error(class, decorator, string_consts, inherited_ctor)
                 };
