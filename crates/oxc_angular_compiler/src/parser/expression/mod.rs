@@ -274,7 +274,8 @@ impl<'a> BindingParser<'a> {
         key_span: Span,
         value_span: Span,
     ) -> TemplateBindingParseResult<'a> {
-        let parser = Parser::with_offset(self.allocator, template_value, value_span.start);
+        let parser =
+            Parser::for_template_bindings(self.allocator, template_value, value_span.start);
         let key_identifier = TemplateBindingIdentifier {
             source: Ident::from(template_key),
             span: AbsoluteSourceSpan::new(key_span.start, key_span.end),

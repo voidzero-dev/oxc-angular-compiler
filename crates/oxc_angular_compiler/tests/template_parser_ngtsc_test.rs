@@ -444,3 +444,78 @@ fn keyed_writes_in_bindings() {
         ),
     ]);
 }
+
+/// A key is one or several names joined by `-`, and a key that is missing is reported as one.
+#[test]
+fn keys_of_structural_directives() {
+    assert_output(&[
+        (
+            "<b *foo=\"a; x-y: b\"></b>",
+            "if(rf&1){template(0,X_b_0_Template,1,0,\"b\",0);}if(rf&2){property(\"foo\",ctx.a)(\"fooX-y\",ctx.b);}",
+        ),
+        ("<b *foo=\"let x of -a\"></b>", "if(rf&1){template(0,X_b_0_Template,1,0,\"b\",0);}"),
+    ]);
+    assert_errors(&[
+        (
+            "<b *foo=\"a; x-: b\"></b>",
+            &[(
+                3,
+                "Unexpected token :, expected identifier, keyword, or string at column 6 in [a; x-: b]",
+            )],
+        ),
+        (
+            "<b *foo=\"let\"></b>",
+            &[(
+                3,
+                "Unexpected end of input, expected identifier, keyword, or string at the end of the expression [let]",
+            )],
+        ),
+        (
+            "<b *foo=\"a as\"></b>",
+            &[(
+                3,
+                "Unexpected end of input, expected identifier, keyword, or string at the end of the expression [a as]",
+            )],
+        ),
+        (
+            "<b *foo=\"let ; b\"></b>",
+            &[(
+                3,
+                "Unexpected token ;, expected identifier, keyword, or string at column 5 in [let ; b]",
+            )],
+        ),
+    ]);
+}
+
+/// The value of a structural directive has no comments: a `//` starts a regular expression.
+#[test]
+fn no_comments_in_structural_directives() {
+    assert_errors(&[
+        (
+            "<b *foo=\"a // hello\"></b>",
+            &[
+                (
+                    3,
+                    "Unexpected token Lexer Error: Unterminated regular expression at column 10 in expression [a // hello] at column 11 in [a // hello]",
+                ),
+                (
+                    3,
+                    "Lexer Error: Unterminated regular expression at column 10 in expression [a // hello] at the end of the expression [a // hello]",
+                ),
+            ],
+        ),
+        (
+            "<b *foo=\"a; b: c // d; e: f\"></b>",
+            &[
+                (
+                    3,
+                    "Unexpected token Lexer Error: Unterminated regular expression at column 18 in expression [a; b: c // d; e: f] at column 19 in [a; b: c // d; e: f]",
+                ),
+                (
+                    3,
+                    "Lexer Error: Unterminated regular expression at column 18 in expression [a; b: c // d; e: f] at the end of the expression [a; b: c // d; e: f]",
+                ),
+            ],
+        ),
+    ]);
+}

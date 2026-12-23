@@ -1253,7 +1253,7 @@ mod parse_template_bindings {
         };
 
         let allocator = Box::leak(Box::new(Allocator::default()));
-        let parser = Parser::new(allocator, value);
+        let parser = Parser::for_template_bindings(allocator, value, 0);
         let template_key = TemplateBindingIdentifier {
             source: oxc_str::Ident::from(key),
             span: oxc_angular_compiler::ast::expression::AbsoluteSourceSpan::new(
@@ -1273,7 +1273,8 @@ mod parse_template_bindings {
                 source: oxc_str::Ident::from("a"),
                 span: oxc_angular_compiler::ast::expression::AbsoluteSourceSpan::new(0, 1),
             };
-            let result = Parser::new(&allocator, value).parse_template_bindings(key);
+            let result =
+                Parser::for_template_bindings(&allocator, value, 0).parse_template_bindings(key);
             assert!(!result.errors.is_empty(), "{value}");
         }
     }
@@ -1291,7 +1292,8 @@ mod parse_template_bindings {
                 source: oxc_str::Ident::from("a"),
                 span: oxc_angular_compiler::ast::expression::AbsoluteSourceSpan::new(0, 1),
             };
-            let result = Parser::new(&allocator, value).parse_template_bindings(key);
+            let result =
+                Parser::for_template_bindings(&allocator, value, 0).parse_template_bindings(key);
             let messages: Vec<_> = result.errors.iter().map(String::as_str).collect();
             assert!(
                 messages.iter().any(|m| m.starts_with(&format!("Unexpected token {token} "))),
@@ -1391,7 +1393,8 @@ mod parse_template_bindings {
                     key.len() as u32,
                 ),
             };
-            let result = Parser::new(&allocator, value).parse_template_bindings(template_key);
+            let result = Parser::for_template_bindings(&allocator, value, 0)
+                .parse_template_bindings(template_key);
             assert!(result.errors.is_empty(), "{attr}: {:?}", result.errors);
             assert_eq!(humanize(&result.bindings), expected, "{attr}");
         }

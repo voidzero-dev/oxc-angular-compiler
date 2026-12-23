@@ -12,7 +12,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::AngularVersion;
 use crate::ast::expression::{
-    AbsoluteSourceSpan, AngularExpression, BindingType, ParseSpan, ParsedEventType,
+    AbsoluteSourceSpan, AngularExpression, BindingType, ParseSpan, ParsedEventType, TemplateBinding,
 };
 use crate::ast::html::{
     BlockType, HtmlAttribute, HtmlBlock, HtmlComponent, HtmlDirective, HtmlElement, HtmlExpansion,
@@ -915,12 +915,12 @@ impl<'a> HtmlToR3Transform<'a> {
     /// `value_start`.
     fn check_template_binding_names(
         &mut self,
-        bindings: &[crate::ast::expression::TemplateBinding<'_>],
+        bindings: &[TemplateBinding<'_>],
         value: &str,
         value_start: u32,
     ) {
         for binding in bindings {
-            if let crate::ast::expression::TemplateBinding::Expression(expr) = binding
+            if let TemplateBinding::Expression(expr) = binding
                 && expr.value.is_some()
                 && let Some(msg) =
                     bound_property_name_error(expr.key.source.as_str(), self.angular_version)
@@ -4646,15 +4646,48 @@ impl<'a> HtmlToR3Transform<'a> {
         result.ast
     }
 
-    /// Parses the value of a structural directive's binding (`*ngIf="cond"`) again,
-    /// for its AST. `parse_template_bindings` reported its errors already: Angular
-    /// parses it once.
-    fn parse_template_binding_value(&self, value: &Ident<'a>, span: Span) -> AngularExpression<'a> {
-        let value_str = value.as_str();
-        if value_str.is_empty() {
-            return self.create_empty_expression(span);
+    /// Adds the bindings of a structural directive (`*ngFor="let x of xs; else y"`) to its
+    /// template: the variables, a bound property for each key with a value (`ngForOf`), and a
+    /// literal attribute for one without (`ngFor`, `ngForElse`), which Angular lists before
+    /// the bound ones.
+    fn add_template_bindings(
+        &mut self,
+        bindings: Vec<'a, TemplateBinding<'a>>,
+        attributes: &mut Vec<'a, R3TextAttribute<'a>>,
+        inputs: &mut Vec<'a, R3BoundAttribute<'a>>,
+        variables: &mut Vec<'a, R3Variable<'a>>,
+    ) {
+        for binding in bindings {
+            let expr = match binding {
+                TemplateBinding::Variable(var) => {
+                    variables.push(self.create_template_variable(&var));
+                    continue;
+                }
+                TemplateBinding::Expression(expr) => expr,
+            };
+            let key_span = Span::new(expr.key.span.start, expr.key.span.end);
+            let Some(value) = expr.value else {
+                attributes.push(Self::template_binding_literal_attr(expr.key.source, key_span));
+                continue;
+            };
+            let value_len = value.source.as_ref().map_or(0, |s| s.len() as u32);
+            let (binding_type, name, unit, security_context) =
+                self.template_binding_key(&expr.key.source);
+            inputs.push(R3BoundAttribute {
+                name,
+                binding_type,
+                security_context,
+                value: value.ast,
+                unit,
+                source_span: Span::new(expr.source_span.start, expr.source_span.end),
+                key_span,
+                value_span: Some(Span::new(
+                    value.absolute_offset,
+                    value.absolute_offset + value_len,
+                )),
+                i18n: None,
+            });
         }
-        self.binding_parser.parse_binding(value_str, span).ast
     }
 
     /// Creates a bound attribute for legacy animation triggers (`@prop`, `[@prop]`,
@@ -4966,8 +4999,6 @@ impl<'a> HtmlToR3Transform<'a> {
         element: &HtmlElement<'a>,
         template_attr: TemplateAttrInfo<'a>,
     ) -> R3Node<'a> {
-        use crate::ast::expression::TemplateBinding;
-
         // Generate i18n metadata if we're inside an i18n block.
         // When inside an i18n block (i18n_depth > 0), each element gets a TagPlaceholder.
         // The wrapper template inherits this metadata.
@@ -5025,150 +5056,12 @@ impl<'a> HtmlToR3Transform<'a> {
 
             self.check_template_binding_names(&result.bindings, value_str, value_span.start);
 
-            // Track if we should add a TextAttribute (when value is empty/null for directive)
-            let mut first_is_text_attr = false;
-
-            // Check the first binding to determine if we need a TextAttribute or BoundAttribute
-            if let Some(first) = result.bindings.first() {
-                match first {
-                    TemplateBinding::Variable(_) => {
-                        first_is_text_attr = true;
-                    }
-                    TemplateBinding::Expression(expr) => {
-                        if expr.key.source.as_str() == directive_name {
-                            // If the expression has no value (e.g., "*ngFor="let item...""),
-                            // treat it as a TextAttribute
-                            if expr.value.is_none() {
-                                first_is_text_attr = true;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Add TextAttribute or BoundAttribute for the directive
-            if first_is_text_attr {
-                // Add a TextAttribute for the directive name
-                let directive_source_span = Span::new(
-                    template_attr.name_span.start + 1, // Skip the *
-                    template_attr.name_span.end,
-                );
-                attributes.push(R3TextAttribute {
-                    name: directive_name_atom,
-                    value: Ident::from(""),
-                    source_span: directive_source_span,
-                    key_span: Some(directive_source_span),
-                    value_span: None,
-                    i18n: None,
-                });
-            } else if let Some(TemplateBinding::Expression(expr)) = result.bindings.first()
-                && expr.key.source.as_str() == directive_name
-            {
-                // Add as BoundAttribute with the expression value
-                let source_span = Span::new(expr.source_span.start, expr.source_span.end);
-                // Parse the expression value from source
-                let expr_value = if let Some(v) = &expr.value {
-                    if let Some(src) = &v.source {
-                        let val_span =
-                            Span::new(v.absolute_offset, v.absolute_offset + src.len() as u32);
-                        self.parse_template_binding_value(src, val_span)
-                    } else {
-                        self.create_empty_expression(source_span)
-                    }
-                } else {
-                    self.create_empty_expression(source_span)
-                };
-
-                let value_span_opt = expr.value.as_ref().map(|v| {
-                    Span::new(
-                        v.absolute_offset,
-                        v.absolute_offset + v.source.as_ref().map_or(0, |s| s.len() as u32),
-                    )
-                });
-
-                let (binding_type, name, unit, security_context) =
-                    self.template_binding_key(directive_name);
-                inputs.push(R3BoundAttribute {
-                    name,
-                    binding_type,
-                    security_context,
-                    value: expr_value,
-                    unit,
-                    source_span,
-                    key_span,
-                    value_span: value_span_opt,
-                    i18n: None,
-                });
-            }
-
-            // Process all bindings
-            let mut first_expr_handled = false;
-            for binding in &result.bindings {
-                match binding {
-                    TemplateBinding::Variable(var) => {
-                        variables.push(self.create_template_variable(var));
-                    }
-                    TemplateBinding::Expression(expr) => {
-                        // Skip the first expression if it matches the directive name
-                        // (it was already handled above as either TextAttribute or BoundAttribute)
-                        if !first_expr_handled && expr.key.source.as_str() == directive_name {
-                            first_expr_handled = true;
-                            continue;
-                        }
-
-                        // Use the full binding name (e.g., "ngForOf", not "of")
-                        let full_name = expr.key.source.as_str();
-                        let binding_name_atom = Ident::from(self.allocator.alloc_str(full_name));
-
-                        // A key with no value (`else` in `*ngIf="c; else"`) is a literal
-                        // attribute, which Angular lists before the bound ones.
-                        if expr.value.is_none() {
-                            attributes.push(Self::template_binding_literal_attr(
-                                binding_name_atom,
-                                Span::new(expr.key.span.start, expr.key.span.end),
-                            ));
-                            continue;
-                        }
-
-                        let source_span = Span::new(expr.source_span.start, expr.source_span.end);
-                        // Parse the expression value from source
-                        let expr_value = if let Some(v) = &expr.value {
-                            if let Some(src) = &v.source {
-                                let val_span = Span::new(
-                                    v.absolute_offset,
-                                    v.absolute_offset + src.len() as u32,
-                                );
-                                self.parse_template_binding_value(src, val_span)
-                            } else {
-                                self.create_empty_expression(source_span)
-                            }
-                        } else {
-                            self.create_empty_expression(source_span)
-                        };
-
-                        let value_span_opt = expr.value.as_ref().map(|v| {
-                            Span::new(
-                                v.absolute_offset,
-                                v.absolute_offset + v.source.as_ref().map_or(0, |s| s.len() as u32),
-                            )
-                        });
-
-                        let (binding_type, name, unit, security_context) =
-                            self.template_binding_key(full_name);
-                        inputs.push(R3BoundAttribute {
-                            name,
-                            binding_type,
-                            security_context,
-                            value: expr_value,
-                            unit,
-                            source_span,
-                            key_span: Span::new(expr.key.span.start, expr.key.span.end),
-                            value_span: value_span_opt,
-                            i18n: None,
-                        });
-                    }
-                }
-            }
+            self.add_template_bindings(
+                result.bindings,
+                &mut attributes,
+                &mut inputs,
+                &mut variables,
+            );
         } else {
             // No value - just add the directive name as a TextAttribute
             // The source span should exclude the `*` prefix
@@ -5245,8 +5138,6 @@ impl<'a> HtmlToR3Transform<'a> {
         component: &HtmlComponent<'a>,
         template_attr: TemplateAttrInfo<'a>,
     ) -> R3Node<'a> {
-        use crate::ast::expression::TemplateBinding;
-
         // Generate i18n metadata if we're inside an i18n block.
         // When inside an i18n block (i18n_depth > 0), each element gets a TagPlaceholder.
         // The wrapper template inherits this metadata.
@@ -5298,130 +5189,12 @@ impl<'a> HtmlToR3Transform<'a> {
 
             self.check_template_binding_names(&result.bindings, value_str, value_span.start);
 
-            let mut first_is_text_attr = false;
-            if let Some(first) = result.bindings.first() {
-                match first {
-                    TemplateBinding::Variable(_) => {
-                        first_is_text_attr = true;
-                    }
-                    TemplateBinding::Expression(expr) => {
-                        if expr.key.source.as_str() == directive_name && expr.value.is_none() {
-                            first_is_text_attr = true;
-                        }
-                    }
-                }
-            }
-
-            if first_is_text_attr {
-                let directive_source_span =
-                    Span::new(template_attr.name_span.start + 1, template_attr.name_span.end);
-                attributes.push(R3TextAttribute {
-                    name: directive_name_atom,
-                    value: Ident::from(""),
-                    source_span: directive_source_span,
-                    key_span: Some(directive_source_span),
-                    value_span: None,
-                    i18n: None,
-                });
-            } else if let Some(TemplateBinding::Expression(expr)) = result.bindings.first()
-                && expr.key.source.as_str() == directive_name
-            {
-                let source_span = Span::new(expr.source_span.start, expr.source_span.end);
-                let expr_value = if let Some(v) = &expr.value {
-                    if let Some(src) = &v.source {
-                        let val_span =
-                            Span::new(v.absolute_offset, v.absolute_offset + src.len() as u32);
-                        self.parse_template_binding_value(src, val_span)
-                    } else {
-                        self.create_empty_expression(source_span)
-                    }
-                } else {
-                    self.create_empty_expression(source_span)
-                };
-
-                let value_span_opt = expr.value.as_ref().map(|v| {
-                    Span::new(
-                        v.absolute_offset,
-                        v.absolute_offset + v.source.as_ref().map_or(0, |s| s.len() as u32),
-                    )
-                });
-
-                let (binding_type, name, unit, security_context) =
-                    self.template_binding_key(directive_name);
-                inputs.push(R3BoundAttribute {
-                    name,
-                    binding_type,
-                    security_context,
-                    value: expr_value,
-                    unit,
-                    source_span,
-                    key_span,
-                    value_span: value_span_opt,
-                    i18n: None,
-                });
-            }
-
-            let mut first_expr_handled = false;
-            for binding in &result.bindings {
-                match binding {
-                    TemplateBinding::Variable(var) => {
-                        variables.push(self.create_template_variable(var));
-                    }
-                    TemplateBinding::Expression(expr) => {
-                        if !first_expr_handled && expr.key.source.as_str() == directive_name {
-                            first_expr_handled = true;
-                            continue;
-                        }
-
-                        let full_name = expr.key.source.as_str();
-                        let binding_name_atom = Ident::from(self.allocator.alloc_str(full_name));
-
-                        if expr.value.is_none() {
-                            attributes.push(Self::template_binding_literal_attr(
-                                binding_name_atom,
-                                Span::new(expr.key.span.start, expr.key.span.end),
-                            ));
-                            continue;
-                        }
-
-                        let source_span = Span::new(expr.source_span.start, expr.source_span.end);
-                        let expr_value = if let Some(v) = &expr.value {
-                            if let Some(src) = &v.source {
-                                let val_span = Span::new(
-                                    v.absolute_offset,
-                                    v.absolute_offset + src.len() as u32,
-                                );
-                                self.parse_template_binding_value(src, val_span)
-                            } else {
-                                self.create_empty_expression(source_span)
-                            }
-                        } else {
-                            self.create_empty_expression(source_span)
-                        };
-
-                        let value_span_opt = expr.value.as_ref().map(|v| {
-                            Span::new(
-                                v.absolute_offset,
-                                v.absolute_offset + v.source.as_ref().map_or(0, |s| s.len() as u32),
-                            )
-                        });
-
-                        let (binding_type, name, unit, security_context) =
-                            self.template_binding_key(full_name);
-                        inputs.push(R3BoundAttribute {
-                            name,
-                            binding_type,
-                            security_context,
-                            value: expr_value,
-                            unit,
-                            source_span,
-                            key_span: Span::new(expr.key.span.start, expr.key.span.end),
-                            value_span: value_span_opt,
-                            i18n: None,
-                        });
-                    }
-                }
-            }
+            self.add_template_bindings(
+                result.bindings,
+                &mut attributes,
+                &mut inputs,
+                &mut variables,
+            );
         } else {
             let directive_source_span =
                 Span::new(template_attr.name_span.start + 1, template_attr.name_span.end);

@@ -41,12 +41,13 @@ pub fn comment_only_interpolation_error(column: usize, input: &str) -> String {
     )
 }
 
-/// Helper to capitalize the first character of a string.
+/// `s` with its first UTF-16 unit in upper case, as Angular's `s.charAt(0).toUpperCase()`:
+/// a character of two units stays as it is.
 fn capitalize_first(s: &str) -> String {
     let mut chars = s.chars();
     match chars.next() {
-        None => String::new(),
-        Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+        Some(c) if c.len_utf16() == 1 => c.to_uppercase().collect::<String>() + chars.as_str(),
+        _ => s.to_string(),
     }
 }
 
@@ -143,38 +144,22 @@ pub struct Parser<'a> {
 impl<'a> Parser<'a> {
     /// Creates a new parser.
     pub fn new(allocator: &'a Allocator, source: &'a str) -> Self {
-        // Strip comments from the source before tokenizing. The stripped source is a prefix
-        // of `source`, so it is borrowed rather than copied.
-        // The lexer's errors are error tokens, reported when the parser reaches them.
-        let lexer = Lexer::new(allocator, strip_comments(source).stripped);
-        let tokens = lexer.tokenize();
-
-        Self {
-            allocator,
-            tokens,
-            index: 0,
-            source,
-            errors: std::vec::Vec::new(),
-            absolute_offset: 0,
-            rparens_expected: 0,
-            rbrackets_expected: 0,
-            rbraces_expected: 0,
-            context: ParseContextFlags::NONE,
-            action_mode: false,
-            interpolation_spans: std::vec::Vec::new(),
-            interpolation_offset: 0,
-            error_input: None,
-            max_depth: depth_limits().expression,
-            nesting: 0,
-            too_deep: false,
-        }
+        Self::with_offset(allocator, source, 0)
     }
 
     /// Creates a new parser with absolute offset.
     pub fn with_offset(allocator: &'a Allocator, source: &'a str, offset: u32) -> Self {
-        let mut parser = Self::new(allocator, source);
-        parser.absolute_offset = offset;
-        parser
+        // Strip comments from the source before tokenizing. The stripped source is a prefix
+        // of `source`, so it is borrowed rather than copied.
+        // The lexer's errors are error tokens, reported when the parser reaches them.
+        let lexer = Lexer::new(allocator, strip_comments(source).stripped);
+        Self::with_tokens(allocator, lexer.tokenize(), source, offset)
+    }
+
+    /// Creates a parser for `parse_template_bindings`. Angular strips no comments from the
+    /// value of a structural directive: a `//` in it starts a regular expression.
+    pub fn for_template_bindings(allocator: &'a Allocator, source: &'a str, offset: u32) -> Self {
+        Self::with_tokens(allocator, Lexer::new(allocator, source).tokenize(), source, offset)
     }
 
     /// Creates a parser for interpolation parsing without tokenizing.
@@ -183,9 +168,18 @@ impl<'a> Parser<'a> {
     /// it manually splits the text to find `{{` and `}}` boundaries, then creates
     /// sub-parsers for each expression part.
     pub fn for_interpolation(allocator: &'a Allocator, source: &'a str, offset: u32) -> Self {
+        Self::with_tokens(allocator, std::vec::Vec::new(), source, offset)
+    }
+
+    fn with_tokens(
+        allocator: &'a Allocator,
+        tokens: std::vec::Vec<Token<'a>>,
+        source: &'a str,
+        offset: u32,
+    ) -> Self {
         Self {
             allocator,
-            tokens: std::vec::Vec::new(),
+            tokens,
             index: 0,
             source,
             errors: std::vec::Vec::new(),
@@ -537,121 +531,30 @@ impl<'a> Parser<'a> {
         let mut errors = std::vec::Vec::new();
         let warnings = std::vec::Vec::new();
 
-        // Angular sends the template key through `parseDirectiveKeywordBindings`, which
-        // first takes an optional `:` (`*ngIf=": a"` binds `ngIf` to `a`).
-        self.optional_character(':');
+        // The first binding is for the template key itself: `ngFor` with no value in
+        // `*ngFor="let item of items"`, `ngIf` with `cond | pipe` in `*ngIf="cond | pipe"`.
+        let directive = template_key.source;
+        self.parse_directive_keyword_bindings(template_key, &mut bindings);
 
-        // First, check if we start with `let` keyword. Angular's `getDirectiveBoundTarget`
-        // gives no value before `let` or `as` (`*ngIf="as x"`).
-        if self.peek_keyword_let() || self.peek_keyword_as() {
-            // `*ngFor="let item..."` - create expression binding with null value for directive
-            let key = self.make_template_binding_identifier(
-                &template_key.source,
-                template_key.span.start,
-                template_key.span.end,
-            );
-            if self.peek_keyword_as() {
-                let source_end = self.absolute_offset + self.input_index();
-                let source_span = AbsoluteSourceSpan::new(template_key.span.start, source_end);
-                bindings.push(TemplateBinding::Expression(ExpressionBinding {
-                    source_span,
-                    key,
-                    value: None,
-                }));
-                self.advance();
-                if let Some(binding) = self.parse_as_binding(
-                    &template_key.source,
-                    template_key.span.start,
-                    template_key.span,
-                ) {
-                    bindings.push(binding);
-                }
-            } else {
-                let expr_binding =
-                    ExpressionBinding { source_span: template_key.span, key, value: None };
-                bindings.push(TemplateBinding::Expression(expr_binding));
-            }
-        } else {
-            // Parse the primary expression (e.g., `condition` in `*ngIf="condition"`)
-            let start = self.peek().map(|t| t.index).unwrap_or(0);
-            // As Angular's `getDirectiveBoundTarget`, there is no value at the end, also
-            // after a leading `:` (`*ngIf=":"`).
-            let value = if self.at_end() { None } else { Some(self.parse_pipe()) };
-            // Value source is just the expression (up to current_end_index)
-            let value_end = self.current_end_index();
-            // Source span extends to start of next token (includes trailing whitespace)
-            let source_end = self.peek().map(|t| t.index).unwrap_or(self.source.len() as u32);
-
-            // A value that fails to parse can end before it starts (`*ngIf=": ;"`).
-            let value_source = match value {
-                Some(_) => {
-                    &self.source[start.min(value_end) as usize..start.max(value_end) as usize]
-                }
-                None => "",
-            };
-
-            let key = self.make_template_binding_identifier(
-                &template_key.source,
-                template_key.span.start,
-                template_key.span.end,
-            );
-            let source_span =
-                AbsoluteSourceSpan::new(template_key.span.start, self.absolute_offset + source_end);
-
-            // Angular expects None for empty values (e.g., `*a=""`)
-            let expr_value = match value {
-                Some(ast) if !value_source.is_empty() => Some(ASTWithSource {
-                    ast,
-                    source: Some(Ident::from_in(value_source, &self.allocator)),
-                    location: Ident::from_in("", &self.allocator),
-                    absolute_offset: self.absolute_offset + start,
-                }),
-                _ => None,
-            };
-
-            let expr_binding = ExpressionBinding { source_span, key, value: expr_value };
-            bindings.push(TemplateBinding::Expression(expr_binding));
-
-            // Check for `as` binding after the primary expression (e.g., `*ngIf="cond | async as result"`)
-            if self.optional_keyword("as") {
-                let as_binding = self.parse_as_binding(
-                    &template_key.source,
-                    template_key.span.start,
-                    template_key.span,
-                );
-                if let Some(binding) = as_binding {
-                    bindings.push(binding);
-                }
-            }
-        }
-
-        // Now process remaining bindings
-        loop {
-            // Check for statement terminator
-            self.consume_statement_terminator();
-
-            if self.at_end() {
-                break;
-            }
+        while !self.at_end() {
             let index = self.index;
-
-            // Check for `as` binding (e.g., `*ngIf="cond | async as result"`)
-            // This is handled inside parseDirectiveKeywordBindings
-
-            // Check for `let` keyword
-            if self.peek_keyword_let() {
-                let let_binding = self.parse_let_binding(&template_key.source);
-                if let Some(binding) = let_binding {
-                    bindings.push(binding);
-                }
-                continue;
-            }
-
-            // Parse directive keyword binding (e.g., `of items`, `trackBy: func`)
-            let keyword_bindings = self.parse_directive_keyword_bindings(&template_key.source);
-            for binding in keyword_bindings {
+            if let Some(binding) = self.parse_let_binding() {
                 bindings.push(binding);
+            } else {
+                // Either `value as key` (`index as i`) or a directive keyword and its
+                // expression (`of items`): both start with a key.
+                let key = self.expect_template_binding_key();
+                if let Some(binding) = self.parse_as_binding(&key) {
+                    bindings.push(binding);
+                } else {
+                    // `of` gives `ngForOf`, `trackBy` gives `ngForTrackBy`.
+                    let source = format!("{directive}{}", capitalize_first(&key.source));
+                    let source = Ident::from_in(source, &self.allocator);
+                    let key = TemplateBindingIdentifier { source, span: key.span };
+                    self.parse_directive_keyword_bindings(key, &mut bindings);
+                }
             }
+            self.consume_statement_terminator();
             // Every binding reads a token or reports and skips one; this only guards
             // against a loop that does neither.
             if self.index == index {
@@ -695,227 +598,101 @@ impl<'a> Parser<'a> {
         self.peek().is_some_and(|t| t.is_keyword_value("as"))
     }
 
-    /// Creates a `TemplateBindingIdentifier`.
-    fn make_template_binding_identifier(
-        &self,
-        source: &str,
-        start: u32,
-        end: u32,
-    ) -> TemplateBindingIdentifier<'a> {
-        TemplateBindingIdentifier {
-            source: Ident::from_in(source, &self.allocator),
-            span: AbsoluteSourceSpan::new(start, end),
-        }
-    }
-
     /// Consumes a statement terminator (`;` or `,`).
     fn consume_statement_terminator(&mut self) -> bool {
         self.optional_character(';') || self.optional_character(',')
     }
 
-    /// Parses a `let` binding: `let item` or `let i = index`.
-    fn parse_let_binding(&mut self, _template_key: &str) -> Option<TemplateBinding<'a>> {
-        // Record the position of 'let' keyword before consuming it
-        let let_token = self.peek()?.clone();
-        let let_start = self.absolute_offset + let_token.index;
+    /// Angular's `expectTemplateBindingKey`: an identifier, keyword or string, or several
+    /// joined by `-` (`some-key`). A token that is none is reported, and adds nothing to
+    /// the key.
+    fn expect_template_binding_key(&mut self) -> TemplateBindingIdentifier<'a> {
+        let start = self.absolute_offset + self.input_index();
+        let part = self.expect_identifier_or_keyword_or_string();
+        let mut source = part.map_or_else(|| Ident::from(""), |token| token.str_value);
+        if self.peek().is_some_and(|token| token.is_operator("-")) {
+            let mut joined = source.to_string();
+            while self.optional_operator("-") {
+                joined.push('-');
+                if let Some(token) = self.expect_identifier_or_keyword_or_string() {
+                    joined.push_str(&token.str_value);
+                }
+            }
+            source = Ident::from_in(joined, &self.allocator);
+        }
+        let span = AbsoluteSourceSpan::new(start, start + source.len() as u32);
+        TemplateBindingIdentifier { source, span }
+    }
 
-        // Consume `let` keyword
+    /// Parses a `let` binding: `let item` or `let i = index`. A `let item` has no value
+    /// (it is `$implicit`).
+    fn parse_let_binding(&mut self) -> Option<TemplateBinding<'a>> {
+        let start = self.absolute_offset + self.input_index();
         if !self.optional_keyword("let") {
             return None;
         }
-
-        // Get variable name (Angular's `expectTemplateBindingKey`)
-        let key_token = self.expect_identifier_or_keyword_or_string()?;
-        let key_start = self.absolute_offset + key_token.index;
-        let key_end = self.absolute_offset + key_token.end;
-        let key_source = key_token.str_value;
-
-        let key = self.make_template_binding_identifier(key_source.as_str(), key_start, key_end);
-
-        // Check for `=` (e.g., `let i = index`)
-        let (value, source_end) = if self.optional_operator("=") {
-            let value_token = self.expect_identifier_or_keyword_or_string()?;
-            let value_start = self.absolute_offset + value_token.index;
-            let value_end = self.absolute_offset + value_token.end;
-
-            // Use the value as-is (e.g., `let i = index` -> value is "index")
-            let value_source = value_token.str_value.as_str();
-            // Source span extends to include the value
-            (
-                Some(self.make_template_binding_identifier(value_source, value_start, value_end)),
-                value_end,
-            )
-        } else {
-            // For bare `let item`, Angular expects no value (None)
-            // Source span includes trailing space after the variable name
-            (None, key_end + 1)
-        };
-
-        // Source span starts from 'let' keyword
-        let source_span = AbsoluteSourceSpan::new(let_start, source_end);
+        let key = self.expect_template_binding_key();
+        let value = self.optional_operator("=").then(|| self.expect_template_binding_key());
+        self.consume_statement_terminator();
+        let source_span = AbsoluteSourceSpan::new(start, self.absolute_offset + self.input_index());
         Some(TemplateBinding::Variable(VariableBinding { source_span, key, value }))
     }
 
-    /// Parses directive keyword bindings: `of items`, `trackBy: func`.
-    ///
-    /// Per TypeScript's parser, we need to check for `as` binding BEFORE transforming
-    /// the keyword to the full key. For example:
-    /// - `first as isFirst` -> value is `first`, NOT `ngForFirst`
-    /// - `index as i` -> value is `index`, NOT `ngForIndex`
-    ///
-    /// The context object (NgForOfContext) has properties like `first`, `last`, `index`,
-    /// not `ngForFirst`, `ngForLast`, `ngForIndex`.
+    /// Parses the bindings of the directive keyword `key`, which was read already: its
+    /// expression, after an optional `:` (`trackBy: func`), and an `as` binding after that
+    /// (`cond | async as x`), whose value is `key`.
     fn parse_directive_keyword_bindings(
         &mut self,
-        template_key: &str,
-    ) -> std::vec::Vec<TemplateBinding<'a>> {
-        let mut result = std::vec::Vec::new();
-
-        // Get the keyword (e.g., `of`, `trackBy`, `first`, `index`). As Angular's
-        // `expectTemplateBindingKey`, a token that is none is reported (skipping ahead)
-        // and the key is `''`, so the binding is named after the directive.
-        let key_start = self.absolute_offset + self.input_index();
-        let (keyword, keyword_start, keyword_end) =
-            match self.expect_identifier_or_keyword_or_string() {
-                Some(token) => (
-                    token.str_value,
-                    self.absolute_offset + token.index,
-                    self.absolute_offset + token.end,
-                ),
-                None => (Ident::from_in("", self.allocator), key_start, key_start),
-            };
-
-        // Check for `as` binding BEFORE constructing the full key.
-        // Per TypeScript (parser.ts lines 1369-1385):
-        // - Read keyword first (`first`, `index`, etc.)
-        // - If followed by `as`, this is a variable binding with the ORIGINAL keyword as value
-        // - If NOT followed by `as`, transform keyword to full key (`ngForFirst`, `ngForIndex`, etc.)
-        if self.optional_keyword("as") {
-            // This is a `value as alias` pattern (e.g., `first as isFirst`)
-            // The value should be the ORIGINAL keyword (e.g., `first`), not transformed
-            let value_key_span = AbsoluteSourceSpan::new(keyword_start, keyword_end);
-            // Pass the original keyword (e.g., "first"), NOT the full key (e.g., "ngForFirst")
-            let as_binding = self.parse_as_binding(keyword.as_str(), keyword_start, value_key_span);
-            if let Some(binding) = as_binding {
-                result.push(binding);
-            }
-            return result;
-        }
-
-        // Consume optional `:` for directive keywords like `trackBy: func`
+        key: TemplateBindingIdentifier<'a>,
+        bindings: &mut Vec<'a, TemplateBinding<'a>>,
+    ) {
         self.optional_character(':');
-
-        // Now construct the full key (e.g., `ngForOf`, `ngForTrackBy`)
-        let full_key = format!("{}{}", template_key, capitalize_first(keyword.as_str()));
-        let key = self.make_template_binding_identifier(&full_key, keyword_start, keyword_end);
-
-        // Parse the value expression
-        let expr_start = self.peek().map(|t| t.index).unwrap_or(0);
-
-        // Check if there's actually an expression to parse. As Angular's
-        // `getDirectiveBoundTarget`, there is none at the end or before `as` or `let`;
-        // a `;` or `,` is parsed (and reported) as a missing value.
-        if self.at_end() || self.peek_keyword_as() || self.peek_keyword_let() {
-            // No value - `*ngIf="cond; else"` where `else` has no value
-            let source_span = AbsoluteSourceSpan::new(keyword_start, keyword_end);
-            result.push(TemplateBinding::Expression(ExpressionBinding {
-                source_span,
-                key: key.clone(),
-                value: None,
-            }));
-
-            if self.optional_keyword("as") {
-                let value_key_span = AbsoluteSourceSpan::new(keyword_start, keyword_end);
-                if let Some(binding) =
-                    self.parse_as_binding(&full_key, keyword_start, value_key_span)
-                {
-                    result.push(binding);
-                }
-            }
-            return result;
+        let value = self.directive_bound_target();
+        let mut end = self.absolute_offset + self.input_index();
+        let as_binding = self.parse_as_binding(&key);
+        if as_binding.is_none() {
+            self.consume_statement_terminator();
+            end = self.absolute_offset + self.input_index();
         }
-
-        let value = self.parse_pipe();
-        // Value source is just the expression (up to current_end_index)
-        let value_end = self.current_end_index();
-
-        // As Angular's `parseDirectiveKeywordBindings`, an `as` right after the value is
-        // read first; the `;` or `,` is consumed only when there is none, so a later
-        // `as` key (`of xs; as`) is not taken for an alias.
-        let has_as = self.peek_keyword_as();
-
-        // Source span extends to start of next binding (includes trailing separator and whitespace)
-        // If the next token is `;` or `,`, consume it and use the start of the following token
-        let source_end = if !has_as
-            && self.peek().map(|t| t.is_character(';') || t.is_character(',')).unwrap_or(false)
-        {
-            // Consume the separator
-            self.advance();
-            // Source span extends to start of next token (after separator)
-            self.peek().map(|t| t.index).unwrap_or(self.source.len() as u32)
-        } else {
-            // No separator, source span extends to start of next token
-            self.peek().map(|t| t.index).unwrap_or(self.source.len() as u32)
-        };
-
-        // A value that fails to parse ends before it starts: Angular's `substring` swaps the two.
-        let value_source =
-            &self.source[expr_start.min(value_end) as usize..expr_start.max(value_end) as usize];
-        let ast_with_source = ASTWithSource {
-            ast: value,
-            source: Some(Ident::from_in(value_source, &self.allocator)),
-            location: Ident::from_in("", &self.allocator),
-            absolute_offset: self.absolute_offset + expr_start,
-        };
-
-        let source_span = AbsoluteSourceSpan::new(keyword_start, self.absolute_offset + source_end);
-        result.push(TemplateBinding::Expression(ExpressionBinding {
-            source_span,
-            key,
-            value: Some(ast_with_source),
-        }));
-
-        // Check for `as` binding after the expression
-        if has_as {
-            self.advance();
-            // The value_key_span points to the keyword (e.g., "of" in "of items")
-            let value_key_span = AbsoluteSourceSpan::new(keyword_start, keyword_end);
-            let as_binding = self.parse_as_binding(&full_key, keyword_start, value_key_span);
-            if let Some(binding) = as_binding {
-                result.push(binding);
-            }
-        }
-
-        result
+        let source_span = AbsoluteSourceSpan::new(key.span.start, end);
+        bindings.push(TemplateBinding::Expression(ExpressionBinding { source_span, key, value }));
+        bindings.extend(as_binding);
     }
 
-    /// Parses an `as` binding: `... as alias`.
-    /// `source_span_start` is the start of the source span (directive name start).
-    /// `value_key_span` is the span of the directive name for the value.
+    /// Angular's `getDirectiveBoundTarget`: the expression of a directive keyword. There is
+    /// none at the end or before `as` or `let`; a `;` or `,` is parsed (and reported) as a
+    /// missing value.
+    fn directive_bound_target(&mut self) -> Option<ASTWithSource<'a>> {
+        if self.at_end() || self.peek_keyword_as() || self.peek_keyword_let() {
+            return None;
+        }
+        let start = self.input_index();
+        let ast = self.parse_pipe();
+        // A value that fails to parse ends before it starts: Angular's `substring` swaps the two.
+        let end = self.current_end_index();
+        let source = &self.source[start.min(end) as usize..start.max(end) as usize];
+        Some(ASTWithSource {
+            ast,
+            source: Some(Ident::from(source)),
+            location: Ident::from(""),
+            absolute_offset: self.absolute_offset + start,
+        })
+    }
+
+    /// Parses an `as` binding (`cond as x`, `index as i`) of the key `value`, if there is one.
     fn parse_as_binding(
         &mut self,
-        value_key: &str,
-        source_span_start: u32,
-        value_key_span: AbsoluteSourceSpan,
+        value: &TemplateBindingIdentifier<'a>,
     ) -> Option<TemplateBinding<'a>> {
-        // Get alias name (Angular's `expectTemplateBindingKey`)
-        let alias_token = self.expect_identifier_or_keyword_or_string()?;
-        let alias_start = self.absolute_offset + alias_token.index;
-        let alias_end = self.absolute_offset + alias_token.end;
-        let alias_source = alias_token.str_value;
-
-        let key =
-            self.make_template_binding_identifier(alias_source.as_str(), alias_start, alias_end);
-        // The value's span should point to the directive name, not the alias
-        let value = self.make_template_binding_identifier(
-            value_key,
-            value_key_span.start,
-            value_key_span.end,
-        );
-
-        // Source span extends from directive name start to alias end
-        let source_span = AbsoluteSourceSpan::new(source_span_start, alias_end);
-        Some(TemplateBinding::Variable(VariableBinding { source_span, key, value: Some(value) }))
+        if !self.optional_keyword("as") {
+            return None;
+        }
+        let key = self.expect_template_binding_key();
+        self.consume_statement_terminator();
+        let end = self.absolute_offset + self.input_index();
+        let source_span = AbsoluteSourceSpan::new(value.span.start, end);
+        let value = Some(value.clone());
+        Some(TemplateBinding::Variable(VariableBinding { source_span, key, value }))
     }
 
     /// Finds the end of an interpolation, as Angular's `_getInterpolationEndIndex` does:
@@ -3244,7 +3021,7 @@ mod tests {
     fn test_parse_template_bindings_simple_ngif() {
         // *ngIf="condition"
         let allocator = Allocator::default();
-        let parser = Parser::new(&allocator, "condition");
+        let parser = Parser::for_template_bindings(&allocator, "condition", 0);
         let key = TemplateBindingIdentifier {
             source: Ident::from("ngIf"),
             span: AbsoluteSourceSpan::new(0, 4),
@@ -3268,7 +3045,7 @@ mod tests {
     fn test_parse_template_bindings_ngfor_let() {
         // *ngFor="let item of items"
         let allocator = Allocator::default();
-        let parser = Parser::new(&allocator, "let item of items");
+        let parser = Parser::for_template_bindings(&allocator, "let item of items", 0);
         let key = TemplateBindingIdentifier {
             source: Ident::from("ngFor"),
             span: AbsoluteSourceSpan::new(0, 5),
@@ -3310,7 +3087,8 @@ mod tests {
     fn test_parse_template_bindings_ngfor_with_index() {
         // *ngFor="let item of items; let i = index"
         let allocator = Allocator::default();
-        let parser = Parser::new(&allocator, "let item of items; let i = index");
+        let parser =
+            Parser::for_template_bindings(&allocator, "let item of items; let i = index", 0);
         let key = TemplateBindingIdentifier {
             source: Ident::from("ngFor"),
             span: AbsoluteSourceSpan::new(0, 5),
@@ -3360,7 +3138,8 @@ mod tests {
     fn test_parse_template_bindings_ngfor_with_trackby() {
         // *ngFor="let item of items; trackBy: trackByFn"
         let allocator = Allocator::default();
-        let parser = Parser::new(&allocator, "let item of items; trackBy: trackByFn");
+        let parser =
+            Parser::for_template_bindings(&allocator, "let item of items; trackBy: trackByFn", 0);
         let key = TemplateBindingIdentifier {
             source: Ident::from("ngFor"),
             span: AbsoluteSourceSpan::new(0, 5),
@@ -3384,7 +3163,7 @@ mod tests {
     fn test_parse_template_bindings_ngif_with_as() {
         // *ngIf="obs$ | async as result"
         let allocator = Allocator::default();
-        let parser = Parser::new(&allocator, "obs$ | async as result");
+        let parser = Parser::for_template_bindings(&allocator, "obs$ | async as result", 0);
         let key = TemplateBindingIdentifier {
             source: Ident::from("ngIf"),
             span: AbsoluteSourceSpan::new(0, 4),
@@ -3430,7 +3209,7 @@ mod tests {
         // Note: We do NOT produce an ngForIndex expression binding - the `as` pattern
         // directly produces a variable binding with the original keyword as value.
         let allocator = Allocator::default();
-        let parser = Parser::new(&allocator, "let item of items; index as i");
+        let parser = Parser::for_template_bindings(&allocator, "let item of items; index as i", 0);
         let key = TemplateBindingIdentifier {
             source: Ident::from("ngFor"),
             span: AbsoluteSourceSpan::new(0, 5),
