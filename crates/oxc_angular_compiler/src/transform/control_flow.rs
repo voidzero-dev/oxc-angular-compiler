@@ -16,6 +16,7 @@ use crate::ast::html::HtmlBlockParameter;
 use crate::ast::r3::R3Variable;
 use crate::parser::expression::BindingParser;
 use crate::util::chars::{is_js_whitespace, js_trim};
+use crate::util::parse_deferred_time;
 
 /// Allowed context variables in a @for loop.
 pub const ALLOWED_FOR_LOOP_LET_VARIABLES: &[&str] =
@@ -143,44 +144,6 @@ fn parse_let_expression(s: &str) -> Option<&str> {
         return None;
     }
     Some(expr)
-}
-
-/// Parse time value pattern: `^\d+\.?\d*(ms|s)?$`
-/// Returns true if the string is a valid time value. Like Angular's `TIME_PATTERN`, it
-/// allows no whitespace around the value.
-fn is_valid_time_pattern(s: &str) -> bool {
-    if s.is_empty() {
-        return false;
-    }
-
-    let bytes = s.as_bytes();
-    let mut i = 0;
-
-    // Must start with digit
-    if !bytes[i].is_ascii_digit() {
-        return false;
-    }
-
-    // Consume digits
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-
-    // Optional decimal point and more digits
-    if i < bytes.len() && bytes[i] == b'.' {
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-    }
-
-    // Optional unit (ms or s)
-    if i < bytes.len() {
-        let remaining = &s[i..];
-        remaining == "ms" || remaining == "s"
-    } else {
-        true
-    }
 }
 
 /// An error in the parameters of an `@if`, `@else if` or `@for` block.
@@ -917,7 +880,7 @@ fn get_trigger_parameters_start(value: &str, start_position: usize) -> Option<us
 /// reports it at the start of the block, and then leaves the block out.
 pub fn parse_placeholder_parameters(
     parameters: &[HtmlBlockParameter<'_>],
-) -> Result<Option<u32>, String> {
+) -> Result<Option<f64>, String> {
     let mut minimum = None;
     for param in parameters {
         let expr = param.expression.as_str();
@@ -933,7 +896,7 @@ pub fn parse_placeholder_parameters(
 /// [`parse_placeholder_parameters`] (Angular's `parseLoadingBlock`).
 pub fn parse_loading_parameters(
     parameters: &[HtmlBlockParameter<'_>],
-) -> Result<(Option<u32>, Option<u32>), String> {
+) -> Result<(Option<f64>, Option<f64>), String> {
     let mut after = None;
     let mut minimum = None;
     for param in parameters {
@@ -955,13 +918,13 @@ fn set_deferred_time(
     block: &str,
     name: &str,
     expr: &str,
-    time: &mut Option<u32>,
+    time: &mut Option<f64>,
 ) -> Result<(), String> {
     if time.is_some() {
         return Err(format!("@{block} block can only have one \"{name}\" parameter"));
     }
     let start = get_trigger_parameters_start(expr, 0);
-    *time = start.and_then(|start| crate::util::parse_deferred_time(&expr[start..]));
+    *time = start.and_then(|start| parse_deferred_time(&expr[start..]));
     if time.is_none() {
         return Err(format!("Could not parse time value of parameter \"{name}\""));
     }
@@ -1787,28 +1750,6 @@ fn angular_ast_class_name(expr: &AngularExpression<'_>) -> &'static str {
         AngularExpression::SpreadElement(_) => "SpreadElement",
         AngularExpression::ArrowFunction(_) => "ArrowFunction",
     }
-}
-
-/// Parses a time value like "500ms" or "1.5s" to milliseconds.
-/// Returns f64 to preserve fractional precision (matching Angular's parseFloat behavior).
-fn parse_deferred_time(value: &str) -> Option<f64> {
-    if !is_valid_time_pattern(value) {
-        return None;
-    }
-
-    // Extract numeric part and unit
-    let (num_str, unit) = if value.ends_with("ms") {
-        (&value[..value.len() - 2], "ms")
-    } else if value.ends_with('s') {
-        (&value[..value.len() - 1], "s")
-    } else {
-        (value, "ms") // Default to milliseconds
-    };
-
-    let num: f64 = num_str.parse().ok()?;
-    let millis = if unit == "s" { num * 1000.0 } else { num };
-
-    Some(millis)
 }
 
 #[cfg(test)]

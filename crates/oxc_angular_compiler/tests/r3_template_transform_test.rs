@@ -100,12 +100,12 @@ enum R3NodeRef {
         error: Option<Vec<R3NodeRef>>,
     },
     DeferredBlockPlaceholder {
-        minimum_time: Option<u32>,
+        minimum_time: Option<f64>,
         children: Vec<R3NodeRef>,
     },
     DeferredBlockLoading {
-        after_time: Option<u32>,
-        minimum_time: Option<u32>,
+        after_time: Option<f64>,
+        minimum_time: Option<f64>,
         children: Vec<R3NodeRef>,
     },
     DeferredBlockError {
@@ -154,13 +154,13 @@ struct SwitchCaseRef {
 }
 
 struct DeferredLoadingRef {
-    after_time: Option<u32>,
-    minimum_time: Option<u32>,
+    after_time: Option<f64>,
+    minimum_time: Option<f64>,
     children: Vec<R3NodeRef>,
 }
 
 struct DeferredPlaceholderRef {
-    minimum_time: Option<u32>,
+    minimum_time: Option<f64>,
     children: Vec<R3NodeRef>,
 }
 

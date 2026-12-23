@@ -1194,7 +1194,7 @@ pub struct R3DeferredBlockPlaceholder<'a> {
     /// Child nodes.
     pub children: Vec<'a, R3Node<'a>>,
     /// Minimum time to show.
-    pub minimum_time: Option<u32>,
+    pub minimum_time: Option<f64>,
     /// Source span.
     pub source_span: Span,
     /// Name span.
@@ -1213,9 +1213,9 @@ pub struct R3DeferredBlockLoading<'a> {
     /// Child nodes.
     pub children: Vec<'a, R3Node<'a>>,
     /// Minimum time before showing.
-    pub after_time: Option<u32>,
+    pub after_time: Option<f64>,
     /// Minimum time to show.
-    pub minimum_time: Option<u32>,
+    pub minimum_time: Option<f64>,
     /// Source span.
     pub source_span: Span,
     /// Name span.

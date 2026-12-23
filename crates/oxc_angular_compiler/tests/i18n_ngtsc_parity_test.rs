@@ -201,3 +201,22 @@ fn empty_bindings_take_part_in_directive_matching_only() {
         &["decls:1,vars:1,template:", r#"ɵɵdomElement(0,"b");"#, r#"ɵɵattribute("g",1);"#],
     );
 }
+
+#[test]
+fn deferred_times_are_not_rounded() {
+    check(
+        LATEST,
+        "@defer { a } @placeholder (minimum 1.5ms) { b } @loading (minimum 0.5s; after 10.25ms) { c }",
+        &["consts:[[500,10.25],[1.5]]"],
+    );
+    check(
+        LATEST,
+        "@defer { a } @placeholder (minimum 5000000000ms) { b }",
+        &["consts:[[5000000000]]"],
+    );
+    check_errors(
+        LATEST,
+        "@defer { a } @placeholder (minimum .5s) { b }",
+        &["Could not parse time value of parameter \"minimum\""],
+    );
+}

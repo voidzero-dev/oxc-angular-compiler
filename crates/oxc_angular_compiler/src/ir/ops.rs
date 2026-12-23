@@ -1098,11 +1098,11 @@ pub struct DeferOp<'a> {
     /// Resolved error template slot.
     pub error_slot: Option<SlotId>,
     /// Placeholder minimum time.
-    pub placeholder_minimum_time: Option<u32>,
+    pub placeholder_minimum_time: Option<f64>,
     /// Loading minimum time.
-    pub loading_minimum_time: Option<u32>,
+    pub loading_minimum_time: Option<f64>,
     /// Loading after time.
-    pub loading_after_time: Option<u32>,
+    pub loading_after_time: Option<f64>,
     /// Placeholder config expression (wraps [minimumTime] as ConstCollectedExpr).
     /// Set by defer_configs phase; resolved to ConstReference by const collection phase.
     pub placeholder_config: Option<Box<'a, IrExpression<'a>>>,
