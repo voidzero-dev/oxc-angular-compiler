@@ -1,7 +1,7 @@
 //! Ported from `@angular/compiler`, `src/render3/view/t2_binder.ts`.
 //!
-//! Upstream's structure is kept: [`Scopes`] finds the names of each view, [`DirectiveBinder`] the
-//! directives of each node, and [`TemplateBinder`] what the expressions refer to. Two things are
+//! Upstream's structure is kept: `Scopes` finds the names of each view, `DirectiveBinder` the
+//! directives of each node, and `TemplateBinder` what the expressions refer to. Two things are
 //! stored in another way:
 //!
 //! - upstream gives each scope a map of all the names it can see. Here one map has the names by
