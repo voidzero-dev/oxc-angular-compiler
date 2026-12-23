@@ -6589,7 +6589,11 @@ fn transform_angular_file_aot(
                         let class_name = ng_module_metadata.class_name.to_string();
 
                         // Generate static field definitions
-                        // Order: ɵfac BEFORE ɵmod BEFORE ɵinj (Angular convention)
+                        // Order: ɵfac BEFORE ɵmod BEFORE ɵinj (Angular convention),
+                        // and the ɵprov of an `@Injectable` last. ngtsc writes that
+                        // one first (its injectable handler runs before the NgModule
+                        // one), so its `factory: X.ɵfac` is undefined and `inject(X)`
+                        // throws "record.factory is not a function".
                         // ES2022 style: static fields INSIDE the class body
                         let mut property_assignments = format!(
                             "static ɵfac = {};\nstatic ɵmod = {};\nstatic ɵinj = {};",

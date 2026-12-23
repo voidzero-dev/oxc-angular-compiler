@@ -650,3 +650,21 @@ const T = new InjectionToken<any>('t'); let n = 0; declare const o: any;
         assert_contains(&code, expected);
     }
 }
+
+/// A deliberate difference (#132, #158 of the ngtsc comparison): ngtsc writes
+/// `ɵprov` before the `ɵfac` it reads, and injecting the class then throws
+/// "record.factory is not a function".
+#[test]
+fn injectable_ng_module_reads_its_factory_after_it_is_set() {
+    let code = compile(
+        "
+import { Injectable, NgModule } from '@angular/core';
+@NgModule({}) @Injectable({ providedIn: 'root' }) export class M {}
+",
+    );
+    let position = |field: &str| {
+        code.find(&format!("staticɵ{field}=")).unwrap_or_else(|| panic!("no ɵ{field}: {code}"))
+    };
+    assert!(position("fac") < position("prov"), "{code}");
+    assert_contains(&code, "ɵɵdefineInjectable({token:M,factory:M.ɵfac,providedIn:\"root\"})");
+}
