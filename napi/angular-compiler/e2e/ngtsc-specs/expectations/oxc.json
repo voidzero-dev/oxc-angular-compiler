@@ -3654,7 +3654,7 @@
   {
     "id": "linker-ng-module-scope",
     "category": "DIVERGENCE",
-    "reason": "The linker keeps `declarations`, `imports` and `exports` in `ɵɵdefineNgModule`; ngtsc does so only with `linkerJitMode`.",
+    "reason": "The linker keeps `declarations`, `imports` and `exports` in `ɵɵdefineNgModule`; ngtsc does so only with `linkerJitMode`. Deliberate (see `link_ng_module` in `linker/mod.rs`): `ɵɵgetComponentDepsFactory` reads them at runtime.",
     "specs": {
       "compliance/linked": [
         "compliance tests (linked compile) [r3_compiler_compliance/components_and_directives/content_projection] should parse the selector that is passed into ngProjectAs",
