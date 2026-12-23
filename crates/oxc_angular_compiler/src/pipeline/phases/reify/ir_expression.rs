@@ -5,12 +5,12 @@ use oxc_str::Ident;
 
 use crate::ast::expression::AngularExpression;
 use crate::ir::expression::{IrExpression, TwoWayBindingSetExpr};
-use crate::ir::ops::XrefId;
+use crate::ir::ops::{UpdateOp, XrefId};
 use crate::output::ast::{
     ArrowFunctionBody, ArrowFunctionExpr, BinaryOperator, BinaryOperatorExpr, ConditionalExpr,
-    FnParam, InvokeFunctionExpr, LiteralArrayExpr, LiteralExpr, LiteralMapEntry, LiteralMapExpr,
-    LiteralValue, OutputExpression, ParenthesizedExpr, ReadKeyExpr, ReadPropExpr, ReadVarExpr,
-    SpreadElementExpr,
+    DeclareVarStmt, FnParam, InvokeFunctionExpr, LiteralArrayExpr, LiteralExpr, LiteralMapEntry,
+    LiteralMapExpr, LiteralValue, OutputExpression, OutputStatement, ParenthesizedExpr,
+    ReadKeyExpr, ReadPropExpr, ReadVarExpr, ReturnStatement, SpreadElementExpr,
 };
 use crate::pipeline::expression_store::ExpressionStore;
 use crate::r3::{Identifiers, get_pipe_bind_instruction, get_pure_function_instruction};
@@ -1310,12 +1310,35 @@ pub fn convert_ir_expression<'a>(
                 expressions,
                 root_xref,
             );
+            // The declarations of its temporary variables, the only operations of one in place.
+            let mut statements = OxcVec::new_in(&allocator);
+            for op in &arrow_fn.ops {
+                if let UpdateOp::Statement(op) = op
+                    && let OutputStatement::DeclareVar(variable) = &op.statement
+                {
+                    statements.push(OutputStatement::DeclareVar(Box::new_in(
+                        DeclareVarStmt {
+                            name: variable.name,
+                            value: None,
+                            modifiers: variable.modifiers,
+                            leading_comment: None,
+                            source_span: None,
+                        },
+                        &allocator,
+                    )));
+                }
+            }
+            let body = if statements.is_empty() {
+                ArrowFunctionBody::Expression(Box::new_in(body, &allocator))
+            } else {
+                statements.push(OutputStatement::Return(Box::new_in(
+                    ReturnStatement { value: body, source_span: None },
+                    &allocator,
+                )));
+                ArrowFunctionBody::Statements(statements)
+            };
             OutputExpression::ArrowFunction(Box::new_in(
-                ArrowFunctionExpr {
-                    params,
-                    body: ArrowFunctionBody::Expression(Box::new_in(body, &allocator)),
-                    source_span: arrow_fn.source_span,
-                },
+                ArrowFunctionExpr { params, body, source_span: arrow_fn.source_span },
                 &allocator,
             ))
         }

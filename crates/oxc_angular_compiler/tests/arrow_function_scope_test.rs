@@ -408,3 +408,47 @@ export class X {}
     }
     assert!(!code.contains("arrowFn2"), "got:\n{code}");
 }
+
+/// ngtsc 21.2.0 to 21.2.28 throws "Assign of unnamed temporary" for each of these, so there is no
+/// output to compare with. An arrow function that stays in place declares its own variables.
+#[test]
+fn arrow_functions_in_place_declare_their_temporary_variables() {
+    let compile = |template: &str, host: &str| {
+        let allocator = Allocator::default();
+        let options = TransformOptions {
+            compilation_mode: CompilationMode::Full,
+            angular_version: Some(AngularVersion::new(21, 2, 28)),
+            ..Default::default()
+        };
+        let source = format!(
+            "import {{Component}} from '@angular/core';
+@Component({{ selector: 'app-x', template: '{template}', host: {{ '(click)': '{host}' }} }})
+export class X {{}}
+"
+        );
+        let result = transform_angular_file(&allocator, "test.ts", &source, Some(&options), None);
+        assert!(!result.has_errors(), "should not have errors, got: {:?}", result.diagnostics);
+        result.code.chars().filter(|c| !c.is_whitespace()).collect::<String>()
+    };
+    const BODY: &str = "{lettmp_0_0;return(((tmp_0_0=q())==null)?null:tmp_0_0.x);}";
+    for (template, host, expected) in [
+        ("<b (click)=\"f(q => q()?.x)\"></b>", "f()", format!("returnctx.f((q)=>{BODY});")),
+        ("", "f(q => q()?.x)", format!("returnctx.f((q)=>{BODY});")),
+        (
+            "<b (click)=\"f(q => q()?.x, a()?.y)\"></b>",
+            "f()",
+            format!(
+                "lettmp_0_0;returnctx.f((q)=>{BODY},(((tmp_0_0=ctx.a())==null)?null:tmp_0_0.y));"
+            ),
+        ),
+        ("{{ f(p => (q => q()?.x)) }}", "f()", format!("(ctx,view)=>(p)=>(q)=>{BODY};")),
+        (
+            "@for (i of a; track (q => q()?.x)(i)) {}",
+            "f()",
+            format!("($index,$item)=>((q)=>{BODY})($item);"),
+        ),
+    ] {
+        let code = compile(template, host);
+        assert!(code.contains(&expected), "expected {expected}, got:\n{code}");
+    }
+}
