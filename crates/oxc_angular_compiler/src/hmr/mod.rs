@@ -27,17 +27,10 @@
 //! });
 //!
 //! // HMR Update Module (served by Vite middleware)
-//! export default function Cmp_UpdateMetadata(Cmp, ɵɵnamespaces) {
-//!   const i0 = ɵɵnamespaces[0];
-//!   Cmp.ɵcmp = {
-//!     ...Cmp.ɵcmp,
-//!     decls: /* new template's slot count */,
-//!     vars: /* new template's binding count */,
-//!     consts: /* new template's consts, or null */,
-//!     ngContentSelectors: /* new template's selectors, or undefined */,
-//!     template: /* new template function */,
-//!     tView: null,
-//!   };
+//! export default function Cmp_UpdateMetadata(Cmp, ɵɵnamespaces, Dep, TOKEN) {
+//!   const ɵhmr0 = ɵɵnamespaces[0];
+//!   Cmp.ɵfac = /* the factory */;
+//!   Cmp.ɵcmp = /*@__PURE__*/ ɵhmr0.ɵɵdefineComponent({ /* with the new template */ });
 //! }
 //! ```
 
@@ -47,13 +40,12 @@ mod styles;
 mod update_module;
 
 pub use dependencies::{
-    ExtractedHmrDependencies, HmrDependencies, HmrDependencyCollector, HmrLocalDependency,
-    HmrMetadata, HmrNamespaceDependency, LocalDependency, extract_compiled_dependencies,
-    extract_hmr_dependencies,
+    HmrDependencies, HmrFunctionParameters, HmrLocalDependency, HmrMetadata,
+    HmrNamespaceDependency, HmrReads, extract_hmr_dependencies, top_level_names,
 };
 pub use initializer::{HmrDefinition, compile_hmr_initializer, compile_hmr_update_callback};
 pub use styles::generate_style_update_module;
 pub use update_module::{
-    HmrTemplateFields, HmrUpdateModuleOptions, generate_hmr_update_module,
+    HmrTemplateFields, HmrUpdateFunction, HmrUpdateModuleOptions, generate_hmr_update_module,
     generate_hmr_update_module_from_js,
 };

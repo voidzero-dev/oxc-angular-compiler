@@ -1510,8 +1510,8 @@ pub struct ComponentHmrUpdateOptions {
 #[napi(object)]
 pub struct ComponentHmrUpdateResult {
     /// The update module, or an empty string when there is nothing to send:
-    /// the class is not a compiled `@Component`, its template is empty, its
-    /// `templateUrl` is missing from the resources (see `missingTemplateUrl`),
+    /// the class is not a compiled `@Component`, its `templateUrl` is empty or
+    /// missing from the resources (see `missingTemplateUrl`),
     /// or compiling failed (see `errors`).
     pub hmr_module: String,
 

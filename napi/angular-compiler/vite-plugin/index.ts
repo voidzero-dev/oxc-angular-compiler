@@ -1671,7 +1671,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               // message names, the Angular version and the file path behind
               // error locations match), same metadata evaluation (imported
               // values included), same style finishing. A class the transform
-              // did not compile, or whose template is empty (the truncate
+              // did not compile, or whose template file is empty (the truncate
               // phase of an atomic write), gets no module.
               //
               // The compiler cannot read files, so it names the resources it

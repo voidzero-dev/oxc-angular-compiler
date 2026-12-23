@@ -8,11 +8,19 @@
 
 use std::collections::HashSet;
 
-use oxc_allocator::Box;
+use oxc_allocator::{Allocator, FromIn};
+use oxc_ast::ast::{
+    Declaration, ExportDefaultDeclarationKind, IdentifierReference, ImportDeclarationSpecifier,
+    Program, Statement,
+};
+use oxc_ast_visit::Visit;
+use oxc_parser::Parser;
+use oxc_span::SourceType;
 use oxc_str::Ident;
+use rustc_hash::FxHashSet;
 
 use crate::output::ast::{
-    ExternalExpr, OutputExpression, OutputStatement, ReadVarExpr, RecursiveOutputAstVisitor,
+    OutputExpression, RawSourceExpr, ReadVarExpr, RecursiveOutputAstVisitor, WrappedNodeExpr,
 };
 
 // ============================================================================
@@ -133,203 +141,178 @@ impl<'a> HmrMetadata<'a> {
 }
 
 // ============================================================================
-// HMR Dependency Collector Visitor
+// Reads of the generated code
 // ============================================================================
 
-/// Visitor that collects potential top-level variable reads from compiled output.
+/// The file-level names the code of a component reads, in the order ngtsc visits them.
 ///
-/// This visitor traverses compiled output AST expressions and statements to find:
-/// - Namespace reads from ExternalExpr (e.g., `@angular/core`)
-/// - Local variable reads from ReadVarExpr
+/// The update function of a component runs outside its file, so the HMR initializer passes it the
+/// modules and the file's own names it reads. Both sides find them on their own, the initializer in
+/// the compile of the file and the update function in a later one of an edited template, so the
+/// lists must not depend on the template.
 ///
-/// Ported from Angular's `PotentialTopLevelReadsVisitor` in `extract_dependencies.ts`.
-pub struct HmrDependencyCollector<'a> {
-    /// All variable reads found during traversal.
-    pub local_reads: HashSet<&'a str>,
-
-    /// All namespace (module) reads found during traversal.
-    pub namespace_reads: Vec<&'a str>,
-
-    /// Set to track unique namespace names (for deduplication).
-    namespace_set: HashSet<&'a str>,
+/// Ported from ngtsc's `extractHmrDependenciesFromOutput` and `PotentialTopLevelReadsVisitor`.
+pub struct HmrReads<'a> {
+    allocator: &'a Allocator,
+    names: Vec<Ident<'a>>,
+    seen: FxHashSet<&'a str>,
 }
 
-impl<'a> HmrDependencyCollector<'a> {
-    /// Create a new dependency collector.
-    pub fn new() -> Self {
-        Self {
-            local_reads: HashSet::new(),
-            namespace_reads: Vec::new(),
-            namespace_set: HashSet::new(),
-        }
+/// What an update function is passed (see [`HmrReads::dependencies`]).
+#[derive(Debug, Default)]
+pub struct HmrFunctionParameters<'a> {
+    /// The modules, by the name the code reads each through.
+    pub namespaces: Vec<HmrNamespaceDependency<'a>>,
+
+    /// The names declared at the top level of the file.
+    pub locals: Vec<Ident<'a>>,
+}
+
+impl<'a> HmrReads<'a> {
+    /// No reads yet.
+    pub fn new(allocator: &'a Allocator) -> Self {
+        Self { allocator, names: Vec::new(), seen: FxHashSet::default() }
     }
 
-    /// Get extracted namespace dependencies with assigned names.
-    ///
-    /// Returns a vector of (module_name, assigned_name) pairs.
-    /// Assigned names follow the pattern `ɵhmr0`, `ɵhmr1`, etc.
-    pub fn get_namespace_dependencies(&self) -> Vec<(&'a str, String)> {
-        self.namespace_reads
-            .iter()
-            .enumerate()
-            .map(|(index, &module_name)| (module_name, format!("ɵhmr{index}")))
-            .collect()
-    }
-
-    /// Get local dependencies filtered by top-level symbols.
-    ///
-    /// # Arguments
-    /// * `top_level_symbols` - Set of symbols defined at file scope
-    /// * `class_name` - Name of the component class (to exclude)
-    ///
-    /// Returns variable names that are both referenced and defined at top-level.
-    pub fn get_local_dependencies(
-        &self,
-        top_level_symbols: &HashSet<&str>,
-        class_name: Option<&str>,
-    ) -> Vec<&'a str> {
-        self.local_reads
-            .iter()
-            .filter(|&&name| {
-                // Exclude the class name since it's always present
-                if let Some(cn) = class_name {
-                    if name == cn {
-                        return false;
-                    }
+    /// Adds the reads of the definition of a component, a `ɵɵdefineComponent({...})` call. Those
+    /// of its template are left out: it names nothing of the file.
+    pub fn add_definition(&mut self, definition: &OutputExpression<'a>) {
+        let OutputExpression::InvokeFunction(call) = definition else {
+            return self.visit_expression(definition);
+        };
+        self.visit_expression(&call.fn_expr);
+        for arg in &call.args {
+            let OutputExpression::LiteralMap(fields) = arg else {
+                self.visit_expression(arg);
+                continue;
+            };
+            for field in &fields.entries {
+                if field.key.as_str() != "template" {
+                    self.visit_expression(&field.value);
                 }
-                // Only include if it's a top-level symbol
-                top_level_symbols.contains(name)
-            })
-            .copied()
-            .collect()
-    }
-}
-
-impl Default for HmrDependencyCollector<'_> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<'a> RecursiveOutputAstVisitor<'a> for HmrDependencyCollector<'a> {
-    fn visit_external(&mut self, expr: &ExternalExpr<'a>) {
-        // Collect module names from external references
-        if let Some(ref module_name) = expr.value.module_name {
-            let name = module_name.as_str();
-            if !self.namespace_set.contains(name) {
-                self.namespace_set.insert(name);
-                self.namespace_reads.push(name);
             }
         }
     }
 
+    /// Adds a read of `name`.
+    pub fn add(&mut self, name: Ident<'a>) {
+        if self.seen.insert(name.as_str()) {
+            self.names.push(name);
+        }
+    }
+
+    /// Adds the reads of JavaScript printed from the source of the file.
+    fn add_source(&mut self, source: &str) {
+        let allocator = Allocator::default();
+        // Text that does not parse is not code of its own; ngtsc has nodes only.
+        let Ok(expression) = Parser::new(&allocator, source, SourceType::mjs()).parse_expression()
+        else {
+            return;
+        };
+        IdentifierReads(self).visit_expression(&expression);
+    }
+
+    /// The modules and top-level names among the reads, without the class itself, which every
+    /// update function is passed. `module_of` gives the module that generated code reads through
+    /// a name.
+    pub fn dependencies(
+        &self,
+        class_name: &str,
+        module_of: impl Fn(&str) -> Option<Ident<'a>>,
+        top_level_names: &FxHashSet<&str>,
+    ) -> HmrFunctionParameters<'a> {
+        let mut parameters = HmrFunctionParameters::default();
+        for &name in &self.names {
+            if let Some(module) = module_of(name.as_str()) {
+                parameters.namespaces.push(HmrNamespaceDependency::new(module, name));
+            } else if name != class_name && top_level_names.contains(name.as_str()) {
+                parameters.locals.push(name);
+            }
+        }
+        parameters
+    }
+}
+
+impl<'a> RecursiveOutputAstVisitor<'a> for HmrReads<'a> {
     fn visit_read_var(&mut self, expr: &ReadVarExpr<'a>) {
-        // Collect all variable reads
-        self.local_reads.insert(expr.name.as_str());
+        self.add(expr.name);
+    }
+
+    fn visit_wrapped_node(&mut self, expr: &WrappedNodeExpr<'a>) {
+        self.add_source(expr.node_id.as_str());
+    }
+
+    fn visit_raw_source(&mut self, expr: &RawSourceExpr<'a>) {
+        self.add_source(expr.source.as_str());
     }
 }
 
-/// Result of extracting HMR dependencies from compiled expressions.
-#[derive(Debug)]
-pub struct ExtractedHmrDependencies<'a> {
-    /// Local dependencies that need to be passed to the update function.
-    pub local: Vec<LocalDependency<'a>>,
+/// Adds the identifiers an expression reads.
+struct IdentifierReads<'r, 'a>(&'r mut HmrReads<'a>);
 
-    /// Namespace dependencies (external module imports).
-    pub external: Vec<HmrNamespaceDependency<'a>>,
+impl<'s> Visit<'s> for IdentifierReads<'_, '_> {
+    fn visit_identifier_reference(&mut self, it: &IdentifierReference<'s>) {
+        let name = it.name.as_str();
+        if !self.0.seen.contains(name) {
+            self.0.add(Ident::from_in(name, self.0.allocator));
+        }
+    }
 }
 
-/// A local dependency with its runtime representation.
-#[derive(Debug)]
-pub struct LocalDependency<'a> {
-    /// Name of the local symbol.
-    pub name: Ident<'a>,
-
-    /// Runtime representation (the expression to pass as argument).
-    pub runtime_representation: OutputExpression<'a>,
+/// The names a file declares at its top level and has at runtime: what an update function can be
+/// passed. ngtsc's `getTopLevelDeclarationNames`, with the names of `namespace`s and
+/// `import x = ...` added, which it forgets.
+pub fn top_level_names<'p>(program: &'p Program<'_>) -> FxHashSet<&'p str> {
+    let mut names = FxHashSet::default();
+    for statement in &program.body {
+        match statement {
+            Statement::ImportDeclaration(import) if import.import_kind.is_value() => {
+                for specifier in import.specifiers.iter().flatten() {
+                    if !matches!(
+                        specifier,
+                        ImportDeclarationSpecifier::ImportSpecifier(specifier)
+                            if specifier.import_kind.is_type()
+                    ) {
+                        names.insert(specifier.local().name.as_str());
+                    }
+                }
+            }
+            Statement::ExportDefaultDeclaration(export) => {
+                let id = match &export.declaration {
+                    ExportDefaultDeclarationKind::ClassDeclaration(class) => class.id.as_ref(),
+                    ExportDefaultDeclarationKind::FunctionDeclaration(function) => {
+                        function.id.as_ref()
+                    }
+                    _ => None,
+                };
+                names.extend(id.map(|id| id.name.as_str()));
+            }
+            Statement::ExportDeclaration(export) => {
+                add_declared_names(&export.declaration, &mut names);
+            }
+            statement => {
+                if let Some(declaration) = statement.as_declaration() {
+                    add_declared_names(declaration, &mut names);
+                }
+            }
+        }
+    }
+    names
 }
 
-/// Extract HMR dependencies from compiled component expressions.
-///
-/// This function analyzes all compiled expressions (definition, factory, metadata)
-/// to determine what dependencies the HMR update function needs.
-///
-/// # Arguments
-/// * `allocator` - Allocator for creating output expressions
-/// * `definition_expr` - Compiled component definition expression
-/// * `definition_stmts` - Compiled component definition statements
-/// * `factory_initializer` - Compiled factory initializer expression (optional)
-/// * `factory_stmts` - Compiled factory statements
-/// * `class_metadata` - Compiled setClassMetadata statement (optional)
-/// * `debug_info` - Compiled setClassDebugInfo statement (optional)
-/// * `top_level_symbols` - Set of symbols defined at file scope
-/// * `class_name` - Name of the component class
-///
-/// # Returns
-/// Extracted dependencies or None if extraction fails.
-///
-/// Ported from Angular's `extractHmrDependencies` in `extract_dependencies.ts`.
-pub fn extract_compiled_dependencies<'a>(
-    allocator: &'a oxc_allocator::Allocator,
-    definition_expr: &OutputExpression<'a>,
-    definition_stmts: &[OutputStatement<'a>],
-    factory_initializer: Option<&OutputExpression<'a>>,
-    factory_stmts: &[OutputStatement<'a>],
-    class_metadata: Option<&OutputStatement<'a>>,
-    debug_info: Option<&OutputStatement<'a>>,
-    top_level_symbols: &HashSet<&str>,
-    class_name: Option<&str>,
-) -> ExtractedHmrDependencies<'a> {
-    let mut collector = HmrDependencyCollector::new();
-
-    // Visit all compiled expressions to collect dependencies
-    collector.visit_expression(definition_expr);
-
-    for stmt in definition_stmts {
-        collector.visit_statement(stmt);
+fn add_declared_names<'p>(declaration: &'p Declaration<'_>, names: &mut FxHashSet<&'p str>) {
+    match declaration {
+        Declaration::VariableDeclaration(variables) => {
+            for variable in &variables.declarations {
+                names.extend(
+                    variable.id.get_binding_identifiers().iter().map(|id| id.name.as_str()),
+                );
+            }
+        }
+        // Neither has a value.
+        Declaration::TSInterfaceDeclaration(_) | Declaration::TSTypeAliasDeclaration(_) => {}
+        declaration => names.extend(declaration.id().map(|id| id.name.as_str())),
     }
-
-    if let Some(init) = factory_initializer {
-        collector.visit_expression(init);
-    }
-
-    for stmt in factory_stmts {
-        collector.visit_statement(stmt);
-    }
-
-    if let Some(metadata) = class_metadata {
-        collector.visit_statement(metadata);
-    }
-
-    if let Some(info) = debug_info {
-        collector.visit_statement(info);
-    }
-
-    // Build namespace dependencies
-    let external: Vec<HmrNamespaceDependency<'a>> = collector
-        .get_namespace_dependencies()
-        .into_iter()
-        .map(|(module_name, assigned_name)| HmrNamespaceDependency {
-            module_name: Ident::from(allocator.alloc_str(module_name)),
-            assigned_name: Ident::from(allocator.alloc_str(&assigned_name)),
-        })
-        .collect();
-
-    // Build local dependencies
-    let local_names = collector.get_local_dependencies(top_level_symbols, class_name);
-    let local: Vec<LocalDependency<'a>> = local_names
-        .into_iter()
-        .map(|name| {
-            // Create variable reference as runtime representation
-            let runtime_representation = OutputExpression::ReadVar(Box::new_in(
-                ReadVarExpr { name: Ident::from(allocator.alloc_str(name)), source_span: None },
-                &allocator,
-            ));
-            LocalDependency { name: Ident::from(allocator.alloc_str(name)), runtime_representation }
-        })
-        .collect();
-
-    ExtractedHmrDependencies { local, external }
 }
 
 // ============================================================================
@@ -458,8 +441,9 @@ fn resolve_relative_url(url: &str, base_path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use oxc_allocator::Box;
+
     use super::*;
-    use crate::output::ast::ExternalReference;
 
     #[test]
     fn test_resolve_relative_url() {
@@ -491,185 +475,55 @@ mod tests {
         assert!(deps.style_urls.contains("src/app/app.component.css"));
     }
 
-    #[test]
-    fn test_dependency_collector_local_reads() {
-        let allocator = oxc_allocator::Allocator::default();
-        let mut collector = HmrDependencyCollector::new();
-
-        // Create a variable read expression
-        let var_expr = OutputExpression::ReadVar(Box::new_in(
-            ReadVarExpr { name: Ident::from("myVar"), source_span: None },
-            &&allocator,
-        ));
-
-        collector.visit_expression(&var_expr);
-
-        assert!(collector.local_reads.contains("myVar"));
-    }
-
-    #[test]
-    fn test_dependency_collector_namespace_reads() {
-        let allocator = oxc_allocator::Allocator::default();
-        let mut collector = HmrDependencyCollector::new();
-
-        // Create an external expression
-        let external_expr = OutputExpression::External(Box::new_in(
-            ExternalExpr {
-                value: ExternalReference {
-                    module_name: Some(Ident::from("@angular/core")),
-                    name: Some(Ident::from("Component")),
-                },
-                source_span: None,
-            },
-            &&allocator,
-        ));
-
-        collector.visit_expression(&external_expr);
-
-        assert!(collector.namespace_set.contains("@angular/core"));
-        assert_eq!(collector.namespace_reads.len(), 1);
-        assert_eq!(collector.namespace_reads[0], "@angular/core");
-    }
-
-    #[test]
-    fn test_dependency_collector_namespace_deduplication() {
-        let allocator = oxc_allocator::Allocator::default();
-        let mut collector = HmrDependencyCollector::new();
-
-        // Create two external expressions from the same module
-        let expr1 = OutputExpression::External(Box::new_in(
-            ExternalExpr {
-                value: ExternalReference {
-                    module_name: Some(Ident::from("@angular/core")),
-                    name: Some(Ident::from("Component")),
-                },
-                source_span: None,
-            },
-            &&allocator,
-        ));
-
-        let expr2 = OutputExpression::External(Box::new_in(
-            ExternalExpr {
-                value: ExternalReference {
-                    module_name: Some(Ident::from("@angular/core")),
-                    name: Some(Ident::from("Injectable")),
-                },
-                source_span: None,
-            },
-            &&allocator,
-        ));
-
-        collector.visit_expression(&expr1);
-        collector.visit_expression(&expr2);
-
-        // Should only have one namespace entry despite two expressions
-        assert_eq!(collector.namespace_reads.len(), 1);
-    }
-
-    #[test]
-    fn test_dependency_collector_get_namespace_dependencies() {
-        let allocator = oxc_allocator::Allocator::default();
-        let mut collector = HmrDependencyCollector::new();
-
-        // Add multiple namespaces
-        let expr1 = OutputExpression::External(Box::new_in(
-            ExternalExpr {
-                value: ExternalReference {
-                    module_name: Some(Ident::from("@angular/core")),
-                    name: Some(Ident::from("Component")),
-                },
-                source_span: None,
-            },
-            &&allocator,
-        ));
-
-        let expr2 = OutputExpression::External(Box::new_in(
-            ExternalExpr {
-                value: ExternalReference {
-                    module_name: Some(Ident::from("./my-dep")),
-                    name: Some(Ident::from("MyDep")),
-                },
-                source_span: None,
-            },
-            &&allocator,
-        ));
-
-        collector.visit_expression(&expr1);
-        collector.visit_expression(&expr2);
-
-        let deps = collector.get_namespace_dependencies();
-
-        assert_eq!(deps.len(), 2);
-        assert_eq!(deps[0], ("@angular/core", "ɵhmr0".to_string()));
-        assert_eq!(deps[1], ("./my-dep", "ɵhmr1".to_string()));
-    }
-
-    #[test]
-    fn test_dependency_collector_filter_by_top_level() {
-        let allocator = oxc_allocator::Allocator::default();
-        let mut collector = HmrDependencyCollector::new();
-
-        // Add some variable reads
-        for name in ["MyService", "localVar", "AppComponent", "helperFn"] {
-            let expr = OutputExpression::ReadVar(Box::new_in(
-                ReadVarExpr { name: Ident::from(name), source_span: None },
-                &&allocator,
-            ));
-            collector.visit_expression(&expr);
-        }
-
-        // Define top-level symbols (excluding localVar which is not top-level)
-        let mut top_level = HashSet::new();
-        top_level.insert("MyService");
-        top_level.insert("AppComponent");
-        top_level.insert("helperFn");
-
-        // Filter with class name excluded
-        let deps = collector.get_local_dependencies(&top_level, Some("AppComponent"));
-
-        // Should only include MyService and helperFn (not localVar or AppComponent)
-        assert_eq!(deps.len(), 2);
-        assert!(deps.contains(&"MyService"));
-        assert!(deps.contains(&"helperFn"));
-        assert!(!deps.contains(&"localVar"));
-        assert!(!deps.contains(&"AppComponent"));
-    }
-
-    #[test]
-    fn test_extract_compiled_dependencies() {
-        let allocator = oxc_allocator::Allocator::default();
-
-        // Create a simple definition expression with external and local refs
-        let def_expr = OutputExpression::External(Box::new_in(
-            ExternalExpr {
-                value: ExternalReference {
-                    module_name: Some(Ident::from("@angular/core")),
-                    name: Some(Ident::from("ɵɵdefineComponent")),
-                },
-                source_span: None,
-            },
-            &&allocator,
-        ));
-
-        // Top-level symbols
-        let mut top_level = HashSet::new();
-        top_level.insert("MyService");
-
-        let result = extract_compiled_dependencies(
+    fn read_var<'a>(allocator: &'a Allocator, name: &'a str) -> OutputExpression<'a> {
+        OutputExpression::ReadVar(Box::new_in(
+            ReadVarExpr { name: Ident::from(name), source_span: None },
             &allocator,
-            &def_expr,
-            &[],
-            None,
-            &[],
-            None,
-            None,
-            &top_level,
-            Some("AppComponent"),
-        );
+        ))
+    }
 
-        // Should have extracted the @angular/core namespace
-        assert_eq!(result.external.len(), 1);
-        assert_eq!(result.external[0].module_name.as_str(), "@angular/core");
-        assert_eq!(result.external[0].assigned_name.as_str(), "ɵhmr0");
+    fn source<'a>(allocator: &'a Allocator, text: &'a str) -> OutputExpression<'a> {
+        let source = Ident::from(text);
+        OutputExpression::RawSource(Box::new_in(
+            RawSourceExpr { source, source_span: None },
+            &allocator,
+        ))
+    }
+
+    #[test]
+    fn dependencies_are_top_level_names_in_the_order_of_the_reads() {
+        let allocator = Allocator::default();
+        let mut reads = HmrReads::new(&allocator);
+        reads.visit_expression(&read_var(&allocator, "i1"));
+        reads.visit_expression(&read_var(&allocator, "Service"));
+        reads.visit_expression(&source(
+            &allocator,
+            "{ Shorthand, key: (arg) => arg ? new Cls(helper).prop : [`${text}`, Service], App }",
+        ));
+        reads.visit_expression(&read_var(&allocator, "i0"));
+
+        let parsed = Parser::new(
+            &allocator,
+            "import Service, { type T, orig as helper } from 'a'; import type { arg } from 'b';
+             import * as text from 'c'; class App {} export enum Cls {} const { a: [Shorthand] } = x;
+             interface key {}",
+            SourceType::ts(),
+        )
+        .parse();
+        assert!(parsed.diagnostics.is_empty());
+        let names = top_level_names(&parsed.program);
+        let modules = |name: &str| match name {
+            "i0" => Some(Ident::from("@angular/core")),
+            "i1" => Some(Ident::from("other")),
+            _ => None,
+        };
+        let parameters = reads.dependencies("App", modules, &names);
+        let namespaces: Vec<_> = parameters
+            .namespaces
+            .iter()
+            .map(|n| (n.module_name.as_str(), n.assigned_name.as_str()))
+            .collect();
+        assert_eq!(namespaces, [("other", "i1"), ("@angular/core", "i0")]);
+        assert_eq!(parameters.locals, ["Service", "Shorthand", "Cls", "helper", "text"]);
     }
 }

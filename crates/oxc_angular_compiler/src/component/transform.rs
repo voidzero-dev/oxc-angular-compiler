@@ -49,9 +49,9 @@ use crate::ast::r3::{
     R3BoundAttribute, R3BoundEvent, R3ContentBlock, R3Node, R3Visitor, SecurityContext, visit_all,
 };
 use crate::class_metadata::{
-    R3ClassMetadata, R3DeferPerComponentDependency, build_ctor_params_metadata_in,
-    build_decorator_metadata_array, build_prop_decorators_metadata_in, compile_class_metadata,
-    compile_component_class_metadata, duplicate_decorated_members_error,
+    R3ClassMetadata, build_ctor_params_metadata_in, build_decorator_metadata_array,
+    build_prop_decorators_metadata_in, compile_class_metadata, compile_component_class_metadata,
+    duplicate_decorated_members_error,
 };
 use crate::diagnostics::{
     ErrorCode, PARSER_ERROR, add_guide_links, ng_error, with_parser_position,
@@ -65,6 +65,7 @@ use crate::directive::{
     param_decorator_errors, param_token_error, parse_host_property_name, selector_syntax_error,
 };
 use crate::dts;
+use crate::hmr::{HmrFunctionParameters, HmrReads, top_level_names};
 use crate::injectable::{
     extract_injectable_metadata_in, find_injectable_decorator,
     generate_injectable_definition_from_decorator,
@@ -75,7 +76,7 @@ use crate::ng_module::{
 use crate::output::ast::{
     ArrowFunctionBody, ArrowFunctionExpr, DeclareFunctionStmt, DeclareVarStmt, FunctionExpr,
     LiteralValue, OutputAstBuilder, OutputExpression, OutputStatement, RawSourceExpr, ReadPropExpr,
-    ReadVarExpr, StmtModifier,
+    ReadVarExpr, RecursiveOutputAstVisitor, StmtModifier,
 };
 use crate::output::emitter::JsEmitter;
 use crate::parser::expression::BindingParser;
@@ -5081,19 +5082,21 @@ pub fn transform_angular_file(
     let mut result = if options.jit {
         transform_angular_file_jit(allocator, path, source, options)
     } else {
-        transform_angular_file_aot(allocator, path, source, options, resolved_resources)
+        transform_angular_file_aot(allocator, path, source, options, resolved_resources, None)
     };
     add_guide_links(&mut result.diagnostics, options.angular_version);
     result
 }
 
-/// [`transform_angular_file`] when `options.jit` is off.
+/// [`transform_angular_file`] when `options.jit` is off. With `update`, only the class it is for
+/// compiles, the way the file does: its update function reads what the running component passes.
 fn transform_angular_file_aot(
     allocator: &Allocator,
     path: &str,
     source: &str,
     options: &TransformOptions,
     resolved_resources: Option<&ResolvedResources>,
+    mut update: Option<&mut HmrUpdateCompile<'_>>,
 ) -> TransformResult {
     let mut result = TransformResult::new();
 
@@ -5106,6 +5109,9 @@ fn transform_angular_file_aot(
     if !parsed_cleanly {
         for error in parser_ret.diagnostics {
             result.diagnostics.push(OxcDiagnostic::error(error.to_string()));
+        }
+        if update.is_some() {
+            return result;
         }
         // Still continue to try to generate output for partial results
     }
@@ -5180,6 +5186,8 @@ fn transform_angular_file_aot(
     // Lazily collected once a nameless jit-forced class needs a name
     // (top-level bindings + synthesized names).
     let mut taken_names: Option<rustc_hash::FxHashSet<String>> = None;
+    // What an HMR update function can be passed, collected for the first component.
+    let mut file_top_level_names: Option<rustc_hash::FxHashSet<&str>> = None;
     let mut jit_key_temps = JitKeyTemps::default();
     // The local names of tslib's helpers, chosen once a jit-forced class is
     // lowered.
@@ -5205,8 +5213,11 @@ fn transform_angular_file_aot(
     // collides with any identifier in the file — otherwise the emitted
     // `import * as i0` would redeclare a user binding of the same name.
     let file_used_names = file_identifiers(&parser_ret.program);
-    let mut file_namespace_registry =
-        NamespaceRegistry::with_file_scope(allocator, None, Some(file_used_names.clone()));
+    let mut file_namespace_registry = if update.is_some() {
+        NamespaceRegistry::for_hmr_update(allocator)
+    } else {
+        NamespaceRegistry::with_file_scope(allocator, None, Some(file_used_names.clone()))
+    };
     jit_core_namespace = Some((file_namespace_registry.angular_core_ns(), false));
     // The `.d.ts` has its own registry, like upstream's second ImportManager
     // (`IvyDeclarationDtsTransform`, declaration.ts:96-98): its `iN` are
@@ -5594,8 +5605,31 @@ fn transform_angular_file_aot(
     );
     let file_scope = (&string_consts, &import_map);
     let mut module_scopes: Option<ModuleScopes<'_>> = None;
+    if let Some(update) = &mut update {
+        // Those of the file are not the update's.
+        result.diagnostics.clear();
+        let fingerprint = super::hmr_fingerprint::hmr_fingerprint_of_program(
+            &parser_ret.program,
+            source,
+            &string_consts,
+            |name| update.compiled_class_names.contains(&name),
+        )
+        .fingerprint;
+        update.same_source =
+            update.source_fingerprint.is_none_or(|expected| expected == fingerprint);
+        update.result.fingerprint = Some(fingerprint);
+    }
     for site in &declared_classes {
         let class = site.class;
+        // The file has no HMR code for the others either (see `hmr_options`).
+        if let Some(update) = &update
+            && (class.id.as_ref().is_none_or(|id| id.name != update.class_name)
+                || site.namespace.is_some()
+                || nested_scopes.of(site).is_some()
+                || ambiguous_names.contains(update.class_name))
+        {
+            continue;
+        }
         let stmt = site.top_level;
         let stmt_start = if site.nested { class.span.start } else { stmt.span().start };
         let nested_scope = nested_scopes.of(site);
@@ -6095,7 +6129,21 @@ fn transform_angular_file_aot(
 
                 // Resources were provided but a templateUrl or styleUrl was
                 // not among them (#314).
-                if missing_template_url.is_some() || !missing_style_urls.is_empty() {
+                if let Some(update) = &mut update {
+                    let result = &mut *update.result;
+                    result.template_url = metadata.template_url.as_ref().map(ToString::to_string);
+                    result.style_urls =
+                        metadata.style_urls.iter().map(ToString::to_string).collect();
+                    result.missing_template_url = missing_template_url;
+                    result.missing_style_urls = missing_style_urls;
+                    // An empty file is what an editor's truncate-then-write leaves of a template
+                    // for a moment; there is nothing to send until the next save.
+                    if metadata.template_url.is_some()
+                        && template_source.as_deref().is_some_and(str::is_empty)
+                    {
+                        continue;
+                    }
+                } else if missing_template_url.is_some() || !missing_style_urls.is_empty() {
                     let template = missing_template_url.as_deref().map(MissingResource::Template);
                     let styles =
                         missing_style_urls.iter().map(|url| MissingResource::Stylesheet(url));
@@ -6233,7 +6281,7 @@ fn transform_angular_file_aot(
                         import_selector,
                         can_defer,
                         ng_module_exports,
-                        false,
+                        update.as_ref().map(|update| update.same_source),
                     ) {
                         Ok(mut compilation_result) => {
                             // Update the shared pool index for the next component
@@ -6260,7 +6308,8 @@ fn transform_angular_file_aot(
                             for style_url in &compilation_result.template_style_urls {
                                 result.dependencies.push(style_url.clone());
                             }
-                            if !compilation_result.missing_link_urls.is_empty() {
+                            if update.is_none() && !compilation_result.missing_link_urls.is_empty()
+                            {
                                 result.diagnostics.extend(resource_not_found_errors(
                                     allocator,
                                     class,
@@ -6369,152 +6418,36 @@ fn transform_angular_file_aot(
                             let mut decls_after_class = String::new();
 
                             // Add class metadata for TestBed support (before debug info and HMR)
-                            // Only emit when enabled and not in advanced optimizations mode
-                            if options.emit_class_metadata && !options.advanced_optimizations {
-                                // List ALL of the class's `@angular/core` decorators, in
-                                // source order — ngtsc's `extractClassMetadata` filters on
-                                // `isAngularDecorator` (imported from `@angular/core`), so
-                                // a second `@Component` (kept on the emitted class like
-                                // ngtsc's `__decorate` entry) or a co-located `@Injectable`
-                                // appears alongside the decorator that was compiled
-                                // (issue #521).
-                                let angular_decorators: std::vec::Vec<_> = class
-                                    .decorators
-                                    .iter()
-                                    .filter(|d| {
-                                        crate::directive::is_angular_core_decorator(
-                                            d,
-                                            Some(string_consts),
-                                        )
-                                    })
-                                    .collect();
-                                if !angular_decorators.is_empty() {
-                                    let emitter =
-                                        JsEmitter::new().for_version(options.angular_version);
+                            let class_metadata = component_class_metadata(
+                                allocator,
+                                class,
+                                source,
+                                template,
+                                &metadata,
+                                compilation_result.has_defer_block,
+                                options,
+                                string_consts,
+                                import_map,
+                                &mut file_namespace_registry,
+                            );
+                            let emitter = JsEmitter::new().for_version(options.angular_version);
+                            let class_metadata_js =
+                                class_metadata.as_ref().map(|expr| emitter.emit_expression(expr));
 
-                                    // Build the type expression: reference to the class
-                                    let type_expr = crate::output::ast::OutputExpression::ReadVar(
-                                        oxc_allocator::Box::new_in(
-                                            ReadVarExpr {
-                                                name: Ident::from(class_name.as_str()),
-                                                source_span: None,
-                                            },
-                                            &allocator,
-                                        ),
-                                    );
+                            if let Some(update) = &mut update {
+                                update.finish(
+                                    &metadata,
+                                    compilation_result,
+                                    class_metadata.as_ref().zip(class_metadata_js.as_deref()),
+                                    &file_namespace_registry,
+                                    &top_level_names(&parser_ret.program),
+                                );
+                                continue;
+                            }
 
-                                    // Build metadata from the class AST
-                                    // Pass constructor deps and namespace registry so that
-                                    // imported types get namespace-prefixed references
-                                    // (e.g., i1.SomeService instead of bare SomeService)
-                                    let ctor_deps_slice =
-                                        metadata.constructor_deps.as_ref().map(|v| v.as_slice());
-                                    let class_metadata = R3ClassMetadata {
-                                        r#type: type_expr,
-                                        decorators: build_decorator_metadata_array(
-                                            &allocator,
-                                            &angular_decorators,
-                                            Some(source),
-                                            Some(template),
-                                            Some(metadata.styles.as_slice()),
-                                            component_decorator,
-                                            Some(string_consts),
-                                        ),
-                                        ctor_parameters: build_ctor_params_metadata_in(
-                                            &allocator,
-                                            class,
-                                            ctor_deps_slice,
-                                            &mut file_namespace_registry,
-                                            import_map,
-                                            Some(source),
-                                            Some(string_consts),
-                                        ),
-                                        prop_decorators: build_prop_decorators_metadata_in(
-                                            &allocator,
-                                            class,
-                                            Some(source),
-                                            &mut file_namespace_registry,
-                                            Some(string_consts),
-                                        ),
-                                    };
-
-                                    // If the component opted into lazy loading via
-                                    // `@Component.deferredImports` AND actually uses
-                                    // `@defer` in its template, emit
-                                    // `ɵsetClassMetadataAsync` so the TestBed-facing
-                                    // metadata is built lazily inside a callback that
-                                    // receives the dynamically-imported classes as
-                                    // parameters. The decorator object literal still
-                                    // references symbols like `LazyCmp` by name, but
-                                    // those names resolve to the callback's parameters
-                                    // — there's no static reference to the import in
-                                    // the emitted code, so bundlers can tree-shake the
-                                    // `import { LazyCmp } from './lazy'` declaration in
-                                    // production builds (the sync `setClassMetadata`
-                                    // call is itself dev-only and gets dropped too).
-                                    //
-                                    // When the template has no `@defer` block we fall
-                                    // back to plain `setClassMetadata`: the resolver
-                                    // and async wrapper would never run, and emitting
-                                    // them would leave a stray `import(...)` in the
-                                    // output that defeats tree-shaking.
-                                    let deferred_deps: oxc_allocator::Vec<
-                                        R3DeferPerComponentDependency<'_>,
-                                    > = if compilation_result.has_defer_block {
-                                        super::defer_resolver::build_defer_per_component_deps(
-                                            &allocator,
-                                            &metadata.deferred_imports,
-                                            import_map,
-                                        )
-                                    } else {
-                                        oxc_allocator::Vec::new_in(&allocator)
-                                    };
-                                    let core_namespace =
-                                        file_namespace_registry.angular_core_ns().as_str();
-                                    let metadata_expr = match options.compilation_mode {
-                                        crate::CompilationMode::Partial => {
-                                            // Partial mode mirrors upstream's
-                                            // compileComponentDeclareClassMetadata
-                                            // (class_metadata.ts:50): empty deferred
-                                            // deps → sync ɵɵngDeclareClassMetadata; one
-                                            // or more → async ɵɵngDeclareClassMetadataAsync.
-                                            crate::partial::compile_component_declare_class_metadata(
-                                                &allocator,
-                                                core_namespace,
-                                                allocator.alloc_str(
-                                                    &crate::partial::declaration_version(
-                                                        options.angular_version,
-                                                    ),
-                                                ),
-                                                &class_metadata,
-                                                deferred_deps.as_slice(),
-                                            )
-                                        }
-                                        crate::CompilationMode::Full => {
-                                            if deferred_deps.is_empty() {
-                                                compile_class_metadata(
-                                                    allocator,
-                                                    core_namespace,
-                                                    &class_metadata,
-                                                )
-                                            } else {
-                                                compile_component_class_metadata(
-                                                    &allocator,
-                                                    core_namespace,
-                                                    &class_metadata,
-                                                    Some(deferred_deps.as_slice()),
-                                                )
-                                            }
-                                        }
-                                    };
-                                    let metadata_js = emitter.emit_expression(&metadata_expr);
-
-                                    if !decls_after_class.is_empty() {
-                                        decls_after_class.push('\n');
-                                    }
-                                    decls_after_class.push_str(&metadata_js);
-                                    decls_after_class.push(';');
-                                }
+                            if let Some(metadata_js) = &class_metadata_js {
+                                decls_after_class.push_str(metadata_js);
+                                decls_after_class.push(';');
                             }
 
                             // Add class debug info (after class metadata, before HMR)
@@ -6527,11 +6460,26 @@ fn transform_angular_file_aot(
                             }
 
                             // Add HMR initializer last
-                            if let Some(hmr_js) = &compilation_result.hmr_initializer_js {
+                            if let Some(reads) = compilation_result.hmr_reads.take() {
+                                let top_level_names = file_top_level_names
+                                    .get_or_insert_with(|| top_level_names(&parser_ret.program));
+                                let parameters = hmr_parameters(
+                                    &metadata,
+                                    reads,
+                                    class_metadata.as_ref(),
+                                    &file_namespace_registry,
+                                    top_level_names,
+                                );
+                                let initializer = hmr_initializer(
+                                    allocator,
+                                    &metadata,
+                                    &component_id,
+                                    parameters,
+                                );
                                 if !decls_after_class.is_empty() {
                                     decls_after_class.push('\n');
                                 }
-                                decls_after_class.push_str(hmr_js);
+                                decls_after_class.push_str(&emitter.emit_expression(&initializer));
                                 decls_after_class.push(';');
                             }
 
@@ -6608,7 +6556,7 @@ fn transform_angular_file_aot(
                             result.diagnostics.extend(diags);
                         }
                     }
-                } else if missing_template_url.is_none()
+                } else if resolved_resources.is_none()
                     && let Some(template_url) = &metadata.template_url
                 {
                     // No resources were passed at all: the class is emitted
@@ -7715,8 +7663,8 @@ struct FullCompilationResult<'a> {
     /// Additional declarations (child view functions, constants).
     declarations_js: String,
 
-    /// HMR initialization code (if HMR is enabled).
-    hmr_initializer_js: Option<String>,
+    /// The names the definitions read, if HMR is enabled.
+    hmr_reads: Option<HmrReads<'a>>,
 
     /// Class debug info statement (for dev mode runtime errors).
     /// Wrapped in ngDevMode guard: `(() => { (typeof ngDevMode === "undefined" || ngDevMode) && i0.ɵsetClassDebugInfo(...); })();`
@@ -8267,7 +8215,7 @@ pub struct ComponentHmrUpdateInput<'s> {
 pub struct ComponentHmrUpdate {
     /// The update module (see [`crate::generate_hmr_update_module`]). `None`
     /// when there is nothing to send: the class is not a compiled
-    /// `@Component`, its template is empty or missing from the resources, or
+    /// `@Component`, its `templateUrl` is empty or missing from the resources, or
     /// compiling it failed (see `diagnostics`).
     pub module: Option<String>,
 
@@ -8346,8 +8294,10 @@ pub fn compile_component_hmr_update(
     let default_options = TransformOptions::default();
     let options = options.unwrap_or(&default_options);
     let options_full;
-    let options = if options.jit || options.compilation_mode != crate::CompilationMode::Full {
+    let full = options.compilation_mode == crate::CompilationMode::Full;
+    let options = if !options.hmr || options.jit || !full {
         options_full = TransformOptions {
+            hmr: true,
             jit: false,
             compilation_mode: crate::CompilationMode::Full,
             ..options.clone()
@@ -8358,163 +8308,268 @@ pub fn compile_component_hmr_update(
     };
     let empty_resources = ResolvedResources::default();
     let resources = resolved_resources.unwrap_or(&empty_resources);
-    let class_name = input.class_name;
-
     let mut update = ComponentHmrUpdate {
-        component_id: format!("{path}@{class_name}"),
+        component_id: format!("{path}@{}", input.class_name),
         ..ComponentHmrUpdate::default()
     };
-
-    let source_type = SourceType::from_path(path).unwrap_or_default();
-    let parser_ret = Parser::new(allocator, source, source_type).parse();
-    if !parser_ret.diagnostics.is_empty() {
-        update.diagnostics.extend(
-            parser_ret.diagnostics.into_iter().map(|e| OxcDiagnostic::error(e.to_string())),
-        );
-        return update;
-    }
-    let program = &parser_ret.program;
-
-    #[cfg(feature = "cross_file_elision")]
-    let cross_file_analyzer =
-        if options.resolve_imported_values { new_cross_file_analyzer(path, options) } else { None };
-    let string_consts = collect_string_consts(allocator, program);
-    #[cfg(feature = "cross_file_elision")]
-    let string_consts =
-        with_imported_values(string_consts, cross_file_analyzer.as_ref(), path, options)
-            .with_iterator_value(iterator_has_value(options, path));
-    let string_consts = string_consts
-        .with_angular_version(options.angular_version)
-        .with_path(allocator.alloc_str(path));
-
-    let default_class_names = [class_name];
-    let compiled_class_names = input.compiled_class_names.unwrap_or(&default_class_names);
-    let fingerprint = super::hmr_fingerprint::hmr_fingerprint_of_program(
-        program,
-        source,
-        &string_consts,
-        |name| compiled_class_names.contains(&name),
-    )
-    .fingerprint;
-    let source_matches = input.source_fingerprint.is_none_or(|expected| expected == fingerprint);
-    update.fingerprint = Some(fingerprint);
-
-    // A nested class too: the transform compiles those, with an HMR
-    // initializer like ngtsc's, unless another class has its name or it is a
-    // `namespace` member.
-    let declared_classes = crate::util::declared_classes(program);
-    if ambiguous_class_names(&declared_classes).contains(class_name) {
-        return update;
-    }
-    let Some(class) = declared_classes.into_iter().find_map(|declared| {
-        let class = declared.class;
-        (declared.namespace.is_none() && class.id.as_ref().is_some_and(|id| id.name == class_name))
-            .then_some(class)
-    }) else {
-        return update;
+    let mut compile = HmrUpdateCompile {
+        class_name: input.class_name,
+        source_fingerprint: input.source_fingerprint,
+        compiled_class_names: input
+            .compiled_class_names
+            .unwrap_or(std::slice::from_ref(&input.class_name)),
+        same_source: true,
+        result: &mut update,
     };
-    // `jit: true` opts the class out of AOT; the transform compiles no ɵcmp.
-    if find_jit_forced_decorator(class, &string_consts).is_some() {
-        return update;
-    }
-
-    let import_map = build_import_map(allocator, &program.body, options.resolved_imports.as_ref());
-    let Some(mut metadata) = extract_component_metadata(
+    let file = transform_angular_file_aot(
         allocator,
-        class,
-        options.implicit_standalone(),
-        &import_map,
-        Some(source),
-        &string_consts,
-    ) else {
-        return update;
-    };
-
-    update.template_url = metadata.template_url.as_ref().map(ToString::to_string);
-    update.style_urls = metadata.style_urls.iter().map(ToString::to_string).collect();
-    let styles_known = metadata.styles_resolved;
-    update.unprocessed_styles =
-        use_processed_styles(allocator, &mut metadata.styles, None, options);
-    update.missing_style_urls =
-        resolve_styles(allocator, &mut metadata, Some(resources), path, options);
-    let (template, missing_template_url) = resolve_template(&metadata, Some(resources));
-    if missing_template_url.is_some() {
-        update.missing_template_url = missing_template_url;
-        return update;
-    }
-    // An empty template is what an editor's truncate-then-write leaves for a
-    // moment; there is nothing to send until the next save.
-    let Some(template) = template.filter(|template| !template.is_empty()) else {
-        return update;
-    };
-    let template = allocator.alloc_str(&template);
-
-    let (view_queries, content_queries) =
-        extract_class_queries(allocator, class, Some(source), &string_consts);
-    // `i0` like the update module binds it, whatever alias the file needs.
-    let mut namespace_registry = NamespaceRegistry::new(allocator);
-    let compiled = match compile_component_full(
-        allocator,
-        template,
-        &mut metadata,
         path,
         source,
         options,
-        view_queries,
-        content_queries,
-        0,
-        &mut SharedPool::default(),
-        &mut namespace_registry,
-        &import_map,
         Some(resources),
-        None,
-        None,
-        None,
-        true,
-    ) {
-        Ok(compiled) => compiled,
-        Err(diagnostics) => {
-            update.diagnostics = diagnostics;
-            add_guide_links(&mut update.diagnostics, options.angular_version);
-            return update;
-        }
-    };
-    update.template_style_urls = compiled.template_style_urls;
-    update.missing_style_urls.extend(compiled.missing_link_urls);
-    update.unprocessed_styles.extend(compiled.unprocessed_styles);
-    // `compile_component_full` returns Err for anything that breaks the
-    // output, so what is left does not stop the update.
-    let Some(parts) = compiled.hmr_update else {
-        return update;
-    };
-
-    // A stylesheet that could not be read is not proof the component has no
-    // styles, and neither is an empty answer from a source the running
-    // component was not compiled from: only a complete answer may clear the
-    // live styles. Content that was read is sent either way.
-    let complete = update.missing_style_urls.is_empty() && source_matches;
-    update.styles =
-        (styles_known && (complete || !parts.styles.is_empty())).then_some(parts.styles);
-
-    update.module =
-        Some(crate::hmr::generate_hmr_update_module(&crate::hmr::HmrUpdateModuleOptions {
-            component_id: &update.component_id,
-            class_name,
-            template: Some(crate::hmr::HmrTemplateFields {
-                template_js: &parts.template_js,
-                decls: parts.decls,
-                vars: parts.vars,
-                consts_js: parts.consts_js.as_deref(),
-                ng_content_selectors_js: parts.ng_content_selectors_js.as_deref(),
-                animations_feature: parts.animations_feature,
-            }),
-            styles: update.styles.as_deref(),
-            emulated_encapsulation: metadata.encapsulation
-                == super::metadata::ViewEncapsulation::Emulated,
-            declarations_js: Some(parts.declarations_js.as_str()).filter(|d| !d.is_empty()),
-        }));
-    update.template_js = parts.template_js;
+        Some(&mut compile),
+    );
+    update.unprocessed_styles = file.unprocessed_styles;
+    update.diagnostics = file.diagnostics;
+    add_guide_links(&mut update.diagnostics, options.angular_version);
     update
+}
+
+/// The class an HMR update is for, in the compile of its file.
+struct HmrUpdateCompile<'u> {
+    class_name: &'u str,
+    source_fingerprint: Option<&'u str>,
+    compiled_class_names: &'u [&'u str],
+    /// Whether the running component comes from this source, but for its template and styles.
+    same_source: bool,
+    result: &'u mut ComponentHmrUpdate,
+}
+
+impl HmrUpdateCompile<'_> {
+    /// Writes the update module of the class once it compiled.
+    fn finish<'a>(
+        &mut self,
+        metadata: &ComponentMetadata<'a>,
+        compiled: FullCompilationResult<'a>,
+        class_metadata: Option<(&OutputExpression<'a>, &str)>,
+        namespaces: &NamespaceRegistry<'a>,
+        top_level_names: &rustc_hash::FxHashSet<&str>,
+    ) {
+        let update = &mut *self.result;
+        update.template_style_urls = compiled.template_style_urls;
+        update.missing_style_urls.extend(compiled.missing_link_urls);
+        // `compile_component_full` returns Err for anything that breaks the
+        // output, so what is left does not stop the update.
+        let (Some(parts), Some(reads)) = (compiled.hmr_update, compiled.hmr_reads) else { return };
+
+        // A stylesheet that could not be read is not proof the component has no
+        // styles, and neither is an empty answer from a source the running
+        // component was not compiled from: only a complete answer may clear the
+        // live styles. Content that was read is sent either way.
+        let complete = update.missing_style_urls.is_empty() && self.same_source;
+        update.styles = (metadata.styles_resolved && (complete || !parts.styles.is_empty()))
+            .then_some(parts.styles);
+
+        // Only the component compiled from the same source passes what this one reads. Any passes
+        // `@angular/core` first.
+        let mut parameters = hmr_parameters(
+            metadata,
+            reads,
+            class_metadata.map(|(e, _)| e),
+            namespaces,
+            top_level_names,
+        );
+        if !self.same_source {
+            parameters.namespaces.truncate(1);
+            parameters.locals.clear();
+        }
+        let function = crate::hmr::HmrUpdateFunction {
+            component_id: &update.component_id,
+            class_name: self.class_name,
+            namespaces: parameters.namespaces.iter().map(|n| n.assigned_name.as_str()).collect(),
+            locals: parameters.locals.iter().map(|name| name.as_str()).collect(),
+        };
+        update.module = Some(if complete && metadata.styles_resolved {
+            function.with_definitions(
+                &compiled.declarations_js,
+                &compiled.fac_js,
+                &compiled.cmp_js,
+                class_metadata
+                    .map(|(_, js)| js)
+                    .into_iter()
+                    .chain(compiled.class_debug_info_js.as_deref()),
+            )
+        } else {
+            function.with_live_definition(
+                Some(parts.declarations_js.as_str()).filter(|js| !js.is_empty()),
+                Some(crate::hmr::HmrTemplateFields {
+                    template_js: &parts.template_js,
+                    decls: parts.decls,
+                    vars: parts.vars,
+                    consts_js: parts.consts_js.as_deref(),
+                    ng_content_selectors_js: parts.ng_content_selectors_js.as_deref(),
+                    animations_feature: parts.animations_feature,
+                }),
+                update.styles.as_deref(),
+                metadata.encapsulation == super::metadata::ViewEncapsulation::Emulated,
+            )
+        });
+        update.template_js = parts.template_js;
+    }
+}
+
+/// What the update function of a component is passed: the modules and the names of the file that
+/// `reads`, those of its definitions, and its `ɵsetClassMetadata` name.
+fn hmr_parameters<'a>(
+    metadata: &ComponentMetadata<'a>,
+    mut reads: HmrReads<'a>,
+    class_metadata: Option<&OutputExpression<'a>>,
+    namespaces: &NamespaceRegistry<'a>,
+    top_level_names: &rustc_hash::FxHashSet<&str>,
+) -> HmrFunctionParameters<'a> {
+    if let Some(class_metadata) = class_metadata {
+        reads.visit_expression(class_metadata);
+    }
+    // What the functions of the `@defer` blocks can read. ngtsc takes what they do read, which
+    // the next template may change.
+    let by_block = metadata.deferred_imports_by_block.iter().flat_map(|(_, classes)| classes);
+    for class in by_block.chain(&metadata.deferred_imports) {
+        let import = metadata.deferred_import_refs.iter().find(|import| import.key == *class);
+        reads.add(import.and_then(|import| import.namespace).unwrap_or(*class));
+    }
+    reads.dependencies(
+        metadata.class_name.as_str(),
+        |alias| namespaces.module_of(alias),
+        top_level_names,
+    )
+}
+
+/// The code that listens for the updates of a component (`compileHmrInitializer` in ngtsc).
+fn hmr_initializer<'a>(
+    allocator: &'a Allocator,
+    metadata: &ComponentMetadata<'a>,
+    component_id: &str,
+    parameters: HmrFunctionParameters<'a>,
+) -> OutputExpression<'a> {
+    let read = |name| {
+        OutputExpression::ReadVar(oxc_allocator::Box::new_in(
+            ReadVarExpr { name, source_span: None },
+            &allocator,
+        ))
+    };
+    let class_name = metadata.class_name;
+    let file = component_id.rsplit_once('@').map_or(component_id, |(file, _)| file);
+    let mut meta =
+        crate::hmr::HmrMetadata::new(read(class_name), class_name, Ident::from_in(file, allocator));
+    meta.namespace_dependencies = parameters.namespaces;
+    for name in parameters.locals {
+        meta.add_local_dependency(name, read(name));
+    }
+    crate::hmr::compile_hmr_initializer(allocator, &meta)
+}
+
+/// `ɵsetClassMetadata` of a component, when `options` ask for it.
+#[expect(clippy::too_many_arguments)]
+fn component_class_metadata<'a>(
+    allocator: &'a Allocator,
+    class: &'a oxc_ast::ast::Class<'a>,
+    source: &'a str,
+    template: &'a str,
+    metadata: &ComponentMetadata<'a>,
+    has_defer_block: bool,
+    options: &TransformOptions,
+    string_consts: &crate::directive::StringConsts<'a>,
+    import_map: &ImportMap<'a>,
+    namespaces: &mut NamespaceRegistry<'a>,
+) -> Option<OutputExpression<'a>> {
+    use crate::output::ast::{OutputExpression, ReadVarExpr};
+
+    if !options.emit_class_metadata || options.advanced_optimizations {
+        return None;
+    }
+    // ALL of the class's `@angular/core` decorators, in source order: ngtsc's
+    // `extractClassMetadata` filters on `isAngularDecorator`, so a second
+    // `@Component` (kept on the emitted class like ngtsc's `__decorate` entry)
+    // or a co-located `@Injectable` appears alongside the decorator that was
+    // compiled (issue #521).
+    let angular_decorators: std::vec::Vec<_> = class
+        .decorators
+        .iter()
+        .filter(|d| crate::directive::is_angular_core_decorator(d, Some(string_consts)))
+        .collect();
+    if angular_decorators.is_empty() {
+        return None;
+    }
+    // Constructor deps and the namespace registry give imported types their
+    // namespace (`i1.SomeService` instead of `SomeService`).
+    let class_metadata = R3ClassMetadata {
+        r#type: OutputExpression::ReadVar(oxc_allocator::Box::new_in(
+            ReadVarExpr { name: metadata.class_name, source_span: None },
+            &allocator,
+        )),
+        decorators: build_decorator_metadata_array(
+            allocator,
+            &angular_decorators,
+            Some(source),
+            Some(template),
+            Some(metadata.styles.as_slice()),
+            find_component_decorator(&class.decorators, string_consts),
+            Some(string_consts),
+        ),
+        ctor_parameters: build_ctor_params_metadata_in(
+            allocator,
+            class,
+            metadata.constructor_deps.as_ref().map(|v| v.as_slice()),
+            namespaces,
+            import_map,
+            Some(source),
+            Some(string_consts),
+        ),
+        prop_decorators: build_prop_decorators_metadata_in(
+            allocator,
+            class,
+            Some(source),
+            namespaces,
+            Some(string_consts),
+        ),
+    };
+    // With `deferredImports` and a `@defer` that loads them, the metadata
+    // comes from `ɵsetClassMetadataAsync`: its callback gets the loaded classes
+    // as parameters, so nothing else names the imports and bundlers drop them.
+    // Without `@defer`, or under HMR, the classes are imported as usual.
+    let deferred_deps = if has_defer_block && !options.hmr {
+        super::defer_resolver::build_defer_per_component_deps(
+            allocator,
+            &metadata.deferred_imports,
+            import_map,
+        )
+    } else {
+        oxc_allocator::Vec::new_in(&allocator)
+    };
+    let core_namespace = namespaces.angular_core_ns().as_str();
+    Some(match options.compilation_mode {
+        // Like `compileComponentDeclareClassMetadata` (class_metadata.ts:50):
+        // sync `ɵɵngDeclareClassMetadata` without deferred deps, else
+        // `ɵɵngDeclareClassMetadataAsync`.
+        crate::CompilationMode::Partial => {
+            crate::partial::compile_component_declare_class_metadata(
+                allocator,
+                core_namespace,
+                allocator.alloc_str(&crate::partial::declaration_version(options.angular_version)),
+                &class_metadata,
+                deferred_deps.as_slice(),
+            )
+        }
+        crate::CompilationMode::Full if deferred_deps.is_empty() => {
+            compile_class_metadata(allocator, core_namespace, &class_metadata)
+        }
+        crate::CompilationMode::Full => compile_component_class_metadata(
+            allocator,
+            core_namespace,
+            &class_metadata,
+            Some(deferred_deps.as_slice()),
+        ),
+    })
 }
 
 /// Compile a component template and generate ɵcmp/ɵfac definitions.
@@ -8599,7 +8654,7 @@ fn compile_component_partial<'a>(
         cmp_js: emitter.emit_expression(&cmp_expr),
         fac_js: emitter.emit_expression(&fac_expr),
         declarations_js: String::new(),
-        hmr_initializer_js: None,
+        hmr_reads: None,
         class_debug_info_js: None,
         next_pool_index: pool_starting_index,
         ng_content_selectors: Vec::new(),
@@ -9395,7 +9450,9 @@ fn compile_component_full<'a>(
     import_selector: Option<ImportSelector<'_>>,
     can_defer: Option<CanDefer<'_>>,
     ng_module_exports: Option<NgModuleExports<'_>>,
-    hmr_update: bool,
+    // For an HMR update: whether the running component comes from this source, but for its
+    // template and styles.
+    hmr_update: Option<bool>,
 ) -> Result<FullCompilationResult<'a>, Vec<OxcDiagnostic>> {
     use oxc_allocator::FromIn;
 
@@ -9526,11 +9583,15 @@ fn compile_component_full<'a>(
     // With block names, each block loads its own list, and no `imports`
     // entry is deferred: ngtsc doesn't bind the template to find what only
     // `@defer` uses (`resolveDeferBlocks` in its component `handler.ts`).
-    // An HMR update module keeps a null dependency function (see below).
+    //
+    // The dependency functions name classes of the file. An update of a component from another
+    // source cannot tell which of them it is passed, so it has no functions: the live
+    // `dependencies` hold every class.
+    let has_defer_functions = hmr_update.unwrap_or(true);
     let named_defer_blocks = (metadata.deferred_imports_form
         == Some(super::metadata::DeferredImportsForm::Object))
     .then(|| {
-        (!options.jit && !hmr_update)
+        (!options.jit && has_defer_functions)
             .then(|| named_defer_block_dependencies(metadata, &defer_blocks))
     });
     let explicitly_deferred_imports =
@@ -9804,7 +9865,7 @@ fn compile_component_full<'a>(
             &r3_result.nodes,
             own,
             options,
-            import_selector,
+            import_selector.filter(|_| has_defer_functions),
             can_defer,
         ),
     };
@@ -9839,21 +9900,25 @@ fn compile_component_full<'a>(
         options.angular_version.is_some_and(|v| v.needs_animations_feature())
             && crate::directive::template_uses_animate_leave(&r3_result.nodes);
 
-    // An HMR update module cannot carry the resolver: its dynamic `import()`s
-    // would resolve against the update module's URL, not the component file.
-    // The update keeps a null dependency function instead (PerComponent mode
-    // below), as `compile_template_for_hmr` always has.
-    let defer_resolver_fn =
-        if metadata.deferred_imports.is_empty() || hmr_update || defer_block_dependencies.is_some()
-        {
-            None
-        } else if has_defer_block {
-            super::defer_resolver::build_defer_resolver_expression(allocator, metadata, import_map)
-        } else {
-            // `deferredImports` declared but no `@defer` block — the resolver
-            // would be unused dead code. Leave it off.
-            None
-        };
+    // With HMR, ngtsc loads nothing lazily (`canDeferDeps`): an `import()` in an update module
+    // would resolve against that module, not the file.
+    let defer_resolver_fn = if metadata.deferred_imports.is_empty()
+        || !has_defer_block
+        || !has_defer_functions
+        || defer_block_dependencies.is_some()
+    {
+        None
+    } else if options.hmr {
+        super::defer_resolver::compile_defer_block_resolver(
+            allocator,
+            &metadata.deferred_imports,
+            &[],
+            &import_refs,
+            import_map,
+        )
+    } else {
+        super::defer_resolver::build_defer_resolver_expression(allocator, metadata, import_map)
+    };
 
     // When we have a resolver, switch to PerComponent emit mode so the
     // ingest stage threads `all_deferrable_deps_fn` into each `DeferOp`.
@@ -9861,7 +9926,7 @@ fn compile_component_full<'a>(
     // place (and `all_deferrable_deps_fn = None`). Per-block dependencies
     // never come with a resolver, so they get PerBlock.
     let defer_block_deps_emit_mode = if defer_resolver_fn.is_some()
-        || (hmr_update && !metadata.deferred_imports.is_empty() && has_defer_block)
+        || (!has_defer_functions && !metadata.deferred_imports.is_empty() && has_defer_block)
     {
         DeferBlockDepsEmitMode::PerComponent
     } else if options.jit {
@@ -9923,7 +9988,7 @@ fn compile_component_full<'a>(
                 let deps_fn = super::defer_resolver::compile_defer_block_resolver(
                     allocator,
                     &dependencies,
-                    &metadata.deferred_imports,
+                    if options.hmr { &[] } else { &metadata.deferred_imports },
                     &import_refs,
                     import_map,
                 );
@@ -10087,7 +10152,7 @@ fn compile_component_full<'a>(
     // it takes them from the definition just built: the same text the full
     // transform emits. The host bindings' declarations go along too, as the
     // template may share their constants.
-    let hmr_update = hmr_update.then(|| HmrUpdateParts {
+    let hmr_update = hmr_update.is_some().then(|| HmrUpdateParts {
         template_js: cmp_definition_field(&definitions.cmp_definition, "template")
             .map(|template| emitter.emit_expression(template))
             .unwrap_or_default(),
@@ -10144,45 +10209,20 @@ fn compile_component_full<'a>(
     };
     *shared_pool = job.pool.take_shared();
 
+    // Those of `ɵsetClassMetadata` come once the caller compiled it.
+    let hmr_reads = options.hmr.then(|| {
+        let mut reads = HmrReads::new(allocator);
+        reads.add_definition(&definitions.cmp_definition);
+        reads.visit_expression(&definitions.fac_definition);
+        reads
+    });
+
     let cmp_js = emitter.emit_expression(&definitions.cmp_definition);
     let fac_js = emitter.emit_expression(&definitions.fac_definition);
     // A later component may share a long style this one has inline; keep the
     // ɵcmp to point it at the constant then.
     let cmp_definition = cmp_definition_has_inline_long_style(&definitions.cmp_definition)
         .then_some(definitions.cmp_definition);
-
-    // Generate HMR initialization code if enabled
-    let hmr_initializer_js = if options.hmr {
-        use crate::hmr::{HmrMetadata, compile_hmr_initializer};
-        use crate::output::ast::{OutputExpression, ReadVarExpr};
-
-        // Create component type expression (reference to the class)
-        let component_type = OutputExpression::ReadVar(oxc_allocator::Box::new_in(
-            ReadVarExpr { name: metadata.class_name.clone(), source_span: None },
-            &allocator,
-        ));
-
-        // Build HMR metadata
-        let mut hmr_meta = HmrMetadata::new(
-            component_type,
-            metadata.class_name.clone(),
-            Ident::from_in(file_path, &allocator),
-        );
-
-        // Add the @angular/core namespace dependency under whatever alias the
-        // file's registry assigned (`i0`, a uniquified `i0_1`, or a reused
-        // `import * as ns`).
-        let core_ns = namespace_registry.get_or_assign(&Ident::from(CORE));
-        hmr_meta.add_namespace_dependency(Ident::from(CORE), core_ns);
-
-        // Generate the HMR initializer expression
-        let hmr_expr = compile_hmr_initializer(allocator, &hmr_meta);
-
-        // Emit to JavaScript
-        Some(emitter.emit_expression(&hmr_expr))
-    } else {
-        None
-    };
 
     // Generate class debug info for dev-mode runtime errors
     // This provides class name, file path, and line number for better error messages
@@ -10249,7 +10289,7 @@ fn compile_component_full<'a>(
         cmp_js,
         fac_js,
         declarations_js,
-        hmr_initializer_js,
+        hmr_reads,
         class_debug_info_js,
         next_pool_index,
         ng_content_selectors,

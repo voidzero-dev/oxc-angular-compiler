@@ -1958,6 +1958,9 @@ pub trait RecursiveOutputAstVisitor<'a> {
         self.visit_expression(&expr.expr);
     }
 
+    /// Visit an expression printed from the source of the file: text, with no sub-expressions.
+    fn visit_raw_source(&mut self, _expr: &RawSourceExpr<'a>) {}
+
     /// Visit any output expression (dispatches to specific visit methods).
     fn visit_expression(&mut self, expr: &OutputExpression<'a>) {
         match expr {
@@ -1988,9 +1991,7 @@ pub trait RecursiveOutputAstVisitor<'a> {
             OutputExpression::WrappedNode(e) => self.visit_wrapped_node(e),
             OutputExpression::WrappedIrNode(e) => self.visit_wrapped_ir_node(e),
             OutputExpression::SpreadElement(e) => self.visit_spread_element(e),
-            OutputExpression::RawSource(_) => {
-                // Raw source is opaque — no sub-expressions to visit
-            }
+            OutputExpression::RawSource(e) => self.visit_raw_source(e),
         }
     }
 
