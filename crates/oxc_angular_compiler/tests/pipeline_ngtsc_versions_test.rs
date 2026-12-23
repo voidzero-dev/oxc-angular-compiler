@@ -262,3 +262,21 @@ fn a_let_declaration_read_in_a_callback_is_stored() {
         ],
     );
 }
+
+#[test]
+fn i18n_expressions_are_applied_before_the_next_slot_consumer() {
+    check(
+        LATEST,
+        "<b i18n>Hi {{a}}</b>@let s = b;<i>{{s}}</i>@if (c) {{{s}}}",
+        &[
+            "i0.ɵɵadvance();i0.ɵɵi18nExp(ctx.a);i0.ɵɵi18nApply(1);i0.ɵɵadvance();consts_r2=i0.ɵɵstoreLet(ctx.b);i0.ɵɵadvance(2);",
+        ],
+    );
+    check(
+        LATEST,
+        "<b i18n>Hi {{a}}</b>@defer (when b) {x}<i>{{c}}</i>",
+        &[
+            "i0.ɵɵadvance();i0.ɵɵi18nExp(ctx.a);i0.ɵɵi18nApply(1);i0.ɵɵadvance(2);i0.ɵɵdeferWhen(ctx.b);i0.ɵɵadvance(3);i0.ɵɵtextInterpolate(ctx.c);",
+        ],
+    );
+}
