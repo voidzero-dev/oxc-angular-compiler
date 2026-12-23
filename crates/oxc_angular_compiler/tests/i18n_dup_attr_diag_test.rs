@@ -330,7 +330,7 @@ fn template_errors_share_one_source_file() {
     assert_eq!(&*first.content, template.as_str());
     assert_eq!(&*first.url, "template");
 
-    // Messages and offsets as before the change (the errors of the first two elements).
+    // Messages, offsets and order as ngtsc's (the errors of the first two elements).
     let unit = u32::try_from(UNIT.len()).unwrap();
     let first_errors: Vec<(String, u32, u32)> = result
         .errors
@@ -348,15 +348,15 @@ fn template_errors_share_one_source_file() {
         "Lexer Error: Invalid character [#] at column 0 in expression [#] at column 1 in [#]";
     let expected = vec![
         ("Unexpected token ')' at column 2 in [x)]".to_string(), 10, 12),
-        (format!("Unexpected token {lexer}"), 31, 32),
-        (lexer.to_string(), 31, 32),
-        ("Empty expressions are not allowed".to_string(), 31, 32),
         (
             "Unexpected end of input, expected identifier, keyword, or string at the end of the expression [let]"
                 .to_string(),
             14,
             25,
         ),
+        (format!("Unexpected token {lexer}"), 31, 32),
+        (lexer.to_string(), 31, 32),
+        ("Empty expressions are not allowed".to_string(), 31, 32),
     ];
     assert_eq!(first_errors, expected);
     assert_eq!(second_errors, expected);

@@ -2537,6 +2537,9 @@ fn has_directive_dependencies(meta: &ObjectExpression<'_>) -> bool {
 /// The listeners include the `@HostListener` names, which ngtsc merges into the
 /// partial `host.listeners` without checking them, so `@HostListener('@fade')`
 /// compiles with ngtsc but fails to link.
+///
+/// What Angular throws when it emits the host bindings, such as for a listener on an unknown
+/// global target, is reported by [`host_pipeline_error`].
 fn host_errors(
     meta: &ObjectExpression<'_>,
     source: &str,

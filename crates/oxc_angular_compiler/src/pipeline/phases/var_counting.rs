@@ -149,6 +149,12 @@ fn assign_var_offsets_in_create_op(
             // Visit the track expression which can contain PureFunctions or pipes
             assign_var_offsets_in_expr(&mut rep.track, var_count, pure_functions_only);
         }
+        CreateOp::Animation(anim) => {
+            // The pipes of an `[animate.enter]`
+            for handler_op in anim.handler_ops.iter_mut() {
+                assign_var_offsets_in_op(handler_op, var_count, pure_functions_only);
+            }
+        }
         // Most create operations don't have expressions that consume vars
         _ => {}
     }

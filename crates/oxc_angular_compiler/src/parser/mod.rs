@@ -4,9 +4,13 @@
 //!
 //! - [`expression`]: Parser for Angular binding expressions (interpolation, property bindings, pipes)
 //! - [`html`]: Parser for HTML/Angular templates (elements, blocks, control flow)
+//! - [`TemplateSyntax`]: What each Angular version reads
 
 pub mod expression;
 pub mod html;
+mod syntax;
+
+pub use syntax::TemplateSyntax;
 
 use crate::styles::MAX_NESTED_RULE_DEPTH;
 
@@ -140,6 +144,9 @@ pub struct ParseTemplateOptions {
 
     /// Whether to tokenize ICU expansion forms.
     pub tokenize_expansion_forms: bool,
+
+    /// The syntax the target Angular version reads.
+    pub syntax: TemplateSyntax,
 
     /// Include HTML Comment nodes in output.
     pub collect_comment_nodes: bool,

@@ -133,6 +133,12 @@ pub fn extract_i18n_messages(job: &mut ComponentCompilationJob<'_>) {
                                 meaning: metadata.and_then(|m| m.meaning.clone()),
                                 description: metadata.and_then(|m| m.description.clone()),
                                 message_string: metadata.and_then(|m| m.message_string.clone()),
+                                placeholder_sources: oxc_allocator::Vec::from_iter_in(
+                                    metadata
+                                        .into_iter()
+                                        .flat_map(|m| m.placeholder_sources.iter().copied()),
+                                    &allocator,
+                                ),
                                 associated_message_id: metadata
                                     .and_then(|m| m.associated_message_id),
                                 legacy_ids: oxc_allocator::Vec::from_iter_in(

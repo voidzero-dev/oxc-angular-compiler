@@ -38,7 +38,9 @@ use super::metadata::{
 };
 use super::namespace_registry::NamespaceRegistry;
 use super::signal_debug_name;
-use crate::ast::r3::{R3BoundAttribute, R3BoundEvent, SecurityContext};
+use crate::ast::r3::{
+    R3BoundAttribute, R3BoundEvent, R3ContentBlock, R3Node, R3Visitor, SecurityContext, visit_all,
+};
 use crate::class_metadata::{
     R3ClassMetadata, R3DeferPerComponentDependency, build_ctor_params_metadata_in,
     build_decorator_metadata_array, build_prop_decorators_metadata_in, compile_class_metadata,
@@ -67,9 +69,9 @@ use crate::output::ast::{
     ReadVarExpr, StmtModifier,
 };
 use crate::output::emitter::JsEmitter;
-use crate::parser::ParseTemplateOptions;
 use crate::parser::expression::BindingParser;
 use crate::parser::html::{HtmlParser, remove_whitespaces};
+use crate::parser::{ParseTemplateOptions, TemplateSyntax};
 use crate::pipe::{
     extract_pipe_metadata_in, find_pipe_decorator, generate_full_pipe_definition_from_decorator,
 };
@@ -87,7 +89,7 @@ use crate::pipeline::ingest::{
 };
 use crate::service::{extract_service_metadata, generate_service_definition_from_decorator};
 use crate::transform::HtmlToR3Transform;
-use crate::transform::html_to_r3::TransformOptions as R3TransformOptions;
+use crate::transform::html_to_r3::{RawLiteral, TransformOptions as R3TransformOptions};
 
 /// Options for Angular file transformation.
 #[derive(Debug, Clone)]
@@ -291,6 +293,14 @@ pub struct TransformOptions {
     /// defaults to `true` when the option is not set.
     pub enable_i18n_legacy_message_id_format: bool,
 
+    /// Angular's `i18nPreserveWhitespaceForLegacyExtraction` compiler option. When `false`,
+    /// message ids are computed on the message without insignificant whitespace, as `ng
+    /// extract-i18n` does with the option, so that they do not change with the formatting of the
+    /// template.
+    ///
+    /// Default: `true`, as in ngtsc.
+    pub i18n_preserve_whitespace_for_legacy_extraction: bool,
+
     /// Angular's `forbidOrphanComponents` compiler option: every component's
     /// `ɵsetClassDebugInfo` call gets `forbidOrphanRendering: true`, so that in dev
     /// mode (with JIT support) the runtime throws NG0981 when a non-standalone
@@ -319,7 +329,9 @@ pub struct TransformOptions {
     ///
     /// When set, `ɵsetClassDebugInfo`'s `filePath` is the component file
     /// relative to the first root that contains it (left out when none
-    /// does), and `ɵɵattachSourceLocations` can name its template.
+    /// does), and `ɵɵattachSourceLocations` can name its template. The names of
+    /// `goog.getMsg` messages (`MSG_EXTERNAL_<id>$$SRC_APP_TS_0`) contain the
+    /// shortest path relative to a root.
     ///
     /// Default: `None`, which keeps `filePath` as the path given to the
     /// transform. ngtsc instead falls back to `rootDir`, then the working
@@ -429,6 +441,7 @@ impl Default for TransformOptions {
             processed_styles: None,
             compilation_mode: crate::CompilationMode::Full,
             enable_i18n_legacy_message_id_format: false,
+            i18n_preserve_whitespace_for_legacy_extraction: true,
             forbid_orphan_components: false,
             enable_template_source_locations: false,
             root_dirs: None,
@@ -8293,6 +8306,29 @@ impl<'s> TemplateOrigin<'s> {
     }
 }
 
+/// The literal of an inline template as the source has it, when its escapes or CR line breaks
+/// make it differ from the template.
+fn raw_template_literal<'a>(
+    allocator: &'a Allocator,
+    metadata: &ComponentMetadata<'_>,
+    template: &str,
+    source: &str,
+    resolved_resources: Option<&ResolvedResources>,
+) -> Option<RawLiteral<'a>> {
+    // Cases without a position in the source, as in `TemplateOrigin::of_component`.
+    if metadata.template_url.is_some() && resolved_resources.is_some()
+        || metadata.template.as_ref().is_none_or(|inline| inline.as_str() != template)
+    {
+        return None;
+    }
+    let span = metadata.template_span?;
+    let raw = source.get(span.start as usize..span.end as usize)?;
+    (raw != template).then(|| RawLiteral {
+        text: allocator.alloc_str(raw),
+        is_template_literal: source[..span.start as usize].ends_with('`'),
+    })
+}
+
 /// Converts a template error (from the HTML parser or the HTML-to-R3 transform) to a
 /// diagnostic that says where it is: as a label when the template is part of the
 /// rendered source, and as `file:line:column` (or a line and column within the
@@ -8312,8 +8348,59 @@ fn html_parse_error_diagnostic(
     if error.span.start.file.content.is_empty() {
         return diagnostic;
     }
-    let (start, end) = (error.span.start.offset, error.span.end.offset);
-    let template = &*error.span.start.file.content;
+    let span = Span::new(error.span.start.offset, error.span.end.offset);
+    located_in_template(diagnostic, &error.span.start.file.content, span, origin)
+}
+
+/// The errors Angular throws when it emits a template, located at their label, which is a span
+/// in `template`, as [`html_parse_error_diagnostic`] does.
+fn emit_error_diagnostics(
+    errors: Vec<OxcDiagnostic>,
+    template: &str,
+    origin: &TemplateOrigin<'_>,
+) -> impl Iterator<Item = OxcDiagnostic> {
+    errors.into_iter().map(|error| {
+        let Some(label) = error.labels.first() else { return error };
+        let start = label.offset() as u32;
+        let span = Span::new(start, start + label.len() as u32);
+        located_in_template(OxcDiagnostic::error(error.message.clone()), template, span, origin)
+    })
+}
+
+/// Angular's `analyzeForeignComponentFeatures`, for a component without foreign components: no
+/// `@content` block has a valid parent.
+fn misplaced_content_block_diagnostics(
+    nodes: &[R3Node<'_>],
+    template: &str,
+    origin: &TemplateOrigin<'_>,
+    diagnostics: &mut Vec<OxcDiagnostic>,
+) {
+    struct Finder(Vec<Span>);
+    impl<'a> R3Visitor<'a> for Finder {
+        fn visit_content_block(&mut self, block: &R3ContentBlock<'a>) {
+            self.0.push(block.source_span);
+            visit_all(self, &block.children);
+        }
+    }
+    let mut finder = Finder(Vec::new());
+    visit_all(&mut finder, nodes);
+    diagnostics.extend(finder.0.into_iter().map(|span| {
+        let diagnostic = ng_error(
+            ErrorCode::InvalidContentPlacement,
+            "@content blocks are only valid as direct children of foreign components.",
+        );
+        located_in_template(diagnostic, template, span, origin)
+    }));
+}
+
+/// `diagnostic` at `span`, a span in `template`.
+fn located_in_template(
+    diagnostic: OxcDiagnostic,
+    template: &str,
+    span: Span,
+    origin: &TemplateOrigin<'_>,
+) -> OxcDiagnostic {
+    let Span { start, end, .. } = span;
     match origin {
         TemplateOrigin::InSource { path, source, offset, raw_offsets, whole_file } => {
             // A template offset past the end maps to the end of the literal.
@@ -8565,6 +8652,7 @@ fn component_deferrable_marks<'a>(
         enable_block_syntax: true,
         enable_let_syntax: true,
         tokenize_expansion_forms: true,
+        syntax: TemplateSyntax::of(options.angular_version),
         ..Default::default()
     };
     let html_result = HtmlParser::with_options(allocator, template, path, &parse_options).parse();
@@ -8581,6 +8669,7 @@ fn component_deferrable_marks<'a>(
         collect_comment_nodes: parse_options.collect_comment_nodes,
         angular_version: options.angular_version,
         enable_i18n_legacy_message_id_format: options.enable_i18n_legacy_message_id_format,
+        i18n_trims_message_ids: !options.i18n_preserve_whitespace_for_legacy_extraction,
     };
     let r3_result = HtmlToR3Transform::new(allocator, template, r3_transform_options)
         .with_untrimmed_nodes(untrimmed)
@@ -8820,6 +8909,18 @@ fn compile_component_full<'a>(
 
     let mut diagnostics = Vec::new();
 
+    // Without this, the elements of foreign components would compile to plain elements.
+    let syntax = TemplateSyntax::of(options.angular_version);
+    if let Some(span) = metadata.foreign_imports.filter(|_| syntax.content_blocks) {
+        diagnostics.push(
+            OxcDiagnostic::error("'foreignImports' is not supported.").with_label(span).with_help(
+                "Foreign components are an internal feature of Angular, which the types of \
+                     '@angular/core' do not have.",
+            ),
+        );
+        return Err(diagnostics);
+    }
+
     // The decorator's `preserveWhitespaces` wins over the project-wide option
     // (`parseTemplateDeclaration` in ngtsc's component resources.ts). Written
     // back so the partial declaration carries the resolved value too.
@@ -8837,6 +8938,7 @@ fn compile_component_full<'a>(
         enable_let_syntax: true,
         // Always enable ICU expansion forms - Angular forces this in template.ts:152
         tokenize_expansion_forms: true,
+        syntax,
         ..Default::default()
     };
     let parser = HtmlParser::with_options(allocator, template, file_path, &parse_options);
@@ -8870,18 +8972,40 @@ fn compile_component_full<'a>(
         collect_comment_nodes: parse_options.collect_comment_nodes,
         angular_version: options.angular_version,
         enable_i18n_legacy_message_id_format: options.enable_i18n_legacy_message_id_format,
+        i18n_trims_message_ids: !options.i18n_preserve_whitespace_for_legacy_extraction,
     };
     let transformer = HtmlToR3Transform::new(allocator, template, r3_transform_options)
-        .with_untrimmed_nodes(untrimmed);
+        .with_untrimmed_nodes(untrimmed)
+        .with_raw_literal(raw_template_literal(
+            allocator,
+            metadata,
+            template,
+            source,
+            resolved_resources,
+        ));
     let r3_result = transformer.transform(nodes);
 
-    if !r3_result.errors.is_empty() {
+    if !r3_result.errors.is_empty() || r3_result.has_content_blocks {
         let template_origin =
             TemplateOrigin::of_component(metadata, template, file_path, source, resolved_resources);
+        if r3_result.has_content_blocks {
+            misplaced_content_block_diagnostics(
+                &r3_result.nodes,
+                template,
+                &template_origin,
+                &mut diagnostics,
+            );
+            // Angular does not type-check such a component, which reports the other errors.
+            if !diagnostics.is_empty() {
+                return Err(diagnostics);
+            }
+        }
         for error in &r3_result.errors {
             diagnostics.push(html_parse_error_diagnostic(error, &template_origin));
         }
-        return Err(diagnostics);
+        if !diagnostics.is_empty() {
+            return Err(diagnostics);
+        }
     }
 
     // `@defer` blocks with their `name`, outer blocks first.
@@ -9214,7 +9338,15 @@ fn compile_component_full<'a>(
     let enable_debug_locations = template_source.is_some();
     let (relative_template_path, template_source) = template_source.unzip();
 
-    let relative_context_file_path = Some(Ident::from_in(file_path, &allocator));
+    // The names of `goog.getMsg` messages contain it. With no root dirs, keep the path as given.
+    let relative_context_file_path = options
+        .root_dirs
+        .as_deref()
+        .and_then(|roots| super::source_locations::shortest_relative_path(file_path, roots));
+    let relative_context_file_path = Some(Ident::from_in(
+        relative_context_file_path.as_deref().unwrap_or(file_path),
+        &allocator,
+    ));
 
     let ingest_options = IngestOptions {
         mode,
@@ -9353,7 +9485,9 @@ fn compile_component_full<'a>(
     let compiled = compile_template(&mut job);
 
     if !job.emit_errors.is_empty() {
-        diagnostics.append(&mut job.emit_errors);
+        let template_origin =
+            TemplateOrigin::of_component(metadata, template, file_path, source, resolved_resources);
+        diagnostics.extend(emit_error_diagnostics(job.emit_errors, template, &template_origin));
         return Err(diagnostics);
     }
 
@@ -9864,7 +9998,8 @@ pub fn compile_component_template<'a>(
     diagnostics.extend(job.diagnostics.into_iter());
 
     if !job.emit_errors.is_empty() {
-        diagnostics.append(&mut job.emit_errors);
+        let template_origin = TemplateOrigin::Unknown;
+        diagnostics.extend(emit_error_diagnostics(job.emit_errors, template, &template_origin));
         return Err(diagnostics);
     }
 
@@ -9922,6 +10057,7 @@ pub fn compile_template_to_js_with_options<'a>(
         enable_let_syntax: true,
         // Always enable ICU expansion forms - Angular forces this in template.ts:152
         tokenize_expansion_forms: true,
+        syntax: TemplateSyntax::of(options.angular_version),
         ..Default::default()
     };
     let parser = HtmlParser::with_options(allocator, template, file_path, &parse_options);
@@ -9955,6 +10091,7 @@ pub fn compile_template_to_js_with_options<'a>(
         collect_comment_nodes: parse_options.collect_comment_nodes,
         angular_version: options.angular_version,
         enable_i18n_legacy_message_id_format: options.enable_i18n_legacy_message_id_format,
+        i18n_trims_message_ids: !options.i18n_preserve_whitespace_for_legacy_extraction,
     };
     let transformer = HtmlToR3Transform::new(allocator, template, r3_transform_options)
         .with_untrimmed_nodes(untrimmed);
@@ -10041,7 +10178,14 @@ pub fn compile_template_to_js_with_options<'a>(
     diagnostics.extend(job.diagnostics.into_iter());
 
     if !job.emit_errors.is_empty() {
-        diagnostics.append(&mut job.emit_errors);
+        let template_origin = TemplateOrigin::InSource {
+            path: file_path,
+            source: template,
+            offset: 0,
+            raw_offsets: None,
+            whole_file: false,
+        };
+        diagnostics.extend(emit_error_diagnostics(job.emit_errors, template, &template_origin));
         return Err(diagnostics);
     }
 
@@ -10135,6 +10279,7 @@ pub fn compile_template_for_hmr<'a>(
         enable_block_syntax: true,
         enable_let_syntax: true,
         tokenize_expansion_forms: true,
+        syntax: TemplateSyntax::of(options.angular_version),
         ..Default::default()
     };
     let parser = HtmlParser::with_options(allocator, template, file_path, &parse_options);
@@ -10166,6 +10311,7 @@ pub fn compile_template_for_hmr<'a>(
         collect_comment_nodes: parse_options.collect_comment_nodes,
         angular_version: options.angular_version,
         enable_i18n_legacy_message_id_format: options.enable_i18n_legacy_message_id_format,
+        i18n_trims_message_ids: !options.i18n_preserve_whitespace_for_legacy_extraction,
     };
     let transformer = HtmlToR3Transform::new(allocator, template, r3_transform_options)
         .with_untrimmed_nodes(untrimmed);
@@ -10228,7 +10374,8 @@ pub fn compile_template_for_hmr<'a>(
     diagnostics.extend(job.diagnostics.into_iter());
 
     if !job.emit_errors.is_empty() {
-        diagnostics.append(&mut job.emit_errors);
+        let template_origin = TemplateOrigin::Unknown;
+        diagnostics.extend(emit_error_diagnostics(job.emit_errors, template, &template_origin));
         return Err(diagnostics);
     }
 
@@ -10412,7 +10559,13 @@ fn compile_component_host_bindings<'a>(
     let component_selector = metadata.selector.clone().unwrap_or_else(|| Ident::from(""));
 
     // Convert HostMetadata to HostBindingInput
-    let input = convert_host_metadata_to_input(allocator, host, component_name, component_selector);
+    let input = convert_host_metadata_to_input(
+        allocator,
+        host,
+        component_name,
+        component_selector,
+        TemplateSyntax::of(angular_version),
+    );
 
     // Ingest and compile the host bindings with the pool starting index
     // This ensures constant names continue from where the queries left off
@@ -10443,10 +10596,11 @@ fn convert_host_metadata_to_input<'a>(
     host: &HostMetadata<'a>,
     component_name: Ident<'a>,
     component_selector: Ident<'a>,
+    syntax: TemplateSyntax,
 ) -> HostBindingInput<'a> {
     use oxc_allocator::FromIn;
 
-    let binding_parser = BindingParser::new(allocator);
+    let binding_parser = BindingParser::with_syntax(allocator, syntax);
     let empty_span = Span::empty(0);
 
     // Convert property bindings: "[class.active]" -> R3BoundAttribute
@@ -10672,8 +10826,13 @@ fn compile_host_bindings_from_input<'a>(
         selector.map(|s| Ident::from_in(s, &allocator)).unwrap_or_else(|| Ident::from(""));
 
     // Convert to HostBindingInput and compile
-    let input =
-        convert_host_metadata_to_input(allocator, &host, component_name_atom, component_selector);
+    let input = convert_host_metadata_to_input(
+        allocator,
+        &host,
+        component_name_atom,
+        component_selector,
+        TemplateSyntax::of(angular_version),
+    );
     let mut job = ingest_host_binding_with_version(
         &allocator,
         input,
@@ -10835,6 +10994,7 @@ pub fn compile_template_for_linker<'a>(
         enable_block_syntax: true,
         enable_let_syntax: true,
         tokenize_expansion_forms: true,
+        syntax: TemplateSyntax::of(angular_version),
         ..Default::default()
     };
     let parser = HtmlParser::with_options(allocator, template, file_path, &parse_options);
@@ -10939,7 +11099,8 @@ pub fn compile_template_for_linker<'a>(
     diagnostics.extend(job.diagnostics.into_iter());
 
     if !job.emit_errors.is_empty() {
-        diagnostics.append(&mut job.emit_errors);
+        let template_origin = TemplateOrigin::Unknown;
+        diagnostics.extend(emit_error_diagnostics(job.emit_errors, template, &template_origin));
         return Err(diagnostics);
     }
 

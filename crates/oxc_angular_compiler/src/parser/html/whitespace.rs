@@ -420,6 +420,7 @@ impl<'a> WhitespaceVisitor<'a> {
     fn clone_element_shallow(&self, el: &HtmlElement<'a>) -> HtmlElement<'a> {
         HtmlElement {
             name: el.name.clone(),
+            namespace: el.namespace.clone(),
             component_prefix: el.component_prefix.clone(),
             component_tag_name: el.component_tag_name.clone(),
             is_component: el.is_component,
@@ -624,15 +625,26 @@ impl<'a> WhitespaceVisitor<'a> {
 
     /// Visit an element node.
     fn visit_element(&mut self, element: &HtmlElement<'a>) -> Option<HtmlNode<'a>> {
-        let tag_name = element.name.as_str();
+        // The name without a namespace, as Angular compares the full name with the list: `<pre>` in
+        // `<svg>` is `:svg:pre`, which is trimmed. A selectorless component has that of its host tag.
+        let tag_name = if element.namespace.is_some() {
+            None
+        } else if element.is_component {
+            element.component_tag_name.as_ref().map(Ident::as_str)
+        } else {
+            Some(element.name.as_str())
+        };
 
         // Check if we should skip whitespace trimming
-        if SKIP_WS_TRIM_TAGS.contains(&tag_name) || has_preserve_whitespaces_attr(&element.attrs) {
+        if tag_name.is_some_and(|name| SKIP_WS_TRIM_TAGS.contains(&name))
+            || has_preserve_whitespaces_attr(&element.attrs)
+        {
             // Don't descend, but filter ngPreserveWhitespaces from attrs
             let attrs = self.filter_preserve_attr(&element.attrs);
             return Some(HtmlNode::Element(Box::new_in(
                 HtmlElement {
                     name: element.name.clone(),
+                    namespace: element.namespace.clone(),
                     component_prefix: element.component_prefix.clone(),
                     component_tag_name: element.component_tag_name.clone(),
                     is_component: element.is_component,
@@ -656,6 +668,7 @@ impl<'a> WhitespaceVisitor<'a> {
         Some(HtmlNode::Element(Box::new_in(
             HtmlElement {
                 name: element.name.clone(),
+                namespace: element.namespace.clone(),
                 component_prefix: element.component_prefix.clone(),
                 component_tag_name: element.component_tag_name.clone(),
                 is_component: element.is_component,
@@ -818,6 +831,23 @@ pub fn remove_whitespaces<'a>(
         }
     }
     result
+}
+
+/// Trims the children of an element with a message for its id, as Angular's `I18nMetaVisitor` does
+/// (`visitAllWithSiblings`) when it does not preserve significant whitespace.
+pub(crate) fn trim_message_whitespace<'a>(
+    allocator: &'a Allocator,
+    children: &[HtmlNode<'a>],
+) -> Vec<'a, HtmlNode<'a>> {
+    WhitespaceVisitor::new(allocator, false).visit_all(children)
+}
+
+/// [`trim_message_whitespace`] of a single ICU.
+pub(crate) fn trim_icu_whitespace<'a>(
+    allocator: &'a Allocator,
+    expansion: &HtmlExpansion<'a>,
+) -> Option<HtmlNode<'a>> {
+    WhitespaceVisitor::new(allocator, false).visit_expansion(expansion)
 }
 
 #[cfg(test)]

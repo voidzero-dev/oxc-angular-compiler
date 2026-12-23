@@ -27,9 +27,9 @@ use crate::pipeline::compilation::ComponentCompilationJob;
 #[derive(Clone)]
 struct DeferTimingConfig {
     xref: XrefId,
-    placeholder_minimum_time: Option<u32>,
-    loading_minimum_time: Option<u32>,
-    loading_after_time: Option<u32>,
+    placeholder_minimum_time: Option<f64>,
+    loading_minimum_time: Option<f64>,
+    loading_after_time: Option<f64>,
 }
 
 /// Configures defer instructions with trigger and dependency information.
@@ -91,7 +91,7 @@ pub fn configure_defer_instructions(job: &mut ComponentCompilationJob<'_>) {
 
             // minimumTime: number or null
             let min_val = match config.loading_minimum_time {
-                Some(t) => LiteralValue::Number(t as f64),
+                Some(t) => LiteralValue::Number(t),
                 None => LiteralValue::Null,
             };
             elements.push(IrExpression::Ast(Box::new_in(
@@ -105,7 +105,7 @@ pub fn configure_defer_instructions(job: &mut ComponentCompilationJob<'_>) {
 
             // afterTime: number or null
             let after_val = match config.loading_after_time {
-                Some(t) => LiteralValue::Number(t as f64),
+                Some(t) => LiteralValue::Number(t),
                 None => LiteralValue::Null,
             };
             elements.push(IrExpression::Ast(Box::new_in(
@@ -140,11 +140,7 @@ pub fn configure_defer_instructions(job: &mut ComponentCompilationJob<'_>) {
             let mut spreads = oxc_allocator::Vec::with_capacity_in(1, &allocator);
             elements.push(IrExpression::Ast(Box::new_in(
                 crate::ast::expression::AngularExpression::LiteralPrimitive(Box::new_in(
-                    LiteralPrimitive {
-                        span,
-                        source_span,
-                        value: LiteralValue::Number(min_time as f64),
-                    },
+                    LiteralPrimitive { span, source_span, value: LiteralValue::Number(min_time) },
                     &allocator,
                 )),
                 &allocator,

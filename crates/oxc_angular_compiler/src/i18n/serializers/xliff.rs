@@ -11,7 +11,9 @@ use rustc_hash::FxHashMap;
 use super::xml_helper::{XmlBuilder, XmlParser, unescape_xml};
 use super::{LoadResult, PlaceholderMapper, Serializer, SerializerError};
 use crate::ast::html::{HtmlElement, HtmlExpansion, HtmlExpansionCase, HtmlNode, HtmlText};
-use crate::i18n::ast::{Container, Icu, Message, Node, Placeholder, Text, Visitor};
+use crate::i18n::ast::{
+    Container, Icu, Message, Node, Placeholder, Text, Visitor, set_js_property,
+};
 use crate::i18n::digest;
 use crate::parser::ParseTemplateOptions;
 use crate::parser::html::HtmlParser;
@@ -230,7 +232,7 @@ impl XmlToI18n {
         for case in &expansion.cases {
             let case_nodes = self.convert_nodes(&case.expansion);
             let container = Node::Container(Container::new(case_nodes, ParseSourceSpan::default()));
-            cases.insert(case.value.to_string(), container);
+            set_js_property(&mut cases, case.value.to_string(), container);
         }
 
         Node::Icu(Icu::new(

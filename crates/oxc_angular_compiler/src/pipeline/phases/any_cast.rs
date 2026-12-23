@@ -45,7 +45,7 @@ pub fn delete_any_casts(job: &mut ComponentCompilationJob<'_>) {
         }
     }
     if wrong_argument_count.get() {
-        job.emit_errors.push(argument_count_error());
+        job.diagnostics.push(argument_count_error());
     }
 }
 

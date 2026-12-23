@@ -14,7 +14,7 @@ use rustc_hash::FxHashMap;
 
 use crate::i18n::ast::{
     Message, MessagePlaceholder, MessagePlaceholders, MessageSpan, Node as I18nNode,
-    Text as I18nText,
+    Text as I18nText, set_js_property,
 };
 use crate::i18n::parser::{I18nMessageFactory, create_i18n_message_factory};
 use crate::i18n::translation_bundle::TranslationBundle;
@@ -980,7 +980,8 @@ impl<'a> I18nVisitor<'a> {
                         })
                         .collect::<Vec<_>>()
                         .join("");
-                    icu_cases.insert(
+                    set_js_property(
+                        &mut icu_cases,
                         case.value.to_string(),
                         I18nNode::Text(I18nText::new(case_text, self.to_parse_span(case.span))),
                     );
@@ -1546,7 +1547,8 @@ impl<'a> I18nVisitor<'a> {
                             })
                             .collect::<Vec<_>>()
                             .join("");
-                        icu_cases.insert(
+                        set_js_property(
+                            &mut icu_cases,
                             case.value.to_string(),
                             I18nNode::Text(I18nText::new(case_text, self.to_parse_span(case.span))),
                         );
@@ -1661,7 +1663,8 @@ impl<'a> I18nVisitor<'a> {
                     }
                 })
                 .collect::<String>();
-            icu_cases.insert(
+            set_js_property(
+                &mut icu_cases,
                 case.value.to_string(),
                 I18nNode::Text(I18nText::new(case_text, self.to_parse_span(case.span))),
             );

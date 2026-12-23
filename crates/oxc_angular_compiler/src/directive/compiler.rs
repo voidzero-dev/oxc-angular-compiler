@@ -29,6 +29,7 @@ use crate::output::ast::{
     LiteralMapEntry, LiteralMapExpr, LiteralValue, OutputExpression, OutputStatement, ReadPropExpr,
     ReadVarExpr, StmtModifier,
 };
+use crate::parser::TemplateSyntax;
 use crate::parser::expression::BindingParser;
 use crate::pipeline::constant_pool::{ConstantPool, SharedPool};
 use crate::pipeline::emit::{
@@ -39,6 +40,7 @@ use crate::pipeline::selector::{
     parse_selector_to_r3_selector as parse_css_to_r3, r3_selector_to_output_expr,
 };
 use crate::r3::Identifiers;
+use crate::util::chars::js_trim;
 use crate::util::legacy_animation::split_legacy_animation_event_name;
 
 /// Result of compiling a directive.
@@ -679,8 +681,13 @@ fn compile_directive_host_bindings<'a>(
     let directive_selector = metadata.selector.clone().unwrap_or_else(|| Ident::from(""));
 
     // Convert R3HostMetadata to HostBindingInput
-    let input =
-        convert_r3_host_metadata_to_input(allocator, host, directive_name, directive_selector);
+    let input = convert_r3_host_metadata_to_input(
+        allocator,
+        host,
+        directive_name,
+        directive_selector,
+        TemplateSyntax::of(angular_version),
+    );
 
     // Ingest and compile the host bindings using the IR pipeline
     // Use the provided pool_starting_index to continue from where previous compilations left off
@@ -716,10 +723,11 @@ fn convert_r3_host_metadata_to_input<'a>(
     host: &R3HostMetadata<'a>,
     directive_name: Ident<'a>,
     directive_selector: Ident<'a>,
+    syntax: TemplateSyntax,
 ) -> HostBindingInput<'a> {
     use oxc_allocator::FromIn;
 
-    let binding_parser = BindingParser::new(allocator);
+    let binding_parser = BindingParser::with_syntax(allocator, syntax);
     let empty_span = Span::empty(0);
 
     // Convert property bindings: "[class.active]" -> R3BoundAttribute
@@ -881,16 +889,12 @@ pub(crate) fn classify_host_event(
     (name, event_type, None, target)
 }
 
-/// Parse an event name to extract target prefix (window:, document:, body:).
-fn parse_event_target(event_name: &str) -> (&str, Option<&str>) {
-    if let Some(rest) = event_name.strip_prefix("window:") {
-        (rest, Some("window"))
-    } else if let Some(rest) = event_name.strip_prefix("document:") {
-        (rest, Some("document"))
-    } else if let Some(rest) = event_name.strip_prefix("body:") {
-        (rest, Some("body"))
-    } else {
-        (event_name, None)
+/// The event name and the target of an event binding's name: `window:resize` is `resize` on
+/// `window`. Any text before a `:` is a target, as in Angular's `parseEventListenerName`.
+pub(crate) fn parse_event_target(event_name: &str) -> (&str, Option<&str>) {
+    match event_name.split_once(':') {
+        Some((target, name)) => (js_trim(name), Some(js_trim(target))),
+        None => (event_name, None),
     }
 }
 

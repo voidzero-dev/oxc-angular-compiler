@@ -729,19 +729,14 @@ const ANGULAR_ERRORS: &[Case] = &[
         "<p [x]=\"tag`${a; b}x${c}`\"></p>",
         &[("Missing expected } at column 8 in [tag`${a; b}x${c}`]", "1:9")],
     ),
-];
-
-/// Templates where ours knowingly differs from Angular 22.3.0, with what ours reports.
-const KNOWN_DIFFERENCES: &[Case] = &[
-    // Angular takes the text of an incomplete conditional in an interpolation from
-    // positions shifted by the `{{`'s offset (`Conditional expression ?  requires`,
-    // `Conditional expression   requires`); ours takes the expression's own text.
+    // The text of an incomplete conditional in an interpolation is taken from positions
+    // shifted by the `{{`'s offset.
     (
         "{{ a ? }}",
         &[
             ("Unexpected end of expression:  a ?  at the end of the expression [ a ? ]", "1:1"),
             (
-                "Conditional expression a ? requires all 3 expressions at the end of the expression [ a ? ]",
+                "Conditional expression ?  requires all 3 expressions at the end of the expression [ a ? ]",
                 "1:1",
             ),
         ],
@@ -749,46 +744,37 @@ const KNOWN_DIFFERENCES: &[Case] = &[
     (
         "{{ a ? b }}",
         &[(
-            "Conditional expression a ? b requires all 3 expressions at the end of the expression [ a ? b ]",
+            "Conditional expression ? b  requires all 3 expressions at the end of the expression [ a ? b ]",
             "1:1",
         )],
     ),
     (
         "xx {{ a ? b }}",
         &[(
-            "Conditional expression a ? b requires all 3 expressions at the end of the expression [ a ? b ]",
+            "Conditional expression   requires all 3 expressions at the end of the expression [ a ? b ]",
             "1:4",
         )],
     ),
     (
         "{{ 'é' ? b }}",
         &[(
-            "Conditional expression 'é' ? b requires all 3 expressions at the end of the expression [ 'é' ? b ]",
+            "Conditional expression ' ? b  requires all 3 expressions at the end of the expression [ 'é' ? b ]",
             "1:1",
         )],
     ),
     (
         "é{{ a ? b }}",
         &[(
-            "Conditional expression a ? b requires all 3 expressions at the end of the expression [ a ? b ]",
+            "Conditional expression  b  requires all 3 expressions at the end of the expression [ a ? b ]",
             "1:2",
         )],
-        // Angular reports no error for a keyed write in a binding (only `ngc`'s unknown
-        // property); ours keeps reporting it.
     ),
-    (
-        "<p [x]=\"a[0] = 1\"></p>",
-        &[("Bindings cannot contain assignments at column 6 in [a[0] = 1]", "1:9")],
-        // Angular reports `Got interpolation` only when the input starts with `{{`; ours
-        // also reports a later one.
-    ),
+    // A keyed write is allowed in a binding (only `ngc` reports an unknown property).
+    ("<p [x]=\"a[0] = 1\"></p>", &[]),
+    // `Got interpolation` is only reported when the input starts with `{{`.
     (
         "<p [x]=\"a + {{b}}\"></p>",
         &[
-            (
-                "Got interpolation ({{}}) where expression was expected at column 4 in [a + {{b}}]",
-                "1:9",
-            ),
             (
                 "Unexpected token {, expected identifier, keyword, or string at column 6 in [a + {{b}}]",
                 "1:9",
@@ -799,10 +785,6 @@ const KNOWN_DIFFERENCES: &[Case] = &[
     (
         "<p [x]=\" {{b}}\"></p>",
         &[
-            (
-                "Got interpolation ({{}}) where expression was expected at column 1 in [ {{b}}]",
-                "1:10",
-            ),
             (
                 "Unexpected token {, expected identifier, keyword, or string at column 3 in [ {{b}}]",
                 "1:10",
@@ -857,10 +839,4 @@ fn expression_errors_match_angular() {
         ANGULAR_ERRORS.len(),
         mismatches.join("\n")
     );
-}
-
-#[test]
-fn expression_errors_that_knowingly_differ_from_angular() {
-    let mismatches = mismatches(KNOWN_DIFFERENCES);
-    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }

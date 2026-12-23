@@ -1,9 +1,11 @@
 //! Miscellaneous statement generation (listener, animation, pipe, projection, etc.).
 
 use oxc_allocator::{Box, Vec as OxcVec};
+use oxc_diagnostics::OxcDiagnostic;
 use oxc_str::Ident;
 
 use crate::ir::enums::AnimationKind;
+use crate::ir::ops::ListenerOp;
 use crate::output::ast::{
     FnParam, FunctionExpr, LiteralExpr, LiteralValue, OutputExpression, OutputStatement,
 };
@@ -41,6 +43,19 @@ impl GlobalEventTarget {
             _ => None,
         }
     }
+}
+
+/// The error Angular's `reify` throws for a listener on a global target it does not know
+/// (`windows` in `(windows:resize)`). An empty target (`(:resize)`) is none.
+pub fn unknown_event_target_error(listener: &ListenerOp<'_>) -> Option<OxcDiagnostic> {
+    let target = listener.event_target.as_ref()?;
+    if target.is_empty() || GlobalEventTarget::from_str(target).is_some() {
+        return None;
+    }
+    Some(OxcDiagnostic::error(format!(
+        "Unexpected global target '{target}' defined for '{}' event. Supported list of global targets: window,document,body.",
+        listener.name
+    )))
 }
 
 /// Creates an ɵɵlistener() call statement with a handler function.

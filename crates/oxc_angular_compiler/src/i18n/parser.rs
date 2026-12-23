@@ -4,10 +4,10 @@
 //!
 //! Ported from Angular's `i18n/i18n_parser.ts`.
 
-use std::borrow::Cow;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
+use oxc_allocator::Allocator;
 use oxc_span::Span;
 use rustc_hash::FxHashMap;
 
@@ -15,12 +15,15 @@ use crate::ast::html::{
     HtmlAttribute, HtmlBlock, HtmlComponent, HtmlElement, HtmlExpansion, HtmlNode, HtmlText,
     InterpolatedToken, InterpolatedTokenType,
 };
+use crate::component::AngularVersion;
 use crate::i18n::ast::{
     BlockPlaceholder, Container, Icu, IcuPlaceholder, Message, MessagePlaceholder,
-    MessagePlaceholders, Node, Placeholder, TagPlaceholder, Text,
+    MessagePlaceholders, Node, Placeholder, TagPlaceholder, Text, set_js_property,
 };
 use crate::i18n::placeholder::PlaceholderRegistry;
-use crate::parser::html::is_void_element;
+use crate::parser::TemplateSyntax;
+use crate::parser::expression::{BindingParser, serialize_expression};
+use crate::util::lone_surrogate::push_joined;
 use crate::util::{ParseSourceFile, ParseSourceSpan};
 
 /// Context for the i18n visitor.
@@ -38,9 +41,6 @@ pub struct I18nVisitorContext {
     pub placeholder_to_message: FxHashMap<String, Message>,
     /// Source file for span conversion.
     pub source_file: Arc<ParseSourceFile>,
-    /// Full name (`:svg:svg`) of the element whose children are being visited, from which
-    /// child elements inherit their namespace.
-    pub parent_element: Option<String>,
 }
 
 impl I18nVisitorContext {
@@ -52,7 +52,6 @@ impl I18nVisitorContext {
             placeholders: MessagePlaceholders::default(),
             placeholder_to_message: FxHashMap::default(),
             source_file,
-            parent_element: None,
         }
     }
 }
@@ -72,23 +71,27 @@ pub struct I18nMessageFactory {
     retain_empty_tokens: bool,
     /// Whether to preserve expression whitespace.
     preserve_expression_whitespace: bool,
+    /// The version that expressions are normalized as (`None` is the latest).
+    angular_version: Option<AngularVersion>,
 }
 
 impl I18nMessageFactory {
     /// Creates a new message factory.
     pub fn new(retain_empty_tokens: bool, preserve_expression_whitespace: bool) -> Self {
-        Self { retain_empty_tokens, preserve_expression_whitespace }
+        Self { retain_empty_tokens, preserve_expression_whitespace, angular_version: None }
+    }
+
+    /// Normalizes expressions as the given version of Angular does.
+    #[must_use]
+    pub fn with_angular_version(mut self, angular_version: Option<AngularVersion>) -> Self {
+        self.angular_version = angular_version;
+        self
     }
 
     /// Converts HTML nodes to an i18n Message.
-    ///
-    /// `parent_element` is the full name (such as `:svg:text`) of the element whose children
-    /// these nodes are, from which child elements inherit their namespace.
-    #[expect(clippy::too_many_arguments)]
     pub fn create_message(
         &self,
         nodes: &[HtmlNode<'_>],
-        parent_element: Option<&str>,
         meaning: Option<&str>,
         description: Option<&str>,
         custom_id: Option<&str>,
@@ -96,7 +99,6 @@ impl I18nMessageFactory {
         source_file: Arc<ParseSourceFile>,
     ) -> Message {
         let mut context = I18nVisitorContext::new(source_file);
-        context.parent_element = parent_element.map(str::to_string);
         let visit_fn = visit_node_fn.unwrap_or(noop_visit_node);
 
         // Check if this is a single ICU expression
@@ -143,11 +145,9 @@ impl I18nMessageFactory {
     pub fn create_icu_message(
         &self,
         expansion: &HtmlExpansion<'_>,
-        parent_element: Option<&str>,
         source_file: Arc<ParseSourceFile>,
     ) -> Message {
         let mut context = I18nVisitorContext::new(source_file);
-        context.parent_element = parent_element.map(str::to_string);
         context.is_icu = true;
         let nodes =
             self.visit_expansion(expansion, &mut context, noop_visit_node).into_iter().collect();
@@ -215,8 +215,9 @@ impl I18nMessageFactory {
         }
         let value = text.value.as_str();
 
-        // Check if text contains interpolations
-        if value.contains("{{") && value.contains("}}") {
+        // A text node that was not parsed from a template has no tokens. The `{{ }}` of a single
+        // token (`<textarea>{{ x }}</textarea>`) is text.
+        if text.tokens.is_empty() && value.contains("{{") && value.contains("}}") {
             return Some(self.visit_text_with_interpolation(value, text.span, context));
         }
 
@@ -319,7 +320,8 @@ impl I18nMessageFactory {
                         format!("{{{{{}}}}}", expr)
                     };
 
-                    context.placeholders.insert(
+                    set_js_property(
+                        &mut context.placeholders,
                         ph_name.clone(),
                         MessagePlaceholder {
                             text: placeholder_text,
@@ -402,18 +404,18 @@ impl I18nMessageFactory {
                     let expression = token.parts.get(1).map(|a| a.as_str()).unwrap_or("");
                     let end_marker = token.parts.get(2).map(|a| a.as_str()).unwrap_or("}}");
 
+                    // Extract placeholder name from expression or use default
+                    let custom_name = extract_placeholder_name(expression);
+                    let base_name = custom_name.as_deref().unwrap_or("INTERPOLATION");
+                    let ph_name =
+                        context.placeholder_registry.get_placeholder_name(base_name, expression);
+
                     // Normalize expression if not preserving whitespace
                     let normalized = if self.preserve_expression_whitespace {
                         expression.to_string()
                     } else {
-                        expression.trim().to_string()
+                        normalize_expression(expression, self.angular_version)
                     };
-
-                    // Extract placeholder name from expression or use default
-                    let custom_name = extract_placeholder_name(&normalized);
-                    let base_name = custom_name.as_deref().unwrap_or("INTERPOLATION");
-                    let ph_name =
-                        context.placeholder_registry.get_placeholder_name(base_name, &normalized);
 
                     // Record placeholder content
                     let placeholder_text = if self.preserve_expression_whitespace {
@@ -422,7 +424,8 @@ impl I18nMessageFactory {
                         format!("{}{}{}", start_marker, normalized, end_marker)
                     };
 
-                    context.placeholders.insert(
+                    set_js_property(
+                        &mut context.placeholders,
                         ph_name.clone(),
                         MessagePlaceholder {
                             text: placeholder_text,
@@ -441,7 +444,7 @@ impl I18nMessageFactory {
                     if !text_value.is_empty() || self.retain_empty_tokens {
                         // Try to merge with previous text node
                         if let Some(Node::Text(prev)) = nodes.last_mut() {
-                            prev.value.push_str(text_value);
+                            push_joined(&mut prev.value, text_value);
                             // Extend source span to include this token
                             prev.source_span = ParseSourceSpan::from_offsets(
                                 &context.source_file,
@@ -498,7 +501,7 @@ impl I18nMessageFactory {
                 None,
             );
             let case_node = Node::Container(Container::new(case_nodes, case_span));
-            cases.insert(case.value.to_string(), case_node);
+            set_js_property(&mut cases, case.value.to_string(), case_node);
         }
 
         // Store the ICU type string as-is (for placeholder naming and serialization)
@@ -531,7 +534,8 @@ impl I18nMessageFactory {
                 .placeholder_registry
                 .get_unique_placeholder(&format!("VAR_{}", icu_type.to_uppercase()));
             icu.expression_placeholder = Some(exp_ph.clone());
-            context.placeholders.insert(
+            set_js_property(
+                &mut context.placeholders,
                 exp_ph,
                 MessagePlaceholder {
                     text: expansion.switch_value.to_string(),
@@ -552,37 +556,10 @@ impl I18nMessageFactory {
             let ph_name =
                 context.placeholder_registry.get_placeholder_name("ICU", &icu_span.to_string());
 
-            // Create a nested message containing the ICU node
-            // We clone the ICU and create a message with it set as isIcu=true
-            let mut nested_icu = icu.clone();
-            let exp_ph = context
-                .placeholder_registry
-                .get_unique_placeholder(&format!("VAR_{}", icu_type.to_uppercase()));
-            nested_icu.expression_placeholder = Some(exp_ph.clone());
-
-            let mut nested_placeholders = MessagePlaceholders::default();
-            nested_placeholders.insert(
-                exp_ph,
-                MessagePlaceholder {
-                    text: expansion.switch_value.to_string(),
-                    source_span: ParseSourceSpan::from_offsets(
-                        &context.source_file,
-                        expansion.switch_value_span.start,
-                        expansion.switch_value_span.end,
-                        None,
-                        None,
-                    ),
-                },
-            );
-
-            let nested_message = Message::new(
-                vec![Node::Icu(nested_icu)],
-                nested_placeholders,
-                FxHashMap::default(),
-                String::new(),
-                String::new(),
-                String::new(),
-            );
+            // Angular: `toI18nMessage([icu], ...)`, a message with a placeholder registry of
+            // its own.
+            let nested_message =
+                self.create_icu_message(expansion, Arc::clone(&context.source_file));
             context.placeholder_to_message.insert(ph_name.clone(), nested_message);
 
             Some(Node::IcuPlaceholder(IcuPlaceholder::new(icu, ph_name, icu_span)))
@@ -597,16 +574,14 @@ impl I18nMessageFactory {
         visit_fn: VisitNodeFn,
     ) -> Option<Node> {
         // Angular names placeholders from the element's full name (`:svg:circle`).
-        let full_name = element_full_name(element.name.as_str(), context.parent_element.as_deref());
+        let full_name = element.full_name();
         let tag_name: &str = &full_name;
-        let is_void = is_void_element(tag_name);
+        let is_void = element.is_void;
 
         let attrs = tag_placeholder_attrs(element);
 
         // Visit children first: Angular names nested tags before their parent.
-        let parent = context.parent_element.replace(full_name.to_string());
         let children = self.visit_all(&element.children, context, visit_fn);
-        context.parent_element = parent;
 
         // Generate placeholder names for the tag
         let start_name =
@@ -650,7 +625,8 @@ impl I18nMessageFactory {
         );
 
         // Record the placeholder content
-        context.placeholders.insert(
+        set_js_property(
+            &mut context.placeholders,
             start_name.clone(),
             MessagePlaceholder {
                 text: start_source_span.to_string(),
@@ -659,7 +635,8 @@ impl I18nMessageFactory {
         );
         if !is_void {
             let close_span = end_source_span.clone().unwrap_or_else(|| source_span.clone());
-            context.placeholders.insert(
+            set_js_property(
+                &mut context.placeholders,
                 close_name,
                 MessagePlaceholder { text: format!("</{tag_name}>"), source_span: close_span },
             );
@@ -736,7 +713,8 @@ impl I18nMessageFactory {
         );
 
         // Record the placeholder content
-        context.placeholders.insert(
+        set_js_property(
+            &mut context.placeholders,
             start_name.clone(),
             MessagePlaceholder {
                 text: start_source_span.to_string(),
@@ -744,7 +722,8 @@ impl I18nMessageFactory {
             },
         );
         let close_span = end_source_span.clone().unwrap_or_else(|| source_span.clone());
-        context.placeholders.insert(
+        set_js_property(
+            &mut context.placeholders,
             close_name,
             MessagePlaceholder { text: format!("</{tag_name}>"), source_span: close_span },
         );
@@ -810,7 +789,8 @@ impl I18nMessageFactory {
         );
 
         // Record the placeholder content
-        context.placeholders.insert(
+        set_js_property(
+            &mut context.placeholders,
             start_name.clone(),
             MessagePlaceholder {
                 text: start_source_span.to_string(),
@@ -818,7 +798,8 @@ impl I18nMessageFactory {
             },
         );
         let close_span = end_source_span.clone().unwrap_or_else(|| source_span.clone());
-        context.placeholders.insert(
+        set_js_property(
+            &mut context.placeholders,
             close_name,
             MessagePlaceholder {
                 text: end_source_span.map(|s| s.to_string()).unwrap_or_else(|| "}".to_string()),
@@ -838,6 +819,15 @@ pub fn create_i18n_message_factory(
     I18nMessageFactory::new(retain_empty_tokens, preserve_expression_whitespace)
 }
 
+/// Normalizes the whitespace of an expression by parsing and serializing it, which makes message
+/// ids stable when only the whitespace of the expression changes.
+fn normalize_expression(expression: &str, angular_version: Option<AngularVersion>) -> String {
+    let allocator = Allocator::default();
+    let parsed = BindingParser::with_syntax(&allocator, TemplateSyntax::of(angular_version))
+        .parse_binding(allocator.alloc_str(expression), Span::default());
+    serialize_expression(&parsed.ast, angular_version)
+}
+
 /// The attributes an element's start tag placeholder is named by.
 fn tag_placeholder_attrs(element: &HtmlElement<'_>) -> IndexMap<String, String> {
     // Convert element attributes to an IndexMap for placeholder registry (ordered for consistent serialization)
@@ -852,59 +842,12 @@ fn tag_placeholder_attrs(element: &HtmlElement<'_>) -> IndexMap<String, String> 
     attrs
 }
 
-/// The signature Angular's `PlaceholderRegistry` names an element's start tag
-/// placeholder by (`_hashTag`), for the element with full name `full_name`: two start
-/// tags with the same signature share one placeholder.
-pub(crate) fn start_tag_placeholder_signature(
-    element: &HtmlElement<'_>,
-    full_name: &str,
-) -> String {
-    PlaceholderRegistry::hash_tag(
-        full_name,
-        &tag_placeholder_attrs(element),
-        is_void_element(full_name),
-    )
-}
-
-/// The signature Angular's `PlaceholderRegistry` names a block's start placeholder by
-/// (`_hashBlock`). `@switch` has no placeholder.
-pub(crate) fn start_block_placeholder_signature(block: &HtmlBlock<'_>) -> Option<String> {
-    let name = block.name.as_str();
-    if name == "switch" {
-        return None;
-    }
-    let parameters: Vec<String> =
-        block.parameters.iter().map(|p| p.expression.to_string()).collect();
-    Some(PlaceholderRegistry::hash_block(name, &parameters))
-}
-
-/// An element's full name with its namespace prefix: explicit (`:xhtml:div`), implicit for the
-/// tag (`:svg:svg`) or inherited from its parent (`:svg:circle`), as Angular's HTML parser
-/// computes it in `_getElementFullName`.
-pub(crate) fn element_full_name<'a>(name: &'a str, parent: Option<&str>) -> Cow<'a, str> {
-    use crate::parser::html::{get_html_tag_definition, get_ns_prefix, split_ns_name};
-    if name.starts_with(':') {
-        return Cow::Borrowed(name);
-    }
-    let mut prefix = get_html_tag_definition(name).implicit_namespace_prefix;
-    if prefix.is_none()
-        && let Some(parent) = parent.filter(|parent| parent.starts_with(':'))
-        && !get_html_tag_definition(split_ns_name(parent).1).prevent_namespace_inheritance
-    {
-        prefix = get_ns_prefix(parent);
-    }
-    match prefix {
-        Some(prefix) => Cow::Owned(format!(":{prefix}:{name}")),
-        None => Cow::Borrowed(name),
-    }
-}
-
 /// Extracts a custom placeholder name from an expression if present.
 /// Looks for a trailing comment like `// i18n(ph="CUSTOM_NAME")` in the expression, allowing
 /// whitespace between the parts (`// i18n(ph = 'name')`), as Angular's `_CUSTOM_PH_EXP` does.
 ///
 /// Returns `Some(name)` if a custom placeholder name is found, `None` otherwise.
-pub(crate) fn extract_placeholder_name(expression: &str) -> Option<String> {
+fn extract_placeholder_name(expression: &str) -> Option<String> {
     // Angular: /\/\/[\s\S]*i18n[\s\S]*\([\s\S]*ph[\s\S]*=[\s\S]*("|')([\s\S]*?)\1[\s\S]*\)/
     let rest = &expression[expression.find("//")?..];
     let rest = &rest[rest.find("i18n")?..];
@@ -932,7 +875,7 @@ mod tests {
     fn test_create_simple_message() {
         let factory = create_i18n_message_factory(false, false);
         let source_file = Arc::new(ParseSourceFile::new("", "<test>"));
-        let message = factory.create_message(&[], None, None, None, None, None, source_file);
+        let message = factory.create_message(&[], None, None, None, None, source_file);
         assert!(message.nodes.is_empty());
     }
 
@@ -957,7 +900,7 @@ mod tests {
 
         let nodes = vec![HtmlNode::Text(Box::new_in(text, &&allocator))];
         let source_file = Arc::new(ParseSourceFile::new("Hello {{name}}!", "<test>"));
-        let message = factory.create_message(&nodes, None, None, None, None, None, source_file);
+        let message = factory.create_message(&nodes, None, None, None, None, source_file);
 
         // Should have one Container with Text, Placeholder, Text inside
         assert_eq!(message.nodes.len(), 1);
@@ -988,7 +931,7 @@ mod tests {
 
         let nodes = vec![HtmlNode::Text(Box::new_in(text, &&allocator))];
         let source_file = Arc::new(ParseSourceFile::new("Hello World", "<test>"));
-        let message = factory.create_message(&nodes, None, None, None, None, None, source_file);
+        let message = factory.create_message(&nodes, None, None, None, None, source_file);
 
         // Should have one Text node
         assert_eq!(message.nodes.len(), 1);
@@ -1009,7 +952,7 @@ mod tests {
 
         let nodes = vec![HtmlNode::Text(Box::new_in(text, &&allocator))];
         let source_file = Arc::new(ParseSourceFile::new("{{greeting}} {{name}}!", "<test>"));
-        let message = factory.create_message(&nodes, None, None, None, None, None, source_file);
+        let message = factory.create_message(&nodes, None, None, None, None, source_file);
 
         // Should have Container with multiple placeholders
         assert_eq!(message.nodes.len(), 1);

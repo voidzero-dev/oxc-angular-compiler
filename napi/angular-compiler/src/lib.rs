@@ -305,6 +305,13 @@ pub struct TransformOptions {
     #[napi(js_name = "enableI18nLegacyMessageIdFormat")]
     pub enable_i18n_legacy_message_id_format: Option<bool>,
 
+    /// The `i18nPreserveWhitespaceForLegacyExtraction` Angular compiler option.
+    ///
+    /// When `false`, message ids do not change with insignificant whitespace in the template.
+    /// Set it to the value that the translations were extracted with. Defaults to `true`.
+    #[napi(js_name = "i18nPreserveWhitespaceForLegacyExtraction")]
+    pub i18n_preserve_whitespace_for_legacy_extraction: Option<bool>,
+
     /// The `forbidOrphanComponents` Angular compiler option
     /// (`angularCompilerOptions.forbidOrphanComponents` in `tsconfig.json`).
     ///
@@ -327,8 +334,9 @@ pub struct TransformOptions {
     /// resolve against the working directory.
     ///
     /// When set, `ɵsetClassDebugInfo`'s `filePath` is relative to the first
-    /// root that contains the file (and left out when none does). When unset,
-    /// `filePath` is the path given to the transform.
+    /// root that contains the file (and left out when none does). The names of
+    /// `goog.getMsg` messages contain the shortest path relative to a root.
+    /// When unset, both have the path given to the transform.
     pub root_dirs: Option<Vec<String>>,
 
     /// TypeScript's `ts.sys.useCaseSensitiveFileNames`. When `false` (macOS
@@ -492,6 +500,9 @@ impl From<TransformOptions> for RustTransformOptions {
             enable_i18n_legacy_message_id_format: options
                 .enable_i18n_legacy_message_id_format
                 .unwrap_or(false),
+            i18n_preserve_whitespace_for_legacy_extraction: options
+                .i18n_preserve_whitespace_for_legacy_extraction
+                .unwrap_or(true),
             forbid_orphan_components: options.forbid_orphan_components.unwrap_or(false),
             enable_template_source_locations: options
                 .enable_template_source_locations

@@ -26,7 +26,7 @@ pub use compiler::{
     create_inputs_literal, create_outputs_literal,
 };
 pub(crate) use compiler::{
-    create_host_directive_mappings_array, create_host_directives_feature_arg,
+    create_host_directive_mappings_array, create_host_directives_feature_arg, parse_event_target,
     parse_host_property_name,
 };
 pub(crate) use decorator::evaluate_host_directives;

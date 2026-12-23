@@ -204,6 +204,28 @@ struct ReifyContext<'a> {
     core_namespace: &'a str,
 }
 
+/// Records the error of Angular's `reifyIrExpression` for an expression without content, as in
+/// `@defer (when )`.
+fn reject_empty(
+    expr: &IrExpression<'_>,
+    expressions: &ExpressionStore<'_>,
+    diagnostics: &mut Vec<OxcDiagnostic>,
+) {
+    let is_empty = match expr {
+        IrExpression::Empty(_) => true,
+        IrExpression::Ast(ast) => matches!(**ast, AngularExpression::Empty(_)),
+        IrExpression::ExpressionRef(id) => {
+            matches!(expressions.get(*id), AngularExpression::Empty(_))
+        }
+        _ => false,
+    };
+    if is_empty {
+        diagnostics.push(OxcDiagnostic::error(
+            "AssertionError: Unsupported reification of ir.Expression kind: EmptyExpr",
+        ));
+    }
+}
+
 /// Reifies IR expressions to Output AST.
 ///
 /// This phase converts all IR operations into output statements containing
@@ -473,6 +495,14 @@ fn reify_view_to_stmts<'a>(
     {
         let reifier = arrow_reifier(allocator, expressions, root_xref, ctx, pool, diagnostics);
         for op in view.update.iter_mut() {
+            let expr = match op {
+                UpdateOp::DeferWhen(op) => Some(&op.condition),
+                UpdateOp::I18nExpression(op) => Some(&op.expression),
+                _ => None,
+            };
+            if let Some(expr) = expr {
+                reject_empty(expr, expressions, &mut reifier.diagnostics.borrow_mut());
+            }
             transform_expressions_in_update_op(
                 op,
                 &|expr, _flags| reifier.reify(expr),
@@ -673,6 +703,12 @@ fn reify_create_op<'a>(
                 .event_target
                 .as_ref()
                 .and_then(|target| GlobalEventTarget::from_str(target.as_str()));
+            if let Some(error) = unknown_event_target_error(listener) {
+                diagnostics.push(match listener.base.source_span {
+                    Some(span) => error.with_label(span),
+                    None => error,
+                });
+            }
             // Use domListener in DomOnly mode when not a host listener or animation listener
             let use_dom_listener =
                 is_dom_only && !listener.host_listener && !listener.is_animation_listener;
@@ -1019,6 +1055,12 @@ fn reify_create_op<'a>(
             // The handler_ops contain a return statement with the expression
             let mut handler_stmts = OxcVec::new_in(&allocator);
             for handler_op in anim.handler_ops.iter() {
+                if let UpdateOp::Statement(op) = handler_op
+                    && let OutputStatement::Return(statement) = &op.statement
+                    && let OutputExpression::WrappedIrNode(expr) = &statement.value
+                {
+                    reject_empty(&expr.node, expressions, diagnostics);
+                }
                 if let Some(stmt) = reify_update_op(
                     &allocator,
                     core_namespace,
@@ -1951,6 +1993,8 @@ fn reify_host_create_op<'a>(
                 .event_target
                 .as_ref()
                 .and_then(|target| GlobalEventTarget::from_str(target.as_str()));
+            // Without a label: the listener has no position here.
+            diagnostics.extend(unknown_event_target_error(listener));
 
             // LegacyAnimation host listeners (from @HostListener('@trigger.phase') or
             // host: { '(@trigger.phase)': '...' }) must use ɵɵsyntheticHostListener so

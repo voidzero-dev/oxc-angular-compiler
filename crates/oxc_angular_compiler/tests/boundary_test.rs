@@ -1344,7 +1344,7 @@ static ɵcmp = /*@__PURE__*/ i0.ɵɵdefineComponent({type:App,selectors:[["app"]
   let i18n_0;
   if (((typeof ngI18nClosureMode !== "undefined") && ngI18nClosureMode)) {
     const MSG_EXTERNAL_7178488294910539188$$APP_TS_0 = goog.getMsg("Hi {$interpolation}",
-        {"interpolation":"\uFFFD0\uFFFD"});
+        {"interpolation":"\uFFFD0\uFFFD"},{original_code:{"interpolation":"{{a}}"}});
     (i18n_0 = MSG_EXTERNAL_7178488294910539188$$APP_TS_0);
   } else {
     (i18n_0 = $localize `Hi ${"\uFFFD0\uFFFD"}:INTERPOLATION:`);

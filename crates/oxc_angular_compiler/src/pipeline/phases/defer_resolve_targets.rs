@@ -17,7 +17,7 @@ use oxc_diagnostics::OxcDiagnostic;
 use rustc_hash::FxHashMap;
 
 use crate::ir::enums::{DeferOpModifierKind, DeferTriggerKind};
-use crate::ir::ops::{CreateOp, LocalRef, XrefId};
+use crate::ir::ops::{CreateOp, XrefId};
 use crate::pipeline::compilation::ComponentCompilationJob;
 
 /// Target information for resolving defer triggers.
@@ -61,7 +61,7 @@ pub fn resolve_defer_target_names(job: &mut ComponentCompilationJob<'_>) {
             let refs: FxHashMap<String, TargetInfo> = view
                 .create
                 .iter()
-                .filter_map(element_or_container)
+                .filter_map(CreateOp::element_or_container)
                 .flat_map(|(xref, local_refs)| {
                     local_refs
                         .iter()
@@ -85,7 +85,7 @@ pub fn resolve_defer_target_names(job: &mut ComponentCompilationJob<'_>) {
         .filter_map(|view| {
             let xref = view.create.iter().find_map(|op| match op {
                 CreateOp::Projection(projection) => Some(projection.xref),
-                _ => element_or_container(op).map(|(xref, _)| xref),
+                _ => op.element_or_container_xref(),
             })?;
             Some((view.xref, TargetInfo { xref }))
         })
@@ -192,24 +192,4 @@ pub fn resolve_defer_target_names(job: &mut ComponentCompilationJob<'_>) {
     }
 
     job.diagnostics.extend(diagnostics);
-}
-
-/// The xref and the local references of an op that creates an element or a container, which
-/// includes the embedded views of `<ng-template>` and of the control flow blocks.
-///
-/// Mirrors Angular's `isElementOrContainerOp`.
-fn element_or_container<'b, 'a>(op: &'b CreateOp<'a>) -> Option<(XrefId, &'b [LocalRef<'a>])> {
-    match op {
-        CreateOp::Element(op) => Some((op.xref, &op.local_refs)),
-        CreateOp::ElementStart(op) => Some((op.xref, &op.local_refs)),
-        CreateOp::Container(op) => Some((op.xref, &op.local_refs)),
-        CreateOp::ContainerStart(op) => Some((op.xref, &op.local_refs)),
-        CreateOp::Template(op) => Some((op.xref, &op.local_refs)),
-        CreateOp::Conditional(op) => Some((op.xref, &op.local_refs)),
-        CreateOp::ConditionalBranch(op) => Some((op.xref, &op.local_refs)),
-        // These two can't have local references.
-        CreateOp::RepeaterCreate(op) => Some((op.xref, &[])),
-        CreateOp::BoundaryCreate(op) => Some((op.xref, &[])),
-        _ => None,
-    }
 }

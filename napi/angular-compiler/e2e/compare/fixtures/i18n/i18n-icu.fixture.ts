@@ -231,4 +231,23 @@ export class I18nNestedIcuRepeatedPipeComponent {
     `.trim(),
     expectedFeatures: ['ɵɵi18nStart', 'ɵɵi18nEnd', 'ɵɵpipe'],
   },
+  {
+    name: 'i18n-icu-markup-in-escaped-literal',
+    category: 'i18n',
+    description: 'ICU markup in a string literal with escapes: ngtsc keeps their backslashes',
+    className: 'I18nIcuEscapedMarkupComponent',
+    type: 'full-transform',
+    sourceCode: `
+import { Component } from '@angular/core';
+
+@Component({
+  selector: 'app-i18n-icu-escaped-markup',
+  template: '{status, select, active {<b title=\\'yes\\'>Active</b>} other {Unknown}}',
+})
+export class I18nIcuEscapedMarkupComponent {
+  status = 'active';
+}
+    `.trim(),
+    expectedFeatures: ['ɵɵi18n', 'ɵɵi18nExp', 'ɵɵi18nPostprocess'],
+  },
 ]

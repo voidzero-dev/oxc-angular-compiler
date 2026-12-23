@@ -8,6 +8,8 @@
 use rustc_hash::FxHashMap;
 use std::sync::OnceLock;
 
+use crate::util::lone_surrogate::{push_joined, stored};
+
 /// Angular-specific pseudo-entity for non-breaking space.
 /// Uses Private Use Area unicode character 0xE500.
 pub const NGSP_UNICODE: char = '\u{E500}';
@@ -26,22 +28,31 @@ pub fn get_named_entities() -> &'static FxHashMap<&'static str, &'static str> {
 /// - Hex numeric: `&#x7B;` -> `{`
 pub fn decode_entity(entity: &str) -> Option<String> {
     // Strip & and ; if present
-    let name = entity.trim_start_matches('&').trim_end_matches(';');
+    let name = entity.strip_prefix('&').unwrap_or(entity);
+    let name = name.strip_suffix(';').unwrap_or(name);
 
     // Check for numeric entity
-    if name.starts_with('#') {
-        let rest = &name[1..];
-        let code_point = if rest.starts_with('x') || rest.starts_with('X') {
-            // Hex: &#xABC;
-            u32::from_str_radix(&rest[1..], 16).ok()?
-        } else {
-            // Decimal: &#123;
-            rest.parse::<u32>().ok()?
-        };
-        char::from_u32(code_point).map(|c| c.to_string())
-    } else {
+    let Some(digits) = name.strip_prefix('#') else {
         // Named entity
-        get_named_entities().get(name).map(|s| s.to_string())
+        return get_named_entities().get(name).map(|s| s.to_string());
+    };
+    let (digits, radix) = match digits.strip_prefix(['x', 'X']) {
+        Some(digits) => (digits, 16), // Hex: &#xABC;
+        None => (digits, 10),         // Decimal: &#123;
+    };
+    // `from_str_radix` allows a sign before the digits, a character reference does not.
+    if digits.starts_with('+') {
+        return None;
+    }
+    decode_code_point(u32::from_str_radix(digits, radix).ok()?)
+}
+
+/// The string JavaScript's `String.fromCodePoint` gives, a lone surrogate stored as `util::lone_surrogate`
+/// describes. None for a value past U+10FFFF, where it throws.
+pub(super) fn decode_code_point(code_point: u32) -> Option<String> {
+    match u16::try_from(code_point) {
+        Ok(unit @ 0xD800..=0xDFFF) => Some(stored(unit)),
+        _ => char::from_u32(code_point).map(String::from),
     }
 }
 
@@ -84,7 +95,7 @@ pub fn decode_entities_in_string(s: &str) -> String {
             if let Some(end) = entity_end_byte {
                 let entity = &remaining[..=end];
                 if let Some(decoded) = decode_entity(entity) {
-                    result.push_str(&decoded);
+                    push_joined(&mut result, &decoded);
                     // Skip past the entity in the outer iterator.
                     // Use char count (not byte offset) since .next() advances by character.
                     for _ in 0..chars_after_ampersand {

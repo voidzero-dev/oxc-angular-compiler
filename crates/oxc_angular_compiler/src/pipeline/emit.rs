@@ -275,17 +275,21 @@ pub fn compile_template<'a>(
 
     // Collect declarations from job.pool constants and statements
     let declarations = take_pool_declarations(&mut job.pool);
-    job.emit_errors.extend(take_errors(&mut job.diagnostics));
+    let error = take_error(&mut job.diagnostics);
+    // The host bindings come first.
+    if job.emit_errors.is_empty() {
+        job.emit_errors.extend(error);
+    }
 
     TemplateCompilationResult { template_fn, declarations }
 }
 
-/// Takes the errors out of a job's `diagnostics`. Angular throws where a phase reports one,
-/// so the class has no definition then.
-fn take_errors(
-    diagnostics: &mut std::vec::Vec<OxcDiagnostic>,
-) -> impl Iterator<Item = OxcDiagnostic> {
-    diagnostics.extract_if(.., |diagnostic| diagnostic.severity == Severity::Error)
+/// Takes the errors out of a job's `diagnostics` and returns the first. Angular throws there,
+/// so the class has no definition, and the later errors are not found.
+fn take_error(diagnostics: &mut std::vec::Vec<OxcDiagnostic>) -> Option<OxcDiagnostic> {
+    diagnostics
+        .extract_if(.., |diagnostic| diagnostic.severity == Severity::Error)
+        .reduce(|first, _| first)
 }
 
 /// Declares the pooled constants and moves the statements (shared and child
@@ -1506,6 +1510,30 @@ fn convert_ast_for_pure_function_body<'a>(
             LiteralExpr { value: LiteralValue::Undefined, source_span: None },
             &allocator,
         )),
+        AngularExpression::TypeofExpression(e) => OutputExpression::Typeof(Box::new_in(
+            crate::output::ast::TypeofExpr {
+                expr: Box::new_in(
+                    convert_ast_for_pure_function_body(allocator, &e.expression, params),
+                    &allocator,
+                ),
+                source_span: None,
+            },
+            &allocator,
+        )),
+        AngularExpression::VoidExpression(e) => OutputExpression::Void(Box::new_in(
+            crate::output::ast::VoidExpr {
+                expr: Box::new_in(
+                    convert_ast_for_pure_function_body(allocator, &e.expression, params),
+                    &allocator,
+                ),
+                source_span: None,
+            },
+            &allocator,
+        )),
+        // Angular strips the parentheses, which no constant needs
+        AngularExpression::ParenthesizedExpression(e) => {
+            convert_ast_for_pure_function_body(allocator, &e.expression, params)
+        }
         // For property reads on implicit receiver, convert to ctx.property
         AngularExpression::PropertyRead(prop) => {
             if matches!(&prop.receiver, AngularExpression::ImplicitReceiver(_)) {
@@ -1699,7 +1727,7 @@ pub fn compile_host_bindings<'a>(
     // In Angular TS, template and host binding share the same ConstantPool,
     // so host binding pure functions get emitted alongside template constants.
     let declarations = take_pool_declarations(&mut job.pool);
-    let errors = take_errors(&mut job.diagnostics).collect();
+    let errors = take_error(&mut job.diagnostics).into_iter().collect();
 
     HostBindingCompilationResult { host_binding_fn, host_attrs, host_vars, declarations, errors }
 }

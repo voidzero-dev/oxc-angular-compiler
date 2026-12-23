@@ -267,6 +267,14 @@ export interface PluginOptions {
   enableI18nLegacyMessageIdFormat?: boolean
 
   /**
+   * Angular's `i18nPreserveWhitespaceForLegacyExtraction` compiler option. When
+   * `false`, message ids do not change with insignificant whitespace in the
+   * template. Set it to the value that the translations were extracted with.
+   * Default: `true`, as in ngtsc.
+   */
+  i18nPreserveWhitespaceForLegacyExtraction?: boolean
+
+  /**
    * Angular's `forbidOrphanComponents` compiler option: each component's
    * `ɵsetClassDebugInfo` call gets `forbidOrphanRendering: true`, so in dev mode
    * (with JIT support) the runtime throws NG0981 when a non-standalone component
@@ -327,7 +335,7 @@ export interface PluginOptions {
   /**
    * The `rootDirs` compiler option: the project roots that output paths are
    * relative to (`ɵsetClassDebugInfo`'s `filePath`, the `ɵɵattachSourceLocations`
-   * path), like ngtsc's `getProjectRelativePath`. Relative entries resolve
+   * path, the names of `goog.getMsg` messages), like ngtsc's. Relative entries resolve
    * against `workspaceRoot`. Default: `[workspaceRoot]`, like ngtsc, which falls
    * back to the working directory (in an Angular CLI build, the workspace root),
    * so library files of a monorepo outside the app's Vite `root` still get one.
@@ -385,6 +393,7 @@ const MODULE_CACHE_IDLE_MS = 250
 const TSCONFIG_OPTIONS = [
   'preserveWhitespaces',
   'enableI18nLegacyMessageIdFormat',
+  'i18nPreserveWhitespaceForLegacyExtraction',
   'forbidOrphanComponents',
   'strictInjectionParameters',
   'strictStandalone',
@@ -574,6 +583,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     compilationMode: options.compilationMode ?? 'full',
     preserveWhitespaces: options.preserveWhitespaces,
     enableI18nLegacyMessageIdFormat: options.enableI18nLegacyMessageIdFormat ?? false,
+    i18nPreserveWhitespaceForLegacyExtraction:
+      options.i18nPreserveWhitespaceForLegacyExtraction ?? true,
     forbidOrphanComponents: options.forbidOrphanComponents ?? false,
     strictInjectionParameters: options.strictInjectionParameters ?? false,
     strictStandalone: options.strictStandalone ?? false,
@@ -1166,6 +1177,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       compilationMode: pluginOptions.compilationMode,
       preserveWhitespaces: pluginOptions.preserveWhitespaces,
       enableI18nLegacyMessageIdFormat: pluginOptions.enableI18nLegacyMessageIdFormat,
+      i18nPreserveWhitespaceForLegacyExtraction:
+        pluginOptions.i18nPreserveWhitespaceForLegacyExtraction,
       forbidOrphanComponents: pluginOptions.forbidOrphanComponents,
       strictInjectionParameters: pluginOptions.strictInjectionParameters,
       strictStandalone: pluginOptions.strictStandalone,
@@ -1407,6 +1420,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     const used: Record<(typeof TSCONFIG_OPTIONS)[number], boolean | string> = {
       preserveWhitespaces: pluginOptions.preserveWhitespaces ?? false,
       enableI18nLegacyMessageIdFormat: pluginOptions.enableI18nLegacyMessageIdFormat,
+      i18nPreserveWhitespaceForLegacyExtraction:
+        pluginOptions.i18nPreserveWhitespaceForLegacyExtraction,
       forbidOrphanComponents: pluginOptions.forbidOrphanComponents,
       strictInjectionParameters: pluginOptions.strictInjectionParameters,
       strictStandalone: pluginOptions.strictStandalone,

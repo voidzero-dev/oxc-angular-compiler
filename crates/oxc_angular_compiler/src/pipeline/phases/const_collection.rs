@@ -96,6 +96,8 @@ struct ElementAttributes<'a> {
     i18n: std::vec::Vec<Ident<'a>>,
     /// The ngProjectAs selector value (if present).
     project_as: Option<Ident<'a>>,
+    /// Whether an ngProjectAs has no string literal value, on which Angular throws.
+    has_invalid_project_as: bool,
 }
 
 impl<'a> ElementAttributes<'a> {
@@ -117,6 +119,7 @@ impl<'a> ElementAttributes<'a> {
             template: std::vec::Vec::new(),
             i18n: std::vec::Vec::new(),
             project_as: None,
+            has_invalid_project_as: false,
         }
     }
 
@@ -167,19 +170,20 @@ impl<'a> ElementAttributes<'a> {
             return;
         }
 
+        // Store the value of ngProjectAs for special handling. It must be a string literal,
+        // neither a binding (`[ngProjectAs]="x"`) nor translated.
+        if attr.name.as_str() == "ngProjectAs" {
+            match self.extract_attribute_value(attr) {
+                Some(AttributeValue::String(value)) => self.project_as = Some(value),
+                _ => self.has_invalid_project_as = true,
+            }
+        }
+
         match attr.binding_kind {
             BindingKind::Attribute => {
                 // For attributes, we store namespace, name, and value
                 // Extract the actual value from the expression if available
                 let value = self.extract_attribute_value(attr);
-
-                // Check for ngProjectAs attribute - store its value for special handling
-                // ngProjectAs must have a string literal value, not an i18n variable reference
-                if attr.name.as_str() == "ngProjectAs" {
-                    if let Some(AttributeValue::String(ref val)) = value {
-                        self.project_as = Some(val.clone());
-                    }
-                }
 
                 self.attributes.push((attr.namespace.clone(), attr.name.clone(), value));
             }
@@ -453,6 +457,13 @@ fn serialize_attributes<'a>(
                 &allocator,
             ));
             elements.push(ConstValue::Expression(selector_array));
+        } else {
+            // Angular's `literalOrArrayLiteral(undefined)` for an empty ngProjectAs.
+            elements.push(ConstValue::Number(AttributeMarker::ProjectAs as i32 as f64));
+            elements.push(ConstValue::Expression(OutputExpression::Literal(Box::new_in(
+                LiteralExpr { value: LiteralValue::Undefined, source_span: None },
+                &allocator,
+            ))));
         }
     }
 
@@ -580,6 +591,17 @@ fn serialize_attributes_to_array_expr<'a>(
                 LiteralArrayExpr { entries: selector_elements, source_span: None },
                 &allocator,
             )));
+        } else {
+            // Angular's `literalOrArrayLiteral(undefined)` for an empty ngProjectAs.
+            for value in [
+                LiteralValue::Number(AttributeMarker::ProjectAs as i32 as f64),
+                LiteralValue::Undefined,
+            ] {
+                entries.push(OutputExpression::Literal(Box::new_in(
+                    LiteralExpr { value, source_span: None },
+                    &allocator,
+                )));
+            }
         }
     }
 
@@ -725,6 +747,7 @@ pub fn collect_element_consts(job: &mut ComponentCompilationJob<'_>) {
     let view_xrefs: std::vec::Vec<_> = job.all_views().map(|v| v.xref).collect();
 
     // First pass: Collect extracted attributes from all views and remove them
+    let mut has_invalid_project_as = false;
     for view_xref in &view_xrefs {
         if let Some(view) = job.view_mut(*view_xref) {
             let mut cursor = view.create.cursor_front();
@@ -735,6 +758,7 @@ pub fn collect_element_consts(job: &mut ComponentCompilationJob<'_>) {
                             ElementAttributes::new(allocator, core_namespace, compatibility)
                         });
                         attrs.add(attr);
+                        has_invalid_project_as |= attrs.has_invalid_project_as;
                         true
                     } else {
                         false
@@ -750,6 +774,10 @@ pub fn collect_element_consts(job: &mut ComponentCompilationJob<'_>) {
                 }
             }
         }
+    }
+
+    if has_invalid_project_as {
+        job.emit_error("ngProjectAs must have a string literal value");
     }
 
     // Second pass (2a): Iterate ops in exact order and collect xrefs
@@ -852,7 +880,9 @@ pub fn collect_element_consts(job: &mut ComponentCompilationJob<'_>) {
     // Second pass (2b): Assign const indices in collected order
     // This is where we actually call add_const, matching Angular's getConstIndex call order
     let mut element_const_indices: FxHashMap<XrefId, u32> = FxHashMap::default();
-    let mut projection_attrs: FxHashMap<XrefId, Ident<'_>> = FxHashMap::default();
+    let mut projection_attrs: FxHashMap<XrefId, OutputExpression<'_>> = FxHashMap::default();
+    let pools_projection_attributes =
+        job.angular_version.is_none_or(|v| v.pools_projection_attributes());
 
     for xref_item in &xrefs_to_assign {
         match xref_item {
@@ -860,21 +890,19 @@ pub fn collect_element_consts(job: &mut ComponentCompilationJob<'_>) {
                 if let Some(attrs) = all_element_attrs.get(xref) {
                     if !attrs.is_empty() {
                         let attr_array = serialize_attributes_to_array_expr(allocator, attrs);
-                        // Angular v22 (rc.3+) pools projection attributes into the
+                        // Angular pools projection attributes into the
                         // shared const pool (`_cN`) instead of emitting them inline,
                         // matching `getConstLiteral(attrArray, true)` in Angular's
                         // const_collection.ts (angular/angular@2891f7e). This phase
                         // runs after `generate_projection_def`, so the projectionDef
                         // and ngContentSelectors consts are pooled first and the
                         // projection attrs land at the next `_cN`, as in the goldens.
-                        let pooled = job.pool.get_const_literal(attr_array, true);
-                        let pooled_name = match pooled {
-                            OutputExpression::ReadVar(rv) => rv.name.clone(),
-                            _ => unreachable!(
-                                "ConstantPool::get_const_literal must return OutputExpression::ReadVar"
-                            ),
+                        let attributes = if pools_projection_attributes {
+                            job.pool.get_const_literal(attr_array, true)
+                        } else {
+                            attr_array
                         };
-                        projection_attrs.insert(*xref, pooled_name);
+                        projection_attrs.insert(*xref, attributes);
                     }
                 }
             }
@@ -903,15 +931,7 @@ pub fn collect_element_consts(job: &mut ComponentCompilationJob<'_>) {
                         // It's possible for multiple projection ops to reference the same xref
                         // (e.g. across conditional branches). Avoid consuming the pooled attrs so
                         // every matching projection op receives the same const reference.
-                        if let Some(pooled_name) = projection_attrs.get(&proj.xref) {
-                            proj.attributes = Some(OutputExpression::ReadVar(Box::new_in(
-                                crate::output::ast::ReadVarExpr {
-                                    name: pooled_name.clone(),
-                                    source_span: None,
-                                },
-                                &allocator,
-                            )));
-                        }
+                        proj.attributes = projection_attrs.remove(&proj.xref);
                     }
                     CreateOp::ElementStart(elem) => {
                         if let Some(&idx) = element_const_indices.get(&elem.xref) {

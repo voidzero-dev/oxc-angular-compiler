@@ -212,6 +212,34 @@ pub enum CreateOp<'a> {
     Statement(CreateStatementOp<'a>),
 }
 
+impl<'a> CreateOp<'a> {
+    /// The xref and the local references of an op that creates an element or a container, which
+    /// includes the embedded views of `<ng-template>` and of the control flow blocks. Attributes
+    /// can target these.
+    ///
+    /// Mirrors Angular's `isElementOrContainerOp`.
+    pub fn element_or_container(&self) -> Option<(XrefId, &[LocalRef<'a>])> {
+        match self {
+            CreateOp::Element(op) => Some((op.xref, &op.local_refs)),
+            CreateOp::ElementStart(op) => Some((op.xref, &op.local_refs)),
+            CreateOp::Container(op) => Some((op.xref, &op.local_refs)),
+            CreateOp::ContainerStart(op) => Some((op.xref, &op.local_refs)),
+            CreateOp::Template(op) => Some((op.xref, &op.local_refs)),
+            CreateOp::Conditional(op) => Some((op.xref, &op.local_refs)),
+            CreateOp::ConditionalBranch(op) => Some((op.xref, &op.local_refs)),
+            // These two can't have local references.
+            CreateOp::RepeaterCreate(op) => Some((op.xref, &[])),
+            CreateOp::BoundaryCreate(op) => Some((op.xref, &[])),
+            _ => None,
+        }
+    }
+
+    /// The xref of an op that creates an element or a container.
+    pub fn element_or_container_xref(&self) -> Option<XrefId> {
+        self.element_or_container().map(|(xref, _)| xref)
+    }
+}
+
 impl<'a> Op for CreateOp<'a> {
     fn kind(&self) -> OpKind {
         match self {
@@ -1098,11 +1126,11 @@ pub struct DeferOp<'a> {
     /// Resolved error template slot.
     pub error_slot: Option<SlotId>,
     /// Placeholder minimum time.
-    pub placeholder_minimum_time: Option<u32>,
+    pub placeholder_minimum_time: Option<f64>,
     /// Loading minimum time.
-    pub loading_minimum_time: Option<u32>,
+    pub loading_minimum_time: Option<f64>,
     /// Loading after time.
-    pub loading_after_time: Option<u32>,
+    pub loading_after_time: Option<f64>,
     /// Placeholder config expression (wraps [minimumTime] as ConstCollectedExpr).
     /// Set by defer_configs phase; resolved to ConstReference by const collection phase.
     pub placeholder_config: Option<Box<'a, IrExpression<'a>>>,
@@ -1209,6 +1237,9 @@ pub struct I18nMessageOp<'a> {
     /// The serialized message string for goog.getMsg and $localize.
     /// Contains the message text with placeholder markers like "{$interpolation}".
     pub message_string: Option<Ident<'a>>,
+    /// The name and template source of each placeholder, for the `original_code` of
+    /// `goog.getMsg`.
+    pub placeholder_sources: Vec<'a, (Ident<'a>, Ident<'a>)>,
     /// For an ICU sub-message, its `$localize` id, written on the parent's ICU placeholder.
     pub associated_message_id: Option<Ident<'a>>,
     /// Legacy message ids, written in the `$localize` metadata block.

@@ -21,6 +21,8 @@ use oxc_str::{Ident, JSStr};
 const MARK: char = '\u{FDD0}';
 /// The second character of a stored lone code unit `0xD800`.
 const BASE: u32 = 0x10_F800;
+/// The length in bytes of a stored lone surrogate: every second character takes four.
+pub(crate) const STORED_LEN: usize = MARK.len_utf8() + 4;
 
 /// `value` as a `&str`, with each lone surrogate stored as described above.
 pub(crate) fn js_str_to_str(value: JSStr<'_>) -> Cow<'_, str> {
@@ -112,6 +114,35 @@ pub fn push_lone_surrogate(out: &mut String, unit: u16) {
     out.push(char::from_u32(BASE + u32::from(unit.saturating_sub(0xD800))).unwrap_or(MARK));
 }
 
+/// Appends `text` to `out` as JavaScript's `+` does: a high surrogate that ends `out` and a low one that
+/// starts `text` make their character.
+pub(crate) fn push_joined(out: &mut String, text: &str) {
+    match joined(out, text) {
+        Some((character, rest)) => {
+            out.truncate(out.len() - STORED_LEN);
+            out.push(character);
+            out.push_str(rest);
+        }
+        None => out.push_str(text),
+    }
+}
+
+/// Whether [`push_joined`] makes one character of the end of `before` and the start of `after`.
+pub(crate) fn is_joined(before: &str, after: &str) -> bool {
+    joined(before, after).is_some()
+}
+
+/// The character a high surrogate at the end of `before` and a low one at the start of `after` make, and the rest
+/// of `after`.
+fn joined<'s>(before: &str, after: &'s str) -> Option<(char, &'s str)> {
+    let rest = after.strip_prefix(MARK)?;
+    let low = rest.chars().next().and_then(stored_unit)?;
+    let high = before.get(before.len().checked_sub(STORED_LEN)?..)?;
+    let high = high.strip_prefix(MARK)?.chars().next().and_then(stored_unit)?;
+    let character = char::decode_utf16([high, low]).next()?.ok()?;
+    Some((character, &after[STORED_LEN..]))
+}
+
 /// The length of `s` in UTF-16 code units, a stored lone surrogate counting
 /// as the one unit it stands for (as JavaScript's `length`).
 pub fn utf16_len(s: &str) -> usize {
@@ -150,6 +181,22 @@ fn stored_unit(c: char) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joins_the_halves_of_a_character() {
+        let join = |a: &str, b: &str| {
+            let mut out = a.to_string();
+            push_joined(&mut out, b);
+            assert_eq!(is_joined(a, b), out.len() != a.len() + b.len());
+            out
+        };
+        let (high, low) = (stored(0xD83D), stored(0xDE00));
+        assert_eq!(join(&format!("a{high}"), &format!("{low}b")), "a\u{1F600}b");
+        assert_eq!(join(&low, &high), format!("{low}{high}"));
+        assert_eq!(join(&high, "b"), format!("{high}b"));
+        assert_eq!(join("", &low), low);
+        assert_eq!(join("\u{1F600}", &low), format!("\u{1F600}{low}"));
+    }
 
     #[test]
     fn round_trips_lone_surrogates() {

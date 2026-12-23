@@ -80,21 +80,23 @@ impl AngularVersion {
         self.major >= 19
     }
 
-    /// Check if this version supports `ɵɵconditionalCreate`/`ɵɵconditionalBranchCreate` (v20.0.0+).
+    /// Check if this version supports `ɵɵconditionalCreate`/`ɵɵconditionalBranchCreate`
+    /// (v20.0.0-next.4+).
     ///
     /// Angular v20 introduced `ɵɵconditionalCreate` and `ɵɵconditionalBranchCreate`
     /// instructions for `@if`/`@switch` blocks. Earlier versions use `ɵɵtemplate` instead.
     pub fn supports_conditional_create(&self) -> bool {
-        self.major >= 20
+        self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Next(4))).is_ge()
     }
 
-    /// Check if this version supports standalone `ɵɵinterpolate*` instructions (v20.0.0+).
+    /// Check if this version supports standalone `ɵɵinterpolate*` instructions (v20.0.0-rc.2+).
     ///
     /// Angular v20 introduced standalone `ɵɵinterpolate1`–`ɵɵinterpolateV` instructions
     /// used as nested calls within `ɵɵproperty`/`ɵɵattribute`. Earlier versions use
     /// combined `ɵɵpropertyInterpolate*`/`ɵɵattributeInterpolate*` instructions.
+    /// `@angular/compiler@20.0.0-rc.2` itself does so for attributes only, and rc.3 for all.
     pub fn supports_value_interpolation(&self) -> bool {
-        self.major >= 20
+        self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Rc(2))).is_ge()
     }
 
     /// Check if an interpolation call drops a trailing `""` argument when no
@@ -117,12 +119,12 @@ impl AngularVersion {
         self.cmp_release(&Self::new(20, 2, 0).with_prerelease(Prerelease::Next(2))).is_ge()
     }
 
-    /// Check if this version supports `ɵɵdomProperty` (v20.0.0+).
+    /// Check if this version supports `ɵɵdomProperty` (v20.0.0-next.5+).
     ///
     /// Angular v20 introduced `ɵɵdomProperty` for host/DomOnly property bindings.
     /// Earlier versions use `ɵɵhostProperty` instead.
     pub fn supports_dom_property(&self) -> bool {
-        self.major >= 20
+        self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Next(5))).is_ge()
     }
 
     /// Check if this version supports `ɵɵanimateEnter`/`ɵɵanimateLeave` (v20.2.0+).
@@ -216,6 +218,12 @@ impl AngularVersion {
     /// Before, a forward `@let` read became `undefined`, and the `track` one stayed.
     pub fn supports_invalid_instruction(&self) -> bool {
         self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Next(4))).is_ge()
+    }
+
+    /// Check if the expression serializer prints `- -a` with its space, not as `--a`
+    /// (v22.3.0-next.0+, which has the `--` operator).
+    pub fn separates_unary_operators(&self) -> bool {
+        self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Next(0))).is_ge()
     }
 
     /// Check if `animate.leave` needs `ɵɵAnimationsFeature()` (v20.2.0 to v20.3.0).
@@ -555,6 +563,56 @@ impl AngularVersion {
         self.at_22_2_2_cutoff_or_later()
     }
 
+    /// Check if the element preparser drops `<script>` in every namespace
+    /// (`:xml:script`), not only `:svg:script` (v22.2.2+ / v22.3.0-next.1+).
+    pub fn strips_script_in_any_namespace(&self) -> bool {
+        self.at_22_2_2_cutoff_or_later()
+    }
+
+    /// Check if the element preparser drops `:math:script` (v22.1.2+ /
+    /// v22.2.0-next.2+; not 21.2.28 or 20.3.36).
+    pub fn strips_math_script(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(22, 1, 2),
+            Self::new(22, 2, 0).with_prerelease(Prerelease::Next(2)),
+        ])
+    }
+
+    /// Check if an attribute binding on `<ng-container>` is an error (v20.3.3+ /
+    /// v21.0.0-next.6+; not in the 19.x line).
+    pub fn rejects_ng_container_attribute_bindings(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(20, 3, 3),
+            Self::new(21, 0, 0).with_prerelease(Prerelease::Next(6)),
+        ])
+    }
+
+    /// Check if `i18n-on*` is an error, as the attribute may be an event handler (v20.3.27+ /
+    /// v21.2.19+ / v22.0.2+ / v22.1.0-next.1+; not in the 19.x line).
+    pub fn rejects_i18n_event_attributes(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(20, 3, 27),
+            Self::new(21, 2, 19),
+            Self::new(22, 0, 2),
+            Self::new(22, 1, 0).with_prerelease(Prerelease::Next(1)),
+        ])
+    }
+
+    /// Check if the attributes of `<ng-content>` are a shared constant (v21.2.16+ /
+    /// v22.0.0-rc.3+; angular/angular@2891f7e) and not an array in `ɵɵprojection(...)`.
+    pub fn pools_projection_attributes(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(21, 2, 16),
+            Self::new(22, 0, 0).with_prerelease(Prerelease::Rc(3)),
+        ])
+    }
+
+    /// Check if the parser drops the leading colon of a tag or attribute name (before
+    /// v22.3.0-rc.0): `<b :foo>` has the attribute `foo`. Later versions keep and reject it.
+    pub fn drops_leading_colon_of_names(&self) -> bool {
+        !self.rejects_namespaced_event_attribute_bindings()
+    }
+
     /// Check if this version sanitizes two-way property bindings
     /// (`[(innerHTML)]`, `[(href)]`, ...).
     ///
@@ -749,7 +807,7 @@ impl AngularVersion {
     /// A version on a listed `major.minor` line compares against that line's
     /// cutoff; a version newer than every listed line has the fix; a version
     /// on any other line does not.
-    fn fixed_since(&self, cutoffs: &[AngularVersion]) -> bool {
+    pub(crate) fn fixed_since(&self, cutoffs: &[AngularVersion]) -> bool {
         if let Some(cutoff) =
             cutoffs.iter().find(|c| c.major == self.major && c.minor == self.minor)
         {
@@ -1032,6 +1090,10 @@ pub struct ComponentMetadata<'a> {
 
     /// Which literal `@Component.deferredImports` is written as, if any.
     pub deferred_imports_form: Option<DeferredImportsForm>,
+
+    /// Where `@Component.foreignImports` (components of other frameworks) is, unless it is
+    /// empty. The compiler does not support it.
+    pub foreign_imports: Option<Span>,
 
     /// The object form of `@Component.deferredImports` (Angular v22.2+):
     /// each block name with the classes its list names, in source order.
@@ -1429,6 +1491,7 @@ impl<'a> ComponentMetadata<'a> {
             raw_imports: None,
             deferred_imports: Vec::new_in(&allocator),
             deferred_imports_form: None,
+            foreign_imports: None,
             deferred_imports_by_block: Vec::new_in(&allocator),
             deferred_import_refs: Vec::new_in(&allocator),
             deferred_import_mentions: Vec::new_in(&allocator),

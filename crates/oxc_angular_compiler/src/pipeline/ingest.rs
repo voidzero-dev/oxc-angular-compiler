@@ -1018,6 +1018,13 @@ fn ingest_node<'a>(job: &mut ComponentCompilationJob<'a>, view_xref: XrefId, nod
         R3Node::BoundaryErrorBlock(_) => {
             // Error blocks are handled by the parent boundary block
         }
+        R3Node::ContentBlock(block) => {
+            // Only a foreign component can have one.
+            job.diagnostics.push(
+                OxcDiagnostic::error("Unsupported template node: ContentBlock")
+                    .with_label(block.source_span),
+            );
+        }
         R3Node::Component(component) => {
             // Only a selectorless parse produces these, and the pipeline cannot compile
             // them. Angular's ingest skips them without a word; reporting the node keeps
@@ -1088,6 +1095,12 @@ fn ingest_bound_text<'a>(
 
     if let Some(view) = job.view_mut(view_xref) {
         view.create.push(text_op);
+    }
+
+    // Angular throws here for the text of `<textarea>{{ x }}</textarea>` in an i18n block: the
+    // message holds it as a text, not as placeholders.
+    if matches!(&bound_text.i18n, Some(I18nMeta::Node(I18nNode::Text(_)))) {
+        job.emit_error("Unhandled i18n metadata type for text interpolation: Text");
     }
 
     // Extract i18n placeholders from the bound text's i18n metadata
@@ -1212,22 +1225,19 @@ fn ingest_icu<'a>(job: &mut ComponentCompilationJob<'a>, view_xref: XrefId, icu:
         view.create.push(start_op);
     }
 
-    // Process vars (bound text expressions)
-    // In Rust, vars is typed as HashMap<Ident, R3BoundText> so no runtime check needed
+    // Angular goes through `Object.entries({...icu.vars, ...icu.placeholders})`, which lists the
+    // names that are array indexes (`// i18n(ph="1")`) first.
+    let mut placeholders = icu.placeholders.into_iter().peekable();
+    while let Some((placeholder_name, placeholder)) =
+        placeholders.next_if(|(name, _)| crate::i18n::ast::js_array_index(name).is_some())
+    {
+        ingest_icu_placeholder(job, view_xref, placeholder_name, placeholder);
+    }
     for (placeholder_name, bound_text) in icu.vars {
         ingest_bound_text(job, view_xref, bound_text, Some(placeholder_name));
     }
-
-    // Process placeholders (text or bound text)
-    for (placeholder_name, placeholder) in icu.placeholders {
-        match placeholder {
-            R3IcuPlaceholder::Text(text) => {
-                ingest_text(job, view_xref, text, Some(placeholder_name));
-            }
-            R3IcuPlaceholder::BoundText(bound_text) => {
-                ingest_bound_text(job, view_xref, bound_text, Some(placeholder_name));
-            }
-        }
+    for (placeholder_name, placeholder) in placeholders {
+        ingest_icu_placeholder(job, view_xref, placeholder_name, placeholder);
     }
 
     // Create IcuEndOp
@@ -1238,6 +1248,19 @@ fn ingest_icu<'a>(job: &mut ComponentCompilationJob<'a>, view_xref: XrefId, icu:
 
     if let Some(view) = job.view_mut(view_xref) {
         view.create.push(end_op);
+    }
+}
+
+/// Ingests a placeholder of an ICU: a text or an interpolation.
+fn ingest_icu_placeholder<'a>(
+    job: &mut ComponentCompilationJob<'a>,
+    view_xref: XrefId,
+    name: Ident<'a>,
+    placeholder: R3IcuPlaceholder<'a>,
+) {
+    match placeholder {
+        R3IcuPlaceholder::Text(text) => ingest_text(job, view_xref, text, Some(name)),
+        R3IcuPlaceholder::BoundText(text) => ingest_bound_text(job, view_xref, text, Some(name)),
     }
 }
 
@@ -1480,10 +1503,17 @@ fn ingest_element<'a>(
     }
 }
 
+/// Whether the static attribute `name` is a `class` or `style` that `later` repeats. Angular's
+/// `deduplicateTextBindings` keeps only the last one; static attributes are extracted before that
+/// phase here.
+fn is_repeated_class_or_style(name: &Ident<'_>, later: &[R3TextAttribute<'_>]) -> bool {
+    matches!(name.as_str(), "class" | "style") && later.iter().any(|attr| attr.name == *name)
+}
+
 /// Ingests static attributes from R3TextAttribute, preserving i18n metadata.
 ///
 /// This version takes R3TextAttribute directly so it can access the i18n field.
-/// For i18n-marked text attributes (e.g., `tooltip="text" i18n-tooltip="@@same-key"`),
+/// For i18n-marked text attributes (e.g., `tooltip="text" i18n-tooltip="same-key"`),
 /// we create an i18n_message xref to ensure proper context assignment in later phases.
 ///
 /// Ported from Angular's ingestElementBindings which passes attr.i18n to createBindingOp
@@ -1502,8 +1532,11 @@ fn ingest_static_attributes_with_i18n<'a>(
     // Before v20.2 a static `animate.*` is a plain attribute.
     let animate = job.angular_version.is_none_or(|v| v.supports_animate_instructions());
 
-    for attr in attributes {
+    for (index, attr) in attributes.iter().enumerate() {
         let name = attr.name.clone();
+        if is_repeated_class_or_style(&name, &attributes[index + 1..]) {
+            continue;
+        }
         let value = attr.value.clone();
         // `domSchema.securityContext(tag, attr.name, true)` in Angular's ingest.
         let security_context = crate::schema::get_security_context_for(
@@ -1816,14 +1849,13 @@ fn ingest_binding_owned<'a>(
         }
         // Angular's `ir.Interpolation` constructor throws when the message has placeholders
         // but not one per expression, e.g. `title="{{x}} {{x}}" i18n-title` (one unique
-        // placeholder, two expressions). Same in 19.2.25 to 22.4.0-next.1. Angular stops at
-        // the first one, so report only the first.
+        // placeholder, two expressions). Same in 19.2.25 to 22.4.0-next.1.
         if let AngularExpression::Interpolation(interp) = &input.value {
             let (placeholders, expressions) = (i18n_placeholders.len(), interp.expressions.len());
-            if placeholders != 0 && placeholders != expressions && job.emit_errors.is_empty() {
-                job.emit_errors.push(OxcDiagnostic::error(format!(
+            if placeholders != 0 && placeholders != expressions {
+                job.emit_error(format!(
                     "Expected {expressions} placeholders to match interpolation expression count, but got {placeholders}"
-                )));
+                ));
             }
         }
         convert_interpolation_to_ir_with_i18n_placeholders(job, input.value, i18n_placeholders)
@@ -2302,6 +2334,7 @@ fn ingest_template<'a>(
                 // Structural template attributes (e.g., ngForOf from *ngFor="let item of items")
                 ingest_binding_owned(job, view_xref, xref, input, true);
             }
+            R3TemplateAttr::Text(attr) if is_repeated_class_or_style(&attr.name, &attributes) => {}
             R3TemplateAttr::Text(attr) => {
                 // Static structural template attributes (e.g., ngFor from *ngFor="let item of items")
                 // Process inline to preserve ordering
@@ -2404,9 +2437,7 @@ fn ingest_template<'a>(
         } else {
             // For explicit <ng-template>, process bindings normally.
             // These are not structural template attributes, so use false.
-            let namespaced =
-                job.angular_version.is_none_or(|v| v.binds_namespaced_names_as_attributes());
-            let input = ng_template_binding_as_property(allocator, input, namespaced);
+            let input = ng_template_binding_as_property(input);
             ingest_binding_owned(job, view_xref, xref, input, false);
         }
     }
@@ -2561,31 +2592,12 @@ fn ingest_template<'a>(
 /// Angular's `createTemplateBinding` turns a dynamic attribute, class or style binding on a
 /// plain `<ng-template>` into a property binding.
 ///
-/// The name and security context are set the way Angular's binding parser sets them, since a
-/// property binding uses both: an attribute keeps its namespace as `:ns:name`, a style binding
-/// is `STYLE` and a class binding is `NONE`.
-///
-/// With `namespaced` (22.3.0-rc.0+), a `[:ns:name]` binding is an attribute named `:ns:name`
-/// already, which is kept.
-fn ng_template_binding_as_property<'a>(
-    allocator: &'a Allocator,
-    mut input: R3BoundAttribute<'a>,
-    namespaced: bool,
-) -> R3BoundAttribute<'a> {
+/// The security context is set the way Angular's binding parser sets it, since a property
+/// binding uses it: a style binding is `STYLE` and a class binding is `NONE`.
+fn ng_template_binding_as_property(mut input: R3BoundAttribute<'_>) -> R3BoundAttribute<'_> {
     use crate::ast::expression::BindingType;
     match input.binding_type {
-        BindingType::Attribute => {
-            let is_ns_name = namespaced
-                && crate::parser::html::split_ns_name(input.name.as_str())
-                    .0
-                    .is_some_and(|ns| !ns.is_empty());
-            if let Some(idx) = input.name.as_str().find(':').filter(|_| !is_ns_name) {
-                let name = input.name.as_str();
-                let merged =
-                    crate::parser::html::merge_ns_and_name(Some(&name[..idx]), &name[idx + 1..]);
-                input.name = Ident::from(allocator.alloc_str(&merged));
-            }
-        }
+        BindingType::Attribute => {}
         BindingType::Class => input.security_context = SecurityContext::None,
         BindingType::Style => input.security_context = SecurityContext::Style,
         _ => return input,
@@ -2607,7 +2619,10 @@ fn ingest_content<'a>(
     content: R3Content<'a>,
 ) {
     let allocator = job.allocator;
-    let xref = job.allocate_xref_id();
+
+    if matches!(&content.i18n, Some(I18nMeta::Message(_))) {
+        job.emit_error("Unhandled i18n metadata type for element: Message");
+    }
 
     // Handle fallback content if ng-content has meaningful children.
     // Ported from Angular's ingestContent (lines 408-422 in ingest.ts):
@@ -2635,6 +2650,9 @@ fn ingest_content<'a>(
     } else {
         None
     };
+
+    // After the fallback content, as the names of generated variables contain the ids.
+    let xref = job.allocate_xref_id();
 
     // Angular: createProjectionOp(id, content.selector, content.i18n, ...)
     let i18n_placeholder = match &content.i18n {
@@ -5231,6 +5249,7 @@ mod tests {
             id: Ident::from(""),
             legacy_ids: Vec::new_in(&&allocator),
             message_string: Ident::from(""),
+            placeholder_sources: Vec::new_in(&&allocator),
             associated_message_id: Ident::from(""),
         });
 

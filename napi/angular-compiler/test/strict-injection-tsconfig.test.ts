@@ -185,6 +185,7 @@ describe('other compiler options in the tsconfig', () => {
   const ALL = {
     preserveWhitespaces: true,
     enableI18nLegacyMessageIdFormat: true,
+    i18nPreserveWhitespaceForLegacyExtraction: false,
     forbidOrphanComponents: true,
     strictStandalone: true,
     enableTemplateSourceLocations: true,
@@ -200,9 +201,7 @@ describe('other compiler options in the tsconfig', () => {
     const root = project(ALL)
     const logged = await about(root, { angularVersion: V22 })
     expect(logged.map((message) => /`(.*?)`/.exec(message)?.[1])).toEqual(
-      ['preserveWhitespaces', 'enableI18nLegacyMessageIdFormat', 'forbidOrphanComponents']
-        .concat(['strictStandalone', 'enableTemplateSourceLocations', 'legacyOptionalChaining'])
-        .map((option) => `${option}: true`),
+      Object.entries(ALL).map(([option, value]) => `${option}: ${value}`),
     )
     expect(await about(root, { angularVersion: V22, ...ALL })).toEqual([])
   })
