@@ -37,6 +37,8 @@ use super::decorator_errors::{
     directive_argument_error, find_service_decorator, injectable_error, ng_module_errors,
     pipe_error, primary_decorator, service_error, strict_standalone_error, undecorated_class_error,
 };
+#[cfg(feature = "cross_file_elision")]
+use super::decorator_metadata::DecoratorMetadata;
 use super::definition::{const_value_to_expression, generate_component_definitions};
 use super::hoist::{collect_hoist_edits, program_has_angular_decorated_class};
 use super::host_directive_errors::{FileInfo, host_directive_errors};
@@ -215,7 +217,8 @@ pub struct TransformOptions {
     /// includes the file is used. A tsconfig that can't be found, read or
     /// parsed is ignored. With `cross_file_elision` or
     /// `resolve_imported_values`, its `lib` and `target` also tell whether
-    /// `Iterator` has a value (es2025, esnext).
+    /// `Iterator` has a value (es2025, esnext), and its
+    /// `emitDecoratorMetadata` applies to the classes lowered for JIT.
     #[cfg(feature = "cross_file_elision")]
     pub tsconfig_path: Option<std::path::PathBuf>,
 
@@ -1443,6 +1446,8 @@ struct JitClassInfo {
     /// the class's __decorate call, after the class decorators (TypeScript's
     /// order).
     param_decorator_texts: std::vec::Vec<(usize, String)>,
+    /// What `emitDecoratorMetadata` adds to the class decorators.
+    metadata: std::vec::Vec<MetadataCall>,
     /// Non-Angular member decorators that need __decorate() calls.
     non_angular_member_decorators: std::vec::Vec<JitNonAngularMemberDecorator>,
     /// Whether the class becomes `let X = class X {}` with an `X = __decorate(...)`:
@@ -1475,6 +1480,12 @@ impl JitClassInfo {
                 .non_angular_member_decorators
                 .iter()
                 .any(|m| !m.param_decorator_texts.is_empty())
+    }
+
+    /// Whether it needs `__metadata`.
+    fn has_metadata(&self) -> bool {
+        !self.metadata.is_empty()
+            || self.non_angular_member_decorators.iter().any(|m| !m.metadata.is_empty())
     }
 }
 
@@ -1549,6 +1560,25 @@ struct JitDecoratorScope<'s> {
     /// class moves.
     nested: &'s [Edit],
     angular_version: Option<AngularVersion>,
+    /// With `emitDecoratorMetadata`.
+    metadata: Option<&'s dyn TypeMetadata>,
+}
+
+/// The arguments of a `__metadata` call: a key and a type.
+pub(super) type MetadataCall = (&'static str, String);
+
+/// What `emitDecoratorMetadata` adds to the decorators TypeScript lowers. It
+/// takes the types of other files (see `decorator_metadata`).
+pub(super) trait TypeMetadata {
+    /// What it adds to the decorators of `class`.
+    fn of_class(&self, class: &oxc_ast::ast::Class<'_>) -> std::vec::Vec<MetadataCall>;
+
+    /// What it adds to the decorators of `element`, a member of `class`.
+    fn of_member(
+        &self,
+        class: &oxc_ast::ast::Class<'_>,
+        element: &oxc_ast::ast::ClassElement<'_>,
+    ) -> std::vec::Vec<MetadataCall>;
 }
 
 impl JitDecoratorScope<'_> {
@@ -1668,6 +1698,8 @@ struct JitNonAngularMemberDecorator {
     decorator_texts: std::vec::Vec<String>,
     /// The decorators of a method's parameters, by the parameter's index.
     param_decorator_texts: std::vec::Vec<(usize, String)>,
+    /// What `emitDecoratorMetadata` adds to the decorators.
+    metadata: std::vec::Vec<MetadataCall>,
 }
 
 /// How a member's `__decorate` call names the member, as TypeScript's
@@ -1966,6 +1998,8 @@ fn extract_all_jit_member_decorators(
                 );
             }
         }
+        let member_metadata =
+            || scope.metadata.map(|types| types.of_member(class, element)).unwrap_or_default();
         // The initializer, if ngtsc looks for an initializer API in it.
         let signal_initializer = initializer.filter(|init| {
             synthesize_signal_apis
@@ -2037,6 +2071,7 @@ fn extract_all_jit_member_decorators(
                         .map(|decorator| scope.text(source, decorator.expression.span()))
                         .collect(),
                     param_decorator_texts,
+                    metadata: member_metadata(),
                 });
                 continue;
             }
@@ -2161,6 +2196,7 @@ fn extract_all_jit_member_decorators(
                 is_property,
                 decorator_texts,
                 param_decorator_texts,
+                metadata: member_metadata(),
             });
         }
     }
@@ -3963,8 +3999,14 @@ const PARAM_HELPER: &str = " || function (paramIndex, decorator) {
 };
 ";
 
-/// The local names the lowered classes call TypeScript's `__decorate` and
-/// `__param` by. TypeScript's `importHelpers` imports a helper under a unique
+/// TypeScript's `__metadata`, without `importHelpers`.
+const METADATA_HELPER: &str = r#" || function (k, v) {
+    if (typeof Reflect === "object" && typeof Reflect.metadata === "function") return Reflect.metadata(k, v);
+};
+"#;
+
+/// The local names the lowered classes call TypeScript's `__decorate`,
+/// `__param` and `__metadata` by. TypeScript's `importHelpers` imports a helper under a unique
 /// name: the helper's own name unless an identifier of the file has that text
 /// (a binding, a reference, a property or type name, anywhere in the file),
 /// else the first free `__decorate_1`, `__decorate_2`, ... A string or comment
@@ -3972,6 +4014,23 @@ const PARAM_HELPER: &str = " || function (paramIndex, decorator) {
 struct JitHelperNames {
     decorate: String,
     param: String,
+    metadata: String,
+}
+
+/// Which helpers besides `__decorate` the lowered classes of a file need.
+#[derive(Clone, Copy)]
+struct JitHelperUses {
+    param: bool,
+    metadata: bool,
+}
+
+impl JitHelperUses {
+    fn of(classes: &[JitClassInfo]) -> Self {
+        Self {
+            param: classes.iter().any(JitClassInfo::has_param_decorators),
+            metadata: classes.iter().any(JitClassInfo::has_metadata),
+        }
+    }
 }
 
 impl JitHelperNames {
@@ -3981,7 +4040,7 @@ impl JitHelperNames {
         struct Collector(rustc_hash::FxHashSet<String>);
         impl Collector {
             fn note(&mut self, name: &str) {
-                if name.starts_with("__decorate") || name.starts_with("__param") {
+                if ["__decorate", "__param", "__metadata"].iter().any(|h| name.starts_with(h)) {
                     self.0.insert(name.to_string());
                 }
             }
@@ -4014,17 +4073,27 @@ impl JitHelperNames {
                 .find(|name| !collector.0.contains(name))
                 .expect("a free name")
         };
-        Self { decorate: unique("__decorate"), param: unique("__param") }
+        Self {
+            decorate: unique("__decorate"),
+            param: unique("__param"),
+            metadata: unique("__metadata"),
+        }
     }
 
     /// Declares the helpers where TypeScript does without `importHelpers`: at
     /// the top of the file, below its directives, or the comments that have an
-    /// empty line below them. `__param` only when `needs_param`.
-    fn declarations_edit(&self, needs_param: bool, source: &str, program: &Program<'_>) -> Edit {
+    /// empty line below them.
+    fn declarations_edit(&self, uses: JitHelperUses, source: &str, program: &Program<'_>) -> Edit {
         let mut text =
             format!("var {} = (this && this.__decorate){DECORATE_HELPER}", self.decorate);
-        if needs_param {
+        if uses.param {
             text.push_str(&format!("var {} = (this && this.__param){PARAM_HELPER}", self.param));
+        }
+        if uses.metadata {
+            text.push_str(&format!(
+                "var {} = (this && this.__metadata){METADATA_HELPER}",
+                self.metadata
+            ));
         }
         let last_directive = program.directives.last().map(|directive| directive.span.end);
         let above = last_directive
@@ -4045,15 +4114,23 @@ impl JitHelperNames {
         decorators.iter().map(|(index, text)| format!("{}({index}, {text})", self.param))
     }
 
-    /// The `import { __decorate, __param } from "tslib";` line, with
-    /// `__param` only when `needs_param`.
-    fn tslib_import(&self, needs_param: bool) -> String {
+    /// The `__metadata("design:type", X)` of what `emitDecoratorMetadata` adds.
+    fn metadata_calls(&self, metadata: &[MetadataCall]) -> impl Iterator<Item = String> {
+        metadata.iter().map(|(key, value)| format!("{}(\"{key}\", {value})", self.metadata))
+    }
+
+    /// The `import { __decorate, __param, __metadata } from "tslib";` line,
+    /// with the helpers in use.
+    fn tslib_import(&self, uses: JitHelperUses) -> String {
         let specifier = |name: &str, local: &str| {
             if name == local { name.to_string() } else { format!("{name} as {local}") }
         };
         let mut specifiers = vec![specifier("__decorate", &self.decorate)];
-        if needs_param {
+        if uses.param {
             specifiers.push(specifier("__param", &self.param));
+        }
+        if uses.metadata {
+            specifiers.push(specifier("__metadata", &self.metadata));
         }
         format!("import {{ {} }} from \"tslib\";\n", specifiers.join(", "))
     }
@@ -4461,6 +4538,7 @@ fn collect_jit_class_info<'a>(
         member_decorators: std::vec::Vec::new(),
         all_class_decorator_texts,
         param_decorator_texts: std::vec::Vec::new(),
+        metadata: std::vec::Vec::new(),
         non_angular_member_decorators: std::vec::Vec::new(),
         restructure: false,
         namespace: None,
@@ -4497,6 +4575,9 @@ fn read_jit_class_members(
         info.has_angular_decorator || params.iter().any(|p| !p.decorators.is_empty())
     });
     info.param_decorator_texts = param_decorator_texts;
+    if !info.all_class_decorator_texts.is_empty() || !info.param_decorator_texts.is_empty() {
+        info.metadata = scope.metadata.map(|types| types.of_class(class)).unwrap_or_default();
+    }
 
     // Extract Angular and non-Angular member decorators.
     (
@@ -4693,6 +4774,7 @@ fn jit_class_edits(
         let desc = if member_dec.is_property { "void 0" } else { "null" };
         let mut decorators = member_dec.decorator_texts.clone();
         decorators.extend(helpers.param_calls(&member_dec.param_decorator_texts));
+        decorators.extend(helpers.metadata_calls(&member_dec.metadata));
         after_class.push_str(&format!(
             "{}([{}], {}, {}, {});\n",
             helpers.decorate,
@@ -4710,6 +4792,7 @@ fn jit_class_edits(
         .iter()
         .cloned()
         .chain(param_decorator_texts)
+        .chain(helpers.metadata_calls(&jit_info.metadata))
         .collect::<std::vec::Vec<_>>()
         .join(",\n    ");
     if !all_decorator_text.is_empty() {
@@ -4888,11 +4971,16 @@ fn transform_angular_file_jit(
     // errors are dropped, as in the AOT path. ngtsc's source-file rules
     // (UNSUPPORTED_INITIALIZER_API_USAGE) are part of its type check, which a
     // JIT build doesn't run.
-    let semantic = oxc_semantic::SemanticBuilder::new().build(&parser_ret.program).semantic;
+    let semantic = oxc_semantic::SemanticBuilder::new()
+        // For the type of an enum (see `decorator_metadata`).
+        .with_enum_eval(source.contains("enum"))
+        .build(&parser_ret.program)
+        .semantic;
     let scope = JitDecoratorScope {
         scoping: Some(semantic.scoping()),
         nested: &[],
         angular_version: options.angular_version,
+        ..Default::default()
     };
 
     // Build an import map so `find_angular_decorator` can verify that a bare
@@ -4912,30 +5000,36 @@ fn transform_angular_file_jit(
     #[cfg(feature = "cross_file_elision")]
     let string_consts = match &cross_file_analyzer {
         Some(analyzer) => {
-            let ends =
-                imported_type_ends(&parser_ret.program, &mut import_map, analyzer, path, None);
-            result.dependencies.extend(analyzer.take_value_dependencies());
-            ends.record(string_consts)
+            imported_type_ends(&parser_ret.program, &mut import_map, analyzer, path, None)
+                .record(string_consts)
         }
         None => string_consts,
+    };
+
+    #[cfg(feature = "cross_file_elision")]
+    let decorator_metadata = DecoratorMetadata::new(
+        semantic.scoping(),
+        &string_consts,
+        cross_file_analyzer.as_ref(),
+        path,
+        strict_by_default(options),
+    );
+    #[cfg(feature = "cross_file_elision")]
+    let scope = JitDecoratorScope {
+        metadata: decorator_metadata.as_ref().map(|types| types as &dyn TypeMetadata),
+        ..scope
     };
 
     // With `resolve_imported_values`, reads of other files' ambient `const
     // enum`s are inlined, and exports with no runtime value dropped.
     #[cfg(feature = "cross_file_elision")]
     let imported_enum_reads = cross_file_analyzer.as_ref().map(|analyzer| {
-        let reads = super::ambient_enum_reads::collect_imported_reads(
+        super::ambient_enum_reads::collect_imported_reads(
             &parser_ret.program,
             semantic.scoping(),
             analyzer,
             path,
-        );
-        result.dependencies.extend(analyzer.take_value_dependencies());
-        // Else their order depends on which file was compiled first.
-        if options.module_cache.is_some() {
-            result.dependencies.sort_unstable();
-        }
-        reads
+        )
     });
     #[cfg(not(feature = "cross_file_elision"))]
     let imported_enum_reads: Option<super::ambient_enum_reads::ImportedEnumReads> = None;
@@ -5063,6 +5157,15 @@ fn transform_angular_file_jit(
         jit_class_nodes.push(class);
     }
 
+    #[cfg(feature = "cross_file_elision")]
+    if let Some(analyzer) = &cross_file_analyzer {
+        result.dependencies.extend(analyzer.take_value_dependencies());
+        // Else their order depends on which file was compiled first.
+        if options.module_cache.is_some() {
+            result.dependencies.sort_unstable();
+        }
+    }
+
     if !has_angular_class {
         // No Angular classes found, return source as-is
         if options.sourcemap {
@@ -5084,11 +5187,11 @@ fn transform_angular_file_jit(
     let mut additional_imports = String::new();
     // `__param` lowers a parameter decorator that isn't Angular's.
     let helpers = JitHelperNames::new(&parser_ret.program);
-    let needs_param = jit_classes.iter().any(JitClassInfo::has_param_decorators);
+    let helper_uses = JitHelperUses::of(&jit_classes);
     if imports_helpers(options, path) {
-        additional_imports.push_str(&helpers.tslib_import(needs_param));
+        additional_imports.push_str(&helpers.tslib_import(helper_uses));
     } else {
-        edits.push(helpers.declarations_edit(needs_param, source, &parser_ret.program));
+        edits.push(helpers.declarations_edit(helper_uses, source, &parser_ret.program));
     }
     if !core_namespace_imported
         && jit_classes_need_angular_core_namespace(&jit_classes, core_namespace.as_str())
@@ -5548,6 +5651,15 @@ fn transform_angular_file_aot(
         }
         _ => string_consts,
     };
+    // For the `jit: true` classes.
+    #[cfg(feature = "cross_file_elision")]
+    let decorator_metadata = DecoratorMetadata::new(
+        semantic.scoping(),
+        &string_consts,
+        cross_file_analyzer.as_ref(),
+        path,
+        strict_by_default(options),
+    );
     // With `verbatimModuleSyntax`, imports used only in types stay.
     #[cfg(feature = "cross_file_elision")]
     let verbatim_module_syntax =
@@ -5556,9 +5668,8 @@ fn transform_angular_file_aot(
     if verbatim_module_syntax {
         import_elision_mut.keep_type_uses();
     } else if let Some(analyzer) = &cross_file_analyzer
-        // TypeScript 6, which Angular 22 needs, is strict by default.
-        && let Some(strict_null_checks) = analyzer
-            .emits_decorator_metadata(options.angular_version.is_none_or(|version| version.major >= 22))
+        && let Some(strict_null_checks) =
+            analyzer.emits_decorator_metadata(strict_by_default(options))
     {
         import_elision_mut.keep_decorator_metadata_types(
             &parser_ret.program,
@@ -6028,6 +6139,10 @@ fn transform_angular_file_aot(
                     initializer_apis_are_lowered(class, jit_kind),
                     JitDecoratorScope {
                         angular_version: options.angular_version,
+                        #[cfg(feature = "cross_file_elision")]
+                        metadata: decorator_metadata
+                            .as_ref()
+                            .map(|types| types as &dyn TypeMetadata),
                         ..Default::default()
                     },
                 );
@@ -7677,11 +7792,11 @@ fn transform_angular_file_aot(
     let mut additional_imports = String::new();
     let mut jit_needs_core_ns = false;
     if let Some(helpers) = jit_helpers.as_ref().filter(|_| !jit_classes.is_empty()) {
-        let needs_param = jit_classes.iter().any(JitClassInfo::has_param_decorators);
+        let helper_uses = JitHelperUses::of(&jit_classes);
         if imports_helpers(options, path) {
-            additional_imports.push_str(&helpers.tslib_import(needs_param));
+            additional_imports.push_str(&helpers.tslib_import(helper_uses));
         } else {
-            jit_edits.push(helpers.declarations_edit(needs_param, source, &parser_ret.program));
+            jit_edits.push(helpers.declarations_edit(helper_uses, source, &parser_ret.program));
         }
         let (core_namespace, core_namespace_imported) = jit_core_namespace
             .unwrap_or_else(|| jit_angular_core_namespace(&parser_ret.program, allocator));
@@ -8352,6 +8467,13 @@ fn read_tsconfig<T>(
     let project = project_file(path, options)
         .and_then(|file| super::cross_file_elision::project_tsconfig_file(tsconfig, &file));
     Some(read(project.as_deref().unwrap_or(tsconfig)))
+}
+
+/// Whether a project that doesn't say so has `strict` types: with TypeScript
+/// 6, which Angular 22 needs.
+#[cfg(feature = "cross_file_elision")]
+fn strict_by_default(options: &TransformOptions) -> bool {
+    options.angular_version.is_none_or(|version| version.major >= 22)
 }
 
 /// Whether the helpers of lowered decorators come from `tslib` (see

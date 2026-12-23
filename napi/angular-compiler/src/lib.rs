@@ -487,8 +487,9 @@ pub struct TransformOptions {
     /// and to read `lib` / `target` (whether the global `Iterator` has a
     /// value), following `extends`; under a tsconfig that lists `references`,
     /// the referenced project that includes the file is used. A tsconfig that
-    /// can't be found, read or parsed is ignored. Read once per process and
-    /// again when one of its files changes.
+    /// can't be found, read or parsed is ignored. Its `emitDecoratorMetadata`
+    /// applies to the classes of JIT mode and those with `jit: true`. Read once
+    /// per process and again when one of its files changes.
     pub tsconfig_path: Option<String>,
 
     /// `fileReplacements`, as in `angular.json`: absolute path of a replaced

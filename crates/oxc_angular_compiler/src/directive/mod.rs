@@ -67,6 +67,7 @@ pub(crate) use enclosing::EnclosingBindings;
 #[cfg(feature = "cross_file_elision")]
 pub(crate) use evaluator::{
     Budget, ImportValueResolver, StaticValue, TransformFunction, imported_transform_type,
+    is_es_global,
 };
 pub(crate) use evaluator::{
     Evaluator, ForeignRef, RefKind, Value, evaluate_boolean, evaluate_core_enum,

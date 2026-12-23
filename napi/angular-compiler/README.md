@@ -206,7 +206,7 @@ interface TransformOptions {
   // standalone (default: true)
   compileNonExportedClasses?: boolean
   // TypeScript's option, for the classes of JIT mode and those with `jit: true`:
-  // import __decorate and __param from tslib, not declare them in each file
+  // import __decorate, __param and __metadata from tslib, not declare them in each file
   // (default: the tsconfig's value where other files are read, else false)
   importHelpers?: boolean
   // TypeScript's option, for JIT mode, whose output is JavaScript: false runs the
@@ -224,6 +224,8 @@ interface TransformOptions {
   // Evaluate decorator metadata imported from other files (as ngtsc does)
   resolveImportedValues?: boolean
   baseDir?: string
+  // Used where other files are read: `paths`, `baseUrl`, `customConditions`,
+  // `lib`, and for the classes of JIT mode `emitDecoratorMetadata`
   tsconfigPath?: string
 }
 ```
