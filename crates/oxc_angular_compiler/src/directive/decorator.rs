@@ -2020,7 +2020,7 @@ fn injectable_requires_valid_ctor(decorator: &Decorator<'_>) -> Option<bool> {
 /// needs a valid constructor; not a `@Pipe` or `@NgModule`. A class with
 /// both a component and an injectable decorator gets both errors.
 /// `injectable_only` checks the `@Injectable` alone (a class oxc keeps as
-/// is). Same logic in @angular/compiler-cli 19.2.15, 20.3.15, 21.2.27 and
+/// is, or one whose component or directive metadata has an error). Same logic in @angular/compiler-cli 19.2.15, 20.3.15, 21.2.27 and
 /// 22.3.0.
 ///
 /// Each handler reads only the first decorator of its kind, as ngtsc's

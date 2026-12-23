@@ -5293,7 +5293,9 @@ fn transform_angular_file_aot(
         // constructor on its own, whatever the class's other decorators do
         // (a @Service conflict, `jit: true`, a nested class kept as is), and
         // the component, directive and injectable handlers check an inherited
-        // one (NG2016). `injectable_only` for a class oxc keeps as is.
+        // one (NG2016). `injectable_only` for a class oxc keeps as is, and
+        // one whose component or directive metadata has an error: ngtsc
+        // doesn't resolve it.
         let strict_errors = |injectable_only: bool| {
             let mut errors = std::vec::Vec::new();
             if options.strict_injection_parameters {
@@ -5513,7 +5515,7 @@ fn transform_angular_file_aot(
                 }
             }
             let has_errors = result.diagnostics.len() > errors_before;
-            result.diagnostics.extend(strict_errors(false));
+            result.diagnostics.extend(strict_errors(has_errors));
 
             if let Some(mut metadata) = extract_component_metadata(
                 &allocator,

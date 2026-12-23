@@ -273,6 +273,32 @@ export function make(v: string) {{
     );
 }
 
+/// ngtsc resolves no component or directive whose metadata has an error, so
+/// only its `@Injectable` is checked (22.3.3). A template error comes later.
+#[test]
+fn failed_metadata_is_not_resolved() {
+    let body = format!(
+        "{ABS_BASE}\
+declare const v: string;
+@Component({{selector: 'c1', template: v}}) export class C1 extends AbsBase {{}}
+@Component({{selector: 'c2', template: ''}}) export class C2 extends AbsBase {{}}
+@Directive({{selector: v}}) export class C3 extends AbsBase {{}}
+@Component({{selector: v, template: ''}}) @Injectable() export class C4 extends AbsBase {{}}
+@Component({{selector: 'c5', template: '', styles: [v]}}) export class C5 extends AbsBase {{}}
+@Component({{selector: 'c6', template: '<b></c>'}}) export class C6 extends AbsBase {{}}
+"
+    );
+    let (found, _) = ng2016(&body, &strict());
+    assert_eq!(
+        found,
+        triples(&[
+            ("component", "C2", "AbsBase"),
+            ("injectable", "C4", "AbsBase"),
+            ("component", "C6", "AbsBase"),
+        ])
+    );
+}
+
 /// The `extends` name is resolved where it is written (22.3.0): a function
 /// parameter or a local class named like a top-level base is not that base
 /// (A, C, K), a base declared in the same function or namespace is found (H,
