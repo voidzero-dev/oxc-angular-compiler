@@ -20,6 +20,7 @@
 
 use oxc_allocator::{Allocator, Box};
 use oxc_str::Ident;
+use rustc_hash::FxHashSet;
 
 use crate::ast::expression::{
     AbsoluteSourceSpan, AngularExpression, LiteralPrimitive, LiteralValue, ParseSpan,
@@ -48,19 +49,19 @@ pub fn remove_illegal_let_references(job: &mut ComponentCompilationJob<'_>) {
 
     for view_xref in view_xrefs {
         // First pass: collect let variable names from Variable ops
-        let let_names: Vec<Ident<'_>> = {
+        let mut undeclared_names: FxHashSet<Ident<'_>> = {
             let view = match job.view(view_xref) {
                 Some(v) => v,
                 None => continue,
             };
 
-            let mut names = Vec::new();
+            let mut names = FxHashSet::default();
             for op in view.update.iter() {
                 if let UpdateOp::Variable(var) = op {
                     // Check if this is an Identifier variable with StoreLetExpr initializer
                     if var.kind == SemanticVariableKind::Identifier {
                         if let IrExpression::StoreLet(_) = var.initializer.as_ref() {
-                            names.push(var.name.clone());
+                            names.insert(var.name);
                         }
                     }
                 }
@@ -68,7 +69,7 @@ pub fn remove_illegal_let_references(job: &mut ComponentCompilationJob<'_>) {
             names
         };
 
-        if let_names.is_empty() {
+        if undeclared_names.is_empty() {
             continue;
         }
 
@@ -80,12 +81,10 @@ pub fn remove_illegal_let_references(job: &mut ComponentCompilationJob<'_>) {
             None => continue,
         };
 
-        // We process by iterating and tracking which let names have been "declared".
+        // We process by iterating and tracking which let names are not "declared" yet.
         // A let name is "declared" AFTER we finish transforming its Variable op.
         // This matches Angular which walks backward from the declaration op itself,
         // replacing self-references (e.g. `@let x = x + 1`) as well.
-        let mut declared_names: Vec<Ident<'_>> = Vec::new();
-
         for op in view.update.iter_mut() {
             // Check if this op declares a let variable — extract the name before
             // transforming so we can mark it as declared AFTER the transform.
@@ -106,15 +105,12 @@ pub fn remove_illegal_let_references(job: &mut ComponentCompilationJob<'_>) {
             // Replace any LexicalRead with undeclared let names.
             // This runs BEFORE marking the current op's name as declared, so
             // self-references in the declaration op are also replaced.
-            let let_names_ref = &let_names;
-            let declared_ref = &declared_names;
-
             transform_expressions_in_update_op(
                 op,
                 &|expr, _flags| {
                     if let IrExpression::LexicalRead(lr) = expr {
                         // Check if this is a let name that hasn't been declared yet
-                        if let_names_ref.contains(&lr.name) && !declared_ref.contains(&lr.name) {
+                        if undeclared_names.contains(&lr.name) {
                             *expr = if supports_invalid_instruction {
                                 create_invalid_expr(allocator, core_namespace)
                             } else {
@@ -129,7 +125,7 @@ pub fn remove_illegal_let_references(job: &mut ComponentCompilationJob<'_>) {
             // Mark this name as declared AFTER transforming, so subsequent ops
             // can legally reference it, but the declaration op itself cannot.
             if let Some(name) = newly_declared {
-                declared_names.push(name);
+                undeclared_names.remove(&name);
             }
         }
     }
