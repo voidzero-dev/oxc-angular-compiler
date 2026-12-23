@@ -15,7 +15,8 @@
 //!      */
 //!     var MSG_EXTERNAL_XXX = goog.getMsg(
 //!         "Some message with {$interpolation}!",
-//!         { "interpolation": "\uFFFD0\uFFFD" }
+//!         { "interpolation": "\uFFFD0\uFFFD" },
+//!         { original_code: { "interpolation": "{{ name }}" } }
 //!     );
 //!     i18n_1 = MSG_EXTERNAL_XXX;
 //! } else {
@@ -209,7 +210,7 @@ pub fn create_i18n_jsdoc<'a>(
 ///  * @desc description
 ///  * @meaning meaning
 ///  */
-/// var MSG_XXX = goog.getMsg("message", { placeholders });
+/// var MSG_XXX = goog.getMsg("message", { placeholders }, { original_code: { placeholders } });
 /// i18n_X = MSG_XXX;
 /// ```
 pub fn create_goog_get_msg_statements<'a>(
@@ -218,6 +219,7 @@ pub fn create_goog_get_msg_statements<'a>(
     closure_var_name: &Ident<'a>,
     message_string: &str,
     params: &[(String, I18nParamExpr)],
+    placeholder_sources: &[(Ident<'a>, Ident<'a>)],
     meta: Option<&I18nMessageMeta<'a>>,
 ) -> AllocVec<'a, OutputStatement<'a>> {
     let mut statements = AllocVec::new_in(&allocator);
@@ -235,20 +237,34 @@ pub fn create_goog_get_msg_statements<'a>(
     // Second arg: placeholder values object (if any)
     if !params.is_empty() {
         let mut entries = AllocVec::new_in(&allocator);
+        let mut sources = AllocVec::new_in(&allocator);
         for (name, value) in params {
             // Format placeholder name to camelCase for Closure
             let formatted_name = format_i18n_placeholder_name(name, true);
-            let key_str = allocator.alloc_str(&formatted_name);
-            entries.push(LiteralMapEntry::new(
-                Ident::from(key_str),
-                value.to_expr(allocator),
-                true,
-            ));
+            let key = Ident::from(allocator.alloc_str(&formatted_name));
+            entries.push(LiteralMapEntry::new(key, value.to_expr(allocator), true));
+            if let Some((_, source)) =
+                placeholder_sources.iter().find(|(placeholder, _)| placeholder.as_str() == name)
+            {
+                let source = OutputExpression::Literal(AllocBox::new_in(
+                    LiteralExpr { value: LiteralValue::String(*source), source_span: None },
+                    &allocator,
+                ));
+                sources.push(LiteralMapEntry::new(key, source, true));
+            }
         }
-        goog_args.push(OutputExpression::LiteralMap(AllocBox::new_in(
-            LiteralMapExpr { entries, source_span: None },
-            &allocator,
-        )));
+        let map = |entries| {
+            OutputExpression::LiteralMap(AllocBox::new_in(
+                LiteralMapExpr { entries, source_span: None },
+                &allocator,
+            ))
+        };
+        goog_args.push(map(entries));
+
+        // Third arg: the options, with the template source of each placeholder
+        let mut options = AllocVec::new_in(&allocator);
+        options.push(LiteralMapEntry::new(Ident::from("original_code"), map(sources), false));
+        goog_args.push(map(options));
     }
 
     // goog.getMsg reference
@@ -376,6 +392,7 @@ pub fn create_translation_declaration<'a>(
     closure_var_name: Ident<'a>,
     message_for_closure: &str,
     params: &[(String, I18nParamExpr)],
+    placeholder_sources: &[(Ident<'a>, Ident<'a>)],
     localized_expr: OutputExpression<'a>,
     meta: Option<&I18nMessageMeta<'a>>,
 ) -> AllocVec<'a, OutputStatement<'a>> {
@@ -401,6 +418,7 @@ pub fn create_translation_declaration<'a>(
         &closure_var_name,
         message_for_closure,
         params,
+        placeholder_sources,
         meta,
     );
     let false_case = create_localize_statements(allocator, &i18n_var_name, localized_expr);

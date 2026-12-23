@@ -60,7 +60,7 @@ pub fn collect_i18n_consts(job: &mut ComponentCompilationJob<'_>) {
     let mut i18n_expressions_by_element: FxHashMap<XrefId, Vec<I18nExpressionInfo>> =
         FxHashMap::default();
     // I18n Message Xref -> I18n Message Op info
-    let mut messages: FxHashMap<XrefId, MessageInfo> = FxHashMap::default();
+    let mut messages: FxHashMap<XrefId, MessageInfo<'_>> = FxHashMap::default();
     // I18n Context Xref -> Params
     let mut params_by_context: FxHashMap<XrefId, Vec<(String, I18nParamExpr)>> =
         FxHashMap::default();
@@ -97,6 +97,11 @@ pub fn collect_i18n_consts(job: &mut ComponentCompilationJob<'_>) {
                             custom_id: msg_op.custom_id.as_ref().map(|a| a.to_string()),
                             message_id: msg_op.message_id.as_ref().map(|a| a.to_string()),
                             message_string: msg_op.message_string.as_ref().map(|a| a.to_string()),
+                            placeholder_sources: msg_op
+                                .placeholder_sources
+                                .iter()
+                                .copied()
+                                .collect(),
                             associated_message_id: msg_op
                                 .associated_message_id
                                 .as_ref()
@@ -163,10 +168,10 @@ pub fn collect_i18n_consts(job: &mut ComponentCompilationJob<'_>) {
     let view_xrefs_for_messages: Vec<XrefId> = job.all_views().map(|v| v.xref).collect();
 
     // First collect all the info we need from views (immutable borrow)
-    struct MessageToProcess {
-        msg_info: MessageInfo,
+    struct MessageToProcess<'a> {
+        msg_info: MessageInfo<'a>,
     }
-    let mut messages_to_process: Vec<MessageToProcess> = Vec::new();
+    let mut messages_to_process: Vec<MessageToProcess<'_>> = Vec::new();
 
     for view_xref in &view_xrefs_for_messages {
         if let Some(view) = job.view(*view_xref) {
@@ -442,7 +447,7 @@ pub fn collect_i18n_consts(job: &mut ComponentCompilationJob<'_>) {
 
 /// Information about an I18nMessage op.
 #[derive(Clone)]
-struct MessageInfo {
+struct MessageInfo<'a> {
     i18n_context: Option<XrefId>,
     i18n_block: Option<XrefId>,
     message_placeholder: Option<String>,
@@ -451,6 +456,7 @@ struct MessageInfo {
     custom_id: Option<String>,
     message_id: Option<String>,
     message_string: Option<String>,
+    placeholder_sources: Vec<(Ident<'a>, Ident<'a>)>,
     associated_message_id: Option<String>,
     legacy_ids: Vec<String>,
     needs_postprocessing: bool,
@@ -468,10 +474,10 @@ struct I18nExpressionInfo {
 fn collect_message<'a>(
     allocator: &'a oxc_allocator::Allocator,
     core_namespace: &'a str,
-    messages: &FxHashMap<XrefId, MessageInfo>,
+    messages: &FxHashMap<XrefId, MessageInfo<'a>>,
     params_by_context: &FxHashMap<XrefId, Vec<(String, I18nParamExpr)>>,
     postprocessing_params_by_context: &FxHashMap<XrefId, FxHashMap<String, String>>,
-    msg_info: &MessageInfo,
+    msg_info: &MessageInfo<'a>,
     file_suffix: &str,
     use_external_ids: bool,
     pool: &mut ConstantPool<'a>,
@@ -596,6 +602,7 @@ fn collect_message<'a>(
         closure_var_atom,
         &message_for_closure,
         &params,
+        &msg_info.placeholder_sources,
         localized_expr,
         meta.as_ref(),
     );

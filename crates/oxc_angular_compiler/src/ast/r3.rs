@@ -55,6 +55,9 @@ pub struct I18nMessage<'a> {
     /// The serialized message string for goog.getMsg and $localize.
     /// Contains the message text with placeholder markers like "{$interpolation}".
     pub message_string: Ident<'a>,
+    /// The name and template source of each placeholder, for the `original_code` of
+    /// `goog.getMsg`. That of an ICU is the ICU itself.
+    pub placeholder_sources: Vec<'a, (Ident<'a>, Ident<'a>)>,
     /// For an ICU sub-message, its `$localize` id (Angular's
     /// `computeMsgId(message.messageString, message.meaning)`), written on the parent message's
     /// ICU placeholder. Empty otherwise.
@@ -208,6 +211,8 @@ impl<'a> I18nMessage<'a> {
         for id in self.legacy_ids.iter() {
             legacy_ids.push(id.clone());
         }
+        let mut placeholder_sources = Vec::new_in(&allocator);
+        placeholder_sources.extend(self.placeholder_sources.iter().copied());
         I18nMessage {
             instance_id: self.instance_id,
             nodes,
@@ -217,6 +222,7 @@ impl<'a> I18nMessage<'a> {
             id: self.id.clone(),
             legacy_ids,
             message_string: self.message_string.clone(),
+            placeholder_sources,
             associated_message_id: self.associated_message_id,
         }
     }

@@ -100,6 +100,8 @@ pub struct I18nMessageMetadata<'a> {
     /// The serialized message string for goog.getMsg and $localize.
     /// Contains the message text with placeholder markers like "{$interpolation}".
     pub message_string: Option<Ident<'a>>,
+    /// The name and template source of each placeholder.
+    pub placeholder_sources: Vec<'a, (Ident<'a>, Ident<'a>)>,
     /// For an ICU sub-message, its `$localize` id, written on the parent message's ICU
     /// placeholder (`:ICU@@<id>:`).
     pub associated_message_id: Option<Ident<'a>>,
@@ -111,6 +113,8 @@ impl<'a> I18nMessageMetadata<'a> {
         let non_empty = |value: &Ident<'a>| (!value.is_empty()).then_some(*value);
         let mut legacy_ids = Vec::new_in(&allocator);
         legacy_ids.extend(message.legacy_ids.iter().copied());
+        let mut placeholder_sources = Vec::new_in(&allocator);
+        placeholder_sources.extend(message.placeholder_sources.iter().copied());
         Self {
             message_id: non_empty(&message.id),
             custom_id: non_empty(&message.custom_id),
@@ -118,6 +122,7 @@ impl<'a> I18nMessageMetadata<'a> {
             description: non_empty(&message.description),
             legacy_ids,
             message_string: non_empty(&message.message_string),
+            placeholder_sources,
             associated_message_id: non_empty(&message.associated_message_id),
         }
     }

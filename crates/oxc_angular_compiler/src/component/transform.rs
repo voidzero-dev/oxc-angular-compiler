@@ -87,7 +87,7 @@ use crate::pipeline::ingest::{
 };
 use crate::service::{extract_service_metadata, generate_service_definition_from_decorator};
 use crate::transform::HtmlToR3Transform;
-use crate::transform::html_to_r3::TransformOptions as R3TransformOptions;
+use crate::transform::html_to_r3::{RawLiteral, TransformOptions as R3TransformOptions};
 
 /// Options for Angular file transformation.
 #[derive(Debug, Clone)]
@@ -8080,6 +8080,29 @@ impl<'s> TemplateOrigin<'s> {
     }
 }
 
+/// The literal of an inline template as the source has it, when its escapes or CR line breaks
+/// make it differ from the template.
+fn raw_template_literal<'a>(
+    allocator: &'a Allocator,
+    metadata: &ComponentMetadata<'_>,
+    template: &str,
+    source: &str,
+    resolved_resources: Option<&ResolvedResources>,
+) -> Option<RawLiteral<'a>> {
+    // Cases without a position in the source, as in `TemplateOrigin::of_component`.
+    if metadata.template_url.is_some() && resolved_resources.is_some()
+        || metadata.template.as_ref().is_none_or(|inline| inline.as_str() != template)
+    {
+        return None;
+    }
+    let span = metadata.template_span?;
+    let raw = source.get(span.start as usize..span.end as usize)?;
+    (raw != template).then(|| RawLiteral {
+        text: allocator.alloc_str(raw),
+        is_template_literal: source[..span.start as usize].ends_with('`'),
+    })
+}
+
 /// Converts a template error (from the HTML parser or the HTML-to-R3 transform) to a
 /// diagnostic that says where it is: as a label when the template is part of the
 /// rendered source, and as `file:line:column` (or a line and column within the
@@ -8690,7 +8713,14 @@ fn compile_component_full<'a>(
         enable_i18n_legacy_message_id_format: options.enable_i18n_legacy_message_id_format,
     };
     let transformer = HtmlToR3Transform::new(allocator, template, r3_transform_options)
-        .with_untrimmed_nodes(untrimmed);
+        .with_untrimmed_nodes(untrimmed)
+        .with_raw_literal(raw_template_literal(
+            allocator,
+            metadata,
+            template,
+            source,
+            resolved_resources,
+        ));
     let r3_result = transformer.transform(nodes);
 
     if !r3_result.errors.is_empty() {

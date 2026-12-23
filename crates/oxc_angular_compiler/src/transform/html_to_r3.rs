@@ -641,6 +641,10 @@ pub struct HtmlToR3Transform<'a> {
     /// element's start offset. Angular computes message ids and legacy ids on the untrimmed
     /// template.
     untrimmed_children: FxHashMap<u32, &'a [HtmlNode<'a>]>,
+    /// The literal of an inline template, when it differs from the template.
+    raw_literal: Option<RawLiteral<'a>>,
+    /// The offset in `raw_literal` of each byte of the template, built on first use.
+    raw_offsets: std::cell::OnceCell<Option<std::vec::Vec<u32>>>,
     /// Whether an ICU visited now is a direct child of an i18n element's message (Angular's
     /// `currentMessage` in `I18nMetaVisitor.visitExpansion`), not inside a nested element.
     in_i18n_message: bool,
@@ -650,6 +654,16 @@ pub struct HtmlToR3Transform<'a> {
     /// The template as a source file for parse errors, built on first use and shared by
     /// every error so the template text is copied once, not once per error.
     error_source_file: std::cell::OnceCell<std::sync::Arc<crate::util::ParseSourceFile>>,
+}
+
+/// The text of the string or template literal that a template was read from, when its escapes
+/// or CR line breaks make it differ from the template.
+#[derive(Clone, Copy)]
+pub struct RawLiteral<'a> {
+    /// The literal as written, without its quotes.
+    pub text: &'a str,
+    /// Whether it is a template literal, not a string.
+    pub is_template_literal: bool,
 }
 
 /// Placeholder names taken from an i18n message, keyed by source offset, so that the r3 AST
@@ -698,10 +712,20 @@ impl<'a> HtmlToR3Transform<'a> {
             message_names: MessagePlaceholderNames::default(),
             legacy_message_ids: options.enable_i18n_legacy_message_id_format,
             untrimmed_children: FxHashMap::default(),
+            raw_literal: None,
+            raw_offsets: std::cell::OnceCell::new(),
             in_i18n_message: false,
             i18n_source_file: std::cell::OnceCell::new(),
             error_source_file: std::cell::OnceCell::new(),
         }
+    }
+
+    /// Gives the transformer the literal of an inline template: the `original_code` of
+    /// `goog.getMsg` quotes the source as written, as Angular's `ParseSourceSpan.toString` does.
+    #[must_use]
+    pub fn with_raw_literal(mut self, literal: Option<RawLiteral<'a>>) -> Self {
+        self.raw_literal = literal;
+        self
     }
 
     /// Gives the transformer the template as parsed, before whitespace removal: message ids
@@ -741,6 +765,52 @@ impl<'a> HtmlToR3Transform<'a> {
     /// Angular's `_setMessageId`: the custom id, else `decimalDigest(message)`.
     fn message_id(&self, message: &crate::i18n::ast::Message) -> Ident<'a> {
         Ident::from_in(crate::i18n::decimal_digest(message).as_str(), self.allocator)
+    }
+
+    /// The literal of the template and the offset in it of each byte of the template, when the
+    /// two differ.
+    fn raw_source(&self) -> Option<(&'a str, &[u32])> {
+        let literal = self.raw_literal?;
+        let offsets = self.raw_offsets.get_or_init(|| {
+            crate::component::cook_literal(literal.text, 0, literal.is_template_literal)
+                .filter(|(cooked, _)| cooked == self.source_text)
+                .map(|(_, offsets)| offsets)
+        });
+        Some((literal.text, offsets.as_deref()?))
+    }
+
+    /// The template source of each placeholder of `message`, as `original_code` of
+    /// `goog.getMsg` names it: `message.placeholders[name].sourceSpan`, else (an ICU) that of
+    /// the nodes of `message.placeholderToMessage[name]`.
+    fn placeholder_sources(
+        &self,
+        message: &crate::i18n::ast::Message,
+    ) -> Vec<'a, (Ident<'a>, Ident<'a>)> {
+        let source = |span: &crate::util::ParseSourceSpan| {
+            let (start, end) = (span.start.offset as usize, span.end.offset as usize);
+            if let Some((raw, offsets)) = self.raw_source() {
+                let at = |offset| offsets.get(offset).map_or(raw.len(), |&at| at as usize);
+                return raw.get(at(start)..at(end)).unwrap_or_default();
+            }
+            self.source_text.get(start..end).unwrap_or_default()
+        };
+        let node_source = |node: &crate::i18n::ast::Node| node.source_span().map_or("", &source);
+        let mut sources = Vec::new_in(&self.allocator);
+        for (name, placeholder) in &message.placeholders {
+            let name = Ident::from_in(name.as_str(), self.allocator);
+            sources.push((name, Ident::from(source(&placeholder.source_span))));
+        }
+        for (name, icu_message) in &message.placeholder_to_message {
+            let name = Ident::from_in(name.as_str(), self.allocator);
+            let source = match icu_message.nodes.as_slice() {
+                [node] => node_source(node),
+                nodes => {
+                    self.allocator.alloc_str(&nodes.iter().map(node_source).collect::<String>())
+                }
+            };
+            sources.push((name, Ident::from(source)));
+        }
+        sources
     }
 
     /// Returns the template source file that i18n messages point into.
@@ -1279,6 +1349,7 @@ impl<'a> HtmlToR3Transform<'a> {
         // Generate i18n message string from HTML children BEFORE transforming to R3.
         // This is needed because the message text comes from the original HTML content.
         // Ported from Angular's I18nMetaVisitor._generateI18nMessage in i18n/meta.ts.
+        let mut placeholder_sources = Vec::new_in(&self.allocator);
         let (i18n_message_string, legacy_ids, message_id) = if let Some(attr) = i18n_attr {
             if element.children.is_empty() {
                 i18n_attr = None;
@@ -1301,6 +1372,7 @@ impl<'a> HtmlToR3Transform<'a> {
                     i18n_attr = None;
                 }
                 collect_placeholder_names(&message.nodes, &mut self.message_names);
+                placeholder_sources = self.placeholder_sources(&message);
                 // The message id and legacy ids are computed before whitespace removal.
                 let untrimmed = match self.untrimmed_children.get(&element.span.start) {
                     Some(children)
@@ -1351,6 +1423,7 @@ impl<'a> HtmlToR3Transform<'a> {
             if let I18nMeta::Message(message) = &mut meta {
                 message.legacy_ids = legacy_ids;
                 message.id = message_id;
+                message.placeholder_sources = placeholder_sources;
             }
             Some(meta)
         } else if self.i18n_depth > 0 && !has_i18n_attr {
@@ -2245,6 +2318,7 @@ impl<'a> HtmlToR3Transform<'a> {
         }
         i18n_message.legacy_ids = legacy_ids;
         i18n_message.id = message_id;
+        i18n_message.placeholder_sources = self.placeholder_sources(&icu_message);
 
         // The pipeline identifies the ICU by a message holding a single IcuPlaceholder.
         let expression_placeholder = match icu_message.nodes.first() {
@@ -4089,6 +4163,7 @@ impl<'a> HtmlToR3Transform<'a> {
             legacy_message.meaning = message.meaning.to_string();
             legacy_message.custom_id = message.custom_id.to_string();
             legacy_message.id = legacy_message.custom_id.clone();
+            message.placeholder_sources = self.placeholder_sources(&legacy_message);
             message.legacy_ids = self.legacy_ids(&legacy_message);
             message.id = self.message_id(&legacy_message);
         }
@@ -5630,6 +5705,7 @@ fn parse_i18n_meta_with_message<'a>(
         id: Ident::from(""),
         legacy_ids: Vec::new_in(&allocator),
         message_string: Ident::from_in(message_string, allocator),
+        placeholder_sources: Vec::new_in(&allocator),
         associated_message_id: Ident::from(""),
     })
 }

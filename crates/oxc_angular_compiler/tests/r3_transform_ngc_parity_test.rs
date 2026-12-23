@@ -151,7 +151,7 @@ const OUTPUT_CASES: &[(&str, &str)] = &[
         "<span i18n>&amp; {{ \"a   b\" }}</span>",
         r#"decls: 2, vars: 1, consts: () => { let i18n_0; if (typeof ngI18nClosureMode !== "undefined" && ngI18nClosureMode) {
             const MSG =
-            goog.getMsg("& {$interpolation}", { "interpolation": "\uFFFD0\uFFFD" });
+            goog.getMsg("& {$interpolation}", { "interpolation": "\uFFFD0\uFFFD" }, { original_code: { "interpolation": "{{ \"a   b\" }}" } });
             i18n_0 = MSG;
         }
         else {

@@ -5222,6 +5222,7 @@ mod tests {
             id: Ident::from(""),
             legacy_ids: Vec::new_in(&&allocator),
             message_string: Ident::from(""),
+            placeholder_sources: Vec::new_in(&&allocator),
             associated_message_id: Ident::from(""),
         });
 

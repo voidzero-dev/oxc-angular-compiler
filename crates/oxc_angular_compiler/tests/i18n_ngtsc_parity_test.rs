@@ -431,3 +431,46 @@ fn a_leading_colon_of_a_static_attribute_is_dropped_before_22_3() {
         &["Invalid attribute name ':xml:lang'. Attribute names cannot start with a colon."],
     );
 }
+
+#[test]
+fn a_closure_message_names_the_source_of_its_placeholders() {
+    check(
+        LATEST,
+        r#"<div i18n>Hi {{ name }} <b class="x">{{name}}</b> {n, plural, =1 {one {{x}}} other {<i title="q">y</i>}}</div>"#,
+        &[
+            r#"{original_code:{"closeBoldText":"</b>","icu":"{n,plural,=1{one{{x}}}other{<ititle=\"q\">y</i>}}","interpolation":"{{name}}","interpolation_1":"{{name}}","startBoldText":"<bclass=\"x\">"}});"#,
+        ],
+    );
+    check(
+        LATEST,
+        r#"<b title="{{ y | p }}" i18n-title></b>"#,
+        &[r#"{original_code:{"interpolation":"{{y|p}}"}});"#],
+    );
+    // A message without placeholders has neither object.
+    check(LATEST, "<div i18n>text only</div>", &[r#"goog.getMsg("textonly");"#]);
+}
+
+#[test]
+fn a_closure_message_quotes_the_source_as_written() {
+    let strip = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    let code = |source: &str| {
+        let allocator = Allocator::default();
+        let result = transform_angular_file(&allocator, "x.ts", source, None, None);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        result.code
+    };
+    let string = code(
+        r#"import { Component } from '@angular/core';
+@Component({ selector: 'x', template: '<b i18n>it\'s {{ "\u00e9" + x }}\n <i title=\'a\'>{{ f(\'q\') }}</i></b>' })
+export class X { x = 1; f(a: any) {} }
+"#,
+    );
+    let expected = r#"original_code: {"closeItalicText":"</i>","interpolation":"{{ \"\\u00e9\" + x }}","interpolation_1":"{{ f(\\'q\\') }}","startItalicText":"<i title=\\'a\\'>"}"#;
+    assert!(strip(&string).contains(&strip(expected)), "{string}");
+    let template_literal = code(
+        "import { Component } from '@angular/core';\r\n@Component({ selector: 'x', template: `<b i18n>\r\n{n, plural,\r\n=1 {a}}\r\n b {{\r\nx }}</b>` })\r\nexport class X {}\r\n",
+    );
+    let expected =
+        r#"original_code: {"icu":"{n, plural,\r\n=1 {a}}","interpolation":"{{\r\nx }}"}"#;
+    assert!(strip(&template_literal).contains(&strip(expected)), "{template_literal}");
+}
