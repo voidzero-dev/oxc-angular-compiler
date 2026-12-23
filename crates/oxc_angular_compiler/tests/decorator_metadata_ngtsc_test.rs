@@ -12,12 +12,6 @@
 //! whitespace and parentheses, which the two emitters place differently) and
 //! its `.d.ts` members (ignoring whitespace, whose layout TypeScript's printer
 //! derives from source positions).
-//!
-//! One deliberate difference: when ngtsc types an `ngAcceptInputType_*` with a
-//! type from another module (`i1.Foo`, plus an `import * as i1` it adds to the
-//! `.d.ts`), oxc writes `unknown`. Aliases numbered per source file can't be
-//! merged safely into bundled declaration files; `i0` (`@angular/core`) is
-//! always imported, so those types are kept.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -177,25 +171,6 @@ fn oxc_classes(
     classes
 }
 
-/// `staticngAcceptInputType_x:<type>;` becomes `...:unknown;` when `<type>`
-/// references a module other than `@angular/core` (see the module docs).
-fn accept_type_without_other_modules(key: &str, expected: &str) -> String {
-    let other_module = expected.match_indices('i').any(|(at, _)| {
-        let before = expected[..at].chars().last();
-        let digits: String = expected[at + 1..].chars().take_while(char::is_ascii_digit).collect();
-        !before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$')
-            && !digits.is_empty()
-            && digits != "0"
-            && expected[at + 1 + digits.len()..].starts_with('.')
-    });
-    if key.starts_with("dts:ngAcceptInputType_") && other_module {
-        let colon = expected.find(':').unwrap();
-        format!("{}:unknown;", &expected[..colon])
-    } else {
-        expected.to_string()
-    }
-}
-
 #[test]
 fn decorator_metadata_matches_ngtsc() {
     let fixtures: Value = serde_json::from_str(FIXTURES).unwrap();
@@ -306,8 +281,7 @@ fn decorator_metadata_matches_ngtsc() {
                 {
                     continue;
                 }
-                let expected = accept_type_without_other_modules(key, value.as_str().unwrap());
-                let expected = expected.as_str();
+                let expected = value.as_str().unwrap();
                 let actual =
                     oxc.get(class).and_then(|m| m.get(key)).map_or("<missing>", String::as_str);
                 let same = if key.starts_with("dts:") {

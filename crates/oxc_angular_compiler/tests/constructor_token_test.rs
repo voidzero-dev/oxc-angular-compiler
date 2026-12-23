@@ -88,8 +88,8 @@ fn an_attribute_name_can_be_any_expression() {
         );
         assert_eq!(
             dts,
-            "[{attribute:unknown},{attribute:\"t\"},{attribute:\"l\"},{attribute:unknown},\
-             {attribute:unknown},{attribute:unknown}]",
+            "[{attribute:unknown;},{attribute:\"t\";},{attribute:\"l\";},{attribute:unknown;},\
+             {attribute:unknown;},{attribute:unknown;}]",
             "{kind}"
         );
     }
@@ -109,7 +109,7 @@ fn an_attribute_with_an_inject_is_an_attribute() {
             "{kind}"
         );
         assert_eq!(partial, "[{token:Svc,attribute:true},{token:\"x\",attribute:true}]", "{kind}");
-        assert_eq!(dts, "[{attribute:\"x\"},{attribute:\"x\"}]", "{kind}");
+        assert_eq!(dts, "[{attribute:\"x\";},{attribute:\"x\";}]", "{kind}");
     }
 }
 
@@ -119,7 +119,7 @@ fn an_optional_attribute_keeps_its_flag() {
         let (full, partial, dts) = factory(kind, "@Optional() @Attribute('y') a: any");
         assert_eq!(full, "returnnew(__ngFactoryType__||C)(i0.ɵɵinjectAttribute(\"y\"));", "{kind}");
         assert_eq!(partial, "[{token:\"y\",attribute:true,optional:true}]", "{kind}");
-        assert_eq!(dts, "[{attribute:\"y\",optional:true}]", "{kind}");
+        assert_eq!(dts, "[{attribute:\"y\";optional:true;}]", "{kind}");
     }
 }
 

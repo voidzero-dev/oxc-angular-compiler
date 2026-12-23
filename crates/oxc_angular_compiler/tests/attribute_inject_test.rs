@@ -121,7 +121,7 @@ export class M { constructor(@Attribute('title') t: string) {} }
         factory_type("D")
     );
     assert!(
-        factory_type("P").contains(r#"[{ attribute: "say \"hi\"" }]"#),
+        factory_type("P").contains(r#"[{ attribute: "say \"hi\""; }]"#),
         "{}",
         factory_type("P")
     );
