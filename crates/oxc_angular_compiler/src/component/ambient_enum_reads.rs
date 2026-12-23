@@ -15,8 +15,11 @@
 //!   file's `const enum` (`D.X`, `ns.D.X`, a re-export), whose import is
 //!   then dropped when nothing else uses it. An ambient one has no runtime
 //!   `D` at all. A `const enum` with a body keeps its object in oxc's output
-//!   of its own file, as under `isolatedModules`, but its reads in other
-//!   files are inlined, as ngtsc (without `isolatedModules`) writes them.
+//!   of its own file, as under `isolatedModules`. Its reads in other files
+//!   are inlined, unless the project sets `isolatedModules` or
+//!   `verbatimModuleSyntax`: ngtsc then writes them, and the import, as they
+//!   are. TypeScript rejects a read of an ambient one there (TS2748), which
+//!   is still inlined.
 //!
 //! The AOT output is edited as text, the way TypeScript prints an inlined
 //! read: `5 /* NS.E.K */`, `"a\tb" /* E.S */`, `(-1 /* D.N */).toFixed()`.
@@ -1026,6 +1029,7 @@ pub(crate) fn collect_imported_reads(
     let mut inlined_locals: FxHashSet<String> = FxHashSet::default();
     let mut members_of: FxHashMap<(String, Vec<String>), Option<EnumMembers>> =
         FxHashMap::default();
+    let isolated_modules = std::cell::OnceCell::new();
     for Found { reference, span, operand, after_statement, local, path } in found {
         // Inside a read already inlined.
         if inlined.contains(&reference) || callees.contains(&span) {
@@ -1042,7 +1046,14 @@ pub(crate) fn collect_imported_reads(
             continue;
         }
         let members = members_of.entry((local.clone(), enum_path.to_vec())).or_insert_with(|| {
-            analyzer.const_enum_members(imported.module, &export_path, from, false)
+            let members = |ambient_only| {
+                analyzer.const_enum_members(imported.module, &export_path, from, ambient_only)
+            };
+            let found = members(false)?;
+            if *isolated_modules.get_or_init(|| analyzer.isolated_modules()) {
+                return members(true);
+            }
+            Some(found)
         });
         if let Some(value) = members.as_ref().and_then(|members| members.get(member)) {
             inlined.insert(reference);

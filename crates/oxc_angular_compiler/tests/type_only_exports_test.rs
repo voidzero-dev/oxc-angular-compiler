@@ -1,6 +1,7 @@
 //! An export that names no runtime value is left out, with the import it names, as
 //! TypeScript's emit does: kept, the module does not link ("does not provide an export
-//! named 'I'"). Every expected statement is ngtsc 22.3.0's (TypeScript 6.0.3).
+//! named 'I'"). The project's `isolatedModules` and `verbatimModuleSyntax` decide which
+//! imports stay. Every expected statement is ngtsc 22.3.0's (TypeScript 6.0.3).
 
 #![cfg(feature = "cross_file_elision")]
 
@@ -96,5 +97,53 @@ export * as all from './t';";
     for jit in [false, true] {
         let (statements, code) = compile(&format!("{source}\n{CLASS}"), None, jit);
         assert_eq!(statements, expected, "jit {jit}\n{code}");
+    }
+}
+
+/// What the reads and the type uses of imports leave of them under each option.
+#[test]
+fn the_tsconfig_decides_which_imports_stay() {
+    let source = "import { CE, E, V, val } from './t';
+import * as ns from './t';
+import D from './t';
+@Component({ selector: 'a', template: '' }) export class A {
+  v: V | ns.V | D | undefined;
+  a = [CE.A, CE.B, E.A];
+  b = (x: typeof val) => x;
+}";
+    let inlined = "[1 /* CE.A */, \"x\" /* CE.B */, E.A]";
+    let read = "[CE.A, CE.B, E.A]";
+    let all =
+        ["import { CE, E, V, val } from './t'", "import * as ns from './t'", "import D from './t'"];
+    for (tsconfig, imports, reads) in [
+        (None, &["import { E } from './t'"][..], inlined),
+        (Some("{ \"isolatedModules\": false }"), &["import { E } from './t'"], inlined),
+        (Some("{ \"isolatedModules\": true }"), &["import { CE, E } from './t'"], read),
+        // TypeScript also reports TS1484 for `D`, which names a type.
+        (Some("{ \"verbatimModuleSyntax\": true }"), &all, read),
+    ] {
+        let (statements, code) = compile(source, tsconfig, false);
+        assert_eq!(statements, imports, "{tsconfig:?}\n{code}");
+        assert!(
+            code.contains(&format!("a = {reads};")),
+            "{tsconfig:?}: expected {reads} in\n{code}"
+        );
+        // The JIT output reads the same.
+        let (_, code) = compile(source, tsconfig, true);
+        let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+        let reads = if reads == inlined { "a=[1,\"x\",E.A];" } else { "a=[CE.A,CE.B,E.A];" };
+        assert!(code.contains(reads), "{tsconfig:?}: expected {reads} in\n{code}");
+    }
+}
+
+/// An ambient `const enum` has no object to read. TypeScript rejects such a read under
+/// both options (TS2748); Oxc still inlines it.
+#[test]
+fn an_ambient_const_enum_is_inlined_under_isolated_modules() {
+    let source = "import { DCE } from './t';
+@Component({ selector: 'a', template: '' }) export class A { a = DCE.A; }";
+    for tsconfig in ["{ \"isolatedModules\": true }", "{ \"verbatimModuleSyntax\": true }"] {
+        let (statements, code) = compile(source, Some(tsconfig), false);
+        assert!(statements.is_empty() && code.contains("a = 4 /* DCE.A */;"), "{tsconfig}\n{code}");
     }
 }

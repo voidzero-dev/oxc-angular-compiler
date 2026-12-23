@@ -480,6 +480,26 @@ impl CrossFileAnalyzer {
         Self::for_file(base_dir, tsconfig_path)
     }
 
+    /// Whether the project of the compiled file sets `verbatimModuleSyntax`:
+    /// TypeScript then keeps every import and specifier without `type`.
+    pub(crate) fn verbatim_module_syntax(&self) -> bool {
+        self.inner
+            .tsconfig
+            .as_ref()
+            .is_some_and(|tsconfig| tsconfig.compiler_options.verbatim_module_syntax == Some(true))
+    }
+
+    /// Whether each file is compiled on its own (`getIsolatedModules`):
+    /// TypeScript then inlines no read of another file's `const enum`.
+    pub(crate) fn isolated_modules(&self) -> bool {
+        self.verbatim_module_syntax()
+            || self
+                .inner
+                .tsconfig
+                .as_ref()
+                .is_some_and(|tsconfig| super::tsconfig_lib::isolated_modules(tsconfig.path()))
+    }
+
     /// A cross-file analyzer for compiling `file`, with the aliases of the
     /// project `file` belongs to under `tsconfig_path` (the tsconfig itself,
     /// or the project it references whose `include` lists `file`, as for

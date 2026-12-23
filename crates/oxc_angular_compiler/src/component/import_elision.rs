@@ -234,6 +234,17 @@ impl<'a> ImportElisionAnalyzer<'a> {
         }
     }
 
+    /// Keep the imports used only in types, as `verbatimModuleSyntax` does:
+    /// TypeScript then removes only what is written with `type`.
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn keep_type_uses(&mut self) {
+        let (written, value_uses) = (&self.declaration_of, &self.value_reference_counts);
+        self.type_only_specifiers.retain(|name| {
+            !written.contains_key(name) || value_uses.get(name).is_some_and(|uses| *uses > 0)
+        });
+        self.kept_for_ctor_types.clear();
+    }
+
     /// Remove again the default imports kept only for a ctor param type
     /// that is an imported `const enum`: the metadata writes `type: undefined`
     /// for it (see [`crate::directive::StringConsts::is_imported_const_enum`]),

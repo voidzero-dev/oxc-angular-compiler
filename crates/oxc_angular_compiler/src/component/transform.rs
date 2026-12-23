@@ -4474,7 +4474,10 @@ fn transform_angular_file_jit(
         );
         // The transformer keeps every import it isn't told to drop
         // (`only_remove_type_imports`): each one with no value use is looked up.
-        reads.drop_valueless(analyzer, path, |_| true);
+        // With `verbatimModuleSyntax` they stay, as TypeScript keeps them.
+        if !analyzer.verbatim_module_syntax() {
+            reads.drop_valueless(analyzer, path, |_| true);
+        }
         result.dependencies.extend(analyzer.take_value_dependencies());
         reads
     });
@@ -5033,6 +5036,14 @@ fn transform_angular_file_aot(
         }
         _ => string_consts,
     };
+    // With `verbatimModuleSyntax`, imports used only in types stay.
+    #[cfg(feature = "cross_file_elision")]
+    let verbatim_module_syntax =
+        cross_file_analyzer.as_ref().is_some_and(CrossFileAnalyzer::verbatim_module_syntax);
+    #[cfg(feature = "cross_file_elision")]
+    if verbatim_module_syntax {
+        import_elision_mut.keep_type_uses();
+    }
     // A default import kept only for such a `type:` is not needed now.
     #[cfg(feature = "cross_file_elision")]
     import_elision_mut.release_const_enum_ctor_types(
@@ -6866,7 +6877,9 @@ fn transform_angular_file_aot(
     // looked up: dropping it changes nothing, so its file isn't read.
     #[cfg(feature = "cross_file_elision")]
     if let (Some(reads), Some(analyzer)) = (&mut imported_enum_reads, &cross_file_analyzer) {
-        reads.drop_valueless(analyzer, path, |name| !import_elision_mut.should_elide(name));
+        reads.drop_valueless(analyzer, path, |name| {
+            !verbatim_module_syntax && !import_elision_mut.should_elide(name)
+        });
         for name in &reads.dropped_imports {
             import_elision_mut.force_elide(Ident::from_in(name.as_str(), allocator));
         }
