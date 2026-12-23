@@ -31,10 +31,14 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::modules::{FileFacts, FileId, FileSet, Loading};
 use super::{CrossFileAnalyzer, Inner, MAX_EXPORT_CHAIN};
 use crate::component::metadata::{ComponentScope, ImportedName, ScopeEntry, ScopeKind};
-use crate::directive::{Evaluator, StringConsts, find_angular_class_decorator};
+use crate::directive::{
+    Evaluator, ForeignRef, RefKind, StringConsts, Value, find_angular_class_decorator,
+    try_unwrap_forward_ref,
+};
 use crate::ng_module::module_with_providers::{
-    Answer, MwpInit, MwpModule, MwpRead, MwpType, NamedClass, Question, evaluated,
-    module_with_providers_init, static_method_ng_module, top_level_const_init,
+    Answer, MwpInit, MwpModule, MwpRead, MwpType, NamedClass, Question, Use, evaluated,
+    function_ng_module, module_with_providers_init, static_method_ng_module, top_level_const_init,
+    top_level_function,
 };
 use crate::ng_module::{
     EntryPlan, InjectorEntry, InjectorPlans, ResolvedRef, exports_plan, imports_plan,
@@ -60,6 +64,8 @@ struct RawRef {
     is_mwp: bool,
     /// Written in a `forwardRef`.
     forward: bool,
+    /// The class itself, when the evaluator found it in another file.
+    target: Option<Box<ForeignRef>>,
 }
 
 /// A class a list names, after `const` lists are flattened: the reference
@@ -152,7 +158,7 @@ enum Export {
 /// A top-level binding of a file.
 #[derive(Debug, PartialEq, Eq)]
 enum Local {
-    /// A class or variable the file declares.
+    /// A class, variable or function the file declares.
     Declared,
     /// An import of `imported` from `spec`; `None` for `import * as`.
     Import { spec: String, imported: Option<String> },
@@ -462,8 +468,8 @@ impl CrossFileAnalyzer {
 impl CrossFileAnalyzer {
     /// What a binding `file` imports gives in an NgModule's lists (`source`
     /// is the text of `file`), like ngtsc's `resolveTypeList`: a class, a
-    /// `const` list (flattened), or a `ModuleWithProviders` (a method call
-    /// or a constant), whose NgModule is named through an import of the
+    /// `const` list (flattened), or a `ModuleWithProviders` (a method or
+    /// function call or a constant), whose NgModule is named through an import of the
     /// file it comes from, as ngtsc names a class it found in another file
     /// (`i1.DepModule`). `None` when it can't be read, or a
     /// `ModuleWithProviders` names no NgModule.
@@ -481,7 +487,6 @@ impl CrossFileAnalyzer {
             name: question.name.into(),
             ..RawRef::default()
         };
-        let holder = inner.resolve_ref(&raw, None, 0)?;
         // Whether a class may not be defined yet when this file runs.
         let unready = |class: &ClassRef| {
             inner
@@ -494,15 +499,24 @@ impl CrossFileAnalyzer {
                 ImportedName::Module { specifier, name } => NamedClass::Module { specifier, name },
             })
         };
+        if let Use::Class(target) = question.r#use {
+            let class = inner.foreign_class(target)?;
+            // Like a name's below, it has to be a class Angular compiles.
+            inner.declared(&class.decl)?;
+            let unready = unready(&class);
+            return Some(Answer::Classes {
+                classes: vec![named(&class)?],
+                unready,
+                forward_ref: false,
+            });
+        }
+        let holder = inner.resolve_ref(&raw, None, 0)?;
         // A `ModuleWithProviders` names an NgModule.
         let ng_module = |module: ClassRef| {
             let Declared::NgModule { .. } = &*inner.declared(&module.decl)? else { return None };
             let unready = unready(&module);
             Some(Answer::Classes { classes: vec![named(&module)?], unready, forward_ref: false })
         };
-        if let Some(method) = question.method {
-            return ng_module(inner.mwp_method_module(&holder, method)?);
-        }
         // A list, flattened. Its classes are named through the files that
         // declare them, never through the binding, so only their files
         // count for `unready` (ngtsc writes no wrap for them either).
@@ -514,6 +528,14 @@ impl CrossFileAnalyzer {
             let classes = classes.iter().map(named).collect::<Option<_>>()?;
             Some(Answer::Classes { classes, unready, forward_ref })
         };
+        match question.r#use {
+            Use::Method(method) => {
+                return ng_module(inner.mwp_read(&holder, Some(method), 1).known()?);
+            }
+            Use::Call => return ng_module(inner.mwp_read(&holder, None, 1).known()?),
+            Use::Member(path) => return list(&inner.member_refs(&holder.decl, path)?),
+            Use::Name | Use::Spread | Use::Class(_) => {}
+        }
         match inner.declared(&holder.decl).as_deref() {
             // A spread must be of an array (`read_declared` also gives a
             // list for `const X = A` or `const X = A.forRoot()`). A
@@ -521,9 +543,15 @@ impl CrossFileAnalyzer {
             // read by its type, like ngtsc's evaluator does.
             Some(Declared::List(items)) if inner.is_const_array(&holder) => list(items),
             Some(Declared::TypeList(items)) => list(items),
-            _ if question.spread => None,
-            // A constant holding a `ModuleWithProviders`.
-            Some(Declared::List(_)) | None => ng_module(inner.mwp_const_module(&holder)?),
+            _ if matches!(question.r#use, Use::Spread) => None,
+            // A constant holding a `ModuleWithProviders`, not another name
+            // for a class: that one is listed as written.
+            Some(Declared::List(items)) => match inner.mwp_const_module(&holder) {
+                Some(module) => ng_module(module),
+                None if items.iter().any(|item| item.is_mwp) => list(items),
+                None => None,
+            },
+            None => ng_module(inner.mwp_const_module(&holder)?),
             // A class.
             Some(_) => {
                 let unready = unready(&holder);
@@ -567,7 +595,7 @@ pub(super) fn in_node_modules(file: &str) -> bool {
 }
 
 /// Whether `spec` names a module by path rather than by package.
-fn is_relative(spec: &str) -> bool {
+pub(super) fn is_relative(spec: &str) -> bool {
     spec.starts_with('.') || Path::new(spec).is_absolute()
 }
 
@@ -753,6 +781,11 @@ impl Inner {
         if depth > MAX_EXPORT_CHAIN {
             return None;
         }
+        if let Some(target) = &raw.target {
+            let mut class = self.foreign_class(target)?;
+            class.owner = class.owner.or_else(|| owner.map(Into::into));
+            return Some(class);
+        }
         let exports = self.file_exports(&raw.file)?;
         let binding = raw.namespace.as_deref().unwrap_or(&raw.name);
         let (decl, owner) = match (exports.locals.get(binding)?, &raw.namespace) {
@@ -775,14 +808,14 @@ impl Inner {
         let class = ClassRef { decl, owner };
         match &raw.method {
             None => Some(class),
-            Some(method) => self.mwp_method_read(&class, method, depth + 1).known(),
+            Some(method) => self.mwp_read(&class, Some(method), depth + 1).known(),
         }
     }
 
-    /// What `holder.method(...)` gives: the NgModule of the
-    /// `ModuleWithProviders` it returns, read in ngtsc's order (see
-    /// `static_method_ng_module`), following a call it returns.
-    fn mwp_method_read(&self, holder: &ClassRef, method: &str, depth: u16) -> MwpRead<ClassRef> {
+    /// What `holder.method(...)`, or `holder(...)` without a method, gives:
+    /// the NgModule of the `ModuleWithProviders` it returns, read in ngtsc's
+    /// order (see `static_method_ng_module`), following a call it returns.
+    fn mwp_read(&self, holder: &ClassRef, method: Option<&str>, depth: u16) -> MwpRead<ClassRef> {
         enum Found {
             Module(RawRef),
             Call { holder: RawRef, method: String, fallback: MwpRead<RawRef> },
@@ -794,8 +827,12 @@ impl Inner {
         let file = &holder.decl.file;
         let found = self.parsed_file(file).and_then(|parsed| {
             parsed.with(|_, program, _| {
-                let class = find_class(program, &holder.decl.name)?;
-                Some(match static_method_ng_module(class, method)? {
+                let name = &holder.decl.name;
+                let module = match method {
+                    Some(method) => static_method_ng_module(find_class(program, name)?, method)?,
+                    None => function_ng_module(top_level_function(program, name)?)?,
+                };
+                Some(match module {
                     MwpModule::Value(value) => Found::Module(value_ref(value, file)?),
                     MwpModule::Type(name) => Found::Module(type_name_ref(file, name)?),
                     MwpModule::Dynamic => Found::Dynamic,
@@ -828,7 +865,7 @@ impl Inner {
             Some(Found::Dynamic) => MwpRead::Dynamic,
             Some(Found::Call { holder, method, fallback }) => {
                 let MwpRead::Known(holder) = resolve(&holder) else { return MwpRead::Unknown };
-                match self.mwp_method_read(&holder, &method, depth + 1) {
+                match self.mwp_read(&holder, Some(&method), depth + 1) {
                     MwpRead::Dynamic => match fallback {
                         MwpRead::Known(raw) => resolve(&raw),
                         MwpRead::Dynamic => MwpRead::Dynamic,
@@ -840,10 +877,12 @@ impl Inner {
         }
     }
 
-    /// The NgModule `holder.method(...)` returns a `ModuleWithProviders`
-    /// of.
-    fn mwp_method_module(&self, holder: &ClassRef, method: &str) -> Option<ClassRef> {
-        self.mwp_method_read(holder, method, 1).known()
+    /// The references in the member `path` (`a.b`) of the object the
+    /// variable `decl` holds.
+    fn member_refs(&self, decl: &Decl, path: &[&str]) -> Option<Vec<RawRef>> {
+        self.parsed_file(&decl.file)?.with(|_, program, consts| {
+            evaluated_refs(top_level_const_init(program, &decl.name)?, path, consts, &decl.file)
+        })
     }
 
     /// The NgModule the top-level `const` `decl` holds a
@@ -866,17 +905,19 @@ impl Inner {
         })?;
         let class = self.resolve_ref(&raw, decl.owner.as_deref(), 1)?;
         match method {
-            Some(method) => self.mwp_method_module(&class, &method),
+            Some(method) => self.mwp_read(&class, Some(&method), 1).known(),
             None => Some(class),
         }
     }
 
-    /// Whether `decl` is a `const` whose value is an array literal.
+    /// Whether `decl` is a `const` whose value is an array.
     fn is_const_array(&self, decl: &ClassRef) -> bool {
         self.parsed_file(&decl.decl.file).is_some_and(|parsed| {
-            parsed.with(|_, program, _| {
-                top_level_const_init(program, &decl.decl.name)
-                    .is_some_and(|init| matches!(evaluated(init), Expression::ArrayExpression(_)))
+            parsed.with(|_, program, consts| {
+                top_level_const_init(program, &decl.decl.name).is_some_and(|init| {
+                    matches!(evaluated(init), Expression::ArrayExpression(_))
+                        || matches!(Evaluator::new(consts).evaluate(init), Value::Array(_))
+                })
             })
         })
     }
@@ -897,8 +938,9 @@ impl Inner {
             return None;
         }
         *forward_ref |= self.parsed_file(&list.decl.file).is_some_and(|parsed| {
-            parsed.with(|_, program, _| {
-                top_level_const_init(program, &list.decl.name).is_some_and(writes_forward_ref)
+            parsed.with(|_, program, consts| {
+                top_level_const_init(program, &list.decl.name)
+                    .is_some_and(|init| writes_forward_ref(init, consts))
             })
         });
         let read = items.iter().try_for_each(|raw| {
@@ -1164,6 +1206,28 @@ impl Inner {
             .collect()
     }
 
+    /// [`Self::imported_name`] of the class `target`, for the file `from`
+    /// whose text is `source`.
+    pub(super) fn foreign_name(
+        &self,
+        target: &ForeignRef,
+        from: &Path,
+        source: &str,
+    ) -> Option<ImportedName> {
+        let file = self.set_compiled_source(from, source);
+        self.imported_name(&self.foreign_class(target)?, &file)
+    }
+
+    /// The class `target` is.
+    fn foreign_class(&self, target: &ForeignRef) -> Option<ClassRef> {
+        let [name] = target.path.as_slice() else { return None };
+        let decl = match name.as_str() {
+            "default" => self.find_export(&target.file, name)?,
+            _ => Decl { file: target.file.clone(), name: name.clone() },
+        };
+        Some(ClassRef { decl, owner: target.owner.clone() })
+    }
+
     /// How the compiled `file` names `class`: by its name when `file`
     /// declares it, else by its export from the module it was imported
     /// through, or from its own file by a relative path (ngtsc's
@@ -1327,6 +1391,9 @@ pub(super) fn collect_file_exports(program: &Program<'_>) -> FileExports {
                         names.push(id.name.to_string());
                     }
                 }
+            }
+            Declaration::FunctionDeclaration(function) => {
+                names.extend(function.id.as_ref().map(|id| id.name.to_string()));
             }
             _ => {}
         }
@@ -1500,9 +1567,7 @@ fn read_declared<'a>(
             const_type_list(ty, &decl.file, &mut refs)?;
             return Some(Declared::TypeList(refs));
         };
-        let mut refs = Vec::new();
-        collect_refs(init, consts, &decl.file, &mut refs, 0, false, false)?;
-        Some(Declared::List(refs))
+        list_refs(init, consts, &decl.file).map(Declared::List)
     })
 }
 
@@ -1688,16 +1753,12 @@ fn read_decorator<'a>(
                 Some(_) => None,
             };
             let imports = match standalone {
-                Some(true) => {
-                    let mut refs = Vec::new();
-                    match field("imports") {
-                        Some(value) => {
-                            collect_refs(value, consts, file, &mut refs, 0, false, false)
-                                .map_or(CmpImports::Unknown, |()| CmpImports::Read(refs))
-                        }
-                        None => CmpImports::Read(refs),
+                Some(true) => match field("imports") {
+                    Some(value) => {
+                        list_refs(value, consts, file).map_or(CmpImports::Unknown, CmpImports::Read)
                     }
-                }
+                    None => CmpImports::Read(Vec::new()),
+                },
                 Some(false) => CmpImports::Providers,
                 None => CmpImports::Unknown,
             };
@@ -1711,11 +1772,7 @@ fn read_decorator<'a>(
         "Pipe" => Some(Declared::Pipe { name: string("name") }),
         _ => {
             let list = |key: &str| -> Option<Vec<RawRef>> {
-                let mut refs = Vec::new();
-                if let Some(value) = field(key) {
-                    collect_refs(value, consts, file, &mut refs, 0, false, false)?;
-                }
-                Some(refs)
+                field(key).map_or(Some(Vec::new()), |value| list_refs(value, consts, file))
             };
             Some(Declared::NgModule {
                 declarations: list("declarations")?,
@@ -1728,17 +1785,97 @@ fn read_decorator<'a>(
 }
 
 /// Whether a list writes `forwardRef(...)`, in it or in an array it holds.
-fn writes_forward_ref(expr: &Expression<'_>) -> bool {
+fn writes_forward_ref(expr: &Expression<'_>, consts: &StringConsts<'_>) -> bool {
     match expr.get_inner_expression() {
         Expression::ArrayExpression(array) => array.elements.iter().any(|element| match element {
-            ArrayExpressionElement::SpreadElement(spread) => writes_forward_ref(&spread.argument),
-            _ => element.as_expression().is_some_and(writes_forward_ref),
+            ArrayExpressionElement::SpreadElement(spread) => {
+                writes_forward_ref(&spread.argument, consts)
+            }
+            _ => element.as_expression().is_some_and(|entry| writes_forward_ref(entry, consts)),
         }),
-        Expression::CallExpression(call) => {
-            matches!(call.callee.get_inner_expression(), Expression::Identifier(id) if id.name == "forwardRef")
-        }
-        _ => false,
+        expr => try_unwrap_forward_ref(expr, Some(consts)).is_some(),
     }
+}
+
+/// The references `expr` lists: read by its shape (see [`collect_refs`]), or
+/// from the value ngtsc's evaluator gives for it (`flag ? [A] : []`,
+/// `[A].concat(LIST)`, `OBJ.list`).
+fn list_refs<'a>(
+    expr: &'a Expression<'a>,
+    consts: &StringConsts<'a>,
+    file: &str,
+) -> Option<Vec<RawRef>> {
+    let mut refs = Vec::new();
+    if collect_refs(expr, consts, file, &mut refs, 0, false, false).is_some() {
+        return Some(refs);
+    }
+    evaluated_refs(expr, &[], consts, file)
+}
+
+/// The references the value of `expr`, or its member `path` (`a.b`), holds.
+///
+/// An import is listed by its name where the value holds it: resolving that
+/// also reads what only a type tells (the `ModuleWithProviders` of a package).
+/// The other files are evaluated when the value depends on one.
+fn evaluated_refs<'a>(
+    expr: &'a Expression<'a>,
+    path: &[&str],
+    consts: &StringConsts<'a>,
+    file: &str,
+) -> Option<Vec<RawRef>> {
+    [Evaluator::this_file(consts), Evaluator::with_forward_refs(consts)].iter().find_map(
+        |evaluator| {
+            let value = evaluator.evaluate(expr);
+            let mut value = &value;
+            for key in path {
+                value = &value.prop(key)?.value;
+            }
+            let mut refs = Vec::new();
+            value_refs(value, file, &mut refs, false, false)?;
+            Some(refs)
+        },
+    )
+}
+
+/// Collect the references `value` holds into `out`, like [`collect_refs`].
+fn value_refs(
+    value: &Value<'_>,
+    file: &str,
+    out: &mut Vec<RawRef>,
+    is_mwp: bool,
+    forward: bool,
+) -> Option<()> {
+    let (namespace, name, target) = match value {
+        Value::Array(items) => {
+            return items.iter().try_for_each(|item| value_refs(item, file, out, is_mwp, forward));
+        }
+        Value::Object(_) => {
+            return value_refs(&value.prop("ngModule")?.value, file, out, true, forward);
+        }
+        Value::Forward(target) => return value_refs(target, file, out, is_mwp, true),
+        Value::Reference { name, kind: RefKind::Class(_) } => (None, name.as_str(), None),
+        Value::Reference { name, kind: RefKind::Import { local, namespace, target, .. } } => {
+            match (namespace, local, target) {
+                (Some(namespace), ..) => (Some(*namespace), name.as_str(), None),
+                (None, Some(local), _) => (None, *local, None),
+                (None, None, target) => {
+                    // Not the shared one: another thread may read the declaration.
+                    (None, name.as_str(), Some(Box::new((**target.as_ref()?).clone())))
+                }
+            }
+        }
+        _ => return None,
+    };
+    out.push(RawRef {
+        file: file.into(),
+        namespace: namespace.map(Into::into),
+        name: name.into(),
+        is_mwp,
+        forward,
+        target,
+        ..RawRef::default()
+    });
+    Some(())
 }
 
 /// Collect the references `expr` lists into `out`: a class (`A`, `ns.A`,
@@ -1764,7 +1901,11 @@ fn collect_refs(
         method: method.map(Into::into),
         is_mwp,
         forward,
+        target: None,
     };
+    if let Some(target) = try_unwrap_forward_ref(expr, Some(consts)) {
+        return collect_refs(target, consts, file, out, depth + 1, is_mwp, true);
+    }
     match expr.get_inner_expression() {
         Expression::ArrayExpression(array) => {
             for element in &array.elements {
@@ -1798,32 +1939,13 @@ fn collect_refs(
             let Expression::Identifier(object) = member.object.get_inner_expression() else {
                 return None;
             };
+            // `ns.A`, not a member of an object.
+            if consts.scope().import(&object.name)?.imported.is_some() {
+                return None;
+            }
             out.push(raw(Some(&object.name), &member.property.name, None));
         }
         Expression::CallExpression(call) => match call.callee.get_inner_expression() {
-            // `forwardRef(() => A)`, with `forwardRef` imported from
-            // `@angular/core`: another function may return anything.
-            Expression::Identifier(callee)
-                if crate::directive::angular_core_identifier(
-                    &callee.name,
-                    Some(consts),
-                    &["forwardRef"],
-                )
-                .is_some() =>
-            {
-                let returned = match call.arguments.first()?.as_expression()?.get_inner_expression()
-                {
-                    Expression::ArrowFunctionExpression(arrow) => arrow.get_expression()?,
-                    Expression::FunctionExpression(function) => {
-                        match function.body.as_ref()?.statements.as_slice() {
-                            [Statement::ReturnStatement(ret)] => ret.argument.as_ref()?,
-                            _ => return None,
-                        }
-                    }
-                    _ => return None,
-                };
-                collect_refs(returned, consts, file, out, depth + 1, is_mwp, true)?;
-            }
             // `A.forRoot()`, `ns.A.forRoot()`
             Expression::StaticMemberExpression(member) => {
                 let method = member.property.name.as_str();

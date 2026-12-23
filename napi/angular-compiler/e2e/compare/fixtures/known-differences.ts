@@ -36,10 +36,6 @@ const DOM_ONLY =
   'templates use ɵɵelementStart/ɵɵlistener where a full ngtsc build of a standalone component without directive dependencies emits the DOM-only ɵɵdomElementStart/ɵɵdomListener'
 const COMPONENT_DEPS =
   'dependencies use the local-compilation ɵɵgetComponentDepsFactory(Cmp, imports) where a full ngtsc build lists the resolved dependencies'
-const SELF_DEPENDENCY =
-  'a standalone component without imports that uses its own selector in its template has no `dependencies` where a full ngtsc build lists the component itself (ngtsc local mode omits it too)'
-const SET_CLASS_METADATA_IMPORT =
-  'Oxc keeps the @Inject import because its setClassMetadata references it; ngtsc emits the same reference but TypeScript elision still drops the import (upstream emit bug)'
 const ALIASED_INJECTABLE =
   'an aliased @Injectable compiles to a broken ɵprov under ngtsc — its needsFactory check compares the written decorator name, so the factory (and setClassMetadata) are never emitted; Oxc emits a working ɵfac (issue #507, kept deliberately)'
 
@@ -68,6 +64,11 @@ export const KNOWN_DIFFERENCES: Record<string, KnownDifference> = {
     statements: ['ɵɵsetNgModuleScope(TestableModule)'],
     reasons: [NG_MODULE_SCOPE],
   },
+  'providers/full-mode-declarations': {
+    fields: [],
+    statements: ['ɵɵsetNgModuleScope(HighlightModule)'],
+    reasons: [NG_MODULE_SCOPE],
+  },
   'injector/injector-with-both': {
     fields: [],
     statements: ['ɵɵsetNgModuleScope(FullModule)'],
@@ -91,54 +92,6 @@ export const KNOWN_DIFFERENCES: Record<string, KnownDifference> = {
   'animations/animation-metadata-with-change-detection': {
     fields: ['AnimationsWithOnPushComponent.ɵcmp'],
     reasons: [DOM_ONLY, COMPONENT_DEPS],
-  },
-  'class-metadata/class-metadata-injectable': {
-    fields: [],
-    importDiffs: [
-      {
-        type: 'different',
-        moduleSource: '@angular/core',
-        expected: ['Injectable', 'InjectionToken'],
-        actual: ['Inject', 'Injectable', 'InjectionToken'],
-      },
-    ],
-    reasons: [SET_CLASS_METADATA_IMPORT],
-  },
-  'class-metadata/class-metadata-with-inject': {
-    fields: [],
-    importDiffs: [
-      {
-        type: 'different',
-        moduleSource: '@angular/core',
-        expected: ['Component', 'InjectionToken'],
-        actual: ['Component', 'Inject', 'InjectionToken'],
-      },
-    ],
-    reasons: [SET_CLASS_METADATA_IMPORT],
-  },
-  'factory/component-inject-string-token': {
-    fields: [],
-    importDiffs: [
-      {
-        type: 'different',
-        moduleSource: '@angular/core',
-        expected: ['Component'],
-        actual: ['Component', 'Inject', 'Optional', 'Self'],
-      },
-    ],
-    reasons: [SET_CLASS_METADATA_IMPORT],
-  },
-  'full-file/component-with-services': {
-    fields: [],
-    importDiffs: [
-      {
-        type: 'different',
-        moduleSource: '@angular/core',
-        expected: ['Component', 'InjectionToken', 'inject'],
-        actual: ['Component', 'Inject', 'InjectionToken', 'inject'],
-      },
-    ],
-    reasons: [SET_CLASS_METADATA_IMPORT],
   },
   'edge-cases/aliased-injectable': {
     fields: ['AliasedService.ɵfac'],
@@ -180,13 +133,5 @@ export const KNOWN_DIFFERENCES: Record<string, KnownDifference> = {
   'templates/dom-only-empty-imports': {
     fields: ['DomOnlyEmptyImportsComponent.ɵcmp'],
     reasons: [COMPONENT_DEPS],
-  },
-  'templates/dom-only-not-for-default-selector-self-reference': {
-    fields: ['DefaultSelectorComponent.ɵcmp'],
-    reasons: [SELF_DEPENDENCY],
-  },
-  'templates/dom-only-not-for-self-reference': {
-    fields: ['TreeComponent.ɵcmp'],
-    reasons: [SELF_DEPENDENCY],
   },
 }

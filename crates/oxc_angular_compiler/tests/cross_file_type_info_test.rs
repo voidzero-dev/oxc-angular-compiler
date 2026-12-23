@@ -259,7 +259,10 @@ fn imported_interface_token_reports_ng2003() {
     let result = transform(&files, &aot(CompilationMode::Full, true));
     let messages: Vec<String> = result.diagnostics.iter().map(ToString::to_string).collect();
     for class in ["Cmp", "Dir", "P", "M"] {
-        let expected = format!("No suitable injection token for parameter 'a' of class '{class}'.");
+        let expected = format!(
+            "No suitable injection token for parameter 'a' of class '{class}'. \
+             Find more at https://angular.dev/errors/NG2003"
+        );
         assert!(messages.contains(&expected), "{expected} not in {messages:?}");
     }
     assert!(

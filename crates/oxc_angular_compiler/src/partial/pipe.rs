@@ -11,7 +11,7 @@
 //!   version: "0.0.0-PLACEHOLDER",
 //!   ngImport: i0,
 //!   type: MyPipe,
-//!   isStandalone?: false,   // emitted only when not standalone
+//!   isStandalone: true,
 //!   name: "myPipe",
 //!   pure?: false            // emitted only when not pure
 //! })
@@ -55,18 +55,12 @@ pub fn compile_declare_pipe_from_metadata<'a>(
     ));
     entries.push(LiteralMapEntry::new(Ident::from("type"), meta.r#type.clone_in(allocator), false));
 
-    // isStandalone: upstream only emits when defined. OXC's metadata is a
-    // plain bool, so emit only when false — the linker defaults to true,
-    // matching the v19+ runtime. (Skipping `isStandalone: true` produces a
-    // smaller payload that the linker handles identically.)
-    // An older linker defaults to `false`, so it's told `true`.
-    if !meta.is_standalone || !super::standalone_is_default(version) {
-        entries.push(LiteralMapEntry::new(
-            Ident::from("isStandalone"),
-            bool_literal(allocator, meta.is_standalone),
-            false,
-        ));
-    }
+    // Upstream leaves out only an undefined `isStandalone`; ngtsc always sets it.
+    entries.push(LiteralMapEntry::new(
+        Ident::from("isStandalone"),
+        bool_literal(allocator, meta.is_standalone),
+        false,
+    ));
 
     // name: required. Prefer pipe_name (template-visible name) over class
     // name. Matches upstream pipe.ts:57 — `meta.pipeName ?? meta.name`.

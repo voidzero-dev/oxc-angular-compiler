@@ -9,11 +9,13 @@ use oxc_ast::ast::{
     ForStatementInit, ForStatementLeft, ObjectPropertyKind, Program, PropertyKey, Statement,
     TSNamespaceDeclarationBody, TSType, TSTypeName, VariableDeclaration,
 };
+use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::GetSpan;
 use oxc_str::Ident;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::component::{ImportMap, NamespaceRegistry, R3DependencyMetadata};
+use crate::diagnostics::{ErrorCode, ng_error};
 use crate::directive::{
     QUERY_APIS, R3InputMetadata, StringConsts, evaluate_string_value, initializer_api_call,
     try_parse_signal_input, try_parse_signal_model, try_parse_signal_output,
@@ -300,10 +302,10 @@ fn inline_component_resources<'a>(
         map_box.entries.push(build_template_entry(allocator, tpl));
     }
 
-    // Styles are *always* appended at the end (we always delete the pre-existing
-    // `styles`/`styleUrl(s)`, mirroring Angular's unconditional `metadata.delete`
-    // for all three keys before `metadata.set('styles', …)`).
-    if let Some(styles) = inlined_styles {
+    // For a component with `styles` or `styleUrl(s)` (a template's `<style>`
+    // alone sets none), `styles` is appended at the end: Angular deletes all
+    // three keys before `metadata.set('styles', …)`.
+    if let Some(styles) = inlined_styles.filter(|_| has_style_field) {
         let mut style_entries = AllocVec::new_in(&allocator);
         for style in styles {
             // Match Angular's `style.trim().length > 0` filter.
@@ -469,12 +471,14 @@ pub fn build_ctor_params_metadata_in<'a>(
         // references for imported types when constructor dependency info is available.
         let type_expr = build_param_type_expression(
             &allocator,
+            class,
             param,
             namespace_registry,
             import_map,
             &class_type_params,
             local_decls,
-            const_enums_visible.then_some(consts).flatten(),
+            consts,
+            const_enums_visible,
         )
         .unwrap_or_else(|| {
             OutputExpression::Literal(Box::new_in(
@@ -969,19 +973,21 @@ fn string_literal<'a>(allocator: &'a Allocator, value: Ident<'a>) -> OutputExpre
 /// `noValueDeclaration` for a `ConstEnum` symbol, so `type:` is `undefined`.
 /// That holds for one declared in the file and for an import the cross-file
 /// analysis followed to one ([`crate::ImportInfo::is_const_enum`],
-/// [`StringConsts::is_imported_const_enum`]). `const_enum_scope` holds the
-/// file's consts when the class sees the file-scope names (`None` for a
-/// class nested in a function or block).
+/// [`StringConsts::is_imported_const_enum`]). `const_enums_visible` is whether
+/// the class sees the file-scope names (not one nested in a function or
+/// block).
 fn build_param_type_expression<'a>(
     allocator: &'a Allocator,
+    class: &Class<'_>,
     param: crate::util::CtorParam<'_, 'a>,
     namespace_registry: &mut NamespaceRegistry<'a>,
     import_map: &ImportMap<'a>,
     type_params: &FxHashSet<Ident<'a>>,
     local_decls: Option<&LocalDecls<'a>>,
-    const_enum_scope: Option<&StringConsts<'a>>,
+    consts: Option<&StringConsts<'a>>,
+    const_enums_visible: bool,
 ) -> Option<OutputExpression<'a>> {
-    let const_enums_visible = const_enum_scope.is_some();
+    let const_enum_scope = consts.filter(|_| const_enums_visible);
     // Upstream's getConstructorParameters first narrows `T | null` to `T`
     // (typescript.ts); `typeToValue` then requires a bare `TypeReferenceNode`
     // — `(X)`, `X | undefined`, `X | Y`, `typeof`, `this`, primitives are
@@ -1026,8 +1032,11 @@ fn build_param_type_expression<'a>(
         // `import Foo from 'm'`: upstream emits the local name itself (LOCAL
         // with a `defaultImportStatement`), never `i1.default`. The specifier
         // kind matters — `import { default as Foo }` is IMPORTED and emits
-        // `i1.default`, which the named-import path below produces.
-        if import_info.is_default_import {
+        // `i1.default`, which the named-import path below produces. A reused
+        // import is written as in the file too.
+        if import_info.is_default_import
+            || consts.is_some_and(|consts| consts.reuses_import(&path, class))
+        {
             return Some(read_prop_path(
                 allocator,
                 OutputExpression::ReadVar(Box::new_in(
@@ -1116,11 +1125,11 @@ fn is_top_level_class(program: &Program<'_>, class: &Class<'_>) -> bool {
 
 /// The `TSTypeReference` a ctor-param annotation narrows to, mirroring
 /// `getConstructorParameters` (`typescript.ts`): `T | null` unions keep the
-/// single non-`null` member. Unlike `resolve_di_token_type` (DI tokens), this
-/// does NOT unwrap `TSParenthesizedType` — `typeToValue` sees the parenthesized
-/// node and rejects it, so `(X | null)` and `(X) | null` are `UNAVAILABLE`.
-/// Also `pub(crate)` for import elision, which needs the same narrowing to
-/// keep default imports that metadata `type:` emits by local name.
+/// single non-`null` member. It does NOT unwrap `TSParenthesizedType` —
+/// `typeToValue` sees the parenthesized node and rejects it, so `(X | null)`
+/// and `(X) | null` are `UNAVAILABLE`. The DI token of the parameter is read
+/// from it too, and import elision needs the same narrowing to keep default
+/// imports that metadata `type:` emits by local name.
 pub fn param_type_reference<'t, 'a>(
     ts_type: &'t TSType<'a>,
 ) -> Option<&'t oxc_ast::ast::TSTypeReference<'a>> {
@@ -1236,7 +1245,7 @@ pub(crate) fn declares_only_types(body: &TSNamespaceDeclarationBody<'_>) -> bool
 /// aliases; `namespaces` records namespace bodies recursively, needed for
 /// `ns.Interface` lookups and for the merged `interface I` + `namespace I`
 /// case — the merged symbol's valueDeclaration is the namespace, so it emits.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct LocalDecls<'a> {
     type_decls: FxHashSet<&'a str>,
     /// Names with a runtime declaration — classes, enums, functions, vars,
@@ -1288,6 +1297,50 @@ impl<'a> LocalDecls<'a> {
             decls.global_decls = Some(std::boxed::Box::new(global_decls));
         }
         decls
+    }
+
+    /// The declarations of a function or block: interfaces, type aliases and
+    /// type parameters in `types` (classes and enums may be there too), and
+    /// `values`, `const_enums` among them.
+    pub(crate) fn of_names(
+        types: impl Iterator<Item = &'a str>,
+        values: impl Iterator<Item = &'a str>,
+        const_enums: impl Iterator<Item = &'a str>,
+    ) -> Self {
+        let value_decls: FxHashSet<_> = values.collect();
+        LocalDecls {
+            type_decls: types.filter(|name| !value_decls.contains(name)).collect(),
+            value_decls,
+            const_enums: const_enums.collect(),
+            ..LocalDecls::default()
+        }
+    }
+
+    /// Adds the declarations of a scope inside this one, whose names hide
+    /// this one's.
+    pub(crate) fn shadow(&mut self, inner: LocalDecls<'a>) {
+        let names =
+            inner.type_decls.iter().chain(&inner.value_decls).chain(inner.namespaces.keys());
+        for name in names {
+            self.type_decls.remove(name);
+            self.value_decls.remove(name);
+            self.namespaces.remove(name);
+            self.global_names.remove(name);
+            self.const_enums.remove(name);
+            self.instantiated_namespaces.remove(name);
+        }
+        self.type_decls.extend(inner.type_decls);
+        self.value_decls.extend(inner.value_decls);
+        self.namespaces.extend(inner.namespaces);
+        self.const_enums.extend(inner.const_enums);
+        self.instantiated_namespaces.extend(inner.instantiated_namespaces);
+    }
+
+    /// [`Self::shadow`] with the declarations of the namespace `name`.
+    pub(crate) fn enter_namespace(&mut self, name: &str) {
+        if let Some(namespace) = self.namespaces.get(name).cloned() {
+            self.shadow(namespace);
+        }
     }
 
     fn insert_all(
@@ -1752,26 +1805,58 @@ fn get_property_key_name<'a>(key: &PropertyKey<'a>) -> Option<Ident<'a>> {
     }
 }
 
+/// The error ngtsc's `extractClassMetadata` has for a class with two decorated
+/// members of one name, such as a getter and its setter: `propDecorators` can
+/// only list one.
+pub(crate) fn duplicate_decorated_members_error<'a>(
+    allocator: &'a Allocator,
+    class: &'a Class<'a>,
+) -> Option<OxcDiagnostic> {
+    let class_name = class.id.as_ref()?.name;
+    let decorated = || {
+        class.body.body.iter().enumerate().filter_map(|(index, element)| {
+            let (decorators, key, is_static) = match element {
+                ClassElement::PropertyDefinition(p) => (&p.decorators, &p.key, p.r#static),
+                ClassElement::MethodDefinition(m) => (&m.decorators, &m.key, m.r#static),
+                ClassElement::AccessorProperty(p) => (&p.decorators, &p.key, p.r#static),
+                _ => return None,
+            };
+            if is_static || !decorators.iter().any(is_reflectable_decorator) {
+                return None;
+            }
+            Some((index, member_key_name(allocator, key)?.0, key.span()))
+        })
+    };
+    let mut duplicates = decorated()
+        .filter(|(index, name, _)| {
+            decorated().take_while(|(other, ..)| other < index).any(|(_, other, _)| other == *name)
+        })
+        .peekable();
+    let (_, _, span) = *duplicates.peek()?;
+    let names: std::vec::Vec<_> = duplicates.map(|(_, name, _)| name.to_string()).collect();
+    let message = format!(
+        "Duplicate decorated properties found on class '{class_name}': {}",
+        names.join(", ")
+    );
+    Some(ng_error(ErrorCode::DuplicateDecoratedProperties, message).with_label(span))
+}
+
 /// A class member's `propDecorators` key and whether it's quoted.
 ///
 /// Like ngtsc's `shouldQuoteName` (`ts.isStringLiteralLike(nameNode)`), a
 /// string-literal key (`'x-y'`, `'x'`) is always quoted in the emitted object
-/// literal; a bare identifier is not. A no-substitution template literal
-/// counts too; private (`#x`), computed and numeric keys have no usable name
-/// and return `None`. A lone surrogate (`'\uD800'`) is stored as
+/// literal; a bare identifier is not. Private (`#x`), numeric and computed
+/// (`['x']`) keys return `None`: ngtsc's `reflectClassMember` names no member
+/// for the last two. A lone surrogate (`'\uD800'`) is stored as
 /// [`crate::util::lone_surrogate`] describes.
 fn member_key_name<'a>(
     allocator: &'a Allocator,
     key: &PropertyKey<'a>,
 ) -> Option<(Ident<'a>, bool)> {
-    let quoted = |value: oxc_str::JSStr<'a>| Some((js_str_to_ident(value, allocator), true));
     match key {
         PropertyKey::StaticIdentifier(id) => Some((id.name.into(), false)),
-        PropertyKey::StaticStringLiteral(lit) | PropertyKey::StringLiteral(lit) => {
-            quoted(lit.value)
-        }
-        PropertyKey::TemplateLiteral(tpl) if tpl.expressions.is_empty() => {
-            tpl.quasis.first().and_then(|q| q.value.cooked.and_then(quoted))
+        PropertyKey::StaticStringLiteral(lit) => {
+            Some((js_str_to_ident(lit.value, allocator), true))
         }
         _ => None,
     }

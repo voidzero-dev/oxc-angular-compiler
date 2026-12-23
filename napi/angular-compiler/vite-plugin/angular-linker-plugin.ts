@@ -274,7 +274,7 @@ async function linkCode(
 
 /**
  * The message to fail the build with when a declaration cannot be linked, as Angular's linker
- * throws for a component whose template has errors. `undefined` when there is none.
+ * throws for what it cannot read, such as a template with errors. `undefined` when there is none.
  */
 function linkErrorMessage(errors: LinkResult['errors']): string | undefined {
   if (errors.length === 0) return undefined

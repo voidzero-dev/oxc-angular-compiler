@@ -488,8 +488,11 @@ fn sanitize_identifier(s: &str) -> String {
 /// Replaces non-alphanumeric characters with underscores and converts to uppercase.
 pub fn generate_file_based_i18n_suffix(file_path: &str) -> String {
     file_path
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
+        .encode_utf16()
+        .map(|unit| match u8::try_from(unit) {
+            Ok(byte) if byte.is_ascii_alphanumeric() => char::from(byte.to_ascii_uppercase()),
+            _ => '_',
+        })
         .collect::<String>()
         + "_"
 }

@@ -15,8 +15,11 @@
 //!   file's `const enum` (`D.X`, `ns.D.X`, a re-export), whose import is
 //!   then dropped when nothing else uses it. An ambient one has no runtime
 //!   `D` at all. A `const enum` with a body keeps its object in oxc's output
-//!   of its own file, as under `isolatedModules`, but its reads in other
-//!   files are inlined, as ngtsc (without `isolatedModules`) writes them.
+//!   of its own file, as under `isolatedModules`. Its reads in other files
+//!   are inlined, unless the project sets `isolatedModules` or
+//!   `verbatimModuleSyntax`: ngtsc then writes them, and the import, as they
+//!   are. TypeScript rejects a read of an ambient one there (TS2748), which
+//!   is still inlined.
 //!
 //! The AOT output is edited as text, the way TypeScript prints an inlined
 //! read: `5 /* NS.E.K */`, `"a\tb" /* E.S */`, `(-1 /* D.N */).toFixed()`.
@@ -29,9 +32,10 @@
 use oxc_allocator::TakeIn;
 use oxc_ast::ast::{
     BinaryExpression, BinaryOperator, CallExpression, ComputedMemberExpression, Declaration,
-    Expression, IdentifierReference, ImportDeclarationSpecifier, ImportOrExportKind, NewExpression,
-    PrivateFieldExpression, Program, Statement, StaticMemberExpression, TSEnumDeclaration,
-    TSNamespaceDeclarationBody, TaggedTemplateExpression, UnaryOperator,
+    ExportDefaultDeclarationKind, Expression, IdentifierReference, ImportDeclarationSpecifier,
+    ImportOrExportKind, NewExpression, PrivateFieldExpression, Program, Statement,
+    StaticMemberExpression, TSEnumDeclaration, TSNamespaceDeclarationBody,
+    TaggedTemplateExpression, UnaryOperator,
 };
 use oxc_ast_visit::Visit;
 use oxc_semantic::Scoping;
@@ -67,6 +71,12 @@ pub(crate) struct ImportedEnumReads {
     /// The imports with no value use whose drop needs another file read are
     /// added by [`Self::drop_valueless`].
     pub(crate) dropped_imports: FxHashSet<String>,
+    /// The exports that name no runtime value, which TypeScript leaves out:
+    /// the other module exports only an interface, a type alias or an ambient
+    /// `const enum` under that name, so a kept one fails to link. By the
+    /// module and its export for `export { I } from './t'`, and by `None` and
+    /// the import's local name for `export { I }` and `export default I`.
+    pub(crate) dropped_exports: FxHashSet<(Option<String>, String)>,
     /// The imports with no value use left and no inlined read: dropped when
     /// the other file shows no runtime value for them (see
     /// [`Self::drop_valueless`]).
@@ -110,16 +120,7 @@ impl ImportedEnumReads {
                 continue;
             }
             let no_value = match imported.name {
-                Some(name) => {
-                    let export_path = [name];
-                    match analyzer.type_path_end(imported.module, &export_path, from) {
-                        PathEnd::NoValue => true,
-                        PathEnd::ConstEnum => analyzer
-                            .const_enum_members(imported.module, &export_path, from, true)
-                            .is_some(),
-                        PathEnd::Unknown => false,
-                    }
-                }
+                Some(name) => has_no_value(analyzer, imported.module, name, from),
                 // `import * as t` used only in types: dropped when constructor
                 // parameter types name it, all with no value (`a: t.I1`).
                 None => param_types == ParamTypes::NoValue,
@@ -128,6 +129,25 @@ impl ImportedEnumReads {
                 self.dropped_imports.insert(import.local);
             }
         }
+    }
+}
+
+/// Whether `module`, as `from` writes it, exports `name` with no runtime value:
+/// an interface, a type alias or an ambient `const enum`, or anything exported
+/// with `export type`.
+#[cfg(feature = "cross_file_elision")]
+fn has_no_value(
+    analyzer: &super::CrossFileAnalyzer,
+    module: &str,
+    name: &str,
+    from: &std::path::Path,
+) -> bool {
+    match analyzer.export_end(module, &[name], from) {
+        (_, true) | (PathEnd::NoValue, _) => true,
+        (PathEnd::ConstEnum, _) => {
+            analyzer.const_enum_members(module, &[name], from, true).is_some()
+        }
+        (PathEnd::Value | PathEnd::Unknown, _) => false,
     }
 }
 
@@ -837,10 +857,14 @@ impl<'s, 'a> InlineAmbientEnumReads<'s, 'a> {
         }
     }
 
-    /// Drop the imports of [`ImportedEnumReads::dropped_imports`]: each
-    /// specifier becomes `type`, which the transformer removes.
+    /// Drop the imports of [`ImportedEnumReads::dropped_imports`] and the
+    /// exports of [`ImportedEnumReads::dropped_exports`]. An import with
+    /// nothing left becomes `type`, which the transformer removes.
     pub(crate) fn drop_imports(&self, program: &mut Program<'a>) {
         let Some(imported) = self.resolver.imported else { return };
+        if !imported.dropped_exports.is_empty() {
+            drop_exports(program, &imported.dropped_exports);
+        }
         if imported.dropped_imports.is_empty() {
             return;
         }
@@ -865,6 +889,33 @@ impl<'s, 'a> InlineAmbientEnumReads<'s, 'a> {
             }
         }
     }
+}
+
+/// Remove the exports `dropped` names (see [`ImportedEnumReads::dropped_exports`]).
+fn drop_exports(program: &mut Program<'_>, dropped: &FxHashSet<(Option<String>, String)>) {
+    let is_dropped = |module: Option<&str>, name: &str| {
+        dropped.contains(&(module.map(str::to_string), name.to_string()))
+    };
+    program.body.retain_mut(|stmt| match stmt {
+        Statement::ExportNamedDeclaration(export) => {
+            let before = export.specifiers.len();
+            export.specifiers.retain(|spec| !is_dropped(None, spec.local.name().as_str()));
+            before == export.specifiers.len() || !export.specifiers.is_empty()
+        }
+        Statement::ExportFromDeclaration(export) => {
+            let before = export.specifiers.len();
+            let module = export.source.value.as_str();
+            export
+                .specifiers
+                .retain(|spec| module.is_none() || !is_dropped(module, spec.local.name().as_str()));
+            before == export.specifiers.len() || !export.specifiers.is_empty()
+        }
+        Statement::ExportDefaultDeclaration(export) => !matches!(
+            &export.declaration,
+            ExportDefaultDeclarationKind::Identifier(id) if is_dropped(None, id.name.as_str())
+        ),
+        _ => true,
+    });
 }
 
 impl<'a> oxc_ast_visit::VisitMut<'a> for InlineAmbientEnumReads<'_, 'a> {
@@ -937,8 +988,13 @@ pub(crate) fn collect_imported_reads(
             imports.insert(local, Imported { module, name });
         }
     }
+    let from = std::path::Path::new(path);
+    let mut result = ImportedEnumReads::default();
+    // The reads that get inlined, by their heads, and the exports left out.
+    let mut inlined: FxHashSet<ReferenceId> = FxHashSet::default();
+    drop_valueless_exports(program, &imports, analyzer, from, &mut result, &mut inlined);
     if imports.is_empty() {
-        return ImportedEnumReads::default();
+        return result;
     }
 
     // Every member chain from an import, outer ones first: `D.N.toFixed`,
@@ -973,13 +1029,10 @@ pub(crate) fn collect_imported_reads(
     // read for it. (`D.N.toFixed()` still reads `D.N`, found on its own.)
     let callees = if found.is_empty() { FxHashSet::default() } else { callee_spans(program) };
 
-    let from = std::path::Path::new(path);
-    let mut result = ImportedEnumReads::default();
-    // The heads of the reads that get inlined.
-    let mut inlined: FxHashSet<ReferenceId> = FxHashSet::default();
     let mut inlined_locals: FxHashSet<String> = FxHashSet::default();
     let mut members_of: FxHashMap<(String, Vec<String>), Option<EnumMembers>> =
         FxHashMap::default();
+    let isolated_modules = std::cell::OnceCell::new();
     for Found { reference, span, operand, after_statement, local, path } in found {
         // Inside a read already inlined.
         if inlined.contains(&reference) || callees.contains(&span) {
@@ -996,7 +1049,14 @@ pub(crate) fn collect_imported_reads(
             continue;
         }
         let members = members_of.entry((local.clone(), enum_path.to_vec())).or_insert_with(|| {
-            analyzer.const_enum_members(imported.module, &export_path, from, false)
+            let members = |ambient_only| {
+                analyzer.const_enum_members(imported.module, &export_path, from, ambient_only)
+            };
+            let found = members(false)?;
+            if *isolated_modules.get_or_init(|| analyzer.isolated_modules()) {
+                return members(true);
+            }
+            Some(found)
         });
         if let Some(value) = members.as_ref().and_then(|members| members.get(member)) {
             inlined.insert(reference);
@@ -1043,6 +1103,57 @@ pub(crate) fn collect_imported_reads(
         });
     }
     result
+}
+
+/// Collect [`ImportedEnumReads::dropped_exports`], and the references to
+/// `imports` in them into `dropped`: they no longer keep the import.
+#[cfg(feature = "cross_file_elision")]
+fn drop_valueless_exports(
+    program: &Program<'_>,
+    imports: &FxHashMap<&str, Imported<'_>>,
+    analyzer: &super::CrossFileAnalyzer,
+    from: &std::path::Path,
+    result: &mut ImportedEnumReads,
+    dropped: &mut FxHashSet<ReferenceId>,
+) {
+    let mut drop_local = |id: &IdentifierReference<'_>| {
+        if let Some(&Imported { module, name: Some(name) }) = imports.get(id.name.as_str())
+            && has_no_value(analyzer, module, name, from)
+        {
+            dropped.extend(id.reference_id.get());
+            result.dropped_exports.insert((None, id.name.to_string()));
+        }
+    };
+    for stmt in &program.body {
+        match stmt {
+            Statement::ExportNamedDeclaration(export) if !export.export_kind.is_type() => {
+                for spec in export.specifiers.iter().filter(|spec| !spec.export_kind.is_type()) {
+                    if let oxc_ast::ast::ModuleExportName::IdentifierReference(id) = &spec.local {
+                        drop_local(id);
+                    }
+                }
+            }
+            Statement::ExportDefaultDeclaration(export) => {
+                if let ExportDefaultDeclarationKind::Identifier(id) = &export.declaration {
+                    drop_local(id);
+                }
+            }
+            _ => {}
+        }
+    }
+    for stmt in &program.body {
+        let Statement::ExportFromDeclaration(export) = stmt else { continue };
+        let Some(module) = export.source.value.as_str().filter(|_| !export.export_kind.is_type())
+        else {
+            continue;
+        };
+        for spec in export.specifiers.iter().filter(|spec| !spec.export_kind.is_type()) {
+            let name = spec.local.name();
+            if has_no_value(analyzer, module, name.as_str(), from) {
+                result.dropped_exports.insert((Some(module.to_string()), name.to_string()));
+            }
+        }
+    }
 }
 
 /// The spans of the callees of the calls, `new` expressions and tagged
@@ -1122,7 +1233,10 @@ fn param_types_of(
         let export_path: Vec<&str> =
             imported.name.into_iter().chain(type_path[1..].iter().map(String::as_str)).collect();
         if export_path.is_empty()
-            || analyzer.type_path_end(imported.module, &export_path, from) == PathEnd::Unknown
+            || matches!(
+                analyzer.type_path_end(imported.module, &export_path, from),
+                PathEnd::Value | PathEnd::Unknown
+            )
         {
             return ParamTypes::Value;
         }

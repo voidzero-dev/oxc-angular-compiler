@@ -350,7 +350,9 @@ fn missing_stylesheet_link_is_a_resource_error() {
     );
     let messages: Vec<String> = result.diagnostics.iter().map(|d| d.message.to_string()).collect();
     assert!(
-        messages.iter().any(|m| m.contains("style URL './theme.css' could not be resolved")),
+        messages
+            .iter()
+            .any(|m| m == "Could not find stylesheet file './theme.css' linked from the template."),
         "{messages:?}"
     );
 }

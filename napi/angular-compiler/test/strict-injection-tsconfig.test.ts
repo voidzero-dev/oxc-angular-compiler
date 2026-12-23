@@ -1,6 +1,6 @@
 /**
- * The plugin compiles with its own `strictInjectionParameters` option, not
- * with `angularCompilerOptions.strictInjectionParameters` from the tsconfig.
+ * The plugin compiles with its own `strictInjectionParameters` and
+ * `strictStandalone` options, not with the tsconfig's `angularCompilerOptions`.
  * When the two differ, it warns once as the config is resolved, naming both
  * values, the one used, and how to align them. The same for the other compiler
  * options that are plugin options.
@@ -27,13 +27,13 @@ function tempRoot(files: Record<string, object>): string {
   return root
 }
 
-/** The warnings the plugin logs while Vite resolves its config. */
+/** The warnings about `option` the plugin logs while Vite resolves its config. */
 async function warnings(
   root: string,
   options: PluginOptions,
   command: 'build' | 'serve' = 'serve',
   config: InlineConfig = {},
-  about = 'strictInjectionParameters',
+  option = 'strictInjectionParameters',
 ): Promise<string[]> {
   const logger = createLogger('silent')
   const warn = vi.spyOn(logger, 'warn')
@@ -47,7 +47,7 @@ async function warnings(
     },
     command,
   )
-  return warn.mock.calls.map(([message]) => message).filter((message) => message.includes(about))
+  return warn.mock.calls.map(([message]) => message).filter((message) => message.includes(option))
 }
 
 // As `ng new` writes them: the app config extends the workspace one.
@@ -260,5 +260,23 @@ export class A { a?: { b: string } }`,
     await expect(compile({ strictStandalone: true })).rejects.toThrow(
       "Only standalone components/directives are allowed when 'strictStandalone' is enabled.",
     )
+  })
+})
+
+describe('strictStandalone in the tsconfig', () => {
+  it('warns in the same way', async () => {
+    const root = tempRoot({
+      'tsconfig.json': { files: [], angularCompilerOptions: { strictStandalone: true } },
+    })
+    const tsconfig = join(root, 'tsconfig.json')
+    const logged = await warnings(root, { tsconfig }, 'build', {}, 'strictStandalone')
+
+    expect(logged).toHaveLength(1)
+    expect(logged[0]).toContain('angularCompilerOptions.strictStandalone to true')
+    expect(logged[0]).toContain("the plugin's strictStandalone option is false (its default)")
+    expect(logged[0]).toContain('`strictStandalone: true`')
+    expect(
+      await warnings(root, { tsconfig, strictStandalone: true }, 'build', {}, 'strictStandalone'),
+    ).toEqual([])
   })
 })

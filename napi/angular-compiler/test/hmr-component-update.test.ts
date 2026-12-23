@@ -198,9 +198,9 @@ describe('compileComponentHmrUpdate', () => {
     expect(result.templateStyleUrls).toEqual(['./link.css'])
     expect(result.missingStyleUrls).toEqual([])
     expect(result.styles).toEqual([
-      'b[_ngcontent-%COMP%] { color: blue }',
       'b[_ngcontent-%COMP%] { color: red }',
       'b[_ngcontent-%COMP%] { color: green }',
+      'b[_ngcontent-%COMP%] { color: blue }',
     ])
     for (const style of result.styles!) {
       expect(fresh.code).toContain(JSON.stringify(style))

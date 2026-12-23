@@ -35,6 +35,7 @@ import {
   type ResolvedResources,
   type AngularVersion,
   type TransformResult,
+  type OxcError,
 } from '#binding'
 
 import { asyncDownlevelPlugin } from './angular-async-downlevel-plugin.js'
@@ -311,8 +312,11 @@ export interface PluginOptions {
 
   /**
    * Angular's `strictStandalone` compiler option: a component, directive or
-   * pipe with `standalone: false` is an error (NG2023). Default: `false`, as in
-   * ngtsc.
+   * pipe with `standalone: false` fails the build (NG2023). Not used with
+   * `jit`. This option is the value used, not the one in the tsconfig, and the
+   * plugin warns about a different one, as for `strictInjectionParameters`.
+   *
+   * Default: `false`, as in ngtsc.
    */
   strictStandalone?: boolean
 
@@ -381,6 +385,12 @@ const NODE_MODULES_REGEX = /(?:^|[\\/])node_modules[\\/]/
 // (`signal?.(0)`, `signal /* c */ (0)`, `input.required(`, `computed<T>(`, ...).
 const SIGNAL_API_NAME_REGEX =
   /\b(?:signal|computed|linkedSignal|input|model|viewChild|viewChildren|contentChild|contentChildren|effect|afterRenderEffect|resource|httpResource)\b/
+// What a class without a decorator can't have: a lifecycle hook, or a member with one of these
+// decorators of `@angular/core`.
+const LIFECYCLE_HOOK_REGEX =
+  /\bng(?:OnChanges|OnInit|OnDestroy|DoCheck|After(?:View|Content)(?:Init|Checked))\b/
+const MEMBER_DECORATOR_REGEX =
+  /\b(?:Input|Output|HostBinding|HostListener|(?:View|Content)Child(?:ren)?)\b/
 const TEMPLATE_REGEX = /\.html?$/
 const DTS_REGEX = /\.d\.[cm]?ts$/
 // A file the compiler can read a value from: TypeScript or JavaScript, `.d.ts` included.
@@ -439,13 +449,12 @@ function resourcePath(componentDir: string, url: string): string {
 }
 
 /**
- * True for the compiler's COMPONENT_RESOURCE_NOT_FOUND error: a `templateUrl`,
- * `styleUrl(s)` entry or template stylesheet `<link>` missing from the
- * resources. Diagnostics carry no code field, so the code is matched in the
- * message, where the compiler always writes it as `(COMPONENT_RESOURCE_NOT_FOUND)`.
+ * True for the compiler's COMPONENT_RESOURCE_NOT_FOUND error (NG2008): a
+ * `templateUrl`, `styleUrl(s)` entry or template stylesheet `<link>` missing
+ * from the resources.
  */
-function isResourceNotFound(diagnostic: { message: string }): boolean {
-  return diagnostic.message.includes('(COMPONENT_RESOURCE_NOT_FOUND)')
+function isResourceNotFound(diagnostic: OxcError): boolean {
+  return diagnostic.code?.name === 'NG2008'
 }
 
 /**
@@ -1375,8 +1384,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
    * Vite's `tsconfig` (Vite 8.3+, from Vite's root), else the
    * `tsconfig.json` in Vite's root (the one Vite strips TypeScript with
    * there) when that file exists. The compiler reads module aliases from it
-   * and `strictInjectionParameters` is compared with it. Without a resolved
-   * Vite config (plain Rolldown, tsdown), the root is `workspaceRoot`.
+   * and `TSCONFIG_OPTIONS` are compared with it. Without a resolved Vite
+   * config (plain Rolldown, tsdown), the root is `workspaceRoot`.
    */
   function appTsconfigPath(config: ResolvedConfig | undefined): string | undefined {
     if (options.tsconfig) return resolve(options.tsconfig)
@@ -1871,11 +1880,18 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             !pluginOptions.jit &&
             (code.includes('@angular/core') || code.includes('@angular/common')) &&
             SIGNAL_API_NAME_REGEX.test(code)
+          // It also reports a class that uses Angular features without a
+          // decorator (NG2007).
+          const mayMissDecorator =
+            !hasAngularDecorator &&
+            !pluginOptions.jit &&
+            (LIFECYCLE_HOOK_REGEX.test(code) ||
+              (code.includes('@angular/core') && MEMBER_DECORATOR_REGEX.test(code)))
           // JIT: every app module imports the runtime compiler first (see
           // `jit`), compiled or not: `main.ts` or `app.config.ts` may import a
           // partial library before any component.
           const importsJitCompiler = loadsJitCompiler && !id.startsWith('\0') && !isDtsFile(id)
-          if (!hasAngularDecorator && !mayNameSignals) {
+          if (!hasAngularDecorator && !mayNameSignals && !mayMissDecorator) {
             // Not compiled any more: it reads no other file through us.
             if (readerScriptDeps.has(id)) recordScriptDeps(id, [])
             if (importsJitCompiler)
@@ -1884,7 +1900,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           }
 
           // Such a file has no component: nothing to resolve or register for HMR.
-          if (mayNameSignals) {
+          if (!hasAngularDecorator) {
             if (tsdownCjsDtsPass) return
             const result = await transformFile(
               code,

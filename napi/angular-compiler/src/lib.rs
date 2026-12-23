@@ -363,9 +363,12 @@ pub struct TransformOptions {
     /// turns it on in `tsconfig.json`).
     pub strict_injection_parameters: Option<bool>,
 
-    /// The `strictStandalone` Angular compiler option: a component, directive
-    /// or pipe with `standalone: false` is an error (NG2023). Not used in JIT
-    /// mode. Defaults to `false`, as in ngtsc.
+    /// The `strictStandalone` Angular compiler option
+    /// (`angularCompilerOptions.strictStandalone` in `tsconfig.json`).
+    ///
+    /// When `true`, a component, directive or pipe with `standalone: false` is
+    /// an error (NG2023). Not used in JIT mode. Defaults to `false`, as in
+    /// ngtsc.
     pub strict_standalone: Option<bool>,
 
     // Component metadata fields for full compilation testing
@@ -377,7 +380,8 @@ pub struct TransformOptions {
     /// When not set, defaults based on Angular version (true for v19+, false for v18-).
     pub standalone: Option<bool>,
 
-    /// View encapsulation mode: "Emulated" | "None" | "ShadowDom".
+    /// View encapsulation mode: "Emulated" | "None" | "ShadowDom" |
+    /// "ExperimentalIsolatedShadowDom".
     /// Defaults to "Emulated" if not specified.
     pub encapsulation: Option<String>,
 
@@ -717,12 +721,15 @@ fn parse_compilation_mode(s: &str) -> Option<oxc_angular_compiler::CompilationMo
 
 /// Parse a ViewEncapsulation string to the Rust enum.
 ///
-/// Valid values: "Emulated", "None", "ShadowDom"
+/// Valid values: "Emulated", "None", "ShadowDom", "ExperimentalIsolatedShadowDom"
 fn parse_view_encapsulation(s: &str) -> Option<RustViewEncapsulation> {
     match s {
         "Emulated" => Some(RustViewEncapsulation::Emulated),
         "None" => Some(RustViewEncapsulation::None),
         "ShadowDom" => Some(RustViewEncapsulation::ShadowDom),
+        "ExperimentalIsolatedShadowDom" => {
+            Some(RustViewEncapsulation::ExperimentalIsolatedShadowDom)
+        }
         _ => None,
     }
 }
@@ -1204,6 +1211,7 @@ pub fn compile_for_hmr_sync(
                     animations_feature: output.animations_feature,
                 }),
                 styles: encapsulated_styles.as_deref(),
+                emulated_encapsulation: emulate,
                 declarations_js,
             });
 
@@ -2493,7 +2501,8 @@ pub struct ExtractedComponentMetadata {
     pub style_urls: Vec<String>,
     /// Whether this is a standalone component.
     pub standalone: bool,
-    /// View encapsulation mode: "Emulated" | "None" | "ShadowDom".
+    /// View encapsulation mode: "Emulated" | "None" | "ShadowDom" |
+    /// "ExperimentalIsolatedShadowDom".
     pub encapsulation: String,
     /// Change detection strategy: "Default" | "OnPush".
     pub change_detection: String,
@@ -2600,6 +2609,9 @@ pub fn extract_component_metadata_sync(
                     RustViewEncapsulation::Emulated => "Emulated",
                     RustViewEncapsulation::None => "None",
                     RustViewEncapsulation::ShadowDom => "ShadowDom",
+                    RustViewEncapsulation::ExperimentalIsolatedShadowDom => {
+                        "ExperimentalIsolatedShadowDom"
+                    }
                 }
                 .to_string();
 
@@ -3813,10 +3825,14 @@ pub struct LinkResult {
     pub map: Option<String>,
     /// Whether any declarations were linked.
     pub linked: bool,
-    /// The errors of each component whose template has errors. That component
-    /// is left as it is; a build should fail on them, as Angular's linker
-    /// throws for them.
+    /// The error of each declaration that can't be linked, such as a component
+    /// whose template has errors or one that needs a newer Angular. That
+    /// declaration is left as it is; a build should fail on them, as Angular's
+    /// linker throws for them.
     pub errors: Vec<OxcError>,
+    /// The declarations that need a newer Angular, with
+    /// `unknownDeclarationVersionHandling: 'warn'`. They are linked.
+    pub warnings: Vec<OxcError>,
 }
 
 /// Link Angular partial declarations in a JavaScript file (sync).
@@ -3838,7 +3854,7 @@ pub struct LinkResult {
 ///
 /// A `LinkResult` containing the linked code. If no partial declarations
 /// were found, the original code is returned with `linked: false`. A
-/// component whose template has errors is left as it is and reported in
+/// declaration that can't be linked is left as it is and reported in
 /// `errors`.
 #[napi]
 pub fn link_angular_package_sync(
@@ -3846,12 +3862,22 @@ pub fn link_angular_package_sync(
     filename: String,
     options: Option<LinkOptions>,
 ) -> LinkResult {
-    use oxc_angular_compiler::linker::{LinkOptions as RustLinkOptions, link_with_options};
+    use oxc_angular_compiler::linker::{
+        LinkOptions as RustLinkOptions, UnknownDeclarationVersionHandling, link_with_options,
+    };
 
     let options = options.unwrap_or_default();
     let rust_options = RustLinkOptions {
         angular_version: options.angular_version.map(Into::into),
         sourcemap: options.sourcemap.unwrap_or(false),
+        unknown_declaration_version_handling: match options
+            .unknown_declaration_version_handling
+            .as_deref()
+        {
+            Some("ignore") => UnknownDeclarationVersionHandling::Ignore,
+            Some("warn") => UnknownDeclarationVersionHandling::Warn,
+            _ => UnknownDeclarationVersionHandling::Error,
+        },
     };
     let result = compile_guarded(|| {
         link_with_options(&Allocator::default(), &code, &filename, &rust_options)
@@ -3869,7 +3895,8 @@ pub fn link_angular_package_sync(
     });
 
     let errors = js_errors(&filename, Source::File(&code), result.errors);
-    LinkResult { code: result.code, map: result.map, linked: result.linked, errors }
+    let warnings = js_errors(&filename, Source::File(&code), result.warnings);
+    LinkResult { code: result.code, map: result.map, linked: result.linked, errors, warnings }
 }
 
 /// Options for linking Angular partial declarations.
@@ -3886,6 +3913,13 @@ pub struct LinkOptions {
     /// Generate a source map from the linked code back to the input.
     /// Default: false
     pub sourcemap: Option<bool>,
+
+    /// What to do about a declaration that needs a newer Angular than
+    /// `angularVersion` (its `minVersion`): report an error and leave it
+    /// unlinked, or link it, with a warning or without.
+    /// Default: `'error'`, as in Angular's linker
+    #[napi(ts_type = "'ignore' | 'warn' | 'error'")]
+    pub unknown_declaration_version_handling: Option<String>,
 }
 
 /// Async task for Angular linking.

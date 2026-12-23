@@ -279,17 +279,17 @@ export class MyService {}
 #[test]
 fn change_detection_partial_emit_matches_upstream() {
     // Angular's partial compiler emits the symbolic enum member whenever
-    // `changeDetection` is specified (partial/component.ts:109-118). The
-    // version-dependent "omit the default" rule is applied later — at link /
-    // full-compile time, against the consuming app's Angular version — so the
-    // partial declaration must preserve the author's strategy verbatim.
+    // `changeDetection` is specified (partial/component.ts:109-118), named by
+    // its value. The version-dependent "omit the default" rule is applied
+    // later — at link / full-compile time, against the consuming app's Angular
+    // version.
     let allocator = Allocator::default();
     for (strategy, expected) in [
         ("Eager", "changeDetection:i0.ChangeDetectionStrategy.Eager"),
         ("OnPush", "changeDetection:i0.ChangeDetectionStrategy.OnPush"),
-        // `Default` must be preserved as-is, not normalized to `Eager`: a
-        // partial lib built for a pre-v22 Angular has no `Eager` member.
-        ("Default", "changeDetection:i0.ChangeDetectionStrategy.Default"),
+        // `Default` has the value of `Eager`, whose name ngtsc writes from
+        // 21.2 on (see `change_detection_is_named_by_its_value`).
+        ("Default", "changeDetection:i0.ChangeDetectionStrategy.Eager"),
     ] {
         let source = format!(
             "import {{ Component, ChangeDetectionStrategy }} from '@angular/core';\n\

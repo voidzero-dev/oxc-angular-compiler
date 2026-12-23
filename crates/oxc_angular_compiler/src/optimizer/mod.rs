@@ -303,27 +303,36 @@ pub struct Edit {
     pub replacement: String,
     /// Priority for ordering edits at the same position (higher = earlier in the output)
     pub priority: i32,
+    /// Where the replacement comes from, for the source map: from a byte offset in it on, each
+    /// line maps to a source position. In ascending order. Unmapped if empty.
+    pub origins: Vec<(usize, u32)>,
 }
 
 impl Edit {
     /// Create a deletion edit.
     pub fn delete(start: u32, end: u32) -> Self {
-        Self { start, end, replacement: String::new(), priority: 0 }
+        Self { start, end, replacement: String::new(), priority: 0, origins: Vec::new() }
     }
 
     /// Create a replacement edit.
     pub fn replace(start: u32, end: u32, replacement: String) -> Self {
-        Self { start, end, replacement, priority: 0 }
+        Self { start, end, replacement, priority: 0, origins: Vec::new() }
     }
 
     /// Create an insertion edit (at a position, replacing nothing).
     pub fn insert(position: u32, text: String) -> Self {
-        Self { start: position, end: position, replacement: text, priority: 0 }
+        Self { start: position, end: position, replacement: text, priority: 0, origins: Vec::new() }
     }
 
     /// Set the priority for this edit.
     pub fn with_priority(mut self, priority: i32) -> Self {
         self.priority = priority;
+        self
+    }
+
+    /// Set the [`Edit::origins`].
+    pub fn with_origins(mut self, origins: Vec<(usize, u32)>) -> Self {
+        self.origins = origins;
         self
     }
 }
@@ -396,6 +405,7 @@ fn generate_sourcemap_from_edits(
     // Both positions only move forward, so both cursors scan their string once.
     let mut src_cursor = LineColCursor::new(source);
     let mut out_cursor = LineColCursor::new(output);
+    let mut origin_cursor = None;
     let mut src_start = 0;
     let mut out_start = 0;
     for index in 0..=edits.len() {
@@ -410,11 +420,13 @@ fn generate_sourcemap_from_edits(
             let src_after = source[src_end..].chars().next();
             let out_after = output[out_end..].chars().next();
             // Text that replaces other text maps to the start of what it replaced, also when it
-            // starts a line.
+            // starts a line, unless it has origins of its own.
             let map_trailing_line_start = edits[index..]
                 .iter()
                 .take_while(|edit| edit.start as usize == src_end)
-                .any(|edit| edit.start < edit.end && !edit.replacement.is_empty());
+                .any(|edit| {
+                    edit.start < edit.end && !edit.replacement.is_empty() && edit.origins.is_empty()
+                });
             add_line_mappings_for_segment(
                 &mut builder,
                 segment,
@@ -426,12 +438,44 @@ fn generate_sourcemap_from_edits(
             );
         }
         if let Some(edit) = edits.get(index) {
+            if !edit.origins.is_empty() {
+                let cursor = origin_cursor.get_or_insert_with(|| LineColCursor::new(source));
+                add_origin_mappings(&mut builder, edit, out_end, &mut out_cursor, cursor);
+            }
             src_start = edit.end as usize;
             out_start = out_end + edit.replacement.len();
         }
     }
 
     builder.into_sourcemap().to_json_string()
+}
+
+/// Map each line of an edit's replacement, which starts at `out_start`, to its
+/// [origin](Edit::origins).
+fn add_origin_mappings(
+    builder: &mut oxc_sourcemap::SourceMapBuilder,
+    edit: &Edit,
+    out_start: usize,
+    out_cursor: &mut LineColCursor<'_>,
+    origin_cursor: &mut LineColCursor<'_>,
+) {
+    let ends = edit.origins.iter().skip(1).map(|(offset, _)| *offset);
+    for (&(start, origin), end) in edit.origins.iter().zip(ends.chain([edit.replacement.len()])) {
+        let (src_line, src_col) = origin_cursor.line_col(origin as usize);
+        let (mut out_line, mut out_col) = out_cursor.line_col(out_start + start);
+        let mut chars = edit.replacement[start..end].chars().peekable();
+        let mut at_start = true;
+        while let Some(ch) = chars.next() {
+            if at_start {
+                builder.add_token(out_line, out_col, src_line, src_col, Some(0), None);
+            }
+            at_start = is_line_break(ch, chars.peek().copied());
+            if at_start {
+                out_line += 1;
+                out_col = 0;
+            }
+        }
+    }
 }
 
 /// Whether `ch`, followed by `next`, ends a line. Lines end where a JS engine ends

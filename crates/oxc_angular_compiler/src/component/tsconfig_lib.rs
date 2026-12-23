@@ -14,6 +14,8 @@
 //! A missing `target` counts as ES2022: the Angular CLI raises any `target`
 //! below ES2022, or none, to ES2022 (`transformCompilerOptions` in
 //! @angular/build 22.3.0).
+//!
+//! Also [`isolated_modules`], which oxc_resolver's tsconfig leaves out.
 
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, PoisonError};
@@ -43,6 +45,7 @@ fn stamp(path: &Path) -> FileStamp {
 /// [`FileStamp`] then.
 struct Entry {
     value: IteratorValue,
+    isolated_modules: bool,
     files: Vec<(PathBuf, FileStamp)>,
 }
 
@@ -65,12 +68,23 @@ static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
 /// Whether the global `Iterator` has a value under the tsconfig at `path`.
 /// `false` when it can't be read.
 pub(crate) fn iterator_has_value(path: &Path) -> IteratorValue {
+    options_of(path).0
+}
+
+/// Whether the tsconfig at `path` sets `isolatedModules`. `false` when it
+/// can't be read.
+pub(crate) fn isolated_modules(path: &Path) -> bool {
+    options_of(path).1
+}
+
+fn options_of(path: &Path) -> (IteratorValue, bool) {
     if let Some(entry) = CACHE.lock().unwrap_or_else(PoisonError::into_inner).get(path)
         && entry.files.iter().all(|(file, read_at)| stamp(file) == *read_at)
     {
-        return entry.value;
+        return (entry.value, entry.isolated_modules);
     }
     let (options, known, files) = read_options(path);
+    let isolated_modules = options.isolated_modules.unwrap_or_default();
     let has_value = match (&options.lib, &options.target) {
         (Some(libs), _) => libs.iter().any(|lib| ITERATOR_VALUE_LIBS.contains(&lib.as_str())),
         (None, Some(target)) => matches!(target.as_str(), "es2025" | "esnext"),
@@ -80,30 +94,32 @@ pub(crate) fn iterator_has_value(path: &Path) -> IteratorValue {
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     match files {
         Some(files) => {
-            cache.insert(path.to_path_buf(), Entry { value, files });
+            cache.insert(path.to_path_buf(), Entry { value, isolated_modules, files });
         }
         // An `extends` that names no file yet: read the chain again next time.
         None => {
             cache.remove(path);
         }
     }
-    value
+    (value, isolated_modules)
 }
 
-/// The `lib` and `target` a tsconfig ends up with, lowercased.
+/// The `lib` and `target` a tsconfig ends up with, lowercased, and its
+/// `isolatedModules`.
 #[derive(Default)]
 struct LibOptions {
     lib: Option<Vec<String>>,
     target: Option<String>,
+    isolated_modules: Option<bool>,
 }
 
-/// `lib` and `target` of the tsconfig at `path`, each from the first config
+/// The options of the tsconfig at `path`, each from the first config
 /// of the chain that sets it: the file itself, then its `extends` (the last
 /// of an array first, as TypeScript applies them in order). Also whether
-/// every config that could set them was read (`false` when one can't be read
-/// or parsed, or an `extends` entry can't be resolved), and the files read
-/// with their stamps before reading, or `None` when an `extends` names no
-/// file: no stamp would see that file appear.
+/// every config that could set `lib` and `target` was read (`false` when one
+/// can't be read or parsed, or an `extends` entry can't be resolved), and the
+/// files read with their stamps before reading, or `None` when an `extends`
+/// names no file: no stamp would see that file appear.
 fn read_options(path: &Path) -> (LibOptions, bool, Option<Vec<(PathBuf, FileStamp)>>) {
     let mut options = LibOptions::default();
     let mut complete = true;
@@ -111,12 +127,13 @@ fn read_options(path: &Path) -> (LibOptions, bool, Option<Vec<(PathBuf, FileStam
     let mut pending = vec![path.to_path_buf()];
     let mut read = 0;
     while let Some(file) = pending.pop() {
-        if options.lib.is_some() && options.target.is_some() {
+        let lib_is_known = options.lib.is_some() && options.target.is_some();
+        if lib_is_known && options.isolated_modules.is_some() {
             break;
         }
         read += 1;
         if read > MAX_EXTENDS {
-            complete = false;
+            complete &= lib_is_known;
             break;
         }
         // Stamped before reading: an edit made while reading is seen next time.
@@ -126,7 +143,7 @@ fn read_options(path: &Path) -> (LibOptions, bool, Option<Vec<(PathBuf, FileStam
             files.push((file.clone(), read_at));
         }
         let Some(config) = text.ok().and_then(|text| parse_config(&text)) else {
-            complete = false;
+            complete &= lib_is_known;
             continue;
         };
         if options.lib.is_none() {
@@ -135,13 +152,16 @@ fn read_options(path: &Path) -> (LibOptions, bool, Option<Vec<(PathBuf, FileStam
         if options.target.is_none() {
             options.target = config.target;
         }
+        if options.isolated_modules.is_none() {
+            options.isolated_modules = config.isolated_modules;
+        }
         let dir = file.parent().unwrap_or_else(|| Path::new(""));
         // Pushed in order, so the last `extends` entry is read first.
         for spec in &config.extends {
             match resolve_extends(dir, spec) {
                 Some(base) => pending.push(base),
                 None => {
-                    complete = false;
+                    complete &= lib_is_known;
                     files = None;
                 }
             }
@@ -154,6 +174,7 @@ fn read_options(path: &Path) -> (LibOptions, bool, Option<Vec<(PathBuf, FileStam
 struct Config {
     lib: Option<Vec<String>>,
     target: Option<String>,
+    isolated_modules: Option<bool>,
     extends: Vec<String>,
 }
 
@@ -188,6 +209,11 @@ fn parse_config(text: &str) -> Option<Config> {
         .and_then(|options| property(options, "target"))
         .and_then(string)
         .map(|target| target.to_ascii_lowercase());
+    let isolated_modules = options.and_then(|options| property(options, "isolatedModules"));
+    let isolated_modules = match isolated_modules {
+        Some(Expression::BooleanLiteral(value)) => Some(value.value),
+        _ => None,
+    };
     let extends = match property(root, "extends") {
         Some(Expression::ArrayExpression(array)) => array
             .elements
@@ -197,7 +223,7 @@ fn parse_config(text: &str) -> Option<Config> {
         Some(expr) => string(expr).into_iter().collect(),
         None => Vec::new(),
     };
-    Some(Config { lib, target, extends })
+    Some(Config { lib, target, isolated_modules, extends })
 }
 
 /// `es2022`, also when written `ES2022` or `lib.es2022.d.ts`.
@@ -286,6 +312,30 @@ mod tests {
             "{ \"extends\": \"./missing\", \"compilerOptions\": { \"lib\": [\"esnext\"] } }",
         );
         assert_eq!(iterator_has_value(&broken), guess(true));
+    }
+
+    #[test]
+    fn reads_isolated_modules_through_extends() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let base = write("base.json", "{ \"compilerOptions\": { \"isolatedModules\": true } }");
+        assert!(isolated_modules(&base));
+        // `lib` and `target` are known already: the base is still read.
+        let child = write(
+            "tsconfig.json",
+            "{ \"extends\": \"./base.json\", \"compilerOptions\": { \"lib\": [], \"target\": \"es2022\" } }",
+        );
+        assert!(isolated_modules(&child));
+        let off = write(
+            "off.json",
+            "{ \"extends\": \"./base.json\", \"compilerOptions\": { \"isolatedModules\": false } }",
+        );
+        assert!(!isolated_modules(&off));
+        assert!(!isolated_modules(&dir.path().join("missing.json")));
     }
 
     /// An edit to a base config is seen, also when the tsconfig itself is

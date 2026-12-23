@@ -43,8 +43,8 @@
 use std::path::Path;
 
 use oxc_ast::ast::{
-    BindingIdentifier, ClassElement, Expression, ImportDeclarationSpecifier, Program, Statement,
-    StringLiteral, TSType,
+    BindingIdentifier, ClassElement, ExportDefaultDeclarationKind, Expression,
+    ImportDeclarationSpecifier, Program, Statement, StringLiteral, TSType,
 };
 use oxc_ast_visit::Visit;
 use oxc_semantic::{ReferenceId, Semantic, SemanticBuilder, SymbolFlags};
@@ -72,6 +72,8 @@ pub struct ImportElisionAnalyzer<'a> {
     declaration_specifiers: Vec<Vec<Ident<'a>>>,
     /// Index into `declaration_specifiers` of each non-`type` specifier.
     declaration_of: FxHashMap<Ident<'a>, usize>,
+    /// The exports that name no runtime value (see [`Self::elide_exports`]).
+    elided_exports: FxHashSet<(Option<String>, String)>,
 }
 
 impl<'a> ImportElisionAnalyzer<'a> {
@@ -228,7 +230,19 @@ impl<'a> ImportElisionAnalyzer<'a> {
             kept_for_ctor_types,
             declaration_specifiers,
             declaration_of,
+            elided_exports: FxHashSet::default(),
         }
+    }
+
+    /// Keep the imports used only in types, as `verbatimModuleSyntax` does:
+    /// TypeScript then removes only what is written with `type`.
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn keep_type_uses(&mut self) {
+        let (written, value_uses) = (&self.declaration_of, &self.value_reference_counts);
+        self.type_only_specifiers.retain(|name| {
+            !written.contains_key(name) || value_uses.get(name).is_some_and(|uses| *uses > 0)
+        });
+        self.kept_for_ctor_types.clear();
     }
 
     /// Remove again the default imports kept only for a ctor param type
@@ -257,6 +271,25 @@ impl<'a> ImportElisionAnalyzer<'a> {
             self.kept_by_output.remove(name);
             false
         });
+    }
+
+    /// Keep the imports that the compiled classes write their constructor
+    /// parameter types through (see [`crate::directive::StringConsts::reuses_import`]).
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn keep_reused_ctor_types(
+        &mut self,
+        program: &'a Program<'a>,
+        consts: &crate::directive::StringConsts<'a>,
+        emit_metadata: bool,
+    ) {
+        let imports: FxHashSet<&'a str> =
+            consts.reused_import_names().map(|name| name.as_str()).collect();
+        if imports.is_empty() {
+            return;
+        }
+        for name in Self::collect_ctor_type_uses(program, &imports, true, consts, emit_metadata) {
+            self.preserve(name.as_str());
+        }
     }
 
     /// Local names of **default imports** that a decorated class's constructor
@@ -295,14 +328,27 @@ impl<'a> ImportElisionAnalyzer<'a> {
         if default_imports.is_empty() {
             return FxHashSet::default();
         }
+        Self::collect_ctor_type_uses(program, &default_imports, false, consts, emit_metadata)
+    }
 
+    /// The names of `imports` that the output writes for the constructor
+    /// parameter types of the compiled classes, with `reused_only` those of
+    /// [`crate::directive::StringConsts::reuses_import`].
+    fn collect_ctor_type_uses(
+        program: &'a Program<'a>,
+        imports: &FxHashSet<&'a str>,
+        reused_only: bool,
+        consts: &crate::directive::StringConsts<'a>,
+        emit_metadata: bool,
+    ) -> FxHashSet<Ident<'a>> {
         // Classes nested in a function body or block compile too.
         let mut names = FxHashSet::default();
         for declared in crate::util::declared_classes(program) {
             Self::collect_ctor_type_uses_from_class(
                 declared.class,
                 !declared.nested,
-                &default_imports,
+                imports,
+                reused_only,
                 consts,
                 emit_metadata,
                 &mut names,
@@ -312,13 +358,14 @@ impl<'a> ImportElisionAnalyzer<'a> {
     }
 
     /// For a class with an `@angular/core` decorator (the only classes that
-    /// get `ɵsetClassMetadata`), collect ctor-param type names that hit a
-    /// default import — matching `build_param_type_expression`'s decision to
+    /// get `ɵsetClassMetadata`), collect ctor-param type names that hit one of
+    /// `imports` — matching `build_param_type_expression`'s decision to
     /// emit the local name.
     fn collect_ctor_type_uses_from_class(
         class: &'a oxc_ast::ast::Class<'a>,
         top_level: bool,
-        default_imports: &FxHashSet<&'a str>,
+        imports: &FxHashSet<&'a str>,
+        reused_only: bool,
         consts: &crate::directive::StringConsts<'a>,
         emit_metadata: bool,
         names: &mut FxHashSet<Ident<'a>>,
@@ -371,7 +418,10 @@ impl<'a> ImportElisionAnalyzer<'a> {
                 if top_level && consts.is_imported_no_value(&path) {
                     continue;
                 }
-                if !type_params.contains(leftmost) && default_imports.contains(leftmost.as_str()) {
+                if !type_params.contains(leftmost)
+                    && imports.contains(leftmost.as_str())
+                    && (!reused_only || consts.reuses_import(&path, class))
+                {
                     names.insert(*leftmost);
                 }
             }
@@ -717,6 +767,27 @@ impl<'a> ImportElisionAnalyzer<'a> {
         self.type_only_specifiers.insert(name);
     }
 
+    /// Remove `exports` too, by module and name (`export { I } from './t'`) or
+    /// by the local name of an import (`export { I }`, `export default I`): the
+    /// other module has only a type of that name.
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn elide_exports(&mut self, exports: FxHashSet<(Option<String>, String)>) {
+        self.elided_exports = exports;
+    }
+
+    /// Whether the export of `name`, from `module` or a local one, is removed.
+    fn should_elide_export(&self, module: Option<&StringLiteral<'_>>, name: &str) -> bool {
+        if self.elided_exports.is_empty() {
+            return false;
+        }
+        let module = match module.map(|module| module.value.as_str()) {
+            Some(None) => return false,
+            Some(Some(module)) => Some(module.to_string()),
+            None => None,
+        };
+        self.elided_exports.contains(&(module, name.to_string()))
+    }
+
     /// Check if a specifier name should be elided (removed).
     pub fn should_elide(&self, name: &str) -> bool {
         self.type_only_specifiers.contains(&Ident::from(name))
@@ -843,17 +914,18 @@ pub fn import_elision_edits<'a>(
     // ExportDeclaration always has a declaration (export class/const/type Foo) — those are
     // not elided here. Only ExportNamedDeclaration (local `{ }`) and ExportFromDeclaration
     // (re-exports) carry type-only / per-specifier type elision.
-    let has_type_only_exports = program.body.iter().any(|stmt| match stmt {
-        Statement::ExportNamedDeclaration(export_decl) => {
-            export_decl.export_kind.is_type()
-                || export_decl.specifiers.iter().any(|spec| spec.export_kind.is_type())
-        }
-        Statement::ExportFromDeclaration(export_decl) => {
-            export_decl.export_kind.is_type()
-                || export_decl.specifiers.iter().any(|spec| spec.export_kind.is_type())
-        }
-        _ => false,
-    });
+    let has_type_only_exports = !analyzer.elided_exports.is_empty()
+        || program.body.iter().any(|stmt| match stmt {
+            Statement::ExportNamedDeclaration(export_decl) => {
+                export_decl.export_kind.is_type()
+                    || export_decl.specifiers.iter().any(|spec| spec.export_kind.is_type())
+            }
+            Statement::ExportFromDeclaration(export_decl) => {
+                export_decl.export_kind.is_type()
+                    || export_decl.specifiers.iter().any(|spec| spec.export_kind.is_type())
+            }
+            _ => false,
+        });
 
     if !analyzer.has_type_only_imports() && !has_empty_imports && !has_type_only_exports {
         return Vec::new();
@@ -988,39 +1060,40 @@ pub fn import_elision_edits<'a>(
                 &export_decl.specifiers,
                 Some(&export_decl.source),
             ),
+            // `export default I` of an imported type.
+            Statement::ExportDefaultDeclaration(export_decl) => {
+                if let ExportDefaultDeclarationKind::Identifier(id) = &export_decl.declaration
+                    && analyzer.should_elide_export(None, &id.name)
+                {
+                    let end = after_line_breaks(source, export_decl.span.end);
+                    edits.push(Edit::delete(export_decl.span.start, end));
+                }
+                continue;
+            }
             _ => continue,
         };
 
         if export_kind_is_type {
             // `export type { X }` or `export type { X } from './foo'` — remove entirely
-            let start = span_start as usize;
-            let mut end = span_end as usize;
-            let bytes = source.as_bytes();
-            while end < bytes.len() && (bytes[end] == b'\n' || bytes[end] == b'\r') {
-                end += 1;
-            }
-            edits.push(Edit::delete(start as u32, end as u32));
+            edits.push(Edit::delete(span_start, after_line_breaks(source, span_end)));
             continue;
         }
 
         // Check for individual type-only specifiers (`export { type X, Y }`)
-        let (type_specs, value_specs): (Vec<_>, Vec<_>) =
-            specifiers.iter().partition(|spec| spec.export_kind.is_type());
+        let (type_specs, value_specs): (Vec<_>, Vec<_>) = specifiers.iter().partition(|spec| {
+            spec.export_kind.is_type()
+                || analyzer.should_elide_export(source_module, &spec.local.name())
+        });
 
         if type_specs.is_empty() {
             continue;
         }
 
-        let start = span_start as usize;
-        let mut end = span_end as usize;
-        let bytes = source.as_bytes();
-        while end < bytes.len() && (bytes[end] == b'\n' || bytes[end] == b'\r') {
-            end += 1;
-        }
+        let end = after_line_breaks(source, span_end);
 
         if value_specs.is_empty() {
             // All specifiers are type-only — remove entire statement
-            edits.push(Edit::delete(start as u32, end as u32));
+            edits.push(Edit::delete(span_start, end));
         } else {
             // Partial removal — reconstruct with only value specifiers
             let mut named_specifiers: Vec<String> = Vec::new();
@@ -1044,15 +1117,24 @@ pub fn import_elision_edits<'a>(
             }
             new_export.push(';');
 
-            if end > span_end as usize {
+            if end > span_end {
                 new_export.push('\n');
             }
 
-            edits.push(Edit::replace(start as u32, end as u32, new_export));
+            edits.push(Edit::replace(span_start, end, new_export));
         }
     }
 
     edits
+}
+
+/// The offset after the line breaks that follow `end` in `source`.
+fn after_line_breaks(source: &str, end: u32) -> u32 {
+    let breaks = source.as_bytes()[end as usize..]
+        .iter()
+        .take_while(|&&byte| matches!(byte, b'\n' | b'\r'))
+        .count();
+    end + breaks as u32
 }
 
 /// Write a rebuilt declaration's module specifier: its value in double quotes,

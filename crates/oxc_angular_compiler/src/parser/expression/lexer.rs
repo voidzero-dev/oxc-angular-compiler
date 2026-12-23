@@ -407,7 +407,7 @@ impl<'a> Token<'a> {
 }
 
 /// Whether `text` is a keyword of the Angular expression parser.
-fn is_keyword(text: &str, syntax: TemplateSyntax) -> bool {
+pub(crate) fn is_keyword(text: &str, syntax: TemplateSyntax) -> bool {
     match text {
         "var" | "let" | "as" | "null" | "undefined" | "true" | "false" | "if" | "else" | "this"
         | "typeof" => true,

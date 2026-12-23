@@ -16,7 +16,7 @@ use oxc_ast::ast::{
     Argument, ArrayExpressionElement, BindingPattern, Expression, ObjectPropertyKind, PropertyKey,
     UnaryOperator as OxcUnaryOperator,
 };
-use oxc_span::Span;
+use oxc_span::{GetSpan, Span};
 use oxc_str::{Ident, JSStr};
 
 use super::ast::{
@@ -373,8 +373,10 @@ pub fn convert_oxc_expression<'a>(
             convert_oxc_expression(allocator, &ts_inst.expression, source_text)
         }
 
-        // Unsupported expressions - return None
-        _ => None,
+        // Anything else (a regular expression, a bigint, `import.meta`, a tagged
+        // template, `import()`, an assignment, ...) keeps its source text, as
+        // ngtsc's `WrappedNodeExpr` prints the source node.
+        _ => make_raw_source(allocator, source_text, expr.span()),
     }
 }
 
@@ -691,17 +693,14 @@ fn convert_statement<'a>(
 ) -> Option<OutputStatement<'a>> {
     match stmt {
         oxc_ast::ast::Statement::ReturnStatement(ret) => {
-            // ReturnStatement.value is required, so we need to convert or use undefined
-            let value = ret
-                .argument
-                .as_ref()
-                .and_then(|expr| convert_oxc_expression(allocator, expr, source_text))
-                .unwrap_or_else(|| {
-                    OutputExpression::Literal(Box::new_in(
-                        LiteralExpr { value: LiteralValue::Undefined, source_span: None },
-                        &allocator,
-                    ))
-                });
+            // ReturnStatement.value is required, so a bare `return` gives undefined
+            let value = match &ret.argument {
+                Some(expr) => convert_oxc_expression(allocator, expr, source_text)?,
+                None => OutputExpression::Literal(Box::new_in(
+                    LiteralExpr { value: LiteralValue::Undefined, source_span: None },
+                    &allocator,
+                )),
+            };
             Some(OutputStatement::Return(Box::new_in(
                 ReturnStatement { value, source_span: None },
                 &allocator,
@@ -760,8 +759,10 @@ fn convert_unary_expression<'a>(
             },
             &allocator,
         ))),
-        // BitwiseNot and Delete operators not directly supported in OutputExpression
-        OxcUnaryOperator::BitwiseNot | OxcUnaryOperator::Delete => None,
+        // Not in the output AST
+        OxcUnaryOperator::BitwiseNot | OxcUnaryOperator::Delete => {
+            make_raw_source(allocator, source_text, unary.span)
+        }
     }
 }
 

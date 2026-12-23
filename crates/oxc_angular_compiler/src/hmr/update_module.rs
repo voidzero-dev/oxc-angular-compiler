@@ -50,6 +50,13 @@ pub struct HmrUpdateModuleOptions<'a> {
     /// Compiled styles (CSS strings).
     pub styles: Option<&'a [String]>,
 
+    /// Whether the component's encapsulation is `Emulated`, set or by default.
+    /// `ɵɵdefineComponent` then gets `Emulated` only for a component with styles
+    /// and `None` for one without, so the module writes the one that goes with
+    /// `styles`. With the old one, styles added to a component that had none
+    /// would match nothing: they select an attribute its elements don't have.
+    pub emulated_encapsulation: bool,
+
     /// Constant declarations (child view functions, pooled constants) as JavaScript code.
     /// These are emitted before the component definition update.
     pub declarations_js: Option<&'a str>,
@@ -76,6 +83,7 @@ pub struct HmrUpdateModuleOptions<'a> {
 ///     ngContentSelectors: undefined,
 ///     template: function ComponentName_Template(rf, ctx) { ... },
 ///     styles: ["..."],
+///     encapsulation: 0,
 ///     tView: null,
 ///   };
 /// }
@@ -117,6 +125,7 @@ pub fn generate_hmr_update_module(options: &HmrUpdateModuleOptions<'_>) -> Strin
         options.class_name,
         &fields,
         options.styles,
+        options.emulated_encapsulation,
         options.declarations_js,
         // A missing template is a styles-only update: the live tView still
         // matches the template it was built for, so keep it and let
@@ -175,6 +184,8 @@ pub fn generate_hmr_update_module_from_js(
         class_name,
         &fields,
         styles,
+        // Not known here: the live definition's stays.
+        false,
         declarations_js,
         !template_js.is_empty(),
         false,
@@ -182,16 +193,20 @@ pub fn generate_hmr_update_module_from_js(
 }
 
 /// Emits an update module that copies the live definition and overrides `fields`
-/// (name and JavaScript value) and, when known, `styles`. `clear_tview` writes
+/// (name and JavaScript value) and, when known, `styles`, with the `encapsulation`
+/// that goes with them for `emulated_encapsulation` (see
+/// [`HmrUpdateModuleOptions::emulated_encapsulation`]). `clear_tview` writes
 /// `tView: null`, making the runtime build the view for the new template; it
 /// must only be set when `fields` replaces the template. `animations_feature`
 /// runs `ɵɵAnimationsFeature()` on the new definition (see
 /// [`HmrTemplateFields::animations_feature`]).
+#[expect(clippy::too_many_arguments)]
 fn emit_update_module(
     component_id: &str,
     class_name: &str,
     fields: &[(&str, String)],
     styles: Option<&[String]>,
+    emulated_encapsulation: bool,
     declarations_js: Option<&str>,
     clear_tview: bool,
     animations_feature: bool,
@@ -247,6 +262,10 @@ fn emit_update_module(
             }
             output.push_str("    ],\n");
         }
+        if emulated_encapsulation {
+            let encapsulation = if styles.is_empty() { 2 } else { 0 };
+            output.push_str(&format!("    encapsulation: {encapsulation},\n"));
+        }
     }
 
     if clear_tview {
@@ -287,6 +306,7 @@ mod tests {
             class_name,
             template,
             styles,
+            emulated_encapsulation: true,
             declarations_js,
         })
     }

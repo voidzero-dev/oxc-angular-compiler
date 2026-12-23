@@ -55,8 +55,9 @@ fn transform(files: &[(&str, &str)], mut options: TransformOptions) -> Transform
     oxc_angular_compiler::transform_angular_file(&allocator, &path, source, Some(&options), None)
 }
 
-/// `(kind, class, base)` of each NG2016 for `main.ts`, in order, and the
-/// other error messages.
+/// `(kind, class, base)` of each NG2016 for `main.ts`, in order, with
+/// ` (NG2006)` after the kind for a base without a decorator, and the other
+/// error messages.
 fn ng2016_of(
     files: &[(&str, &str)],
     result: &TransformResult,
@@ -80,6 +81,10 @@ fn ng2016_of(
         let start = label.offset() as usize;
         assert_eq!(&source[start..start + label.len() as usize], class);
         // The help is the base's, as in the same-file check.
+        if d.code.to_string() == "NG2006" {
+            found.push((format!("{kind} (NG2006)"), class, base));
+            continue;
+        }
         assert!(
             message.ends_with(&format!(
                 "Either add an explicit constructor to {class} or change {base}'s constructor to \
@@ -211,7 +216,7 @@ fn which_bases_and_derived_classes_count() {
             ("base.ts", "export abstract class Base { constructor(x: string) {} }"),
             ("main.ts", C_EXTENDS_BASE),
         ],
-        &[],
+        &[("component (NG2006)", "C", "Base")],
     );
     assert_ng2016(
         &[
@@ -249,7 +254,11 @@ fn which_bases_and_derived_classes_count() {
                  @Directive({selector: '[x]', jit: true}) export class DJit extends Base {}",
             ),
         ],
-        &[("injectable", "CRoot", "BRoot"), ("component", "CUse", "BUse")],
+        &[
+            ("injectable", "CRoot", "BRoot"),
+            ("component (NG2006)", "CJit", "BJit"),
+            ("component", "CUse", "BUse"),
+        ],
     );
 }
 

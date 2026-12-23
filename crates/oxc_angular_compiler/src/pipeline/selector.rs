@@ -137,15 +137,26 @@ impl CssSelector {
     ///
     /// Handles comma-separated selectors, element names, classes, attributes, and :not().
     ///
-    /// In debug mode, asserts on invalid selectors:
-    /// - Nested `:not()` (e.g., `:not(:not(...))`)
-    /// - Multiple selectors inside `:not()` (e.g., `:not(a, b)`)
-    /// - Unescaped `$` in attribute selectors
-    ///
-    /// In release mode, returns partial results for malformed selectors.
+    /// A selector Angular rejects ([`Self::syntax_error`]) gives what was read
+    /// before the error.
     ///
     /// Ported from Angular's `CssSelector.parse()` in `directive_matching.ts`.
     pub fn parse(selector: &str) -> Vec<CssSelector> {
+        Self::try_parse(selector).0
+    }
+
+    /// The error Angular's `CssSelector.parse()` throws for `selector`: a
+    /// `:not()` in a `:not()`, a list in a `:not()`, or a `$` in an attribute
+    /// name that isn't escaped.
+    pub(crate) fn syntax_error(selector: &str) -> Option<String> {
+        if !selector.contains(":not(") && !selector.contains('$') {
+            return None;
+        }
+        Self::try_parse(selector).1
+    }
+
+    fn try_parse(selector: &str) -> (Vec<CssSelector>, Option<String>) {
+        let mut error = None;
         let mut results = Vec::new();
         let mut current = CssSelector::new();
         let mut in_not = false;
@@ -170,10 +181,10 @@ impl CssSelector {
 
             // Handle comma separator
             if c == ',' {
-                // Multiple selectors in :not are not supported - return what we have
                 if in_not {
                     Self::finalize_selector(&mut results, &mut current, false, CssSelector::new());
-                    return results;
+                    let message = "Multiple selectors in :not are not supported";
+                    return (results, error.or_else(|| Some(message.to_string())));
                 }
                 Self::finalize_selector(&mut results, &mut current, in_not, not_selector);
                 current = CssSelector::new();
@@ -185,10 +196,10 @@ impl CssSelector {
 
             // Handle :not(
             if c == ':' && i + 4 < len && text(i, i + 5) == ":not(" {
-                // Nesting :not in a selector is not allowed - return what we have
                 if in_not {
                     Self::finalize_selector(&mut results, &mut current, false, CssSelector::new());
-                    return results;
+                    let message = "Nesting :not in a selector is not allowed";
+                    return (results, error.or_else(|| Some(message.to_string())));
                 }
                 in_not = true;
                 not_selector = CssSelector::new();
@@ -242,7 +253,8 @@ impl CssSelector {
                 && let Some((name, value, end)) = Self::attribute_at(&chars, i + 1)
             {
                 // Unescape attribute name (like Angular's unescapeAttribute)
-                let attr_name = Self::unescape_attribute(text(name.0, name.1));
+                let (attr_name, unescaped) = Self::unescape_attribute(text(name.0, name.1));
+                error = error.or(unescaped);
                 target.add_attribute(&attr_name, value.map(|(start, end)| text(start, end)));
                 i = end;
                 continue;
@@ -271,41 +283,38 @@ impl CssSelector {
         }
 
         Self::finalize_selector(&mut results, &mut current, in_not, not_selector);
-        results
+        (results, error)
     }
 
-    /// Unescape `\$` and `\\` sequences from CSS attribute selectors.
+    /// Unescape `\$` sequences from CSS attribute selectors.
     ///
     /// This is needed because `$` can have special meaning in CSS selectors,
     /// but we might want to match an attribute that contains `$`.
     ///
-    /// In debug mode, asserts on unescaped `$`. In release mode, includes `$` literally.
+    /// Every backslash is dropped. A `$` without one is an error, and is kept.
     ///
     /// Ported from Angular's `CssSelector.unescapeAttribute()`.
-    fn unescape_attribute(attr: &str) -> String {
+    fn unescape_attribute(attr: &str) -> (String, Option<String>) {
         let mut result = String::new();
         let mut escaping = false;
+        let mut error = None;
 
         for c in attr.chars() {
             if c == '\\' {
-                if escaping {
-                    // Escaped backslash: \\
-                    result.push('\\');
-                    escaping = false;
-                } else {
-                    escaping = true;
-                }
+                escaping = true;
                 continue;
             }
-
-            // Unescaped $ is not officially supported - include it literally (lenient parsing)
-            // User should escape with \$ but we handle it gracefully
-
+            if c == '$' && !escaping && error.is_none() {
+                error = Some(format!(
+                    "Error in attribute selector \"{attr}\". Unescaped \"$\" is not supported. \
+                     Please escape with \"\\$\"."
+                ));
+            }
             escaping = false;
             result.push(c);
         }
 
-        result
+        (result, error)
     }
 
     /// `[-\w]`, the chars of a name in Angular's selector regexp. `\w` has no `u` flag there, so

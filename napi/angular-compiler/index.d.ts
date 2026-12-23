@@ -583,7 +583,10 @@ export interface ExtractedComponentMetadata {
   styleUrls: Array<string>
   /** Whether this is a standalone component. */
   standalone: boolean
-  /** View encapsulation mode: "Emulated" | "None" | "ShadowDom". */
+  /**
+   * View encapsulation mode: "Emulated" | "None" | "ShadowDom" |
+   * "ExperimentalIsolatedShadowDom".
+   */
   encapsulation: string
   /** Change detection strategy: "Default" | "OnPush". */
   changeDetection: string
@@ -961,6 +964,13 @@ export interface LinkOptions {
    * Default: false
    */
   sourcemap?: boolean
+  /**
+   * What to do about a declaration that needs a newer Angular than
+   * `angularVersion` (its `minVersion`): report an error and leave it
+   * unlinked, or link it, with a warning or without.
+   * Default: `'error'`, as in Angular's linker
+   */
+  unknownDeclarationVersionHandling?: 'ignore' | 'warn' | 'error'
 }
 
 /** Result of linking Angular partial declarations. */
@@ -972,11 +982,17 @@ export interface LinkResult {
   /** Whether any declarations were linked. */
   linked: boolean
   /**
-   * The errors of each component whose template has errors. That component
-   * is left as it is; a build should fail on them, as Angular's linker
-   * throws for them.
+   * The error of each declaration that can't be linked, such as a component
+   * whose template has errors or one that needs a newer Angular. That
+   * declaration is left as it is; a build should fail on them, as Angular's
+   * linker throws for them.
    */
   errors: Array<OxcError>
+  /**
+   * The declarations that need a newer Angular, with
+   * `unknownDeclarationVersionHandling: 'warn'`. They are linked.
+   */
+  warnings: Array<OxcError>
 }
 
 /**
@@ -1315,9 +1331,12 @@ export interface TransformOptions {
    */
   strictInjectionParameters?: boolean
   /**
-   * The `strictStandalone` Angular compiler option: a component, directive
-   * or pipe with `standalone: false` is an error (NG2023). Not used in JIT
-   * mode. Defaults to `false`, as in ngtsc.
+   * The `strictStandalone` Angular compiler option
+   * (`angularCompilerOptions.strictStandalone` in `tsconfig.json`).
+   *
+   * When `true`, a component, directive or pipe with `standalone: false` is
+   * an error (NG2023). Not used in JIT mode. Defaults to `false`, as in
+   * ngtsc.
    */
   strictStandalone?: boolean
   /** The CSS selector that identifies this component in a template. */
@@ -1328,7 +1347,8 @@ export interface TransformOptions {
    */
   standalone?: boolean
   /**
-   * View encapsulation mode: "Emulated" | "None" | "ShadowDom".
+   * View encapsulation mode: "Emulated" | "None" | "ShadowDom" |
+   * "ExperimentalIsolatedShadowDom".
    * Defaults to "Emulated" if not specified.
    */
   encapsulation?: string

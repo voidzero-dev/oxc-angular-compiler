@@ -4,15 +4,16 @@
 //! on TypeScript class declarations.
 
 use oxc_allocator::{Allocator, Box, Vec};
-use oxc_ast::ast::{Argument, Class, Decorator, Expression, ObjectPropertyKind, PropertyKey};
+use oxc_ast::ast::{Argument, Class, Decorator, Expression};
 use oxc_span::Span;
 use oxc_str::Ident;
 
 use super::metadata::{R3DependencyMetadata as PipeDependencyMetadata, R3PipeMetadata};
-use crate::directive::StringConsts;
-use crate::factory::R3DependencyMetadata;
+use crate::directive::{
+    StringConsts, class_decorator_config, config_property, evaluate_boolean, evaluate_string_value,
+};
+use crate::factory::{R3DependencyMetadata, extract_constructor_deps};
 use crate::output::ast::{OutputExpression, ReadVarExpr};
-use crate::output::oxc_converter::convert_oxc_expression;
 
 /// Extracted pipe metadata from a `@Pipe` decorator.
 ///
@@ -144,13 +145,19 @@ pub fn extract_pipe_metadata<'a>(
 
 /// [`extract_pipe_metadata`] for a class in the file `consts` was collected
 /// from: only Angular's `@Pipe` (imported from `@angular/core`, see
-/// [`crate::directive::find_angular_class_decorator`]) counts.
+/// [`crate::directive::find_angular_class_decorator`]) counts, and `name`,
+/// `pure` and `standalone` are evaluated like ngtsc's
+/// `PipeDecoratorHandler.analyze` does (`name: NAME`, `pure: !true`).
+///
+/// `@Pipe()` and `@Pipe(null!)` give a pipe without a name. Angular only
+/// compiles them from 20.1.0-next.0 on (see
+/// `AngularVersion::supports_pipe_without_metadata`); callers check that.
 pub fn extract_pipe_metadata_in<'a>(
     allocator: &'a Allocator,
     class: &'a Class<'a>,
     implicit_standalone: bool,
     source_text: Option<&'a str>,
-    consts: Option<&StringConsts<'_>>,
+    consts: Option<&StringConsts<'a>>,
 ) -> Option<PipeMetadata<'a>> {
     // Get the class name
     let class_name: Ident<'a> = class.id.as_ref()?.name.clone().into();
@@ -159,47 +166,32 @@ pub fn extract_pipe_metadata_in<'a>(
     // Find the @Pipe decorator
     let pipe_decorator = find_pipe_decorator(&class.decorators, consts)?;
 
-    // Get the decorator call arguments
-    let call_expr = match &pipe_decorator.expression {
-        Expression::CallExpression(call) => call,
-        _ => return None,
-    };
-
-    // Get the first argument (the config object)
-    let config_arg = call_expr.arguments.first()?;
-    let config_obj = match config_arg {
-        Argument::ObjectExpression(obj) => obj,
-        _ => return None,
+    let config = if has_no_metadata(pipe_decorator) {
+        None
+    } else {
+        Some(class_decorator_config(pipe_decorator)?)
     };
 
     // Create metadata with defaults
     let mut metadata = PipeMetadata::new(allocator, class_name, class_span, implicit_standalone);
 
-    // Parse each property in the config object
-    for prop in &config_obj.properties {
-        if let ObjectPropertyKind::ObjectProperty(prop) = prop {
-            let Some(key_name) = get_property_key_name(&prop.key) else {
-                continue;
-            };
-
-            match key_name.as_str() {
-                "name" => {
-                    metadata.pipe_name = extract_string_value(&prop.value);
-                }
-                "pure" => {
-                    if let Some(value) = extract_boolean_value(&prop.value) {
-                        metadata.pure = value;
-                    }
-                }
-                "standalone" => {
-                    if let Some(value) = extract_boolean_value(&prop.value) {
-                        metadata.standalone = value;
-                    }
-                }
-                _ => {
-                    // Unknown property - ignore
-                }
+    if let Some(config) = config {
+        metadata.pipe_name = config_property(config, "name").and_then(|name| match consts {
+            Some(consts) => evaluate_string_value(allocator, name, consts),
+            None => extract_string_value(name),
+        });
+        let boolean = |name: &str| {
+            let value = config_property(config, name)?;
+            match consts {
+                Some(consts) => evaluate_boolean(value, consts).ok(),
+                None => extract_boolean_value(value),
             }
+        };
+        if let Some(value) = boolean("pure") {
+            metadata.pure = value;
+        }
+        if let Some(value) = boolean("standalone") {
+            metadata.standalone = value;
         }
     }
 
@@ -248,14 +240,16 @@ fn is_pipe_call(callee: &Expression<'_>) -> bool {
     }
 }
 
-/// Get the name of a property key as a string.
-fn get_property_key_name<'a>(key: &PropertyKey<'a>) -> Option<Ident<'a>> {
-    match key {
-        PropertyKey::StaticIdentifier(id) => Some(id.name.clone().into()),
-        PropertyKey::StaticStringLiteral(lit) | PropertyKey::StringLiteral(lit) => {
-            lit.value.as_str().map(Ident::from)
+/// Whether a `@Pipe` decorator is `@Pipe()` or `@Pipe(null!)`, which ngtsc
+/// reads as no metadata.
+pub(crate) fn has_no_metadata(decorator: &Decorator<'_>) -> bool {
+    let Expression::CallExpression(call) = &decorator.expression else { return false };
+    match call.arguments.first() {
+        None => true,
+        Some(Argument::TSNonNullExpression(e)) => {
+            matches!(e.expression, Expression::NullLiteral(_))
         }
-        _ => None,
+        Some(_) => false,
     }
 }
 
@@ -276,146 +270,6 @@ fn extract_boolean_value(expr: &Expression<'_>) -> Option<bool> {
         Expression::BooleanLiteral(lit) => Some(lit.value.into()),
         _ => None,
     }
-}
-
-/// Extract constructor dependencies from a pipe class.
-///
-/// Returns `Some(Vec<deps>)` if the class has a constructor, `Some(empty)` if it
-/// has neither a constructor nor a superclass, or `None` if it has no
-/// constructor but extends another class (will use inherited factory).
-fn extract_constructor_deps<'a>(
-    allocator: &'a Allocator,
-    class: &'a Class<'a>,
-    source_text: Option<&'a str>,
-    consts: Option<&StringConsts<'_>>,
-) -> Option<Vec<'a, R3DependencyMetadata<'a>>> {
-    // Find the constructor method
-    let Some(constructor) = crate::util::find_constructor(class) else {
-        // No constructor: a class with a superclass inherits its factory
-        // (`None`), one without gets an implicit no-arg constructor.
-        // See: packages/compiler-cli/src/ngtsc/annotations/common/src/di.ts:47-52
-        return if class.heritage.is_some() { None } else { Some(Vec::new_in(&allocator)) };
-    };
-
-    // Get the constructor's parameters
-    let params = &constructor.value.params;
-    let mut deps = Vec::with_capacity_in(params.items.len(), &allocator);
-
-    for param in crate::util::ctor_params(params) {
-        let dep = extract_param_dependency(allocator, param, source_text, consts);
-        deps.push(dep);
-    }
-
-    Some(deps)
-}
-
-/// Extract dependency metadata from a single constructor parameter. With the
-/// file's `consts`, only Angular's parameter decorators count, imported from
-/// `@angular/core` (see [`crate::directive::angular_param_decorator`]).
-fn extract_param_dependency<'a>(
-    allocator: &'a Allocator,
-    param: crate::util::CtorParam<'_, 'a>,
-    source_text: Option<&'a str>,
-    consts: Option<&StringConsts<'_>>,
-) -> R3DependencyMetadata<'a> {
-    // Extract flags and @Inject token from decorators
-    let mut optional = false;
-    let mut skip_self = false;
-    let mut self_ = false;
-    let mut host = false;
-    let mut inject_token: Option<OutputExpression<'a>> = None;
-    let mut attribute_name: Option<Ident<'a>> = None;
-    // The attribute name as written, when ngtsc keeps it (see `string_literal_as_written`).
-    let mut attribute_source: Option<Ident<'a>> = None;
-
-    for decorator in param.decorators {
-        if let Some(name) = crate::directive::angular_param_decorator(decorator, consts) {
-            match name {
-                "Inject" => {
-                    // @Inject(TOKEN) - extract the token
-                    if let Expression::CallExpression(call) = &decorator.expression {
-                        if let Some(arg) = call.arguments.first() {
-                            inject_token =
-                                convert_oxc_expression(allocator, arg.to_expression(), source_text);
-                        }
-                    }
-                }
-                "Optional" => optional = true,
-                "SkipSelf" => skip_self = true,
-                "Self" => self_ = true,
-                "Host" => host = true,
-                "Attribute" => {
-                    // @Attribute('attrName') - extract the attribute name
-                    if let Expression::CallExpression(call) = &decorator.expression {
-                        if let Some(Argument::StringLiteral(s)) = call.arguments.first()
-                            && let Some(name) = s.value.as_str()
-                        {
-                            attribute_name = Some(name.into());
-                            attribute_source =
-                                crate::output::oxc_converter::string_literal_as_written(s);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    // 1. If @Inject(TOKEN) is present, use TOKEN
-    // 2. Otherwise fall back to the type annotation
-    let token = inject_token.or_else(|| extract_param_token(allocator, param));
-
-    // Handle @Attribute decorator
-    if let Some(attr_name) = attribute_name {
-        let name = OutputExpression::Literal(Box::new_in(
-            crate::output::ast::LiteralExpr {
-                value: crate::output::ast::LiteralValue::String(attr_name),
-                source_span: None,
-            },
-            &allocator,
-        ));
-        // ngtsc's `attributeNameType` is the attribute name itself (di.ts), so it is
-        // set whatever the parameter's type and compiles to `ɵɵinjectAttribute`.
-        return R3DependencyMetadata {
-            token: Some(match attribute_source {
-                Some(source) => crate::output::oxc_converter::raw_source(allocator, source),
-                None => name.clone_in(allocator),
-            }),
-            attribute_name_type: Some(name),
-            host,
-            optional,
-            self_,
-            skip_self,
-            type_only_invalid: false,
-        };
-    }
-
-    R3DependencyMetadata {
-        token,
-        attribute_name_type: None,
-        host,
-        optional,
-        self_,
-        skip_self,
-        type_only_invalid: false,
-    }
-}
-
-/// Extract the injection token from a parameter's type annotation.
-fn extract_param_token<'a>(
-    allocator: &'a Allocator,
-    param: crate::util::CtorParam<'_, 'a>,
-) -> Option<OutputExpression<'a>> {
-    let type_annotation = param.type_annotation?;
-    // Narrow `T | null` unions to `T` to match the reference compiler.
-    let ts_type = crate::util::resolve_di_token_type(&type_annotation.type_annotation)?;
-
-    // Handle TSTypeReference: `SomeClass`, or a qualified `ns.SomeClass`.
-    if let oxc_ast::ast::TSType::TSTypeReference(type_ref) = ts_type {
-        return crate::util::type_name_to_value_expr(allocator, &type_ref.type_name);
-    }
-
-    None
 }
 
 #[cfg(test)]

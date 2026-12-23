@@ -366,3 +366,113 @@ export class D {}";
         assert_has(&host(version), r#"i0.ɵɵdomProperty("title",ctx.x);"#);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Definition features of other versions
+// ---------------------------------------------------------------------------
+
+fn definitions(source: &str, version: &str) -> String {
+    let allocator = Allocator::default();
+    let options =
+        TransformOptions { angular_version: AngularVersion::parse(version), ..Default::default() };
+    let result = transform_angular_file(&allocator, "/x/c.ts", source, Some(&options), None);
+    assert!(result.diagnostics.is_empty(), "unexpected diagnostics: {:?}", result.diagnostics);
+    compact(&result.code)
+}
+
+/// Up to 19.1.6 the runtime runs a decorator input's transform only with
+/// `ɵɵInputTransformsFeature`. Compared with @angular/compiler-cli@19.0.0 and
+/// 19.2.17; the published compilers drop it between 19.1.6 and 19.1.7.
+#[test]
+fn input_transforms_feature_before_19_1_7() {
+    let source = "import { Component, Directive, Input, booleanAttribute } from '@angular/core';
+@Directive({ selector: '[a]' }) export class A { @Input({ transform: booleanAttribute }) b: any; }
+@Component({ selector: 'b-b', template: '' }) export class B { @Input({ transform: booleanAttribute }) b: any; ngOnChanges() {} }
+@Directive({ selector: '[c]' }) export class C { @Input() b: any; }";
+    for version in ["19.0.0", "19.1.6"] {
+        let code = definitions(source, version);
+        assert_has(
+            &code,
+            r#"inputs:{b:[2,"b","b",booleanAttribute]},features:[i0.ɵɵInputTransformsFeature]}"#,
+        );
+        assert_has(&code, "features:[i0.ɵɵInputTransformsFeature,i0.ɵɵNgOnChangesFeature]");
+        assert_has(&code, r#"type:C,selectors:[["","c",""]],inputs:{b:"b"}}"#);
+    }
+    for version in ["19.1.7", "22.3.3"] {
+        assert_lacks(&definitions(source, version), "InputTransformsFeature");
+    }
+}
+
+/// The compiler stopped reading `signals: true` in 22.3.0-rc.0. Compared with
+/// @angular/compiler-cli@22.2.0 and 22.3.3.
+#[test]
+fn signals_flag_before_22_3() {
+    let source = "import { Component, Directive } from '@angular/core';
+@Directive({ selector: '[a]', signals: true } as any) export class A {}
+@Component({ selector: 'b-b', template: '', signals: true } as any) export class B {}";
+    for version in ["19.0.0", "22.2.0", "22.3.0-next.4"] {
+        let code = definitions(source, version);
+        assert_has(&code, r#"type:A,selectors:[["","a",""]],signals:true}"#);
+        assert_has(&code, r#"type:B,selectors:[["b-b"]],signals:true,"#);
+    }
+    for version in ["22.3.0-rc.0", "22.3.3"] {
+        let code = definitions(source, version);
+        assert_has(&code, r#"type:A,selectors:[["","a",""]]}"#);
+        assert_has(&code, r#"type:B,selectors:[["b-b"]],decls:0,"#);
+    }
+}
+
+/// `ɵɵControlFeature` comes with 21.2.0-next.2, after which a directive's
+/// `ɵngControlCreate` is called through it.
+#[test]
+fn control_feature_since_21_2() {
+    let source = "import { Directive } from '@angular/core';
+@Directive({ selector: '[a]' }) export class A { ɵngControlCreate() {} }";
+    for version in ["19.0.0", "21.1.0", "21.2.0-next.1"] {
+        assert_lacks(&definitions(source, version), "ControlFeature");
+    }
+    for version in ["21.2.0-next.2", "21.2.0", "22.3.3"] {
+        assert_has(&definitions(source, version), "features:[i0.ɵɵControlFeature(null)]");
+    }
+}
+
+/// ngtsc parses the expressions of `host` with the syntax of its own version. Compared with
+/// @angular/compiler-cli@19.2.14, 20.3.7, 21.2.10 and 22.3.0.
+#[test]
+fn host_expressions_have_the_syntax_of_the_version() {
+    let transform = |expression: &str, version: &str| {
+        let source = format!(
+            "import {{ Directive }} from '@angular/core';
+@Directive({{ selector: 'd', host: {{ '(a)': '{expression}' }} }}) export class D {{}}"
+        );
+        let options = TransformOptions {
+            angular_version: AngularVersion::parse(version),
+            ..Default::default()
+        };
+        let allocator = Allocator::default();
+        let result = transform_angular_file(&allocator, "/x/d.ts", &source, Some(&options), None);
+        let errors: Vec<_> = result.diagnostics.iter().map(|d| d.message.to_string()).collect();
+        (compact(&result.code), errors)
+    };
+    for (expression, version, code) in [
+        ("in", "19.2.14", "ctx.in;"),
+        ("x += 1", "20.3.7", "ctx.x += 1"),
+        ("x++", "22.3.0", "ctx.x++"),
+    ] {
+        let (output, errors) = transform(expression, version);
+        assert!(errors.is_empty(), "{version} {expression}: {errors:?}");
+        assert_has(&output, &compact(code));
+    }
+    for (expression, version, error) in [
+        (
+            "in",
+            "22.3.0",
+            "Unexpected token in at column 1 in [in]\nEmpty expressions are not allowed",
+        ),
+        ("x += 1", "19.2.14", "Unexpected token = at column 4 in [x += 1]"),
+        ("x++", "21.2.10", "Unexpected end of expression: x++ at the end of the expression [x++]"),
+        ("a in b", "19.2.14", "Unexpected token 'in' at column 3 in [a in b]"),
+    ] {
+        assert_eq!(transform(expression, version).1, [error], "{version} {expression}");
+    }
+}

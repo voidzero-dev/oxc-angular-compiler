@@ -154,9 +154,10 @@ export class LaterModule {}
 }
 
 #[test]
-fn a_parameter_or_type_parameter_keeps_its_old_output() {
-    // The module comes from the call's argument or type argument, which
-    // oxc doesn't follow.
+fn a_parameter_is_read_from_the_call() {
+    // The module comes from the call's argument: ngtsc 22.3.3 names `AModule`
+    // for `of` and `member`. It rejects `generic`, whose module is a type
+    // parameter (NG1010), and Oxc keeps the class of the call there.
     let code = partial(
         r"
 import { NgModule, ModuleWithProviders, Type } from '@angular/core';
@@ -172,7 +173,7 @@ export class Holder {
 export class AppModule {}
 ",
     );
-    assert!(code.contains("type:AppModule,imports:[Holder,Holder,Holder]}"), "{code}");
+    assert!(code.contains("type:AppModule,imports:[AModule,Holder,AModule]}"), "{code}");
 }
 
 #[test]
@@ -573,13 +574,14 @@ export class LaterModule {}
 }
 
 #[test]
-fn lists_oxc_cant_read_keep_their_old_output() {
+fn lists_oxc_cant_read_keep_their_entries_as_written() {
+    // `ɵɵsetNgModuleScope`, which the linker makes of the declaration, flattens
+    // its lists and reads the module of a `ModuleWithProviders`, so an entry
+    // Oxc can't name still counts:
     // - an imported name inside a list, or a namespace member, without
     //   cross-file analysis (ngtsc: `[DepModule, i1.DepModule]`);
     // - a spread of a value that is no array, and `satisfies`, which ngtsc
-    //   rejects (error -991010);
-    // - a function call and a condition, which ngtsc reads
-    //   (`[AModule, AModule]`).
+    //   rejects (error -991010).
     let code = partial(
         r"
 import { NgModule, ModuleWithProviders } from '@angular/core';
@@ -603,8 +605,15 @@ export class SatisfiesModule {}
 export class EvaluatedModule {}
 ",
     );
-    for module in ["ImportedModule", "OneModule", "SatisfiesModule", "EvaluatedModule"] {
-        assert!(code.contains(&format!("type:{module}}})")), "{module}:\n{code}");
+    for (module, imports) in [
+        ("ImportedModule", "LOCAL,ns.DepModule"),
+        ("OneModule", "(ONE)"),
+        ("SatisfiesModule", "([AModule])"),
+        // ngtsc reads a function call and a condition too.
+        ("EvaluatedModule", "AModule,AModule"),
+    ] {
+        let expected = format!("type:{module},imports:[{imports}]}})");
+        assert!(code.contains(&expected), "expected {expected}:\n{code}");
     }
 }
 
@@ -952,6 +961,38 @@ export class AppModule {}
     }
 
     #[test]
+    fn a_function_can_return_the_module_itself() {
+        // ngtsc 22.3.3 partial: `imports: [i1.DepModule, i1.DepModule, i1.DepModule]`.
+        let dir = TempDir::new().unwrap();
+        write(
+            &dir,
+            "dep.ts",
+            &format!(
+                "{DEP}
+export function first() {{ return DepModule; }}
+export class Holder {{ static self() {{ return DepModule; }} }}
+"
+            ),
+        );
+        let code = compile(
+            &dir,
+            "app.ts",
+            r"
+import { NgModule } from '@angular/core';
+import { first, Holder } from './dep';
+import * as dep from './dep';
+@NgModule({ imports: [first(), dep.first(), Holder.self()] })
+export class AppModule {}
+",
+            CompilationMode::Partial,
+        );
+        assert!(
+            code.contains("type:AppModule,imports:[i1.DepModule,i1.DepModule,i1.DepModule]}"),
+            "{code}"
+        );
+    }
+
+    #[test]
     fn an_unreadable_entry_keeps_its_old_output() {
         // No return type and a body ngtsc can't evaluate, and a method that
         // names a class which is no NgModule.
@@ -1031,9 +1072,13 @@ export class AppModule {}
             ),
             "ɵinj should keep the entries as written:\n{code}"
         );
-        // Without cross-file analysis, as before.
+        // Without cross-file analysis, the entries stay as written there too.
         let code = partial(source);
-        assert!(code.contains("type:AppModule,imports:[localViaNs]}"), "{code}");
+        assert_eq!(
+            code.matches("type:AppModule,imports:[ns.DepModule.forRoot(),ns.Holder.forRoot(),ns.mwpConst,ns.litConst,localViaNs,ns.OtherModule]}").count(),
+            2,
+            "{code}"
+        );
     }
 
     #[test]
@@ -1082,18 +1127,24 @@ export class NsOnly {}
             "{code}"
         );
         // Without cross-file analysis an imported name inside a list is
-        // unknown, so those entries keep their old output.
+        // unknown, so those entries stay as written.
         let code = partial(source);
-        assert!(code.contains("type:SpreadModule,imports:[DepModule]}"), "{code}");
-        assert!(code.contains("type:MixedModule,imports:[WITH_NS]}"), "{code}");
-        assert!(code.contains("type:NsOnly})"), "{code}");
+        assert!(code.contains("type:SpreadModule,imports:[DEP_MODS,DepModule]}"), "{code}");
+        assert!(
+            code.contains("type:MixedModule,imports:[LOCAL,WITH_NS,LOCAL_MWP,ns.OtherModule]}"),
+            "{code}"
+        );
+        assert!(
+            code.contains(
+                "type:NsOnly,imports:[ns.DEP_MODS,[ns.DepModule.forRoot()]],exports:[ns.OtherModule]}"
+            ),
+            "{code}"
+        );
     }
 
     #[test]
-    fn values_oxc_does_not_evaluate_keep_their_old_output() {
-        // ngtsc also reads the function call:
-        // `[AModule, i1.OtherModule, i1.OtherModule, AModule]`, and
-        // `[AModule]` for the condition.
+    fn calls_and_conditions_are_evaluated() {
+        // ngtsc 22.3.3 writes the same two lists.
         let dir = TempDir::new().unwrap();
         write(
             &dir,
@@ -1126,10 +1177,12 @@ function cond() { return true; }
             CompilationMode::Partial,
         );
         assert!(
-            code.contains("type:AppModule,imports:[AModule,i1.OtherModule,i1.OtherModule]}"),
+            code.contains(
+                "type:AppModule,imports:[AModule,i1.OtherModule,i1.OtherModule,AModule]}"
+            ),
             "{code}"
         );
-        assert!(code.contains("type:CondModule})"), "{code}");
+        assert!(code.contains("type:CondModule,imports:[AModule]}"), "{code}");
     }
 
     #[test]
@@ -1170,7 +1223,7 @@ export class AppModule {}
     fn a_class_is_named_by_its_export_from_its_own_file() {
         // ngtsc names `Inner` by its export `Public` of `./dep`, even
         // through a barrel. A class that isn't exported can't be named
-        // (ngtsc error -993004): that list keeps its old output.
+        // (ngtsc error -993004): that list stays as written.
         let dir = TempDir::new().unwrap();
         write(
             &dir,
@@ -1207,7 +1260,7 @@ export class HiddenModule {}
         assert!(!code.contains("import*asi2"), "{code}");
         assert!(code.contains("type:AppModule,imports:[i1.Public]}"), "{code}");
         assert!(code.contains("type:BarrelModule,imports:[i1.Public,i1.Public]}"), "{code}");
-        assert!(code.contains("type:HiddenModule})"), "{code}");
+        assert!(code.contains("type:HiddenModule,imports:[HIDDEN_MODS]}"), "{code}");
     }
 
     #[test]

@@ -75,7 +75,13 @@ fn assert_error(preamble: &str, value: &str, message: &str) {
         .iter()
         .map(|l| &source[l.offset() as usize..(l.offset() + l.len()) as usize])
         .collect();
-    assert_eq!(labels, [value], "label for `styles: {value}`");
+    // A reference to a declaration of the file comes with that declaration.
+    let related = message.rsplit_once("Value is a reference to '").map(|(_, name)| {
+        assert_eq!(diagnostic.labels[1].label(), Some("Reference is declared here."));
+        name.trim_end_matches("'.")
+    });
+    let expected: Vec<&str> = std::iter::once(value).chain(related).collect();
+    assert_eq!(labels, expected, "labels for `styles: {value}`");
 }
 
 const NOT_STRINGS: &str = "Failed to resolve @Component.styles to a string or an array of strings";
@@ -304,7 +310,8 @@ fn the_last_styles_property_wins() {
     let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(compact.contains(r#"styles:[".a[_ngcontent-%COMP%]{color:red}"]"#), "{compact}");
 
-    // A good `styles` a later bad one shadows is fully replaced, error and all.
+    // A good `styles` a later bad one shadows is never read: the class has the
+    // bad one's error, and ngtsc doesn't compile it.
     let (code, diagnostics) = compile(&source("", "styles: ['.a { color: red }'], styles: 1"));
     let [diagnostic] = diagnostics.as_slice() else {
         panic!("expected one diagnostic, got {diagnostics:?}");
@@ -314,10 +321,7 @@ fn the_last_styles_property_wins() {
         "Failed to resolve @Component.styles to a string or an array of strings Value is of type \
          'number'.",
     );
-    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
-    let definition = &compact[compact.find("i0.ɵɵdefineComponent(").expect("definition")..];
-    let definition = &definition[..definition.find("(()=>{").unwrap_or(definition.len())];
-    assert!(!definition.contains("styles:"), "{compact}");
+    assert!(!code.contains("ɵɵdefineComponent"), "{code}");
 }
 
 /// The code, the message and the labelled text of the only error for `metadata`.

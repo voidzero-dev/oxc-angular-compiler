@@ -245,12 +245,11 @@ export class AppModule {}
 #[test]
 fn an_unreadable_scope_leaves_the_module_as_before() {
     let dir = TempDir::new().unwrap();
-    for imports in ["[Missing]", "[makeModules()]", "[UnknownPkgModule]"] {
+    for imports in ["[UNKNOWN]", "[makeModules()]", "[UnknownPkgModule]"] {
         let source = format!(
             r"
 import {{ Component, NgModule }} from '@angular/core';
-import {{ UnknownPkgModule }} from 'unknown-pkg';
-declare const Missing: any;
+import {{ UNKNOWN, UnknownPkgModule }} from 'unknown-pkg';
 declare function makeModules(): any[];
 @Component({{ selector: 'app', template: '', standalone: false }}) export class App {{}}
 @NgModule({{ declarations: [App], imports: {imports} }})
@@ -371,8 +370,8 @@ export class App {}
     let result = compile(&dir, "src/app.ts", source, &v20);
     assert!(compact(&result.code).contains("version:\"20.1.4\""), "{}", result.code);
     assert!(!result.code.contains("22.2.3"), "{}", result.code);
-    assert!(!result.code.contains("isStandalone"), "{}", result.code);
-    // Angular's linker reads a missing `isStandalone` as `false` before v19.
+    // Every version writes `isStandalone`, whatever its linker's default is.
+    assert!(compact(&result.code).contains("isStandalone:true"), "{}", result.code);
     let v18 =
         TransformOptions { angular_version: Some(AngularVersion::new(18, 2, 0)), ..partial() };
     let standalone = source.replace("selector: 'app',", "selector: 'app', standalone: true,");
@@ -488,8 +487,9 @@ fn export_star_cycles_end() {
 import { Component, NgModule } from '@angular/core';
 import { EndModule, Missing } from './f0';
 @Component({ selector: 'app', template: '', standalone: false }) export class App {}
+@Component({ selector: 'other', template: '', standalone: false }) export class Other {}
 @NgModule({ declarations: [App], imports: [EndModule] }) export class AModule {}
-@NgModule({ declarations: [App], imports: [Missing] }) export class BModule {}
+@NgModule({ declarations: [Other], imports: [Missing] }) export class BModule {}
 ";
     let result = compile(&dir, "src/app.ts", source, &partial());
     let code = compact(&result.code);
@@ -679,7 +679,7 @@ export class App {}
     let code = compact(&result.code);
     assert!(
         code.contains(
-            "dependencies:[{kind:\"ngmodule\",type:M},{kind:\"directive\",type:Early,selector:\"[e]\"},{kind:\"directive\",type:i0.forwardRef(function(){returnLate;}),selector:\"[l]\"}]"
+            "dependencies:[{kind:\"ngmodule\",type:M},{kind:\"directive\",type:Early,selector:\"[e]\"},{kind:\"directive\",type:i0.forwardRef(()=>Late),selector:\"[l]\"}]"
         ),
         "{}",
         result.code
@@ -724,9 +724,7 @@ export class App {}
     );
     let code = compact(&result.code);
     assert!(
-        code.contains(
-            "{kind:\"directive\",type:i0.forwardRef(function(){returni1.D;}),selector:\"[d]\"}"
-        ),
+        code.contains("{kind:\"directive\",type:i0.forwardRef(()=>i1.D),selector:\"[d]\"}"),
         "{}",
         result.code
     );

@@ -58,7 +58,7 @@ pub fn compile_injectable_from_metadata<'a>(
     let factory_expr = build_factory_expression(allocator, core_namespace, metadata);
 
     // Build the definition map
-    let definition_map = build_definition_map(allocator, metadata, factory_expr);
+    let definition_map = build_definition_map(allocator, core_namespace, metadata, factory_expr);
 
     // Create the expression: ɵɵdefineInjectable(definitionMap)
     let expression = create_define_injectable_call(allocator, core_namespace, definition_map);
@@ -162,7 +162,7 @@ fn build_factory_expression<'a>(
             }
         }
 
-        InjectableProvider::UseValue { value } => {
+        InjectableProvider::UseValue { value, .. } => {
             // useValue: use expression factory with conditional pattern
             // See: injectable_compiler_2.ts:102-106
             let factory_meta = R3FactoryMetadata::Expression(R3ExpressionFactoryMetadata {
@@ -176,11 +176,11 @@ fn build_factory_expression<'a>(
             result.expression
         }
 
-        InjectableProvider::UseExisting { existing, is_forward_ref } => {
-            // useExisting: use expression factory with inject() call
+        InjectableProvider::UseExisting { existing, .. } => {
+            // useExisting: use expression factory with inject() call. The factory reads the
+            // token lazily, so one unwrapped from a `forwardRef` needs nothing more.
             // See: injectable_compiler_2.ts:107-112
-            let inject_expr =
-                create_inject_call(allocator, core_namespace, existing, *is_forward_ref);
+            let inject_expr = create_inject_call(allocator, core_namespace, existing);
             let factory_meta = R3FactoryMetadata::Expression(R3ExpressionFactoryMetadata {
                 base: base_meta,
                 expression: inject_expr,
@@ -219,43 +219,7 @@ fn create_inject_call<'a>(
     allocator: &'a Allocator,
     core_namespace: &'a str,
     existing: &OutputExpression<'a>,
-    is_forward_ref: bool,
 ) -> OutputExpression<'a> {
-    // Resolve forward ref if needed
-    let token_expr = if is_forward_ref {
-        let resolve_fn = OutputExpression::ReadProp(Box::new_in(
-            ReadPropExpr {
-                receiver: Box::new_in(
-                    OutputExpression::ReadVar(Box::new_in(
-                        ReadVarExpr { name: Ident::from(core_namespace), source_span: None },
-                        &allocator,
-                    )),
-                    &allocator,
-                ),
-                name: Ident::from(Identifiers::RESOLVE_FORWARD_REF),
-                optional: false,
-                source_span: None,
-            },
-            &allocator,
-        ));
-
-        let mut resolve_args = Vec::new_in(&allocator);
-        resolve_args.push(existing.clone_in(allocator));
-
-        OutputExpression::InvokeFunction(Box::new_in(
-            InvokeFunctionExpr {
-                fn_expr: Box::new_in(resolve_fn, &allocator),
-                args: resolve_args,
-                pure: false,
-                optional: false,
-                source_span: None,
-            },
-            &allocator,
-        ))
-    } else {
-        existing.clone_in(allocator)
-    };
-
     // inject(token)
     let inject_fn = OutputExpression::ReadProp(Box::new_in(
         ReadPropExpr {
@@ -274,7 +238,7 @@ fn create_inject_call<'a>(
     ));
 
     let mut inject_args = Vec::new_in(&allocator);
-    inject_args.push(token_expr);
+    inject_args.push(existing.clone_in(allocator));
 
     OutputExpression::InvokeFunction(Box::new_in(
         InvokeFunctionExpr {
@@ -375,6 +339,7 @@ fn create_use_factory_wrapper<'a>(
 /// Builds the definition map for the injectable.
 fn build_definition_map<'a>(
     allocator: &'a Allocator,
+    core_namespace: &'a str,
     metadata: &R3InjectableMetadata<'a>,
     factory_expr: OutputExpression<'a>,
 ) -> Vec<'a, LiteralMapEntry<'a>> {
@@ -435,6 +400,18 @@ fn build_definition_map<'a>(
             entries.push(LiteralMapEntry::new(
                 Ident::from("providedIn"),
                 module_expr.clone_in(allocator),
+                false,
+            ));
+        }
+        ProvidedIn::ForwardRef(module_expr) => {
+            // ngtsc's `convertFromMaybeForwardRefExpression`: `i0.forwardRef(() => Module)`.
+            entries.push(LiteralMapEntry::new(
+                Ident::from("providedIn"),
+                crate::partial::wrap_forward_ref(
+                    allocator,
+                    core_namespace,
+                    module_expr.clone_in(allocator),
+                ),
                 false,
             ));
         }

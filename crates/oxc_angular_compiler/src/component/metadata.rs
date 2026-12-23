@@ -234,6 +234,52 @@ impl AngularVersion {
         self.major == 20 && (self.minor == 2 || (self.minor == 3 && self.patch == 0))
     }
 
+    /// Check if `@Pipe()` and `@Pipe(null!)` compile, to a pipe named after its
+    /// class (v20.1.0-next.0+). Before, compiler-cli reports "@Pipe must have
+    /// exactly one argument" and `@angular/compiler` has no fallback name.
+    pub fn supports_pipe_without_metadata(&self) -> bool {
+        self.cmp_release(&Self::new(20, 1, 0).with_prerelease(Prerelease::Next(0))).is_ge()
+    }
+
+    /// Check if the `.d.ts` types `ɵprov` as `ɵɵInjectableDeclaration<any>`
+    /// (`createInjectableType`), first in 22.2.0-next.6. Every older version,
+    /// 22.2.0-next.5 included, writes the class (published
+    /// `@angular/compiler` packages).
+    pub fn types_injectables_as_any(&self) -> bool {
+        self.cmp_release(&Self::new(22, 2, 0).with_prerelease(Prerelease::Next(6))).is_ge()
+    }
+
+    /// Check if a constructor parameter's type is written through the file's own
+    /// import (`ɵɵinject(Svc)`), not a generated one (`ɵɵinject(i1.Svc)`): since
+    /// 22.3.2 (`reusableImport` in compiler-cli's `typeToValue`; there is no
+    /// 22.3.1).
+    pub fn reuses_constructor_type_imports(&self) -> bool {
+        self.cmp_release(&Self::new(22, 3, 2)).is_ge()
+    }
+
+    /// Check if a member of a namespace import (`import * as ns`) can be
+    /// referred to as `ns.x`, like an input's `transform: ns.toNumber`: since
+    /// 22.3.2 (`Reference.getExpressionIn` in compiler-cli). Before, only an
+    /// identifier could, so ngtsc rejected that transform.
+    pub fn names_namespace_members(&self) -> bool {
+        self.cmp_release(&Self::new(22, 3, 2)).is_ge()
+    }
+
+    /// Check if `@Component.animations` can't be used with `animate.enter` and
+    /// `animate.leave` (v21.0.0-next.9+).
+    pub fn rejects_mixed_animations(&self) -> bool {
+        self.cmp_release(&Self::new(21, 0, 0).with_prerelease(Prerelease::Next(9))).is_ge()
+    }
+
+    /// Check if a field initializer or the constructor can't call a required
+    /// input, model or query (v20.3.1+ / v21.0.0-next.4+).
+    pub fn rejects_required_initializer_invocations(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(20, 3, 1),
+            Self::new(21, 0, 0).with_prerelease(Prerelease::Next(4)),
+        ])
+    }
+
     /// Check if this version supports the `@Service` decorator (v22.0.0+).
     ///
     /// Angular v22 introduced the `@Service` decorator as a lighter alternative to
@@ -254,6 +300,36 @@ impl AngularVersion {
     /// default and emits `0` for an explicit `OnPush`.
     pub fn change_detection_default_is_on_push(&self) -> bool {
         self.major >= 22
+    }
+
+    /// Check if this version has `ChangeDetectionStrategy.Eager`
+    /// (v21.2.0-next.2+), the value that was only named `Default` before.
+    pub fn has_eager_change_detection(&self) -> bool {
+        self.cmp_release(&Self::new(21, 2, 0).with_prerelease(Prerelease::Next(2))).is_ge()
+    }
+
+    /// Check if ngtsc's `signalMetadataTransform` names the signals that
+    /// `function` of `@angular/core` or `@angular/common` creates (checked
+    /// against the published compilers; `None` for the transform itself).
+    pub fn names_signals_of(&self, function: Option<&str>) -> bool {
+        let next =
+            |major, minor, n| Self::new(major, minor, 0).with_prerelease(Prerelease::Next(n));
+        match function {
+            Some("linkedSignal") => self.fixed_since(&[Self::new(20, 3, 3), next(21, 0, 6)]),
+            Some("resource" | "httpResource") => self.is_at_least(21, 0, 1),
+            Some("afterRenderEffect") => self.fixed_since(&[Self::new(22, 2, 1), next(22, 3, 0)]),
+            _ => self.cmp_release(&next(20, 1, 0)).is_ge(),
+        }
+    }
+
+    /// Check if ngtsc's `signalMetadataTransform` also names a required query
+    /// (`viewChild.required('x')`; v22.0.6+ / v22.1.0-next.5+). Before, it
+    /// took the locator for the options of the call and left it alone.
+    pub fn names_required_queries(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(22, 0, 6),
+            Self::new(22, 1, 0).with_prerelease(Prerelease::Next(5)),
+        ])
     }
 
     /// Check if this version emits control instructions at all (v21.2.0+).
@@ -475,6 +551,13 @@ impl AngularVersion {
             Self::new(22, 2, 3),
             Self::new(22, 3, 0).with_prerelease(Prerelease::Next(2)),
         ])
+    }
+
+    /// Check if the JIT transform writes `transform: undefined` into the
+    /// `Input` decorator of an `input()` or `model()` field (before
+    /// v22.3.0-next.3, checked against the published compilers).
+    pub fn jit_signal_inputs_have_transform(&self) -> bool {
+        self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Next(3))).is_lt()
     }
 
     /// Check if this version namespaces the name of an `@property` rule
@@ -760,6 +843,25 @@ impl AngularVersion {
         self.cmp_release(&Self::new(22, 0, 0).with_prerelease(Prerelease::Next(0))).is_lt()
     }
 
+    /// Check if the compiler reads the `signals` flag of a decorator and emits
+    /// `signals: true`. Removed in 22.3.0-rc.0; still in 22.3.0-next.4.
+    pub fn reads_signals_flag(&self) -> bool {
+        self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Rc(0))).is_lt()
+    }
+
+    /// Check if a definition lists `ɵɵInputTransformsFeature` for an input with
+    /// a transform. The runtime of these versions runs the transforms only
+    /// through it. Removed in 19.1.7.
+    pub fn needs_input_transforms_feature(&self) -> bool {
+        self.cmp_release(&Self::new(19, 1, 7)).is_lt()
+    }
+
+    /// Check if a directive with a `ɵngControlCreate` method gets
+    /// `ɵɵControlFeature`. First in 21.2.0-next.2.
+    pub fn supports_control_feature(&self) -> bool {
+        self.cmp_release(&Self::new(21, 2, 0).with_prerelease(Prerelease::Next(2))).is_ge()
+    }
+
     /// Check if the template check of
     /// [`AngularVersion::rejects_template_event_attribute_bindings`] reads a
     /// namespaced name: it tests the local name after the last `:`
@@ -869,6 +971,8 @@ pub enum ViewEncapsulation {
     None,
     /// Native Shadow DOM encapsulation.
     ShadowDom,
+    /// Shadow DOM without the document's global styles. Angular v21+.
+    ExperimentalIsolatedShadowDom,
 }
 
 /// Change detection strategy for the component.
@@ -930,6 +1034,12 @@ pub struct ComponentMetadata<'a> {
     /// cover): `styles` is then empty and must not be read as "no styles".
     /// `true` when `styles` was absent or fully evaluated.
     pub styles_resolved: bool,
+
+    /// How many of `styles`, from the start, are the contents of `style_urls`.
+    pub url_styles_len: usize,
+
+    /// The control directive definition of a `ɵngControlCreate` method.
+    pub control_create: Option<crate::directive::ControlCreate<'a>>,
 
     /// URLs to external stylesheet files.
     pub style_urls: Vec<'a, Ident<'a>>,
@@ -1095,6 +1205,9 @@ pub struct ComponentMetadata<'a> {
     /// empty. The compiler does not support it.
     pub foreign_imports: Option<Span>,
 
+    /// The `deferredImports` value, where ngtsc reports its errors.
+    pub deferred_imports_span: Option<Span>,
+
     /// The object form of `@Component.deferredImports` (Angular v22.2+):
     /// each block name with the classes its list names, in source order.
     /// `deferred_imports` lists them all once. Like ngtsc's local
@@ -1129,6 +1242,9 @@ pub struct ComponentMetadata<'a> {
     /// Stores the full expression (e.g., `[trigger('open', [transition(...)])]`)
     /// not just identifier names.
     pub animations: Option<OutputExpression<'a>>,
+
+    /// Where `animations` is written.
+    pub animations_span: Option<Span>,
 
     /// Schemas for the component.
     ///
@@ -1189,6 +1305,10 @@ pub struct HostDirectiveMetadata<'a> {
     /// reference as written.
     pub namespace: Option<Ident<'a>>,
 
+    /// The members read off `directive`, for a class with no name of its own
+    /// in this file: `["X"]` for `obj.X` with an imported `obj`.
+    pub members: Vec<'a, Ident<'a>>,
+
     /// Input mappings: (publicName, internalName) pairs.
     /// Empty if no inputs are exposed.
     pub inputs: Vec<'a, (Ident<'a>, Ident<'a>)>,
@@ -1214,6 +1334,7 @@ impl<'a> HostDirectiveMetadata<'a> {
             source_module: None,
             export_name: None,
             namespace: None,
+            members: Vec::new_in(&allocator),
             inputs: Vec::new_in(&allocator),
             outputs: Vec::new_in(&allocator),
             is_forward_reference: false,
@@ -1465,6 +1586,8 @@ impl<'a> ComponentMetadata<'a> {
             template_url: None,
             styles: Vec::new_in(&allocator),
             styles_resolved: true,
+            url_styles_len: 0,
+            control_create: None,
             style_urls: Vec::new_in(&allocator),
             standalone: implicit_standalone,
             encapsulation: ViewEncapsulation::default(),
@@ -1492,11 +1615,13 @@ impl<'a> ComponentMetadata<'a> {
             deferred_imports: Vec::new_in(&allocator),
             deferred_imports_form: None,
             foreign_imports: None,
+            deferred_imports_span: None,
             deferred_imports_by_block: Vec::new_in(&allocator),
             deferred_import_refs: Vec::new_in(&allocator),
             deferred_import_mentions: Vec::new_in(&allocator),
             imports_provably_empty: false,
             animations: None,
+            animations_span: None,
             schemas: Vec::new_in(&allocator),
             is_signal: false,
         }

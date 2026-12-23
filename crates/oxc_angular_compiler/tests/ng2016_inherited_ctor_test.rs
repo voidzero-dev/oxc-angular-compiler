@@ -21,7 +21,8 @@ import {Component, Directive, Pipe, NgModule, Injectable, Inject, Service} from 
 const ABS_BASE: &str =
     "@Injectable() export abstract class AbsBase { constructor(x: string) {} }\n";
 
-/// `(kind, class, base)` of each NG2016, in order, and the other messages.
+/// `(kind, class, base)` of each NG2016, in order, with ` (NG2006)` after the
+/// kind for a base without a decorator, and the other messages.
 fn ng2016(body: &str, options: &TransformOptions) -> (Vec<(String, String, String)>, Vec<String>) {
     let source = format!("{PRELUDE}{body}");
     let allocator = Allocator::default();
@@ -44,7 +45,8 @@ fn ng2016(body: &str, options: &TransformOptions) -> (Vec<(String, String, Strin
         let label = &d.labels.as_slice()[0];
         let start = label.offset() as usize;
         assert_eq!(&source[start..start + label.len() as usize], class);
-        found.push((kind.to_string(), class.to_string(), base.to_string()));
+        let note = if d.code.to_string() == "NG2006" { " (NG2006)" } else { "" };
+        found.push((format!("{kind}{note}"), class.to_string(), base.to_string()));
     }
     (found, other)
 }
@@ -234,6 +236,7 @@ export class HB { constructor(x: string) {} static ɵprov = null as any; }
         found,
         triples(&[
             ("injectable", "I30", "CB2"),
+            ("injectable (NG2006)", "I31", "JB"),
             ("injectable", "I32", "HB"),
             ("directive", "D5", "UV"),
             ("component", "C5", "SD"),
@@ -269,6 +272,32 @@ export function make(v: string) {{
             ("component", "C6", "AbsBase"),
             ("injectable", "I40", "AbsBase"),
             ("injectable", "D7", "AbsBase"),
+        ])
+    );
+}
+
+/// ngtsc resolves no component or directive whose metadata has an error, so
+/// only its `@Injectable` is checked (22.3.3). A template error comes later.
+#[test]
+fn failed_metadata_is_not_resolved() {
+    let body = format!(
+        "{ABS_BASE}\
+declare const v: string;
+@Component({{selector: 'c1', template: v}}) export class C1 extends AbsBase {{}}
+@Component({{selector: 'c2', template: ''}}) export class C2 extends AbsBase {{}}
+@Directive({{selector: v}}) export class C3 extends AbsBase {{}}
+@Component({{selector: v, template: ''}}) @Injectable() export class C4 extends AbsBase {{}}
+@Component({{selector: 'c5', template: '', styles: [v]}}) export class C5 extends AbsBase {{}}
+@Component({{selector: 'c6', template: '<b></c>'}}) export class C6 extends AbsBase {{}}
+"
+    );
+    let (found, _) = ng2016(&body, &strict());
+    assert_eq!(
+        found,
+        triples(&[
+            ("component", "C2", "AbsBase"),
+            ("injectable", "C4", "AbsBase"),
+            ("component", "C6", "AbsBase"),
         ])
     );
 }

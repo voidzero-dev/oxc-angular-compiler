@@ -85,16 +85,12 @@ pub(crate) fn create_directive_definition_map<'a>(
     entries.push(string_entry(allocator, "version", version));
     entries.push(LiteralMapEntry::new(Ident::from("type"), meta.r#type.clone_in(allocator), false));
 
-    // isStandalone: emit only when not standalone — matches Pipe/Component
-    // convention. Linker defaults to true (v19+ runtime default).
-    // An older linker defaults to `false`, so it's told `true`.
-    if !meta.is_standalone || !super::standalone_is_default(version) {
-        entries.push(LiteralMapEntry::new(
-            Ident::from("isStandalone"),
-            bool_lit(allocator, meta.is_standalone),
-            false,
-        ));
-    }
+    // Upstream leaves out only an undefined `isStandalone`; ngtsc always sets it.
+    entries.push(LiteralMapEntry::new(
+        Ident::from("isStandalone"),
+        bool_lit(allocator, meta.is_standalone),
+        false,
+    ));
 
     if meta.is_signal {
         entries.push(LiteralMapEntry::new(
@@ -185,6 +181,10 @@ pub(crate) fn create_directive_definition_map<'a>(
             bool_lit(allocator, true),
             false,
         ));
+    }
+
+    if let Some(control_create) = &meta.control_create {
+        entries.push(control_create.partial_entry(allocator));
     }
 
     if !meta.host_directives.is_empty() {

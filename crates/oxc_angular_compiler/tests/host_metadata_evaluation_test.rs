@@ -80,7 +80,13 @@ fn assert_error(preamble: &str, host: &str, message: &str) {
             .iter()
             .map(|l| &source[l.offset() as usize..(l.offset() + l.len()) as usize])
             .collect();
-        assert_eq!(labels, [host], "label for `host: {host}`");
+        // A reference to a declaration of the file comes with that declaration.
+        let related = message.rsplit_once("Value is a reference to '").map(|(_, name)| {
+            assert_eq!(diagnostic.labels[1].label(), Some("Reference is declared here."));
+            name.trim_end_matches("'.")
+        });
+        let expected: Vec<&str> = std::iter::once(host).chain(related).collect();
+        assert_eq!(labels, expected, "labels for `host: {host}`");
     }
 }
 

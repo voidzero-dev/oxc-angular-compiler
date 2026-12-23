@@ -90,7 +90,9 @@ describe('component styles: minifier targets', () => {
     [undefined],
   ])('gives the CSS Vite gives for cssTarget %j', async (cssTarget) => {
     const root = createProject({
-      'main.ts': `import './global.css';\n${component("styleUrl: './a.css', encapsulation: 2")}`,
+      'main.ts': `import './global.css';
+import { ViewEncapsulation } from '@angular/core';
+${component("styleUrl: './a.css', encapsulation: ViewEncapsulation.None")}`,
       'a.css': css,
       'global.css': css,
     })
@@ -244,12 +246,12 @@ export class A {}
     try {
       await ended()
       expect(styles()).toEqual([
-        '.i[_ngcontent-%COMP%]{color:#010203}',
         '.a[_ngcontent-%COMP%]{color:#010203}',
+        '.i[_ngcontent-%COMP%]{color:#010203}',
       ])
       for (const [file, expected] of [
-        ['_theme', ['.i[_ngcontent-%COMP%]{color:#010203}', '.a[_ngcontent-%COMP%]{color:red}']],
-        ['_inline', ['.i[_ngcontent-%COMP%]{color:red}', '.a[_ngcontent-%COMP%]{color:red}']],
+        ['_theme', ['.a[_ngcontent-%COMP%]{color:red}', '.i[_ngcontent-%COMP%]{color:#010203}']],
+        ['_inline', ['.a[_ngcontent-%COMP%]{color:red}', '.i[_ngcontent-%COMP%]{color:red}']],
       ] as const) {
         const rebuilt = ended()
         writeFileSync(join(root, `styles/${file}.scss`), '$c: red;')

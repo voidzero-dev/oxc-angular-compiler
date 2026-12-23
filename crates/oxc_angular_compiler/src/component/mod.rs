@@ -7,18 +7,22 @@
 //! - Support HMR (Hot Module Replacement) workflows
 
 mod ambient_enum_reads;
+mod class_errors;
 #[cfg(feature = "cross_file_elision")]
 mod cross_file_elision;
 mod decorator;
+mod decorator_errors;
 mod defer_resolver;
 mod definition;
 mod dependency;
 mod hmr_fingerprint;
 mod hoist;
+mod host_directive_errors;
 mod import_elision;
 pub(crate) mod lib_type_names;
 mod metadata;
 mod namespace_registry;
+mod scope_errors;
 pub(crate) mod signal_debug_name;
 mod source_locations;
 pub(crate) use source_locations::cook_literal;
@@ -34,12 +38,14 @@ pub(crate) use definition::create_directive_reference;
 pub use definition::{
     ComponentDefinitions, const_value_to_expression, generate_component_definitions,
 };
-pub(crate) use dependency::create_token_expression;
 pub use dependency::{
     FactoryTarget, InjectFlags, R3DependencyMetadata, compile_inject_dependencies,
     generate_factory_di_args, get_inject_fn_name,
 };
 pub use hmr_fingerprint::{ComponentHmrFingerprint, component_hmr_fingerprint};
+pub(crate) use host_directive_errors::HostDirective;
+#[cfg(feature = "cross_file_elision")]
+pub(crate) use host_directive_errors::{FileInfo, host_directive};
 pub use import_elision::ImportElisionAnalyzer;
 pub(crate) use metadata::ImportedName;
 pub use metadata::{
@@ -51,8 +57,8 @@ pub use namespace_registry::NamespaceRegistry;
 pub use transform::{
     CompiledComponent, ComponentHmrUpdate, ComponentHmrUpdateInput, ComponentResourceUrls,
     HmrTemplateCompileOutput, HostMetadataInput, ImportInfo, ImportMap, InlineStyle,
-    LinkerHostBindingOutput, LinkerTemplateOutput, ProcessedStyle, ResolvedResources,
-    TemplateCompileOutput, TransformOptions, TransformResult, build_import_map,
+    LinkerHostBindingOutput, LinkerTemplateOutput, LinkerTemplateSyntax, ProcessedStyle,
+    ResolvedResources, TemplateCompileOutput, TransformOptions, TransformResult, build_import_map,
     compile_component_hmr_update, compile_component_template, compile_for_hmr,
     compile_host_bindings_for_linker, compile_template_for_hmr, compile_template_for_linker,
     compile_template_to_js, compile_template_to_js_with_options, extract_component_resource_urls,

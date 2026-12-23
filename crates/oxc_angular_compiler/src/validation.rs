@@ -1,21 +1,24 @@
 //! ngtsc's source-file validation rules (`ngtsc/validation/`).
 //!
 //! Unlike the per-class checks in [`crate::directive`], these run on every
-//! call expression in the file, wherever it appears.
+//! call expression and class declaration in the file, wherever it appears.
 
 use oxc_ast::ast::{
-    CallExpression, ClassType, Expression, IdentifierReference, ImportDeclarationSpecifier,
-    Program, Statement,
+    CallExpression, Class, ClassElement, ClassType, Expression, IdentifierReference,
+    ImportDeclarationSpecifier, Program, Statement,
 };
 use oxc_ast::ast_kind::AstKind;
-use oxc_ast_visit::Visit;
+use oxc_ast_visit::{Visit, walk};
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_semantic::{AstNode, Semantic};
+use oxc_span::GetSpan;
+use oxc_syntax::scope::ScopeFlags;
 
+use crate::AngularVersion;
 use crate::diagnostics::{ErrorCode, ng_error};
 use crate::directive::{
     INPUT_API, InitializerApi, MODEL_API, OUTPUT_API, OUTPUT_FROM_OBSERVABLE_API, QUERY_APIS,
-    StringConsts, decorator_written_name, initializer_api,
+    StringConsts, decorator_written_name, initializer_api, initializer_api_call,
 };
 
 /// The APIs ngtsc's `InitializerApiUsageRule` checks (`APIS_TO_CHECK`).
@@ -152,6 +155,8 @@ struct InitializerApiUsage<'c, 'a> {
     semantic: &'c Semantic<'a>,
     /// The `AstKind`s enclosing the node being entered, innermost last.
     ancestors: std::vec::Vec<AstKind<'a>>,
+    /// The file's text, when required initializers are checked too.
+    source: Option<&'a str>,
     diagnostics: std::vec::Vec<OxcDiagnostic>,
 }
 
@@ -161,7 +166,11 @@ impl<'a> InitializerApiUsage<'_, 'a> {
         // or an `as` cast, upstream's `node` stops being a call expression
         // and the rule reports nothing — `x = (input(0))` and
         // `x = input(0) as any` never error. `!`/`satisfies` don't count.
-        let Some(parent) = self.ancestors.last() else { return };
+        // TypeScript has no node around an optional chain (`x = input?.(0)`).
+        let mut parents = self.ancestors.iter().rev();
+        let Some(parent) = parents.find(|kind| !matches!(kind, AstKind::ChainExpression(_))) else {
+            return;
+        };
         if matches!(parent, AstKind::ParenthesizedExpression(_) | AstKind::TSAsExpression(_)) {
             return;
         }
@@ -186,7 +195,7 @@ impl<'a> InitializerApiUsage<'_, 'a> {
             _ => None,
         };
         if let Some(prop) = prop
-            && matches!(prop, Expression::CallExpression(c) if std::ptr::eq(&raw const **c, call))
+            && prop.span() == call.span
         {
             let class = self.ancestors.iter().rev().find_map(|kind| match kind {
                 AstKind::Class(class) if class.r#type == ClassType::ClassDeclaration => {
@@ -246,10 +255,123 @@ impl<'a> InitializerApiUsage<'_, 'a> {
     }
 }
 
+/// The APIs with a `required` function, which ngtsc's
+/// `ForbiddenRequiredInitializersInvocationRule` checks.
+const REQUIRED_APIS: [InitializerApi; 6] =
+    [INPUT_API, MODEL_API, QUERY_APIS[0], QUERY_APIS[1], QUERY_APIS[2], QUERY_APIS[3]];
+
+impl<'a> InitializerApiUsage<'_, 'a> {
+    /// `ForbiddenRequiredInitializersInvocationRule::checkNode`.
+    fn check_required_initializers(&mut self, class: &'a Class<'a>) {
+        let Some(source) = self.source else { return };
+        let properties = || {
+            class.body.body.iter().filter_map(|element| match element {
+                ClassElement::PropertyDefinition(p) => Some((&p.key, p.value.as_ref()?)),
+                ClassElement::AccessorProperty(p) => Some((&p.key, p.value.as_ref()?)),
+                _ => None,
+            })
+        };
+        let required: std::vec::Vec<_> = properties()
+            .filter_map(|(key, value)| {
+                let (api, is_required, call) =
+                    initializer_api_call(value, Some(self.consts), &REQUIRED_APIS)?;
+                if !is_required || !is_api_reference(&call.callee, api, self.semantic) {
+                    return None;
+                }
+                // `initializer.expression.expression.getText()`: `input` for
+                // `input.required()`.
+                let function = inner_expression(inner_expression(value)).span();
+                Some((key.span().source_text(source), function.source_text(source)))
+            })
+            .collect();
+        if required.is_empty() {
+            return;
+        }
+        let mut invocations =
+            RequiredInvocations { required, source, diagnostics: &mut self.diagnostics };
+        for (_, value) in properties() {
+            invocations.visit_expression(value);
+        }
+        if let Some(constructor) = crate::util::find_constructor(class) {
+            invocations.visit_function(&constructor.value, ScopeFlags::Constructor);
+        }
+    }
+}
+
+/// The `expression` of the TypeScript node for `expr`.
+fn inner_expression<'b, 'a>(expr: &'b Expression<'a>) -> &'b Expression<'a> {
+    match expr {
+        Expression::ParenthesizedExpression(e) => &e.expression,
+        Expression::TSAsExpression(e) => &e.expression,
+        Expression::CallExpression(call) => &call.callee,
+        Expression::StaticMemberExpression(member) => &member.object,
+        expr => expr,
+    }
+}
+
+/// Finds the calls `this.a()` for the `(name, function)` of each required
+/// initializer. An arrow function or function expression may run later, so
+/// what's in one is fine.
+struct RequiredInvocations<'d, 'a> {
+    required: std::vec::Vec<(&'a str, &'a str)>,
+    source: &'a str,
+    diagnostics: &'d mut std::vec::Vec<OxcDiagnostic>,
+}
+
+impl<'a> RequiredInvocations<'_, 'a> {
+    fn check_callee(&mut self, callee: &Expression<'a>) {
+        let (object, name, span) = match callee {
+            Expression::StaticMemberExpression(member) => {
+                (&member.object, member.property.span, member.span)
+            }
+            Expression::PrivateFieldExpression(member) => {
+                (&member.object, member.field.span, member.span)
+            }
+            _ => return,
+        };
+        if !matches!(object, Expression::ThisExpression(_)) {
+            return;
+        }
+        let name = name.source_text(self.source);
+        if let Some((_, function)) = self.required.iter().find(|(required, _)| *required == name) {
+            self.diagnostics.push(
+                ng_error(
+                    ErrorCode::ForbiddenRequiredInitializerInvocation,
+                    format!(
+                        "`{name}` is a required `{function}` and does not have a value in this \
+                         context."
+                    ),
+                )
+                .with_label(span),
+            );
+        }
+    }
+}
+
+impl<'a> Visit<'a> for RequiredInvocations<'_, 'a> {
+    fn visit_expression(&mut self, expr: &Expression<'a>) {
+        if !matches!(
+            expr,
+            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
+        ) {
+            walk::walk_expression(self, expr);
+        }
+    }
+
+    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        self.check_callee(&call.callee);
+        walk::walk_call_expression(self, call);
+    }
+}
+
 impl<'a> Visit<'a> for InitializerApiUsage<'_, 'a> {
     fn enter_node(&mut self, kind: AstKind<'a>) {
-        if let AstKind::CallExpression(call) = kind {
-            self.check_call(call);
+        match kind {
+            AstKind::CallExpression(call) => self.check_call(call),
+            AstKind::Class(class) if class.r#type == ClassType::ClassDeclaration => {
+                self.check_required_initializers(class);
+            }
+            _ => {}
         }
         self.ancestors.push(kind);
     }
@@ -268,7 +390,9 @@ pub fn initializer_api_usage_needs_semantic(program: &Program<'_>) -> bool {
 
 /// ngtsc's `InitializerApiUsageRule` (UNSUPPORTED_INITIALIZER_API_USAGE): a
 /// diagnostic for every call to an initializer API outside the initializer of
-/// a property on a `@Component` / `@Directive` class.
+/// a property on a `@Component` / `@Directive` class. With an Angular version
+/// that has it, also its `ForbiddenRequiredInitializersInvocationRule`
+/// (FORBIDDEN_REQUIRED_INITIALIZER_INVOCATION).
 ///
 /// `semantic` was built for `program`, so the `IdentifierReference`s resolve to
 /// their bindings like upstream's `checker.getSymbolAtLocation`. When
@@ -278,6 +402,7 @@ pub fn initializer_api_usage_errors_with_semantic<'a>(
     program: &'a Program<'a>,
     consts: &StringConsts<'a>,
     semantic: &Semantic<'a>,
+    angular_version: Option<AngularVersion>,
 ) -> std::vec::Vec<OxcDiagnostic> {
     if !should_check(program) {
         return std::vec::Vec::new();
@@ -290,6 +415,9 @@ pub fn initializer_api_usage_errors_with_semantic<'a>(
         consts,
         semantic,
         ancestors: std::vec::Vec::new(),
+        source: angular_version
+            .is_none_or(|version| version.rejects_required_initializer_invocations())
+            .then_some(program.source_text),
         diagnostics: std::vec::Vec::new(),
     };
     rule.visit_program(program);

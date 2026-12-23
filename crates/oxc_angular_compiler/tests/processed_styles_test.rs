@@ -84,7 +84,7 @@ fn lists_and_replaces_inline_styles() {
     let code: String = result.code.split_whitespace().collect();
     for css in [
         r#"styles: [".shared[_ngcontent-%COMP%] { color: red }", ".own[_ngcontent-%COMP%]   .x[_ngcontent-%COMP%] { a: b }", ".t[_ngcontent-%COMP%]   .inline[_ngcontent-%COMP%] { a: b }"]"#,
-        r#"styles: [".b[_ngcontent-%COMP%]   .x[_ngcontent-%COMP%] { a: b }", ".file[_ngcontent-%COMP%] { a: b }"]"#,
+        r#"styles: [".file[_ngcontent-%COMP%] { a: b }", ".b[_ngcontent-%COMP%]   .x[_ngcontent-%COMP%] { a: b }"]"#,
     ] {
         let css: String = css.split_whitespace().collect();
         assert!(code.contains(&css), "{css}\n{}", result.code);
@@ -118,8 +118,8 @@ fn hmr_update_lists_and_replaces_inline_styles() {
     assert_eq!(
         update.styles.unwrap(),
         [
-            ".b[_ngcontent-%COMP%]   .x[_ngcontent-%COMP%] { a: b }",
-            ".file[_ngcontent-%COMP%] { a: b }"
+            ".file[_ngcontent-%COMP%] { a: b }",
+            ".b[_ngcontent-%COMP%]   .x[_ngcontent-%COMP%] { a: b }"
         ]
     );
 }

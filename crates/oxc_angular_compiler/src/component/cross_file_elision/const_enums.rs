@@ -82,9 +82,12 @@ struct Binding {
 /// [`CrossFileAnalyzer::type_path_end`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum PathEnd {
-    /// A value, or anything that can't be followed: today's output.
+    /// Anything that can't be followed: today's output.
     #[default]
     Unknown,
+    /// A name with a value declaration: a class, function, variable, plain
+    /// enum or a namespace holding more than types.
+    Value,
     /// A `const enum`: no value in ngtsc's `typeToValue`.
     ConstEnum,
     /// Only an interface or type alias (no value declaration).
@@ -104,7 +107,8 @@ enum Export {
     /// `export const enum X`, `export { X as Y }`, `export default X`: the
     /// top-level binding it names.
     Local(String),
-    /// `export { name as Y } from 'spec'`, `export type` too.
+    /// `export { name as Y } from 'spec'`, `export type` too (see
+    /// [`EnumShape::type_only_exports`]).
     From { spec: String, name: String },
     /// `export * as Y from 'spec'`.
     Namespace { spec: String },
@@ -118,10 +122,25 @@ enum Export {
 pub(super) struct EnumShape {
     locals: Scope,
     exports: FxHashMap<String, Export>,
-    /// The specifiers of `export * from`, in source order.
-    stars: Vec<String>,
+    /// The specifiers of `export * from`, in source order, and whether each
+    /// is an `export type *`.
+    stars: Vec<(String, bool)>,
     /// `export =`: the module's exports can't be read.
     opaque: bool,
+    /// The exports written with `type` (`export type { X }`): the module has
+    /// no value under that name, whatever the name ends at.
+    type_only_exports: FxHashSet<String>,
+    /// The imports written with `type`.
+    type_only_imports: FxHashSet<String>,
+}
+
+/// What a walk of [`Inner::export_path`] went through.
+#[derive(Debug, Default)]
+struct Walked {
+    /// The `(file, path)` pairs already looked at.
+    seen: FxHashSet<(String, String)>,
+    /// Whether an import or export on the way is written with `type`.
+    type_only: bool,
 }
 
 impl CrossFileAnalyzer {
@@ -138,13 +157,28 @@ impl CrossFileAnalyzer {
         path: &[&str],
         from_file: &Path,
     ) -> PathEnd {
+        self.export_end(import_source, path, from_file).0
+    }
+
+    /// [`Self::type_path_end`], and whether an import or export on the way is
+    /// written with `type`: the module then has no value to import under that
+    /// name, even when the name ends at a class.
+    pub(crate) fn export_end(
+        &self,
+        import_source: &str,
+        path: &[&str],
+        from_file: &Path,
+    ) -> (PathEnd, bool) {
         let Some(file) = self.inner.resolve_types(&from_file.to_string_lossy(), import_source)
         else {
-            return PathEnd::Unknown;
+            return (PathEnd::Unknown, false);
         };
-        self.inner
-            .export_path(&file, path, 0, &mut FxHashSet::default(), &Binding::path_end)
-            .unwrap_or_default()
+        let mut walked = Walked::default();
+        let end = self
+            .inner
+            .export_path(&file, path, 0, &mut walked, &Binding::path_end)
+            .unwrap_or_default();
+        (end, walked.type_only)
     }
 
     /// The member values of the `const enum` that `path` (as in
@@ -162,7 +196,7 @@ impl CrossFileAnalyzer {
     ) -> Option<EnumMembers> {
         let file = self.inner.resolve_types(&from_file.to_string_lossy(), import_source)?;
         self.inner
-            .export_path(&file, path, 0, &mut FxHashSet::default(), &|binding: &Binding| {
+            .export_path(&file, path, 0, &mut Walked::default(), &|binding: &Binding| {
                 (binding.const_enum
                     && !(ambient_only && binding.concrete_enum)
                     && binding.members.is_none())
@@ -175,18 +209,18 @@ impl CrossFileAnalyzer {
 impl Inner {
     /// `at_end` of the binding `path` ends at, when the module `file`
     /// exports `path[0]`: `Some(T::default())` when unsure, `None` when it
-    /// doesn't export that name. `seen` holds the `(file, path)` pairs
+    /// doesn't export that name. `walked` holds the `(file, path)` pairs
     /// already looked at, so a cycle or a second way to the same file ends.
     fn export_path<T: Default>(
         &self,
         file: &str,
         path: &[&str],
         depth: u16,
-        seen: &mut FxHashSet<(String, String)>,
+        walked: &mut Walked,
         at_end: &impl Fn(&Binding) -> T,
     ) -> Option<T> {
         let (name, rest) = path.split_first()?;
-        if !seen.insert((file.to_string(), path.join("."))) {
+        if !walked.seen.insert((file.to_string(), path.join("."))) {
             return None;
         }
         if depth > MAX_EXPORT_CHAIN {
@@ -199,25 +233,32 @@ impl Inner {
         if shape.opaque {
             return Some(T::default());
         }
+        walked.type_only |= shape.type_only_exports.contains(*name);
         match shape.exports.get(*name) {
             Some(Export::Local(local)) => {
-                Some(self.local_path(file, shape, local, rest, depth, seen, at_end))
+                Some(self.local_path(file, shape, local, rest, depth, walked, at_end))
             }
             Some(Export::From { spec, name }) => {
                 let path: Vec<&str> =
                     std::iter::once(name.as_str()).chain(rest.iter().copied()).collect();
-                Some(self.module_path(file, spec, &path, depth, seen, at_end))
+                Some(self.module_path(file, spec, &path, depth, walked, at_end))
             }
             Some(Export::Namespace { spec }) if !rest.is_empty() => {
-                Some(self.module_path(file, spec, rest, depth, seen, at_end))
+                Some(self.module_path(file, spec, rest, depth, walked, at_end))
             }
             Some(Export::Namespace { .. } | Export::Other) => Some(T::default()),
             // `export *` leaves out `default`.
             None if *name == "default" => None,
             // Only a plain `export *` adds names: `export * as ns` adds one.
-            None => shape.stars.iter().find_map(|spec| match self.resolve_types(file, spec) {
-                Some(target) => self.export_path(&target, path, depth + 1, seen, at_end),
-                None => Some(T::default()),
+            None => shape.stars.iter().find_map(|(spec, type_only)| {
+                let Some(target) = self.resolve_types(file, spec) else {
+                    return Some(T::default());
+                };
+                let before = walked.type_only;
+                let end = self.export_path(&target, path, depth + 1, walked, at_end);
+                walked.type_only =
+                    if end.is_some() { walked.type_only || *type_only } else { before };
+                end
             }),
         }
     }
@@ -230,11 +271,11 @@ impl Inner {
         spec: &str,
         path: &[&str],
         depth: u16,
-        seen: &mut FxHashSet<(String, String)>,
+        walked: &mut Walked,
         at_end: &impl Fn(&Binding) -> T,
     ) -> T {
         self.resolve_types(file, spec)
-            .and_then(|target| self.export_path(&target, path, depth + 1, seen, at_end))
+            .and_then(|target| self.export_path(&target, path, depth + 1, walked, at_end))
             .unwrap_or_default()
     }
 
@@ -248,18 +289,19 @@ impl Inner {
         local: &str,
         rest: &[&str],
         depth: u16,
-        seen: &mut FxHashSet<(String, String)>,
+        walked: &mut Walked,
         at_end: &impl Fn(&Binding) -> T,
     ) -> T {
         let Some(binding) = shape.locals.get(local) else { return T::default() };
+        walked.type_only |= shape.type_only_imports.contains(local);
         match &binding.import {
             Some(Import::Named { spec, name }) => {
                 let path: Vec<&str> =
                     std::iter::once(name.as_str()).chain(rest.iter().copied()).collect();
-                self.module_path(file, spec, &path, depth, seen, at_end)
+                self.module_path(file, spec, &path, depth, walked, at_end)
             }
             Some(Import::Namespace { spec }) if !rest.is_empty() => {
-                self.module_path(file, spec, rest, depth, seen, at_end)
+                self.module_path(file, spec, rest, depth, walked, at_end)
             }
             Some(Import::Namespace { .. }) => T::default(),
             None => binding.walk(rest).map(at_end).unwrap_or_default(),
@@ -339,6 +381,8 @@ impl Binding {
             && self.import.is_none()
         {
             PathEnd::NoValue
+        } else if self.value_decl {
+            PathEnd::Value
         } else {
             PathEnd::Unknown
         }
@@ -404,6 +448,7 @@ fn collect_enum_shape(program: &Program<'_>, declaration_file: bool) -> EnumShap
         match stmt {
             Statement::ImportDeclaration(import) => {
                 let Some(spec) = import.source.value.as_str() else { continue };
+                let type_only = import.import_kind.is_type();
                 for specifier in import.specifiers.iter().flatten() {
                     let (local, import) = match specifier {
                         ImportDeclarationSpecifier::ImportSpecifier(s) => (
@@ -422,6 +467,11 @@ fn collect_enum_shape(program: &Program<'_>, declaration_file: bool) -> EnumShap
                         }
                     };
                     shape.locals.entry(local.to_string()).or_default().import = Some(import);
+                    let is_type = matches!(specifier,
+                        ImportDeclarationSpecifier::ImportSpecifier(s) if s.import_kind.is_type());
+                    if is_type || type_only {
+                        shape.type_only_imports.insert(local.to_string());
+                    }
                 }
             }
             Statement::ExportDeclaration(export) => {
@@ -429,6 +479,9 @@ fn collect_enum_shape(program: &Program<'_>, declaration_file: bool) -> EnumShap
             }
             Statement::ExportNamedDeclaration(export) => {
                 for spec in &export.specifiers {
+                    if export.export_kind.is_type() || spec.export_kind.is_type() {
+                        shape.type_only_exports.insert(spec.exported.name().to_string());
+                    }
                     let local = spec.local.name().to_string();
                     add_export(&mut shape, &spec.exported.name(), Export::Local(local));
                 }
@@ -436,6 +489,9 @@ fn collect_enum_shape(program: &Program<'_>, declaration_file: bool) -> EnumShap
             Statement::ExportFromDeclaration(export) => {
                 let Some(spec) = export.source.value.as_str() else { continue };
                 for specifier in &export.specifiers {
+                    if export.export_kind.is_type() || specifier.export_kind.is_type() {
+                        shape.type_only_exports.insert(specifier.exported.name().to_string());
+                    }
                     let name = specifier.local.name().to_string();
                     let how = Export::From { spec: spec.to_string(), name };
                     add_export(&mut shape, &specifier.exported.name(), how);
@@ -443,12 +499,16 @@ fn collect_enum_shape(program: &Program<'_>, declaration_file: bool) -> EnumShap
             }
             Statement::ExportAllDeclaration(export) => {
                 let Some(spec) = export.source.value.as_str() else { continue };
+                let type_only = export.export_kind.is_type();
                 match &export.exported {
                     Some(name) => {
+                        if type_only {
+                            shape.type_only_exports.insert(name.name().to_string());
+                        }
                         let how = Export::Namespace { spec: spec.to_string() };
                         add_export(&mut shape, &name.name(), how);
                     }
-                    None => shape.stars.push(spec.to_string()),
+                    None => shape.stars.push((spec.to_string(), type_only)),
                 }
             }
             Statement::ExportDefaultDeclaration(export) => {

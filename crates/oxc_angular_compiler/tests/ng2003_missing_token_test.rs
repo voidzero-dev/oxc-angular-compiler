@@ -85,7 +85,10 @@ fn expected(
         labels.push((text.to_string(), Some(message.to_string())));
     }
     Ng2003 {
-        message: format!("No suitable injection token for parameter '{param}' of class '{class}'."),
+        message: format!(
+            "No suitable injection token for parameter '{param}' of class '{class}'. \
+             Find more at https://angular.dev/errors/NG2003"
+        ),
         help: help.to_string(),
         labels,
     }
@@ -279,7 +282,7 @@ fn checked_class_kinds() {
     );
     let classes: Vec<&str> = diags
         .iter()
-        .map(|d| d.message.rsplit("of class '").next().unwrap().trim_end_matches("'."))
+        .map(|d| d.message.rsplit("of class '").next().unwrap().split_once("'. ").unwrap().0)
         .collect();
     assert_eq!(classes, ["C1", "C2", "D1", "P1", "M1", "C3"]);
     assert!(other.is_empty(), "{other:?}");

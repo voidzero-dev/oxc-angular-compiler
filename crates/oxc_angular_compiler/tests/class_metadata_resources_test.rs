@@ -792,13 +792,10 @@ export class ExternalComponent {}
         result.diagnostics
     );
     let rendered = format!("{:?}", result.diagnostics);
+    assert_eq!(result.diagnostics[0].code.to_string(), "NG2008");
     assert!(
-        rendered.contains("COMPONENT_RESOURCE_NOT_FOUND"),
-        "Error should carry the ngc-style code. Got: {rendered}"
-    );
-    assert!(
-        rendered.contains("ExternalComponent") && rendered.contains("./missing.component.html"),
-        "Error should name the component and the resource. Got: {rendered}"
+        rendered.contains("Could not find template file './missing.component.html'."),
+        "Error should name the resource. Got: {rendered}"
     );
 }
 
@@ -838,13 +835,10 @@ export class ExternalComponent {}
         "Inline template must not be used to compile the component"
     );
     let rendered = format!("{:?}", result.diagnostics);
+    assert_eq!(result.diagnostics[0].code.to_string(), "NG2008");
     assert!(
-        rendered.contains("COMPONENT_RESOURCE_NOT_FOUND"),
-        "Error should carry the ngc-style code. Got: {rendered}"
-    );
-    assert!(
-        rendered.contains("ExternalComponent") && rendered.contains("./missing.component.html"),
-        "Error should name the component and the resource. Got: {rendered}"
+        rendered.contains("Could not find template file './missing.component.html'."),
+        "Error should name the resource. Got: {rendered}"
     );
 }
 
@@ -876,9 +870,10 @@ export class StyledComponent {}
 
     assert!(result.has_errors(), "Unresolved styleUrl must error. Got: {:?}", result.diagnostics);
     let rendered = format!("{:?}", result.diagnostics);
+    assert_eq!(result.diagnostics[0].code.to_string(), "NG2008");
     assert!(
-        rendered.contains("COMPONENT_RESOURCE_NOT_FOUND") && rendered.contains("./missing.css"),
-        "Error should carry the code and the resource. Got: {rendered}"
+        rendered.contains("Could not find stylesheet file './missing.css'."),
+        "Error should name the resource. Got: {rendered}"
     );
 }
 

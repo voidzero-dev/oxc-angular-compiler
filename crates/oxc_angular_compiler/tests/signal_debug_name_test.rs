@@ -5,7 +5,7 @@
 //! file. Expected texts are ngtsc 22.2.3's output, printed on one line.
 
 use oxc_allocator::Allocator;
-use oxc_angular_compiler::{TransformOptions, transform_angular_file};
+use oxc_angular_compiler::{AngularVersion, Prerelease, TransformOptions, transform_angular_file};
 
 fn transform(source: &str) -> String {
     transform_with(source, &TransformOptions::default())
@@ -411,4 +411,52 @@ export class L { [/* c */ k] = signal(0); [ k2 // x
     // `node.name.getText()` keeps the comments inside the brackets.
     assert!(code.contains(&format!("signal(0, {})", spread("[/* c */ k]"))), "{code}");
     assert!(code.contains(&format!("signal(1, {})", spread("[ k2 // x\\n]"))), "{code}");
+}
+
+/// The transform came with v20.1.0-next.0, and learned `linkedSignal`,
+/// `resource`, `httpResource`, required queries and `afterRenderEffect` later.
+/// Checked against the `@angular/compiler-cli` of each version.
+#[test]
+fn each_version_names_what_its_transform_knows() {
+    let source = "import { signal, linkedSignal, resource, viewChild, input, afterRenderEffect, Directive } from '@angular/core';
+import { httpResource } from '@angular/common/http';
+const a = signal(0);
+const b = linkedSignal(() => 1);
+const c = resource({ loader });
+const d = httpResource(() => '/x');
+const e = afterRenderEffect(() => {});
+@Directive({}) class C {
+  f = viewChild.required('x');
+  g = input.required();
+}
+";
+    let release = AngularVersion::new;
+    let next =
+        |major, minor, n| AngularVersion::new(major, minor, 0).with_prerelease(Prerelease::Next(n));
+    for (version, names) in [
+        (release(19, 2, 25), ""),
+        (release(20, 0, 7), ""),
+        (next(20, 1, 0), "ag"),
+        (release(20, 3, 2), "ag"),
+        (release(20, 3, 3), "abg"),
+        (next(21, 0, 5), "ag"),
+        (next(21, 0, 6), "abg"),
+        (release(21, 0, 0), "abg"),
+        (release(21, 0, 1), "abcdg"),
+        (next(21, 1, 0), "abcdg"),
+        (release(22, 0, 5), "abcdg"),
+        (release(22, 0, 6), "abcdfg"),
+        (next(22, 1, 4), "abcdg"),
+        (next(22, 1, 5), "abcdfg"),
+        (release(22, 2, 0), "abcdfg"),
+        (release(22, 2, 1), "abcdefg"),
+        (next(22, 3, 0), "abcdefg"),
+    ] {
+        let options =
+            TransformOptions { angular_version: Some(version), ..TransformOptions::default() };
+        let code = transform_with(source, &options);
+        let named: String =
+            ('a'..='g').filter(|name| code.contains(&format!("debugName: \"{name}\""))).collect();
+        assert_eq!(named, names, "{version:?}\n{code}");
+    }
 }
