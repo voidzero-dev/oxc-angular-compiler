@@ -202,6 +202,20 @@ fn only_the_last_class_map_and_style_map_is_kept() {
     );
 }
 
+/// The pipe itself has no slot in ngtsc's output, so it does not work there either.
+#[test]
+fn the_variables_of_an_animation_are_counted_twice_before_v21_2() {
+    let template = r#"<b [animate.enter]="x | p:y"></b>{{ x | p }}"#;
+    for (version, vars, enter, text) in
+        [("20.3.0", 9, 4, 7), ("21.0.0", 9, 4, 7), ("21.2.10", 6, 1, 4), (LATEST, 6, 1, 4)]
+    {
+        let vars = format!("vars:{vars},");
+        let enter = format!("ɵɵpipeBind2(null,{enter},ctx.x,ctx.y)");
+        let text = format!("ɵɵpipeBind1(2,{text},ctx.x)");
+        check_with_deps(version, template, &[&vars, &enter, &text]);
+    }
+}
+
 #[test]
 fn an_unused_let_declaration_is_removed() {
     check(

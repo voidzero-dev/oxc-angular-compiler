@@ -203,6 +203,16 @@ impl AngularVersion {
         self.cmp_release(&Self::new(20, 1, 0).with_prerelease(Prerelease::Next(0))).is_ge()
     }
 
+    /// Check if the variables of an `[animate.enter]` or `[animate.leave]` are counted once
+    /// (v21.2.0-next.0+).
+    ///
+    /// Before, `countVariables` visited each expression of the handler twice, with the
+    /// instruction and as one of `unit.ops()`, and the second visit decided its offset (verified
+    /// against ngtsc 20.3.0, 20.3.7, 21.0.0 and 21.2.10).
+    pub fn counts_animation_variables_once(&self) -> bool {
+        self.cmp_release(&Self::new(21, 2, 0).with_prerelease(Prerelease::Next(0))).is_ge()
+    }
+
     /// Check if a listener that doesn't need its view loses its
     /// `ɵɵrestoreView()`/`ɵɵresetView()` pair (v21.2.0-next.0+).
     ///
