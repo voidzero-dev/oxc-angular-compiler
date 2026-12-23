@@ -4,7 +4,7 @@ use oxc_angular_binder::t2_api::{DirectiveOwner, ElementOrTemplate};
 use oxc_angular_compiler::ast::r3::R3Reference;
 
 use super::base::TcbOp;
-use super::codegen::{Comments, TcbExpr, TcbIdentifier, push_var};
+use super::codegen::{Comments, TcbExpr, TcbIdentifier, push_var, statement_buffer};
 use super::context::Context;
 use super::expression::ANGULAR_CORE;
 use super::scope::Scope;
@@ -56,7 +56,7 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbReferenceOp<'t, 'a> {
             }
         };
 
-        let mut source = String::new();
+        let mut source = statement_buffer();
         push_var(&mut source, id, Comments::of_span(tcb.offsets.span(self.node.key_span)));
 
         // The reference is either to an element, an <ng-template> node, or to a directive on an

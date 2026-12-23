@@ -6,7 +6,9 @@ use oxc_angular_binder::t2_api::DirectiveOwner;
 
 use super::base::{QueuedOp, TcbOp};
 use super::bindings::{TcbBoundValue, get_bound_attributes, push_widened_value};
-use super::codegen::{Comments, TcbExpr, TcbIdentifier, push_quoted, push_span, push_var};
+use super::codegen::{
+    Comments, TcbExpr, TcbIdentifier, push_quoted, push_span, push_var, statement_buffer,
+};
 use super::context::Context;
 use super::directive_type::instance_comments;
 use super::expression::unwrap_writable_signal;
@@ -86,7 +88,7 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbDirectiveCtorOp<'t, 'a> {
                 if inputs.iter().any(|input| input.field == field) {
                     continue;
                 }
-                let mut source = String::new();
+                let mut source = statement_buffer();
                 let comments = push_widened_value(attr.value, &mut source, tcb, scope);
                 let binding = BoundInput {
                     expression: TcbExpr::with_comments(source, comments),
@@ -109,7 +111,7 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbDirectiveCtorOp<'t, 'a> {
         // Call the type constructor of the directive to infer a type, and assign the directive
         // instance.
         let comments = instance_comments(tcb, self.node, self.dir, self.directive_index);
-        let mut source = String::new();
+        let mut source = statement_buffer();
         push_var(&mut source, id, comments);
         push_type_ctor_call(self.dir, tcb, inputs, &mut source);
         Comments { ignores_diagnostics: true, ..Comments::NONE }.push_to(&mut source);

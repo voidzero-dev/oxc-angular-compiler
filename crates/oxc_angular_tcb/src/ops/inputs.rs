@@ -8,7 +8,9 @@ use oxc_angular_compiler::ast::r3::R3BoundAttribute;
 
 use super::base::TcbOp;
 use super::bindings::{Claimed, TcbBoundValue, get_bound_attributes, push_widened_value};
-use super::codegen::{Comments, TcbExpr, TcbIdentifier, declare_variable, push_quoted};
+use super::codegen::{
+    Comments, TcbExpr, TcbIdentifier, declare_variable, push_quoted, statement_buffer,
+};
 use super::context::Context;
 use super::expression::{ANGULAR_CORE, unwrap_writable_signal};
 use super::scope::Scope;
@@ -181,7 +183,7 @@ impl<'t, 'a> TcbDirectiveInputsOp<'t, 'a> {
 
         let dir_id =
             *dir_id.get_or_insert_with(|| Scope::resolve_directive(tcb, self.node, self.dir));
-        let mut target = String::new();
+        let mut target = statement_buffer();
 
         if !tcb.config.honor_access_modifiers_for_input_bindings
             && self.dir.restricted_input_fields.contains(&field_name)
@@ -288,7 +290,7 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbUnclaimedInputsOp<'t, 'a> {
                 continue;
             }
 
-            let mut source = String::new();
+            let mut source = statement_buffer();
             let comments = push_widened_value(
                 TcbBoundValue::Expression(&binding.value),
                 &mut source,
@@ -307,7 +309,7 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbUnclaimedInputsOp<'t, 'a> {
                 let el_id = *el_id.get_or_insert_with(|| Scope::resolve_node(tcb, self.target));
                 // A direct binding to a property.
                 let property_name = DomElementSchemaRegistry.get_mapped_prop_name(&binding.name);
-                let mut statement = String::new();
+                let mut statement = statement_buffer();
                 el_id.push_to(&mut statement);
                 statement.push('[');
                 push_quoted(&mut statement, property_name);

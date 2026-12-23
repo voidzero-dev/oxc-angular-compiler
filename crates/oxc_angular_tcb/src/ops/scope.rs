@@ -1,12 +1,14 @@
 //! Ported from `@angular/compiler`, `src/typecheck/ops/scope.ts`.
 
+use std::rc::Rc;
+
 use oxc_angular_binder::directive_matching::CssSelector;
 use oxc_angular_binder::nodes::NodeKey;
 use oxc_angular_binder::t2_api::{DirectiveOwner, ElementTrigger, ScopedNode, TemplateEntity};
 use oxc_angular_compiler::ast::r3::{
     R3BoundAttribute, R3BoundEvent, R3Component, R3DeferredBlock, R3DeferredBlockTriggers,
     R3Directive, R3Element, R3HostElement, R3Icu, R3IcuPlaceholder, R3LetDeclaration, R3Node,
-    R3Reference, R3Template,
+    R3Reference,
 };
 use oxc_angular_compiler::is_js_whitespace;
 use oxc_angular_compiler::parser::html::split_ns_name;
@@ -345,11 +347,13 @@ impl Scope {
                 let op = self.push_op(tcb, TcbElementOp { element: node });
                 tcb.node_ops.insert(NodeKey::of(&**node), op);
                 let owner = DirectiveOwner::Element(node);
-                self.append_content_projection_check_op(tcb, owner, &node.children);
-                self.append_directives_and_inputs_of_element(tcb, node);
+                let directives = tcb.get_directives_of_node(owner);
+                self.append_content_projection_check_op(tcb, directives.as_ref(), &node.children);
+                self.append_directives_and_inputs_of_element(tcb, node, directives.as_ref());
                 self.append_outputs_of_element_like_node(
                     tcb,
                     owner,
+                    directives,
                     Some(&node.inputs),
                     &node.outputs,
                 );
@@ -360,10 +364,14 @@ impl Scope {
             R3Node::Template(node) => {
                 // Template children are rendered in a child scope.
                 let owner = DirectiveOwner::Template(node);
-                self.append_directives_and_inputs_of_template(tcb, node);
+                let directives = tcb.get_directives_of_node(owner);
+                if let Some(directives) = &directives {
+                    self.append_directives_and_inputs_of_element_like_node(tcb, owner, directives);
+                }
                 self.append_outputs_of_element_like_node(
                     tcb,
                     owner,
+                    directives,
                     Some(&node.inputs),
                     &node.outputs,
                 );
@@ -455,13 +463,13 @@ impl Scope {
         self,
         tcb: &mut Context<'_, 't, 'a>,
         node: &'t R3Element<'a>,
+        directives: Option<&TcbDirectives<'t>>,
     ) {
         let owner = DirectiveOwner::Element(node);
         // Don't resolve directives when selectorless is enabled and treat all the inputs on the
         // element as unclaimed. In selectorless the inputs are defined either in component or
         // directive nodes.
-        let directives = tcb.get_directives_of_node(owner);
-        let checks_dom_schema = if let Some(directives) = &directives {
+        let checks_dom_schema = if let Some(directives) = directives {
             self.append_directives_and_inputs_of_element_like_node(tcb, owner, directives);
             true
         } else {
@@ -481,8 +489,8 @@ impl Scope {
         // or by a directive that explicitly targets the element's tag name (such as
         // `<router-outlet>`). Directives that only match attributes (like `[formControl]`) do not
         // claim the element name.
-        let check_element = requires_unknown_element_check(tcb, node, directives.as_deref());
-        let claimed = Claimed(directives);
+        let check_element = requires_unknown_element_check(tcb, node, directives.map(|all| &**all));
+        let claimed = Claimed(directives.cloned());
         self.push_op(
             tcb,
             TcbUnclaimedInputsOp { inputs: &node.inputs, target: owner, claimed: claimed.clone() },
@@ -490,17 +498,6 @@ impl Scope {
         if checks_dom_schema {
             let element = SchemaElement::Element(node);
             self.push_op(tcb, TcbDomSchemaCheckerOp { element, check_element, claimed });
-        }
-    }
-
-    fn append_directives_and_inputs_of_template<'t, 'a>(
-        self,
-        tcb: &mut Context<'_, 't, 'a>,
-        node: &'t R3Template<'a>,
-    ) {
-        let owner = DirectiveOwner::Template(node);
-        if let Some(directives) = tcb.get_directives_of_node(owner) {
-            self.append_directives_and_inputs_of_element_like_node(tcb, owner, &directives);
         }
     }
 
@@ -533,13 +530,14 @@ impl Scope {
         self,
         tcb: &mut Context<'_, 't, 'a>,
         node: DirectiveOwner<'t, 'a>,
+        directives: Option<TcbDirectives<'t>>,
         inputs: Option<&'t [R3BoundAttribute<'a>]>,
         outputs: &'t [R3BoundEvent<'a>],
     ) {
         // Don't resolve directives when selectorless is enabled and treat all the outputs on the
         // element as unclaimed. In selectorless the outputs are defined either in component or
         // directive nodes.
-        let Some(directives) = tcb.get_directives_of_node(node) else {
+        let Some(directives) = directives else {
             // If there are no directives, then all outputs are unclaimed outputs, so queue an
             // operation to add them if needed.
             if matches!(node, DirectiveOwner::Element(_)) {
@@ -585,14 +583,12 @@ impl Scope {
         self,
         tcb: &mut Context<'_, 't, 'a>,
         node: DirectiveOwner<'t, 'a>,
+        directives: &TcbDirectives<'t>,
     ) {
-        // Only resolve the directives that were brought in by this specific directive.
-        let directives = tcb.get_directives_of_node(node);
-        for (index, directive) in directives.iter().flat_map(|all| all.iter()).enumerate() {
-            let all = directives.as_deref().unwrap_or_default();
-            self.append_directive_inputs(tcb, directive, node, all, index);
+        for (index, directive) in directives.iter().enumerate() {
+            self.append_directive_inputs(tcb, directive, node, directives, index);
         }
-        let claimed = Claimed(directives);
+        let claimed = Claimed(Some(Rc::clone(directives)));
 
         report_conflicting_bindings(tcb, node);
 
@@ -632,14 +628,13 @@ impl Scope {
         self,
         tcb: &mut Context<'_, 't, 'a>,
         node: DirectiveOwner<'t, 'a>,
+        directives: TcbDirectives<'t>,
     ) {
-        // Only resolve the directives that were brought in by this specific directive.
-        let directives = tcb.get_directives_of_node(node);
         let (inputs, outputs) = (Some(inputs_of(node)), outputs_of(node));
-        for &dir in directives.iter().flat_map(|all| all.iter()) {
+        for &dir in directives.iter() {
             self.push_op(tcb, TcbDirectiveOutputsOp { node, inputs, outputs, dir });
         }
-        let claimed = Claimed(directives);
+        let claimed = Claimed(Some(directives));
 
         // In selectorless all directive outputs have to be claimed.
         if let DirectiveOwner::Directive(node) = node {
@@ -716,19 +711,20 @@ impl Scope {
 
             // Check that the class is a directive class.
             let node = DirectiveOwner::Directive(directive);
-            let is_directive = tcb.get_directives_of_node(node).is_some_and(|directives| {
+            let directives = tcb.get_directives_of_node(node).filter(|directives| {
                 directives
                     .iter()
                     .all(|directive| !directive.is_component && directive.is_standalone)
             });
-            if !is_directive {
+            let Some(directives) = directives else {
                 let node = NamedDependencyNode::Directive(directive);
                 tcb.oob_recorder.incorrect_template_dependency_type(tcb.id, node);
                 continue;
-            }
+            };
 
-            self.append_inputs_of_selectorless_node(tcb, node);
-            self.append_outputs_of_selectorless_node(tcb, node);
+            // Only the directives that were brought in by this specific directive.
+            self.append_inputs_of_selectorless_node(tcb, node, &directives);
+            self.append_outputs_of_selectorless_node(tcb, node, directives);
             self.check_and_append_references_of_node(tcb, node, &directive.references);
         }
     }
@@ -781,13 +777,13 @@ impl Scope {
     fn append_content_projection_check_op<'t, 'a>(
         self,
         tcb: &mut Context<'_, 't, 'a>,
-        root: DirectiveOwner<'t, 'a>,
+        directives: Option<&TcbDirectives<'t>>,
         children: &'t [R3Node<'a>],
     ) {
         if tcb.config.control_flow_preventing_content_projection == DiagnosticSeverity::Suppress {
             return;
         }
-        let Some(directives) = tcb.get_directives_of_node(root) else { return };
+        let Some(directives) = directives else { return };
         let Some(meta) = directives.iter().find(|directive| directive.is_component) else { return };
         let Some(selectors) = meta.ng_content_selectors.as_deref() else { return };
 
@@ -820,20 +816,20 @@ impl Scope {
 
         // Check that the class is a component.
         let owner = DirectiveOwner::Component(node);
-        let is_component = tcb.get_directives_of_node(owner).is_some_and(|directives| {
+        let directives = tcb.get_directives_of_node(owner).filter(|directives| {
             directives.iter().any(|directive| directive.is_component && directive.is_standalone)
         });
-        if !is_component {
+        let Some(directives) = directives else {
             let node = NamedDependencyNode::Component(node);
             tcb.oob_recorder.incorrect_template_dependency_type(tcb.id, node);
             return;
-        }
+        };
 
         let op = self.push_op(tcb, TcbComponentNodeOp { component: node });
         tcb.node_ops.insert(NodeKey::of(node), op);
-        self.append_content_projection_check_op(tcb, owner, &node.children);
-        self.append_inputs_of_selectorless_node(tcb, owner);
-        self.append_outputs_of_selectorless_node(tcb, owner);
+        self.append_content_projection_check_op(tcb, Some(&directives), &node.children);
+        self.append_inputs_of_selectorless_node(tcb, owner, &directives);
+        self.append_outputs_of_selectorless_node(tcb, owner, directives);
         self.append_selectorless_directives(tcb, &node.directives);
         self.append_nodes(tcb, &node.children);
         self.check_and_append_references_of_node(tcb, owner, &node.references);
@@ -894,7 +890,8 @@ impl Scope {
     ) {
         let node = DirectiveOwner::HostElement(element);
         let op = self.push_op(tcb, TcbHostElementOp { element });
-        for directive in tcb.get_directives_of_node(node).iter().flat_map(|all| all.iter()) {
+        let directives = tcb.get_directives_of_node(node);
+        for directive in directives.iter().flat_map(|all| all.iter()) {
             let directive_op = directive_op(tcb, directive, node, None, None);
             let directive_op = self.push_op(tcb, directive_op);
             tcb.directive_ops.insert((node.key(), directive.id), directive_op);
@@ -916,7 +913,8 @@ impl Scope {
                 claimed: Claimed(None),
             },
         );
-        self.append_outputs_of_element_like_node(tcb, node, None, &element.listeners);
+        let listeners = &element.listeners;
+        self.append_outputs_of_element_like_node(tcb, node, directives, None, listeners);
     }
 }
 

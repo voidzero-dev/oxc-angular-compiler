@@ -5,7 +5,9 @@ use oxc_angular_compiler::ast::r3::{R3BoundAttribute, R3Template, R3TemplateAttr
 
 use super::base::TcbOp;
 use super::bindings::inputs_of;
-use super::codegen::{Comments, TcbExpr, TcbIdentifier, declare_variable, push_statements_block};
+use super::codegen::{
+    Comments, TcbExpr, TcbIdentifier, declare_variable, push_statements_block, statement_buffer,
+};
 use super::context::Context;
 use super::expression::push_tcb_expression;
 use super::scope::Scope;
@@ -139,7 +141,7 @@ fn add_directive_guards<'t, 'a>(
             };
 
             // If there is such a binding, generate an expression for it.
-            let mut source = String::new();
+            let mut source = statement_buffer();
             if guard.guard_type == TemplateGuardType::Invocation {
                 // Call the guard function on the directive with the directive instance and that
                 // expression.

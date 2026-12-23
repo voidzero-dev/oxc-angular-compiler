@@ -7,7 +7,7 @@ use oxc_angular_compiler::ast::r3::{R3BoundAttribute, R3BoundEvent};
 
 use super::base::TcbOp;
 use super::bindings::{Claimed, check_split_two_way_binding};
-use super::codegen::{Comments, TcbExpr, TcbIdentifier, push_quoted, push_span};
+use super::codegen::{Comments, TcbExpr, TcbIdentifier, push_quoted, push_span, statement_buffer};
 use super::context::Context;
 use super::expression::{ANGULAR_CORE, EVENT_PARAMETER, ExpressionPlace, TcbExpressionTranslator};
 use super::scope::Scope;
@@ -68,7 +68,7 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbDirectiveOutputsOp<'t, 'a> {
 
             let dir_id =
                 *dir_id.get_or_insert_with(|| Scope::resolve_directive(tcb, self.node, self.dir));
-            let mut source = String::new();
+            let mut source = statement_buffer();
             dir_id.push_to(&mut source);
             source.push('[');
             push_quoted(&mut source, field.class_property_name());
@@ -173,7 +173,7 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbUnclaimedOutputsOp<'t, 'a> {
                 // for `HTMLElement.addEventListener` using `HTMLElementEventMap` to infer an
                 // accurate type for `$event` depending on the event name. For unknown event names,
                 // TypeScript resorts to the base `Event` type.
-                let mut source = String::new();
+                let mut source = statement_buffer();
                 // Only check for `window` and `document` since in theory any target can be passed.
                 match output.target.as_deref() {
                     Some(target @ ("window" | "document")) => source.push_str(target),
@@ -238,7 +238,7 @@ fn add_event_handler<'t, 'a>(
     scope: Scope,
     event_type: EventParamType<'_>,
 ) {
-    let mut source = String::new();
+    let mut source = statement_buffer();
     push_event_handler(event, tcb, scope, event_type, None, &mut source);
     scope.add_statement(tcb, TcbExpr::new(source));
 }

@@ -62,6 +62,11 @@ pub(crate) fn push_span(out: &mut String, span: SourceRange) {
     out.push_str("*/");
 }
 
+/// An empty buffer for a statement or a part of it. Few are longer, so it seldom has to grow.
+pub(crate) fn statement_buffer() -> String {
+    String::with_capacity(96)
+}
+
 /// Upstream's offsets can be -1, which is `u32::MAX` here.
 fn push_offset(out: &mut String, offset: u32) {
     if offset.cast_signed() < 0 {

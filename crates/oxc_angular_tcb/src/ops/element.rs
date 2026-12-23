@@ -3,7 +3,7 @@
 use oxc_angular_compiler::ast::r3::R3Element;
 
 use super::base::TcbOp;
-use super::codegen::{Comments, TcbExpr, TcbIdentifier, push_var};
+use super::codegen::{Comments, TcbExpr, TcbIdentifier, push_var, statement_buffer};
 use super::context::Context;
 use super::scope::Scope;
 
@@ -26,7 +26,7 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbElementOp<'t, 'a> {
         let comments = Comments::of_span(tcb.offsets.span(self.element.start_source_span));
 
         // Add the declaration of the element using document.createElement.
-        let mut source = String::new();
+        let mut source = statement_buffer();
         push_var(&mut source, id, comments);
         source.push_str("document.createElement(\"");
         source.push_str(&self.element.name);

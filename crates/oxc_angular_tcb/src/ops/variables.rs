@@ -5,7 +5,9 @@ use oxc_angular_compiler::ast::r3::{R3Template, R3Variable};
 
 use super::base::TcbOp;
 use super::bindings::is_ng_template;
-use super::codegen::{Comments, TcbExpr, TcbIdentifier, declare_variable, push_span, push_var};
+use super::codegen::{
+    Comments, TcbExpr, TcbIdentifier, declare_variable, push_span, push_var, statement_buffer,
+};
 use super::context::Context;
 use super::scope::Scope;
 
@@ -57,7 +59,7 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbTemplateVariableOp<'t, 'a> {
         // Allocate an identifier for the Variable, and initialize it to a read of the variable
         // on the template context.
         let id = tcb.allocate_id();
-        let mut source = String::new();
+        let mut source = statement_buffer();
         push_var(&mut source, id, Comments::of_span(map(self.variable.key_span)));
         if self.variable.value_span.is_some() {
             source.push('(');
@@ -89,7 +91,7 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbBlockVariableOp<'t, 'a> {
 
     fn execute(self, tcb: &mut Context<'_, 't, 'a>, scope: Scope) -> Option<TcbIdentifier> {
         let id = tcb.allocate_id();
-        let mut source = String::new();
+        let mut source = statement_buffer();
         let key_span = tcb.offsets.moved_span(self.variable.key_span);
         push_var(&mut source, id, Comments::of_span(key_span));
         source.push('(');
