@@ -112,10 +112,11 @@ pub fn extract_directive_metadata<'a>(
     // Find Angular's @Directive decorator
     let directive_decorator = find_directive_decorator(&class.decorators, Some(consts))?;
 
-    // Get the decorator call arguments
-    let call_expr = match &directive_decorator.expression {
-        Expression::CallExpression(call) => call,
-        _ => return None,
+    // The decorator's first argument. ngtsc takes a bare `@Directive` for
+    // `@Directive()` (`decorator.args === null || decorator.args.length === 0`).
+    let argument = match &directive_decorator.expression {
+        Expression::CallExpression(call) => call.arguments.first(),
+        _ => None,
     };
 
     // Create builder with defaults
@@ -125,7 +126,7 @@ pub fn extract_directive_metadata<'a>(
         .is_standalone(implicit_standalone);
 
     // Get the first argument (the config object) - may be absent for @Directive()
-    let config_obj = match call_expr.arguments.first() {
+    let config_obj = match argument {
         Some(Argument::ObjectExpression(obj)) => Some(obj),
         _ => None,
     };

@@ -1070,8 +1070,8 @@ fn extract_param_token<'a>(
 /// in place.
 ///
 /// These spans are used by `transform.rs` to remove the decorators from the
-/// source text during transformation.
-pub fn collect_constructor_decorator_spans(
+/// source text during transformation (see [`collect_angular_decorator_spans`]).
+fn collect_constructor_decorator_spans(
     class: &Class<'_>,
     consts: &StringConsts<'_>,
     spans: &mut std::vec::Vec<Span>,
@@ -1103,6 +1103,19 @@ fn for_each_constructor_param_decorator<'a>(
     }
 }
 
+/// Collect the spans of the Angular decorators ngtsc removes from the members
+/// and constructor parameters of every class it compiles, whatever its class
+/// decorator is (`_stripAngularDecorators` in transform/src/transform.ts). A
+/// decorator on another method's parameter stays.
+pub fn collect_angular_decorator_spans(
+    class: &Class<'_>,
+    consts: &StringConsts<'_>,
+    spans: &mut std::vec::Vec<Span>,
+) {
+    collect_constructor_decorator_spans(class, consts, spans);
+    collect_member_decorator_spans(class, consts, spans);
+}
+
 /// Collect all Angular decorator spans from class members (properties, methods, accessors).
 ///
 /// Member decorators like `@Input()`, `@Output()`, `@HostBinding()`, `@HostListener()`,
@@ -1114,8 +1127,8 @@ fn for_each_constructor_param_decorator<'a>(
 /// another module is left in place.
 ///
 /// These spans are used by `transform.rs` to remove the decorators from the
-/// source text during transformation.
-pub fn collect_member_decorator_spans(
+/// source text during transformation (see [`collect_angular_decorator_spans`]).
+fn collect_member_decorator_spans(
     class: &Class<'_>,
     consts: &StringConsts<'_>,
     spans: &mut std::vec::Vec<Span>,

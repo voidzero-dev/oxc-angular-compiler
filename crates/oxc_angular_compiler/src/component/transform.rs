@@ -27,8 +27,7 @@ use crate::optimizer::{Edit, apply_edits, apply_edits_with_sourcemap};
 #[cfg(feature = "cross_file_elision")]
 use super::cross_file_elision::CrossFileAnalyzer;
 use super::decorator::{
-    collect_constructor_decorator_spans, collect_member_decorator_spans,
-    extract_component_metadata, find_component_decorator,
+    collect_angular_decorator_spans, extract_component_metadata, find_component_decorator,
 };
 use super::definition::{const_value_to_expression, generate_component_definitions};
 use super::hoist::{collect_hoist_edits, program_has_angular_decorated_class};
@@ -5736,14 +5735,8 @@ fn transform_angular_file_aot(
                             if let Some(decorator) = component_decorator {
                                 decorator_spans_to_remove.push(decorator.span);
                             }
-                            // Collect constructor parameter decorators (@Optional, @Inject, etc.)
-                            collect_constructor_decorator_spans(
-                                class,
-                                &string_consts,
-                                &mut decorator_spans_to_remove,
-                            );
-                            // Collect member decorators (@Input, @Output, @HostBinding, etc.)
-                            collect_member_decorator_spans(
+                            // Collect member and constructor parameter decorators
+                            collect_angular_decorator_spans(
                                 class,
                                 &string_consts,
                                 &mut decorator_spans_to_remove,
@@ -6071,14 +6064,8 @@ fn transform_angular_file_aot(
                     {
                         decorator_spans_to_remove.push(span);
                     }
-                    // Collect constructor parameter decorators (@Optional, @Inject, etc.)
-                    collect_constructor_decorator_spans(
-                        class,
-                        &string_consts,
-                        &mut decorator_spans_to_remove,
-                    );
-                    // Collect member decorators (@Input, @Output, @HostBinding, etc.)
-                    collect_member_decorator_spans(
+                    // Collect member and constructor parameter decorators
+                    collect_angular_decorator_spans(
                         class,
                         &string_consts,
                         &mut decorator_spans_to_remove,
@@ -6263,8 +6250,8 @@ fn transform_angular_file_aot(
                     {
                         decorator_spans_to_remove.push(span);
                     }
-                    // Collect constructor parameter decorators (@Optional, @Inject, etc.)
-                    collect_constructor_decorator_spans(
+                    // Collect member and constructor parameter decorators
+                    collect_angular_decorator_spans(
                         class,
                         &string_consts,
                         &mut decorator_spans_to_remove,
@@ -6380,8 +6367,8 @@ fn transform_angular_file_aot(
                     {
                         decorator_spans_to_remove.push(span);
                     }
-                    // Collect constructor parameter decorators (@Optional, @Inject, etc.)
-                    collect_constructor_decorator_spans(
+                    // Collect member and constructor parameter decorators
+                    collect_angular_decorator_spans(
                         class,
                         &string_consts,
                         &mut decorator_spans_to_remove,
@@ -6655,11 +6642,9 @@ fn transform_angular_file_aot(
                         // stripped — re-searching by literal name would miss
                         // them.
                         decorator_spans_to_remove.push(service_decorator.span);
-                        // Even though @Service ɵfac doesn't inject ctor params, the
-                        // user's constructor may still carry @Inject/@Optional/etc.
-                        // decorators that need to be stripped from the output (the
+                        // Collect member and constructor parameter decorators (the
                         // class metadata IIFE will pick them up).
-                        collect_constructor_decorator_spans(
+                        collect_angular_decorator_spans(
                             class,
                             &string_consts,
                             &mut decorator_spans_to_remove,
@@ -6728,8 +6713,8 @@ fn transform_angular_file_aot(
                     {
                         decorator_spans_to_remove.push(span);
                     }
-                    // Collect constructor parameter decorators (@Optional, @Inject, etc.)
-                    collect_constructor_decorator_spans(
+                    // Collect member and constructor parameter decorators
+                    collect_angular_decorator_spans(
                         class,
                         &string_consts,
                         &mut decorator_spans_to_remove,
