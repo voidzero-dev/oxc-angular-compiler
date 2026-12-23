@@ -7,6 +7,7 @@
 //! - Support HMR (Hot Module Replacement) workflows
 
 mod ambient_enum_reads;
+mod class_errors;
 #[cfg(feature = "cross_file_elision")]
 mod cross_file_elision;
 mod decorator;

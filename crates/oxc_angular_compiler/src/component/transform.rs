@@ -24,6 +24,7 @@ use rustc_hash::FxHashMap;
 
 use crate::optimizer::{Edit, apply_edits, apply_edits_with_sourcemap};
 
+use super::class_errors::{LocalImports, standalone_import_errors};
 #[cfg(feature = "cross_file_elision")]
 use super::cross_file_elision::CrossFileAnalyzer;
 use super::decorator::{
@@ -5584,7 +5585,9 @@ fn transform_angular_file_aot(
             // Compute implicit_standalone based on Angular version
             let implicit_standalone = options.implicit_standalone();
 
-            let errors_before = result.diagnostics.len();
+            // Whether an error ends ngtsc's analysis of the class.
+            let mut stops = true;
+            let mut local_imports = LocalImports::default();
             // `inputs:`/`outputs:` forms ngtsc rejects, rather than dropping them silently.
             let io_errors = decorator_io_errors(
                 allocator,
@@ -5618,13 +5621,27 @@ fn transform_angular_file_aot(
                         // The component handler reads its own fields after
                         // `extractDirectiveMetadata` — including the constructor
                         // checks above — has passed.
-                        result.diagnostics.extend(component_errors(class, string_consts));
+                        let found = component_errors(class, string_consts, options.angular_version);
+                        result.diagnostics.extend(found.errors);
+                        stops = found.stops;
+                        local_imports = found.imports;
                     }
                 }
             }
-            let has_errors = result.diagnostics.len() > errors_before;
-            result.diagnostics.extend(strict_errors(has_errors));
-            if has_errors {
+            result.diagnostics.extend(strict_errors(stops));
+            if !stops {
+                // The checks ngtsc's `resolve` makes once every class is analyzed.
+                // With an error there it doesn't look at the template either.
+                let errors = standalone_import_errors(
+                    &local_imports,
+                    &declared_classes,
+                    string_consts,
+                    implicit_standalone,
+                );
+                stops = !errors.is_empty();
+                result.diagnostics.extend(errors);
+            }
+            if stops {
                 // ngtsc compiles no class whose decorator it can't analyze,
                 // nor reports the errors of its template. A build tool still
                 // has to watch the files the component names.
@@ -8800,6 +8817,22 @@ fn compile_component_full<'a>(
     let transformer = HtmlToR3Transform::new(allocator, template, r3_transform_options)
         .with_untrimmed_nodes(untrimmed);
     let r3_result = transformer.transform(nodes);
+
+    // ngtsc checks this before the template's own errors, and stops there.
+    if let Some(span) = metadata.animations_span
+        && options.angular_version.is_none_or(|v| v.rejects_mixed_animations())
+        && crate::directive::template_uses_animations(&r3_result.nodes)
+    {
+        diagnostics.push(
+            ng_error(
+                ErrorCode::ComponentAnimationsConflict,
+                "A component cannot have both the '@Component.animations' property (legacy \
+                 animations) and use 'animate.enter' or 'animate.leave' in the template.",
+            )
+            .with_label(span),
+        );
+        return Err(diagnostics);
+    }
 
     if !r3_result.errors.is_empty() {
         let template_origin =

@@ -13,10 +13,11 @@ use oxc_span::{GetSpan, Span};
 use oxc_str::Ident;
 use oxc_syntax::constant_value::ConstantValue;
 
+use super::class_errors::{LocalImports, component_import_errors, schemas_error};
 use super::dependency::R3DependencyMetadata;
 use super::metadata::{
-    ChangeDetectionStrategy, ComponentMetadata, DeferredImportsForm, HostDirectiveMetadata,
-    HostMetadata, ImportRef, TemplateDependency, ViewEncapsulation,
+    AngularVersion, ChangeDetectionStrategy, ComponentMetadata, DeferredImportsForm,
+    HostDirectiveMetadata, HostMetadata, ImportRef, TemplateDependency, ViewEncapsulation,
 };
 use super::transform::ImportMap;
 use crate::diagnostics::{ErrorCode, FatalError, ng_error};
@@ -212,6 +213,7 @@ pub fn extract_component_metadata<'a>(
                 // Extract animations expression as full OutputExpression
                 // Handles both identifier references and complex array expressions
                 metadata.animations = convert_oxc_expression(allocator, &prop.value, source_text);
+                metadata.animations_span = Some(prop.value.span());
             }
             "schemas" => {
                 // Extract schemas identifiers (e.g., [CUSTOM_ELEMENTS_SCHEMA, NO_ERRORS_SCHEMA])
@@ -773,40 +775,122 @@ fn written_member<'e>(expr: &'e Expression<'_>) -> &'e str {
     }
 }
 
+/// What ngtsc's component handler finds wrong with the fields it reads after
+/// `extractDirectiveMetadata`.
+#[derive(Default)]
+pub(crate) struct ComponentErrors<'a> {
+    pub(crate) errors: std::vec::Vec<OxcDiagnostic>,
+    /// Whether ngtsc has no analysis of the component, or a poisoned one: it
+    /// checks nothing more about it, nor about its template.
+    pub(crate) stops: bool,
+    /// The classes `imports` names, for the checks that come after.
+    pub(crate) imports: LocalImports<'a>,
+}
+
+impl ComponentErrors<'_> {
+    /// An error ngtsc throws: the ones before it are lost.
+    fn fatal(error: impl Into<OxcDiagnostic>) -> Self {
+        Self { errors: vec![error.into()], stops: true, ..Self::default() }
+    }
+}
+
 /// The errors of ngtsc's component handler for the fields it reads after
-/// `extractDirectiveMetadata`: the first of `encapsulation` and
-/// `changeDetection`, or else the one of the template, then the one of `styles`.
+/// `extractDirectiveMetadata`, in its order: `encapsulation`,
+/// `changeDetection`, `imports`, `schemas`, the template, the style URLs, the
+/// selector of a shadow DOM component and `styles`.
 pub(crate) fn component_errors<'a>(
     class: &'a Class<'a>,
     consts: &StringConsts<'a>,
-) -> std::vec::Vec<OxcDiagnostic> {
-    let Some(config) = component_config(class, consts) else { return std::vec::Vec::new() };
+    angular_version: Option<AngularVersion>,
+) -> ComponentErrors<'a> {
+    let Some(decorator) = find_component_decorator(&class.decorators, consts) else {
+        return ComponentErrors::default();
+    };
+    let missing_template = || {
+        ng_error(
+            ErrorCode::ComponentMissingTemplate,
+            "@Component is missing a template. Add either a `template` or `templateUrl`",
+        )
+        .with_label(decorator.span)
+    };
+    let Some(config) = crate::directive::class_decorator_config(decorator) else {
+        return ComponentErrors::fatal(missing_template());
+    };
     let property = |name: &str| config_property(config, name);
     let wrong_type = |expr: &'a Expression<'a>, name: &str, message: &str, value: &Value<'a>| {
         let subject = format!("@Component.{name}");
-        value_error(&subject, || message.to_string(), value, expr.span(), consts).into()
+        value_error(&subject, || message.to_string(), value, expr.span(), consts)
     };
+    let mut is_shadow_dom = false;
     for (name, of) in
         [("encapsulation", "ViewEncapsulation"), ("changeDetection", "ChangeDetectionStrategy")]
     {
-        if let Some(expr) = property(name)
-            && let Err(value) = evaluate_core_enum(expr, of, consts)
-        {
-            let message = format!("{name} must be a member of {of} enum from @angular/core");
-            return vec![wrong_type(expr, name, &message, &value)];
+        let Some(expr) = property(name) else { continue };
+        match evaluate_core_enum(expr, of, consts) {
+            Ok(member) => {
+                is_shadow_dom |= matches!(member, "ShadowDom" | "ExperimentalIsolatedShadowDom");
+            }
+            Err(value) => {
+                let message = format!("{name} must be a member of {of} enum from @angular/core");
+                return ComponentErrors::fatal(wrong_type(expr, name, &message, &value));
+            }
         }
     }
-    let mut errors = std::vec::Vec::new();
-    let template_error = || {
+
+    let mut found = ComponentErrors::default();
+    // `standalone` has been checked to be a boolean.
+    let is_standalone = match property("standalone") {
+        Some(expr) => evaluate_boolean(expr, consts).unwrap_or(true),
+        None => angular_version.is_none_or(|v| v.supports_implicit_standalone()),
+    };
+    let imports = ["imports", "deferredImports"]
+        .into_iter()
+        .find_map(|name| property(name).map(|expr| (name, expr)));
+    if let Some((name, expr)) = imports {
+        if is_standalone {
+            (found.errors, found.imports) =
+                component_import_errors(config, consts, angular_version);
+        } else {
+            let mut error = not_standalone_error(name).with_label(expr.span());
+            if let Some(id) = &class.id {
+                let hint = "Did you forget to add 'standalone: true' to this @Component?";
+                error = error.and_label(id.span.label(hint));
+            }
+            found.errors.push(error);
+        }
+        found.stops = !found.errors.is_empty();
+    }
+    if let Some(expr) = property("schemas") {
+        if !is_standalone {
+            found.errors.push(not_standalone_error("schemas").with_label(expr.span()));
+        } else if let Some(error) = schemas_error(expr, "Component", consts) {
+            return ComponentErrors::fatal(error);
+        }
+    }
+
+    let template_error = || -> Option<OxcDiagnostic> {
         if let Some(expr) = property("preserveWhitespaces")
             && let Err(value) = evaluate_boolean(expr, consts)
         {
             let message = "preserveWhitespaces must be a boolean";
-            return Some(wrong_type(expr, "preserveWhitespaces", message, &value));
+            return Some(wrong_type(expr, "preserveWhitespaces", message, &value).into());
         }
-        let (name, expr) = match property("templateUrl") {
-            Some(expr) => ("templateUrl", expr),
-            None => ("template", property("template")?),
+        if let Some(expr) = property("interpolation") {
+            let value = Evaluator::new(consts).evaluate(expr);
+            let is_pair = matches!(
+                &value,
+                Value::Array(marks)
+                    if marks.len() == 2 && marks.iter().all(|mark| mark.as_str().is_some())
+            );
+            if !is_pair {
+                let message = "interpolation must be an array with 2 elements of string type";
+                return Some(wrong_type(expr, "interpolation", message, &value).into());
+            }
+        }
+        let (name, expr) = match (property("templateUrl"), property("template")) {
+            (Some(expr), _) => ("templateUrl", expr),
+            (None, Some(expr)) => ("template", expr),
+            (None, None) => return Some(missing_template()),
         };
         // The value of a literal needs no check.
         if matches!(expr, Expression::StringLiteral(_))
@@ -816,29 +900,71 @@ pub(crate) fn component_errors<'a>(
         }
         match Evaluator::new(consts).evaluate(expr) {
             Value::String(_) => None,
-            value => Some(wrong_type(expr, name, &format!("{name} must be a string"), &value)),
+            value => {
+                Some(wrong_type(expr, name, &format!("{name} must be a string"), &value).into())
+            }
         }
     };
-    errors.extend(template_error());
-    let styles_error = match (property("styleUrls"), property("styleUrl")) {
-        (Some(_), Some(expr)) => Some(
-            ng_error(
-                ErrorCode::ComponentInvalidStyleUrls,
-                "@Component cannot define both `styleUrl` and `styleUrls`. \
-                 Use `styleUrl` if the component has one stylesheet, \
-                 or `styleUrls` if it has multiple",
-            )
-            .with_label(expr.span()),
-        ),
-        (Some(expr), None) => style_urls_error(expr, consts).map(OxcDiagnostic::from),
+    if let Some(error) = template_error() {
+        found.errors.push(error);
+        found.stops = true;
+    }
+
+    let style_urls_error = match (property("styleUrls"), property("styleUrl")) {
+        (Some(_), Some(expr)) => Some(FatalError::new(
+            ErrorCode::ComponentInvalidStyleUrls,
+            "@Component cannot define both `styleUrl` and `styleUrls`. \
+             Use `styleUrl` if the component has one stylesheet, \
+             or `styleUrls` if it has multiple",
+            expr.span(),
+        )),
+        (Some(expr), None) => style_urls_error(expr, consts),
         (None, Some(expr)) => match Evaluator::new(consts).evaluate(expr) {
             Value::String(_) => None,
             value => Some(wrong_type(expr, "styleUrl", "styleUrl must be a string", &value)),
         },
         (None, None) => None,
     };
-    errors.extend(styles_error.or_else(|| crate::directive::styles_error(class, consts)));
-    errors
+    if let Some(error) = style_urls_error {
+        return ComponentErrors::fatal(error);
+    }
+    if is_shadow_dom
+        && let Some(expr) = property("selector")
+        && let Value::String(selector) = Evaluator::new(consts).evaluate(expr)
+        && let Some(message) = custom_element_selector_error(&selector)
+    {
+        let error = ng_error(ErrorCode::ComponentInvalidShadowDomSelector, message);
+        found.errors.push(error.with_label(expr.span()));
+    }
+    if let Some(error) = crate::directive::styles_error(class, consts) {
+        return ComponentErrors::fatal(error);
+    }
+    found
+}
+
+fn not_standalone_error(field: &str) -> OxcDiagnostic {
+    ng_error(
+        ErrorCode::ComponentNotStandalone,
+        format!("'{field}' is only valid on a component that is standalone."),
+    )
+}
+
+/// ngtsc's `checkCustomElementSelectorForErrors`: why the element of a shadow
+/// DOM component can't be a custom element. A selector with a class or an
+/// attribute isn't checked.
+fn custom_element_selector_error(selector: &str) -> Option<&'static str> {
+    if selector.contains('.') || (selector.contains('[') && selector.contains(']')) {
+        return None;
+    }
+    if !selector.starts_with(|c: char| c.is_ascii_lowercase()) {
+        Some("Selector of a ShadowDom-encapsulated component must start with a lower case letter.")
+    } else if selector.contains(|c: char| c.is_ascii_uppercase()) {
+        Some("Selector of a ShadowDom-encapsulated component must all be in lower case.")
+    } else if !selector.contains('-') {
+        Some("Selector of a component that uses ViewEncapsulation.ShadowDom must contain a hyphen.")
+    } else {
+        None
+    }
 }
 
 /// The error of ngtsc's `extractStyleUrlsFromExpression` for `styleUrls`: the
@@ -1721,7 +1847,7 @@ mod tests {
                     _ => None,
                 })
                 .unwrap();
-            let errors = component_errors(class, &consts);
+            let errors = component_errors(class, &consts, None).errors;
             let [error] = errors.as_slice() else { panic!("{errors:?}") };
             assert_eq!(
                 error.message,

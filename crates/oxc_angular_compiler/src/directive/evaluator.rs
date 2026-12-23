@@ -2133,11 +2133,38 @@ pub(crate) struct Evaluator<'s, 'a> {
     fuel: Cell<u32>,
     /// Whether `forwardRef(() => X)` is `X` (see [`Value::Forward`]).
     forward_refs: bool,
+    /// Whether other files are read (see [`Evaluator::this_file`]).
+    #[cfg(feature = "cross_file_elision")]
+    reads_imports: bool,
 }
 
 impl<'s, 'a> Evaluator<'s, 'a> {
     pub(crate) fn new(consts: &'s super::StringConsts<'a>) -> Self {
-        Self { consts, variables: RefCell::default(), fuel: Cell::new(FUEL), forward_refs: false }
+        Self {
+            consts,
+            variables: RefCell::default(),
+            fuel: Cell::new(FUEL),
+            forward_refs: false,
+            #[cfg(feature = "cross_file_elision")]
+            reads_imports: true,
+        }
+    }
+
+    /// An evaluator that reads no other file, for a check that only looks at
+    /// what this one declares: an import stays a reference to an unknown
+    /// value, whatever it is.
+    pub(crate) fn this_file(consts: &'s super::StringConsts<'a>) -> Self {
+        Self {
+            forward_refs: true,
+            #[cfg(feature = "cross_file_elision")]
+            reads_imports: false,
+            ..Self::new(consts)
+        }
+    }
+
+    #[cfg(feature = "cross_file_elision")]
+    fn resolver(&self) -> Option<&'s dyn ImportValueResolver> {
+        self.consts.resolver().filter(|_| self.reads_imports)
     }
 
     /// An evaluator with ngtsc's forward-ref resolver: `forwardRef(() => X)`
@@ -2573,7 +2600,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
     /// attached or the module's exports can't be enumerated.
     #[cfg(feature = "cross_file_elision")]
     fn module_exports(&self, module: &str) -> Option<std::vec::Vec<Prop<'a>>> {
-        let exports = self.consts.resolver()?.exports(module)?;
+        let exports = self.resolver()?.exports(module)?;
         Some(
             exports
                 .into_iter()
@@ -2643,7 +2670,6 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                     let target = None;
                     #[cfg(feature = "cross_file_elision")]
                     let target = match self
-                        .consts
                         .resolver()
                         .filter(|_| core_enum(import.module, imported).is_none())
                         .and_then(|resolver| resolver.resolve(import.module, imported))
@@ -3054,7 +3080,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             // An imported function runs in another file.
             #[cfg(feature = "cross_file_elision")]
             Value::Reference { name, kind: RefKind::Import { target: Some(target), .. } }
-                if let Some(resolver) = self.consts.resolver() =>
+                if let Some(resolver) = self.resolver() =>
             {
                 let args: std::vec::Vec<_> = self
                     .arguments(call, depth, frame)
@@ -3275,7 +3301,6 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                 let target = None;
                 #[cfg(feature = "cross_file_elision")]
                 let target = match self
-                    .consts
                     .resolver()
                     .filter(|_| core_enum(_specifier, &key_str()).is_none())
                     .and_then(|resolver| resolver.resolve(_specifier, &key_str()))
@@ -3303,7 +3328,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                 #[cfg(feature = "cross_file_elision")]
                 if let Value::Reference { name, kind: RefKind::Import { target: Some(target), .. } } =
                     &object
-                    && let Some(resolver) = self.consts.resolver()
+                    && let Some(resolver) = self.resolver()
                 {
                     return resolver
                         .member(target, &key_str())

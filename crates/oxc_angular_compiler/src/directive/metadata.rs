@@ -368,6 +368,34 @@ pub fn template_uses_animate_leave(nodes: &[crate::ast::r3::R3Node<'_>]) -> bool
     finder.found
 }
 
+/// Whether ngtsc's `analyzeTemplateForAnimations` finds an `animate.enter` or
+/// `animate.leave` attribute or binding on an element. It looks at the name of
+/// a binding only, so `[class.animate.enter]` counts too.
+pub(crate) fn template_uses_animations(nodes: &[crate::ast::r3::R3Node<'_>]) -> bool {
+    use crate::ast::r3::{R3Element, R3Visitor, visit_all};
+
+    struct Finder {
+        found: bool,
+    }
+
+    impl<'a> R3Visitor<'a> for Finder {
+        fn visit_element(&mut self, element: &R3Element<'a>) {
+            let is_animation = |name: &str| {
+                matches!(name.strip_prefix('@').unwrap_or(name), "animate.enter" | "animate.leave")
+            };
+            self.found |= element.attributes.iter().any(|attr| is_animation(&attr.name))
+                || element.inputs.iter().any(|input| is_animation(&input.name));
+            if !self.found {
+                self.visit_element_children(element);
+            }
+        }
+    }
+
+    let mut finder = Finder { found: false };
+    visit_all(&mut finder, nodes);
+    finder.found
+}
+
 /// `key` without the brackets of a `[property]` / `(event)` host key: the key
 /// ngtsc's `parseHostBindings` stores the binding under.
 pub fn strip_host_key(key: &str, open: char, close: char) -> &str {

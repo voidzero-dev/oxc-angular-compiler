@@ -59,19 +59,19 @@ pub(crate) use dts_type::{quote as ts_string_literal, quote_literal as quote_str
 pub(crate) use enclosing::EnclosingBindings;
 pub use evaluator::input_transform_types;
 #[cfg(feature = "cross_file_elision")]
-pub(crate) use evaluator::{Budget, ForeignRef, ImportValueResolver, RefKind, StaticValue};
-pub(crate) use evaluator::{Evaluator, Value, evaluate_boolean, evaluate_core_enum};
+pub(crate) use evaluator::{Budget, ForeignRef, ImportValueResolver, StaticValue};
+pub(crate) use evaluator::{Evaluator, RefKind, Value, evaluate_boolean, evaluate_core_enum};
 pub use metadata::{
     ControlCreate, QueryPredicate, R3DirectiveMetadata, R3DirectiveMetadataBuilder,
     R3HostDirectiveMetadata, R3HostMetadata, R3InputMetadata, R3QueryMetadata,
 };
 pub(crate) use metadata::{
     MemberHostBindings, has_animate_leave_host_binding, merge_host_bindings, strip_host_key,
-    template_uses_animate_leave,
+    template_uses_animate_leave, template_uses_animations,
 };
 pub(crate) use property_decorators::{
     angular_class_decorator, angular_core_identifier, angular_member_decorator,
-    angular_param_decorator, decorator_written_name, is_angular_core_decorator,
+    angular_param_decorator, decorator_written_name, forward_ref_target, is_angular_core_decorator,
     parse_decorator_queries, try_parse_signal_input, try_parse_signal_model,
     try_parse_signal_output, try_unwrap_forward_ref, unwrap_initializer_api_expr,
 };

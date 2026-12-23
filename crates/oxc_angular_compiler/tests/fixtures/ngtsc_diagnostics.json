@@ -139,6 +139,529 @@
           "message": "Unexpected token 'b' at column 4 in [ a b ]"
         }
       ]
+    },
+    {
+      "name": "component_template",
+      "files": {
+        "component_template.ts": "import { Component } from '@angular/core';\n// A component needs a template.\n@Component({ selector: 'a-a' }) export class A1 {}\n@Component({}) export class A2 {}\n@Component() export class A3 {}\n@Component({ selector: 'a-a', styles: 'a {}' }) export class A4 {}\n@Component({ selector: 'a-a', styles: 1 as any }) export class A5 {}\n@Component({ selector: 'a-a', template: undefined }) export class A6 {}\n@Component({ selector: 'a-a', template: '' }) export class A7 {}\n@Component({ selector: 'a-a', ['template']: '' }) export class A8 {}\n// `interpolation`.\n@Component({ template: '', interpolation: ['{'] as any } as any) export class B1 {}\n@Component({ template: '', interpolation: ['{', 1] } as any) export class B2 {}\n@Component({ template: '', interpolation: '{}' } as any) export class B3 {}\n@Component({ template: '', interpolation: ['{', '}', '|'] } as any) export class B4 {}\n@Component({ template: 1, interpolation: '{}', preserveWhitespaces: true } as any) export class B5 {}\n@Component({ template: 1, interpolation: '{}', preserveWhitespaces: 1 } as any) export class B6 {}\n@Component({ template: '', interpolation: ['{{', '}}'] } as any) export class B7 {}\n// An error that ngtsc throws hides the ones before it.\n@Component({ template: 1, styles: 1 } as any) export class C1 {}\n@Component({ template: 1, styleUrl: 1 } as any) export class C2 {}\n@Component({ template: 1, standalone: false, imports: [], schemas: [] } as any) export class C3 {}\n@Component({ template: 1, imports: [1], schemas: 1 } as any) export class C4 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG2001",
+          "at": "3:1+31",
+          "message": "@Component is missing a template. Add either a `template` or `templateUrl`"
+        },
+        {
+          "code": "NG2001",
+          "at": "4:1+14",
+          "message": "@Component is missing a template. Add either a `template` or `templateUrl`"
+        },
+        {
+          "code": "NG2001",
+          "at": "5:1+12",
+          "message": "@Component is missing a template. Add either a `template` or `templateUrl`"
+        },
+        {
+          "code": "NG2001",
+          "at": "6:1+47",
+          "message": "@Component is missing a template. Add either a `template` or `templateUrl`"
+        },
+        {
+          "code": "NG1010",
+          "at": "7:39+8",
+          "message": "Failed to resolve @Component.styles to a string or an array of strings Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "8:41+9",
+          "message": "template must be a string Value is of type 'undefined'"
+        },
+        {
+          "code": "NG2001",
+          "at": "10:1+49",
+          "message": "@Component is missing a template. Add either a `template` or `templateUrl`"
+        },
+        {
+          "code": "NG1010",
+          "at": "12:43+12",
+          "message": "interpolation must be an array with 2 elements of string type Value is of type '[string]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "13:43+8",
+          "message": "interpolation must be an array with 2 elements of string type Value is of type '[string, number]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "14:43+4",
+          "message": "interpolation must be an array with 2 elements of string type Value is of type 'string'"
+        },
+        {
+          "code": "NG1010",
+          "at": "15:43+15",
+          "message": "interpolation must be an array with 2 elements of string type Value is of type '[string, string, string]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "16:42+4",
+          "message": "interpolation must be an array with 2 elements of string type Value is of type 'string'"
+        },
+        {
+          "code": "NG1010",
+          "at": "17:69+1",
+          "message": "preserveWhitespaces must be a boolean Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "20:35+1",
+          "message": "Failed to resolve @Component.styles to a string or an array of strings Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "21:37+1",
+          "message": "styleUrl must be a string Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "22:24+1",
+          "message": "template must be a string Value is of type 'number'"
+        },
+        {
+          "code": "NG2010",
+          "at": "22:55+2",
+          "message": "'imports' is only valid on a component that is standalone",
+          "related": [
+            "22:94+2 Did you forget to add 'standalone: true' to this @Component?"
+          ]
+        },
+        {
+          "code": "NG2010",
+          "at": "22:68+2",
+          "message": "'schemas' is only valid on a component that is standalone"
+        },
+        {
+          "code": "NG1010",
+          "at": "23:50+1",
+          "message": "Component.schemas must be an array Value is of type 'number'"
+        }
+      ]
+    },
+    {
+      "name": "component_shadow_dom_selector",
+      "files": {
+        "component_shadow_dom_selector.ts": "import { Component, ViewEncapsulation } from '@angular/core';\nconst { ShadowDom } = ViewEncapsulation;\nconst SELECTOR = 'noHyphen';\n@Component({ template: '', encapsulation: ViewEncapsulation.ShadowDom, selector: 'one' }) export class A1 {}\n@Component({ template: '', encapsulation: ViewEncapsulation.ShadowDom, selector: 'my-Cmp' }) export class A2 {}\n@Component({ template: '', encapsulation: ViewEncapsulation.ShadowDom, selector: 'My-cmp' }) export class A3 {}\n@Component({ template: '', encapsulation: ViewEncapsulation.ShadowDom, selector: '1-cmp' }) export class A4 {}\n@Component({ template: '', encapsulation: ViewEncapsulation.ShadowDom, selector: SELECTOR }) export class A5 {}\n@Component({ template: '', encapsulation: ViewEncapsulation.ExperimentalIsolatedShadowDom, selector: 'one' }) export class A6 {}\n@Component({ template: '{{a b}}', encapsulation: ViewEncapsulation.ShadowDom, selector: 'one' }) export class A7 { a: any }\n// Fine ones, and the ones ngtsc doesn't check.\n@Component({ template: '', encapsulation: ViewEncapsulation.ShadowDom, selector: 'my-cmp' }) export class B1 {}\n@Component({ template: '', encapsulation: ViewEncapsulation.ShadowDom }) export class B2 {}\n@Component({ template: '', encapsulation: ViewEncapsulation.ShadowDom, selector: 'one[A]' }) export class B3 {}\n@Component({ template: '', encapsulation: ViewEncapsulation.ShadowDom, selector: '.One' }) export class B4 {}\n@Component({ template: '', encapsulation: ViewEncapsulation.Emulated, selector: 'One' }) export class B5 {}\n@Component({ template: '', selector: 'One' }) export class B6 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG2009",
+          "at": "4:82+5",
+          "message": "Selector of a component that uses ViewEncapsulation.ShadowDom must contain a hyphen"
+        },
+        {
+          "code": "NG2009",
+          "at": "5:82+8",
+          "message": "Selector of a ShadowDom-encapsulated component must all be in lower case"
+        },
+        {
+          "code": "NG2009",
+          "at": "6:82+8",
+          "message": "Selector of a ShadowDom-encapsulated component must start with a lower case letter"
+        },
+        {
+          "code": "NG2009",
+          "at": "7:82+7",
+          "message": "Selector of a ShadowDom-encapsulated component must start with a lower case letter"
+        },
+        {
+          "code": "NG2009",
+          "at": "8:82+8",
+          "message": "Selector of a ShadowDom-encapsulated component must all be in lower case"
+        },
+        {
+          "code": "NG2009",
+          "at": "9:102+5",
+          "message": "Selector of a component that uses ViewEncapsulation.ShadowDom must contain a hyphen"
+        },
+        {
+          "code": "NG5002",
+          "at": "10:25+7",
+          "message": "Unexpected token 'b' at column 3 in [a b]"
+        },
+        {
+          "code": "NG2009",
+          "at": "10:89+5",
+          "message": "Selector of a component that uses ViewEncapsulation.ShadowDom must contain a hyphen"
+        }
+      ]
+    },
+    {
+      "name": "component_imports",
+      "files": {
+        "component_imports.ts": "import { CUSTOM_ELEMENTS_SCHEMA, Component, Directive, Injectable, NO_ERRORS_SCHEMA, NgModule, Pipe, forwardRef } from '@angular/core';\nimport * as core from '@angular/core';\nimport { NgIf, NgFor, CommonModule } from '@angular/common';\nimport * as common from '@angular/common';\n@Directive({ selector: '[d]' }) export class D {}\n@Directive({ selector: '[n]', standalone: false }) export class NotStandalone {}\n@Component({ selector: 'n-c', template: '', standalone: false }) export class NotStandaloneCmp {}\n@Pipe({ name: 'n', standalone: false }) export class NotStandalonePipe { transform() {} }\n@Directive({ selector: '[u]', standalone: false }) export class Undeclared {}\n@NgModule({ declarations: [NotStandalone, [NotStandaloneCmp], NotStandalonePipe], exports: [NotStandalone] })\nexport class M { static forRoot() { return { ngModule: M, providers: [] }; } }\n@Injectable() export class Service {}\nexport class Plain { static list = [D, 'x']; }\nexport function fn() {}\nconst DIRECTIVES = [D, NgIf];\nconst NOT_STANDALONE = [NotStandalone];\nconst BAD = [D, 1];\ndeclare const cond: boolean;\nenum E { a }\n// Not an array, or an entry that isn't a class.\n@Component({ template: '', imports: D as any }) export class A1 {}\n@Component({ template: '', imports: 'x' as any }) export class A2 {}\n@Component({ template: '', imports: {} as any }) export class A3 {}\n@Component({ template: '', imports: ['x', D, null as any, [1 as any, D], undefined] as any }) export class A4 {}\n@Component({ template: '', imports: [fn, (cond), { a: 1 }] as any }) export class A5 {}\n@Component({ template: '', imports: BAD as any }) export class A6 {}\n@Component({ template: '', imports: [D, ...BAD] as any }) export class A7 {}\n@Component({ template: '', imports: [D, BAD] as any }) export class A8 {}\n@Component({ template: '', imports: [M.forRoot()] as any }) export class A9 {}\n@Component({ template: '', imports: [common] as any }) export class A10 {}\n@Component({ template: '', imports: Plain.list as any }) export class A11 {}\n@Component({ template: '', imports: [E.a, E] as any }) export class A12 {}\n@Component({ template: '{{ a b }}', imports: [1] as any }) export class A13 { a: any }\n// A class that can't be imported.\n@Component({ template: '', imports: [NotStandalone, NotStandaloneCmp, NotStandalonePipe, Undeclared] }) export class B1 {}\n@Component({ template: '', imports: [Service, Plain, D, M] as any }) export class B2 {}\n@Component({ template: '', imports: NOT_STANDALONE }) export class B3 {}\n@Component({ template: '', imports: [[D, NotStandalone], ...NOT_STANDALONE] }) export class B4 {}\n@Component({ template: '', imports: [forwardRef(() => NotStandalone), (Undeclared as any)] }) export class B5 {}\n@Component({ template: '{{ a b }}', imports: [Undeclared] }) export class B6 { a: any }\n@Component({ template: '', imports: [forwardRef(() => Later)] }) export class B7 {}\n@Directive({ selector: '[l]', standalone: false }) export class Later {}\n// `imports` and `schemas` of a component in an NgModule.\n@Component({ template: '', standalone: false, imports: [D] }) export class C1 {}\n@Component({ template: '', standalone: false, schemas: [NO_ERRORS_SCHEMA] }) export class C2 {}\n@Component({ template: '{{ a b }}', standalone: false, imports: 1 as any, schemas: 2 as any }) export class C3 { a: any }\n@Component({ template: '{{ a b }}', standalone: false, schemas: 2 as any }) export class C4 { a: any }\n@Component({ template: '', standalone: false, deferredImports: { a: [] } } as any) export class C5 {}\n// `schemas`.\n@Component({ template: '', schemas: NO_ERRORS_SCHEMA as any }) export class S1 {}\n@Component({ template: '', schemas: ['x'] as any }) export class S2 {}\n@Component({ template: '', schemas: [CUSTOM_ELEMENTS_SCHEMA, D] as any }) export class S3 {}\n@Component({ template: '', schemas: [Component] as any }) export class S4 {}\n@Component({ template: '', schemas: [NO_ERRORS_SCHEMA, core.Injectable] as any }) export class S5 {}\n@Component({ template: '', schemas: [[NO_ERRORS_SCHEMA]] as any }) export class S6 {}\n// Fine ones.\n@Component({ template: '', imports: [D, NgIf, common.NgForOf, CommonModule, M, DIRECTIVES, ...DIRECTIVES, [NgFor]] }) export class V1 {}\n@Component({ template: '', imports: [forwardRef(() => Later2), cond ? D : NgIf], schemas: [CUSTOM_ELEMENTS_SCHEMA, core.NO_ERRORS_SCHEMA] }) export class V2 {}\n@Directive({ selector: '[l2]' }) export class Later2 {}\n@Component({ template: '', imports: [], schemas: [] }) export class V3 {}\n@Component({ template: '', imports: DIRECTIVES }) export class V4 {}\n@Component({ template: '', standalone: false }) export class V5 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG1010",
+          "at": "21:37+8",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is a reference to 'D'",
+          "related": [
+            "5:46+1 Reference is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "22:37+10",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type 'string'"
+        },
+        {
+          "code": "NG1010",
+          "at": "23:37+9",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '{}'"
+        },
+        {
+          "code": "NG1010",
+          "at": "24:37+54",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[string, D, null, Array, undefined]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "24:37+54",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[string, D, null, Array, undefined]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "24:37+54",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[number, D]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "24:37+54",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[string, D, null, Array, undefined]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "25:37+29",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[fn, cond, object]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "25:38+2",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is a reference to 'fn'",
+          "related": [
+            "14:17+2 Reference is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "25:43+4",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is a reference to 'cond'",
+          "related": [
+            "18:15+4 Reference is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "26:37+10",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[D, number]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "27:37+18",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[D, D, number]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "28:37+15",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[D, number]'"
+        },
+        {
+          "code": "NG2012",
+          "at": "29:37+20",
+          "message": "Component imports contains a ModuleWithProviders value, likely the result of a 'Module.forRoot()'-style call. These calls are not used to configure components and are not valid in standalone component imports - consider importing them in the application bootstrap instead"
+        },
+        {
+          "code": "NG1010",
+          "at": "30:37+15",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(module)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "31:37+17",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[D, string]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "32:37+15",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[E, object]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "32:37+15",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[E, object]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "33:46+10",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[number]'"
+        },
+        {
+          "code": "NG2011",
+          "at": "35:38+13",
+          "message": "The directive 'NotStandalone' appears in 'imports', but is not standalone and cannot be imported directly",
+          "related": [
+            "11:14+1 It can be imported using its 'M' NgModule instead"
+          ]
+        },
+        {
+          "code": "NG2011",
+          "at": "35:53+16",
+          "message": "The component 'NotStandaloneCmp' appears in 'imports', but is not standalone and cannot be imported directly",
+          "related": [
+            "11:14+1 It's declared in the 'M' NgModule, but is not exported. Consider exporting it and importing the NgModule instead"
+          ]
+        },
+        {
+          "code": "NG2011",
+          "at": "35:71+17",
+          "message": "The pipe 'NotStandalonePipe' appears in 'imports', but is not standalone and cannot be imported directly",
+          "related": [
+            "11:14+1 It's declared in the 'M' NgModule, but is not exported. Consider exporting it and importing the NgModule instead"
+          ]
+        },
+        {
+          "code": "NG2011",
+          "at": "35:90+10",
+          "message": "The directive 'Undeclared' appears in 'imports', but is not standalone and cannot be imported directly. It must be imported via an NgModule"
+        },
+        {
+          "code": "NG2012",
+          "at": "36:38+7",
+          "message": "Component imports must be standalone components, directives, pipes, or must be NgModules"
+        },
+        {
+          "code": "NG2012",
+          "at": "36:47+5",
+          "message": "Component imports must be standalone components, directives, pipes, or must be NgModules"
+        },
+        {
+          "code": "NG2011",
+          "at": "37:37+14",
+          "message": "The directive 'NotStandalone' appears in 'imports', but is not standalone and cannot be imported directly",
+          "related": [
+            "11:14+1 It can be imported using its 'M' NgModule instead"
+          ]
+        },
+        {
+          "code": "NG2011",
+          "at": "38:37+39",
+          "message": "The directive 'NotStandalone' appears in 'imports', but is not standalone and cannot be imported directly",
+          "related": [
+            "11:14+1 It can be imported using its 'M' NgModule instead"
+          ]
+        },
+        {
+          "code": "NG2011",
+          "at": "38:42+13",
+          "message": "The directive 'NotStandalone' appears in 'imports', but is not standalone and cannot be imported directly",
+          "related": [
+            "11:14+1 It can be imported using its 'M' NgModule instead"
+          ]
+        },
+        {
+          "code": "NG2011",
+          "at": "39:55+13",
+          "message": "The directive 'NotStandalone' appears in 'imports', but is not standalone and cannot be imported directly",
+          "related": [
+            "11:14+1 It can be imported using its 'M' NgModule instead"
+          ]
+        },
+        {
+          "code": "NG2011",
+          "at": "39:72+10",
+          "message": "The directive 'Undeclared' appears in 'imports', but is not standalone and cannot be imported directly. It must be imported via an NgModule"
+        },
+        {
+          "code": "NG2011",
+          "at": "40:47+10",
+          "message": "The directive 'Undeclared' appears in 'imports', but is not standalone and cannot be imported directly. It must be imported via an NgModule"
+        },
+        {
+          "code": "NG2011",
+          "at": "41:55+5",
+          "message": "The directive 'Later' appears in 'imports', but is not standalone and cannot be imported directly. It must be imported via an NgModule"
+        },
+        {
+          "code": "NG2010",
+          "at": "44:56+3",
+          "message": "'imports' is only valid on a component that is standalone",
+          "related": [
+            "44:76+2 Did you forget to add 'standalone: true' to this @Component?"
+          ]
+        },
+        {
+          "code": "NG2010",
+          "at": "45:56+18",
+          "message": "'schemas' is only valid on a component that is standalone"
+        },
+        {
+          "code": "NG2010",
+          "at": "46:65+8",
+          "message": "'imports' is only valid on a component that is standalone",
+          "related": [
+            "46:109+2 Did you forget to add 'standalone: true' to this @Component?"
+          ]
+        },
+        {
+          "code": "NG2010",
+          "at": "46:84+8",
+          "message": "'schemas' is only valid on a component that is standalone"
+        },
+        {
+          "code": "NG5002",
+          "at": "47:25+9",
+          "message": "Unexpected token 'b' at column 4 in [ a b ]"
+        },
+        {
+          "code": "NG2010",
+          "at": "47:65+8",
+          "message": "'schemas' is only valid on a component that is standalone"
+        },
+        {
+          "code": "NG2010",
+          "at": "48:64+9",
+          "message": "'deferredImports' is only valid on a component that is standalone",
+          "related": [
+            "48:97+2 Did you forget to add 'standalone: true' to this @Component?"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "50:37+23",
+          "message": "Component.schemas must be an array Value is a reference to 'NO_ERRORS_SCHEMA'"
+        },
+        {
+          "code": "NG1010",
+          "at": "51:37+12",
+          "message": "Component.schemas must be an array of schemas Value is of type '[string]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "52:37+34",
+          "message": "Component.schemas must be an array of schemas Value is of type '[CUSTOM_ELEMENTS_SCHEMA, D]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "53:37+18",
+          "message": "'Component' is not a valid Component schema Value is a reference to 'Component'"
+        },
+        {
+          "code": "NG1010",
+          "at": "54:37+42",
+          "message": "'Injectable' is not a valid Component schema Value is a reference to 'Injectable'"
+        },
+        {
+          "code": "NG1010",
+          "at": "55:37+27",
+          "message": "Component.schemas must be an array of schemas Value is of type '[Array]'"
+        }
+      ]
+    },
+    {
+      "name": "component_deferred_imports",
+      "files": {
+        "component_deferred_imports.ts": "import { Component, Directive, NgModule } from '@angular/core';\n@Directive({ selector: '[d]' }) export class D {}\n@Directive({ selector: '[n]', standalone: false }) export class NotStandalone {}\n@NgModule({}) export class M {}\nconst BLOCKS = { a: [D, 1] };\n@Component({ template: '', deferredImports: [D] } as any) export class A1 {}\n@Component({ template: '', deferredImports: D } as any) export class A2 {}\n@Component({ template: '', deferredImports: { a: D, 'b': [1], ['c']: ['x'], a2: [[1]] } } as any) export class A3 {}\n@Component({ template: '', deferredImports: BLOCKS } as any) export class A4 {}\n@Component({ template: '', imports: [1], deferredImports: 'x' } as any) export class A5 {}\n@Component({ template: '', deferredImports: { a: [NotStandalone], b: [M, NotStandalone] } } as any) export class A6 {}\n@Component({ template: '@defer (name a) { <p d></p> }', deferredImports: { a: [D] } } as any) export class V1 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG1010",
+          "at": "6:45+3",
+          "message": "'deferredImports' must be an object mapping block names to dependency arrays. Value is of type '[D]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "7:45+1",
+          "message": "'deferredImports' must be an object mapping block names to dependency arrays. Value is a reference to 'D'",
+          "related": [
+            "2:46+1 Reference is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "8:45+43",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[string]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "8:50+1",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is a reference to 'D'",
+          "related": [
+            "2:46+1 Reference is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "8:59+1",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "8:83+1",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "9:45+6",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[D, number]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "10:38+1",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "10:59+3",
+          "message": "'deferredImports' must be an object mapping block names to dependency arrays. Value is of type 'string'"
+        },
+        {
+          "code": "NG2011",
+          "at": "11:51+13",
+          "message": "The directive 'NotStandalone' appears in 'imports', but is not standalone and cannot be imported directly. It must be imported via an NgModule"
+        },
+        {
+          "code": "NG2022",
+          "at": "11:71+1",
+          "message": "Component deferred imports must be standalone components, directives or pipes"
+        }
+      ]
+    },
+    {
+      "name": "component_animations",
+      "files": {
+        "component_animations.ts": "import { Component } from '@angular/core';\ndeclare const triggers: any[];\n@Component({ animations: triggers, template: '<p animate.enter=\"x\"></p>' }) export class A1 {}\n@Component({ animations: [], template: '@if (a) { <p [animate.leave]=\"a\"></p> }' }) export class A2 { a: any }\n@Component({ animations: triggers, template: '<p animate.enter=\"x\">{{a b}}</p>' }) export class A3 { a: any }\n@Component({ animations: triggers, template: '<p [class.animate.enter]=\"a\"></p>' }) export class A4 { a: any }\n// Fine ones.\n@Component({ template: '<p animate.enter=\"x\" [animate.leave]=\"a\"></p>' }) export class V1 { a: any }\n@Component({ animations: triggers, template: '<p [@open]=\"a\" [class.animate]=\"a\" title=\"animate.enter\"></p>' }) export class V2 { a: any }\n@Component({ animations: triggers, template: '<p (animate.leave)=\"f()\"></p>' }) export class V3 { f() {} }\n@Component({ animations: triggers, template: '<ng-template animate.enter=\"x\"></ng-template>' }) export class V4 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG2027",
+          "at": "3:26+8",
+          "message": "A component cannot have both the '@Component.animations' property (legacy animations) and use 'animate.enter' or 'animate.leave' in the template"
+        },
+        {
+          "code": "NG2027",
+          "at": "4:26+2",
+          "message": "A component cannot have both the '@Component.animations' property (legacy animations) and use 'animate.enter' or 'animate.leave' in the template"
+        },
+        {
+          "code": "NG2027",
+          "at": "5:26+8",
+          "message": "A component cannot have both the '@Component.animations' property (legacy animations) and use 'animate.enter' or 'animate.leave' in the template"
+        },
+        {
+          "code": "NG2027",
+          "at": "6:26+8",
+          "message": "A component cannot have both the '@Component.animations' property (legacy animations) and use 'animate.enter' or 'animate.leave' in the template"
+        }
+      ]
     }
   ]
 }

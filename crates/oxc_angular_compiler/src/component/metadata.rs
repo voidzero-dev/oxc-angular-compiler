@@ -171,6 +171,12 @@ impl AngularVersion {
         self.major == 20 && (self.minor == 2 || (self.minor == 3 && self.patch == 0))
     }
 
+    /// Check if `@Component.animations` can't be used with `animate.enter` and
+    /// `animate.leave` (v21.0.0-next.9+).
+    pub fn rejects_mixed_animations(&self) -> bool {
+        self.cmp_release(&Self::new(21, 0, 0).with_prerelease(Prerelease::Next(9))).is_ge()
+    }
+
     /// Check if this version supports the `@Service` decorator (v22.0.0+).
     ///
     /// Angular v22 introduced the `@Service` decorator as a lighter alternative to
@@ -1043,6 +1049,9 @@ pub struct ComponentMetadata<'a> {
     /// not just identifier names.
     pub animations: Option<OutputExpression<'a>>,
 
+    /// Where `animations` is written.
+    pub animations_span: Option<Span>,
+
     /// Schemas for the component.
     ///
     /// Corresponds to the `schemas` property in `@Component`.
@@ -1417,6 +1426,7 @@ impl<'a> ComponentMetadata<'a> {
             deferred_import_mentions: Vec::new_in(&allocator),
             imports_provably_empty: false,
             animations: None,
+            animations_span: None,
             schemas: Vec::new_in(&allocator),
             is_signal: false,
         }

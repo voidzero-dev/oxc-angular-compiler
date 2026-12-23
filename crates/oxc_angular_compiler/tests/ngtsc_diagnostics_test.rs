@@ -13,7 +13,7 @@
 //! doesn't write.
 
 use oxc_allocator::Allocator;
-use oxc_angular_compiler::{TransformOptions, transform_angular_file};
+use oxc_angular_compiler::{AngularVersion, TransformOptions, transform_angular_file};
 use oxc_diagnostics::Severity;
 use serde_json::Value;
 
@@ -123,4 +123,30 @@ fn reports_the_errors_of_ngtsc() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The codes of the errors for `source` with `version`.
+fn codes_with_version(source: &str, version: &str) -> Vec<String> {
+    let options = TransformOptions {
+        angular_version: AngularVersion::parse(version),
+        ..TransformOptions::default()
+    };
+    let allocator = Allocator::default();
+    let result = transform_angular_file(&allocator, "test.ts", source, Some(&options), None);
+    result.diagnostics.iter().map(|d| d.code.to_string()).collect()
+}
+
+/// The first release of `@angular/compiler-cli` that has each check, and the
+/// one before it.
+#[test]
+fn checks_only_what_the_version_checks() {
+    let mixed_animations = "import { Component } from '@angular/core';
+        @Component({ animations: [], template: '<p animate.enter=\"x\"></p>' })
+        export class A {}";
+    for (source, code, before, since) in
+        [(mixed_animations, "NG2027", "21.0.0-next.8", "21.0.0-next.9")]
+    {
+        assert_eq!(codes_with_version(source, before), Vec::<String>::new(), "{before}");
+        assert_eq!(codes_with_version(source, since), [code], "{since}");
+    }
 }
