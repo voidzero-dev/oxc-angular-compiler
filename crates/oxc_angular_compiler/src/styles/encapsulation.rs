@@ -277,7 +277,8 @@ pub fn shim_css_text_for_version(
 
     // Step 0: Extract comments and replace with placeholders
     // This prevents comment contents from interfering with CSS parsing
-    let (mut result, comments) = extract_comments(css);
+    let (mut result, comments) =
+        extract_comments(css, angular_version.is_some_and(|v| v.ends_css_comments_with_newline()));
 
     // Step 1: Process polyfill directives (polyfill-next-selector, polyfill-rule)
     // These convert ShadowDOM rules to work with the CSS shim
@@ -358,8 +359,9 @@ pub fn shim_css_text_for_version(
 }
 
 /// Extract comments and replace them with placeholders.
-/// Sourcemap comments are preserved, other comments are replaced with newlines.
-fn extract_comments(css: &str) -> (String, Vec<String>) {
+/// Sourcemap comments are preserved, other comments are replaced with their newlines, and one
+/// more with `extra_newline` ([`AngularVersion::ends_css_comments_with_newline`]).
+fn extract_comments(css: &str, extra_newline: bool) -> (String, Vec<String>) {
     let mut comments = Vec::new();
     let mut result = String::with_capacity(css.len());
     let bytes = css.as_bytes();
@@ -403,13 +405,14 @@ fn extract_comments(css: &str) -> (String, Vec<String>) {
             if is_sourcemap_comment(comment) {
                 comments.push(comment.to_string());
             } else {
-                // Preserve only the newlines that were inside the comment. Angular
-                // v22 no longer appends an extra trailing newline (the old `+ '\n'`),
-                // so removing a comment doesn't insert blank lines.
+                // Preserve only the newlines that were inside the comment.
                 let mut preserved = String::new();
                 for (position, _) in comment.match_indices('\n') {
                     let is_crlf = comment[..position].ends_with('\r');
                     preserved.push_str(if is_crlf { "\r\n" } else { "\n" });
+                }
+                if extra_newline {
+                    preserved.push('\n');
                 }
                 comments.push(preserved);
             }
@@ -3957,6 +3960,25 @@ mod tests {
     }
 
     #[test]
+    fn test_comment_leaves_a_newline_before_v21_2_6() {
+        let css = "/* a */ a { /* b\n */ color: /* c */ red } /*# sourceMappingURL=x */";
+        for version in ["19.0.0", "20.3.36", "21.2.5", "22.0.0-next.4"] {
+            assert_eq!(
+                shim_ng(css, version),
+                "\n a[_ngcontent-%COMP%] { \n\n color: \n red } /*# sourceMappingURL=x */",
+                "{version}"
+            );
+        }
+        for version in ["21.2.6", "22.0.0-next.5", "22.3.4"] {
+            assert_eq!(
+                shim_ng(css, version),
+                " a[_ngcontent-%COMP%] { \n color:  red } /*# sourceMappingURL=x */",
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
     fn test_closing_brace_ends_an_at_rule_header() {
         // `_ruleRe` reads no `}` into a selector: the `@` of `url(a@2x)`
         // starts no rule that runs past the `}`, so `@page` is its own rule.
@@ -4557,11 +4579,11 @@ mod tests {
         // Angular's `/\/\*[\s\S]*?\*\//g` does not match a `/*` that is never
         // closed, so the text stays. A multibyte last character used to panic.
         for css in ["/*é", "/*中", "a{ b: c }/*😀", "/*abc", "a{}/*b", "/*", "/**", "/*/"] {
-            assert_eq!(extract_comments(css), (css.to_string(), vec![]), "{css:?}");
+            assert_eq!(extract_comments(css, false), (css.to_string(), vec![]), "{css:?}");
         }
         // A closed comment before it is still extracted.
         assert_eq!(
-            extract_comments("/*a*/b/*c"),
+            extract_comments("/*a*/b/*c", false),
             (format!("{}b/*c", comment_placeholder(0)), vec![String::new()])
         );
     }
@@ -4571,7 +4593,7 @@ mod tests {
         // An unclosed sourcemap-like comment keeps its old handling (all but
         // the last character held back), without slicing inside `é`.
         assert_eq!(
-            extract_comments("/*# sourceMappingURL=é"),
+            extract_comments("/*# sourceMappingURL=é", false),
             (format!("{}é", comment_placeholder(0)), vec!["/*# sourceMappingURL=".to_string()])
         );
     }

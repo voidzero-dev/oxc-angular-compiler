@@ -630,6 +630,15 @@ impl AngularVersion {
         self.cmp_release(&Self::new(22, 0, 0).with_prerelease(Prerelease::Rc(0))).is_lt()
     }
 
+    /// Check if `ShadowCss` leaves a newline for each CSS comment, besides those in it
+    /// (before v21.2.6 / v22.0.0-next.5).
+    pub fn ends_css_comments_with_newline(&self) -> bool {
+        !self.fixed_since(&[
+            Self::new(21, 2, 6),
+            Self::new(22, 0, 0).with_prerelease(Prerelease::Next(5)),
+        ])
+    }
+
     /// Check if this version is `major.minor.patch` or newer.
     ///
     /// Compares the release triple only: a prerelease of `22.3.0` counts as
