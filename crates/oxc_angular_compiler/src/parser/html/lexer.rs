@@ -1575,62 +1575,15 @@ impl<'a> HtmlLexer<'a> {
             self.advance();
         }
 
-        // Check if we have valid identifier start
-        let first_char = self.peek();
-        let is_valid_name_start =
-            first_char.is_ascii_alphabetic() || first_char == '_' || first_char == '$';
-
-        // Invalid name start (digit, #, etc.) - emit INCOMPLETE_LET with empty name
-        if !is_valid_name_start {
-            // Emit INCOMPLETE_LET with empty name
-            self.tokens.push(HtmlToken::with_part(
-                HtmlTokenType::IncompleteLet,
-                "",
-                start,
-                self.index,
-            ));
-            return;
-        }
-
-        // Read variable name
+        // Read the variable name. As in Angular's `_getLetDeclarationName`, it cannot start with a
+        // digit, and it can be empty: `@let = 1;` is complete.
         let var_name_start = self.index;
-        while chars::is_identifier_part(self.peek()) {
-            self.advance();
+        if !self.peek().is_ascii_digit() {
+            while chars::is_identifier_part(self.peek()) {
+                self.advance();
+            }
         }
         let var_name = self.input[var_name_start as usize..self.index as usize].to_string();
-
-        // Check for invalid characters after name (backslash, #, newline without =)
-        let next = self.peek();
-        if next == '\\' || next == '#' {
-            // Invalid character after name - emit INCOMPLETE_LET
-            self.tokens.push(HtmlToken::with_part(
-                HtmlTokenType::IncompleteLet,
-                &var_name,
-                start,
-                self.index,
-            ));
-            return;
-        }
-
-        // Check for newline without = (skip whitespace first to see if there's an =)
-        if next == '\n' || next == '\r' {
-            let saved_index = self.index;
-
-            // Skip the newline
-            self.advance();
-            self.skip_whitespace();
-            if self.peek() != '=' {
-                // No = after whitespace - incomplete
-                self.tokens.push(HtmlToken::with_part(
-                    HtmlTokenType::IncompleteLet,
-                    &var_name,
-                    start,
-                    saved_index,
-                ));
-                return;
-            }
-            // Continue - we found = after newline
-        }
 
         // Save start position for the name token
         let name_end = self.index;

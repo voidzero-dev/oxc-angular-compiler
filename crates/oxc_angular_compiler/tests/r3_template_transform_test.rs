@@ -3409,4 +3409,12 @@ mod nodes_with_errors {
             assert_eq!(texts, expected.map(|(t, a, b)| (t.to_string(), Span::new(a, b))));
         });
     }
+
+    #[test]
+    fn has_a_let_declaration_without_a_name() {
+        with_nodes("@let = 1;", None, |nodes, _| {
+            let [R3Node::LetDeclaration(node)] = nodes else { panic!("{nodes:?}") };
+            assert_eq!((node.name.as_str(), node.source_span), ("", Span::new(0, 9)));
+        });
+    }
 }
