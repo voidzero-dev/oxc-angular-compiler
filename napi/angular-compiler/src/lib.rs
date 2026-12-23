@@ -379,6 +379,15 @@ pub struct TransformOptions {
     /// pipe. Not used in JIT mode. Defaults to `true`, as in ngtsc.
     pub compile_non_exported_classes: Option<bool>,
 
+    /// TypeScript's `importHelpers` compiler option.
+    ///
+    /// The helpers of lowered decorators (`__decorate`, `__param`) are imported
+    /// from `tslib` when `true`, else declared in each file. For the classes
+    /// of JIT mode, and those with `jit: true`. Defaults to the value in the
+    /// tsconfig (`tsconfigPath`, with `crossFileElision` or
+    /// `resolveImportedValues`), else `false`, as in TypeScript.
+    pub import_helpers: Option<bool>,
+
     // Component metadata fields for full compilation testing
     // These mirror Angular's @Component decorator options.
     /// The CSS selector that identifies this component in a template.
@@ -524,6 +533,7 @@ impl From<TransformOptions> for RustTransformOptions {
             strict_injection_parameters: options.strict_injection_parameters.unwrap_or(false),
             strict_standalone: options.strict_standalone.unwrap_or(false),
             compile_non_exported_classes: options.compile_non_exported_classes.unwrap_or(true),
+            import_helpers: options.import_helpers,
             // Component metadata overrides
             selector: options.selector,
             standalone: options.standalone,

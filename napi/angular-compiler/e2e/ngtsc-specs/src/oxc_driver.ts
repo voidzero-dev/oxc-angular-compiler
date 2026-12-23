@@ -146,7 +146,8 @@ class OxcProgram {
 
   /** The compliance suites have no tsconfig.json; this is what theirs would say. */
   private writeTsconfig(): void {
-    const { baseUrl, emitDecoratorMetadata, lib, paths, rootDirs, target } = this.options
+    const { baseUrl, emitDecoratorMetadata, importHelpers, lib, paths, rootDirs, target } =
+      this.options
     const config = {
       compilerOptions: {
         ...(baseUrl !== undefined && { baseUrl: this.disk.toDisk(baseUrl) }),
@@ -155,6 +156,7 @@ class OxcProgram {
         ...(lib && { lib: lib.map((file: string) => file.replace(/^lib\.|\.d\.ts$/g, '')) }),
         emitDecoratorMetadata,
         experimentalDecorators: true,
+        importHelpers,
         paths,
       },
     }

@@ -1378,6 +1378,16 @@ export interface TransformOptions {
    * pipe. Not used in JIT mode. Defaults to `true`, as in ngtsc.
    */
   compileNonExportedClasses?: boolean
+  /**
+   * TypeScript's `importHelpers` compiler option.
+   *
+   * The helpers of lowered decorators (`__decorate`, `__param`) are imported
+   * from `tslib` when `true`, else declared in each file. For the classes
+   * of JIT mode, and those with `jit: true`. Defaults to the value in the
+   * tsconfig (`tsconfigPath`, with `crossFileElision` or
+   * `resolveImportedValues`), else `false`, as in TypeScript.
+   */
+  importHelpers?: boolean
   /** The CSS selector that identifies this component in a template. */
   selector?: string
   /**

@@ -397,6 +397,16 @@ pub struct TransformOptions {
     ///
     /// Default: `true`, as in ngtsc.
     pub compile_non_exported_classes: bool,
+
+    /// TypeScript's `importHelpers` compiler option: the helpers of lowered
+    /// decorators (`__decorate`, `__param`) are imported from `tslib` when
+    /// `true`, else declared in the file. For the classes of JIT mode, and
+    /// those with `jit: true`.
+    ///
+    /// Default: `None`, the value in the tsconfig (`tsconfig_path`) where
+    /// `cross_file_elision` or `resolve_imported_values` reads other files,
+    /// else `false`, as in TypeScript.
+    pub import_helpers: Option<bool>,
 }
 
 /// Input for host metadata when passed via TransformOptions.
@@ -467,6 +477,7 @@ impl Default for TransformOptions {
             strict_injection_parameters: false,
             strict_standalone: false,
             compile_non_exported_classes: true,
+            import_helpers: None,
         }
     }
 }
@@ -3937,7 +3948,22 @@ fn compose_sourcemaps(outer: &str, inner: &str) -> String {
     outer_map.compose(inner_map).to_json_string()
 }
 
-/// The local names the lowered classes call tslib's `__decorate` and
+/// TypeScript's `__decorate`, without `importHelpers`.
+const DECORATE_HELPER: &str = r#" || function (decorators, target, key, desc) {
+    var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
+    if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
+    else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
+    return c > 3 && r && Object.defineProperty(target, key, r), r;
+};
+"#;
+
+/// TypeScript's `__param`, without `importHelpers`.
+const PARAM_HELPER: &str = " || function (paramIndex, decorator) {
+    return function (target, key) { decorator(target, key, paramIndex); }
+};
+";
+
+/// The local names the lowered classes call TypeScript's `__decorate` and
 /// `__param` by. TypeScript's `importHelpers` imports a helper under a unique
 /// name: the helper's own name unless an identifier of the file has that text
 /// (a binding, a reference, a property or type name, anywhere in the file),
@@ -3991,6 +4017,29 @@ impl JitHelperNames {
         Self { decorate: unique("__decorate"), param: unique("__param") }
     }
 
+    /// Declares the helpers where TypeScript does without `importHelpers`: at
+    /// the top of the file, below its directives, or the comments that have an
+    /// empty line below them. `__param` only when `needs_param`.
+    fn declarations_edit(&self, needs_param: bool, source: &str, program: &Program<'_>) -> Edit {
+        let mut text =
+            format!("var {} = (this && this.__decorate){DECORATE_HELPER}", self.decorate);
+        if needs_param {
+            text.push_str(&format!("var {} = (this && this.__param){PARAM_HELPER}", self.param));
+        }
+        let last_directive = program.directives.last().map(|directive| directive.span.end);
+        let above = last_directive
+            .or_else(|| detached_comments_end(source, program))
+            .or_else(|| Some(program.hashbang.as_ref()?.span.end));
+        match above {
+            Some(end) => Edit::insert(end, format!("\n{}", text.trim_end())),
+            None => {
+                let bom = if source.starts_with('\u{FEFF}') { '\u{FEFF}'.len_utf8() } else { 0 };
+                Edit::insert(bom as u32, text)
+            }
+        }
+        .with_priority(20)
+    }
+
     /// The `import { __decorate, __param } from "tslib";` line, with
     /// `__param` only when `needs_param`.
     fn tslib_import(&self, needs_param: bool) -> String {
@@ -4003,6 +4052,25 @@ impl JitHelperNames {
         }
         format!("import {{ {} }} from \"tslib\";\n", specifiers.join(", "))
     }
+}
+
+/// The end of the comments TypeScript prints ahead of the file's first
+/// statement and what it adds before that (`emitDetachedComments`): those at
+/// the top, up to an empty line. `None` when no empty line follows them.
+fn detached_comments_end(source: &str, program: &Program<'_>) -> Option<u32> {
+    let is_empty_line =
+        |start: u32, end: u32| source[start as usize..end as usize].matches('\n').count() >= 2;
+    let first = program.body.first()?.span().start;
+    let mut comments =
+        program.comments.iter().map(|comment| comment.span).take_while(|span| span.end <= first);
+    let mut last = comments.next()?;
+    for comment in comments {
+        if is_empty_line(last.end, comment.start) {
+            return Some(last.end);
+        }
+        last = comment;
+    }
+    is_empty_line(last.end, first).then_some(last.end)
 }
 
 /// Every name bound at the program's top level (imports, declarations,
@@ -4765,7 +4833,7 @@ impl<'a> oxc_ast_visit::Visit<'a> for JitClassCollector<'a> {
 }
 
 /// JIT mode produces output compatible with Angular's JIT runtime compiler:
-/// - Decorators are downleveled using `__decorate` from tslib
+/// - Decorators are downleveled using TypeScript's `__decorate`
 /// - `templateUrl` is replaced with `angular:jit:template:file;` imports
 /// - `styleUrl`/`styleUrls` are replaced with `angular:jit:style:file;` imports
 /// - Constructor parameters are emitted as `ctorParameters` static property
@@ -4993,14 +5061,18 @@ fn transform_angular_file_jit(
     // 4. Build edits
     let mut edits: std::vec::Vec<Edit> = std::vec::Vec::new();
 
-    // Build the additional imports text (tslib + resource imports + Angular namespace
+    // Build the additional imports text (helpers + resource imports + Angular namespace
     // when signal-API lowering synthesized decorators that need to resolve to
     // `i0.Input`/`i0.Output`/etc. at runtime).
     let mut additional_imports = String::new();
     // `__param` lowers a parameter decorator that isn't Angular's.
     let helpers = JitHelperNames::new(&parser_ret.program);
     let needs_param = jit_classes.iter().any(|c| !c.param_decorator_texts.is_empty());
-    additional_imports.push_str(&helpers.tslib_import(needs_param));
+    if imports_helpers(options, path) {
+        additional_imports.push_str(&helpers.tslib_import(needs_param));
+    } else {
+        edits.push(helpers.declarations_edit(needs_param, source, &parser_ret.program));
+    }
     if !core_namespace_imported
         && jit_classes_need_angular_core_namespace(&jit_classes, core_namespace.as_str())
     {
@@ -5250,7 +5322,7 @@ fn transform_angular_file_aot(
     // (top-level bindings + synthesized names).
     let mut taken_names: Option<rustc_hash::FxHashSet<String>> = None;
     let mut jit_key_temps = JitKeyTemps::default();
-    // The local names of tslib's helpers, chosen once a jit-forced class is
+    // The local names of TypeScript's helpers, chosen once a jit-forced class is
     // lowered.
     let mut jit_helpers: Option<JitHelperNames> = None;
     // Set when a jit-forced class also carries @Injectable: the emitted
@@ -7565,7 +7637,7 @@ fn transform_angular_file_aot(
     // Must be computed before merging other edits, since we need to check if the
     // insert position falls inside an import elision edit span.
     //
-    // jit-forced classes additionally need tslib's `__decorate`/`__param`, the
+    // jit-forced classes additionally need TypeScript's `__decorate`/`__param`, the
     // `@angular/core` namespace for synthesized signal-API propDecorators, and
     // the `angular:jit:*` resource imports — same as `transform_angular_file_jit`.
     // The helpers get local names no identifier of the file uses, so a file
@@ -7575,7 +7647,11 @@ fn transform_angular_file_aot(
     let mut jit_needs_core_ns = false;
     if let Some(helpers) = jit_helpers.as_ref().filter(|_| !jit_classes.is_empty()) {
         let needs_param = jit_classes.iter().any(|c| !c.param_decorator_texts.is_empty());
-        additional_imports.push_str(&helpers.tslib_import(needs_param));
+        if imports_helpers(options, path) {
+            additional_imports.push_str(&helpers.tslib_import(needs_param));
+        } else {
+            jit_edits.push(helpers.declarations_edit(needs_param, source, &parser_ret.program));
+        }
         let (core_namespace, core_namespace_imported) = jit_core_namespace
             .unwrap_or_else(|| jit_angular_core_namespace(&parser_ret.program, allocator));
         jit_needs_core_ns = !core_namespace_imported
@@ -8226,15 +8302,38 @@ fn iterator_has_value(
     options: &TransformOptions,
     path: &str,
 ) -> super::tsconfig_lib::IteratorValue {
-    let read = options.resolve_imported_values || options.cross_file_elision;
-    match options.tsconfig_path.as_deref() {
-        Some(tsconfig) if read => {
-            let project = project_file(path, options)
-                .and_then(|file| super::cross_file_elision::project_tsconfig_file(tsconfig, &file));
-            super::tsconfig_lib::iterator_has_value(project.as_deref().unwrap_or(tsconfig))
-        }
-        _ => super::tsconfig_lib::IteratorValue { has_value: false, known: false },
-    }
+    read_tsconfig(options, path, super::tsconfig_lib::iterator_has_value)
+        .unwrap_or(super::tsconfig_lib::IteratorValue { has_value: false, known: false })
+}
+
+/// `read` of the tsconfig of the project that compiles `path`, where oxc
+/// reads other files.
+#[cfg(feature = "cross_file_elision")]
+fn read_tsconfig<T>(
+    options: &TransformOptions,
+    path: &str,
+    read: fn(&std::path::Path) -> T,
+) -> Option<T> {
+    let tsconfig = options
+        .tsconfig_path
+        .as_deref()
+        .filter(|_| options.resolve_imported_values || options.cross_file_elision)?;
+    let project = project_file(path, options)
+        .and_then(|file| super::cross_file_elision::project_tsconfig_file(tsconfig, &file));
+    Some(read(project.as_deref().unwrap_or(tsconfig)))
+}
+
+/// Whether the helpers of lowered decorators come from `tslib` (see
+/// [`TransformOptions::import_helpers`]).
+fn imports_helpers(options: &TransformOptions, path: &str) -> bool {
+    #[cfg(feature = "cross_file_elision")]
+    let in_tsconfig = || read_tsconfig(options, path, super::tsconfig_lib::import_helpers);
+    #[cfg(not(feature = "cross_file_elision"))]
+    let in_tsconfig = || {
+        let _ = path;
+        None
+    };
+    options.import_helpers.or_else(in_tsconfig).unwrap_or(false)
 }
 
 /// The compiled file a project's `files` / `include` are matched against:

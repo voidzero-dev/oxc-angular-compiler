@@ -1589,20 +1589,8 @@
   {
     "id": "jit-classes",
     "category": "DIVERGENCE",
-    "reason": "Oxc lowers the decorators of a `jit: true` class itself: `__decorate` comes from `tslib` instead of following `importHelpers`, and `ctorParameters` is a static field where ngtsc assigns it after the class.",
+    "reason": "The specs compile for ES2015. There TypeScript assigns the static `ctorParameters`, which ngtsc and Oxc add to a `jit: true` class, after the class (`A.ctorParameters = …`); Oxc's transformer, which the driver lowers with, writes `A = (_a = class A {}, _a.ctorParameters = …, _a)`. For ES2022, which Angular CLI sets, both keep it in the class.",
     "specs": {
-      "compliance/full": [
-        "compliance tests (full compile) [r3_compiler_compliance/ng_modules] should not process NgModules that are marked `jit`"
-      ],
-      "compliance/full-masked": [
-        "without documented differences: compliance tests (full compile) [r3_compiler_compliance/ng_modules] should not process NgModules that are marked `jit`"
-      ],
-      "compliance/local": [
-        "compliance tests (local compile) [r3_compiler_compliance/ng_modules] should not process NgModules that are marked `jit`"
-      ],
-      "compliance/partial": [
-        "partial compile [r3_compiler_compliance/ng_modules] should not process NgModules that are marked `jit`"
-      ],
       "ngtsc/ngtsc": [
         "ngtsc behavioral tests should run JIT transform for `NgModule` marked as `jit: true`",
         "ngtsc behavioral tests should synthesize boxed primitive/built-in types and null for untyped params in `jit: true` ctorParameters"

@@ -15,7 +15,8 @@
 //! below ES2022, or none, to ES2022 (`transformCompilerOptions` in
 //! @angular/build 22.3.0).
 //!
-//! Also [`isolated_modules`], which oxc_resolver's tsconfig leaves out.
+//! Also [`isolated_modules`] and [`import_helpers`], which oxc_resolver's
+//! tsconfig leaves out.
 
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, PoisonError};
@@ -44,14 +45,21 @@ fn stamp(path: &Path) -> FileStamp {
 /// What one read of a tsconfig chain found, and each file it read with its
 /// [`FileStamp`] then.
 struct Entry {
-    value: IteratorValue,
-    isolated_modules: bool,
+    values: Values,
     files: Vec<(PathBuf, FileStamp)>,
 }
 
 /// Tsconfig path -> what its chain gave, so each transform doesn't read the
 /// chain again while none of its files changed.
 type Cache = FxHashMap<PathBuf, Entry>;
+
+/// What this module reads from a tsconfig.
+#[derive(Clone, Copy)]
+struct Values {
+    iterator: IteratorValue,
+    isolated_modules: bool,
+    import_helpers: bool,
+}
 
 /// Whether `Iterator` has a value under a tsconfig.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,49 +76,59 @@ static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
 /// Whether the global `Iterator` has a value under the tsconfig at `path`.
 /// `false` when it can't be read.
 pub(crate) fn iterator_has_value(path: &Path) -> IteratorValue {
-    options_of(path).0
+    options_of(path).iterator
 }
 
 /// Whether the tsconfig at `path` sets `isolatedModules`. `false` when it
 /// can't be read.
 pub(crate) fn isolated_modules(path: &Path) -> bool {
-    options_of(path).1
+    options_of(path).isolated_modules
 }
 
-fn options_of(path: &Path) -> (IteratorValue, bool) {
+/// Whether the tsconfig at `path` sets `importHelpers`. `false` when it
+/// can't be read.
+pub(crate) fn import_helpers(path: &Path) -> bool {
+    options_of(path).import_helpers
+}
+
+fn options_of(path: &Path) -> Values {
     if let Some(entry) = CACHE.lock().unwrap_or_else(PoisonError::into_inner).get(path)
         && entry.files.iter().all(|(file, read_at)| stamp(file) == *read_at)
     {
-        return (entry.value, entry.isolated_modules);
+        return entry.values;
     }
     let (options, known, files) = read_options(path);
-    let isolated_modules = options.isolated_modules.unwrap_or_default();
     let has_value = match (&options.lib, &options.target) {
         (Some(libs), _) => libs.iter().any(|lib| ITERATOR_VALUE_LIBS.contains(&lib.as_str())),
         (None, Some(target)) => matches!(target.as_str(), "es2025" | "esnext"),
         (None, None) => false,
     };
-    let value = IteratorValue { has_value, known };
+    let values = Values {
+        iterator: IteratorValue { has_value, known },
+        isolated_modules: options.isolated_modules.unwrap_or_default(),
+        import_helpers: options.import_helpers.unwrap_or_default(),
+    };
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     match files {
         Some(files) => {
-            cache.insert(path.to_path_buf(), Entry { value, isolated_modules, files });
+            cache.insert(path.to_path_buf(), Entry { values, files });
         }
         // An `extends` that names no file yet: read the chain again next time.
         None => {
             cache.remove(path);
         }
     }
-    (value, isolated_modules)
+    values
 }
 
 /// The `lib` and `target` a tsconfig ends up with, lowercased, and its
-/// `isolatedModules`.
+/// `isolatedModules` and `importHelpers`.
 #[derive(Default)]
 struct LibOptions {
     lib: Option<Vec<String>>,
     target: Option<String>,
     isolated_modules: Option<bool>,
+    import_helpers: Option<bool>,
 }
 
 /// The options of the tsconfig at `path`, each from the first config
@@ -128,7 +146,7 @@ fn read_options(path: &Path) -> (LibOptions, bool, Option<Vec<(PathBuf, FileStam
     let mut read = 0;
     while let Some(file) = pending.pop() {
         let lib_is_known = options.lib.is_some() && options.target.is_some();
-        if lib_is_known && options.isolated_modules.is_some() {
+        if lib_is_known && options.isolated_modules.is_some() && options.import_helpers.is_some() {
             break;
         }
         read += 1;
@@ -155,6 +173,9 @@ fn read_options(path: &Path) -> (LibOptions, bool, Option<Vec<(PathBuf, FileStam
         if options.isolated_modules.is_none() {
             options.isolated_modules = config.isolated_modules;
         }
+        if options.import_helpers.is_none() {
+            options.import_helpers = config.import_helpers;
+        }
         let dir = file.parent().unwrap_or_else(|| Path::new(""));
         // Pushed in order, so the last `extends` entry is read first.
         for spec in &config.extends {
@@ -175,6 +196,7 @@ struct Config {
     lib: Option<Vec<String>>,
     target: Option<String>,
     isolated_modules: Option<bool>,
+    import_helpers: Option<bool>,
     extends: Vec<String>,
 }
 
@@ -209,11 +231,12 @@ fn parse_config(text: &str) -> Option<Config> {
         .and_then(|options| property(options, "target"))
         .and_then(string)
         .map(|target| target.to_ascii_lowercase());
-    let isolated_modules = options.and_then(|options| property(options, "isolatedModules"));
-    let isolated_modules = match isolated_modules {
+    let boolean = |name| match options.and_then(|options| property(options, name)) {
         Some(Expression::BooleanLiteral(value)) => Some(value.value),
         _ => None,
     };
+    let isolated_modules = boolean("isolatedModules");
+    let import_helpers = boolean("importHelpers");
     let extends = match property(root, "extends") {
         Some(Expression::ArrayExpression(array)) => array
             .elements
@@ -223,7 +246,7 @@ fn parse_config(text: &str) -> Option<Config> {
         Some(expr) => string(expr).into_iter().collect(),
         None => Vec::new(),
     };
-    Some(Config { lib, target, isolated_modules, extends })
+    Some(Config { lib, target, isolated_modules, import_helpers, extends })
 }
 
 /// `es2022`, also when written `ES2022` or `lib.es2022.d.ts`.

@@ -199,6 +199,10 @@ interface TransformOptions {
   // false leaves a class the file doesn't export as written, unless it is
   // standalone (default: true)
   compileNonExportedClasses?: boolean
+  // TypeScript's option, for the classes of JIT mode and those with `jit: true`:
+  // import __decorate and __param from tslib, not declare them in each file
+  // (default: the tsconfig's value where other files are read, else false)
+  importHelpers?: boolean
   // Roots that ɵsetClassDebugInfo's filePath and source locations are relative to
   rootDirs?: string[]
   // ts.sys.useCaseSensitiveFileNames; false lowercases those paths, like ngtsc

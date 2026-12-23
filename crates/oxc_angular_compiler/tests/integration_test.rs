@@ -9485,7 +9485,8 @@ import { Component } from '@angular/core';
 export class AppComponent {}
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "app.component.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -9537,7 +9538,8 @@ import { Component } from '@angular/core';
 export class AppComponent {}
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "app.component.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -9575,7 +9577,8 @@ import { Component } from '@angular/core';
 export class AppComponent {}
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "app.component.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -9607,7 +9610,8 @@ export class AppComponent {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "app.component.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -9649,7 +9653,8 @@ export class DemoPipe implements PipeTransform {
 export let sample: Get<{ a: 1 }, 'a'> | undefined;
 "#;
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result = transform_angular_file(&allocator, "demo.pipe.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
 
@@ -9713,7 +9718,8 @@ export class AppComponent {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "app.component.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -9751,7 +9757,8 @@ export class HighlightDirective {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "highlight.directive.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -9787,7 +9794,8 @@ export class CounterService {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "counter.service.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -9835,6 +9843,7 @@ export class CounterService {}
 
     let options = ComponentTransformOptions {
         jit: true,
+        import_helpers: Some(true),
         angular_version: Some(AngularVersion::new(21, 0, 0)),
         ..Default::default()
     };
@@ -9890,6 +9899,7 @@ export class CounterService {
 
     let options = ComponentTransformOptions {
         jit: true,
+        import_helpers: Some(true),
         angular_version: Some(AngularVersion::new(21, 0, 0)),
         ..Default::default()
     };
@@ -9938,6 +9948,7 @@ export class CounterService {}
 
     let options = ComponentTransformOptions {
         jit: true,
+        import_helpers: Some(true),
         angular_version: Some(AngularVersion::new(21, 0, 0)),
         ..Default::default()
     };
@@ -9985,7 +9996,8 @@ export class App {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "app.component.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -10036,7 +10048,8 @@ export class HighlightDirective {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "highlight.directive.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -10100,7 +10113,8 @@ export class TestComponent {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "test.component.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -10145,7 +10159,8 @@ export abstract class BaseProvider {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "base.provider.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -10195,7 +10210,8 @@ interface TodoStateModel {
 export class TodoState {}
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result = transform_angular_file(&allocator, "todo.state.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
 
@@ -10250,7 +10266,8 @@ export class TodoState {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result = transform_angular_file(&allocator, "todo.state.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
 
@@ -10328,7 +10345,8 @@ export class TodoState {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result = transform_angular_file(&allocator, "todo.state.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
 
@@ -10377,7 +10395,8 @@ export class MyService {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result = transform_angular_file(&allocator, "my.service.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
 
@@ -10425,7 +10444,8 @@ export class FieldDirective {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "field.directive.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -10507,7 +10527,8 @@ export class MyService {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result = transform_angular_file(&allocator, "my.service.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
 
@@ -10553,7 +10574,8 @@ export class FooService {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result = transform_angular_file(&allocator, "foo.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
 
@@ -10639,7 +10661,8 @@ class InternalService {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "internal.service.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -10702,7 +10725,8 @@ export default class AppService {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result = transform_angular_file(&allocator, "app.service.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
 
@@ -10760,7 +10784,8 @@ export class FieldDirective {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "field.directive.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -10821,7 +10846,8 @@ export class TestService {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "test.service.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -10888,7 +10914,8 @@ export class MyService {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result = transform_angular_file(&allocator, "my.service.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
 
@@ -10955,7 +10982,8 @@ export class TestComponent {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "test.component.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -11123,7 +11151,8 @@ class AnimalsState {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "animals.state.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -11205,7 +11234,8 @@ class OrderTestState {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result = transform_angular_file(&allocator, "order.state.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
 
@@ -11263,7 +11293,8 @@ class TestDecoratePatternsService {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "patterns.service.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -11362,7 +11393,8 @@ class MyService {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result = transform_angular_file(&allocator, "my.service.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
 
@@ -11507,7 +11539,12 @@ export class TestComponent {
 }
 ";
 
-    let options = ComponentTransformOptions { sourcemap: true, jit: true, ..Default::default() };
+    let options = ComponentTransformOptions {
+        sourcemap: true,
+        jit: true,
+        import_helpers: Some(true),
+        ..Default::default()
+    };
 
     let result =
         transform_angular_file(&allocator, "app.component.ts", source, Some(&options), None);
@@ -14062,7 +14099,8 @@ const DIR = './cmp';
 })
 export class AppComponent {}
 "#;
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "app.component.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -14104,7 +14142,8 @@ export class AppComponent {}
 })
 export class OtherComponent {}
 "#;
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "app.component.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -14135,7 +14174,8 @@ const TPL = './app.html';
 })
 export class AppComponent {}
 "#;
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "app.component.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -14163,7 +14203,8 @@ const DIR = './cmp';
 })
 export class AppComponent {}
 "#;
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "app.component.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -14192,7 +14233,8 @@ const DIR = './cmp';
 })
 export class AppComponent {}
 "#;
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "app.component.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -17739,7 +17781,8 @@ import { Component } from '@angular/core';
 @Component({ jit: true, selector: 'c', template: '<p>{{x}}</p>' })
 export class C { x = 1 }
 ";
-    let result = transform_angular_file(&allocator, "c.component.ts", source, None, None);
+    let options = ComponentTransformOptions { import_helpers: Some(true), ..Default::default() };
+    let result = transform_angular_file(&allocator, "c.component.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
 
     for forbidden in ["ɵcmp", "ɵfac", "ɵsetClassMetadata"] {
@@ -18074,7 +18117,8 @@ import { Component } from '@angular/core';
 
 export default @Component({ selector: 'c', template: 'x' }) class {}
 ";
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result = transform_angular_file(&allocator, "anon.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
     let compact: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();

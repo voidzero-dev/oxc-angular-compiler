@@ -15,7 +15,7 @@ use oxc_angular_compiler::{TransformOptions, transform_angular_file};
 
 fn transform_jit(source: &str) -> String {
     let allocator = Allocator::default();
-    let options = TransformOptions { jit: true, ..Default::default() };
+    let options = TransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result = transform_angular_file(&allocator, "test.ts", source, Some(&options), None);
     assert!(result.diagnostics.is_empty(), "unexpected diagnostics: {:?}", result.diagnostics);
     result.code
@@ -24,7 +24,7 @@ fn transform_jit(source: &str) -> String {
 /// Like [`transform_jit`], for a source that also gets a diagnostic.
 fn transform_jit_with_diagnostics(source: &str) -> (String, usize) {
     let allocator = Allocator::default();
-    let options = TransformOptions { jit: true, ..Default::default() };
+    let options = TransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result = transform_angular_file(&allocator, "test.ts", source, Some(&options), None);
     (compact(&result.code), result.diagnostics.len())
 }
@@ -1224,7 +1224,8 @@ class Dep {}
 export class C { constructor(@Foo() @Inject(T) t: Dep) {} }
 export function g(__decorate: any, __param: any) { return [__decorate, __param]; }
 ";
-    let result = transform_angular_file(&allocator, "c.component.ts", source, None, None);
+    let options = TransformOptions { import_helpers: Some(true), ..Default::default() };
+    let result = transform_angular_file(&allocator, "c.component.ts", source, Some(&options), None);
     assert!(result.diagnostics.is_empty(), "unexpected diagnostics: {:?}", result.diagnostics);
     let code = result.code;
     assert_eq!(

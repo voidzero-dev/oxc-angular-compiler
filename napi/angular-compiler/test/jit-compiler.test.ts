@@ -312,8 +312,22 @@ export const appConfig: ApplicationConfig = { providers: [] };
     expectMapped(directiveResult, directive, ['b */', 'use strict', 'run'])
 
     // Compiled: the compiler output keeps the comment on the import's line.
+    // With TypeScript's `importHelpers`: the declared helpers would go above the comment.
     const licensed = `/* @license x */ ${component}`
-    const compiled = (await transform(plugin, licensed, join(root, 'src/licensed.component.ts')))!
+    const helpersRoot = tempRoot('import-helpers')
+    writeFileSync(
+      join(helpersRoot, 'tsconfig.json'),
+      JSON.stringify({ compilerOptions: { importHelpers: true } }),
+    )
+    const imports = await setup(
+      { jit: true, liveReload: false, tsconfig: join(helpersRoot, 'tsconfig.json') },
+      helpersRoot,
+    )
+    const licensedFile = join(helpersRoot, 'src/licensed.component.ts')
+    const compiled = (await transform(imports, licensed, licensedFile))!
+    expect(compiled.code).toContain('from "tslib"')
+    const declared = (await transform(plugin, licensed, join(root, 'src/licensed.component.ts')))!
+    expect(declared.code).toMatch(new RegExp(`^${VIRTUAL_IMPORT}\nvar __decorate = `))
     const lines = compiled.code.split('\n')
     expect(lines[0]).toBe(`/* @license x */ ${VIRTUAL_IMPORT}`)
     expect(lines[1]).toMatch(/^import \{ Component \} from "@angular\/core";/)
