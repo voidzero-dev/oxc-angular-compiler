@@ -3743,7 +3743,8 @@ fn ingest_defer_block<'a>(
 
     // Calculate flags based on whether hydrate triggers exist.
     // Matches Angular's calcDeferBlockFlags function in ingest.ts
-    let flags = if defer_block.hydrate_triggers.has_any() {
+    let has_flags = job.angular_version.is_none_or(|v| v.flags_hydrated_defer_blocks());
+    let flags = if has_flags && defer_block.hydrate_triggers.has_any() {
         Some(TDeferDetailsFlags::HAS_HYDRATE_TRIGGERS.bits())
     } else {
         None

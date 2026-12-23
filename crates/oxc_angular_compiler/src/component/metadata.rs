@@ -575,6 +575,15 @@ impl AngularVersion {
         self.is_at_least(22, 0, 0)
     }
 
+    /// Check if `ɵɵdefer` gets a flag for a block with `hydrate` triggers (v19.0.2+ /
+    /// v19.1.0-next.1+).
+    pub fn flags_hydrated_defer_blocks(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(19, 0, 2),
+            Self::new(19, 1, 0).with_prerelease(Prerelease::Next(1)),
+        ])
+    }
+
     /// Check if this version emits the `attrs` field on `ɵcmp` (before
     /// v22.0.0-next.4).
     ///

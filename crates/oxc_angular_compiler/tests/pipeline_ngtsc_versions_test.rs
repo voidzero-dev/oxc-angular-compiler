@@ -969,6 +969,18 @@ fn a_trigger_without_the_element_it_names_was_an_error() {
     check("19.2.14", "@defer (hydrate on hover) {a}", &["i0.ɵɵdeferHydrateOnHover();"]);
 }
 
+/// `ɵɵdefer` has no `flags` before 19.0.2 and 19.1.0-next.1.
+#[test]
+fn hydrated_defer_blocks_have_a_flag_since_19_0_2() {
+    let template = "@defer (hydrate on hover) {a}";
+    for version in ["19.0.0", "19.0.1", "19.1.0-next.0"] {
+        check(version, template, &["i0.ɵɵdefer(1,0);i0.ɵɵdeferHydrateOnHover();"]);
+    }
+    for version in ["19.0.2", "19.1.0-next.1", LATEST] {
+        check(version, template, &["i0.ɵɵdefer(1,0,null,null,null,null,null,null,null,1);"]);
+    }
+}
+
 #[test]
 fn void_in_a_literal_is_supported_since_22_3() {
     for expression in ["[a, void 1]", "{a: a, b: void 1}", "[void 1]", "[a, [void 1]]"] {
