@@ -604,7 +604,11 @@ impl JsEmitter {
     }
 
     fn visit_expression_stmt<'a>(&self, expr: &OutputExpression<'a>, ctx: &mut EmitterContext) {
-        self.visit_expression(expr, ctx);
+        // A statement may not start with `{` or `function`: that would be a block or a
+        // declaration. Ported from TypeScript's `parenthesizeExpressionOfExpressionStatement`.
+        let parenthesize = emits_leading_brace(expr)
+            || matches!(leftmost_expression(expr), OutputExpression::Function(_));
+        self.visit_parenthesized_if(parenthesize, expr, ctx);
         ctx.println(";");
     }
 
@@ -691,6 +695,10 @@ impl JsEmitter {
                     ctx.print_with_span(&key, prop_span);
                     ctx.print("]");
                 } else {
+                    // The first dot after an integer belongs to the number: `1..toFixed()`.
+                    if !e.optional && is_integer_literal_text(&e.receiver) {
+                        ctx.print(".");
+                    }
                     ctx.print(if e.optional { "?." } else { "." });
                     ctx.print_with_span(&e.name, prop_span);
                 }
@@ -720,23 +728,11 @@ impl JsEmitter {
                 let lhs_needs_extra_parens = self.needs_extra_parens_for_lhs(e.operator, &e.lhs);
                 let rhs_needs_extra_parens = self.needs_extra_parens_for_rhs(e.operator, &e.rhs);
 
-                if lhs_needs_extra_parens {
-                    ctx.print("(");
-                }
-                self.visit_expression(&e.lhs, ctx);
-                if lhs_needs_extra_parens {
-                    ctx.print(")");
-                }
+                self.visit_parenthesized_if(lhs_needs_extra_parens, &e.lhs, ctx);
                 ctx.print(" ");
                 ctx.print(binary_operator_to_str(e.operator));
                 ctx.print(" ");
-                if rhs_needs_extra_parens {
-                    ctx.print("(");
-                }
-                self.visit_expression(&e.rhs, ctx);
-                if rhs_needs_extra_parens {
-                    ctx.print(")");
-                }
+                self.visit_parenthesized_if(rhs_needs_extra_parens, &e.rhs, ctx);
                 ctx.print(")");
             }
             OutputExpression::UnaryOperator(e) => {
@@ -750,9 +746,9 @@ impl JsEmitter {
                     if starts_with_operator_char(&e.expr, op.as_bytes()[0]) {
                         ctx.print(" ");
                     }
-                    self.visit_expression(&e.expr, ctx);
+                    self.visit_operand(&e.expr, ctx);
                 } else {
-                    self.visit_expression(&e.expr, ctx);
+                    self.visit_operand(&e.expr, ctx);
                     ctx.print_with_span(op, source_span);
                 }
                 if e.parens {
@@ -761,6 +757,8 @@ impl JsEmitter {
             }
             OutputExpression::Conditional(e) => {
                 ctx.print("(");
+                // The TypeScript printer has no parentheses around an arrow function here,
+                // so `((x) => x) ? a : b` becomes an arrow function that returns a ternary.
                 self.visit_expression(&e.condition, ctx);
                 ctx.print("? ");
                 self.visit_expression(&e.true_case, ctx);
@@ -774,15 +772,15 @@ impl JsEmitter {
             }
             OutputExpression::Not(e) => {
                 ctx.print_with_span("!", source_span);
-                self.visit_expression(&e.condition, ctx);
+                self.visit_operand(&e.condition, ctx);
             }
             OutputExpression::Typeof(e) => {
                 ctx.print_with_span("typeof ", source_span);
-                self.visit_expression(&e.expr, ctx);
+                self.visit_operand(&e.expr, ctx);
             }
             OutputExpression::Void(e) => {
                 ctx.print_with_span("void ", source_span);
-                self.visit_expression(&e.expr, ctx);
+                self.visit_operand(&e.expr, ctx);
             }
             OutputExpression::Parenthesized(e) => {
                 // Keep the parens. `Parenthesized` carries source parens —
@@ -844,13 +842,7 @@ impl JsEmitter {
                         // body prints its own parens when needed, so a raw
                         // `LiteralMap` inside it is still covered.
                         let needs_parens = emits_leading_brace(body_expr);
-                        if needs_parens {
-                            ctx.print("(");
-                        }
-                        self.visit_expression(body_expr, ctx);
-                        if needs_parens {
-                            ctx.print(")");
-                        }
+                        self.visit_parenthesized_if(needs_parens, body_expr, ctx);
                     }
                     ArrowFunctionBody::Statements(stmts) => {
                         ctx.println("{");
@@ -868,24 +860,7 @@ impl JsEmitter {
                 if e.pure {
                     ctx.print("/*@__PURE__*/ ");
                 }
-                // Wrap arrow functions in parens for IIFE. A `RawSource` callee
-                // is user code ngtsc emits verbatim (WrappedNodeExpr); TS's
-                // printer parenthesizes it unless it is a left-hand-side
-                // expression, so `() => {...}` becomes `(() => {...})()`
-                // while `makeIt` and `function () {...}` stay bare.
-                let should_parenthesize = match e.fn_expr.as_ref() {
-                    OutputExpression::ArrowFunction(_) => true,
-                    OutputExpression::UnaryOperator(u) => !u.parens,
-                    OutputExpression::RawSource(raw) => !is_left_hand_side_source(&raw.source),
-                    _ => false,
-                };
-                if should_parenthesize {
-                    ctx.print("(");
-                }
-                self.visit_expression(&e.fn_expr, ctx);
-                if should_parenthesize {
-                    ctx.print(")");
-                }
+                self.visit_receiver(&e.fn_expr, ctx);
                 // Map the function call to its source location
                 // Use optional chaining syntax if this is an optional call
                 if e.optional {
@@ -901,13 +876,7 @@ impl JsEmitter {
                 // A user `useClass` like `makeClass()` must not take the
                 // constructor arguments: ngtsc emits `new (makeClass())(dep)`.
                 let should_parenthesize = new_callee_needs_parens(&e.class_expr);
-                if should_parenthesize {
-                    ctx.print("(");
-                }
-                self.visit_expression(&e.class_expr, ctx);
-                if should_parenthesize {
-                    ctx.print(")");
-                }
+                self.visit_parenthesized_if(should_parenthesize, &e.class_expr, ctx);
                 ctx.print("(");
                 self.visit_all_expressions(&e.args, ctx, ",");
                 ctx.print(")");
@@ -1078,18 +1047,33 @@ impl JsEmitter {
         ctx.print("`");
     }
 
-    /// Visits the receiver of a property or keyed read. A unary operator there
-    /// binds less tightly than the access, so it needs parentheses
-    /// (`(a++).b`, `(-a)[0]`), which TypeScript's printer would re-insert.
-    fn visit_receiver(&self, receiver: &OutputExpression<'_>, ctx: &mut EmitterContext) {
-        let parenthesize = matches!(receiver, OutputExpression::UnaryOperator(u) if !u.parens);
+    /// Visits `expr`, inside parentheses when `parenthesize` is set.
+    fn visit_parenthesized_if(
+        &self,
+        parenthesize: bool,
+        expr: &OutputExpression<'_>,
+        ctx: &mut EmitterContext,
+    ) {
         if parenthesize {
             ctx.print("(");
         }
-        self.visit_expression(receiver, ctx);
+        self.visit_expression(expr, ctx);
         if parenthesize {
             ctx.print(")");
         }
+    }
+
+    /// Visits the receiver of a property or keyed read, or the callee of a call.
+    fn visit_receiver(&self, receiver: &OutputExpression<'_>, ctx: &mut EmitterContext) {
+        self.visit_parenthesized_if(!is_left_hand_side(receiver), receiver, ctx);
+    }
+
+    /// Visits the operand of a unary operator. Of the expressions that don't print their
+    /// own parentheses, only an arrow function binds less tightly there (TypeScript's
+    /// `parenthesizeOperandOfPrefixUnary`).
+    fn visit_operand(&self, operand: &OutputExpression<'_>, ctx: &mut EmitterContext) {
+        let parenthesize = matches!(operand, OutputExpression::ArrowFunction(_));
+        self.visit_parenthesized_if(parenthesize, operand, ctx);
     }
 
     fn visit_tagged_template_literal(
@@ -1100,15 +1084,8 @@ impl JsEmitter {
         // Emitted natively, as ngtsc does, so the tag receives the same strings array on
         // every call. An optional chain can't be a tag: `(a?.b)\`t\``, as Babel prints it.
         // Nor can a unary operator: `(a++)\`t\``, as TypeScript's printer re-inserts it.
-        let parenthesize = is_optional_chain(&expr.tag)
-            || matches!(expr.tag.as_ref(), OutputExpression::UnaryOperator(u) if !u.parens);
-        if parenthesize {
-            ctx.print("(");
-        }
-        self.visit_expression(&expr.tag, ctx);
-        if parenthesize {
-            ctx.print(")");
-        }
+        let parenthesize = is_optional_chain(&expr.tag) || !is_left_hand_side(&expr.tag);
+        self.visit_parenthesized_if(parenthesize, &expr.tag, ctx);
         self.visit_template_literal(&expr.template, ctx);
     }
 
@@ -1195,7 +1172,11 @@ impl JsEmitter {
     /// Required when:
     /// - `??` operator with logical AND/OR or conditional on the left
     /// - `&&`/`||` operator with `??` on the left
+    /// - an arrow function on the left
     fn needs_extra_parens_for_lhs(&self, op: BinaryOperator, lhs: &OutputExpression<'_>) -> bool {
+        if matches!(lhs, OutputExpression::ArrowFunction(_)) {
+            return true;
+        }
         match op {
             BinaryOperator::NullishCoalesce => {
                 // (a && b) ?? c, (a || b) ?? c, (a ? b : c) ?? d
@@ -1213,7 +1194,11 @@ impl JsEmitter {
     ///
     /// Required when:
     /// - `??` operator with logical AND/OR or conditional on the right
+    /// - an arrow function on the right of an operator other than an assignment
     fn needs_extra_parens_for_rhs(&self, op: BinaryOperator, rhs: &OutputExpression<'_>) -> bool {
+        if matches!(rhs, OutputExpression::ArrowFunction(_)) {
+            return !op.is_assignment();
+        }
         match op {
             BinaryOperator::NullishCoalesce => {
                 // a ?? (b && c), a ?? (b || c), a ?? (b ? c : d)
@@ -1246,15 +1231,54 @@ impl Default for JsEmitter {
 /// `Comma`) or print an operator/keyword first (`new `, `!`, `typeof`,
 /// `void`, unary `+`/`-`) return `false` — their first token isn't `{`.
 fn emits_leading_brace(expr: &OutputExpression<'_>) -> bool {
-    match expr {
+    match leftmost_expression(expr) {
         OutputExpression::LiteralMap(_) => true,
         OutputExpression::RawSource(raw) => raw.source.starts_with('{'),
-        OutputExpression::ReadProp(e) => emits_leading_brace(&e.receiver),
-        OutputExpression::ReadKey(e) => emits_leading_brace(&e.receiver),
-        OutputExpression::InvokeFunction(e) => emits_leading_brace(&e.fn_expr),
-        OutputExpression::TaggedTemplateLiteral(e) => emits_leading_brace(&e.tag),
         _ => false,
     }
+}
+
+/// The expression that prints the first token of `expr`.
+fn leftmost_expression<'e, 'a>(mut expr: &'e OutputExpression<'a>) -> &'e OutputExpression<'a> {
+    loop {
+        expr = match expr {
+            OutputExpression::ReadProp(e) => &e.receiver,
+            OutputExpression::ReadKey(e) => &e.receiver,
+            OutputExpression::InvokeFunction(e) => &e.fn_expr,
+            OutputExpression::TaggedTemplateLiteral(e) => &e.tag,
+            _ => return expr,
+        };
+    }
+}
+
+/// Whether `expr` can be a receiver, a callee or a template tag without parentheses.
+/// Ported from TypeScript's `parenthesizeLeftSideOfAccess`, which `ts.factory` applies
+/// there. A binary operator, a ternary and a comma print their own parentheses.
+///
+/// A `RawSource` is user code ngtsc emits verbatim (WrappedNodeExpr), so
+/// `() => {...}` becomes `(() => {...})()` while `makeIt` and `function () {...}`
+/// stay bare.
+fn is_left_hand_side(expr: &OutputExpression<'_>) -> bool {
+    match expr {
+        OutputExpression::ArrowFunction(_)
+        | OutputExpression::Not(_)
+        | OutputExpression::Typeof(_)
+        | OutputExpression::Void(_) => false,
+        OutputExpression::UnaryOperator(u) => u.parens,
+        // ngtsc writes a negative number as a unary minus.
+        OutputExpression::Literal(e) => !matches!(e.value, LiteralValue::Number(n) if n < 0.0),
+        OutputExpression::RawSource(raw) => is_left_hand_side_source(&raw.source),
+        _ => true,
+    }
+}
+
+/// Whether `expr` prints as an integer without a dot or an exponent, whose next `.`
+/// would be read as part of the number. Mirrors the TypeScript printer's
+/// `mayNeedDotDotForPropertyAccess`.
+fn is_integer_literal_text(expr: &OutputExpression<'_>) -> bool {
+    matches!(expr, OutputExpression::Literal(e)
+        if matches!(e.value, LiteralValue::Number(n)
+            if format_number_like_js(n).bytes().all(|b| b.is_ascii_digit())))
 }
 
 /// Whether raw JavaScript source parses as a left-hand-side expression, one
@@ -1269,6 +1293,10 @@ pub(crate) fn is_left_hand_side_source(source: &str) -> bool {
     use oxc_ast::ast::Expression;
     use oxc_span::GetSpan;
 
+    // A name or a dotted path needs no parse.
+    if source.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.')) {
+        return true;
+    }
     let allocator = oxc_allocator::Allocator::default();
     let Ok(expr) =
         oxc_parser::Parser::new(&allocator, source, oxc_span::SourceType::mjs()).parse_expression()
