@@ -575,3 +575,16 @@ fn equal_defer_timing_configs_share_a_constant() {
         ],
     );
 }
+
+#[test]
+fn an_assigned_name_was_a_component_property_before_v20_1() {
+    let template = r#"<div #r></div><b (click)="r = 1"></b>"#;
+    check("20.0.7", template, &["i0.ɵɵresetView((ctx.r=1));"]);
+    check("20.1.0", template, &["i0.ɵɵresetView((r_r2=1));"]);
+    check(
+        "19.2.14",
+        r#"@if (x; as y) {<b (click)="y = r = 1; y.z = 2"></b>}"#,
+        &["ctx_r2.y=(ctx_r2.r=1)", "i0.ɵɵresetView((y_r2.z=2));"],
+    );
+    check_host("19.2.14", "{'(click)': '$event = 1'}", &["(ctx.$event=1);"]);
+}

@@ -24,7 +24,7 @@ use super::compilation::{
 };
 use super::conversion::prefix_with_namespace;
 use super::phases::{create_placeholder_expression, is_control_eligible};
-use crate::ast::expression::{AngularExpression, ParsedEventType};
+use crate::ast::expression::{AngularExpression, ParsedEventType, ThisReceiver};
 use crate::ast::r3::{
     I18nIcuPlaceholder, I18nMessage, I18nMeta, I18nNode, R3BoundAttribute, R3BoundEvent,
     R3BoundText, R3BoundaryBlock, R3Content, R3DeferredBlock, R3Element, R3ForLoopBlock, R3Icu,
@@ -176,6 +176,24 @@ fn store_and_ref_expr<'a>(
 /// then do not end a safe access: `(a?.b).c` is `null` for a nullish `a`.
 fn drops_parens(version: Option<crate::AngularVersion>) -> bool {
     version.is_some_and(|v| !v.keeps_parenthesized_expressions())
+}
+
+/// The target of an assignment. Before v20.1.0-next.0 `name = value` was a `PropertyWrite`,
+/// which always wrote to the component: `this.name = value`.
+fn assignment_target<'a>(
+    allocator: &'a Allocator,
+    version: Option<crate::AngularVersion>,
+    target: AngularExpression<'a>,
+) -> AngularExpression<'a> {
+    if version.is_none_or(|v| v.resolves_assigned_names()) {
+        return target;
+    }
+    let AngularExpression::PropertyRead(mut read) = target else { return target };
+    if let AngularExpression::ImplicitReceiver(receiver) = &read.receiver {
+        let this = ThisReceiver { span: receiver.span, source_span: receiver.source_span };
+        read.receiver = AngularExpression::ThisReceiver(Box::new_in(this, &allocator));
+    }
+    AngularExpression::PropertyRead(read)
 }
 
 /// Converts an Angular expression to an IR expression during ingestion.
@@ -365,7 +383,12 @@ fn convert_ast_to_ir<'a>(
         // This is needed for expressions like `a ?? (b | pipe)` where the pipe is nested
         AngularExpression::Binary(bin) => {
             let bin = bin.unbox();
-            let lhs = convert_ast_to_ir(job, bin.left);
+            let left = if bin.operation == crate::ast::expression::BinaryOperator::Assign {
+                assignment_target(allocator, job.angular_version, bin.left)
+            } else {
+                bin.left
+            };
+            let lhs = convert_ast_to_ir(job, left);
             let rhs = convert_ast_to_ir(job, bin.right);
 
             Box::new_in(
@@ -4154,7 +4177,12 @@ fn host_convert_ast_to_ir<'a>(
         // Convert Binary expression - recursively convert operands to preserve pipes
         AngularExpression::Binary(bin) => {
             let bin = bin.unbox();
-            let lhs = host_convert_ast_to_ir(job, bin.left);
+            let left = if bin.operation == crate::ast::expression::BinaryOperator::Assign {
+                assignment_target(allocator, job.angular_version, bin.left)
+            } else {
+                bin.left
+            };
+            let lhs = host_convert_ast_to_ir(job, left);
             let rhs = host_convert_ast_to_ir(job, bin.right);
 
             Box::new_in(

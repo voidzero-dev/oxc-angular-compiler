@@ -191,6 +191,16 @@ impl AngularVersion {
         self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Rc(1))).is_ge()
     }
 
+    /// Check if the target of `name = value` is resolved like a read of the name
+    /// (v20.1.0-next.0+).
+    ///
+    /// Before, it was always a property of the component, even when a template
+    /// variable has the name (verified against the published
+    /// `@angular/compiler@20.0.7` and `@20.1.0-next.0`).
+    pub fn resolves_assigned_names(&self) -> bool {
+        self.cmp_release(&Self::new(20, 1, 0).with_prerelease(Prerelease::Next(0))).is_ge()
+    }
+
     /// Check if a listener that doesn't need its view loses its
     /// `ɵɵrestoreView()`/`ɵɵresetView()` pair (v21.2.0-next.0+).
     ///
