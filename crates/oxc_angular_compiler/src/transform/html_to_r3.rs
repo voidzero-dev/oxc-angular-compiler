@@ -1402,7 +1402,7 @@ impl<'a> HtmlToR3Transform<'a> {
 
         // Parse attributes
         let before_attributes = self.error_mark();
-        let (attributes, inputs, outputs, references, variables, template_attr, property_errors) =
+        let (attributes, inputs, outputs, references, variables, template_attrs, property_errors) =
             self.parse_attributes(
                 &element.attrs,
                 &security_name,
@@ -1641,8 +1641,8 @@ impl<'a> HtmlToR3Transform<'a> {
 
             // Wrap in template if has structural directive (*ngIf, etc.)
             // Reference: r3_template_transform.ts lines 266-277
-            if let Some(template_attr_info) = template_attr {
-                result = self.wrap_in_template(result, element, template_attr_info);
+            if !template_attrs.is_empty() {
+                result = self.wrap_in_template(result, element, template_attrs);
             }
 
             return Some(result);
@@ -1672,8 +1672,8 @@ impl<'a> HtmlToR3Transform<'a> {
             let mut result = R3Node::Template(Box::new_in(template, &self.allocator));
 
             // Wrap in another template if has structural directive (*ngIf, etc.)
-            if let Some(template_attr_info) = template_attr {
-                result = self.wrap_in_template(result, element, template_attr_info);
+            if !template_attrs.is_empty() {
+                result = self.wrap_in_template(result, element, template_attrs);
             }
 
             return Some(result);
@@ -1754,8 +1754,8 @@ impl<'a> HtmlToR3Transform<'a> {
         };
 
         // Wrap in template if has structural directive
-        if let Some(template_attr_info) = template_attr {
-            result = self.wrap_in_template(result, element, template_attr_info);
+        if !template_attrs.is_empty() {
+            result = self.wrap_in_template(result, element, template_attrs);
         }
 
         Some(result)
@@ -1778,7 +1778,7 @@ impl<'a> HtmlToR3Transform<'a> {
         let i18n_element_name = host_tag.as_deref();
         let security_name =
             Self::component_security_name(host_tag.as_deref(), self.angular_version);
-        let (attributes, inputs, outputs, references, _variables, template_attr, property_errors) =
+        let (attributes, inputs, outputs, references, _variables, template_attrs, property_errors) =
             self.parse_attributes(&component.attrs, &security_name, i18n_element_name, false);
 
         // Check if component has ngNonBindable attribute
@@ -1852,8 +1852,8 @@ impl<'a> HtmlToR3Transform<'a> {
         let mut result = R3Node::Component(Box::new_in(r3_component, &self.allocator));
 
         // Wrap in template if has structural directive
-        if let Some(template_attr_info) = template_attr {
-            result = self.wrap_component_in_template(result, component, template_attr_info);
+        if !template_attrs.is_empty() {
+            result = self.wrap_component_in_template(result, component, template_attrs);
         }
 
         Some(result)
@@ -3952,13 +3952,13 @@ impl<'a> HtmlToR3Transform<'a> {
         i18n_element_name: Option<&str>,
         is_template: bool,
     ) -> (
-        Vec<'a, R3TextAttribute<'a>>,  // Static attributes
-        Vec<'a, R3BoundAttribute<'a>>, // Inputs
-        Vec<'a, R3BoundEvent<'a>>,     // Outputs
-        Vec<'a, R3Reference<'a>>,      // References
-        Vec<'a, R3Variable<'a>>,       // Variables
-        Option<TemplateAttrInfo<'a>>,  // Template attribute info
-        PropertyNameErrors,            // Errors of the bound property names
+        Vec<'a, R3TextAttribute<'a>>,        // Static attributes
+        Vec<'a, R3BoundAttribute<'a>>,       // Inputs
+        Vec<'a, R3BoundEvent<'a>>,           // Outputs
+        Vec<'a, R3Reference<'a>>,            // References
+        Vec<'a, R3Variable<'a>>,             // Variables
+        std::vec::Vec<TemplateAttrInfo<'a>>, // Template attributes
+        PropertyNameErrors,                  // Errors of the bound property names
     ) {
         let mut property_name_errors = PropertyNameErrors::new();
         let mut attributes = Vec::new_in(&self.allocator);
@@ -3966,7 +3966,7 @@ impl<'a> HtmlToR3Transform<'a> {
         let mut outputs = Vec::new_in(&self.allocator);
         let mut references = Vec::new_in(&self.allocator);
         let mut variables = Vec::new_in(&self.allocator);
-        let mut template_attr_info: Option<TemplateAttrInfo<'a>> = None;
+        let mut template_attrs: std::vec::Vec<TemplateAttrInfo<'a>> = std::vec::Vec::new();
 
         // First pass, Angular's `I18nMetaVisitor`: each `i18n-<name>` sets the meta of
         // `<name>` (the last one wins).
@@ -4044,25 +4044,25 @@ impl<'a> HtmlToR3Transform<'a> {
 
             // Check for structural directive (*ngFor, *ngIf, etc.)
             if name.starts_with(TEMPLATE_ATTR_PREFIX) {
-                if template_attr_info.is_some() {
+                // Angular reports a second one, but still reads it.
+                if !template_attrs.is_empty() {
                     self.report_error(
                         "Can't have multiple template bindings on one element. Use only one attribute prefixed with *",
                         attr.span,
                     );
-                } else {
-                    // Angular reads the template key from the normalized name but puts
-                    // it 1 past the attribute's start (`absoluteKeyOffset`), so a
-                    // `data-*ngIf` key span starts at the `a` of `data`.
-                    let name_start = attr.name_span.start;
-                    template_attr_info = Some(TemplateAttrInfo {
-                        name: Ident::from(name),
-                        value: attr.value,
-                        span: attr.span,
-                        name_span: Span::new(name_start, name_start + name.len() as u32),
-                        value_span: attr.value_span,
-                        errors_at: self.error_mark(),
-                    });
                 }
+                // Angular reads the template key from the normalized name but puts
+                // it 1 past the attribute's start (`absoluteKeyOffset`), so a
+                // `data-*ngIf` key span starts at the `a` of `data`.
+                let name_start = attr.name_span.start;
+                template_attrs.push(TemplateAttrInfo {
+                    name: Ident::from(name),
+                    value: attr.value,
+                    span: attr.span,
+                    name_span: Span::new(name_start, name_start + name.len() as u32),
+                    value_span: attr.value_span,
+                    errors_at: self.error_mark(),
+                });
                 continue;
             }
 
@@ -4301,15 +4301,7 @@ impl<'a> HtmlToR3Transform<'a> {
             attributes.push(self.create_text_attribute_with_i18n(attr, i18n));
         }
 
-        (
-            attributes,
-            inputs,
-            outputs,
-            references,
-            variables,
-            template_attr_info,
-            property_name_errors,
-        )
+        (attributes, inputs, outputs, references, variables, template_attrs, property_name_errors)
     }
 
     /// The i18n message of a translated attribute, built from its value and the meta of
@@ -4812,12 +4804,74 @@ impl<'a> HtmlToR3Transform<'a> {
         })
     }
 
+    /// Reads the structural directives of a node: the attributes of its template, the literal ones
+    /// before the bound ones, and its variables. More than one directive was reported already.
+    fn read_template_attrs(
+        &mut self,
+        attrs: std::vec::Vec<TemplateAttrInfo<'a>>,
+    ) -> (Vec<'a, R3TemplateAttr<'a>>, Vec<'a, R3Variable<'a>>) {
+        let mut results = std::vec::Vec::with_capacity(attrs.len());
+        // The last first, as the errors of each go to where Angular reports them.
+        for attr in attrs.iter().rev().filter(|attr| !attr.value.is_empty()) {
+            let value_span = attr.value_span.unwrap_or(attr.span);
+            // The key excludes the `*` prefix.
+            let key = attr.name.strip_prefix('*').unwrap_or(&attr.name);
+            let key_span = Span::new(attr.name_span.start + 1, attr.name_span.end);
+            let mark = self.error_mark();
+            let result = self.binding_parser.parse_template_bindings(
+                self.allocator.alloc_str(key),
+                attr.value.as_str(),
+                key_span,
+                value_span,
+            );
+
+            // Angular reports them at the whole attribute.
+            for error in result.errors {
+                self.report_binding_error(&error, attr.span);
+            }
+
+            // Forward warnings from template binding parsing
+            for warning in result.warnings {
+                self.binding_errors.push(crate::util::ParseError {
+                    span: self.error_span(value_span),
+                    msg: warning,
+                    level: crate::util::ParseErrorLevel::Warning,
+                });
+            }
+            self.move_errors(mark, attr.errors_at);
+            results.push(result.bindings);
+        }
+
+        let mut attributes = Vec::new_in(&self.allocator);
+        let mut inputs = Vec::new_in(&self.allocator);
+        let mut variables = Vec::new_in(&self.allocator);
+        for attr in &attrs {
+            if attr.value.is_empty() {
+                // No value - just add the directive name as a TextAttribute
+                let name = attr.name.strip_prefix('*').unwrap_or(&attr.name);
+                let name = Ident::from(self.allocator.alloc_str(name));
+                let key_span = Span::new(attr.name_span.start + 1, attr.name_span.end);
+                attributes.push(Self::template_binding_literal_attr(name, key_span));
+            } else if let Some(bindings) = results.pop() {
+                let value_span = attr.value_span.unwrap_or(attr.span);
+                let value = attr.value.as_str();
+                self.check_template_binding_names(&bindings, value, value_span.start);
+                self.add_template_bindings(bindings, &mut attributes, &mut inputs, &mut variables);
+            }
+        }
+        let mut template_attrs =
+            Vec::with_capacity_in(attributes.len() + inputs.len(), &self.allocator);
+        template_attrs.extend(attributes.into_iter().map(R3TemplateAttr::Text));
+        template_attrs.extend(inputs.into_iter().map(R3TemplateAttr::Bound));
+        (template_attrs, variables)
+    }
+
     /// Wraps a node in a template for structural directives.
     fn wrap_in_template(
         &mut self,
         node: R3Node<'a>,
         element: &HtmlElement<'a>,
-        template_attr: TemplateAttrInfo<'a>,
+        template_attrs: std::vec::Vec<TemplateAttrInfo<'a>>,
     ) -> R3Node<'a> {
         // Generate i18n metadata if we're inside an i18n block.
         // When inside an i18n block (i18n_depth > 0), each element gets a TagPlaceholder.
@@ -4833,72 +4887,6 @@ impl<'a> HtmlToR3Transform<'a> {
         let mut children = Vec::new_in(&self.allocator);
         children.push(node);
 
-        let mut attributes = Vec::new_in(&self.allocator);
-        let mut inputs = Vec::new_in(&self.allocator);
-        let mut variables = Vec::new_in(&self.allocator);
-
-        // Extract the directive name (strip the * prefix)
-        let directive_name: &str =
-            template_attr.name.strip_prefix('*').unwrap_or(&template_attr.name);
-        // Allocate the directive name in the arena for long-lived reference
-        let directive_name = self.allocator.alloc_str(directive_name);
-        let directive_name_atom = Ident::from(directive_name);
-
-        // Get the value span (if present)
-        let value_span = template_attr.value_span.unwrap_or(template_attr.span);
-        // Key span excludes the `*` prefix
-        let key_span = Span::new(template_attr.name_span.start + 1, template_attr.name_span.end);
-
-        // Parse template bindings if there's a value
-        let value_str = template_attr.value.as_str();
-        if !value_str.is_empty() {
-            // Parse the structural directive value
-            let mark = self.error_mark();
-            let result = self.binding_parser.parse_template_bindings(
-                directive_name,
-                value_str,
-                key_span,
-                value_span,
-            );
-
-            // Angular reports them at the whole attribute.
-            for error in result.errors {
-                self.report_binding_error(&error, template_attr.span);
-            }
-
-            // Forward warnings from template binding parsing
-            for warning in result.warnings {
-                self.binding_errors.push(crate::util::ParseError {
-                    span: self.error_span(value_span),
-                    msg: warning,
-                    level: crate::util::ParseErrorLevel::Warning,
-                });
-            }
-            self.move_errors(mark, template_attr.errors_at);
-
-            self.check_template_binding_names(&result.bindings, value_str, value_span.start);
-
-            self.add_template_bindings(
-                result.bindings,
-                &mut attributes,
-                &mut inputs,
-                &mut variables,
-            );
-        } else {
-            // No value - just add the directive name as a TextAttribute
-            // The source span should exclude the `*` prefix
-            let directive_source_span =
-                Span::new(template_attr.name_span.start + 1, template_attr.name_span.end);
-            attributes.push(R3TextAttribute {
-                name: directive_name_atom,
-                value: Ident::from(""),
-                source_span: directive_source_span,
-                key_span: Some(directive_source_span),
-                value_span: None,
-                i18n: None,
-            });
-        }
-
         // Get tag_name from the wrapped node (Element -> name, Template -> None)
         let tag_name = self.get_wrapped_tag_name(&children[0]);
 
@@ -4909,13 +4897,7 @@ impl<'a> HtmlToR3Transform<'a> {
 
         // The directive-related attributes go into template_attrs
         // The hoisted element attributes become the template's main attributes
-        let mut template_attrs: Vec<'a, R3TemplateAttr<'a>> = Vec::new_in(&self.allocator);
-        for attr in attributes {
-            template_attrs.push(R3TemplateAttr::Text(attr));
-        }
-        for input in inputs {
-            template_attrs.push(R3TemplateAttr::Bound(input));
-        }
+        let (template_attrs, variables) = self.read_template_attrs(template_attrs);
 
         let template = R3Template {
             tag_name,
@@ -4958,7 +4940,7 @@ impl<'a> HtmlToR3Transform<'a> {
         &mut self,
         node: R3Node<'a>,
         component: &HtmlComponent<'a>,
-        template_attr: TemplateAttrInfo<'a>,
+        template_attrs: std::vec::Vec<TemplateAttrInfo<'a>>,
     ) -> R3Node<'a> {
         // Generate i18n metadata if we're inside an i18n block.
         // When inside an i18n block (i18n_depth > 0), each element gets a TagPlaceholder.
@@ -4974,75 +4956,11 @@ impl<'a> HtmlToR3Transform<'a> {
         let mut children = Vec::new_in(&self.allocator);
         children.push(node);
 
-        let mut attributes = Vec::new_in(&self.allocator);
-        let mut inputs = Vec::new_in(&self.allocator);
-        let mut variables = Vec::new_in(&self.allocator);
-
-        // Extract the directive name (strip the * prefix)
-        let directive_name: &str =
-            template_attr.name.strip_prefix('*').unwrap_or(&template_attr.name);
-        let directive_name = self.allocator.alloc_str(directive_name);
-        let directive_name_atom = Ident::from(directive_name);
-
-        let value_span = template_attr.value_span.unwrap_or(template_attr.span);
-        let key_span = Span::new(template_attr.name_span.start + 1, template_attr.name_span.end);
-
-        let value_str = template_attr.value.as_str();
-        if !value_str.is_empty() {
-            let mark = self.error_mark();
-            let result = self.binding_parser.parse_template_bindings(
-                directive_name,
-                value_str,
-                key_span,
-                value_span,
-            );
-
-            // Angular reports them at the whole attribute.
-            for error in result.errors {
-                self.report_binding_error(&error, template_attr.span);
-            }
-
-            for warning in result.warnings {
-                self.binding_errors.push(crate::util::ParseError {
-                    span: self.error_span(value_span),
-                    msg: warning,
-                    level: crate::util::ParseErrorLevel::Warning,
-                });
-            }
-            self.move_errors(mark, template_attr.errors_at);
-
-            self.check_template_binding_names(&result.bindings, value_str, value_span.start);
-
-            self.add_template_bindings(
-                result.bindings,
-                &mut attributes,
-                &mut inputs,
-                &mut variables,
-            );
-        } else {
-            let directive_source_span =
-                Span::new(template_attr.name_span.start + 1, template_attr.name_span.end);
-            attributes.push(R3TextAttribute {
-                name: directive_name_atom,
-                value: Ident::from(""),
-                source_span: directive_source_span,
-                key_span: Some(directive_source_span),
-                value_span: None,
-                i18n: None,
-            });
-        }
-
         let tag_name = self.get_wrapped_tag_name(&children[0]);
         let (hoisted_attributes, hoisted_inputs, hoisted_outputs) =
             self.get_hoisted_attrs_from_node(&children[0]);
 
-        let mut template_attrs: Vec<'a, R3TemplateAttr<'a>> = Vec::new_in(&self.allocator);
-        for attr in attributes {
-            template_attrs.push(R3TemplateAttr::Text(attr));
-        }
-        for input in inputs {
-            template_attrs.push(R3TemplateAttr::Bound(input));
-        }
+        let (template_attrs, variables) = self.read_template_attrs(template_attrs);
 
         let template = R3Template {
             tag_name,
@@ -5118,6 +5036,7 @@ impl<'a> HtmlToR3Transform<'a> {
     fn get_wrapped_tag_name(&self, node: &R3Node<'a>) -> Option<Ident<'a>> {
         match node {
             R3Node::Element(elem) => Some(elem.name),
+            R3Node::Component(component) => component.tag_name,
             R3Node::Template(_) => None,
             // Content has a readonly name = 'ng-content' in TypeScript
             R3Node::Content(_) => Some(Ident::from("ng-content")),
@@ -5260,19 +5179,22 @@ impl<'a> HtmlToR3Transform<'a> {
         node: &R3Node<'a>,
     ) -> (Vec<'a, R3TextAttribute<'a>>, Vec<'a, R3BoundAttribute<'a>>, Vec<'a, R3BoundEvent<'a>>)
     {
-        match node {
-            R3Node::Element(elem) => {
-                let attrs = self.filter_animation_attributes(&elem.attributes);
-                let inputs = self.filter_animation_inputs(&elem.inputs);
-                let outputs = self.copy_bound_events(&elem.outputs);
-                (attrs, inputs, outputs)
+        let (attributes, inputs, outputs) = match node {
+            R3Node::Element(node) => (&node.attributes, &node.inputs, &node.outputs),
+            R3Node::Component(node) => (&node.attributes, &node.inputs, &node.outputs),
+            _ => {
+                return (
+                    Vec::new_in(&self.allocator),
+                    Vec::new_in(&self.allocator),
+                    Vec::new_in(&self.allocator),
+                );
             }
-            _ => (
-                Vec::new_in(&self.allocator),
-                Vec::new_in(&self.allocator),
-                Vec::new_in(&self.allocator),
-            ),
-        }
+        };
+        (
+            self.filter_animation_attributes(attributes),
+            self.filter_animation_inputs(inputs),
+            self.copy_bound_events(outputs),
+        )
     }
 
     /// Creates a shallow copy of bound events.
