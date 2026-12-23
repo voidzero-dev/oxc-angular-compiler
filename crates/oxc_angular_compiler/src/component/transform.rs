@@ -2181,30 +2181,49 @@ fn names_enclosing_binding(
     reads.found
 }
 
-/// Every identifier a file has, like TypeScript's `SourceFile.identifiers`.
+/// Collects the identifiers of a file that a generated namespace alias can collide
+/// with (see [`has_alias_prefix`]).
 #[derive(Default)]
 struct FileIdentifiers(rustc_hash::FxHashSet<String>);
 
-impl<'a> oxc_ast_visit::Visit<'a> for FileIdentifiers {
-    fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
-        self.0.insert(it.name.to_string());
-    }
-    fn visit_binding_identifier(&mut self, it: &oxc_ast::ast::BindingIdentifier<'a>) {
-        self.0.insert(it.name.to_string());
-    }
-    fn visit_identifier_name(&mut self, it: &oxc_ast::ast::IdentifierName<'a>) {
-        self.0.insert(it.name.to_string());
-    }
-    fn visit_label_identifier(&mut self, it: &oxc_ast::ast::LabelIdentifier<'a>) {
-        self.0.insert(it.name.to_string());
+impl FileIdentifiers {
+    fn add(&mut self, name: &str) {
+        if has_alias_prefix(name.as_bytes()) {
+            self.0.insert(name.to_string());
+        }
     }
 }
 
-/// Every identifier the file declares or references (TypeScript's
-/// `SourceFile.identifiers`), used to keep generated names from colliding.
+/// Whether `name` starts like the namespace aliases the compiler generates: `i0`,
+/// `i1`, ..., and `i0_1`, `i0_2`, ... for one that is taken.
+fn has_alias_prefix(name: &[u8]) -> bool {
+    matches!(name, [b'i', b'0'..=b'9', ..])
+}
+
+impl<'a> oxc_ast_visit::Visit<'a> for FileIdentifiers {
+    fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
+        self.add(&it.name);
+    }
+    fn visit_binding_identifier(&mut self, it: &oxc_ast::ast::BindingIdentifier<'a>) {
+        self.add(&it.name);
+    }
+    fn visit_identifier_name(&mut self, it: &oxc_ast::ast::IdentifierName<'a>) {
+        self.add(&it.name);
+    }
+    fn visit_label_identifier(&mut self, it: &oxc_ast::ast::LabelIdentifier<'a>) {
+        self.add(&it.name);
+    }
+}
+
+/// The identifiers the file declares or references (TypeScript's
+/// `SourceFile.identifiers`) that a generated namespace alias can collide with.
 fn file_identifiers(program: &oxc_ast::ast::Program<'_>) -> rustc_hash::FxHashSet<String> {
     let mut identifiers = FileIdentifiers::default();
-    oxc_ast_visit::Visit::visit_program(&mut identifiers, program);
+    // An identifier can be written with `\u` escapes.
+    let source = program.source_text.as_bytes();
+    if source.windows(2).any(|pair| has_alias_prefix(pair) || pair == br"\u") {
+        oxc_ast_visit::Visit::visit_program(&mut identifiers, program);
+    }
     identifiers.0
 }
 
