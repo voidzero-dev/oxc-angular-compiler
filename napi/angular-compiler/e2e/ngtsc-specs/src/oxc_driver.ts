@@ -223,6 +223,8 @@ class OxcProgram {
   }
 
   hmrUpdate(fileName: string, className: string): string | null {
+    // The binding leaves it to its caller to ask only when HMR is on.
+    if (this.options['_enableHmr'] !== true) return null
     const source = this.tsProgram.getSourceFile(fileName)!
     const file = this.disk.toDisk(source.fileName)
     const options = toTransformOptions(this.options, this.rootDirs, file, this.tsconfigPath)
@@ -230,14 +232,7 @@ class OxcProgram {
       source.fileName,
       new Map(),
       (found) =>
-        compileComponentHmrUpdateSync(
-          source.text,
-          file,
-          className,
-          { ...options, hmr: true },
-          found as never,
-          {},
-        ),
+        compileComponentHmrUpdateSync(source.text, file, className, options, found as never, {}),
       ({ missingTemplateUrl, missingStyleUrls }) => ({
         templates: missingTemplateUrl == null ? [] : [missingTemplateUrl],
         styles: missingStyleUrls,
@@ -269,15 +264,18 @@ class OxcProgram {
     let file: ts.SourceFile | undefined
     let start: number | undefined
     let length: number | undefined
-    const [label] = error.labels
+    const [label, ...related] = error.labels
+    // Labels count bytes.
+    const bytes = Buffer.from(source.text)
+    const spanOf = (span: { start: number; end: number }) => ({
+      start: bytes.toString('utf8', 0, span.start).length,
+      length: bytes.toString('utf8', span.start, span.end).length,
+    })
     // `file:line:column`, the position ngc prints. It is the only one for external templates.
     const position = /^(.+):(\d+):(\d+)$/.exec(error.helpMessage ?? '')
     if (label !== undefined) {
-      // Labels count bytes.
-      const bytes = Buffer.from(source.text)
       file = source
-      start = bytes.toString('utf8', 0, label.start).length
-      length = bytes.toString('utf8', label.start, label.end).length
+      ;({ start, length } = spanOf(label))
     } else if (position !== null) {
       const url = position[1]
       const path = resources.get(url) ?? this.disk.fromDisk(url)
@@ -288,20 +286,42 @@ class OxcProgram {
       start = file.getPositionOfLineAndCharacter(Number(position[2]) - 1, Number(position[3]) - 1)
       length = 0
     }
-    const code = /^NG(\d+)$/.exec(error.code?.name ?? '')
+    const category =
+      error.severity === 'Error'
+        ? ts.DiagnosticCategory.Error
+        : error.severity === 'Warning'
+          ? ts.DiagnosticCategory.Warning
+          : ts.DiagnosticCategory.Message
+    const name = /^NG(\d+)$/.exec(error.code?.name ?? '')
+    const code = name === null ? 0 : ngErrorCode(Number(name[1]))
+    const messageText = this.fromDisk(error.message)
+    // ngtsc puts its advice in a chained message, and other places in related information.
+    const advice = position === null ? error.helpMessage : null
     return {
       source: 'ngtsc',
-      category:
-        error.severity === 'Error'
-          ? ts.DiagnosticCategory.Error
-          : error.severity === 'Warning'
-            ? ts.DiagnosticCategory.Warning
-            : ts.DiagnosticCategory.Message,
-      code: code === null ? 0 : ngErrorCode(Number(code[1])),
-      messageText: this.fromDisk(error.message),
+      category,
+      code,
+      messageText:
+        advice == null
+          ? messageText
+          : {
+              messageText,
+              category,
+              code,
+              next: [{ messageText: advice, category: ts.DiagnosticCategory.Message, code: 0 }],
+            },
       file,
       start,
       length,
+      ...(related.length > 0 && {
+        relatedInformation: related.map((span) => ({
+          category: ts.DiagnosticCategory.Message,
+          code: 0,
+          messageText: span.message ?? '',
+          file: source,
+          ...spanOf(span),
+        })),
+      }),
     }
   }
 

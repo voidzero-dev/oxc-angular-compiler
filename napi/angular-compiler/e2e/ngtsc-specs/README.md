@@ -40,6 +40,11 @@ Upstream also relaxes assertions for its preprocessor in a few files. The harnes
 `compliance/partial` is the harness's own spec for the `GOLDEN_PARTIAL.js` files, which upstream
 checks in Bazel. `compliance/linked` runs the golden files through Oxc's linker.
 
+`compliance/full-masked` is `compliance/full` without the differences that
+`e2e/compare/fixtures/known-differences.ts` documents and most components and NgModules have
+(`dependencies` and the guard of `ɵɵsetNgModuleScope`; see `src/normalizer.ts`). Look there for
+other differences of a spec that fails in `compliance/full`.
+
 Upstream repeats the `ngtsc` and `typecheck` specs for four mock file systems. Those cover ngtsc's
 path handling, so only the native one runs.
 
@@ -53,16 +58,20 @@ comments, imports and structure stay as Oxc emitted them, and user code stays as
 
 ## Known failures
 
-`expectations/oxc.json` lists the specs that fail with Oxc, grouped by cause:
+`expectations/oxc.json` lists the specs that fail with Oxc, grouped by cause. A spec is in several
+groups when it has several causes. Each group has a category:
 
+- `DIVERGENCE`: Oxc behaves differently, or does not support an option. The groups whose names
+  start with `documented-` are deliberate; their reasons name the entry in `known-differences.ts`.
 - `needs-type-checker`: the spec asks for something only type checking gives.
 - `api-not-applicable`: it tests an ngtsc API Oxc has no counterpart of (docs extraction, the
-  indexer, the `xi18n` command, reuse of a `ts.Program`).
-- `cosmetic`: the output differs only in how the same syntax is printed.
-- `DIVERGENCE`: Oxc behaves differently.
+  indexer, the `xi18n` command, the `TemplateTypeChecker`, reuse of a `ts.Program`).
+- `cosmetic`: the output differs only in how the same syntax is printed. There are none: `print.ts`
+  should be able to rule them out.
 
 After a fix, `pnpm specs oxc --update` removes what passes now. New failures land in an
-`untriaged` group, and runs fail until each has a cause.
+`untriaged` group, and runs fail until each has a cause. The table a run prints counts a spec once
+per category.
 
 ## How it runs
 
