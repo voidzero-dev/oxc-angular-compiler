@@ -5051,6 +5051,7 @@ fn transform_angular_file_aot(
         source,
         semantic.scoping(),
         &jit_signal_input_fields(&parser_ret.program, &string_consts),
+        options.angular_version,
     );
     // A read of the file's own ambient `const enum` (`NS.E.K`, `G.A` of a
     // `declare global` block, `E.K` of a `declare const enum`) is inlined like

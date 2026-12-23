@@ -230,6 +230,30 @@ impl AngularVersion {
         self.cmp_release(&Self::new(21, 2, 0).with_prerelease(Prerelease::Next(2))).is_ge()
     }
 
+    /// Check if ngtsc's `signalMetadataTransform` names the signals that
+    /// `function` of `@angular/core` or `@angular/common` creates (checked
+    /// against the published compilers; `None` for the transform itself).
+    pub fn names_signals_of(&self, function: Option<&str>) -> bool {
+        let next =
+            |major, minor, n| Self::new(major, minor, 0).with_prerelease(Prerelease::Next(n));
+        match function {
+            Some("linkedSignal") => self.fixed_since(&[Self::new(20, 3, 3), next(21, 0, 6)]),
+            Some("resource" | "httpResource") => self.is_at_least(21, 0, 1),
+            Some("afterRenderEffect") => self.fixed_since(&[Self::new(22, 2, 1), next(22, 3, 0)]),
+            _ => self.cmp_release(&next(20, 1, 0)).is_ge(),
+        }
+    }
+
+    /// Check if ngtsc's `signalMetadataTransform` also names a required query
+    /// (`viewChild.required('x')`; v22.0.6+ / v22.1.0-next.5+). Before, it
+    /// took the locator for the options of the call and left it alone.
+    pub fn names_required_queries(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(22, 0, 6),
+            Self::new(22, 1, 0).with_prerelease(Prerelease::Next(5)),
+        ])
+    }
+
     /// Check if this version emits control instructions at all (v21.2.0+).
     ///
     /// Angular's `specializeControlProperties` phase and the
