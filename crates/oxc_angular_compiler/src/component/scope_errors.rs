@@ -447,6 +447,9 @@ pub(super) fn provider_errors<'a>(
     }
     let evaluator = Evaluator::this_file(consts);
     let value = evaluator.evaluate(expr);
+    if !matches!(value, Value::Array(_)) {
+        return std::vec::Vec::new();
+    }
     let mut check =
         Check { consts, evaluator, providers: expr.span(), errors: std::vec::Vec::new() };
     check.check(&value, Some(expr));

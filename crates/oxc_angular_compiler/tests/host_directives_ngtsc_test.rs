@@ -104,6 +104,19 @@ fn partial_writes_field_then_alias() {
 }
 
 #[test]
+fn a_mapping_that_is_no_array_is_left_out() {
+    let source = r"@Directive() export class H { @Input() color: any; }
+@Component({ selector: 'c', template: '', hostDirectives: [{ directive: H, inputs: 'color' as any }] }) export class Cmp {}
+@Directive({ hostDirectives: [{ directive: H, inputs: 1 as any, outputs: [] }] }) export class Dir {}";
+    let full = transform(source, CompilationMode::Full);
+    assert_has(&full.code, "i0.ɵɵHostDirectivesFeature([H])");
+    assert_has(&full.code, "i0.ɵɵHostDirectivesFeature([{ directive: H }])");
+    let partial = transform(source, CompilationMode::Partial);
+    let written = squash("hostDirectives: [{ directive: H }]");
+    assert_eq!(squash(&partial.code).matches(&written).count(), 2, "{}", partial.code);
+}
+
+#[test]
 fn partial_mapping_duplicates_and_several_pairs() {
     let source = r"@Directive({ selector: '[l]' }) export class L { @Input() color: string; @Input() x: string; @Output() changed = new EventEmitter(); }
 @Component({ selector: 'c', template: '', hostDirectives: [{ directive: L, inputs: ['color: c', 'x: y'], outputs: ['changed'] }] }) export class Cmp {}

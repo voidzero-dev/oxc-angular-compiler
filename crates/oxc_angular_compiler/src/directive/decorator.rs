@@ -3521,7 +3521,7 @@ pub struct HostDirectiveEntry<'a> {
     /// Written as `forwardRef(() => X)` (ngtsc's synthetic reference).
     pub is_forward_reference: bool,
     /// The `inputs` mappings as (publicName, internalName) pairs, or `None`
-    /// when the entry has no `inputs` key.
+    /// when the entry has no `inputs` array.
     pub inputs: Option<Vec<'a, (Ident<'a>, Ident<'a>)>>,
     /// The `outputs` mappings, like `inputs`.
     pub outputs: Option<Vec<'a, (Ident<'a>, Ident<'a>)>>,
@@ -3531,7 +3531,7 @@ pub struct HostDirectiveEntry<'a> {
 }
 
 impl HostDirectiveEntry<'_> {
-    /// Whether `inputs` or `outputs` was written, even as an empty array.
+    /// Whether `inputs` or `outputs` was written as an array, even an empty one.
     pub fn has_mapping_keys(&self) -> bool {
         self.inputs.is_some() || self.outputs.is_some()
     }
@@ -3542,8 +3542,6 @@ impl HostDirectiveEntry<'_> {
 /// `directive` or mapping array all work, and with its forward-ref resolver,
 /// so `forwardRef(() => X)` (`@angular/core`'s) resolves to `X`. Empty when
 /// the array has an error (see [`host_directives_error`]).
-///
-/// A mapping that isn't an array is ignored, as ngtsc does.
 pub fn evaluate_host_directives<'a>(
     allocator: &'a Allocator,
     expr: &'a Expression<'a>,
@@ -3636,10 +3634,11 @@ fn read_host_directives<'a>(
                     error(message, class)
                 })?;
             let mappings = |key: &str| {
-                let Some(prop) = value.prop(key) else { return Ok(None) };
-                if let Value::Array(mappings) = &prop.value
-                    && let Some(at) = mappings.iter().position(|mapping| mapping.as_str().is_none())
-                {
+                // As in ngtsc, a value that isn't an array names no mappings.
+                let Some(Value::Array(values)) = value.prop(key).map(|prop| &prop.value) else {
+                    return Ok(None);
+                };
+                if let Some(at) = values.iter().position(|mapping| mapping.as_str().is_none()) {
                     let subject = format!(
                         "@Directive.hostDirectives.{}.{}",
                         entry.name,
@@ -3647,10 +3646,9 @@ fn read_host_directives<'a>(
                     );
                     let message =
                         || format!("Failed to resolve {subject} at position {at} to a string");
-                    let value = &mappings[at];
-                    return Err(value_error(&subject, message, value, expr.span(), consts));
+                    return Err(value_error(&subject, message, &values[at], expr.span(), consts));
                 }
-                Ok(Some(host_directive_mappings(allocator, &prop.value)))
+                Ok(Some(host_directive_mappings(allocator, values)))
             };
             let (inputs, outputs) = (mappings("inputs")?, mappings("outputs")?);
             entry.is_forward_reference = is_forward_reference;
@@ -3767,20 +3765,18 @@ fn member_path<'a>(expr: &'a Expression<'a>) -> Option<(&'a str, std::vec::Vec<&
 /// position and its last alias, and array-index fields come first.
 fn host_directive_mappings<'a>(
     allocator: &'a Allocator,
-    value: &Value<'a>,
+    mappings: &[Value<'a>],
 ) -> Vec<'a, (Ident<'a>, Ident<'a>)> {
     let alloc = |s: &str| Ident::from(allocator.alloc_str(s));
     // (internalName, publicName) while collecting, keyed like the object.
     let mut by_field: Vec<'a, (Ident<'a>, Ident<'a>)> = Vec::new_in(&allocator);
-    if let Value::Array(values) = value {
-        for mapping in values.iter().filter_map(Value::as_str) {
-            let mut parts = mapping.split(':').map(str::trim);
-            let field = parts.next().unwrap_or_default();
-            let alias = parts.next().unwrap_or(field);
-            match by_field.iter_mut().find(|(f, _)| f.as_str() == field) {
-                Some(entry) => entry.1 = alloc(alias),
-                None => by_field.push((alloc(field), alloc(alias))),
-            }
+    for mapping in mappings.iter().filter_map(Value::as_str) {
+        let mut parts = mapping.split(':').map(str::trim);
+        let field = parts.next().unwrap_or_default();
+        let alias = parts.next().unwrap_or(field);
+        match by_field.iter_mut().find(|(f, _)| f.as_str() == field) {
+            Some(entry) => entry.1 = alloc(alias),
+            None => by_field.push((alloc(field), alloc(alias))),
         }
     }
     super::metadata::sort_like_object_keys(&mut by_field, |key| key);
