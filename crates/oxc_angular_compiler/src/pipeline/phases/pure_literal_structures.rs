@@ -151,6 +151,8 @@ fn is_constant_expression(expr: &AngularExpression<'_>) -> bool {
     match expr {
         // Literals are constant
         AngularExpression::LiteralPrimitive(_) => true,
+        // So is a regex the pool did not take (`/a/g`)
+        AngularExpression::RegularExpressionLiteral(_) => true,
         // Empty expression is constant
         AngularExpression::Empty(_) => true,
         // Nested arrays are constant if all elements are constant

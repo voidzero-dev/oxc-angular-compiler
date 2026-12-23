@@ -1480,6 +1480,16 @@ fn convert_ast_for_pure_function_body<'a>(
                 &allocator,
             ))
         }
+        AngularExpression::RegularExpressionLiteral(regex) => {
+            OutputExpression::RegularExpressionLiteral(Box::new_in(
+                crate::output::ast::RegularExpressionLiteralExpr {
+                    body: regex.body,
+                    flags: regex.flags,
+                    source_span: None,
+                },
+                &allocator,
+            ))
+        }
         AngularExpression::Empty(_) => OutputExpression::Literal(Box::new_in(
             LiteralExpr { value: LiteralValue::Undefined, source_span: None },
             &allocator,

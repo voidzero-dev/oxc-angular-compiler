@@ -64,8 +64,8 @@ pub struct ConstantPool<'a> {
     claimed_names: FxHashMap<String, u32>,
     /// Literals pooled by `get_const_literal`, by key.
     literals: FxHashMap<String, PooledLiteral<'a>>,
-    /// Pure functions pooled by `pool_pure_function`, including the earlier
-    /// classes' of the file, by key.
+    /// Pure functions pooled by `pool_pure_function` and regular expressions
+    /// pooled by `pool_regex`, including the earlier classes' of the file, by key.
     shared_constants: FxHashMap<String, Ident<'a>>,
     /// The functions declared by `get_shared_function_reference`, including
     /// the earlier classes' of the file, whose statements may have left
@@ -235,34 +235,27 @@ impl<'a> ConstantPool<'a> {
         self.values.get(index as usize)
     }
 
-    /// Pools a regular expression literal and returns its index.
+    /// Pools a regular expression literal and returns the constant's name.
     ///
-    /// Only non-global regexes should be pooled (caller responsibility to check).
-    pub fn pool_regex(&mut self, body: &str, flags: Option<&str>) -> u32 {
-        // Create a key for deduplication
-        let key = format!("/{}/{}", body, flags.unwrap_or(""));
-
-        // Check if already pooled (using strings map for simplicity)
-        if let Some(pooled) = self.strings.get(&key) {
-            return pooled.index;
+    /// Only a regex without state should be pooled (the caller checks its flags).
+    /// An equal regex an earlier class of the file pooled is reused, as Angular's
+    /// `getSharedConstant` does; that class declares it.
+    pub fn pool_regex(&mut self, body: Ident<'a>, flags: Option<Ident<'a>>) -> Ident<'a> {
+        let key = format!("re:/{}/{}", body, flags.as_deref().unwrap_or(""));
+        if let Some(name) = self.shared_constants.get(&key) {
+            return *name;
         }
 
         let index = self.values.len() as u32;
         let name = self.generate_name("_c");
-        let body_atom = Ident::from(self.allocator.alloc_str(body));
-        let flags_atom = flags.map(|f| Ident::from(self.allocator.alloc_str(f)));
-
         self.push_value(PooledConstant {
-            name: name.clone(),
+            name,
             value: PooledValue { index },
-            kind: PooledConstantKind::RegularExpression(RegexConstant {
-                body: body_atom,
-                flags: flags_atom,
-            }),
+            kind: PooledConstantKind::RegularExpression(RegexConstant { body, flags }),
         });
 
-        self.strings.insert(key, PooledValue { index });
-        index
+        self.shared_constants.insert(key, name);
+        name
     }
 
     /// Pools a pure function and returns its index and generated name.

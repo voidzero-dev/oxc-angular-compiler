@@ -992,7 +992,7 @@ fn literals_compile_like_ngc() {
         (r"`A${a}\uD83D`", "`A${ctx.a}\u{fffd}`"),
         (r"a`\uD83D`", "ctx.a`\u{fffd}`"),
         (r"a`a${a}\uD83D`", "ctx.a`a${ctx.a}\u{fffd}`"),
-        ("a ? /x/ : 1", "(ctx.a? /x/: 1)"),
+        ("a ? /x/ : 1", "(ctx.a? _c0: 1)"),
     ] {
         let code = compiled(&format!("<p [x]=\"{expression}\"></p>"));
         let expected = format!("\u{275}\u{275}domProperty(\"x\",{value})");
