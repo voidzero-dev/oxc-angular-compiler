@@ -72,7 +72,9 @@ async function compile(
   const withoutHmr = transformAngularFileSync(code, FILE, { ...options, hmr: false })
   expect(withoutHmr.errors).toEqual([])
   const { code: withHmr } = transformAngularFileSync(code, FILE, options)
-  const passed = /ɵɵreplaceMetadata\(X,\s*m\.default,\s*(\[[^\]]*\]),\s*(\[[^\]]*\]),/.exec(withHmr)!
+  const passed = /ɵɵreplaceMetadata\(X,\s*m\.default,\s*(\[[^\]]*\]),\s*(\[[^\]]*\]),/.exec(
+    withHmr,
+  )!
   const file = join(TMP, `component-${nextFile++}.ts`)
   writeFileSync(
     file,
@@ -119,9 +121,7 @@ async function expectUpdateMatchesTransform(code: string, options: TransformOpti
   type.ɵcmp.tView ??= {}
   const applyMetadata = await loadUpdateModule(result.hmrModule)
   ;(core as any).ɵɵreplaceMetadata(type, applyMetadata, namespaces, locals)
-  expect(squash(templateSource(type.ɵcmp.template))).toBe(
-    squash(templateSource(result.templateJs)),
-  )
+  expect(squash(templateSource(type.ɵcmp.template))).toBe(squash(templateSource(result.templateJs)))
   expect(type.ɵcmp.decls).toBe(fresh.ɵcmp.decls)
   expect(type.ɵcmp.vars).toBe(fresh.ɵcmp.vars)
   expect(consts(type)).toEqual(consts(fresh))
