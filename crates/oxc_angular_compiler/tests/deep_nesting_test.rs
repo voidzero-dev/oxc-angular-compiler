@@ -420,6 +420,37 @@ fn lower_limits_need_a_small_stack() {
     });
 }
 
+/// The queries of a class are created by one chain of calls (`ɵɵviewQuery(…)(…)…`),
+/// a call inside the other for each query. The chain is built and printed in a loop:
+/// any number of queries compiles on a default stack.
+#[test]
+fn many_queries_compile_on_a_default_stack() {
+    let count = 5_000;
+    let field = |i: usize| match i % 4 {
+        0 => format!("@ViewChild('r{i}') q{i};\n"),
+        1 => format!("q{i} = viewChildren('r{i}');\n"),
+        2 => format!("@ContentChild('r{i}') q{i};\n"),
+        _ => format!("q{i} = contentChildren('r{i}');\n"),
+    };
+    let source = format!(
+        "import {{ Component, ContentChild, ViewChild, contentChildren, viewChildren }} from \
+         '@angular/core';\n\
+         @Component({{ selector: 'x-a', template: '' }})\nexport class A {{\n{}}}\n",
+        (0..4 * count).map(field).collect::<String>()
+    );
+    on_stack(DEFAULT_STACK, || {
+        let allocator = Allocator::default();
+        let result = transform_angular_file(&allocator, "/x/a.ts", &source, None, None);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        for name in ["ɵɵviewQuery", "ɵɵviewQuerySignal", "ɵɵcontentQuery", "ɵɵcontentQuerySignal"]
+        {
+            let chain = result.code.split(&format!("i0.{name}(")).nth(1).expect(name);
+            let chain = chain.split(";\n").next().expect(name);
+            assert_eq!(chain.matches(")(").count(), count - 1, "{name}");
+        }
+    });
+}
+
 /// An ICU and each of its cases are a level each.
 #[test]
 fn icu_cases_count_as_levels() {

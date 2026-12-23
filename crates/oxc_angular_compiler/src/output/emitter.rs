@@ -879,22 +879,7 @@ impl JsEmitter {
                     }
                 }
             }
-            OutputExpression::InvokeFunction(e) => {
-                // Emit /*@__PURE__*/ annotation if this is a pure call
-                if e.pure {
-                    ctx.print("/*@__PURE__*/ ");
-                }
-                self.visit_receiver(&e.fn_expr, ctx);
-                // Map the function call to its source location
-                // Use optional chaining syntax if this is an optional call
-                if e.optional {
-                    ctx.print_with_span("?.(", source_span);
-                } else {
-                    ctx.print_with_span("(", source_span);
-                }
-                self.visit_all_expressions(&e.args, ctx, ",");
-                ctx.print(")");
-            }
+            OutputExpression::InvokeFunction(e) => self.visit_call(e, ctx),
             OutputExpression::Instantiate(e) => {
                 ctx.print_with_span("new ", source_span);
                 // A user `useClass` like `makeClass()` must not take the
@@ -1102,6 +1087,39 @@ impl JsEmitter {
     /// Visits the receiver of a property or keyed read, or the callee of a call.
     fn visit_receiver(&self, receiver: &OutputExpression<'_>, ctx: &mut EmitterContext) {
         self.visit_parenthesized_if(!is_left_hand_side(receiver), receiver, ctx);
+    }
+
+    /// Visits a call. The calls of a chain (`ɵɵviewQuery(a)(b)…` has one for each query of the
+    /// class) are visited in a loop, so that a long chain needs no deep stack.
+    fn visit_call(&self, mut call: &super::ast::InvokeFunctionExpr<'_>, ctx: &mut EmitterContext) {
+        let mut outer_calls = Vec::new();
+        loop {
+            // Emit /*@__PURE__*/ annotation if this is a pure call
+            if call.pure {
+                ctx.print("/*@__PURE__*/ ");
+            }
+            let OutputExpression::InvokeFunction(callee) = &*call.fn_expr else { break };
+            outer_calls.push(call);
+            call = callee;
+        }
+        self.visit_receiver(&call.fn_expr, ctx);
+        self.visit_call_arguments(call, ctx);
+        while let Some(call) = outer_calls.pop() {
+            self.visit_call_arguments(call, ctx);
+        }
+    }
+
+    fn visit_call_arguments(
+        &self,
+        call: &super::ast::InvokeFunctionExpr<'_>,
+        ctx: &mut EmitterContext,
+    ) {
+        // Map the function call to its source location
+        let source_span = call.source_span.and_then(|span| ctx.span_to_source_span(span));
+        // Use optional chaining syntax if this is an optional call
+        ctx.print_with_span(if call.optional { "?.(" } else { "(" }, source_span);
+        self.visit_all_expressions(&call.args, ctx, ",");
+        ctx.print(")");
     }
 
     /// Visits the operand of a unary operator. Of the expressions that don't print their
