@@ -813,11 +813,12 @@ pub(crate) fn component_errors<'a>(
         return ComponentErrors::default();
     };
     let missing_template = || {
-        ng_error(
-            ErrorCode::ComponentMissingTemplate,
-            "@Component is missing a template. Add either a `template` or `templateUrl`",
-        )
-        .with_label(decorator.span)
+        let message = if angular_version.is_none_or(|v| v.names_template_fields()) {
+            "@Component is missing a template. Add either a `template` or `templateUrl`"
+        } else {
+            "component is missing a template"
+        };
+        ng_error(ErrorCode::ComponentMissingTemplate, message).with_label(decorator.span)
     };
     let Some(config) = crate::directive::class_decorator_config(decorator) else {
         let errors = vec![missing_template()];

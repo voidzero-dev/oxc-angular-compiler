@@ -241,6 +241,12 @@ impl AngularVersion {
         self.cmp_release(&Self::new(20, 1, 0).with_prerelease(Prerelease::Next(0))).is_ge()
     }
 
+    /// Check if a component without a template is told which fields it can have
+    /// (v21.1.0-rc.0+). Before, ngtsc says "component is missing a template".
+    pub fn names_template_fields(&self) -> bool {
+        self.cmp_release(&Self::new(21, 1, 0).with_prerelease(Prerelease::Rc(0))).is_ge()
+    }
+
     /// Check if the `.d.ts` types `ɵprov` as `ɵɵInjectableDeclaration<any>`
     /// (`createInjectableType`), first in 22.2.0-next.6. Every older version,
     /// 22.2.0-next.5 included, writes the class (published
