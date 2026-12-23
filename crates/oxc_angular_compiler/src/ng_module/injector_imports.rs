@@ -39,7 +39,7 @@ use rustc_hash::FxHashSet;
 use super::decorator::{NgModuleMetadata, find_ng_module_decorator};
 use super::module_with_providers::{MwpModule, static_method_ng_module, top_level_const_init};
 use crate::component::ImportedName;
-use crate::directive::{StringConsts, angular_core_identifier, find_angular_class_decorator};
+use crate::directive::{StringConsts, find_angular_class_decorator};
 use crate::output::ast::{LiteralArrayExpr, OutputExpression, ReadPropExpr, ReadVarExpr};
 
 /// How deep `const` lists and imports are followed in this file.
@@ -244,19 +244,7 @@ fn forward_ref_target<'s>(
     expr: &'s Expression<'s>,
     consts: &StringConsts<'_>,
 ) -> Option<&'s Expression<'s>> {
-    let Expression::CallExpression(call) = expr else { return None };
-    let Expression::Identifier(callee) = call.callee.get_inner_expression() else { return None };
-    angular_core_identifier(&callee.name, Some(consts), &["forwardRef"])?;
-    match call.arguments.first()?.as_expression()?.get_inner_expression() {
-        Expression::ArrowFunctionExpression(arrow) => arrow.get_expression(),
-        Expression::FunctionExpression(function) => {
-            match function.body.as_ref()?.statements.as_slice() {
-                [Statement::ReturnStatement(ret)] => ret.argument.as_ref(),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
+    crate::directive::try_unwrap_forward_ref(expr, Some(consts))
 }
 
 /// What a class of this file is to an NgModule's lists, by its Angular

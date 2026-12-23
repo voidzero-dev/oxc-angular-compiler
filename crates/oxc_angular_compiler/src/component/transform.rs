@@ -7279,10 +7279,10 @@ fn scope_dependencies<'a>(
 #[expect(clippy::too_many_arguments)]
 fn resolve_ng_module_lists<'a>(
     allocator: &'a Allocator,
-    program: &Program<'_>,
-    class: &oxc_ast::ast::Class<'_>,
+    program: &'a Program<'a>,
+    class: &'a oxc_ast::ast::Class<'a>,
     metadata: &mut crate::ng_module::NgModuleMetadata<'a>,
-    string_consts: &crate::directive::StringConsts<'_>,
+    string_consts: &crate::directive::StringConsts<'a>,
     import_map: &ImportMap<'_>,
     import_elision: &ImportElisionAnalyzer<'_>,
     #[cfg(feature = "cross_file_elision")] analyzer: Option<(&CrossFileAnalyzer, &str, &str)>,
@@ -7303,12 +7303,6 @@ fn resolve_ng_module_lists<'a>(
     let binding = |name: &str| match import_map.get(&Ident::from(name)) {
         Some(info) if info.is_type_only => Binding::Other,
         Some(info) if !info.is_named_import => Binding::Namespace,
-        Some(info)
-            if info.source_module == "@angular/core"
-                && info.imported_name.as_ref().is_some_and(|name| name == "forwardRef") =>
-        {
-            Binding::ForwardRef
-        }
         Some(_) => Binding::Import { kept: !import_elision.should_elide(name) },
         None => Binding::Other,
     };
@@ -7322,17 +7316,10 @@ fn resolve_ng_module_lists<'a>(
     let resolve_imported = resolve.as_ref().map(|resolve| resolve as ResolveImported<'_>);
     #[cfg(not(feature = "cross_file_elision"))]
     let resolve_imported = None;
-    let current = [
-        &metadata.bootstrap[..],
-        &metadata.declarations[..],
-        &metadata.imports[..],
-        &metadata.exports[..],
-    ];
     let lists = read_module_lists(
         program,
         class,
         string_consts,
-        current,
         metadata.contains_forward_decls,
         binding,
         resolve_imported,
@@ -7343,18 +7330,19 @@ fn resolve_ng_module_lists<'a>(
     // the factory and before ɵinj, as in ngtsc.
     let mut namespace_of =
         |specifier: &str| registry.get_or_assign(&Ident::from(allocator.alloc_str(specifier)));
-    let mut emit = |key: ListKey| {
+    let mut emit = |key: ListKey, written: &Option<_>| {
         // A full-mode list with an unread entry stays as written, and takes
-        // no namespace.
-        if partial || lists.is_complete(key) {
-            lists.emit(allocator, key, &mut namespace_of)
+        // no namespace. So does `bootstrap`, which the runtime doesn't flatten.
+        if lists.is_complete(key) || (partial && !matches!(key, ListKey::Bootstrap)) {
+            lists.emit(allocator, key, written.as_ref(), &mut namespace_of)
         } else {
             None
         }
     };
-    metadata.partial_declarations = emit(ListKey::Declarations);
-    metadata.partial_imports = emit(ListKey::Imports);
-    metadata.partial_exports = emit(ListKey::Exports);
+    metadata.partial_bootstrap = emit(ListKey::Bootstrap, &None);
+    metadata.partial_declarations = emit(ListKey::Declarations, &metadata.declarations_scope_expr);
+    metadata.partial_imports = emit(ListKey::Imports, &metadata.imports_scope_expr);
+    metadata.partial_exports = emit(ListKey::Exports, &metadata.exports_scope_expr);
     if !partial {
         if metadata.partial_declarations.is_some() {
             metadata.declarations_scope_expr = None;

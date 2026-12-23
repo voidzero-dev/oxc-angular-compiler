@@ -1,5 +1,5 @@
-//! The `declarations`, `imports` and `exports` of a partial
-//! `ɵɵngDeclareNgModule`, read like ngtsc's `resolveTypeList`.
+//! The `bootstrap`, `declarations`, `imports` and `exports` of an
+//! `@NgModule`, read like ngtsc's `resolveTypeList`.
 //!
 //! ngtsc evaluates each list: nested arrays, spreads and `const` lists are
 //! flattened, and an entry that gives a `ModuleWithProviders`
@@ -16,27 +16,32 @@
 //! `ɵɵdefineNgModule`, the runtime gets a class that is no module and a
 //! `ModuleWithProviders` object.
 //!
-//! The partial declaration lists what is read, and so does the full-mode
-//! `ɵɵsetNgModuleScope` for a list whose entries were all read (ngtsc
-//! lists the classes there too). A full-mode list with an entry Oxc can't
-//! read stays as written: the runtime flattens it. The injector keeps the
+//! The partial declaration lists what is read, and so do the full-mode
+//! `bootstrap` and `ɵɵsetNgModuleScope` for a list whose entries were all read
+//! (ngtsc lists the classes there too). A full-mode list with an entry Oxc
+//! can't read stays as written: the runtime flattens it. The injector keeps the
 //! raw entries (it needs their providers). In both modes, the lists are
 //! wrapped in `() => [...]` like ngtsc does: when a name they list is
 //! written after the NgModule (a class this file declares later, or an
 //! import listed in a variable written later).
 //!
-//! A top-level entry that can't be read keeps its old output. This file
+//! A top-level entry that can't be read is listed by the class it names
+//! (`Dep.forRoot()` as `Dep`), or as written when it names none. This file
 //! reads what one file can tell. With cross-file analysis, a name of
 //! another file is read by `CrossFileAnalyzer::read_imported_ref`.
 
 use oxc_ast::ast::{
-    ArrayExpressionElement, Class, ClassElement, Declaration, Expression, MethodDefinitionKind,
-    ObjectPropertyKind, Program, PropertyKey, Statement, TSType, TSTypeName,
+    ArrayExpressionElement, CallExpression, Class, ClassElement, Declaration, Expression, Function,
+    MethodDefinitionKind, ObjectPropertyKind, Program, Statement, TSType, TSTypeName,
+    TSTypeParameterDeclaration,
+};
+use oxc_syntax::operator::LogicalOperator;
+
+use crate::directive::{
+    Evaluator, RefKind, StringConsts, Value, decorator_args, metadata_field, try_unwrap_forward_ref,
 };
 
-use crate::directive::StringConsts;
-
-use super::decorator::find_ng_module_decorator;
+use super::decorator::{find_ng_module_decorator, list_entry};
 
 /// Where the NgModule of a `ModuleWithProviders` is written.
 pub enum MwpModule<'b, 'a> {
@@ -118,6 +123,21 @@ pub fn static_method_ng_module<'b, 'a>(
         })
         .filter(|m| m.kind == MethodDefinitionKind::Method)?
         .value;
+    returned_ng_module(function, class.type_parameters.as_deref())
+}
+
+/// The NgModule a call of `function` gives a `ModuleWithProviders` of, read
+/// like a static method's (see [`static_method_ng_module`]).
+pub fn function_ng_module<'b, 'a>(function: &'b Function<'a>) -> Option<MwpModule<'b, 'a>> {
+    returned_ng_module(function, None)
+}
+
+/// [`static_method_ng_module`] for `function`, a method of a class with
+/// `class_type_params`.
+fn returned_ng_module<'b, 'a>(
+    function: &'b Function<'a>,
+    class_type_params: Option<&TSTypeParameterDeclaration<'_>>,
+) -> Option<MwpModule<'b, 'a>> {
     let is_param = |expr: &Expression<'_>| {
         // `param`, `param.X`: the value comes from the call's argument.
         let mut root = expr;
@@ -128,7 +148,7 @@ pub fn static_method_ng_module<'b, 'a>(
             param.pattern.get_binding_identifiers().iter().any(|b| b.name == id.name)
         }))
     };
-    let return_type = || return_type_module(class, function);
+    let return_type = || return_type_module(class_type_params, function);
     if let Some(body) = &function.body
         && let [Statement::ReturnStatement(ret)] = body.statements.as_slice()
     {
@@ -157,11 +177,12 @@ pub fn static_method_ng_module<'b, 'a>(
     }
 }
 
-/// What ngtsc reads from the return type of `function`, a method of
-/// `class`; `None` for a type parameter in place of the module.
+/// What ngtsc reads from the return type of `function`, a method of a class
+/// with `class_type_params`; `None` for a type parameter in place of the
+/// module.
 fn return_type_module<'b, 'a>(
-    class: &'b Class<'a>,
-    function: &'b oxc_ast::ast::Function<'a>,
+    class_type_params: Option<&TSTypeParameterDeclaration<'_>>,
+    function: &'b Function<'a>,
 ) -> Option<MwpType<'b, 'a>> {
     let Some(return_type) = &function.return_type else { return Some(MwpType::Dynamic) };
     let TSType::TSTypeReference(reference) = &return_type.type_annotation else {
@@ -180,7 +201,7 @@ fn return_type_module<'b, 'a>(
         return None;
     };
     if let TSTypeName::IdentifierReference(id) = &module.type_name {
-        let is_type_param = [&function.type_parameters, &class.type_parameters]
+        let is_type_param = [function.type_parameters.as_deref(), class_type_params]
             .into_iter()
             .flatten()
             .any(|params| params.params.iter().any(|p| p.name.name == id.name));
@@ -342,6 +363,31 @@ fn top_level_class<'b, 'a>(program: &'b Program<'a>, name: &str) -> Option<&'b C
     })
 }
 
+/// The function `program` declares at the top level as `name` (the first
+/// overload, which ngtsc reads).
+pub fn top_level_function<'b, 'a>(
+    program: &'b Program<'a>,
+    name: &str,
+) -> Option<&'b Function<'a>> {
+    program.body.iter().find_map(|stmt| {
+        let function = match stmt {
+            Statement::FunctionDeclaration(function) => function,
+            Statement::ExportDeclaration(decl) => match &decl.declaration {
+                Declaration::FunctionDeclaration(function) => function,
+                _ => return None,
+            },
+            Statement::ExportDefaultDeclaration(decl) => match &decl.declaration {
+                oxc_ast::ast::ExportDefaultDeclarationKind::FunctionDeclaration(function) => {
+                    function
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        function.id.as_ref().is_some_and(|id| id.name == name).then_some(&**function)
+    })
+}
+
 /// The name `program` writes the NgModule of `class.method(...)` by, when
 /// `class` is declared there.
 fn method_module<'b>(program: &'b Program<'_>, class: &str, method: &str) -> Option<&'b str> {
@@ -388,9 +434,6 @@ pub enum Binding {
     Import { kept: bool },
     /// `import * as ns`.
     Namespace,
-    /// `forwardRef` of `@angular/core` imported under another name
-    /// (`import { forwardRef as fr }`).
-    ForwardRef,
     /// Anything else: a declaration, a type-only import, nothing.
     Other,
 }
@@ -405,15 +448,28 @@ pub enum NamedClass {
 }
 
 /// A question to cross-file analysis about a binding the compiled file
-/// imports: what `name` (or `namespace.name`) is, or what
-/// `name.method(...)` gives.
+/// imports: what `name` (or `namespace.name`) is, or what `use_` of it gives.
 #[cfg_attr(not(feature = "cross_file_elision"), expect(dead_code))]
 pub struct Question<'s> {
     pub namespace: Option<&'s str>,
     pub name: &'s str,
-    pub method: Option<&'s str>,
-    /// Written `...name`: only a `const` array counts.
-    pub spread: bool,
+    pub r#use: Use<'s>,
+}
+
+/// What a list writes of a binding.
+#[cfg_attr(not(feature = "cross_file_elision"), expect(dead_code))]
+#[derive(Clone, Copy)]
+pub enum Use<'s> {
+    /// The binding itself.
+    Name,
+    /// `...name`: only a `const` array counts.
+    Spread,
+    /// `name.method(...)`.
+    Method(&'s str),
+    /// `name(...)`.
+    Call,
+    /// `name.a.b`, a member of an object.
+    Member(&'s [&'s str]),
 }
 
 /// What cross-file analysis read for a [`Question`]. `unready` is set when
@@ -448,19 +504,20 @@ struct Entry {
     refs: Option<Vec<Ref>>,
 }
 
-/// A list of an `@NgModule` the partial declaration names.
+/// A list of an `@NgModule`.
 #[derive(Clone, Copy)]
 pub enum ListKey {
+    Bootstrap,
     Declarations,
     Imports,
     Exports,
 }
 
-/// The `declarations`, `imports` and `exports` of an `@NgModule`, read like
-/// ngtsc's `resolveTypeList`: nested arrays and `const` lists flattened,
+/// The `bootstrap`, `declarations`, `imports` and `exports` of an `@NgModule`,
+/// read like ngtsc's `resolveTypeList`: nested arrays and `const` lists flattened,
 /// each `ModuleWithProviders` listed as its NgModule, duplicates kept.
 pub struct ModuleLists {
-    lists: [Vec<Entry>; 3],
+    lists: [Vec<Entry>; 4],
     /// Whether the lists must be read lazily (`() => [...]`): one names a
     /// class of this file declared after the NgModule, or lists an import
     /// by a name written after it (ngtsc's `isExpressionForwardReference`),
@@ -471,82 +528,70 @@ pub struct ModuleLists {
 /// How deep `const` lists and nested arrays are followed.
 const MAX_DEPTH: u8 = 8;
 
-/// Read the lists of the `@NgModule` `class`. `current` is what the
-/// decorator parser read for `bootstrap`, `declarations`, `imports` and
-/// `exports`: `None` when the entries don't line up with it. `bootstrap`
-/// is only read for `wrap`. `forward_refs` is whether the parser saw a
-/// `forwardRef`: it wrapped every list then, so the wrap stays unless every
-/// entry is known to be defined.
-pub fn read_module_lists(
-    program: &Program<'_>,
-    class: &Class<'_>,
-    consts: &StringConsts<'_>,
-    current: [&[oxc_str::Ident<'_>]; 4],
+/// Read the lists of the `@NgModule` `class`. `forward_refs` is whether the
+/// parser saw a `forwardRef`: it wrapped every list then, so the wrap stays
+/// unless every entry is known to be defined.
+pub fn read_module_lists<'a>(
+    program: &'a Program<'a>,
+    class: &'a Class<'a>,
+    consts: &StringConsts<'a>,
     forward_refs: bool,
     binding: impl Fn(&str) -> Binding,
     resolve_imported: Option<ResolveImported<'_>>,
 ) -> Option<ModuleLists> {
-    let decorator = find_ng_module_decorator(&class.decorators, Some(consts))?;
-    let Expression::CallExpression(call) = &decorator.expression else { return None };
-    let Some(oxc_ast::ast::Argument::ObjectExpression(config)) = call.arguments.first() else {
-        return None;
-    };
-    // The parser keeps the last key.
-    let field = |name: &str| {
-        config.properties.iter().rev().find_map(|property| {
-            let ObjectPropertyKind::ObjectProperty(property) = property else { return None };
-            let key = match &property.key {
-                PropertyKey::StaticIdentifier(id) => id.name.as_str(),
-                PropertyKey::StaticStringLiteral(lit) | PropertyKey::StringLiteral(lit) => {
-                    lit.value.as_str()?
-                }
-                _ => return None,
-            };
-            (key == name).then_some(&property.value)
-        })
-    };
+    let config = decorator_args(find_ng_module_decorator(&class.decorators, Some(consts))?).ok()?;
     let mut walker = Walker {
         program,
         module: class,
+        consts,
         binding,
         resolve_imported,
         wrap: false,
         unsure: false,
         late: false,
     };
-    let mut lists = ["bootstrap", "declarations", "imports", "exports"]
-        .into_iter()
-        .zip(current)
-        .map(|(key, current)| {
-            let entries = field(key).map(|value| walker.entries(value)).unwrap_or_default();
-            let fallbacks = entries.iter().filter_map(|entry| entry.fallback.as_deref());
-            fallbacks.eq(current.iter().map(oxc_str::Ident::as_str)).then_some(entries)
-        })
-        .collect::<Option<std::vec::Vec<_>>>()?
-        .into_iter();
-    lists.next(); // bootstrap
-    let mut next = || lists.next().unwrap_or_default();
+    let lists = ["bootstrap", "declarations", "imports", "exports"].map(|key| {
+        config
+            .and_then(|config| metadata_field(config, key))
+            .map(|value| walker.entries(value))
+            .unwrap_or_default()
+    });
     let wrap = walker.wrap || (forward_refs && walker.unsure);
-    Some(ModuleLists { lists: [next(), next(), next()], wrap })
+    Some(ModuleLists { lists, wrap })
 }
 
 impl ModuleLists {
-    /// The partial declaration's `key` list, `None` to list it as before.
-    /// `namespace_of` gives the namespace import of a module specifier; it
-    /// is called in the order the classes are listed.
+    /// The `key` list, `None` when the names the parser read are all there
+    /// is. `written` is the list as written, for the entries that weren't
+    /// read and name no class. `namespace_of` gives the namespace import of a
+    /// module specifier; it is called in the order the classes are listed.
     pub fn emit<'a>(
         &self,
         allocator: &'a oxc_allocator::Allocator,
         key: ListKey,
+        written: Option<&crate::output::ast::OutputExpression<'a>>,
         mut namespace_of: impl FnMut(&str) -> oxc_str::Ident<'a>,
     ) -> Option<oxc_allocator::Vec<'a, crate::output::ast::OutputExpression<'a>>> {
         use crate::output::ast::{OutputAstBuilder, OutputExpression, ReadVarExpr};
         use oxc_allocator::Box;
 
         let entries = &self.lists[key as usize];
-        if entries.iter().all(|entry| entry.refs.is_none()) {
+        if entries.iter().all(|entry| entry.refs.is_none() && entry.fallback.is_some()) {
             return None;
         }
+        // An entry as written, a spread as the list it spreads: the linker
+        // takes no spread there, and the runtime flattens the scope.
+        let as_written = |index: usize| {
+            let entry = match written? {
+                OutputExpression::LiteralArray(list) => list.entries.get(index)?,
+                written => written,
+            };
+            let entry = match entry {
+                OutputExpression::SpreadElement(spread) => &*spread.expr,
+                entry => entry,
+            };
+            Some(entry.clone_in(allocator))
+        };
         let name = |name: &str| oxc_str::Ident::from(allocator.alloc_str(name));
         let read_var = |name: oxc_str::Ident<'a>| {
             OutputExpression::ReadVar(Box::new_in(
@@ -555,9 +600,12 @@ impl ModuleLists {
             ))
         };
         let mut list = oxc_allocator::Vec::new_in(&allocator);
-        for entry in entries {
+        for (index, entry) in entries.iter().enumerate() {
             let Some(refs) = &entry.refs else {
-                list.extend(entry.fallback.as_deref().map(|fallback| read_var(name(fallback))));
+                list.extend(match entry.fallback.as_deref() {
+                    Some(fallback) => Some(read_var(name(fallback))),
+                    None => as_written(index),
+                });
                 continue;
             };
             for class in refs {
@@ -605,66 +653,6 @@ impl ModuleLists {
     }
 }
 
-/// The name the decorator parser lists for a top-level entry (see
-/// `extract_reference_array`).
-fn fallback_name(element: &ArrayExpressionElement<'_>) -> Option<String> {
-    let name = match element {
-        ArrayExpressionElement::Identifier(id) => &id.name,
-        ArrayExpressionElement::CallExpression(call) => match &call.callee {
-            Expression::Identifier(id) if id.name == "forwardRef" => {
-                let Some(oxc_ast::ast::Argument::ArrowFunctionExpression(arrow)) =
-                    call.arguments.first()
-                else {
-                    return None;
-                };
-                let Some(Expression::Identifier(inner)) = arrow.get_expression() else {
-                    return None;
-                };
-                &inner.name
-            }
-            Expression::StaticMemberExpression(member) => match &member.object {
-                Expression::Identifier(id) => &id.name,
-                _ => return None,
-            },
-            _ => return None,
-        },
-        _ => return None,
-    };
-    Some(name.to_string())
-}
-
-/// What `forwardRef(fn)` reads, like ngtsc's `expandForwardRef`: `fn`
-/// (parentheses and `as` around it looked through) is an arrow function or
-/// a function expression, whose body is an expression or a block holding
-/// one `return expr;`. `None` otherwise, or with more than one argument.
-fn forward_ref_target<'b, 'a>(
-    call: &'b oxc_ast::ast::CallExpression<'a>,
-) -> Option<&'b Expression<'a>> {
-    let [argument] = call.arguments.as_slice() else { return None };
-    let mut function = argument.as_expression()?;
-    loop {
-        function = match function {
-            Expression::ParenthesizedExpression(e) => &e.expression,
-            Expression::TSAsExpression(e) => &e.expression,
-            _ => break,
-        };
-    }
-    let body = match function {
-        Expression::ArrowFunctionExpression(arrow) => match arrow.get_expression() {
-            Some(expr) => return Some(expr),
-            None => arrow.get_function_body()?,
-        },
-        Expression::FunctionExpression(function) => function.body.as_ref()?,
-        _ => return None,
-    };
-    // A directive is one more statement to TypeScript.
-    if !body.directives.is_empty() {
-        return None;
-    }
-    let [Statement::ReturnStatement(ret)] = body.statements.as_slice() else { return None };
-    ret.argument.as_ref()
-}
-
 /// `(object, name)` of `object.name`, or of `object['name']`, which
 /// ngtsc's evaluator reads the same way.
 fn member_access<'b, 'a>(expr: &'b Expression<'a>) -> Option<(&'b Expression<'a>, &'b str)> {
@@ -683,10 +671,22 @@ fn member_access<'b, 'a>(expr: &'b Expression<'a>) -> Option<(&'b Expression<'a>
     }
 }
 
+/// `root` and the names read off it in `root.a.b`.
+fn member_path<'b>(expr: &'b Expression<'_>) -> Option<(&'b str, std::vec::Vec<&'b str>)> {
+    let (object, name) = member_access(expr)?;
+    let (root, mut path) = match evaluated(object) {
+        Expression::Identifier(root) => (root.name.as_str(), std::vec::Vec::new()),
+        object => member_path(object)?,
+    };
+    path.push(name);
+    Some((root, path))
+}
+
 /// Reads list entries in the compiled file.
-struct Walker<'p, 'a, 'r, B> {
-    program: &'p Program<'a>,
-    module: &'p Class<'a>,
+struct Walker<'a, 'c, 'r, B> {
+    program: &'a Program<'a>,
+    module: &'a Class<'a>,
+    consts: &'c StringConsts<'a>,
     binding: B,
     resolve_imported: Option<ResolveImported<'r>>,
     wrap: bool,
@@ -702,12 +702,12 @@ struct Walker<'p, 'a, 'r, B> {
     late: bool,
 }
 
-impl<B: Fn(&str) -> Binding> Walker<'_, '_, '_, B> {
+impl<'a, B: Fn(&str) -> Binding> Walker<'a, '_, '_, B> {
     /// The top-level entries of a list. A value that is not an array
-    /// literal (`imports: MODS`) is one entry, which lists nothing today.
-    fn entries(&mut self, value: &Expression<'_>) -> std::vec::Vec<Entry> {
+    /// literal (`imports: MODS`) is one entry.
+    fn entries(&mut self, value: &'a Expression<'a>) -> std::vec::Vec<Entry> {
         let Expression::ArrayExpression(array) = value else {
-            let refs = self.spread(value, 0);
+            let refs = self.spread(value, 0).or_else(|| self.evaluate(value, true));
             self.unsure |= refs.is_none();
             return vec![Entry { fallback: None, refs }];
         };
@@ -715,16 +715,55 @@ impl<B: Fn(&str) -> Binding> Walker<'_, '_, '_, B> {
             .elements
             .iter()
             .map(|element| {
-                let refs = self.element(element, 0);
+                let refs = self.element(element, 0).or_else(|| match element {
+                    ArrayExpressionElement::SpreadElement(spread) => {
+                        self.evaluate(&spread.argument, true)
+                    }
+                    _ => self.evaluate(element.as_expression()?, false),
+                });
                 self.unsure |= refs.is_none();
-                Entry { fallback: fallback_name(element), refs }
+                let fallback = list_entry(element, Some(self.consts)).name.map(Into::into);
+                Entry { fallback, refs }
             })
             .collect()
     }
 
+    /// The classes of the value ngtsc's evaluator gives for `expr`, for what
+    /// is not read by its shape: a member of an object, the result of a
+    /// function... Only an array counts for a `spread`.
+    fn evaluate(&mut self, expr: &'a Expression<'a>, spread: bool) -> Option<std::vec::Vec<Ref>> {
+        let value = Evaluator::new(self.consts).evaluate(expr);
+        if spread && !matches!(value, Value::Array(_)) {
+            return None;
+        }
+        let mut refs = std::vec::Vec::new();
+        self.value_refs(&value, &mut refs)?;
+        Some(refs)
+    }
+
+    fn value_refs(&mut self, value: &Value<'a>, refs: &mut std::vec::Vec<Ref>) -> Option<()> {
+        match value {
+            Value::Array(items) => items.iter().try_for_each(|item| self.value_refs(item, refs)),
+            Value::Object(_) => self.value_refs(&value.prop("ngModule")?.value, refs),
+            Value::Reference { name, kind: RefKind::Class(_) } => {
+                refs.extend(self.class_name(name)?);
+                Some(())
+            }
+            Value::Reference { name, kind: RefKind::Import { local, namespace, .. } } => {
+                refs.extend(match (namespace, local) {
+                    (Some(namespace), _) => self.ask_namespace(namespace, name, Use::Name)?,
+                    (None, Some(local)) => self.ask_import(local, Use::Name)?,
+                    (None, None) => return None,
+                });
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
     fn element(
         &mut self,
-        element: &ArrayExpressionElement<'_>,
+        element: &'a ArrayExpressionElement<'a>,
         depth: u8,
     ) -> Option<std::vec::Vec<Ref>> {
         match element {
@@ -738,7 +777,7 @@ impl<B: Fn(&str) -> Binding> Walker<'_, '_, '_, B> {
     /// class is seen in each.
     fn array(
         &mut self,
-        array: &oxc_ast::ast::ArrayExpression<'_>,
+        array: &'a oxc_ast::ast::ArrayExpression<'a>,
         depth: u8,
     ) -> Option<std::vec::Vec<Ref>> {
         let mut refs = Some(std::vec::Vec::new());
@@ -751,56 +790,114 @@ impl<B: Fn(&str) -> Binding> Walker<'_, '_, '_, B> {
         refs
     }
 
-    /// `...expr`: an array literal or a `const` array.
-    fn spread(&mut self, expr: &Expression<'_>, depth: u8) -> Option<std::vec::Vec<Ref>> {
+    /// The operand a `test ? a : b`, `a && b` or `a || b` gives, when its test
+    /// can be evaluated. `Err(())` when it can't, `Ok(None)` for another
+    /// expression.
+    fn chosen(&self, expr: &'a Expression<'a>) -> Result<Option<&'a Expression<'a>>, ()> {
+        let truthy = |test: &'a Expression<'a>| {
+            Evaluator::new(self.consts).evaluate(test).known_truthy().ok_or(())
+        };
+        Ok(match expr {
+            Expression::ConditionalExpression(e) => {
+                Some(if truthy(&e.test)? { &e.consequent } else { &e.alternate })
+            }
+            Expression::LogicalExpression(e) => Some(match (e.operator, truthy(&e.left)?) {
+                (LogicalOperator::And, true) | (LogicalOperator::Or, false) => &e.right,
+                (LogicalOperator::And | LogicalOperator::Or, _) => &e.left,
+                (LogicalOperator::Coalesce, _) => return Err(()),
+            }),
+            _ => None,
+        })
+    }
+
+    /// `...expr`: an array literal, a `const` array, or what gives one.
+    fn spread(&mut self, expr: &'a Expression<'a>, depth: u8) -> Option<std::vec::Vec<Ref>> {
         if depth > MAX_DEPTH {
             return None;
         }
-        match evaluated(expr) {
+        let expr = evaluated(expr);
+        if let Some(chosen) = self.chosen(expr).ok()? {
+            return self.spread(chosen, depth + 1);
+        }
+        match expr {
             Expression::ArrayExpression(array) => self.array(array, depth),
             Expression::Identifier(id) => match top_level_var_init(self.program, &id.name) {
-                Some((init, start)) => self.read_at(start, |this| match evaluated(init) {
-                    Expression::ArrayExpression(array) => this.array(array, depth + 1),
-                    _ => None,
-                }),
-                None => self.ask_import(&id.name, true),
+                Some((init, start)) => self.read_at(start, |this| this.spread(init, depth + 1)),
+                None => self.ask_import(&id.name, Use::Spread),
             },
-            expr => {
-                let (object, name) = member_access(expr)?;
-                let Expression::Identifier(ns) = evaluated(object) else { return None };
-                self.ask_namespace(&ns.name, name, None, true)
-            }
+            Expression::CallExpression(call) => self.array_method(call, depth),
+            expr => self.member(expr, true),
         }
     }
 
-    fn value(&mut self, expr: &Expression<'_>, depth: u8) -> Option<std::vec::Vec<Ref>> {
+    fn value(&mut self, expr: &'a Expression<'a>, depth: u8) -> Option<std::vec::Vec<Ref>> {
         if depth > MAX_DEPTH {
             return None;
         }
-        match evaluated(expr) {
+        let expr = evaluated(expr);
+        if let Some(chosen) = self.chosen(expr).ok()? {
+            return self.value(chosen, depth + 1);
+        }
+        match expr {
             Expression::ArrayExpression(array) => self.array(array, depth),
             Expression::Identifier(id) => self.name(&id.name, depth),
-            Expression::CallExpression(call) => match &call.callee {
-                Expression::Identifier(id)
-                    if id.name == "forwardRef"
-                        || matches!((self.binding)(&id.name), Binding::ForwardRef) =>
-                {
-                    self.forward_ref(call, depth)
+            Expression::CallExpression(call) => {
+                if let Some(target) = try_unwrap_forward_ref(expr, Some(self.consts)) {
+                    return self.forward_ref(target, depth);
                 }
-                _ => {
-                    let (namespace, class, method) = static_call(call)?;
-                    self.mwp_call(namespace, class, method)
+                if let Expression::Identifier(function) = evaluated(&call.callee) {
+                    return self.function_call(&function.name);
                 }
-            },
+                if let Some(refs) = self.array_method(call, depth) {
+                    return Some(refs);
+                }
+                let (namespace, class, method) = static_call(call)?;
+                self.mwp_call(namespace, class, method)
+            }
             Expression::ObjectExpression(object) => match object_ng_module(object)? {
                 ObjectModule::Value(Expression::Identifier(id)) => self.class_name(&id.name),
                 _ => None,
             },
-            expr => {
-                let (object, name) = member_access(expr)?;
-                let Expression::Identifier(ns) = evaluated(object) else { return None };
-                self.ask_namespace(&ns.name, name, None, false)
+            expr => self.member(expr, false),
+        }
+    }
+
+    /// `ns.X`, or a member of an object another file declares. (One this
+    /// file declares is left to [`Self::evaluate`].)
+    fn member(&mut self, expr: &'a Expression<'a>, spread: bool) -> Option<std::vec::Vec<Ref>> {
+        let (root, path) = member_path(expr)?;
+        match ((self.binding)(root), path.as_slice()) {
+            (Binding::Namespace, [name]) => {
+                self.ask_namespace(root, name, if spread { Use::Spread } else { Use::Name })
             }
+            (Binding::Namespace, [name, path @ ..]) => {
+                self.ask_namespace(root, name, Use::Member(path))
+            }
+            (Binding::Import { .. }, path) => self.ask_import(root, Use::Member(path)),
+            _ => None,
+        }
+    }
+
+    /// `list.concat(...)` or `list.slice()`, the array methods ngtsc's
+    /// evaluator knows.
+    fn array_method(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        depth: u8,
+    ) -> Option<std::vec::Vec<Ref>> {
+        let Expression::StaticMemberExpression(member) = evaluated(&call.callee) else {
+            return None;
+        };
+        match member.property.name.as_str() {
+            "slice" if call.arguments.is_empty() => self.spread(&member.object, depth + 1),
+            "concat" => {
+                let mut refs = self.spread(&member.object, depth + 1)?;
+                for argument in &call.arguments {
+                    refs.extend(self.value(argument.as_expression()?, depth + 1)?);
+                }
+                Some(refs)
+            }
+            _ => None,
         }
     }
 
@@ -814,19 +911,9 @@ impl<B: Fn(&str) -> Binding> Walker<'_, '_, '_, B> {
             return Some(vec![Ref::Local(name.into())]);
         }
         let Some((init, start)) = top_level_var_init(self.program, name) else {
-            return self.ask_import(name, false);
+            return self.ask_import(name, Use::Name);
         };
-        self.read_at(start, |this| match evaluated(init) {
-            Expression::ArrayExpression(array) => this.array(array, depth + 1),
-            Expression::Identifier(alias) => this.name(&alias.name, depth + 1),
-            init => match module_with_providers_init(init)? {
-                MwpInit::Call { namespace, class, method } => {
-                    this.mwp_call(namespace, class, method)
-                }
-                MwpInit::Module(Expression::Identifier(id)) => this.class_name(&id.name),
-                MwpInit::Module(_) => None,
-            },
-        })
+        self.read_at(start, |this| this.value(init, depth + 1))
     }
 
     /// Run `read` with [`Self::late`] set by whether `start`, where what it
@@ -847,38 +934,48 @@ impl<B: Fn(&str) -> Binding> Walker<'_, '_, '_, B> {
     ) -> Option<std::vec::Vec<Ref>> {
         let program = self.program;
         if let Some(namespace) = namespace {
-            return self.ask_namespace(namespace, class, Some(method), false);
+            return self.ask_namespace(namespace, class, Use::Method(method));
         }
         if let Some(declared) = top_level_class(program, class) {
             // The NgModule is named in the method, where the class is.
             let module = method_module(program, class, method)?;
             return self.read_at(declared.span.start, |this| this.class_name(module));
         }
-        if !matches!((self.binding)(class), Binding::Import { .. }) {
-            return None;
+        match (self.binding)(class) {
+            Binding::Import { .. } => self.ask_import(class, Use::Method(method)),
+            // `ns.function()`
+            Binding::Namespace => self.ask_namespace(class, method, Use::Call),
+            Binding::Other => None,
         }
-        let question =
-            Question { namespace: None, name: class, method: Some(method), spread: false };
-        let answer = self.ask(&question)?;
-        self.classes(answer)
     }
 
-    /// `forwardRef(fn)`: what `fn` returns, read like any entry (ngtsc's
+    /// `name(...)`: the NgModule of the `ModuleWithProviders` the function
+    /// gives, read like a static method's.
+    fn function_call(&mut self, name: &str) -> Option<std::vec::Vec<Ref>> {
+        let program = self.program;
+        let Some(function) = top_level_function(program, name) else {
+            return self.ask_import(name, Use::Call);
+        };
+        let module = match function_ng_module(function)? {
+            MwpModule::Value(Expression::Identifier(id)) => id.name.as_str(),
+            MwpModule::Type(TSTypeName::IdentifierReference(id)) => id.name.as_str(),
+            MwpModule::Call { namespace, class, method, .. } => {
+                return self
+                    .read_at(function.span.start, |this| this.mwp_call(namespace, class, method));
+            }
+            _ => return None,
+        };
+        self.read_at(function.span.start, |this| this.class_name(module))
+    }
+
+    /// `forwardRef(() => target)`: `target`, read like any entry (ngtsc's
     /// `createForwardRefResolver`). ngtsc wraps the lists only when a name
     /// it writes sits after the NgModule (see `Walker::local_class` and
     /// `Walker::late`). Oxc also keeps the wrap
     /// when the target is unread, or may not be defined yet as the NgModule
     /// is (its file loads this one back): the full-mode scope runs with no
     /// `ngJitMode` guard, so reading it early would throw.
-    fn forward_ref(
-        &mut self,
-        call: &oxc_ast::ast::CallExpression<'_>,
-        depth: u8,
-    ) -> Option<std::vec::Vec<Ref>> {
-        let Some(target) = forward_ref_target(call) else {
-            self.wrap = true;
-            return None;
-        };
+    fn forward_ref(&mut self, target: &'a Expression<'a>, depth: u8) -> Option<std::vec::Vec<Ref>> {
         let unsure = std::mem::replace(&mut self.unsure, false);
         let refs = self.value(target, depth + 1);
         self.wrap |= refs.is_none() || self.unsure;
@@ -887,13 +984,12 @@ impl<B: Fn(&str) -> Binding> Walker<'_, '_, '_, B> {
     }
 
     /// A name this file imports.
-    fn ask_import(&mut self, name: &str, spread: bool) -> Option<std::vec::Vec<Ref>> {
+    fn ask_import(&mut self, name: &str, r#use: Use<'_>) -> Option<std::vec::Vec<Ref>> {
         let Binding::Import { kept } = (self.binding)(name) else { return None };
-        let question = Question { namespace: None, name, method: None, spread };
-        match self.ask(&question)? {
+        match self.ask(&Question { namespace: None, name, r#use })? {
             Answer::AsWritten { unready } => {
                 self.unsure |= unready;
-                let listed = kept && !spread;
+                let listed = kept && matches!(r#use, Use::Name);
                 // Listed by the name written here; see `Walker::late`.
                 self.wrap |= listed && self.late;
                 listed.then(|| vec![Ref::Local(name.into())])
@@ -902,19 +998,17 @@ impl<B: Fn(&str) -> Binding> Walker<'_, '_, '_, B> {
         }
     }
 
-    /// `namespace.name`, or `namespace.name.method(...)`.
+    /// `r#use` of `namespace.name`.
     fn ask_namespace(
         &mut self,
         namespace: &str,
         name: &str,
-        method: Option<&str>,
-        spread: bool,
+        r#use: Use<'_>,
     ) -> Option<std::vec::Vec<Ref>> {
         if !matches!((self.binding)(namespace), Binding::Namespace) {
             return None;
         }
-        let question = Question { namespace: Some(namespace), name, method, spread };
-        let answer = self.ask(&question)?;
+        let answer = self.ask(&Question { namespace: Some(namespace), name, r#use })?;
         self.classes(answer)
     }
 

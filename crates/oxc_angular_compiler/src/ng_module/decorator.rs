@@ -4,13 +4,11 @@
 //! on TypeScript class declarations.
 
 use oxc_allocator::{Allocator, Box, Vec};
-use oxc_ast::ast::{
-    Argument, ArrayExpressionElement, Class, Decorator, Expression, ObjectPropertyKind, PropertyKey,
-};
+use oxc_ast::ast::{ArrayExpressionElement, Class, Decorator, Expression};
 use oxc_span::Span;
 use oxc_str::Ident;
 
-use crate::directive::StringConsts;
+use crate::directive::{StringConsts, metadata_field, try_unwrap_forward_ref};
 use crate::factory::{R3DependencyMetadata, extract_constructor_deps};
 use crate::output::ast::{OutputExpression, ReadVarExpr};
 use crate::output::oxc_converter::convert_oxc_expression;
@@ -56,6 +54,9 @@ pub struct NgModuleMetadata<'a> {
     pub imports_scope_expr: Option<OutputExpression<'a>>,
     /// See [`Self::declarations_scope_expr`].
     pub exports_scope_expr: Option<OutputExpression<'a>>,
+    /// See [`Self::declarations_scope_expr`]. `ɵmod` lists its entries
+    /// instead, each `forwardRef` as its target.
+    pub bootstrap_scope_expr: Option<OutputExpression<'a>>,
 
     /// The lists read like ngtsc (flattened, each `ModuleWithProviders` as
     /// its NgModule), set by the transform (see `module_with_providers`):
@@ -68,6 +69,9 @@ pub struct NgModuleMetadata<'a> {
     pub partial_imports: Option<Vec<'a, OutputExpression<'a>>>,
     /// See [`Self::partial_declarations`]; `None` lists [`Self::exports`].
     pub partial_exports: Option<Vec<'a, OutputExpression<'a>>>,
+    /// See [`Self::partial_declarations`]; `None` lists [`Self::bootstrap`].
+    /// `ɵmod` lists it in both modes.
+    pub partial_bootstrap: Option<Vec<'a, OutputExpression<'a>>>,
 
     /// Providers expression as OutputExpression.
     pub providers: Option<OutputExpression<'a>>,
@@ -78,12 +82,9 @@ pub struct NgModuleMetadata<'a> {
     /// Schema identifiers (e.g., "CUSTOM_ELEMENTS_SCHEMA").
     pub schemas: Vec<'a, Ident<'a>>,
 
-    /// Module ID for registration.
-    pub id: Option<Ident<'a>>,
-
-    /// The `id` literal as written, when ngtsc keeps it (see
-    /// `string_literal_as_written`).
-    pub id_source: Option<Ident<'a>>,
+    /// The `id` expression for registration, as written. `None` for
+    /// `module.id`, which ngtsc ignores (NG6100).
+    pub id: Option<OutputExpression<'a>>,
 
     /// Whether the lists are wrapped in `() => [...]`. The parser sets it
     /// for a `forwardRef`; the transform replaces it with ngtsc's rule (see
@@ -110,14 +111,15 @@ impl<'a> NgModuleMetadata<'a> {
             declarations_scope_expr: None,
             imports_scope_expr: None,
             exports_scope_expr: None,
+            bootstrap_scope_expr: None,
             partial_declarations: None,
             partial_imports: None,
             partial_exports: None,
+            partial_bootstrap: None,
             providers: None,
             bootstrap: Vec::new_in(&allocator),
             schemas: Vec::new_in(&allocator),
             id: None,
-            id_source: None,
             contains_forward_decls: false,
             deps: None,
         }
@@ -181,12 +183,23 @@ impl<'a> NgModuleMetadata<'a> {
         }
 
         // Add bootstrap components
-        for bootstrap in &self.bootstrap {
-            let bootstrap_expr = OutputExpression::ReadVar(Box::new_in(
-                ReadVarExpr { name: bootstrap.clone(), source_span: None },
-                &allocator,
-            ));
-            builder = builder.add_bootstrap(R3Reference::value_only(bootstrap_expr));
+        if let Some(list) = &self.partial_bootstrap {
+            for component in list {
+                builder =
+                    builder.add_bootstrap(R3Reference::value_only(component.clone_in(allocator)));
+            }
+        } else if let Some(written) = &self.bootstrap_scope_expr {
+            for entry in written_entries(allocator, written) {
+                builder = builder.add_bootstrap(R3Reference::value_only(entry));
+            }
+        } else {
+            for bootstrap in &self.bootstrap {
+                let bootstrap_expr = OutputExpression::ReadVar(Box::new_in(
+                    ReadVarExpr { name: bootstrap.clone(), source_span: None },
+                    &allocator,
+                ));
+                builder = builder.add_bootstrap(R3Reference::value_only(bootstrap_expr));
+            }
         }
 
         // Schemas are left out: ngtsc always passes `schemas: []` here (the
@@ -196,17 +209,7 @@ impl<'a> NgModuleMetadata<'a> {
 
         // Set module ID if present
         if let Some(id) = &self.id {
-            let id_expr = match self.id_source {
-                Some(source) => crate::output::oxc_converter::raw_source(allocator, source),
-                None => OutputExpression::Literal(Box::new_in(
-                    crate::output::ast::LiteralExpr {
-                        value: crate::output::ast::LiteralValue::String(id.clone()),
-                        source_span: None,
-                    },
-                    &allocator,
-                )),
-            };
-            builder = builder.id(id_expr);
+            builder = builder.id(id.clone_in(allocator));
         }
 
         builder.build()
@@ -260,99 +263,73 @@ pub(crate) fn extract_ng_module_metadata_in<'a>(
     // Find the @NgModule decorator
     let ng_module_decorator = find_ng_module_decorator(&class.decorators, consts)?;
 
-    // Get the decorator call arguments
-    let call_expr = match &ng_module_decorator.expression {
-        Expression::CallExpression(call) => call,
-        _ => return None,
-    };
-
-    // Get the first argument (the config object)
-    let config_arg = call_expr.arguments.first()?;
-    let config_obj = match config_arg {
-        Argument::ObjectExpression(obj) => obj,
-        _ => return None,
-    };
+    // `@NgModule()` is `@NgModule({})`.
+    let config = crate::directive::decorator_args(ng_module_decorator).ok()?;
 
     // Create metadata with defaults
     let mut metadata = NgModuleMetadata::new(allocator, class_name, class_span);
 
-    // Parse each property in the config object
-    for prop in &config_obj.properties {
-        if let ObjectPropertyKind::ObjectProperty(prop) = prop {
-            let Some(key_name) = get_property_key_name(&prop.key) else {
-                continue;
-            };
+    let field = |name: &str| metadata_field(config?, name);
+    // The classes a list names, and the whole of it as written when they are
+    // not all of it.
+    let mut list = |name: &str| {
+        let value = field(name)?;
+        let (names, has_forward_refs, is_static) =
+            extract_reference_array(allocator, value, consts);
+        metadata.contains_forward_decls |= has_forward_refs;
+        Some((names, value, is_static))
+    };
+    let declarations = list("declarations");
+    let imports = list("imports");
+    let exports = list("exports");
+    let bootstrap = list("bootstrap");
 
-            match key_name.as_str() {
-                "declarations" => {
-                    let (identifiers, has_forward_refs, is_static) =
-                        extract_reference_array(allocator, &prop.value);
-                    metadata.declarations = identifiers;
-                    if has_forward_refs {
-                        metadata.contains_forward_decls = true;
-                    }
-                    if !is_static {
-                        metadata.declarations_scope_expr =
-                            convert_oxc_expression(allocator, &prop.value, source_text);
-                    }
-                }
-                "imports" => {
-                    let (identifiers, has_forward_refs, is_static) =
-                        extract_reference_array(allocator, &prop.value);
-                    metadata.imports = identifiers;
-                    if has_forward_refs {
-                        metadata.contains_forward_decls = true;
-                    }
-                    // Also store the raw imports expression for ɵinj generation.
-                    // This preserves call expressions like StoreModule.forRoot(...)
-                    // and spread elements that are dropped by extract_reference_array.
-                    metadata.raw_imports_expr =
-                        convert_oxc_expression(allocator, &prop.value, source_text);
-                    if !is_static {
-                        metadata.imports_scope_expr =
-                            metadata.raw_imports_expr.as_ref().map(|e| e.clone_in(allocator));
-                    }
-                }
-                "exports" => {
-                    let (identifiers, has_forward_refs, is_static) =
-                        extract_reference_array(allocator, &prop.value);
-                    metadata.exports = identifiers;
-                    if has_forward_refs {
-                        metadata.contains_forward_decls = true;
-                    }
-                    metadata.raw_exports_expr =
-                        convert_oxc_expression(allocator, &prop.value, source_text);
-                    if !is_static {
-                        metadata.exports_scope_expr =
-                            metadata.raw_exports_expr.as_ref().map(|e| e.clone_in(allocator));
-                    }
-                }
-                "providers" => {
-                    metadata.providers =
-                        convert_oxc_expression(allocator, &prop.value, source_text);
-                }
-                "bootstrap" => {
-                    let (identifiers, has_forward_refs, _) =
-                        extract_reference_array(allocator, &prop.value);
-                    metadata.bootstrap = identifiers;
-                    if has_forward_refs {
-                        metadata.contains_forward_decls = true;
-                    }
-                }
-                "schemas" => {
-                    metadata.schemas = extract_identifier_array(allocator, &prop.value);
-                }
-                "id" => {
-                    metadata.id = extract_string_value(&prop.value);
-                    metadata.id_source =
-                        crate::output::oxc_converter::literal_as_written(allocator, &prop.value);
-                }
-                _ => {
-                    // Unknown property - ignore (e.g., "jit")
-                }
-            }
+    if let Some((names, value, is_static)) = declarations {
+        metadata.declarations = names;
+        if !is_static {
+            metadata.declarations_scope_expr =
+                convert_oxc_expression(allocator, value, source_text);
         }
     }
+    if let Some((names, value, is_static)) = imports {
+        metadata.imports = names;
+        // Also store the raw imports expression for ɵinj generation.
+        // This preserves call expressions like StoreModule.forRoot(...)
+        // and spread elements that are dropped by extract_reference_array.
+        metadata.raw_imports_expr = convert_oxc_expression(allocator, value, source_text);
+        if !is_static {
+            metadata.imports_scope_expr =
+                metadata.raw_imports_expr.as_ref().map(|e| e.clone_in(allocator));
+        }
+    }
+    if let Some((names, value, is_static)) = exports {
+        metadata.exports = names;
+        metadata.raw_exports_expr = convert_oxc_expression(allocator, value, source_text);
+        if !is_static {
+            metadata.exports_scope_expr =
+                metadata.raw_exports_expr.as_ref().map(|e| e.clone_in(allocator));
+        }
+    }
+    if let Some((names, value, is_static)) = bootstrap {
+        metadata.bootstrap = names;
+        if !is_static {
+            metadata.bootstrap_scope_expr =
+                bootstrap_as_written(allocator, value, source_text, consts);
+        }
+    }
+    // An array literal with no elements is left out. ngtsc looks at the
+    // expression itself, so `([])` is kept.
+    metadata.providers = field("providers")
+        .filter(|value| {
+            !matches!(value, Expression::ArrayExpression(array) if array.elements.is_empty())
+        })
+        .and_then(|value| convert_oxc_expression(allocator, value, source_text));
+    if let Some(value) = field("schemas") {
+        metadata.schemas = extract_identifier_array(allocator, value);
+    }
+    metadata.id = field("id")
+        .filter(|value| !is_module_id(value))
+        .and_then(|value| convert_oxc_expression(allocator, value, source_text));
 
     // Extract constructor dependencies
     metadata.deps = extract_constructor_deps(allocator, class, source_text, consts);
@@ -399,37 +376,67 @@ fn is_ng_module_call(callee: &Expression<'_>) -> bool {
     }
 }
 
-/// Get the name of a property key as a string.
-fn get_property_key_name<'a>(key: &PropertyKey<'a>) -> Option<Ident<'a>> {
-    match key {
-        PropertyKey::StaticIdentifier(id) => Some(id.name.clone().into()),
-        PropertyKey::StaticStringLiteral(lit) | PropertyKey::StringLiteral(lit) => {
-            lit.value.as_str().map(Ident::from)
+/// Whether `expr` is `module.id`, which ngtsc ignores as an NgModule's `id`
+/// (`isModuleIdExpression`): it is not a unique id outside CommonJS.
+fn is_module_id(expr: &Expression<'_>) -> bool {
+    matches!(expr, Expression::StaticMemberExpression(member)
+        if member.property.name == "id"
+            && matches!(&member.object, Expression::Identifier(object) if object.name == "module"))
+}
+
+/// What the parser reads of a list's entry.
+pub(super) struct ListEntry<'b> {
+    /// The class listed for it: `X`, `forwardRef(() => X)` or `X.method()`.
+    pub name: Option<&'b str>,
+    /// Whether it is a `forwardRef`.
+    pub is_forward_ref: bool,
+    /// Whether `name` is all there is to it: the call of a method may give
+    /// another module.
+    pub is_class: bool,
+}
+
+/// Read an entry of a list (see [`ListEntry`]).
+pub(super) fn list_entry<'b>(
+    element: &'b ArrayExpressionElement<'_>,
+    consts: Option<&StringConsts<'_>>,
+) -> ListEntry<'b> {
+    let other = ListEntry { name: None, is_forward_ref: false, is_class: false };
+    if let Some(target) =
+        element.as_expression().and_then(|entry| try_unwrap_forward_ref(entry, consts))
+    {
+        let name = match target {
+            Expression::Identifier(id) => Some(id.name.as_str()),
+            _ => None,
+        };
+        return ListEntry { name, is_forward_ref: true, is_class: name.is_some() };
+    }
+    match element {
+        ArrayExpressionElement::Identifier(id) => {
+            ListEntry { name: Some(id.name.as_str()), is_class: true, ..other }
         }
-        _ => None,
+        ArrayExpressionElement::CallExpression(call) => {
+            // `Module.forRoot(...)`, but not a function of a namespace.
+            let Expression::StaticMemberExpression(member) = &call.callee else { return other };
+            let Expression::Identifier(class) = &member.object else { return other };
+            let is_namespace = consts.is_some_and(|consts| {
+                consts.scope().import(&class.name).is_some_and(|import| import.imported.is_none())
+            });
+            ListEntry { name: (!is_namespace).then(|| class.name.as_str()), ..other }
+        }
+        _ => other,
     }
 }
 
-/// Extract a string value from an expression.
-fn extract_string_value<'a>(expr: &Expression<'a>) -> Option<Ident<'a>> {
-    match expr {
-        Expression::StringLiteral(lit) => lit.value.as_str().map(Ident::from),
-        Expression::TemplateLiteral(tpl) if tpl.expressions.is_empty() => {
-            tpl.quasis.first().and_then(|q| q.value.cooked?.as_str()).map(Ident::from)
-        }
-        _ => None,
-    }
-}
-
-/// Extract an array of identifiers (for declarations, imports, exports, bootstrap).
+/// The classes a list names (for declarations, imports, exports, bootstrap).
 ///
-/// Returns the identifiers, whether any forward references were found, and
-/// whether the identifiers are the whole list: `false` when the value is not
-/// an array literal, or has an element other than a class name or a
+/// Returns the names, whether any forward references were found, and whether
+/// the names are the whole list: `false` when the value is not an array
+/// literal, or has an element other than a class name or a
 /// `forwardRef(() => Class)` (a spread, a `forRoot()` call...).
 fn extract_reference_array<'a>(
     allocator: &'a Allocator,
     expr: &Expression<'a>,
+    consts: Option<&StringConsts<'_>>,
 ) -> (Vec<'a, Ident<'a>>, bool, bool) {
     let mut result = Vec::new_in(&allocator);
     let mut has_forward_refs = false;
@@ -440,44 +447,57 @@ fn extract_reference_array<'a>(
     };
 
     for element in &arr.elements {
-        match element {
-            // Simple identifier: [SomeComponent]
-            ArrayExpressionElement::Identifier(id) => {
-                result.push(id.name.clone().into());
-            }
-            // Forward reference: forwardRef(() => SomeComponent)
-            // Or method call: StoreModule.forRoot(...), EffectsModule.forRoot([...])
-            ArrayExpressionElement::CallExpression(call) => {
-                let mut resolved = false;
-                if let Expression::Identifier(id) = &call.callee {
-                    if id.name == "forwardRef" {
-                        has_forward_refs = true;
-                        if let Some(Argument::ArrowFunctionExpression(arrow)) =
-                            call.arguments.first()
-                        {
-                            if let Some(Expression::Identifier(inner_id)) = arrow.get_expression() {
-                                result.push(inner_id.name.clone().into());
-                                resolved = true;
-                            }
-                        }
-                    }
-                } else if let Expression::StaticMemberExpression(member) = &call.callee {
-                    // Module.forRoot(...) or Module.forChild(...) pattern
-                    // Extract the base class identifier for ɵmod scope resolution.
-                    // The call may return another module, so the list still
-                    // counts as unresolved.
-                    if let Expression::Identifier(id) = &member.object {
-                        result.push(id.name.clone().into());
-                    }
-                }
-                is_static &= resolved;
-            }
-            // Spread element or other complex expressions - skip
-            _ => is_static = false,
-        }
+        let entry = list_entry(element, consts);
+        has_forward_refs |= entry.is_forward_ref;
+        is_static &= entry.is_class;
+        result.extend(entry.name.map(|name| Ident::from(allocator.alloc_str(name))));
     }
 
     (result, has_forward_refs, is_static)
+}
+
+/// The `bootstrap` list `expr` as written, with each `forwardRef` entry as
+/// its target: the runtime only flattens the lists of the module's scope.
+fn bootstrap_as_written<'a>(
+    allocator: &'a Allocator,
+    expr: &'a Expression<'a>,
+    source_text: Option<&'a str>,
+    consts: Option<&StringConsts<'_>>,
+) -> Option<OutputExpression<'a>> {
+    let mut written = convert_oxc_expression(allocator, expr, source_text)?;
+    if let (OutputExpression::LiteralArray(list), Expression::ArrayExpression(array)) =
+        (&mut written, expr)
+    {
+        for (entry, element) in list.entries.iter_mut().zip(&array.elements) {
+            if let Some(target) =
+                element.as_expression().and_then(|entry| try_unwrap_forward_ref(entry, consts))
+                && let Some(target) = convert_oxc_expression(allocator, target, source_text)
+            {
+                *entry = target;
+            }
+        }
+    }
+    Some(written)
+}
+
+/// The entries of the list `written`: the elements of an array literal, or
+/// `...written`.
+fn written_entries<'a>(
+    allocator: &'a Allocator,
+    written: &OutputExpression<'a>,
+) -> std::vec::Vec<OutputExpression<'a>> {
+    match written {
+        OutputExpression::LiteralArray(list) => {
+            list.entries.iter().map(|entry| entry.clone_in(allocator)).collect()
+        }
+        written => vec![OutputExpression::SpreadElement(Box::new_in(
+            crate::output::ast::SpreadElementExpr {
+                expr: Box::new_in(written.clone_in(allocator), &allocator),
+                source_span: None,
+            },
+            &allocator,
+        ))],
+    }
 }
 
 /// Extract an array of simple identifiers (for schemas).
@@ -559,6 +579,17 @@ mod tests {
         with_extracted_metadata(code, |meta| {
             assert!(meta.is_none(), "Expected no @NgModule metadata to be found");
         });
+    }
+
+    /// The value of a string literal.
+    fn string_value<'e>(expr: Option<&'e OutputExpression<'_>>) -> Option<&'e str> {
+        match expr {
+            Some(OutputExpression::Literal(literal)) => match &literal.value {
+                crate::output::ast::LiteralValue::String(value) => Some(value.as_str()),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     // =========================================================================
@@ -661,7 +692,7 @@ mod tests {
             class AppModule {}
         "#;
         assert_metadata(code, |meta| {
-            assert_eq!(meta.id.as_ref().map(|s| s.as_str()), Some("my-unique-module-id"));
+            assert_eq!(string_value(meta.id.as_ref()), Some("my-unique-module-id"));
         });
     }
 
@@ -809,7 +840,7 @@ mod tests {
             assert!(meta.providers.is_some());
             assert_eq!(meta.bootstrap.len(), 1);
             assert_eq!(meta.schemas.len(), 1);
-            assert_eq!(meta.id.as_ref().map(|s| s.as_str()), Some("app-module"));
+            assert_eq!(string_value(meta.id.as_ref()), Some("app-module"));
         });
     }
 

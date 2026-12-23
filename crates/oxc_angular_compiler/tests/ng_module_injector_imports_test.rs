@@ -798,9 +798,8 @@ export class M {}
     }
 
     #[test]
-    fn a_component_whose_providers_cannot_be_read_keeps_its_list() {
-        // Oxc can't read `mods()`: `UCmp` may bring in providers, so `...L`
-        // stays as written. ngtsc reads it and leaves the list out.
+    fn a_component_whose_imports_a_function_returns_is_read() {
+        // ngtsc 22.3.3: `ɵɵdefineInjector({})`, as `PlainModule` has no providers.
         let dir = TempDir::new().unwrap();
         write(
             &dir,
@@ -810,6 +809,36 @@ import { Component, Directive, NgModule } from '@angular/core';
 @Directive({ selector: '[d]' }) export class Dir {}
 @NgModule({}) export class PlainModule {}
 export function mods() { return [PlainModule]; }
+@Component({ selector: 'u', template: '', imports: [mods()] }) export class UCmp {}
+export const L = [Dir, UCmp];
+",
+        );
+        check_modules(
+            &dir,
+            r"
+import { NgModule } from '@angular/core';
+import { L, Dir, UCmp } from './dep';
+@NgModule({ imports: [...L] }) export class M {}
+@NgModule({ imports: [UCmp, Dir] }) export class N {}
+",
+            &[("M", None), ("N", None)],
+        );
+    }
+
+    #[test]
+    fn a_component_whose_providers_cannot_be_read_keeps_its_list() {
+        // Neither Oxc nor ngtsc (NG1010) can read `mods()`, a function with
+        // more than a `return`: `UCmp` may bring in providers, so `...L`
+        // stays as written.
+        let dir = TempDir::new().unwrap();
+        write(
+            &dir,
+            "src/dep.ts",
+            r"
+import { Component, Directive, NgModule } from '@angular/core';
+@Directive({ selector: '[d]' }) export class Dir {}
+@NgModule({}) export class PlainModule {}
+export function mods() { const list = [PlainModule]; return list; }
 @Component({ selector: 'u', template: '', imports: [mods()] }) export class UCmp {}
 export const L = [Dir, UCmp];
 ",
@@ -1029,9 +1058,9 @@ export class M {}
 
     #[test]
     fn a_component_with_imports_that_cannot_be_read_is_still_known() {
-        // Oxc can't read `mods()`, so `UCmp` stays in the `ɵinj` (ngtsc
-        // reads it and leaves `UCmp` out). `UCmp` is still a known
-        // component: `ACmp` gets its scope, as before.
+        // Neither Oxc nor ngtsc (NG1010) can read `mods()`, a function with
+        // more than a `return`, so `UCmp` stays in the `ɵinj`. `UCmp` is
+        // still a known component: `ACmp` gets its scope.
         let dir = TempDir::new().unwrap();
         write(
             &dir,
@@ -1040,7 +1069,7 @@ export class M {}
 import { Component, Directive, NgModule } from '@angular/core';
 @Directive({ selector: '[d]' }) export class Dir {}
 @NgModule({}) export class PlainModule {}
-export function mods() { return [PlainModule]; }
+export function mods() { const list = [PlainModule]; return list; }
 @Component({ selector: 'u', template: '', imports: [mods()] }) export class UCmp {}
 ",
         );
