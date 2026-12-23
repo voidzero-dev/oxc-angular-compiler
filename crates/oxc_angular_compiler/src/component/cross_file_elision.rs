@@ -779,8 +779,8 @@ impl CrossFileAnalyzer {
     }
 
     /// The files read to resolve exported values since the last call, for
-    /// `TransformResult::dependencies` / watch wiring.
-    pub(crate) fn take_value_dependencies(&self) -> FxHashSet<String> {
+    /// `TransformResult::dependencies` / watch wiring: each once, sorted.
+    pub(crate) fn take_value_dependencies(&self) -> Vec<String> {
         self.inner.take_value_dependencies()
     }
 
@@ -1364,10 +1364,13 @@ impl Inner {
         self.modules.resolve(parent, spec).map(|r| r.path.to_string_lossy().to_string())
     }
 
-    /// The files [`Self::resolve_export_value`] has read since the last call.
-    pub(crate) fn take_value_dependencies(&self) -> FxHashSet<String> {
-        let mut files = std::mem::take(&mut *self.value_dependencies.borrow_mut());
-        files.extend(self.modules.workspace_paths(&self.resolved_files.take()));
+    /// The files [`Self::resolve_export_value`] has read since the last call,
+    /// each once, sorted.
+    pub(crate) fn take_value_dependencies(&self) -> Vec<String> {
+        let mut files = self.modules.workspace_paths(&self.resolved_files.take());
+        files.extend(self.value_dependencies.take());
+        files.sort_unstable();
+        files.dedup();
         files
     }
 

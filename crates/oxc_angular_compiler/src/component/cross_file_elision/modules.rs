@@ -490,16 +490,10 @@ impl Modules {
 
     /// The paths of `files`, without those of packages, which are no files
     /// the build watches.
-    pub(super) fn workspace_paths(&self, files: &FileSet) -> impl Iterator<Item = String> {
+    pub(super) fn workspace_paths(&self, files: &FileSet) -> Vec<String> {
         let all = self.files.read().unwrap_or_else(PoisonError::into_inner);
-        files
-            .iter()
-            .filter_map(|id| {
-                let file = &all[id.0 as usize];
-                (!file.in_node_modules).then(|| file.path.to_string())
-            })
-            .collect::<Vec<_>>()
-            .into_iter()
+        let files = files.iter().map(|id| &all[id.0 as usize]);
+        files.filter(|file| !file.in_node_modules).map(|file| file.path.to_string()).collect()
     }
 }
 
@@ -606,10 +600,30 @@ impl FileSet {
 
     fn iter(&self) -> impl Iterator<Item = FileId> {
         self.0.iter().zip(0u32..).flat_map(|(&word, index)| {
-            (0..64)
-                .filter(move |bit| word & (1 << bit) != 0)
-                .map(move |bit| FileId(index * 64 + bit))
+            let unless_empty = |word: u64| (word != 0).then_some(word);
+            // Each time without its lowest bit
+            std::iter::successors(unless_empty(word), move |word| unless_empty(word & (word - 1)))
+                .map(move |word| FileId(index * 64 + word.trailing_zeros()))
         })
+    }
+}
+
+/// The files a search through re-exports looked at for each name, or path of
+/// names, it looked for there: a cycle or a second way to a file ends.
+#[derive(Debug, Default)]
+pub(super) struct Searched(Vec<(Vec<String>, FileSet)>);
+
+impl Searched {
+    /// Add `path` in `file`. `false` when it was there.
+    pub(super) fn insert(&mut self, file: FileId, path: &[&str]) -> bool {
+        // A search looks for few names, mostly for the last one again.
+        if let Some((_, files)) = self.0.iter_mut().rev().find(|(known, _)| known == path) {
+            return files.insert(file);
+        }
+        let mut files = FileSet::default();
+        files.insert(file);
+        self.0.push((path.iter().map(ToString::to_string).collect(), files));
+        true
     }
 }
 

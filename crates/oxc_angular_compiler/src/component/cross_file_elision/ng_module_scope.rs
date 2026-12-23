@@ -28,7 +28,7 @@ use oxc_ast::ast::{
 use oxc_span::GetSpan;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::modules::{FileFacts, FileId, FileSet, Loading};
+use super::modules::{FileFacts, FileId, FileSet, Loading, Searched};
 use super::{CrossFileAnalyzer, Inner, MAX_EXPORT_CHAIN};
 use crate::component::metadata::{ComponentScope, ImportedName, ScopeEntry, ScopeKind};
 use crate::directive::{
@@ -626,9 +626,15 @@ impl Inner {
     /// Resolve `spec` the way TypeScript does from `from_file`: `.d.ts`
     /// files for packages, `.ts` for `./x.js`.
     pub(super) fn resolve_types(&self, from_file: &str, spec: &str) -> Option<String> {
-        let file = self.modules.types_from(self.modules.id(from_file), spec)?;
-        self.resolved_files.borrow_mut().insert(file);
+        let file = self.resolve_types_from(self.modules.id(from_file), spec)?;
         Some(self.modules.path(file))
+    }
+
+    /// [`Self::resolve_types`] by the ids of the files.
+    pub(super) fn resolve_types_from(&self, from_file: FileId, spec: &str) -> Option<FileId> {
+        let file = self.modules.types_from(from_file, spec)?;
+        self.resolved_files.borrow_mut().insert(file);
+        Some(file)
     }
 
     /// Whether the class `decl`, which `file` refers to as `name`, can be
@@ -672,13 +678,17 @@ impl Inner {
 
     /// The exports and top-level bindings of `file`.
     fn file_exports(&self, file: &str) -> Option<Bindings> {
-        let id = self.modules.id(file);
+        self.exports_of(self.modules.id(file))
+    }
+
+    /// [`Self::file_exports`] by the id of the file.
+    fn exports_of(&self, file: FileId) -> Option<Bindings> {
         if let Some(compiled) = &*self.scope.compiled.borrow()
-            && compiled.file == id
+            && compiled.file == file
         {
             return Some(Bindings::Compiled(Arc::clone(&compiled.bindings)));
         }
-        self.modules.facts(id).map(Bindings::OnDisk)
+        self.modules.facts(file).map(Bindings::OnDisk)
     }
 
     /// The declaration `file` exports as `name`, following re-exports.
@@ -687,7 +697,7 @@ impl Inner {
         if let Some(found) = self.scope.found_exports.borrow().get(&key) {
             return found.clone();
         }
-        let found = self.search_export(file, name, 0, &mut FxHashSet::default());
+        let found = self.search_export(self.modules.id(file), name, 0, &mut Searched::default());
         self.scope.found_exports.borrow_mut().insert(key, found.clone());
         found
     }
@@ -748,29 +758,32 @@ impl Inner {
     /// twice.
     fn search_export(
         &self,
-        file: &str,
+        file: FileId,
         name: &str,
         depth: u16,
-        seen: &mut FxHashSet<(String, String)>,
+        seen: &mut Searched,
     ) -> Option<Decl> {
-        if depth > MAX_EXPORT_CHAIN || !seen.insert((file.to_string(), name.to_string())) {
+        if depth > MAX_EXPORT_CHAIN || !seen.insert(file, &[name]) {
             return None;
         }
-        let exports = self.file_exports(file)?;
+        let exports = self.exports_of(file)?;
         match exports.named.get(name) {
             Some(Export::Local(local)) => match exports.locals.get(local)? {
-                Local::Declared => Some(Decl { file: file.to_string(), name: local.clone() }),
+                Local::Declared => {
+                    Some(Decl { file: self.modules.path(file), name: local.clone() })
+                }
                 Local::Import { spec, imported: Some(imported) } => {
-                    self.search_export(&self.resolve_types(file, spec)?, imported, depth + 1, seen)
+                    let file = self.resolve_types_from(file, spec)?;
+                    self.search_export(file, imported, depth + 1, seen)
                 }
                 Local::Import { imported: None, .. } => None,
             },
             Some(Export::From { spec, name }) => {
-                self.search_export(&self.resolve_types(file, spec)?, name, depth + 1, seen)
+                self.search_export(self.resolve_types_from(file, spec)?, name, depth + 1, seen)
             }
             None if name == "default" => None,
             None => exports.stars.iter().find_map(|spec| {
-                self.search_export(&self.resolve_types(file, spec)?, name, depth + 1, seen)
+                self.search_export(self.resolve_types_from(file, spec)?, name, depth + 1, seen)
             }),
         }
     }

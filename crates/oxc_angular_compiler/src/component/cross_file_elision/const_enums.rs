@@ -29,6 +29,7 @@ use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::SourceType;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::modules::{FileId, Searched};
 use super::{CrossFileAnalyzer, Inner, MAX_EXPORT_CHAIN};
 use crate::component::ambient_enum_reads::{EnumMembers, enum_members};
 
@@ -134,8 +135,8 @@ pub(super) struct EnumShape {
 /// What a walk of [`Inner::export_path`] went through.
 #[derive(Debug, Default)]
 struct Walked {
-    /// The `(file, path)` pairs already looked at.
-    seen: FxHashSet<(String, String)>,
+    /// The paths already looked at.
+    seen: Searched,
     /// Whether an import or export on the way is written with `type`.
     type_only: bool,
 }
@@ -166,14 +167,13 @@ impl CrossFileAnalyzer {
         path: &[&str],
         from_file: &Path,
     ) -> (PathEnd, bool) {
-        let Some(file) = self.inner.resolve_types(&from_file.to_string_lossy(), import_source)
-        else {
+        let Some(file) = self.inner.types_of(from_file, import_source) else {
             return (PathEnd::Unknown, false);
         };
         let mut walked = Walked::default();
         let end = self
             .inner
-            .export_path(&file, path, 0, &mut walked, &Binding::path_end)
+            .export_path(file, path, 0, &mut walked, &Binding::path_end)
             .unwrap_or_default();
         (end, walked.type_only)
     }
@@ -191,9 +191,9 @@ impl CrossFileAnalyzer {
         from_file: &Path,
         ambient_only: bool,
     ) -> Option<EnumMembers> {
-        let file = self.inner.resolve_types(&from_file.to_string_lossy(), import_source)?;
+        let file = self.inner.types_of(from_file, import_source)?;
         self.inner
-            .export_path(&file, path, 0, &mut Walked::default(), &|binding: &Binding| {
+            .export_path(file, path, 0, &mut Walked::default(), &|binding: &Binding| {
                 (binding.const_enum
                     && !(ambient_only && binding.concrete_enum)
                     && binding.members.is_none())
@@ -204,28 +204,30 @@ impl CrossFileAnalyzer {
 }
 
 impl Inner {
+    /// The file `spec`, as `from_file` writes it, names.
+    fn types_of(&self, from_file: &Path, spec: &str) -> Option<FileId> {
+        self.resolve_types_from(self.modules.id(&from_file.to_string_lossy()), spec)
+    }
+
     /// `at_end` of the binding `path` ends at, when the module `file`
     /// exports `path[0]`: `Some(T::default())` when unsure, `None` when it
-    /// doesn't export that name. `walked` holds the `(file, path)` pairs
-    /// already looked at, so a cycle or a second way to the same file ends.
+    /// doesn't export that name, or `walked` was there already.
     fn export_path<T: Default>(
         &self,
-        file: &str,
+        file: FileId,
         path: &[&str],
         depth: u16,
         walked: &mut Walked,
         at_end: &impl Fn(&Binding) -> T,
     ) -> Option<T> {
         let (name, rest) = path.split_first()?;
-        if !walked.seen.insert((file.to_string(), path.join("."))) {
+        if !walked.seen.insert(file, path) {
             return None;
         }
         if depth > MAX_EXPORT_CHAIN {
             return Some(T::default());
         }
-        let Some(facts) = self.modules.facts(self.modules.id(file)) else {
-            return Some(T::default());
-        };
+        let Some(facts) = self.modules.facts(file) else { return Some(T::default()) };
         let Some(shape) = &facts.shape else { return Some(T::default()) };
         if shape.opaque {
             return Some(T::default());
@@ -248,11 +250,11 @@ impl Inner {
             None if *name == "default" => None,
             // Only a plain `export *` adds names: `export * as ns` adds one.
             None => shape.stars.iter().find_map(|(spec, type_only)| {
-                let Some(target) = self.resolve_types(file, spec) else {
+                let Some(target) = self.resolve_types_from(file, spec) else {
                     return Some(T::default());
                 };
                 let before = walked.type_only;
-                let end = self.export_path(&target, path, depth + 1, walked, at_end);
+                let end = self.export_path(target, path, depth + 1, walked, at_end);
                 walked.type_only =
                     if end.is_some() { walked.type_only || *type_only } else { before };
                 end
@@ -264,15 +266,15 @@ impl Inner {
     /// has to export `path[0]`.
     fn module_path<T: Default>(
         &self,
-        file: &str,
+        file: FileId,
         spec: &str,
         path: &[&str],
         depth: u16,
         walked: &mut Walked,
         at_end: &impl Fn(&Binding) -> T,
     ) -> T {
-        self.resolve_types(file, spec)
-            .and_then(|target| self.export_path(&target, path, depth + 1, walked, at_end))
+        self.resolve_types_from(file, spec)
+            .and_then(|target| self.export_path(target, path, depth + 1, walked, at_end))
             .unwrap_or_default()
     }
 
@@ -281,7 +283,7 @@ impl Inner {
     #[expect(clippy::too_many_arguments)]
     fn local_path<T: Default>(
         &self,
-        file: &str,
+        file: FileId,
         shape: &EnumShape,
         local: &str,
         rest: &[&str],

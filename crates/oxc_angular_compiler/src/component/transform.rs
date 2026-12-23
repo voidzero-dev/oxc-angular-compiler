@@ -5214,7 +5214,8 @@ fn transform_angular_file_jit(
     #[cfg(feature = "cross_file_elision")]
     if let Some(analyzer) = &cross_file_analyzer {
         result.dependencies.extend(analyzer.take_value_dependencies());
-        result.dependencies.sort_unstable();
+        // Most of them are in order already.
+        result.dependencies.sort();
     }
 
     if !has_angular_class {
@@ -8057,7 +8058,8 @@ fn transform_angular_file_aot(
         && let Some(analyzer) = &cross_file_analyzer
     {
         result.dependencies.extend(analyzer.take_value_dependencies());
-        result.dependencies.sort_unstable();
+        // Most of them are in order already.
+        result.dependencies.sort();
     }
 
     // Taken from this parse, for exactly the classes compiled above, so it
