@@ -300,10 +300,10 @@ fn inline_component_resources<'a>(
         map_box.entries.push(build_template_entry(allocator, tpl));
     }
 
-    // Styles are *always* appended at the end (we always delete the pre-existing
-    // `styles`/`styleUrl(s)`, mirroring Angular's unconditional `metadata.delete`
-    // for all three keys before `metadata.set('styles', …)`).
-    if let Some(styles) = inlined_styles {
+    // For a component with `styles` or `styleUrl(s)` (a template's `<style>`
+    // alone sets none), `styles` is appended at the end: Angular deletes all
+    // three keys before `metadata.set('styles', …)`.
+    if let Some(styles) = inlined_styles.filter(|_| has_style_field) {
         let mut style_entries = AllocVec::new_in(&allocator);
         for style in styles {
             // Match Angular's `style.trim().length > 0` filter.
