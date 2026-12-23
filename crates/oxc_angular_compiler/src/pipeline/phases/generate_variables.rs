@@ -492,8 +492,20 @@ fn generate_variables_in_scope_for_view<'a>(
     scope: &Scope<'a, '_>,
     is_callback: bool,
 ) -> Vec<UpdateOp<'a>> {
+    let mut new_ops = Vec::new();
+    push_variables_in_scope_for_view(job, view_xref, scope, is_callback, &mut new_ops);
+    new_ops
+}
+
+/// Adds the variables of `scope` and of the scopes around it to `new_ops`.
+fn push_variables_in_scope_for_view<'a>(
+    job: &mut ComponentCompilationJob<'a>,
+    view_xref: XrefId,
+    scope: &Scope<'a, '_>,
+    is_callback: bool,
+    new_ops: &mut Vec<UpdateOp<'a>>,
+) {
     let allocator = job.allocator;
-    let mut new_ops: Vec<UpdateOp<'a>> = Vec::new();
 
     // If scope.view !== view.xref, we need a NextContext to navigate to parent
     if scope.view != view_xref {
@@ -556,10 +568,8 @@ fn generate_variables_in_scope_for_view<'a>(
 
     // Recursively add variables from parent scope
     if let Some(parent) = scope.parent {
-        new_ops.extend(generate_variables_in_scope_for_view(job, view_xref, parent, false));
+        push_variables_in_scope_for_view(job, view_xref, parent, false, new_ops);
     }
-
-    new_ops
 }
 
 /// Puts `variables` before `ops`.

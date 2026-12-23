@@ -545,13 +545,14 @@ impl<'a> ConstantPool<'a> {
     }
 
     /// Takes the literals, functions and names this pool and the ones before
-    /// it pooled and claimed, to hand them to the next class's pool.
+    /// it pooled and claimed, to hand them to the next class's pool. This one
+    /// then claims no more names until it gets them back.
     pub fn take_shared(&mut self) -> SharedPool<'a> {
         SharedPool {
             literals: std::mem::take(&mut self.literals),
             shared_constants: std::mem::take(&mut self.shared_constants),
             shared_functions: std::mem::take(&mut self.shared_functions),
-            claimed_names: self.claimed_names.clone(),
+            claimed_names: std::mem::take(&mut self.claimed_names),
         }
     }
 
@@ -565,7 +566,11 @@ impl<'a> ConstantPool<'a> {
         self.literals = literals;
         self.shared_constants = shared_constants;
         self.shared_functions = shared_functions;
-        self.claimed_names.extend(claimed_names);
+        if self.claimed_names.is_empty() {
+            self.claimed_names = claimed_names;
+        } else {
+            self.claimed_names.extend(claimed_names);
+        }
     }
 
     /// Takes the long strings an earlier class used inline once and this pool
