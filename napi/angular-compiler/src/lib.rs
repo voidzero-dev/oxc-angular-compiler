@@ -25,18 +25,20 @@ use oxc_angular_compiler::parser::{DepthLimits, with_depth_limits};
 use oxc_angular_compiler::{
     AngularVersion as RustAngularVersion, ChangeDetectionStrategy as RustChangeDetectionStrategy,
     HmrTemplateFields, HmrUpdateModuleOptions, HostMetadataInput as RustHostMetadataInput,
-    Prerelease as RustPrerelease, TransformOptions as RustTransformOptions,
+    LineIndex, Prerelease as RustPrerelease, TransformOptions as RustTransformOptions,
     ViewEncapsulation as RustViewEncapsulation,
     build_ctor_params_metadata_in as core_build_ctor_params_metadata,
     build_decorator_metadata_array as core_build_decorator_metadata_array,
     build_prop_decorators_metadata_in as core_build_prop_decorators_metadata,
     compile_template_for_hmr, compile_template_to_js_with_options,
-    encapsulate_style_for_version as rust_encapsulate_style_for_version, file_line_and_column,
+    encapsulate_style_for_version as rust_encapsulate_style_for_version,
     generate_hmr_update_module, generate_hmr_update_module_from_js, generate_style_update_module,
-    line_and_column,
 };
-use oxc_diagnostics::OxcDiagnostic;
+use oxc_diagnostics::{
+    GraphicalReportHandler, GraphicalTheme, LabeledSpan, NamedSource, OxcDiagnostic,
+};
 use oxc_napi::OxcError;
+use oxc_span::Span;
 
 /// The depth limits a compilation first runs with, on the calling thread. At these
 /// limits it needs at most about 1 MiB of stack more than a flat template (about
@@ -571,7 +573,9 @@ enum Source<'s> {
 }
 
 /// [`OxcError::from_diagnostics`], with each code frame header (`,-[file:L:C]`)
-/// giving the line and column in the units `helpMessage` and `ngc` use.
+/// giving the line and column in the units `helpMessage` and `ngc` use, and with
+/// an extract of a line longer than [`LONG_LINE`]. The time it takes is linear in
+/// the source and the number of errors.
 ///
 /// oxc_diagnostics prints the header column in UTF-8 bytes and ends lines only
 /// at `\n`, `\r` and `\r\n`. TypeScript (so `ngc`, and our `helpMessage` through
@@ -582,29 +586,178 @@ enum Source<'s> {
 ///
 /// `source` is a whole file ([`Source::File`]: a leading BOM takes no column, as
 /// TypeScript drops it) or a template string ([`Source::Template`]: it counts).
+///
+/// [`line_and_column`]: oxc_angular_compiler::line_and_column
 fn js_errors(
     filename: &str,
     source: Source<'_>,
     diagnostics: impl IntoIterator<Item = OxcDiagnostic>,
 ) -> Vec<OxcError> {
-    let (source, whole_file) = match source {
-        Source::File(text) => (text, true),
-        Source::Template(text) => (text, false),
+    let diagnostics: Vec<OxcDiagnostic> = diagnostics.into_iter().collect();
+    if diagnostics.is_empty() {
+        return Vec::new();
+    }
+    let (source, mut lines) = match source {
+        Source::File(text) => (text, LineIndex::of_file(text)),
+        Source::Template(text) => (text, LineIndex::of_text(text)),
     };
-    let mut errors = OxcError::from_diagnostics(filename, source, diagnostics);
-    let mut line_starts = None;
-    for error in &mut errors {
-        let Some(frame) = error.codeframe.as_deref() else { continue };
-        if !frame.contains(",-[") {
-            continue;
+    let mut errors: Vec<OxcError> = diagnostics.iter().map(OxcError::from).collect();
+    let line_starts = renderer_line_starts(source);
+    let extracts: Vec<Option<LineExtract>> = diagnostics
+        .iter()
+        .map(|diagnostic| LineExtract::of_diagnostic(diagnostic, source, &line_starts))
+        .collect();
+    let mut whole_line = Vec::with_capacity(diagnostics.len());
+    let mut frames: Vec<Option<String>> = Vec::with_capacity(diagnostics.len());
+    for (diagnostic, extract) in diagnostics.into_iter().zip(&extracts) {
+        frames.push(extract.as_ref().map(|extract| extract.render(filename, diagnostic.clone())));
+        if extract.is_none() {
+            whole_line.push(diagnostic);
         }
-        let line_starts = line_starts.get_or_insert_with(|| renderer_line_starts(source));
+    }
+    let mut whole_line = render_codeframes(filename, source, whole_line).into_iter();
+    for ((error, frame), extract) in errors.iter_mut().zip(frames).zip(&extracts) {
+        let frame = frame.or_else(|| whole_line.next()).unwrap_or_default();
         let label_starts: Vec<u32> = error.labels.iter().map(|label| label.start).collect();
-        let fixed =
-            fix_codeframe_headers(frame, filename, source, whole_file, line_starts, &label_starts);
-        error.codeframe = Some(fixed);
+        let offset_of = |line, column| match extract {
+            Some(extract) => extract.source_offset(line, column),
+            None => renderer_offset(source, &line_starts, &label_starts, line, column),
+        };
+        error.codeframe = Some(if frame.contains(",-[") {
+            fix_codeframe_headers(&frame, filename, offset_of, &mut lines)
+        } else {
+            frame
+        });
     }
     errors
+}
+
+/// The style of [`OxcDiagnostic::render_with_source_code`].
+fn codeframe_renderer() -> GraphicalReportHandler {
+    GraphicalReportHandler::new_themed(GraphicalTheme::none()).with_width(80).with_links(false)
+}
+
+/// What [`OxcDiagnostic::render_with_source_code`] gives for each of `diagnostics`, but the
+/// source is read once for all of them.
+fn render_codeframes(
+    filename: &str,
+    source: &str,
+    diagnostics: Vec<OxcDiagnostic>,
+) -> Vec<String> {
+    let source = NamedSource::new(filename, source);
+    let diagnostics: Vec<_> =
+        diagnostics.into_iter().map(|diagnostic| diagnostic.with_source_code(&source)).collect();
+    let renderer = codeframe_renderer();
+    let mut frames: Vec<String> = Vec::with_capacity(diagnostics.len());
+    while frames.len() < diagnostics.len() {
+        let rest = diagnostics[frames.len()..].iter().map(|diagnostic| &**diagnostic as _);
+        let rendered = renderer.render_reports_until(rest, &mut |_, frame| {
+            frames.push(frame.to_string());
+            true
+        });
+        // It stops at a label outside of the source, where a single report is cut short.
+        if rendered.is_err() {
+            let mut frame = String::new();
+            let _ = renderer.render_report(&mut frame, &*diagnostics[frames.len()]);
+            frames.push(frame);
+        }
+    }
+    frames
+}
+
+/// The length in bytes from which a line is not shown as a whole in a code frame. Many errors
+/// in a template of a single line would otherwise each repeat all of it.
+const LONG_LINE: usize = 1000;
+
+/// The bytes a [`LineExtract`] shows before and after the label.
+const EXTRACT_CONTEXT: usize = 200;
+
+/// The part of a long line around a label, as the source to render the code frame with.
+struct LineExtract {
+    /// The extract in the place of its line, with the lines around it.
+    text: String,
+    /// The label in `text`.
+    label: Span,
+    /// The 0-based line.
+    line: usize,
+    /// The offset in the source of the first column of the line in `text`. It is less than 0
+    /// by the ellipsis if the extract starts there.
+    line_offset: i64,
+}
+
+impl LineExtract {
+    /// The extract for a diagnostic with a single label, on a single line longer than
+    /// [`LONG_LINE`].
+    fn of_diagnostic(
+        diagnostic: &OxcDiagnostic,
+        source: &str,
+        line_starts: &[usize],
+    ) -> Option<Self> {
+        let [label] = diagnostic.labels.as_slice() else { return None };
+        let start = label.offset() as usize;
+        let end = start + label.len() as usize;
+        let line = line_starts.partition_point(|line_start| *line_start <= start) - 1;
+        let line_range = |line: usize| -> Option<(usize, usize)> {
+            let start = *line_starts.get(line)?;
+            let end = line_starts.get(line + 1).copied().unwrap_or(source.len());
+            Some((start, start + source[start..end].trim_end_matches(['\r', '\n']).len()))
+        };
+        let (line_start, line_end) = line_range(line)?;
+        if line_end - line_start <= LONG_LINE || end > line_end {
+            return None;
+        }
+        let end = floor_char_boundary(source, end.min(start + LONG_LINE));
+        let from = floor_char_boundary(source, start.saturating_sub(EXTRACT_CONTEXT));
+        let from = from.max(line_start);
+        let to = floor_char_boundary(source, (end + EXTRACT_CONTEXT).min(line_end));
+
+        let mut text = "\n".repeat(line.saturating_sub(1));
+        // The start of a line around it.
+        let mut push_context = |text: &mut String, line: usize| {
+            let Some((start, end)) = line_range(line) else { return };
+            text.push_str(&source[start..floor_char_boundary(source, end.min(start + LONG_LINE))]);
+        };
+        if let Some(previous) = line.checked_sub(1) {
+            push_context(&mut text, previous);
+            text.push('\n');
+        }
+        let text_line_start = text.len();
+        if from > line_start {
+            text.push('…');
+        }
+        let label_start = text.len() + (start - from);
+        let line_offset = from as i64 - (text.len() - text_line_start) as i64;
+        text.push_str(&source[from..to]);
+        if to < line_end {
+            text.push('…');
+        }
+        text.push('\n');
+        push_context(&mut text, line + 1);
+        let label = Span::new(label_start as u32, (label_start + end - start) as u32);
+        Some(Self { text, label, line, line_offset })
+    }
+
+    fn render(&self, filename: &str, mut diagnostic: OxcDiagnostic) -> String {
+        let text = diagnostic.labels.first().and_then(|label| label.label()).map(str::to_string);
+        diagnostic.labels.clear();
+        diagnostic
+            .with_label(LabeledSpan::new_with_span(text, self.label))
+            .render_with_source_code(NamedSource::new(filename, self.text.as_str()))
+    }
+
+    /// The offset in the source of a 1-based line and column (in bytes) of the extract.
+    fn source_offset(&self, line: usize, column: usize) -> Option<u32> {
+        let offset = self.line_offset + i64::try_from(column).ok()? - 1;
+        (line == self.line + 1).then(|| u32::try_from(offset).ok()).flatten()
+    }
+}
+
+/// `offset`, or the start of the character of `text` it is in.
+fn floor_char_boundary(text: &str, mut offset: usize) -> usize {
+    while !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
 }
 
 /// The byte offset where each line of `source` starts, with lines split the
@@ -629,23 +782,18 @@ fn renderer_line_starts(source: &str) -> Vec<usize> {
 
 /// Rewrites every header line of `frame` on its own, in one pass, so a header
 /// already fixed is never matched again. Other lines are kept as they are.
+/// `offset_of` gives the offset in the source that a line and column of the
+/// renderer stand for.
 fn fix_codeframe_headers(
     frame: &str,
     filename: &str,
-    source: &str,
-    whole_file: bool,
-    line_starts: &[usize],
-    label_starts: &[u32],
+    offset_of: impl Fn(usize, usize) -> Option<u32>,
+    lines: &mut LineIndex<'_>,
 ) -> String {
     let mut out = String::with_capacity(frame.len());
     for line in frame.split_inclusive('\n') {
         let fixed = parse_codeframe_header(line, filename).and_then(|(prefix, l, c)| {
-            let offset = renderer_offset(source, line_starts, label_starts, l, c)?;
-            let (new_line, new_column) = if whole_file {
-                file_line_and_column(source, offset)
-            } else {
-                line_and_column(source, offset)
-            };
+            let (new_line, new_column) = lines.line_and_column(offset_of(l, c)?);
             Some(format!("{prefix}{new_line}:{new_column}]\n"))
         });
         out.push_str(fixed.as_deref().unwrap_or(line));
@@ -676,7 +824,7 @@ fn parse_codeframe_header<'a>(line: &'a str, filename: &str) -> Option<(&'a str,
 
 /// The byte offset the renderer printed as 1-based `(line, column)`, or `None`
 /// when that position is not in `source`. It is snapped down to a char
-/// boundary, so [`line_and_column`] can never panic on it.
+/// boundary.
 fn renderer_offset(
     source: &str,
     line_starts: &[usize],

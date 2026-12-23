@@ -18,7 +18,7 @@ use oxc_span::{GetSpan, SourceType, Span};
 use oxc_str::Ident;
 
 use crate::r3::CORE;
-use crate::util::line_and_column;
+use crate::util::LineIndex;
 use crate::util::lone_surrogate::{Piece, js_str_to_str, pieces};
 use rustc_hash::FxHashMap;
 
@@ -8677,41 +8677,45 @@ fn raw_template_literal<'a>(
     })
 }
 
-/// Converts a template error (from the HTML parser or the HTML-to-R3 transform) to a
-/// diagnostic that says where it is: as a label when the template is part of the
+/// Converts template errors (from the HTML parser or the HTML-to-R3 transform) to
+/// diagnostics that say where they are: as a label when the template is part of the
 /// rendered source, and as `file:line:column` (or a line and column within the
 /// template) in the help text. An error without a position keeps only its message.
-fn html_parse_error_diagnostic(
-    error: &crate::util::ParseError,
-    origin: &TemplateOrigin<'_>,
-) -> OxcDiagnostic {
-    // A message quoting template text with a lone surrogate (`\uD83D`) shows it
-    // as U+FFFD, as ngc's message reads once it is written out as UTF-8.
-    let diagnostic = ng_error(
-        ErrorCode::TemplateParseError,
-        crate::util::lone_surrogate::lossy(&error.msg).into_owned(),
-    );
-    // An error with an empty default span has no position. The transform places
-    // expression parser errors where Angular reports them, so this is a fallback.
-    if error.span.start.file.content.is_empty() {
-        return diagnostic;
-    }
-    let span = Span::new(error.span.start.offset, error.span.end.offset);
-    located_in_template(diagnostic, &error.span.start.file.content, span, origin)
+fn html_parse_error_diagnostics<'t>(
+    errors: &'t [crate::util::ParseError],
+    origin: &'t TemplateOrigin<'t>,
+) -> impl Iterator<Item = OxcDiagnostic> + 't {
+    let mut locator = TemplateLocator::new(origin);
+    errors.iter().map(move |error| {
+        // A message quoting template text with a lone surrogate (`\uD83D`) shows it
+        // as U+FFFD, as ngc's message reads once it is written out as UTF-8.
+        let diagnostic = ng_error(
+            ErrorCode::TemplateParseError,
+            crate::util::lone_surrogate::lossy(&error.msg).into_owned(),
+        );
+        // An error with an empty default span has no position. The transform places
+        // expression parser errors where Angular reports them, so this is a fallback.
+        if error.span.start.file.content.is_empty() {
+            return diagnostic;
+        }
+        let span = Span::new(error.span.start.offset, error.span.end.offset);
+        locator.locate(diagnostic, &error.span.start.file.content, span)
+    })
 }
 
 /// The errors Angular throws when it emits a template, located at their label, which is a span
 /// in `template`, as [`html_parse_error_diagnostic`] does.
-fn emit_error_diagnostics(
+fn emit_error_diagnostics<'t>(
     errors: Vec<OxcDiagnostic>,
-    template: &str,
-    origin: &TemplateOrigin<'_>,
-) -> impl Iterator<Item = OxcDiagnostic> {
-    errors.into_iter().map(|error| {
+    template: &'t str,
+    origin: &'t TemplateOrigin<'t>,
+) -> impl Iterator<Item = OxcDiagnostic> + 't {
+    let mut locator = TemplateLocator::new(origin);
+    errors.into_iter().map(move |error| {
         let Some(label) = error.labels.first() else { return error };
         let start = label.offset() as u32;
         let span = Span::new(start, start + label.len() as u32);
-        located_in_template(OxcDiagnostic::error(error.message.clone()), template, span, origin)
+        locator.locate(OxcDiagnostic::error(error.message.clone()), template, span)
     })
 }
 
@@ -8732,57 +8736,75 @@ fn misplaced_content_block_diagnostics(
     }
     let mut finder = Finder(Vec::new());
     visit_all(&mut finder, nodes);
+    let mut locator = TemplateLocator::new(origin);
     diagnostics.extend(finder.0.into_iter().map(|span| {
         let diagnostic = ng_error(
             ErrorCode::InvalidContentPlacement,
             "@content blocks are only valid as direct children of foreign components.",
         );
-        located_in_template(diagnostic, template, span, origin)
+        locator.locate(diagnostic, template, span)
     }));
 }
 
-/// `diagnostic` at `span`, a span in `template`.
-fn located_in_template(
-    diagnostic: OxcDiagnostic,
-    template: &str,
-    span: Span,
-    origin: &TemplateOrigin<'_>,
-) -> OxcDiagnostic {
-    let Span { start, end, .. } = span;
-    match origin {
-        TemplateOrigin::InSource { path, source, offset, raw_offsets, whole_file } => {
-            // A template offset past the end maps to the end of the literal.
-            let map = |at: u32| match raw_offsets {
-                Some(raw) => raw.get(at as usize).or(raw.last()).copied().unwrap_or(*offset),
-                None => offset + at,
-            };
-            let (start, mut end) = (map(start), map(end.max(start)));
-            // ngc's `getTemplateDiagnostics` widens an empty span by one, so the
-            // label covers the character at the error (the closing quote at the end).
-            if end <= start {
-                let width = source
-                    .get(start as usize..)
-                    .and_then(|rest| rest.chars().next())
-                    .map_or(0, char::len_utf8);
-                end = start + u32::try_from(width).unwrap_or(0);
+/// Places diagnostics in a template.
+struct TemplateLocator<'t> {
+    origin: &'t TemplateOrigin<'t>,
+    /// The lines of the text the last position was counted in.
+    lines: Option<LineIndex<'t>>,
+}
+
+impl<'t> TemplateLocator<'t> {
+    fn new(origin: &'t TemplateOrigin<'t>) -> Self {
+        Self { origin, lines: None }
+    }
+
+    /// `diagnostic` at `span`, a span in `template`.
+    fn locate(
+        &mut self,
+        diagnostic: OxcDiagnostic,
+        template: &'t str,
+        span: Span,
+    ) -> OxcDiagnostic {
+        let Span { start, end, .. } = span;
+        match self.origin {
+            TemplateOrigin::InSource { path, source, offset, raw_offsets, whole_file } => {
+                // A template offset past the end maps to the end of the literal.
+                let map = |at: u32| match raw_offsets {
+                    Some(raw) => raw.get(at as usize).or(raw.last()).copied().unwrap_or(*offset),
+                    None => offset + at,
+                };
+                let (start, mut end) = (map(start), map(end.max(start)));
+                // ngc's `getTemplateDiagnostics` widens an empty span by one, so the
+                // label covers the character at the error (the closing quote at the end).
+                if end <= start {
+                    let width = source
+                        .get(start as usize..)
+                        .and_then(|rest| rest.chars().next())
+                        .map_or(0, char::len_utf8);
+                    end = start + u32::try_from(width).unwrap_or(0);
+                }
+                let (line, column) = self.line_and_column(source, *whole_file, start);
+                diagnostic
+                    .with_label(Span::new(start, end))
+                    .with_help(format!("{path}:{line}:{column}"))
             }
-            let (line, column) = if *whole_file {
-                crate::util::file_line_and_column(source, start)
-            } else {
-                line_and_column(source, start)
-            };
-            diagnostic
-                .with_label(Span::new(start, end))
-                .with_help(format!("{path}:{line}:{column}"))
+            TemplateOrigin::External { url } => {
+                let (line, column) = self.line_and_column(template, false, start);
+                diagnostic.with_help(format!("{url}:{line}:{column}"))
+            }
+            TemplateOrigin::Unknown => {
+                let (line, column) = self.line_and_column(template, false, start);
+                diagnostic.with_help(format!("line {line}, column {column} of the template"))
+            }
         }
-        TemplateOrigin::External { url } => {
-            let (line, column) = line_and_column(template, start);
-            diagnostic.with_help(format!("{url}:{line}:{column}"))
+    }
+
+    fn line_and_column(&mut self, text: &'t str, whole_file: bool, offset: u32) -> (usize, usize) {
+        if !self.lines.as_ref().is_some_and(|lines| lines.is_of(text)) {
+            self.lines = None;
         }
-        TemplateOrigin::Unknown => {
-            let (line, column) = line_and_column(template, start);
-            diagnostic.with_help(format!("line {line}, column {column} of the template"))
-        }
+        let new = if whole_file { LineIndex::of_file } else { LineIndex::of_text };
+        self.lines.get_or_insert_with(|| new(text)).line_and_column(offset)
     }
 }
 
@@ -9349,9 +9371,8 @@ fn compile_component_full<'a>(
     if !html_result.errors.is_empty() {
         let template_origin =
             TemplateOrigin::of_component(metadata, template, file_path, source, resolved_resources);
-        for error in &html_result.errors {
-            diagnostics.push(html_parse_error_diagnostic(error, &template_origin));
-        }
+        diagnostics
+            .extend(html_parse_error_diagnostics(&html_result.errors, &template_origin));
         return Err(diagnostics);
     }
 
@@ -9417,9 +9438,8 @@ fn compile_component_full<'a>(
         if !diagnostics.is_empty() {
             return Err(diagnostics);
         }
-        for error in &r3_result.errors {
-            diagnostics.push(html_parse_error_diagnostic(error, &template_origin));
-        }
+        diagnostics
+            .extend(html_parse_error_diagnostics(&r3_result.errors, &template_origin));
         if !diagnostics.is_empty() {
             return Err(diagnostics);
         }
@@ -10414,9 +10434,8 @@ pub fn compile_component_template<'a>(
         // positions stay template-relative (same as `compile_template_for_hmr`
         // and `compile_template_for_linker`).
         let template_origin = TemplateOrigin::Unknown;
-        for error in &html_result.errors {
-            diagnostics.push(html_parse_error_diagnostic(error, &template_origin));
-        }
+        diagnostics
+            .extend(html_parse_error_diagnostics(&html_result.errors, &template_origin));
         return Err(diagnostics);
     }
 
@@ -10441,9 +10460,8 @@ pub fn compile_component_template<'a>(
 
     if !r3_result.errors.is_empty() {
         let template_origin = TemplateOrigin::Unknown;
-        for error in &r3_result.errors {
-            diagnostics.push(html_parse_error_diagnostic(error, &template_origin));
-        }
+        diagnostics
+            .extend(html_parse_error_diagnostics(&r3_result.errors, &template_origin));
         return Err(diagnostics);
     }
 
@@ -10531,9 +10549,8 @@ pub fn compile_template_to_js_with_options<'a>(
             raw_offsets: None,
             whole_file: false,
         };
-        for error in &html_result.errors {
-            diagnostics.push(html_parse_error_diagnostic(error, &template_origin));
-        }
+        diagnostics
+            .extend(html_parse_error_diagnostics(&html_result.errors, &template_origin));
         return Err(diagnostics);
     }
 
@@ -10565,9 +10582,8 @@ pub fn compile_template_to_js_with_options<'a>(
             raw_offsets: None,
             whole_file: false,
         };
-        for error in &r3_result.errors {
-            diagnostics.push(html_parse_error_diagnostic(error, &template_origin));
-        }
+        diagnostics
+            .extend(html_parse_error_diagnostics(&r3_result.errors, &template_origin));
         return Err(diagnostics);
     }
 
@@ -10751,9 +10767,8 @@ pub fn compile_template_for_hmr<'a>(
         // locatable origin (same as `compile_component_template` /
         // `compile_template_for_linker`) and positions stay template-relative.
         let template_origin = TemplateOrigin::Unknown;
-        for error in &html_result.errors {
-            diagnostics.push(html_parse_error_diagnostic(error, &template_origin));
-        }
+        diagnostics
+            .extend(html_parse_error_diagnostics(&html_result.errors, &template_origin));
         return Err(diagnostics);
     }
 
@@ -10779,9 +10794,8 @@ pub fn compile_template_for_hmr<'a>(
 
     if !r3_result.errors.is_empty() {
         let template_origin = TemplateOrigin::Unknown;
-        for error in &r3_result.errors {
-            diagnostics.push(html_parse_error_diagnostic(error, &template_origin));
-        }
+        diagnostics
+            .extend(html_parse_error_diagnostics(&r3_result.errors, &template_origin));
         return Err(diagnostics);
     }
 
@@ -11476,9 +11490,8 @@ pub fn compile_template_for_linker<'a>(
 
     if !html_result.errors.is_empty() {
         let template_origin = TemplateOrigin::Unknown;
-        for error in &html_result.errors {
-            diagnostics.push(html_parse_error_diagnostic(error, &template_origin));
-        }
+        diagnostics
+            .extend(html_parse_error_diagnostics(&html_result.errors, &template_origin));
         return Err(diagnostics);
     }
 
@@ -11501,9 +11514,8 @@ pub fn compile_template_for_linker<'a>(
 
     if !r3_result.errors.is_empty() {
         let template_origin = TemplateOrigin::Unknown;
-        for error in &r3_result.errors {
-            diagnostics.push(html_parse_error_diagnostic(error, &template_origin));
-        }
+        diagnostics
+            .extend(html_parse_error_diagnostics(&r3_result.errors, &template_origin));
         return Err(diagnostics);
     }
 

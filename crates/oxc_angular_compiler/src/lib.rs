@@ -65,7 +65,7 @@ pub use transform::{HtmlToR3Transform, html_to_r3::html_ast_to_r3_ast};
 
 // The NAPI binding uses it to print code frame headers in the same line and
 // column units as `helpMessage` and `ngc`.
-pub use util::{file_line_and_column, line_and_column};
+pub use util::{LineIndex, file_line_and_column, line_and_column};
 
 // The NAPI binding uses it to hand a string with a stored lone surrogate
 // (an inline template written with `\uD83D`) to JavaScript as it is.
