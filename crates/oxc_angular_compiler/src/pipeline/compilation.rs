@@ -416,17 +416,7 @@ impl<'a> ComponentCompilationJob<'a> {
     ///
     /// Returns the index of the constant (either existing or newly added).
     pub fn add_const(&mut self, value: ConstValue<'a>) -> u32 {
-        // Check for existing equivalent constant
-        for (idx, existing) in self.consts.iter().enumerate() {
-            if existing.is_equivalent(&value) {
-                return idx as u32;
-            }
-        }
-
-        // No equivalent found, add new constant
-        let index = self.consts.len() as u32;
-        self.consts.push(value);
-        index
+        add_const(&mut self.consts, value)
     }
 
     /// Adds a constant to the consts array with optional initializer statements.
@@ -580,6 +570,15 @@ pub enum ConstValue<'a> {
     External(ExternalRef<'a>),
     /// An output expression (for complex const expressions).
     Expression(crate::output::ast::OutputExpression<'a>),
+}
+
+/// Adds a constant to a consts array unless an equal one is there, and returns its index.
+pub(super) fn add_const<'a>(consts: &mut Vec<'a, ConstValue<'a>>, value: ConstValue<'a>) -> u32 {
+    let index = consts.iter().position(|existing| existing.is_equivalent(&value));
+    index.unwrap_or_else(|| {
+        consts.push(value);
+        consts.len() - 1
+    }) as u32
 }
 
 impl<'a> ConstValue<'a> {

@@ -559,3 +559,19 @@ fn icu_placeholders_keep_the_order_of_the_message() {
         ],
     );
 }
+
+#[test]
+fn equal_defer_timing_configs_share_a_constant() {
+    check(
+        LATEST,
+        "@defer {x} @loading (minimum 1s) {w}
+@defer {x} @loading (minimum 1s) {w}
+@defer {x} @loading (minimum 2s) {w} @placeholder (minimum 1s) {p}",
+        &[
+            "consts:[[1000,null],[2000,null],[1000]]",
+            "i0.ɵɵdefer(2,0,null,1,null,null,0,null,i0.ɵɵdeferEnableTimerScheduling);",
+            "null,5,null,null,0,null,i0.ɵɵdeferEnableTimerScheduling);",
+            "null,1,2,i0.ɵɵdeferEnableTimerScheduling);",
+        ],
+    );
+}
