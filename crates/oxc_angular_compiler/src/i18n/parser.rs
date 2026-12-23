@@ -16,8 +16,8 @@ use crate::ast::html::{
     InterpolatedToken, InterpolatedTokenType,
 };
 use crate::i18n::ast::{
-    BlockPlaceholder, Container, Icu, IcuPlaceholder, Message, MessagePlaceholder, Node,
-    Placeholder, TagPlaceholder, Text,
+    BlockPlaceholder, Container, Icu, IcuPlaceholder, Message, MessagePlaceholder,
+    MessagePlaceholders, Node, Placeholder, TagPlaceholder, Text,
 };
 use crate::i18n::placeholder::PlaceholderRegistry;
 use crate::parser::html::is_void_element;
@@ -33,7 +33,7 @@ pub struct I18nVisitorContext {
     /// Placeholder name registry for generating unique names.
     pub placeholder_registry: PlaceholderRegistry,
     /// Map from placeholder name to content.
-    pub placeholders: FxHashMap<String, MessagePlaceholder>,
+    pub placeholders: MessagePlaceholders,
     /// Map from placeholder name to nested message.
     pub placeholder_to_message: FxHashMap<String, Message>,
     /// Source file for span conversion.
@@ -49,7 +49,7 @@ impl I18nVisitorContext {
             is_icu: false,
             icu_depth: 0,
             placeholder_registry: PlaceholderRegistry::default(),
-            placeholders: FxHashMap::default(),
+            placeholders: MessagePlaceholders::default(),
             placeholder_to_message: FxHashMap::default(),
             source_file,
             parent_element: None,
@@ -560,7 +560,7 @@ impl I18nMessageFactory {
                 .get_unique_placeholder(&format!("VAR_{}", icu_type.to_uppercase()));
             nested_icu.expression_placeholder = Some(exp_ph.clone());
 
-            let mut nested_placeholders = FxHashMap::default();
+            let mut nested_placeholders = MessagePlaceholders::default();
             nested_placeholders.insert(
                 exp_ph,
                 MessagePlaceholder {

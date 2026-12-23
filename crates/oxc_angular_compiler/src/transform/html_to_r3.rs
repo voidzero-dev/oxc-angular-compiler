@@ -2409,13 +2409,14 @@ impl<'a> HtmlToR3Transform<'a> {
             .into_iter()
             .map(|(name, placeholder)| (placeholder.source_span.start.offset, name))
             .collect();
-        let (interpolations, mut tags): (std::vec::Vec<_>, std::vec::Vec<_>) =
+        let placeholder_order: std::vec::Vec<String> =
+            others.iter().map(|(name, _)| name.clone()).collect();
+        let (interpolations, tags): (std::vec::Vec<_>, std::vec::Vec<_>) =
             others.into_iter().partition(|(_, placeholder)| placeholder.text.starts_with("{{"));
         self.icu_names.interpolations = interpolations
             .into_iter()
             .map(|(name, placeholder)| (placeholder.text, name))
             .collect();
-        tags.sort_by(|a, b| a.0.cmp(&b.0));
         let I18nMeta::Message(mut i18n_message) =
             parse_i18n_meta_with_message(self.allocator, &meta_value, instance_id, &message_string)
         else {
@@ -2508,6 +2509,11 @@ impl<'a> HtmlToR3Transform<'a> {
                 value,
             );
         }
+        // Angular goes through `message.placeholders` once, so the expressions of a start tag
+        // take the place of the tag among the interpolations.
+        placeholders.sort_by_key(|(name, _)| {
+            placeholder_order.iter().position(|placeholder| placeholder == name.as_str())
+        });
 
         // Add the outer ICU's var AFTER processing all children.
         // This ensures the correct order: nested ICU vars first, then outer ICU var.

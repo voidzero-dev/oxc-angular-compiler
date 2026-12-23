@@ -3,7 +3,7 @@
 //! Ported from Angular's `i18n/i18n_ast.ts`.
 
 use indexmap::IndexMap;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use crate::i18n::serializer::format_i18n_placeholder_name;
 use crate::util::ParseSourceSpan;
@@ -32,13 +32,16 @@ pub struct MessageSpan {
     pub end_col: u32,
 }
 
+/// The placeholders of a message by name, in the order the message registered them.
+pub type MessagePlaceholders = IndexMap<String, MessagePlaceholder, FxBuildHasher>;
+
 /// An i18n message containing translatable content.
 #[derive(Debug, Clone)]
 pub struct Message {
     /// Message AST nodes.
     pub nodes: Vec<Node>,
     /// Maps placeholder names to static content and their source spans.
-    pub placeholders: FxHashMap<String, MessagePlaceholder>,
+    pub placeholders: MessagePlaceholders,
     /// Maps placeholder names to messages (used for nested ICU messages).
     pub placeholder_to_message: FxHashMap<String, Message>,
     /// The meaning of the message (for disambiguation).
@@ -61,7 +64,7 @@ impl Message {
     /// Creates a new i18n message.
     pub fn new(
         nodes: Vec<Node>,
-        placeholders: FxHashMap<String, MessagePlaceholder>,
+        placeholders: MessagePlaceholders,
         placeholder_to_message: FxHashMap<String, Message>,
         meaning: String,
         description: String,
@@ -737,7 +740,7 @@ mod tests {
             vec![Node::Text(Text::new("Hello World".to_string(), ParseSourceSpan::default()))];
         let msg = Message::new(
             nodes,
-            FxHashMap::default(),
+            Default::default(),
             FxHashMap::default(),
             String::new(),
             String::new(),
@@ -759,7 +762,7 @@ mod tests {
         ];
         let msg = Message::new(
             nodes,
-            FxHashMap::default(),
+            Default::default(),
             FxHashMap::default(),
             String::new(),
             String::new(),

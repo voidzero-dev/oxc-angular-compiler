@@ -503,7 +503,7 @@ mod tests {
 
         let message = Message::new(
             vec![Node::Text(Text::new("Hello World".to_string(), ParseSourceSpan::default()))],
-            FxHashMap::default(),
+            Default::default(),
             FxHashMap::default(),
             "greeting".to_string(),
             "A greeting message".to_string(),

@@ -547,3 +547,15 @@ fn i18n_attributes_of_a_structural_element_come_first() {
         "{code}"
     );
 }
+
+#[test]
+fn icu_placeholders_keep_the_order_of_the_message() {
+    check(
+        LATEST,
+        r#"<div i18n>{x, select, a {<i title="{{a}}">e</i>{{b}}} other {{{y}}}}</div>"#,
+        &[
+            r#""INTERPOLATION":"\uFFFD2\uFFFD","INTERPOLATION_1":"\uFFFD3\uFFFD","START_ITALIC_TEXT":"<ititle=\"\uFFFD1\uFFFD\">","VAR_SELECT":"\uFFFD0\uFFFD""#,
+            "i0.ɵɵi18nExp(ctx.x)(ctx.a)(ctx.b)(ctx.y);",
+        ],
+    );
+}

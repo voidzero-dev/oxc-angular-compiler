@@ -450,7 +450,7 @@ mod tests {
 
         let message = Message::new(
             vec![Node::Text(Text::new("Hello World".to_string(), ParseSourceSpan::default()))],
-            FxHashMap::default(),
+            Default::default(),
             FxHashMap::default(),
             String::new(),
             "A greeting".to_string(),
@@ -481,7 +481,7 @@ mod tests {
                     ParseSourceSpan::default(),
                 )),
             ],
-            FxHashMap::default(),
+            Default::default(),
             FxHashMap::default(),
             String::new(),
             String::new(),
