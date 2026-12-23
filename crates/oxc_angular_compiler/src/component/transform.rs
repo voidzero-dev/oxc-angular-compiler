@@ -10476,6 +10476,8 @@ pub struct LinkerHostBindingOutput {
     /// The next available pool index after host binding compilation.
     /// Used to continue constant numbering in template compilation.
     pub next_pool_index: u32,
+    /// The errors of the bindings. A declaration that has some must not link.
+    pub errors: std::vec::Vec<OxcDiagnostic>,
 }
 
 /// Compile host bindings for the linker, returning the emitted JS function + hostVars count.
@@ -10526,7 +10528,8 @@ pub fn compile_host_bindings_for_linker<'a>(
         emitter.emit_expression(&expr)
     })?;
 
-    Some(LinkerHostBindingOutput { fn_js, host_vars, declarations_js, next_pool_index })
+    let errors = result.errors;
+    Some(LinkerHostBindingOutput { fn_js, host_vars, declarations_js, next_pool_index, errors })
 }
 
 /// Output from compiling a template for the linker.

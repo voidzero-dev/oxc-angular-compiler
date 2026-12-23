@@ -1183,7 +1183,9 @@ fn link_declaration<'a>(
                 errors.push(error);
                 return None;
             }
-            return Some(link_directive(meta, source, ns, type_name, options, allocator, pool));
+            return link_directive(
+                meta, source, filename, ns, type_name, options, allocator, pool, errors,
+            );
         }
         DECLARE_COMPONENT => {
             if let Some(error) = host_errors(meta, source, filename, options) {
@@ -1820,15 +1822,18 @@ fn link_export_as(meta: &ObjectExpression<'_>, source: &str) -> Option<String> {
 }
 
 /// Link ɵɵngDeclareDirective → ɵɵdefineDirective.
+#[expect(clippy::too_many_arguments)]
 fn link_directive<'a>(
     meta: &ObjectExpression<'_>,
     source: &str,
+    filename: &str,
     ns: &str,
     type_name: &str,
     options: &LinkOptions,
     allocator: &'a Allocator,
     pool: &mut LinkPool<'a>,
-) -> (String, String) {
+    errors: &mut Vec<OxcDiagnostic>,
+) -> Option<(String, String)> {
     let mut parts = vec![format!("type: {type_name}")];
 
     if let Some(selector) = get_string_property(meta, "selector") {
@@ -1891,6 +1896,10 @@ fn link_directive<'a>(
             options.angular_version,
             uses_legacy_optional_chaining(meta, options.angular_version),
         ) {
+            if !host_output.errors.is_empty() {
+                errors.push(host_pipeline_error(&host_output.errors, meta, source, filename));
+                return None;
+            }
             pool.next_index = host_output.next_pool_index;
             if host_output.host_vars > 0 {
                 parts.push(format!("hostVars: {}", host_output.host_vars));
@@ -1902,7 +1911,7 @@ fn link_directive<'a>(
 
     let define_call =
         format!("/*@__PURE__*/ {ns}.\u{0275}\u{0275}defineDirective({{ {} }})", parts.join(", "));
-    (define_call, declarations_js)
+    Some((define_call, declarations_js))
 }
 
 /// Extract an array expression property value from an object expression.
@@ -2548,6 +2557,19 @@ fn host_errors(
     Some(located_error(message, span, source, filename))
 }
 
+/// The error for a partial directive or component whose host bindings the pipeline cannot
+/// compile, at the `host` object. Angular's linker rethrows it as a `FatalLinkerError`.
+fn host_pipeline_error(
+    diagnostics: &[OxcDiagnostic],
+    meta: &ObjectExpression<'_>,
+    source: &str,
+    filename: &str,
+) -> OxcDiagnostic {
+    let messages: Vec<&str> = diagnostics.iter().map(|error| &*error.message).collect();
+    let span = get_property_expression(meta, "host").map(GetSpan::span);
+    located_error(messages.join("\n"), span, source, filename)
+}
+
 /// An error with the label `span` and its `file:line:column` as help.
 fn located_error(
     message: String,
@@ -2657,6 +2679,10 @@ fn link_component<'a>(
         )
     });
     if let Some(host_output) = &host_output {
+        if !host_output.errors.is_empty() {
+            errors.push(host_pipeline_error(&host_output.errors, meta, source, filename));
+            return None;
+        }
         pool.next_index = host_output.next_pool_index;
     }
 

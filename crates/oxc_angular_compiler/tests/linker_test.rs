@@ -1819,6 +1819,10 @@ fn test_link_reports_host_binding_errors() {
                     .to_string(),
             ),
             (r#"{ properties: { "": "v" } }"#, "Property name is missing in binding".to_string()),
+            (
+                r#"{ listeners: { "click": "$any()" } }"#,
+                "The $any builtin function expects exactly one argument.".to_string(),
+            ),
         ] {
             let code = declare(kind, host);
             let allocator = Allocator::default();
