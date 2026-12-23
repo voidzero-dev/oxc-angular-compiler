@@ -18,6 +18,7 @@ import { pathToFileURL } from 'node:url'
 import { createDebug } from 'obug'
 import type {
   Connect,
+  EnvironmentModuleNode,
   HmrContext,
   ModuleNode,
   Plugin,
@@ -525,6 +526,26 @@ function markModuleSelfAccepting(mod: ModuleNode): void {
   if (clientModule) {
     clientModule.isSelfAccepting = true
   }
+}
+
+type GraphNode = {
+  isSelfAccepting?: boolean
+  importers: Set<GraphNode>
+  acceptedHmrDeps: Set<GraphNode>
+}
+
+/**
+ * Whether Vite reloads the page when `mod` changes: on some way to an entry, no
+ * module accepts the update. A module without a known flag was not loaded yet.
+ */
+function reloadsPage(mod: GraphNode, seen = new Set<GraphNode>()): boolean {
+  if (mod.isSelfAccepting !== false || seen.has(mod)) return false
+  seen.add(mod)
+  const importers = [...mod.importers]
+  return (
+    importers.length === 0 ||
+    importers.some((importer) => !importer.acceptedHmrDeps.has(mod) && reloadsPage(importer, seen))
+  )
 }
 
 /** A component stylesheet after `preprocessCSS`, with the source it came from. */
@@ -2547,12 +2568,9 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               // mounted. Styles never needed it — Vite only force-reloads on
               // `.html`.
               //
-              // With `liveReload: false` and HMR on, `handleHotUpdate` returns
-              // before it can use the edge, so the edge has no consumer other
-              // than Vite's default propagation — which is exactly what turns
-              // a payload the client would have dropped into an unconditional
-              // `full-reload` with path `*`.
-              if (pluginOptions.liveReload && TEMPLATE_REGEX.test(normalizedDep)) {
+              // With `liveReload: false`, too: `handleHotUpdate` then has a
+              // module to stop the update at, and Vite does not reload.
+              if (TEMPLATE_REGEX.test(normalizedDep)) {
                 this.addWatchFile(dep)
               } else if (resolvedConfig?.server?.hmr === false && (isTemplate || isStyle)) {
                 // With `server.hmr: false` (always under Vitest) nothing
@@ -2740,8 +2758,9 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         const readers = readersOf(ctx.file)
         invalidateModules(readers, ctx.server)
 
-        if (!pluginOptions.liveReload) return
-        const modules = await updatePage(ctx)
+        const modules = pluginOptions.liveReload
+          ? await updatePage(ctx)
+          : modulesWithoutReload(ctx.file, ctx.modules)
         // Vite does it for the modules that are left.
         reloadServers(
           modules.length === 0 ? [normalizePath(ctx.file), ...readers] : readers,
@@ -2750,6 +2769,24 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         return modules
       },
     }
+  }
+
+  /**
+   * With `liveReload: false`: `modules` of a changed file, without the ones that
+   * Vite would reload the page for. An `.html` file keeps them, as Vite reloads
+   * for one without modules, but accepts the update, see `updatePage`.
+   */
+  function modulesWithoutReload<T extends ModuleNode | EnvironmentModuleNode>(
+    file: string,
+    modules: T[],
+  ): T[] {
+    return modules.filter((mod) => {
+      if (!reloadsPage(mod)) return true
+      if (!file.endsWith('.html')) return false
+      if ('_clientModule' in mod) markModuleSelfAccepting(mod as ModuleNode)
+      else (mod as EnvironmentModuleNode).isSelfAccepting = true
+      return true
+    })
   }
 
   /**
@@ -2766,18 +2803,19 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         const mayFixError = type === 'create' && failedFiles.size > 0
         if (mayFixError) styleConfig = { ...styleConfig! }
         const readers = readersOf(file)
-        if (pluginOptions.liveReload) {
-          if (scriptDepReaders.has(file) || mayFixError) {
-            // Any file may be the one that an error is about, as for Vite when
-            // an import could not be resolved.
-            debugHmr('%s of %s: triggering full reload', type, file)
-            server.ws.send({ type: 'full-reload', path: '*' })
-          } else if (await updateResourceOwners(file, server)) {
-            // As for an edited template, see `updatePage`.
-            for (const mod of modules) if (mod.id === file) mod.isSelfAccepting = true
-          }
+        if (!pluginOptions.liveReload) {
+          modules = modulesWithoutReload(file, modules)
+        } else if (scriptDepReaders.has(file) || mayFixError) {
+          // Any file may be the one that an error is about, as for Vite when
+          // an import could not be resolved.
+          debugHmr('%s of %s: triggering full reload', type, file)
+          server.ws.send({ type: 'full-reload', path: '*' })
+        } else if (await updateResourceOwners(file, server)) {
+          // As for an edited template, see `updatePage`.
+          for (const mod of modules) if (mod.id === file) mod.isSelfAccepting = true
         }
         reloadServers(readers, server)
+        return modules
       },
     }
   }

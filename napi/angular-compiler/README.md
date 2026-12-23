@@ -142,8 +142,14 @@ into one of these branches, mirroring Angular CLI's official behavior
 | Global stylesheet (no `styleUrl` owner)                              | any                                       | Vite default style HMR                    |
 | Anything in `node_modules/` or `*.spec.ts`                           | any                                       | ignore                                    |
 
-Set `liveReload: false` to disable both HMR and reloads — the plugin
-returns from `handleHotUpdate` without sending any event.
+A template, stylesheet or script of a component that is created or deleted
+counts as an edit of it. Module runners of server environments (SSR) take no
+component updates: they load the app again for each of these changes.
+
+Set `liveReload: false` to disable both HMR and reloads: the plugin sends no
+event, and an edit that Vite would reload the page for is not reported to it.
+The next page load gets the new code. Vite still updates what accepts its
+updates, such as a global stylesheet.
 
 "No reload" means no reload is requested. Vite full-reloads any changed
 `.html` whose module list is empty or holds no `js` module, so the plugin

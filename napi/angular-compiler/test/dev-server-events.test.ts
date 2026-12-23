@@ -20,6 +20,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
 
+// Importing `@angular/core` in a module runner alone can take seconds on a busy machine.
+vi.setConfig({ testTimeout: 60_000 })
+
 const cleanups: (() => unknown)[] = []
 
 afterEach(async () => {
@@ -200,7 +203,7 @@ const { template, styles, hostAttrs } = (A as any).ɵcmp;
       loads.length = 0
       await edit(file, content)
       // Once.
-      await vi.waitFor(() => expect(loads, file).toEqual([expect.stringContaining(text)]))
+      await vi.waitFor(() => expect(loads, file).toEqual([expect.stringContaining(text)]), 10_000)
     }
   })
 
@@ -367,5 +370,56 @@ describe('a file that is emptied before it is written', () => {
     expect(messages).not.toContain('full-reload')
     expect(await update('a.ts@A')).toContain(text)
     expect(await code('/a.ts')).toContain(text)
+  })
+})
+
+describe('with `liveReload: false`', () => {
+  const files = {
+    'a.ts': component(
+      "templateUrl: './a.html', styleUrl: './a.scss', styles: ['.i { top: 1px }'], host: { id: ID }",
+      "import { ID } from './id';",
+    ),
+    'a.html': 'text-1',
+    'a.scss': '@use "./partial"; .a { left: partial.$left }',
+    '_partial.scss': '$left: 1px;',
+    'id.ts': "export const ID = 'id-1';",
+    'data.json': '{ "data": 1 }',
+    'global.css': '.g { top: 0 }',
+    'main.ts': `import './global.css';
+import { data } from './data.json';
+import { A } from './a';
+((globalThis as any).devServerEvents ??= []).push(String((A as any).ɵcmp.template) + data);
+`,
+  }
+
+  it('leaves the page alone, which gets the new code when it is loaded', async () => {
+    const { code, edit, create, remove, runner } = await start(files, { liveReload: false })
+    const loads: string[] = ((globalThis as any).devServerEvents = [])
+    await runner.import('/main.ts')
+    for (const url of ['/main.ts', '/a.ts', '/id.ts', '/data.json', '/global.css']) await code(url)
+
+    const edits: [file: string, content: string, text: string][] = [
+      ['a.html', 'text-2', 'text-2'],
+      ['a.scss', '@use "./partial"; .b { left: partial.$left }', '.b[_ngcontent-%COMP%]'],
+      ['_partial.scss', '$left: 2px;', 'left: 2px'],
+      ['id.ts', "export const ID = 'id-2';", 'id-2'],
+      ['a.ts', files['a.ts'].replace('1px', '3px'), 'top: 3px'],
+    ]
+    for (const [file, content, text] of edits) {
+      loads.length = 0
+      // The template accepts the update, and the page does not have it.
+      expect(await edit(file, content), file).toEqual(file === 'a.html' ? ['update'] : [])
+      expect(await code('/a.ts'), file).toContain(text)
+      // A server is no page.
+      await vi.waitFor(() => expect(loads, file).toHaveLength(1), 10_000)
+    }
+    expect(await edit('data.json', '{ "data": 2 }')).toEqual([])
+    expect(await edit('main.ts', files['main.ts'])).toEqual([])
+    expect(await remove('id.ts')).toEqual([])
+    expect(await create('id.ts', "export const ID = 'id-3';")).toEqual([])
+    expect(await code('/a.ts')).toContain('id-3')
+    expect(await remove('a.html')).toEqual(['update'])
+    // Vite's own update of a stylesheet of the page.
+    expect(await edit('global.css', '.g { top: 1px }')).toEqual(['update'])
   })
 })

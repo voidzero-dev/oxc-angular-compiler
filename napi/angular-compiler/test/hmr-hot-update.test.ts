@@ -1093,17 +1093,24 @@ describe('handleHotUpdate - Issue #185', () => {
     expect(mockServer._wsMessages).toHaveLength(0)
   })
 
-  it('should not add template graph edges when liveReload is disabled', async () => {
+  it('should stop the update of a template when liveReload is disabled', async () => {
     const plugin = getAngularPlugin({ liveReload: false })
-    await setupPluginWithServer(plugin)
+    const mockServer = await setupPluginWithServer(plugin)
 
     const watched = await transformComponent(plugin)
 
-    // The graph edge exists only to keep Vite off its `.html` reload branch
-    // during HMR. With HMR off, `handleHotUpdate` returns before it can use
-    // the edge, and the edge alone turns Vite's dropped `.html` payload into
-    // an unconditional `full-reload` with path `*`.
-    expect(watched).toEqual([])
+    // Without the graph edge, Vite would reload the page for an `.html` file
+    // that has no module (path `*` in middleware mode). With it, Vite would
+    // for the component that imports the template, unless the template accepts
+    // the update.
+    const file = normalizePath(templatePath)
+    expect(new Set(watched)).toEqual(new Set([file]))
+    const { module, clientModule } = createMockTemplateModule(file)
+    const graphNode = Object.assign(module, { isSelfAccepting: false, importers: new Set() })
+    const ctx = createMockHmrContext(file, [graphNode], mockServer)
+    expect(await callHandleHotUpdate(plugin, ctx)).toEqual([graphNode])
+    expect(clientModule.isSelfAccepting).toBe(true)
+    expect(mockServer._wsMessages).toHaveLength(0)
   })
 
   it('should add a template graph edge when liveReload is enabled', async () => {
