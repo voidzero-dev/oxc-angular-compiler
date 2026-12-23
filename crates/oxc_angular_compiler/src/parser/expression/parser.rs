@@ -276,9 +276,18 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses an expression as Angular's `parseInterpolationExpression` (an ICU's switch
-    /// value): a chain, with no check for `{{ }}` in it.
+    /// value): a chain, with no check for `{{ }}` in it, as an interpolation without text.
     pub fn parse_interpolation_expression(mut self) -> ParseResult<'a> {
-        let ast = self.parse_chain();
+        let chain = self.parse_chain();
+        let span = ParseSpan::new(0, self.source.len() as u32);
+        let source_span = span.to_absolute(self.absolute_offset);
+        let interpolation = Interpolation {
+            span,
+            source_span,
+            strings: Vec::from_iter_in([Ident::from(""), Ident::from("")], &self.allocator),
+            expressions: Vec::from_iter_in([chain], &self.allocator),
+        };
+        let ast = AngularExpression::Interpolation(Box::new_in(interpolation, &self.allocator));
         self.finish(ast)
     }
 
