@@ -2,9 +2,12 @@
 //!
 //! Ported from Angular's `render3/view/api.ts`.
 
+use std::collections::hash_map::Entry;
+
 use oxc_allocator::{Allocator, Vec};
 use oxc_ast::ast::Class;
 use oxc_str::Ident;
+use rustc_hash::FxHashMap;
 
 use crate::factory::R3DependencyMetadata;
 use crate::output::ast::{
@@ -285,18 +288,8 @@ pub fn merge_host_bindings<'a, V>(
     attributes: &mut Vec<'a, (Ident<'a>, V)>,
     members: MemberHostBindings<'a>,
 ) {
-    fn upsert<'a>(entries: &mut Vec<'a, (Ident<'a>, Ident<'a>)>, key: Ident<'a>, value: Ident<'a>) {
-        match entries.iter_mut().find(|(k, _)| *k == key) {
-            Some(entry) => entry.1 = value,
-            None => entries.push((key, value)),
-        }
-    }
-    for (key, value) in members.properties {
-        upsert(properties, key, value);
-    }
-    for (key, value) in members.listeners {
-        upsert(listeners, key, value);
-    }
+    assign_all(properties, members.properties, |(key, _)| *key);
+    assign_all(listeners, members.listeners, |(key, _)| *key);
     // ngtsc's `parseHostBindings` (compiler/src/render3/view/compiler.ts) and
     // `extractHostBindings` assign into a plain `{}`, so a `__proto__` key is lost.
     properties.retain(|(key, _)| strip_host_key(key.as_str(), '[', ']') != "__proto__");
@@ -304,6 +297,30 @@ pub fn merge_host_bindings<'a, V>(
     sort_like_object_keys(properties, |key| strip_host_key(key, '[', ']'));
     sort_like_object_keys(listeners, |key| strip_host_key(key, '(', ')'));
     sort_like_object_keys(attributes, |key| key);
+}
+
+/// Assigns `values` to `entries` like to the keys of a JavaScript object: a key
+/// that is there keeps its position and takes the new value.
+pub(super) fn assign_all<'a, T>(
+    entries: &mut Vec<'a, T>,
+    values: impl IntoIterator<Item = T>,
+    key: impl Fn(&T) -> Ident<'a>,
+) {
+    let mut values = values.into_iter().peekable();
+    if values.peek().is_none() {
+        return;
+    }
+    let mut indices: FxHashMap<Ident<'a>, usize> =
+        entries.iter().enumerate().map(|(index, entry)| (key(entry), index)).collect();
+    for value in values {
+        match indices.entry(key(&value)) {
+            Entry::Occupied(index) => entries[*index.get()] = value,
+            Entry::Vacant(index) => {
+                index.insert(entries.len());
+                entries.push(value);
+            }
+        }
+    }
 }
 
 /// Whether a host attribute, property or listener is `animate.leave`, as

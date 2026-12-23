@@ -20,7 +20,7 @@ use super::evaluator::{
 };
 use super::metadata::{
     ControlCreate, R3DirectiveMetadata, R3DirectiveMetadataBuilder, R3HostDirectiveMetadata,
-    R3HostMetadata, R3InputMetadata,
+    R3HostMetadata, R3InputMetadata, assign_all,
 };
 use super::property_decorators::{try_unwrap_forward_ref, unwrap_expression};
 use crate::ast::expression::AngularExpression;
@@ -261,10 +261,9 @@ pub fn extract_directive_metadata<'a>(
 
     if let Some(io) = io {
         let fields = std::mem::replace(&mut metadata.inputs, Vec::new_in(&allocator));
-        metadata.inputs =
-            merge_by_class_property(io.inputs, fields, |i| i.class_property_name.as_str());
+        metadata.inputs = merge_by_class_property(io.inputs, fields, |i| i.class_property_name);
         let fields = std::mem::replace(&mut metadata.outputs, Vec::new_in(&allocator));
-        metadata.outputs = merge_by_class_property(io.outputs, fields, |o| o.0.as_str());
+        metadata.outputs = merge_by_class_property(io.outputs, fields, |o| o.0);
     }
 
     Some(metadata)
@@ -1029,13 +1028,10 @@ pub(crate) fn parse_decorator_io<'a>(
                     let error = match item {
                         Value::String(s) => {
                             let (class_name, binding_name) = parse_mapping_string(s);
-                            upsert_input(
-                                &mut io.inputs,
-                                R3InputMetadata {
-                                    binding_property_name: alloc(binding_name),
-                                    ..R3InputMetadata::simple(alloc(class_name))
-                                },
-                            );
+                            io.inputs.push(R3InputMetadata {
+                                binding_property_name: alloc(binding_name),
+                                ..R3InputMetadata::simple(alloc(class_name))
+                            });
                             None
                         }
                         Value::Object(_) => parse_input_object(
@@ -1061,6 +1057,7 @@ pub(crate) fn parse_decorator_io<'a>(
                     };
                     io.input_error = io.input_error.take().or(error);
                 }
+                io.inputs = assigned_to_object(allocator, io.inputs, |i| i.class_property_name);
             }
             other => {
                 io.input_error = Some(io_error(
@@ -1082,11 +1079,7 @@ pub(crate) fn parse_decorator_io<'a>(
                     match item {
                         Value::String(s) => {
                             let (class_name, binding_name) = parse_mapping_string(s);
-                            upsert_meta(
-                                &mut io.outputs,
-                                (alloc(class_name), alloc(binding_name)),
-                                |o| o.0.as_str(),
-                            );
+                            io.outputs.push((alloc(class_name), alloc(binding_name)));
                         }
                         other => {
                             io.output_error = io.output_error.take().or_else(|| {
@@ -1098,6 +1091,7 @@ pub(crate) fn parse_decorator_io<'a>(
                         }
                     }
                 }
+                io.outputs = assigned_to_object(allocator, io.outputs, |o| o.0);
             }
             other => {
                 io.output_error = Some(io_error(
@@ -1173,16 +1167,13 @@ fn parse_input_object<'a>(
         }
         None => (None, None),
     };
-    upsert_input(
-        &mut io.inputs,
-        R3InputMetadata {
-            class_property_name: Ident::from(allocator.alloc_str(name)),
-            binding_property_name: Ident::from(allocator.alloc_str(alias)),
-            required,
-            is_signal: false,
-            transform_function,
-        },
-    );
+    io.inputs.push(R3InputMetadata {
+        class_property_name: Ident::from(allocator.alloc_str(name)),
+        binding_property_name: Ident::from(allocator.alloc_str(alias)),
+        required,
+        is_signal: false,
+        transform_function,
+    });
     error
 }
 
@@ -1233,8 +1224,8 @@ pub(crate) fn declared_bindings<'a>(
         if io.input_error.is_some() || io.output_error.is_some() {
             return None;
         }
-        inputs = merge_by_class_property(io.inputs, inputs, |i| i.class_property_name.as_str());
-        outputs = merge_by_class_property(io.outputs, outputs, |o| o.0.as_str());
+        inputs = merge_by_class_property(io.inputs, inputs, |i| i.class_property_name);
+        outputs = merge_by_class_property(io.outputs, outputs, |o| o.0);
     }
     let inputs = inputs
         .iter()
@@ -1246,16 +1237,14 @@ pub(crate) fn declared_bindings<'a>(
 /// declaration replaces the metadata entry in place, new members are appended.
 /// The result is ordered like the keys of a JavaScript object: integer-like
 /// keys first, in ascending order.
-pub(crate) fn merge_by_class_property<T>(
-    mut from_meta: Vec<'_, T>,
+pub(crate) fn merge_by_class_property<'a, T>(
+    mut from_meta: Vec<'a, T>,
     from_fields: impl IntoIterator<Item = T>,
-    key: impl Fn(&T) -> &str,
-) -> Vec<'_, T> {
-    for field in from_fields {
-        upsert(&mut from_meta, field, &key);
-    }
+    key: impl Fn(&T) -> Ident<'a>,
+) -> Vec<'a, T> {
+    assign_all(&mut from_meta, from_fields, &key);
     // A stable sort: the other keys keep their insertion order.
-    from_meta.sort_by_key(|item| array_index(key(item)).unwrap_or(u32::MAX));
+    from_meta.sort_by_key(|item| array_index(key(item).as_str()).unwrap_or(u32::MAX));
     from_meta
 }
 
@@ -1266,25 +1255,19 @@ fn array_index(key: &str) -> Option<u32> {
     (index != u32::MAX && index.to_string() == key).then_some(index)
 }
 
-/// Insert keyed by class property name, like assigning to a JS object: a
-/// repeated key keeps its first position and takes the later value.
-fn upsert<T>(list: &mut Vec<'_, T>, item: T, key: impl Fn(&T) -> &str) {
-    match list.iter().position(|existing| key(existing) == key(&item)) {
-        Some(i) => list[i] = item,
-        None => list.push(item),
-    }
-}
-
-/// [`upsert`] for a metadata entry. ngtsc assigns those to a plain object, where
-/// `__proto__` sets the prototype instead, so that entry is dropped.
-fn upsert_meta<T>(list: &mut Vec<'_, T>, item: T, key: impl Fn(&T) -> &str) {
-    if key(&item) != "__proto__" {
-        upsert(list, item, key);
-    }
-}
-
-fn upsert_input<'a>(inputs: &mut Vec<'a, R3InputMetadata<'a>>, input: R3InputMetadata<'a>) {
-    upsert_meta(inputs, input, |i| i.class_property_name.as_str());
+/// The entries of an `inputs:` or `outputs:` array as ngtsc assigns them to a
+/// plain object by class property name: a repeated key keeps its first position
+/// and takes the later value, and `__proto__` sets the prototype instead, so
+/// that entry is dropped.
+fn assigned_to_object<'a, T>(
+    allocator: &'a Allocator,
+    entries: Vec<'a, T>,
+    key: impl Fn(&T) -> Ident<'a>,
+) -> Vec<'a, T> {
+    let mut object = Vec::new_in(&allocator);
+    let entries = entries.into_iter().filter(|entry| key(entry) != "__proto__");
+    assign_all(&mut object, entries, &key);
+    object
 }
 
 /// Angular's `@Component` / `@Directive` decorator on `class` (imported from
@@ -3085,18 +3068,18 @@ fn evaluate_host_metadata_uncached<'a>(
     // kinds in `parseHostBindings` afterwards, and `verifyHostBindings` last:
     // the first error of an earlier step wins over every later one.
     let mut parse_error = None;
+    // The value a key ends up with is its last one.
+    let mut last_props: HashMap<&str, &Prop<'a>> =
+        props.iter().map(|prop| (prop.key.as_str(), prop)).collect();
     for prop in props {
         // `hostMetaMap.forEach` assigns to `hostMetadata['__proto__']`, which
         // sets the object's prototype instead of adding a key, so the entry
-        // never reaches `parseHostBindings` (as in `upsert_meta`).
+        // never reaches `parseHostBindings` (as in `assigned_to_object`).
         if prop.key == "__proto__" {
             continue;
         }
-        if entries.iter().any(|(key, _)| key.as_str() == prop.key) {
-            continue;
-        }
-        // The value the key ends up with: its last one.
-        let last = host.prop(&prop.key).unwrap_or(prop);
+        // A key is where it was first written.
+        let Some(last) = last_props.remove(prop.key.as_str()) else { continue };
         let value = match &last.value {
             Value::Enum { value, .. } => value,
             value => value,

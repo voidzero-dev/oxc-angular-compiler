@@ -297,12 +297,12 @@ pub fn extract_component_metadata<'a>(
     metadata.inputs = merge_by_class_property(
         io.inputs,
         extract_input_metadata_in(allocator, class, source_text, Some(consts)),
-        |i| i.class_property_name.as_str(),
+        |i| i.class_property_name,
     );
     metadata.outputs = merge_by_class_property(
         io.outputs,
         extract_output_metadata_in(allocator, class, Some(consts)),
-        |o| o.0.as_str(),
+        |o| o.0,
     );
 
     // Detect if ngOnChanges lifecycle hook is implemented
