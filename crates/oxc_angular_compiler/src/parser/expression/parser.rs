@@ -172,7 +172,7 @@ impl<'a> Parser<'a> {
         // Strip comments from the source before tokenizing. The stripped source is a prefix
         // of `source`, so it is borrowed rather than copied.
         // The lexer's errors are error tokens, reported when the parser reaches them.
-        let lexer = Lexer::with_syntax(allocator, strip_comments(source).stripped, syntax);
+        let lexer = Lexer::with_syntax(allocator, strip_comments(source, syntax).stripped, syntax);
         Self::with_tokens(allocator, lexer.tokenize(), source, offset, syntax)
     }
 
@@ -1155,7 +1155,11 @@ impl<'a> Parser<'a> {
             // Angular reports a lexer error it skips, located by a quirk at the token
             // whose index is the error's column.
             if let Some(token) = self.peek().filter(|token| token.is_error()) {
-                let location = token.error_column();
+                let location = if self.syntax.misplaces_skipped_lexer_errors {
+                    token.error_column()
+                } else {
+                    self.index
+                };
                 self.push_lexer_error(self.index, location);
             }
 
@@ -1655,10 +1659,8 @@ impl<'a> Parser<'a> {
                 result = AngularExpression::NonNullAssert(Box::new_in(assert, &self.allocator));
             } else if let Some(token) = self.peek() {
                 // Handle tagged template literals: tag`template`
-                // Only NoSubstitutionTemplate and TemplateHead can start a tagged template
-                // TemplateMiddle and TemplateTail are continuation tokens within template literals
                 if self.syntax.tagged_templates
-                    && (token.is_no_substitution_template() || token.is_template_head())
+                    && (token.is_template_end() || token.is_template_part())
                 {
                     result = self.parse_tagged_template_literal(result, start);
                 } else {
@@ -2241,6 +2243,9 @@ impl<'a> Parser<'a> {
             let end = self.current_end_index();
             let span = ParseSpan::new(start, end);
             let source_span = span.to_absolute(self.absolute_offset);
+            if !self.syntax.empty_parentheses && matches!(expression, AngularExpression::Empty(_)) {
+                return expression;
+            }
             let paren = ParenthesizedExpression { span, source_span, expression };
             return AngularExpression::ParenthesizedExpression(Box::new_in(paren, &self.allocator));
         }
@@ -2284,7 +2289,7 @@ impl<'a> Parser<'a> {
             }
 
             // Template literal (no substitutions)
-            if token.is_no_substitution_template() {
+            if token.is_template_end() {
                 self.advance();
                 let span = ParseSpan::new(token.index, token.end);
                 let source_span = span.to_absolute(self.absolute_offset);
@@ -2304,7 +2309,7 @@ impl<'a> Parser<'a> {
             }
 
             // Template literal (with substitutions)
-            if token.is_template_head() {
+            if token.is_template_part() {
                 return self.parse_template_literal(start, token.clone());
             }
 
@@ -2504,7 +2509,8 @@ impl<'a> Parser<'a> {
             self.optional_operator("${");
 
             // `}` is a recovery point until it is expected
-            self.rbraces_expected += 1;
+            let brace = u32::from(self.syntax.recovers_at_template_braces);
+            self.rbraces_expected += brace;
 
             // Parse the expression inside ${...}
             // Use parse_pipe to allow pipes inside template interpolations
@@ -2519,7 +2525,7 @@ impl<'a> Parser<'a> {
             if self.syntax.checks_template_literal_expressions {
                 self.expect_character('}');
             }
-            self.rbraces_expected -= 1;
+            self.rbraces_expected -= brace;
 
             // Skip ahead to the next template part, as Angular does after an error,
             // reporting the lexer errors on the way.
@@ -2560,7 +2566,7 @@ impl<'a> Parser<'a> {
         // Get the template token
         if let Some(token) = self.peek().cloned() {
             // Parse the template part
-            let template_expr = if token.is_no_substitution_template() {
+            let template_expr = if token.is_template_end() {
                 // Simple template without interpolations
                 self.advance();
                 let span = ParseSpan::new(token.index, token.end);
@@ -2575,7 +2581,7 @@ impl<'a> Parser<'a> {
 
                 let expressions = Vec::new_in(&self.allocator);
                 TemplateLiteral { span, source_span, elements, expressions }
-            } else if token.is_template_head() {
+            } else if token.is_template_part() {
                 // Template with interpolations, parsed as an untagged one
                 self.parse_template_literal_parts(token.index, token)
             } else {

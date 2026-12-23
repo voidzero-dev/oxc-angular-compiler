@@ -1133,7 +1133,7 @@ fn inline_context_vars_in_view_update_ops<'a>(
 
     // First pass: collect Context variables (with NextContext initializers), their positions, and count usages
     // Also collect positions of all ops for intervening fence checking.
-    let (context_vars, context_var_positions, op_fences): (
+    let (context_vars, context_var_positions, mut op_fences): (
         HashMap<XrefId, IrExpression<'a>>,
         HashMap<XrefId, usize>,
         Vec<Fence>,
@@ -1170,13 +1170,9 @@ fn inline_context_vars_in_view_update_ops<'a>(
         return;
     }
 
-    // Count usages of context variables, tracking which are used in Variable ops vs elsewhere
-    // Also track the position of the using variable op
-    let (usage_counts, var_op_usages, var_op_positions): (
-        HashMap<XrefId, usize>,
-        HashMap<XrefId, HashSet<XrefId>>,
-        HashMap<XrefId, usize>,
-    ) = {
+    // Count the usages of context variables, and collect those in Variable ops: the position of
+    // the op, and where in its initializer the read is.
+    let (usage_counts, var_op_usages): (HashMap<XrefId, usize>, HashMap<XrefId, (usize, usize)>) = {
         let view = if view_xref == job.root.xref {
             Some(&job.root)
         } else {
@@ -1188,18 +1184,18 @@ fn inline_context_vars_in_view_update_ops<'a>(
         };
 
         let mut counts: HashMap<XrefId, usize> = HashMap::default();
-        let mut var_usages: HashMap<XrefId, HashSet<XrefId>> = HashMap::default(); // context_xref -> set of using var xrefs
-        let mut var_positions: HashMap<XrefId, usize> = HashMap::default(); // var_xref -> position
+        let mut var_usages: HashMap<XrefId, (usize, usize)> = HashMap::default();
 
         for (idx, op) in view.update.iter().enumerate() {
             if let UpdateOp::Variable(var) = op {
                 // Check if this variable uses any context variable
+                let mut reads = 0;
                 visit_all_expressions(&var.initializer, &mut |expr| {
                     if let IrExpression::ReadVariable(read) = expr {
                         if context_vars.contains_key(&read.xref) {
                             *counts.entry(read.xref).or_insert(0) += 1;
-                            var_usages.entry(read.xref).or_default().insert(var.xref);
-                            var_positions.insert(var.xref, idx);
+                            var_usages.insert(read.xref, (idx, reads));
+                            reads += 1;
                         }
                     }
                 });
@@ -1216,42 +1212,40 @@ fn inline_context_vars_in_view_update_ops<'a>(
             }
         }
 
-        (counts, var_usages, var_positions)
+        (counts, var_usages)
     };
 
     // Determine which context variables can be inlined:
     // - Used exactly once
     // - Used only in a Variable op (not in property bindings, etc.)
-    // - No intervening ops with VIEW_CONTEXT_READ fence between definition and usage
+    // - No ops with VIEW_CONTEXT_READ fence between definition and usage
     //   (because nextContext() changes the view context state, and intervening reference()
     //   calls depend on that state being in the correct order)
+    //
+    // Like Angular's `toInline.pop()`, start with the last one: once it has moved to its usage, it
+    // is no longer between the one before and that one's usage.
+    let mut candidates: Vec<(usize, XrefId, usize, usize)> = context_var_positions
+        .iter()
+        .filter(|(ctx_xref, _)| usage_counts.get(ctx_xref) == Some(&1))
+        .filter_map(|(ctx_xref, &ctx_pos)| {
+            let &(usage_pos, read) = var_op_usages.get(ctx_xref)?;
+            Some((ctx_pos, *ctx_xref, usage_pos, read))
+        })
+        .collect();
+    candidates.sort_unstable_by_key(|&(ctx_pos, ..)| std::cmp::Reverse(ctx_pos));
     let mut to_inline: HashSet<XrefId> = HashSet::default();
-    for (ctx_xref, count) in &usage_counts {
-        if *count == 1 {
-            // Check if the single usage is in a Variable op
-            if let Some(using_vars) = var_op_usages.get(ctx_xref) {
-                if using_vars.len() == 1 {
-                    let using_var_xref = using_vars.iter().next().unwrap();
-
-                    // Check for intervening VIEW_CONTEXT_READ ops between context var and usage
-                    let ctx_pos = context_var_positions.get(ctx_xref).copied().unwrap_or(0);
-                    let usage_pos = var_op_positions.get(using_var_xref).copied().unwrap_or(0);
-
-                    // Check if any ops between ctx_pos (exclusive) and usage_pos (exclusive)
-                    // have VIEW_CONTEXT_READ fences
-                    let has_intervening_context_read = (ctx_pos + 1..usage_pos).any(|i| {
-                        op_fences
-                            .get(i)
-                            .copied()
-                            .unwrap_or(Fence::NONE)
-                            .contains(Fence::VIEW_CONTEXT_READ)
-                    });
-
-                    if !has_intervening_context_read {
-                        to_inline.insert(*ctx_xref);
-                    }
-                }
-            }
+    // The first read that was inlined in the initializer of the op at each position.
+    let mut inlined_reads: HashMap<usize, usize> = HashMap::default();
+    for (ctx_pos, ctx_xref, usage_pos, read) in candidates {
+        let has_intervening_context_read = op_fences
+            .get(ctx_pos + 1..usage_pos)
+            .is_some_and(|ops| ops.iter().any(|op| op.contains(Fence::VIEW_CONTEXT_READ)))
+            || inlined_reads.get(&usage_pos).is_some_and(|&inlined| inlined < read);
+        if !has_intervening_context_read {
+            to_inline.insert(ctx_xref);
+            let fences = std::mem::replace(&mut op_fences[ctx_pos], Fence::NONE);
+            op_fences[usage_pos] |= fences;
+            inlined_reads.insert(usage_pos, read);
         }
     }
 

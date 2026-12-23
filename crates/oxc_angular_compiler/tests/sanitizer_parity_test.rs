@@ -126,6 +126,34 @@ fn host_bindings_are_sanitized_for_any_concrete_host() {
     );
 }
 
+/// ngtsc gives a component without a selector `ng-component`, which is no element with a URL sink:
+/// before the security fix of [`AngularVersion::sanitizes_host_bindings_on_concrete_hosts`] it does
+/// not sanitize the URLs of its host. Oxc does, as the component can be created on an `<a>`. With the
+/// selector written out, it follows each version.
+#[test]
+fn a_component_without_a_selector_keeps_its_sanitizers() {
+    let component = |selector: &str| {
+        let host = "{ '[attr.href]': 'u', '[src]': 'u' }";
+        format!(
+            "import {{ Component }} from '@angular/core';\n\
+             @Component({{ {selector}host: {host}, template: '' }})\n\
+             export class C {{ u = 'x'; }}\n"
+        )
+    };
+    let with = ["20.3.36", "21.2.28", "22.1.8"];
+    let before = ["19.2.17", "20.3.0", "21.0.9", "21.1.6", "21.2.0", "22.0.8"];
+    for (needle, without) in [
+        (r#"Property("src",ctx.u,i0.ɵɵsanitizeUrlOrResourceUrl);"#, r#"Property("src",ctx.u);"#),
+        (
+            r#"ɵɵattribute("href",ctx.u,i0.ɵɵsanitizeUrlOrResourceUrl);"#,
+            r#"ɵɵattribute("href",ctx.u);"#,
+        ),
+    ] {
+        assert_gated(&component("selector: 'ng-component', "), needle, without, &with, &before);
+        assert_gated(&component(""), needle, without, &[with.as_slice(), &before].concat(), &[]);
+    }
+}
+
 #[test]
 fn any_mathml_element_href_is_a_url() {
     assert_gated(

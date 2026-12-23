@@ -60,6 +60,20 @@ pub struct AngularVersion {
     pub prerelease: Option<Prerelease>,
 }
 
+/// See [`AngularVersion::legacy_control_instructions`].
+#[derive(Debug, Clone, Copy)]
+pub struct LegacyControls {
+    /// The properties that are bound with `ɵɵcontrol`.
+    pub names: &'static [&'static str],
+    /// Whether the name of the property is the second argument of `ɵɵcontrol`.
+    pub passes_name: bool,
+    /// Whether `ɵɵcontrolCreate()` follows the end of the element, not its start.
+    pub create_after_end: bool,
+    /// Whether `ɵɵcontrol` comes after the other bindings of its element. If not, it stays where
+    /// the template has it, and the bindings before and after it are ordered separately.
+    pub ordered: bool,
+}
+
 impl AngularVersion {
     /// Create a new AngularVersion for a stable release.
     pub const fn new(major: u32, minor: u32, patch: u32) -> Self {
@@ -191,6 +205,17 @@ impl AngularVersion {
     /// Before, only its `ɵɵstoreLet` was removed (verified against the published
     /// `@angular/compiler@20.0.0-rc.0` and `@20.0.0-rc.1`).
     pub fn removes_unused_declare_let(&self) -> bool {
+        self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Rc(1))).is_ge()
+    }
+
+    /// Check if the `ɵɵi18nExp()` of a view are made after its `@let` declarations are optimized
+    /// (v20.0.0-rc.1+).
+    ///
+    /// Before, they were made first (`convertI18nText` to `applyI18nExpressions` ran before
+    /// `createVariadicPipes`), so a `@let` that needs no slot comes after the i18n block before it,
+    /// and they count for the names of temporary variables (verified against ngtsc 19.0.0, 19.2.17
+    /// and 20.0.7).
+    pub fn makes_i18n_expressions_last(&self) -> bool {
         self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Rc(1))).is_ge()
     }
 
@@ -397,14 +422,45 @@ impl AngularVersion {
         ])
     }
 
-    /// Check if this version emits control instructions at all (v21.2.0+).
-    ///
-    /// Angular's `specializeControlProperties` phase and the
-    /// `ɵɵcontrolCreate()`/`ɵɵcontrol()` instructions were introduced in
-    /// v21.2.0 for the `formField` control directive. Earlier versions never
-    /// emit them.
+    /// Check if this version has the `specializeControlProperties` phase
+    /// (v21.2.0-next.2+): `ɵɵcontrol()` follows the `ɵɵproperty()` of the
+    /// `formField` control directive and takes no arguments. See
+    /// [`Self::legacy_control_instructions`] for the versions before.
     pub fn supports_control_instructions(&self) -> bool {
-        self.major > 21 || (self.major == 21 && self.minor >= 2)
+        self.cmp_release(&Self::new(21, 2, 0).with_prerelease(Prerelease::Next(2))).is_ge()
+    }
+
+    /// How this version writes control instructions if it has them, but not the
+    /// `specializeControlProperties` phase (v21.0.0-next.7 to v21.2.0-next.1):
+    /// `ɵɵcontrol(value)` stands in for the `ɵɵproperty()`. Each change was
+    /// checked against the published `@angular/compiler` before and after it.
+    pub fn legacy_control_instructions(&self) -> Option<LegacyControls> {
+        let version =
+            |minor, patch, prerelease| Self::new(21, minor, patch).with_prerelease(prerelease);
+        let first = version(0, 0, Prerelease::Next(7));
+        if self.cmp_release(&first).is_lt() || self.supports_control_instructions() {
+            return None;
+        }
+        // `formField` came with the second argument of `ɵɵcontrol`.
+        let has_form_field =
+            self.fixed_since(&[Self::new(21, 0, 7), version(1, 0, Prerelease::Rc(0))]);
+        let ordered = self.fixed_since(&[Self::new(21, 0, 9), Self::new(21, 1, 0)]);
+        let names: &[&str] = if self.cmp_release(&first).is_eq() {
+            &["control"]
+        } else if !has_form_field {
+            &["field"]
+        } else if !ordered {
+            &["field", "formField"]
+        } else {
+            &["formField"]
+        };
+        Some(LegacyControls {
+            names,
+            passes_name: has_form_field,
+            create_after_end: self
+                .fixed_since(&[Self::new(21, 0, 3), version(1, 0, Prerelease::Next(1))]),
+            ordered,
+        })
     }
 
     /// Check if this version emits control instructions for the extended set of
@@ -560,6 +616,21 @@ impl AngularVersion {
         self.is_at_least(22, 0, 0)
     }
 
+    /// Check if `ɵɵdefer` gets a flag for a block with `hydrate` triggers (v19.0.2+ /
+    /// v19.1.0-next.1+).
+    pub fn flags_hydrated_defer_blocks(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(19, 0, 2),
+            Self::new(19, 1, 0).with_prerelease(Prerelease::Next(1)),
+        ])
+    }
+
+    /// Check if the pipes a template uses are listed after its directives, not in the order of
+    /// `imports` (v20.1.0-next.0+).
+    pub fn lists_pipes_after_directives(&self) -> bool {
+        self.cmp_release(&Self::new(20, 1, 0).with_prerelease(Prerelease::Next(0))).is_ge()
+    }
+
     /// Check if this version emits the `attrs` field on `ɵcmp` (before
     /// v22.0.0-next.4).
     ///
@@ -651,6 +722,22 @@ impl AngularVersion {
             return matches!(self.prerelease, Some(prerelease) if prerelease < Prerelease::Rc(0));
         }
         self.major < 22
+    }
+
+    /// Check if `ShadowCss` turns `:host(.a, .b)` into a selector for `.a` and one for `.b`
+    /// (before v22.0.0-rc.0). Since then it keeps a list as it is (verified against the
+    /// published `@angular/compiler@22.0.0-next.12` and `@22.0.0-rc.0`).
+    pub fn expands_host_selector_lists(&self) -> bool {
+        self.cmp_release(&Self::new(22, 0, 0).with_prerelease(Prerelease::Rc(0))).is_lt()
+    }
+
+    /// Check if `ShadowCss` leaves a newline for each CSS comment, besides those in it
+    /// (before v21.2.6 / v22.0.0-next.5).
+    pub fn ends_css_comments_with_newline(&self) -> bool {
+        !self.fixed_since(&[
+            Self::new(21, 2, 6),
+            Self::new(22, 0, 0).with_prerelease(Prerelease::Next(5)),
+        ])
     }
 
     /// Check if this version is `major.minor.patch` or newer.

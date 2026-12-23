@@ -277,7 +277,8 @@ pub fn shim_css_text_for_version(
 
     // Step 0: Extract comments and replace with placeholders
     // This prevents comment contents from interfering with CSS parsing
-    let (mut result, comments) = extract_comments(css);
+    let (mut result, comments) =
+        extract_comments(css, angular_version.is_some_and(|v| v.ends_css_comments_with_newline()));
 
     // Step 1: Process polyfill directives (polyfill-next-selector, polyfill-rule)
     // These convert ShadowDOM rules to work with the CSS shim
@@ -288,15 +289,15 @@ pub fn shim_css_text_for_version(
         result = insert_polyfill_directives(&result);
         result = insert_polyfill_rules(&result);
         unscoped_rules = extract_unscoped_rules(&result);
-        result = remove_unscoped_rules(&result);
     }
 
     // Step 3: Replace `:host-context(...)` and `:host` with polyfill markers,
     // then expand them like `_scopeCssText`: `:host` first, then
     // `:host-context()`. The markers become attributes during scoping.
-    result = insert_polyfill_host(&result);
-    result = convert_colon_host(&result);
-    result = convert_colon_host_context(&result);
+    let before_v22 = angular_version.is_some_and(|v| v.expands_host_selector_lists());
+    result = insert_polyfill_host(&result, before_v22);
+    result = convert_colon_host(&result, before_v22);
+    result = convert_colon_host_context(&result, before_v22);
 
     // Step 5: Handle ::shadow and ::content (removed in v22)
     if legacy_polyfills {
@@ -345,7 +346,7 @@ pub fn shim_css_text_for_version(
 
     // Step 8: Append unscoped rules (without scoping)
     if !unscoped_rules.is_empty() {
-        result = result + "\n" + unscoped_rules.trim();
+        result = result + "\n" + &unscoped_rules;
     }
 
     // Step 9: Trim, then restore comments. Angular's `_scopeCssText` trims
@@ -355,8 +356,9 @@ pub fn shim_css_text_for_version(
 }
 
 /// Extract comments and replace them with placeholders.
-/// Sourcemap comments are preserved, other comments are replaced with newlines.
-fn extract_comments(css: &str) -> (String, Vec<String>) {
+/// Sourcemap comments are preserved, other comments are replaced with their newlines, and one
+/// more with `extra_newline` ([`AngularVersion::ends_css_comments_with_newline`]).
+fn extract_comments(css: &str, extra_newline: bool) -> (String, Vec<String>) {
     let mut comments = Vec::new();
     let mut result = String::with_capacity(css.len());
     let bytes = css.as_bytes();
@@ -400,13 +402,14 @@ fn extract_comments(css: &str) -> (String, Vec<String>) {
             if is_sourcemap_comment(comment) {
                 comments.push(comment.to_string());
             } else {
-                // Preserve only the newlines that were inside the comment. Angular
-                // v22 no longer appends an extra trailing newline (the old `+ '\n'`),
-                // so removing a comment doesn't insert blank lines.
+                // Preserve only the newlines that were inside the comment.
                 let mut preserved = String::new();
                 for (position, _) in comment.match_indices('\n') {
                     let is_crlf = comment[..position].ends_with('\r');
                     preserved.push_str(if is_crlf { "\r\n" } else { "\n" });
+                }
+                if extra_newline {
+                    preserved.push('\n');
                 }
                 comments.push(preserved);
             }
@@ -1308,14 +1311,17 @@ fn split_on_top_level_commas(text: &str, return_on_closing_paren: bool) -> Vec<&
 /// Port of `_insertPolyfillHostInCssText`: `:host-context` followed by a
 /// non-empty argument list becomes `-shadowcsscontext`, then every other
 /// `:host` becomes `-shadowcsshost`, ignoring case. A bare or empty
-/// `:host-context` is left literal and scoped like any pseudo-class.
-fn insert_polyfill_host(css: &str) -> String {
-    // `/:host-context(?=\(\s*[^)\s])/gim`
+/// `:host-context` is left literal and scoped like any pseudo-class, except
+/// `before_v22` (v22.0.0-rc.0, like [`AngularVersion::expands_host_selector_lists`]),
+/// where it is the host.
+fn insert_polyfill_host(css: &str, before_v22: bool) -> String {
+    // `/:host-context(?=\(\s*[^)\s])/gim`, and `/:host-context/gim` before
     let css = replace_ignore_ascii_case(css, ":host-context", POLYFILL_HOST_CONTEXT, |after| {
-        after
-            .strip_prefix('(')
-            .and_then(|arg| arg.trim_start_matches(is_js_space).chars().next())
-            .is_some_and(|c| c != ')')
+        before_v22
+            || after
+                .strip_prefix('(')
+                .and_then(|arg| arg.trim_start_matches(is_js_space).chars().next())
+                .is_some_and(|c| c != ')')
     });
     // `/:host(?!\-context)/gim`
     replace_ignore_ascii_case(&css, ":host", POLYFILL_HOST, |after| {
@@ -1327,9 +1333,16 @@ fn insert_polyfill_host(css: &str) -> String {
 /// (`_cssColonHostRe`, rest running to the next `,` or `{`) into
 /// `-shadowcsshost-no-combinator<selector><rest>`.
 ///
-/// `:host(.a)` becomes `-shadowcsshost-no-combinator.a`; a `:host(...)` whose
-/// argument is a selector list is put back as a literal `:host(...)`.
-fn convert_colon_host(css: &str) -> String {
+/// `:host(.a)` becomes `-shadowcsshost-no-combinator.a`. A `:host(...)` whose
+/// argument is a selector list is put back as a literal `:host(...)`, or, with
+/// `expand_lists` ([`AngularVersion::expands_host_selector_lists`]), rewritten
+/// for each selector up to the first empty one.
+///
+/// Oxc deviation: Angular split the list at every comma before
+/// v21.0.0-next.10, and the argument of `:host-context(...)` too, so it broke
+/// `:host(:not(.a, .b)) c` into `[host]:not(.a c ,.b[host]) c`. Only a comma
+/// outside parentheses separates selectors here, as in later versions.
+fn convert_colon_host(css: &str, expand_lists: bool) -> String {
     let mut result = String::with_capacity(css.len());
     let mut copied = 0;
     while let Some(at) = find_ignore_ascii_case(css, copied, POLYFILL_HOST) {
@@ -1342,18 +1355,29 @@ fn convert_colon_host(css: &str) -> String {
         let other_selectors = &css[other_start..other_end];
 
         result.push_str(&css[copied..at]);
+        let push_converted = |result: &mut String, host_selector: &str| {
+            result.push_str(POLYFILL_HOST_NO_COMBINATOR);
+            // `trimmedHostSelector.replace(_polyfillHost, '')`: first occurrence only.
+            result.push_str(&host_selector.replacen(POLYFILL_HOST, "", 1));
+            result.push_str(other_selectors);
+        };
         let parts = split_on_top_level_commas(host_selectors, true);
-        if !host_selectors.is_empty() && parts.len() > 1 {
+        if expand_lists && !host_selectors.is_empty() {
+            let selectors = parts.into_iter().map(js_trim).take_while(|part| !part.is_empty());
+            for (i, selector) in selectors.enumerate() {
+                if i > 0 {
+                    result.push(',');
+                }
+                push_converted(&mut result, selector);
+            }
+        } else if parts.len() > 1 {
             result.push_str(":host(");
             result.push_str(host_selectors);
             result.push(')');
+            result.push_str(other_selectors);
         } else {
-            result.push_str(POLYFILL_HOST_NO_COMBINATOR);
-            let trimmed = js_trim(parts[0]);
-            // `trimmedHostSelector.replace(_polyfillHost, '')`: first occurrence only.
-            result.push_str(&trimmed.replacen(POLYFILL_HOST, "", 1));
+            push_converted(&mut result, js_trim(parts[0]));
         }
-        result.push_str(other_selectors);
         copied = other_end;
     }
     result.push_str(&css[copied..]);
@@ -1365,18 +1389,18 @@ fn convert_colon_host(css: &str) -> String {
 ///
 /// Like Angular, the whole stylesheet is split on top-level commas and each
 /// piece is rewritten on its own; the rewrite of a piece stops at the next `{`.
-fn convert_colon_host_context(css: &str) -> String {
+fn convert_colon_host_context(css: &str, before_v22: bool) -> String {
     split_on_top_level_commas(css, false)
         .into_iter()
-        .map(convert_colon_host_context_in_selector_part)
+        .map(|part| convert_colon_host_context_in_selector_part(part, before_v22))
         .collect::<Vec<_>>()
         .join(",")
 }
 
 /// Port of `_convertColonHostContextInSelectorPart`: replace every match of
 /// `_cssColonHostContextReGlobal`, `(:(where|is)\()?(-shadowcsscontext<parens>([^{]*))`
-/// (case-insensitive), with its expansion.
-fn convert_colon_host_context_in_selector_part(css: &str) -> String {
+/// (case-insensitive), with its expansion. The `<parens>` are optional `before_v22`.
+fn convert_colon_host_context_in_selector_part(css: &str, before_v22: bool) -> String {
     let bytes = css.as_bytes();
     let mut result = String::with_capacity(css.len());
     let mut copied = 0;
@@ -1389,18 +1413,16 @@ fn convert_colon_host_context_in_selector_part(css: &str) -> String {
         } else {
             0
         };
-        let context_at = if prefix_len > 0 && is_host_context_call(css, at + prefix_len) {
-            Some(at + prefix_len)
-        } else if is_host_context_call(css, at) {
-            Some(at)
-        } else {
-            None
-        };
-        let Some(context_at) = context_at else {
+        let context_at = at + prefix_len;
+        let context = host_context_call_end(css, context_at, before_v22)
+            .map(|args_end| (context_at, args_end))
+            .or_else(|| host_context_call_end(css, at, before_v22).map(|args_end| (at, args_end)));
+        let Some((context_at, args_end)) = context else {
             at += 1;
             continue;
         };
-        let end = css[context_at..].find('{').map_or(css.len(), |i| context_at + i);
+        // A `{` in the arguments, as in `:host-context([a="{"])`, does not end the match.
+        let end = css[args_end..].find('{').map_or(css.len(), |i| args_end + i);
         result.push_str(&css[copied..at]);
         result.push_str(&expand_host_context(&css[at..end], &css[at..context_at]));
         copied = end;
@@ -1410,11 +1432,15 @@ fn convert_colon_host_context_in_selector_part(css: &str) -> String {
     result
 }
 
-/// Whether `-shadowcsscontext(...)` (with valid `_parenSuffix` parentheses)
-/// starts at byte `at`, ignoring case.
-fn is_host_context_call(css: &str, at: usize) -> bool {
-    starts_with_ignore_ascii_case(css, at, POLYFILL_HOST_CONTEXT)
-        && match_paren_suffix(css, at + POLYFILL_HOST_CONTEXT.len()).is_some()
+/// Where the closing parenthesis of a `-shadowcsscontext(...)` (with valid `_parenSuffix`
+/// parentheses) that starts at byte `at` is, ignoring case. With `optional_args`, the end of the
+/// name when it has none.
+fn host_context_call_end(css: &str, at: usize, optional_args: bool) -> Option<usize> {
+    if !starts_with_ignore_ascii_case(css, at, POLYFILL_HOST_CONTEXT) {
+        return None;
+    }
+    let name_end = at + POLYFILL_HOST_CONTEXT.len();
+    match_paren_suffix(css, name_end).or(optional_args.then_some(name_end))
 }
 
 /// The replacement callback of `_convertColonHostContextInSelectorPart`.
@@ -1577,6 +1603,8 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
     // The quote of the string `current_selector` starts in, when an escaped
     // brace in that string ended the rule before it.
     let mut selector_quote: Option<u8> = None;
+    // Whether `current_selector` starts right after the `}` of a block.
+    let mut after_block = false;
     let mut in_declaration = false;
     let mut declaration_depth: u32 = 0;
     let mut declaration_start = 0; // Where the current rule body starts in `result`
@@ -1740,6 +1768,7 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
                     result.push('}');
                     unscoped_content.clear();
                     in_unscoped_at_rule = false;
+                    after_block = true;
                     at_rule_depth = at_rule_depth.saturating_sub(1);
                 } else {
                     unscoped_content.push(c);
@@ -1761,10 +1790,11 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
         {
             // Flush any pending selector
             if !current_selector.is_empty() {
-                result.push_str(&current_selector);
+                push_text(result, &current_selector, scoper, selector_quote, after_block);
                 current_selector.clear();
                 selector_quote = None;
             }
+            after_block = false;
             in_at_rule_header = true;
             at_rule_header.clear();
             at_rule_header.push(c);
@@ -1811,9 +1841,10 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
         if at_rule_depth > 0 && c == '}' && !in_declaration {
             // Text with no `{` before the `}` (`@media x { .a {} b }`) is not
             // a rule; Angular leaves it unscoped, in place.
-            result.push_str(&current_selector);
+            push_text(result, &current_selector, scoper, selector_quote, after_block);
             current_selector.clear();
             selector_quote = None;
+            after_block = true;
             at_rule_depth = at_rule_depth.saturating_sub(1);
             result.push(c);
             continue;
@@ -1827,6 +1858,7 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
                 declaration_depth -= 1;
                 if declaration_depth == 0 {
                     in_declaration = false;
+                    after_block = true;
                     if css_nesting {
                         // The body is `css` up to this `}`.
                         let body = &css[body_start..css.len() - chars.as_str().len() - 1];
@@ -1846,7 +1878,8 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
             // Only v22.2+ reads it (`scope_rule_body`).
             rule_has_deep_combinator =
                 css_nesting && scoper.contains_deep(&current_selector, selector_quote);
-            let scoped = scope_rule_selector(&current_selector, scoper, selector_quote);
+            let scoped =
+                scope_rule_selector(&current_selector, scoper, selector_quote, after_block, true);
             result.push_str(&scoped);
             result.push('{');
             current_selector.clear();
@@ -1857,9 +1890,10 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
             body_start = css.len() - chars.as_str().len();
         } else if c == '}' {
             // A stray `}`: keep the text before it unscoped, in place.
-            result.push_str(&current_selector);
+            push_text(result, &current_selector, scoper, selector_quote, after_block);
             current_selector.clear();
             selector_quote = None;
+            after_block = false;
             result.push(c);
         } else {
             current_selector.push(c);
@@ -1882,7 +1916,23 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
 
     // Text after the last rule is kept, like `processRules` keeps what
     // `_ruleRe` does not match (`.a { .b {}  }` keeps the spaces before `}`).
-    result.push_str(&current_selector);
+    push_text(result, &current_selector, scoper, selector_quote, after_block);
+}
+
+/// Adds the text `raw`, which no `{` follows. Angular leaves it alone, but before v22.2 scopes each
+/// part of it that ends in a `;`.
+fn push_text(
+    result: &mut String,
+    raw: &str,
+    scoper: &mut SelectorScoper,
+    quote: Option<u8>,
+    after_block: bool,
+) {
+    if scoper.css_nesting || !raw.contains(';') {
+        result.push_str(raw);
+    } else {
+        result.push_str(&scope_rule_selector(raw, scoper, quote, after_block, false));
+    }
 }
 
 /// Whether an `@` read after `text` (the text since the last rule) starts an
@@ -2235,17 +2285,25 @@ impl<'a> SelectorScoper<'a> {
         // them as selector text (`.a /* c */ .b` gets a bare `[content]` part
         // for the comment, and a comment glued to `:where(.one)` turns it into
         // `[content]:where(.one)`, which changes specificity). The placeholders
-        // restore to blank text or the comment, so they go back in front.
+        // restore to blank text or the comment, so they go back in front. (Angular
+        // leaves a part that is only a comment alone since v22.2.3 and
+        // v22.3.0-next.2. Before, `a /* x */ {}` became `a[content] [content] {}`,
+        // which doesn't match the `a`.)
         if part.contains(COMMENT_PLACEHOLDER_PREFIX) {
             let (stripped, placeholders) = strip_comment_placeholders(part);
             if !placeholders.is_empty() {
                 if js_trim(&stripped).is_empty() {
                     return part.to_string();
                 }
-                return placeholders + &self.scope_pseudo_function_aware_part(&stripped);
+                return placeholders + &self.scope_part_without_comments(&stripped, true);
             }
         }
+        self.scope_part_without_comments(part, false)
+    }
 
+    /// [`Self::scope_pseudo_function_aware_part`] of a part without its comments, which it
+    /// had if `had_comment`.
+    fn scope_part_without_comments(&mut self, part: &str, had_comment: bool) -> String {
         // `_cssPrefixWithPseudoSelectorFunction.exec` loop, collecting each
         // `:where(`/`:is(` up to its balancing `)`.
         let bytes = part.as_bytes();
@@ -2295,14 +2353,21 @@ impl<'a> SelectorScoper<'a> {
             scoped
         } else {
             self.should_scope = self.should_scope || part.contains(POLYFILL_HOST_NO_COMBINATOR);
-            if self.should_scope { self.scope_selector_part(part) } else { part.to_string() }
+            if self.should_scope {
+                self.scope_selector_part(part, had_comment)
+            } else {
+                part.to_string()
+            }
         }
     }
 
     /// Port of the `_scopeSelectorPart` closure of `_applySelectorScope`.
-    fn scope_selector_part(&self, part: &str) -> String {
+    ///
+    /// With `had_comment`, Angular's `part` has a comment too, so it is neither a lone `&`
+    /// nor a lone `:host`.
+    fn scope_selector_part(&self, part: &str, had_comment: bool) -> String {
         let trimmed = js_trim(part);
-        if trimmed.is_empty() || (self.css_nesting && trimmed == "&") {
+        if trimmed.is_empty() || (self.css_nesting && trimmed == "&" && !had_comment) {
             return part.to_string();
         }
         if part.contains(POLYFILL_HOST_NO_COMBINATOR) {
@@ -2316,7 +2381,7 @@ impl<'a> SelectorScoper<'a> {
             }
         } else {
             let without_host = replace_ignore_ascii_case(part, POLYFILL_HOST, "", |_| true);
-            if without_host.is_empty() {
+            if without_host.is_empty() && !had_comment {
                 trimmed.to_string()
             } else {
                 insert_before_first_colon(&without_host, &self.attr_name)
@@ -2568,8 +2633,16 @@ fn apply_simple_selector_scope(selector: &str, host_selector: &str) -> String {
 /// have none and are only scoped before v22.2.
 ///
 /// `quote` is the quote of the string `raw` starts in, if any; the text after
-/// a `;` (outside strings) starts outside.
-fn scope_rule_selector(raw: &str, scoper: &mut SelectorScoper, quote: Option<u8>) -> String {
+/// a `;` (outside strings) starts outside. With `after_block`, `raw` starts after
+/// the `}` of a block, whose rule includes the next `;` when only whitespace is
+/// before it. Without `has_block` the last rule is only text.
+fn scope_rule_selector(
+    raw: &str,
+    scoper: &mut SelectorScoper,
+    quote: Option<u8>,
+    after_block: bool,
+    has_block: bool,
+) -> String {
     let segments = split_outside_strings_from(raw, b';', quote);
     let mut result = String::with_capacity(raw.len() * 2);
     let last = segments.len() - 1;
@@ -2577,7 +2650,12 @@ fn scope_rule_selector(raw: &str, scoper: &mut SelectorScoper, quote: Option<u8>
         if i > 0 {
             result.push(';');
         }
-        if i < last && scoper.css_nesting {
+        let is_text = if i < last {
+            scoper.css_nesting || (i == 0 && after_block && segment.chars().all(is_js_space))
+        } else {
+            !has_block
+        };
+        if is_text {
             result.push_str(segment);
         } else {
             let quote = if i == 0 { quote } else { None };
@@ -3004,445 +3082,130 @@ fn strip_rule_scoping(rule: &str, mask: &[bool]) -> String {
 // Polyfill Directive Processing
 // ============================================================================
 
-/// Process styles to convert native ShadowDOM rules that will trip up the CSS parser.
-///
-/// Converts polyfill-next-selector rules like:
-/// ```css
-/// polyfill-next-selector { content: ':host menu-item'; }
-/// ::content menu-item { ... }
-/// ```
-///
-/// to:
-/// ```css
-/// :host menu-item { ... }
-/// ```
-fn insert_polyfill_directives(css: &str) -> String {
-    let mut result = String::with_capacity(css.len());
-    let bytes = css.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-
-    while i < len {
-        // Case-insensitive check for "polyfill-next-selector"
-        // Only check if we're at a valid char boundary to avoid panics with UTF-8
-        if i + 22 <= len
-            && css.is_char_boundary(i)
-            && css.is_char_boundary(i + 22)
-            && css[i..i + 22].eq_ignore_ascii_case("polyfill-next-selector")
-        {
-            // Find the content value and the next opening brace
-            if let Some((content, skip_to)) = parse_polyfill_next_selector(&css[i..]) {
-                result.push_str(&content);
-                result.push_str(" {");
-                i += skip_to;
-                continue;
-            }
-        }
-        i += push_utf8_char(&mut result, css, i);
-    }
-
-    result
+/// A match of `_cssContentNextSelectorRe`, `_cssContentRuleRe` or `_cssContentUnscopedRuleRe`.
+#[derive(Debug, PartialEq)]
+struct PolyfillRule {
+    start: usize,
+    /// Where the name ends.
+    name_end: usize,
+    /// `content: 'selector'`
+    content: Range<usize>,
+    selector: Range<usize>,
+    end: usize,
 }
 
-/// Parse a polyfill-next-selector block and return (content_value, chars_to_skip).
-/// The pattern is: polyfill-next-selector { content: 'value'; } ... {
-fn parse_polyfill_next_selector(s: &str) -> Option<(String, usize)> {
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-
-    // Skip "polyfill-next-selector"
-    let mut i = 22;
-
-    // Find the opening brace of the polyfill block
-    while i < len && bytes[i] != b'{' {
-        i += 1;
+impl PolyfillRule {
+    /// Adds the rule of the selector: the text without the name and the `content`.
+    fn push_rule(&self, css: &str, result: &mut String) {
+        result.push_str(&css[self.selector.clone()]);
+        result.push_str(&css[self.name_end..self.end].replacen(&css[self.content.clone()], "", 1));
     }
-    if i >= len {
-        return None;
-    }
-    i += 1; // skip {
+}
 
-    // Find "content:" (case-insensitive)
-    while i + 8 <= len {
-        if bytes[i..i + 7].eq_ignore_ascii_case(b"content") {
-            let after_content = i + 7;
-            // Skip whitespace and colon
-            let mut j = after_content;
-            while j < len && bytes[j].is_ascii_whitespace() {
-                j += 1;
+/// The next rule called `name` at or after `from`, as Angular's regular expressions read it:
+/// `name[^}]*(content:[\s]*(['"])(.*?)\2)` (without case) and then `rule_end`, which gives the
+/// length of the rest from the text after the closing quote.
+fn find_polyfill_rule(
+    css: &str,
+    from: usize,
+    name: &str,
+    rule_end: fn(&str) -> Option<usize>,
+) -> Option<PolyfillRule> {
+    const CONTENT: &[u8] = b"content:";
+    let bytes = css.as_bytes();
+    for start in from..=bytes.len().checked_sub(name.len())? {
+        let name_end = start + name.len();
+        if !bytes[start..name_end].eq_ignore_ascii_case(name.as_bytes()) {
+            continue;
+        }
+        let before_brace = bytes[name_end..].split(|&b| b == b'}').next().unwrap_or_default();
+        // `[^}]*` takes as much as it can, so the last `content:` is tried first.
+        for (at, text) in before_brace.windows(CONTENT.len()).enumerate().rev() {
+            if !text.eq_ignore_ascii_case(CONTENT) {
+                continue;
             }
-            if j < len && bytes[j] == b':' {
-                j += 1;
-                // Skip whitespace after colon
-                while j < len && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-
-                // Extract the quoted content
-                if j < len && (bytes[j] == b'\'' || bytes[j] == b'"') {
-                    let quote = bytes[j];
-                    let content_start = j + 1;
-                    let mut content_end = content_start;
-                    while content_end < len && bytes[content_end] != quote {
-                        content_end += 1;
-                    }
-                    let content = s[content_start..content_end].to_string();
-
-                    // Find the closing brace of polyfill block
-                    let mut k = content_end + 1;
-                    while k < len && bytes[k] != b'}' {
-                        k += 1;
-                    }
-                    if k >= len {
-                        return None;
-                    }
-                    k += 1; // skip }
-
-                    // Find the next opening brace (the actual rule's opening brace)
-                    while k < len && bytes[k] != b'{' {
-                        k += 1;
-                    }
-                    if k >= len {
-                        return None;
-                    }
-                    k += 1; // skip {
-
-                    return Some((content, k));
+            let at = name_end + at;
+            let value = css[at + CONTENT.len()..].trim_start_matches(is_js_space);
+            let Some(quote) = value.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+                continue;
+            };
+            let selector_start = css.len() - value.len() + 1;
+            // `.` reads no line end.
+            let line = css[selector_start..]
+                .split(['\n', '\r', '\u{2028}', '\u{2029}'])
+                .next()
+                .unwrap_or_default();
+            for (length, _) in line.match_indices(quote) {
+                let selector = selector_start..selector_start + length;
+                let content = at..selector.end + 1;
+                if let Some(rest) = rule_end(&css[content.end..]) {
+                    let end = content.end + rest;
+                    return Some(PolyfillRule { start, name_end, content, selector, end });
                 }
             }
         }
-        i += 1;
     }
-
     None
+}
+
+/// `[;\s]*[^}]*}`
+fn polyfill_rule_end(rest: &str) -> Option<usize> {
+    Some(rest.find('}')? + 1)
+}
+
+/// Process styles to convert native ShadowDOM rules that will trip up the CSS parser.
+///
+/// `polyfill-next-selector { content: ':host menu-item'; } ::content menu-item {`
+/// becomes `:host menu-item{`.
+fn insert_polyfill_directives(css: &str) -> String {
+    let mut result = String::with_capacity(css.len());
+    let mut at = 0;
+    // `[;\s]*}([^{]*?){`
+    let rule_end = |rest: &str| {
+        let brace = rest.trim_start_matches(|c| c == ';' || is_js_space(c));
+        let after = brace.strip_prefix('}')?;
+        Some(rest.len() - after.len() + after.find('{')? + 1)
+    };
+    while let Some(rule) = find_polyfill_rule(css, at, "polyfill-next-selector", rule_end) {
+        result.push_str(&css[at..rule.start]);
+        result.push_str(&css[rule.selector]);
+        result.push('{');
+        at = rule.end;
+    }
+    result.push_str(&css[at..]);
+    result
 }
 
 /// Process styles to add rules which will only apply under the polyfill.
 ///
-/// Converts polyfill-rule rules like:
-/// ```css
-/// polyfill-rule {
-///   content: ':host menu-item';
-///   background: blue;
-/// }
-/// ```
-///
-/// to:
-/// ```css
-/// :host menu-item { background: blue; }
-/// ```
+/// `polyfill-rule { content: ':host menu-item'; background: blue; }` becomes
+/// `:host menu-item { ; background: blue; }`.
 fn insert_polyfill_rules(css: &str) -> String {
     let mut result = String::with_capacity(css.len());
-    let bytes = css.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-
-    while i < len {
-        // Case-insensitive check for "polyfill-rule" (but not "polyfill-rule-unscoped")
-        // Only check if we're at a valid char boundary to avoid panics with UTF-8
-        if i + 13 <= len
-            && css.is_char_boundary(i)
-            && css.is_char_boundary(i + 13)
-            && css[i..i + 13].eq_ignore_ascii_case("polyfill-rule")
-            && (i + 13 >= len || !css[i + 13..].to_ascii_lowercase().starts_with("-unscoped"))
-        {
-            // Make sure it's not "polyfill-next-selector"
-            if !css[i..].to_ascii_lowercase().starts_with("polyfill-next-selector") {
-                if let Some((selector, body, skip_to)) = parse_polyfill_rule(&css[i..]) {
-                    let cleaned_body = body.trim().trim_start_matches(';').trim();
-                    result.push_str(&selector);
-                    result.push_str(" { ");
-                    result.push_str(cleaned_body);
-                    result.push_str(" }");
-                    i += skip_to;
-                    continue;
-                }
-            }
-        }
-        i += push_utf8_char(&mut result, css, i);
+    let mut at = 0;
+    while let Some(rule) = find_polyfill_rule(css, at, "polyfill-rule", polyfill_rule_end) {
+        result.push_str(&css[at..rule.start]);
+        rule.push_rule(css, &mut result);
+        at = rule.end;
     }
-
+    result.push_str(&css[at..]);
     result
 }
 
-/// Parse a polyfill-rule block and return (selector, body, chars_to_skip).
-/// The pattern is: polyfill-rule { content: 'selector'; ...body... }
-fn parse_polyfill_rule(s: &str) -> Option<(String, String, usize)> {
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-
-    // Skip "polyfill-rule"
-    let mut i = 13;
-
-    // Find the opening brace
-    while i < len && bytes[i] != b'{' {
-        i += 1;
-    }
-    if i >= len {
-        return None;
-    }
-    i += 1; // skip {
-
-    // Find "content:" (case-insensitive)
-    let mut content_found = false;
-    let mut selector = String::new();
-    let mut body_start = i;
-
-    while i + 8 <= len {
-        if bytes[i..i + 7].eq_ignore_ascii_case(b"content") {
-            let after_content = i + 7;
-            let mut j = after_content;
-            while j < len && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < len && bytes[j] == b':' {
-                j += 1;
-                while j < len && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-
-                if j < len && (bytes[j] == b'\'' || bytes[j] == b'"') {
-                    let quote = bytes[j];
-                    let content_start = j + 1;
-                    let mut content_end = content_start;
-                    while content_end < len && bytes[content_end] != quote {
-                        content_end += 1;
-                    }
-                    if content_end >= len {
-                        // Unterminated quote: Angular's regex needs the closing one.
-                        return None;
-                    }
-                    selector = s[content_start..content_end].to_string();
-                    content_found = true;
-
-                    // Skip past the closing quote and any semicolon/whitespace
-                    body_start = content_end + 1;
-                    while body_start < len
-                        && (bytes[body_start].is_ascii_whitespace() || bytes[body_start] == b';')
-                    {
-                        body_start += 1;
-                    }
-                    break;
-                }
-            }
-        }
-        i += 1;
-    }
-
-    if !content_found {
-        return None;
-    }
-
-    // Find the closing brace
-    let mut body_end = body_start;
-    let mut brace_depth = 1;
-    while body_end < len && brace_depth > 0 {
-        if bytes[body_end] == b'{' {
-            brace_depth += 1;
-        } else if bytes[body_end] == b'}' {
-            brace_depth -= 1;
-        }
-        if brace_depth > 0 {
-            body_end += 1;
-        }
-    }
-
-    let body = s[body_start..body_end].to_string();
-    Some((selector, body, body_end + 1))
-}
-
-/// Extract unscoped rules from CSS text.
+/// The rules which apply under the polyfill and are NOT scoped.
 ///
-/// These are rules that should apply under the polyfill but NOT be scoped.
-///
-/// Converts polyfill-unscoped-rule rules like:
-/// ```css
-/// @polyfill-unscoped-rule {
-///   content: 'menu-item';
-///   background: blue;
-/// }
-/// ```
-///
-/// to:
-/// ```css
-/// menu-item { background: blue; }
-/// ```
-///
-/// Returns the extracted unscoped rules as a string.
+/// `polyfill-unscoped-rule { content: 'menu-item'; background: blue; }` gives
+/// `menu-item { ; background: blue; }`. Like Angular, the rule itself also stays in the text.
 fn extract_unscoped_rules(css: &str) -> String {
     let mut result = String::new();
-    let bytes = css.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-
-    while i < len {
-        // Case-insensitive check for "polyfill-unscoped-rule"
-        // Only check if we're at a valid char boundary to avoid panics with UTF-8
-        if i + 22 <= len
-            && css.is_char_boundary(i)
-            && css.is_char_boundary(i + 22)
-            && css[i..i + 22].eq_ignore_ascii_case("polyfill-unscoped-rule")
-        {
-            if let Some((selector, body, skip_to)) = parse_polyfill_unscoped_rule(&css[i..]) {
-                let cleaned_body = body.trim().trim_start_matches(';').trim();
-                result.push_str(&selector);
-                result.push_str(" { ");
-                result.push_str(cleaned_body);
-                result.push_str(" }\n\n");
-                i += skip_to;
-                continue;
-            }
-        }
-        i += 1;
+    let mut at = 0;
+    while let Some(rule) = find_polyfill_rule(css, at, "polyfill-unscoped-rule", polyfill_rule_end)
+    {
+        rule.push_rule(css, &mut result);
+        result.push_str("\n\n");
+        at = rule.end;
     }
-
     result
-}
-
-/// Parse a polyfill-unscoped-rule block and return (selector, body, chars_to_skip).
-/// The pattern is: polyfill-unscoped-rule { content: 'selector'; ...body... }
-fn parse_polyfill_unscoped_rule(s: &str) -> Option<(String, String, usize)> {
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-
-    // Skip "polyfill-unscoped-rule"
-    let mut i = 22;
-
-    // Find the opening brace
-    while i < len && bytes[i] != b'{' {
-        i += 1;
-    }
-    if i >= len {
-        return None;
-    }
-    i += 1; // skip {
-
-    // Find "content:" (case-insensitive)
-    let mut content_found = false;
-    let mut selector = String::new();
-    let mut body_start = i;
-
-    while i + 8 <= len {
-        if bytes[i..i + 7].eq_ignore_ascii_case(b"content") {
-            let after_content = i + 7;
-            let mut j = after_content;
-            while j < len && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < len && bytes[j] == b':' {
-                j += 1;
-                while j < len && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-
-                if j < len && (bytes[j] == b'\'' || bytes[j] == b'"') {
-                    let quote = bytes[j];
-                    let content_start = j + 1;
-                    let mut content_end = content_start;
-                    while content_end < len && bytes[content_end] != quote {
-                        content_end += 1;
-                    }
-                    if content_end >= len {
-                        // Unterminated quote: Angular's regex needs the closing one.
-                        return None;
-                    }
-                    selector = s[content_start..content_end].to_string();
-                    content_found = true;
-
-                    // Skip past the closing quote and any semicolon/whitespace
-                    body_start = content_end + 1;
-                    while body_start < len
-                        && (bytes[body_start].is_ascii_whitespace() || bytes[body_start] == b';')
-                    {
-                        body_start += 1;
-                    }
-                    break;
-                }
-            }
-        }
-        i += 1;
-    }
-
-    if !content_found {
-        return None;
-    }
-
-    // Find the closing brace
-    let mut body_end = body_start;
-    let mut brace_depth = 1;
-    while body_end < len && brace_depth > 0 {
-        if bytes[body_end] == b'{' {
-            brace_depth += 1;
-        } else if bytes[body_end] == b'}' {
-            brace_depth -= 1;
-        }
-        if brace_depth > 0 {
-            body_end += 1;
-        }
-    }
-
-    let body = s[body_start..body_end].to_string();
-    Some((selector, body, body_end + 1))
-}
-
-/// Remove polyfill-unscoped-rule blocks from CSS text.
-///
-/// This is called after extracting the unscoped rules.
-fn remove_unscoped_rules(css: &str) -> String {
-    let mut result = String::with_capacity(css.len());
-    let bytes = css.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-
-    while i < len {
-        // Case-insensitive check for "polyfill-unscoped-rule"
-        // Only check if we're at a valid char boundary to avoid panics with UTF-8
-        if i + 22 <= len
-            && css.is_char_boundary(i)
-            && css.is_char_boundary(i + 22)
-            && css[i..i + 22].eq_ignore_ascii_case("polyfill-unscoped-rule")
-        {
-            // Skip the entire block
-            if let Some(skip_to) = skip_polyfill_unscoped_rule(&css[i..]) {
-                i += skip_to;
-                continue;
-            }
-        }
-        i += push_utf8_char(&mut result, css, i);
-    }
-
-    result
-}
-
-/// Skip over a polyfill-unscoped-rule block and return chars to skip.
-fn skip_polyfill_unscoped_rule(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-
-    // Skip "polyfill-unscoped-rule"
-    let mut i = 22;
-
-    // Find the opening brace
-    while i < len && bytes[i] != b'{' {
-        i += 1;
-    }
-    if i >= len {
-        return None;
-    }
-    i += 1; // skip {
-
-    // Find the matching closing brace
-    let mut brace_depth = 1;
-    while i < len && brace_depth > 0 {
-        if bytes[i] == b'{' {
-            brace_depth += 1;
-        } else if bytes[i] == b'}' {
-            brace_depth -= 1;
-        }
-        i += 1;
-    }
-
-    Some(i)
 }
 
 #[cfg(test)]
@@ -3859,6 +3622,85 @@ mod tests {
 
     // Expected outputs below come from the real `@angular/compiler`
     // (`encapsulateStyle`) of each version.
+
+    #[test]
+    fn test_host_selector_list_is_expanded_before_v22() {
+        let cases = [
+            (
+                ":host(.a, .b) { color: red }",
+                ".a[_nghost-%COMP%], .b[_nghost-%COMP%] { color: red }",
+                "[_ngcontent-%COMP%]:host(.a, .b) { color: red }",
+            ),
+            (
+                ":host([x], :hover) .c, d {}",
+                "[x][_nghost-%COMP%]   .c[_ngcontent-%COMP%], [_nghost-%COMP%]:hover   .c[_ngcontent-%COMP%], d[_ngcontent-%COMP%] {}",
+                "[_ngcontent-%COMP%]:host([x], :hover)   .c[_ngcontent-%COMP%], d[_ngcontent-%COMP%] {}",
+            ),
+            // The selectors after an empty one are left out.
+            (
+                ":host(.a, , .b) c {}",
+                ".a[_nghost-%COMP%]   c[_ngcontent-%COMP%] {}",
+                "[_ngcontent-%COMP%]:host(.a, , .b)   c[_ngcontent-%COMP%] {}",
+            ),
+            (
+                ":host(.a, :not(.b, .c)) d {}",
+                ".a[_nghost-%COMP%]   d[_ngcontent-%COMP%], [_nghost-%COMP%]:not(.b, .c)   d[_ngcontent-%COMP%] {}",
+                "[_ngcontent-%COMP%]:host(.a, :not(.b, .c))   d[_ngcontent-%COMP%] {}",
+            ),
+            (
+                ":host-context(.x):host(.a, .b) c {}",
+                ".x.a[_nghost-%COMP%]   c[_ngcontent-%COMP%], .b[_nghost-%COMP%]   c[_ngcontent-%COMP%] {}",
+                ".x[_nghost-%COMP%]:host(.a, .b)   c[_ngcontent-%COMP%], .x   [_nghost-%COMP%]:host(.a, .b)   c[_ngcontent-%COMP%] {}",
+            ),
+        ];
+        for (css, expanded, kept) in cases {
+            // v19 and v20 split `:not(.b, .c)` too: see `convert_colon_host`.
+            for version in ["19.0.0", "20.3.36", "21.0.0", "21.2.28", "22.0.0-next.12"] {
+                assert_eq!(shim_ng(css, version), expanded, "{version}");
+            }
+            for version in ["22.0.0-rc.0", "22.0.0", "22.3.4"] {
+                assert_eq!(shim_ng(css, version), kept, "{version}");
+            }
+        }
+        assert_eq!(
+            shim_ng(":host( ) c {}", "22.3.4"),
+            "[_nghost-%COMP%]   c[_ngcontent-%COMP%] {}"
+        );
+    }
+
+    #[test]
+    fn test_comment_glued_to_an_ampersand_or_host() {
+        let scoped = ".a[_ngcontent-%COMP%]{&[_ngcontent-%COMP%]{}}";
+        assert_eq!(shim_ng(".a{&/* x */{}}", "22.2.0"), scoped);
+        assert_eq!(shim_ng(".a{&/* x */{}}", "22.3.4"), scoped);
+        assert_eq!(shim_ng(".a{&{}}", "22.3.4"), ".a[_ngcontent-%COMP%]{&{}}");
+        for version in ["21.2.28", "22.0.0", "22.3.4"] {
+            assert_eq!(
+                shim_ng(":host :host/* x */ {}", version),
+                "[_nghost-%COMP%]   [_ngcontent-%COMP%] {}",
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_comment_leaves_a_newline_before_v21_2_6() {
+        let css = "/* a */ a { /* b\n */ color: /* c */ red } /*# sourceMappingURL=x */";
+        for version in ["19.0.0", "20.3.36", "21.2.5", "22.0.0-next.4"] {
+            assert_eq!(
+                shim_ng(css, version),
+                "\n a[_ngcontent-%COMP%] { \n\n color: \n red } /*# sourceMappingURL=x */",
+                "{version}"
+            );
+        }
+        for version in ["21.2.6", "22.0.0-next.5", "22.3.4"] {
+            assert_eq!(
+                shim_ng(css, version),
+                " a[_ngcontent-%COMP%] { \n color:  red } /*# sourceMappingURL=x */",
+                "{version}"
+            );
+        }
+    }
 
     #[test]
     fn test_closing_brace_ends_an_at_rule_header() {
@@ -4461,11 +4303,11 @@ mod tests {
         // Angular's `/\/\*[\s\S]*?\*\//g` does not match a `/*` that is never
         // closed, so the text stays. A multibyte last character used to panic.
         for css in ["/*é", "/*中", "a{ b: c }/*😀", "/*abc", "a{}/*b", "/*", "/**", "/*/"] {
-            assert_eq!(extract_comments(css), (css.to_string(), vec![]), "{css:?}");
+            assert_eq!(extract_comments(css, false), (css.to_string(), vec![]), "{css:?}");
         }
         // A closed comment before it is still extracted.
         assert_eq!(
-            extract_comments("/*a*/b/*c"),
+            extract_comments("/*a*/b/*c", false),
             (format!("{}b/*c", comment_placeholder(0)), vec![String::new()])
         );
     }
@@ -4475,7 +4317,7 @@ mod tests {
         // An unclosed sourcemap-like comment keeps its old handling (all but
         // the last character held back), without slicing inside `é`.
         assert_eq!(
-            extract_comments("/*# sourceMappingURL=é"),
+            extract_comments("/*# sourceMappingURL=é", false),
             (format!("{}é", comment_placeholder(0)), vec!["/*# sourceMappingURL=".to_string()])
         );
     }
@@ -4524,24 +4366,81 @@ mod tests {
         assert_eq!(unescape_quotes(r"a\'b", false), r"a\'b");
     }
 
+    /// Expected values from ngtsc 21.2.28 and 22.0.0.
     #[test]
-    fn test_polyfill_content_scan_on_multibyte_text() {
-        // The `content` search stepped one byte at a time and sliced the
-        // string there, inside `é`.
-        assert_eq!(
-            parse_polyfill_next_selector("polyfill-next-selector {é content: 'x'} y {"),
-            Some(("x".to_string(), 44))
-        );
-        assert!(parse_polyfill_rule("polyfill-rule {é content: 'x'; color: red}").is_some());
-        assert!(
-            parse_polyfill_unscoped_rule("polyfill-unscoped-rule {é content: 'x'; a: b}").is_some()
-        );
+    fn test_host_context_without_arguments() {
+        for (css, before, now) in [
+            (":host-context{a:b}", "[h]{a:b}", "[c]:host-context{a:b}"),
+            (":host-context(){a:b}", "[h]{a:b}", "[c]:host-context(){a:b}"),
+            (":host-context b{c:d}", "[h]   b[c]{c:d}", "[c]:host-context   b[c]{c:d}"),
+            (":host-context.x,b{a:b}", ".x[h], b[c]{a:b}", "[c]:host-context.x, b[c]{a:b}"),
+            (
+                ":host-context:host-context(.a) b{c:d}",
+                ".a[h]   b[c], .a   [h]   b[c]{c:d}",
+                ":host-context.a[h]   b[c], .a   [h]   b[c]{c:d}",
+            ),
+        ] {
+            for (version, expected) in [("21.2.28", before), ("22.0.0", now)] {
+                let version = AngularVersion::parse(version);
+                assert_eq!(shim_css_text_for_version(css, "c", "h", version), expected, "{css}");
+            }
+        }
     }
 
+    /// Expected values from ngtsc 21.2.28 and 22.3.4.
     #[test]
-    fn test_polyfill_unclosed_content_quote_is_no_rule() {
-        // Angular's `(['"])(.*?)\3` needs the closing quote.
-        assert_eq!(parse_polyfill_rule("polyfill-rule {content: \"x"), None);
-        assert_eq!(parse_polyfill_unscoped_rule("polyfill-unscoped-rule{content:'y"), None);
+    fn test_a_rule_without_a_block_before_v22_2() {
+        for (css, before, now) in [
+            ("a{c:d} ; b{e:f}", "a[c]{c:d} ; b[c]{e:f}", "a[c]{c:d} ; b[c]{e:f}"),
+            (
+                "@media x{a{c:d}} ; b{e:f}",
+                "@media x{a[c]{c:d}} ; b[c]{e:f}",
+                "@media x{a[c]{c:d}} ; b[c]{e:f}",
+            ),
+            ("@media x{ ; b{e:f}}", "@media x{   ; b[c]{e:f}}", "@media x{ ; b[c]{e:f}}"),
+            ("a{c:d}} ; b{e:f}", "a[c]{c:d}}   ; b[c]{e:f}", "a[c]{c:d}} ; b[c]{e:f}"),
+            ("a{c:d} x;", "a[c]{c:d} x[c];", "a[c]{c:d} x;"),
+            ("@media y{a{b:c} x;}", "@media y{a[c]{b:c} x[c];}", "@media y{a[c]{b:c} x;}"),
+            ("x; @media y{a{b:c}}", "x[c]; @media y{a[c]{b:c}}", "x; @media y{a[c]{b:c}}"),
+            ("::ng-deep x;", "x;", "::ng-deep x;"),
+        ] {
+            for (version, expected) in [("21.2.28", before), ("22.3.4", now)] {
+                let version = AngularVersion::parse(version);
+                assert_eq!(shim_css_text_for_version(css, "c", "h", version), expected, "{css}");
+            }
+        }
+    }
+
+    /// Expected values from ngtsc 19.2.17 and 21.2.28, which give the same.
+    #[test]
+    fn test_polyfill_rules_keep_their_text() {
+        let shim = |css: &str| shim_v21(css, "c", "h");
+        for (css, expected) in [
+            ("polyfill-rule{content:'a';b:c} d{e:f}", "a[c]{;b:c} d[c]{e:f}"),
+            (r#"polyfill-rule{b:c;CONTENT: ":host .x" ; d:e}"#, "[h]   .x[c]{b:c; ; d:e}"),
+            ("polyfill-rule{b:c}", "polyfill-rule[c]{b:c}"),
+            ("polyfill-rule{content:'a}b';b:c}", "a}b[c]{;b:c}"),
+            ("polyfill-rule{content:'a';content:'b'}", "b[c]{content:'a';}"),
+            ("polyfill-rule{content :'a'}", "polyfill-rule[c]{content :'a'}"),
+            ("polyfill-rule{é content: 'x'; b:c}", "x[c]{é ; b:c}"),
+            (r#"polyfill-rule{content:"x"#, r#"polyfill-rule[c]{content:"x"#),
+            (
+                "polyfill-unscoped-rule{content:'a > b';b:c} d{e:f}",
+                "polyfill-unscoped-rule[c]{content:'a > b';b:c} d[c]{e:f}\na > b{;b:c}",
+            ),
+            ("polyfill-unscoped-rule{b:c}", "polyfill-unscoped-rule[c]{b:c}"),
+            (
+                "polyfill-unscoped-rule{content:'x'}polyfill-unscoped-rule{content:'y'}",
+                "polyfill-unscoped-rule[c]{content:'x'}polyfill-unscoped-rule[c]{content:'y'}\nx{}\n\ny{}",
+            ),
+            ("polyfill-next-selector{content:'a b';} d{b:c}", "a[c]   b[c]{b:c}"),
+            (
+                "polyfill-next-selector{content:'a';x:y} d{b:c}",
+                "polyfill-next-selector[c]{content:'a';x:y} d[c]{b:c}",
+            ),
+            ("polyfill-next-selector{é content:'a'} d,e {b:c}", "a[c]{b:c}"),
+        ] {
+            assert_eq!(shim(css), expected, "{css}");
+        }
     }
 }

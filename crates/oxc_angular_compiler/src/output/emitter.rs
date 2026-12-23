@@ -1050,7 +1050,9 @@ impl JsEmitter {
                 ctx.print("}");
             }
             ctx.print(&template_part_text(&element.raw_text));
-            let expression = expr.expressions.get(i);
+            // An expression without a part after it is left out, as by Angular: before 22.2.4 its
+            // parser took a literal that does not end (`` `${a {b}` ``).
+            let expression = expr.expressions.get(i).filter(|_| i + 1 < expr.elements.len());
             ctx.print(if expression.is_some() { "${" } else { "`" });
             ctx.mark_end(span);
             if let Some(expression) = expression {

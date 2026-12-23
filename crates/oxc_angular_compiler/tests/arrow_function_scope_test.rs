@@ -12,7 +12,7 @@
 
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::{
-    CompilationMode, TransformOptions,
+    AngularVersion, CompilationMode, TransformOptions,
     output::emitter::JsEmitter,
     parser::html::HtmlParser,
     pipeline::{emit::compile_template, ingest::ingest_component},
@@ -374,4 +374,81 @@ export class D {
         "got:\n{code}"
     );
     assert!(code.contains("hostVars:2"), "got:\n{code}");
+}
+
+/// Expected value from ngtsc 21.2.28. A safe read before Angular 22 writes its receiver
+/// twice; both copies of an arrow function in it have the same variables, so the file has
+/// one factory for them.
+#[test]
+fn copies_of_an_arrow_function_share_their_variables() {
+    let allocator = Allocator::default();
+    let options = TransformOptions {
+        compilation_mode: CompilationMode::Full,
+        angular_version: Some(AngularVersion::new(21, 2, 28)),
+        ..Default::default()
+    };
+    let source = "import {Component} from '@angular/core';
+@Component({
+  selector: 'app-x',
+  template: '@for (i of a; track i.id) {{{ b[() => i]?.c(() => i)?.d }}}',
+})
+export class X {}
+";
+    let result = transform_angular_file(&allocator, "test.ts", source, Some(&options), None);
+    assert!(!result.has_errors(), "should not have errors, got: {:?}", result.diagnostics);
+    let code: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
+    for expected in [
+        "constarrowFn0=(ctx,view)=>()=>{consti_r1=i0.ɵɵrestoreView(view).$implicit;returni0.ɵɵresetView(i_r1);};",
+        "constarrowFn1=(ctx,view)=>()=>{consti_r2=i0.ɵɵrestoreView(view).$implicit;returni0.ɵɵresetView(i_r2);};",
+        "constctx_r2=i0.ɵɵnextContext();",
+        "(ctx_r2.b[i0.ɵɵarrowFunction(1,arrowFn0,ctx)]==null)?null",
+        "ctx_r2.b[i0.ɵɵarrowFunction(2,arrowFn0,ctx)].c(i0.ɵɵarrowFunction(3,arrowFn1,ctx))",
+    ] {
+        assert!(code.contains(expected), "expected {expected}, got:\n{code}");
+    }
+    assert!(!code.contains("arrowFn2"), "got:\n{code}");
+}
+
+/// ngtsc 21.2.0 to 21.2.28 throws "Assign of unnamed temporary" for each of these, so there is no
+/// output to compare with. An arrow function that stays in place declares its own variables.
+#[test]
+fn arrow_functions_in_place_declare_their_temporary_variables() {
+    let compile = |template: &str, host: &str| {
+        let allocator = Allocator::default();
+        let options = TransformOptions {
+            compilation_mode: CompilationMode::Full,
+            angular_version: Some(AngularVersion::new(21, 2, 28)),
+            ..Default::default()
+        };
+        let source = format!(
+            "import {{Component}} from '@angular/core';
+@Component({{ selector: 'app-x', template: '{template}', host: {{ '(click)': '{host}' }} }})
+export class X {{}}
+"
+        );
+        let result = transform_angular_file(&allocator, "test.ts", &source, Some(&options), None);
+        assert!(!result.has_errors(), "should not have errors, got: {:?}", result.diagnostics);
+        result.code.chars().filter(|c| !c.is_whitespace()).collect::<String>()
+    };
+    const BODY: &str = "{lettmp_0_0;return(((tmp_0_0=q())==null)?null:tmp_0_0.x);}";
+    for (template, host, expected) in [
+        ("<b (click)=\"f(q => q()?.x)\"></b>", "f()", format!("returnctx.f((q)=>{BODY});")),
+        ("", "f(q => q()?.x)", format!("returnctx.f((q)=>{BODY});")),
+        (
+            "<b (click)=\"f(q => q()?.x, a()?.y)\"></b>",
+            "f()",
+            format!(
+                "lettmp_0_0;returnctx.f((q)=>{BODY},(((tmp_0_0=ctx.a())==null)?null:tmp_0_0.y));"
+            ),
+        ),
+        ("{{ f(p => (q => q()?.x)) }}", "f()", format!("(ctx,view)=>(p)=>(q)=>{BODY};")),
+        (
+            "@for (i of a; track (q => q()?.x)(i)) {}",
+            "f()",
+            format!("($index,$item)=>((q)=>{BODY})($item);"),
+        ),
+    ] {
+        let code = compile(template, host);
+        assert!(code.contains(&expected), "expected {expected}, got:\n{code}");
+    }
 }

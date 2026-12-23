@@ -49,6 +49,11 @@ pub fn decode_entity(entity: &str) -> Option<String> {
 
 /// The string JavaScript's `String.fromCodePoint` gives, a lone surrogate stored as `util::lone_surrogate`
 /// describes. None for a value past U+10FFFF, where it throws.
+///
+/// Angular before 20.3.7 and 21.0.0-next.9 has `String.fromCharCode` here, which keeps the low 16 bits:
+/// `&#x1F600;` is U+F600, not the emoji, and `&#x110000;` is no error. That is not copied, as the page
+/// would show the wrong character. An i18n message with such an entity has another id than the one the
+/// `ng extract-i18n` of these versions writes.
 pub(super) fn decode_code_point(code_point: u32) -> Option<String> {
     match u16::try_from(code_point) {
         Ok(unit @ 0xD800..=0xDFFF) => Some(stored(unit)),

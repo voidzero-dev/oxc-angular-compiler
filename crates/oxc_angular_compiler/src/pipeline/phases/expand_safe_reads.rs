@@ -283,9 +283,9 @@ fn needs_temporary_in_safe_access(expr: &IrExpression<'_>) -> bool {
         IrExpression::ResolvedCall(_) => true,
         // Safe function invocations always need temporaries
         IrExpression::SafeInvokeFunction(_) => true,
-        // Pipe bindings need temporaries (they may have side effects)
+        // Pipe bindings need temporaries (they may have side effects). Angular doesn't list
+        // `PipeBindingVariadicExpr`, so a pipe with more than four arguments runs twice.
         IrExpression::PipeBinding(_) => true,
-        IrExpression::PipeBindingVariadic(_) => true,
         // Array and object literals need temporaries
         IrExpression::LiteralArray(_) | IrExpression::DerivedLiteralArray(_) => true,
         IrExpression::LiteralMap(_) | IrExpression::DerivedLiteralMap(_) => true,
@@ -764,6 +764,11 @@ fn add_two_way_assignment<'a>(expr: &mut IrExpression<'a>, ctx: &SafeTransformCo
 ///
 /// This is different from incorrectly wrapping the entire expression:
 /// - Wrong: `SafeTernary { guard: SafeTernary{...}, expr: SafeTernary{...}.c }`
+///
+/// Oxc deviation: in a two-way binding, Angular shares the target of `ɵɵtwoWayBindingSet(target,
+/// $event) || (target = $event)` between both places, so this appends to the same ternary twice.
+/// `[(x)]="obj[a?.b()]"` reads `ctx.a.b()()`, and `[(x)]="a?.b.c.d"` (before v20.1.4) assigns
+/// to `ctx.a.b.c.d.c`. Here each member is there once.
 fn safe_transform<'a>(expr: &mut IrExpression<'a>, ctx: &SafeTransformContext<'a>) {
     let allocator = ctx.allocator;
 

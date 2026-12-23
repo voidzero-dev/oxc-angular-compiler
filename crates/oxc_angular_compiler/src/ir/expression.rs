@@ -2227,10 +2227,9 @@ pub fn transform_expressions_in_update_op<'a, F>(
             transform_expressions_in_expression(&mut op.value, transform, flags);
         }
         UpdateOp::Conditional(op) => {
-            if let Some(ref mut test) = op.test {
-                transform_expressions_in_expression(test, transform, flags);
-            }
-            // Transform expressions in conditions
+            // Like Angular, leaves out the value of a `@switch` (`op.test`), which
+            // `generateConditionalExpressions` moves into the conditions. So a regular
+            // expression in it is not shared.
             for cond in op.conditions.iter_mut() {
                 if let Some(ref mut expr) = cond.expr {
                     transform_expressions_in_expression(expr, transform, flags);
@@ -2600,9 +2599,6 @@ pub fn visit_expressions_in_update_op<'a, F>(
             visit_expressions_in_expression(&op.value, visitor, flags);
         }
         UpdateOp::Conditional(op) => {
-            if let Some(ref test) = op.test {
-                visit_expressions_in_expression(test, visitor, flags);
-            }
             for cond in op.conditions.iter() {
                 if let Some(ref expr) = cond.expr {
                     visit_expressions_in_expression(expr, visitor, flags);

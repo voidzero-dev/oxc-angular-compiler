@@ -986,6 +986,13 @@ fn process_function_ops_in_view<'a>(
         // use, so they share a name with them.
         for op in func.ops.iter_mut() {
             if let UpdateOp::Variable(var_op) = op {
+                // The copy of an arrow function made by a safe read (`b[() => i]?.x`) has
+                // the same variables: Angular's `clone()` keeps the op list of the
+                // original, so they are named once.
+                if let Some(name) = var_names.get(&var_op.xref) {
+                    var_op.name = name.clone();
+                    continue;
+                }
                 let semantic_names = if var_op.view == Some(own_view) {
                     &mut arrow_fn_semantic_var_names
                 } else {

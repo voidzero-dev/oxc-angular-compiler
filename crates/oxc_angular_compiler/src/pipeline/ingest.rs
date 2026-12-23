@@ -46,12 +46,12 @@ use crate::ir::expression::{
 };
 use crate::ir::ops::{
     AnimationListenerOp, BindingOp, BoundaryCreateOp, BoundaryErrorCreateOp, BoundaryUpdateOp,
-    ConditionalBranchCreateOp, ConditionalOp, ConditionalUpdateOp, ControlOp, CreateOp,
-    CreateOpBase, DeclareLetOp, DeferOnOp, DeferOp, DeferWhenOp, ElementEndOp, ElementStartOp,
-    ExtractedAttributeOp, I18nAttributesOp, I18nEndOp, I18nPlaceholder, I18nSlotHandle,
-    I18nStartOp, IcuEndOp, IcuStartOp, InterpolateTextOp, ListenerOp, LocalRef, ProjectionOp,
-    RepeaterCreateOp, RepeaterOp, RepeaterVarNames, SlotId, StatementOp, StoreLetOp, TemplateOp,
-    TextOp, TwoWayListenerOp, UpdateOp, UpdateOpBase, XrefId,
+    ConditionalBranchCreateOp, ConditionalOp, ConditionalUpdateOp, ControlArguments, ControlOp,
+    CreateOp, CreateOpBase, DeclareLetOp, DeferOnOp, DeferOp, DeferWhenOp, ElementEndOp,
+    ElementStartOp, ExtractedAttributeOp, I18nAttributesOp, I18nEndOp, I18nPlaceholder,
+    I18nSlotHandle, I18nStartOp, IcuEndOp, IcuStartOp, InterpolateTextOp, ListenerOp, LocalRef,
+    ProjectionOp, RepeaterCreateOp, RepeaterOp, RepeaterVarNames, SlotId, StatementOp, StoreLetOp,
+    TemplateOp, TextOp, TwoWayListenerOp, UpdateOp, UpdateOpBase, XrefId,
 };
 use crate::output::ast::{OutputExpression, ReadVarExpr};
 use crate::pipeline::compilation::{AliasVariable, ContextVariable};
@@ -1731,6 +1731,7 @@ fn static_control_op<'a>(
             name,
             expression: create_placeholder_expression(job.allocator),
             security_context,
+            arguments: ControlArguments::None,
         })
     })
 }
@@ -2749,6 +2750,9 @@ fn ingest_content<'a>(
             expression: Box::new_in(value_expr, &allocator),
             unit: None,
             security_context,
+            // ngtsc passes the message of `i18n-title` here and writes `["title", i18n_0]`, but
+            // `i18n_0` is a variable of the function of `consts`: a ReferenceError when the file is
+            // loaded. The attribute keeps its text instead.
             i18n_message: None,
             is_text_attribute: true, // Static attributes are always text attributes
         });
@@ -3819,7 +3823,8 @@ fn ingest_defer_block<'a>(
 
     // Calculate flags based on whether hydrate triggers exist.
     // Matches Angular's calcDeferBlockFlags function in ingest.ts
-    let flags = if defer_block.hydrate_triggers.has_any() {
+    let has_flags = job.angular_version.is_none_or(|v| v.flags_hydrated_defer_blocks());
+    let flags = if has_flags && defer_block.hydrate_triggers.has_any() {
         Some(TDeferDetailsFlags::HAS_HYDRATE_TRIGGERS.bits())
     } else {
         None

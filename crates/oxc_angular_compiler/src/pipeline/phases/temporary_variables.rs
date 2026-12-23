@@ -105,6 +105,13 @@ fn generate_temporaries_for_create<'a>(
             &|expr, flags| uses.add(expr, flags),
             VisitorContextFlag::NONE,
         );
+        if uses.in_child.get() {
+            transform_expressions_in_create_op(
+                op,
+                &|expr, _| name_temporaries_in_place(expr, allocator),
+                VisitorContextFlag::NONE,
+            );
+        }
         if let Some(total_reads) = uses.into_reads() {
             // Pass 2: Assign names with reuse when final read is encountered
             let tracker = RefCell::new(TempVarTracker::new(op_count, total_reads));
@@ -339,6 +346,13 @@ fn generate_temporaries_for_update<'a>(
             &|expr, flags| uses.add(expr, flags),
             VisitorContextFlag::NONE,
         );
+        if uses.in_child.get() {
+            transform_expressions_in_update_op(
+                op,
+                &|expr, _| name_temporaries_in_place(expr, allocator),
+                VisitorContextFlag::NONE,
+            );
+        }
         if let Some(total_reads) = uses.into_reads() {
             // Pass 2: Assign names with reuse when final read is encountered
             let tracker = RefCell::new(TempVarTracker::new(op_count, total_reads));
@@ -398,6 +412,24 @@ fn collect_unique_names(defs: &IndexMap<XrefId, String, FxBuildHasher>) -> Vec<S
     defs.values().filter(|v| seen.insert(*v)).cloned().collect()
 }
 
+/// Names and declares the temporary variables of an arrow function that stays in place: one in a
+/// listener or in `track`, or inside another arrow function.
+///
+/// Angular names those of hoisted arrow functions only, and throws "Assign of unnamed
+/// temporary" for `(ev)="f(q => q()?.a)"` (21.2.0, and 22.3.4 with `legacyOptionalChaining`).
+fn name_temporaries_in_place<'a>(expr: &mut IrExpression<'a>, allocator: &'a Allocator) {
+    if let IrExpression::ArrowFunction(arrow_fn) = expr
+        && !arrow_fn.hoisted
+        && arrow_fn.ops.is_empty()
+    {
+        arrow_fn.with_handler(allocator, |ops, body| {
+            let mut stmts =
+                generate_temporaries_for_handler_ops_with_expression(ops, body, &allocator);
+            prepend_update_ops(ops, &mut stmts, &allocator);
+        });
+    }
+}
+
 /// Assigns a name to one temporary variable expression.
 ///
 /// Only the given node is handled. The caller runs this from
@@ -436,12 +468,17 @@ struct TemporaryUses {
     any: Cell<bool>,
     /// How often each is read.
     reads: RefCell<FxHashMap<XrefId, usize>>,
+    /// Whether a child operation reads any.
+    in_child: Cell<bool>,
 }
 
 impl TemporaryUses {
     fn add(&self, expr: &IrExpression<'_>, flags: VisitorContextFlag) {
         // Child operations are processed separately
         if flags.contains(VisitorContextFlag::IN_CHILD_OPERATION) {
+            if matches!(expr, IrExpression::ReadTemporary(_)) {
+                self.in_child.set(true);
+            }
             return;
         }
         match expr {

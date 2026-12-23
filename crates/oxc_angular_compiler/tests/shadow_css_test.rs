@@ -670,6 +670,16 @@ fn test_host_context_multiple_permutations() {
 }
 
 #[test]
+fn test_host_context_brace_in_attribute_value() {
+    // Expected value from the ShadowCss of 22.3.4.
+    let result = shim_with_host(":host-context([x=\"{\"], .b) a {}", "contenta", "hosta");
+    assert_css_eq!(
+        result,
+        "[x=\"{\"][hosta] a[contenta], [x=\"{\"] [hosta] a[contenta], .b[hosta] a[contenta], .b [hosta] a[contenta] {}"
+    );
+}
+
+#[test]
 fn test_host_context_comma_separated() {
     // Comma-separated selectors inside :host-context()
     let result = shim_with_host(":host-context(.one,.two) .inner {}", "contenta", "hosta");
@@ -1702,9 +1712,10 @@ fn test_legacy_polyfills_follow_angular_version() {
         ng_shim(css),
         "polyfill-unscoped-rule[_ngcontent-%COMP%] {content: '#menu > .bar';color: blue;}"
     );
-    assert_css_eq!(
+    // Angular keeps the rule itself too.
+    assert_eq!(
         shim_css_text_for_version(css, NG_CONTENT, NG_HOST, V21),
-        "#menu > .bar { color: blue; }"
+        "polyfill-unscoped-rule[_ngcontent-%COMP%] {content: '#menu > .bar';color: blue;}\n#menu > .bar {;color: blue;}"
     );
 
     assert_eq!(
@@ -2331,7 +2342,6 @@ fn test_unclosed_comment_stays_as_text() {
         ("/*", "/*"),
         ("/**", "/**"),
         ("/*/", "/*/"),
-        ("a{} /*a*/ b{} /*", "a[_ngcontent-%COMP%]{}  b[_ngcontent-%COMP%]{} /*"),
         // And the rules after it are scoped.
         (".a{ color: red }/*x{", ".a[_ngcontent-%COMP%]{ color: red }/*x[_ngcontent-%COMP%]{"),
         ("x/*y{}", "x/*y[_ngcontent-%COMP%]{}"),
@@ -2348,6 +2358,17 @@ fn test_unclosed_comment_stays_as_text() {
                 "{css:?} at {version:?}"
             );
         }
+    }
+    // Before 21.2.6 a closed comment leaves a newline (checked with 21.2.0).
+    for (version, expected) in [
+        (None, "a[_ngcontent-%COMP%]{}  b[_ngcontent-%COMP%]{} /*"),
+        (V21, "a[_ngcontent-%COMP%]{} \n b[_ngcontent-%COMP%]{} /*"),
+    ] {
+        assert_eq!(
+            shim_css_text_for_version("a{} /*a*/ b{} /*", NG_CONTENT, NG_HOST, version),
+            expected,
+            "{version:?}"
+        );
     }
 }
 

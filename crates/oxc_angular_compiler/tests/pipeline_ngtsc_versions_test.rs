@@ -137,6 +137,69 @@ fn a_regular_expression_with_state_is_not_shared() {
 }
 
 #[test]
+fn a_regular_expression_in_a_switch_is_not_shared() {
+    check(
+        LATEST,
+        "@switch (/a/.test(x)) {@case (true) {x}}",
+        &["ɵɵconditional((((tmp_0_0=/a/.test(ctx.x))===true)?0:-1))"],
+    );
+    check(
+        LATEST,
+        "@switch (x) {@case (/a/) {x}}",
+        &["const_c0=/a/;", "ɵɵconditional((((tmp_0_0=ctx.x)===_c0)?0:-1))"],
+    );
+}
+
+#[test]
+fn signal_form_controls_before_21_2() {
+    const START: &str = r#"i0.ɵɵelementStart(0,"input",0);i0.ɵɵcontrolCreate();i0.ɵɵelementEnd();"#;
+    const END: &str = r#"i0.ɵɵelement(0,"input",0);i0.ɵɵcontrolCreate();"#;
+    const FIELD: &str = r#"i0.ɵɵproperty("title",ctx.b)("formField",ctx.a);i0.ɵɵcontrol(ctx.a);i0.ɵɵclassMap(ctx.d);i0.ɵɵproperty("id",ctx.c);"#;
+    const BOTH: &str = r#"i0.ɵɵproperty("title",ctx.b);i0.ɵɵcontrol(ctx.a,"formField");i0.ɵɵcontrol(ctx.a,"field");i0.ɵɵclassMap(ctx.d);i0.ɵɵproperty("id",ctx.c);"#;
+    const FORM_FIELD: &str = r#"i0.ɵɵclassMap(ctx.d);i0.ɵɵproperty("title",ctx.b)("field",ctx.a)("id",ctx.c);i0.ɵɵcontrol(ctx.a,"formField");"#;
+    const PROPERTY: &str = r#"i0.ɵɵclassMap(ctx.d);i0.ɵɵproperty("title",ctx.b)("formField",ctx.a)("field",ctx.a)("id",ctx.c);i0.ɵɵcontrol();"#;
+    let template = r#"<input [title]="b" [formField]="a" [field]="a" [id]="c" [class]="d">"#;
+    // ngtsc's output for 21.0.2, 21.0.3, 21.0.7, 21.0.9, 21.1.6 and 21.2.0. The other versions have
+    // the same code for controls in the published `@angular/compiler` as one of these.
+    for (version, create, update) in [
+        ("21.0.0-next.8", START, FIELD),
+        ("21.0.2", START, FIELD),
+        ("21.1.0-next.0", START, FIELD),
+        ("21.0.3", END, FIELD),
+        ("21.0.6", END, FIELD),
+        ("21.1.0-next.4", END, FIELD),
+        ("21.0.7", END, BOTH),
+        ("21.0.8", END, BOTH),
+        ("21.1.0-rc.0", END, BOTH),
+        ("21.0.9", END, FORM_FIELD),
+        ("21.1.6", END, FORM_FIELD),
+        ("21.2.0-next.1", END, FORM_FIELD),
+        ("21.2.0-next.2", END, PROPERTY),
+        ("21.2.0", END, PROPERTY),
+    ] {
+        check_with_deps(version, template, &[create, update]);
+    }
+    for version in ["20.3.36", "21.0.0-next.6"] {
+        let code = compile(version, template, "imports: [D, P]").unwrap();
+        assert!(!code.contains("control"), "{version}: {code}");
+    }
+}
+
+#[test]
+fn signal_form_controls_of_other_nodes_before_21_2() {
+    // A template has no `ɵɵcontrolCreate`, and the value takes two variables in any case.
+    check_with_deps(
+        "21.0.9",
+        r#"<ng-template [formField]="a"></ng-template><b formField="{{a}}-{{c}}"></b>"#,
+        &[
+            r#"decls:2,vars:4,consts:[[3,"formField"]]"#,
+            r#""ng-template",0);i0.ɵɵelement(1,"b",0);i0.ɵɵcontrolCreate();}"#,
+            r#"i0.ɵɵcontrol(ctx.a,"formField");i0.ɵɵadvance();i0.ɵɵcontrol(i0.ɵɵinterpolate2("",ctx.a,"-",ctx.c),"formField");"#,
+        ],
+    );
+}
+
+#[test]
 fn the_sticky_flag_was_shared_before_22_0_1() {
     let template = "{{ /a/y.test(x) }}{{ /a/g.test(x) }}";
     check(
@@ -431,6 +494,67 @@ fn a_property_behind_a_safe_read_is_assigned_before_v22() {
             "(i0.ɵɵtwoWayBindingSet(((ctx.a==null)?null:ctx.a.b.c),$event)||(((ctx.a==null)?null:ctx.a.b).c=$event));",
         ],
     );
+}
+
+#[test]
+fn a_two_way_binding_keeps_the_safe_reads_in_its_key() {
+    for (target, expected) in [
+        ("obj[a?.b]", "ctx.obj[ctx.a?.b]"),
+        ("obj[a?.[b]]", "ctx.obj[ctx.a?.[ctx.b]]"),
+        ("obj[a?.b?.c].d", "ctx.obj[ctx.a?.b?.c].d"),
+        ("f(a?.b).c", "ctx.f(ctx.a?.b).c"),
+    ] {
+        check(
+            LATEST,
+            &format!(r#"<b [(x)]="{target}"></b>"#),
+            &[&format!("(i0.ɵɵtwoWayBindingSet({expected},$event)||({expected}=$event));")],
+        );
+    }
+}
+
+#[test]
+fn a_variadic_pipe_before_a_safe_read_runs_twice() {
+    check_with_deps(
+        "21.2.10",
+        "{{ (a | p:1:2:3:4)?.b }}{{ (a | p:1:2:3)?.b }}",
+        &[
+            "((i0.ɵɵpipeBindV(1,2,i0.ɵɵpureFunction1(19,_c0,ctx.a))==null)?null:i0.ɵɵpipeBindV(1,8,i0.ɵɵpureFunction1(21,_c0,ctx.a)).b)",
+            "(((tmp_0_0=i0.ɵɵpipeBind4(2,14,ctx.a,1,2,3))==null)?null:tmp_0_0.b)",
+        ],
+    );
+}
+
+#[test]
+fn boundary_aliases_do_not_keep_a_context_apart() {
+    check(
+        LATEST,
+        "@boundary {} @error (let e = $error) {@if (a) {@let l = e(); {{l}} @let m = a; {{m}}}}",
+        &["constl_r1=i0.ɵɵnextContext().$error();", "constm_r2=i0.ɵɵnextContext().a;"],
+    );
+    check(
+        LATEST,
+        "@boundary {} @error (let e = $error) {@if (a) {@let l = [e, a]; {{l}}}}",
+        &["constl_r1=i0.ɵɵpureFunction2(1,_c0,i0.ɵɵnextContext().$error,i0.ɵɵnextContext().a);"],
+    );
+    // The context of `e` comes first, so it is not read after the one of `a`.
+    check(
+        LATEST,
+        "@boundary {} @error (let e = $error) {@if (a) {@let l = a + e(); {{l}}}}",
+        &["constctx_r0=i0.ɵɵnextContext();constl_r2=(i0.ɵɵnextContext().a+ctx_r0.$error());"],
+    );
+}
+
+#[test]
+fn i18n_params_are_sorted_like_the_strings_of_their_entries() {
+    for (a, b, expected) in [
+        ("PH", "PH 2", r#"{"ph_2":"\uFFFD1\uFFFD","ph":"\uFFFD0\uFFFD"}"#),
+        ("10", "2", r#"{"2":"\uFFFD1\uFFFD","10":"\uFFFD0\uFFFD"}"#),
+        ("1a", "01", r#"{"01":"\uFFFD1\uFFFD","1a":"\uFFFD0\uFFFD"}"#),
+    ] {
+        let template =
+            format!("<b i18n>{{{{a // i18n(ph=\"{a}\")\n}}}}{{{{b // i18n(ph=\"{b}\")\n}}}}</b>");
+        check(LATEST, &template, &[expected]);
+    }
 }
 
 #[test]
@@ -843,6 +967,18 @@ fn a_trigger_without_the_element_it_names_was_an_error() {
         }
     }
     check("19.2.14", "@defer (hydrate on hover) {a}", &["i0.ɵɵdeferHydrateOnHover();"]);
+}
+
+/// `ɵɵdefer` has no `flags` before 19.0.2 and 19.1.0-next.1.
+#[test]
+fn hydrated_defer_blocks_have_a_flag_since_19_0_2() {
+    let template = "@defer (hydrate on hover) {a}";
+    for version in ["19.0.0", "19.0.1", "19.1.0-next.0"] {
+        check(version, template, &["i0.ɵɵdefer(1,0);i0.ɵɵdeferHydrateOnHover();"]);
+    }
+    for version in ["19.0.2", "19.1.0-next.1", LATEST] {
+        check(version, template, &["i0.ɵɵdefer(1,0,null,null,null,null,null,null,null,1);"]);
+    }
 }
 
 #[test]

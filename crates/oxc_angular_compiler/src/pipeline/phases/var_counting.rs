@@ -12,7 +12,7 @@ use rustc_hash::FxHashMap;
 
 use crate::AngularVersion;
 use crate::ir::expression::IrExpression;
-use crate::ir::ops::{CreateOp, UpdateOp, XrefId};
+use crate::ir::ops::{ControlArguments, CreateOp, UpdateOp, XrefId};
 use crate::pipeline::compilation::{ComponentCompilationJob, HostBindingCompilationJob};
 
 /// Counts the number of variable slots needed for each view and assigns var_offset to expressions.
@@ -273,6 +273,8 @@ fn vars_used_by_update_op(
             // Two-way properties use 1 variable slot
             1
         }
+        // Before v21.2.0-next.2 the op stands in for the property op.
+        UpdateOp::Control(control) if control.arguments != ControlArguments::None => 2,
         UpdateOp::Control(_) => {
             // Angular's ControlOp does not implement ConsumesVarsTrait, so it does not
             // contribute any top-level variable slots. The bound [formField] value is
