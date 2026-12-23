@@ -868,8 +868,9 @@ pub(crate) fn config_property<'a>(
 }
 
 /// ngtsc's error at `span` for a `value` of the wrong type (see
-/// [`Value::wrong_type_error`]), or, when the value comes from another module,
-/// why oxc can't tell: ngtsc would read that file, and `subject` depends on it.
+/// [`Value::wrong_type_error`]), or, when the value comes from another module
+/// that no resolver read, why oxc can't tell: ngtsc would read that file, and
+/// `subject` depends on it.
 pub(crate) fn value_error(
     subject: &str,
     message: impl FnOnce() -> String,
@@ -878,7 +879,7 @@ pub(crate) fn value_error(
     consts: &StringConsts<'_>,
 ) -> FatalError {
     match value {
-        Value::Reference { name, .. } if value.is_import() => FatalError::without_code(
+        Value::Reference { name, .. } if value.is_unread_import() => FatalError::without_code(
             format!(
                 "{subject} depends on '{name}', which is imported from another module. \
                  OXC compiles one file at a time and cannot evaluate values from other files."
@@ -929,8 +930,8 @@ fn scoped_transform_error(
 }
 
 /// oxc's error for a transform computed from an import (`!FLAG`, `make()`,
-/// `FLAG && fn`, `Helpers.fn`): ngtsc evaluates it with the import's file, oxc
-/// can't (see [`value_error`]). An imported function named directly
+/// `FLAG && fn`, `Helpers.fn`) that no resolver found: ngtsc evaluates it with
+/// the import's file, oxc can't (see [`value_error`]). An imported function named directly
 /// (`transform: fn`) needs no evaluating: it's assumed to be a function.
 fn imported_transform_error(
     subject: &str,
@@ -940,7 +941,10 @@ fn imported_transform_error(
 ) -> Option<FatalError> {
     let computed = matches!(
         transform.value,
-        Value::Reference { kind: RefKind::Import { namespace_member: false, local: None, .. }, .. }
+        Value::Reference {
+            kind: RefKind::Import { namespace_member: false, local: None, target: None, .. },
+            ..
+        }
     );
     computed.then(|| value_error(subject, String::new, &transform.value, span, consts))
 }
@@ -1124,7 +1128,7 @@ fn parse_input_object<'a>(
     // ngtsc would read an imported alias or `required` flag from its file; oxc
     // can't, and guessing would compile the wrong binding.
     for key in ["alias", "required"] {
-        if let Some(value) = item.prop(key).map(|p| &p.value).filter(|v| v.is_import()) {
+        if let Some(value) = item.prop(key).map(|p| &p.value).filter(|v| v.is_unread_import()) {
             return Some(io_error("inputs", String::new, value, span, consts));
         }
     }
@@ -2767,7 +2771,7 @@ fn input_decorator_error<'a>(
     // different binding.
     let imported = std::iter::once(&options)
         .chain(["alias", "required"].iter().filter_map(|k| Some(&options.prop(k)?.value)))
-        .find(|value| value.is_import());
+        .find(|value| value.is_unread_import());
     if let Some(value) = imported {
         return Some(value_error(&subject, String::new, value, span, consts));
     }
@@ -2831,7 +2835,7 @@ fn output_decorator_error<'a>(
     let argument = super::property_decorators::decorator_argument(decorator)?;
     match evaluator.evaluate(argument) {
         Value::String(_) => None,
-        value if value.is_import() => {
+        value if value.is_unread_import() => {
             Some(value_error("@Output", String::new, &value, argument.span(), consts))
         }
         value => Some(value.wrong_type_error(MESSAGE, decorator.span, consts.scope())),
@@ -3504,7 +3508,7 @@ fn read_host_directives<'a>(
                     ArrayExpressionElement::SpreadElement(spread) => {
                         match array(&spread.argument) {
                             Ok(values) => elements.extend::<std::vec::Vec<_>>(values),
-                            Err(value) if value.is_import() => {
+                            Err(value) if value.is_unread_import() => {
                                 elements.push((value.computed(), None));
                             }
                             Err(_) => elements.push((Value::Dynamic, None)),

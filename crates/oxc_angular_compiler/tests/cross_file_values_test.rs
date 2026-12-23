@@ -160,8 +160,12 @@ export class A {}
 #[test]
 fn unresolvable_import_keeps_diagnostic() {
     let dir = TempDir::new().unwrap();
-    // `require()` isn't statically evaluable; the import stays opaque.
-    create_test_file(dir.path(), "app/meta.ts", "export const INPUTS = require('./other');");
+    // `./other` doesn't exist, so the import stays opaque.
+    create_test_file(
+        dir.path(),
+        "app/meta.ts",
+        "import { OTHER } from './other';\nexport const INPUTS = OTHER;",
+    );
     let result = transform(
         &dir,
         r#"import { Directive } from '@angular/core';
@@ -547,23 +551,24 @@ import df from './d';
     }
 }
 
-/// Only the part that's read has to be known. ngtsc rejects each of these.
+/// Only the part that's read has to be known. ngtsc rejects each of these with
+/// the same text (it runs out of stack for `loop(1)`).
 #[test]
 fn unknown_parts_of_imported_values_are_reported() {
     let dir = TempDir::new().unwrap();
     create_test_file(dir.path(), "app/v.ts", V);
     create_test_file(dir.path(), "app/d.ts", D);
     for (selector, message) in [
-        ("arrow('x')", "depends on 'arrow'"),
-        ("mixed[1]", "depends on 'mixed'"),
-        ("lists.tok", "depends on 'lists'"),
-        ("lists.cls", "depends on 'K'"),
+        ("arrow('x')", "selector must be a string Value could not be determined statically."),
+        ("mixed[1]", "selector must be a string Value could not be determined statically."),
+        ("lists.tok", "selector must be a string Value could not be determined statically."),
+        ("lists.cls", "selector must be a string Value is a reference to 'K'."),
         ("K.nope", "selector must be a string Value is of type 'undefined'."),
-        ("hf", "depends on 'hf'"),
-        ("K.make", "depends on 'make'"),
+        ("hf", "selector must be a string Value is a reference to 'hf'."),
+        ("K.make", "selector must be a string Value is a reference to 'make'."),
         ("K.make('a')", "selector must be a string Value is of type '{ sel: string; k: string }'."),
         // Two functions that call each other come to an end.
-        ("loop(1)", "depends on 'loop'"),
+        ("loop(1)", "selector must be a string Value could not be determined statically."),
     ] {
         let result = transform(
             &dir,
@@ -650,5 +655,108 @@ import {{ deep, im, G, K, Tip, ReTip, LIST, pick, H, FWD }} from './barrel';
             assert!(!result.code.contains("import * as i2"), "{}", result.code);
             assert!(result.dts_declarations[0].members.contains("directive: typeof i1."));
         }
+    }
+}
+
+/// The checks of ngtsc's `parseDecoratorInputTransformFunction` on a function
+/// of another file. ngtsc points at the function there, Oxc at the use.
+#[test]
+fn imported_transforms_are_checked() {
+    let dir = TempDir::new().unwrap();
+    create_test_file(
+        dir.path(),
+        "app/tr.ts",
+        "export function fn(v: string) { return +v; }
+export const arrow = (v: string) => +v;
+export default (v: string) => +v;
+export const expression = function (v: string) { return +v; };
+export const T = { num: (v: string) => +v, fn, a: { St: class { static s(v: string) {} } } };
+export class St { static s(v: string) { return v; } }
+export const statics = { s: St.s };
+export const bool = Boolean;
+export const five = 5;
+export function generic<T>(v: T) { return +v; }
+export function overloaded(v: string): any;
+export function overloaded(v: number): any;
+export function overloaded(v: any) { return v; }
+export function untyped(v) { return v; }
+export function rest(...v: string[]) { return v; }
+export function none() { return 1; }
+export function call() { return (v: string) => v; }
+",
+    );
+    let dynamic = "Input transform must be a function Value could not be determined statically.";
+    let reference = "Input transform function could not be referenced Value is a reference to";
+    for (transform_text, message) in [
+        ("fn", ""),
+        ("none", ""),
+        ("arrow", dynamic),
+        ("dflt", dynamic),
+        ("expression", dynamic),
+        ("tr.arrow", dynamic),
+        ("T.num", dynamic),
+        ("tr.T.num", dynamic),
+        ("call()", dynamic),
+        ("tr.fn", ""),
+        ("T.fn", &format!("{reference} 'fn'.")),
+        ("statics.s", &format!("{reference} 's'.")),
+        ("St", "Input transform must be a function Value is a reference to 'St'."),
+        ("bool", "Input transform must be a function Value is a reference to 'Boolean'."),
+        ("five", "Input transform must be a function Value is of type 'number'."),
+        (
+            "generic",
+            "Input transform function cannot be generic Value is a reference to 'generic'.",
+        ),
+        (
+            "overloaded",
+            "Input transform function cannot have multiple signatures Value is a reference to \
+             'overloaded'.",
+        ),
+        (
+            "untyped",
+            "Input transform function first parameter must have a type Value is a reference to \
+             'untyped'.",
+        ),
+        (
+            "rest",
+            "Input transform function first parameter cannot be a spread parameter Value is a \
+             reference to 'rest'.",
+        ),
+    ] {
+        let source = format!(
+            "import {{ Directive, Input }} from '@angular/core';
+import dflt, {{ fn, arrow, expression, T, St, statics, bool, five, generic, overloaded, untyped, \
+             rest, none, call }} from './tr';
+import * as tr from './tr';
+@Directive({{ selector: 'a' }}) export class A {{ @Input({{ transform: {transform_text} }}) a: any; }}
+"
+        );
+        let errors = error_messages(&transform(&dir, &source, &resolve_options()));
+        assert_eq!(errors, message, "{transform_text}");
+    }
+    // A static member of the same name comes after what the function is, and
+    // before what its parameter is.
+    for (transform_text, message) in [
+        (
+            "generic",
+            "Input transform function cannot be generic Value is a reference to 'generic'.",
+        ),
+        (
+            "untyped",
+            "Class cannot have both a transform function on Input a and a static member called \
+             ngAcceptInputType_a",
+        ),
+    ] {
+        let source = format!(
+            "import {{ Directive, Input }} from '@angular/core';
+import {{ generic, untyped }} from './tr';
+@Directive({{ selector: 'a' }}) export class A {{
+  static ngAcceptInputType_a: any;
+  @Input({{ transform: {transform_text} }}) a: any;
+}}
+"
+        );
+        let errors = error_messages(&transform(&dir, &source, &resolve_options()));
+        assert_eq!(errors, message, "{transform_text}");
     }
 }

@@ -32,7 +32,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::defer_resolver::{ClassUse, declared_class_selector, decorated_class_selector};
 use super::{FileInfo, ImportedName};
 use crate::directive::{
-    Budget, Evaluator, ForeignRef, ImportValueResolver, RefKind, StaticValue, StringConsts, Value,
+    Budget, Evaluator, ForeignRef, ImportValueResolver, RefKind, StaticValue, StringConsts,
+    TransformFunction, Value,
 };
 pub use modules::ModuleCache;
 use modules::{FileFacts, FileSet, Modules};
@@ -267,6 +268,10 @@ impl ImportValueResolver for ParsedFileResolver {
     ) -> Option<super::HostDirective> {
         self.inner.upgrade()?.host_directive(target, implicit_standalone, depth)
     }
+
+    fn transform_function(&self, target: &ForeignRef) -> Option<TransformFunction> {
+        self.inner.upgrade()?.transform_function(target)
+    }
 }
 
 /// An [`ImportValueResolver`] bound to the file whose imports it resolves:
@@ -321,6 +326,10 @@ impl ImportValueResolver for CrossFileResolver {
         depth: u32,
     ) -> Option<super::HostDirective> {
         self.inner.host_directive(target, implicit_standalone, depth)
+    }
+
+    fn transform_function(&self, target: &ForeignRef) -> Option<TransformFunction> {
+        self.inner.transform_function(target)
     }
 }
 
@@ -1206,6 +1215,15 @@ impl Inner {
             let evaluator = Evaluator::with_forward_refs(consts);
             let callee = declaration_value(&evaluator, allocator, program, &target.path)?;
             evaluator.call_with(&callee, args, budget)?.as_static(&target.file, consts)
+        })
+    }
+
+    /// See [`ImportValueResolver::transform_function`].
+    fn transform_function(&self, target: &ForeignRef) -> Option<TransformFunction> {
+        self.parsed_file(&target.file)?.with(|allocator, program, consts| {
+            let evaluator = Evaluator::new(consts);
+            let value = declaration_value(&evaluator, allocator, program, &target.path)?;
+            TransformFunction::of(&value, consts)
         })
     }
 
