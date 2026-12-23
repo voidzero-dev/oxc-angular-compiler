@@ -11,6 +11,7 @@
 
 use std::ptr::NonNull;
 
+use oxc_diagnostics::OxcDiagnostic;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::ast::r3::SecurityContext;
@@ -579,6 +580,16 @@ pub fn extract_attributes_for_host(job: &mut HostBindingCompilationJob<'_>) {
                     // Mark this op for removal
                     ops_to_remove.push(std::ptr::NonNull::from(op));
                 }
+            }
+            // Angular extracts the name of a class or style without a value
+            // (`"[class.x]": ""`) for the element of the binding, which a host has not.
+            UpdateOp::StyleProp(StylePropOp { expression, .. })
+            | UpdateOp::ClassProp(ClassPropOp { expression, .. })
+                if expression.is_empty() =>
+            {
+                job.diagnostics.push(OxcDiagnostic::error(
+                    "All attributes should have an element-like target.",
+                ));
             }
             _ => {}
         }

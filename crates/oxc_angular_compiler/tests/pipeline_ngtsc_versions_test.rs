@@ -7,6 +7,7 @@
 #![expect(clippy::literal_string_with_formatting_args)]
 
 use oxc_allocator::Allocator;
+use oxc_angular_compiler::linker::link;
 use oxc_angular_compiler::{AngularVersion, TransformOptions, transform_angular_file};
 
 /// The newest minor version the expected outputs were taken from.
@@ -677,4 +678,59 @@ fn an_assigned_name_was_a_component_property_before_v20_1() {
         &["ctx_r2.y=(ctx_r2.r=1)", "i0.ɵɵresetView((y_r2.z=2));"],
     );
     check_host("19.2.14", "{'(click)': '$event = 1'}", &["(ctx.$event=1);"]);
+}
+
+const EMPTY_VALUE: &str = "AssertionError: Unsupported reification of ir.Expression kind: EmptyExpr";
+const NO_ELEMENT: &str = "All attributes should have an element-like target.";
+
+/// Angular removes such a binding from a template only.
+#[test]
+fn a_host_binding_without_a_value_is_an_error() {
+    for (host, error) in [
+        ("{'[title]': ''}", EMPTY_VALUE),
+        ("{'[title]': ' '}", EMPTY_VALUE),
+        ("{'[attr.x]': '// c'}", EMPTY_VALUE),
+        ("{'[class]': ''}", EMPTY_VALUE),
+        ("{'[style]': ''}", EMPTY_VALUE),
+        ("{'[class.x]': ''}", NO_ELEMENT),
+        ("{'[style.x.px]': ' '}", NO_ELEMENT),
+        ("{'[title]': '', '[style.x]': ''}", NO_ELEMENT),
+    ] {
+        for version in ["19.2.14", LATEST] {
+            for class in ["Component({template: '', ", "Directive({"] {
+                let source = format!(
+                    "import {{Component, Directive}} from '@angular/core';\n@{class}selector: '[x]', host: {host}}})\nexport class X {{}}\n"
+                );
+                assert_eq!(
+                    compile_source(version, &source),
+                    Err(vec![error.to_string()]),
+                    "{version} {class} {host}"
+                );
+            }
+        }
+    }
+    let animation = "{'[animate.enter]': ''}";
+    assert_eq!(
+        compile(LATEST, "", &format!("host: {animation}")),
+        Err(vec![EMPTY_VALUE.to_string()])
+    );
+}
+
+#[test]
+fn the_linker_reports_a_host_binding_without_a_value() {
+    for (properties, error) in
+        [(r#"{ "title": "" }"#, EMPTY_VALUE), (r#"{ "class.x": "" }"#, NO_ELEMENT)]
+    {
+        for (kind, field, template) in
+            [("Directive", "dir", ""), ("Component", "cmp", r#"template: "", "#)]
+        {
+            let code = format!(
+                "import * as i0 from \"@angular/core\";\nclass X {{\n}}\nX.ɵ{field} = i0.ɵɵngDeclare{kind}({{ minVersion: \"14.0.0\", version: \"22.3.0\", type: X, isStandalone: true, selector: \"[x]\", {template}host: {{ properties: {properties} }}, ngImport: i0 }});\n"
+            );
+            let allocator = Allocator::default();
+            let linked = link(&allocator, &code, "x.mjs");
+            let messages: Vec<&str> = linked.errors.iter().map(|e| e.message.as_ref()).collect();
+            assert_eq!(messages, [error], "{kind} {properties}");
+        }
+    }
 }

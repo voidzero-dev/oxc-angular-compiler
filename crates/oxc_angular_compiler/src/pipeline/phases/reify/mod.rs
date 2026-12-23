@@ -226,6 +226,20 @@ fn reject_empty(
     }
 }
 
+/// [`reject_empty`] for the value that the callback of an `[animate.*]` binding returns.
+fn reject_empty_result(
+    op: &UpdateOp<'_>,
+    expressions: &ExpressionStore<'_>,
+    diagnostics: &mut Vec<OxcDiagnostic>,
+) {
+    if let UpdateOp::Statement(op) = op
+        && let OutputStatement::Return(statement) = &op.statement
+        && let OutputExpression::WrappedIrNode(expr) = &statement.value
+    {
+        reject_empty(&expr.node, expressions, diagnostics);
+    }
+}
+
 /// Reifies IR expressions to Output AST.
 ///
 /// This phase converts all IR operations into output statements containing
@@ -1055,12 +1069,7 @@ fn reify_create_op<'a>(
             // The handler_ops contain a return statement with the expression
             let mut handler_stmts = OxcVec::new_in(&allocator);
             for handler_op in anim.handler_ops.iter() {
-                if let UpdateOp::Statement(op) = handler_op
-                    && let OutputStatement::Return(statement) = &op.statement
-                    && let OutputExpression::WrappedIrNode(expr) = &statement.value
-                {
-                    reject_empty(&expr.node, expressions, diagnostics);
-                }
+                reject_empty_result(handler_op, expressions, diagnostics);
                 if let Some(stmt) = reify_update_op(
                     &allocator,
                     core_namespace,
@@ -1859,7 +1868,10 @@ pub fn reify_host(job: &mut HostBindingCompilationJob<'_>) {
         for op in job.root.update.iter_mut() {
             transform_expressions_in_update_op(
                 op,
-                &|expr, _flags| reifier.reify(expr),
+                &|expr, _flags| {
+                    reject_empty(expr, &job.expressions, &mut reifier.diagnostics.borrow_mut());
+                    reifier.reify(expr);
+                },
                 VisitorContextFlag::NONE,
             );
         }
@@ -2066,6 +2078,7 @@ fn reify_host_create_op<'a>(
             // host bindings (Angular reify.ts: `ng.animation(op.animationKind, ...)`).
             let mut handler_stmts = OxcVec::new_in(&allocator);
             for handler_op in anim.handler_ops.iter() {
+                reject_empty_result(handler_op, expressions, diagnostics);
                 // Host bindings use Full mode (not DomOnly)
                 if let Some(stmt) = reify_update_op(
                     &allocator,
