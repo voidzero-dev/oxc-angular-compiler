@@ -418,14 +418,17 @@ pub(super) enum LocalKind {
     None,
 }
 
-/// How ngtsc registers `class`. `None` when that depends on an error of the
-/// class itself, which is reported there.
+/// How ngtsc registers `class`: one whose decorator has an error like a class
+/// without it. `None` for a class that ngtsc doesn't analyze.
 pub(super) fn local_kind<'a>(
     class: &'a Class<'a>,
     consts: &StringConsts<'a>,
     implicit_standalone: bool,
 ) -> Option<LocalKind> {
     let mut found = LocalKind::None;
+    if consts.failed_classes().primary.contains(&class.span) {
+        return Some(found);
+    }
     for decorator in &class.decorators {
         let kind = match angular_class_decorator(decorator, consts) {
             Some("Component") => "component",

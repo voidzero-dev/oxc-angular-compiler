@@ -207,8 +207,7 @@ fn derived_kinds() {
 /// is an abstract or `useX` `@Injectable`, a selectorless `@Directive` (also
 /// when its `@Component` or concrete `@Injectable` fails with NG2003), or a
 /// class with a static `ɵprov`. A base whose only handler fails (a concrete
-/// `@Injectable`, a `@Pipe`) or a `jit: true` base gets NG2006 in ngtsc
-/// instead, which oxc does not report.
+/// `@Injectable`, a `@Pipe`) or a `jit: true` base gets NG2006 instead.
 #[test]
 fn base_kinds() {
     let body = "\
@@ -235,12 +234,14 @@ export class HB { constructor(x: string) {} static ɵprov = null as any; }
     assert_eq!(
         found,
         triples(&[
+            ("injectable (NG2006)", "I4", "CB"),
             ("injectable", "I30", "CB2"),
             ("injectable (NG2006)", "I31", "JB"),
             ("injectable", "I32", "HB"),
             ("directive", "D5", "UV"),
             ("component", "C5", "SD"),
             ("injectable", "I33", "DI"),
+            ("injectable (NG2006)", "I19", "PB"),
             ("injectable", "I13", "AbsDir"),
         ])
     );
@@ -405,9 +406,8 @@ export function h<T>() {
 /// give one NG2016 (D1, C1), and a first `jit: true` copy skips the check
 /// (D2) while a later one does not (D3). For the base, a first
 /// `@Directive` with a selector or a first concrete `@Injectable()` fails
-/// the base's analysis (ngtsc's NG2006 for I1 and I3, not reported by oxc),
-/// while a first selectorless `@Directive` or `useValue` `@Injectable`
-/// registers it (I2, I4).
+/// the base's analysis (NG2006 for I1 and I3), while a first selectorless
+/// `@Directive` or `useValue` `@Injectable` registers it (I2, I4).
 #[test]
 fn first_decorator_of_each_kind() {
     let body = format!(
@@ -432,7 +432,9 @@ fn first_decorator_of_each_kind() {
         triples(&[
             ("directive", "D1", "AbsBase"),
             ("directive", "D3", "AbsBase"),
+            ("injectable (NG2006)", "I1", "SB"),
             ("injectable", "I2", "SB2"),
+            ("injectable (NG2006)", "I3", "IB"),
             ("injectable", "I4", "IB2"),
             ("component", "C1", "AbsBase"),
         ])

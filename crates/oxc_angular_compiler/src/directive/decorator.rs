@@ -365,6 +365,26 @@ pub struct StringConsts<'a> {
     host_values: std::cell::RefCell<
         HashMap<(usize, String), Result<std::vec::Vec<(Ident<'a>, HostValue<'a>)>, FatalError>>,
     >,
+    /// The classes of the file whose decorators have an error (see
+    /// [`FailedClasses`]).
+    failed_classes: std::rc::Rc<FailedClasses>,
+}
+
+/// The classes of a file whose decorators ngtsc can't analyze, by their spans.
+/// It has no metadata for them, and what uses one sees a class without that
+/// decorator.
+#[derive(Debug, Default)]
+pub(crate) struct FailedClasses {
+    /// Those whose `@Component`, `@Directive`, `@Pipe` or `@NgModule` failed.
+    pub primary: rustc_hash::FxHashSet<Span>,
+    /// Those whose `@Injectable` failed, which has a handler of its own.
+    pub injectable: rustc_hash::FxHashSet<Span>,
+}
+
+impl FailedClasses {
+    pub fn is_empty(&self) -> bool {
+        self.primary.is_empty() && self.injectable.is_empty()
+    }
 }
 
 impl<'a> StringConsts<'a> {
@@ -409,6 +429,7 @@ impl<'a> StringConsts<'a> {
             iterator_value_known: false,
             angular_version: None,
             host_values: std::cell::RefCell::new(HashMap::default()),
+            failed_classes: std::rc::Rc::default(),
         }
     }
 
@@ -445,6 +466,7 @@ impl<'a> StringConsts<'a> {
             iterator_value_known: self.iterator_value_known,
             angular_version: self.angular_version,
             host_values: std::cell::RefCell::default(),
+            failed_classes: std::rc::Rc::clone(&self.failed_classes),
         };
         let evaluator = Evaluator::new(&nested);
         let strings: std::vec::Vec<_> = nested
@@ -483,6 +505,16 @@ impl<'a> StringConsts<'a> {
     ) -> Self {
         self.imported_const_enums = paths;
         self
+    }
+
+    /// Record the classes whose decorators have an error.
+    pub(crate) fn with_failed_classes(mut self, classes: std::rc::Rc<FailedClasses>) -> Self {
+        self.failed_classes = classes;
+        self
+    }
+
+    pub(crate) fn failed_classes(&self) -> &FailedClasses {
+        &self.failed_classes
     }
 
     /// Whether the type name `path`, which starts at an import, ends at a
@@ -681,6 +713,7 @@ pub fn collect_string_consts<'a>(
         iterator_value_known: false,
         angular_version: None,
         host_values: std::cell::RefCell::new(HashMap::default()),
+        failed_classes: std::rc::Rc::default(),
     };
     loop {
         let before = map.strings.len();
@@ -2222,13 +2255,19 @@ pub(crate) fn first_ctor<'a>(
 /// Whether ngtsc has the constructor of `class` in its
 /// `InjectableClassRegistry`: a class with an Angular decorator, except
 /// `@Service` and one that `jit: true` keeps from being analyzed, or a class
-/// with a static `ɵprov` or `ɵfac`. A class whose decorator has an error counts:
-/// that error is the one to fix.
+/// with a static `ɵprov` or `ɵfac`. A decorator with an error registers nothing
+/// (see [`FailedClasses`]).
 pub(crate) fn registers_injectable<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>) -> bool {
+    let failed = consts.failed_classes();
     class.decorators.iter().any(|decorator| {
         match super::angular_class_decorator(decorator, consts) {
-            Some("Component" | "Directive" | "NgModule") => class_decorator_config(decorator)
-                .is_none_or(|config| config_property(config, "jit").is_none()),
+            Some("Component" | "Directive" | "NgModule") => {
+                !failed.primary.contains(&class.span)
+                    && class_decorator_config(decorator)
+                        .is_none_or(|config| config_property(config, "jit").is_none())
+            }
+            Some("Pipe") => !failed.primary.contains(&class.span),
+            Some("Injectable") => !failed.injectable.contains(&class.span),
             name => name.is_some(),
         }
     }) || has_injectable_fields(class)

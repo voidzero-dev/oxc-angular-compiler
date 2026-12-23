@@ -60,7 +60,7 @@ use crate::diagnostics::{
 };
 use crate::directive::collect_string_consts;
 use crate::directive::{
-    CtorScope, R3QueryMetadata, StrictScope, create_content_queries_function,
+    CtorScope, FailedClasses, R3QueryMetadata, StrictScope, create_content_queries_function,
     create_view_queries_function, decorator_io_errors, directive_flag_error, extract_class_queries,
     extract_directive_metadata, find_directive_decorator, generate_directive_definitions,
     host_directives_error, inherited_ctor, inherited_ctor_errors, injectable_param_token_error,
@@ -5273,7 +5273,9 @@ pub fn transform_angular_file(
     let mut result = if options.jit {
         transform_angular_file_jit(allocator, path, source, options)
     } else {
-        transform_angular_file_aot(allocator, path, source, options, resolved_resources, None)
+        let failed = std::rc::Rc::default();
+        let resources = resolved_resources;
+        transform_angular_file_aot(allocator, path, source, options, resources, None, failed)
     };
     add_guide_links(&mut result.diagnostics, options.angular_version);
     result
@@ -5281,6 +5283,7 @@ pub fn transform_angular_file(
 
 /// [`transform_angular_file`] when `options.jit` is off. With `update`, only the class it is for
 /// compiles, the way the file does: its update function reads what the running component passes.
+/// `failed` are the classes a first pass found an error in the decorators of.
 fn transform_angular_file_aot(
     allocator: &Allocator,
     path: &str,
@@ -5288,6 +5291,7 @@ fn transform_angular_file_aot(
     options: &TransformOptions,
     resolved_resources: Option<&ResolvedResources>,
     mut update: Option<&mut HmrUpdateCompile<'_>>,
+    failed: std::rc::Rc<FailedClasses>,
 ) -> TransformResult {
     let mut result = TransformResult::new();
 
@@ -5514,7 +5518,8 @@ fn transform_angular_file_aot(
             .with_iterator_value(iterator_value);
     let string_consts = string_consts
         .with_angular_version(options.angular_version)
-        .with_path(allocator.alloc_str(path));
+        .with_path(allocator.alloc_str(path))
+        .with_failed_classes(std::rc::Rc::clone(&failed));
 
     // ngtsc's source-file rules (validation/): initializer APIs used outside a
     // class member initializer (UNSUPPORTED_INITIALIZER_API_USAGE), and required
@@ -5844,6 +5849,8 @@ fn transform_angular_file_aot(
         }
     }
     let mut module_scopes: Option<ModuleScopes<'_>> = None;
+    let mut found_failed = FailedClasses::default();
+    let is_update = update.is_some();
     if let Some(update) = &mut update {
         // Those of the file are not the update's.
         result.diagnostics.clear();
@@ -5969,6 +5976,8 @@ fn transform_angular_file_aot(
                 Ok(primary) => primary,
                 Err(error) => {
                     result.diagnostics.push(error);
+                    found_failed.primary.insert(class.span);
+                    found_failed.injectable.insert(class.span);
                     continue;
                 }
             };
@@ -6147,6 +6156,10 @@ fn transform_angular_file_aot(
             let mut module_errors = std::vec::Vec::new();
             // An NgModule is resolved with those of its errors ngtsc doesn't throw.
             let mut is_analyzed = false;
+            // Whether an error leaves ngtsc without metadata of the primary
+            // decorator, and of the `@Injectable`.
+            let mut primary_failed = primary.is_some();
+            let errors_before = result.diagnostics.len();
             let argument_error = match primary {
                 Some(("Component" | "Directive", decorator)) => directive_argument_error(decorator),
                 Some(("Pipe", decorator)) => pipe_error(decorator, string_consts),
@@ -6170,6 +6183,7 @@ fn transform_angular_file_aot(
                 injectable_decorator.and_then(|decorator| injectable_error(class, decorator));
             let argument_failed =
                 argument_error.is_some() || (primary.is_none() && injectable_error.is_some());
+            let mut injectable_failed = injectable_error.is_some();
             let argument_errors = argument_error.into_iter().chain(injectable_error);
             result.diagnostics.extend(argument_errors.map(OxcDiagnostic::from));
             if !argument_failed {
@@ -6229,7 +6243,9 @@ fn transform_angular_file_aot(
                                 result.diagnostics.push(error);
                                 stops = true;
                                 is_analyzed = false;
+                                injectable_failed = true;
                             } else {
+                                primary_failed &= found.is_fatal;
                                 if options.strict_standalone && !found.is_fatal {
                                     result.diagnostics.extend(primary.and_then(
                                         |(kind, decorator)| {
@@ -6251,6 +6267,25 @@ fn transform_angular_file_aot(
             stops |= is_left_as_written || !ctor_errors.is_empty();
             is_analyzed &= !is_left_as_written;
             result.diagnostics.extend(ctor_errors);
+            if result.diagnostics.len() > errors_before {
+                if primary_failed {
+                    found_failed.primary.insert(class.span);
+                }
+                if injectable_decorator.is_some()
+                    && (injectable_failed
+                        || !param_decorator_errors(class, string_consts).is_empty()
+                        || options.strict_injection_parameters
+                            && injectable_param_token_error(
+                                class,
+                                import_map,
+                                string_consts,
+                                strict_scope(),
+                            )
+                            .is_some())
+                {
+                    found_failed.injectable.insert(class.span);
+                }
+            }
             if !stops || is_analyzed {
                 // The checks ngtsc's `resolve` makes once every class is analyzed.
                 // With an error there it doesn't look at the template either.
@@ -7560,6 +7595,15 @@ fn transform_angular_file_aot(
         }
     }
 
+    // What uses a class whose decorator failed can come before it in the file.
+    if !is_update && failed.is_empty() && !found_failed.is_empty() && declared_classes.len() > 1 {
+        let failed = std::rc::Rc::new(found_failed);
+        let resources = resolved_resources;
+        return transform_angular_file_aot(
+            allocator, path, source, options, resources, None, failed,
+        );
+    }
+
     // The analyzer counts an Angular constructor parameter decorator, and the Angular decorator of a `declare`
     // property, as removed on every class with an Angular class decorator. One the walk above left in place (a
     // component whose template is missing, a constructor other than the implementation, a nested class it skipped)
@@ -8607,6 +8651,7 @@ pub fn compile_component_hmr_update(
         options,
         Some(resources),
         Some(&mut compile),
+        std::rc::Rc::default(),
     );
     update.unprocessed_styles = file.unprocessed_styles;
     update.diagnostics = file.diagnostics;
