@@ -283,11 +283,7 @@ fn typescript_line_and_character(source: &str, offset: usize) -> (u32, u32) {
 ///
 /// `None` for text that is not valid JavaScript: an escape with bad hex
 /// digits, or a backslash at the end.
-pub(crate) fn cook_literal(
-    raw: &str,
-    base: u32,
-    is_template_literal: bool,
-) -> Option<(String, Vec<u32>)> {
+pub fn cook_literal(raw: &str, base: u32, is_template_literal: bool) -> Option<(String, Vec<u32>)> {
     let mut out = Cooked {
         text: String::with_capacity(raw.len()),
         offsets: Vec::with_capacity(raw.len()),

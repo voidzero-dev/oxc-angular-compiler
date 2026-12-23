@@ -271,7 +271,7 @@ pub fn extract_directive_metadata<'a>(
 
 /// The first method `name() {}` ngtsc's reflection lists for `class`: not a
 /// static one, an accessor or one with a computed key (`['ngOnChanges']() {}`).
-pub(crate) fn reflected_method<'c, 'a>(
+pub fn reflected_method<'c, 'a>(
     class: &'c Class<'a>,
     name: &str,
 ) -> Option<&'c MethodDefinition<'a>> {
@@ -291,7 +291,7 @@ pub(crate) fn reflected_method<'c, 'a>(
 /// ngtsc's `extractControlDirectiveDefinition`: a class with a `ɵngControlCreate`
 /// method is a control directive, which may name a pass-through input in the
 /// type of the first parameter (`host: ControlDirectiveHost<'formField'>`).
-pub(crate) fn extract_control_create<'a>(class: &Class<'a>) -> Option<ControlCreate<'a>> {
+pub fn extract_control_create<'a>(class: &Class<'a>) -> Option<ControlCreate<'a>> {
     let method = reflected_method(class, "ɵngControlCreate")?;
     let pass_through_input = || {
         let param = method.value.params.items.first()?;
@@ -853,7 +853,7 @@ pub(crate) struct DecoratorIo<'a> {
 /// ngtsc's `reflectObjectLiteral`, computed keys (`[K]: ...`, `['x']: ...`),
 /// methods, accessors and spreads name none, and of two properties with one
 /// name the last one counts.
-pub(crate) fn config_options<'a>(
+pub fn config_options<'a>(
     config: &'a ObjectExpression<'a>,
 ) -> impl Iterator<Item = (&'a str, &'a ObjectProperty<'a>)> {
     config.properties.iter().enumerate().filter_map(|(index, prop)| {
@@ -880,7 +880,7 @@ fn config_option<'a>(
 
 /// The value of the option `name` in a decorator metadata object (see
 /// [`config_options`]).
-pub(crate) fn config_property<'a>(
+pub fn config_property<'a>(
     config: &'a ObjectExpression<'a>,
     name: &str,
 ) -> Option<&'a Expression<'a>> {
@@ -892,7 +892,7 @@ pub(crate) fn config_property<'a>(
 /// [`Value::wrong_type_error`]), or, when the value comes from another module
 /// that no resolver read, why oxc can't tell: ngtsc would read that file, and
 /// `subject` depends on it.
-pub(crate) fn value_error(
+pub fn value_error(
     subject: &str,
     message: impl FnOnce() -> String,
     value: &Value<'_>,
@@ -1202,10 +1202,10 @@ pub(crate) fn transform_expression<'a>(
 /// The inputs (class property name, public name, whether it's required) and
 /// outputs (class property name, public name) that `class`, a directive or
 /// component, declares itself. `None` when one of its lists can't be read.
-pub(crate) type DeclaredBindings<'a> =
+pub type DeclaredBindings<'a> =
     (std::vec::Vec<(Ident<'a>, Ident<'a>, bool)>, std::vec::Vec<(Ident<'a>, Ident<'a>)>);
 
-pub(crate) fn declared_bindings<'a>(
+pub fn declared_bindings<'a>(
     allocator: &'a Allocator,
     class: &'a Class<'a>,
     source_text: &'a str,
@@ -1237,7 +1237,7 @@ pub(crate) fn declared_bindings<'a>(
 /// declaration replaces the metadata entry in place, new members are appended.
 /// The result is ordered like the keys of a JavaScript object: integer-like
 /// keys first, in ascending order.
-pub(crate) fn merge_by_class_property<'a, T>(
+pub fn merge_by_class_property<'a, T>(
     mut from_meta: Vec<'a, T>,
     from_fields: impl IntoIterator<Item = T>,
     key: impl Fn(&T) -> Ident<'a>,
@@ -1687,7 +1687,7 @@ fn duplicate_binding(message: String, span: Span, first: Span) -> FatalError {
 /// `@Component` / `@Directive`: a list or a `:not()` in a `:not()`, or an
 /// unescaped `$`. ngtsc doesn't catch it, so the build fails with no position
 /// and no code; here it is at the `selector` value.
-pub(crate) fn selector_syntax_error<'a>(
+pub fn selector_syntax_error<'a>(
     class: &'a Class<'a>,
     consts: &StringConsts<'a>,
 ) -> Option<OxcDiagnostic> {
@@ -1740,7 +1740,7 @@ fn directive_selector_error<'a>(
 
 /// The error for a `standalone` or `signals` flag that isn't a boolean, which
 /// ngtsc reads at the end of `extractDirectiveMetadata`, after the constructor.
-pub(crate) fn directive_flag_error<'a>(
+pub fn directive_flag_error<'a>(
     class: &'a Class<'a>,
     consts: &StringConsts<'a>,
     angular_version: Option<AngularVersion>,
@@ -2039,7 +2039,7 @@ fn injectable_requires_valid_ctor(decorator: &Decorator<'_>) -> Option<bool> {
 ///
 /// `inherited` finds the constructor (see [`inherited_ctor`]): it only runs for
 /// a class these checks are about.
-pub(crate) fn inherited_ctor_errors<'a>(
+pub fn inherited_ctor_errors<'a>(
     class: &'a Class<'a>,
     consts: &StringConsts<'a>,
     strict: bool,
@@ -2114,7 +2114,7 @@ const MAX_BASE_STEPS: u32 = 64;
 /// walk of [`inherited_ctor`] to go on in the file that declares it.
 #[derive(Debug, Clone)]
 #[cfg_attr(not(feature = "cross_file_elision"), expect(dead_code))]
-pub(crate) struct ImportedBase {
+pub struct ImportedBase {
     /// The module specifier, as the file with the `extends` clause writes it.
     pub module: std::string::String,
     /// The export of the module (`"default"` for a default import), then
@@ -2128,7 +2128,7 @@ pub(crate) struct ImportedBase {
 
 /// The constructor a class inherits.
 #[derive(Debug, Clone)]
-pub(crate) struct InheritedCtor {
+pub struct InheritedCtor {
     /// The class that declares it.
     pub class_name: std::string::String,
     pub kind: CtorKind,
@@ -2136,7 +2136,7 @@ pub(crate) struct InheritedCtor {
 
 /// What ngtsc's checks need of an inherited constructor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CtorKind {
+pub enum CtorKind {
     /// It has no parameters.
     Empty,
     /// It has parameters, and the class has no Angular decorator.
@@ -2150,7 +2150,7 @@ pub(crate) enum CtorKind {
 
 /// The file the walk of [`inherited_ctor`] is in.
 #[derive(Clone, Copy)]
-pub(crate) struct CtorScope<'s, 'a> {
+pub struct CtorScope<'s, 'a> {
     pub consts: &'s StringConsts<'a>,
     /// To resolve names where they are written, and to tell
     /// [`CtorKind::Invalid`]: only the classes and `const`s at the top level of
@@ -2161,7 +2161,7 @@ pub(crate) struct CtorScope<'s, 'a> {
 /// The first constructor above `class`, of the class its `extends` clause names
 /// or that one's bases (ngtsc's `findInheritedCtor`): only called for a class
 /// without one. A base imported from another module is handed to `imported`.
-pub(crate) fn inherited_ctor<'a>(
+pub fn inherited_ctor<'a>(
     class: &'a Class<'a>,
     scope: CtorScope<'_, 'a>,
     imported: &dyn Fn(ImportedBase) -> Option<InheritedCtor>,
@@ -2172,7 +2172,7 @@ pub(crate) fn inherited_ctor<'a>(
 /// The first constructor from `start` up its bases: `start` itself counts, for
 /// the walk that goes on at an imported base in the base's file. At most
 /// `steps` `extends` clauses are read.
-pub(crate) fn first_ctor<'a>(
+pub fn first_ctor<'a>(
     start: &'a Class<'a>,
     scope: CtorScope<'_, 'a>,
     imported: &dyn Fn(ImportedBase) -> Option<InheritedCtor>,
@@ -2218,7 +2218,7 @@ pub(crate) fn first_ctor<'a>(
 /// `@Service` and one that `jit: true` keeps from being analyzed, or a class
 /// with a static `ɵprov` or `ɵfac`. A class whose decorator has an error counts:
 /// that error is the one to fix.
-pub(crate) fn registers_injectable<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>) -> bool {
+pub fn registers_injectable<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>) -> bool {
     class.decorators.iter().any(|decorator| {
         match super::angular_class_decorator(decorator, consts) {
             Some("Component" | "Directive" | "NgModule") => class_decorator_config(decorator)
@@ -2354,7 +2354,7 @@ fn base_of_value<'a>(
 /// the alias takes a step. The walk goes on here in the file that exports an
 /// imported base under such a name.
 #[cfg(feature = "cross_file_elision")]
-pub(crate) fn first_ctor_of_alias<'a>(
+pub fn first_ctor_of_alias<'a>(
     name: &'a str,
     scope: CtorScope<'_, 'a>,
     imported: &dyn Fn(ImportedBase) -> Option<InheritedCtor>,
@@ -2443,7 +2443,7 @@ fn registers_invalid_ctor<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>) -
 /// `@NgModule` read it (ngtsc's `unwrapExpression`): `Ok(None)` for no
 /// argument, `Ok(Some(config))` for an object literal (in `(...)` or `as`
 /// too), `Err(())` for anything else or no call.
-pub(crate) fn decorator_args<'a>(
+pub fn decorator_args<'a>(
     decorator: &'a Decorator<'a>,
 ) -> Result<Option<&'a ObjectExpression<'a>>, ()> {
     let Expression::CallExpression(call) = &decorator.expression else { return Err(()) };
@@ -2456,7 +2456,7 @@ pub(crate) fn decorator_args<'a>(
 /// The object literal a class decorator is called with, as ngtsc's handlers of
 /// `@Component`, `@Directive`, `@Pipe` and `@NgModule` read it: in parentheses
 /// or an `as` cast too (`unwrapExpression`).
-pub(crate) fn class_decorator_config<'a>(
+pub fn class_decorator_config<'a>(
     decorator: &'a Decorator<'a>,
 ) -> Option<&'a ObjectExpression<'a>> {
     let Expression::CallExpression(call) = &decorator.expression else { return None };
@@ -3177,7 +3177,7 @@ fn host_binding_errors<'a>(
 /// Not every version has a binding for a `[]` / `()` key (see [`HostKey::of`])
 /// and reads namespaced names (see
 /// [`AngularVersion::verifies_namespaced_host_bindings`]).
-pub(crate) fn host_errors<'k, 'a: 'k>(
+pub fn host_errors<'k, 'a: 'k>(
     allocator: &'a Allocator,
     entries: impl Iterator<Item = (&'k str, &'k str)> + Clone,
     angular_version: Option<AngularVersion>,
@@ -3475,7 +3475,7 @@ pub struct HostDirectiveEntry<'a> {
 }
 
 /// Where a host directive is declared.
-pub(crate) enum HostDirectiveDeclaration<'a> {
+pub enum HostDirectiveDeclaration<'a> {
     Local(&'a Class<'a>),
     /// In another file.
     #[cfg(feature = "cross_file_elision")]
@@ -3504,7 +3504,7 @@ pub fn evaluate_host_directives<'a>(
 
 /// The error for the `hostDirectives` of a class: a value that isn't an array,
 /// an entry that isn't a reference to a class, or a mapping that isn't a string.
-pub(crate) fn host_directives_error<'a>(
+pub fn host_directives_error<'a>(
     allocator: &'a Allocator,
     class: &'a Class<'a>,
     consts: &StringConsts<'a>,

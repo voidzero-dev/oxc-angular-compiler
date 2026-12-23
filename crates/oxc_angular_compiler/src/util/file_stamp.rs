@@ -8,7 +8,7 @@ use std::time::SystemTime;
 /// changed. A tool can write a file and set its modification time back (`cp -p`, `rsync`,
 /// a sandboxed build), but not that one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FileStamp {
+pub struct FileStamp {
     modified: Option<SystemTime>,
     len: u64,
     #[cfg(unix)]

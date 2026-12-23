@@ -1508,7 +1508,7 @@ pub(crate) enum StaticValue {
 
 /// A class, function or static method, or a module, of another file.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ForeignRef {
+pub struct ForeignRef {
     /// The file, as the resolver names it.
     pub file: String,
     /// The name the file declares it by at its top level, and for a static
@@ -2005,7 +2005,7 @@ fn core_enum(module: &str, name: &str) -> Option<CoreEnum> {
 
 /// ngtsc's `resolveEnumValue`: the member of `@angular/core`'s enum `name` that
 /// `expr` evaluates to, or else its value.
-pub(crate) fn evaluate_core_enum<'a>(
+pub fn evaluate_core_enum<'a>(
     expr: &'a Expression<'a>,
     name: &str,
     consts: &super::StringConsts<'a>,
@@ -2017,7 +2017,7 @@ pub(crate) fn evaluate_core_enum<'a>(
 }
 
 /// `expr` as the boolean ngtsc's evaluator reads, or else its value.
-pub(crate) fn evaluate_boolean<'a>(
+pub fn evaluate_boolean<'a>(
     expr: &'a Expression<'a>,
     consts: &super::StringConsts<'a>,
 ) -> Result<bool, Value<'a>> {
@@ -2181,7 +2181,7 @@ enum Key<'k> {
 
 /// How much an evaluator has left for what it calls in another file.
 #[cfg(feature = "cross_file_elision")]
-pub(crate) struct Budget {
+pub struct Budget {
     depth: u16,
     fuel: Cell<u32>,
 }
@@ -3495,7 +3495,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
 
 /// What ngtsc checks of the function an input `transform` names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TransformFunction {
+pub enum TransformFunction {
     /// Not a function: a class.
     #[cfg(feature = "cross_file_elision")]
     No,
@@ -3703,7 +3703,7 @@ pub(crate) fn transform_error<'a>(
 
 /// The node of ngtsc's `value.node`: a function expression, the declaration a
 /// reference resolves to, or else the expression written.
-pub(crate) fn value_node_span(value: &Value<'_>, expr_span: Span, scope: &FileScope<'_>) -> Span {
+pub fn value_node_span(value: &Value<'_>, expr_span: Span, scope: &FileScope<'_>) -> Span {
     let visible = |name: &str| scope.declarations(scope.home_block(name));
     let span = match value {
         Value::Function(def) => Some(def.span()),
@@ -4398,7 +4398,7 @@ type TransformParam<'f> =
 /// `transform_param` gives the type for a function of another module, `None`
 /// when that isn't known. Such inputs are left out. `type_ref` names an export
 /// of another module (specifier, export name).
-pub(crate) fn input_transform_types<'a>(
+pub fn input_transform_types<'a>(
     class: &'a Class<'a>,
     consts: &super::StringConsts<'a>,
     source: &'a str,
@@ -4498,7 +4498,7 @@ pub(crate) fn input_transform_types<'a>(
 /// file, `program`, whose own types `other_type` names too, without a
 /// specifier.
 #[cfg(feature = "cross_file_elision")]
-pub(crate) fn imported_transform_type<'a>(
+pub fn imported_transform_type<'a>(
     consts: &super::StringConsts<'a>,
     program: &'a Program<'a>,
     name: &str,

@@ -244,7 +244,7 @@ fn is_pipe_call(callee: &Expression<'_>) -> bool {
 
 /// Whether a `@Pipe` decorator is `@Pipe()` or `@Pipe(null!)`, which ngtsc
 /// reads as no metadata.
-pub(crate) fn has_no_metadata(decorator: &Decorator<'_>) -> bool {
+pub fn has_no_metadata(decorator: &Decorator<'_>) -> bool {
     let Expression::CallExpression(call) = &decorator.expression else { return false };
     match call.arguments.first() {
         None => true,

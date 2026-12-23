@@ -835,7 +835,7 @@ pub fn remove_whitespaces<'a>(
 
 /// Trims the children of an element with a message for its id, as Angular's `I18nMetaVisitor` does
 /// (`visitAllWithSiblings`) when it does not preserve significant whitespace.
-pub(crate) fn trim_message_whitespace<'a>(
+pub fn trim_message_whitespace<'a>(
     allocator: &'a Allocator,
     children: &[HtmlNode<'a>],
 ) -> Vec<'a, HtmlNode<'a>> {
@@ -843,7 +843,7 @@ pub(crate) fn trim_message_whitespace<'a>(
 }
 
 /// [`trim_message_whitespace`] of a single ICU.
-pub(crate) fn trim_icu_whitespace<'a>(
+pub fn trim_icu_whitespace<'a>(
     allocator: &'a Allocator,
     expansion: &HtmlExpansion<'a>,
 ) -> Option<HtmlNode<'a>> {

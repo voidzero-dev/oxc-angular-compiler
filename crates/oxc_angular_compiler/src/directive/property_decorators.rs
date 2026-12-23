@@ -413,7 +413,7 @@ pub(crate) fn literal_alias_error<'a>(
 }
 
 /// [`literal_alias_error`] with the alias as an owned string.
-pub(crate) fn literal_alias(
+pub fn literal_alias(
     call: &CallExpression<'_>,
     options_index: usize,
 ) -> Result<Option<String>, FatalError> {
@@ -424,7 +424,7 @@ pub(crate) fn literal_alias(
 
 /// The errors of ngtsc's `tryParseSignalQueryFromInitializer` for the arguments
 /// of a signal query `call`, in its order.
-pub(crate) fn signal_query_call_error(call: &CallExpression<'_>) -> Option<FatalError> {
+pub fn signal_query_call_error(call: &CallExpression<'_>) -> Option<FatalError> {
     // `predicateNode === undefined`: only a call with NO first argument errors;
     // a `...args` locator parses like any other.
     if call.arguments.is_empty() {
@@ -499,7 +499,7 @@ pub fn try_unwrap_forward_ref<'a>(
 }
 
 /// `X` for the call `forwardRef(() => X)` (see [`try_unwrap_forward_ref`]).
-pub(crate) fn forward_ref_target<'a>(
+pub fn forward_ref_target<'a>(
     call: &'a CallExpression<'a>,
     consts: &super::StringConsts<'_>,
 ) -> Option<&'a Expression<'a>> {
@@ -2075,7 +2075,7 @@ pub(crate) struct DecoratorQueries<'a> {
 const QUERY_TYPES: &[&str] = &["ViewChild", "ViewChildren", "ContentChild", "ContentChildren"];
 
 /// ngtsc's `unwrapExpression`: parentheses and `as` casts.
-pub(crate) fn unwrap_expression<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
+pub fn unwrap_expression<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
     loop {
         expr = match expr {
             Expression::ParenthesizedExpression(e) => &e.expression,

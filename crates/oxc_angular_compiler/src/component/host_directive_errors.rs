@@ -18,7 +18,7 @@ use crate::directive::{
 
 /// What the checks read a file with.
 #[derive(Clone, Copy)]
-pub(crate) struct FileInfo<'c, 'a> {
+pub struct FileInfo<'c, 'a> {
     pub(crate) allocator: &'a Allocator,
     pub(crate) source: &'a str,
     pub(crate) consts: &'c StringConsts<'a>,
@@ -26,7 +26,7 @@ pub(crate) struct FileInfo<'c, 'a> {
 }
 
 /// A class that `hostDirectives` names, as ngtsc registers it.
-pub(crate) struct HostDirective {
+pub struct HostDirective {
     name: String,
     /// `None` for a class that is no directive or component.
     metadata: Option<DirectiveInfo>,
@@ -58,7 +58,7 @@ struct Binding {
 /// How `hostDirectives` sees `class`, which `file` declares. `None` when that
 /// depends on an error of the class itself. `depth` counts the classes that
 /// inherit from it.
-pub(crate) fn host_directive<'a>(
+pub fn host_directive<'a>(
     class: &'a Class<'a>,
     file: FileInfo<'_, 'a>,
     depth: u32,

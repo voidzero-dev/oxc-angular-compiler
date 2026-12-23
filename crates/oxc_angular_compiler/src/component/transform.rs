@@ -8164,7 +8164,7 @@ fn set_component_scope_statement<'a>(
 /// a file, each as written.
 #[cfg(feature = "cross_file_elision")]
 #[derive(Default)]
-pub(crate) struct ImportedTypeEnds<'a> {
+pub struct ImportedTypeEnds<'a> {
     /// The types that end at a `const enum`.
     const_enums: rustc_hash::FxHashSet<Vec<Ident<'a>>>,
     /// The types with no value: an interface or type alias.

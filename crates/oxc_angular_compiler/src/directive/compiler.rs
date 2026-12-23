@@ -887,7 +887,7 @@ pub(crate) fn parse_host_property_name(name: &str) -> (BindingType, &str, Option
 
 /// The expression of a host property: like `_parseLegacyAnimation`, `undefined` for a legacy
 /// animation without a value.
-pub(crate) fn host_property_expression(binding_type: BindingType, value: &str) -> &str {
+pub fn host_property_expression(binding_type: BindingType, value: &str) -> &str {
     if value.is_empty() && binding_type == BindingType::LegacyAnimation {
         "undefined"
     } else {
@@ -931,7 +931,7 @@ pub(crate) fn classify_host_event(
 
 /// The event name and the target of an event binding's name: `window:resize` is `resize` on
 /// `window`. Any text before a `:` is a target, as in Angular's `parseEventListenerName`.
-pub(crate) fn parse_event_target(event_name: &str) -> (&str, Option<&str>) {
+pub fn parse_event_target(event_name: &str) -> (&str, Option<&str>) {
     match event_name.split_once(':') {
         Some((target, name)) => (js_trim(name), Some(js_trim(target))),
         None => (event_name, None),

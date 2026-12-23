@@ -3,7 +3,7 @@
 pub mod chars;
 mod deferred_time;
 #[cfg(feature = "cross_file_elision")]
-pub(crate) mod file_stamp;
+pub mod file_stamp;
 pub(crate) mod legacy_animation;
 mod line_index;
 pub(crate) mod lone_surrogate;

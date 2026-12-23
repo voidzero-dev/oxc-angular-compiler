@@ -429,7 +429,7 @@ pub fn extract_component_resource_urls_of<'a>(
 }
 
 /// A file that a component names and `ResolvedResources` doesn't have.
-pub(crate) enum MissingResource<'u> {
+pub enum MissingResource<'u> {
     Template(&'u str),
     /// A `styleUrl(s)` entry.
     Stylesheet(&'u str),
@@ -441,7 +441,7 @@ pub(crate) enum MissingResource<'u> {
 /// of `class`'s `@Component` that gives its URL. Two stylesheets with the same
 /// URL are the first and the second one, in the order of `missing`.
 #[cold]
-pub(crate) fn resource_not_found_errors<'a, 'u>(
+pub fn resource_not_found_errors<'a, 'u>(
     allocator: &'a Allocator,
     class: &'a Class<'a>,
     consts: &StringConsts<'a>,
@@ -782,7 +782,7 @@ fn written_member<'e>(expr: &'e Expression<'_>) -> &'e str {
 /// What ngtsc's component handler finds wrong with the fields it reads after
 /// `extractDirectiveMetadata`.
 #[derive(Default)]
-pub(crate) struct ComponentErrors<'a> {
+pub struct ComponentErrors<'a> {
     pub(crate) errors: std::vec::Vec<OxcDiagnostic>,
     /// Whether ngtsc has no analysis of the component, or a poisoned one: it
     /// checks nothing more about it, nor about its template.
@@ -811,7 +811,7 @@ fn interpolation_markers<'v>(value: &'v Value<'_>) -> Option<InterpolationMarker
 /// `extractDirectiveMetadata`, in its order: `encapsulation`,
 /// `changeDetection`, `imports`, `schemas`, the template, the style URLs, the
 /// selector of a shadow DOM component and `styles`.
-pub(crate) fn component_errors<'a>(
+pub fn component_errors<'a>(
     class: &'a Class<'a>,
     consts: &StringConsts<'a>,
     angular_version: Option<AngularVersion>,

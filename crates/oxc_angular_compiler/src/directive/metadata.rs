@@ -388,7 +388,7 @@ pub fn template_uses_animate_leave(nodes: &[crate::ast::r3::R3Node<'_>]) -> bool
 /// Whether ngtsc's `analyzeTemplateForAnimations` finds an `animate.enter` or
 /// `animate.leave` attribute or binding on an element. It looks at the name of
 /// a binding only, so `[class.animate.enter]` counts too.
-pub(crate) fn template_uses_animations(nodes: &[crate::ast::r3::R3Node<'_>]) -> bool {
+pub fn template_uses_animations(nodes: &[crate::ast::r3::R3Node<'_>]) -> bool {
     use crate::ast::r3::{R3Element, R3Visitor, visit_all};
 
     struct Finder {

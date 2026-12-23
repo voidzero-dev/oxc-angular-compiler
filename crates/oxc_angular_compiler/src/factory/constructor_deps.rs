@@ -15,7 +15,7 @@ use crate::output::oxc_converter::convert_oxc_expression;
 /// dependency, like the loop over `param.decorators` in ngtsc's
 /// `getConstructorDependencies`.
 #[derive(Default)]
-pub(crate) struct ParamDecorators<'c, 'a> {
+pub struct ParamDecorators<'c, 'a> {
     /// The argument of the last `@Inject(token)` or `@Attribute(name)`: the
     /// token, as written.
     pub token: Option<&'c Expression<'a>>,
@@ -75,7 +75,7 @@ impl<'c, 'a> ParamDecorators<'c, 'a> {
 
 /// The type of an `@Attribute` name in the `.d.ts`: the literal `name`, or
 /// `unknown` for one that is not a string literal.
-pub(crate) fn attribute_name_type<'a>(
+pub fn attribute_name_type<'a>(
     allocator: &'a Allocator,
     name: Option<Ident<'a>>,
 ) -> OutputExpression<'a> {
@@ -99,7 +99,7 @@ pub(crate) fn attribute_name_type<'a>(
 ///
 /// The token is the argument of `@Inject(token)` or `@Attribute(name)` as
 /// written, else the parameter's type. A parameter with neither has none.
-pub(crate) fn extract_constructor_deps<'a>(
+pub fn extract_constructor_deps<'a>(
     allocator: &'a Allocator,
     class: &'a Class<'a>,
     source_text: Option<&'a str>,

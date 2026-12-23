@@ -25,7 +25,7 @@ use rustc_hash::FxHashMap;
 
 /// What declares a name in a function or block.
 #[derive(Clone, Copy)]
-pub(crate) enum LocalDeclaration<'a> {
+pub enum LocalDeclaration<'a> {
     Variable(&'a VariableDeclarator<'a>),
     /// A plain parameter.
     Parameter,
@@ -43,7 +43,7 @@ pub(crate) enum LocalDeclaration<'a> {
 }
 
 /// One name of a scope, and where it's declared.
-pub(crate) struct LocalBinding<'a> {
+pub struct LocalBinding<'a> {
     pub name: &'a str,
     pub declaration: LocalDeclaration<'a>,
     /// The declaration, or the name of a parameter.
@@ -51,14 +51,14 @@ pub(crate) struct LocalBinding<'a> {
 }
 
 /// A function or block around a class.
-pub(crate) struct LocalScope<'a> {
+pub struct LocalScope<'a> {
     pub span: Span,
     pub bindings: std::vec::Vec<LocalBinding<'a>>,
 }
 
 /// Every declaration of a file by its symbol, and where its scopes are.
 #[derive(Default)]
-pub(crate) struct EnclosingBindings<'a> {
+pub struct EnclosingBindings<'a> {
     declarations: FxHashMap<SymbolId, std::vec::Vec<(LocalDeclaration<'a>, Span)>>,
     scopes: FxHashMap<ScopeId, Span>,
     /// The nodes being visited, outermost first.

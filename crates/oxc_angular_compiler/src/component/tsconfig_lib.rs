@@ -78,13 +78,13 @@ pub(crate) fn iterator_has_value(path: &Path) -> IteratorValue {
 
 /// Whether the tsconfig at `path` sets `isolatedModules`. `false` when it
 /// can't be read.
-pub(crate) fn isolated_modules(path: &Path) -> bool {
+pub fn isolated_modules(path: &Path) -> bool {
     options_of(path).isolated_modules
 }
 
 /// Whether the tsconfig at `path` sets `importHelpers`. `false` when it
 /// can't be read.
-pub(crate) fn import_helpers(path: &Path) -> bool {
+pub fn import_helpers(path: &Path) -> bool {
     options_of(path).import_helpers
 }
 

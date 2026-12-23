@@ -1815,7 +1815,7 @@ fn get_property_key_name<'a>(key: &PropertyKey<'a>) -> Option<Ident<'a>> {
 /// The error ngtsc's `extractClassMetadata` has for a class with two decorated
 /// members of one name, such as a getter and its setter: `propDecorators` can
 /// only list one.
-pub(crate) fn duplicate_decorated_members_error<'a>(
+pub fn duplicate_decorated_members_error<'a>(
     allocator: &'a Allocator,
     class: &'a Class<'a>,
 ) -> Option<OxcDiagnostic> {
