@@ -65,7 +65,9 @@ groups when it has several causes. Each group has a category:
 
 - `DIVERGENCE`: Oxc behaves differently, or does not support an option. The groups whose names
   start with `documented-` are deliberate; their reasons name the entry in `known-differences.ts`.
-- `needs-type-checker`: the spec asks for something only type checking gives.
+  Others that are deliberate say so.
+- `needs-type-checker`: the spec asks for something only type checking gives, or for something
+  ngtsc finds in that phase with the directives of the whole program.
 - `api-not-applicable`: it tests an ngtsc API Oxc has no counterpart of (docs extraction, the
   indexer, the `xi18n` command, the `TemplateTypeChecker`, reuse of a `ts.Program`).
 - `cosmetic`: the output differs only in how the same syntax is printed. There are none: `print.ts`

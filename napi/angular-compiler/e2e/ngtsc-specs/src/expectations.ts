@@ -7,7 +7,8 @@ import type { Backend } from './suites.ts'
 /**
  * Why a spec is known to fail.
  *
- * - `needs-type-checker`: it asks for a diagnostic, or information, that only type checking gives.
+ * - `needs-type-checker`: it asks for a diagnostic, or information, that only type checking gives,
+ *   or that ngtsc finds in that phase with the directives of the whole program.
  * - `api-not-applicable`: it tests an API of ngtsc's that Oxc has no counterpart of, such as docs
  *   extraction, the indexer, the `xi18n` command or the reuse of a `ts.Program`.
  * - `cosmetic`: the output differs only in how the same syntax is printed. `print.ts` should make
