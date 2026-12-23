@@ -829,3 +829,24 @@ fn a_trigger_without_the_element_it_names_was_an_error() {
     }
     check("19.2.14", "@defer (hydrate on hover) {a}", &["i0.ɵɵdeferHydrateOnHover();"]);
 }
+
+#[test]
+fn void_in_a_literal_is_supported_since_22_3() {
+    for expression in ["[a, void 1]", "{a: a, b: void 1}", "[void 1]", "[a, [void 1]]"] {
+        let template = format!("{{{{ {expression} }}}}");
+        let error = "PureFunctionConstant does not handle expressions of type VoidExpr";
+        for version in ["20.3.7", "21.2.10", "22.2.4", "22.3.0-next.4"] {
+            assert_eq!(
+                compile(version, &template, ""),
+                Err(vec![error.to_string()]),
+                "{version} {template}"
+            );
+        }
+        for version in ["22.3.0-rc.0", LATEST] {
+            check(version, &template, &["void1"]);
+        }
+        // A listener keeps the literal as it is.
+        check("20.3.7", &format!(r#"<b (x)="f({expression})"></b>"#), &["void1"]);
+    }
+    check(LATEST, "{{ [void 1] }}{{ [void 2] }}", &["=>[void1]", "=>[void2]"]);
+}

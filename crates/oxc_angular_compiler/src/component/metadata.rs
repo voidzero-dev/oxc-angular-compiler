@@ -803,6 +803,14 @@ impl AngularVersion {
             && self.cmp_release(&Self::new(20, 2, 0).with_prerelease(Prerelease::Next(2))).is_ge()
     }
 
+    /// Check if this version's constant pool has a key for `void a`. Before, Angular throws for
+    /// one in an array or object literal of a template (`[a, void 1]`).
+    ///
+    /// First in 22.3.0-rc.0 (`GenericKeyFn` of the published `@angular/compiler` packages).
+    pub fn pools_void_expressions(&self) -> bool {
+        self.fixed_since(&[Self::new(22, 3, 0).with_prerelease(Prerelease::Rc(0))])
+    }
+
     /// Check if this version reports a `[]` / `()` host key ("Property name
     /// is missing in binding" / "Event name is missing in binding").
     ///
