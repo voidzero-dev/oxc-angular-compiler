@@ -304,7 +304,7 @@ pub fn link_run(sourcemap: bool) -> Run {
             &Allocator::default(),
             &input.text,
             &input.path,
-            &LinkOptions { angular_version: Some(version()), sourcemap },
+            &LinkOptions { angular_version: Some(version()), sourcemap, ..LinkOptions::default() },
         );
         let mut code = result.code;
         for error in &result.errors {
