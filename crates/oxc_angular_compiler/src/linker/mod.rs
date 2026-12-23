@@ -442,7 +442,7 @@ impl<'a> DeclarationCollector<'_, 'a> {
                 // The IIFE only declares the constants and child template functions
                 // of the pure define call, so it is pure too: without the annotation
                 // bundlers would keep unused classes
-                format!("/*@__PURE__*/ (() => {{\n{statements}\nreturn {definition};\n}})()")
+                format!("/*@__PURE__*/ (function () {{\n{statements}\nreturn {definition};\n}})()")
             };
             return Ok(linked_call(call, replacement));
         };
@@ -1192,7 +1192,7 @@ fn link_ng_module(meta: AstObject<'_>, source: &str, ns: &str) -> Result<String,
         format!("/*@__PURE__*/ {ns}.\u{0275}\u{0275}defineNgModule({{ {} }})", parts.join(", "));
     Ok(match id {
         Some(id) => format!(
-            "(() => {{ {ns}.\u{0275}\u{0275}registerNgModuleType({type_source}, {id}); return {define_call}; }})()"
+            "(function () {{ {ns}.\u{0275}\u{0275}registerNgModuleType({type_source}, {id}); return {define_call}; }})()"
         ),
         None => define_call,
     })
@@ -4309,7 +4309,7 @@ MyModule.ɵmod = i0.ɵɵngDeclareNgModule({ minVersion: "14.0.0", version: "20.0
             result.code
         );
         assert!(
-            result.code.contains("(() => {") && result.code.contains("})()"),
+            result.code.contains("(function () {") && result.code.contains("})()"),
             "Should be wrapped in an IIFE when id is present, got:\n{}",
             result.code
         );

@@ -546,7 +546,7 @@ i0.ɵɵngDeclareClassMetadata({ minVersion: "12.0.0", version: "21.0.0", ngImpor
     // `registerNgModuleType` is a side effect: only the define call inside the IIFE is pure.
     assert!(
         result.code.contains(
-            r#"(() => { i0.ɵɵregisterNgModuleType(Mod, "foo"); return /*@__PURE__*/ i0.ɵɵdefineNgModule("#
+            r#"(function () { i0.ɵɵregisterNgModuleType(Mod, "foo"); return /*@__PURE__*/ i0.ɵɵdefineNgModule("#
         ),
         "{}",
         result.code
@@ -572,8 +572,8 @@ class D {
 })(core);
 "#;
     let result = link(&allocator, code, "test.mjs");
-    assert!(result.code.contains("static ɵcmp = /*@__PURE__*/ (() => {"), "{}", result.code);
-    assert!(result.code.contains("static ɵdir = /*@__PURE__*/ (() => {"), "{}", result.code);
+    assert!(result.code.contains("static ɵcmp = /*@__PURE__*/ (function () {"), "{}", result.code);
+    assert!(result.code.contains("static ɵdir = /*@__PURE__*/ (function () {"), "{}", result.code);
     assert!(result.code.contains("return /*@__PURE__*/ i0.ɵɵdefineComponent("), "{}", result.code);
     assert!(result.code.contains("return /*@__PURE__*/ i0.ɵɵdefineDirective("), "{}", result.code);
 }

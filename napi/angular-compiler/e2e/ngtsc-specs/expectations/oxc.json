@@ -1891,16 +1891,6 @@
     }
   },
   {
-    "id": "linker-functions",
-    "category": "DIVERGENCE",
-    "reason": "The linker wraps the `ɵmod` of an NgModule with an `id` in an arrow function; ngtsc writes `function () { … }`.",
-    "specs": {
-      "compliance/linked": [
-        "compliance tests (linked compile) [r3_compiler_compliance/ng_modules] should define a basic NgModule (linked)"
-      ]
-    }
-  },
-  {
     "id": "linker-jit-mode",
     "category": "DIVERGENCE",
     "reason": "The linker does not support `linkerJitMode`, which keeps the lists of `ɵɵdefineNgModule` as arrays instead of functions.",
