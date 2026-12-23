@@ -87,7 +87,8 @@ impl<'t, 'a> TcbIfBlockOp<'t, 'a> {
         index: usize,
         expression_scopes: &[Scope],
     ) -> Option<String> {
-        let mut guard: Option<String> = None;
+        // Each further comparison puts those before it in parentheses.
+        let mut guard = "(".repeat(expression_scopes.len().checked_sub(1)?);
 
         // Since event listeners are inside callbacks, type narrowing doesn't apply to them anymore.
         // To recreate the behavior, we generate an expression that negates all the values of the
@@ -98,31 +99,30 @@ impl<'t, 'a> TcbIfBlockOp<'t, 'a> {
         // Branches without an expression have no scope: that is the last one.
         for (at, (branch, &scope)) in self.block.branches.iter().zip(expression_scopes).enumerate()
         {
-            let mut comparison = String::new();
+            if at > 0 {
+                guard.push_str(") && (");
+            }
             // The expressions of the preceding branches have to be negated
             // (e.g. `expr` becomes `!(expr)`) when comparing in the guard, except
             // for the branch's own expression which is preserved as is.
             if at != index {
-                comparison.push_str("!(");
+                guard.push_str("!(");
             }
 
             // We need to recreate the expression and mark it to be ignored for diagnostics,
             // because it was already checked as a part of the block's condition and we don't
             // want it to produce a duplicate diagnostic.
-            let mut comments = push_condition(tcb, &mut comparison, branch, scope, scope);
+            let mut comments = push_condition(tcb, &mut guard, branch, scope, scope);
             comments.ignores_diagnostics = true;
-            comments.push_to(&mut comparison);
+            comments.push_to(&mut guard);
             if at != index {
-                comparison.push(')');
+                guard.push(')');
             }
-
-            // Finally add the expression to the guard with an && operator.
-            guard = Some(match guard {
-                None => comparison,
-                Some(guard) => format!("({guard}) && ({comparison})"),
-            });
+            if at > 0 {
+                guard.push(')');
+            }
         }
-        guard
+        Some(guard)
     }
 }
 

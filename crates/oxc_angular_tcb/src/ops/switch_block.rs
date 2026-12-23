@@ -86,13 +86,7 @@ impl<'t, 'a> TcbSwitchOp<'t, 'a> {
     ) -> Option<String> {
         // For non-default cases, the guard needs to compare against the case value, e.g.
         // `switchExpression === caseExpression`.
-        let has_default = group.cases.iter().any(|case| case.expression.is_none());
-        let mut guard: Option<String> = None;
-        if !has_default {
-            push_comparisons(tcb, scope, group, switch_value, false, &mut guard);
-            return guard;
-        }
-
+        //
         // To fully narrow the type in the default case, we need to generate an expression that
         // negates the values of all of the other expressions. For example:
         // @switch (expr) {
@@ -101,41 +95,30 @@ impl<'t, 'a> TcbSwitchOp<'t, 'a> {
         //   @default {}
         // }
         // Will produce the guard `expr !== 1 && expr !== 2`.
-        for current_group in &self.block.groups {
-            if !std::ptr::eq(current_group, group) {
-                push_comparisons(tcb, scope, current_group, switch_value, true, &mut guard);
+        let has_default = group.cases.iter().any(|case| case.expression.is_none());
+        let (operator, separator) =
+            if has_default { (" !== ", ") && (") } else { (" === ", ") || (") };
+        let groups = self.block.groups.iter();
+        let compared = groups.filter(|current| std::ptr::eq(*current, group) != has_default);
+        let cases = compared.flat_map(|group| &group.cases);
+        let expressions: Vec<_> = cases.filter_map(|case| case.expression.as_ref()).collect();
+
+        // Each further comparison puts those before it in parentheses.
+        let mut guard = "(".repeat(expressions.len().checked_sub(1)?);
+        for (index, expression) in expressions.into_iter().enumerate() {
+            if index > 0 {
+                guard.push_str(separator);
+            }
+            guard.push_str(switch_value);
+            guard.push_str(operator);
+            // The expression needs to be ignored for diagnostics since it has been checked already.
+            let mut comments = push_tcb_expression(expression, &mut guard, tcb, scope);
+            comments.ignores_diagnostics = true;
+            comments.push_to(&mut guard);
+            if index > 0 {
+                guard.push(')');
             }
         }
-        guard
-    }
-}
-
-/// Extends a guard by comparisons with the cases of a group: to be equal to one of them, or
-/// different from each.
-fn push_comparisons<'t, 'a>(
-    tcb: &mut Context<'_, 't, 'a>,
-    scope: Scope,
-    group: &'t R3SwitchBlockCaseGroup<'a>,
-    switch_value: &str,
-    is_negated: bool,
-    guard: &mut Option<String>,
-) {
-    let (operator, separator) = if is_negated { (" !== ", ") && (") } else { (" === ", ") || (") };
-    for expression in group.cases.iter().filter_map(|case| case.expression.as_ref()) {
-        let mut source = match guard.take() {
-            None => String::new(),
-            Some(guard) => format!("({guard}{separator}"),
-        };
-        let is_first = source.is_empty();
-        source.push_str(switch_value);
-        source.push_str(operator);
-        // The expression needs to be ignored for diagnostics since it has been checked already.
-        let mut comments = push_tcb_expression(expression, &mut source, tcb, scope);
-        comments.ignores_diagnostics = true;
-        comments.push_to(&mut source);
-        if !is_first {
-            source.push(')');
-        }
-        *guard = Some(source);
+        Some(guard)
     }
 }
