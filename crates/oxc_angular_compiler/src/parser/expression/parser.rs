@@ -133,6 +133,8 @@ pub struct Parser<'a> {
     /// text: Angular's `offset`, which its "Expected identifier for property access"
     /// location adds to a span end. 0 elsewhere.
     interpolation_offset: usize,
+    /// The same in bytes. See `absolute_span_of_token`.
+    interpolation_start: u32,
     /// The input that error messages print, when it is not `source`: for an expression
     /// of an interpolation without a token, Angular prints the whole text.
     error_input: Option<&'a str>,
@@ -220,6 +222,7 @@ impl<'a> Parser<'a> {
             action_mode: false,
             interpolation_spans: std::vec::Vec::new(),
             interpolation_offset: 0,
+            interpolation_start: 0,
             error_input: None,
             max_depth: depth_limits().expression,
             nesting: 0,
@@ -336,6 +339,8 @@ impl<'a> Parser<'a> {
     #[must_use]
     pub fn with_interpolation_offset(mut self, offset: usize) -> Self {
         self.interpolation_offset = offset;
+        // A little off behind characters outside ASCII, where the callers count UTF-16 units.
+        self.interpolation_start = offset as u32;
         self
     }
 
@@ -797,6 +802,7 @@ impl<'a> Parser<'a> {
                     );
                     utf16_cursor.0 = expr_start;
                     expr_parser.interpolation_offset = utf16_cursor.1;
+                    expr_parser.interpolation_start = expr_start as u32;
                     let interpolation_span = self.interpolation_spans.get(expressions.len());
                     if interpolation_span.is_none() {
                         expr_parser.error_input = Some(self.source);
@@ -868,13 +874,6 @@ impl<'a> Parser<'a> {
         self.tokens.get(self.index)
     }
 
-    /// Returns the end position of the previous token.
-    /// This is used for ImplicitReceiver spans which should cover the whitespace
-    /// between the previous token and the current identifier.
-    fn previous_end(&self) -> u32 {
-        if self.index > 0 { self.tokens.get(self.index - 1).map(|t| t.end).unwrap_or(0) } else { 0 }
-    }
-
     /// Advances to the next token.
     fn advance(&mut self) {
         if self.index < self.tokens.len() {
@@ -905,6 +904,16 @@ impl<'a> Parser<'a> {
             std::mem::swap(&mut start, &mut end);
         }
         ParseSpan::new(start, end)
+    }
+
+    /// The source span from `token` to `end` as Angular has it for parameters of arrow functions
+    /// and regular expressions: it takes `token.index`, which leaves out where the expression of
+    /// an interpolation is in its text. The span then starts too early, by at least the `{{`.
+    fn absolute_span_of_token(&self, token: &Token<'a>, end: u32) -> AbsoluteSourceSpan {
+        AbsoluteSourceSpan::new(
+            (self.absolute_offset + token.index).saturating_sub(self.interpolation_start),
+            self.absolute_offset + end,
+        )
     }
 
     /// Creates absolute span and source_span together.
@@ -2209,7 +2218,7 @@ impl<'a> Parser<'a> {
     /// Creates an arrow function parameter from an identifier token.
     fn get_arrow_function_identifier_arg(&self, token: &Token<'a>) -> ArrowFunctionParameter<'a> {
         let span = ParseSpan::new(token.index, token.end);
-        let source_span = span.to_absolute(self.absolute_offset);
+        let source_span = self.absolute_span_of_token(token, token.end);
         ArrowFunctionParameter { name: token.str_value.clone(), span, source_span }
     }
 
@@ -2399,7 +2408,7 @@ impl<'a> Parser<'a> {
             // Identifier
             if token.is_identifier() {
                 // Get prev_end before consuming the token
-                let prev_end = self.previous_end();
+                let prev_end = self.current_end_index();
                 self.advance();
                 // Angular reads it as a member access, which ends the writable context
                 // around it too: after the `b` in `a[b = ) = c]`, an `=` is no recovery point.
@@ -2616,7 +2625,7 @@ impl<'a> Parser<'a> {
         };
 
         let span = ParseSpan::new(start, end);
-        let source_span = span.to_absolute(self.absolute_offset);
+        let source_span = self.absolute_span_of_token(&token, end);
 
         let regex = RegularExpressionLiteral { span, source_span, body, flags };
         AngularExpression::RegularExpressionLiteral(Box::new_in(regex, &self.allocator))
@@ -2714,8 +2723,6 @@ impl<'a> Parser<'a> {
 
             // Identifier key
             if token.is_identifier() || token.is_keyword() {
-                // Capture prev_end before advancing
-                let prev_end = self.previous_end();
                 self.advance();
                 let key_name = token.str_value.clone();
 
@@ -2728,13 +2735,9 @@ impl<'a> Parser<'a> {
                         quoted: false,
                         is_shorthand_initialized: true,
                     });
-                    // Create property read for shorthand
-                    // ImplicitReceiver spans from previous token end to current token start
-                    // This covers any whitespace between tokens (Angular behavior)
-                    let implicit_span = ParseSpan::new(prev_end, token.index);
-                    let implicit_source_span = implicit_span.to_absolute(self.absolute_offset);
-                    let implicit =
-                        ImplicitReceiver { span: implicit_span, source_span: implicit_source_span };
+                    // Create property read for shorthand. Angular gives its receiver the span of
+                    // the key.
+                    let implicit = ImplicitReceiver { span, source_span };
                     let receiver =
                         AngularExpression::ImplicitReceiver(Box::new_in(implicit, &self.allocator));
                     let name_span = source_span;

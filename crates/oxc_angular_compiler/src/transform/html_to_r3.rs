@@ -5532,12 +5532,13 @@ impl<'a> HtmlToR3Transform<'a> {
         }
     }
 
-    /// Creates an empty expression placeholder.
+    /// Creates the expression of an empty text at the start of `span`: an attribute without a value has none, and `span`
+    /// is then that of the attribute.
     fn create_empty_expression(&self, span: Span) -> AngularExpression<'a> {
         AngularExpression::Empty(Box::new_in(
             crate::ast::expression::EmptyExpr {
-                span: ParseSpan::new(0, span.size()),
-                source_span: AbsoluteSourceSpan::new(span.start, span.end),
+                span: ParseSpan::new(0, 0),
+                source_span: AbsoluteSourceSpan::new(span.start, span.start),
             },
             &self.allocator,
         ))
