@@ -23,9 +23,9 @@ describe('the code frame of a long line', () => {
     expect(lines[3].trim()).toMatch(/^: +\^\^\^$/)
     expect(lines[3].indexOf('^')).toBe(lines[2].indexOf('d +'))
     expect(lines[4]).toBe(' 3 | export class X {}')
-    // The offsets are the ones in the file, in bytes.
+    // The offsets are the ones in the file, in UTF-16 units too.
     const [label] = error.labels
-    expect(Buffer.from(source).subarray(label.start, label.end).toString()).toBe('d +')
+    expect(source.slice(label.start, label.end)).toBe('d +')
   })
 
   it('takes about as much space for each of many errors', () => {
