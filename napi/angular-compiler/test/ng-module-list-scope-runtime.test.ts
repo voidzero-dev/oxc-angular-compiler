@@ -123,6 +123,25 @@ describe('NgModule scope read across files, with ngJitMode = false', () => {
 
   it('keeps a list with an entry it cannot read as written, next to a read one', () => {
     const { dir, code } = build({
+      dep: `${DEP}
+        export function other() { return OtherModule; }`,
+      app: `
+        import { Component, Directive, NgModule } from '@angular/core';
+        import * as dep from './dep';
+        @Component({ selector: 'c', template: '<i d o l></i>', standalone: false }) export class C {}
+        @NgModule({ declarations: [C, Later], imports: [...dep.DEP_LIST, dep.other()] })
+        export class M {}
+        @Directive({ selector: '[l]', standalone: false }) export class Later {}
+      `,
+    })
+    expect(code.app.replace(/\s+/g, '')).toContain(
+      'ɵɵsetNgModuleScope(M,{declarations:()=>[C,Later],imports:[...dep.DEP_LIST,dep.other()]})',
+    )
+    expect(directiveNames(dir, 'app')).toBe('C,D,Later,O')
+  })
+
+  it("reads what a function of the file returns, as ngtsc's evaluator does", () => {
+    const { dir, code } = build({
       dep: DEP,
       app: `
         import { Component, Directive, NgModule } from '@angular/core';
@@ -134,8 +153,9 @@ describe('NgModule scope read across files, with ngJitMode = false', () => {
         @Directive({ selector: '[l]', standalone: false }) export class Later {}
       `,
     })
+    // ngtsc writes `[i1.DepModule, dep.OtherModule]`.
     expect(code.app.replace(/\s+/g, '')).toContain(
-      'ɵɵsetNgModuleScope(M,{declarations:()=>[C,Later],imports:[...dep.DEP_LIST,other()]})',
+      'ɵɵsetNgModuleScope(M,{declarations:()=>[C,Later],imports:()=>[i1.DepModule,i1.OtherModule]})',
     )
     expect(directiveNames(dir, 'app')).toBe('C,D,Later,O')
   })
