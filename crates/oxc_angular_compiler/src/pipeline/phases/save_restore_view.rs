@@ -25,6 +25,8 @@ use crate::ir::ops::{CreateOp, UpdateOp, UpdateOpBase, UpdateVariableOp, Variabl
 use crate::output::ast::{OutputExpression, ReadVarExpr};
 use crate::pipeline::compilation::ComponentCompilationJob;
 
+use super::generate_variables::declares_references;
+
 /// Generates save/restore view context operations.
 ///
 /// This phase ensures that listeners in embedded views can properly access
@@ -135,18 +137,9 @@ fn process_arrow_functions_in_view(
                     // Per Angular (save_restore_view.ts lines 56-75):
                     // - Embedded views always need restore view
                     // - Root views need restore if accessing local refs or context lets
-                    let mut result = !is_root;
-
-                    if !result {
-                        for op in func.ops.iter() {
-                            if arrow_fn_op_needs_restore_view(op) {
-                                result = true;
-                                break;
-                            }
-                        }
-                    }
-
-                    result
+                    !is_root
+                        || declares_references(view)
+                        || func.ops.iter().any(arrow_fn_op_needs_restore_view)
                 } else {
                     false
                 }
@@ -207,6 +200,7 @@ fn process_arrow_functions_in_view(
                 flags: VariableFlags::NONE,
                 view: Some(view_xref),
                 local: false,
+                unused: 0,
             });
 
             // Insert at the beginning of the arrow function's ops
@@ -267,6 +261,8 @@ fn process_view_listeners(job: &mut ComponentCompilationJob<'_>, view_xref: Xref
             return;
         };
 
+        // Angular's handler ops have variables for them (see `declares_references`).
+        let root_declares_references = is_root && declares_references(view);
         let mut info = Vec::new();
         let mut idx = 0;
         for op in view.create.iter() {
@@ -290,7 +286,8 @@ fn process_view_listeners(job: &mut ComponentCompilationJob<'_>, view_xref: Xref
                 // for ReferenceExpr or ContextLetReferenceExpr in handlerOps.
                 // In our IR, we also need to check handler_expression since we store
                 // the handler expression separately from handlerOps.
-                if is_root {
+                needs_restore |= root_declares_references;
+                if !needs_restore {
                     for handler_op in handler_ops.iter() {
                         needs_restore = needs_restore || check_needs_restore_view(handler_op);
                     }
@@ -415,6 +412,7 @@ fn add_restore_view_ops_only<'a>(
         flags: VariableFlags::NONE,
         view: Some(view_xref),
         local: false,
+        unused: 0,
     });
 
     handler_ops.insert(0, restore_var);
@@ -455,6 +453,7 @@ fn add_restore_view_to_listener<'a>(
         flags: VariableFlags::NONE,
         view: Some(view_xref),
         local: false,
+        unused: 0,
     });
 
     // Insert at the beginning of handler_ops

@@ -1293,6 +1293,7 @@ mod tests {
             flags: VariableFlags::NONE,
             view: Some(view_xref),
             local: false,
+            unused: 0,
         }
     }
 

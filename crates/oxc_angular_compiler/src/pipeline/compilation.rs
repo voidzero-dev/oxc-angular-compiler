@@ -371,6 +371,13 @@ impl<'a> ComponentCompilationJob<'a> {
         })
     }
 
+    /// Allocates `count` consecutive cross-reference IDs and returns the first.
+    pub fn allocate_xref_ids(&mut self, count: usize) -> XrefId {
+        let id = XrefId::new(self.next_xref_id);
+        self.next_xref_id += count as u32;
+        id
+    }
+
     /// Allocates a new cross-reference ID.
     pub fn allocate_xref_id(&mut self) -> XrefId {
         let id = XrefId::new(self.next_xref_id);
