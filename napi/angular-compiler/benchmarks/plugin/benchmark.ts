@@ -162,6 +162,7 @@ async function run(
     await Promise.all(Array.from({ length: concurrency }, work))
     const wall = performance.now() - start
     const { user, system } = process.cpuUsage(cpu)
+    const main = performance.eventLoopUtilization(loop).active
     // The plugins after the compiler get JavaScript.
     if (plugin.name === '@oxc-angular/vite' && !inPackage) {
       files = await Promise.all(
@@ -175,7 +176,7 @@ async function run(
       files: wanted.length,
       wall,
       cpu: (user + system) / 1000,
-      main: performance.eventLoopUtilization(loop).active,
+      main,
       hash: createHash('sha256').update(outputs.join('\0')).digest('hex').slice(0, 12),
     })
   }

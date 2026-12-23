@@ -1994,11 +1994,12 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           // relative, so absolutize them against the component's directory.
           const componentDir = dirname(id)
           const { templates, styles } = plainResources(resources)
+          // The URLs that look like the path of a file read. Not looked up in
+          // the objects themselves: there can be thousands of paths.
+          const rootedUrls = [...Object.keys(templates), ...Object.keys(styles)].filter(isAbsolute)
           const allDeps = dependencies.concat(
             result.dependencies.map((dep) =>
-              isAbsolute(dep) && !(dep in templates) && !(dep in styles)
-                ? dep
-                : resourcePath(componentDir, dep),
+              isAbsolute(dep) && !rootedUrls.includes(dep) ? dep : resourcePath(componentDir, dep),
             ),
           )
 
