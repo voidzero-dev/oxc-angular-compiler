@@ -8639,7 +8639,14 @@ impl<'s> TemplateOrigin<'s> {
         if metadata.template.as_ref().is_none_or(|inline| inline.as_str() != template) {
             return Self::Unknown;
         }
-        let Some(span) = metadata.template_span else { return Self::Unknown };
+        metadata
+            .template_span
+            .map_or(Self::Unknown, |span| Self::of_literal(template, path, source, span))
+    }
+
+    /// The origin of a `template` that is the string or template literal of `source` whose text,
+    /// without its quotes, is at `span`.
+    fn of_literal(template: &str, path: &'s str, source: &'s str, span: Span) -> Self {
         let Some(raw) = source.get(span.start as usize..span.end as usize) else {
             return Self::Unknown;
         };
@@ -11471,6 +11478,8 @@ pub struct LinkerTemplateSyntax {
 /// (and the earlier declarations of the scope) pooled, from `shared_pool` (see
 /// [`compile_host_bindings_for_linker`]), which gets what the template pools.
 ///
+/// `template_literal` is the file and the span of the string in it that `template` is the value of.
+///
 /// `has_directive_dependencies` is Angular's linker's `!isStandalone` or a directive,
 /// component or NgModule dependency. A `@defer` block with a dependency function counts too,
 /// and without any the template is compiled in DomOnly mode. `legacy_optional_chaining` is
@@ -11478,6 +11487,7 @@ pub struct LinkerTemplateSyntax {
 pub fn compile_template_for_linker<'a>(
     allocator: &'a Allocator,
     template: &'a str,
+    template_literal: (&str, Span),
     component_name: &str,
     file_path: &str,
     syntax: &LinkerTemplateSyntax,
@@ -11493,6 +11503,10 @@ pub fn compile_template_for_linker<'a>(
     use oxc_allocator::FromIn;
 
     let mut diagnostics = std::vec::Vec::new();
+    let template_origin = || {
+        let (source, Span { start, end, .. }) = template_literal;
+        TemplateOrigin::of_literal(template, file_path, source, Span::new(start + 1, end - 1))
+    };
 
     // Stage 1: Parse HTML
     let parse_options = ParseTemplateOptions {

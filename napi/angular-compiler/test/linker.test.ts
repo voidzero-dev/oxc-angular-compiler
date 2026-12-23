@@ -723,7 +723,8 @@ describe('linker: template errors', () => {
   const id = 'node_modules/x-preview/fesm2022/x-preview.mjs'
   const v20_1_4 = { major: 20, minor: 1, patch: 4 }
   const message =
-    'Errors found in the template:\nUnsupported expression in a two-way binding (line 1, column 8 of the template)'
+    'Errors found in the template:\nUnsupported expression in a two-way binding ' +
+    `(${id}:12:23)`
   // A Rollup plugin context whose `error` throws, as Rollup's does.
   const context = {
     fs: { readFile: async () => TWO_WAY_SAFE_READ_COMPONENT },

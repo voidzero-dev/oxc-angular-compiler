@@ -2234,6 +2234,7 @@ fn link_component<'a>(
     let template_output = crate::component::compile_template_for_linker(
         allocator,
         allocator.alloc_str(&template),
+        (source, template_value.span()),
         ty.name,
         filename,
         &syntax,

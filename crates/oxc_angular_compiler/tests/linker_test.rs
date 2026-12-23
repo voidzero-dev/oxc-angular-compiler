@@ -1709,7 +1709,11 @@ fn test_link_reports_a_template_error() {
     assert_eq!(
         errors,
         [(
-            "Errors found in the template:\nUnsupported expression in a two-way binding (line 1, column 8 of the template)".to_string(),
+            format!(
+                "Errors found in the template:\nUnsupported expression in a two-way binding \
+                 (lib.mjs:4:{})",
+                template_column + 8
+            ),
             Some(format!("lib.mjs:4:{template_column}")),
         )]
     );
@@ -1784,15 +1788,20 @@ fn test_link_reports_a_template_error_and_links_the_rest() {
         "{:?}",
         result.errors
     );
-    // An expression error is reported once, at its `{{ }}` (line 2, column 1 in Angular's
-    // `parseTemplate`).
+    // An expression error is reported once, at its `{{ }}`.
     let code = code.replace("<div></span>", "<p>\\n{{ a + }}</p>");
     let result = link(&allocator, &code, "lib.mjs");
     assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+    let (line, text) = code.lines().enumerate().find(|(_, line)| line.contains("{{")).unwrap();
+    let column = text[..text.find("{{").unwrap()].chars().count();
     assert_eq!(
         result.errors[0].message,
-        "Errors found in the template:\nUnexpected end of expression:  a +  at the end of the \
-         expression [ a + ] (line 2, column 1 of the template)"
+        format!(
+            "Errors found in the template:\nParser Error: Unexpected end of expression:  a +  at \
+             the end of the expression [ a + ] in lib.mjs@{line}:{column} (lib.mjs:{}:{})",
+            line + 1,
+            column + 1
+        )
     );
 }
 
@@ -1826,12 +1835,11 @@ fn test_link_reports_host_binding_errors() {
                 r#"{ listeners: { "click": "$any()" } }"#,
                 "The $any builtin function expects exactly one argument.".to_string(),
             ),
-            // An expression's errors (without Angular's `Parser Error: ` prefix
-            // and position suffix, as for a template).
             (
                 r#"{ properties: { id: "a | b", "@t": "a | b" }, listeners: { x: "", y: "a b" } }"#,
-                "Empty expressions are not allowed\nUnexpected token 'b' at column 3 in [a b]\n\
-                 Host binding expression cannot contain pipes[a | b]"
+                "Empty expressions are not allowed\nParser Error: Unexpected token 'b' at column 3 \
+                 in [a b] in lib.mjs@3:{column}\nParser Error: Host binding expression cannot \
+                 contain pipes[a | b] in lib.mjs@3:{column}"
                     .to_string(),
             ),
         ] {
@@ -1840,10 +1848,11 @@ fn test_link_reports_host_binding_errors() {
             let result = link(&allocator, &code, "lib.mjs");
             let messages: Vec<String> =
                 result.errors.iter().map(|e| e.message.to_string()).collect();
-            assert_eq!(messages, [expected.clone()], "{kind} {host}");
-            let help = result.errors[0].help.as_deref().unwrap_or_default();
             let line = code.lines().nth(3).unwrap();
             let column = line[..line.find("host: ").unwrap()].chars().count() + 7;
+            let expected = expected.replace("{column}", &(column - 1).to_string());
+            assert_eq!(messages, [expected], "{kind} {host}");
+            let help = result.errors[0].help.as_deref().unwrap_or_default();
             assert_eq!(help, format!("lib.mjs:4:{column}"), "{kind} {host}");
             assert!(result.code.contains(&format!("ɵɵngDeclare{kind}")), "{kind} {host}: not kept");
         }

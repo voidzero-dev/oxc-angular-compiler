@@ -99,11 +99,11 @@ fn the_position_of_a_host_counts_from_1() {
 
 #[test]
 fn the_linker_places_them_in_the_declaration() {
-    let errors = |fields: &str| {
+    let errors = |kind: &str, fields: &str| {
         let allocator = Allocator::default();
         let code = format!(
             "import * as i0 from \"@angular/core\";\nexport class S {{}}\n\
-             S.ɵdir = i0.ɵɵngDeclareDirective({{ minVersion: \"12.0.0\", version: \"22.3.0\", ngImport: i0, type: S, selector: \"[x]\",\n  {fields} }});\n"
+             S.ɵdef = i0.ɵɵngDeclare{kind}({{ minVersion: \"12.0.0\", version: \"22.3.0\", ngImport: i0, type: S, selector: \"[x]\",\n  {fields} }});\n"
         );
         link(&allocator, &code, "/w/x.mjs")
             .errors
@@ -112,7 +112,12 @@ fn the_linker_places_them_in_the_declaration() {
             .collect::<Vec<_>>()
     };
     assert_eq!(
-        errors(r#"host: { listeners: { "click": "a b" } }"#),
+        errors("Directive", r#"host: { listeners: { "click": "a b" } }"#),
         ["Parser Error: Unexpected token 'b' at column 3 in [a b] in /w/x.mjs@3:8"]
+    );
+    assert_eq!(
+        errors("Component", r#"template: "<p>\n {{a b}}</p>""#),
+        ["Errors found in the template:\nParser Error: Unexpected token 'b' at column 3 in [a b] \
+          in /w/x.mjs@3:19 (/w/x.mjs:4:20)"]
     );
 }
