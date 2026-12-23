@@ -810,3 +810,22 @@ fn a_default_block_before_a_case() {
         check(version, template, &["===1)?1:((tmp_0_0===2)?2:0))"]);
     }
 }
+
+#[test]
+fn a_trigger_without_the_element_it_names_was_an_error() {
+    for (template, kind) in [
+        ("@defer (on viewport(nope)) {a}", 5),
+        ("@defer (on interaction(nope)) {a} @placeholder {<i></i>}", 4),
+        ("@defer (on hover(nope); prefetch on interaction(nope)) {a} @placeholder {<i></i>}", 3),
+    ] {
+        let error =
+            format!("Slot or view steps not set in trigger reification for trigger kind {kind}");
+        for version in ["19.2.14", "20.0.0"] {
+            assert_eq!(compile(version, template, ""), Err(vec![error.clone()]), "{template}");
+        }
+        for version in ["20.0.1", LATEST] {
+            check(version, template, &["(null,null);"]);
+        }
+    }
+    check("19.2.14", "@defer (hydrate on hover) {a}", &["i0.ɵɵdeferHydrateOnHover();"]);
+}

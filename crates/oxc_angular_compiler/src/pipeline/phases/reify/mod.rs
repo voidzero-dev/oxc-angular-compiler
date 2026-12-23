@@ -21,7 +21,7 @@ use std::cell::RefCell;
 
 use crate::AngularVersion;
 use crate::ast::expression::AngularExpression;
-use crate::ir::enums::BindingKind;
+use crate::ir::enums::{BindingKind, DeferOpModifierKind, DeferTriggerKind};
 use crate::ir::expression::{
     IrExpression, VisitorContextFlag, transform_expressions_in_create_op,
     transform_expressions_in_update_op,
@@ -32,6 +32,7 @@ use crate::output::ast::{
     LiteralArrayExpr, LiteralExpr, LiteralValue, OutputExpression, OutputStatement, ReadPropExpr,
     ReadVarExpr, ReturnStatement, clone_output_statement,
 };
+use crate::parser::TemplateSyntax;
 use crate::pipeline::compilation::{
     ComponentCompilationJob, HostBindingCompilationJob, TemplateCompilationMode,
     ViewCompilationUnit,
@@ -135,6 +136,9 @@ struct ReifyOptions {
     /// Whether `ɵɵlistener` takes `useCapture` before the global event target
     /// (before v20.0.0-next.3).
     listener_takes_use_capture: bool,
+    /// Whether a trigger without the element it names (`on hover(a)`) compiles, to `null`. It
+    /// came with triggers that need no `@placeholder` (v20.0.1+ / v20.1.0-next.0+).
+    unresolved_triggers: bool,
 }
 
 impl ReifyOptions {
@@ -148,6 +152,7 @@ impl ReifyOptions {
             aria: AriaBindings::new(version),
             supports_dom_template: version.is_none_or(|v| v.supports_dom_only_templates()),
             listener_takes_use_capture: version.is_some_and(|v| !v.listener_drops_use_capture()),
+            unresolved_triggers: TemplateSyntax::of(version).triggers_without_placeholder,
         }
     }
 }
@@ -925,6 +930,21 @@ fn reify_create_op<'a>(
             ))
         }
         CreateOp::DeferOn(defer_on) => {
+            if !ctx.options.unresolved_triggers
+                && defer_on.modifier != DeferOpModifierKind::Hydrate
+                && matches!(
+                    defer_on.trigger,
+                    DeferTriggerKind::Hover
+                        | DeferTriggerKind::Interaction
+                        | DeferTriggerKind::Viewport
+                )
+                && (defer_on.target_slot.is_none() || defer_on.target_slot_view_steps.is_none())
+            {
+                diagnostics.push(OxcDiagnostic::error(format!(
+                    "Slot or view steps not set in trigger reification for trigger kind {}",
+                    defer_on.trigger as u32
+                )));
+            }
             // Emit deferOn instruction based on trigger kind
             let options = defer_on.options.as_ref().map(|expr| {
                 convert_ir_expression(allocator, core_namespace, expr, expressions, root_xref)
