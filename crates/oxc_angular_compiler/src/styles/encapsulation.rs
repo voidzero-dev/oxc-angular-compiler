@@ -89,28 +89,6 @@ const POLYFILL_HOST: &str = "-shadowcsshost";
 const POLYFILL_HOST_NO_COMBINATOR: &str = "-shadowcsshost-no-combinator";
 const POLYFILL_HOST_CONTEXT: &str = "-shadowcsscontext";
 
-/// Push a single UTF-8 character starting at byte position `i` from `source` into `result`.
-/// Returns the number of bytes consumed (1 for ASCII, 2-4 for multi-byte).
-///
-/// This replaces the incorrect `result.push(bytes[i] as char)` pattern which
-/// corrupts multi-byte UTF-8 characters by treating each byte as a Latin-1 codepoint.
-#[inline]
-fn push_utf8_char(result: &mut String, source: &str, i: usize) -> usize {
-    // Determine UTF-8 character width from the leading byte per RFC 3629.
-    let b = source.as_bytes()[i];
-    let width = if b < 0x80 {
-        1
-    } else if b < 0xE0 {
-        2
-    } else if b < 0xF0 {
-        3
-    } else {
-        4
-    };
-    result.push_str(&source[i..i + width]);
-    width
-}
-
 // =============================================================================
 // SafeSelector - Escapes problematic CSS patterns before processing
 // =============================================================================
@@ -297,7 +275,7 @@ pub fn shim_css_text_for_version(
     let before_v22 = angular_version.is_some_and(|v| v.expands_host_selector_lists());
     result = insert_polyfill_host(&result, before_v22);
     result = convert_colon_host(&result, before_v22);
-    result = convert_colon_host_context(&result, before_v22);
+    result = convert_colon_host_context(result, before_v22);
 
     // Step 5: Handle ::shadow and ::content (removed in v22)
     if legacy_polyfills {
@@ -361,13 +339,15 @@ pub fn shim_css_text_for_version(
 fn extract_comments(css: &str, extra_newline: bool) -> (String, Vec<String>) {
     let mut comments = Vec::new();
     let mut result = String::with_capacity(css.len());
-    let bytes = css.as_bytes();
-    let len = bytes.len();
+    let opening = memchr::memmem::Finder::new("/*");
     let mut i = 0;
 
-    while i < len {
+    while i < css.len() {
         // Check for comment start: /*
-        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+        let text = opening.find(&css.as_bytes()[i..]).map_or(&css[i..], |at| &css[i..i + at]);
+        result.push_str(text);
+        i += text.len();
+        if i < css.len() {
             let comment_start = i;
 
             // Find comment end: */. Angular's `/\/\*[\s\S]*?\*\//g` does not
@@ -415,8 +395,6 @@ fn extract_comments(css: &str, extra_newline: bool) -> (String, Vec<String>) {
             }
 
             result.push_str(&comment_placeholder(index));
-        } else {
-            i += push_utf8_char(&mut result, css, i);
         }
     }
 
@@ -688,7 +666,10 @@ fn top_level_rules(css: &str, css_nesting: bool) -> Vec<TopLevelRule> {
                 let mut block_end = bytes.len();
                 let mut depth = 1u32;
                 at += 1;
-                while at < bytes.len() {
+                while let Some(text) =
+                    bytes.get(at..).and_then(|rest| memchr::memchr3(b'\\', b'{', b'}', rest))
+                {
+                    at += text;
                     match bytes[at] {
                         b'\\' => at += 1,
                         b'{' if !hidden(at) => depth += 1,
@@ -696,7 +677,6 @@ fn top_level_rules(css: &str, css_nesting: bool) -> Vec<TopLevelRule> {
                             depth -= 1;
                             if depth == 0 {
                                 block_end = at;
-                                at += 1;
                                 break;
                             }
                         }
@@ -704,7 +684,7 @@ fn top_level_rules(css: &str, css_nesting: bool) -> Vec<TopLevelRule> {
                     }
                     at += 1;
                 }
-                at = at.min(bytes.len());
+                at = (block_end + 1).min(bytes.len());
                 push_rule(run, Some(block_start..block_end));
                 run_start = at;
             }
@@ -1191,7 +1171,14 @@ fn starts_with_ignore_ascii_case(s: &str, at: usize, pattern: &str) -> bool {
 /// ignoring ASCII case.
 fn find_ignore_ascii_case(s: &str, from: usize, pattern: &str) -> Option<usize> {
     let last = s.len().checked_sub(pattern.len())?;
-    (from..=last).find(|&at| starts_with_ignore_ascii_case(s, at, pattern))
+    let first = *pattern.as_bytes().first()?;
+    memchr::memchr2_iter(
+        first.to_ascii_lowercase(),
+        first.to_ascii_uppercase(),
+        s.as_bytes().get(from..=last)?,
+    )
+    .map(|at| from + at)
+    .find(|&at| starts_with_ignore_ascii_case(s, at, pattern))
 }
 
 /// Replace every occurrence of `pattern` (ASCII) for which `accept` holds on the
@@ -1389,8 +1376,11 @@ fn convert_colon_host(css: &str, expand_lists: bool) -> String {
 ///
 /// Like Angular, the whole stylesheet is split on top-level commas and each
 /// piece is rewritten on its own; the rewrite of a piece stops at the next `{`.
-fn convert_colon_host_context(css: &str, before_v22: bool) -> String {
-    split_on_top_level_commas(css, false)
+fn convert_colon_host_context(css: String, before_v22: bool) -> String {
+    if find_ignore_ascii_case(&css, 0, POLYFILL_HOST_CONTEXT).is_none() {
+        return css;
+    }
+    split_on_top_level_commas(&css, false)
         .into_iter()
         .map(|part| convert_colon_host_context_in_selector_part(part, before_v22))
         .collect::<Vec<_>>()
@@ -1637,7 +1627,20 @@ fn scope_selectors(css: &str, scoper: &mut SelectorScoper, depth: usize, result:
     // No comment handling here: `extract_comments` has replaced every closed
     // comment with a placeholder, and a `/*` that is never closed is plain
     // text to Angular's `_scopeCssText` too.
-    while let Some(c) = chars.next() {
+    loop {
+        // The text up to the next character with a meaning is copied at once.
+        let rest = chars.as_str();
+        let is_text = |b: &u8| !matches!(b, b'\\' | b'"' | b'\'' | b'@' | b'{' | b'}' | b';');
+        let text = &rest[..rest.bytes().take_while(is_text).count()];
+        if !text.is_empty() {
+            if in_at_rule_header {
+                at_rule_header.push_str(text);
+            }
+            sink!().push_str(text);
+            chars = rest[text.len()..].chars();
+        }
+        let Some(c) = chars.next() else { break };
+
         // A backslash outside a string escapes the next character, as in
         // Angular's `escapeInStrings` and `escapeBlocks`: `\'`, `\{`, `\}` and
         // `\@` (Tailwind's `.font-\[\'Inter\'\]`) open no string, block or
@@ -2743,6 +2746,11 @@ fn string_mask_from(css: &str, quote: Option<u8>) -> Vec<bool> {
     let mut quote = quote;
     let mut at = 0;
     while at < bytes.len() {
+        if quote.is_none() {
+            // Nothing before the next quote or backslash is in a string.
+            let Some(text) = memchr::memchr3(b'"', b'\'', b'\\', &bytes[at..]) else { break };
+            at += text;
+        }
         let b = bytes[at];
         if b == b'\\' {
             at += 2;
@@ -2859,6 +2867,9 @@ fn unindexed_comment_placeholders(s: &str) -> String {
 /// Whether a rule body holds a nested block (`rule.content.includes('{')`,
 /// braces inside strings excluded).
 fn has_nested_block(body: &str) -> bool {
+    if !body.contains('{') {
+        return false;
+    }
     let mask = string_mask(body);
     body.bytes().enumerate().any(|(at, b)| b == b'{' && !mask[at])
 }
