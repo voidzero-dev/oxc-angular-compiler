@@ -650,11 +650,30 @@ pub static PHASES: &[Phase] = &[
     },
 ];
 
+/// The phases that make the `ɵɵi18nExp()` of a view. An older version ran them right after
+/// `configureDeferInstructions` ([`crate::AngularVersion::makes_i18n_expressions_last`]).
+const I18N_EXPRESSION_PHASES: [&str; 5] = [
+    "convertI18nText",
+    "convertI18nBindings",
+    "removeUnusedI18nAttributesOps",
+    "assignI18nSlotDependencies",
+    "applyI18nExpressions",
+];
+
 /// Run all transformation phases for template compilation.
 pub fn transform_template(job: &mut ComponentCompilationJob<'_>) {
+    let i18n_first = job.angular_version.is_some_and(|v| !v.makes_i18n_expressions_last());
+    let is_i18n = |phase: &Phase| I18N_EXPRESSION_PHASES.contains(&phase.name);
     for phase in PHASES {
-        if matches!(phase.kind, CompilationJobKind::Template | CompilationJobKind::Both) {
+        if matches!(phase.kind, CompilationJobKind::Template | CompilationJobKind::Both)
+            && !(i18n_first && is_i18n(phase))
+        {
             (phase.run)(job);
+        }
+        if i18n_first && phase.name == "configureDeferInstructions" {
+            for phase in PHASES.iter().filter(|phase| is_i18n(phase)) {
+                (phase.run)(job);
+            }
         }
     }
 }

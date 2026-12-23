@@ -208,6 +208,17 @@ impl AngularVersion {
         self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Rc(1))).is_ge()
     }
 
+    /// Check if the `ɵɵi18nExp()` of a view are made after its `@let` declarations are optimized
+    /// (v20.0.0-rc.1+).
+    ///
+    /// Before, they were made first (`convertI18nText` to `applyI18nExpressions` ran before
+    /// `createVariadicPipes`), so a `@let` that needs no slot comes after the i18n block before it,
+    /// and they count for the names of temporary variables (verified against ngtsc 19.0.0, 19.2.17
+    /// and 20.0.7).
+    pub fn makes_i18n_expressions_last(&self) -> bool {
+        self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Rc(1))).is_ge()
+    }
+
     /// Check if the target of `name = value` is resolved like a read of the name
     /// (v20.1.0-next.0+).
     ///

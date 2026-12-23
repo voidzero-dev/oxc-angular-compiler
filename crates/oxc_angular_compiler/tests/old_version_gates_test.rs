@@ -595,3 +595,22 @@ fn custom_interpolation_markers_before_21() {
         assert_eq!(compile(config, "20.3.0", CompilationMode::Full).1, message);
     }
 }
+
+/// Before 20.0.0-rc.1 the `ɵɵi18nExp()` of a view were made before its `@let` declarations and
+/// temporary variables. Verified against ngtsc 19.2.17 and 20.0.7.
+#[test]
+fn i18n_expressions_come_first_before_20_0_0_rc_1() {
+    let template = "<p i18n>{{ a }}</p>@let b = a;{{ b }}";
+    let first = "i0.ɵɵadvance();i0.ɵɵi18nExp(ctx.a);i0.ɵɵi18nApply(1);constb_r1=ctx.a;i0.ɵɵadvance(2);i0.ɵɵtextInterpolate(b_r1);";
+    for version in ["19.0.0", "19.2.17", "20.0.0-rc.0"] {
+        assert_has(&full(template, version), first);
+    }
+    let last = "constb_r1=ctx.a;i0.ɵɵadvance();i0.ɵɵi18nExp(ctx.a);i0.ɵɵi18nApply(1);i0.ɵɵadvance();i0.ɵɵtextInterpolate(b_r1);";
+    for version in ["20.0.0-rc.1", "20.0.7"] {
+        assert_has(&full(template, version), last);
+    }
+
+    let template = "<p i18n>{{ a() }}</p>{{ c()?.d }}";
+    assert_has(&full(template, "19.2.17"), "lettmp_2_0;");
+    assert_has(&full(template, "20.0.7"), "lettmp_1_0;");
+}
