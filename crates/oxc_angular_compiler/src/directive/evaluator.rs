@@ -1185,6 +1185,10 @@ pub(crate) enum RefKind<'a> {
         /// `ns` of the `import * as ns` it is read off; the reference's name
         /// is then the export name `x`.
         namespace: Option<&'a str>,
+        /// For a namespace member, whether ngtsc has an expression in this
+        /// file to refer to it by (`getExpressionIn`): a variable that holds
+        /// it, or, since 22.3.2, `ns.x` itself.
+        nameable: bool,
     },
     /// An identifier with no declaration in this file that names a standard
     /// ECMAScript global (see [`ES_GLOBALS`]).
@@ -1415,11 +1419,24 @@ impl<'a> Value<'a> {
             Value::Reference { name, kind: RefKind::Import { namespace_member, .. } } => {
                 Value::Reference {
                     name,
-                    kind: RefKind::Import { namespace_member, local: None, namespace: None },
+                    kind: RefKind::Import {
+                        namespace_member,
+                        local: None,
+                        namespace: None,
+                        nameable: false,
+                    },
                 }
             }
             value => value,
         }
+    }
+
+    /// This value read by an expression that names it in this file.
+    fn with_name_in_file(mut self) -> Self {
+        if let Value::Reference { kind: RefKind::Import { nameable, .. }, .. } = &mut self {
+            *nameable = true;
+        }
+        self
     }
 
     /// Whether ngtsc's value is unknown: dynamic, or a name declared outside
@@ -1843,7 +1860,9 @@ impl<'s, 'a> Evaluator<'s, 'a> {
             Expression::NumericLiteral(n) => Value::Number(n.value),
             Expression::StringLiteral(s) => self.string(s.value),
             Expression::TemplateLiteral(tpl) => self.template(tpl, depth, frame),
-            Expression::Identifier(id) => self.identifier(id.name.as_str(), depth, frame),
+            Expression::Identifier(id) => {
+                self.identifier(id.name.as_str(), depth, frame).with_name_in_file()
+            }
             Expression::ParenthesizedExpression(e) => self.eval(&e.expression, depth, frame),
             Expression::TSAsExpression(e) => self.eval(&e.expression, depth, frame),
             Expression::TSNonNullExpression(e) => self.eval(&e.expression, depth, frame),
@@ -1996,7 +2015,13 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         frame: &Frame<'a>,
     ) -> Value<'a> {
         let object = self.eval(&m.object, depth, frame);
-        self.member(object, Key::Str(m.property.name.as_str()), depth)
+        // Only a member read off the `import * as ns` binding itself is named
+        // `ns.x`, not one of a variable holding the module.
+        let named = matches!((&m.object, &object),
+            (Expression::Identifier(id), Value::Module { local, .. }) if id.name == *local)
+            && self.consts.names_namespace_members();
+        let value = self.member(object, Key::Str(m.property.name.as_str()), depth);
+        if named { value.with_name_in_file() } else { value }
     }
 
     #[inline(never)]
@@ -2194,6 +2219,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                             namespace_member: false,
                             local: Some(name),
                             namespace: None,
+                            nameable: false,
                         },
                     }
                 }
@@ -2509,7 +2535,12 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                     let imported = matches!(left, TSTypeName::IdentifierReference(id)
                         if self.consts.scope().imports.contains_key(id.name.as_str()));
                     let kind = if imported {
-                        RefKind::Import { namespace_member: false, local: None, namespace: None }
+                        RefKind::Import {
+                            namespace_member: false,
+                            local: None,
+                            namespace: None,
+                            nameable: false,
+                        }
                     } else {
                         RefKind::Other
                     };
@@ -2747,6 +2778,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
                         namespace_member: true,
                         local: None,
                         namespace: Some(local),
+                        nameable: false,
                     },
                 }
             }
@@ -2875,10 +2907,15 @@ pub(crate) fn transform_error<'a>(
         } => {
             return clash();
         }
-        // ngtsc can't name `ns.f` in the compiled file.
-        Value::Reference { kind: RefKind::Import { namespace_member: true, .. }, .. } => {
+        // `ns.f`, unless ngtsc can't name it in the compiled file.
+        Value::Reference {
+            kind: RefKind::Import { namespace_member: true, nameable, .. }, ..
+        } => {
             return clash().or_else(|| {
-                Some((format!("Input transform function could not be referenced{suffix}"), node()))
+                (!nameable).then(|| {
+                    let message = "Input transform function could not be referenced";
+                    (format!("{message}{suffix}"), node())
+                })
             });
         }
         // A `declare function` of TypeScript's library: neither generic nor

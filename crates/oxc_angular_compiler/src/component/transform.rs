@@ -4964,6 +4964,7 @@ fn transform_angular_file_aot(
     let string_consts =
         with_imported_values(string_consts, cross_file_analyzer.as_ref(), path, options)
             .with_iterator_value(iterator_value);
+    let string_consts = string_consts.with_angular_version(options.angular_version);
 
     // ngtsc's source-file rules (validation/): initializer APIs used outside a
     // class member initializer (UNSUPPORTED_INITIALIZER_API_USAGE).
@@ -7798,6 +7799,7 @@ pub fn compile_component_hmr_update(
     let string_consts =
         with_imported_values(string_consts, cross_file_analyzer.as_ref(), path, options)
             .with_iterator_value(iterator_has_value(options, path));
+    let string_consts = string_consts.with_angular_version(options.angular_version);
 
     let default_class_names = [class_name];
     let compiled_class_names = input.compiled_class_names.unwrap_or(&default_class_names);

@@ -22,7 +22,9 @@
 use std::collections::{BTreeMap, HashMap};
 
 use oxc_allocator::Allocator;
-use oxc_angular_compiler::{TransformOptions, TransformResult, transform_angular_file};
+use oxc_angular_compiler::{
+    AngularVersion, TransformOptions, TransformResult, transform_angular_file,
+};
 use serde_json::Value;
 
 const FIXTURES: &str = include_str!("fixtures/decorator_metadata_ngtsc.json");
@@ -212,7 +214,11 @@ fn decorator_metadata_matches_ngtsc() {
             &allocator,
             "test.ts",
             source,
-            Some(&TransformOptions::default()),
+            // The version the snapshot was taken with.
+            Some(&TransformOptions {
+                angular_version: Some(AngularVersion::new(22, 1, 7)),
+                ..TransformOptions::default()
+            }),
             None,
         );
 
@@ -328,8 +334,13 @@ fn decorator_metadata_matches_ngtsc() {
 }
 
 fn transform(source: &str) -> TransformResult {
+    transform_for(source, None)
+}
+
+fn transform_for(source: &str, angular_version: Option<AngularVersion>) -> TransformResult {
     let allocator = Allocator::default();
-    transform_angular_file(&allocator, "test.ts", source, Some(&TransformOptions::default()), None)
+    let options = TransformOptions { angular_version, ..TransformOptions::default() };
+    transform_angular_file(&allocator, "test.ts", source, Some(&options), None)
 }
 
 /// Each error's message and the source text it points at.
@@ -934,22 +945,51 @@ export class Dir { @Input({transform: Utils.coerce}) x: any; }";
 }
 
 /// A transform read through a namespace import (`core.booleanAttribute`):
-/// ngtsc 22.1.7 reports that it can't reference it, at the declaration in
-/// @angular/core's `.d.ts`, which the snapshot can't record (see
+/// before 22.3.2 ngtsc reports that it can't reference it, at the declaration
+/// in @angular/core's `.d.ts`, which the snapshot can't record (see
 /// `probe: eval-nsImportMember`). oxc reports it on the expression.
+///
+/// Since 22.3.2 `ns.f` itself is a name for it, wherever in the file it is
+/// written. `f['x']` and a member of a variable that holds the module aren't,
+/// but a variable that holds the function is one in every version.
 #[test]
-fn namespace_imported_transform_cannot_be_referenced() {
-    let source = "import {Directive, Input} from '@angular/core';
+fn namespace_imported_transform_is_referenced_by_its_expression() {
+    let error = |at: &str| {
+        let message = "Input transform function could not be referenced \
+                       Value is a reference to 'booleanAttribute'.";
+        vec![(message.to_string(), at.to_string())]
+    };
+    for (before, transform, compiled, old, new) in [
+        ("", "core.booleanAttribute", "core.booleanAttribute", true, false),
+        ("", "core['booleanAttribute']", "", true, true),
+        ("const o = { f: core.booleanAttribute };", "o.f", "o.f", true, false),
+        ("const n = core;", "n.booleanAttribute", "", true, true),
+        ("const t = core.booleanAttribute;", "t", "t", false, false),
+        ("const n = core, t = n['booleanAttribute'];", "t", "t", false, false),
+    ] {
+        let source = format!(
+            "import {{Directive, Input}} from '@angular/core';
 import * as core from '@angular/core';
-@Directive({selector: '[d]'})
-export class Dir { @Input({transform: core.booleanAttribute}) v: any; }
-";
-    let message = "Input transform function could not be referenced \
-                   Value is a reference to 'booleanAttribute'.";
-    assert_eq!(
-        errors(&transform(source), source),
-        vec![(message.to_string(), "core.booleanAttribute".to_string())]
-    );
+{before}
+@Directive({{selector: '[d]'}})
+export class Dir {{ @Input({{transform: {transform}}}) v: any; }}
+"
+        );
+        for (version, fails) in [
+            (Some(AngularVersion::new(22, 2, 0)), old),
+            (Some(AngularVersion::new(22, 3, 2)), new),
+            (None, new),
+        ] {
+            let result = transform_for(&source, version);
+            if fails {
+                assert_eq!(errors(&result, &source), error(transform), "{version:?} {source}");
+            } else {
+                assert_eq!(errors(&result, &source), vec![], "{version:?} {source}");
+                let inputs = format!(r#"inputs:{{v:[2,"v","v",{compiled}]}}"#);
+                assert!(strip(&result.code).contains(&inputs), "{}", result.code);
+            }
+        }
+    }
 }
 
 /// A transform declared in another file (an import, a namespace member or a

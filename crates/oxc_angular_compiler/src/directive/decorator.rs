@@ -340,6 +340,8 @@ pub struct StringConsts<'a> {
     /// Whether the project's lib was read (see
     /// [`Self::iterator_value_known`]).
     iterator_value_known: bool,
+    /// The Angular version compiled for (`None`: the latest).
+    angular_version: Option<AngularVersion>,
     /// `host:` expressions already run through [`parse_host_metadata`],
     /// keyed by the expression's address and the decorator's name: the
     /// diagnostic pass (`decorator_io_errors`) and the metadata extraction
@@ -388,6 +390,7 @@ impl<'a> StringConsts<'a> {
             hidden_imports: rustc_hash::FxHashSet::default(),
             iterator_has_value: false,
             iterator_value_known: false,
+            angular_version: None,
             host_values: std::cell::RefCell::new(HashMap::default()),
         }
     }
@@ -505,6 +508,17 @@ impl<'a> StringConsts<'a> {
         self
     }
 
+    /// Set the Angular version to evaluate for.
+    pub(crate) fn with_angular_version(mut self, version: Option<AngularVersion>) -> Self {
+        self.angular_version = version;
+        self
+    }
+
+    /// See [`AngularVersion::names_namespace_members`].
+    pub(crate) fn names_namespace_members(&self) -> bool {
+        self.angular_version.is_none_or(|v| v.names_namespace_members())
+    }
+
     /// Whether the global `Iterator` has a value, as under the `es2025` and
     /// `esnext` libs: read from `tsconfig_path` when given, `false` (the
     /// Angular CLI's ES2022 lib) otherwise.
@@ -589,6 +603,7 @@ pub fn collect_string_consts<'a>(
         hidden_imports: rustc_hash::FxHashSet::default(),
         iterator_has_value: false,
         iterator_value_known: false,
+        angular_version: None,
         host_values: std::cell::RefCell::new(HashMap::default()),
     };
     loop {

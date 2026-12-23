@@ -194,6 +194,14 @@ impl AngularVersion {
         self.cmp_release(&Self::new(22, 3, 2)).is_ge()
     }
 
+    /// Check if a member of a namespace import (`import * as ns`) can be
+    /// referred to as `ns.x`, like an input's `transform: ns.toNumber`: since
+    /// 22.3.2 (`Reference.getExpressionIn` in compiler-cli). Before, only an
+    /// identifier could, so ngtsc rejected that transform.
+    pub fn names_namespace_members(&self) -> bool {
+        self.cmp_release(&Self::new(22, 3, 2)).is_ge()
+    }
+
     /// Check if this version supports the `@Service` decorator (v22.0.0+).
     ///
     /// Angular v22 introduced the `@Service` decorator as a lighter alternative to
