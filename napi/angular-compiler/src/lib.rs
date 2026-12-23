@@ -670,11 +670,7 @@ fn codeframe_renderer() -> GraphicalReportHandler {
 
 /// What [`OxcDiagnostic::render_with_source_code`] gives for each of `diagnostics`, but the
 /// source is read once for all of them.
-fn render_codeframes(
-    filename: &str,
-    source: &str,
-    diagnostics: Vec<OxcDiagnostic>,
-) -> Vec<String> {
+fn render_codeframes(filename: &str, source: &str, diagnostics: Vec<OxcDiagnostic>) -> Vec<String> {
     let source = NamedSource::new(filename, source);
     let diagnostics: Vec<_> =
         diagnostics.into_iter().map(|diagnostic| diagnostic.with_source_code(&source)).collect();
