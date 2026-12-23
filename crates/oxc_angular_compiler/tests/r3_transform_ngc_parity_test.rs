@@ -522,7 +522,7 @@ fn output_is_ngcs() {
 /// Only an ngNonBindable element starts an i18n block when its R3 children are empty.
 /// An `i18n` element whose only HTML children are dropped from the R3 children
 /// (`<script>`, `<style>`, `<link rel="stylesheet">`) compiles with no errors, as before,
-/// and an `i18n` element with only `@let` children keeps its output.
+/// and so does an `i18n` element with only `@let` children.
 /// (Angular's `parseTemplate` gives 0 errors for these; ngc crashes on the first three.)
 #[test]
 fn i18n_element_with_only_dropped_children_compiles() {
@@ -556,9 +556,8 @@ export class Cut {}
         assert!(errors.is_empty(), "{template:?}: {errors:?}");
         assert!(result.code.contains("ɵɵdefineComponent("), "{template:?}: {}", result.code);
         if template.contains("@let") {
-            // Same output as before this change: the i18n block still wraps the @let.
-            assert!(result.code.contains("ɵɵi18nStart("), "{template:?}: {}", result.code);
-            assert!(result.code.contains("ɵɵdeclareLet("), "{template:?}: {}", result.code);
+            // Nothing reads the declaration, so ngtsc only evaluates its value.
+            assert!(!result.code.contains("ɵɵdeclareLet("), "{template:?}: {}", result.code);
         }
     }
 }

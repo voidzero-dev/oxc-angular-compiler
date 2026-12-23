@@ -163,6 +163,15 @@ impl AngularVersion {
         self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Next(2))).is_ge()
     }
 
+    /// Check if a `@let` that only its own view reads loses its `ɵɵdeclareLet`,
+    /// and with it its slot (v20.0.0-rc.1+).
+    ///
+    /// Before, only its `ɵɵstoreLet` was removed (verified against the published
+    /// `@angular/compiler@20.0.0-rc.0` and `@20.0.0-rc.1`).
+    pub fn removes_unused_declare_let(&self) -> bool {
+        self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Rc(1))).is_ge()
+    }
+
     /// Check if `animate.leave` needs `ɵɵAnimationsFeature()` (v20.2.0 to v20.3.0).
     ///
     /// In those versions only that feature sets up the registry `ɵɵanimateLeave`

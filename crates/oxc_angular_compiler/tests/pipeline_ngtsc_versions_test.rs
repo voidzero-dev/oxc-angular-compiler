@@ -200,3 +200,65 @@ fn only_the_last_class_map_and_style_map_is_kept() {
         ],
     );
 }
+
+#[test]
+fn an_unused_let_declaration_is_removed() {
+    check(
+        LATEST,
+        "@let x = a;y",
+        &["decls:1,vars:0,", r#"if((rf&1)){i0.ɵɵtext(0,"y");}if((rf&2)){ctx.a;}"#],
+    );
+    check(
+        LATEST,
+        "@let q = x;{{q}}",
+        &[
+            "decls:1,vars:1,",
+            "if((rf&1)){i0.ɵɵtext(0);}if((rf&2)){constq_r1=ctx.x;i0.ɵɵtextInterpolate(q_r1);}",
+        ],
+    );
+    // A pipe reads the declaration's slot for its hooks.
+    check_with_deps(
+        LATEST,
+        "@let l = a | p;",
+        &[r#"i0.ɵɵdeclareLet(0);i0.ɵɵpipe(1,"p");}if((rf&2)){i0.ɵɵpipeBind1(1,0,ctx.a);}"#],
+    );
+}
+
+#[test]
+fn an_unused_let_declaration_keeps_its_slot_before_v20() {
+    check(
+        "19.0.0",
+        "@let x = a;y",
+        &["decls:2,vars:0,", r#"i0.ɵɵdeclareLet(0);i0.ɵɵtext(1,"y");}if((rf&2)){ctx.a;}"#],
+    );
+    check(
+        "19.0.0",
+        "@let q = x;{{q}}",
+        &["decls:2,vars:1,", "constq_r1=ctx.x;i0.ɵɵadvance();i0.ɵɵtextInterpolate(q_r1);"],
+    );
+}
+
+#[test]
+fn a_let_declaration_read_in_a_callback_is_stored() {
+    let stored = "if((rf&2)){i0.ɵɵstoreLet(ctx.a);";
+    check(
+        LATEST,
+        r#"@let q = a;<b [animate.enter]="q" (animate.leave)="f(q)"></b>"#,
+        &[
+            "decls:2,vars:1,",
+            "i0.ɵɵdeclareLet(0);",
+            "X_Template_animateenter_cb(){i0.ɵɵrestoreView(_r1);constq_r2=i0.ɵɵreadContextLet(0);returni0.ɵɵresetView(q_r2);}",
+            "constq_r2=i0.ɵɵreadContextLet(0);returni0.ɵɵresetView(ctx.f(q_r2));",
+            stored,
+        ],
+    );
+    check(
+        LATEST,
+        r#"@let q = a;@if (b) {<b [title]="g(() => q)"></b>}"#,
+        &[
+            "constarrowFn0=(ctx,view)=>()=>{i0.ɵɵrestoreView(view);i0.ɵɵnextContext();constq_r1=i0.ɵɵreadContextLet(0);returni0.ɵɵresetView(q_r1);};",
+            "i0.ɵɵdeclareLet(0);",
+            stored,
+        ],
+    );
+}
