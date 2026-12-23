@@ -15,7 +15,7 @@
 use std::borrow::Cow;
 
 use oxc_allocator::{Allocator, Box};
-use oxc_ast::ast::{Argument, Class, Decorator, Expression, ObjectPropertyKind, PropertyKey};
+use oxc_ast::ast::{Argument, Class, Decorator, Expression};
 use oxc_span::{GetSpan, Span};
 use oxc_str::Ident;
 
@@ -81,36 +81,17 @@ pub fn extract_service_metadata<'a>(
         _ => return None,
     };
 
-    let mut auto_provided: Option<bool> = None;
-    let mut factory: Option<&'a str> = None;
-
-    for prop in &config_obj.properties {
-        let ObjectPropertyKind::ObjectProperty(prop) = prop else { continue };
-        let Some(key) = get_property_key_name(&prop.key) else { continue };
-
-        match key.as_str() {
-            "autoProvided" => {
-                if let Expression::BooleanLiteral(bool_lit) = &prop.value {
-                    auto_provided = Some(bool_lit.value);
-                }
-            }
-            "factory" => {
-                if let Some(src) = source_text {
-                    // With the signal `debugName`s inside it.
-                    factory = Some(
-                        match crate::component::signal_debug_name::source_text(
-                            src,
-                            prop.value.span(),
-                        ) {
-                            Cow::Borrowed(text) => text,
-                            Cow::Owned(text) => allocator.alloc_str(&text),
-                        },
-                    );
-                }
-            }
-            _ => {}
-        }
-    }
+    let auto_provided = match crate::directive::metadata_field(config_obj, "autoProvided") {
+        Some(Expression::BooleanLiteral(value)) => Some(value.value),
+        _ => None,
+    };
+    let factory = source_text.zip(crate::directive::metadata_field(config_obj, "factory")).map(
+        // With the signal `debugName`s inside it.
+        |(src, value)| match crate::component::signal_debug_name::source_text(src, value.span()) {
+            Cow::Borrowed(text) => text,
+            Cow::Owned(text) => &*allocator.alloc_str(&text),
+        },
+    );
 
     Some(ServiceMetadata { class_name, class_span, auto_provided, factory })
 }
@@ -151,16 +132,6 @@ fn is_service_decorator(decorator: &Decorator<'_>) -> bool {
         },
         Expression::Identifier(id) => id.name == "Service",
         _ => false,
-    }
-}
-
-fn get_property_key_name<'a>(key: &'a PropertyKey<'a>) -> Option<Ident<'a>> {
-    match key {
-        PropertyKey::StaticIdentifier(id) => Some(id.name.clone().into()),
-        PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
-            s.value.as_str().map(Ident::from)
-        }
-        _ => None,
     }
 }
 

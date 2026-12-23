@@ -19,8 +19,8 @@ use oxc_str::Ident;
 
 use super::metadata::R3ServiceMetadata;
 use crate::output::ast::{
-    FunctionExpr, InvokeFunctionExpr, LiteralExpr, LiteralMapEntry, LiteralMapExpr, LiteralValue,
-    OutputExpression, OutputStatement, ReadPropExpr, ReadVarExpr, ReturnStatement, clone_callee,
+    ArrowFunctionBody, ArrowFunctionExpr, InvokeFunctionExpr, LiteralExpr, LiteralMapEntry,
+    LiteralMapExpr, LiteralValue, OutputExpression, ReadPropExpr, ReadVarExpr, clone_callee,
 };
 use crate::r3::Identifiers;
 
@@ -80,8 +80,6 @@ fn create_factory_arrow<'a>(
     allocator: &'a Allocator,
     factory: &OutputExpression<'a>,
 ) -> OutputExpression<'a> {
-    let params = Vec::new_in(&allocator);
-
     let factory_call = OutputExpression::InvokeFunction(Box::new_in(
         InvokeFunctionExpr {
             fn_expr: Box::new_in(clone_callee(factory, allocator), &allocator),
@@ -93,14 +91,12 @@ fn create_factory_arrow<'a>(
         &allocator,
     ));
 
-    let mut body = Vec::new_in(&allocator);
-    body.push(OutputStatement::Return(Box::new_in(
-        ReturnStatement { value: factory_call, source_span: None },
-        &allocator,
-    )));
-
-    OutputExpression::Function(Box::new_in(
-        FunctionExpr { name: None, params, statements: body, source_span: None },
+    OutputExpression::ArrowFunction(Box::new_in(
+        ArrowFunctionExpr {
+            params: Vec::new_in(&allocator),
+            body: ArrowFunctionBody::Expression(Box::new_in(factory_call, &allocator)),
+            source_span: None,
+        },
         &allocator,
     ))
 }
