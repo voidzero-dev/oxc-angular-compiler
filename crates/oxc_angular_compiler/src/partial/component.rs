@@ -124,13 +124,13 @@ pub fn compile_declare_component_from_metadata<'a>(
         ));
     }
 
-    if let Some(selector) = &meta.selector {
-        entries.push(LiteralMapEntry::new(
-            Ident::from("selector"),
-            string_literal_owned(allocator, selector.clone()),
-            false,
-        ));
-    }
+    // ngtsc's handler gives a component without a selector this one, so the
+    // declaration always has it: `ɵɵdefineComponent` needs `selectors`.
+    entries.push(LiteralMapEntry::new(
+        Ident::from("selector"),
+        string_literal_owned(allocator, meta.selector.unwrap_or(Ident::from("ng-component"))),
+        false,
+    ));
 
     if !meta.inputs.is_empty() {
         let inputs_expr = if needs_new_input_partial_output(&meta.inputs) {

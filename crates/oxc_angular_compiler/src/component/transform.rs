@@ -8037,7 +8037,7 @@ fn compile_component_partial<'a>(
         has_defer_block,
         implicitly_deferred_imports: Vec::new(),
         explicitly_deferred_imports: Vec::new(),
-        // Set by the caller, which has read the template's links.
+        // Set by the caller, which has read the template.
         template_style_urls: Vec::new(),
         missing_link_urls: Vec::new(),
         hmr_update: None,
@@ -8801,6 +8801,7 @@ fn compile_component_full<'a>(
         metadata.declarations.insert(0, itself);
     }
     let own = own.filter(|_| own_use.deferred);
+
     // Resolve stylesheet `<link>`s the preparser collected (`_extractTemplateStyleUrls`):
     // they compile to styles like decorator `styleUrls` (handler.ts resolves both through
     // `resourceLoader`), so they come right after those. The template's `<style>`s come
@@ -8826,6 +8827,10 @@ fn compile_component_full<'a>(
         }
     }
     metadata.styles.extend(r3_result.styles.iter().copied());
+
+    // The `<ng-content>` selectors for the `.d.ts`, whatever the mode.
+    let ng_content_selectors: Vec<String> =
+        r3_result.ng_content_selectors.iter().map(|s| s.to_string()).collect();
 
     // Partial mode stops here. Its declaration carries the template as a
     // verbatim string for the linker to compile at consumer build time, but
@@ -8944,12 +8949,9 @@ fn compile_component_full<'a>(
         result.explicitly_deferred_imports = explicitly_deferred_imports;
         result.template_style_urls = template_style_urls;
         result.missing_link_urls = missing_link_urls;
+        result.ng_content_selectors = ng_content_selectors;
         return Ok(result);
     }
-
-    // Capture ng-content selectors from the R3 AST for .d.ts generation
-    let ng_content_selectors: Vec<String> =
-        r3_result.ng_content_selectors.iter().map(|s| s.to_string()).collect();
 
     // Stage 3-5: Ingest and compile
     // Build ingest options from metadata and transform options
