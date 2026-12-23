@@ -50,6 +50,7 @@ use super::signal_debug_name;
 use crate::ast::r3::{
     R3BoundAttribute, R3BoundEvent, R3ContentBlock, R3Node, R3Visitor, SecurityContext, visit_all,
 };
+use crate::class_debug_info::ClassLines;
 use crate::class_metadata::{
     R3ClassMetadata, build_ctor_params_metadata_in, build_decorator_metadata_array,
     build_prop_decorators_metadata_in, compile_class_metadata, compile_component_class_metadata,
@@ -5415,6 +5416,8 @@ fn transform_angular_file_aot(
     // components whose ɵcmp has a long style inline that a later component
     // may share: (class span, ɵcmp, its emitted text).
     let mut shared_pool = SharedPool::default();
+    let mut class_lines = ClassLines::new(source);
+    let lines = LineIndex::of_file(source);
     let mut inline_style_cmps: Vec<(Span, OutputExpression<'_>, String)> = Vec::new();
 
     // The components compiled for HMR, whose inline template and styles the
@@ -6504,10 +6507,11 @@ fn transform_angular_file_aot(
                         template,
                         &mut metadata,
                         path,
-                        source,
+                        &lines,
                         options,
                         view_queries,
                         content_queries,
+                        &mut class_lines,
                         shared_pool_index,
                         &mut shared_pool,
                         &mut file_namespace_registry,
@@ -8953,20 +8957,17 @@ fn compile_component_partial<'a>(
 
 /// Where a template's text lives, so a parse error in it can be reported with a position.
 enum TemplateOrigin<'s> {
-    /// The text is `source[offset..]`, and `source` is the text the diagnostics are
-    /// rendered against.
+    /// The text is `source.text()[offset..]`, and `source` is the text the diagnostics
+    /// are rendered against.
     InSource {
         path: &'s str,
-        source: &'s str,
+        source: &'s LineIndex<'s>,
         offset: u32,
         /// For a template written with escapes or with CR line breaks, the source
         /// offset of each template byte, then the end of the literal: an escape maps
         /// to its backslash, as in Angular's `EscapedCharacterCursor`. `None` when
         /// the template is the source text as written.
         raw_offsets: Option<Vec<u32>>,
-        /// Whether `source` is a whole file, as TypeScript reads it: a leading BOM
-        /// is not part of the text, so it takes no column.
-        whole_file: bool,
     },
     /// The text is a separate file, named as the component in the file `path` wrote its
     /// `templateUrl`.
@@ -8984,7 +8985,7 @@ impl<'s> TemplateOrigin<'s> {
         metadata: &'s ComponentMetadata<'_>,
         template: &str,
         path: &'s str,
-        source: &'s str,
+        source: &'s LineIndex<'s>,
         resolved_resources: Option<&ResolvedResources>,
     ) -> Self {
         // With `templateUrl` set and resolved resources present, the resolved
@@ -9008,8 +9009,8 @@ impl<'s> TemplateOrigin<'s> {
 
     /// The origin of a `template` that is the string or template literal of `source` whose text,
     /// without its quotes, is at `span`.
-    fn of_literal(template: &str, path: &'s str, source: &'s str, span: Span) -> Self {
-        let Some(raw) = source.get(span.start as usize..span.end as usize) else {
+    fn of_literal(template: &str, path: &'s str, source: &'s LineIndex<'s>, span: Span) -> Self {
+        let Some(raw) = source.text().get(span.start as usize..span.end as usize) else {
             return Self::Unknown;
         };
         let raw_offsets = if raw == template {
@@ -9019,7 +9020,7 @@ impl<'s> TemplateOrigin<'s> {
             let is_template_literal = span
                 .start
                 .checked_sub(1)
-                .is_some_and(|quote| source.as_bytes().get(quote as usize) == Some(&b'`'));
+                .is_some_and(|quote| source.text().as_bytes().get(quote as usize) == Some(&b'`'));
             match super::source_locations::cook_literal(raw, span.start, is_template_literal) {
                 Some((cooked, mut offsets)) if cooked == template => {
                     offsets.push(span.end);
@@ -9028,7 +9029,7 @@ impl<'s> TemplateOrigin<'s> {
                 _ => return Self::Unknown,
             }
         };
-        Self::InSource { path, source, offset: span.start, raw_offsets, whole_file: true }
+        Self::InSource { path, source, offset: span.start, raw_offsets }
     }
 }
 
@@ -9127,7 +9128,7 @@ fn misplaced_content_block_diagnostics(
 /// Places diagnostics in a template.
 struct TemplateLocator<'t> {
     origin: &'t TemplateOrigin<'t>,
-    /// The lines of the text the last position was counted in.
+    /// The lines of the template the last position was in, when it has no place in a source.
     lines: Option<LineIndex<'t>>,
 }
 
@@ -9145,7 +9146,7 @@ impl<'t> TemplateLocator<'t> {
     ) -> OxcDiagnostic {
         let Span { start, end, .. } = span;
         match self.origin {
-            TemplateOrigin::InSource { path, source, offset, raw_offsets, whole_file } => {
+            TemplateOrigin::InSource { path, source, offset, raw_offsets } => {
                 // A template offset past the end maps to the end of the literal.
                 let map = |at: u32| match raw_offsets {
                     Some(raw) => raw.get(at as usize).or(raw.last()).copied().unwrap_or(*offset),
@@ -9156,36 +9157,36 @@ impl<'t> TemplateLocator<'t> {
                 // label covers the character at the error (the closing quote at the end).
                 if end <= start {
                     let width = source
+                        .text()
                         .get(start as usize..)
                         .and_then(|rest| rest.chars().next())
                         .map_or(0, char::len_utf8);
                     end = start + u32::try_from(width).unwrap_or(0);
                 }
-                let (line, column) = self.line_and_column(source, *whole_file, start);
+                let (line, column) = source.line_and_column(start);
                 end_parser_error(diagnostic, path, line, column)
                     .with_label(Span::new(start, end))
                     .with_help(format!("{path}:{line}:{column}"))
             }
             TemplateOrigin::External { url, path } => {
-                let (line, column) = self.line_and_column(template, false, start);
+                let (line, column) = self.line_and_column(template, start);
                 let file = super::source_locations::resource_path(path, url, None);
                 end_parser_error(diagnostic, &file, line, column)
                     .with_help(format!("{url}:{line}:{column}"))
             }
             TemplateOrigin::Unknown => {
-                let (line, column) = self.line_and_column(template, false, start);
+                let (line, column) = self.line_and_column(template, start);
                 end_parser_error(diagnostic, "", line, column)
                     .with_help(format!("line {line}, column {column} of the template"))
             }
         }
     }
 
-    fn line_and_column(&mut self, text: &'t str, whole_file: bool, offset: u32) -> (usize, usize) {
-        if !self.lines.as_ref().is_some_and(|lines| lines.is_of(text)) {
+    fn line_and_column(&mut self, template: &'t str, offset: u32) -> (usize, usize) {
+        if !self.lines.as_ref().is_some_and(|lines| std::ptr::eq(lines.text(), template)) {
             self.lines = None;
         }
-        let new = if whole_file { LineIndex::of_file } else { LineIndex::of_text };
-        self.lines.get_or_insert_with(|| new(text)).line_and_column(offset)
+        self.lines.get_or_insert_with(|| LineIndex::of_text(template)).line_and_column(offset)
     }
 }
 
@@ -9832,10 +9833,11 @@ fn compile_component_full<'a>(
     template: &'a str,
     metadata: &mut ComponentMetadata<'a>,
     file_path: &str,
-    source: &str,
+    lines: &LineIndex<'_>,
     options: &TransformOptions,
     view_queries: OxcVec<'a, R3QueryMetadata<'a>>,
     content_queries: OxcVec<'a, R3QueryMetadata<'a>>,
+    class_lines: &mut ClassLines<'_>,
     pool_starting_index: u32,
     shared_pool: &mut SharedPool<'a>,
     namespace_registry: &mut NamespaceRegistry<'a>,
@@ -9851,6 +9853,7 @@ fn compile_component_full<'a>(
 ) -> Result<FullCompilationResult<'a>, Vec<OxcDiagnostic>> {
     use oxc_allocator::FromIn;
 
+    let source = lines.text();
     let mut diagnostics = Vec::new();
 
     // Without this, the elements of foreign components would compile to plain elements.
@@ -9893,7 +9896,7 @@ fn compile_component_full<'a>(
 
     if !html_result.errors.is_empty() {
         let template_origin =
-            TemplateOrigin::of_component(metadata, template, file_path, source, resolved_resources);
+            TemplateOrigin::of_component(metadata, template, file_path, lines, resolved_resources);
         diagnostics.extend(html_parse_error_diagnostics(&html_result.errors, &template_origin));
         return Err(diagnostics);
     }
@@ -9949,7 +9952,7 @@ fn compile_component_full<'a>(
 
     if !diagnostics.is_empty() || !r3_result.errors.is_empty() || r3_result.has_content_blocks {
         let template_origin =
-            TemplateOrigin::of_component(metadata, template, file_path, source, resolved_resources);
+            TemplateOrigin::of_component(metadata, template, file_path, lines, resolved_resources);
         if r3_result.has_content_blocks {
             misplaced_content_block_diagnostics(
                 &r3_result.nodes,
@@ -10513,7 +10516,7 @@ fn compile_component_full<'a>(
 
     if !job.emit_errors.is_empty() {
         let template_origin =
-            TemplateOrigin::of_component(metadata, template, file_path, source, resolved_resources);
+            TemplateOrigin::of_component(metadata, template, file_path, lines, resolved_resources);
         diagnostics.extend(emit_error_diagnostics(job.emit_errors, template, &template_origin));
         return Err(diagnostics);
     }
@@ -10633,7 +10636,7 @@ fn compile_component_full<'a>(
     // Generate class debug info for dev-mode runtime errors
     // This provides class name, file path, and line number for better error messages
     let class_debug_info_js = if !options.advanced_optimizations {
-        use crate::class_debug_info::{R3ClassDebugInfo, compile_class_debug_info, line_number_at};
+        use crate::class_debug_info::{R3ClassDebugInfo, compile_class_debug_info};
         use crate::output::ast::{OutputExpression, ReadVarExpr};
 
         // Create component type expression (reference to the class)
@@ -10644,7 +10647,7 @@ fn compile_component_full<'a>(
 
         // The 1-indexed line of the `class` keyword (ngtsc uses `clazz.name.pos`,
         // which sits right after it), with TypeScript's line-break rules.
-        let class_line_number = line_number_at(source, metadata.class_name_pos as usize);
+        let class_line_number = class_lines.line_at(metadata.class_name_pos as usize);
 
         // Build the debug info with the actual class declaration line number
         // ngtsc's `extractClassDebugInfo` gives the path relative to the
@@ -11093,10 +11096,9 @@ pub fn compile_template_to_js_with_options<'a>(
     if !html_result.errors.is_empty() {
         let template_origin = TemplateOrigin::InSource {
             path: file_path,
-            source: template,
+            source: &LineIndex::of_text(template),
             offset: 0,
             raw_offsets: None,
-            whole_file: false,
         };
         diagnostics.extend(html_parse_error_diagnostics(&html_result.errors, &template_origin));
         return Err(diagnostics);
@@ -11125,10 +11127,9 @@ pub fn compile_template_to_js_with_options<'a>(
     if !r3_result.errors.is_empty() {
         let template_origin = TemplateOrigin::InSource {
             path: file_path,
-            source: template,
+            source: &LineIndex::of_text(template),
             offset: 0,
             raw_offsets: None,
-            whole_file: false,
         };
         diagnostics.extend(html_parse_error_diagnostics(&r3_result.errors, &template_origin));
         return Err(diagnostics);
@@ -11203,10 +11204,9 @@ pub fn compile_template_to_js_with_options<'a>(
     if !job.emit_errors.is_empty() {
         let template_origin = TemplateOrigin::InSource {
             path: file_path,
-            source: template,
+            source: &LineIndex::of_text(template),
             offset: 0,
             raw_offsets: None,
-            whole_file: false,
         };
         diagnostics.extend(emit_error_diagnostics(job.emit_errors, template, &template_origin));
         return Err(diagnostics);
@@ -12001,7 +12001,8 @@ pub struct LinkerTemplateSyntax<'a> {
 /// (and the earlier declarations of the scope) pooled, from `shared_pool` (see
 /// [`compile_host_bindings_for_linker`]), which gets what the template pools.
 ///
-/// `template_literal` is the file and the span of the string in it that `template` is the value of.
+/// `template_literal` is the file (as [`LineIndex::of_file`]) and the span of the string in it
+/// that `template` is the value of.
 ///
 /// `has_directive_dependencies` is Angular's linker's `!isStandalone` or a directive,
 /// component or NgModule dependency. A `@defer` block with a dependency function counts too,
@@ -12010,7 +12011,7 @@ pub struct LinkerTemplateSyntax<'a> {
 pub fn compile_template_for_linker<'a>(
     allocator: &'a Allocator,
     template: &'a str,
-    template_literal: (&str, Span),
+    template_literal: (&LineIndex<'_>, Span),
     component_name: &str,
     file_path: &str,
     syntax: &LinkerTemplateSyntax<'a>,

@@ -33,6 +33,7 @@ use crate::parser::TemplateSyntax;
 use crate::parser::expression::{BindingParser, SimpleExpressionChecker, is_keyword};
 use crate::pipeline::selector::CssSelector;
 use crate::r3::CORE;
+use crate::util::LineIndex;
 use crate::util::chars::js_trim;
 use crate::util::legacy_animation::{
     legacy_animation_event_errors, split_legacy_animation_event_name,
@@ -325,6 +326,8 @@ pub struct StringConsts<'a> {
     program: Option<&'a Program<'a>>,
     /// The file's path, for the messages of the expression parser.
     path: &'a str,
+    /// The lines of the file, for the messages of the expression parser.
+    lines: std::cell::OnceCell<LineIndex<'a>>,
     /// Built on first use: most files have no decorator metadata to evaluate.
     scope: std::cell::OnceCell<FileScope<'a>>,
     /// The file's type and value declarations, built on first use and shared
@@ -396,6 +399,7 @@ impl<'a> StringConsts<'a> {
             strings: HashMap::default(),
             program: Some(program),
             path: "",
+            lines: std::cell::OnceCell::new(),
             scope: std::cell::OnceCell::new(),
             local_decls: std::cell::OnceCell::new(),
             #[cfg(feature = "cross_file_elision")]
@@ -432,6 +436,7 @@ impl<'a> StringConsts<'a> {
             strings,
             program: self.program,
             path: self.path,
+            lines: std::cell::OnceCell::new(),
             scope: scope.into(),
             local_decls: decls.map(Into::into).unwrap_or_default(),
             #[cfg(feature = "cross_file_elision")]
@@ -456,6 +461,11 @@ impl<'a> StringConsts<'a> {
             .collect();
         nested.strings.extend(strings);
         nested
+    }
+
+    fn lines(&self) -> &LineIndex<'a> {
+        let source = || self.program.map_or("", |program| program.source_text);
+        self.lines.get_or_init(|| LineIndex::of_file(source()))
     }
 
     /// The file's top-level declarations, for the partial evaluator.
@@ -668,6 +678,7 @@ pub fn collect_string_consts<'a>(
         strings: HashMap::default(),
         program: Some(program),
         path: "",
+        lines: std::cell::OnceCell::new(),
         scope: std::cell::OnceCell::new(),
         local_decls: std::cell::OnceCell::new(),
         #[cfg(feature = "cross_file_elision")]
@@ -3393,8 +3404,7 @@ fn host_metadata_error<'a>(
     let first = errors.first()?;
     let span = host_error_span(first, expr);
     // The parser is told that the text is at the start of the `host` value.
-    let source = consts.program().map_or("", |program| program.source_text);
-    let (line, column) = crate::util::file_line_and_column(source, expr.span().start);
+    let (line, column) = consts.lines().line_and_column(expr.span().start);
     let errors: std::vec::Vec<String> =
         errors.iter().map(|error| with_parser_position(error, consts.path, line, column)).collect();
     Some(FatalError::new(ErrorCode::HostBindingParseError, errors.join("\n"), span))
