@@ -1079,9 +1079,9 @@ A.ɵcmp = i0.ɵɵngDeclareComponent({ minVersion: "14.0.0", version: "22.2.2", t
     assert!(result.linked);
     let linked: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
     for expected in [
-        r#"constMSG__X_LIB_A_COMPONENT_MJS_0=goog.getMsg("Hello");"#,
+        r#"constMSG__X_LIB_A_COMPONENT_MJS_0=/*@ts-ignore*/goog.getMsg("Hello");"#,
         "i18n_0=MSG__X_LIB_A_COMPONENT_MJS_0",
-        r#"constMSG__X_LIB_A_COMPONENT_MJS_1=goog.getMsg("Bye");"#,
+        r#"constMSG__X_LIB_A_COMPONENT_MJS_1=/*@ts-ignore*/goog.getMsg("Bye");"#,
         "i18n_1=MSG__X_LIB_A_COMPONENT_MJS_1",
     ] {
         assert!(linked.contains(expected), "missing `{expected}` in\n{}", result.code);

@@ -26,7 +26,8 @@ export class TestComponent {
     ) {}
 
 static ɵfac = function TestComponent_Factory(__ngFactoryType__) {
-  return new (__ngFactoryType__ || TestComponent)(i0.ɵɵdirectiveInject(TOKEN),i0.ɵɵdirectiveInject(Dep));
+  /* @ts-ignore */ return new (__ngFactoryType__ || TestComponent)(i0.ɵɵdirectiveInject(TOKEN),
+      i0.ɵɵdirectiveInject(Dep));
 };
 static ɵcmp = /*@__PURE__*/ i0.ɵɵdefineComponent({type:TestComponent,selectors:[["app-test"]],decls:0,
     vars:0,template:function TestComponent_Template(rf,ctx) {

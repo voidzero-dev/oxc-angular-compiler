@@ -693,8 +693,7 @@ export class Parent {}
     // The resolver expression must be wired into `ɵɵdefer(...)` as a non-null
     // third argument.
     assert!(
-        code.contains("ɵɵdefer(1,0,() =>[import(\"./lazy\")")
-            || code.contains("ɵɵdefer(1,0,()=>[import(\"./lazy\")"),
+        collapsed.contains("ɵɵdefer(1,0,()=>[/*@ts-ignore*/import(\"./lazy\")"),
         "ɵɵdefer's 3rd argument (resolverFn) must be the deferrable-deps arrow function. Output:\n{code}"
     );
 
