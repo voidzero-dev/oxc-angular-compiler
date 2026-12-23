@@ -1062,7 +1062,7 @@ impl<'a> HtmlToR3Transform<'a> {
     pub fn transform(mut self, html_nodes: &[HtmlNode<'a>]) -> R3ParseResult<'a> {
         self.removed_whitespace =
             self.untrimmed_nodes.is_some_and(|untrimmed| untrimmed != html_nodes.as_ptr());
-        let nodes = self.visit_siblings(html_nodes);
+        let mut nodes = self.visit_siblings(html_nodes);
 
         let has_errors =
             self.has_i18n_error || !self.binding_errors.is_empty() || !self.errors.is_empty();
@@ -1082,6 +1082,8 @@ impl<'a> HtmlToR3Transform<'a> {
         if errors.is_empty() {
             errors = self.binding_errors;
             errors.append(&mut self.errors);
+        } else {
+            nodes.clear();
         }
         R3ParseResult {
             nodes,
@@ -6045,7 +6047,8 @@ mod security_tests {
             errors.iter().any(|msg| msg.contains("disallowed for security reasons")),
             "{errors:?} {names:?}"
         );
-        assert!(names.iter().any(|name| name == "component:Script"), "{names:?}");
+        // Angular's `parseTemplate` gives no nodes after an error of the i18n attributes.
+        assert!(names.is_empty(), "{names:?}");
 
         let (_, _, errors) = compile_selectorless(r#"<MyComp:script></MyComp:script>"#);
         assert!(

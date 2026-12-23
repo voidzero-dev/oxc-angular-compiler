@@ -3417,4 +3417,15 @@ mod nodes_with_errors {
             assert_eq!((node.name.as_str(), node.source_span), ("", Span::new(0, 9)));
         });
     }
+
+    #[test]
+    fn has_no_nodes_when_an_attribute_cannot_be_translated() {
+        with_nodes(r#"<p i18n-innerHTML="m" innerHTML="b">{{ d }}</p>"#, None, |nodes, errors| {
+            assert_eq!(
+                errors,
+                ["Translating attribute 'innerHTML' is disallowed for security reasons."]
+            );
+            assert!(nodes.is_empty(), "{nodes:?}");
+        });
+    }
 }
