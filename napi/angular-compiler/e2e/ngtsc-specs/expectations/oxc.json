@@ -1099,7 +1099,7 @@
   {
     "id": "let-slots",
     "category": "DIVERGENCE",
-    "reason": "A `@let` whose value no child view or listener reads keeps `ɵɵdeclareLet` and `ɵɵstoreLet`; ngtsc removes them and the slot.",
+    "reason": "A `@let` that nothing reads keeps `ɵɵdeclareLet` and `ɵɵstoreLet`; ngtsc removes them and the slot.",
     "specs": {
       "compliance/full": [
         "compliance tests (full compile) [r3_view_compiler_let] should give precedence to local @let definition over one from a parent view",
