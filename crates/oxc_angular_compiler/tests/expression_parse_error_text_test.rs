@@ -729,6 +729,8 @@ const ANGULAR_ERRORS: &[Case] = &[
         "<p [x]=\"tag`${a; b}x${c}`\"></p>",
         &[("Missing expected } at column 8 in [tag`${a; b}x${c}`]", "1:9")],
     ),
+    // A keyed write is allowed in a binding (only `ngc` reports an unknown property).
+    ("<p [x]=\"a[0] = 1\"></p>", &[]),
 ];
 
 /// Templates where ours knowingly differs from Angular 22.3.0, with what ours reports.
@@ -773,12 +775,6 @@ const KNOWN_DIFFERENCES: &[Case] = &[
             "Conditional expression a ? b requires all 3 expressions at the end of the expression [ a ? b ]",
             "1:2",
         )],
-        // Angular reports no error for a keyed write in a binding (only `ngc`'s unknown
-        // property); ours keeps reporting it.
-    ),
-    (
-        "<p [x]=\"a[0] = 1\"></p>",
-        &[("Bindings cannot contain assignments at column 6 in [a[0] = 1]", "1:9")],
         // Angular reports `Got interpolation` only when the input starts with `{{`; ours
         // also reports a later one.
     ),

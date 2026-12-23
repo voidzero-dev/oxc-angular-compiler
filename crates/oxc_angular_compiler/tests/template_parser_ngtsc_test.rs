@@ -16,7 +16,7 @@ fn transform(template: &str) -> TransformResult {
 }
 
 /// `code` without the whitespace outside its strings, and without the parentheses this emitter
-/// puts directly inside other ones.
+/// puts around a whole argument or directly inside other ones.
 fn compact(code: &str) -> String {
     let mut out: Vec<char> = Vec::with_capacity(code.len());
     let mut quote = None;
@@ -35,16 +35,23 @@ fn compact(code: &str) -> String {
             Some(_) => {}
             None if matches!(c, '"' | '\'' | '`') => quote = Some(c),
             None if c.is_whitespace() => continue,
-            None if c == '(' => open.push(out.len()),
-            None if c == ')' => {
-                let start = open.pop().expect("balanced parentheses");
-                if last_pair == Some((start + 1, out.len())) {
+            None => {
+                if let Some((start, end)) = last_pair
+                    && matches!(c, ',' | ')')
+                    && end == out.len()
+                    && start > 0
+                    && matches!(out[start - 1], ',' | '(')
+                {
                     out.pop();
                     out.remove(start);
                 }
-                last_pair = Some((start, out.len() + 1));
+                if c == '(' {
+                    open.push(out.len());
+                } else if c == ')' {
+                    let start = open.pop().expect("balanced parentheses");
+                    last_pair = Some((start, out.len() + 1));
+                }
             }
-            None => {}
         }
         out.push(c);
     }
@@ -391,4 +398,49 @@ fn a_tag_start_ends_an_interpolation_in_an_attribute() {
         "<b title=\"{{ a <b >= }}\"></b>",
         &[(10, "Unexpected end of expression:  a <b >=  at the end of the expression [ a <b >= ]")],
     )]);
+}
+
+/// Unlike `a = b` and `a.b = c`, a keyed write is allowed in a binding. Its value is in the context
+/// of the key, where an `=` ends the skipping after an error.
+#[test]
+fn keyed_writes_in_bindings() {
+    assert_output(&[
+        (
+            "<b [title]=\"a[b] = c\"></b>",
+            "if(rf&1){element(0,\"b\",0);}if(rf&2){property(\"title\",ctx.a[ctx.b]=ctx.c);}",
+        ),
+        ("{{ a[b] ??= c }}", "if(rf&1){text(0);}if(rf&2){textInterpolate(ctx.a[ctx.b]??=ctx.c);}"),
+        (
+            "<b [title]=\"a[b] = c | async\"></b>",
+            "if(rf&1){element(0,\"b\",0);pipe(1,\"async\");}if(rf&2){property(\"title\",pipeBind1(1,1,ctx.a[ctx.b]=ctx.c));}",
+        ),
+    ]);
+    assert_errors(&[
+        (
+            "<b [title]=\"a?.[b] = c\"></b>",
+            &[(
+                12,
+                "The '?.' operator cannot be used in the assignment at column 10 in [a?.[b] = c]",
+            )],
+        ),
+        (
+            "<b [title]=\"a.b = c\"></b>",
+            &[(12, "Bindings cannot contain assignments at column 7 in [a.b = c]")],
+        ),
+        (
+            "<b (click)=\"a[0] = ) = 1\"></b>",
+            &[
+                (12, "Unexpected token ) at column 8 in [a[0] = ) = 1]"),
+                (12, "Unexpected token '=' at column 10 in [a[0] = ) = 1]"),
+            ],
+        ),
+        (
+            "<b (click)=\"a[b = ) = c]\"></b>",
+            &[(12, "Unexpected token ) at column 7 in [a[b = ) = c]]")],
+        ),
+        (
+            "<b (click)=\"a[b[c] = ) = d] = 2\"></b>",
+            &[(12, "Unexpected token ) at column 10 in [a[b[c] = ) = d] = 2]")],
+        ),
+    ]);
 }

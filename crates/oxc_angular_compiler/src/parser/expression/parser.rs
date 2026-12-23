@@ -1861,12 +1861,12 @@ impl<'a> Parser<'a> {
                 if self.optional_character('(') {
                     result = self.parse_call(result, start, true);
                 } else if self.optional_character('[') {
-                    result = self.parse_keyed_read(result, start, true);
+                    result = self.parse_keyed_read_or_write(result, start, true);
                 } else {
                     result = self.parse_access_member(result, start, true);
                 }
             } else if self.optional_character('[') {
-                result = self.parse_keyed_read(result, start, false);
+                result = self.parse_keyed_read_or_write(result, start, false);
             } else if self.optional_character('(') {
                 result = self.parse_call(result, start, false);
             } else if self.optional_operator("!") {
@@ -2122,16 +2122,30 @@ impl<'a> Parser<'a> {
         AngularExpression::PropertyRead(Box::new_in(read, &self.allocator))
     }
 
-    /// Parses keyed read with an explicit start position for span calculation.
-    /// Note: The opening `[` was already consumed before calling this.
-    fn parse_keyed_read(
+    /// Parses a keyed read or write (`a[b]`, `a?.[b]`, `a[b] = c`), whose `[` was already
+    /// consumed, with an explicit start position for the span. As in Angular's
+    /// `parseKeyedReadOrWrite`, a write is also allowed in a binding, and all of it is in
+    /// the writable context.
+    fn parse_keyed_read_or_write(
         &mut self,
         receiver: AngularExpression<'a>,
         start: u32,
         safe: bool,
     ) -> AngularExpression<'a> {
-        // Set WRITABLE context so = is a recovery point for unterminated keys
+        // In the writable context, an `=` is a recovery point for an unterminated key.
         self.context |= ParseContextFlags::WRITABLE;
+        let result = self.parse_keyed_access(receiver, start, safe);
+        self.context ^= ParseContextFlags::WRITABLE;
+        result
+    }
+
+    /// The part of `parse_keyed_read_or_write` in the writable context.
+    fn parse_keyed_access(
+        &mut self,
+        receiver: AngularExpression<'a>,
+        start: u32,
+        safe: bool,
+    ) -> AngularExpression<'a> {
         self.rbrackets_expected += 1;
 
         // Parse the key expression - pipes are allowed inside keyed access
@@ -2147,9 +2161,6 @@ impl<'a> Parser<'a> {
         self.rbrackets_expected -= 1;
         self.expect_character(']');
 
-        // Restore context
-        self.context ^= ParseContextFlags::WRITABLE;
-
         let end = self.current_end_index();
         let span = ParseSpan::new(start, end);
         let source_span = span.to_absolute(self.absolute_offset);
@@ -2158,9 +2169,9 @@ impl<'a> Parser<'a> {
         if let Some(next_token) = self.peek() {
             if self.is_assignment_operator(next_token) {
                 let operation = next_token.str_value.clone();
+                self.advance();
 
                 if safe {
-                    self.advance();
                     self.error("The '?.' operator cannot be used in the assignment");
                     return AngularExpression::Empty(Box::new_in(
                         EmptyExpr { span, source_span },
@@ -2168,22 +2179,11 @@ impl<'a> Parser<'a> {
                     ));
                 }
 
-                // Angular reports no error for a keyed write in a binding. Ours does,
-                // at the `=`, and still parses the value.
-                if !self.action_mode {
-                    self.push_error_at_token("Bindings cannot contain assignments", self.index);
-                }
-
                 // Create KeyedRead as the assignment target
                 let keyed_read = KeyedRead { span, source_span, receiver, key };
                 let left = AngularExpression::KeyedRead(Box::new_in(keyed_read, &self.allocator));
 
-                // Consume the assignment operator
-                self.advance();
-
                 // A missing rvalue is reported once, by `parse_primary`, as in Angular.
-
-                // Parse the value expression
                 let right = self.parse_conditional();
 
                 // Create Binary expression for assignment
@@ -2607,6 +2607,10 @@ impl<'a> Parser<'a> {
                 // Get prev_end before consuming the token
                 let prev_end = self.previous_end();
                 self.advance();
+                // Angular reads it as a member access, which ends the writable context
+                // around it too: after the `b` in `a[b = ) = c]`, an `=` is no recovery point.
+                self.context |= ParseContextFlags::WRITABLE;
+                self.context ^= ParseContextFlags::WRITABLE;
                 let (span, source_span) = self.make_absolute_spans(token.index, token.end);
                 // ImplicitReceiver spans from previous token end to current token start
                 // This covers any whitespace between tokens (Angular behavior)
