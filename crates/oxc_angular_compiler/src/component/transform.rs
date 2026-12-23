@@ -1254,6 +1254,67 @@ struct JitClassInfo {
     initializer_api_errors: std::vec::Vec<OxcDiagnostic>,
     /// The temporaries of the [`JitMemberKey::Temp`] keys, in source order.
     key_temps: std::vec::Vec<String>,
+    /// How the class body names the class, if not by its own name.
+    self_alias: Option<JitSelfAlias>,
+}
+
+/// The variable a decorated class reads itself through (`A_1`), as in
+/// TypeScript's emit: inside `class A {}`, `A` is the undecorated class, and a
+/// class decorator may return another one.
+struct JitSelfAlias {
+    name: String,
+    /// The reads of the class in its body.
+    reads: std::vec::Vec<Span>,
+}
+
+impl JitSelfAlias {
+    /// The alias for `class`, when it has a decorator that isn't Angular's and
+    /// reads itself. Angular's return the class they get, so without another
+    /// one `A` is the same class everywhere.
+    fn new<'a>(
+        class: &oxc_ast::ast::Class<'a>,
+        program: &Program<'_>,
+        scoping: &oxc_semantic::Scoping,
+        string_consts: &crate::directive::StringConsts<'_>,
+        names: &mut JitKeyTemps,
+    ) -> Option<Self> {
+        /// Finds the reads outside of decorators, which move out of the class.
+        /// TypeScript leaves the shorthand in `{ A }` alone too.
+        struct SelfReads<'s> {
+            scoping: &'s oxc_semantic::Scoping,
+            class: oxc_syntax::symbol::SymbolId,
+            spans: std::vec::Vec<Span>,
+        }
+        impl<'a> oxc_ast_visit::Visit<'a> for SelfReads<'_> {
+            fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
+                let is_self = it.reference_id.get().is_some_and(|id| {
+                    let reference = self.scoping.get_reference(id);
+                    reference.is_value() && reference.symbol_id() == Some(self.class)
+                });
+                if is_self {
+                    self.spans.push(it.span);
+                }
+            }
+            fn visit_decorator(&mut self, _: &oxc_ast::ast::Decorator<'a>) {}
+            fn visit_object_property(&mut self, it: &oxc_ast::ast::ObjectProperty<'a>) {
+                if !it.shorthand {
+                    oxc_ast_visit::walk::walk_object_property(self, it);
+                }
+            }
+        }
+
+        if class.decorators.iter().all(|decorator| {
+            crate::directive::is_angular_core_decorator(decorator, Some(string_consts))
+        }) {
+            return None;
+        }
+        let id = class.id.as_ref()?;
+        let mut reads =
+            SelfReads { scoping, class: id.symbol_id.get()?, spans: std::vec::Vec::new() };
+        oxc_ast_visit::Visit::visit_class_body(&mut reads, &class.body);
+        (!reads.spans.is_empty())
+            .then(|| Self { name: names.next_alias(&id.name, program), reads: reads.spans })
+    }
 }
 
 /// What reading a class's decorators needs besides the class itself.
@@ -3858,7 +3919,8 @@ fn top_level_binding_names(program: &Program<'_>) -> rustc_hash::FxHashSet<Strin
 
 /// Names for the temporaries of computed member keys ([`JitMemberKey::Temp`]),
 /// in TypeScript's sequence (`_a` to `_z` without `_i` and `_n`, then `_0`,
-/// `_1`, ...), skipping every name the file uses.
+/// `_1`, ...), and for the alias of a class ([`JitSelfAlias`]), skipping every
+/// name the file uses.
 #[derive(Default)]
 struct JitKeyTemps {
     taken: Option<rustc_hash::FxHashSet<String>>,
@@ -3876,8 +3938,18 @@ impl JitKeyTemps {
         info.key_temps = (0..needed).map(|_| self.next(program)).collect();
     }
 
-    fn next(&mut self, program: &Program<'_>) -> String {
-        let taken = self.taken.get_or_insert_with(|| {
+    /// The first free of `<class_name>_1`, `<class_name>_2`, ...
+    fn next_alias(&mut self, class_name: &str, program: &Program<'_>) -> String {
+        let taken = self.taken(program);
+        (1..)
+            .map(|n| format!("{class_name}_{n}"))
+            .find(|name| taken.insert(name.clone()))
+            .expect("a free name")
+    }
+
+    /// Every name the file uses, and those given out.
+    fn taken(&mut self, program: &Program<'_>) -> &mut rustc_hash::FxHashSet<String> {
+        self.taken.get_or_insert_with(|| {
             #[derive(Default)]
             struct Names(rustc_hash::FxHashSet<String>);
             impl<'a> oxc_ast_visit::Visit<'a> for Names {
@@ -3894,7 +3966,10 @@ impl JitKeyTemps {
             let mut names = Names::default();
             oxc_ast_visit::Visit::visit_program(&mut names, program);
             names.0
-        });
+        })
+    }
+
+    fn next(&mut self, program: &Program<'_>) -> String {
         loop {
             let count = self.count;
             self.count += 1;
@@ -3907,7 +3982,7 @@ impl JitKeyTemps {
             } else {
                 format!("_{}", count - 26)
             };
-            if taken.insert(name.clone()) {
+            if self.taken(program).insert(name.clone()) {
                 return name;
             }
         }
@@ -4017,6 +4092,7 @@ fn collect_jit_class_info<'a>(
         synthesized_signal_apis: false,
         initializer_api_errors: std::vec::Vec::new(),
         key_temps: std::vec::Vec::new(),
+        self_alias: None,
     };
     read_jit_class_members(&mut info, source, class, string_consts, core_namespace, scope);
     info.restructure = !info.all_class_decorator_texts.is_empty()
@@ -4116,6 +4192,19 @@ fn jit_class_edits(
         }
     }
 
+    // Extra (Ivy) statics, then ctorParameters and propDecorators, which go
+    // inside the class body (before closing `}`).
+    let mut class_statics = String::new();
+    if !extra_statics.is_empty() {
+        class_statics.push_str(&format!("\n{};", extra_statics));
+    }
+    if let Some(ctor_text) = build_ctor_parameters_text(jit_info.ctor_params.as_deref()) {
+        class_statics.push_str(&format!("\n{};", ctor_text));
+    }
+    if let Some(prop_text) = build_prop_decorators_text(&jit_info.member_decorators) {
+        class_statics.push_str(&format!("\n{};", prop_text));
+    }
+
     // Class restructuring: `export class X` → `let X = class X`. `class_start`
     // includes the decorators (their deletes begin there), so the replace ends
     // at `class_start`, never inside them. A class with no class-level
@@ -4127,11 +4216,32 @@ fn jit_class_edits(
             } else {
                 jit_info.class_start
             };
+        // A static initializer runs before `A_1 = class A {}` assigns.
+        let has_static_initializer = !class_statics.is_empty()
+            || class.body.body.iter().any(|element| {
+                use oxc_ast::ast::ClassElement;
+                matches!(element, ClassElement::StaticBlock(_))
+                    || matches!(element, ClassElement::PropertyDefinition(p) if p.r#static)
+                    || matches!(element, ClassElement::AccessorProperty(p) if p.r#static)
+            });
+        let alias = match &jit_info.self_alias {
+            Some(alias) if has_static_initializer => {
+                let assign = format!(" static {{ {} = this; }}", alias.name);
+                edits.push(Edit::insert(class.body.span.start + 1, assign).with_priority(1));
+                String::new()
+            }
+            Some(alias) => format!("{} = ", alias.name),
+            None => String::new(),
+        };
         edits.push(Edit::replace(
             insert_start,
             jit_info.class_start,
-            format!("let {} = ", jit_info.class_name),
+            format!("let {} = {alias}", jit_info.class_name),
         ));
+    }
+    if let Some(alias) = &jit_info.self_alias {
+        let reads = alias.reads.iter();
+        edits.extend(reads.map(|read| Edit::replace(read.start, read.end, alias.name.clone())));
     }
 
     // For abstract classes, strip the `abstract` keyword — class expressions
@@ -4156,23 +4266,9 @@ fn jit_class_edits(
         }
     }
 
-    // Add extra (Ivy) statics, then ctorParameters and propDecorators inside
-    // the class body (before closing `}`).
-    {
-        let mut class_statics = String::new();
-        if !extra_statics.is_empty() {
-            class_statics.push_str(&format!("\n{};", extra_statics));
-        }
-        if let Some(ctor_text) = build_ctor_parameters_text(jit_info.ctor_params.as_deref()) {
-            class_statics.push_str(&format!("\n{};", ctor_text));
-        }
-        if let Some(prop_text) = build_prop_decorators_text(&jit_info.member_decorators) {
-            class_statics.push_str(&format!("\n{};", prop_text));
-        }
-        if !class_statics.is_empty() {
-            class_statics.push('\n');
-            edits.push(Edit::insert(jit_info.class_body_end - 1, class_statics));
-        }
+    if !class_statics.is_empty() {
+        class_statics.push('\n');
+        edits.push(Edit::insert(jit_info.class_body_end - 1, class_statics));
     }
 
     // After class body, add member __decorate calls, then class __decorate call, then export
@@ -4196,8 +4292,11 @@ fn jit_class_edits(
             }
         })
         .collect();
-    if !jit_info.key_temps.is_empty() {
-        after_class.push_str(&format!("var {};\n", jit_info.key_temps.join(", ")));
+    let alias = jit_info.self_alias.as_ref().map(|alias| alias.name.as_str());
+    let temps: std::vec::Vec<&str> =
+        jit_info.key_temps.iter().map(String::as_str).chain(alias).collect();
+    if !temps.is_empty() {
+        after_class.push_str(&format!("var {};\n", temps.join(", ")));
     }
 
     // Emit __decorate() for non-Angular member decorators (before class __decorate).
@@ -4238,8 +4337,9 @@ fn jit_class_edits(
         .collect::<std::vec::Vec<_>>()
         .join(",\n    ");
     if !all_decorator_text.is_empty() {
+        let alias = alias.map(|alias| format!("{alias} = ")).unwrap_or_default();
         after_class.push_str(&format!(
-            "{} = {}([\n    {}\n], {});\n",
+            "{} = {alias}{}([\n    {}\n], {});\n",
             jit_info.class_name, helpers.decorate, all_decorator_text, jit_info.class_name
         ));
     }
@@ -4556,6 +4656,13 @@ fn transform_angular_file_jit(
         }
 
         key_temps.assign(&mut info, &parser_ret.program);
+        info.self_alias = JitSelfAlias::new(
+            class,
+            &parser_ret.program,
+            semantic.scoping(),
+            &string_consts,
+            &mut key_temps,
+        );
 
         result.component_count +=
             if matches!(angular, Some((AngularDecoratorKind::Component, _))) { 1 } else { 0 };
@@ -5404,6 +5511,13 @@ fn transform_angular_file_aot(
                 );
                 result.diagnostics.append(&mut info.initializer_api_errors);
                 jit_key_temps.assign(&mut info, &parser_ret.program);
+                info.self_alias = JitSelfAlias::new(
+                    class,
+                    &parser_ret.program,
+                    semantic.scoping(),
+                    &string_consts,
+                    &mut jit_key_temps,
+                );
 
                 // A co-located @Injectable still compiles: upstream's
                 // InjectableHandler runs independently of the jitForced
