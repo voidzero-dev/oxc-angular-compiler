@@ -32,7 +32,6 @@ fn bind(case: &BindingCase, table: &[Directive], allocator: &Allocator) -> Strin
 }
 
 #[test]
-#[ignore = "R3TargetBinder is not ported yet"]
 fn answers_like_upstream() {
     let mut comparison = Comparison::default();
     let mut allocator = Allocator::default();

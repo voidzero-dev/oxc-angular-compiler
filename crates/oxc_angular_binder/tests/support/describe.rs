@@ -300,7 +300,13 @@ impl<'t, 'a> Tree<'_, 't, 'a> {
             R3Node::Directive(node) => self.directive(depth, node),
             R3Node::Template(node) => {
                 let name = node.tag_name.as_ref().map_or_else(|| "null".into(), |name| text(name));
+                let expressions = self.expressions.len();
                 element_like!(self, depth, "Template", name, &**node);
+                if !node.template_attrs.is_empty() {
+                    // Upstream's template has the very expressions of the node with the structural
+                    // directive, and not copies. That node lists them.
+                    self.expressions.truncate(expressions);
+                }
                 if !node.template_attrs.is_empty() {
                     self.line(depth + 1, "templateAttrs:");
                     for attribute in &node.template_attrs {
