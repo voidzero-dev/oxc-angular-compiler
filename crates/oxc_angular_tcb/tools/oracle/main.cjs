@@ -1,0 +1,215 @@
+/**
+ * The oracle of the type-check block port: runs Angular's own compiler (the sources of the
+ * submodule) and writes what its target binder and its block generator get and return as golden
+ * files.
+ *
+ *     node crates/oxc_angular_tcb/tools/oracle/main.cjs specs
+ *     node crates/oxc_angular_tcb/tools/oracle/main.cjs project <tsconfig> [options]
+ *
+ * `specs` records Angular's specs of the binder and of template type checking. `project` compiles
+ * a project as `ngc --noEmit` does and records its components. Options:
+ *
+ *     --out <dir>    write `<dir>/binder/<name>.json` and `<dir>/tcb/<name>.json`, not the golden
+ *                    files of the two crates. Set `ORACLE_GOLDEN=<dir>` to run the Rust tests on
+ *                    them
+ *     --name <name>  the name of the project's files; by default that of its directory
+ *     --sample <KiB> keep cases of about this size in each file, with as many different statements
+ *                    as possible
+ *     --lenient      read stylesheets as empty, for projects whose Sass is not compiled
+ *     --shims <file> compare the generated shims with those of another ngtsc: a JSON object of
+ *                    file names and texts
+ *
+ * The golden files `basic`, `gen400` and `components` are of projects outside the repository: three
+ * components, 400 generated ones and those of Angular Material with their examples. The last two
+ * are made with `--lenient --sample 120`.
+ *
+ * Needs `pnpm install` and the submodule. A file name in a recording is relative to the project, and
+ * for a package it starts at the last `node_modules`.
+ */
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+const { parseArgs } = require('node:util')
+
+const { writeBindings, writeBlocks } = require('./golden.cjs')
+const { runSpecs } = require('./jasmine.cjs')
+const { Recorder } = require('./record.cjs')
+const { fromCompare, REPO, ts } = require('./upstream.cjs')
+
+const CACHE = path.join(os.tmpdir(), 'oxc-angular-tcb-oracle')
+
+const TYPECHECK = 'compiler-cli/src/ngtsc/typecheck/test'
+const NGTSC = 'compiler-cli/test/ngtsc'
+const SPECS = {
+  binding: ['compiler/test/render3/view/binding_spec.ts'],
+  type_check_block: [`${TYPECHECK}/type_check_block_spec.ts`],
+  signals: [
+    `${TYPECHECK}/input_signal_diagnostics_spec.ts`,
+    `${TYPECHECK}/model_signal_diagnostics_spec.ts`,
+    `${NGTSC}/authoring_inputs_spec.ts`,
+    `${NGTSC}/authoring_models_spec.ts`,
+    `${NGTSC}/signal_forms_spec.ts`,
+  ],
+  host_bindings: [`${NGTSC}/host_bindings_type_check_spec.ts`],
+  diagnostics: [
+    `${TYPECHECK}/diagnostics_spec.ts`,
+    `${TYPECHECK}/output_function_diagnostics.spec.ts`,
+    `${TYPECHECK}/span_comments_spec.ts`,
+    `${TYPECHECK}/type_checker__get_symbol_of_template_node_spec.ts`,
+    `${NGTSC}/boundary_spec.ts`,
+    `${NGTSC}/defer_spec.ts`,
+    `${NGTSC}/host_directives_spec.ts`,
+    `${NGTSC}/selectorless_spec.ts`,
+    `${NGTSC}/template_typecheck_spec.ts`,
+  ],
+}
+
+/** Links the typings of the installed packages where the specs look for Bazel's runfiles. */
+function prepareRunfiles() {
+  const root = path.join(CACHE, 'runfiles')
+  fs.rmSync(root, { recursive: true, force: true })
+  const linkTypings = (name, to) => {
+    const visit = (from, dir) => {
+      for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
+        const file = path.join(from, entry.name)
+        if (entry.isDirectory()) {
+          if (entry.name !== 'node_modules') visit(file, path.join(dir, entry.name))
+        } else if (entry.name === 'package.json' || /\.d\.[cm]?ts$/.test(entry.name)) {
+          fs.mkdirSync(dir, { recursive: true })
+          fs.symlinkSync(file, path.join(dir, entry.name))
+        }
+      }
+    }
+    visit(fs.realpathSync(path.dirname(fromCompare.resolve(`${name}/package.json`))), to)
+  }
+  const main = path.join(root, '_main')
+  linkTypings('typescript', path.join(main, 'node_modules/typescript'))
+  linkTypings('rxjs', path.join(main, 'node_modules/rxjs'))
+  linkTypings('@angular/core', path.join(main, 'packages/core/npm_package'))
+  linkTypings('@angular/forms', path.join(main, 'packages/forms/npm_package'))
+  // Imported by emitted code only.
+  fs.mkdirSync(path.join(main, 'node_modules/tslib'), { recursive: true })
+
+  // Upstream's fake `@angular/common`, written as declarations.
+  const sources = path.join(REPO, 'crates/oxc_angular_compiler/angular/packages/compiler-cli')
+  const from = path.join(sources, 'src/ngtsc/testing/fake_common')
+  const to = path.join(main, 'packages/compiler-cli/src/ngtsc/testing/fake_common/npm_package')
+  for (const entry of ['', 'http']) {
+    const file = path.join(from, entry, 'index.ts')
+    const { outputText } = ts.transpileDeclaration(fs.readFileSync(file, 'utf8'), {
+      fileName: file,
+      compilerOptions: { target: ts.ScriptTarget.ES2022 },
+    })
+    fs.mkdirSync(path.join(to, entry), { recursive: true })
+    fs.writeFileSync(path.join(to, entry, 'index.d.ts'), outputText)
+  }
+  const manifest = JSON.parse(fs.readFileSync(path.join(from, 'package.json'), 'utf8'))
+  const exports = Object.fromEntries(
+    ['', '/http'].map((dir) => [`.${dir}`, { types: `.${dir}/index.d.ts` }]),
+  )
+  fs.writeFileSync(path.join(to, 'package.json'), JSON.stringify({ ...manifest, exports }))
+  process.env.JS_BINARY__RUNFILES = root
+}
+
+function writeGolden(recorder, name, header, out, options) {
+  const file = (crate) =>
+    out === undefined
+      ? path.join(REPO, `crates/oxc_angular_${crate}/tests/golden/${name}.json`)
+      : path.resolve(out, crate, `${name}.json`)
+  writeBindings(file('binder'), header, recorder.bindings, options)
+  if (recorder.blocks.length > 0) writeBlocks(file('tcb'), header, recorder.blocks, options)
+}
+
+async function recordSpecs(out) {
+  prepareRunfiles()
+  const recorder = new Recorder(path.join(CACHE, 'sources'))
+  for (const [name, files] of Object.entries(SPECS)) {
+    recorder.bindings = []
+    recorder.blocks = []
+    let passed = 0
+    for (const file of files) {
+      const spec = path.basename(file).replace(/[._]spec\.ts$/, '')
+      const results = await runSpecs(
+        () => recorder.load(file),
+        (title) => (recorder.context = `${spec}: ${title}`),
+      )
+      passed += results.passed
+      for (const { title, error } of results.failed) {
+        process.exitCode = 1
+        console.error(`FAILED ${spec}: ${title}\n${error.stack}`)
+      }
+    }
+    console.log(`${name}: ${passed} specs pass`)
+    writeGolden(recorder, name, { source: files }, out, { tree: true })
+  }
+}
+
+function recordProject(tsconfig, { name, out, sample, lenient, shims }) {
+  tsconfig = path.resolve(tsconfig)
+  const root = path.dirname(tsconfig)
+  name ??= path.basename(root)
+  const recorder = new Recorder(path.join(CACHE, 'sources'))
+  const ng = recorder.load('compiler-cli/index.ts')
+  recorder.relative = (text) =>
+    text.replace(/^.*\/node_modules\//, 'node_modules/').replace(`${root}/`, '')
+
+  const { options, rootNames, errors } = ng.readConfiguration(tsconfig)
+  if (errors.length > 0) throw new Error(ts.formatDiagnostics(errors, ts.createCompilerHost({})))
+  const host = ng.createCompilerHost({ options })
+  if (lenient) {
+    host.resourceNameToFileName = (url, from) => path.resolve(path.dirname(from), url)
+    host.readResource = (file) => (/\.s?css$/.test(file) ? '' : fs.readFileSync(file, 'utf8'))
+  }
+  const handlers = recorder.load('compiler-cli/src/ngtsc/typecheck/src/context.ts')
+  const { addDirective } = handlers.TypeCheckContextImpl.prototype
+  handlers.TypeCheckContextImpl.prototype.addDirective = function (ref, ...rest) {
+    recorder.context = `${path.relative(root, ref.node.getSourceFile().fileName)}: ${ref.node.name.text}`
+    return addDirective.call(this, ref, ...rest)
+  }
+  const program = new ng.NgtscProgram(rootNames, options, host)
+  const diagnostics = [
+    ...program.getNgOptionDiagnostics(),
+    ...program.getNgStructuralDiagnostics(),
+    ...program.getNgSemanticDiagnostics(),
+  ]
+  console.log(`${recorder.blocks.length} blocks, ${diagnostics.length} diagnostics`)
+
+  if (shims !== undefined) {
+    const others = JSON.parse(fs.readFileSync(shims, 'utf8'))
+    const ours = new Map(
+      program.compiler.programDriver
+        .getProgram()
+        .getSourceFiles()
+        .map((file) => [file.fileName, file.text]),
+    )
+    const different = Object.keys(others).filter((file) => others[file] !== ours.get(file))
+    console.log(
+      `${Object.keys(others).length - different.length} of ${Object.keys(others).length} shims identical`,
+    )
+    for (const file of different.slice(0, 10)) {
+      const [theirs, own] = [others[file], ours.get(file) ?? ''].map((text) => text.split('\n'))
+      const line = theirs.findIndex((text, index) => text !== own[index])
+      console.log(`${path.relative(root, file)}:${line + 1}\n- ${theirs[line]}\n+ ${own[line]}`)
+    }
+    if (different.length > 0) process.exitCode = 1
+  }
+  writeGolden(recorder, name, { source: [name] }, out, {
+    sample: Number(sample ?? 0),
+    tree: out !== undefined,
+  })
+}
+
+const { positionals, values } = parseArgs({
+  allowPositionals: true,
+  options: {
+    out: { type: 'string' },
+    name: { type: 'string' },
+    sample: { type: 'string' },
+    lenient: { type: 'boolean', default: false },
+    shims: { type: 'string' },
+  },
+})
+globalThis.ngDevMode = false
+if (positionals[0] === 'specs') void recordSpecs(values.out)
+else if (positionals[0] === 'project' && positionals[1]) recordProject(positionals[1], values)
+else throw new Error('Expected `specs` or `project <tsconfig>`; see the head of main.cjs')
