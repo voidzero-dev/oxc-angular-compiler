@@ -1601,6 +1601,7 @@
         "local compilation LOCAL_COMPILATION_UNRESOLVED_CONST errors should show correct error message when using an external symbol for component template",
         "local compilation LOCAL_COMPILATION_UNRESOLVED_CONST errors should show correct error message when using an external symbol for directive @HostBinding's argument",
         "local compilation LOCAL_COMPILATION_UNRESOLVED_CONST errors should show correct error message when using an external symbol for directive @HostListener's event name argument",
+        "local compilation component dependencies should generate ɵɵgetComponentDepsFactory with empty array as secon d arg for standalone component with empty imports",
         "local compilation component dependencies should generate ɵɵgetComponentDepsFactory with raw imports as second param for component def dependencies - for standalone component with non-empty imports",
         "local compilation component dependencies should generate ɵɵgetComponentDepsFactory with raw non-array imports as second param for component def dependencies - for standalone component with non-empty imports",
         "local compilation component fields should place the changeDetection as it is into the component def",
