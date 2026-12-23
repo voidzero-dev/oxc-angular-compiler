@@ -83,15 +83,17 @@ impl FileFacts {
             lock().files.remove(file);
             return None;
         };
-        let allocator = Allocator::default();
-        let source_type = SourceType::from_path(file).unwrap_or_default();
-        let parsed = Parser::new(&allocator, &source, source_type).parse();
-        let program = &parsed.program;
-        let facts = Arc::new(Self {
-            exports: exports_of(program),
-            bindings: collect_file_exports(program),
-            shape: (!parsed.fatal_error).then(|| enum_shape_of(program, source_type)),
-        });
+        let facts = Arc::new(crate::parser::read_source(&source, || {
+            let allocator = Allocator::default();
+            let source_type = SourceType::from_path(file).unwrap_or_default();
+            let parsed = Parser::new(&allocator, &source, source_type).parse();
+            let program = &parsed.program;
+            Self {
+                exports: exports_of(program),
+                bindings: collect_file_exports(program),
+                shape: (!parsed.fatal_error).then(|| enum_shape_of(program, source_type)),
+            }
+        })?);
         let mut known = lock();
         if known.cleared == cleared {
             known.files.insert(file.to_string(), (stamp, Arc::clone(&facts)));

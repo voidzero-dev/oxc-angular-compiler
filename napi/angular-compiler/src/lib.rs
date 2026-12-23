@@ -22,7 +22,9 @@ use napi::{
 use napi_derive::napi;
 
 use oxc_allocator::Allocator;
-use oxc_angular_compiler::parser::{DepthLimits, with_depth_limits};
+use oxc_angular_compiler::parser::{
+    DepthLimits, MAX_CALL_STACK_ERROR, on_large_stack, source_fits, with_depth_limits,
+};
 use oxc_angular_compiler::{
     AngularVersion as RustAngularVersion, ChangeDetectionStrategy as RustChangeDetectionStrategy,
     HmrTemplateFields, HmrUpdateModuleOptions, HostMetadataInput as RustHostMetadataInput,
@@ -47,31 +49,25 @@ use oxc_span::Span;
 /// 10 KiB per template level and 2 KiB per expression level in an optimized build,
 /// 30 KiB and 120 KiB in an unoptimized one), which any thread that calls the
 /// binding has. Nested CSS rules need about 0.6 KiB per level (1.25 KiB in an
-/// unoptimized build). Real templates and stylesheets rarely nest deeper.
+/// unoptimized build). A TypeScript source needs 1 to 5 KiB per level (about 40 KiB in
+/// an unoptimized build). Real templates, stylesheets and sources rarely nest deeper.
 const INLINE_DEPTH_LIMITS: DepthLimits = if cfg!(debug_assertions) {
-    DepthLimits { template: 8, expression: 8, css: 64 }
+    DepthLimits { template: 8, expression: 8, css: 64, source: 32 }
 } else {
-    DepthLimits { template: 32, expression: 64, css: 256 }
+    DepthLimits { template: 32, expression: 64, css: 256, source: 256 }
 };
 
-/// The stack size of the thread a compilation runs on when its input nests deeper
-/// than `INLINE_DEPTH_LIMITS`: enough for one nested as deep as the compiler allows
-/// (`MAX_TEMPLATE_DEPTH`, `MAX_EXPRESSION_DEPTH`; deeper ones are reported, not
-/// compiled; and `MAX_NESTED_RULE_DEPTH`, below which CSS rules are scoped). At
-/// those limits an optimized build uses up to about 20 MiB, an unoptimized one up
-/// to about 500 MiB. Only the part of the stack used is backed by memory.
-const COMPILE_STACK_SIZE: usize = if cfg!(debug_assertions) { 1 << 30 } else { 64 << 20 };
-
-/// Runs `compile` (a compilation of Angular templates) so that a deep template or
-/// expression cannot overflow the stack and abort the process.
+/// Runs `compile` so that a deep template, expression or source cannot overflow the
+/// stack and abort the process.
 ///
-/// The compiler recurses over templates and expressions, and the stack of the
+/// The compiler recurses over templates, expressions and the source, and the stack of the
 /// thread that calls the binding is not ours to size (Node's main thread, a libuv
 /// worker, another runtime's thread). So `compile` first runs here with low depth
 /// limits (`INLINE_DEPTH_LIMITS`), which costs nothing. Only when its input nests
-/// deeper does it run again, on a new thread with a large stack and the compiler's
-/// own limits. (Handing every compilation to another thread made a compilation up
-/// to almost 3 times as slow on a busy machine.)
+/// deeper does it run again, on a new thread with a large stack ([`on_large_stack`]) and
+/// the compiler's own limits, beyond which the input is reported, not compiled. (Handing
+/// every compilation to another thread made a compilation up to almost 3 times as slow on
+/// a busy machine.)
 ///
 /// # Errors
 ///
@@ -84,26 +80,13 @@ fn compile_guarded<T: Send>(compile: impl Fn() -> T + Sync) -> Result<T, NoCompi
         Ok(value) => return Ok(value),
         Err(shallow) => shallow,
     };
-    std::thread::scope(|scope| {
-        let builder = std::thread::Builder::new()
-            .name("oxc-angular-compile".to_string())
-            .stack_size(COMPILE_STACK_SIZE);
-        // Tests make the spawn fail here, so the arm below is the one they check.
-        #[cfg(test)]
-        let thread = if tests::NO_COMPILE_THREAD.get() {
-            Err(std::io::Error::other("no thread in this test"))
-        } else {
-            builder.spawn_scoped(scope, &compile)
-        };
-        #[cfg(not(test))]
-        let thread = builder.spawn_scoped(scope, &compile);
-        match thread {
-            Ok(thread) => {
-                Ok(thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
-            }
-            Err(error) => Err(NoCompileThread { shallow, error }),
-        }
-    })
+    // Tests make the spawn fail here, so the arm below is the one they check.
+    #[cfg(test)]
+    if tests::NO_COMPILE_THREAD.get() {
+        let error = std::io::Error::other("no thread in this test");
+        return Err(NoCompileThread { shallow, error });
+    }
+    on_large_stack(&compile).map_err(|error| NoCompileThread { shallow, error })
 }
 
 /// A compilation that [`compile_guarded`] could not run on a thread with a large
@@ -128,6 +111,23 @@ impl<T> NoCompileThread<T> {
     fn diagnostic(&self) -> OxcDiagnostic {
         OxcDiagnostic::error(self.message())
     }
+}
+
+/// For a function whose result has no place for an error.
+impl<T> From<NoCompileThread<T>> for napi::Error {
+    fn from(no_thread: NoCompileThread<T>) -> Self {
+        Self::from_reason(no_thread.message())
+    }
+}
+
+/// [`compile_guarded`] for a function that parses `source` itself.
+///
+/// # Errors
+///
+/// Also when the source nests deeper than the compiler allows.
+fn read_guarded<T: Send>(source: &str, read: impl Fn() -> T + Sync) -> napi::Result<T> {
+    compile_guarded(|| source_fits(source).then(&read))?
+        .ok_or_else(|| napi::Error::from_reason(MAX_CALL_STACK_ERROR))
 }
 
 impl<O> NoCompileThread<Result<O, Vec<OxcDiagnostic>>> {
@@ -1102,8 +1102,12 @@ pub struct DtsInjectDeclaration {
 /// per module identity. See `dts_inject` in `oxc_angular_compiler` for the
 /// full contract.
 #[napi]
-pub fn inject_dts_declarations(source: String, declarations: Vec<DtsInjectDeclaration>) -> String {
-    oxc_angular_compiler::inject_dts_declarations(&source, &to_core_dts_declarations(declarations))
+pub fn inject_dts_declarations(
+    source: String,
+    declarations: Vec<DtsInjectDeclaration>,
+) -> napi::Result<String> {
+    let declarations = to_core_dts_declarations(declarations);
+    Ok(compile_guarded(|| oxc_angular_compiler::inject_dts_declarations(&source, &declarations))?)
 }
 
 fn to_core_dts_declarations(
@@ -1139,13 +1143,16 @@ pub fn inject_dts_declarations_with_map(
     source: String,
     declarations: Vec<DtsInjectDeclaration>,
     mappings: Option<String>,
-) -> DtsInjectResult {
-    let result = oxc_angular_compiler::inject_dts_declarations_with_map(
-        &source,
-        &to_core_dts_declarations(declarations),
-        mappings.as_deref(),
-    );
-    DtsInjectResult { code: result.code, mappings: result.mappings }
+) -> napi::Result<DtsInjectResult> {
+    let declarations = to_core_dts_declarations(declarations);
+    let result = compile_guarded(|| {
+        oxc_angular_compiler::inject_dts_declarations_with_map(
+            &source,
+            &declarations,
+            mappings.as_deref(),
+        )
+    })?;
+    Ok(DtsInjectResult { code: result.code, mappings: result.mappings })
 }
 
 /// [`inject_dts_declarations`], plus `mappings` from the new code back to
@@ -1155,12 +1162,12 @@ pub fn inject_dts_declarations_with_map(
 pub fn inject_dts_declarations_with_identity_map(
     source: String,
     declarations: Vec<DtsInjectDeclaration>,
-) -> DtsInjectResult {
-    let result = oxc_angular_compiler::inject_dts_declarations_with_identity_map(
-        &source,
-        &to_core_dts_declarations(declarations),
-    );
-    DtsInjectResult { code: result.code, mappings: result.mappings }
+) -> napi::Result<DtsInjectResult> {
+    let declarations = to_core_dts_declarations(declarations);
+    let result = compile_guarded(|| {
+        oxc_angular_compiler::inject_dts_declarations_with_identity_map(&source, &declarations)
+    })?;
+    Ok(DtsInjectResult { code: result.code, mappings: result.mappings })
 }
 
 /// Compile an Angular template to JavaScript.
@@ -1833,8 +1840,9 @@ pub fn encapsulate_style(
 ) -> napi::Result<String> {
     let angular_version = angular_version.map(Into::into);
     // Nested CSS rules are scoped recursively.
-    compile_guarded(|| rust_encapsulate_style_for_version(&css, &component_id, angular_version))
-        .map_err(|no_thread| napi::Error::from_reason(no_thread.message()))
+    Ok(compile_guarded(|| {
+        rust_encapsulate_style_for_version(&css, &component_id, angular_version)
+    })?)
 }
 
 /// Minify a component's stylesheet that is not compiled into a component definition: in JIT mode,
@@ -1857,8 +1865,7 @@ pub fn encapsulate_style(
 pub fn minify_component_style(css: String, targets: Option<StyleTargets>) -> napi::Result<String> {
     let targets = targets.map(Into::into);
     // Nested CSS rules are minified recursively.
-    let minified = compile_guarded(|| rust_minify_component_style(&css, targets))
-        .map_err(|no_thread| napi::Error::from_reason(no_thread.message()))?;
+    let minified = compile_guarded(|| rust_minify_component_style(&css, targets))?;
     Ok(minified.unwrap_or(css))
 }
 
@@ -1916,7 +1923,9 @@ impl Task for ExtractComponentUrlsTask {
     type Output = ComponentUrls;
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
-        Ok(extract_component_urls_sync(&self.source, &self.filename, &self.options))
+        Ok(compile_guarded(|| {
+            extract_component_urls_sync(&self.source, &self.filename, &self.options)
+        })?)
     }
 
     fn resolve(&mut self, _: napi::Env, result: Self::Output) -> napi::Result<Self::JsValue> {
@@ -1967,16 +1976,17 @@ pub fn component_hmr_fingerprint(
     source: String,
     filename: String,
     class_names: Vec<String>,
-) -> ComponentHmrFingerprint {
-    let allocator = Allocator::default();
+) -> napi::Result<ComponentHmrFingerprint> {
     let class_names: Vec<&str> = class_names.iter().map(String::as_str).collect();
-    let result = oxc_angular_compiler::component_hmr_fingerprint(
-        &allocator,
-        &filename,
-        &source,
-        &class_names,
-    );
-    ComponentHmrFingerprint { fingerprint: result.fingerprint, components: result.components }
+    let result = compile_guarded(|| {
+        oxc_angular_compiler::component_hmr_fingerprint(
+            &Allocator::default(),
+            &filename,
+            &source,
+            &class_names,
+        )
+    })?;
+    Ok(ComponentHmrFingerprint { fingerprint: result.fingerprint, components: result.components })
 }
 
 /// Top-level declarations extracted from a TypeScript file for HMR.
@@ -2799,7 +2809,11 @@ pub struct ExtractedComponentMetadata {
 pub fn extract_component_metadata_sync(
     source: String,
     file_path: String,
-) -> Vec<ExtractedComponentMetadata> {
+) -> napi::Result<Vec<ExtractedComponentMetadata>> {
+    read_guarded(&source, || read_component_metadata(&source, &file_path))
+}
+
+fn read_component_metadata(source: &str, file_path: &str) -> Vec<ExtractedComponentMetadata> {
     use oxc_angular_compiler::output::ast::{LiteralValue, OutputExpression};
     use oxc_angular_compiler::output::emitter::JsEmitter;
     use oxc_angular_compiler::{
@@ -3398,12 +3412,14 @@ impl Task for CompileClassMetadataTask {
     type Output = ClassMetadataNapiCompileResult;
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
-        Ok(compile_class_metadata_sync(
-            self.source.clone(),
-            self.file_path.clone(),
-            self.class_name.clone(),
-            self.decorator_type.clone(),
-        ))
+        read_guarded(&self.source, || {
+            compile_class_metadata_sync(
+                self.source.clone(),
+                self.file_path.clone(),
+                self.class_name.clone(),
+                self.decorator_type.clone(),
+            )
+        })
     }
 
     fn resolve(&mut self, _: napi::Env, result: Self::Output) -> napi::Result<Self::JsValue> {
@@ -3709,7 +3725,11 @@ pub struct ComponentExtractionResult {
 pub fn extract_angular_component_by_ast(
     source: String,
     class_name: String,
-) -> ComponentExtractionResult {
+) -> napi::Result<ComponentExtractionResult> {
+    read_guarded(&source, || read_component_definition(&source, &class_name))
+}
+
+fn read_component_definition(source: &str, class_name: &str) -> ComponentExtractionResult {
     use oxc_ast::ast::{
         AssignmentTarget, ClassElement, Expression, PropertyKey, Statement, VariableDeclarationKind,
     };
@@ -3998,9 +4018,9 @@ pub struct OptimizeResult {
 /// );
 /// ```
 pub fn optimize_angular_package_sync(
-    code: String,
-    filename: String,
-    options: OptimizeOptions,
+    code: &str,
+    filename: &str,
+    options: &OptimizeOptions,
 ) -> OptimizeResult {
     use oxc_angular_compiler::optimizer::{OptimizeOptions as RustOptimizeOptions, optimize};
 
@@ -4017,7 +4037,7 @@ pub fn optimize_angular_package_sync(
         adjust_enums: options.adjust_enums.unwrap_or(true),
     };
 
-    let result = optimize(&allocator, &code, &filename, rust_options);
+    let result = optimize(&allocator, code, filename, rust_options);
 
     OptimizeResult { code: result.code, map: result.map }
 }
@@ -4035,11 +4055,9 @@ impl Task for OptimizeAngularPackageTask {
     type Output = OptimizeResult;
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
-        Ok(optimize_angular_package_sync(
-            std::mem::take(&mut self.code),
-            std::mem::take(&mut self.filename),
-            std::mem::take(&mut self.options),
-        ))
+        Ok(compile_guarded(|| {
+            optimize_angular_package_sync(&self.code, &self.filename, &self.options)
+        })?)
     }
 
     fn resolve(&mut self, _: napi::Env, result: Self::Output) -> napi::Result<Self::JsValue> {
@@ -4248,27 +4266,24 @@ pub fn transform_for_browser_sync(
     code: String,
     filename: String,
     options: Option<BrowserTransformOptions>,
-) -> BrowserTransformResult {
+) -> napi::Result<BrowserTransformResult> {
     use oxc_angular_compiler::browser::{
         BrowserTransformOptions as RustOptions, transform_for_browser,
     };
 
     let options = options.unwrap_or_default();
-    let allocator = Allocator::default();
-    let result = transform_for_browser(
-        &allocator,
-        &code,
-        &filename,
-        &RustOptions {
-            sourcemap: options.sourcemap.unwrap_or(false),
-            downlevel_async: options.downlevel_async.unwrap_or(true),
-        },
-    );
-    BrowserTransformResult {
+    let options = RustOptions {
+        sourcemap: options.sourcemap.unwrap_or(false),
+        downlevel_async: options.downlevel_async.unwrap_or(true),
+    };
+    let result = compile_guarded(|| {
+        transform_for_browser(&Allocator::default(), &code, &filename, &options)
+    })?;
+    Ok(BrowserTransformResult {
         code: result.code,
         map: result.map,
         errors: js_errors(&filename, Source::File(&code), result.errors),
-    }
+    })
 }
 
 pub struct TransformForBrowserTask {
@@ -4283,11 +4298,11 @@ impl Task for TransformForBrowserTask {
     type Output = BrowserTransformResult;
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
-        Ok(transform_for_browser_sync(
+        transform_for_browser_sync(
             std::mem::take(&mut self.code),
             std::mem::take(&mut self.filename),
             self.options.take(),
-        ))
+        )
     }
 
     fn resolve(&mut self, _: napi::Env, result: Self::Output) -> napi::Result<Self::JsValue> {

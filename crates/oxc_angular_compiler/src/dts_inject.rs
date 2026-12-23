@@ -414,6 +414,9 @@ fn parse_members(
     const PREFIX: &str = "declare class X {\n";
     let wrapped = format!("{PREFIX}{members}\n}}");
 
+    if !crate::parser::source_fits(&wrapped) {
+        return None;
+    }
     let allocator = Allocator::default();
     let ret = Parser::new(&allocator, &wrapped, SourceType::d_ts()).parse();
     if !ret.diagnostics.is_empty() {
@@ -620,7 +623,7 @@ pub fn inject_dts_declarations_with_identity_map(
 /// The insertions [`inject_dts_declarations`] makes, as `(byte position,
 /// text)` in the order they were planned. Empty when nothing is injected.
 fn plan_splices(source: &str, declarations: &[DtsInjectDeclaration]) -> Vec<(usize, String)> {
-    if declarations.is_empty() {
+    if declarations.is_empty() || !crate::parser::source_fits(source) {
         return vec![];
     }
 

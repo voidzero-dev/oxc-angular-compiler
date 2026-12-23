@@ -3,11 +3,20 @@ import { describe, it, expect } from 'vitest'
 import {
   compileComponentHmrUpdate,
   compileComponentHmrUpdateSync,
+  compileClassMetadata,
   compileTemplate,
+  componentHmrFingerprint,
+  extractAngularComponentByAst,
+  extractComponentMetadataSync,
+  extractComponentUrls,
+  injectDtsDeclarations,
   linkAngularPackage,
   linkAngularPackageSync,
+  optimizeAngularPackage,
   transformAngularFile,
   transformAngularFileSync,
+  transformForBrowser,
+  transformForBrowserSync,
 } from '../index.js'
 
 // Deep templates and expressions used to overflow the calling thread's stack and
@@ -127,4 +136,82 @@ Cut.ɵcmp = i0.ɵɵngDeclareComponent({ minVersion: '14.0.0', version: '22.3.0',
     ])
     expect(result.errors[0].codeframe).toContain('cut.html:1:25')
   }, 60_000)
+})
+
+// The parser recurses over the TypeScript source, too: a source nested deeper than 5000 levels
+// (TypeScript overflows below 2000) is reported the same way, before it is parsed.
+describe('deeply nested sources', () => {
+  const component = `import { Component } from '@angular/core';
+@Component({ selector: 'x-cut', templateUrl: './cut.html' })
+export class Cut {}
+`
+  const partial = `import * as i0 from '@angular/core';
+export class A {}
+A.ɵprov = i0.ɵɵngDeclareInjectable({ minVersion: '12.0.0', version: '22.3.0', ngImport: i0, type: A });
+`
+  const nested: Record<string, (n: number) => string> = {
+    arrays: (n) => `x = ${repeat('[', n)}${repeat(']', n)};`,
+    conditionals: (n) => `x = ${repeat('a ? b : ', n)}c;`,
+    elseIfs: (n) => `${repeat('if (a) {} else ', n)}{}`,
+    functions: (n) => `${repeat('function f() {', n)}${repeat('}', n)}`,
+    templates: (n) => `x = ${repeat('`${', n)}a${repeat('}`', n)};`,
+    chain: (n) => `x = ${repeat('a.b + ', 8 * n)}a;`,
+  }
+  const messages = (r: { errors: { message: string }[] }) => r.errors.map((e) => e.message)
+  const html = resources('<p></p>')
+
+  for (const [name, nest] of Object.entries(nested)) {
+    it(`compiles ${name}`, async () => {
+      const deep = nest(4_900)
+      const sync = transformAngularFileSync(component + deep, '/x/cut.ts', {}, html)
+      expect(sync.errors).toEqual([])
+      expect(sync.code).toContain('ɵɵdefineComponent')
+      const async = await transformAngularFile(component + deep, '/x/cut.ts', {}, html)
+      expect(async.code).toBe(sync.code)
+
+      const urls = await extractComponentUrls(component + deep, '/x/cut.ts')
+      expect(urls.templateUrls).toEqual(['./cut.html'])
+      expect(componentHmrFingerprint(component + deep, '/x/cut.ts', ['Cut']).components).toEqual([
+        'Cut',
+      ])
+      const linked = linkAngularPackageSync(partial + deep, '/x/a.mjs', {})
+      expect(linked.errors).toEqual([])
+      expect(linked.code).toContain('ɵɵdefineInjectable')
+      expect(messages(transformForBrowserSync(deep, '/x/cut.ts'))).toEqual([])
+      expect(extractComponentMetadataSync(component + deep, '/x/cut.ts')).toHaveLength(1)
+    }, 60_000)
+
+    it(`reports too deep ${name}`, async () => {
+      const deep = nest(50_000)
+      const source = component + deep
+      for (const result of [
+        transformAngularFileSync(source, '/x/cut.ts', {}, html),
+        await transformAngularFile(source, '/x/cut.ts', {}, html),
+        transformAngularFileSync(source, '/x/cut.ts', { jit: true }, html),
+        compileComponentHmrUpdateSync(source, '/x/cut.ts', 'Cut', {}, html),
+        linkAngularPackageSync(partial + deep, '/x/a.mjs', {}),
+        await linkAngularPackage(partial + deep, '/x/a.mjs', {}),
+        transformForBrowserSync(deep, '/x/cut.ts'),
+        await transformForBrowser(deep, '/x/cut.ts'),
+      ]) {
+        expect(messages(result)).toEqual([RANGE_ERROR])
+      }
+
+      // These have no place for the error, but one of the calls above comes with them.
+      expect((await extractComponentUrls(source, '/x/cut.ts')).templateUrls).toEqual([])
+      expect(componentHmrFingerprint(source, '/x/cut.ts', ['Cut']).components).toEqual([])
+      expect((await optimizeAngularPackage(partial + deep, '/x/a.mjs', {})).code).toBe(
+        partial + deep,
+      )
+      const dts = `export declare class A {}\n${deep}`
+      expect(injectDtsDeclarations(dts, [{ className: 'A', members: 'static a: 1;' }])).toBe(dts)
+
+      // And these throw.
+      expect(() => extractComponentMetadataSync(source, '/x/cut.ts')).toThrow(RANGE_ERROR)
+      expect(() => extractAngularComponentByAst(deep, 'Cut')).toThrow(RANGE_ERROR)
+      await expect(
+        compileClassMetadata(source, '/x/cut.ts', 'Cut', 'Component'),
+      ).rejects.toThrow(RANGE_ERROR)
+    }, 60_000)
+  }
 })

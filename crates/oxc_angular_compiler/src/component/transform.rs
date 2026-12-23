@@ -85,7 +85,9 @@ use crate::output::ast::{
 use crate::output::emitter::JsEmitter;
 use crate::parser::expression::BindingParser;
 use crate::parser::html::{HtmlParser, remove_whitespaces};
-use crate::parser::{InterpolationMarkers, ParseTemplateOptions, TemplateSyntax};
+use crate::parser::{
+    InterpolationMarkers, ParseTemplateOptions, TemplateSyntax, source_fits, too_deep_source,
+};
 use crate::pipe::{
     extract_pipe_metadata_in, find_pipe_decorator, generate_full_pipe_definition_from_decorator,
 };
@@ -4881,6 +4883,10 @@ fn transform_angular_file_jit(
     options: &TransformOptions,
 ) -> TransformResult {
     let mut result = TransformResult::new();
+    if !source_fits(source) {
+        result.diagnostics.push(too_deep_source());
+        return result;
+    }
 
     // 1. Parse the TypeScript file
     let source_type = SourceType::from_path(path).unwrap_or_default();
@@ -5272,6 +5278,10 @@ fn transform_angular_file_aot(
     mut update: Option<&mut HmrUpdateCompile<'_>>,
 ) -> TransformResult {
     let mut result = TransformResult::new();
+    if !source_fits(source) {
+        result.diagnostics.push(too_deep_source());
+        return result;
+    }
 
     // 1. Parse the TypeScript file
     let source_type = SourceType::from_path(path).unwrap_or_default();
@@ -8422,6 +8432,9 @@ pub fn extract_component_resource_urls(
 ) -> ComponentResourceUrls {
     let default_options = TransformOptions::default();
     let options = options.unwrap_or(&default_options);
+    if !source_fits(source) {
+        return ComponentResourceUrls::default();
+    }
 
     let source_type = SourceType::from_path(path).unwrap_or_default();
     let parser_ret = Parser::new(allocator, source, source_type).parse();

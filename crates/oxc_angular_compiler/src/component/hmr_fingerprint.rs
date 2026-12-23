@@ -24,6 +24,7 @@ use oxc_span::{GetSpan, SourceType, Span};
 
 use super::decorator::find_component_decorator;
 use crate::directive::{StringConsts, collect_string_consts};
+use crate::parser::source_fits;
 
 /// The HMR fingerprint of a component file.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -41,7 +42,8 @@ pub struct ComponentHmrFingerprint {
 /// Parse `source` and take its HMR fingerprint for the components named in
 /// `class_names` (the ones the transform compiled).
 ///
-/// A source with syntax errors excludes nothing: what the parser recovered
+/// A source with syntax errors excludes nothing (nor does one that nests
+/// deeper than [`crate::parser::MAX_SOURCE_DEPTH`]): what the parser recovered
 /// is not something to trust with an HMR decision, so any edit that leaves
 /// it broken reloads the page.
 pub fn component_hmr_fingerprint(
@@ -50,7 +52,7 @@ pub fn component_hmr_fingerprint(
     source: &str,
     class_names: &[&str],
 ) -> ComponentHmrFingerprint {
-    if class_names.is_empty() {
+    if class_names.is_empty() || !source_fits(source) {
         return fingerprint_with_exclusions(source, Vec::new(), Vec::new());
     }
     let source_type = SourceType::from_path(path).unwrap_or_default();

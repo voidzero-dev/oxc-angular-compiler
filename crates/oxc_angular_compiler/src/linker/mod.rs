@@ -60,7 +60,7 @@ use crate::output::ast::{
 use crate::output::emitter::escape_string_for_linker;
 use crate::output::emitter::is_left_hand_side_source;
 use crate::output::emitter::{JsEmitter, ts_ignore_comment};
-use crate::parser::InterpolationMarkers;
+use crate::parser::{InterpolationMarkers, source_fits, too_deep_source};
 use crate::pipeline::constant_pool::{ConstantPool, SharedPool};
 use crate::pipeline::emit::declare_pooled_constants_from;
 use crate::pipeline::phases::parse_extracted_styles::parse_style_string;
@@ -175,6 +175,13 @@ pub fn link_with_options(
     // minifiers may write it as `\u0275` escapes; the AST below has them decoded.
     if !code.contains("ngDeclare") {
         return LinkResult { code: code.to_string(), ..LinkResult::default() };
+    }
+    if !source_fits(code) {
+        return LinkResult {
+            code: code.to_string(),
+            errors: vec![too_deep_source()],
+            ..LinkResult::default()
+        };
     }
 
     let source_type = SourceType::from_path(filename).unwrap_or(SourceType::mjs());

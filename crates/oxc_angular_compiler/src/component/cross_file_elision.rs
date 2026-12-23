@@ -1293,12 +1293,15 @@ impl Inner {
     }
 
     /// `file_path` parsed, from [`Self::parsed`], or read and parsed now.
-    /// `None` when the file can't be read.
+    /// `None` when the file can't be read, or nests too deep to parse.
     fn parsed_file(&self, file_path: &str) -> Option<Rc<ParsedFile>> {
         if let Some(file) = self.parsed.borrow().get(file_path) {
             return Some(Rc::clone(file));
         }
         let source = std::fs::read_to_string(file_path).ok()?;
+        if !crate::parser::source_fits(&source) {
+            return None;
+        }
         let file = Rc::new(self.parse_file(file_path, &source));
         self.parsed.borrow_mut().insert(file_path.to_string(), Rc::clone(&file));
         Some(file)

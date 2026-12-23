@@ -24,6 +24,7 @@
 use std::collections::HashMap;
 
 use oxc_allocator::Allocator;
+use oxc_angular_compiler::parser::{DepthLimits, with_depth_limits};
 use oxc_angular_compiler::{CompilationMode, ModuleCache, TransformOptions, TransformResult};
 use tempfile::TempDir;
 
@@ -1177,6 +1178,54 @@ fn a_change_that_keeps_size_and_time_is_seen() {
     // A caller that knows says so.
     cache.clear();
     assert_contains(&compile(Some(&cache)), "v = 2");
+}
+
+/// A caller first compiles with low depth limits, on a small stack, and only when
+/// something nests deeper again without them (as the NAPI binding does). When an
+/// imported file is what nests deeper, the first try must not leave it unread in
+/// the `ModuleCache`.
+#[test]
+fn a_deep_imported_file_is_read_without_the_lower_limits() {
+    let deep = format!("export const deep = {}{};\n", "[".repeat(40), "]".repeat(40));
+    let dep = format!(
+        "{deep}import {{ Component, Injectable }} from '@angular/core';\n\
+         export const NAME = 'x-dep';\n\
+         export const enum E {{ A = 7 }}\n\
+         @Injectable() export class Base {{ constructor(b: B) {{}} }}\nclass B {{}}\n\
+         @Component({{ selector: 'x-d', template: '' }}) export class D {{}}\n"
+    );
+    let main = "import { Component, NgModule } from '@angular/core';\n\
+                import { Base, D, E, NAME } from './dep';\n\
+                @Component({ selector: NAME, template: '' })\n\
+                export class A extends Base { v = E.A; }\n\
+                @NgModule({ imports: [D] }) export class N {}\n";
+    let dir = TempDir::new().unwrap();
+    write(&dir, "dep.ts", &dep);
+    let path = write(&dir, "a.ts", main);
+    let compile = |cache: &ModuleCache| {
+        let options = TransformOptions {
+            module_cache: Some(cache.clone()),
+            ..aot(CompilationMode::Full, true)
+        };
+        let allocator = Allocator::default();
+        let result = oxc_angular_compiler::transform_angular_file(
+            &allocator,
+            &path,
+            main,
+            Some(&options),
+            None,
+        );
+        (result.diagnostics.iter().map(ToString::to_string).collect::<Vec<_>>(), result.code)
+    };
+    let expected = compile(&ModuleCache::default());
+    assert_eq!(expected.0, Vec::<String>::new());
+    for read in ["\"x-dep\"", "ɵɵInheritDefinitionFeature", "v = 7", "defineInjector({})"] {
+        assert_contains(&expected.1, read);
+    }
+    let limits = DepthLimits { source: 32, ..DepthLimits::MAX };
+    let cache = ModuleCache::default();
+    assert!(with_depth_limits(limits, || compile(&cache)).is_err());
+    assert_eq!(compile(&cache), expected);
 }
 
 /// The tsconfig's `lib` is read through its `extends` chain each time a
