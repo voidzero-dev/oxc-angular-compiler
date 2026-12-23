@@ -6,6 +6,7 @@ mod ast;
 mod binding;
 mod directive_matching;
 mod dom_element_schema;
+mod property_mapping;
 #[expect(dead_code, reason = "the tests of `oxc_angular_tcb` use the rest")]
 mod support;
 mod t2_binder;

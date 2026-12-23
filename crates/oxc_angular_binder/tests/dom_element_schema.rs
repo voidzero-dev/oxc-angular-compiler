@@ -223,3 +223,33 @@ fn should_support_aria_property_if_attribute_is_also_supported() {
     }
     assert_eq!(count, 48);
 }
+
+/// What upstream answers for tags that are no names of the schema: `hasElement(tag, [])`, the same
+/// with the custom elements schema, `hasProperty(tag, 'value', [])` and `hasProperty(tag, 'id', [])`.
+#[test]
+fn answers_like_upstream_for_odd_tag_names() {
+    for (tag, element, custom_element, value, id) in [
+        ("DIV", true, true, false, true),
+        (":svg:SVG", true, true, false, true),
+        (":SVG:circle", true, true, false, true),
+        (":Foo:DIV", true, true, false, true),
+        (":xhtml:input", true, true, true, true),
+        (":math:MATH", true, true, false, true),
+        (":foo:my-el", false, true, false, true),
+        ("\u{130}NPUT", false, false, false, true),
+        (":x:", false, false, false, true),
+        (":", false, false, false, true),
+        ("ng-Container", true, true, false, false),
+        (":svg:ng-content", true, true, false, false),
+        (":foo:ng-content", true, true, false, false),
+        ("", false, false, false, true),
+        ("-", false, true, false, true),
+        ("a-B", false, true, false, true),
+    ] {
+        assert_eq!(REGISTRY.has_element(tag, &[]), element, "{tag}");
+        assert_eq!(REGISTRY.has_element(tag, CUSTOM_ELEMENTS), custom_element, "{tag}");
+        assert_eq!(REGISTRY.has_property(tag, "value", &[]), value, "{tag}");
+        assert_eq!(REGISTRY.has_property(tag, "id", &[]), id, "{tag}");
+        assert_eq!(REGISTRY.has_property(tag, "id", CUSTOM_ELEMENTS), id, "{tag}");
+    }
+}
