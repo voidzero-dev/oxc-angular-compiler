@@ -608,7 +608,8 @@ fn generate_ctor_deps_type_from_component_deps(deps: Option<&[R3DependencyMetada
 /// Uses the factory module's `R3DependencyMetadata` which is used by directives,
 /// pipes, NgModules, and injectables.
 ///
-/// Returns `never` if no dependency has any special flags (attribute, optional, host, self, skipSelf).
+/// Returns `never` if no dependency has any special flags (attribute, optional, host, self, skipSelf),
+/// or one has no usable token.
 /// Otherwise returns a tuple type like `[null, { attribute: "title"; optional: true; }, null]`.
 fn generate_ctor_deps_type_from_factory_deps(
     deps: Option<&[crate::factory::R3DependencyMetadata]>,
@@ -616,6 +617,10 @@ fn generate_ctor_deps_type_from_factory_deps(
     use crate::output::ast::{LiteralValue, OutputExpression};
     match deps {
         None => "never".to_string(),
+        // The `'invalid'` deps of ngtsc, whose factory is `ɵɵinvalidFactory()`.
+        Some(deps) if deps.iter().any(crate::factory::R3DependencyMetadata::is_invalid) => {
+            "never".to_string()
+        }
         Some(deps) => generate_ctor_deps_type(deps.iter().map(|d| {
             // As ngtsc's `createCtorDepType`: the attribute name's literal type.
             let attribute_entry = d.attribute_name_type.as_ref().map(|name| match name {
