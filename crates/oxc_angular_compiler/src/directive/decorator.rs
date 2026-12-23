@@ -25,7 +25,7 @@ use super::metadata::{
 use super::property_decorators::{try_unwrap_forward_ref, unwrap_expression};
 use crate::ast::expression::AngularExpression;
 use crate::component::AngularVersion;
-use crate::diagnostics::{ErrorCode, FatalError, ng_error};
+use crate::diagnostics::{ErrorCode, FatalError, PARSER_ERROR, ng_error, with_parser_position};
 use crate::factory::extract_constructor_deps;
 use crate::output::ast::{ExternalExpr, ExternalReference, OutputAstBuilder, OutputExpression};
 use crate::output::oxc_converter::{convert_oxc_expression, make_raw_source};
@@ -323,6 +323,8 @@ pub(crate) fn extract_control_create<'a>(class: &Class<'a>) -> Option<ControlCre
 pub struct StringConsts<'a> {
     strings: HashMap<&'a str, Ident<'a>>,
     program: Option<&'a Program<'a>>,
+    /// The file's path, for the messages of the expression parser.
+    path: &'a str,
     /// Built on first use: most files have no decorator metadata to evaluate.
     scope: std::cell::OnceCell<FileScope<'a>>,
     /// The file's type and value declarations, built on first use and shared
@@ -393,6 +395,7 @@ impl<'a> StringConsts<'a> {
         Self {
             strings: HashMap::default(),
             program: Some(program),
+            path: "",
             scope: std::cell::OnceCell::new(),
             local_decls: std::cell::OnceCell::new(),
             #[cfg(feature = "cross_file_elision")]
@@ -428,6 +431,7 @@ impl<'a> StringConsts<'a> {
         let mut nested = Self {
             strings,
             program: self.program,
+            path: self.path,
             scope: scope.into(),
             local_decls: decls.map(Into::into).unwrap_or_default(),
             #[cfg(feature = "cross_file_elision")]
@@ -573,6 +577,12 @@ impl<'a> StringConsts<'a> {
         self
     }
 
+    /// Set the path of the file.
+    pub(crate) fn with_path(mut self, path: &'a str) -> Self {
+        self.path = path;
+        self
+    }
+
     /// See [`AngularVersion::names_namespace_members`].
     pub(crate) fn names_namespace_members(&self) -> bool {
         self.angular_version.is_none_or(|v| v.names_namespace_members())
@@ -652,6 +662,7 @@ pub fn collect_string_consts<'a>(
     let mut map = StringConsts {
         strings: HashMap::default(),
         program: Some(program),
+        path: "",
         scope: std::cell::OnceCell::new(),
         local_decls: std::cell::OnceCell::new(),
         #[cfg(feature = "cross_file_elision")]
@@ -3237,8 +3248,7 @@ enum HostExpression {
 }
 
 /// The errors Angular's `BindingParser` has for the expression of a `host`
-/// binding, without the `Parser Error: ` prefix and the ` in file@line:column`
-/// suffix, as for a template.
+/// binding, without the ` in file@line:column` at the end (see [`with_parser_position`]).
 fn host_expression_errors(
     allocator: &Allocator,
     expression: &str,
@@ -3266,8 +3276,10 @@ fn host_expression_errors(
         HostExpression::Property => {
             let forbidden = SimpleExpressionChecker::check(&result.ast);
             if !forbidden.is_empty() {
+                // (Before v20.1.0-next.3 the position was in the place of the location in the
+                // expression, and `undefined` in its place.)
                 errors.push(format!(
-                    "Host binding expression cannot contain {}[{expression}]",
+                    "{PARSER_ERROR}Host binding expression cannot contain {}[{expression}]",
                     forbidden.join(" ")
                 ));
             }
@@ -3371,6 +3383,11 @@ fn host_metadata_error<'a>(
     let errors = host_binding_errors(allocator, &entries, angular_version);
     let first = errors.first()?;
     let span = host_error_span(first, expr);
+    // The parser is told that the text is at the start of the `host` value.
+    let source = consts.program().map_or("", |program| program.source_text);
+    let (line, column) = crate::util::file_line_and_column(source, expr.span().start);
+    let errors: std::vec::Vec<String> =
+        errors.iter().map(|error| with_parser_position(error, consts.path, line, column)).collect();
     Some(FatalError::new(ErrorCode::HostBindingParseError, errors.join("\n"), span))
 }
 

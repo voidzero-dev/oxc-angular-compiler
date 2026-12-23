@@ -50,6 +50,7 @@ use oxc_syntax::scope::{ScopeFlags, ScopeId};
 use rustc_hash::FxHashMap;
 
 use crate::AngularVersion;
+use crate::diagnostics::with_parser_position;
 use crate::directive::split_query_predicate;
 use crate::optimizer::Edit;
 use crate::output::ast::{
@@ -912,7 +913,7 @@ fn link_declaration<'a>(
         DECLARE_CLASS_METADATA => link_class_metadata(meta, source, ns),
         DECLARE_CLASS_METADATA_ASYNC => link_class_metadata_async(meta, source, ns),
         DECLARE_DIRECTIVE => {
-            return link_directive(meta, source, ns, &version, options, allocator, pool);
+            return link_directive(meta, source, filename, ns, &version, options, allocator, pool);
         }
         _ => {
             return link_component(meta, source, filename, ns, &version, options, allocator, pool);
@@ -1349,16 +1350,19 @@ fn link_export_as(meta: AstObject<'_>) -> Result<Option<String>, LinkError> {
 }
 
 /// Link ɵɵngDeclareDirective → ɵɵdefineDirective.
+#[expect(clippy::too_many_arguments)]
 fn link_directive<'a>(
     meta: AstObject<'_>,
     source: &str,
+    filename: &str,
     ns: &str,
     version: &DeclarationVersion,
     options: &LinkOptions,
     allocator: &'a Allocator,
     pool: &mut LinkPool<'a>,
 ) -> Result<(String, String), LinkError> {
-    let fields = link_directive_fields(meta, source, ns, version, options, allocator, pool)?;
+    let fields =
+        link_directive_fields(meta, source, filename, ns, version, options, allocator, pool)?;
     let mut parts = fields.parts;
     if let Some(features) = build_features(
         meta,
@@ -1394,9 +1398,11 @@ struct DirectiveFields<'m> {
 /// The fields a directive and a component share, up to the features, like Angular's
 /// `toR3DirectiveMeta` and `baseDirectiveFields`. The queries' predicates are pooled first, then
 /// the host bindings' constants.
+#[expect(clippy::too_many_arguments)]
 fn link_directive_fields<'a, 'm>(
     meta: AstObject<'m>,
     source: &'m str,
+    filename: &str,
     ns: &str,
     version: &DeclarationVersion,
     options: &LinkOptions,
@@ -1412,7 +1418,7 @@ fn link_directive_fields<'a, 'm>(
     let ty = DeclaredType::read(meta, source)?;
     let host = DeclaredHost::read(meta)?;
     if let Some(host) = &host {
-        check_host(host, options)?;
+        check_host(host, source, filename, options)?;
     }
     let selector = meta.string("selector")?;
     let legacy_optional_chaining = uses_legacy_optional_chaining(version, angular_version);
@@ -1989,7 +1995,12 @@ fn has_animate_leave_host(host: &DeclaredHost<'_>) -> bool {
 ///
 /// What Angular throws when it emits the host bindings, such as for a listener on an unknown
 /// global target, is reported by [`host_pipeline_error`].
-fn check_host(host: &DeclaredHost<'_>, options: &LinkOptions) -> Result<(), LinkError> {
+fn check_host(
+    host: &DeclaredHost<'_>,
+    source: &str,
+    filename: &str,
+    options: &LinkOptions,
+) -> Result<(), LinkError> {
     if !options.angular_version.is_none_or(|v| v.links_with_host_binding_checks()) {
         return Ok(());
     }
@@ -2001,6 +2012,11 @@ fn check_host(host: &DeclaredHost<'_>, options: &LinkOptions) -> Result<(), Link
     if errors.is_empty() {
         return Ok(());
     }
+    let (line, column) = crate::util::file_line_and_column(source, host.span.start);
+    let errors: Vec<String> = errors
+        .iter()
+        .map(|error| with_parser_position(error, filename, line - 1, column - 1))
+        .collect();
     Err(LinkError::new(errors.join("\n"), host.span))
 }
 
@@ -2195,7 +2211,7 @@ fn link_component<'a>(
         has_input_transform,
         mut parts,
         declarations_js: directive_declarations_js,
-    } = link_directive_fields(meta, source, ns, version, options, allocator, pool)?;
+    } = link_directive_fields(meta, source, filename, ns, version, options, allocator, pool)?;
 
     // Pool the `attrs` const when the first selector has attributes, after the
     // host bindings and before the template. Only Angular before

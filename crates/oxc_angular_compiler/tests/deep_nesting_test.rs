@@ -10,6 +10,9 @@
 //! Compiling near the limits needs a large stack (unoptimized test builds use very
 //! large frames), so those tests run on a thread with one, as the NAPI binding does.
 
+#[path = "utils/parser_error.rs"]
+mod parser_error;
+
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -23,6 +26,7 @@ use oxc_angular_compiler::{
     AngularExpression, ResolvedResources, TransformOptions, transform_angular_file,
 };
 use oxc_span::Span;
+use parser_error::without_parser_position;
 
 /// Runs `f` on a thread with a stack of `size` bytes.
 fn on_stack<T: Send>(size: usize, f: impl FnOnce() -> T + Send) -> T {
@@ -65,7 +69,7 @@ fn compile_inline(template: &str) -> (Vec<(String, Vec<String>)>, String) {
                     source[start..start + label.len() as usize].to_string()
                 })
                 .collect();
-            (d.message.to_string(), labels)
+            (without_parser_position(&d.message), labels)
         })
         .collect();
     (diagnostics, result.code)
@@ -86,7 +90,7 @@ fn compile_url(template: &str) -> Vec<String> {
     transform_angular_file(&allocator, "/x/cut.ts", source, Some(&options), Some(&resources))
         .diagnostics
         .iter()
-        .map(|d| d.message.to_string())
+        .map(|d| without_parser_position(&d.message))
         .collect()
 }
 

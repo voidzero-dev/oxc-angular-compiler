@@ -4,8 +4,12 @@
 //! instructions of the newer output. Every expectation comes from the published
 //! `@angular/compiler` of the version it names (JIT facade).
 
+#[path = "utils/parser_error.rs"]
+mod parser_error;
+
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::{AngularVersion, TransformOptions, transform_angular_file};
+use parser_error::without_parser_position;
 
 /// The code of a component with this template without white space, or the errors.
 fn compile(template: &str, version: &str) -> Result<String, Vec<String>> {
@@ -22,7 +26,7 @@ export class C {{}}"
     if result.diagnostics.is_empty() {
         Ok(result.code.chars().filter(|c| !c.is_whitespace()).collect())
     } else {
-        Err(result.diagnostics.iter().map(|d| d.message.to_string()).collect())
+        Err(result.diagnostics.iter().map(|d| without_parser_position(&d.message)).collect())
     }
 }
 
@@ -434,7 +438,10 @@ export class C {}";
         transform_angular_file(&allocator, "/x/c.ts", source, Some(&options), None)
             .diagnostics
             .iter()
-            .map(|d| format!("{} {}", d.help.as_deref().unwrap_or_default(), d.message))
+            .map(|d| {
+                let message = without_parser_position(&d.message);
+                format!("{} {message}", d.help.as_deref().unwrap_or_default())
+            })
             .collect::<Vec<_>>()
     };
     for version in ["19.0.0", "19.2.20", "20.0.7", "20.1.0-next.3"] {

@@ -6471,15 +6471,19 @@ mod template_parser_tests {
         for source in ["<p>a {{ }}</p>", r#"<p title="a {{}}"></p>"#, "<p>&amp; {{ }}</p>"] {
             let (_, errors) = transform(source);
             assert!(
-                errors.iter().any(|msg| msg
-                    .starts_with("Blank expressions are not allowed in interpolated strings")),
+                errors.iter().any(|msg| msg.starts_with(
+                    "Parser Error: Blank expressions are not allowed in interpolated strings"
+                )),
                 "{source}: {errors:?}"
             );
         }
         let (_, errors) = transform("<p>a {{ }}</p>");
         assert_eq!(
             errors,
-            ["Blank expressions are not allowed in interpolated strings at column 2 in [a {{ }}]"]
+            [
+                "Parser Error: Blank expressions are not allowed in interpolated strings at column 2 \
+              in [a {{ }}]"
+            ]
         );
     }
 }

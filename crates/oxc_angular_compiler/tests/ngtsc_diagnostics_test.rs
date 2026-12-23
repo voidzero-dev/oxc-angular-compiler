@@ -9,13 +9,18 @@
 //!
 //! Messages are compared without the link to a guide, with runs of whitespace
 //! (`"\n  Value is of type"`) as one space, and without the `Parser Error: `
-//! prefix and ` in file@line:column` suffix of an expression's error, which oxc
-//! doesn't write.
+//! prefix and ` in file@line:column` suffix of an expression's error, as the file
+//! is another one here.
+
+#[path = "utils/parser_error.rs"]
+mod parser_error;
 
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::{AngularVersion, TransformOptions, transform_angular_file};
 use oxc_diagnostics::Severity;
 use serde_json::Value;
+
+use parser_error::without_parser_position;
 
 const FIXTURES: &str = include_str!("fixtures/ngtsc_diagnostics.json");
 
@@ -29,6 +34,7 @@ fn position(source: &str, start: usize, length: usize) -> String {
 }
 
 fn message(text: &str) -> String {
+    let text = without_parser_position(text);
     let text = text.split(" Find more at ").next().unwrap();
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     text.strip_suffix('.').unwrap_or(&text).to_string()

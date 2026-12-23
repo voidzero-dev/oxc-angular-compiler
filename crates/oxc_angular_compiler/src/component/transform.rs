@@ -53,7 +53,9 @@ use crate::class_metadata::{
     build_decorator_metadata_array, build_prop_decorators_metadata_in, compile_class_metadata,
     compile_component_class_metadata, duplicate_decorated_members_error,
 };
-use crate::diagnostics::{ErrorCode, add_guide_links, ng_error};
+use crate::diagnostics::{
+    ErrorCode, PARSER_ERROR, add_guide_links, ng_error, with_parser_position,
+};
 use crate::directive::collect_string_consts;
 use crate::directive::{
     CtorScope, R3QueryMetadata, StrictScope, create_content_queries_function,
@@ -5284,7 +5286,9 @@ fn transform_angular_file_aot(
     let string_consts =
         with_imported_values(string_consts, cross_file_analyzer.as_ref(), path, options)
             .with_iterator_value(iterator_value);
-    let string_consts = string_consts.with_angular_version(options.angular_version);
+    let string_consts = string_consts
+        .with_angular_version(options.angular_version)
+        .with_path(allocator.alloc_str(path));
 
     // ngtsc's source-file rules (validation/): initializer APIs used outside a
     // class member initializer (UNSUPPORTED_INITIALIZER_API_USAGE), and required
@@ -8353,7 +8357,9 @@ pub fn compile_component_hmr_update(
     let string_consts =
         with_imported_values(string_consts, cross_file_analyzer.as_ref(), path, options)
             .with_iterator_value(iterator_has_value(options, path));
-    let string_consts = string_consts.with_angular_version(options.angular_version);
+    let string_consts = string_consts
+        .with_angular_version(options.angular_version)
+        .with_path(allocator.alloc_str(path));
 
     let default_class_names = [class_name];
     let compiled_class_names = input.compiled_class_names.unwrap_or(&default_class_names);
@@ -8600,8 +8606,9 @@ enum TemplateOrigin<'s> {
         /// is not part of the text, so it takes no column.
         whole_file: bool,
     },
-    /// The text is a separate file, named as the component wrote its `templateUrl`.
-    External { url: &'s str },
+    /// The text is a separate file, named as the component in the file `path` wrote its
+    /// `templateUrl`.
+    External { url: &'s str, path: &'s str },
     /// The text cannot be located in a file.
     Unknown,
 }
@@ -8627,7 +8634,7 @@ impl<'s> TemplateOrigin<'s> {
         if let Some(url) = &metadata.template_url
             && resolved_resources.is_some()
         {
-            return Self::External { url: url.as_str() };
+            return Self::External { url: url.as_str(), path };
         }
         if metadata.template.as_ref().is_none_or(|inline| inline.as_str() != template) {
             return Self::Unknown;
@@ -8786,17 +8793,20 @@ impl<'t> TemplateLocator<'t> {
                     end = start + u32::try_from(width).unwrap_or(0);
                 }
                 let (line, column) = self.line_and_column(source, *whole_file, start);
-                diagnostic
+                end_parser_error(diagnostic, path, line, column)
                     .with_label(Span::new(start, end))
                     .with_help(format!("{path}:{line}:{column}"))
             }
-            TemplateOrigin::External { url } => {
+            TemplateOrigin::External { url, path } => {
                 let (line, column) = self.line_and_column(template, false, start);
-                diagnostic.with_help(format!("{url}:{line}:{column}"))
+                let file = super::source_locations::resource_path(path, url, None);
+                end_parser_error(diagnostic, &file, line, column)
+                    .with_help(format!("{url}:{line}:{column}"))
             }
             TemplateOrigin::Unknown => {
                 let (line, column) = self.line_and_column(template, false, start);
-                diagnostic.with_help(format!("line {line}, column {column} of the template"))
+                end_parser_error(diagnostic, "", line, column)
+                    .with_help(format!("line {line}, column {column} of the template"))
             }
         }
     }
@@ -8808,6 +8818,20 @@ impl<'t> TemplateLocator<'t> {
         let new = if whole_file { LineIndex::of_file } else { LineIndex::of_text };
         self.lines.get_or_insert_with(|| new(text)).line_and_column(offset)
     }
+}
+
+/// `diagnostic` with [`with_parser_position`], where a template's lines and columns count from 0.
+fn end_parser_error(
+    mut diagnostic: OxcDiagnostic,
+    file: &str,
+    line: usize,
+    column: usize,
+) -> OxcDiagnostic {
+    if diagnostic.message.starts_with(PARSER_ERROR) {
+        diagnostic.message =
+            with_parser_position(&diagnostic.message, file, line - 1, column - 1).into();
+    }
+    diagnostic
 }
 
 /// The standalone component or directive a class an `imports` entry names

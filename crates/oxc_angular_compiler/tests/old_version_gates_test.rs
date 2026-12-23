@@ -5,8 +5,12 @@
 //! each test (JIT facade, Full mode with `imports`, DomOnly mode without).
 //! 19.2.0, 19.2.15 and 19.2.25 give the same output for every v19 template here.
 
+#[path = "utils/parser_error.rs"]
+mod parser_error;
+
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::{AngularVersion, TransformOptions, transform_angular_file};
+use parser_error::without_parser_position;
 
 fn compact(code: &str) -> String {
     code.chars().filter(|c| !c.is_whitespace()).collect()
@@ -451,7 +455,8 @@ fn host_expressions_have_the_syntax_of_the_version() {
         };
         let allocator = Allocator::default();
         let result = transform_angular_file(&allocator, "/x/d.ts", &source, Some(&options), None);
-        let errors: Vec<_> = result.diagnostics.iter().map(|d| d.message.to_string()).collect();
+        let errors: Vec<_> =
+            result.diagnostics.iter().map(|d| without_parser_position(&d.message)).collect();
         (compact(&result.code), errors)
     };
     for (expression, version, code) in [

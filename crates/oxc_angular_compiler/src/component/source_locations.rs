@@ -97,6 +97,22 @@ fn to_file_name_lower_case(path: &str) -> String {
     out
 }
 
+/// The path of the resource `url` (a `templateUrl`, a `styleUrl`) of the component in `file`: next
+/// to `file`, or in the first of `root_dirs` for a rooted one, as ngtsc's
+/// `AdapterResourceLoader.fallbackResolve` looks for it. Whether it exists is not known here.
+pub(super) fn resource_path(file: &str, url: &str, root_dirs: Option<&[String]>) -> String {
+    let file = file.replace('\\', "/");
+    let url = url.replace('\\', "/");
+    let base = if url.starts_with('/') {
+        root_dirs.and_then(<[String]>::first).map(|root| root.replace('\\', "/"))
+    } else {
+        file.rfind('/').map(|i| file[..i].to_string())
+    };
+    let path = base.map_or_else(|| url.clone(), |base| format!("{base}/{url}"));
+    let segments = resolve(&path, &|| None).join("/");
+    if path.starts_with('/') { format!("/{segments}") } else { segments }
+}
+
 /// The path segments of `path` made absolute against the working directory
 /// from `cwd`, with `.` and `..` resolved and `\` read as `/`.
 fn resolve(path: &str, cwd: &dyn Fn() -> Option<String>) -> Vec<String> {
@@ -401,6 +417,19 @@ impl Cooked {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resources_are_next_to_the_component() {
+        let path = |url| resource_path("/w/src/a.ts", url, Some(&["/w".to_string()]));
+        assert_eq!(path("./a.css"), "/w/src/a.css");
+        assert_eq!(path("a.css"), "/w/src/a.css");
+        assert_eq!(path("../b/./a.css"), "/w/b/a.css");
+        assert_eq!(path("/styles/a.css"), "/w/styles/a.css");
+        assert_eq!(resource_path("/w/a.ts", "/a.css", None), "/a.css");
+        assert_eq!(resource_path("C:\\w\\a.ts", "..\\a.css", None), "C:/a.css");
+        assert_eq!(resource_path("a.ts", "./a.css", None), "a.css");
+        assert_eq!(resource_path("src/a.ts", "./a.css", None), "src/a.css");
+    }
 
     #[test]
     fn relative_to_the_first_root_that_contains_the_file() {
