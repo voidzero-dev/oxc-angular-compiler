@@ -4897,6 +4897,7 @@ fn transform_angular_file_aot(
     let mut dts_namespace_registry =
         NamespaceRegistry::with_file_scope(allocator, None, Some(file_used_names));
     let dts_core_namespace = dts_namespace_registry.angular_core_ns();
+    let prov_type = dts::ProvType::of(options.angular_version);
 
     // Shared constant pool index across all components in this file.
     // This ensures constant names (_c0, _c1, etc.) don't conflict when
@@ -5426,6 +5427,7 @@ fn transform_angular_file_aot(
                             dts_core_namespace.as_str(),
                             &injectable_metadata,
                             type_argument_count,
+                            prov_type,
                         ));
                         // `build_set_class_metadata_decls` lists every
                         // @angular/core class decorator itself, so the
@@ -6010,7 +6012,7 @@ fn transform_angular_file_aot(
                                         &metadata,
                                         type_argument_count,
                                         &content_query_names,
-                                        has_injectable,
+                                        has_injectable.then_some(prov_type),
                                         &compilation_result.ng_content_selectors,
                                         &accept_types,
                                         &host_directive_types,
@@ -6194,7 +6196,7 @@ fn transform_angular_file_aot(
                         result.dts_declarations.push(dts_entry(dts::generate_directive_dts(
                             dts_core_namespace.as_str(),
                             &directive_metadata,
-                            has_injectable,
+                            has_injectable.then_some(prov_type),
                             &accept_types,
                             &host_directive_types,
                         )));
@@ -6326,7 +6328,7 @@ fn transform_angular_file_aot(
                                 dts_core_namespace.as_str(),
                                 &pipe_metadata,
                                 type_argument_count,
-                                has_injectable,
+                                has_injectable.then_some(prov_type),
                             )));
                         }
 
@@ -6543,7 +6545,7 @@ fn transform_angular_file_aot(
                                 dts_core_namespace.as_str(),
                                 &ng_module_metadata,
                                 type_argument_count,
-                                has_injectable,
+                                has_injectable.then_some(prov_type),
                                 [&declarations, &imports, &exports],
                             )));
                         }
@@ -6675,6 +6677,7 @@ fn transform_angular_file_aot(
                                 dts_core_namespace.as_str(),
                                 &service_metadata,
                                 type_argument_count,
+                                prov_type,
                             )));
                         }
 
@@ -6758,6 +6761,7 @@ fn transform_angular_file_aot(
                                 dts_core_namespace.as_str(),
                                 &injectable_metadata,
                                 type_argument_count,
+                                prov_type,
                             )));
                         }
 

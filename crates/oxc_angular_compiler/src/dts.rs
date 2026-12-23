@@ -17,7 +17,9 @@
 //! Reference: Angular's `IvyDeclarationDtsTransform` in
 //! `packages/compiler-cli/src/ngtsc/transform/src/declaration.ts`
 
-use crate::component::{ComponentMetadata, HostDirectiveMetadata, R3DependencyMetadata};
+use crate::component::{
+    AngularVersion, ComponentMetadata, HostDirectiveMetadata, R3DependencyMetadata,
+};
 use crate::directive::{R3DirectiveMetadata, R3InputMetadata, ts_string_literal};
 use crate::injectable::InjectableMetadata;
 use crate::ng_module::NgModuleMetadata;
@@ -57,6 +59,32 @@ pub struct DtsDeclaration {
     pub namespace_imports: HashMap<String, String>,
 }
 
+/// The type argument of the `ɵɵInjectableDeclaration` that types `ɵprov`
+/// (compiler's `createInjectableType`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProvType {
+    /// `any`, from v22.2.0-next.6 on.
+    Any,
+    /// The class, with `any` for each of its type parameters.
+    Class,
+}
+
+impl ProvType {
+    /// What `version` writes; an unknown one is taken for the latest.
+    pub fn of(version: Option<AngularVersion>) -> Self {
+        if version.is_none_or(|v| v.types_injectables_as_any()) { Self::Any } else { Self::Class }
+    }
+
+    /// The declaration of `ɵprov` for a class with the type `class_type`.
+    fn declaration(self, core_namespace: &str, class_type: &str) -> String {
+        let argument = match self {
+            Self::Any => "any",
+            Self::Class => class_type,
+        };
+        format!("static ɵprov: {core_namespace}.ɵɵInjectableDeclaration<{argument}>;")
+    }
+}
+
 // =============================================================================
 // Component Declarations
 // =============================================================================
@@ -71,7 +99,7 @@ pub fn generate_component_dts(
     metadata: &ComponentMetadata,
     type_argument_count: u32,
     content_query_names: &[String],
-    has_injectable: bool,
+    prov_type: Option<ProvType>,
     ng_content_selectors: &[String],
     accept_types: &HashMap<String, String>,
     host_directive_types: &[String],
@@ -176,10 +204,9 @@ pub fn generate_component_dts(
     let mut members = format!("{fac}\n{cmp}");
 
     // Add ɵprov if @Injectable is also present
-    if has_injectable {
-        members.push_str(&format!(
-            "\nstatic ɵprov: {core_namespace}.ɵɵInjectableDeclaration<{type_with_params}>;"
-        ));
+    if let Some(prov_type) = prov_type {
+        members.push('\n');
+        members.push_str(&prov_type.declaration(core_namespace, &type_with_params));
     }
 
     // Add ngAcceptInputType_* fields for non-signal inputs with transform functions
@@ -204,7 +231,7 @@ pub fn generate_component_dts(
 pub fn generate_directive_dts(
     core_namespace: &str,
     metadata: &R3DirectiveMetadata,
-    has_injectable: bool,
+    prov_type: Option<ProvType>,
     accept_types: &HashMap<String, String>,
     host_directive_types: &[String],
 ) -> DtsDeclaration {
@@ -295,10 +322,9 @@ pub fn generate_directive_dts(
 
     let mut members = format!("{fac}\n{dir}");
 
-    if has_injectable {
-        members.push_str(&format!(
-            "\nstatic ɵprov: {core_namespace}.ɵɵInjectableDeclaration<{type_with_params}>;"
-        ));
+    if let Some(prov_type) = prov_type {
+        members.push('\n');
+        members.push_str(&prov_type.declaration(core_namespace, &type_with_params));
     }
 
     // Add ngAcceptInputType_* fields for non-signal inputs with transform functions
@@ -324,7 +350,7 @@ pub fn generate_pipe_dts(
     core_namespace: &str,
     metadata: &PipeMetadata,
     type_argument_count: u32,
-    has_injectable: bool,
+    prov_type: Option<ProvType>,
 ) -> DtsDeclaration {
     let class_name = metadata.class_name.as_str();
     let type_with_params = type_with_parameters(class_name, type_argument_count);
@@ -350,10 +376,9 @@ pub fn generate_pipe_dts(
 
     let mut members = format!("{fac}\n{pipe}");
 
-    if has_injectable {
-        members.push_str(&format!(
-            "\nstatic ɵprov: {core_namespace}.ɵɵInjectableDeclaration<{type_with_params}>;"
-        ));
+    if let Some(prov_type) = prov_type {
+        members.push('\n');
+        members.push_str(&prov_type.declaration(core_namespace, &type_with_params));
     }
 
     DtsDeclaration {
@@ -380,7 +405,7 @@ pub fn generate_ng_module_dts(
     core_namespace: &str,
     metadata: &NgModuleMetadata,
     type_argument_count: u32,
-    has_injectable: bool,
+    prov_type: Option<ProvType>,
     lists: [&[String]; 3],
 ) -> DtsDeclaration {
     let class_name = metadata.class_name.as_str();
@@ -406,10 +431,9 @@ pub fn generate_ng_module_dts(
 
     let mut members = format!("{fac}\n{mod_decl}\n{inj}");
 
-    if has_injectable {
-        members.push_str(&format!(
-            "\nstatic ɵprov: {core_namespace}.ɵɵInjectableDeclaration<{type_with_params}>;"
-        ));
+    if let Some(prov_type) = prov_type {
+        members.push('\n');
+        members.push_str(&prov_type.declaration(core_namespace, &type_with_params));
     }
 
     DtsDeclaration {
@@ -427,11 +451,12 @@ pub fn generate_ng_module_dts(
 ///
 /// Produces:
 /// - `static ɵfac: {core_namespace}.ɵɵFactoryDeclaration<T, CtorDeps>;`
-/// - `static ɵprov: {core_namespace}.ɵɵInjectableDeclaration<T>;`
+/// - `static ɵprov: {core_namespace}.ɵɵInjectableDeclaration<any>;` (see [`ProvType`])
 pub fn generate_injectable_dts(
     core_namespace: &str,
     metadata: &InjectableMetadata,
     type_argument_count: u32,
+    prov_type: ProvType,
 ) -> DtsDeclaration {
     let class_name = metadata.class_name.as_str();
     let type_with_params = type_with_parameters(class_name, type_argument_count);
@@ -444,8 +469,7 @@ pub fn generate_injectable_dts(
     );
 
     // ɵprov declaration
-    let prov =
-        format!("static ɵprov: {core_namespace}.ɵɵInjectableDeclaration<{type_with_params}>;");
+    let prov = prov_type.declaration(core_namespace, &type_with_params);
 
     let members = format!("{fac}\n{prov}");
 
@@ -470,14 +494,14 @@ pub fn generate_service_dts(
     core_namespace: &str,
     metadata: &ServiceMetadata,
     type_argument_count: u32,
+    prov_type: ProvType,
 ) -> DtsDeclaration {
     let class_name = metadata.class_name.as_str();
     let type_with_params = type_with_parameters(class_name, type_argument_count);
 
     let fac =
         format!("static ɵfac: {core_namespace}.ɵɵFactoryDeclaration<{type_with_params}, never>;");
-    let prov =
-        format!("static ɵprov: {core_namespace}.ɵɵInjectableDeclaration<{type_with_params}>;");
+    let prov = prov_type.declaration(core_namespace, &type_with_params);
 
     let members = format!("{fac}\n{prov}");
 

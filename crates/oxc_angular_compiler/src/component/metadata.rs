@@ -178,6 +178,14 @@ impl AngularVersion {
         self.cmp_release(&Self::new(20, 1, 0).with_prerelease(Prerelease::Next(0))).is_ge()
     }
 
+    /// Check if the `.d.ts` types `ɵprov` as `ɵɵInjectableDeclaration<any>`
+    /// (`createInjectableType`), first in 22.2.0-next.6. Every older version,
+    /// 22.2.0-next.5 included, writes the class (published
+    /// `@angular/compiler` packages).
+    pub fn types_injectables_as_any(&self) -> bool {
+        self.cmp_release(&Self::new(22, 2, 0).with_prerelease(Prerelease::Next(6))).is_ge()
+    }
+
     /// Check if this version supports the `@Service` decorator (v22.0.0+).
     ///
     /// Angular v22 introduced the `@Service` decorator as a lighter alternative to
