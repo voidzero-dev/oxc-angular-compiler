@@ -536,6 +536,7 @@ pub struct TransformOptions {
 }
 
 impl From<TransformOptions> for RustTransformOptions {
+    #[cfg_attr(feature = "cross_file_elision", expect(clippy::needless_update))]
     fn from(options: TransformOptions) -> Self {
         Self {
             sourcemap: options.sourcemap.unwrap_or(false),
@@ -610,6 +611,8 @@ impl From<TransformOptions> for RustTransformOptions {
                 .as_deref()
                 .and_then(parse_compilation_mode)
                 .unwrap_or_default(),
+            // Another crate of the workspace may turn the compiler's feature on without ours.
+            ..Self::default()
         }
     }
 }
