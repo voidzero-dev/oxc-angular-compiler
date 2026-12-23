@@ -529,10 +529,8 @@ fn collect_message<'a>(
     // Build params with sub-message values
     let mut params = base_params;
     add_sub_message_params(&mut params, &mut postprocessing_params, &sub_message_placeholders);
-    postprocessing_params.sort_by(|a, b| a.0.cmp(&b.0));
-
-    // Sort params for consistency
-    params.sort_by(|a, b| a.0.cmp(&b.0));
+    postprocessing_params.sort_by_cached_key(|(name, _)| param_sort_key(name));
+    params.sort_by_cached_key(|(name, _)| param_sort_key(name));
 
     // Generate variable names, the Closure one first as in Angular
     let closure_var_name = generate_closure_var_name(
@@ -643,6 +641,18 @@ fn collect_message<'a>(
     }
     all_statements.extend(statements);
     (MessageValue::Variable(i18n_var_name.to_string()), all_statements)
+}
+
+/// The place of a param among the others, as Angular's `Object.fromEntries([...entries].sort())`
+/// has it. The entries are compared as strings, `NAME,[object Object]`, so `PH 2` is before `PH`:
+/// a space is less than a comma. An object has its integer keys first, by value.
+///
+/// Oxc deviation: names such as `PH 2` and `PH_2` have the same public name, `ph_2`, by which
+/// Angular passes the values to `$localize`, so the first one has the value of the second. Here
+/// each has its own.
+fn param_sort_key(name: &str) -> (u32, Vec<u16>) {
+    let index = name.parse::<u32>().ok().filter(|index| index.to_string() == name);
+    (index.unwrap_or(u32::MAX), name.encode_utf16().chain([u16::from(b',')]).collect())
 }
 
 /// Add sub-message placeholder values to the params.

@@ -496,6 +496,19 @@ fn boundary_aliases_do_not_keep_a_context_apart() {
 }
 
 #[test]
+fn i18n_params_are_sorted_like_the_strings_of_their_entries() {
+    for (a, b, expected) in [
+        ("PH", "PH 2", r#"{"ph_2":"\uFFFD1\uFFFD","ph":"\uFFFD0\uFFFD"}"#),
+        ("10", "2", r#"{"2":"\uFFFD1\uFFFD","10":"\uFFFD0\uFFFD"}"#),
+        ("1a", "01", r#"{"01":"\uFFFD1\uFFFD","1a":"\uFFFD0\uFFFD"}"#),
+    ] {
+        let template =
+            format!("<b i18n>{{{{a // i18n(ph=\"{a}\")\n}}}}{{{{b // i18n(ph=\"{b}\")\n}}}}</b>");
+        check(LATEST, &template, &[expected]);
+    }
+}
+
+#[test]
 fn a_statement_keeps_the_parentheses_it_requires() {
     check(
         LATEST,
