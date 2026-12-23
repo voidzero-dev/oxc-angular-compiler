@@ -151,6 +151,55 @@ fn a_regular_expression_in_a_switch_is_not_shared() {
 }
 
 #[test]
+fn signal_form_controls_before_21_2() {
+    const START: &str = r#"i0.ɵɵelementStart(0,"input",0);i0.ɵɵcontrolCreate();i0.ɵɵelementEnd();"#;
+    const END: &str = r#"i0.ɵɵelement(0,"input",0);i0.ɵɵcontrolCreate();"#;
+    const FIELD: &str = r#"i0.ɵɵproperty("title",ctx.b)("formField",ctx.a);i0.ɵɵcontrol(ctx.a);i0.ɵɵclassMap(ctx.d);i0.ɵɵproperty("id",ctx.c);"#;
+    const BOTH: &str = r#"i0.ɵɵproperty("title",ctx.b);i0.ɵɵcontrol(ctx.a,"formField");i0.ɵɵcontrol(ctx.a,"field");i0.ɵɵclassMap(ctx.d);i0.ɵɵproperty("id",ctx.c);"#;
+    const FORM_FIELD: &str = r#"i0.ɵɵclassMap(ctx.d);i0.ɵɵproperty("title",ctx.b)("field",ctx.a)("id",ctx.c);i0.ɵɵcontrol(ctx.a,"formField");"#;
+    const PROPERTY: &str = r#"i0.ɵɵclassMap(ctx.d);i0.ɵɵproperty("title",ctx.b)("formField",ctx.a)("field",ctx.a)("id",ctx.c);i0.ɵɵcontrol();"#;
+    let template = r#"<input [title]="b" [formField]="a" [field]="a" [id]="c" [class]="d">"#;
+    // ngtsc's output for 21.0.2, 21.0.3, 21.0.7, 21.0.9, 21.1.6 and 21.2.0. The other versions have
+    // the same code for controls in the published `@angular/compiler` as one of these.
+    for (version, create, update) in [
+        ("21.0.0-next.8", START, FIELD),
+        ("21.0.2", START, FIELD),
+        ("21.1.0-next.0", START, FIELD),
+        ("21.0.3", END, FIELD),
+        ("21.0.6", END, FIELD),
+        ("21.1.0-next.4", END, FIELD),
+        ("21.0.7", END, BOTH),
+        ("21.0.8", END, BOTH),
+        ("21.1.0-rc.0", END, BOTH),
+        ("21.0.9", END, FORM_FIELD),
+        ("21.1.6", END, FORM_FIELD),
+        ("21.2.0-next.1", END, FORM_FIELD),
+        ("21.2.0-next.2", END, PROPERTY),
+        ("21.2.0", END, PROPERTY),
+    ] {
+        check_with_deps(version, template, &[create, update]);
+    }
+    for version in ["20.3.36", "21.0.0-next.6"] {
+        let code = compile(version, template, "imports: [D, P]").unwrap();
+        assert!(!code.contains("control"), "{version}: {code}");
+    }
+}
+
+#[test]
+fn signal_form_controls_of_other_nodes_before_21_2() {
+    // A template has no `ɵɵcontrolCreate`, and the value takes two variables in any case.
+    check_with_deps(
+        "21.0.9",
+        r#"<ng-template [formField]="a"></ng-template><b formField="{{a}}-{{c}}"></b>"#,
+        &[
+            r#"decls:2,vars:4,consts:[[3,"formField"]]"#,
+            r#""ng-template",0);i0.ɵɵelement(1,"b",0);i0.ɵɵcontrolCreate();}"#,
+            r#"i0.ɵɵcontrol(ctx.a,"formField");i0.ɵɵadvance();i0.ɵɵcontrol(i0.ɵɵinterpolate2("",ctx.a,"-",ctx.c),"formField");"#,
+        ],
+    );
+}
+
+#[test]
 fn the_sticky_flag_was_shared_before_22_0_1() {
     let template = "{{ /a/y.test(x) }}{{ /a/g.test(x) }}";
     check(

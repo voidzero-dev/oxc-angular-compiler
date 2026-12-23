@@ -26,7 +26,7 @@ use crate::ir::expression::{
     IrExpression, VisitorContextFlag, transform_expressions_in_create_op,
     transform_expressions_in_update_op,
 };
-use crate::ir::ops::{CreateOp, UpdateOp, XrefId};
+use crate::ir::ops::{ControlArguments, CreateOp, UpdateOp, XrefId};
 use crate::output::ast::{
     ArrowFunctionBody, ArrowFunctionExpr, FnParam, FunctionExpr, InvokeFunctionExpr,
     LiteralArrayExpr, LiteralExpr, LiteralValue, OutputExpression, OutputStatement, ReadPropExpr,
@@ -1691,7 +1691,25 @@ fn reify_update_op<'a>(
             );
             Some(create_animation_binding_stmt(allocator, core_namespace, &anim.name, expr))
         }
-        UpdateOp::Control(_) => Some(create_control_stmt(allocator, core_namespace)),
+        UpdateOp::Control(control) => {
+            let mut args = OxcVec::new_in(&allocator);
+            if control.arguments != ControlArguments::None {
+                args.push(convert_ir_expression(
+                    allocator,
+                    core_namespace,
+                    &control.expression,
+                    expressions,
+                    root_xref,
+                ));
+            }
+            if control.arguments == ControlArguments::ValueAndName {
+                args.push(OutputExpression::Literal(oxc_allocator::Box::new_in(
+                    LiteralExpr { value: LiteralValue::String(control.name), source_span: None },
+                    &allocator,
+                )));
+            }
+            Some(create_control_stmt(allocator, core_namespace, args))
+        }
         UpdateOp::Variable(var) => {
             // Emit variable declaration with initializer for update phase
             // All Variable ops use `const` (StmtModifier::Final), matching Angular's reify.ts

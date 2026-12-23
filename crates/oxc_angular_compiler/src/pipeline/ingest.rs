@@ -43,12 +43,12 @@ use crate::ir::expression::{
 };
 use crate::ir::ops::{
     AnimationListenerOp, BindingOp, BoundaryCreateOp, BoundaryErrorCreateOp, BoundaryUpdateOp,
-    ConditionalBranchCreateOp, ConditionalOp, ConditionalUpdateOp, ControlOp, CreateOp,
-    CreateOpBase, DeclareLetOp, DeferOnOp, DeferOp, DeferWhenOp, ElementEndOp, ElementStartOp,
-    ExtractedAttributeOp, I18nAttributesOp, I18nEndOp, I18nPlaceholder, I18nSlotHandle,
-    I18nStartOp, IcuEndOp, IcuStartOp, InterpolateTextOp, ListenerOp, LocalRef, ProjectionOp,
-    RepeaterCreateOp, RepeaterOp, RepeaterVarNames, SlotId, StatementOp, StoreLetOp, TemplateOp,
-    TextOp, TwoWayListenerOp, UpdateOp, UpdateOpBase, XrefId,
+    ConditionalBranchCreateOp, ConditionalOp, ConditionalUpdateOp, ControlArguments, ControlOp,
+    CreateOp, CreateOpBase, DeclareLetOp, DeferOnOp, DeferOp, DeferWhenOp, ElementEndOp,
+    ElementStartOp, ExtractedAttributeOp, I18nAttributesOp, I18nEndOp, I18nPlaceholder,
+    I18nSlotHandle, I18nStartOp, IcuEndOp, IcuStartOp, InterpolateTextOp, ListenerOp, LocalRef,
+    ProjectionOp, RepeaterCreateOp, RepeaterOp, RepeaterVarNames, SlotId, StatementOp, StoreLetOp,
+    TemplateOp, TextOp, TwoWayListenerOp, UpdateOp, UpdateOpBase, XrefId,
 };
 use crate::output::ast::{OutputExpression, ReadVarExpr};
 use crate::pipeline::compilation::{AliasVariable, ContextVariable};
@@ -1686,6 +1686,7 @@ fn static_control_op<'a>(
             name,
             expression: create_placeholder_expression(job.allocator),
             security_context,
+            arguments: ControlArguments::None,
         })
     })
 }

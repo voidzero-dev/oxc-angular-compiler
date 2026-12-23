@@ -2176,6 +2176,20 @@ pub struct ControlOp<'a> {
     pub expression: Box<'a, IrExpression<'a>>,
     /// Security context.
     pub security_context: SecurityContext,
+    /// The arguments of `ɵɵcontrol`.
+    pub arguments: ControlArguments,
+}
+
+/// The arguments of `ɵɵcontrol` in a [`ControlOp`]. With any, the op stands in for the property
+/// op, as in Angular before v21.2.0-next.2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlArguments {
+    /// None: the property op is still there.
+    None,
+    /// The value.
+    Value,
+    /// The value and the name of the property.
+    ValueAndName,
 }
 
 /// An output AST statement for listener handlers.

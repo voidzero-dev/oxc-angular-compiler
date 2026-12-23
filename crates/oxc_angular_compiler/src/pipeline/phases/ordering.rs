@@ -157,14 +157,19 @@ fn get_create_op_target(op: &CreateOp<'_>) -> Option<XrefId> {
 /// - For create mode: orders listeners (legacy animation listeners before regular)
 /// - For update mode: orders bindings in the correct sequence (styleMap, classMap, etc.)
 pub fn order_ops(job: &mut ComponentCompilationJob<'_>) {
+    let orders_controls = job
+        .angular_version
+        .and_then(|version| version.legacy_control_instructions())
+        .is_none_or(|legacy| legacy.ordered);
+
     // Process root view
     order_create_ops(&mut job.root.create);
-    order_update_ops(&mut job.root.update, update_op_priority);
+    order_update_ops(&mut job.root.update, update_op_priority, orders_controls);
 
     // Process embedded views
     for view in job.views.values_mut() {
         order_create_ops(&mut view.create);
-        order_update_ops(&mut view.update, update_op_priority);
+        order_update_ops(&mut view.update, update_op_priority, orders_controls);
     }
 }
 
@@ -281,7 +286,11 @@ fn reorder_create_ops<'a>(ops: &[NonNull<CreateOp<'a>>]) -> Vec<NonNull<CreateOp
 /// 4. At the end: push any remaining collected ops to the end of the list
 ///
 /// `priority` gives the position of an op's group; templates and host bindings differ there.
-fn order_update_ops(list: &mut UpdateOpList<'_>, priority: fn(&UpdateOp<'_>) -> u32) {
+fn order_update_ops(
+    list: &mut UpdateOpList<'_>,
+    priority: fn(&UpdateOp<'_>) -> u32,
+    orders_controls: bool,
+) {
     if list.is_empty() {
         return;
     }
@@ -299,7 +308,8 @@ fn order_update_ops(list: &mut UpdateOpList<'_>, priority: fn(&UpdateOp<'_>) -> 
             // SAFETY: pointer is valid from cursor
             let op = unsafe { ptr.as_ref() };
             let kind = op.kind();
-            let is_handled = is_handled_update_op_kind(kind);
+            let is_handled = is_handled_update_op_kind(kind)
+                && (orders_controls || !matches!(op, UpdateOp::Control(_)));
             let current_target = if is_handled { get_update_op_target(op) } else { None };
             all_ops.push((ptr, current_target, is_handled));
         }
@@ -413,7 +423,7 @@ fn reorder_update_ops<'a>(
 /// Uses host-specific ordering for update ops.
 pub fn order_ops_for_host(job: &mut HostBindingCompilationJob<'_>) {
     order_create_ops(&mut job.root.create);
-    order_update_ops(&mut job.root.update, update_op_priority_host);
+    order_update_ops(&mut job.root.update, update_op_priority_host, true);
 }
 
 #[cfg(test)]

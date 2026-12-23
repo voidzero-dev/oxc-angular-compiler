@@ -60,6 +60,20 @@ pub struct AngularVersion {
     pub prerelease: Option<Prerelease>,
 }
 
+/// See [`AngularVersion::legacy_control_instructions`].
+#[derive(Debug, Clone, Copy)]
+pub struct LegacyControls {
+    /// The properties that are bound with `ɵɵcontrol`.
+    pub names: &'static [&'static str],
+    /// Whether the name of the property is the second argument of `ɵɵcontrol`.
+    pub passes_name: bool,
+    /// Whether `ɵɵcontrolCreate()` follows the end of the element, not its start.
+    pub create_after_end: bool,
+    /// Whether `ɵɵcontrol` comes after the other bindings of its element. If not, it stays where
+    /// the template has it, and the bindings before and after it are ordered separately.
+    pub ordered: bool,
+}
+
 impl AngularVersion {
     /// Create a new AngularVersion for a stable release.
     pub const fn new(major: u32, minor: u32, patch: u32) -> Self {
@@ -367,14 +381,45 @@ impl AngularVersion {
         ])
     }
 
-    /// Check if this version emits control instructions at all (v21.2.0+).
-    ///
-    /// Angular's `specializeControlProperties` phase and the
-    /// `ɵɵcontrolCreate()`/`ɵɵcontrol()` instructions were introduced in
-    /// v21.2.0 for the `formField` control directive. Earlier versions never
-    /// emit them.
+    /// Check if this version has the `specializeControlProperties` phase
+    /// (v21.2.0-next.2+): `ɵɵcontrol()` follows the `ɵɵproperty()` of the
+    /// `formField` control directive and takes no arguments. See
+    /// [`Self::legacy_control_instructions`] for the versions before.
     pub fn supports_control_instructions(&self) -> bool {
-        self.major > 21 || (self.major == 21 && self.minor >= 2)
+        self.cmp_release(&Self::new(21, 2, 0).with_prerelease(Prerelease::Next(2))).is_ge()
+    }
+
+    /// How this version writes control instructions if it has them, but not the
+    /// `specializeControlProperties` phase (v21.0.0-next.7 to v21.2.0-next.1):
+    /// `ɵɵcontrol(value)` stands in for the `ɵɵproperty()`. Each change was
+    /// checked against the published `@angular/compiler` before and after it.
+    pub fn legacy_control_instructions(&self) -> Option<LegacyControls> {
+        let version =
+            |minor, patch, prerelease| Self::new(21, minor, patch).with_prerelease(prerelease);
+        let first = version(0, 0, Prerelease::Next(7));
+        if self.cmp_release(&first).is_lt() || self.supports_control_instructions() {
+            return None;
+        }
+        // `formField` came with the second argument of `ɵɵcontrol`.
+        let has_form_field =
+            self.fixed_since(&[Self::new(21, 0, 7), version(1, 0, Prerelease::Rc(0))]);
+        let ordered = self.fixed_since(&[Self::new(21, 0, 9), Self::new(21, 1, 0)]);
+        let names: &[&str] = if self.cmp_release(&first).is_eq() {
+            &["control"]
+        } else if !has_form_field {
+            &["field"]
+        } else if !ordered {
+            &["field", "formField"]
+        } else {
+            &["formField"]
+        };
+        Some(LegacyControls {
+            names,
+            passes_name: has_form_field,
+            create_after_end: self
+                .fixed_since(&[Self::new(21, 0, 3), version(1, 0, Prerelease::Next(1))]),
+            ordered,
+        })
     }
 
     /// Check if this version emits control instructions for the extended set of

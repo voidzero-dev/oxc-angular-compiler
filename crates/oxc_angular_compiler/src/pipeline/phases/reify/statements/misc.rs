@@ -431,19 +431,16 @@ pub fn create_animation_binding_stmt<'a>(
 
 /// Creates a control binding call statement (ɵɵcontrol).
 ///
-/// Angular's control update instruction takes no arguments. The `[formField]`
-/// value is written through the regular property instruction, and `ɵɵcontrol()`
-/// performs the form-control synchronization work separately.
+/// Angular's control update instruction takes no arguments since v21.2. The
+/// `[formField]` value is written through the regular property instruction, and
+/// `ɵɵcontrol()` performs the form-control synchronization work separately.
+/// Before, it had the value (see [`crate::ir::ops::ControlArguments`]).
 pub fn create_control_stmt<'a>(
     allocator: &'a oxc_allocator::Allocator,
     core_namespace: &'a str,
+    args: OxcVec<'a, OutputExpression<'a>>,
 ) -> OutputStatement<'a> {
-    create_instruction_call_stmt(
-        allocator,
-        core_namespace,
-        Identifiers::CONTROL,
-        OxcVec::new_in(&allocator),
-    )
+    create_instruction_call_stmt(allocator, core_namespace, Identifiers::CONTROL, args)
 }
 
 /// Creates an ɵɵprojectionDef() call statement from a pre-built R3 def expression.
