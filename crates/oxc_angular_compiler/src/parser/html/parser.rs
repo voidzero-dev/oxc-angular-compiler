@@ -19,6 +19,7 @@ use crate::ast::html::{
 use crate::parser::expression::BindingParser;
 use crate::parser::{MAX_CALL_STACK_ERROR, depth_limit_reached, depth_limits};
 use crate::transform::control_flow::is_else_if_pattern;
+use crate::util::lone_surrogate::push_joined;
 use crate::util::{ParseError, ParseLocation, ParseSourceFile, ParseSourceSpan};
 
 use super::entities::decode_entities_in_string;
@@ -979,7 +980,7 @@ impl<'a> HtmlParser<'a> {
                                 let tok_val = val_tok.value().to_string();
                                 let tok_start = val_tok.start;
                                 let tok_end = val_tok.end;
-                                value_text.push_str(&tok_val);
+                                push_joined(&mut value_text, &tok_val);
                                 value_end = tok_end;
                                 self.advance();
                                 let tok_span = self.make_span(tok_start, tok_end);
@@ -993,7 +994,7 @@ impl<'a> HtmlParser<'a> {
                                 let tok_end = val_tok.end;
                                 // For backward compatibility, decode HTML entities in interpolation
                                 let joined = tok_parts.join("");
-                                value_text.push_str(&decode_entities_in_string(&joined));
+                                push_joined(&mut value_text, &decode_entities_in_string(&joined));
                                 value_end = tok_end;
                                 self.advance();
                                 let tok_span = self.make_span(tok_start, tok_end);
@@ -1014,7 +1015,7 @@ impl<'a> HtmlParser<'a> {
                                     val_tok.parts.get(1).map(|s| s.to_string()).unwrap_or_default();
                                 let tok_start = val_tok.start;
                                 let tok_end = val_tok.end;
-                                value_text.push_str(&decoded);
+                                push_joined(&mut value_text, &decoded);
                                 value_end = tok_end;
                                 self.advance();
                                 let tok_span = self.make_span(tok_start, tok_end);
@@ -1055,7 +1056,7 @@ impl<'a> HtmlParser<'a> {
                                 let tok_val = val_tok.value().to_string();
                                 let tok_start = val_tok.start;
                                 let tok_end = val_tok.end;
-                                value_text.push_str(&tok_val);
+                                push_joined(&mut value_text, &tok_val);
                                 value_end = tok_end;
                                 self.advance();
                                 let tok_span = self.make_span(tok_start, tok_end);
@@ -1069,7 +1070,7 @@ impl<'a> HtmlParser<'a> {
                                 let tok_end = val_tok.end;
                                 // For backward compatibility, decode HTML entities in interpolation
                                 let joined = tok_parts.join("");
-                                value_text.push_str(&decode_entities_in_string(&joined));
+                                push_joined(&mut value_text, &decode_entities_in_string(&joined));
                                 value_end = tok_end;
                                 self.advance();
                                 let tok_span = self.make_span(tok_start, tok_end);
@@ -1085,7 +1086,7 @@ impl<'a> HtmlParser<'a> {
                                 let encoded = val_tok.parts.get(1).cloned().unwrap_or_default();
                                 let tok_start = val_tok.start;
                                 let tok_end = val_tok.end;
-                                value_text.push_str(&decoded);
+                                push_joined(&mut value_text, &decoded);
                                 value_end = tok_end;
                                 self.advance();
                                 let tok_span = self.make_span(tok_start, tok_end);
@@ -1239,7 +1240,7 @@ impl<'a> HtmlParser<'a> {
                     match tok_type {
                         HtmlTokenType::Text => {
                             let value = tok_parts.first().cloned().unwrap_or_default();
-                            text.push_str(&value);
+                            push_joined(&mut text, &value);
                             tokens.push((InterpolatedTokenType::Text, vec![value], tok_span));
                         }
                         HtmlTokenType::Interpolation => {
@@ -1257,7 +1258,7 @@ impl<'a> HtmlParser<'a> {
                         HtmlTokenType::EncodedEntity => {
                             let decoded = tok_parts.first().cloned().unwrap_or_default();
                             let encoded = tok_parts.get(1).cloned().unwrap_or_default();
-                            text.push_str(&decoded);
+                            push_joined(&mut text, &decoded);
                             tokens.push((
                                 InterpolatedTokenType::EncodedEntity,
                                 vec![decoded, encoded],
@@ -1898,7 +1899,7 @@ impl<'a> HtmlParser<'a> {
                                     while let Some(part_tok) = self.peek() {
                                         match part_tok.token_type {
                                             HtmlTokenType::AttrValueText => {
-                                                value_text.push_str(part_tok.value());
+                                                push_joined(&mut value_text, part_tok.value());
                                                 value_end = part_tok.end;
                                                 self.advance();
                                             }
@@ -1908,13 +1909,13 @@ impl<'a> HtmlParser<'a> {
                                                     value_text.push_str(&part_tok.parts[1]);
                                                     value_text.push_str(&part_tok.parts[2]);
                                                 } else {
-                                                    value_text.push_str(part_tok.value());
+                                                    push_joined(&mut value_text, part_tok.value());
                                                 }
                                                 value_end = part_tok.end;
                                                 self.advance();
                                             }
                                             HtmlTokenType::EncodedEntity => {
-                                                value_text.push_str(part_tok.value());
+                                                push_joined(&mut value_text, part_tok.value());
                                                 value_end = part_tok.end;
                                                 self.advance();
                                             }

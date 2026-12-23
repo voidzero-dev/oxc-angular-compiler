@@ -20,6 +20,7 @@ use crate::i18n::ast::{
 };
 use crate::i18n::placeholder::PlaceholderRegistry;
 use crate::parser::html::is_void_element;
+use crate::util::lone_surrogate::push_joined;
 use crate::util::{ParseSourceFile, ParseSourceSpan};
 
 /// Context for the i18n visitor.
@@ -428,7 +429,7 @@ impl I18nMessageFactory {
                     if !text_value.is_empty() || self.retain_empty_tokens {
                         // Try to merge with previous text node
                         if let Some(Node::Text(prev)) = nodes.last_mut() {
-                            prev.value.push_str(text_value);
+                            push_joined(&mut prev.value, text_value);
                             // Extend source span to include this token
                             prev.source_span = ParseSourceSpan::from_offsets(
                                 &context.source_file,

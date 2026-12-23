@@ -4,7 +4,7 @@
 //!
 //! Ported from Angular's `ml_parser/lexer.ts`.
 
-use super::entities::{decode_entity, get_named_entities};
+use super::entities::{decode_code_point, decode_entity, get_named_entities};
 use super::tags::{TagContentType, get_html_tag_definition};
 use crate::util::chars;
 
@@ -3908,17 +3908,11 @@ impl<'a> HtmlLexer<'a> {
             let is_hex = self.peek() == 'x' || self.peek() == 'X';
             let hex_marker = if is_hex { Some(advance!()) } else { None }; // consume 'x' or 'X'
 
-            // Consume digits (the characters the cursor reads, so escaped ones count)
+            // Consume digits (the characters the cursor reads, so escaped ones count). As Angular's
+            // `isDigitEntityEnd`, the letters of a hexadecimal number count in a decimal one too: its value is that of
+            // the digits before them.
             let mut num_str = String::new();
-            while self.index < self.length {
-                let ch = self.peek();
-                if is_hex {
-                    if !ch.is_ascii_hexdigit() {
-                        break;
-                    }
-                } else if !ch.is_ascii_digit() {
-                    break;
-                }
+            while self.index < self.length && self.peek().is_ascii_hexdigit() {
                 num_str.push(advance!());
             }
 
@@ -3926,13 +3920,11 @@ impl<'a> HtmlLexer<'a> {
                 let num_str = num_str.as_str();
                 advance!(); // consume ';'
 
-                // Parse and decode
-                let code_point =
-                    if is_hex { u32::from_str_radix(num_str, 16) } else { num_str.parse::<u32>() }
-                        .ok();
-                // Angular's `String.fromCodePoint` throws for no digits or a value past
+                // Parse and decode. Angular's `String.fromCodePoint` throws for no digits or a value past
                 // U+10FFFF: an unknown entity, reported after the `;`.
-                if code_point.is_none_or(|code_point| code_point > 0x0010_FFFF) {
+                let radix = if is_hex { 16 } else { 10 };
+                let Some(decoded) = parse_int_prefix(num_str, radix).and_then(decode_code_point)
+                else {
                     let entity_str = self.cursor_text(start, self.index);
                     let msg = format!(
                         "Unknown entity \"{entity_str}\" - use the \"&#<decimal>;\" or  \"&#x<hex>;\" syntax"
@@ -3943,24 +3935,16 @@ impl<'a> HtmlLexer<'a> {
                     self.line = start_line;
                     self.column = start_col;
                     return false;
-                }
-                if let Some(ch) = code_point.and_then(char::from_u32) {
-                    let decoded = ch.to_string();
-                    let marker = hex_marker.map(String::from).unwrap_or_default();
-                    let original = format!("&#{marker}{num_str};");
-                    self.tokens.push(HtmlToken::new(
-                        HtmlTokenType::EncodedEntity,
-                        vec![decoded, original],
-                        start,
-                        self.index,
-                    ));
-                    return true;
-                }
-                // Invalid code point - revert
-                self.index = start;
-                self.line = start_line;
-                self.column = start_col;
-                return false;
+                };
+                let marker = hex_marker.map(String::from).unwrap_or_default();
+                let original = format!("&#{marker}{num_str};");
+                self.tokens.push(HtmlToken::new(
+                    HtmlTokenType::EncodedEntity,
+                    vec![decoded, original],
+                    start,
+                    self.index,
+                ));
+                return true;
             }
 
             // Numeric entity doesn't end with semicolon - this is an error

@@ -273,3 +273,60 @@ fn a_brace_or_less_than_between_icu_cases() {
         ("{a, plural, < {x}}", &[(12, "Invalid ICU message. Missing '}'.")]),
     ]);
 }
+
+/// Two references to the halves of a surrogate pair make their character, and one half stays as it
+/// is. A hexadecimal digit may be in a decimal reference, where it ends the number.
+#[test]
+fn numeric_character_references() {
+    assert_output(&[
+        ("&#xD83D;&#xDE00;", "if(rf&1){text(0,\"\\uD83D\\uDE00\");}"),
+        ("<b title=\"&#55357;&#56832;x\"></b>", "if(rf&1){element(0,\"b\",0);}"),
+        ("&#xD83D;x&#xDE00;", "if(rf&1){text(0,\"\\uD83Dx\\uDE00\");}"),
+        ("a\\uD83D&#xDE00;b", "if(rf&1){text(0,\"a\\uD83D\\uDE00b\");}"),
+        (
+            "&#xD83D;{{ a }}&#xDE00;",
+            "if(rf&1){text(0);}if(rf&2){textInterpolate1(\"\\uD83D\",ctx.a,\"\\uDE00\");}",
+        ),
+        (
+            "{{ \"&#xD83D;&#xDE00;\" }}",
+            "if(rf&1){text(0);}if(rf&2){textInterpolate(\"\\uD83D\\uDE00\");}",
+        ),
+        ("&#12a;", ""),
+    ]);
+    assert_errors(&[
+        (
+            "&#a;",
+            &[(4, "Unknown entity \"&#a;\" - use the \"&#<decimal>;\" or  \"&#x<hex>;\" syntax")],
+        ),
+        (
+            "&#;",
+            &[(3, "Unknown entity \"&#;\" - use the \"&#<decimal>;\" or  \"&#x<hex>;\" syntax")],
+        ),
+        (
+            "&#1114112;",
+            &[(
+                10,
+                "Unknown entity \"&#1114112;\" - use the \"&#<decimal>;\" or  \"&#x<hex>;\" syntax",
+            )],
+        ),
+        (
+            "&#1g;",
+            &[(
+                4,
+                "Unable to parse entity \"&#1g\" - decimal character reference entities must end with \";\"",
+            )],
+        ),
+        (
+            "{{ a &&amp; b }}",
+            &[(
+                0,
+                "Binding expression cannot contain chained expression at column 11 in [ a &&amp; b ]",
+            )],
+        ),
+        ("&#xD83D;&#xDE00;{{ >= }}", &[(0, "Unexpected token >= at column 2 in [ >= ]")]),
+        (
+            "<b title=\"&#xD83D;&#xDE00;{{ >= }}\"></b>",
+            &[(10, "Unexpected token >= at column 2 in [ >= ]")],
+        ),
+    ]);
+}

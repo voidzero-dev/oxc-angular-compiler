@@ -43,10 +43,10 @@ use crate::schema::{
 use crate::transform::control_flow::{
     DeferTriggerError, parse_conditional_params, parse_defer_triggers,
 };
-use crate::util::ParseError;
 use crate::util::legacy_animation::{
     legacy_animation_event_errors, split_legacy_animation_event_name,
 };
+use crate::util::{ParseError, lone_surrogate};
 
 /// Regex pattern for binding prefixes.
 /// Matches: bind-, let-, ref-/#, on-, bindon-, @
@@ -395,7 +395,7 @@ struct TemplateIndexMap {
 impl TemplateIndexMap {
     fn new(tokens: &[InterpolatedToken<'_>]) -> Self {
         let utf16 =
-            |part: Option<&Ident<'_>>| part.map_or(0, |p| p.as_str().encode_utf16().count());
+            |part: Option<&Ident<'_>>| part.map_or(0, |p| lone_surrogate::utf16_len(p.as_str()));
         let (mut input, mut template) = (0, 0);
         let ends = tokens
             .iter()
@@ -447,28 +447,36 @@ struct DecodedSpanMap<'t, 'a> {
 impl<'t, 'a> DecodedSpanMap<'t, 'a> {
     fn new(tokens: &'t [InterpolatedToken<'a>], value_span: Span) -> Self {
         let mut decoded = 0;
-        let ranges = tokens
-            .iter()
-            .map(|token| {
-                let (len, exact) = match token.token_type {
-                    InterpolatedTokenType::EncodedEntity => {
-                        (token.parts.first().map_or(0, |p| p.len()), false)
-                    }
-                    InterpolatedTokenType::Text => {
-                        (token.parts.first().map_or(0, |p| p.len()), true)
-                    }
-                    // The parser decodes the entities of an interpolation token's text.
-                    InterpolatedTokenType::Interpolation => {
-                        let raw: String = token.parts.iter().map(|p| p.as_str()).collect();
-                        let len = decode_entities_in_string(&raw).len();
-                        (len, len == raw.len())
-                    }
-                };
-                let range = (decoded, len, exact);
-                decoded += len;
-                range
-            })
-            .collect();
+        let mut ranges = std::vec::Vec::with_capacity(tokens.len());
+        // The last token with a text, and its text.
+        let mut previous = (0, "");
+        for (i, token) in tokens.iter().enumerate() {
+            let part = token.parts.first().map_or("", |p| p.as_str());
+            let (mut len, mut exact) = match token.token_type {
+                InterpolatedTokenType::EncodedEntity => (part.len(), false),
+                InterpolatedTokenType::Text => (part.len(), true),
+                // The parser decodes the entities of an interpolation token's text.
+                InterpolatedTokenType::Interpolation => {
+                    let raw: String = token.parts.iter().map(|p| p.as_str()).collect();
+                    let len = decode_entities_in_string(&raw).len();
+                    (len, len == raw.len())
+                }
+            };
+            // The halves of a character, which the parser joined (`&#xD83D;&#xDE00;`): it is in this token's range.
+            if lone_surrogate::is_joined(previous.1, part)
+                && let Some((_, previous_len, _)) = ranges.get_mut(previous.0)
+            {
+                *previous_len -= lone_surrogate::STORED_LEN;
+                decoded -= lone_surrogate::STORED_LEN;
+                len -= lone_surrogate::STORED_LEN - 4;
+                exact = false;
+            }
+            if !part.is_empty() {
+                previous = (i, part);
+            }
+            ranges.push((decoded, len, exact));
+            decoded += len;
+        }
         let end = tokens.last().map_or(value_span.end, |token| token.span.end);
         Self { tokens, ranges, end }
     }
@@ -5896,7 +5904,7 @@ impl<'a> HtmlToR3Transform<'a> {
             strings.push(Ident::from_in(&input[pos..full_start], self.allocator));
             pos = expr_end + END.len();
 
-            utf16_cursor.1 += input[utf16_cursor.0..full_start].encode_utf16().count();
+            utf16_cursor.1 += lone_surrogate::utf16_len(&input[utf16_cursor.0..full_start]);
             utf16_cursor.0 = full_start;
             let column = utf16_cursor.1;
 
