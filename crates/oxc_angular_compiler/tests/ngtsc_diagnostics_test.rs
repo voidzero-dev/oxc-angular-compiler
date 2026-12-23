@@ -179,3 +179,42 @@ fn reports_a_static_prov() {
         assert_eq!(result.diagnostics[0].code.to_string(), "NG9001");
     }
 }
+
+/// What a base class oxc can't read may add to a host directive is unknown, so
+/// neither an input it doesn't have nor a required one is reported. Base classes
+/// that extend each other end.
+#[test]
+fn a_host_directive_with_an_unknown_base_class() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let files = [
+        (
+            "main.ts",
+            "import { Directive, Input } from '@angular/core';
+            import { Base } from './missing';
+            import { A } from './a';
+            @Directive() export class B extends A {}
+            @Directive() export class D extends Base { @Input({ required: true }) r: any; }
+            @Directive({ hostDirectives: [{ directive: D, inputs: ['x'] }, B, A] }) export class C {}",
+        ),
+        (
+            "a.ts",
+            "import { Directive } from '@angular/core';
+            import { B } from './main';
+            @Directive() export class A extends B {}",
+        ),
+    ];
+    for (file, source) in files {
+        std::fs::write(dir.path().join(file), source).unwrap();
+    }
+    let options = TransformOptions { resolve_imported_values: true, ..TransformOptions::default() };
+    let allocator = Allocator::default();
+    let path = dir.path().join("main.ts");
+    let result = transform_angular_file(
+        &allocator,
+        path.to_str().unwrap(),
+        files[0].1,
+        Some(&options),
+        None,
+    );
+    assert_eq!(result.diagnostics.iter().map(ToString::to_string).collect::<Vec<_>>(), [""; 0]);
+}

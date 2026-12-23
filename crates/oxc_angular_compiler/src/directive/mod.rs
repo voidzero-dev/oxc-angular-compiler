@@ -37,6 +37,9 @@ pub(crate) use decorator::{
     registers_injectable,
 };
 pub(crate) use decorator::{
+    HostDirectiveDeclaration, declared_bindings, evaluate_host_directives, host_directives_error,
+};
+pub(crate) use decorator::{
     HostKey, HostValue, angular_decorator_config, directive_flag_error, evaluate_host_metadata,
     evaluate_string_value, evaluate_style_urls, evaluate_styles, selector_syntax_error,
     styles_error,
@@ -55,7 +58,6 @@ pub(crate) use decorator::{
     merge_by_class_property, merged_namespace_scopes, parse_decorator_io, reflected_method,
     value_error,
 };
-pub(crate) use decorator::{declared_bindings, evaluate_host_directives, host_directives_error};
 #[cfg(feature = "cross_file_elision")]
 pub(crate) use decorator::{first_ctor, first_ctor_of_alias};
 pub use definition::{DirectiveDefinitions, generate_directive_definitions};

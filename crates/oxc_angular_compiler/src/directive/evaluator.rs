@@ -1669,6 +1669,18 @@ pub(crate) trait ImportValueResolver {
         None
     }
 
+    /// What a `hostDirectives` that names the class `target` is checked with.
+    /// `depth` counts the classes that inherit from it.
+    fn host_directive(
+        &self,
+        target: &ForeignRef,
+        implicit_standalone: bool,
+        depth: u32,
+    ) -> Option<crate::component::HostDirective> {
+        let _ = (target, implicit_standalone, depth);
+        None
+    }
+
     /// Every value `module` exports, like `ResolvedModule.getExports()`: the
     /// only way `{ ...ns }` (`import * as ns`) can be evaluated, since
     /// [`Self::resolve`] answers per-name lookups. `None` for an export whose

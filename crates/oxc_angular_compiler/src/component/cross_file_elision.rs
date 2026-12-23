@@ -29,8 +29,8 @@ use oxc_resolver::{Resolution, ResolveError, ResolveOptions, Resolver, TsConfig}
 use oxc_span::SourceType;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::ImportedName;
 use super::defer_resolver::{ClassUse, declared_class_selector, decorated_class_selector};
+use super::{FileInfo, ImportedName};
 use crate::directive::{
     Budget, Evaluator, ForeignRef, ImportValueResolver, RefKind, StaticValue, StringConsts, Value,
 };
@@ -248,6 +248,15 @@ impl ImportValueResolver for ParsedFileResolver {
     fn imported_name(&self, target: &ForeignRef, source: &str) -> Option<ImportedName> {
         self.inner.upgrade()?.foreign_name(target, &self.from_file, source)
     }
+
+    fn host_directive(
+        &self,
+        target: &ForeignRef,
+        implicit_standalone: bool,
+        depth: u32,
+    ) -> Option<super::HostDirective> {
+        self.inner.upgrade()?.host_directive(target, implicit_standalone, depth)
+    }
 }
 
 /// An [`ImportValueResolver`] bound to the file whose imports it resolves:
@@ -293,6 +302,15 @@ impl ImportValueResolver for CrossFileResolver {
 
     fn imported_name(&self, target: &ForeignRef, source: &str) -> Option<ImportedName> {
         self.inner.foreign_name(target, &self.from_file, source)
+    }
+
+    fn host_directive(
+        &self,
+        target: &ForeignRef,
+        implicit_standalone: bool,
+        depth: u32,
+    ) -> Option<super::HostDirective> {
+        self.inner.host_directive(target, implicit_standalone, depth)
     }
 }
 
@@ -1324,6 +1342,37 @@ impl Inner {
                     .and_then(|expr| evaluator.evaluate(expr).as_static(file_path, consts));
             }
             evaluator.evaluate_name(allocator.alloc_str(local)).as_static(file_path, consts)
+        })
+    }
+
+    /// See [`ImportValueResolver::host_directive`].
+    fn host_directive(
+        &self,
+        target: &ForeignRef,
+        implicit_standalone: bool,
+        depth: u32,
+    ) -> Option<super::HostDirective> {
+        // ngtsc reads a compiled one from its typings, which oxc does not.
+        if is_declaration_file(Path::new(&target.file))
+            || ng_module_scope::in_node_modules(&target.file)
+        {
+            return None;
+        }
+        let [name] = target.path.as_slice() else { return None };
+        self.value_dependencies.borrow_mut().insert(target.file.clone());
+        self.parsed_file(&target.file)?.with(|allocator, program, consts| {
+            let class = ng_module_scope::find_class(program, name).or_else(|| {
+                program.body.iter().filter(|_| name == "default").find_map(|stmt| match stmt {
+                    Statement::ExportDefaultDeclaration(decl) => match &decl.declaration {
+                        ExportDefaultDeclarationKind::ClassDeclaration(class) => Some(&**class),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+            })?;
+            let source = program.source_text;
+            let file = FileInfo { allocator, source, consts, implicit_standalone };
+            super::host_directive(class, file, depth)
         })
     }
 

@@ -1286,7 +1286,7 @@ pub(crate) fn transform_expression<'a>(
 
 /// The inputs (class property name, public name, whether it's required) and
 /// outputs (class property name, public name) that `class`, a directive or
-/// component, declares itself.
+/// component, declares itself. `None` when one of its lists can't be read.
 pub(crate) type DeclaredBindings<'a> =
     (std::vec::Vec<(Ident<'a>, Ident<'a>, bool)>, std::vec::Vec<(Ident<'a>, Ident<'a>)>);
 
@@ -1306,6 +1306,9 @@ pub(crate) fn declared_bindings<'a>(
     let (mut inputs, mut outputs) = (fields.inputs, fields.outputs);
     if let Some(config) = config {
         let io = parse_decorator_io(allocator, config, class, Some(source_text), consts);
+        if io.input_error.is_some() || io.output_error.is_some() {
+            return None;
+        }
         inputs = merge_by_class_property(io.inputs, inputs, |i| i.class_property_name.as_str());
         outputs = merge_by_class_property(io.outputs, outputs, |o| o.0.as_str());
     }
@@ -3525,9 +3528,18 @@ pub struct HostDirectiveEntry<'a> {
     pub inputs: Option<Vec<'a, (Ident<'a>, Ident<'a>)>>,
     /// The `outputs` mappings, like `inputs`.
     pub outputs: Option<Vec<'a, (Ident<'a>, Ident<'a>)>>,
-    /// The class, when this file declares it, and the expression in the
-    /// `hostDirectives` that names it, if one does.
-    pub(crate) local: Option<(&'a Class<'a>, Option<&'a Expression<'a>>)>,
+    /// The class's declaration, if it's known.
+    pub(crate) declaration: Option<HostDirectiveDeclaration<'a>>,
+    /// The expression in the `hostDirectives` that names the class, if one does.
+    pub(crate) written: Option<&'a Expression<'a>>,
+}
+
+/// Where a host directive is declared.
+pub(crate) enum HostDirectiveDeclaration<'a> {
+    Local(&'a Class<'a>),
+    /// In another file.
+    #[cfg(feature = "cross_file_elision")]
+    Imported(std::rc::Rc<super::evaluator::ForeignRef>),
 }
 
 impl HostDirectiveEntry<'_> {
@@ -3654,10 +3666,18 @@ fn read_host_directives<'a>(
             entry.is_forward_reference = is_forward_reference;
             entry.inputs = inputs;
             entry.outputs = outputs;
-            if let Value::Reference { kind: RefKind::Class(class), .. } = class {
-                let is_written = is_literal || !matches!(value, Value::Object(_));
-                entry.local = Some((class, written.filter(|_| is_written)));
-            }
+            entry.declaration = match class {
+                Value::Reference { kind: RefKind::Class(class), .. } => {
+                    Some(HostDirectiveDeclaration::Local(class))
+                }
+                #[cfg(feature = "cross_file_elision")]
+                Value::Reference { kind: RefKind::Import { target, .. }, .. } => {
+                    target.clone().map(HostDirectiveDeclaration::Imported)
+                }
+                _ => None,
+            };
+            let is_written = is_literal || !matches!(value, Value::Object(_));
+            entry.written = written.filter(|_| is_written);
             Ok(entry)
         })
         .collect()
@@ -3681,7 +3701,8 @@ fn host_directive_class<'a>(
         is_forward_reference: false,
         inputs: None,
         outputs: None,
-        local: None,
+        declaration: None,
+        written: None,
     };
     let Value::Reference { name, kind } = value else { return None };
     match kind {

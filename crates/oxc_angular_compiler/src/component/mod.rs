@@ -43,6 +43,9 @@ pub use dependency::{
     generate_factory_di_args, get_inject_fn_name,
 };
 pub use hmr_fingerprint::{ComponentHmrFingerprint, component_hmr_fingerprint};
+pub(crate) use host_directive_errors::HostDirective;
+#[cfg(feature = "cross_file_elision")]
+pub(crate) use host_directive_errors::{FileInfo, host_directive};
 pub use import_elision::ImportElisionAnalyzer;
 pub(crate) use metadata::ImportedName;
 pub use metadata::{

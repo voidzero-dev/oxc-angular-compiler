@@ -2178,6 +2178,101 @@
         "without_strict_standalone.ts": "import { Component, Directive, Pipe } from '@angular/core';\n@Component({ selector: 'a-1', template: '', standalone: false }) export class A1 {}\n@Directive({ selector: '[a-2]', standalone: false }) export class A2 {}\n@Pipe({ name: 'a3', standalone: false }) export class A3 { transform() {} }\n"
       },
       "errors": []
+    },
+    {
+      "name": "imported_host_directives",
+      "files": {
+        "imported_host_directives.ts": "import { Component, Directive } from '@angular/core';\nimport * as ns from './dirs';\nimport Default, { Cmp, D as Renamed, NotStandalone, Plain, Child, WithForeignBase, D } from './index';\n@Directive({ hostDirectives: [Plain, Cmp, NotStandalone] }) export class A1 {}\n@Directive({ hostDirectives: [ns.D, ns.Plain] }) export class A2 {}\n@Directive({ hostDirectives: [{ directive: Renamed, inputs: ['r', 'zz'] }, { directive: D, inputs: ['r: x'], outputs: ['q'] }] }) export class A3 {}\n@Component({ template: '', hostDirectives: [Default, { directive: Child, inputs: ['x'] }] }) export class A4 {}\n@Directive({ hostDirectives: [WithForeignBase, { directive: WithForeignBase, inputs: ['al: t'] }] }) export class A5 {}\n@Directive({ hostDirectives: ns.LIST }) export class A6 {}\n// Fine ones.\n@Directive({ hostDirectives: [{ directive: D, inputs: ['r: s', 'x'], outputs: ['o'] }, { directive: ns.Child, inputs: ['r'] }] }) export class V1 {}\n@Component({ template: '', hostDirectives: [{ directive: WithForeignBase, inputs: ['r', 'al'] }] }) export class V2 {}\n",
+        "index.ts": "export * from './dirs';\nexport { default } from './dirs';\n",
+        "dirs.ts": "import { Component, Directive, EventEmitter, Input, Output } from '@angular/core';\nimport { Foreign } from './foreign';\nconst REQUIRED = { required: true };\n@Directive() export class D { @Input(REQUIRED) r: any; @Input() x: any; @Output() o = new EventEmitter(); }\n@Directive() export class Child extends D { @Input() override x: any; }\n@Directive() export class WithForeignBase extends Foreign { @Input({ required: true, alias: 'al' }) b: any; @Input() t: any; }\n@Directive({ selector: '[n]', standalone: false }) export class NotStandalone {}\n@Component({ selector: 'c-c', template: '' }) export class Cmp {}\nexport class Plain {}\n@Directive() export default class Default { @Input({ required: true }) d: any; }\nexport const LIST = [Plain];\n",
+        "foreign.ts": "import { Directive, Input } from '@angular/core';\n@Directive() export class Foreign { @Input({ required: true }) r: any; }\n"
+      },
+      "errors": [
+        {
+          "code": "NG2013",
+          "file": "imported_host_directives.ts",
+          "at": "4:31+5",
+          "message": "Plain must be a standalone directive to be used as a host directive"
+        },
+        {
+          "code": "NG2015",
+          "file": "imported_host_directives.ts",
+          "at": "4:38+3",
+          "message": "Host directive Cmp cannot be a component"
+        },
+        {
+          "code": "NG2014",
+          "file": "imported_host_directives.ts",
+          "at": "4:43+13",
+          "message": "Host directive NotStandalone must be standalone"
+        },
+        {
+          "code": "NG2019",
+          "file": "imported_host_directives.ts",
+          "at": "5:30+16",
+          "message": "Required input 'r' from host directive D must be exposed"
+        },
+        {
+          "code": "NG2013",
+          "file": "imported_host_directives.ts",
+          "at": "5:30+16",
+          "message": "Plain must be a standalone directive to be used as a host directive"
+        },
+        {
+          "code": "NG2017",
+          "file": "imported_host_directives.ts",
+          "at": "6:44+7",
+          "message": "Directive D does not have an input with a public name of zz"
+        },
+        {
+          "code": "NG2018",
+          "file": "imported_host_directives.ts",
+          "at": "6:89+1",
+          "message": "Cannot alias input r of host directive D to x, because it already has a different input with the same public name"
+        },
+        {
+          "code": "NG2017",
+          "file": "imported_host_directives.ts",
+          "at": "6:89+1",
+          "message": "Directive D does not have an output with a public name of q"
+        },
+        {
+          "code": "NG2019",
+          "file": "imported_host_directives.ts",
+          "at": "7:45+7",
+          "message": "Required input 'd' from host directive Default must be exposed"
+        },
+        {
+          "code": "NG2019",
+          "file": "imported_host_directives.ts",
+          "at": "7:67+5",
+          "message": "Required input 'r' from host directive Child must be exposed"
+        },
+        {
+          "code": "NG2019",
+          "file": "imported_host_directives.ts",
+          "at": "8:31+15",
+          "message": "Required inputs 'r', 'al' from host directive WithForeignBase must be exposed"
+        },
+        {
+          "code": "NG2018",
+          "file": "imported_host_directives.ts",
+          "at": "8:61+15",
+          "message": "Cannot alias input al of host directive WithForeignBase to t, because it already has a different input with the same public name"
+        },
+        {
+          "code": "NG2019",
+          "file": "imported_host_directives.ts",
+          "at": "8:61+15",
+          "message": "Required input 'r' from host directive WithForeignBase must be exposed"
+        },
+        {
+          "code": "NG2013",
+          "file": "imported_host_directives.ts",
+          "at": "9:30+7",
+          "message": "Plain must be a standalone directive to be used as a host directive"
+        }
+      ]
     }
   ]
 }

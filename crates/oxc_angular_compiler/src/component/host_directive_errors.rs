@@ -1,90 +1,135 @@
 //! The errors of ngtsc's `validateHostDirectives`: a class in `hostDirectives`
 //! that can't be a host directive, and the inputs and outputs an entry names.
 //!
-//! Only a directive of the file itself is checked, and what depends on a base
-//! class of another file is not reported.
+//! A directive that a source file declares is checked. What depends on the
+//! typings of a package, or on an unknown base class, is not reported.
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Class, Expression};
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::GetSpan;
-use oxc_str::Ident;
 
 use super::class_errors::{LocalKind, local_kind, reference_origin};
 use crate::diagnostics::{ErrorCode, ng_error};
 use crate::directive::{
-    Evaluator, RefKind, StringConsts, Value, declared_bindings, evaluate_host_directives,
+    Evaluator, HostDirectiveDeclaration, RefKind, StringConsts, Value, declared_bindings,
+    evaluate_host_directives,
 };
 
-/// An input or output of a directive.
-struct Binding<'a> {
-    class_property_name: Ident<'a>,
-    public_name: Ident<'a>,
-    is_required: bool,
+/// What the checks read a file with.
+#[derive(Clone, Copy)]
+pub(crate) struct FileInfo<'c, 'a> {
+    pub(crate) allocator: &'a Allocator,
+    pub(crate) source: &'a str,
+    pub(crate) consts: &'c StringConsts<'a>,
+    pub(crate) implicit_standalone: bool,
+}
+
+/// A class that `hostDirectives` names, as ngtsc registers it.
+pub(crate) struct HostDirective {
+    name: String,
+    /// `None` for a class that is no directive or component.
+    metadata: Option<DirectiveInfo>,
+}
+
+struct DirectiveInfo {
+    is_component: bool,
+    is_standalone: bool,
+    bindings: Bindings,
 }
 
 /// The inputs and outputs of a directive, with those it inherits
 /// (`flattenInheritedDirectiveMetadata`).
 #[derive(Default)]
-struct Bindings<'a> {
-    inputs: std::vec::Vec<Binding<'a>>,
-    outputs: std::vec::Vec<Binding<'a>>,
-    /// Whether it may inherit more, from a class this file doesn't show.
+struct Bindings {
+    inputs: std::vec::Vec<Binding>,
+    outputs: std::vec::Vec<Binding>,
+    /// Whether it may have more, from what the file doesn't show.
     is_open: bool,
 }
 
-/// What the checks read the file with.
-#[derive(Clone, Copy)]
-pub(super) struct FileInfo<'c, 'a> {
-    pub(super) allocator: &'a Allocator,
-    pub(super) source: &'a str,
-    pub(super) consts: &'c StringConsts<'a>,
-    pub(super) implicit_standalone: bool,
+/// An input or output of a directive.
+struct Binding {
+    class_property_name: String,
+    public_name: String,
+    is_required: bool,
 }
 
-impl<'a> FileInfo<'_, 'a> {
-    fn bindings(&self, class: &'a Class<'a>, depth: u32) -> Bindings<'a> {
-        let mut bindings = Bindings::default();
+/// How `hostDirectives` sees `class`, which `file` declares. `None` when that
+/// depends on an error of the class itself. `depth` counts the classes that
+/// inherit from it.
+pub(crate) fn host_directive<'a>(
+    class: &'a Class<'a>,
+    file: FileInfo<'_, 'a>,
+    depth: u32,
+) -> Option<HostDirective> {
+    let name = class.id.as_ref()?.name.to_string();
+    let metadata = match local_kind(class, file.consts, file.implicit_standalone)? {
+        LocalKind::Declarable { kind: kind @ ("component" | "directive"), standalone } => {
+            Some(DirectiveInfo {
+                is_component: kind == "component",
+                is_standalone: standalone,
+                bindings: Bindings::of(class, file, depth),
+            })
+        }
+        _ => None,
+    };
+    Some(HostDirective { name, metadata })
+}
+
+impl Bindings {
+    fn of<'a>(class: &'a Class<'a>, file: FileInfo<'_, 'a>, depth: u32) -> Self {
+        let mut bindings = Self::default();
         if let Some(heritage) = &class.heritage {
-            // A bound for `class A extends B {} class B extends A {}`.
-            let base = Evaluator::this_file(self.consts).evaluate(&heritage.expression);
-            match base {
-                Value::Reference { kind: RefKind::Class(base), .. } if depth < 64 => {
-                    match local_kind(base, self.consts, self.implicit_standalone) {
-                        Some(LocalKind::Declarable { kind: "component" | "directive", .. }) => {
-                            bindings = self.bindings(base, depth + 1);
-                        }
-                        Some(_) => {}
-                        None => bindings.is_open = true,
-                    }
+            let base = Evaluator::new(file.consts).evaluate(&heritage.expression);
+            let base = match base {
+                // The bound is for `class A extends B {} class B extends A {}`.
+                _ if depth > 64 => None,
+                Value::Reference { kind: RefKind::Class(base), .. } => {
+                    host_directive(base, file, depth + 1)
                 }
-                _ => bindings.is_open = true,
+                #[cfg(feature = "cross_file_elision")]
+                Value::Reference { kind: RefKind::Import { target: Some(target), .. }, .. } => {
+                    file.consts.resolver().and_then(|resolver| {
+                        resolver.host_directive(&target, file.implicit_standalone, depth + 1)
+                    })
+                }
+                _ => None,
+            };
+            match base {
+                Some(HostDirective { metadata: Some(base), .. }) => bindings = base.bindings,
+                Some(_) => {}
+                None => bindings.is_open = true,
             }
         }
-        let own = declared_bindings(self.allocator, class, self.source, self.consts);
-        let Some((inputs, outputs)) = own else {
-            bindings.is_open = true;
-            return bindings;
-        };
-        for (class_property_name, public_name, is_required) in inputs {
-            let input = Binding { class_property_name, public_name, is_required };
-            Binding::merge(&mut bindings.inputs, input);
-        }
-        for (class_property_name, public_name) in outputs {
-            let output = Binding { class_property_name, public_name, is_required: false };
-            Binding::merge(&mut bindings.outputs, output);
+        match declared_bindings(file.allocator, class, file.source, file.consts) {
+            Some((inputs, outputs)) => {
+                for (name, public_name, is_required) in inputs {
+                    Binding::merge(&mut bindings.inputs, &name, &public_name, is_required);
+                }
+                for (name, public_name) in outputs {
+                    Binding::merge(&mut bindings.outputs, &name, &public_name, false);
+                }
+            }
+            None => bindings.is_open = true,
         }
         bindings
     }
 }
 
-impl<'a> Binding<'a> {
+impl Binding {
     /// `ClassPropertyMapping.merge`: keyed by class property.
-    fn merge(list: &mut std::vec::Vec<Self>, binding: Self) {
-        let name = binding.class_property_name;
+    fn merge(list: &mut std::vec::Vec<Self>, name: &str, public_name: &str, is_required: bool) {
+        let public_name = public_name.to_string();
         match list.iter_mut().find(|other| other.class_property_name == name) {
-            Some(other) => *other = binding,
-            None => list.push(binding),
+            Some(other) => {
+                other.public_name = public_name;
+                other.is_required = is_required;
+            }
+            None => {
+                let class_property_name = name.to_string();
+                list.push(Self { class_property_name, public_name, is_required });
+            }
         }
     }
 }
@@ -96,41 +141,40 @@ pub(super) fn host_directive_errors<'a>(
 ) -> std::vec::Vec<OxcDiagnostic> {
     let mut errors = std::vec::Vec::new();
     for entry in evaluate_host_directives(file.allocator, expr, file.consts) {
-        let Some((class, written)) = entry.local else { continue };
-        let Some(id) = &class.id else { continue };
-        let name = id.name;
-        let origin = written.and_then(|written| reference_origin(written, file.consts));
+        let found = match &entry.declaration {
+            Some(HostDirectiveDeclaration::Local(class)) => host_directive(class, file, 0),
+            #[cfg(feature = "cross_file_elision")]
+            Some(HostDirectiveDeclaration::Imported(target)) => file
+                .consts
+                .resolver()
+                .and_then(|resolver| resolver.host_directive(target, file.implicit_standalone, 0)),
+            None => None,
+        };
+        let Some(HostDirective { name, metadata }) = found else { continue };
+        let origin = entry.written.and_then(|written| reference_origin(written, file.consts));
         let origin = origin.unwrap_or_else(|| expr.span());
         let mut report = |code, message: String| {
             errors.push(ng_error(code, message).with_label(origin));
         };
-        let (kind, standalone) = match local_kind(class, file.consts, file.implicit_standalone) {
-            Some(LocalKind::Declarable {
-                kind: kind @ ("component" | "directive"),
-                standalone,
-            }) => (kind, standalone),
-            Some(_) => {
-                report(
-                    ErrorCode::HostDirectiveInvalid,
-                    format!("{name} must be a standalone directive to be used as a host directive"),
-                );
-                continue;
-            }
-            None => continue,
+        let Some(DirectiveInfo { is_component, is_standalone, bindings }) = metadata else {
+            report(
+                ErrorCode::HostDirectiveInvalid,
+                format!("{name} must be a standalone directive to be used as a host directive"),
+            );
+            continue;
         };
-        if !standalone {
+        if !is_standalone {
             report(
                 ErrorCode::HostDirectiveNotStandalone,
                 format!("Host directive {name} must be standalone"),
             );
         }
-        if kind == "component" {
+        if is_component {
             report(
                 ErrorCode::HostDirectiveComponent,
                 format!("Host directive {name} cannot be a component"),
             );
         }
-        let bindings = file.bindings(class, 0);
         for (kind, existing, mappings) in [
             ("input", &bindings.inputs, &entry.inputs),
             ("output", &bindings.outputs, &entry.outputs),
@@ -138,7 +182,7 @@ pub(super) fn host_directive_errors<'a>(
             let mut exposed = std::vec::Vec::new();
             for (remapped, public_name) in mappings.iter().flatten() {
                 let mut found =
-                    existing.iter().filter(|b| b.public_name == *public_name).peekable();
+                    existing.iter().filter(|b| b.public_name == public_name.as_str()).peekable();
                 if found.peek().is_none() && !bindings.is_open {
                     report(
                         ErrorCode::HostDirectiveUndefinedBinding,
@@ -148,10 +192,10 @@ pub(super) fn host_directive_errors<'a>(
                         ),
                     );
                 }
-                exposed.extend(found.map(|binding| binding.class_property_name));
-                let conflicts = existing
-                    .iter()
-                    .filter(|b| b.public_name == *remapped && b.public_name != *public_name);
+                exposed.extend(found.map(|binding| binding.class_property_name.as_str()));
+                let conflicts = existing.iter().filter(|b| {
+                    b.public_name == remapped.as_str() && b.public_name != public_name.as_str()
+                });
                 for _ in conflicts {
                     report(
                         ErrorCode::HostDirectiveConflictingAlias,
@@ -165,7 +209,7 @@ pub(super) fn host_directive_errors<'a>(
             }
             let missing: std::vec::Vec<_> = existing
                 .iter()
-                .filter(|b| b.is_required && !exposed.contains(&b.class_property_name))
+                .filter(|b| b.is_required && !exposed.contains(&b.class_property_name.as_str()))
                 .map(|b| format!("'{}'", b.public_name))
                 .collect();
             if !missing.is_empty() && !bindings.is_open {
