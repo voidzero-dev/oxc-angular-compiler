@@ -532,13 +532,12 @@ impl JsEmitter {
                 if let Some(ref desc) = jsdoc.description {
                     ctx.print(" @desc ");
                     ctx.print(&desc.as_str().replace('@', "\\@"));
+                } else {
+                    ctx.print(" @suppress {msgDescriptions}");
                 }
                 if let Some(ref meaning) = jsdoc.meaning {
                     ctx.print(" @meaning ");
                     ctx.print(&meaning.as_str().replace('@', "\\@"));
-                }
-                if jsdoc.suppress_msg_descriptions {
-                    ctx.print(" @suppress {msgDescriptions}");
                 }
                 ctx.println(" */");
             }
@@ -2150,7 +2149,6 @@ mod tests {
             leading_comment: Some(LeadingComment::JSDoc(JsDocComment {
                 description: Some(Ident::from("Hello world")),
                 meaning: Some(Ident::from("greeting")),
-                suppress_msg_descriptions: false,
             })),
             source_span: None,
         };
@@ -2178,7 +2176,6 @@ mod tests {
             leading_comment: Some(LeadingComment::JSDoc(JsDocComment {
                 description: None,
                 meaning: None,
-                suppress_msg_descriptions: true,
             })),
             source_span: None,
         };

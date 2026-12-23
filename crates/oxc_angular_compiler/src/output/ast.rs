@@ -952,12 +952,10 @@ pub enum LeadingComment<'a> {
 /// JSDoc comment for Closure Compiler compatibility.
 #[derive(Debug, Clone)]
 pub struct JsDocComment<'a> {
-    /// Description tag (@desc).
+    /// Description tag (`@desc`). Without one, the comment has `@suppress {msgDescriptions}`.
     pub description: Option<Ident<'a>>,
     /// Meaning tag (@meaning).
     pub meaning: Option<Ident<'a>>,
-    /// Suppress warnings (@suppress {msgDescriptions}).
-    pub suppress_msg_descriptions: bool,
 }
 
 /// Function declaration statement.

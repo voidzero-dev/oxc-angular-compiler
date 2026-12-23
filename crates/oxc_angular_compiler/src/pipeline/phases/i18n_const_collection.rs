@@ -560,19 +560,9 @@ fn collect_message<'a>(
     }
 
     // Create metadata for JSDoc
-    let meta = if msg_info.description.is_some() || msg_info.meaning.is_some() {
-        let desc = msg_info.description.as_ref().map(|d| {
-            let s = allocator.alloc_str(d);
-            Ident::from(s)
-        });
-        let meaning = msg_info.meaning.as_ref().map(|m| {
-            let s = allocator.alloc_str(m);
-            Ident::from(s)
-        });
-        Some(I18nMessageMeta::new(desc, meaning))
-    } else {
-        None
-    };
+    let text =
+        |text: &Option<String>| text.as_ref().map(|text| Ident::from(allocator.alloc_str(text)));
+    let meta = I18nMessageMeta::new(text(&msg_info.description), text(&msg_info.meaning));
 
     // The stored message string names placeholders as `{$NAME}`; goog.getMsg uses camelCase.
     let message_string =
@@ -604,7 +594,7 @@ fn collect_message<'a>(
         &params,
         &msg_info.placeholder_sources,
         localized_expr,
-        meta.as_ref(),
+        &meta,
     );
 
     all_statements.extend(statements);

@@ -884,3 +884,22 @@ fn a_property_name_of_one_leading_colon_is_an_error() {
         check("22.2.4", template, &[]);
     }
 }
+
+#[test]
+fn a_message_without_a_description_suppresses_the_warning_about_it() {
+    for (i18n, comment) in [
+        ("", "@suppress{msgDescriptions}"),
+        ("=\"@@id\"", "@suppress{msgDescriptions}"),
+        ("=\"m|\"", "@suppress{msgDescriptions}@meaningm"),
+        ("=\"d\"", "@descd"),
+        ("=\"m|d\"", "@descd@meaningm"),
+    ] {
+        for version in ["19.2.14", LATEST] {
+            check(
+                version,
+                &format!("<p i18n{i18n}>a</p>"),
+                &[&format!("ngI18nClosureMode)){{/**{comment}*/constMSG_")],
+            );
+        }
+    }
+}

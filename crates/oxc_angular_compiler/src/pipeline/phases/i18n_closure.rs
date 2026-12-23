@@ -176,29 +176,13 @@ impl<'a> I18nMessageMeta<'a> {
 ///  */
 /// ```
 ///
-/// If no description is provided, adds `@suppress {msgDescriptions}` to suppress
-/// Closure Compiler warnings about missing message descriptions.
-pub fn create_i18n_jsdoc<'a>(
-    allocator: &'a oxc_allocator::Allocator,
-    meta: &I18nMessageMeta<'a>,
-) -> LeadingComment<'a> {
-    // Convert Option<Ident> to Option<Ident> with arena allocation
-    let desc = meta.description.as_ref().map(|d| {
-        let s = allocator.alloc_str(d.as_str());
-        Ident::from(s)
-    });
-    let meaning = meta.meaning.as_ref().map(|m| {
-        let s = allocator.alloc_str(m.as_str());
-        Ident::from(s)
-    });
-
-    // Suppress msgDescriptions warning if no description is provided
-    let suppress = desc.is_none();
-
+/// Without a description it has `@suppress {msgDescriptions}` instead, which hides Closure
+/// Compiler's warning about the missing one.
+pub fn create_i18n_jsdoc<'a>(meta: &I18nMessageMeta<'a>) -> LeadingComment<'a> {
+    let text = |text: Option<Ident<'a>>| text.filter(|text| !text.is_empty());
     LeadingComment::JSDoc(JsDocComment {
-        description: desc,
-        meaning,
-        suppress_msg_descriptions: suppress,
+        description: text(meta.description),
+        meaning: text(meta.meaning),
     })
 }
 
@@ -220,7 +204,7 @@ pub fn create_goog_get_msg_statements<'a>(
     message_string: &str,
     params: &[(String, I18nParamExpr)],
     placeholder_sources: &[(Ident<'a>, Ident<'a>)],
-    meta: Option<&I18nMessageMeta<'a>>,
+    meta: &I18nMessageMeta<'a>,
 ) -> AllocVec<'a, OutputStatement<'a>> {
     let mut statements = AllocVec::new_in(&allocator);
 
@@ -294,8 +278,7 @@ pub fn create_goog_get_msg_statements<'a>(
         &allocator,
     ));
 
-    // Create JSDoc comment if metadata is provided
-    let leading_comment = meta.map(|m| create_i18n_jsdoc(allocator, m));
+    let leading_comment = Some(create_i18n_jsdoc(meta));
 
     // var MSG_XXX = goog.getMsg(...)
     statements.push(OutputStatement::DeclareVar(AllocBox::new_in(
@@ -394,7 +377,7 @@ pub fn create_translation_declaration<'a>(
     params: &[(String, I18nParamExpr)],
     placeholder_sources: &[(Ident<'a>, Ident<'a>)],
     localized_expr: OutputExpression<'a>,
-    meta: Option<&I18nMessageMeta<'a>>,
+    meta: &I18nMessageMeta<'a>,
 ) -> AllocVec<'a, OutputStatement<'a>> {
     let mut statements = AllocVec::new_in(&allocator);
 
