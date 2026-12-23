@@ -970,7 +970,7 @@ export declare function linkAngularPackage(
  *
  * A `LinkResult` containing the linked code. If no partial declarations
  * were found, the original code is returned with `linked: false`. A
- * component whose template has errors is left as it is and reported in
+ * declaration that can't be linked is left as it is and reported in
  * `errors`.
  */
 export declare function linkAngularPackageSync(
