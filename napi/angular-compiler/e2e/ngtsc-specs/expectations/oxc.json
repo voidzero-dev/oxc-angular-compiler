@@ -1891,17 +1891,6 @@
     }
   },
   {
-    "id": "linker-jit-mode",
-    "category": "DIVERGENCE",
-    "reason": "The linker does not support `linkerJitMode`, which keeps the lists of `ɵɵdefineNgModule` as arrays instead of functions.",
-    "specs": {
-      "compliance/linked": [
-        "compliance tests (linked compile) [r3_compiler_compliance/ng_modules] should define NgModules with imports and exports (jit mode)",
-        "compliance tests (linked compile) [r3_compiler_compliance/ng_modules] should define an NgModule with declarations and bootstrap (jit mode)"
-      ]
-    }
-  },
-  {
     "id": "hmr-update-locals",
     "category": "DIVERGENCE",
     "reason": "The HMR update module replaces only the template and the styles, so it does not take the locals of the component definition.",

@@ -965,6 +965,13 @@ export interface LinkOptions {
    */
   sourcemap?: boolean
   /**
+   * Write the lists of an NgModule for JIT compilation: `declarations`,
+   * `imports` and `exports` as arrays, unless one of them holds a forward
+   * declaration.
+   * Default: false, which writes them as functions
+   */
+  linkerJitMode?: boolean
+  /**
    * What to do about a declaration that needs a newer Angular than
    * `angularVersion` (its `minVersion`): report an error and leave it
    * unlinked, or link it, with a warning or without.

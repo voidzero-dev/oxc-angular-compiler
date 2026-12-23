@@ -2847,6 +2847,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       sourcemap: pluginOptions.sourceMap,
       thirdPartySourcemaps: pluginOptions.vendorSourceMap,
       partial: pluginOptions.compilationMode === 'partial',
+      jit: pluginOptions.jit,
       exclude: options.linkerExclude,
     }),
     pluginOptions.jit &&

@@ -144,6 +144,11 @@ pub struct LinkOptions {
     /// Generate a source map from the linked code back to `code`.
     pub sourcemap: bool,
 
+    /// Write the `declarations`, `imports` and `exports` of an NgModule for JIT compilation, as
+    /// Angular's linker does with this option: as arrays, unless one of them holds a forward
+    /// declaration. Without it, Angular's linker leaves them out and Oxc writes functions.
+    pub linker_jit_mode: bool,
+
     /// What to do about a declaration that needs a newer Angular than `angular_version`.
     /// Without a version there is nothing to compare, and all are linked.
     pub unknown_declaration_version_handling: UnknownDeclarationVersionHandling,
@@ -936,7 +941,7 @@ fn link_declaration<'a>(
         DECLARE_INJECTABLE => link_injectable(meta, source, ns),
         DECLARE_SERVICE => link_service(meta, source, ns),
         DECLARE_INJECTOR => link_injector(meta, source, ns),
-        DECLARE_NG_MODULE => link_ng_module(meta, source, ns),
+        DECLARE_NG_MODULE => link_ng_module(meta, source, ns, options.linker_jit_mode),
         DECLARE_PIPE => link_pipe(meta, source, ns, &version),
         DECLARE_CLASS_METADATA => link_class_metadata(meta, source, ns),
         DECLARE_CLASS_METADATA_ASYNC => link_class_metadata_async(meta, source, ns),
@@ -1136,10 +1141,15 @@ fn link_injector(meta: AstObject<'_>, source: &str, ns: &str) -> Result<String, 
 /// The OXC linker always emits inline scope (equivalent to `selectorScopeMode: Inline`)
 /// since it operates on FESM bundles without full AOT scope resolution context.
 ///
-/// declarations, imports and exports are always `() => [...]`. bootstrap is too when any
-/// of the four is wrapped in a function (forward declaration), matching the TS
-/// compiler's `containsForwardDecls` behavior.
-fn link_ng_module(meta: AstObject<'_>, source: &str, ns: &str) -> Result<String, LinkError> {
+/// declarations, imports and exports are `() => [...]`, with `jit_mode` only when any of
+/// the four is wrapped in a function (forward declaration), matching the TS compiler's
+/// `containsForwardDecls` behavior. bootstrap is always written like that.
+fn link_ng_module(
+    meta: AstObject<'_>,
+    source: &str,
+    ns: &str,
+    jit_mode: bool,
+) -> Result<String, LinkError> {
     let type_source = meta.value("type")?.source(source);
     let mut parts = vec![format!("type: {type_source}")];
 
@@ -1168,14 +1178,14 @@ fn link_ng_module(meta: AstObject<'_>, source: &str, ns: &str) -> Result<String,
         ("exports", list("exports")?),
     ];
 
+    let arrow = |is_lazy: bool| if is_lazy { "() => " } else { "" };
     // Bootstrap is always emitted inline (not affected by selectorScopeMode).
     if let Some(bootstrap) = bootstrap {
-        let arrow = if contains_forward_decls { "() => " } else { "" };
-        parts.push(format!("bootstrap: {arrow}{bootstrap}"));
+        parts.push(format!("bootstrap: {}{bootstrap}", arrow(contains_forward_decls)));
     }
     for (field, list) in scope {
         if let Some(list) = list {
-            parts.push(format!("{field}: () => {list}"));
+            parts.push(format!("{field}: {}{list}", arrow(contains_forward_decls || !jit_mode)));
         }
     }
     if let Some(schemas) = meta.get("schemas")

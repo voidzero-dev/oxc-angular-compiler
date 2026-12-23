@@ -3919,6 +3919,7 @@ pub fn link_angular_package_sync(
     let rust_options = RustLinkOptions {
         angular_version: options.angular_version.map(Into::into),
         sourcemap: options.sourcemap.unwrap_or(false),
+        linker_jit_mode: options.linker_jit_mode.unwrap_or(false),
         unknown_declaration_version_handling: match options
             .unknown_declaration_version_handling
             .as_deref()
@@ -3962,6 +3963,12 @@ pub struct LinkOptions {
     /// Generate a source map from the linked code back to the input.
     /// Default: false
     pub sourcemap: Option<bool>,
+
+    /// Write the lists of an NgModule for JIT compilation: `declarations`,
+    /// `imports` and `exports` as arrays, unless one of them holds a forward
+    /// declaration.
+    /// Default: false, which writes them as functions
+    pub linker_jit_mode: Option<bool>,
 
     /// What to do about a declaration that needs a newer Angular than
     /// `angularVersion` (its `minVersion`): report an error and leave it
