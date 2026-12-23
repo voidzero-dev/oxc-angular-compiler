@@ -1925,7 +1925,10 @@ fn extract_all_jit_member_decorators(
         // The initializer, if ngtsc looks for an initializer API in it.
         let signal_initializer = initializer.filter(|init| {
             synthesize_signal_apis
-                && !scope.binds_locally(crate::directive::unwrap_initializer_api_expr(init))
+                && !scope.binds_locally(crate::directive::unwrap_initializer_api_expr(
+                    init,
+                    scope.angular_version,
+                ))
         });
         // A lone surrogate (`'\uD800'`) in a string key is stored as
         // [`crate::util::lone_surrogate`] describes.
@@ -2448,8 +2451,11 @@ fn names_enclosing_binding(
                 for decorator in &property.decorators {
                     reads.visit_decorator(decorator);
                 }
-                if let Some(Expression::CallExpression(call)) =
-                    property.value.as_ref().map(crate::directive::unwrap_initializer_api_expr)
+                let version = string_consts.angular_version();
+                if let Some(Expression::CallExpression(call)) = property
+                    .value
+                    .as_ref()
+                    .map(|value| crate::directive::unwrap_initializer_api_expr(value, version))
                     && crate::directive::initializer_api(
                         &call.callee,
                         Some(string_consts),
@@ -2599,7 +2605,7 @@ fn synthesize_signal_api_decorators(
 
     const NONE: std::vec::Vec<JitParamDecorator> = std::vec::Vec::new();
     let Expression::CallExpression(call) =
-        crate::directive::unwrap_initializer_api_expr(initializer)
+        crate::directive::unwrap_initializer_api_expr(initializer, angular_version)
     else {
         return Ok(NONE);
     };

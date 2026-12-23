@@ -287,6 +287,16 @@ impl AngularVersion {
         ])
     }
 
+    /// Check if `input(1) as any` and `(input(1))` are read like `input(1)`
+    /// (`tryParseInitializerApi` in compiler-cli): since 20.0.5 and
+    /// 20.1.0-next.3. Before, the member is no input, output or query.
+    pub fn unwraps_initializer_apis(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(20, 0, 5),
+            Self::new(20, 1, 0).with_prerelease(Prerelease::Next(3)),
+        ])
+    }
+
     /// Check if a constructor parameter's type is written through the file's own
     /// import (`ɵɵinject(Svc)`), not a generated one (`ɵɵinject(i1.Svc)`): since
     /// 22.3.2 (`reusableImport` in compiler-cli's `typeToValue`; there is no

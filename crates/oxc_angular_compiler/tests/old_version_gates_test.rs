@@ -409,6 +409,25 @@ fn input_transforms_feature_before_19_1_7() {
     }
 }
 
+/// `input(1) as any` and `(input(1))` are initializer APIs since 20.0.5. Compared with
+/// @angular/compiler-cli@19.2.17, 20.0.4, 20.0.5, 20.1.0-next.2 and 20.1.0-next.3.
+#[test]
+fn wrapped_initializer_apis_since_20_0_5() {
+    let source = "import { Directive, input, output, viewChild } from '@angular/core';
+@Directive({ selector: '[a]' }) export class A { a = input(1) as any; b = (output()); q = (viewChild('q') as any); }
+@Directive({ selector: '[b]' }) export class B { a = input(1); }";
+    for version in ["19.2.17", "20.0.4", "20.1.0-next.2"] {
+        let code = definitions(source, version);
+        assert_has(&code, r#"type:A,selectors:[["","a",""]]}"#);
+        assert_has(&code, r#"type:B,selectors:[["","b",""]],inputs:{a:[1,"a"]}}"#);
+    }
+    for version in ["20.0.5", "20.1.0-next.3", "22.3.3"] {
+        let code = definitions(source, version);
+        assert_has(&code, r#"ɵɵviewQuerySignal(ctx.q,_c0,5)"#);
+        assert_has(&code, r#"inputs:{a:[1,"a"]},outputs:{b:"b"}}"#);
+    }
+}
+
 /// The compiler stopped reading `signals: true` in 22.3.0-rc.0. Compared with
 /// @angular/compiler-cli@22.2.0 and 22.3.3.
 #[test]

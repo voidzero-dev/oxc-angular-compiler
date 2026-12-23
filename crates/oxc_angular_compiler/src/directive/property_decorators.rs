@@ -779,15 +779,25 @@ pub(crate) fn try_parse_signal_output<'a>(
     Some((property_name, binding_property_name))
 }
 
-/// Unwrap `as`/`satisfies`/parenthesized wrappers around an initializer-API call
+/// Unwrap `as`/parenthesized wrappers around an initializer-API call
 /// expression, matching ngc's `tryParseInitializerApi` which recurses through
 /// `isAsExpression` and `isParenthesizedExpression` (e.g. `x = input(0) as any`,
-/// `x = (input(0))`).
-pub(crate) fn unwrap_initializer_api_expr<'a, 'b>(expr: &'b Expression<'a>) -> &'b Expression<'a> {
-    match expr {
-        Expression::TSAsExpression(e) => unwrap_initializer_api_expr(&e.expression),
-        Expression::ParenthesizedExpression(e) => unwrap_initializer_api_expr(&e.expression),
-        _ => expr,
+/// `x = (input(0))`), since [`AngularVersion::unwraps_initializer_apis`].
+///
+/// [`AngularVersion::unwraps_initializer_apis`]: crate::AngularVersion::unwraps_initializer_apis
+pub(crate) fn unwrap_initializer_api_expr<'a, 'b>(
+    mut expr: &'b Expression<'a>,
+    version: Option<crate::AngularVersion>,
+) -> &'b Expression<'a> {
+    if version.is_some_and(|v| !v.unwraps_initializer_apis()) {
+        return expr;
+    }
+    loop {
+        expr = match expr {
+            Expression::TSAsExpression(e) => &e.expression,
+            Expression::ParenthesizedExpression(e) => &e.expression,
+            _ => return expr,
+        };
     }
 }
 

@@ -2888,7 +2888,8 @@ pub(crate) fn initializer_api_call<'b, 'a>(
     consts: Option<&StringConsts<'_>>,
     apis: &[InitializerApi],
 ) -> Option<(InitializerApi, bool, &'b CallExpression<'a>)> {
-    let call = match super::unwrap_initializer_api_expr(value) {
+    let version = consts.and_then(StringConsts::angular_version);
+    let call = match super::unwrap_initializer_api_expr(value, version) {
         Expression::CallExpression(call) => call,
         Expression::ChainExpression(chain) => match &chain.expression {
             ChainElement::CallExpression(call) => call,
