@@ -578,7 +578,8 @@ enum Source<'s> {
 /// [`line_and_column`]) counts the column in UTF-16 units and also ends lines at
 /// U+2028 and U+2029. So each header line is read back into the byte offset the
 /// renderer meant and printed again with [`line_and_column`]. The message, the
-/// snippet, the carets and the label offsets (still bytes) are not changed.
+/// snippet and the carets are not changed. The label offsets, which are bytes in
+/// oxc_diagnostics, are given in UTF-16 units: they index a JS string.
 ///
 /// `source` is a whole file ([`Source::File`]: a leading BOM takes no column, as
 /// TypeScript drops it) or a template string ([`Source::Template`]: it counts).
@@ -604,7 +605,30 @@ fn js_errors(
             fix_codeframe_headers(frame, filename, source, whole_file, line_starts, &label_starts);
         error.codeframe = Some(fixed);
     }
+    label_offsets_to_utf16(&mut errors, source);
     errors
+}
+
+/// Turns the label offsets of `errors` from UTF-8 bytes of `source` into UTF-16
+/// units, in one pass over `source`. Both are the same in ASCII.
+fn label_offsets_to_utf16(errors: &mut [OxcError], source: &str) {
+    if errors.iter().all(|error| error.labels.is_empty()) || source.is_ascii() {
+        return;
+    }
+    let labels = errors.iter_mut().flat_map(|error| &mut error.labels);
+    let mut offsets: Vec<&mut u32> =
+        labels.flat_map(|label| [&mut label.start, &mut label.end]).collect();
+    offsets.sort_unstable_by_key(|offset| **offset);
+    let (mut byte, mut units) = (0, 0);
+    for offset in offsets {
+        let mut end = (*offset as usize).min(source.len());
+        while !source.is_char_boundary(end) {
+            end -= 1;
+        }
+        units += source[byte..end].chars().map(char::len_utf16).sum::<usize>();
+        byte = end;
+        *offset = u32::try_from(units).unwrap_or(*offset);
+    }
 }
 
 /// The byte offset where each line of `source` starts, with lines split the

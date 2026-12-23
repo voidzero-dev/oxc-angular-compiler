@@ -279,11 +279,9 @@ class OxcProgram {
     let start: number | undefined
     let length: number | undefined
     const [label, ...related] = error.labels
-    // Labels count bytes.
-    const bytes = Buffer.from(source.text)
-    const spanOf = (span: { start: number; end: number }) => ({
-      start: bytes.toString('utf8', 0, span.start).length,
-      length: bytes.toString('utf8', span.start, span.end).length,
+    const spanOf = ({ start, end }: { start: number; end: number }) => ({
+      start,
+      length: end - start,
     })
     // `file:line:column`, the position ngc prints. It is the only one for external templates.
     const position = /^(.+):(\d+):(\d+)$/.exec(error.helpMessage ?? '')

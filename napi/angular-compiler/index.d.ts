@@ -1570,7 +1570,9 @@ export interface Comment {
 
 export interface ErrorLabel {
   message: string | null
+  /** Where the label starts, as an index into the source string (UTF-16 units). */
   start: number
+  /** Where it ends (exclusive), counted in the same way. */
   end: number
 }
 
