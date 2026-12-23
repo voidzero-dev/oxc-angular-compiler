@@ -295,7 +295,10 @@ pub fn shim_css_text_for_version(
     // then expand them like `_scopeCssText`: `:host` first, then
     // `:host-context()`. The markers become attributes during scoping.
     result = insert_polyfill_host(&result);
-    result = convert_colon_host(&result);
+    result = convert_colon_host(
+        &result,
+        angular_version.is_some_and(|v| v.expands_host_selector_lists()),
+    );
     result = convert_colon_host_context(&result);
 
     // Step 5: Handle ::shadow and ::content (removed in v22)
@@ -1327,9 +1330,16 @@ fn insert_polyfill_host(css: &str) -> String {
 /// (`_cssColonHostRe`, rest running to the next `,` or `{`) into
 /// `-shadowcsshost-no-combinator<selector><rest>`.
 ///
-/// `:host(.a)` becomes `-shadowcsshost-no-combinator.a`; a `:host(...)` whose
-/// argument is a selector list is put back as a literal `:host(...)`.
-fn convert_colon_host(css: &str) -> String {
+/// `:host(.a)` becomes `-shadowcsshost-no-combinator.a`. A `:host(...)` whose
+/// argument is a selector list is put back as a literal `:host(...)`, or, with
+/// `expand_lists` ([`AngularVersion::expands_host_selector_lists`]), rewritten
+/// for each selector up to the first empty one.
+///
+/// Oxc deviation: Angular split the list at every comma before
+/// v21.0.0-next.10, and the argument of `:host-context(...)` too, so it broke
+/// `:host(:not(.a, .b)) c` into `[host]:not(.a c ,.b[host]) c`. Only a comma
+/// outside parentheses separates selectors here, as in later versions.
+fn convert_colon_host(css: &str, expand_lists: bool) -> String {
     let mut result = String::with_capacity(css.len());
     let mut copied = 0;
     while let Some(at) = find_ignore_ascii_case(css, copied, POLYFILL_HOST) {
@@ -1342,18 +1352,29 @@ fn convert_colon_host(css: &str) -> String {
         let other_selectors = &css[other_start..other_end];
 
         result.push_str(&css[copied..at]);
+        let push_converted = |result: &mut String, host_selector: &str| {
+            result.push_str(POLYFILL_HOST_NO_COMBINATOR);
+            // `trimmedHostSelector.replace(_polyfillHost, '')`: first occurrence only.
+            result.push_str(&host_selector.replacen(POLYFILL_HOST, "", 1));
+            result.push_str(other_selectors);
+        };
         let parts = split_on_top_level_commas(host_selectors, true);
-        if !host_selectors.is_empty() && parts.len() > 1 {
+        if expand_lists && !host_selectors.is_empty() {
+            let selectors = parts.into_iter().map(js_trim).take_while(|part| !part.is_empty());
+            for (i, selector) in selectors.enumerate() {
+                if i > 0 {
+                    result.push(',');
+                }
+                push_converted(&mut result, selector);
+            }
+        } else if parts.len() > 1 {
             result.push_str(":host(");
             result.push_str(host_selectors);
             result.push(')');
+            result.push_str(other_selectors);
         } else {
-            result.push_str(POLYFILL_HOST_NO_COMBINATOR);
-            let trimmed = js_trim(parts[0]);
-            // `trimmedHostSelector.replace(_polyfillHost, '')`: first occurrence only.
-            result.push_str(&trimmed.replacen(POLYFILL_HOST, "", 1));
+            push_converted(&mut result, js_trim(parts[0]));
         }
-        result.push_str(other_selectors);
         copied = other_end;
     }
     result.push_str(&css[copied..]);
@@ -3859,6 +3880,51 @@ mod tests {
 
     // Expected outputs below come from the real `@angular/compiler`
     // (`encapsulateStyle`) of each version.
+
+    #[test]
+    fn test_host_selector_list_is_expanded_before_v22() {
+        let cases = [
+            (
+                ":host(.a, .b) { color: red }",
+                ".a[_nghost-%COMP%], .b[_nghost-%COMP%] { color: red }",
+                "[_ngcontent-%COMP%]:host(.a, .b) { color: red }",
+            ),
+            (
+                ":host([x], :hover) .c, d {}",
+                "[x][_nghost-%COMP%]   .c[_ngcontent-%COMP%], [_nghost-%COMP%]:hover   .c[_ngcontent-%COMP%], d[_ngcontent-%COMP%] {}",
+                "[_ngcontent-%COMP%]:host([x], :hover)   .c[_ngcontent-%COMP%], d[_ngcontent-%COMP%] {}",
+            ),
+            // The selectors after an empty one are left out.
+            (
+                ":host(.a, , .b) c {}",
+                ".a[_nghost-%COMP%]   c[_ngcontent-%COMP%] {}",
+                "[_ngcontent-%COMP%]:host(.a, , .b)   c[_ngcontent-%COMP%] {}",
+            ),
+            (
+                ":host(.a, :not(.b, .c)) d {}",
+                ".a[_nghost-%COMP%]   d[_ngcontent-%COMP%], [_nghost-%COMP%]:not(.b, .c)   d[_ngcontent-%COMP%] {}",
+                "[_ngcontent-%COMP%]:host(.a, :not(.b, .c))   d[_ngcontent-%COMP%] {}",
+            ),
+            (
+                ":host-context(.x):host(.a, .b) c {}",
+                ".x.a[_nghost-%COMP%]   c[_ngcontent-%COMP%], .b[_nghost-%COMP%]   c[_ngcontent-%COMP%] {}",
+                ".x[_nghost-%COMP%]:host(.a, .b)   c[_ngcontent-%COMP%], .x   [_nghost-%COMP%]:host(.a, .b)   c[_ngcontent-%COMP%] {}",
+            ),
+        ];
+        for (css, expanded, kept) in cases {
+            // v19 and v20 split `:not(.b, .c)` too: see `convert_colon_host`.
+            for version in ["19.0.0", "20.3.36", "21.0.0", "21.2.28", "22.0.0-next.12"] {
+                assert_eq!(shim_ng(css, version), expanded, "{version}");
+            }
+            for version in ["22.0.0-rc.0", "22.0.0", "22.3.4"] {
+                assert_eq!(shim_ng(css, version), kept, "{version}");
+            }
+        }
+        assert_eq!(
+            shim_ng(":host( ) c {}", "22.3.4"),
+            "[_nghost-%COMP%]   c[_ngcontent-%COMP%] {}"
+        );
+    }
 
     #[test]
     fn test_closing_brace_ends_an_at_rule_header() {

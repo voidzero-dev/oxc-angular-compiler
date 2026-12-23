@@ -623,6 +623,13 @@ impl AngularVersion {
         self.major < 22
     }
 
+    /// Check if `ShadowCss` turns `:host(.a, .b)` into a selector for `.a` and one for `.b`
+    /// (before v22.0.0-rc.0). Since then it keeps a list as it is (verified against the
+    /// published `@angular/compiler@22.0.0-next.12` and `@22.0.0-rc.0`).
+    pub fn expands_host_selector_lists(&self) -> bool {
+        self.cmp_release(&Self::new(22, 0, 0).with_prerelease(Prerelease::Rc(0))).is_lt()
+    }
+
     /// Check if this version is `major.minor.patch` or newer.
     ///
     /// Compares the release triple only: a prerelease of `22.3.0` counts as
