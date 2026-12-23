@@ -4,6 +4,7 @@
 //! The parser of selectors is that of `oxc_angular_compiler`, re-exported here: [`CssSelector`].
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use oxc_angular_compiler::ast::expression::BindingType;
 use oxc_angular_compiler::ast::r3::{
@@ -187,20 +188,19 @@ impl<'n> NodeSelector<'n> {
 /// on `class="a a"`, or `[a=*]`, whose value is the one that stands for any.
 #[derive(Debug)]
 pub struct SelectorMatcher<T> {
-    /// What the calls of `add_selectables` stand for.
-    contexts: Vec<T>,
+    /// The calls of `add_selectables`.
+    lists: Vec<(Arc<[CssSelector]>, T)>,
     selectables: Vec<SelectorContext>,
     root: Step,
 }
 
 /// A selector and what it stands for.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct SelectorContext {
-    selector: CssSelector,
-    /// An index of `contexts`. It also stands for the `SelectorListContext`.
-    context: u32,
-    /// Whether the selector is part of a list (`listContext !== null`).
-    is_in_list: bool,
+    /// An index of `lists`. It also stands for the `SelectorListContext`.
+    list: u32,
+    /// The place of the selector in the list.
+    index: u32,
 }
 
 /// The selectors that have the same first parts, by the next one. Upstream nests a
@@ -252,25 +252,31 @@ impl<T> Default for SelectorMatcher<T> {
 impl<T> SelectorMatcher<T> {
     /// A matcher without selectors.
     pub fn new() -> Self {
-        Self { contexts: Vec::new(), selectables: Vec::new(), root: Step::default() }
+        Self { lists: Vec::new(), selectables: Vec::new(), root: Step::default() }
     }
 
     /// Add an object that can be found later on by calling `match_selector`.
     ///
     /// The selectors are the parts of one comma separated selector: a node that matches more than
-    /// one of them gets the context once (`SelectorListContext`).
-    pub fn add_selectables(&mut self, css_selectors: Vec<CssSelector>, callback_context: T) {
-        let context = index(self.contexts.len());
-        self.contexts.push(callback_context);
-        let is_in_list = css_selectors.len() > 1;
-        for selector in css_selectors {
-            self.add_selectable(SelectorContext { selector, context, is_in_list });
+    /// one of them gets the context once (`SelectorListContext`). Pass an `Arc` if the directive is
+    /// in several scopes, to parse its selector only once: that takes longer than adding it.
+    pub fn add_selectables(
+        &mut self,
+        css_selectors: impl Into<Arc<[CssSelector]>>,
+        callback_context: T,
+    ) {
+        let css_selectors = css_selectors.into();
+        let list = index(self.lists.len());
+        for (i, selector) in css_selectors.iter().enumerate() {
+            self.add_selectable(selector, SelectorContext { list, index: index(i) });
         }
+        self.lists.push((css_selectors, callback_context));
     }
 
-    fn add_selectable(&mut self, selectable: SelectorContext) {
-        let CssSelector { element, class_names, attrs, not_selectors: _ } = &selectable.selector;
+    fn add_selectable(&mut self, selector: &CssSelector, context: SelectorContext) {
+        let CssSelector { element, class_names, attrs, not_selectors: _ } = selector;
         let id = index(self.selectables.len());
+        self.selectables.push(context);
         let mut matcher = &mut self.root;
 
         if let Some(element) = element {
@@ -297,7 +303,6 @@ impl<T> SelectorMatcher<T> {
             }
             matcher = values.add_partial(value);
         }
-        self.selectables.push(selectable);
     }
 
     /// Find the objects that have been added via `add_selectables` whose css selector is contained
@@ -325,7 +330,7 @@ fn index(length: usize) -> u32 {
 struct Matching<'m, 'n, T, F> {
     matcher: &'m SelectorMatcher<T>,
     css_selector: &'n NodeSelector<'n>,
-    /// The contexts of the lists that have matched.
+    /// The lists that have matched.
     already_matched: Vec<u32>,
     matched_callback: F,
 }
@@ -382,18 +387,21 @@ impl<'m, T, F: FnMut(&'m CssSelector, &'m T)> Matching<'m, '_, T, F> {
 
     /// `SelectorContext.finalize`.
     fn finalize(&mut self, selectable: u32) -> bool {
-        let SelectorContext { selector, context, is_in_list } =
-            &self.matcher.selectables[selectable as usize];
-        if *is_in_list && self.already_matched.contains(context) {
+        let SelectorContext { list, index } = self.matcher.selectables[selectable as usize];
+        let (selectors, context) = &self.matcher.lists[list as usize];
+        let selector = &selectors[index as usize];
+        // `listContext !== null`
+        let is_in_list = selectors.len() > 1;
+        if is_in_list && self.already_matched.contains(&list) {
             return true;
         }
         if selector.not_selectors.iter().any(|not| self.css_selector.contains(not)) {
             return false;
         }
-        if *is_in_list {
-            self.already_matched.push(*context);
+        if is_in_list {
+            self.already_matched.push(list);
         }
-        (self.matched_callback)(selector, &self.matcher.contexts[*context as usize]);
+        (self.matched_callback)(selector, context);
         true
     }
 }
