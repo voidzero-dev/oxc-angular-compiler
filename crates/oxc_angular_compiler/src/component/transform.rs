@@ -2127,6 +2127,11 @@ fn extract_all_jit_member_decorators(
 
         let lowers_angular = !angular_decs.is_empty();
         if lowers_angular {
+            // ngtsc lists only the members with an identifier for a name, and
+            // no `accessor`: the others stay for TypeScript's `__decorate`. At
+            // runtime `propDecorators` hides what that writes
+            // (`_ownPropMetadata`), so `@Input() 'a-b'` next to `@Input() a` is
+            // no input there. Oxc lists every member with a static name.
             angular_members.push(JitMemberDecorator {
                 member_name: member_name.clone(),
                 quoted_key,

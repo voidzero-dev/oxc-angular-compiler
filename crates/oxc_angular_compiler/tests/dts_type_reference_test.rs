@@ -448,3 +448,20 @@ export class XM {}
         }
     }
 }
+
+/// ngtsc writes the bare `Generic`, which doesn't type-check ("requires 2 type
+/// argument(s)"), while it writes the arguments for every other class.
+#[test]
+fn a_generic_ng_module_has_type_arguments() {
+    let source = "import { NgModule } from '@angular/core';
+@NgModule({}) export class Generic<A, B = A> {}
+";
+    let result = transform(source, CompilationMode::Full);
+    let (members, _) = dts(&result, "Generic");
+    assert_eq!(
+        members,
+        "static ɵfac: i0.ɵɵFactoryDeclaration<Generic<any, any>, never>;
+static ɵmod: i0.ɵɵNgModuleDeclaration<Generic<any, any>, never, never, never>;
+static ɵinj: i0.ɵɵInjectorDeclaration<Generic<any, any>>;"
+    );
+}

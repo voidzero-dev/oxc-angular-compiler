@@ -401,6 +401,10 @@ pub fn generate_pipe_dts(
 ///
 /// `lists` holds the type reference of each class in `declarations`,
 /// `imports` and `exports` (`Local`, `i1.Dep`).
+///
+/// `T` has the type arguments of a generic class (`Local<any>`), as in the
+/// other declarations. ngtsc writes the bare name for an NgModule
+/// (`typeArgumentCount: 0`), which doesn't type-check (TS2314).
 pub fn generate_ng_module_dts(
     core_namespace: &str,
     metadata: &NgModuleMetadata,
