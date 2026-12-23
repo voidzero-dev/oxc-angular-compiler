@@ -30,6 +30,7 @@ pub(crate) use compiler::{
     create_host_directive_mappings_array, create_host_directives_feature_arg, parse_event_target,
     parse_host_property_name,
 };
+pub(crate) use decorator::FailedClasses;
 pub(crate) use decorator::find_directive_decorator;
 pub(crate) use decorator::host_errors;
 pub(crate) use decorator::{
@@ -66,10 +67,11 @@ pub(crate) use enclosing::EnclosingBindings;
 #[cfg(feature = "cross_file_elision")]
 pub(crate) use evaluator::{
     Budget, ImportValueResolver, StaticValue, TransformFunction, imported_transform_type,
+    is_es_global,
 };
 pub(crate) use evaluator::{
     Evaluator, ForeignRef, RefKind, Value, evaluate_boolean, evaluate_core_enum,
-    input_transform_types, value_node_span,
+    input_transform_types, returns_only, value_node_span,
 };
 pub use metadata::{
     ControlCreate, QueryPredicate, R3DirectiveMetadata, R3DirectiveMetadataBuilder,
@@ -81,7 +83,7 @@ pub(crate) use metadata::{
 };
 pub(crate) use property_decorators::{
     IO_ACCESS, QUERY_ACCESS, initializer_api_access_error, literal_alias, member_access_level,
-    signal_query_call_error,
+    member_name, signal_query_call_error,
 };
 pub(crate) use property_decorators::{
     angular_class_decorator, angular_core_decorator, angular_core_identifier,

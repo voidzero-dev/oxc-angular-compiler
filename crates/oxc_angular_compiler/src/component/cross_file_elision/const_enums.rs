@@ -27,17 +27,14 @@ use oxc_ast::ast::{
 };
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::SourceType;
-use oxc_syntax::constant_value::ConstantValue;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{CrossFileAnalyzer, Inner, MAX_EXPORT_CHAIN};
+use crate::component::ambient_enum_reads::{EnumMembers, enum_members};
 
 /// Names in one scope: a file's top level, or the exported members of the
 /// namespaces of one name.
 type Scope = FxHashMap<String, Binding>;
-
-/// The member values of a `const enum`, by member name.
-pub(crate) type EnumMembers = FxHashMap<String, ConstantValue>;
 
 /// What a name is bound to in a [`Scope`]. One name can be a `const enum`
 /// and a namespace at once: TypeScript merges them.
@@ -327,22 +324,6 @@ impl EnumValues<'_, '_> {
             SemanticBuilder::new().with_enum_eval(true).build(self.program).semantic.into_scoping()
         })
     }
-}
-
-/// The members of the `const enum` `e` that `scoping` evaluated.
-fn enum_members(e: &TSEnumDeclaration<'_>, scoping: &Scoping) -> EnumMembers {
-    let mut members = EnumMembers::default();
-    let Some(scope) = e.body.scope_id.get() else { return members };
-    for member in &e.body.members {
-        let Some(name) = member.id.static_name().as_str() else { continue };
-        if let Some(value) = scoping
-            .get_binding(scope, name.into())
-            .and_then(|symbol| scoping.get_enum_member_value(symbol))
-        {
-            members.insert(name.to_string(), value.clone());
-        }
-    }
-    members
 }
 
 /// Record the `const enum` `e` in `binding`. `ambient` is whether it is in

@@ -273,7 +273,7 @@ pub(crate) fn extract_ng_module_metadata_in<'a>(
     // The classes a list names, and the whole of it as written when they are
     // not all of it.
     let mut list = |name: &str| {
-        let value = field(name)?;
+        let value = crate::directive::unwrap_expression(field(name)?);
         let (names, has_forward_refs, is_static) =
             extract_reference_array(allocator, value, consts);
         metadata.contains_forward_decls |= has_forward_refs;

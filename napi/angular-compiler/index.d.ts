@@ -1414,6 +1414,19 @@ export interface TransformOptions {
    * `resolveImportedValues`), else `false`, as in TypeScript.
    */
   importHelpers?: boolean
+  /**
+   * TypeScript's `useDefineForClassFields` compiler option.
+   *
+   * For JIT mode, whose output is JavaScript: when `false`, a field's
+   * initializer runs in the constructor, after the parameter properties are
+   * assigned, and a field without one is dropped, as `tsc` does. Else fields
+   * stay class fields, whose initializers can't read a parameter property.
+   * AOT output is TypeScript: the transform that strips the types lowers its
+   * fields. Defaults to the value in the tsconfig (`tsconfigPath`, with
+   * `crossFileElision` or `resolveImportedValues`; without it there, whether
+   * its `target` is ES2022 or newer), else `true`.
+   */
+  useDefineForClassFields?: boolean
   /** The CSS selector that identifies this component in a template. */
   selector?: string
   /**
@@ -1480,8 +1493,9 @@ export interface TransformOptions {
    * and to read `lib` / `target` (whether the global `Iterator` has a
    * value), following `extends`; under a tsconfig that lists `references`,
    * the referenced project that includes the file is used. A tsconfig that
-   * can't be found, read or parsed is ignored. Read once per process and
-   * again when one of its files changes.
+   * can't be found, read or parsed is ignored. Its `emitDecoratorMetadata`
+   * applies to the classes of JIT mode and those with `jit: true`. Read once
+   * per process and again when one of its files changes.
    */
   tsconfigPath?: string
   /**

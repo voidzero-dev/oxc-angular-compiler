@@ -2393,6 +2393,522 @@
         "lib.ts": "import { Directive } from '@angular/core';\n@Directive({ selector: '[o]' }) export class Other {}\nexport const LIST = [Other];\nexport function make() { return Other; }\n"
       },
       "errors": []
+    },
+    {
+      "name": "undecorated_member_names",
+      "files": {
+        "undecorated_member_names.ts": "import {Directive, HostBinding, Input} from '@angular/core';\nexport class Hook { ngOnInit() {} }\nexport class StringHook { 'ngOnInit'() {} }\nexport class ComputedHook { ['ngOnInit']() {} }\nexport class Named { @Input() a = 1; }\nexport class StringNamed { @Input() 'a-b' = 1; }\nexport class NumberNamed { @Input() 1 = 2; }\nexport class ComputedNamed { @Input() ['a'] = 2; }\nexport class TemplateNamed { @HostBinding('title') [`a`] = 2; }\n@Directive() export class D { @Input() [`a`] = 2; }\n"
+      },
+      "errors": [
+        {
+          "code": "NG2007",
+          "at": "2:14+4",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "3:14+10",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "5:14+5",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        },
+        {
+          "code": "NG2007",
+          "at": "6:14+11",
+          "message": "Class is using Angular features but is not decorated. Please add an explicit Angular decorator"
+        }
+      ]
+    },
+    {
+      "name": "host_directives_wrapped",
+      "files": {
+        "host_directives_wrapped.ts": "import {Directive} from '@angular/core';\n@Directive({selector: 'a', hostDirectives: [] as any}) export class A {}\n@Directive({selector: 'b', hostDirectives: ([])!}) export class B {}\n@Directive({selector: 'c', hostDirectives: [] satisfies any}) export class C {}\n@Directive({selector: 'd', hostDirectives: <any>[]}) export class D {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG1010",
+          "at": "4:44+16",
+          "message": "hostDirectives must be an array Value could not be determined statically",
+          "related": ["4:44+16 This syntax is not supported"]
+        },
+        {
+          "code": "NG1010",
+          "at": "5:44+7",
+          "message": "hostDirectives must be an array Value could not be determined statically",
+          "related": ["5:44+7 This syntax is not supported"]
+        }
+      ]
+    },
+    {
+      "name": "first_decorator_of_a_kind",
+      "options": {
+        "strictInjectionParameters": true
+      },
+      "files": {
+        "first_decorator_of_a_kind.ts": "import {Directive, Injectable} from '@angular/core';\n@Directive({selector: '[a]'}) @Directive() export class A { constructor(x: string) {} }\n@Directive() @Directive({selector: '[b]'}) export class B { constructor(x: string) {} }\n@Injectable() @Injectable({providedIn: 'root', useValue: 1}) export class C { constructor(x: string) {} }\n@Injectable({providedIn: 'root', useValue: 1}) @Injectable() export class D { constructor(x: string) {} }\n"
+      },
+      "errors": [
+        {
+          "code": "NG2003",
+          "at": "2:73+1",
+          "message": "No suitable injection token for parameter 'x' of class 'A'. Consider using the @Inject decorator to specify an injection token",
+          "related": ["2:76+6 This type is not supported as injection token"]
+        },
+        {
+          "code": "NG2003",
+          "at": "4:91+1",
+          "message": "No suitable injection token for parameter 'x' of class 'C'. Consider using the @Inject decorator to specify an injection token",
+          "related": ["4:94+6 This type is not supported as injection token"]
+        }
+      ]
+    },
+    {
+      "name": "uses_of_failed_classes",
+      "files": {
+        "uses_of_failed_classes.ts": "import {Component, Directive, Injectable, NgModule, Pipe} from \"@angular/core\";\nexport class Dep {}\n@Component({selector: 1 as any, template: ''}) export class BadCmp { constructor(a: Dep) {} }\n@Directive({selector: 1 as any}) export class BadDir { constructor(a: Dep) {} }\n@Pipe({name: 1 as any}) export class BadPipe { constructor(a: Dep) {} transform() {} }\n@NgModule({imports: 1 as any}) export class BadMod { constructor(a: Dep) {} }\n@Injectable(1 as any) export class BadInj { constructor(a: Dep) {} }\n@Injectable() @Directive({selector: 1 as any}) export class HalfBad { constructor(a: Dep) {} }\n@Component({selector: 'x', template: '', providers: [BadCmp, BadDir, BadPipe, BadMod, BadInj, HalfBad]}) export class UseP {}\n@Component({selector: 'y', template: '', imports: [BadCmp, BadDir, BadPipe, BadMod, HalfBad]}) export class UseI {}\n@Component({selector: 'yd', template: '@defer {<b></b>}', deferredImports: [BadCmp, BadDir, BadPipe]} as any) export class UseD {}\n@Directive({selector: 'z', hostDirectives: [BadDir, BadCmp, HalfBad]}) export class UseH {}\n@Directive({selector: 'e1'}) export class E1 extends BadCmp {}\n@Directive({selector: 'e2'}) export class E2 extends BadDir {}\n@Directive({selector: 'e3'}) export class E3 extends HalfBad {}\n@Injectable() export class E4 extends BadInj {}\n@Pipe({name: 'e5'}) export class E5 extends BadPipe {}\n@Component({selector: 'e6', template: ''}) export class E6 extends BadMod {}\n@NgModule({declarations: [BadCmp, BadDir, BadPipe]}) export class ModD {}\n@NgModule({imports: [BadCmp, BadDir, BadPipe, BadMod]}) export class ModI {}\n@NgModule({exports: [BadCmp, BadDir, BadPipe, BadMod], providers: [BadInj, {provide: 1, useClass: BadInj}]}) export class ModE {}\n@NgModule({bootstrap: [BadCmp]}) export class ModB {}\n@Component({selector: 'nf', template: '', styleUrls: 5 as any}) export class SoftBad { constructor(a: Dep) {} }\n@Component({selector: 'nf2', template: '', imports: 5 as any}) export class SoftBad2 { constructor(a: Dep) {} }\n@Component({selector: 'xx', template: '', providers: [SoftBad, SoftBad2], imports: [SoftBad, SoftBad2]}) export class UseS {}\n@Component({selector: 'e7', template: ''}) export class E7 extends SoftBad {}\n@Component({selector: 'e8', template: ''}) export class E8 extends SoftBad2 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG1010",
+          "at": "3:23+8",
+          "message": "selector must be a string Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "4:23+8",
+          "message": "selector must be a string Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "5:14+8",
+          "message": "@Pipe.name must be a string Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "6:21+8",
+          "message": "Expected array when reading the NgModule.imports of BadMod Value is of type 'number'"
+        },
+        {
+          "code": "NG1001",
+          "at": "7:13+8",
+          "message": "@Injectable argument must be an object literal"
+        },
+        {
+          "code": "NG1010",
+          "at": "8:37+8",
+          "message": "selector must be a string Value is of type 'number'"
+        },
+        {
+          "code": "NG2005",
+          "at": "9:54+6",
+          "message": "The class 'BadCmp' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'BadCmp', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["3:1+93 'BadCmp' is declared here"]
+        },
+        {
+          "code": "NG2005",
+          "at": "9:62+6",
+          "message": "The class 'BadDir' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'BadDir', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["4:1+79 'BadDir' is declared here"]
+        },
+        {
+          "code": "NG2005",
+          "at": "9:70+7",
+          "message": "The class 'BadPipe' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'BadPipe', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["5:1+86 'BadPipe' is declared here"]
+        },
+        {
+          "code": "NG2005",
+          "at": "9:79+6",
+          "message": "The class 'BadMod' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'BadMod', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["6:1+77 'BadMod' is declared here"]
+        },
+        {
+          "code": "NG2005",
+          "at": "9:87+6",
+          "message": "The class 'BadInj' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'BadInj', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["7:1+68 'BadInj' is declared here"]
+        },
+        {
+          "code": "NG2012",
+          "at": "10:52+6",
+          "message": "Component imports must be standalone components, directives, pipes, or must be NgModules"
+        },
+        {
+          "code": "NG2012",
+          "at": "10:60+6",
+          "message": "Component imports must be standalone components, directives, pipes, or must be NgModules"
+        },
+        {
+          "code": "NG2012",
+          "at": "10:68+7",
+          "message": "Component imports must be standalone components, directives, pipes, or must be NgModules"
+        },
+        {
+          "code": "NG2012",
+          "at": "10:77+6",
+          "message": "Component imports must be standalone components, directives, pipes, or must be NgModules"
+        },
+        {
+          "code": "NG2012",
+          "at": "10:85+7",
+          "message": "Component imports must be standalone components, directives, pipes, or must be NgModules"
+        },
+        {
+          "code": "NG1010",
+          "at": "11:76+25",
+          "message": "'deferredImports' must be an object mapping block names to dependency arrays. Value is of type '[BadCmp, BadDir, BadPipe]'"
+        },
+        {
+          "code": "NG2013",
+          "at": "12:45+6",
+          "message": "BadDir must be a standalone directive to be used as a host directive"
+        },
+        {
+          "code": "NG2013",
+          "at": "12:53+6",
+          "message": "BadCmp must be a standalone directive to be used as a host directive"
+        },
+        {
+          "code": "NG2013",
+          "at": "12:61+7",
+          "message": "HalfBad must be a standalone directive to be used as a host directive"
+        },
+        {
+          "code": "NG2006",
+          "at": "13:43+2",
+          "message": "The directive E1 inherits its constructor from BadCmp, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of BadCmp's constructor. Either add a @Directive decorator to BadCmp, or add an explicit constructor to E1"
+        },
+        {
+          "code": "NG2006",
+          "at": "14:43+2",
+          "message": "The directive E2 inherits its constructor from BadDir, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of BadDir's constructor. Either add a @Directive decorator to BadDir, or add an explicit constructor to E2"
+        },
+        {
+          "code": "NG2006",
+          "at": "16:28+2",
+          "message": "The injectable E4 inherits its constructor from BadInj, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of BadInj's constructor. Either add a @Injectable decorator to BadInj, or add an explicit constructor to E4"
+        },
+        {
+          "code": "NG2006",
+          "at": "18:57+2",
+          "message": "The component E6 inherits its constructor from BadMod, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of BadMod's constructor. Either add a @Directive decorator to BadMod, or add an explicit constructor to E6"
+        },
+        {
+          "code": "NG6001",
+          "at": "19:27+6",
+          "message": "The class 'BadCmp' is listed in the declarations of the NgModule 'ModD', but is not a directive, a component, or a pipe. Either remove it from the NgModule's declarations, or add an appropriate Angular decorator",
+          "related": ["3:61+6 'BadCmp' is declared here"]
+        },
+        {
+          "code": "NG6001",
+          "at": "19:35+6",
+          "message": "The class 'BadDir' is listed in the declarations of the NgModule 'ModD', but is not a directive, a component, or a pipe. Either remove it from the NgModule's declarations, or add an appropriate Angular decorator",
+          "related": ["4:47+6 'BadDir' is declared here"]
+        },
+        {
+          "code": "NG6001",
+          "at": "19:43+7",
+          "message": "The class 'BadPipe' is listed in the declarations of the NgModule 'ModD', but is not a directive, a component, or a pipe. Either remove it from the NgModule's declarations, or add an appropriate Angular decorator",
+          "related": ["5:38+7 'BadPipe' is declared here"]
+        },
+        {
+          "code": "NG6002",
+          "at": "20:22+6",
+          "message": "'BadCmp' does not appear to be an NgModule class",
+          "related": ["3:61+6 Is it missing an @NgModule annotation?"]
+        },
+        {
+          "code": "NG6002",
+          "at": "20:30+6",
+          "message": "'BadDir' does not appear to be an NgModule class",
+          "related": ["4:47+6 Is it missing an @NgModule annotation?"]
+        },
+        {
+          "code": "NG6002",
+          "at": "20:38+7",
+          "message": "'BadPipe' does not appear to be an NgModule class",
+          "related": ["5:38+7 Is it missing an @NgModule annotation?"]
+        },
+        {
+          "code": "NG6002",
+          "at": "20:47+6",
+          "message": "'BadMod' does not appear to be an NgModule class",
+          "related": ["6:45+6 Is it missing an @NgModule annotation?"]
+        },
+        {
+          "code": "NG6003",
+          "at": "21:22+6",
+          "message": "'BadCmp' does not appear to be an NgModule, Component, Directive, or Pipe class",
+          "related": ["3:61+6 Is it missing an Angular annotation?"]
+        },
+        {
+          "code": "NG6003",
+          "at": "21:30+6",
+          "message": "'BadDir' does not appear to be an NgModule, Component, Directive, or Pipe class",
+          "related": ["4:47+6 Is it missing an Angular annotation?"]
+        },
+        {
+          "code": "NG6003",
+          "at": "21:38+7",
+          "message": "'BadPipe' does not appear to be an NgModule, Component, Directive, or Pipe class",
+          "related": ["5:38+7 Is it missing an Angular annotation?"]
+        },
+        {
+          "code": "NG6003",
+          "at": "21:47+6",
+          "message": "'BadMod' does not appear to be an NgModule, Component, Directive, or Pipe class",
+          "related": ["6:45+6 Is it missing an Angular annotation?"]
+        },
+        {
+          "code": "NG2005",
+          "at": "21:68+6",
+          "message": "The class 'BadInj' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'BadInj', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["7:1+68 'BadInj' is declared here"]
+        },
+        {
+          "code": "NG2005",
+          "at": "21:99+6",
+          "message": "The class 'BadInj' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'BadInj', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["7:1+68 'BadInj' is declared here"]
+        },
+        {
+          "code": "NG1010",
+          "at": "23:54+8",
+          "message": "styleUrls must be an array of strings Value is of type 'number'"
+        },
+        {
+          "code": "NG1010",
+          "at": "24:53+8",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type 'number'"
+        },
+        {
+          "code": "NG2005",
+          "at": "25:55+7",
+          "message": "The class 'SoftBad' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'SoftBad', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["23:1+111 'SoftBad' is declared here"]
+        },
+        {
+          "code": "NG2012",
+          "at": "25:85+7",
+          "message": "Component imports must be standalone components, directives, pipes, or must be NgModules"
+        },
+        {
+          "code": "NG2006",
+          "at": "26:57+2",
+          "message": "The component E7 inherits its constructor from SoftBad, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of SoftBad's constructor. Either add a @Directive decorator to SoftBad, or add an explicit constructor to E7"
+        }
+      ]
+    },
+    {
+      "name": "uses_of_classes_without_token",
+      "options": {
+        "strictInjectionParameters": true
+      },
+      "files": {
+        "uses_of_classes_without_token.ts": "import {Component, Directive, Injectable, Pipe} from '@angular/core';\n@Component({selector: 'u', template: '', providers: [Cmp, Dir, Lenient, Inj, Abs, Both]}) export class Use {}\n@Component({selector: 'a', template: ''}) export class Cmp { constructor(a: string) {} }\n@Directive({selector: 'b'}) export class Dir { constructor(a: string) {} }\n@Directive() export class Lenient { constructor(a: string) {} }\n@Injectable() export class Inj { constructor(a: string) {} }\n@Injectable() export abstract class Abs { constructor(a: string) {} }\n@Injectable({providedIn: 'root', useValue: 1}) @Pipe({name: 'p'}) export class Both { constructor(a: string) {} transform() {} }\n@Directive({selector: 'e1'}) export class E1 extends Cmp {}\n@Directive({selector: 'e2'}) export class E2 extends Dir {}\n@Directive({selector: 'e3'}) export class E3 extends Lenient {}\n@Injectable() export class E4 extends Inj {}\n@Injectable() export class E5 extends Both {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG2005",
+          "at": "2:54+3",
+          "message": "The class 'Cmp' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Cmp', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["3:1+88 'Cmp' is declared here"]
+        },
+        {
+          "code": "NG2005",
+          "at": "2:59+3",
+          "message": "The class 'Dir' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Dir', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["4:1+74 'Dir' is declared here"]
+        },
+        {
+          "code": "NG2005",
+          "at": "2:73+3",
+          "message": "The class 'Inj' cannot be created via dependency injection, as it does not have an Angular decorator. This will result in an error at runtime. Either add the @Injectable() decorator to 'Inj', or configure a different provider (such as a provider with 'useFactory')",
+          "related": ["6:1+60 'Inj' is declared here"]
+        },
+        {
+          "code": "NG2003",
+          "at": "3:74+1",
+          "message": "No suitable injection token for parameter 'a' of class 'Cmp'. Consider using the @Inject decorator to specify an injection token",
+          "related": ["3:77+6 This type is not supported as injection token"]
+        },
+        {
+          "code": "NG2003",
+          "at": "4:60+1",
+          "message": "No suitable injection token for parameter 'a' of class 'Dir'. Consider using the @Inject decorator to specify an injection token",
+          "related": ["4:63+6 This type is not supported as injection token"]
+        },
+        {
+          "code": "NG2003",
+          "at": "6:46+1",
+          "message": "No suitable injection token for parameter 'a' of class 'Inj'. Consider using the @Inject decorator to specify an injection token",
+          "related": ["6:49+6 This type is not supported as injection token"]
+        },
+        {
+          "code": "NG2003",
+          "at": "8:99+1",
+          "message": "No suitable injection token for parameter 'a' of class 'Both'. Consider using the @Inject decorator to specify an injection token",
+          "related": ["8:102+6 This type is not supported as injection token"]
+        },
+        {
+          "code": "NG2006",
+          "at": "9:43+2",
+          "message": "The directive E1 inherits its constructor from Cmp, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Cmp's constructor. Either add a @Directive decorator to Cmp, or add an explicit constructor to E1"
+        },
+        {
+          "code": "NG2006",
+          "at": "10:43+2",
+          "message": "The directive E2 inherits its constructor from Dir, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Dir's constructor. Either add a @Directive decorator to Dir, or add an explicit constructor to E2"
+        },
+        {
+          "code": "NG2016",
+          "at": "11:43+2",
+          "message": "The directive E3 inherits its constructor from Lenient, but the latter has a constructor parameter that is not compatible with dependency injection. Either add an explicit constructor to E3 or change Lenient's constructor to use parameters that are valid for DI"
+        },
+        {
+          "code": "NG2006",
+          "at": "12:28+2",
+          "message": "The injectable E4 inherits its constructor from Inj, but the latter does not have an Angular decorator of its own. Dependency injection will not be able to resolve the parameters of Inj's constructor. Either add a @Injectable decorator to Inj, or add an explicit constructor to E4"
+        },
+        {
+          "code": "NG2016",
+          "at": "13:28+2",
+          "message": "The injectable E5 inherits its constructor from Both, but the latter has a constructor parameter that is not compatible with dependency injection. Either add an explicit constructor to E5 or change Both's constructor to use parameters that are valid for DI"
+        }
+      ]
+    },
+    {
+      "name": "values_ngtsc_never_reads",
+      "files": {
+        "values_ngtsc_never_reads.ts": "import {Component, Directive, ModuleWithProviders, NgModule} from '@angular/core';\n@Directive({selector: 'd-d'}) export class D {}\nfunction returned() { return [D]; }\nfunction computed() { const list = [D]; return list; }\ndeclare function declared(): any;\nconst arrow = () => D;\nconst list = [D, computed(), returned()] as const;\nconst object = {computed: computed(), returned: returned()};\nconst withMethod = {list: [D], method() { return D; }};\nclass K { static read = [D]; static computed = computed(); static nested = {list: [[computed()]]}; }\n\n@Component({template: '', imports: [K.computed]}) export class C1 {}\n@Component({template: '', imports: [list[1]]}) export class C2 {}\n@Component({template: '', imports: [object.computed]}) export class C3 {}\n@Component({template: '', imports: [object['computed']]}) export class C4 {}\n@Component({template: '', imports: [K.nested.list[0]]}) export class C5 {}\n@Component({template: '', imports: [computed()]}) export class C6 {}\n@Component({template: '', imports: computed()}) export class C7 {}\n@Component({template: '', imports: [computed()[0]]}) export class C8 {}\n@Component({template: '', imports: [declared()]}) export class C9 {}\n@Component({template: '', imports: [arrow()]}) export class C10 {}\n@Component({template: '', imports: [withMethod.list]}) export class C11 {}\n@Component({template: '', imports: [K.read, list[0], list[2], object.returned, returned(), returned()[0]]}) export class C12 {}\n\n@NgModule({}) export class M {\n  static typed(): ModuleWithProviders<M> { const module = M; return {ngModule: module}; }\n  static returned() { return {ngModule: M}; }\n  static computed() { const module = M; return {ngModule: module}; }\n}\n@NgModule({imports: [M.computed()]}) export class M1 {}\n@NgModule({exports: [K.computed]}) export class M2 {}\n@NgModule({declarations: list[1]}) export class M3 {}\n@NgModule({imports: [M.typed(), M.returned(), K.read, returned()]}) export class M4 {}\n"
+      },
+      "errors": [
+        {
+          "code": "NG1010",
+          "at": "12:37+10",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "10:48+10 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "4:1+54 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "13:37+7",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "7:18+10 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "4:1+54 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "14:37+15",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "8:27+10 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "4:1+54 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "15:37+18",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "8:27+10 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "4:1+54 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "16:37+16",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value is of type '[(not statically analyzable)]'"
+        },
+        {
+          "code": "NG1010",
+          "at": "17:37+10",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "17:37+10 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "4:1+54 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "18:36+10",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "18:36+10 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "4:1+54 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "19:37+13",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "19:37+10 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "4:1+54 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "20:37+10",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "20:37+8 A value for 'declared' cannot be determined statically, as it is an external declaration"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "21:37+7",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "21:37+5 Unable to evaluate this expression statically",
+            "6:15+7 This syntax is not supported"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "22:37+15",
+          "message": "'imports' must be an array of components, directives, pipes, or NgModules. Value could not be determined statically",
+          "related": [
+            "22:37+10 Unable to evaluate this expression statically",
+            "9:20+35 Unable to evaluate statically"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "30:21+14",
+          "message": "Value at position 0 in the NgModule.imports of M1 is not a reference Value could not be determined statically",
+          "related": [
+            "30:22+12 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "28:3+66 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "31:21+12",
+          "message": "Value at position 0 in the NgModule.exports of M2 is not a reference Value could not be determined statically",
+          "related": [
+            "31:22+10 Unable to evaluate this expression statically",
+            "10:48+10 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "4:1+54 Function is declared here"
+          ]
+        },
+        {
+          "code": "NG1010",
+          "at": "32:26+7",
+          "message": "Expected array when reading the NgModule.declarations of M3 Value could not be determined statically",
+          "related": [
+            "7:18+10 Unable to evaluate function call of complex function. A function must have exactly one return statement",
+            "4:1+54 Function is declared here"
+          ]
+        }
+      ]
     }
   ]
 }

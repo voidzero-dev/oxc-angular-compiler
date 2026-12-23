@@ -8,8 +8,8 @@ use oxc_allocator::Allocator;
 use oxc_angular_compiler::{CompilationMode, TransformOptions, transform_angular_file};
 
 const PRELUDE: &str =
-    "import {NgModule, Component, forwardRef} from '@angular/core'; import * as core from '@angular/core';
-declare const module: any; declare function foo(): string; declare function pick(): any;
+    "import {NgModule, Component, forwardRef} from '@angular/core'; import * as core from '@angular/core'; import {pick} from './pick';
+declare const module: any; declare function foo(): string;
 @Component({selector: 'a', template: '', standalone: false}) export class A {}
 @Component({selector: 'b', template: '', standalone: false}) export class B {}
 @NgModule({}) export class L { static forRoot() { return {ngModule: L, providers: []}; } }
@@ -91,7 +91,7 @@ fn bootstrap_is_resolved_like_the_other_lists() {
 
 #[test]
 fn an_unresolved_bootstrap_entry_is_kept_as_written() {
-    // ngtsc reports NG1010 for it. Without an error the class must not vanish.
+    // What `pick` gives is in another file. The class must not vanish.
     check_module("{bootstrap: [A, pick()]}", ",bootstrap:[A,pick()]");
 }
 

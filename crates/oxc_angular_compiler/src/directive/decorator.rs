@@ -27,6 +27,7 @@ use crate::ast::expression::AngularExpression;
 use crate::component::AngularVersion;
 use crate::diagnostics::{ErrorCode, FatalError, PARSER_ERROR, ng_error, with_parser_position};
 use crate::factory::extract_constructor_deps;
+use crate::ng_module::module_with_providers::evaluated;
 use crate::output::ast::{ExternalExpr, ExternalReference, OutputAstBuilder, OutputExpression};
 use crate::output::oxc_converter::{convert_oxc_expression, make_raw_source};
 use crate::output::source_map::host_bindings_span;
@@ -367,6 +368,26 @@ pub struct StringConsts<'a> {
     host_values: std::cell::RefCell<
         HashMap<(usize, String), Result<std::vec::Vec<(Ident<'a>, HostValue<'a>)>, FatalError>>,
     >,
+    /// The classes of the file whose decorators have an error (see
+    /// [`FailedClasses`]).
+    failed_classes: std::rc::Rc<FailedClasses>,
+}
+
+/// The classes of a file whose decorators ngtsc can't analyze, by their spans.
+/// It has no metadata for them, and what uses one sees a class without that
+/// decorator.
+#[derive(Debug, Default)]
+pub(crate) struct FailedClasses {
+    /// Those whose `@Component`, `@Directive`, `@Pipe` or `@NgModule` failed.
+    pub primary: rustc_hash::FxHashSet<Span>,
+    /// Those whose `@Injectable` failed, which has a handler of its own.
+    pub injectable: rustc_hash::FxHashSet<Span>,
+}
+
+impl FailedClasses {
+    pub fn is_empty(&self) -> bool {
+        self.primary.is_empty() && self.injectable.is_empty()
+    }
 }
 
 impl<'a> StringConsts<'a> {
@@ -411,6 +432,7 @@ impl<'a> StringConsts<'a> {
             iterator_value_known: false,
             angular_version: None,
             host_values: std::cell::RefCell::new(HashMap::default()),
+            failed_classes: std::rc::Rc::default(),
         }
     }
 
@@ -447,6 +469,7 @@ impl<'a> StringConsts<'a> {
             iterator_value_known: self.iterator_value_known,
             angular_version: self.angular_version,
             host_values: std::cell::RefCell::default(),
+            failed_classes: std::rc::Rc::clone(&self.failed_classes),
         };
         let evaluator = Evaluator::new(&nested);
         let strings: std::vec::Vec<_> = nested
@@ -485,6 +508,16 @@ impl<'a> StringConsts<'a> {
     ) -> Self {
         self.imported_const_enums = paths;
         self
+    }
+
+    /// Record the classes whose decorators have an error.
+    pub(crate) fn with_failed_classes(mut self, classes: std::rc::Rc<FailedClasses>) -> Self {
+        self.failed_classes = classes;
+        self
+    }
+
+    pub(crate) fn failed_classes(&self) -> &FailedClasses {
+        &self.failed_classes
     }
 
     /// Whether the type name `path`, which starts at an import, ends at a
@@ -683,6 +716,7 @@ pub fn collect_string_consts<'a>(
         iterator_value_known: false,
         angular_version: None,
         host_values: std::cell::RefCell::new(HashMap::default()),
+        failed_classes: std::rc::Rc::default(),
     };
     loop {
         let before = map.strings.len();
@@ -2224,13 +2258,19 @@ pub(crate) fn first_ctor<'a>(
 /// Whether ngtsc has the constructor of `class` in its
 /// `InjectableClassRegistry`: a class with an Angular decorator, except
 /// `@Service` and one that `jit: true` keeps from being analyzed, or a class
-/// with a static `ɵprov` or `ɵfac`. A class whose decorator has an error counts:
-/// that error is the one to fix.
+/// with a static `ɵprov` or `ɵfac`. A decorator with an error registers nothing
+/// (see [`FailedClasses`]).
 pub(crate) fn registers_injectable<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>) -> bool {
+    let failed = consts.failed_classes();
     class.decorators.iter().any(|decorator| {
         match super::angular_class_decorator(decorator, consts) {
-            Some("Component" | "Directive" | "NgModule") => class_decorator_config(decorator)
-                .is_none_or(|config| config_property(config, "jit").is_none()),
+            Some("Component" | "Directive" | "NgModule") => {
+                !failed.primary.contains(&class.span)
+                    && class_decorator_config(decorator)
+                        .is_none_or(|config| config_property(config, "jit").is_none())
+            }
+            Some("Pipe") => !failed.primary.contains(&class.span),
+            Some("Injectable") => !failed.injectable.contains(&class.span),
             name => name.is_some(),
         }
     }) || has_injectable_fields(class)
@@ -2507,13 +2547,14 @@ fn first_missing_token<'a>(
     })
 }
 
-/// Whether ngtsc validates `class`'s constructor deps (see [`param_token_error`]).
+/// Whether ngtsc validates `class`'s constructor deps (see
+/// [`param_token_error`]). It only reads the first decorator of a kind.
 fn requires_valid_ctor_deps<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>) -> bool {
-    class.decorators.iter().any(|decorator| {
-        let kind = super::angular_class_decorator(decorator, consts);
-        if !matches!(kind, Some("Component" | "Directive" | "Pipe" | "NgModule")) {
-            return false;
-        }
+    let first = class.decorators.iter().find_map(|decorator| {
+        let kind = super::angular_class_decorator(decorator, consts)?;
+        matches!(kind, "Component" | "Directive" | "Pipe" | "NgModule").then_some((kind, decorator))
+    });
+    first.is_some_and(|(kind, decorator)| {
         // Like ngtsc's `unwrapExpression`: strip `(...)` and `as` only.
         let mut config = match &decorator.expression {
             Expression::CallExpression(call) => {
@@ -2534,13 +2575,13 @@ fn requires_valid_ctor_deps<'a>(class: &'a Class<'a>, consts: &StringConsts<'a>)
         };
         // A `jit` key forces JIT for a component, directive or NgModule, so
         // ngtsc never reads its deps. A pipe has no `jit` option.
-        if kind != Some("Pipe") && config.is_some_and(|c| config_property(c, "jit").is_some()) {
+        if kind != "Pipe" && config.is_some_and(|c| config_property(c, "jit").is_some()) {
             return false;
         }
         match kind {
             // `extractDirectiveMetadata` validates when `selector` is set. An
             // empty or non-string one is its own error first.
-            Some("Directive") => config.is_some_and(|c| config_property(c, "selector").is_some()),
+            "Directive" => config.is_some_and(|c| config_property(c, "selector").is_some()),
             _ => true,
         }
     })
@@ -2890,7 +2931,8 @@ pub(crate) fn initializer_api_call<'b, 'a>(
     consts: Option<&StringConsts<'_>>,
     apis: &[InitializerApi],
 ) -> Option<(InitializerApi, bool, &'b CallExpression<'a>)> {
-    let call = match super::unwrap_initializer_api_expr(value) {
+    let version = consts.and_then(StringConsts::angular_version);
+    let call = match super::unwrap_initializer_api_expr(value, version) {
         Expression::CallExpression(call) => call,
         Expression::ChainExpression(chain) => match &chain.expression {
             ChainElement::CallExpression(call) => call,
@@ -3542,7 +3584,7 @@ fn read_host_directives<'a>(
     // Each element's value, with the expression it was written as when that's
     // in the array literal.
     let mut elements: std::vec::Vec<(Value<'a>, Option<&'a Expression<'a>>)> = std::vec::Vec::new();
-    match expr.get_inner_expression() {
+    match evaluated(expr) {
         Expression::ArrayExpression(literal) => {
             for element in &literal.elements {
                 match element {

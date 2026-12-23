@@ -15,8 +15,8 @@
 //! below ES2022, or none, to ES2022 (`transformCompilerOptions` in
 //! @angular/build 22.3.0).
 //!
-//! Also [`isolated_modules`] and [`import_helpers`], which oxc_resolver's
-//! tsconfig leaves out.
+//! Also [`isolated_modules`], [`import_helpers`] and
+//! [`use_define_for_class_fields`], which oxc_resolver's tsconfig leaves out.
 
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, PoisonError};
@@ -59,6 +59,7 @@ struct Values {
     iterator: IteratorValue,
     isolated_modules: bool,
     import_helpers: bool,
+    use_define_for_class_fields: Option<bool>,
 }
 
 /// Whether `Iterator` has a value under a tsconfig.
@@ -91,6 +92,15 @@ pub(crate) fn import_helpers(path: &Path) -> bool {
     options_of(path).import_helpers
 }
 
+/// `useDefineForClassFields` under the tsconfig at `path`: without it, whether
+/// `target` is ES2022 or newer, as in TypeScript. A missing `target` counts as
+/// an older one, as for Vite's TypeScript transform and the Angular CLI (which
+/// then raises it to ES2022). `None` when a config that could set them can't
+/// be read.
+pub(crate) fn use_define_for_class_fields(path: &Path) -> Option<bool> {
+    options_of(path).use_define_for_class_fields
+}
+
 fn options_of(path: &Path) -> Values {
     if let Some(entry) = CACHE.lock().unwrap_or_else(PoisonError::into_inner).get(path)
         && entry.files.iter().all(|(file, read_at)| stamp(file) == *read_at)
@@ -103,10 +113,16 @@ fn options_of(path: &Path) -> Values {
         (None, Some(target)) => matches!(target.as_str(), "es2025" | "esnext"),
         (None, None) => false,
     };
+    let use_define_for_class_fields =
+        options.use_define_for_class_fields.or_else(|| match &options.target {
+            Some(target) => Some(is_es2022_or_newer(target)),
+            None => known.then_some(false),
+        });
     let values = Values {
         iterator: IteratorValue { has_value, known },
         isolated_modules: options.isolated_modules.unwrap_or_default(),
         import_helpers: options.import_helpers.unwrap_or_default(),
+        use_define_for_class_fields,
     };
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     match files {
@@ -121,14 +137,24 @@ fn options_of(path: &Path) -> Values {
     values
 }
 
+/// Whether `target`, in lower case, is `es2022` to `es20..` or `esnext`.
+fn is_es2022_or_newer(target: &str) -> bool {
+    match target.strip_prefix("es") {
+        Some("next") => true,
+        Some(year) => year.parse::<u32>().is_ok_and(|year| year >= 2022),
+        None => false,
+    }
+}
+
 /// The `lib` and `target` a tsconfig ends up with, lowercased, and its
-/// `isolatedModules` and `importHelpers`.
+/// `isolatedModules`, `importHelpers` and `useDefineForClassFields`.
 #[derive(Default)]
 struct LibOptions {
     lib: Option<Vec<String>>,
     target: Option<String>,
     isolated_modules: Option<bool>,
     import_helpers: Option<bool>,
+    use_define_for_class_fields: Option<bool>,
 }
 
 /// The options of the tsconfig at `path`, each from the first config
@@ -146,7 +172,11 @@ fn read_options(path: &Path) -> (LibOptions, bool, Option<Vec<(PathBuf, FileStam
     let mut read = 0;
     while let Some(file) = pending.pop() {
         let lib_is_known = options.lib.is_some() && options.target.is_some();
-        if lib_is_known && options.isolated_modules.is_some() && options.import_helpers.is_some() {
+        if lib_is_known
+            && options.isolated_modules.is_some()
+            && options.import_helpers.is_some()
+            && options.use_define_for_class_fields.is_some()
+        {
             break;
         }
         read += 1;
@@ -176,6 +206,9 @@ fn read_options(path: &Path) -> (LibOptions, bool, Option<Vec<(PathBuf, FileStam
         if options.import_helpers.is_none() {
             options.import_helpers = config.import_helpers;
         }
+        if options.use_define_for_class_fields.is_none() {
+            options.use_define_for_class_fields = config.use_define_for_class_fields;
+        }
         let dir = file.parent().unwrap_or_else(|| Path::new(""));
         // Pushed in order, so the last `extends` entry is read first.
         for spec in &config.extends {
@@ -197,6 +230,7 @@ struct Config {
     target: Option<String>,
     isolated_modules: Option<bool>,
     import_helpers: Option<bool>,
+    use_define_for_class_fields: Option<bool>,
     extends: Vec<String>,
 }
 
@@ -237,6 +271,7 @@ fn parse_config(text: &str) -> Option<Config> {
     };
     let isolated_modules = boolean("isolatedModules");
     let import_helpers = boolean("importHelpers");
+    let use_define_for_class_fields = boolean("useDefineForClassFields");
     let extends = match property(root, "extends") {
         Some(Expression::ArrayExpression(array)) => array
             .elements
@@ -246,7 +281,14 @@ fn parse_config(text: &str) -> Option<Config> {
         Some(expr) => string(expr).into_iter().collect(),
         None => Vec::new(),
     };
-    Some(Config { lib, target, isolated_modules, import_helpers, extends })
+    Some(Config {
+        lib,
+        target,
+        isolated_modules,
+        import_helpers,
+        use_define_for_class_fields,
+        extends,
+    })
 }
 
 /// `es2022`, also when written `ES2022` or `lib.es2022.d.ts`.
@@ -359,6 +401,37 @@ mod tests {
         );
         assert!(!isolated_modules(&off));
         assert!(!isolated_modules(&dir.path().join("missing.json")));
+    }
+
+    #[test]
+    fn reads_use_define_for_class_fields_through_extends() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        write("off.json", "{ \"compilerOptions\": { \"useDefineForClassFields\": false } }");
+        for (options, expected) in [
+            ("", Some(false)),
+            ("\"target\": \"ES2021\"", Some(false)),
+            ("\"target\": \"es5\"", Some(false)),
+            ("\"target\": \"ES2022\"", Some(true)),
+            ("\"target\": \"es2025\"", Some(true)),
+            ("\"target\": \"ESNext\"", Some(true)),
+            ("\"target\": \"ES2015\", \"useDefineForClassFields\": true", Some(true)),
+        ] {
+            let path = write("a.json", &format!("{{ \"compilerOptions\": {{ {options} }} }}"));
+            assert_eq!(use_define_for_class_fields(&path), expected, "{options}");
+            std::fs::remove_file(&path).unwrap();
+        }
+        // `lib` and `target` are known already: the base is still read.
+        let child = write(
+            "child.json",
+            "{ \"extends\": \"./off.json\", \"compilerOptions\": { \"lib\": [], \"target\": \"es2022\" } }",
+        );
+        assert_eq!(use_define_for_class_fields(&child), Some(false));
+        assert_eq!(use_define_for_class_fields(&dir.path().join("missing.json")), None);
     }
 
     /// An edit to a base config is seen, also when the tsconfig itself is

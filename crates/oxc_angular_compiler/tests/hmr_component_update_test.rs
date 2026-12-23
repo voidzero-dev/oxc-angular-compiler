@@ -85,6 +85,18 @@ fn keeps_whitespace_the_project_option_preserves() {
     assert!(update.template_js.contains(r#"ɵɵtext(1,"\n  ")"#), "{}", update.template_js);
 }
 
+/// A template literal over several lines in a child view.
+#[test]
+fn keeps_the_text_of_a_template_literal() {
+    let source = component("", "@if (a) { {{ f(`a\n${name}\n`) }} }");
+    let options = hmr(TransformOptions::default());
+    let update = update(&source, &options, None);
+    let literal = "f(`a\n${ctx_r0.name}\n`)";
+    assert!(transform(&source, &options, None).contains(literal));
+    let module = update.module.unwrap();
+    assert!(module.contains(literal), "{module}");
+}
+
 #[test]
 fn names_i18n_messages_after_the_file() {
     let source = component("", "<p i18n>Hello {{ name }}</p>");

@@ -410,6 +410,13 @@ impl SignalDebugNameVisitor<'_> {
         if !is_angular_import {
             return;
         }
+        // `signalFunctions.get(expression.getText())`: a name written with an
+        // escape (`\u0073ignal`) isn't found.
+        if callee.span.source_text(self.source) != callee.name
+            && self.version.is_none_or(|version| version.names_signals_by_source_text())
+        {
+            return;
+        }
         if let Some(edit) =
             insert_debug_name_into_call_expression(self.source, call, debug_name, self.version)
         {

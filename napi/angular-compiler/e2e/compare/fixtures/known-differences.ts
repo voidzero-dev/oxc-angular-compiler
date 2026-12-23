@@ -130,8 +130,4 @@ export const KNOWN_DIFFERENCES: Record<string, KnownDifference> = {
     fields: ['NewlineCombinatorComponent.ɵcmp'],
     reasons: [NEWLINE_COMBINATOR],
   },
-  'templates/dom-only-empty-imports': {
-    fields: ['DomOnlyEmptyImportsComponent.ɵcmp'],
-    reasons: [COMPONENT_DEPS],
-  },
 }

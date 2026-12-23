@@ -2096,6 +2096,11 @@ const ES_GLOBALS: &[&str] = &[
     "WeakSet",
 ];
 
+/// Whether `name` is a global of [`ES_GLOBALS`].
+pub(crate) fn is_es_global(name: &str) -> bool {
+    ES_GLOBALS.contains(&name)
+}
+
 /// The globals in [`ES_GLOBALS`] declared as functions (`declare function`),
 /// each with a single signature, and the type of its first parameter as
 /// TypeScript's `lib.es5.d.ts` declares it; the others are `declare var`s.
@@ -2767,7 +2772,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
         }
         match name {
             "undefined" => Value::Undefined,
-            _ if ES_GLOBALS.contains(&name) => {
+            _ if is_es_global(name) => {
                 Value::Reference { name: name.into(), kind: RefKind::Global }
             }
             // TypeScript declares `globalThis` without a declaration ngtsc
@@ -3853,8 +3858,6 @@ impl<'a> Visit<'a> for Mentions<'a> {
     }
 }
 
-/// An arrow or function expression written in place, which ngtsc can analyze
-/// as an input transform.
 /// What `function`, with `overloads` body-less declarations, returns when its
 /// body is just a `return`: the only one ngtsc evaluates. A body-less first
 /// declaration (an overload, `declare function`) isn't.
@@ -3867,6 +3870,13 @@ fn returned<'a>(
     body.directives.is_empty().then_some(ret.argument.as_ref())
 }
 
+/// Whether the body of `function` is just a `return`.
+pub(crate) fn returns_only(function: &Function<'_>) -> bool {
+    returned(function, 0).is_some()
+}
+
+/// An arrow or function expression written in place, which ngtsc can analyze
+/// as an input transform.
 fn function_value<'a>(expr: &'a Expression<'a>) -> Option<Value<'a>> {
     match expr {
         Expression::ArrowFunctionExpression(f) => Some(Value::Function(FnDef::Arrow(f))),

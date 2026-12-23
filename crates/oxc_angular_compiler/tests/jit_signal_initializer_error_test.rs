@@ -55,12 +55,14 @@ fn reads_the_alias_like_ngtsc() {
     }
 }
 
-/// Before v22.3.0-next.3 the decorator also has `transform: undefined`.
+/// Before v22.3.0-next.3 the decorator of an `input()` also has
+/// `transform: undefined`, that of a `model()` never.
 #[test]
 fn writes_the_transform_of_older_versions() {
-    let source = directive("a = input(1);");
+    let source = directive("a = input(1); b = model(1);");
     let (code, _) = jit(&source, Some(AngularVersion::new(22, 2, 0)));
     assert!(code.contains(r#"alias:"a",required:false,transform:undefined}"#), "{code}");
+    assert!(code.contains(r#"alias:"b",required:false}"#), "{code}");
     let (code, _) = jit(&source, Some(AngularVersion::new(22, 3, 0)));
     assert!(code.contains(r#"alias:"a",required:false}"#), "{code}");
 }

@@ -284,10 +284,10 @@ impl<'a> HmrUpdateFunction<'a> {
         // Add constant declarations (child view functions, pooled constants)
         // These must be declared before the component definition since the template may reference them
         if let Some(declarations) = declarations_js {
-            // Indent each line of declarations for consistent formatting
-            for line in declarations.lines() {
-                output.push_str("  ");
-                output.push_str(line);
+            // As they are: indenting a line that continues a template literal would change its
+            // text.
+            output.push_str(declarations);
+            if !declarations.ends_with('\n') {
                 output.push('\n');
             }
         }

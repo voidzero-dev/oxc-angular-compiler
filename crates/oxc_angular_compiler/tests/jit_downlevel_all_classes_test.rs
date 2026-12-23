@@ -1312,3 +1312,58 @@ fn quoted_members_are_listed_with_the_other_prop_decorators() {
         "{code}"
     );
 }
+
+/// ngtsc leaves a class without Angular decorators to TypeScript, which lowers
+/// its decorators. The output is JavaScript, so Oxc does that too.
+#[test]
+fn a_class_without_angular_decorators_is_lowered_next_to_one_with() {
+    let code = jit(r"
+@Injectable() export class A {}
+@Foo() export class B { @Foo() x = 1; constructor(@Foo() a: Dep) {} }
+class C { @Foo() m() {} }
+");
+    for expected in [
+        "letB=classB{x=1;constructor(a){}};",
+        "__decorate([Foo()],B.prototype,\"x\",void0);",
+        "B=__decorate([Foo(),__param(0,Foo())],B);",
+        "__decorate([Foo()],C.prototype,\"m\",null);",
+    ] {
+        assert!(code.contains(expected), "missing `{expected}`:\n{code}");
+    }
+}
+
+/// A file without Angular classes is returned as it is written.
+#[test]
+fn a_file_without_angular_classes_is_left_alone() {
+    let source = "function Foo(): any {}\n@Foo() export class B { @Foo() x: number = 1; }\n";
+    assert_eq!(transform_jit(source), source);
+}
+
+/// Angular doesn't read the decorators of a method's parameters, Angular's own
+/// included: TypeScript lowers them. It drops those of a setter that has no
+/// other decorator, and of an overload.
+#[test]
+fn method_parameter_decorators_are_lowered() {
+    let code = jit(r"
+@Injectable() export class A {
+  m(@Foo() a: number, @Inject(T) @Foo() ...b: any[]) {}
+  @Foo() n(@Foo() a) {}
+  static s(@Foo() a) {}
+  set x(@Foo() v) {}
+  @Foo() set y(@Foo() v) {}
+  ['l'](@Foo() a) {}
+  o(@Foo() a); o(a, b?) {}
+}
+");
+    assert!(
+        code.contains(
+            "__decorate([__param(0,Foo()),__param(1,Inject(T)),__param(1,Foo())],A.prototype,\"m\",null);\
+             __decorate([Foo(),__param(0,Foo())],A.prototype,\"n\",null);\
+             __decorate([Foo(),__param(0,Foo())],A.prototype,\"y\",null);\
+             __decorate([__param(0,Foo())],A.prototype,\"l\",null);\
+             __decorate([__param(0,Foo())],A,\"s\",null);"
+        ),
+        "{code}"
+    );
+    assert!(!code.contains("@Foo"), "{code}");
+}

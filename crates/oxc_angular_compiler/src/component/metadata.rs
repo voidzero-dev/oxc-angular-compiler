@@ -276,12 +276,36 @@ impl AngularVersion {
         self.cmp_release(&Self::new(21, 0, 0).with_prerelease(Prerelease::Next(8))).is_ge()
     }
 
+    /// Check if `ɵsetClassMetadata` inlines the template and styles of a
+    /// component whose decorator is imported under another name (`Component as
+    /// Cmp`): since 22.3.4 and 22.4.0-next.2. Before,
+    /// `transformDecoratorResources` compares the name as written.
+    pub fn inlines_resources_of_an_aliased_component(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(22, 3, 4),
+            Self::new(22, 4, 0).with_prerelease(Prerelease::Next(2)),
+        ])
+    }
+
     /// Check if the `.d.ts` types `ɵprov` as `ɵɵInjectableDeclaration<any>`
-    /// (`createInjectableType`), first in 22.2.0-next.6. Every older version,
-    /// 22.2.0-next.5 included, writes the class (published
+    /// (`createInjectableType`): since 22.1.6 and 22.2.0-next.6. Before,
+    /// 22.1.5 and 22.2.0-next.5 included, it writes the class (published
     /// `@angular/compiler` packages).
     pub fn types_injectables_as_any(&self) -> bool {
-        self.cmp_release(&Self::new(22, 2, 0).with_prerelease(Prerelease::Next(6))).is_ge()
+        self.fixed_since(&[
+            Self::new(22, 1, 6),
+            Self::new(22, 2, 0).with_prerelease(Prerelease::Next(6)),
+        ])
+    }
+
+    /// Check if `input(1) as any` and `(input(1))` are read like `input(1)`
+    /// (`tryParseInitializerApi` in compiler-cli): since 20.0.5 and
+    /// 20.1.0-next.3. Before, the member is no input, output or query.
+    pub fn unwraps_initializer_apis(&self) -> bool {
+        self.fixed_since(&[
+            Self::new(20, 0, 5),
+            Self::new(20, 1, 0).with_prerelease(Prerelease::Next(3)),
+        ])
     }
 
     /// Check if a constructor parameter's type is written through the file's own
@@ -355,6 +379,12 @@ impl AngularVersion {
             Some("afterRenderEffect") => self.fixed_since(&[Self::new(22, 2, 1), next(22, 3, 0)]),
             _ => self.cmp_release(&next(20, 1, 0)).is_ge(),
         }
+    }
+
+    /// Check if ngtsc's `signalMetadataTransform` looks the function up by its
+    /// source text, to know its package (v21.0.1+, with `httpResource`).
+    pub fn names_signals_by_source_text(&self) -> bool {
+        self.is_at_least(21, 0, 1)
     }
 
     /// Check if ngtsc's `signalMetadataTransform` also names a required query
@@ -589,7 +619,7 @@ impl AngularVersion {
     }
 
     /// Check if the JIT transform writes `transform: undefined` into the
-    /// `Input` decorator of an `input()` or `model()` field (before
+    /// `Input` decorator of an `input()` field, not of a `model()` one (before
     /// v22.3.0-next.3, checked against the published compilers).
     pub fn jit_signal_inputs_have_transform(&self) -> bool {
         self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Next(3))).is_lt()

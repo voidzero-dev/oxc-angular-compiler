@@ -63,6 +63,24 @@ fn it_is_matched_by_any_selector() {
     assert!(!partial.contains("dependencies"), "{partial}");
 }
 
+/// ngtsc flattens the list, so one without a class is no `imports` at all.
+#[test]
+fn empty_imports_are_no_imports() {
+    for imports in
+        ["[]", "[ /* none */ ]", "([])", "[] as any", "[]!", "[[], ...[], ([] as any[])]"]
+    {
+        for template in ["<b></b>", "<tree-n/>", "<other-c/>", "@defer { <tree-n/> }"] {
+            let rest = format!("selector: 'tree-n', template: '{template}'");
+            let expected = compile(&rest);
+            assert_eq!(expected[0].contains("dependencies:[Tree]"), template == "<tree-n/>");
+            assert_eq!(compile(&format!("imports: {imports}, {rest}")), expected, "{imports}");
+        }
+    }
+    // A name may hold classes: the runtime reads the list.
+    let [full, _] = compile("selector: 'tree-n', imports: [LIST], template: '<tree-n/>'");
+    assert!(full.contains("dependencies:i0.ɵɵgetComponentDepsFactory(Tree,[LIST])"), "{full}");
+}
+
 #[test]
 fn a_defer_block_gets_a_function_that_lists_it() {
     let [full, partial] =

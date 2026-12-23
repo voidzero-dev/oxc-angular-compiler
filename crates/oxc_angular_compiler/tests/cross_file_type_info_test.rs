@@ -753,7 +753,7 @@ fn alias_skips_hidden_names_of_other_blocks() {
     let code = compile(&files, &jit(true));
     assert_contains(&code, "a=1;");
     assert_eq!(param_types(&code), ["P2.T", "undefined", "undefined"]);
-    assert_contains(&code, "import{P2,P3}from\"./types\";");
+    assert_contains(&code, "import{P2}from\"./types\";");
 }
 
 /// ngtsc 22.3.0 (full and partial): a `jit: true` class keeps
@@ -969,36 +969,25 @@ import { M1, U } from './m';
 export class B { f?: M1; g = U.x(); }";
 
 /// ngtsc 22.3.2 (full, partial and JIT): `import { U } from './m'`. A name
-/// used only in a type is elided in AOT output whatever it names, and
-/// `U.x()` is a call, never a `const enum` read: `m.ts` can't change the
-/// AOT output, so it is not read and not reported as a dependency. JIT
-/// output keeps a plain import unless the other file shows it has no
-/// value, so it reads `m.ts`.
+/// used only in a type is elided whatever it names, and `U.x()` is a call,
+/// never a `const enum` read: `m.ts` can't change the output, so it is not
+/// read and not reported as a dependency.
 #[test]
 fn imports_that_cannot_change_the_output_are_not_read() {
     let files = [("m.ts", TYPE_AND_STATIC), ("a.ts", TYPE_AND_STATIC_USES)];
-    for mode in MODES {
-        let result = transform(&files, &aot(mode, true));
+    for options in MODES.map(|mode| aot(mode, true)).into_iter().chain([jit(true)]) {
+        let result = transform(&files, &options);
         assert!(!result.has_errors(), "{:?}", result.diagnostics);
-        assert!(result.dependencies.is_empty(), "{mode:?}: {:?}", result.dependencies);
+        assert!(result.dependencies.is_empty(), "{:?}", result.dependencies);
         let code: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
         assert_contains(&code, "import{U}from\"./m\";");
         assert_contains(&code, "g=U.x();");
     }
-    let result = transform(&files, &jit(true));
-    let code: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
-    assert_contains(&code, "import{U}from\"./m\";");
-    assert!(
-        result.dependencies.iter().any(|dep| dep.ends_with("m.ts")),
-        "{:?}",
-        result.dependencies
-    );
 }
 
 /// A constructor of a class with no decorator, on the class or a parameter,
 /// is not read by ngtsc (22.3.2 output is the same whether `m.ts` exports
-/// `interface M1` or `class M1`, and the import goes), so AOT does not read
-/// `m.ts`. (JIT reads it to drop the import, see the test above.)
+/// `interface M1` or `class M1`, and the import goes), so `m.ts` is not read.
 #[test]
 fn undecorated_class_ctor_types_are_not_read() {
     let files = [
@@ -1012,10 +1001,10 @@ export class Plain { constructor(a: M1) {} }
 export class B {}",
         ),
     ];
-    for mode in MODES {
-        let result = transform(&files, &aot(mode, true));
+    for options in MODES.map(|mode| aot(mode, true)).into_iter().chain([jit(true)]) {
+        let result = transform(&files, &options);
         assert!(!result.has_errors(), "{:?}", result.diagnostics);
-        assert!(result.dependencies.is_empty(), "{mode:?}: {:?}", result.dependencies);
+        assert!(result.dependencies.is_empty(), "{:?}", result.dependencies);
         assert_not_contains(&result.code, "./m");
     }
 }
@@ -1139,4 +1128,26 @@ fn edited_tsconfig_base_is_read_again() {
     assert_eq!(first_type(), "undefined");
     write(&dir, "base.json", r#"{ "compilerOptions": { "lib": ["esnext"] } }"#);
     assert_eq!(first_type(), "Iterator");
+}
+
+/// An import that has only `type` names left once the interface is dropped goes
+/// as a whole, like the one with an interface alone.
+#[test]
+fn an_import_with_only_types_left_is_removed_in_jit_mode() {
+    let source = "import { Component } from '@angular/core';
+import { type Dep, Api } from './dep';
+import { type Dep as Other, Used } from './used';
+@Component({ selector: 'a', template: '' })
+export class A { constructor(dep: Dep, api: Api, other: Other, used: Used) {} }";
+    let code = compile(
+        &[
+            ("dep.ts", "export class Dep {} export interface Api {}"),
+            ("used.ts", "export class Dep {} export class Used {}"),
+            ("a.ts", source),
+        ],
+        &jit(true),
+    );
+    assert_eq!(param_types(&code), ["undefined", "undefined", "undefined", "Used"]);
+    assert!(!code.contains("./dep"), "{code}");
+    assert!(code.contains("import{Used}from\"./used\";"), "{code}");
 }

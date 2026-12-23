@@ -60,7 +60,7 @@ enum Entry {
     },
     /// A class with no such decorator.
     Plain,
-    /// A class whose decorator has an error, or that ngtsc doesn't analyze.
+    /// A class that ngtsc doesn't analyze.
     Unknown,
 }
 
@@ -76,6 +76,9 @@ impl<'a> ModuleScopes<'a> {
             let Ok(Some(("NgModule", decorator))) = primary_decorator(class, consts) else {
                 continue;
             };
+            if consts.failed_classes().primary.contains(&class.span) {
+                continue;
+            }
             let config = class_decorator_config(decorator);
             if config.is_some_and(|config| config_property(config, "jit").is_some()) {
                 continue;

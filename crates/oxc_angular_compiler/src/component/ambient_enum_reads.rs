@@ -30,12 +30,13 @@
 //! leaves out the comment.
 
 use oxc_allocator::TakeIn;
+#[cfg(feature = "cross_file_elision")]
+use oxc_ast::ast::ImportDeclarationSpecifier;
 use oxc_ast::ast::{
     BinaryExpression, BinaryOperator, CallExpression, ComputedMemberExpression, Declaration,
-    ExportDefaultDeclarationKind, Expression, IdentifierReference, ImportDeclarationSpecifier,
-    ImportOrExportKind, NewExpression, PrivateFieldExpression, Program, Statement,
-    StaticMemberExpression, TSEnumDeclaration, TSNamespaceDeclarationBody,
-    TaggedTemplateExpression, UnaryOperator,
+    ExportDefaultDeclarationKind, Expression, IdentifierReference, NewExpression,
+    PrivateFieldExpression, Program, Statement, StaticMemberExpression, TSEnumDeclaration,
+    TSNamespaceDeclarationBody, TaggedTemplateExpression, UnaryOperator,
 };
 use oxc_ast_visit::Visit;
 use oxc_semantic::Scoping;
@@ -69,7 +70,9 @@ pub(crate) struct ImportedEnumReads {
     /// output names none of them, also in a `jit: true` class.
     ///
     /// The imports with no value use whose drop needs another file read are
-    /// added by [`Self::drop_valueless`].
+    /// added by [`Self::drop_valueless`]. JIT mode needs neither: its output
+    /// has the imports with a value use left.
+    #[cfg_attr(not(feature = "cross_file_elision"), expect(dead_code))]
     pub(crate) dropped_imports: FxHashSet<String>,
     /// The exports that name no runtime value, which TypeScript leaves out:
     /// the other module exports only an interface, a type alias or an ambient
@@ -513,7 +516,7 @@ fn reference_symbol(id: &IdentifierReference<'_>, scoping: &Scoping) -> Option<S
 
 /// The members of `e` whose value `scoping` (built with enum evaluation)
 /// holds.
-fn enum_members(e: &TSEnumDeclaration<'_>, scoping: &Scoping) -> EnumMembers {
+pub(super) fn enum_members(e: &TSEnumDeclaration<'_>, scoping: &Scoping) -> EnumMembers {
     let mut members = EnumMembers::default();
     let Some(scope) = e.body.scope_id.get() else { return members };
     for member in &e.body.members {
@@ -857,36 +860,12 @@ impl<'s, 'a> InlineAmbientEnumReads<'s, 'a> {
         }
     }
 
-    /// Drop the imports of [`ImportedEnumReads::dropped_imports`] and the
-    /// exports of [`ImportedEnumReads::dropped_exports`]. An import with
-    /// nothing left becomes `type`, which the transformer removes.
-    pub(crate) fn drop_imports(&self, program: &mut Program<'a>) {
-        let Some(imported) = self.resolver.imported else { return };
-        if !imported.dropped_exports.is_empty() {
+    /// Drop the exports of [`ImportedEnumReads::dropped_exports`].
+    pub(crate) fn drop_exports(&self, program: &mut Program<'a>) {
+        if let Some(imported) = self.resolver.imported
+            && !imported.dropped_exports.is_empty()
+        {
             drop_exports(program, &imported.dropped_exports);
-        }
-        if imported.dropped_imports.is_empty() {
-            return;
-        }
-        for stmt in &mut program.body {
-            let Statement::ImportDeclaration(import) = stmt else { continue };
-            let Some(specifiers) = &mut import.specifiers else { continue };
-            let before = specifiers.len();
-            specifiers.retain(|spec| match spec {
-                ImportDeclarationSpecifier::ImportSpecifier(spec) => {
-                    !imported.dropped_imports.contains(spec.local.name.as_str())
-                }
-                ImportDeclarationSpecifier::ImportDefaultSpecifier(spec) => {
-                    !imported.dropped_imports.contains(spec.local.name.as_str())
-                }
-                ImportDeclarationSpecifier::ImportNamespaceSpecifier(spec) => {
-                    !imported.dropped_imports.contains(spec.local.name.as_str())
-                }
-            });
-            // Nothing left: the import goes, like TypeScript's elision.
-            if specifiers.is_empty() && before > 0 {
-                import.import_kind = ImportOrExportKind::Type;
-            }
         }
     }
 }

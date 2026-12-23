@@ -179,18 +179,25 @@ pub fn extract_component_metadata<'a>(
                 metadata.host = extract_host_metadata(allocator, &prop.value, source_text, consts);
             }
             "imports" => {
-                imports_provably_empty &= is_empty_array_literal(&prop.value);
+                let is_empty = is_empty_list(&prop.value);
+                imports_provably_empty &= is_empty;
                 // For standalone components, we need:
                 // 1. The identifier list for local analysis
                 metadata.imports = extract_identifier_array(allocator, &prop.value);
                 metadata.import_entry_classes =
                     extract_import_entry_classes(allocator, &prop.value, consts);
                 metadata.import_refs = extract_import_refs(allocator, &prop.value, consts);
-                // 2. The raw expression to pass to ɵɵgetComponentDepsFactory in RuntimeResolved mode
-                metadata.raw_imports = convert_oxc_expression(allocator, &prop.value, source_text);
+                // 2. The raw expression to pass to ɵɵgetComponentDepsFactory in RuntimeResolved mode.
+                // An empty list is no `imports`: the scope holds the component itself, and
+                // `dependencies` can name it.
+                metadata.raw_imports = if is_empty {
+                    None
+                } else {
+                    convert_oxc_expression(allocator, &prop.value, source_text)
+                };
             }
             "deferredImports" => {
-                imports_provably_empty &= is_empty_array_literal(&prop.value);
+                imports_provably_empty &= is_empty_list(&prop.value);
                 // Symbols explicitly opted into lazy loading via `@defer`.
                 // Mirrors Angular's `@Component.deferredImports` field; in
                 // local compilation this is the only source of deferrable
@@ -386,6 +393,19 @@ pub fn find_component_decorator<'a>(
 /// Whether `expr` is the array literal `[]`.
 fn is_empty_array_literal(expr: &Expression<'_>) -> bool {
     matches!(expr, Expression::ArrayExpression(array) if array.elements.is_empty())
+}
+
+/// Whether the list of classes `expr` is written without any: `[]`, also
+/// nested or spread (ngtsc flattens it), in parentheses or in a cast.
+fn is_empty_list(expr: &Expression<'_>) -> bool {
+    let Expression::ArrayExpression(array) = expr.get_inner_expression() else {
+        return false;
+    };
+    array.elements.iter().all(|element| match element {
+        ArrayExpressionElement::SpreadElement(spread) => is_empty_list(&spread.argument),
+        ArrayExpressionElement::Elision(_) => false,
+        element => element.as_expression().is_some_and(is_empty_list),
+    })
 }
 
 /// The `{...}` config object of `class`'s `@Component(...)`, or `None` when
@@ -1447,6 +1467,8 @@ pub fn collect_all_member_decorator_spans(class: &Class<'_>, spans: &mut std::ve
                 if method.kind == MethodDefinitionKind::Constructor {
                     continue;
                 }
+                let params = crate::util::ctor_params(&method.value.params);
+                spans.extend(params.flat_map(|param| param.decorators).map(|d| d.span));
                 &method.decorators
             }
             ClassElement::AccessorProperty(accessor) => &accessor.decorators,

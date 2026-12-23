@@ -6,8 +6,8 @@
 use oxc_allocator::{Allocator, Box, Vec as AllocVec};
 use oxc_ast::ast::{
     BindingPattern, ChainElement, Class, ClassElement, Declaration, Decorator, Expression,
-    ForStatementInit, ForStatementLeft, ObjectPropertyKind, Program, PropertyKey, Statement,
-    TSNamespaceDeclarationBody, TSType, TSTypeName, VariableDeclaration,
+    ForStatementInit, ForStatementLeft, ObjectExpression, ObjectPropertyKind, Program, PropertyKey,
+    Statement, TSNamespaceDeclarationBody, TSType, TSTypeName, VariableDeclaration,
 };
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_span::GetSpan;
@@ -52,10 +52,11 @@ use crate::util::lone_surrogate::js_str_to_ident;
 /// reads (`component/src/handler.ts` passes the compiled `component` map), so
 /// it decides whether resource inlining applies. When its config object
 /// references external resources, upstream rewrites the `args` of EVERY
-/// class decorator literally named `Component` to that same transformed map —
-/// including a second `@Component` the compiler did not take (issue #521).
-/// Decorators spelled differently (`@Cmp` aliases) stay verbatim, matching
-/// upstream's `if (dec.name !== 'Component') return dec;`.
+/// `@Component` of the class to that same transformed map — including a second
+/// one the compiler did not take (issue #521). An alias (`@Cmp`) counts for a
+/// version that goes by the import (see
+/// [`AngularVersion::inlines_resources_of_an_aliased_component`](crate::AngularVersion::inlines_resources_of_an_aliased_component)),
+/// and stays verbatim before.
 pub fn build_decorator_metadata_array<'a>(
     allocator: &'a Allocator,
     decorators: &[&'a Decorator<'a>],
@@ -69,11 +70,14 @@ pub fn build_decorator_metadata_array<'a>(
     // named `Component`: the compiled decorator's config object references
     // external resources (component/src/resources.ts checks the evaluated
     // `component` map for `templateUrl`/`styleUrls`/`styleUrl`/`styles`).
-    let component_source_obj = component_decorator.and_then(|d| match &d.expression {
-        Expression::CallExpression(call) => call.arguments.first().and_then(|a| a.as_expression()),
-        _ => None,
+    let component_source_obj = component_decorator
+        .and_then(crate::directive::class_decorator_config)
+        .filter(|obj| has_resource_property(obj));
+    // The decorators named `Component` by their import, for a version that goes
+    // by it.
+    let imported_component = consts.filter(|consts| {
+        consts.angular_version().is_none_or(|v| v.inlines_resources_of_an_aliased_component())
     });
-    let transform_resources = matches!(component_source_obj, Some(Expression::ObjectExpression(obj)) if has_resource_property(obj));
 
     let mut decorator_entries = AllocVec::new_in(&allocator);
 
@@ -117,15 +121,17 @@ pub fn build_decorator_metadata_array<'a>(
         // Add "type" entry
         map_entries.push(LiteralMapEntry::new(Ident::from("type"), type_expr, false));
 
-        // Gate resource inlining on the decorator's written name, matching
-        // Angular's `if (dec.name !== 'Component') return dec;` at the top of
-        // `transformDecoratorResources` — an `@Cmp` alias stays verbatim even
-        // when the compiled decorator (resolved by import) has resources.
-        // Without this, other decorators that happen to use resource-shaped
-        // keys (e.g. `@Inject({ templateUrl: … })`, legal TS even if
-        // nonsensical) would get their literals stripped.
-        let is_component_decorator =
-            get_decorator_name(decorator).is_some_and(|n| n == "Component");
+        // Only a `@Component` gets the inlined resources, as the first check of
+        // Angular's `transformDecoratorResources` says. Without this, other
+        // decorators that happen to use resource-shaped keys (e.g.
+        // `@Inject({ templateUrl: … })`, legal TS even if nonsensical) would
+        // get their literals stripped.
+        let is_component_decorator = match imported_component {
+            Some(consts) => {
+                crate::directive::angular_class_decorator(decorator, consts) == Some("Component")
+            }
+            None => get_decorator_name(decorator).is_some_and(|n| n == "Component"),
+        };
 
         let mut args = AllocVec::new_in(&allocator);
         let mut args_emitted = false;
@@ -135,22 +141,15 @@ pub fn build_decorator_metadata_array<'a>(
         // single object literal rebuilt from the COMPILED decorator's metadata
         // map (`{...dec, args: [createObjectLiteralExpression(newMetadataFields)]}`)
         // — a duplicate `@Component` gets the same transformed args, not its own.
-        if transform_resources
-            && is_component_decorator
-            && let Some(obj) = component_source_obj
-        {
+        if is_component_decorator && let Some(obj) = component_source_obj {
             // ngtsc rebuilds the metadata from its plain properties when it
-            // inlines resources, so methods and accessors are dropped.
-            let mut converted = match obj {
-                Expression::ObjectExpression(o) => {
-                    convert_plain_properties(allocator, o, source_text)
-                }
-                _ => convert_oxc_expression(allocator, obj, source_text),
-            };
+            // inlines resources, so methods, accessors and spreads are dropped.
+            let mut converted = convert_plain_properties(allocator, obj, source_text);
             if let Some(converted) = &mut converted {
                 // They are new properties there: written out, without the comments of the source, and
                 // with keys that come from nowhere.
                 if let OutputExpression::LiteralMap(map) = converted {
+                    map.entries.retain(|entry| !entry.is_spread);
                     for entry in &mut map.entries {
                         entry.shorthand = false;
                         entry.comments = None;
@@ -190,11 +189,12 @@ pub fn build_decorator_metadata_array<'a>(
                     if is_component_decorator
                         && arg_idx == 0
                         && let Some(consts) = consts
+                        && let Expression::ObjectExpression(obj) = expr
                     {
                         drop_unresolvable_template_literal_fields(
                             &allocator,
                             &mut converted,
-                            expr,
+                            obj,
                             consts,
                         );
                     }
@@ -229,7 +229,7 @@ pub fn build_decorator_metadata_array<'a>(
 
 /// Whether a `@Component` metadata object has a resource field that ngtsc
 /// inlines: `templateUrl`, `styleUrl`, `styleUrls` or `styles`.
-fn has_resource_property(obj: &oxc_ast::ast::ObjectExpression<'_>) -> bool {
+fn has_resource_property(obj: &ObjectExpression<'_>) -> bool {
     obj.properties.iter().any(|prop| {
         let ObjectPropertyKind::ObjectProperty(prop) = prop else { return false };
         is_plain_property(prop)
@@ -351,12 +351,9 @@ fn inline_component_resources<'a>(
 fn drop_unresolvable_template_literal_fields<'a>(
     allocator: &'a Allocator,
     converted: &mut OutputExpression<'a>,
-    source: &'a Expression<'a>,
+    obj: &'a ObjectExpression<'a>,
     consts: &StringConsts<'a>,
 ) {
-    let Expression::ObjectExpression(obj) = source else {
-        return;
-    };
     let OutputExpression::LiteralMap(map) = converted else {
         return;
     };
@@ -569,7 +566,8 @@ pub fn build_prop_decorators_metadata<'a>(
 /// synthetic decorator only when it calls Angular's function, imported the
 /// same way (`outputFromObservable` from `@angular/core/rxjs-interop`), and
 /// only for a version that lists such members (see
-/// [`AngularVersion::lists_signal_members_in_class_metadata`](crate::AngularVersion::lists_signal_members_in_class_metadata)).
+/// [`AngularVersion::lists_signal_members_in_class_metadata`](crate::AngularVersion::lists_signal_members_in_class_metadata)),
+/// in a `@Component` or `@Directive`.
 pub fn build_prop_decorators_metadata_in<'a>(
     allocator: &'a Allocator,
     class: &'a Class<'a>,
@@ -588,9 +586,18 @@ pub fn build_prop_decorators_metadata_in<'a>(
         "ContentChildren",
     ];
 
-    let lists_signal_members = consts
-        .and_then(StringConsts::angular_version)
-        .is_none_or(|version| version.lists_signal_members_in_class_metadata());
+    // Only the handlers of those two pass an `UndecoratedMetadataExtractor`.
+    let lists_signal_members = consts.is_none_or(|consts| {
+        consts
+            .angular_version()
+            .is_none_or(|version| version.lists_signal_members_in_class_metadata())
+            && class.decorators.iter().any(|decorator| {
+                matches!(
+                    crate::directive::angular_class_decorator(decorator, consts),
+                    Some("Component" | "Directive")
+                )
+            })
+    });
     let mut prop_entries = AllocVec::new_in(&allocator);
 
     for element in &class.body.body {
