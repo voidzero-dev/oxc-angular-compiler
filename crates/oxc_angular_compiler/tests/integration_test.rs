@@ -7009,7 +7009,10 @@ fn test_i18n_attribute_with_empty_value_has_no_message() {
 #[test]
 fn test_i18n_custom_interpolation_placeholder_name() {
     let js = compile_i18n_component(r#"<span i18n>Hello {{ name // i18n(ph="PH") }}</span>"#);
-    assert_contains(&js, "goog.getMsg(\"Hello {$ph}\",{\"ph\":\"\\uFFFD0\\uFFFD\"})");
+    assert_contains(
+        &js,
+        "goog.getMsg(\"Hello {$ph}\",{\"ph\":\"\\uFFFD0\\uFFFD\"},{original_code:{\"ph\":\"{{ name // i18n(ph=\\\"PH\\\") }}\"}})",
+    );
     assert_contains(&js, "$localize `Hello ${\"\\uFFFD0\\uFFFD\"}:PH:`");
 }
 
@@ -7038,7 +7041,7 @@ fn test_i18n_structural_directive_element_placeholders() {
     let js = compile_i18n_component(r#"<div i18n><span *ngIf="count">x</span></div>"#);
     assert_contains(
         &js,
-        "goog.getMsg(\"{$startTagSpan}x{$closeTagSpan}\",{\"closeTagSpan\":\"\\uFFFD/#1:1\\uFFFD\\uFFFD/*2:1\\uFFFD\",\"startTagSpan\":\"\\uFFFD*2:1\\uFFFD\\uFFFD#1:1\\uFFFD\"})",
+        "goog.getMsg(\"{$startTagSpan}x{$closeTagSpan}\",{\"closeTagSpan\":\"\\uFFFD/#1:1\\uFFFD\\uFFFD/*2:1\\uFFFD\",\"startTagSpan\":\"\\uFFFD*2:1\\uFFFD\\uFFFD#1:1\\uFFFD\"},{original_code:{\"closeTagSpan\":\"</span>\",\"startTagSpan\":\"<span *ngIf=\\\"count\\\">\"}})",
     );
     assert!(!js.contains("i18nPostprocess"), "No post-processing expected:\n{js}");
 }
@@ -7157,7 +7160,7 @@ fn test_i18n_void_element_placeholder() {
     let js = compile_i18n_component(r#"<div i18n><img src="a.png"> is my logo</div>"#);
     assert_contains(
         &js,
-        "goog.getMsg(\"{$tagImg} is my logo\",{\"tagImg\":\"\\uFFFD#2\\uFFFD\\uFFFD/#2\\uFFFD\"})",
+        "goog.getMsg(\"{$tagImg} is my logo\",{\"tagImg\":\"\\uFFFD#2\\uFFFD\\uFFFD/#2\\uFFFD\"},{original_code:{\"tagImg\":\"<img src=\\\"a.png\\\">\"}})",
     );
 }
 
@@ -7169,7 +7172,7 @@ fn test_i18n_nested_tag_placeholder_names() {
         compile_i18n_component(r#"<div i18n><span title="x">a<span>inner</span></span></div>"#);
     assert_contains(
         &js,
-        "goog.getMsg(\"{$startTagSpan_1}a{$startTagSpan}inner{$closeTagSpan}{$closeTagSpan}\",{\"closeTagSpan\":\"[\\uFFFD/#3\\uFFFD|\\uFFFD/#2\\uFFFD]\",\"startTagSpan\":\"\\uFFFD#3\\uFFFD\",\"startTagSpan_1\":\"\\uFFFD#2\\uFFFD\"})",
+        "goog.getMsg(\"{$startTagSpan_1}a{$startTagSpan}inner{$closeTagSpan}{$closeTagSpan}\",{\"closeTagSpan\":\"[\\uFFFD/#3\\uFFFD|\\uFFFD/#2\\uFFFD]\",\"startTagSpan\":\"\\uFFFD#3\\uFFFD\",\"startTagSpan_1\":\"\\uFFFD#2\\uFFFD\"},{original_code:{\"closeTagSpan\":\"</span>\",\"startTagSpan\":\"<span>\",\"startTagSpan_1\":\"<span title=\\\"x\\\">\"}})",
     );
 }
 
@@ -7189,7 +7192,10 @@ fn test_i18n_ng_content_placeholder_values() {
 #[test]
 fn test_i18n_custom_placeholder_name_with_spaces() {
     let js = compile_i18n_component(r#"<div i18n>Hi {{ name // i18n(ph = "who") }}</div>"#);
-    assert_contains(&js, "goog.getMsg(\"Hi {$who}\",{\"who\":\"\\uFFFD0\\uFFFD\"})");
+    assert_contains(
+        &js,
+        "goog.getMsg(\"Hi {$who}\",{\"who\":\"\\uFFFD0\\uFFFD\"},{original_code:{\"who\":\"{{ name // i18n(ph = \\\"who\\\") }}\"}})",
+    );
     assert_contains(&js, "$localize `Hi ${\"\\uFFFD0\\uFFFD\"}:WHO:`");
 }
 
@@ -7201,7 +7207,7 @@ fn test_i18n_block_on_element_with_structural_directive() {
         compile_i18n_component(r#"<div i18n *ngIf="visible">Some <span>{{ name }}</span></div>"#);
     assert_contains(
         &js,
-        "goog.getMsg(\"Some {$startTagSpan}{$interpolation}{$closeTagSpan}\",{\"closeTagSpan\":\"\\uFFFD/#2\\uFFFD\",\"interpolation\":\"\\uFFFD0\\uFFFD\",\"startTagSpan\":\"\\uFFFD#2\\uFFFD\"})",
+        "goog.getMsg(\"Some {$startTagSpan}{$interpolation}{$closeTagSpan}\",{\"closeTagSpan\":\"\\uFFFD/#2\\uFFFD\",\"interpolation\":\"\\uFFFD0\\uFFFD\",\"startTagSpan\":\"\\uFFFD#2\\uFFFD\"},{original_code:{\"closeTagSpan\":\"</span>\",\"interpolation\":\"{{ name }}\",\"startTagSpan\":\"<span>\"}})",
     );
 }
 
@@ -7214,11 +7220,11 @@ fn test_i18n_text_interpolation_next_to_i18n_attribute() {
     );
     assert_contains(
         &js,
-        "goog.getMsg(\"{$interpolation}\",{\"interpolation\":\"\\uFFFD0\\uFFFD\"})",
+        "goog.getMsg(\"{$interpolation}\",{\"interpolation\":\"\\uFFFD0\\uFFFD\"},{original_code:{\"interpolation\":\"{{ name }}\"}})",
     );
     assert_contains(
         &js,
-        "goog.getMsg(\"{$interpolation}{$startHeadingLevel1}{$closeHeadingLevel1}\",{\"closeHeadingLevel1\":\"\\uFFFD/#2\\uFFFD\",\"interpolation\":\"\\uFFFD0\\uFFFD\",\"startHeadingLevel1\":\"\\uFFFD#2\\uFFFD\"})",
+        "goog.getMsg(\"{$interpolation}{$startHeadingLevel1}{$closeHeadingLevel1}\",{\"closeHeadingLevel1\":\"\\uFFFD/#2\\uFFFD\",\"interpolation\":\"\\uFFFD0\\uFFFD\",\"startHeadingLevel1\":\"\\uFFFD#2\\uFFFD\"},{original_code:{\"closeHeadingLevel1\":\"</h1>\",\"interpolation\":\"{{ name }}\",\"startHeadingLevel1\":\"<h1 i18n-title title=\\\"{{ name }}\\\">\"}})",
     );
 }
 
@@ -7309,7 +7315,7 @@ fn test_i18n_literal_placeholder_like_text() {
     let js = compile_i18n_component(r"<div i18n>&#123;\\path and &#123;$x&#125; {{ name }}</div>");
     assert_contains(
         &js,
-        "goog.getMsg(\"{\\\\path and {$x} {$interpolation}\",{\"interpolation\":\"\\uFFFD0\\uFFFD\"})",
+        "goog.getMsg(\"{\\\\path and {$x} {$interpolation}\",{\"interpolation\":\"\\uFFFD0\\uFFFD\"},{original_code:{\"interpolation\":\"{{ name }}\"}})",
     );
     assert_contains(&js, "$localize `{\\\\path and {$x} ${\"\\uFFFD0\\uFFFD\"}:INTERPOLATION:`");
 }
