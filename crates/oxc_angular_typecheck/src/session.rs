@@ -78,6 +78,14 @@ fn with_large_stack<T: Send>(run: impl FnOnce() -> T + Send) -> T {
     })
 }
 
+/// Runs something on the threads that tsrs parses with, and what is parallel in it too.
+///
+/// Their stacks are large enough for the deepest source and template that is compiled, which those
+/// of the default pool are not. Whoever opens an `oxc_angular_project` has to do that in here.
+pub fn on_workers<T: Send>(run: impl FnOnce() -> T + Send) -> T {
+    tsrs_compiler::worker_pool().install(run)
+}
+
 /// A lock whose data stays valid when a thread panics while it holds the lock: nothing in this
 /// module leaves a map half changed.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

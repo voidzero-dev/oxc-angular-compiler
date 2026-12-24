@@ -99,8 +99,10 @@ fn odd_values() -> Vec<Value> {
     ]
 }
 
+/// Each option with some of the values, or with all if `ALL_VALUES` is in the environment.
 #[test]
 fn odd_options() {
+    let is_all = std::env::var_os("ALL_VALUES").is_some();
     let mut projects = Projects::new();
     projects
         .overlay
@@ -122,8 +124,11 @@ fn odd_options() {
                 .map(|name| ("angularCompilerOptions", name.to_string())),
         )
         .collect::<Vec<_>>();
-    for (parent, name) in &names {
-        for value in odd_values() {
+    for (index, (parent, name)) in names.iter().enumerate() {
+        for (number, value) in odd_values().into_iter().enumerate() {
+            if !is_all && (index + number) % 8 != 0 {
+                continue;
+            }
             // With these it is faster, because most of the time goes into the library.
             let mut config =
                 json!({ "compilerOptions": { "skipLibCheck": true, "lib": ["es5"], "types": [] } });
@@ -273,6 +278,115 @@ fn odd_sources() {
     let names: Vec<&str> = sources.iter().map(|(name, _)| *name).collect();
     check(&mut projects, "all of them", &names);
     projects.finish();
+}
+
+/// Files that are no text, or no files.
+#[test]
+fn odd_files() {
+    let directory = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("odd_files");
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(directory.join("directory.ts")).unwrap();
+    let text = "export const a: string = 1; // \u{e9}\n";
+    let utf16 = |bytes: fn(u16) -> [u8; 2]| {
+        format!("\u{feff}{text}").encode_utf16().flat_map(bytes).collect::<Vec<_>>()
+    };
+    let little = utf16(u16::to_le_bytes);
+    let mut half = little.clone();
+    half.pop();
+    let latin: Vec<u8> = text.chars().map(|character| character as u8).collect();
+    let files: [(&str, &[u8]); 7] = [
+        ("little.ts", &little),
+        ("big.ts", &utf16(u16::to_be_bytes)),
+        ("half.ts", &half),
+        ("latin.ts", &latin),
+        ("mark.ts", b"\xef\xbb"),
+        ("bytes.ts", b"\xff\xfe\x00\xd8\xff"),
+        ("cut.ts", b"export const a = '\xf0\x9f\x98"),
+    ];
+    let mut names = vec!["directory.ts", "missing.ts"];
+    for (name, bytes) in files {
+        std::fs::write(directory.join(name), bytes).unwrap();
+        names.push(name);
+    }
+    let directory = directory.to_str().unwrap();
+    let mut projects = Projects { overlay: Overlay::on_disk(), session: None, panics: Vec::new() };
+    let config = json!({ "files": names, "compilerOptions": { "skipLibCheck": true } });
+    std::fs::write(format!("{directory}/tsconfig.json"), config.to_string()).unwrap();
+    projects.catch("files", |projects| {
+        let found = projects.check(directory, "/");
+        assert!(found.iter().filter(|it| it.code == 2322).count() >= 3, "{found:#?}");
+    });
+    std::fs::write(format!("{directory}/tsconfig.json"), little).unwrap();
+    projects.catch("tsconfig", |projects| {
+        projects.check(directory, "/");
+    });
+    projects.finish();
+}
+
+/// Templates that nest as deep as no one writes them.
+fn deep_templates(depth: usize) -> Vec<(&'static str, String)> {
+    let nested = |open: &str, inner: &str, close: &str| {
+        format!("{}{inner}{}", open.repeat(depth), close.repeat(depth))
+    };
+    vec![
+        ("empty", String::new()),
+        ("zero", "\\0{{ \\0 }}".into()),
+        ("open", "<div (click)=\"a(\" [b]=\"{{\" @if (".into()),
+        ("elements", nested("<div>", "{{ value }}", "</div>")),
+        ("open elements", "<b>".repeat(depth)),
+        ("blocks", nested("@if (value) {", "{{ value }}", "}")),
+        ("loops", nested("@for (a of [value]; track a) {", "{{ a }}", "}")),
+        ("parentheses", format!("{{{{ {} }}}}", nested("(", "value", ")"))),
+        ("arrays", format!("{{{{ {} }}}}", nested("[", "value", "]"))),
+        ("conditions", format!("{{{{ {}1 }}}}", "value ? 2 : ".repeat(depth))),
+        ("operators", format!("{{{{ value{} }}}}", " + value".repeat(depth))),
+        ("coalescing", format!("{{{{ value{} }}}}", " ?? value".repeat(depth))),
+        ("members", format!("{{{{ value{} }}}}", "?.a".repeat(depth))),
+        ("calls", format!("{{{{ value{} }}}}", "()".repeat(depth))),
+        ("not", format!("{{{{ {}value }}}}", "!".repeat(depth))),
+        ("pipes", format!("{{{{ value{} }}}}", " | missing".repeat(depth))),
+        ("messages", nested("{value, plural, other {", "x", "}}")),
+        ("statements", format!("<b (click)=\"value{}\"></b>", "; value".repeat(depth))),
+    ]
+}
+
+/// Everything is made from the templates. The compiler rejects them if they nest deeper than 2000.
+#[test]
+fn odd_templates() {
+    let templates = [100, 1900, 3000].map(deep_templates).concat();
+    let mut file = cases::read("template_typecheck.json");
+    file.cases.truncate(1);
+    let case = &file.cases[0];
+    let mut programs = cases::Programs::new();
+    let mut panics = Vec::new();
+    for (name, template) in &templates {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let config = case.config(&file, &mut programs);
+            let project = cases::ProjectConfig::new(&config);
+            let mut compilation = Compilation::new(&config);
+            let extended =
+                ExtendedTemplateChecker::new(&config.angular, config.compiler_options().into());
+            let angular = config.angular.clone();
+            let source = format!(
+                "import {{Component}} from '@angular/core';\n\
+                 @Component({{template: `{template}`}})\n\
+                 export class TestCmp {{ value: any; }}\n"
+            );
+            programs.overlay().set("/test.ts", source);
+            let session = programs.open(config);
+            let host = session.host();
+            cases::make_check_files(session, host, &project, &extended, &mut compilation);
+            session.set_check_files(&compilation.check_files);
+            let found = Stages::new(session, &angular, &[], &compilation).gather();
+            let host = FormatHost::without_options("/");
+            let _ = format_diagnostics_with_color_and_context(&found, &host);
+        }));
+        if result.is_err() {
+            panics.push(*name);
+            programs.give_up();
+        }
+    }
+    assert!(panics.is_empty(), "panics: {panics:#?}");
 }
 
 /// A generator of numbers that are the same in each run (SplitMix64).

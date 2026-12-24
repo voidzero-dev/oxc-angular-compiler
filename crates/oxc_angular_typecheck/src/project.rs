@@ -29,6 +29,7 @@ use crate::config::Config;
 use crate::diagnostic::{Category, Diagnostic, Location, RelatedInformation, ng_error_code};
 use crate::extended::{CheckedTemplate, ExtendedTemplateChecker};
 use crate::probe::Candidate;
+use crate::session::on_workers;
 use crate::source_text::SourceText;
 use crate::template_semantics;
 use crate::validation::{self, UnusedImports};
@@ -76,8 +77,8 @@ struct Checked {
     extended: Vec<Candidate>,
 }
 
-/// Makes the type-check files of some source files in parallel, on the current pool, and adds them
-/// and all errors on the way to a compilation.
+/// Makes the type-check files of some source files in parallel, [on the workers](on_workers), and
+/// adds them and all errors on the way to a compilation.
 ///
 /// The files have to be in the order of the program ([`Session::source_files`]), as ngtsc reports
 /// what is in them in this order. `options` has to say
@@ -92,53 +93,57 @@ pub fn check_sources<'r>(
     files: &[FileId],
     compilation: &mut Compilation,
 ) {
-    let project = registry.project();
-    let texts = Texts::new(project, files);
-    let unused_imports = match options.config.unused_standalone_imports {
-        DiagnosticSeverity::Error => Some(Category::Error),
-        DiagnosticSeverity::Warning => Some(Category::Warning),
-        DiagnosticSeverity::Suppress => None,
-    };
-    let mut made = CheckFiles::new(registry, scopes, options).all(files, |class| Checked {
-        unused_imports: validation::check_unused_imports(
-            registry,
-            class.class,
-            class.bound,
-            &texts.get(class.class.file),
-            unused_imports.filter(|_| class.nodes.is_some()),
-        ),
-        ..check_templates(class, &texts, project, extended)
+    on_workers(|| {
+        let project = registry.project();
+        let texts = Texts::new(project, files);
+        let unused_imports = match options.config.unused_standalone_imports {
+            DiagnosticSeverity::Error => Some(Category::Error),
+            DiagnosticSeverity::Warning => Some(Category::Warning),
+            DiagnosticSeverity::Suppress => None,
+        };
+        let mut made = CheckFiles::new(registry, scopes, options).all(files, |class| Checked {
+            unused_imports: validation::check_unused_imports(
+                registry,
+                class.class,
+                class.bound,
+                &texts.get(class.class.file),
+                unused_imports.filter(|_| class.nodes.is_some()),
+            ),
+            ..check_templates(class, &texts, project, extended)
+        });
+        let angular_version = project.options().angular_version;
+        compilation.validation.par_extend(made.par_iter_mut().filter_map(|made| {
+            let unused = made.found.iter_mut().filter_map(|class| class.unused_imports.take());
+            let file = texts.get(made.source);
+            let found =
+                validation::get_diagnostics_for_file(&file, unused.collect(), angular_version);
+            (!found.is_empty()).then(|| (file.name.clone(), found))
+        }));
+        for made in made {
+            let CheckedFile { source, check_file, sources, found, import_errors, bind_errors } =
+                made;
+            add_class_diagnostics(registry, source, import_errors, &texts, compilation);
+            if let Some((_, error)) = bind_errors.first() {
+                set_fatal_error(compilation, || unknown_error(format!("Error: {error}")));
+            }
+            let Some(file) = check_file else { continue };
+            let source = texts.get(source);
+            if let Some((_, error)) = &file.error {
+                set_fatal_error(compilation, || {
+                    let location = Location::new(&source, first_token(&source), source.utf16_len());
+                    Diagnostic {
+                        location: Some(location),
+                        ..Diagnostic::global(
+                            ng_error_code(error.code as u32),
+                            Category::Error,
+                            error.message.as_str(),
+                        )
+                    }
+                });
+            }
+            compilation.check_files.push(convert(file, sources, found, source, &texts, registry));
+        }
     });
-    let angular_version = project.options().angular_version;
-    compilation.validation.par_extend(made.par_iter_mut().filter_map(|made| {
-        let unused = made.found.iter_mut().filter_map(|class| class.unused_imports.take());
-        let file = texts.get(made.source);
-        let found = validation::get_diagnostics_for_file(&file, unused.collect(), angular_version);
-        (!found.is_empty()).then(|| (file.name.clone(), found))
-    }));
-    for made in made {
-        let CheckedFile { source, check_file, sources, found, import_errors, bind_errors } = made;
-        add_class_diagnostics(registry, source, import_errors, &texts, compilation);
-        if let Some((_, error)) = bind_errors.first() {
-            set_fatal_error(compilation, || unknown_error(format!("Error: {error}")));
-        }
-        let Some(file) = check_file else { continue };
-        let source = texts.get(source);
-        if let Some((_, error)) = &file.error {
-            set_fatal_error(compilation, || {
-                let location = Location::new(&source, first_token(&source), source.utf16_len());
-                Diagnostic {
-                    location: Some(location),
-                    ..Diagnostic::global(
-                        ng_error_code(error.code as u32),
-                        Category::Error,
-                        error.message.as_str(),
-                    )
-                }
-            });
-        }
-        compilation.check_files.push(convert(file, sources, found, source, &texts, registry));
-    }
 }
 
 /// ngtsc stops at the first one.

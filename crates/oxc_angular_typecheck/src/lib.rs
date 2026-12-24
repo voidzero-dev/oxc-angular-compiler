@@ -35,4 +35,4 @@ pub use check_file::CheckFile;
 pub use config::Config;
 pub use diagnostic::Diagnostic;
 pub use overlay::Overlay;
-pub use session::{Changes, Session, Settings, UpdateStats, configure};
+pub use session::{Changes, Session, Settings, UpdateStats, configure, on_workers};

@@ -26,7 +26,7 @@ use oxc_angular_typecheck::errors::DOC_PAGE_BASE_URL;
 use oxc_angular_typecheck::extended::{CheckedTemplate, ExtendedTemplateChecker};
 use oxc_angular_typecheck::project::check_sources;
 use oxc_angular_typecheck::source_text::SourceText;
-use oxc_angular_typecheck::{Config, Overlay, Session, template_semantics};
+use oxc_angular_typecheck::{Config, Overlay, Session, on_workers, template_semantics};
 use rustc_hash::FxHashMap;
 use serde::Deserialize;
 use serde_json::Value;
@@ -484,7 +484,7 @@ pub fn make_check_files(
     compilation: &mut Compilation,
 ) {
     let sources: Vec<String> = session.source_files().map(str::to_string).collect();
-    let project = Project::open(Box::new(host), config.options.clone(), &sources);
+    let project = on_workers(|| Project::open(Box::new(host), config.options.clone(), &sources));
     let registry = Registry::new(&project);
     let scopes = TypeCheckScopes::new(&registry);
     let options = CheckOptions {
