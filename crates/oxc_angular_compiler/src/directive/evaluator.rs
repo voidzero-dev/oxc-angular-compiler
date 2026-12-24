@@ -435,7 +435,14 @@ impl<'a> FileScope<'a> {
     /// Whether a namespace around `span` declares the value `name`, in the body
     /// `span` is in or as an export of another one.
     pub(crate) fn is_exported_around(&self, span: Span, name: &str) -> bool {
-        self.block_at(span).is_some_and(|block| self.declaring_block(block, name).is_some())
+        self.declaration_around(span, name).is_some()
+    }
+
+    /// Where a namespace around `span` declares the value `name` (see
+    /// [`Self::is_exported_around`]).
+    pub(crate) fn declaration_around(&self, span: Span, name: &str) -> Option<Span> {
+        let block = self.declaring_block(self.block_at(span)?, name)?;
+        Some(self.blocks[block].scope.declaration_spans.get(name).copied().unwrap_or_default())
     }
 
     /// Where the type `name` is declared in the functions, blocks and

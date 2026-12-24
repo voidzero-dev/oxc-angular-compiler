@@ -286,9 +286,8 @@ import { Directive } from './my-decorators';
 }
 
 #[test]
-fn a_module_in_a_function_keeps_its_lists() {
-    // A nested class could name a binding of its function, which the file's
-    // top-level classes don't show, so its lists stay as written.
+fn a_module_in_a_function_leaves_out_a_directive() {
+    // As ngtsc 22.3.4 does.
     let got = compile_injectors(
         "app.ts",
         r"
@@ -301,7 +300,7 @@ export function make() {
 ",
         &options(CompilationMode::Full),
     );
-    assert_eq!(got, vec!["/*@__PURE__*/i0.ɵɵdefineInjector({imports:[D]})".to_string()]);
+    assert_eq!(got, vec!["/*@__PURE__*/i0.ɵɵdefineInjector({})".to_string()]);
 }
 
 /// The ngtsc case of standalone components with and without providers, in

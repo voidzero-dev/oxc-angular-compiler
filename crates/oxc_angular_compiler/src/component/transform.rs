@@ -7456,17 +7456,19 @@ fn transform_angular_file_aot(
                     // out the directives, pipes and provider-less standalone
                     // components of `imports`, and lists what it keeps of a
                     // partly left out entry one by one (#623). A nested class
-                    // may name a binding of its function, so it keeps the
-                    // lists as written.
-                    if !site.nested
-                        && let Some(entries) =
-                            crate::ng_module::injector_entries(class, string_consts)
+                    // may name a binding of its function, so what an entry
+                    // names is only read to leave the entry out.
+                    if let Some(entries) = crate::ng_module::injector_entries(class, string_consts)
                     {
                         #[cfg_attr(not(feature = "cross_file_elision"), allow(unused_mut))]
-                        let mut plans =
-                            entries.local_plans(class, &parser_ret.program, string_consts);
+                        let mut plans = if site.nested {
+                            entries.nested_plans(string_consts)
+                        } else {
+                            entries.local_plans(class, &parser_ret.program, string_consts)
+                        };
                         #[cfg(feature = "cross_file_elision")]
-                        if options.resolve_imported_values
+                        if !site.nested
+                            && options.resolve_imported_values
                             && let Some(analyzer) = &cross_file_analyzer
                         {
                             plans.merge(&analyzer.injector_plans(

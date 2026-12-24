@@ -22,6 +22,8 @@
 //! Oxc does the same when it can read every class an entry names: from this
 //! file alone ([`InjectorEntries::local_plans`]), or with cross-file analysis
 //! (`CrossFileAnalyzer::injector_plans`). Anything unknown stays as written.
+//! An entry of a nested module is only left out
+//! ([`InjectorEntries::nested_plans`]), not replaced.
 //! An entry also stays as written when a class it keeps is read through a
 //! `forwardRef`, unless this file declares the class before the module: written
 //! by itself, a class declared later would be read before it exists (ngtsc's
@@ -606,6 +608,60 @@ impl<'s> InjectorEntries<'s> {
             })
             .collect();
         InjectorPlans { imports, exports }
+    }
+
+    /// [`Self::local_plans`] of a nested class, whose names can be those of its
+    /// function, block or namespace: an entry is left out when none of its
+    /// classes stays, and is kept as written else.
+    pub(crate) fn nested_plans(&self, consts: &StringConsts<'s>) -> InjectorPlans {
+        fn collect<'s>(value: &Value<'s>, classes: &mut Vec<&'s Class<'s>>) -> Option<()> {
+            match value {
+                Value::Array(items) => items.iter().try_for_each(|item| collect(item, classes)),
+                Value::Forward(target) => collect(target, classes),
+                Value::Reference { kind: RefKind::Class(class), .. } => {
+                    classes.push(class);
+                    Some(())
+                }
+                _ => None,
+            }
+        }
+        let evaluator = Evaluator::this_file(consts);
+        let classes = |entry: &Option<InjectorEntry<'s>>| {
+            let mut classes = Vec::new();
+            collect(&evaluator.evaluate(entry.as_ref()?.expr), &mut classes)?;
+            Some(classes)
+        };
+        let plans = |list: &List<'s>, in_scope: &FxHashSet<u32>| {
+            let is_left_out = |class: &&'s Class<'s>| match local_kind(class, consts) {
+                Some(LocalKind::DirectiveOrPipe) => true,
+                // One without `imports` brings in no providers.
+                Some(LocalKind::Component(decorator)) => {
+                    in_scope.contains(&class.span.start)
+                        || decorator_fields(decorator).is_some_and(|fields| {
+                            field(&fields, "imports").is_none()
+                                && field(&fields, "standalone").is_none()
+                        })
+                }
+                Some(LocalKind::NgModule(_)) | None => false,
+            };
+            let plan = |entry| match classes(entry) {
+                Some(classes) if !classes.is_empty() && classes.iter().all(is_left_out) => {
+                    EntryPlan::Drop
+                }
+                _ => EntryPlan::Keep,
+            };
+            list.entries.iter().map(plan).collect()
+        };
+        let in_scope = if self.exports.entries.is_empty() {
+            FxHashSet::default()
+        } else {
+            let lists = self.declarations.entries.iter().chain(&self.imports.entries);
+            lists.filter_map(classes).flatten().map(|class| class.span.start).collect()
+        };
+        InjectorPlans {
+            imports: plans(&self.imports, &FxHashSet::default()),
+            exports: plans(&self.exports, &in_scope),
+        }
     }
 
     /// Apply `plans` to the `ɵinj` imports `metadata` builds. `namespace`
