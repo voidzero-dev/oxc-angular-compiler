@@ -251,10 +251,11 @@ impl FatalError {
         self
     }
 
-    /// NG3004 for a `class` that the output can't import, for `reason`.
-    pub(crate) fn import_failure(class: &str, reason: String, span: Span) -> Self {
-        let message = format!("Unable to import class {class}.");
-        Self::new(ErrorCode::ImportGenerationFailure, message, span).with_help(reason)
+    /// NG3004 for a `class` of this `kind` that the output can't import, for `reason`
+    /// (ngtsc's `assertSuccessfulReferenceEmit`).
+    pub(crate) fn import_failure(kind: &str, class: &str, reason: &str, span: Span) -> Self {
+        let message = format!("Unable to import {kind} {class}.\n  {reason}");
+        Self::new(ErrorCode::ImportGenerationFailure, message, span)
     }
 
     pub(crate) fn with_help(mut self, help: String) -> Self {

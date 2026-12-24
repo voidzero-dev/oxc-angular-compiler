@@ -1,6 +1,6 @@
 //! NG3004 for a class in a list of an NgModule or in `hostDirectives` that the output can't
-//! import: a package that doesn't export it, or a relative path that leaves the `rootDirs` of the
-//! tsconfig. Expected errors are ngtsc's, of 19.0.0 to 22.3.4.
+//! import: a package or a file that doesn't export it, or a relative path that leaves the
+//! `rootDirs` of the tsconfig. Expected errors are ngtsc's, of 19.0.0 to 22.3.4.
 #![cfg(feature = "cross_file_elision")]
 
 use std::path::Path;
@@ -37,9 +37,9 @@ fn errors(dir: &Path, source: &str, files: &[(&str, &str)]) -> Vec<String> {
         let label = error.labels.first().unwrap();
         let marked = &source[label.offset() as usize..][..label.len() as usize];
         let code = error.code.number.as_deref().unwrap_or_default();
-        let message = error.message.lines().next().unwrap_or_default();
-        let help = error.help.as_deref().unwrap_or_default().replace(root, "");
-        format!("{code} {marked}: {message} {help}")
+        let message = error.message.replace("\n  ", " ").replace(root, "");
+        let help = error.help.as_deref().unwrap_or_default();
+        format!("{code} {marked}: {message} {help}").trim_end().to_string()
     });
     errors.collect()
 }
@@ -146,7 +146,7 @@ import {HIDDEN, FINE, GONE} from 'lib';
         not_exported("HIDDEN", "Hidden"),
         not_exported("HIDDEN[0]", "Hidden"),
         not_exported("HIDDEN[0]", "Hidden"),
-        "NG1010 GONE: Host directive must be a reference Value could not be determined statically. "
+        "NG1010 GONE: Host directive must be a reference Value could not be determined statically."
             .to_string(),
     ];
     let dir = TempDir::new().unwrap();
@@ -168,6 +168,71 @@ fn outside(marked: &str, class: &str) -> String {
         "NG3004 {marked}: Unable to import class {class}. The file /lib/dir.ts is outside of the \
          configured 'rootDir'."
     )
+}
+
+#[test]
+fn class_that_its_file_does_not_export_cannot_be_imported() {
+    let lib = "import {Directive, NgModule} from '@angular/core';
+@Directive({selector: 'd'}) class Hidden {}
+@Directive({selector: 'r'}) class Renamed {}
+@Directive({selector: 'u'}) class Used {}
+class Exported {}
+export const HIDDEN = [Hidden];
+export const FINE = [Renamed];
+export const Alias = Hidden;
+export {Renamed as Other};
+export default Used;
+export const USED = [Used];
+";
+    let source = "import {Directive} from '@angular/core';
+import {HIDDEN, FINE, USED, Alias} from '../lib/dir';
+const Again = Alias;
+@NgModule({imports: [HIDDEN]}) export class M1 {}
+@NgModule({exports: [...HIDDEN]}) export class M2 {}
+@NgModule({imports: [Alias]}) export class M3 {}
+@NgModule({imports: [Again]}) export class M4 {}
+@NgModule({imports: [FINE, USED]}) export class M5 {}
+@Directive({hostDirectives: HIDDEN}) export class D1 {}
+@Directive({hostDirectives: [Alias]}) export class D2 {}
+@Directive({hostDirectives: [FINE[0], USED[0]]}) export class D3 {}
+";
+    let hidden = |marked: &str| {
+        format!(
+            "NG3004 {marked}: Unable to import class Hidden. The symbol is not exported from \
+             /lib/dir.ts."
+        )
+    };
+    let expected = ["M1", "M2", "Alias", "Again", "HIDDEN", "Alias"].map(hidden);
+    let dir = TempDir::new().unwrap();
+    assert_eq!(errors(dir.path(), source, &[("lib/dir.ts", lib)]), expected);
+}
+
+/// ngtsc has the error at the name that the entry gives the class.
+#[test]
+fn error_for_another_name_of_a_class_is_at_the_entry() {
+    let index = "import * as i0 from '@angular/core';
+declare class K { static ɵdir: i0.ɵɵDirectiveDeclaration<K, 'k', never, {}, {}, never, never, true, never>; }
+export declare const X: typeof K;
+export {};
+";
+    let files = [
+        ("node_modules/lib/package.json", r#"{"name": "lib", "types": "./index.d.ts"}"#),
+        ("node_modules/lib/index.d.ts", index),
+    ];
+    let source = "import {forwardRef} from '@angular/core';
+import {X} from 'lib';
+import * as lib from 'lib';
+const Q = X;
+const LIST = [X];
+@NgModule({imports: [X]}) export class M1 {}
+@NgModule({exports: [Q]}) export class M2 {}
+@NgModule({imports: [forwardRef(() => X)]}) export class M3 {}
+@NgModule({imports: [lib.X]}) export class M4 {}
+@NgModule({imports: [LIST]}) export class M5 {}
+";
+    let expected = ["X", "Q", "X", "M4", "M5"].map(|marked| not_exported(marked, "K"));
+    let dir = TempDir::new().unwrap();
+    assert_eq!(errors(dir.path(), source, &files), expected);
 }
 
 #[test]
@@ -208,7 +273,7 @@ import {Near} from './near';
     // Without `rootDirs`, whatever `rootDir` is, or with one more.
     let expected = [
         "NG6008 Alone: Directive Alone is standalone, and cannot be declared in an NgModule. Did \
-         you mean to import it instead? ",
+         you mean to import it instead?",
         "NG6003 Plain: 'Plain' does not appear to be an NgModule, Component, Directive, or Pipe \
          class. Is it missing an Angular annotation?",
     ];

@@ -135,6 +135,17 @@ enum Declared {
     TypeList(Vec<RawRef>),
 }
 
+impl Declared {
+    /// The references of a `const` that holds some, and whether it is an array of them.
+    fn list(&self) -> Option<(&[RawRef], bool)> {
+        match self {
+            Self::List { refs, is_array } => Some((refs, *is_array)),
+            Self::TypeList(refs) => Some((refs, true)),
+            _ => None,
+        }
+    }
+}
+
 /// Whether a component, directive or pipe is standalone.
 #[derive(Debug, Clone, Copy)]
 enum Standalone {
@@ -541,7 +552,7 @@ impl CrossFileAnalyzer {
         };
         let class = ClassRef { decl, owner: class.owner.clone() };
         let name = inner.output_name(&class, &file);
-        let unnamed = if name.is_none() { inner.not_exported(&class, &file) } else { None };
+        let unnamed = if name.is_none() { inner.unimportable(&class, &file) } else { None };
         let loads_back =
             name.as_ref().is_some_and(|name| inner.loads_back(&file, name, &class.decl));
         // ngtsc compares the positions of the two names (`isExpressionForwardReference`).
@@ -1303,20 +1314,16 @@ impl Inner {
             let class = self.resolve_ref(raw, owner, 0)?;
             let declared = self.declared(&class.decl)?;
             let forward = through.forward || raw.forward;
-            let (items, is_array) = match &*declared {
-                Declared::List { refs, is_array } => (refs, *is_array),
-                Declared::TypeList(refs) => (refs, true),
-                _ => {
-                    out.push(Flat {
-                        raw: raw.clone(),
-                        class,
-                        declared,
-                        is_mwp: raw.is_mwp || raw.method.is_some(),
-                        forward,
-                        aliases: through.aliases.clone(),
-                    });
-                    continue;
-                }
+            let Some((items, is_array)) = declared.list() else {
+                out.push(Flat {
+                    raw: raw.clone(),
+                    class,
+                    declared,
+                    is_mwp: raw.is_mwp || raw.method.is_some(),
+                    forward,
+                    aliases: through.aliases.clone(),
+                });
+                continue;
             };
             if !self.scope.flattening.borrow_mut().insert(class.decl.clone()) {
                 return None;
@@ -1406,18 +1413,6 @@ impl Inner {
         let into_package = matches!(&name, ImportedName::Module { specifier, .. }
             if is_relative(specifier) && in_node_modules(&class.decl.file));
         (!into_package).then_some(name)
-    }
-
-    /// ngtsc's reason why `file` can't import `class`: no export of the module it is reached
-    /// through, or of its own file, is the class.
-    fn not_exported(&self, class: &ClassRef, file: &str) -> Option<String> {
-        let ClassRef { decl, owner } = class;
-        if let Some(module) = owner {
-            let entry = self.resolve_types(file, module)?;
-            return Some(format!("The symbol is not exported from {entry} (module '{module}')."));
-        }
-        let is_exported = decl.file == file || self.export_name(&decl.file, decl).is_some();
-        (!is_exported).then(|| format!("The symbol is not exported from {}.", decl.file))
     }
 
     /// The compilation scope of the NgModule `module` of the compiled file: what the NgModules it
@@ -2009,16 +2004,19 @@ fn type_string(ty: &TSType<'_>) -> Option<String> {
 
 /// The name and the type arguments of a `static ɵcmp: i0.ɵɵComponentDeclaration<...>`.
 fn declaration_type<'c, 'a>(element: &'c ClassElement<'a>) -> Option<(&'c str, &'c [TSType<'a>])> {
+    let (name, ty) = static_field(element)?;
+    let TSType::TSTypeReference(reference) = ty? else { return None };
+    Some((name, &reference.type_arguments.as_ref()?.params))
+}
+
+/// The name and the type of a static field.
+fn static_field<'c, 'a>(
+    element: &'c ClassElement<'a>,
+) -> Option<(&'c str, Option<&'c TSType<'a>>)> {
     let ClassElement::PropertyDefinition(property) = element else { return None };
-    if !property.r#static {
-        return None;
-    }
     let PropertyKey::StaticIdentifier(key) = &property.key else { return None };
-    let TSType::TSTypeReference(reference) = &property.type_annotation.as_ref()?.type_annotation
-    else {
-        return None;
-    };
-    Some((key.name.as_str(), &reference.type_arguments.as_ref()?.params))
+    let ty = property.type_annotation.as_ref().map(|ty| &ty.type_annotation);
+    property.r#static.then_some((key.name.as_str(), ty))
 }
 
 /// The scope a declaration file's `static ɵcmp`/`ɵdir`/`ɵpipe`/`ɵmod`

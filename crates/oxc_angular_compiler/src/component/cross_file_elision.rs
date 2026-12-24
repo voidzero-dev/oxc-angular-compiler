@@ -43,6 +43,7 @@ use crate::util::exports_every_declaration;
 use crate::util::read_text::read_text;
 pub use modules::ModuleCache;
 use modules::{FileFacts, FileSet, Modules};
+use ng_module_scope::in_node_modules;
 
 mod const_enums;
 mod inherited_ctor;
@@ -867,7 +868,7 @@ impl CrossFileAnalyzer {
             let file = self.inner.parsed_file(&path)?;
             file.with(|_, _, consts| describe(file.scoping(), consts, Path::new(&path)))
         };
-        if ng_module_scope::in_node_modules(&path) {
+        if in_node_modules(&path) {
             let read = || self.inner.read_of_package(read);
             return modules.runtime_type_of(declaration.file, &declaration.path, read);
         }
@@ -916,7 +917,7 @@ impl Inner {
                     let full_path = &resolution.path;
                     // Skip node_modules - pre-compiled packages don't have interface
                     // declarations visible in their source. Assume value (conservative).
-                    if full_path.components().any(|c| c.as_os_str() == "node_modules") {
+                    if in_node_modules(&path_text(full_path)) {
                         return false;
                     }
                     full_path.to_string_lossy().to_string()
@@ -1008,7 +1009,7 @@ impl Inner {
             None
         } else {
             self.resolve_module_spec(Path::new(from).parent()?, spec)
-                .filter(|file| !ng_module_scope::in_node_modules(file))
+                .filter(|file| !in_node_modules(file))
         };
         if source.as_deref().is_some_and(is_typescript) {
             return source;
@@ -1020,7 +1021,7 @@ impl Inner {
     /// The facts of `file`, whose exported values are read: it's watched,
     /// unless a package has it.
     fn value_facts(&self, file: &str) -> Option<Arc<FileFacts>> {
-        if !ng_module_scope::in_node_modules(file) {
+        if !in_node_modules(file) {
             self.value_dependencies.borrow_mut().insert(file.to_string());
         }
         self.analyze_file(file);
@@ -1049,7 +1050,7 @@ impl Inner {
                 };
             }
             let file = self.resolve_module_spec(from.parent()?, &spec)?;
-            if Path::new(&file).components().any(|c| c.as_os_str() == "node_modules") {
+            if in_node_modules(&file) {
                 return None;
             }
             self.value_dependencies.borrow_mut().insert(file.clone());
@@ -1104,7 +1105,7 @@ impl Inner {
         }
         // A library outside `node_modules` (linked into it, or a tsconfig
         // `paths` entry) is rebuilt while the app is watched.
-        if !Path::new(&file).components().any(|c| c.as_os_str() == "node_modules") {
+        if !in_node_modules(&file) {
             self.value_dependencies.borrow_mut().insert(file.clone());
         }
         let Some(parsed) = self.parsed_file(&file) else { return DeclaredLookup::Missing };
@@ -1289,7 +1290,7 @@ impl Inner {
         name: String,
         evaluate: impl FnOnce() -> Option<StaticValue>,
     ) -> Option<StaticValue> {
-        let package = ng_module_scope::in_node_modules(file_path);
+        let package = in_node_modules(file_path);
         let package = package.then(|| self.modules.id(file_path));
         if let Some(known) = package.and_then(|file| self.modules.value_of(file, &name)) {
             return known;
@@ -1383,7 +1384,7 @@ impl Inner {
                 TransformFunction::of(&value, consts)
             })
         };
-        if ng_module_scope::in_node_modules(&target.file) {
+        if in_node_modules(&target.file) {
             let read = || self.read_of_package(read);
             return self.modules.function_of(self.modules.id(&target.file), &target.path, read);
         }
@@ -1430,9 +1431,7 @@ impl Inner {
         depth: u32,
     ) -> Option<super::HostDirective> {
         // ngtsc reads a compiled one from its typings, which oxc does not.
-        if is_declaration_file(Path::new(&target.file))
-            || ng_module_scope::in_node_modules(&target.file)
-        {
+        if is_declaration_file(Path::new(&target.file)) || in_node_modules(&target.file) {
             return None;
         }
         let [name] = target.path.as_slice() else { return None };

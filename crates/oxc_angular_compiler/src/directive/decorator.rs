@@ -3749,7 +3749,7 @@ fn import_failure(
     consts: &StringConsts<'_>,
 ) -> Option<FatalError> {
     let (class, reason) = consts.resolver()?.import_failure(target)?;
-    Some(FatalError::import_failure(&class, reason, span))
+    Some(FatalError::import_failure("class", &class, &reason, span))
 }
 
 fn read_host_directives<'a>(

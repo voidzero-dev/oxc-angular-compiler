@@ -401,8 +401,8 @@ pub(crate) struct ForeignFault {
     /// Its name there.
     pub(crate) name: String,
     pub(crate) kind: ForeignFaultKind,
-    /// Whether the entry is this declaration, and not a list that has it.
-    pub(crate) is_direct: bool,
+    /// Whether the entry is a name of this declaration, and not a list that has it.
+    pub(crate) is_named: bool,
 }
 
 #[cfg_attr(not(feature = "cross_file_elision"), expect(dead_code))]
@@ -604,16 +604,16 @@ impl<'a> ReadList<'_, 'a> {
     ) -> Result<(), FatalError> {
         let origin = written.and_then(|written| reference_origin(written, self.consts));
         for fault in entry.faults {
-            let direct = origin.filter(|_| fault.is_direct);
-            let origin = direct.unwrap_or_else(|| self.expr.span());
+            let named = origin.filter(|_| fault.is_named);
+            let origin = named.unwrap_or_else(|| self.expr.span());
             match fault.kind {
                 ForeignFaultKind::NoClass => {
                     return Err(self.no_class_error(&fault.name, origin));
                 }
                 ForeignFaultKind::Unimportable(reason) => {
-                    let origin = direct.unwrap_or(self.class_span);
+                    let origin = named.unwrap_or(self.class_span);
                     self.list.unimportable.get_or_insert_with(|| {
-                        FatalError::import_failure(&fault.name, reason, origin)
+                        FatalError::import_failure("class", &fault.name, &reason, origin)
                     });
                 }
                 _ => self.list.entries.push(ModuleEntry::Fault(fault, origin)),

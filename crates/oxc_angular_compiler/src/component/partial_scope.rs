@@ -21,7 +21,7 @@ use super::metadata::{
 use super::namespace_registry::NamespaceRegistry;
 use super::transform::{ImportMap, ImportedClass, imported_export, local_dependency};
 use crate::ast::r3::R3Node;
-use crate::diagnostics::{ErrorCode, ng_error};
+use crate::diagnostics::FatalError;
 use crate::pipeline::selector::CssSelector;
 
 /// See the [module docs](self).
@@ -364,17 +364,16 @@ impl Namer<'_, '_> {
             Some(ScopeKind::NgModule) => "NgModule",
             _ => "directive",
         };
-        let message = format!("Unable to import {kind} {}.", class.declaration.1);
-        let error = match reason {
-            Some(reason) => {
-                ng_error(ErrorCode::ImportGenerationFailure, format!("{message}\n  {reason}"))
-            }
-            None => OxcDiagnostic::warn(message).with_help(format!(
-                "It is declared in {}, which a relative path would name.",
-                class.declaration.0
-            )),
-        };
-        error.with_label(self.span)
+        let name = &class.declaration.1;
+        match reason {
+            Some(reason) => FatalError::import_failure(kind, name, &reason, self.span).into(),
+            None => OxcDiagnostic::warn(format!("Unable to import {kind} {name}."))
+                .with_help(format!(
+                    "It is declared in {}, which a relative path would name.",
+                    class.declaration.0
+                ))
+                .with_label(self.span),
+        }
     }
 }
 
