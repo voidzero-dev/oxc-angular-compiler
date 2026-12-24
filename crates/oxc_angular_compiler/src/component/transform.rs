@@ -1563,10 +1563,10 @@ impl JitSelfAlias {
     /// The alias for `class`, when it has a decorator that isn't Angular's and
     /// reads itself. Angular's return the class they get, so without another
     /// one `A` is the same class everywhere.
-    fn new(
+    fn new<'s>(
         class: &oxc_ast::ast::Class<'_>,
         program: &Program<'_>,
-        scoping: &oxc_semantic::Scoping,
+        scoping: impl FnOnce() -> &'s oxc_semantic::Scoping,
         string_consts: &crate::directive::StringConsts<'_>,
         names: &mut JitKeyTemps,
     ) -> Option<Self> {
@@ -1601,6 +1601,8 @@ impl JitSelfAlias {
             return None;
         }
         let id = class.id.as_ref()?;
+        // It gives the class its symbol.
+        let scoping = scoping();
         let mut reads =
             SelfReads { scoping, class: id.symbol_id.get()?, spans: std::vec::Vec::new() };
         oxc_ast_visit::Visit::visit_class_body(&mut reads, &class.body);
@@ -1614,8 +1616,9 @@ impl JitSelfAlias {
 struct JitDecoratorScope<'s> {
     /// The file's bindings, to tell a decorator or initializer API that a
     /// local declaration shadows from the import: ngtsc resolves them through
-    /// the type checker. `None` where only top-level classes are read.
-    scoping: Option<&'s oxc_semantic::Scoping>,
+    /// the type checker. `None` for a top-level class, where the file's imports
+    /// and top-level declarations tell.
+    bindings: Option<&'s dyn FileBindings>,
     /// The edits of the classes lowered inside the class's member and
     /// constructor parameter decorators. They go with the decorator text the
     /// class moves.
@@ -1623,6 +1626,31 @@ struct JitDecoratorScope<'s> {
     angular_version: Option<AngularVersion>,
     /// With `emitDecoratorMetadata`.
     metadata: Option<&'s dyn TypeMetadata>,
+}
+
+/// The bindings of a file. Few files need them in JIT mode, so the first use
+/// makes them.
+trait FileBindings {
+    fn scoping(&self) -> &oxc_semantic::Scoping;
+}
+
+struct LazyBindings<'p, 'a> {
+    program: &'p Program<'a>,
+    source: &'p str,
+    semantic: std::cell::OnceCell<oxc_semantic::Semantic<'p>>,
+}
+
+impl FileBindings for LazyBindings<'_, '_> {
+    fn scoping(&self) -> &oxc_semantic::Scoping {
+        let build = || {
+            oxc_semantic::SemanticBuilder::new()
+                // For the type of an enum (see `decorator_metadata`).
+                .with_enum_eval(self.source.contains("enum"))
+                .build(self.program)
+                .semantic
+        };
+        self.semantic.get_or_init(build).scoping()
+    }
 }
 
 /// The arguments of a `__metadata` call: a key and a type.
@@ -1646,7 +1674,7 @@ impl JitDecoratorScope<'_> {
     /// Whether `expr`'s leading name (`Input` in `Input()`, `ng` in
     /// `ng.Input()`) is bound by a local declaration, not by an import.
     fn binds_locally(&self, expr: &Expression<'_>) -> bool {
-        let Some(scoping) = self.scoping else { return false };
+        let Some(bindings) = self.bindings else { return false };
         let mut expr = expr;
         let id = loop {
             match expr {
@@ -1656,6 +1684,7 @@ impl JitDecoratorScope<'_> {
                 _ => return false,
             }
         };
+        let scoping = bindings.scoping();
         id.reference_id
             .get()
             .and_then(|reference| scoping.get_reference(reference).symbol_id())
@@ -1694,8 +1723,8 @@ impl JitDecoratorScope<'_> {
                 }
             }
         }
-        let Some(scoping) = self.scoping else { return false };
-        let mut reads = Reads { scoping, span: expr.span(), found: false };
+        let Some(bindings) = self.bindings else { return false };
+        let mut reads = Reads { scoping: bindings.scoping(), span: expr.span(), found: false };
         oxc_ast_visit::Visit::visit_expression(&mut reads, expr);
         reads.found
     }
@@ -1940,7 +1969,7 @@ fn extract_jit_ctor_params(
     for (index, param) in crate::util::ctor_params(&ctor.value.params).enumerate() {
         let type_name = param
             .type_annotation
-            .map(|ann| jit_param_type(&ann.type_annotation, class, consts, scope.scoping));
+            .map(|ann| jit_param_type(&ann.type_annotation, class, consts, scope.bindings));
 
         // Angular's decorators go into ctorParameters, by their written name.
         // The gate is the `@angular/core` import alone, like ngtsc's
@@ -3046,7 +3075,7 @@ fn jit_param_type<'a>(
     type_annotation: &oxc_ast::ast::TSType<'a>,
     class: &oxc_ast::ast::Class<'a>,
     consts: &crate::directive::StringConsts<'_>,
-    scoping: Option<&oxc_semantic::Scoping>,
+    bindings: Option<&dyn FileBindings>,
 ) -> String {
     use oxc_ast::ast::{TSLiteral, TSType};
     let name = match type_annotation {
@@ -3067,11 +3096,12 @@ fn jit_param_type<'a>(
             let mut non_null =
                 union.types.iter().filter(|t| !matches!(t, TSType::TSNullKeyword(_)));
             return match (non_null.next(), non_null.next()) {
-                (Some(only), None) => jit_param_type(only, class, consts, scoping),
+                (Some(only), None) => jit_param_type(only, class, consts, bindings),
                 _ => "undefined".to_string(),
             };
         }
         TSType::TSTypeReference(type_ref) => {
+            let scoping = bindings.map(FileBindings::scoping);
             if type_ref_has_no_value(type_ref, class, consts, scoping) {
                 "undefined"
             } else {
@@ -4040,12 +4070,13 @@ impl<'a> oxc_ast_visit::VisitMut<'a> for NamespaceParamRenamer<'_, 'a> {
 /// next to `class N` still leaves the class.
 fn namespace_name_is_shadowed(
     scoping: &oxc_semantic::Scoping,
-    namespace: JitNamespace<'_>,
+    namespace: &oxc_ast::ast::TSNamespaceDeclaration<'_>,
 ) -> bool {
     use oxc_semantic::SymbolFlags;
     let Some(symbol) = namespace
         .scope_id
-        .and_then(|scope_id| scoping.find_binding(scope_id, Ident::from(namespace.name)))
+        .get()
+        .and_then(|scope_id| scoping.find_binding(scope_id, namespace.id.name))
     else {
         return false;
     };
@@ -4054,7 +4085,7 @@ fn namespace_name_is_shadowed(
             && flags.intersects(SymbolFlags::Value | SymbolFlags::Import)
     };
     let declarations = scoping.symbol_redeclarations(symbol);
-    Some(symbol) != namespace.symbol_id
+    Some(symbol) != namespace.id.symbol_id.get()
         && if declarations.is_empty() {
             is_runtime(scoping.symbol_flags(symbol))
         } else {
@@ -4965,15 +4996,7 @@ struct JitClassSite<'a> {
     is_default_export: bool,
     /// The innermost namespace the class is exported from, where `export`
     /// can't become `export { X }`.
-    namespace: Option<JitNamespace<'a>>,
-}
-
-/// A namespace's name, its body's scope and its own symbol.
-#[derive(Clone, Copy)]
-struct JitNamespace<'a> {
-    name: &'a str,
-    scope_id: Option<oxc_semantic::ScopeId>,
-    symbol_id: Option<oxc_semantic::SymbolId>,
+    namespace: Option<&'a oxc_ast::ast::TSNamespaceDeclaration<'a>>,
 }
 
 /// Every class declaration of a file, nested ones included, in source order.
@@ -4989,7 +5012,7 @@ struct JitClassCollector<'a> {
     classes: std::vec::Vec<JitClassSite<'a>>,
     /// Set by the `export` statement around the next class.
     export: Option<(u32, bool)>,
-    namespaces: std::vec::Vec<JitNamespace<'a>>,
+    namespaces: std::vec::Vec<&'a oxc_ast::ast::TSNamespaceDeclaration<'a>>,
 }
 
 impl<'a> oxc_ast_visit::Visit<'a> for JitClassCollector<'a> {
@@ -5014,11 +5037,7 @@ impl<'a> oxc_ast_visit::Visit<'a> for JitClassCollector<'a> {
         if it.declare {
             return;
         }
-        self.namespaces.push(JitNamespace {
-            name: it.id.name.as_str(),
-            scope_id: it.scope_id.get(),
-            symbol_id: it.id.symbol_id.get(),
-        });
+        self.namespaces.push(self.alloc(it));
         oxc_ast_visit::walk::walk_ts_namespace_declaration(self, it);
         self.namespaces.pop();
     }
@@ -5110,13 +5129,9 @@ fn transform_angular_file_jit(
     // errors are dropped, as in the AOT path. ngtsc's source-file rules
     // (UNSUPPORTED_INITIALIZER_API_USAGE) are part of its type check, which a
     // JIT build doesn't run.
-    let semantic = oxc_semantic::SemanticBuilder::new()
-        // For the type of an enum (see `decorator_metadata`).
-        .with_enum_eval(source.contains("enum"))
-        .build(&parser_ret.program)
-        .semantic;
+    let bindings =
+        LazyBindings { program: &parser_ret.program, source, semantic: std::cell::OnceCell::new() };
     let scope = JitDecoratorScope {
-        scoping: Some(semantic.scoping()),
         nested: &[],
         angular_version: options.angular_version,
         ..Default::default()
@@ -5151,13 +5166,15 @@ fn transform_angular_file_jit(
     };
 
     #[cfg(feature = "cross_file_elision")]
-    let decorator_metadata = DecoratorMetadata::new(
-        semantic.scoping(),
-        &string_consts,
-        cross_file_analyzer.as_ref(),
-        path,
-        strict_by_default(options),
-    );
+    let decorator_metadata = cross_file_analyzer.as_ref().and_then(|analyzer| {
+        DecoratorMetadata::new(
+            bindings.scoping(),
+            &string_consts,
+            Some(analyzer),
+            path,
+            strict_by_default(options),
+        )
+    });
     #[cfg(feature = "cross_file_elision")]
     let scope = JitDecoratorScope {
         metadata: decorator_metadata.as_ref().map(|types| types as &dyn TypeMetadata),
@@ -5172,7 +5189,7 @@ fn transform_angular_file_jit(
             &parser_ret.program,
             &declared_classes,
             None,
-            semantic.scoping(),
+            bindings.scoping(),
             analyzer,
             path,
         )
@@ -5209,6 +5226,16 @@ fn transform_angular_file_jit(
 
     for site in collector.classes {
         let class = site.class;
+        // A nested class starts after the statement it is in.
+        let is_nested = parser_ret
+            .program
+            .body
+            .binary_search_by_key(&site.stmt_start, |stmt| stmt.span().start)
+            .is_err();
+        let scope = JitDecoratorScope {
+            bindings: is_nested.then_some(&bindings as &dyn FileBindings),
+            ..scope
+        };
         let angular = find_angular_decorator(class, &import_map, &string_consts, scope);
         // A class exported from a namespace becomes `let X = class X` with an
         // `NS.X = X`. When the body declares a value named `NS` too
@@ -5216,12 +5243,12 @@ fn transform_angular_file_jit(
         // its renamed parameter instead (`N_1.N = N`). The placeholder becomes
         // that parameter once `strip_typescript` lowers the namespace.
         let namespace = match site.namespace {
-            Some(namespace) if namespace_name_is_shadowed(semantic.scoping(), namespace) => Some(
+            Some(namespace) if namespace_name_is_shadowed(bindings.scoping(), namespace) => Some(
                 namespace_param_placeholder
                     .get_or_insert_with(|| jit_placeholder_name(source, "__ngNamespace"))
                     .clone(),
             ),
-            Some(namespace) => Some(namespace.name.to_string()),
+            Some(namespace) => Some(namespace.id.name.to_string()),
             None => None,
         };
 
@@ -5292,7 +5319,7 @@ fn transform_angular_file_jit(
         info.self_alias = JitSelfAlias::new(
             class,
             &parser_ret.program,
-            semantic.scoping(),
+            || bindings.scoping(),
             &string_consts,
             &mut key_temps,
         );
@@ -6363,7 +6390,7 @@ fn transform_angular_file_aot(
                 info.self_alias = JitSelfAlias::new(
                     class,
                     &parser_ret.program,
-                    semantic.scoping(),
+                    || semantic.scoping(),
                     string_consts,
                     &mut jit_key_temps,
                 );
