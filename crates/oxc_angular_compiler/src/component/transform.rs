@@ -5474,8 +5474,9 @@ fn transform_angular_file_jit(
         let mut enum_reads = signal_debug_name::SignalDebugNames::default();
         let (sites, unused_aliases) =
             super::ambient_enum_reads::collect_local_reads(&parser_ret.program, bindings.scoping());
+        let sites = sites.iter();
         #[cfg(feature = "cross_file_elision")]
-        let sites = sites.iter().chain(imported_enum_reads.iter().flat_map(|reads| &reads.sites));
+        let sites = sites.chain(imported_enum_reads.iter().flat_map(|reads| &reads.sites));
         for site in sites {
             let text = super::ambient_enum_reads::inlined_text(site, source);
             enum_reads.add_inlined_read(site.span, text, site.value.clone());
