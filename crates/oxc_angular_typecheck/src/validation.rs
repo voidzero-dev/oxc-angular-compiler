@@ -264,9 +264,8 @@ struct List<'c> {
 impl List<'_> {
     /// `Reference.getIdentityInExpression`.
     fn identity_in_expression(&self, reference: &Reference<'_>) -> Option<SourceRange> {
-        // The place is that of a constant if this has the class in a list. Without an identifier in
-        // the list it is all of the list, or a property access.
-        let (file, place) = reference.place?;
+        // The place is all of the list if that is a constant.
+        let (file, place) = reference.place.filter(|(_, place)| *place != self.range)?;
         let is_in_list = file == self.class.file
             && self.range.start <= place.start
             && place.end <= self.range.end;

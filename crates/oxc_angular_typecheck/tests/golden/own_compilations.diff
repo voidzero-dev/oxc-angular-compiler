@@ -27,11 +27,6 @@
 +Error TS2322 at /test.ts:597+12: Type 'HTMLDivElement' is not assignable to type 'ElementRef<HTMLInputElement> | HTMLInputElement'.
 +  Type 'HTMLDivElement' is missing the following properties from type 'HTMLInputElement': accept, alt, autocomplete, capture, and 55 more.
 
-### template_typecheck: ngtsc type checking unused standalone imports should report unused imports coming from an array used as the `imports` initializer
-@@ -1 +1 @@
--Warning NG8113 at /test.ts:177+9: UnusedDir is not used within the template of MyComp
-+Warning NG8113 at /test.ts:385+7: UnusedDir is not used within the template of MyComp
-
 ### host_bindings_type_check: type checking of host bindings should check host event listeners
 @@ -1,2 +1 @@
 -Error TS2345 at /test.ts:172+6: Argument of type 'PointerEvent' is not assignable to parameter of type 'KeyboardEvent'.
