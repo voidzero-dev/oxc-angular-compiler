@@ -62,6 +62,7 @@ fn milliseconds(time: Duration) -> f64 {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
     tsrs_core::allocator::init_mimalloc();
     let mut arguments: Vec<String> = std::env::args().skip(1).collect();
     let mut flag = |name: &str| {
