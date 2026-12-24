@@ -516,6 +516,8 @@ pub struct HtmlToR3Transform<'a> {
     binding_parser: BindingParser<'a>,
     /// Whether an attribute cannot be translated (see [`Self::i18n_errors`]).
     has_i18n_error: bool,
+    /// Whether the parser found an error in any expression.
+    has_expression_errors: bool,
     /// The errors of Angular's binding parser. All of a template's come before `errors`
     /// (`bindingParser.errors.concat(transformer.errors)`).
     /// Uses std::vec::Vec since ParseError contains Drop types (Arc, String).
@@ -629,6 +631,7 @@ impl<'a> HtmlToR3Transform<'a> {
             )
             .with_template(source_text),
             has_i18n_error: false,
+            has_expression_errors: false,
             binding_errors: std::vec::Vec::new(),
             errors: std::vec::Vec::new(),
             too_many_cases: None,
@@ -3257,7 +3260,8 @@ impl<'a> HtmlToR3Transform<'a> {
             None => (None, None),
         };
         if let (Some(track_by), Some(span)) = (&track_by, track_keyword_span) {
-            // Before 20.3.5 ngtsc throws "Pipes are not allowed in this context" when it emits this.
+            // Before 20.3.5 ngtsc throws "Pipes are not allowed in this context" when it emits this,
+            // which is not when it only checks types.
             if contains_pipe(&track_by.ast) {
                 errors.push(("Cannot use pipes in track expressions".to_string(), span));
             }
@@ -4634,9 +4638,12 @@ impl<'a> HtmlToR3Transform<'a> {
         // assignment `name = $event`: the $event reference and TwoWayBindingSetExpr are created
         // in the ingest phase.
         let handler = self.parse_event_expression(&attr.value, handler_span);
+        let has_earlier_errors = self.has_expression_errors
+            && self.angular_version.is_some_and(|v| !v.forgets_expression_errors());
         // A target that `$event` cannot be written to (`a + b`, `a?.b`) is an error, unless
         // parsing already reported one (`isValid` upstream).
         if self.binding_errors.len() == errors_before
+            && !has_earlier_errors
             && !is_allowed_assignment_event(
                 &handler,
                 AssignmentTargetRules::new(self.angular_version),
@@ -4760,6 +4767,7 @@ impl<'a> HtmlToR3Transform<'a> {
             );
 
             // Angular reports them at the whole attribute.
+            self.has_expression_errors |= !result.errors.is_empty();
             for error in result.errors {
                 self.report_binding_error(&error, attr.span);
             }
@@ -5464,6 +5472,7 @@ impl<'a> HtmlToR3Transform<'a> {
         span: Span,
     ) {
         let span = self.without_leading_trivia(span);
+        self.has_expression_errors |= !errors.is_empty();
         for error in errors {
             if !error.span.start.file.content.is_empty() {
                 self.binding_errors.push(error);

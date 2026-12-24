@@ -1117,6 +1117,13 @@ impl AngularVersion {
         self.cmp_release(&Self::new(22, 3, 2)).is_ge()
     }
 
+    /// Check if the parser of a template forgets the errors of one binding before the next one
+    /// (v20.1.0-next.0+, `angular/angular@5a76826d26`). Before, no later two-way binding is found
+    /// to be valid.
+    pub fn forgets_expression_errors(&self) -> bool {
+        self.fixed_since(&[Self::new(20, 1, 0).with_prerelease(Prerelease::Next(0))])
+    }
+
     /// Check if a class that another one extends is a use of its import, so that
     /// `@Component.deferredImports` can't defer it (v22.1.2+ / v22.2.0-next.2+,
     /// `angular/angular@8d6c925399`). Before, `extends` is taken for a type.

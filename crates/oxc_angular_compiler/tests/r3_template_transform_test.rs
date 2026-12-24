@@ -1221,6 +1221,19 @@ mod events {
         let next = |major, minor, n| {
             AngularVersion::new(major, minor, 0).with_prerelease(Prerelease::Next(n))
         };
+        // No target is checked once an expression has an error: before 20.1.0-next.0.
+        for (version, count) in
+            [(AngularVersion::new(20, 0, 7), 1), (next(20, 1, 0), 2), (next(22, 3, 0), 2)]
+        {
+            for html in [
+                r#"<div [(prop)]="a; b"></div>"#,
+                r#"<div [id]="a; b"></div><div [(prop)]="a + b"></div>"#,
+                r#"<div *id="a b"></div><div [(prop)]="a + b"></div>"#,
+            ] {
+                let errors = get_transform_errors_with_version(html, version);
+                assert_eq!(errors.len(), count, "{html} in {version:?}: {errors:?}");
+            }
+        }
         // `?.` anywhere on the target: from 20.1.4 and 20.2.0-next.3 (angular/angular#62852).
         for version in
             [AngularVersion::new(20, 0, 7), AngularVersion::new(20, 1, 3), next(20, 2, 2)]
