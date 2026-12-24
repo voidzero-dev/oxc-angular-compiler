@@ -2545,6 +2545,7 @@ fn enclosing_reads(
     struct LocalReads<'s> {
         scoping: &'s oxc_semantic::Scoping,
         class_span: Span,
+        class_name: Option<Span>,
         // Reading a constructor parameter type: the DI token.
         types: bool,
         // Inside a namespace, whose other bodies can declare a name oxc finds
@@ -2568,11 +2569,14 @@ fn enclosing_reads(
             if !self.types && reference.is_type() {
                 return;
             }
-            // The class's own name and bindings inside the metadata
-            // (`useFactory: (dep) => ...`) are not the enclosing scope's.
+            // Bindings inside the metadata (`useFactory: (dep) => ...`) are not
+            // the enclosing scope's. The class's own name is, but it only
+            // matters when the file has another binding of that name.
             let span = scoping.symbol_span(symbol);
             if scoping.symbol_scope_id(symbol) == scoping.root_scope_id()
-                || (self.class_span.start <= span.start && span.end <= self.class_span.end)
+                || (self.class_span.contains_inclusive(span)
+                    && !(self.class_name == Some(span)
+                        && scoping.get_root_binding(it.name).is_some()))
             {
                 return;
             }
@@ -2588,7 +2592,8 @@ fn enclosing_reads(
                 && let Some(reference) = id.reference_id.get()
                 && let Some(symbol) = self.scoping.get_reference(reference).symbol_id()
                 && self.scoping.symbol_scope_id(symbol) != self.scoping.root_scope_id()
-                && !self.class_span.contains_inclusive(self.scoping.symbol_span(symbol))
+                && let span = self.scoping.symbol_span(symbol)
+                && (self.class_name == Some(span) || !self.class_span.contains_inclusive(span))
             {
                 self.found = EnclosingReads::Values;
             }
@@ -2604,6 +2609,7 @@ fn enclosing_reads(
     let mut reads = LocalReads {
         scoping,
         class_span: class.span,
+        class_name: class.id.as_ref().map(|id| id.span),
         types: false,
         in_namespace: class.scope_id.get().is_some_and(|id| {
             scoping.scope_ancestors(id).any(|id| scoping.scope_flags(id).is_ts_module_block())

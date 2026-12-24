@@ -362,6 +362,47 @@ export function f() {
     }
 }
 
+/// ngtsc 22.3.4 names the class itself, and finds no error.
+#[test]
+fn a_nested_class_that_names_itself_is_not_the_files_binding_of_that_name() {
+    let source = r"
+import { Component, Optional, Pipe, SkipSelf, forwardRef } from '@angular/core';
+import { Tree } from './dep';
+export const used = Tree;
+@Pipe({ name: 'p', standalone: false }) export class Node {}
+export function make() {
+  @Component({ selector: 't-t', template: '' })
+  class Tree { constructor(@Optional() @SkipSelf() parent: Tree) {} }
+  @Component({ selector: 'n-n', template: '', imports: [forwardRef(() => Node)] })
+  class Node {}
+  @Component({ selector: 's-s', template: Own.tpl })
+  class Own { static tpl = '<b></b>'; }
+  return [Tree, Node, Own];
+}
+";
+    for compilation_mode in [CompilationMode::Full, CompilationMode::Partial] {
+        let code =
+            transform_with(source, &TransformOptions { compilation_mode, ..Default::default() })
+                .code;
+        assert!(!code.contains("i1."), "{code}");
+        assert_contains_all(
+            &code,
+            match compilation_mode {
+                CompilationMode::Full => &[
+                    "(__ngFactoryType__||Tree)(i0.ɵɵdirectiveInject(Tree,12))",
+                    "()=>[{type:Tree,decorators:",
+                    "i0.ɵɵdomElement(0,\"b\")",
+                ],
+                CompilationMode::Partial => &[
+                    "deps:[{token:Tree,optional:true,skipSelf:true}]",
+                    "()=>[{type:Tree,decorators:",
+                    "template:\"<b></b>\"",
+                ],
+            },
+        );
+    }
+}
+
 #[test]
 fn names_of_one_function_are_not_seen_in_another() {
     // Both classes have a scope of their own. What `one` declares hides the
@@ -1205,6 +1246,12 @@ it('errors', () => {
         errors_of(errors),
         expected.map(|(code, text)| (code.to_string(), text.to_string()))
     );
+    // Not the component of that name, which it could import.
+    let itself = r"
+@Component({ selector: 'm-m', template: '' }) class M {}
+function f() { @NgModule({ imports: [forwardRef(() => M)] }) class M {} }
+";
+    assert_eq!(errors_of(itself), [("NG6002".to_string(), "M".to_string())]);
 }
 
 #[test]
