@@ -3158,3 +3158,43 @@ export class Parent {}
         assert_eq!(compact.contains("dependencies:"), dependencies, "{code}");
     }
 }
+
+/// An interface that shares the name of the class (declaration merging) does
+/// not hide it, whichever comes first.
+#[test]
+fn class_merged_with_an_interface_is_lazy_loaded() {
+    let class = "@Component({ selector: 'app-lazy', template: 'lazy' })\nexport class LazyCmp {}";
+    let interface = "export interface LazyCmp { a: 1 }";
+    let default_class = class.replace("export class", "export default class");
+    let default_interface = interface.replace("export interface", "export default interface");
+    for (first, second, import, module, member) in [
+        (class, interface, "{ LazyCmp }", "./lazy", "LazyCmp"),
+        (interface, class, "{ LazyCmp }", "./lazy", "LazyCmp"),
+        (class, interface, "{ LazyCmp }", "./barrel", "LazyCmp"),
+        (&default_class, &default_interface, "LazyCmp", "./lazy", "default"),
+        (&default_interface, &default_class, "LazyCmp", "./lazy", "default"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        create_test_file(
+            dir.path(),
+            "app/lazy.ts",
+            &format!("import {{ Component }} from '@angular/core';\n{first}\n{second}\n"),
+        );
+        create_test_file(dir.path(), "app/barrel.ts", "export { LazyCmp } from './lazy';");
+        let result = transform(
+            &dir,
+            &format!(
+                "import {{ Component }} from '@angular/core';
+import {import} from '{module}';
+@Component({{
+    selector: 'app-parent',
+    imports: [LazyCmp],
+    template: '@defer {{ <app-lazy/> }}',
+}})
+export class Parent {{}}
+"
+            ),
+        );
+        assert_lazy(&result.code, module, member);
+    }
+}

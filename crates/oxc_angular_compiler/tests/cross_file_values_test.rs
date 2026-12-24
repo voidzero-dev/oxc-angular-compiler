@@ -760,3 +760,62 @@ import {{ generic, untyped }} from './tr';
         assert_eq!(errors, message, "{transform_text}");
     }
 }
+
+/// A type shares its name with a value (`export const X` and `export type X`),
+/// and is no other value of it, whichever comes first.
+#[test]
+fn a_type_does_not_hide_the_value_it_shares_its_name_with() {
+    let size = "export const Size = { Small: 'app-s' } as const;";
+    let size_type = "export type Size = (typeof Size)[keyof typeof Size];";
+    let size_interface = "export interface Size { a: 1 }";
+    for (first, second) in [
+        (size, size_type),
+        (size_type, size),
+        (size, size_interface),
+        (size_interface, size),
+        ("export class Size { static Small = 'no'; static readonly B = 1; }", size_interface),
+    ] {
+        let dir = TempDir::new().unwrap();
+        create_test_file(dir.path(), "app/size.ts", &format!("{first}\n{second}\n"));
+        create_test_file(dir.path(), "app/barrel.ts", "export * from './size';");
+        for module in ["./size", "./barrel"] {
+            let is_class = first.starts_with("export class");
+            let (selector, expected) =
+                if is_class { ("`b-${Size.B}`", "b-1") } else { ("Size.Small", "app-s") };
+            let result = transform(
+                &dir,
+                &format!(
+                    "import {{ Component }} from '@angular/core';
+import {{ Size }} from '{module}';
+@Component({{ selector: {selector}, template: '' }}) export class A {{}}
+"
+                ),
+                &resolve_options(),
+            );
+            assert!(!result.has_errors(), "{first} {second}: {}", error_messages(&result));
+            let call = define_call(&result.code, "A");
+            assert!(call.contains(&format!(r#"selectors:[["{expected}"]]"#)), "{call}");
+        }
+    }
+}
+
+/// The same for `export default`.
+#[test]
+fn a_default_interface_does_not_hide_the_default_class() {
+    let class = "export default class Size { static readonly B = 1; }";
+    let interface = "export default interface Size { a: 1 }";
+    for source in [format!("{class}\n{interface}\n"), format!("{interface}\n{class}\n")] {
+        let dir = TempDir::new().unwrap();
+        create_test_file(dir.path(), "app/size.ts", &source);
+        let result = transform(
+            &dir,
+            "import { Component } from '@angular/core';
+import Size from './size';
+@Component({ selector: `b-${Size.B}`, template: '' }) export class A {}
+",
+            &resolve_options(),
+        );
+        assert!(!result.has_errors(), "{source}: {}", error_messages(&result));
+        assert!(define_call(&result.code, "A").contains(r#"selectors:[["b-1"]]"#), "{source}");
+    }
+}

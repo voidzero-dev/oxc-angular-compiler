@@ -1718,15 +1718,18 @@ impl Inner {
                     );
                 // `export default <expr>` is evaluated lazily; the `"default"`
                 // local tells `eval_export` to look for the declaration.
-                exports.insert(
-                    "default".to_string(),
-                    ExportInfo {
-                        is_type_only,
-                        re_export_source: None,
-                        value_local: (!is_type_only).then(|| "default".to_string()),
-                        never_static,
-                    },
-                );
+                let info = ExportInfo {
+                    is_type_only,
+                    re_export_source: None,
+                    value_local: (!is_type_only).then(|| "default".to_string()),
+                    never_static,
+                };
+                // Like a type, a default interface doesn't replace a class.
+                if is_type_only {
+                    exports.entry("default".to_string()).or_insert(info);
+                } else {
+                    exports.insert("default".to_string(), info);
+                }
             }
             Statement::ExportAllDeclaration(decl) => {
                 // A source with a lone surrogate (`'\uD800'`) can't be resolved.
@@ -1816,13 +1819,14 @@ impl Inner {
         // A class or function evaluates to a reference to itself.
         let reference_info =
             |name: &str| ExportInfo { never_static: top_level, ..value_info(name, false) };
+        // A value of the same name is the export's value, whichever comes
+        // first (`export const X` and `export type X`).
+        let declare_type = |exports: &mut FxHashMap<String, ExportInfo>, name: &str| {
+            exports.entry(name.to_string()).or_insert_with(|| value_info(name, true));
+        };
         match decl {
-            Declaration::TSInterfaceDeclaration(d) => {
-                exports.insert(d.id.name.into_string(), value_info(&d.id.name, true));
-            }
-            Declaration::TSTypeAliasDeclaration(d) => {
-                exports.insert(d.id.name.into_string(), value_info(&d.id.name, true));
-            }
+            Declaration::TSInterfaceDeclaration(d) => declare_type(exports, &d.id.name),
+            Declaration::TSTypeAliasDeclaration(d) => declare_type(exports, &d.id.name),
             Declaration::ClassDeclaration(d) => {
                 if let Some(id) = &d.id {
                     exports.insert(id.name.into_string(), reference_info(&id.name));
