@@ -293,7 +293,7 @@ impl Scope {
 
     /// Add a statement to this scope.
     pub(crate) fn add_statement(self, tcb: &mut Context<'_, '_, '_>, statement: TcbExpr) {
-        self.data(tcb).statements.push(statement);
+        self.data(tcb).statements.push(statement.into_statement());
     }
 
     /// Get the statements. They are taken from the scope.

@@ -14,6 +14,7 @@ use super::expression::{ANGULAR_CORE, EVENT_PARAMETER, ExpressionPlace, TcbExpre
 use super::scope::Scope;
 use crate::api::TcbDirectiveMetadata;
 use crate::comments::ExpressionIdentifier;
+use crate::expression::wrap_literal_map;
 
 /// The type of `$event`.
 #[derive(Clone, Copy)]
@@ -293,9 +294,11 @@ fn push_event_handler<'t, 'a>(
         out.push_str(";\n");
     }
     // The handler can refer to `$event`.
+    let start = out.len();
     TcbExpressionTranslator::new(tcb, scope, ExpressionPlace::EventHandler)
         .translate(&event.handler, out)
         .push_to(out);
+    wrap_literal_map(out, start);
     out.push_str(";\n }");
     if has_guards {
         out.push_str(" }");

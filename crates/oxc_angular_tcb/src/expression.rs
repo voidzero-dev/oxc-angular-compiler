@@ -49,6 +49,16 @@ pub(crate) fn push_tcb_expr<'t, 'a>(
     TcbExprTranslator { resolver, config, offsets }.translate(ast, out)
 }
 
+/// Wraps what `out` has from `start` on if that is an object literal, for a place where it would be
+/// a block. It has no parentheses in the versions before [`Change::ParenthesizedLiteralMaps`], in
+/// which TypeScript adds these.
+pub(crate) fn wrap_literal_map(out: &mut String, start: usize) {
+    if out[start..].starts_with("{ ") {
+        out.insert(start, '(');
+        out.push(')');
+    }
+}
+
 struct TcbExprTranslator<'r, 't, 'a> {
     resolver: &'r mut dyn ExpressionResolver<'t, 'a>,
     config: &'r TypeCheckingConfig,
@@ -329,7 +339,9 @@ impl<'t, 'a> TcbExprTranslator<'_, 't, 'a> {
     }
 
     fn visit_literal_map(&mut self, ast: &'t LiteralMap<'a>, out: &mut String) -> Comments {
-        out.push_str("({ ");
+        let is_strict = self.config.strict_literal_types;
+        let is_wrapped = self.config.changes.has(Change::ParenthesizedLiteralMaps);
+        out.push_str(if is_wrapped || !is_strict { "({ " } else { "{ " });
         for (index, (key, value)) in ast.keys.iter().zip(&ast.values).enumerate() {
             if index > 0 {
                 out.push_str(", ");
@@ -346,11 +358,13 @@ impl<'t, 'a> TcbExprTranslator<'_, 't, 'a> {
             }
             self.print(value, out);
         }
-        out.push_str(" }");
-        if !self.config.strict_literal_types {
-            out.push_str(" as any");
+        out.push_str(if is_strict { " }" } else { " } as any" });
+        let comments = self.span(ast.source_span);
+        if !is_wrapped {
+            out.push_str(if is_strict { "" } else { ")" });
+            return comments;
         }
-        push_span(out, self.offsets.absolute_span(ast.source_span));
+        comments.push_to(out);
         out.push(')');
         Comments::NONE
     }
@@ -493,7 +507,9 @@ impl<'t, 'a> TcbExprTranslator<'_, 't, 'a> {
             parameters: &ast.parameters,
             offsets: self.offsets,
         };
+        let start = out.len();
         push_tcb_expr(&ast.body, out, &mut resolver, self.config, self.offsets).push_to(out);
+        wrap_literal_map(out, start);
         Comments::NONE
     }
 

@@ -3,6 +3,7 @@
 use oxc_angular_binder::offsets::SourceRange;
 
 use crate::comments::{CommentTriviaType, ExpressionIdentifier};
+use crate::expression::wrap_literal_map;
 
 /// The comments that follow the text of an expression.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -208,6 +209,16 @@ impl TcbExpr {
         let mut source = self.into_string();
         source.insert(0, '(');
         source.push(')');
+        Self::new(source)
+    }
+
+    /// The expression as a statement, see [`wrap_literal_map`].
+    pub(crate) fn into_statement(self) -> Self {
+        if !self.source.starts_with("{ ") {
+            return self;
+        }
+        let mut source = self.into_string();
+        wrap_literal_map(&mut source, 0);
         Self::new(source)
     }
 

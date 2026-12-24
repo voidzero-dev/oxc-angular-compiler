@@ -261,6 +261,9 @@ changes! {
 
     /// An assignment is a binary expression, whose left side has a span of its own (08ee69399).
     AssignmentsAsBinary: next(20, 1, 0);
+    /// The span of an object literal is in its parentheses, which it always has. An error at all of
+    /// it is one of what is around it (2c87f21ab).
+    ParenthesizedLiteralMaps: release(21, 2, 2);
     /// The keys of object literals have spans (473dd3e1c).
     LiteralMapKeySpans: next(21, 2, 0);
     /// `a?.b` is written as `a?.b`, not as `0 as any ? a!.b : undefined` (47fcbc470).

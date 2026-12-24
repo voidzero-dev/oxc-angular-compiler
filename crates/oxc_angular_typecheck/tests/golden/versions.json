@@ -3074,6 +3074,169 @@
    ]
  },
  {
+  "name": "unused imports that a function returns",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"later.ts\"]}",
+  "files": [
+   ["main.ts","import { Component } from '@angular/core';\nimport { group, Later } from './later';\nconst GROUPS = [group(Later)];\n@Component({ selector: 'app-a', template: '', imports: [group(Later)] }) export class A {}\n@Component({ selector: 'app-b', template: '<app-a />', imports: [group(Later), A] }) export class B {}\n@Component({ selector: 'app-c', template: '', imports: GROUPS }) export class C {}\n@Component({ selector: 'app-d', template: '<app-a />', imports: [GROUPS, A] }) export class D {}\n"],
+   ["later.ts","import { Component, Pipe } from '@angular/core';\n@Component({ selector: 'app-later', template: '' })\nexport class Later {}\n@Pipe({ name: 'later' })\nexport class LaterPipe { transform(value: number) { return value; } }\nexport function group(a: unknown) { return [a] as any; }"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG8113","category":"Warning","file":"/main.ts","span":[160,7],"message":"All imports are unused"},
+      {"code":"NG8113","category":"Warning","file":"/main.ts","span":[276,5],"message":"Later is not used within the template of B"},
+      {"code":"NG8113","category":"Warning","file":"/main.ts","span":[354,7],"message":"All imports are unused"},
+      {"code":"NG8113","category":"Warning","file":"/main.ts","span":[105,5],"message":"Later is not used within the template of D"}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "object literals",
+  "changes": ["ParenthesizedLiteralMaps","LiteralMapKeySpans"],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\n@Pipe({ name: 'p' }) export class P { transform(a: { b: 1 }, b: number) {} }\n@Component({\n  selector: 'app-main',\n  imports: [P],\n  template: `<b (click)=\"go({a: 2}); {a: missing}\" [title]=\"{a: missing}\">{{ go({}) }} {{ go(1, {a: 1}) }} {{ {a: 1} | p: {b: 2} }}</b>\n@for (a of {b: 1}; track {c: missing}) {} @if ({a: 1}; as b) { {{ b.c }} }\n<b [title]=\"$any({a: 1}).x + {a: 1}.y\"></b>`,\n})\nexport class Main {\n  go() {}\n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "21.0.9",
+     "diagnostics": [
+      {"code":2339,"category":"Error","file":"/main.ts","span":[427,7],"message":"Property 'missing' does not exist on type 'Main'."},
+      {"code":2554,"category":"Error","file":"/main.ts","span":[391,6],"message":"Expected 0 arguments, but got 1."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[404,7],"message":"Property 'missing' does not exist on type 'Main'."},
+      {"code":2554,"category":"Error","file":"/main.ts","span":[443,2],"message":"Expected 0 arguments, but got 1."},
+      {"code":2554,"category":"Error","file":"/main.ts","span":[456,1],"message":"Expected 0 arguments, but got 2."},
+      {"code":2353,"category":"Error","file":"/main.ts","span":[477,1],"message":"Object literal may only specify known properties, and '\"a\"' does not exist in type '{ b: 1; }'."},
+      {"code":2488,"category":"Error","file":"/main.ts","span":[510,6],"message":"Type '{ b: number; }' must have a '[Symbol.iterator]()' method that returns an iterator."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[528,7],"message":"Property 'missing' does not exist on type 'Main'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[567,1],"message":"Property 'c' does not exist on type '{ a: number; }'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[610,1],"message":"Property 'y' does not exist on type '{ a: number; }'."}
+     ]
+    },
+    {
+     "from": "21.2.28",
+     "to": "22.2.7",
+     "diagnostics": [
+      {"code":2339,"category":"Error","file":"/main.ts","span":[427,7],"message":"Property 'missing' does not exist on type 'Main'."},
+      {"code":2554,"category":"Error","file":"/main.ts","span":[388,10],"message":"Expected 0 arguments, but got 1."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[404,7],"message":"Property 'missing' does not exist on type 'Main'."},
+      {"code":2554,"category":"Error","file":"/main.ts","span":[440,6],"message":"Expected 0 arguments, but got 1."},
+      {"code":2554,"category":"Error","file":"/main.ts","span":[456,1],"message":"Expected 0 arguments, but got 2."},
+      {"code":2353,"category":"Error","file":"/main.ts","span":[474,1],"message":"Object literal may only specify known properties, and '\"a\"' does not exist in type '{ b: 1; }'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[528,7],"message":"Property 'missing' does not exist on type 'Main'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[567,1],"message":"Property 'c' does not exist on type '{ a: number; }'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[610,1],"message":"Property 'y' does not exist on type '{ a: number; }'."}
+     ]
+    },
+    {
+     "from": "22.3.4",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2339,"category":"Error","file":"/main.ts","span":[427,7],"message":"Property 'missing' does not exist on type 'Main'."},
+      {"code":2554,"category":"Error","file":"/main.ts","span":[388,10],"message":"Expected 0 arguments, but got 1."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[404,7],"message":"Property 'missing' does not exist on type 'Main'."},
+      {"code":2554,"category":"Error","file":"/main.ts","span":[440,6],"message":"Expected 0 arguments, but got 1."},
+      {"code":2554,"category":"Error","file":"/main.ts","span":[456,1],"message":"Expected 0 arguments, but got 2."},
+      {"code":2353,"category":"Error","file":"/main.ts","span":[474,1],"message":"Object literal may only specify known properties, and '\"a\"' does not exist in type '{ b: 1; }'."},
+      {"code":2488,"category":"Error","file":"/main.ts","span":[510,6],"message":"Type '{ b: number; }' must have a '[Symbol.iterator]()' method that returns an iterator."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[528,7],"message":"Property 'missing' does not exist on type 'Main'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[567,1],"message":"Property 'c' does not exist on type '{ a: number; }'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[610,1],"message":"Property 'y' does not exist on type '{ a: number; }'."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "object literals that are not strict",
+  "changes": ["ParenthesizedLiteralMaps"],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true,\"strictLiteralTypes\":false},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\n\n@Component({\n  selector: 'app-main',\n  imports: [],\n  template: `<b (click)=\"go({a: 2}); {a: missing}\">{{ go(1, {a: 1}) }} {{ go([1]) }}</b>`,\n})\nexport class Main {\n  go() {}\n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "21.0.9",
+     "diagnostics": [
+      {"code":2554,"category":"Error","file":"/main.ts","span":[314,6],"message":"Expected 0 arguments, but got 1."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[327,7],"message":"Property 'missing' does not exist on type 'Main'."},
+      {"code":2554,"category":"Error","file":"/main.ts","span":[343,1],"message":"Expected 0 arguments, but got 2."},
+      {"code":2554,"category":"Error","file":"/main.ts","span":[363,3],"message":"Expected 0 arguments, but got 1."}
+     ]
+    },
+    {
+     "from": "21.2.28",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2554,"category":"Error","file":"/main.ts","span":[311,10],"message":"Expected 0 arguments, but got 1."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[327,7],"message":"Property 'missing' does not exist on type 'Main'."},
+      {"code":2554,"category":"Error","file":"/main.ts","span":[343,1],"message":"Expected 0 arguments, but got 2."},
+      {"code":2554,"category":"Error","file":"/main.ts","span":[363,3],"message":"Expected 0 arguments, but got 1."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "object literals of arrow functions",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\n\n@Component({\n  selector: 'app-main',\n  imports: [],\n  template: `{{ go(() => ({a: missing})) }} {{ go({...a}, 1) }}`,\n})\nexport class Main {\n  go() {} a = {};\n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "19.2.25",
+     "diagnostics": [
+      {"code":2554,"category":"Error","file":"/main.ts","span":[306,0],"message":"Expected 0 arguments, but got 1."},
+      {"code":2554,"category":"Error","file":"/main.ts","span":[336,6],"message":"Expected 0 arguments, but got 2."},
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[299,50],"message":"Parser Error: Unexpected token ) at column 6 in [{{ go(() => ({a: missing})) }} {{ go({...a}, 1) }}] in /main.ts@9:13"},
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[299,50],"message":"Parser Error: Missing expected ) at column 8 in [{{ go(() => ({a: missing})) }} {{ go({...a}, 1) }}] in /main.ts@9:13"},
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[299,50],"message":"Parser Error: Unexpected token ')' at column 24 in [{{ go(() => ({a: missing})) }} {{ go({...a}, 1) }}] in /main.ts@9:13"},
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[299,50],"message":"Parser Error: Unexpected token ., expected identifier, keyword, or string at column 6 in [{{ go(() => ({a: missing})) }} {{ go({...a}, 1) }}] in /main.ts@9:13"}
+     ]
+    },
+    {
+     "from": "20.0.7",
+     "to": "20.0.7",
+     "diagnostics": [
+      {"code":2554,"category":"Error","file":"/main.ts","span":[302,22],"message":"Expected 0 arguments, but got 1."},
+      {"code":2554,"category":"Error","file":"/main.ts","span":[336,6],"message":"Expected 0 arguments, but got 2."},
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[299,50],"message":"Parser Error: Unexpected token ) at column 6 in [{{ go(() => ({a: missing})) }} {{ go({...a}, 1) }}] in /main.ts@9:13"},
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[299,50],"message":"Parser Error: Missing expected ) at column 8 in [{{ go(() => ({a: missing})) }} {{ go({...a}, 1) }}] in /main.ts@9:13"},
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[299,50],"message":"Parser Error: Unexpected token ')' at column 24 in [{{ go(() => ({a: missing})) }} {{ go({...a}, 1) }}] in /main.ts@9:13"},
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[299,50],"message":"Parser Error: Unexpected token ., expected identifier, keyword, or string at column 6 in [{{ go(() => ({a: missing})) }} {{ go({...a}, 1) }}] in /main.ts@9:13"}
+     ]
+    },
+    {
+     "from": "20.3.36",
+     "to": "21.0.9",
+     "diagnostics": [
+      {"code":2554,"category":"Error","file":"/main.ts","span":[302,22],"message":"Expected 0 arguments, but got 1."},
+      {"code":2554,"category":"Error","file":"/main.ts","span":[336,6],"message":"Expected 0 arguments, but got 2."},
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[299,30],"message":"Parser Error: Unexpected token ) at column 6 in [ go(() => ({a: missing})) ] in /main.ts@9:13"},
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[299,30],"message":"Parser Error: Missing expected ) at column 8 in [ go(() => ({a: missing})) ] in /main.ts@9:13"},
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[299,30],"message":"Parser Error: Unexpected token ')' at column 24 in [ go(() => ({a: missing})) ] in /main.ts@9:13"},
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[330,19],"message":"Parser Error: Unexpected token ., expected identifier, keyword, or string at column 6 in [ go({...a}, 1) ] in /main.ts@9:44"}
+     ]
+    },
+    {
+     "from": "21.2.28",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2554,"category":"Error","file":"/main.ts","span":[302,24],"message":"Expected 0 arguments, but got 1."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[316,7],"message":"Property 'missing' does not exist on type 'Main'."},
+      {"code":2554,"category":"Error","file":"/main.ts","span":[333,13],"message":"Expected 0 arguments, but got 2."}
+     ]
+    }
+   ]
+ },
+ {
   "name": "names of host bindings that are not of events",
   "changes": [],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",

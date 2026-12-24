@@ -751,6 +751,48 @@ function make() {
     },
   },
   {
+    name: 'unused imports that a function returns',
+    changes: [],
+    files: {
+      'main.ts': `import { Component } from '@angular/core';
+import { group, Later } from './later';
+const GROUPS = [group(Later)];
+@Component({ selector: 'app-a', template: '', imports: [group(Later)] }) export class A {}
+@Component({ selector: 'app-b', template: '<app-a />', imports: [group(Later), A] }) export class B {}
+@Component({ selector: 'app-c', template: '', imports: GROUPS }) export class C {}
+@Component({ selector: 'app-d', template: '<app-a />', imports: [GROUPS, A] }) export class D {}
+`,
+      'later.ts': `${LATER}export function group(a: unknown) { return [a] as any; }`,
+    },
+  },
+  {
+    name: 'object literals',
+    changes: ['ParenthesizedLiteralMaps', 'LiteralMapKeySpans'],
+    files: main(
+      `<b (click)="go({a: 2}); {a: missing}" [title]="{a: missing}">{{ go({}) }} {{ go(1, {a: 1}) }} {{ {a: 1} | p: {b: 2} }}</b>
+@for (a of {b: 1}; track {c: missing}) {} @if ({a: 1}; as b) { {{ b.c }} }
+<b [title]="$any({a: 1}).x + {a: 1}.y"></b>`,
+      {
+        imports: 'P',
+        before: "@Pipe({ name: 'p' }) export class P { transform(a: { b: 1 }, b: number) {} }",
+        body: 'go() {}',
+      },
+    ),
+  },
+  {
+    name: 'object literals that are not strict',
+    changes: ['ParenthesizedLiteralMaps'],
+    options: { angularCompilerOptions: { strictLiteralTypes: false } },
+    files: main('<b (click)="go({a: 2}); {a: missing}">{{ go(1, {a: 1}) }} {{ go([1]) }}</b>', {
+      body: 'go() {}',
+    }),
+  },
+  {
+    name: 'object literals of arrow functions',
+    changes: [],
+    files: main('{{ go(() => ({a: missing})) }} {{ go({...a}, 1) }}', { body: 'go() {} a = {};' }),
+  },
+  {
     name: 'names of host bindings that are not of events',
     changes: [],
     files: main('', {

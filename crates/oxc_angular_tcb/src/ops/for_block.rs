@@ -9,6 +9,7 @@ use super::codegen::{TcbExpr, TcbIdentifier, push_span, push_statements_block};
 use super::context::Context;
 use super::expression::{ExpressionPlace, TcbExpressionTranslator, push_tcb_expression};
 use super::scope::Scope;
+use crate::expression::wrap_literal_map;
 
 /// Appends the expression that a loop goes over.
 fn push_collection<'t, 'a>(
@@ -65,6 +66,7 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbForOfOp<'t, 'a> {
             TcbExpressionTranslator::new(tcb, loop_scope, place)
                 .translate(&track_by.ast, &mut track_expression)
                 .push_to(&mut track_expression);
+            wrap_literal_map(&mut track_expression, 0);
             track_expression
         });
 
