@@ -1228,7 +1228,7 @@ mod events {
             for html in [
                 r#"<div [(prop)]="a; b"></div>"#,
                 r#"<div [id]="a; b"></div><div [(prop)]="a + b"></div>"#,
-                r#"<div *id="a b"></div><div [(prop)]="a + b"></div>"#,
+                r#"<div *id="a +"></div><div [(prop)]="a + b"></div>"#,
             ] {
                 let errors = get_transform_errors_with_version(html, version);
                 assert_eq!(errors.len(), count, "{html} in {version:?}: {errors:?}");
