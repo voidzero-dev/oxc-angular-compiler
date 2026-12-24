@@ -428,9 +428,12 @@ impl Session {
     /// used.
     pub(crate) fn settle(&mut self) {
         let Some(before) = self.before.take() else { return };
+        let mut graph = std::mem::take(&mut self.graph);
         with_large_stack(|| {
-            lock(&self.kept).update(&before, self.program, &self.graph);
+            let inclusion = |file| self.inclusion_diagnostics(file);
+            lock(&self.kept).update(&before, self.program, &mut graph, inclusion);
         });
+        self.graph = graph;
         let files = self.program.files_by_path();
         lock(&self.cache.files).retain(|path, _| files.contains_key(path));
         self.free_dead_files();
@@ -652,7 +655,12 @@ impl Session {
     /// What is wrong with the options, such as a missing file (`getOptionsDiagnostics`). Those of
     /// [`Config::removed_options`] are not among them.
     pub fn options_diagnostics(&self) -> Vec<Diagnostic> {
-        with_large_stack(|| self.global_diagnostics())
+        if let Some(known) = &self.kept().options {
+            return known.result.clone();
+        }
+        let found = with_large_stack(|| self.global_diagnostics());
+        self.kept().options = Some(Found::new(None, found.clone(), |name| self.path(name)));
+        found
     }
 
     /// The errors in the syntax of the files (`getSyntacticDiagnostics`), in the order of the
@@ -733,7 +741,10 @@ impl Session {
             let own = self.semantic_diagnostics_of(context, checker, file);
             own.iter().map(|diagnostic| self.without_check_files(diagnostic)).collect::<Vec<_>>()
         });
-        let mut misplaced = with_large_stack(|| self.misplaced_check_files());
+        if self.kept().misplaced.is_none() {
+            let found = with_large_stack(|| self.misplaced_check_files());
+            self.kept().misplaced = Some(Found::new(None, found, |name| self.path(name)));
+        }
         let mut kept = self.kept();
         let mut others = FxHashMap::default();
         for (file, found) in unknown.into_iter().zip(found) {
@@ -741,12 +752,18 @@ impl Session {
                 others.insert(file, found);
             } else {
                 let path = file.path();
-                let found = Found::new(path, found, |name| self.path(name));
+                let inclusion = self.inclusion_diagnostics(file);
+                if !inclusion.is_empty() {
+                    kept.inclusion.insert(path.clone(), inclusion);
+                }
+                let found = Found::new(Some(path), found, |name| self.path(name));
                 kept.semantic.insert(path.clone(), found);
             }
         }
         let all = files.iter().map(|file| {
-            let mut diagnostics = misplaced.remove(file.file_name()).unwrap_or_default();
+            let misplaced = kept.misplaced.as_ref().filter(|_| is_asked(file));
+            let misplaced = misplaced.and_then(|it| it.result.get(file.file_name()));
+            let mut diagnostics = misplaced.cloned().unwrap_or_default();
             if let Some(own) = others.remove(file) {
                 diagnostics.extend(own);
             } else if let Some(own) = kept.semantic.get(file.path()) {
@@ -755,6 +772,13 @@ impl Session {
             diagnostics
         });
         all.collect()
+    }
+
+    /// The errors in a file that say why another one is in the program. They are among those of
+    /// [`Self::semantic_diagnostics`].
+    fn inclusion_diagnostics(&self, file: P<SourceFile>) -> Vec<Diagnostic> {
+        let diagnostics = self.program.get_include_processor_diagnostics(file);
+        diagnostics.iter().map(|diagnostic| self.without_check_files(diagnostic)).collect()
     }
 
     /// `ts.Program.getSemanticDiagnostics` for a file, in the order of the file.

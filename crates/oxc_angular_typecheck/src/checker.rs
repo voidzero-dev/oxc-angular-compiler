@@ -179,7 +179,7 @@ impl Session {
                 && node.is_some_and(|node| !kept.is_never_kept(self.program, node))
             {
                 let source = self.path(&file.source.name);
-                let found = Found::new(&path, found.clone(), |name| self.path(name));
+                let found = Found::new(Some(&path), found.clone(), |name| self.path(name));
                 kept.templates.insert(path, (source, found));
             }
             found

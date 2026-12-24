@@ -86,7 +86,32 @@ struct Edit {
     text: Option<String>,
 }
 
-type Step = Vec<Edit>;
+/// Edits at the same time, and what is asked of the program that follows them.
+///
+/// Only what was asked for is kept, so a program that has not been asked everything can go wrong in
+/// other ways. It is only compared with a new one if all stages are asked.
+#[derive(Clone, Debug, Default)]
+struct Step {
+    edits: Vec<Edit>,
+    stages: Vec<Stage>,
+}
+
+impl Step {
+    /// What is asked of a program before the first edit.
+    fn first(stages: &[Stage]) -> Self {
+        Self { edits: Vec::new(), stages: stages.to_vec() }
+    }
+
+    fn is_compared(&self) -> bool {
+        self.stages.len() == Stage::ALL.len()
+    }
+
+    fn ask(&self, program: &NgProgram) {
+        for &stage in &self.stages {
+            drop(program.stages().run(stage));
+        }
+    }
+}
 
 /// Where the files of a project are.
 struct World {
@@ -98,9 +123,9 @@ struct World {
 }
 
 impl World {
-    fn apply(&mut self, step: &Step) -> Changes {
+    fn apply(&mut self, edits: &[Edit]) -> Changes {
         let mut changes = Changes::default();
-        for Edit { path, text } in step {
+        for Edit { path, text } in edits {
             match text {
                 Some(text) => self.files.insert(path.clone(), text.clone()),
                 None => self.files.remove(path),
@@ -123,7 +148,7 @@ impl World {
 
     /// Has the files as they were.
     fn reset(&mut self, files: &BTreeMap<String, String>) {
-        let mut step = Step::new();
+        let mut step = Vec::new();
         for path in self.files.keys().filter(|path| !files.contains_key(*path)) {
             step.push(Edit { path: path.clone(), text: None });
         }
@@ -504,7 +529,7 @@ impl Editor {
     fn step(&mut self, files: &BTreeMap<String, String>) -> Step {
         let count = if self.random.percent(80) { 1 } else { 1 + self.random.below(4) };
         let mut files = files.clone();
-        let mut step = Step::new();
+        let mut edits = Vec::new();
         for _ in 0..count {
             let Some(edit) = std::iter::repeat_with(|| self.edit(&files)).take(50).flatten().next()
             else {
@@ -515,10 +540,20 @@ impl Editor {
             } else {
                 files.remove(&edit.path);
             }
-            step.retain(|known: &Edit| known.path != edit.path);
-            step.push(edit);
+            edits.retain(|known: &Edit| known.path != edit.path);
+            edits.push(edit);
         }
-        step
+        Step { edits, stages: self.stages().to_vec() }
+    }
+
+    fn stages(&mut self) -> &'static [Stage] {
+        let stage = self.random.below(Stage::ALL.len());
+        match self.random.below(20) {
+            0 => &[],
+            1..=3 => &Stage::ALL[..stage],
+            4..=5 => &Stage::ALL[stage..=stage],
+            _ => &Stage::ALL,
+        }
     }
 }
 
@@ -539,10 +574,9 @@ fn is_same(
 ) -> bool {
     world.reset(start);
     let mut program = open(&world.overlay, project, options);
-    describe(&program);
     for step in steps {
-        program = program.update(&world.apply(step));
-        describe(&program);
+        program = program.update(&world.apply(&step.edits));
+        step.ask(&program);
     }
     describe(&program) == describe(&open(&world.overlay, project, options))
 }
@@ -557,7 +591,7 @@ fn shrink(
 ) -> (BTreeMap<String, String>, Vec<Step>) {
     let state_before = |count: usize| {
         let mut files = start.clone();
-        for Edit { path, text } in steps[..count].iter().flatten() {
+        for Edit { path, text } in steps[..count].iter().flat_map(|step| &step.edits) {
             match text {
                 Some(text) => files.insert(path.clone(), text.clone()),
                 None => files.remove(path),
@@ -565,21 +599,16 @@ fn shrink(
         }
         files
     };
+    let steps_from = |at: usize| {
+        let first = (at > 0).then(|| Step::first(&Stage::ALL));
+        first.into_iter().chain(steps[at..].iter().cloned()).collect::<Vec<_>>()
+    };
     // From how late a start it can still be seen.
-    let mut count = 1;
-    while count < steps.len()
-        && is_same(
-            world,
-            project,
-            options,
-            &state_before(steps.len() - count),
-            &steps[steps.len() - count..],
-        )
-    {
-        count = (count * 2).min(steps.len());
+    let mut at = steps.len() - 1;
+    while at > 0 && is_same(world, project, options, &state_before(at), &steps_from(at)) {
+        at = steps.len().saturating_sub(2 * (steps.len() - at));
     }
-    let start = state_before(steps.len() - count);
-    let mut steps = steps[steps.len() - count..].to_vec();
+    let (start, mut steps) = (state_before(at), steps_from(at));
     let mut size = steps.len() / 2;
     while size > 0 {
         let mut at = 0;
@@ -612,17 +641,25 @@ fn follow(
 ) -> Statistics {
     let start = world.files.clone();
     let mut program = open(&world.overlay, project, options);
-    describe(&program);
     let candidates = candidates(world, project, &program);
     let mut editor = Editor { random: Random::new(seed), originals: start.clone(), candidates };
-    let mut steps: Vec<Step> = Vec::new();
+    let first = Step::first(editor.stages());
+    first.ask(&program);
+    let mut steps = vec![first];
     let mut statistics = Statistics::default();
     for index in 0..count {
         let step = editor.step(&world.files);
-        let changes = world.apply(&step);
-        steps.push(step);
+        let changes = world.apply(&step.edits);
         let lap = Instant::now();
         program = program.update(&changes);
+        // The last one is always compared.
+        if !step.is_compared() && index + 1 < count {
+            step.ask(&program);
+            statistics.updates += lap.elapsed();
+            steps.push(step);
+            continue;
+        }
+        steps.push(step);
         let actual = describe(&program);
         statistics.updates += lap.elapsed();
         let lap = Instant::now();
@@ -636,20 +673,21 @@ fn follow(
         let (start, steps) = shrink(world, project, options, &start, &steps);
         let mut files = start.clone();
         let mut report = String::new();
-        for (number, Edit { path, text }) in
-            steps.iter().enumerate().flat_map(|(at, step)| step.iter().map(move |edit| (at, edit)))
-        {
-            let before = files.get(path).cloned().unwrap_or_default();
-            let what = if text.is_some() { "changes" } else { "removes" };
-            let after = text.clone().unwrap_or_default();
-            writeln!(report, "step {number} {what} {path}\n{}", diff(&before, &after)).unwrap();
-            files.insert(path.clone(), after);
+        for (number, step) in steps.iter().enumerate() {
+            for Edit { path, text } in &step.edits {
+                let before = files.get(path).cloned().unwrap_or_default();
+                let what = if text.is_some() { "changes" } else { "removes" };
+                let after = text.clone().unwrap_or_default();
+                writeln!(report, "step {number} {what} {path}\n{}", diff(&before, &after)).unwrap();
+                files.insert(path.clone(), after);
+            }
+            writeln!(report, "step {number} asks {:?}", step.stages).unwrap();
         }
         world.reset(&start);
         let mut program = open(&world.overlay, project, options);
         for step in &steps {
-            describe(&program);
-            program = program.update(&world.apply(step));
+            program = program.update(&world.apply(&step.edits));
+            step.ask(&program);
         }
         let shrunk = diff(&describe(&open(&world.overlay, project, options)), &describe(&program));
         panic!(
@@ -952,6 +990,32 @@ export class Main { name: string = some; count: number = later; }
     watched.follow("no sources", &sources);
     watched.write("src/main.ts", main);
     expect_codes(&watched.follow("one again", &["src/main.ts"]), &["TS2307"], &[]);
+}
+
+/// Errors in the options end the compilation, so that nothing else is known when a file goes.
+#[test]
+fn follows_errors_of_options() {
+    let config = r#"{ "compilerOptions": { "rootDir": "in", "types": [], "lib": ["es2022"] } }"#;
+    let overlay = Overlay::in_memory();
+    overlay.set("/project/tsconfig.json", config);
+    overlay.set("/project/other/main.ts", "export {};\n");
+    let project = "/project/tsconfig.json";
+    let mut program = Some(open(&overlay, project, &cases::one_checker()));
+    let mut change = |path: &str, text: Option<&str>| -> Vec<i32> {
+        let texts = vec![(path.to_string(), text.map(Arc::from))];
+        let changes = Changes { texts, ..Changes::default() };
+        let updated = program.take().unwrap().update(&changes);
+        program.insert(updated).stages().gather().iter().map(|diagnostic| diagnostic.code).collect()
+    };
+    let main = "/project/in/main.ts";
+    assert_eq!(change(main, Some("export const a: string = 1;\n")), [6059]);
+    assert_eq!(change(main, Some("export const a: string = 2;\n")), [6059]);
+    assert_eq!(change("/project/other/main.ts", None), [2322]);
+    assert_eq!(change("/project/in/more.ts", Some("import '../other/more';\n")), [2322, 2882]);
+    // For the file, and for its type-check file, which ngtsc has for each source.
+    let more = "/project/other/more.ts";
+    assert_eq!(change(more, Some("// @ts-nocheck\nexport {};\n")), [2322, 6059]);
+    assert_eq!(change(more, Some("export {};\n")), [2322, 6059, 6059]);
 }
 
 /// The watcher knows a file by its own path, and the program by that of a symbolic link.

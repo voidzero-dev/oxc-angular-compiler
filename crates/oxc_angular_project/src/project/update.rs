@@ -32,6 +32,10 @@ pub struct Update {
     /// [`Project::sources`]: those that changed, those with [`Dependencies`] that mean something
     /// else now, and those whose dependencies are not known.
     pub affected: Vec<FileId>,
+    /// Whether a file means something else to others now, or there are other source files. If not,
+    /// [`Registry::class_diagnostics`] finds the same in all classes of files that are not
+    /// affected, but for the places in files that changed.
+    pub has_other_meaning: bool,
 }
 
 /// What happened to the files of a project.
@@ -141,7 +145,8 @@ impl Project {
             known.eq(sources.iter().map(String::as_str))
         };
         let sources = sources.filter(|sources| !is_same(&self.sources, sources));
-        if !changes.altered.is_empty() || sources.is_some() {
+        let has_other_sources = sources.is_some();
+        if !changes.altered.is_empty() || has_other_sources {
             let declarations = self.declarations.take();
             if let Some(sources) = sources {
                 let known: Vec<FileId> = self.sources.clone();
@@ -157,6 +162,10 @@ impl Project {
                 self.files.slot_mut(file).dependencies = OnceLock::new();
             }
         }
+        update.has_other_meaning = !changes.altered.is_empty()
+            || !changes.completed.is_empty()
+            || has_other_sources
+            || all_check_files;
         update.affected = self.take_affected(&changes);
         update
     }

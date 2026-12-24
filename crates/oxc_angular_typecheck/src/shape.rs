@@ -13,7 +13,8 @@
 //! - the body of a function with a return type, or without a `return` that has a value;
 //! - the body of a constructor and of a `static` block, unless it can decide the type of a property
 //!   without a type and value;
-//! - the body of a setter.
+//! - the body of a setter;
+//! - an import that only what is left out uses ([`Shown`]).
 //!
 //! Everything else stays, such as the body of a function whose type is inferred. If in doubt, a
 //! part stays: then too many files are checked again, and not too few.
@@ -36,67 +37,150 @@ pub fn is_same_shape(old: P<SourceFile>, new: P<SourceFile>) -> bool {
             && visible_text(old).zip(visible_text(new)).is_some_and(|(old, new)| old == new)
 }
 
+/// The parts of a file. `None` if it is not known what other files can notice.
+fn parts_of(file: P<SourceFile>) -> Option<Parts> {
+    // Where something is wrong, a character can be in no node. JavaScript finds types in comments
+    // and in the bodies of functions, and JSX uses the import of `React` without its name.
+    if file.script_kind() != ScriptKind::TS
+        || is_json_source_file(file)
+        || !file.diagnostics().is_empty()
+    {
+        return None;
+    }
+    let mut parts = Parts { text: file.text(), ..Parts::default() };
+    parts.visit_children(file.as_node())?;
+    parts.assigned.is_disjoint(&parts.functions).then_some(parts)
+}
+
+/// Through which imports other files can see more than the file itself.
+///
+/// The type of what a file exports is made of its visible parts. If there is no name in them that an
+/// import declares, what it leads to is only seen by the file itself, such as a service that
+/// the bodies of its functions use, or a component that is only named in a decorator.
+pub struct Shown {
+    names: FxHashSet<&'static str>,
+    /// The texts of all strings, but for those of `imports`.
+    strings: FxHashSet<&'static str>,
+    imports: Vec<Import>,
+}
+
+/// An import declaration.
+struct Import {
+    specifier: &'static str,
+    names: Vec<&'static str>,
+    /// Where it is, in bytes.
+    start: usize,
+    end: usize,
+}
+
+impl Import {
+    fn is_used(&self, names: &FxHashSet<&'static str>) -> bool {
+        self.names.iter().any(|name| names.contains(name))
+    }
+}
+
+impl Shown {
+    /// `None` if that is not known. Then everything is.
+    pub fn of(file: P<SourceFile>) -> Option<Self> {
+        let parts = parts_of(file)?;
+        Some(Self { names: parts.names, strings: parts.strings, imports: parts.imports })
+    }
+
+    /// Whether others can see something that `specifier` leads to.
+    pub fn has(&self, specifier: &str) -> bool {
+        let mut imports =
+            self.imports.iter().filter(|import| import.specifier == specifier).peekable();
+        // `export … from`, `import('…')`, or an import that is not in the text.
+        self.strings.contains(specifier)
+            || imports.peek().is_none()
+            || imports.any(|import| import.is_used(&self.names))
+    }
+}
+
 /// The text without what no other file can notice. `None` if that is not known: then any change
 /// matters.
 fn visible_text(file: P<SourceFile>) -> Option<String> {
-    let is_typescript = matches!(file.script_kind(), ScriptKind::TS | ScriptKind::TSX);
-    // Where something is wrong, a character can be in no node. JavaScript finds types in comments
-    // and in the bodies of functions.
-    if !is_typescript || is_json_source_file(file) || !file.diagnostics().is_empty() {
-        return None;
-    }
-    let text = file.text();
-    let mut parts = Parts { text, ..Parts::default() };
-    parts.visit_children(file.as_node())?;
-    if !parts.assigned.is_disjoint(&parts.functions) {
-        return None;
-    }
+    let mut parts = parts_of(file)?;
+    let text = parts.text;
     parts.places.sort_unstable_by_key(|part| part.start);
-    let mut visible = String::with_capacity(text.len());
+    let unused = parts.imports.iter().filter(|import| !import.is_used(&parts.names));
+    let mut unused = unused.peekable();
+    let mut visible = Visible::default();
     let mut end = 0;
     for part in &parts.places {
-        // The nodes of a file do not overlap.
-        write_tokens(text.get(end..part.start)?, &mut visible);
+        // The nodes of a file do not overlap, but a string can be in an import.
+        while let Some(import) = unused.next_if(|import| import.start <= part.start) {
+            visible.write_tokens(text.get(end..import.start)?);
+            visible.add_gap('\n');
+            end = import.end;
+        }
+        if part.end <= end {
+            continue;
+        }
+        visible.write_tokens(text.get(end..part.start)?);
         end = part.end;
         // Something is there. What it is does not matter.
-        visible.push_str(if part.is_hidden { "\u{0}" } else { text.get(part.start..part.end)? });
+        visible.write(if part.is_hidden { "\u{0}" } else { text.get(part.start..part.end)? });
     }
-    write_tokens(text.get(end..)?, &mut visible);
-    Some(visible)
+    visible.write_tokens(text.get(end..)?);
+    Some(visible.text)
 }
 
-/// Copies names, numbers and punctuation, with a mark for white space: a line break can end
-/// a statement.
-fn write_tokens(text: &str, to: &mut String) {
-    let mut rest = text;
-    let mut gap = None;
-    while let Some(next) = rest.chars().next() {
-        if next.is_whitespace() || next == '\u{feff}' {
-            let is_break = matches!(next, '\n' | '\r' | '\u{2028}' | '\u{2029}');
-            gap = gap.max(Some(if is_break { '\n' } else { '\t' }));
-            rest = &rest[next.len_utf8()..];
-            continue;
-        }
-        let length = if rest.starts_with("//") {
-            rest.find(['\n', '\r', '\u{2028}', '\u{2029}']).unwrap_or(rest.len())
-        } else if let Some(comment) = rest.strip_prefix("/*") {
-            comment.find("*/").map_or(rest.len(), |at| at + 4)
-        } else {
-            to.extend(gap.take());
-            to.push(next);
-            rest = &rest[next.len_utf8()..];
-            continue;
-        };
-        let comment = &rest[..length];
-        // Whoever uses it can be told so.
-        if comment.starts_with("/**") && comment.contains("@deprecated") {
-            to.push_str(comment);
-        }
-        let has_break = comment.contains(['\n', '\r', '\u{2028}', '\u{2029}']);
-        gap = gap.max(Some(if has_break { '\n' } else { '\t' }));
-        rest = &rest[length..];
+/// Names, numbers and punctuation, with a mark for white space: a line break can end a statement.
+#[derive(Default)]
+struct Visible {
+    text: String,
+    gap: Option<char>,
+}
+
+impl Visible {
+    fn add_gap(&mut self, gap: char) {
+        self.gap = self.gap.max(Some(gap));
     }
-    to.extend(gap);
+
+    fn write(&mut self, text: &str) {
+        let gap = self.gap.take().filter(|_| !self.text.is_empty());
+        self.text.extend(gap);
+        self.text.push_str(text);
+    }
+
+    fn write_tokens(&mut self, text: &str) {
+        let mut rest = text;
+        while let Some(next) = rest.chars().next() {
+            if next.is_whitespace() || next == '\u{feff}' {
+                let is_break = matches!(next, '\n' | '\r' | '\u{2028}' | '\u{2029}');
+                self.add_gap(if is_break { '\n' } else { '\t' });
+                rest = &rest[next.len_utf8()..];
+                continue;
+            }
+            let length = if rest.starts_with("//") {
+                rest.find(['\n', '\r', '\u{2028}', '\u{2029}']).unwrap_or(rest.len())
+            } else if let Some(comment) = rest.strip_prefix("/*") {
+                comment.find("*/").map_or(rest.len(), |at| at + 4)
+            } else {
+                let next;
+                (next, rest) = rest.split_at(next_length(rest));
+                self.write(next);
+                continue;
+            };
+            let comment = &rest[..length];
+            // Whoever uses it can be told so.
+            if comment.starts_with("/**") && comment.contains("@deprecated") {
+                self.write(comment);
+            }
+            let has_break = comment.contains(['\n', '\r', '\u{2028}', '\u{2029}']);
+            self.add_gap(if has_break { '\n' } else { '\t' });
+            rest = &rest[length..];
+        }
+    }
+}
+
+/// The length of a part without white space and comments.
+fn next_length(text: &str) -> usize {
+    let ends =
+        |character: char| character.is_whitespace() || character == '/' || character == '\u{feff}';
+    let mut rest = text.char_indices().skip(1);
+    rest.find(|&(_, it)| ends(it)).map_or(text.len(), |(at, _)| at)
 }
 
 /// A part of the text, in bytes, that is not made of names and punctuation.
@@ -114,6 +198,11 @@ struct Parts {
     functions: FxHashSet<&'static str>,
     /// The names that something hidden assigns to a property of.
     assigned: FxHashSet<&'static str>,
+    /// All names that are not hidden, but for those of `imports`.
+    names: FxHashSet<&'static str>,
+    /// See [`Shown`].
+    strings: FxHashSet<&'static str>,
+    imports: Vec<Import>,
 }
 
 impl Parts {
@@ -148,9 +237,16 @@ impl Parts {
     /// `None` if something is not understood.
     fn visit(&mut self, node: P<Node>) -> Option<()> {
         let hidden = match node.kind() {
-            Kind::StringLiteral
-            | Kind::NoSubstitutionTemplateLiteral
-            | Kind::TemplateHead
+            Kind::StringLiteral | Kind::NoSubstitutionTemplateLiteral => {
+                self.strings.insert(node.text());
+                return self.add(node, false);
+            }
+            Kind::Identifier => {
+                self.names.insert(node.text());
+                return Some(());
+            }
+            Kind::ImportDeclaration => return self.add_import(node),
+            Kind::TemplateHead
             | Kind::TemplateMiddle
             | Kind::TemplateTail
             | Kind::RegularExpressionLiteral
@@ -181,6 +277,46 @@ impl Parts {
             _ => None,
         };
         self.visit_children_but(node, hidden)
+    }
+
+    fn add_import(&mut self, node: P<Node>) -> Option<()> {
+        let import = node.as_import_declaration();
+        let mut names = Vec::new();
+        if let Some(clause) = import.import_clause {
+            names.extend(clause.name().and_then(identifier));
+            let bindings = clause.as_import_clause().named_bindings;
+            match bindings.map(|bindings| (bindings, bindings.kind())) {
+                Some((bindings, Kind::NamespaceImport)) => {
+                    names.extend(bindings.name().and_then(identifier));
+                }
+                Some((bindings, _)) => {
+                    let elements = bindings.elements().iter();
+                    names.extend(elements.filter_map(|element| identifier(element.name()?)));
+                }
+                None => {}
+            }
+        }
+        self.imports.push(Import {
+            specifier: import.module_specifier.text(),
+            names,
+            start: skip_trivia(self.text, node.pos().source_offset()?) as usize,
+            end: node.end().source_offset()? as usize,
+        });
+        self.add_strings(node)
+    }
+
+    /// Adds the specifier, the attributes and names such as in `import { 'a-b' as c }`.
+    fn add_strings(&mut self, node: P<Node>) -> Option<()> {
+        let mut result = Some(());
+        node.for_each_child(&mut |child| {
+            result = if child.kind() == Kind::StringLiteral {
+                self.add(child, false)
+            } else {
+                self.add_strings(child)
+            };
+            result.is_none()
+        });
+        result
     }
 
     /// Finds what `f.x = 1` in a hidden part assigns to: that can add to the type of a function.
@@ -270,7 +406,7 @@ mod tests {
     use tsrs_ast::{SourceFile, SourceFileParseOptions};
     use tsrs_core::P;
 
-    use super::is_same_shape;
+    use super::{Shown, is_same_shape};
     use crate::overlay::{Overlay, OverlayFs};
 
     fn parse(text: &str) -> P<SourceFile> {
@@ -294,6 +430,40 @@ mod tests {
     }
 
     #[test]
+    fn what_files_show_of_others() {
+        let shown = |text: &str| Shown::of(parse(text)).is_none_or(|shown| shown.has("./b"));
+        for text in [
+            "import { b } from './b'; export const a = b;",
+            "import { c as b } from './b'; export class A { private a = b(); }",
+            "import * as b from './b'; export class A { constructor(a: b.B) {} }",
+            "import b from './b'; const a = b; export function f(): typeof a { return a; }",
+            "import type { B } from './b'; export function f(b: B): void {}",
+            "import { B } from './b'; export class A extends B {}",
+            "import { b } from './b'; export const a = { b };",
+            "import { b } from './b'; export function f() { return b(); }",
+            "import { 'x' as b } from './b'; export { b };",
+            "import b = require('./b'); export type A = b.B;",
+            "export * from './b';",
+            "export { b } from './b';",
+            "export type A = import('./b').B;",
+            "export const a = () => import('./b');",
+            "/// <reference path='./b' />",
+            "import { b } from './b'; export const a = ;",
+        ] {
+            assert!(shown(text), "{text}");
+        }
+        for text in [
+            "import './b'; export const a = 1;",
+            "import { b } from './b'; export function f(): number { return b(); }",
+            "import { b } from './b'; export class A { m() { b(); } }",
+            "import { B } from './b'; @C({ imports: [B] }) export class A {}",
+            "import { b } from './b'; import { c } from './c'; export const a: number = b, d = c;",
+        ] {
+            assert!(!shown(text), "{text}");
+        }
+    }
+
+    #[test]
     fn what_other_files_do_not_see() {
         for (old, new) in [
             ("export const a = 1;", "// More\nexport const a = 1;"),
@@ -309,6 +479,14 @@ mod tests {
             ("class A { a: number = 1; }", "class A { a: number = 2 + 2; }"),
             ("@A(1) class B { @C() d = 1; }", "@A(`2`) class B { @C({ e: 1 }) d = 1; }"),
             ("const f = (): number => { return 1; };", "const f = (): number => { return 2; };"),
+            (
+                "import { a } from 'a';\nexport const b = a;",
+                "import { a } from 'a';\nimport { c } from 'c';\nimport 'd';\nexport const b = a;",
+            ),
+            (
+                "import a from 'a'; export {};",
+                "import * as b from '//b' with { type: 'x' }; export {};",
+            ),
         ] {
             assert!(!is_seen(old, new), "{old} -> {new}");
         }
@@ -318,6 +496,9 @@ mod tests {
     fn what_other_files_see() {
         for (old, new) in [
             ("export const a = 1;", "export const a = 2;"),
+            ("import { a } from 'a'; export { a };", "import { a } from 'b'; export { a };"),
+            ("import { a } from 'a'; export { a };", "import { b as a } from 'a'; export { a };"),
+            ("const a = 1; const b = 2;", "import 'a'; const a = 1; const b = 2;"),
             ("f(function (): B { return c; });", "f(function (): B { return this.c; });"),
             ("function f(): any { }", "function f(): any { return import.meta; }"),
             ("export const a = '//';", "export const a = '/*';"),

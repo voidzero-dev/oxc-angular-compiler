@@ -109,7 +109,7 @@ impl From<&str> for MessageChain {
 }
 
 /// A place in a file. Positions are UTF-16 units.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Location {
     /// The file or template.
     pub file: Arc<SourceText>,
@@ -127,7 +127,7 @@ impl Location {
 }
 
 /// `ts.DiagnosticRelatedInformation`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelatedInformation {
     /// The code; ngtsc uses 0.
     pub code: i32,
@@ -151,7 +151,7 @@ pub enum Source {
 }
 
 /// `ts.Diagnostic`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
     /// The code of TypeScript, or [`ng_error_code`] of the code of ngtsc.
     pub code: i32,
