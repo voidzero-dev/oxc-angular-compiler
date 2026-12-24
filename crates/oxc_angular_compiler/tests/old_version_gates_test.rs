@@ -528,28 +528,31 @@ fn signal_members_in_class_metadata_since_20_3_5() {
     }
 }
 
+/// The errors of a file, with the `Find more at ...` links left out.
+fn errors(source: &str, version: &str) -> Vec<String> {
+    let allocator = Allocator::default();
+    let options =
+        TransformOptions { angular_version: AngularVersion::parse(version), ..Default::default() };
+    let result = transform_angular_file(&allocator, "/x/c.ts", source, Some(&options), None);
+    let message = |error: &str| error.split(" Find more at ").next().unwrap().to_string();
+    result.diagnostics.iter().map(|d| message(&d.message)).collect()
+}
+
 /// Compared with @angular/compiler-cli@19.0.0, 20.3.0, 21.0.0 and 22.3.3; the text changed
-/// between 21.1.0-next.4 and 21.1.0-rc.0.
+/// between 21.0.6 and 21.0.7, and between 21.1.0-next.4 and 21.1.0-rc.0.
 #[test]
 fn text_for_a_missing_template() {
-    for (version, message) in [
-        ("19.0.0", "component is missing a template"),
-        ("21.1.0-next.4", "component is missing a template"),
-        (
-            "21.1.0-rc.0",
-            "@Component is missing a template. Add either a `template` or `templateUrl`",
-        ),
-    ] {
-        let allocator = Allocator::default();
-        let options = TransformOptions {
-            angular_version: AngularVersion::parse(version),
-            ..Default::default()
-        };
-        let source = "import { Component } from '@angular/core';
+    let source = "import { Component } from '@angular/core';
 @Component({ selector: 'a' }) export class A {}";
-        let result = transform_angular_file(&allocator, "/x/c.ts", source, Some(&options), None);
-        let errors: Vec<_> = result.diagnostics.iter().map(|d| d.message.to_string()).collect();
-        assert_eq!(errors, [message], "{version}");
+    for version in ["19.0.0", "21.0.6", "21.1.0-next.4"] {
+        assert_eq!(errors(source, version), ["component is missing a template"], "{version}");
+    }
+    for version in ["21.0.7", "21.0.9", "21.1.0-rc.0", "22.3.4"] {
+        assert_eq!(
+            errors(source, version),
+            ["@Component is missing a template. Add either a `template` or `templateUrl`"],
+            "{version}"
+        );
     }
 }
 

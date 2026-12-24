@@ -285,9 +285,13 @@ impl AngularVersion {
     }
 
     /// Check if a component without a template is told which fields it can have
-    /// (v21.1.0-rc.0+). Before, ngtsc says "component is missing a template".
+    /// (v21.0.7+ / v21.1.0-rc.0+). Before, ngtsc says "component is missing a
+    /// template".
     pub fn names_template_fields(&self) -> bool {
-        self.cmp_release(&Self::new(21, 1, 0).with_prerelease(Prerelease::Rc(0))).is_ge()
+        self.fixed_since(&[
+            Self::new(21, 0, 7),
+            Self::new(21, 1, 0).with_prerelease(Prerelease::Rc(0)),
+        ])
     }
 
     /// Check if `ɵsetClassMetadata` lists signal members (`input()`,
