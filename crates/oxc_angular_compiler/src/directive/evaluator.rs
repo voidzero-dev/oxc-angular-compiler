@@ -431,6 +431,12 @@ impl<'a> FileScope<'a> {
         self.home.and_then(|home| self.declaring_block(home, name))
     }
 
+    /// Whether a namespace around `span` declares the value `name`, in the body
+    /// `span` is in or as an export of another one.
+    pub(crate) fn is_exported_around(&self, span: Span, name: &str) -> bool {
+        self.block_at(span).is_some_and(|block| self.declaring_block(block, name).is_some())
+    }
+
     /// Where the type `name` is declared in the functions, blocks and
     /// namespaces around the class being compiled.
     pub(crate) fn home_type(&self, name: &str) -> Option<Span> {

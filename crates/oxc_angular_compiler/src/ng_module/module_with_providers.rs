@@ -36,6 +36,7 @@ use oxc_ast::ast::{
     TSTypeParameterDeclaration,
 };
 use oxc_ast_visit::Visit;
+use oxc_span::Span;
 use oxc_syntax::operator::LogicalOperator;
 
 use crate::directive::{
@@ -772,18 +773,19 @@ impl<'a, B: Fn(&str) -> Binding> Walker<'a, '_, '_, B> {
     }
 
     /// Whether `expr`, in a list of a nested class, names a binding that is not
-    /// the file's: one of the function, block or namespace around the class, or
-    /// one oxc finds no declaration for, which another body of the namespace can
-    /// export. A name declared after the NgModule wraps the lists (see
+    /// the file's: one of the function, block or namespace around the class, one
+    /// that another body of the namespace exports, or one oxc finds no
+    /// declaration for. A name declared after the NgModule wraps the lists (see
     /// [`Self::local_class`]).
     fn names_enclosing(&mut self, expr: &Expression<'a>) -> bool {
-        struct Names<'s> {
+        struct Names<'s, 'c> {
             scoping: &'s oxc_semantic::Scoping,
-            module: u32,
+            file: &'s crate::directive::FileScope<'c>,
+            module: Span,
             found: bool,
             late: bool,
         }
-        impl<'a> Visit<'a> for Names<'_> {
+        impl<'a> Visit<'a> for Names<'_, '_> {
             fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
                 let scoping = self.scoping;
                 let symbol = it
@@ -796,13 +798,20 @@ impl<'a, B: Fn(&str) -> Binding> Walker<'a, '_, '_, B> {
                 };
                 if scoping.symbol_scope_id(symbol) != scoping.root_scope_id() {
                     self.found = true;
-                    self.late |= scoping.symbol_span(symbol).start > self.module;
+                    self.late |= scoping.symbol_span(symbol).start > self.module.start;
+                } else {
+                    self.found |= self.file.is_exported_around(self.module, &it.name);
                 }
             }
         }
         let Some(NestedNames { scoping, .. }) = self.nested else { return false };
-        let mut names =
-            Names { scoping, module: self.module.span.start, found: false, late: false };
+        let mut names = Names {
+            scoping,
+            file: self.consts.scope(),
+            module: self.module.span,
+            found: false,
+            late: false,
+        };
         names.visit_expression(expr);
         self.wrap |= names.late;
         names.found

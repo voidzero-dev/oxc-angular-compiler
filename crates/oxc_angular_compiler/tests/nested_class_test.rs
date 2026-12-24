@@ -877,6 +877,37 @@ export namespace NS {
     );
 }
 
+/// ngtsc 22.3.4 reads `M` and `S` as `NS.M` and `NS.S`, not as the classes of
+/// the file, and finds no error.
+#[test]
+fn what_another_body_of_a_namespace_exports_hides_the_files_binding() {
+    let source = r"
+import { Component, Injectable, NgModule } from '@angular/core';
+@Component({ selector: 'm-m', template: '', standalone: false }) export class M {}
+@Injectable() export class S {}
+export namespace NS {
+  @Component({ selector: 'c-c', template: '', imports: [M] }) export class C { constructor(s: S) {} }
+  @NgModule({ imports: [M] }) export class Mod {}
+  export function f() { @Component({ selector: 'd-d', template: '', imports: [M] }) class D {} }
+}
+export namespace NS {
+  @NgModule({}) export class M {}
+  export class S {}
+}
+";
+    let code = transform(source);
+    assert_contains_all(
+        &code,
+        &[
+            "(__ngFactoryType__||C)(i0.ɵɵdirectiveInject(NS.S))",
+            "i0.ɵɵsetNgModuleScope(Mod,{imports:[NS.M]})",
+        ],
+    );
+    let partial =
+        TransformOptions { compilation_mode: CompilationMode::Partial, ..Default::default() };
+    assert_contains_all(&transform_with(source, &partial).code, &["deps:[{token:NS.S}]"]);
+}
+
 /// ngtsc 22.3.0, partial: `ɵmod` lists `nsA.ModA`, and the `.d.ts` has
 /// `[typeof i1.ModA]`.
 #[cfg(feature = "cross_file_elision")]

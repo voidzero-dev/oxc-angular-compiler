@@ -2542,19 +2542,20 @@ fn enclosing_reads(
     is_partial: bool,
 ) -> EnclosingReads {
     use oxc_ast_visit::Visit;
-    struct LocalReads<'s> {
+    struct LocalReads<'s, 'c> {
         scoping: &'s oxc_semantic::Scoping,
+        string_consts: &'s crate::directive::StringConsts<'c>,
         class_span: Span,
         class_name: Option<Span>,
         // Reading a constructor parameter type: the DI token.
         types: bool,
-        // Inside a namespace, whose other bodies can declare a name oxc finds
-        // no binding for.
+        // Inside a namespace, whose other bodies can export a name oxc finds
+        // no binding for, or that of the file's top level.
         in_namespace: bool,
         is_partial: bool,
         found: EnclosingReads,
     }
-    impl<'a> Visit<'a> for LocalReads<'_> {
+    impl<'a> Visit<'a> for LocalReads<'_, '_> {
         fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
             let scoping = self.scoping;
             let Some(reference) = it.reference_id.get().map(|id| scoping.get_reference(id)) else {
@@ -2567,6 +2568,13 @@ fn enclosing_reads(
                 return;
             };
             if !self.types && reference.is_type() {
+                return;
+            }
+            if self.in_namespace
+                && scoping.symbol_scope_id(symbol) == scoping.root_scope_id()
+                && self.string_consts.scope().is_exported_around(self.class_span, &it.name)
+            {
+                self.found = EnclosingReads::Values;
                 return;
             }
             // Bindings inside the metadata (`useFactory: (dep) => ...`) are not
@@ -2608,6 +2616,7 @@ fn enclosing_reads(
     let scoping = semantic.scoping();
     let mut reads = LocalReads {
         scoping,
+        string_consts,
         class_span: class.span,
         class_name: class.id.as_ref().map(|id| id.span),
         types: false,
