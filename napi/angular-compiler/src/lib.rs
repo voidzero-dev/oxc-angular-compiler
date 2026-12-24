@@ -42,7 +42,7 @@ use oxc_angular_compiler::{
 use oxc_diagnostics::{
     GraphicalReportHandler, GraphicalTheme, LabeledSpan, NamedSource, OxcDiagnostic,
 };
-use oxc_napi::OxcError;
+use oxc_napi::{OxcError, Severity};
 use oxc_span::Span;
 
 use one_of::OneOf;
@@ -2388,11 +2388,11 @@ impl Task for TransformAngularFileTask {
             result
         });
 
-        // Convert diagnostics to errors (for simplicity, all diagnostics become
-        // errors — a warning-severity diagnostic would be promoted, and
-        // `warnings` stays empty, so the vite plugin's `result.warnings` arm is
-        // unreachable today)
-        let errors = js_errors(&self.filename, Source::File(&source), result.diagnostics);
+        // A warning does not fail a build, as with ngtsc.
+        let (errors, warnings) =
+            js_errors(&self.filename, Source::File(&source), result.diagnostics)
+                .into_iter()
+                .partition(|error| matches!(error.severity, Severity::Error));
 
         Ok(TransformResult {
             code: result.code,
@@ -2403,7 +2403,7 @@ impl Task for TransformAngularFileTask {
             component_decorators: result.component_decorators,
             hmr_fingerprint: result.hmr_fingerprint,
             errors,
-            warnings: vec![],
+            warnings,
             missing_link_urls: result.missing_link_urls,
             unprocessed_styles: js_inline_styles(result.unprocessed_styles),
             dts_declarations: result

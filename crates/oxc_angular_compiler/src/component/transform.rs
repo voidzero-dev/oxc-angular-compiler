@@ -10998,12 +10998,7 @@ fn compile_component_full<'a>(
 
     // Collect any diagnostics from the compilation job
     // (Done after using job to avoid borrow issues).
-    // Non-error job diagnostics are collected here but discarded:
-    // `FullCompilationResult` has no diagnostics field, and downstream napi
-    // maps every `TransformResult.diagnostics` entry into `errors` while
-    // hardcoding `warnings: vec![]` — so a warning-severity diagnostic would
-    // surface as an error and the Vite plugin's `result.warnings` arm stays
-    // unreachable. Splitting warnings through is beyond this PR's scope.
+    // Those of the job that are no errors are not reported.
     diagnostics.extend(job.diagnostics);
 
     Ok(FullCompilationResult {
