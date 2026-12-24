@@ -725,9 +725,10 @@ pub struct TransformResult {
     pub hmr_fingerprint: Option<String>,
 
     /// For HMR: whether a component of the file has no HMR code, because the
-    /// Angular version can't update it (see [`HmrForm::of_component`]) or its
-    /// place in the file has no room for it. A new template or stylesheet of
-    /// the file may be for this component, which takes a reload of the page.
+    /// Angular version can't update it (see [`HmrForm::of_component`]), it is a
+    /// partial declaration, or its place in the file has no room for it. A new
+    /// template or stylesheet of the file may be for this component, which takes
+    /// a reload of the page.
     pub has_component_without_hmr: bool,
 
     /// The compiled components, in source order. Empty unless `hmr` is on.
@@ -7300,12 +7301,13 @@ fn transform_angular_file_aot(
                     let component_scopes: Option<&dyn ComponentScopes> = None;
 
                     // A component that `ɵɵreplaceMetadata` of the version can't update has no
-                    // HMR code, nor has a member of a `namespace` or `case` clause, which has
-                    // nowhere to put it.
+                    // HMR code, nor has a partial declaration, which has no definition yet, or
+                    // a member of a `namespace` or `case` clause, which has nowhere to put it.
                     let hmr_form =
                         HmrForm::of_component(options.angular_version, metadata.encapsulation);
                     let options = if options.hmr
                         && (hmr_form.is_none()
+                            || options.compilation_mode == crate::CompilationMode::Partial
                             || !site.takes_statements()
                             || nested_scopes.has_local_values(class)
                             || ambiguous_names.contains(class_name.as_str()))

@@ -204,7 +204,8 @@ payload because the path does not match `location.pathname` — but in
 The code for these updates is in the form of the installed Angular version. A
 component that this version can't update gets none, and each edit of it reloads
 the page: all components with 19.0.0, and before 19.1.2 those with a shadow root
-(`ViewEncapsulation.ShadowDom`).
+(`ViewEncapsulation.ShadowDom`). The same goes for all components of a library
+that the dev server compiles in `'partial'` mode.
 
 ### Transform Options
 

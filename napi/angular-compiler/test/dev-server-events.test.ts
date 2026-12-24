@@ -1055,6 +1055,17 @@ export class C {}
     }
   })
 
+  it('loads the page again with the declarations of a library', async () => {
+    const { code, edit } = await open({ compilationMode: 'partial', minifyComponentStyles: true })
+    expect(await code('/a.ts')).toContain('left:1px')
+    expect(await edit('b.scss', '.b { left: 2px }')).toEqual(['full-reload'])
+    expect(await code('/a.ts')).toContain('left:2px')
+    expect(await edit('b.html', 'b-2')).toEqual(['full-reload'])
+    expect(await code('/a.ts')).toContain('b-2')
+    expect(await edit('a.ts', source(A.replace('a-1', 'a-2')))).toEqual(['full-reload'])
+    expect(await code('/a.ts')).toContain('a-2')
+  })
+
   it('updates no component that a partial changes nothing of', async () => {
     const { edit, update } = await open()
     expect(await edit('_partial.scss', '$left: 2px;')).toEqual(['B'])

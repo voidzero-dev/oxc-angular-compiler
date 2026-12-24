@@ -1728,9 +1728,9 @@ export interface TransformResult {
   hmrFingerprint?: string
   /**
    * For HMR (`hmr: true`): whether a component of the file has no HMR code,
-   * because the Angular version can't update it or its place in the file
-   * has no room for it. A new template or stylesheet of the file may be for
-   * this component, which takes a reload of the page.
+   * because the Angular version can't update it, it is a partial declaration,
+   * or its place in the file has no room for it. A new template or stylesheet
+   * of the file may be for this component, which takes a reload of the page.
    */
   hasComponentWithoutHmr: boolean
   /** For HMR (`hmr: true`): the compiled components, in source order. */
