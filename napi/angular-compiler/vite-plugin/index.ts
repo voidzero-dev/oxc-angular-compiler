@@ -2601,11 +2601,13 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       transform: {
         order: 'pre',
         filter: {
-          id: ANGULAR_TS_REGEX,
+          id: { include: ANGULAR_TS_REGEX, exclude: [NODE_MODULES_REGEX, DTS_REGEX] },
         },
         async handler(code, id, options) {
-          // Skip node_modules
-          if (NODE_MODULES_REGEX.test(id)) {
+          // Skip node_modules, and declarations: ngtsc compiles none either. A plugin that
+          // bundles the declarations of a library (rolldown-plugin-dts, tsdown `dts`) makes
+          // modules of them.
+          if (NODE_MODULES_REGEX.test(id) || isDtsFile(id)) {
             return
           }
 
@@ -2668,7 +2670,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           // JIT: every app module imports the runtime compiler first (see
           // `jit`), compiled or not: `main.ts` or `app.config.ts` may import a
           // partial library before any component.
-          const importsJitCompiler = loadsJitCompiler && !id.startsWith('\0') && !isDtsFile(id)
+          const importsJitCompiler = loadsJitCompiler && !id.startsWith('\0')
           if (!hasAngularDecorator && !mayNameSignals && !mayMissDecorator && !mayExportTypes) {
             // Not compiled any more: it reads no other file through us.
             if (readerScriptDeps.has(id)) recordScriptDeps(id, [])
