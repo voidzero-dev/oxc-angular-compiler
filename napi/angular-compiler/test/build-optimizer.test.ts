@@ -6,6 +6,7 @@ import { build, normalizePath, resolveConfig, type InlineConfig, type Rolldown }
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import { buildOptimizerPlugin } from '../vite-plugin/angular-build-optimizer-plugin.js'
+import { serverEnvironmentPlugin } from '../vite-plugin/angular-server-plugin.js'
 
 let root: string
 
@@ -318,6 +319,7 @@ describe('build optimizer: ngServerMode', () => {
         logLevel: 'silent',
         mode,
         plugins: [
+          serverEnvironmentPlugin({ partial: false }),
           buildOptimizerPlugin({ jit: false, sourcemap: false, thirdPartySourcemaps: false }),
         ],
         ...config,

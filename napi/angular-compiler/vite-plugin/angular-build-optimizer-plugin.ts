@@ -4,6 +4,8 @@ import { dirname, join } from 'node:path'
 import { optimizeAngularPackage } from '#binding'
 import { createFilter, type Plugin } from 'vite'
 
+import { isServerEnvironment } from './angular-server-plugin.js'
+
 type SideEffectsFilter = (id: string) => boolean
 
 /**
@@ -152,14 +154,10 @@ export function buildOptimizerPlugin({
     // `ngServerMode` is set per environment: one config can build the browser
     // and the server bundles (`vite build --app`, `builder.buildApp`), and
     // `vite build --ssr` builds the `ssr` environment. Like the Angular CLI, a
-    // server bundle gets `true` and a production browser bundle `false`.
+    // server bundle gets `true` (from `serverEnvironmentPlugin`) and a production
+    // browser bundle `false`.
     configEnvironment(name, config) {
-      // Vite's default when `consumer` is not set.
-      const consumer = config.consumer ?? (name === 'client' ? 'client' : 'server')
-      if (consumer === 'server') {
-        return { define: { ngServerMode: 'true' } }
-      }
-      if (isProd) {
+      if (isProd && !isServerEnvironment(name, config)) {
         return { define: { ngServerMode: 'false' } }
       }
       return undefined

@@ -54,6 +54,7 @@ import { buildOptimizerPlugin } from './angular-build-optimizer-plugin.js'
 import { fileReplacementsPlugin } from './angular-file-replacements-plugin.js'
 import { jitCompilerPlugin, jitPlugin } from './angular-jit-plugin.js'
 import { angularLinkerPlugin } from './angular-linker-plugin.js'
+import { serverEnvironmentPlugin } from './angular-server-plugin.js'
 import { ssrManifestPlugin } from './angular-ssr-manifest-plugin.js'
 import { angularOptionErrors } from './utils/angular-options.js'
 import { installedAngularVersion } from './utils/angular-version.js'
@@ -3192,6 +3193,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         loadStyle: loadJitStyle,
       }),
     loadsJitCompiler && jitCompilerPlugin(workspaceRoot),
+    serverEnvironmentPlugin({ partial: pluginOptions.compilationMode === 'partial' }),
     buildOptimizerPlugin({
       jit: pluginOptions.jit,
       sourcemap: pluginOptions.sourceMap,
