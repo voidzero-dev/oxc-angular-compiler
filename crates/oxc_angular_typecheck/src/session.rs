@@ -216,7 +216,8 @@ pub struct Session {
     check_files: std::collections::BTreeSet<String>,
     overlay: Arc<Overlay>,
     cache: Arc<FileCache>,
-    program: &'static Program,
+    /// It is not to be kept: the next change frees it.
+    pub(crate) program: &'static Program,
     /// The same, for the hosts of this session.
     current: Arc<CurrentProgram>,
     /// What the programs since the last full build share.
@@ -337,7 +338,17 @@ impl Session {
 
     /// Whether a file is a type-check file.
     pub(crate) fn is_check_file(&self, file: P<SourceFile>) -> bool {
-        self.check_files.contains(file.file_name())
+        self.has_check_file(file.file_name())
+    }
+
+    /// Whether this is the path of a type-check file.
+    pub(crate) fn has_check_file(&self, name: &str) -> bool {
+        self.check_files.contains(name)
+    }
+
+    /// The files of the tsconfig.
+    pub(crate) fn root_files(&self) -> &[String] {
+        &self.config.command_line.parsed_config.file_names
     }
 
     /// The files of the project in the order of the program, without declaration files and
@@ -451,10 +462,7 @@ impl Session {
     /// What is wrong with the options, such as a missing file (`getOptionsDiagnostics`). Those of
     /// [`Config::removed_options`] are not among them.
     pub fn options_diagnostics(&self) -> Vec<Diagnostic> {
-        with_large_stack(|| {
-            let diagnostics = self.program.get_options_diagnostics();
-            diagnostics.iter().map(|diagnostic| from_tsrs(diagnostic, self)).collect()
-        })
+        with_large_stack(|| self.global_diagnostics())
     }
 
     /// The errors in the syntax of the files (`getSyntacticDiagnostics`), in the order of the
@@ -503,11 +511,12 @@ impl Session {
             .copied()
             .filter(|&file| !self.is_check_file(file))
             .collect();
+        let misplaced = with_large_stack(|| self.misplaced_check_files());
         self.check(&files, |context, checker, file| {
-            self.semantic_diagnostics_of(context, checker, file)
-                .iter()
-                .map(|diagnostic| from_tsrs(diagnostic, self))
-                .collect()
+            let mut diagnostics = misplaced.get(file.file_name()).cloned().unwrap_or_default();
+            let own = self.semantic_diagnostics_of(context, checker, file);
+            diagnostics.extend(own.iter().map(|diagnostic| self.without_check_files(diagnostic)));
+            diagnostics
         })
     }
 

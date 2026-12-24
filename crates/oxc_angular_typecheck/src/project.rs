@@ -26,7 +26,9 @@ use crate::check_file::{
 };
 use crate::compile::{Compilation, unknown_error};
 use crate::config::Config;
-use crate::diagnostic::{Category, Diagnostic, Location, RelatedInformation, ng_error_code};
+use crate::diagnostic::{
+    Category, Diagnostic, Location, MessageChain, RelatedInformation, ng_error_code,
+};
 use crate::extended::{CheckedTemplate, ExtendedTemplateChecker};
 use crate::foreign_component::analyze_foreign_component_features;
 use crate::probe::Candidate;
@@ -139,7 +141,7 @@ pub fn check_sources<'r>(
                         ..Diagnostic::global(
                             ng_error_code(error.code as u32),
                             Category::Error,
-                            error.message.as_str(),
+                            MessageChain::from_flattened(error.message.as_str()),
                         )
                     });
                 }
@@ -201,10 +203,11 @@ fn class_diagnostic(error: ProjectDiagnostic, texts: &Texts<'_>) -> Diagnostic {
         location: location(related.file, related.range),
         message: related.message.as_str().into(),
     });
+    let message = MessageChain::from_flattened(error.message.as_str());
     Diagnostic {
         location: location(error.file, error.range),
         related: related.collect(),
-        ..Diagnostic::global(ng_error_code(error.code), Category::Error, error.message.as_str())
+        ..Diagnostic::global(ng_error_code(error.code), Category::Error, message)
     }
 }
 

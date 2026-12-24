@@ -30,6 +30,25 @@ const angular = (angularCompilerOptions, compilerOptions) => ({
   ...MAIN,
 })
 const STRICT = { strictTemplates: true }
+/** A project with components inside and outside of its directory, and an error in each template. */
+const components = (compilerOptions, others) => ({
+  'app/tsconfig.json': {
+    compilerOptions,
+    angularCompilerOptions: STRICT,
+    files: ['main.ts'],
+    ...others,
+  },
+  'app/main.ts': `import {Component} from '@angular/core';
+import {Lib} from '../lib/lib';
+@Component({selector: 'app-main', template: '<lib-lib />{{ inMain }}', imports: [Lib]})
+export class Main {}
+`,
+  'lib/lib.ts': `import {Component} from '@angular/core';
+@Component({selector: 'lib-lib', template: '{{ inLib }}'})
+export class Lib {}
+`,
+  'node_modules/@angular/core/index.d.ts': 'export declare const Component: any;\n',
+})
 
 const CONFIGS = {
   // -------------------------------------------------------------------- the file
@@ -385,6 +404,52 @@ export const values: boolean[] = [from, deep];
     'c.ts': `import {a} from './a.mjs';\nexport const c: number = a;\n`,
   },
 
+  // ---------------------------------------------------- the check files of components
+  'components without rootDir': components({}),
+  'components without rootDir and noEmit': components({ noEmit: true }),
+  'components without rootDir and outDir': components({ outDir: '../dist' }),
+  'components with another rootDir': components({ rootDir: '.' }),
+  'components with another rootDir and noEmit': components({ rootDir: '.', noEmit: true }),
+  'an error in a component outside of rootDir': {
+    ...components({ rootDir: '.' }),
+    'lib/lib.ts': `import {Component} from '@angular/core';
+@Component({selector: 'lib-lib', template: ''})
+export class Lib {
+  text: string = 1;
+}
+`,
+  },
+  'all components with another rootDir': components(
+    { rootDir: '.' },
+    { files: ['main.ts', '../lib/lib.ts'] },
+  ),
+  'components with rootDir': components({ rootDir: '..', noEmit: true }),
+  'components of a composite project': components({ composite: true, rootDir: '..' }),
+  'components of a composite project without rootDir': components({ composite: true }),
+  'all components of a composite project': components(
+    { composite: true, rootDir: '..' },
+    { files: ['main.ts', '../lib/lib.ts'] },
+  ),
+  'an error in a class with an explanation and a link': {
+    ...components({}),
+    'lib/lib.ts': `import {Component} from '@angular/core';
+interface Service {}
+@Component({selector: 'lib-lib', template: ''})
+export class Lib {
+  constructor(service: Service) {}
+}
+`,
+  },
+  'a component outside of rootDir that is not checked': {
+    ...components({ rootDir: '.' }),
+    'lib/lib.ts': `// @ts-nocheck
+import {Component} from '@angular/core';
+@Component({selector: 'lib-lib', template: '{{ inLib }}'})
+export class Lib {}
+`,
+  },
+  'components with declarations': components({ declaration: true, rootDir: '..' }),
+
   // -------------------------------------------------------------- the options of Angular
   'extended diagnostics without strict templates': angular({
     strictTemplates: false,
@@ -462,8 +527,9 @@ function recordConfigs(recorder) {
         texts.push([`${PROJECT}/${file}`, text])
       }
       // As `main` of `ngc -p tsconfig.json` in the directory of the project.
+      const directory = files['app/tsconfig.json'] ? `${project}/app` : project
       const { options, rootNames, errors } = ng.readConfiguration(
-        path.join(project, 'tsconfig.json'),
+        path.join(directory, 'tsconfig.json'),
         {},
       )
       let diagnostics = errors
@@ -474,12 +540,13 @@ function recordConfigs(recorder) {
         diagnostics = performCompilation({ rootNames, options, host, emitCallback }).diagnostics
       }
       const output = compile.formatDiagnostics(diagnostics, {
-        getCurrentDirectory: () => project,
+        getCurrentDirectory: () => directory,
         getCanonicalFileName: (file) => file,
         getNewLine: () => '\n',
       })
       cases.push({
         name,
+        directory: relative(directory),
         files: texts,
         roots: rootNames.map(relative),
         errors: errors.length,

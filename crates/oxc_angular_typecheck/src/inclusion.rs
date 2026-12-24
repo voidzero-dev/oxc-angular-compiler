@@ -1,0 +1,132 @@
+//! Errors about which files a program has, as they are for a program of ngtsc.
+//!
+//! In ngtsc each source file refers to its type-check file at its start
+//! (`ngtsc/shims/src/reference_tagger.ts`), and those of root files are root files too
+//! (`ngtsc/shims/src/adapter.ts`). Here only sources with something to check have such a file, and
+//! all of them are root files. That is not the same to an error that explains why a file is there.
+
+use std::fmt::Display;
+
+use rustc_hash::{FxHashMap, FxHashSet};
+use tsrs_ast::Diagnostic as TsDiagnostic;
+use tsrs_core::P;
+use tsrs_diagnostics::{self as messages, Message};
+
+use oxc_angular_tcb::ngtsc::shim::shim_for;
+
+use crate::diagnostic::{Diagnostic, Location, MessageChain, SourceTexts, from_tsrs, message_of};
+use crate::session::Session;
+
+/// The errors that say that a file should not be there. The first argument is its name.
+static WRONG_PLACES: [&Message; 2] = [
+    &messages::FILE_0_IS_NOT_UNDER_ROOT_DIR_1_ROOT_DIR_IS_EXPECTED_TO_CONTAIN_ALL_SOURCE_FILES,
+    &messages::FILE_0_IS_NOT_LISTED_WITHIN_THE_FILE_LIST_OF_PROJECT_1_PROJECTS_MUST_LIST_ALL_FILES_OR_USE_AN_INCLUDE_PATTERN,
+];
+
+/// The file that should not be there.
+fn misplaced_file(diagnostic: &TsDiagnostic) -> Option<&str> {
+    WRONG_PLACES.iter().find(|message| message.code() == diagnostic.code())?;
+    diagnostic.message_args().first().map(String::as_str)
+}
+
+fn explanation(message: &'static Message, arguments: &[&dyn Display]) -> MessageChain {
+    message_of(&tsrs_ast::new_compiler_diagnostic(message, arguments))
+}
+
+impl Session {
+    /// `ts.Program.getOptionsDiagnostics`.
+    pub(crate) fn global_diagnostics(&self) -> Vec<Diagnostic> {
+        let diagnostics = self.program.get_options_diagnostics();
+        // See `misplaced_check_files`.
+        let is_kept = |it: &&P<TsDiagnostic>| {
+            misplaced_file(it).is_none_or(|name| !self.has_check_file(name))
+        };
+        diagnostics.iter().filter(is_kept).map(|it| self.without_check_files(it)).collect()
+    }
+
+    /// For each source file that should not be in the program, the same about its type-check file.
+    /// TypeScript finds that at the start of the source, where the reference is.
+    pub(crate) fn misplaced_check_files(&self) -> FxHashMap<String, Vec<Diagnostic>> {
+        let mut result: FxHashMap<String, Vec<Diagnostic>> = FxHashMap::default();
+        let program = self.program;
+        let sources = program.get_source_files().iter().filter(|&&file| !self.is_check_file(file));
+        let mut diagnostics = program.get_options_diagnostics();
+        diagnostics
+            .extend(sources.flat_map(|&file| program.get_include_processor_diagnostics(file)));
+        let mut roots: Option<FxHashSet<&String>> = None;
+        for diagnostic in diagnostics {
+            let Some(name) = misplaced_file(&diagnostic) else { continue };
+            let check_file = shim_for(name);
+            // Only TypeScript files have one.
+            if check_file == name || self.has_check_file(name) {
+                continue;
+            }
+            // A file with `@ts-nocheck` has no errors.
+            let file = self.file(name).filter(|&file| !program.skip_type_checking(file, false));
+            let Some(file) = file else { continue };
+            let mut message = self.misplaced_message(&diagnostic, &check_file);
+            let roots = roots.get_or_insert_with(|| self.root_files().iter().collect());
+            if roots.contains(&name.to_string()) {
+                // Two reasons.
+                message.next.push(MessageChain {
+                    next: vec![
+                        explanation(&messages::REFERENCED_VIA_0_FROM_FILE_1, &[&"", &name]),
+                        explanation(&messages::ROOT_FILE_SPECIFIED_FOR_COMPILATION, &[]),
+                    ],
+                    ..explanation(&messages::THE_FILE_IS_IN_THE_PROGRAM_BECAUSE_COLON, &[])
+                });
+            }
+            result.entry(name.to_string()).or_default().push(Diagnostic {
+                location: Some(Location::new(&self.source_text(file), 0, 0)),
+                ..Diagnostic::global(diagnostic.code(), diagnostic.category().into(), message)
+            });
+        }
+        result
+    }
+
+    /// Says of `name` what a diagnostic says of another file. tsrs does not have the name of the
+    /// tsconfig, since the options are read as `ngc` does it.
+    fn misplaced_message(&self, diagnostic: &TsDiagnostic, name: &str) -> MessageChain {
+        let project = match diagnostic.message_args().get(1) {
+            Some(directory) if !directory.is_empty() => directory,
+            _ => &self.options().config_file_path,
+        };
+        diagnostic.message().map_or_else(
+            || message_of(diagnostic),
+            |message| explanation(message, &[&name, project]),
+        )
+    }
+
+    /// Copies a diagnostic. Type-check files are no reason for a file to be in the program.
+    pub(crate) fn without_check_files(&self, diagnostic: &TsDiagnostic) -> Diagnostic {
+        let mut result = from_tsrs(diagnostic, self);
+        if let Some(name) = misplaced_file(diagnostic) {
+            result.message.text = self.misplaced_message(diagnostic, name).text;
+        }
+        let is_explanation = |chain: &P<TsDiagnostic>| {
+            chain.code() == messages::THE_FILE_IS_IN_THE_PROGRAM_BECAUSE_COLON.code()
+        };
+        let chain = diagnostic.message_chain();
+        let Some(index) = chain.iter().position(is_explanation) else { return result };
+        let is_kept = |reason: &TsDiagnostic| {
+            !reason.message_args().iter().any(|argument| self.has_check_file(argument))
+        };
+        let reasons = &mut result.message.next[index].next;
+        let mut from = chain[index].message_chain().iter();
+        let before = reasons.len();
+        reasons.retain(|_| from.next().is_none_or(|reason| is_kept(reason)));
+        if reasons.len() == before {
+            return result;
+        }
+        // One reason is not repeated if the diagnostic is where it is.
+        if reasons.len() == 1 && result.location.is_some() {
+            result.message.next.remove(index);
+        }
+        let mut from = diagnostic.related_information().iter();
+        result.related.retain(|_| {
+            let file = from.next().and_then(|related| related.file());
+            file.is_none_or(|file| !self.is_check_file(file))
+        });
+        result
+    }
+}

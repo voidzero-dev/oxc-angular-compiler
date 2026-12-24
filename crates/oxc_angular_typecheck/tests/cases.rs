@@ -52,6 +52,8 @@ type TextOf = (String, usize);
 #[serde(rename_all = "camelCase", default)]
 pub struct Case {
     pub name: String,
+    /// For a tsconfig: where it is.
+    pub directory: String,
     /// The options of the program, as in a tsconfig.
     pub options: Value,
     /// The root files.

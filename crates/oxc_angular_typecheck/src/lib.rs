@@ -22,6 +22,7 @@ pub mod extended;
 pub mod foreign_component;
 pub mod format;
 pub mod host;
+mod inclusion;
 pub mod overlay;
 pub mod probe;
 pub mod project;

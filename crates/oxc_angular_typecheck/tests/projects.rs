@@ -24,6 +24,7 @@ use oxc_angular_typecheck::host::ProgramHost;
 use oxc_angular_typecheck::{Changes, Config, Diagnostic, Overlay, Session};
 use rustc_hash::FxHashMap;
 use serde_json::Value;
+use tsrs_core::{CompilerOptions, Tristate};
 
 use crate::cases::{self, Case, Expected, File};
 use crate::sessions::resident_memory;
@@ -160,7 +161,9 @@ fn projects() {
             lap = Instant::now();
         };
         let overlay = Overlay::on_disk();
-        let config = Config::read(tsconfig, "/", None, &overlay);
+        // `ngc --noEmit`
+        let options = CompilerOptions { no_emit: Tristate::True, ..CompilerOptions::default() };
+        let config = Config::read(tsconfig, "/", Some(&options), &overlay);
         assert!(config.errors.is_empty(), "{:?}", config.errors);
         let root = config.base_path();
         let file = read(recording, &root);

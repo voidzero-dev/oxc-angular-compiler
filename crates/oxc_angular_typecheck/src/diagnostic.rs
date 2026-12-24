@@ -72,6 +72,28 @@ impl MessageChain {
         append(&mut out, self, new_line, 0);
         out
     }
+
+    /// The message whose [`flatten`](Self::flatten) with `\n` is `text`: each line that is further in
+    /// explains the one before it.
+    pub fn from_flattened(text: &str) -> Self {
+        fn append(message: &mut MessageChain, line: &str) {
+            match (line.strip_prefix("  "), message.next.last_mut()) {
+                (Some(line), Some(last)) if line.starts_with("  ") => append(last, line),
+                (Some(line), _) => message.next.push(line.into()),
+                (None, Some(last)) => append(last, line),
+                (None, None) => {
+                    message.text.push('\n');
+                    message.text.push_str(line);
+                }
+            }
+        }
+        let mut lines = text.split('\n');
+        let mut message = Self::from(lines.next().unwrap_or_default());
+        for line in lines {
+            append(&mut message, line);
+        }
+        message
+    }
 }
 
 impl From<String> for MessageChain {
@@ -284,7 +306,16 @@ pub fn sort_and_deduplicate(diagnostics: &mut Vec<Diagnostic>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{code_text, ng_error_code};
+    use super::{MessageChain, code_text, ng_error_code};
+
+    #[test]
+    fn finds_the_parts_of_a_flattened_message() {
+        let text = "one\ntwo\n  a\n    b\n    c\n  d\ne";
+        let message = MessageChain::from_flattened(text);
+        assert_eq!(message.text, "one\ntwo");
+        assert_eq!(message.next.iter().map(|it| it.next.len()).collect::<Vec<_>>(), [2, 0]);
+        assert_eq!(message.flatten("\n"), text);
+    }
 
     #[test]
     fn numbers_the_codes_of_ngtsc() {
