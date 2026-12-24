@@ -205,6 +205,30 @@ fn an_error_before_a_template_literal() {
     }
 }
 
+/// A template literal with an error before or in it still has its other parts. Expected values from
+/// `parseTemplate` of the versions named here.
+#[test]
+fn a_template_literal_with_an_error() {
+    let key = "{{ {`a${b}c`} }}";
+    const COLON: &str = "Missing expected : at column 5";
+    for version in ["19.2.17", "20.3.0"] {
+        assert_errors(key, version, &[COLON, "Unexpected token } at column 11"]);
+    }
+    for version in ["21.0.0", "21.2.0", "22.0.0", "22.2.0", "22.3.4"] {
+        let rest = ["Unexpected token } at column 8", "Unexpected token '}' at column 11"];
+        assert_errors(key, version, &[COLON, rest[0], rest[1]]);
+    }
+    // Before v20 a template literal had no tag: what comes after the inner one is skipped. A `${`
+    // without its `}` is an error since v22.2.4.
+    let nested = "{{ `a${`b${c}``d${`e${c}}f` }}";
+    assert_code(nested, "19.2.17", "ɵɵtextInterpolate(`a${`b${ctx.c}`}d`)");
+    for version in ["20.3.0", "21.2.0", "22.2.0"] {
+        assert_code(nested, version, "ɵɵtextInterpolate(`a`)");
+    }
+    const BRACE: &str = "Missing expected } at the end of the expression";
+    assert_errors(nested, "22.3.4", &[BRACE, BRACE]);
+}
+
 /// Before 20.0.0-next.2 `()` is an empty expression after its error too. Expected values from
 /// ngtsc of the versions named here.
 #[test]

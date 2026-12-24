@@ -203,6 +203,32 @@ fn inline_template_with_escapes() {
     );
 }
 
+/// In a structural directive ngtsc counts from the start of its value in the text after the entities
+/// are read: `else` is 5 columns behind its place after `&nbsp;`, and 3 after `&lt;`.
+#[test]
+fn structural_directive_with_entities() {
+    let source = component(
+        "  template: `<b *ngIf=\"&nbsp;on; else user\"></b><b *ngIf=\"on &lt; 1; else user\"></b>`,\n",
+    );
+    let result = compile(&source, &with_map());
+    let map = SourceMap::from_json_string(result.map.as_ref().unwrap()).unwrap();
+    let lines: Vec<Vec<u16>> =
+        result.code.split('\n').map(|line| line.encode_utf16().collect()).collect();
+    let bindings: Vec<_> = map
+        .get_tokens()
+        .filter_map(|token| {
+            let rest = &lines[token.get_dst_line() as usize][token.get_dst_col() as usize..];
+            let rest = String::from_utf16_lossy(rest);
+            let name = ["i0.ɵɵdomProperty(\"ngIf\"", "(\"ngIfElse\""]
+                .into_iter()
+                .find(|name| rest.starts_with(name))?;
+            Some((name, token.get_src_line() + 1, token.get_src_col() + 1))
+        })
+        .collect();
+    let (first, second) = ("i0.ɵɵdomProperty(\"ngIf\"", "(\"ngIfElse\"");
+    assert_eq!(bindings, [(first, 5, 18), (second, 5, 29), (first, 5, 53), (second, 5, 67)]);
+}
+
 /// ngtsc parses a host binding as if it were written where the class has its name.
 #[test]
 fn host_bindings() {
