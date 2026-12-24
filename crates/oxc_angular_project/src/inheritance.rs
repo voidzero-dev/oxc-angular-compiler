@@ -94,6 +94,7 @@ pub fn flatten<'p>(registry: &Registry<'p>, class: ClassId) -> Option<FlatDirect
     // The class and its base classes, with the reference that leads to each.
     let mut chain = vec![(class, own, Owner::None)];
     let mut files = vec![class.file];
+    files.extend_from_slice(&registry.directive_lists(class).host_directive_files);
     let mut is_dynamic = false;
     loop {
         let (class, ..) = chain[chain.len() - 1];
@@ -102,6 +103,8 @@ pub fn flatten<'p>(registry: &Registry<'p>, class: ClassId) -> Option<FlatDirect
             ResolvedBase::None => break,
             // A class that extends itself is an error of TypeScript; upstream does not end.
             ResolvedBase::Class(base) if chain.iter().all(|(known, ..)| *known != base.class) => {
+                // One whose host directives cannot be read is no directive.
+                files.extend_from_slice(&registry.directive_lists(base.class).host_directive_files);
                 registry.own_directive(base.class).map(|own| (base.class, own, base.owner))
             }
             ResolvedBase::Class(_) | ResolvedBase::Dynamic => None,
