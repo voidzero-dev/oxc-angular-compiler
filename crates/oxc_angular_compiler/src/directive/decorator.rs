@@ -2720,7 +2720,18 @@ fn missing_token<'a>(
                 hints,
             ));
         }
-        return None;
+        let namespace = consts.program().filter(|_| path.len() == 1);
+        let clause = namespace.and_then(|program| namespace_import_clause(program, root.as_str()));
+        return clause.map(|clause| {
+            let hints = vec![
+                (
+                    ty.span(),
+                    "This type corresponds with a namespace, which cannot be used as injection token.",
+                ),
+                (clause, "The namespace import occurs here."),
+            ];
+            (INJECT, hints)
+        });
     }
     let decls = consts.local_decls()?;
     if decls.is_type_only_token(&path, class) || decls.is_const_enum(&path) {
@@ -2734,6 +2745,19 @@ fn missing_token<'a>(
     } else {
         None
     }
+}
+
+/// The import clause (`* as X`) that imports a namespace as `local`.
+fn namespace_import_clause(program: &Program<'_>, local: &str) -> Option<Span> {
+    use oxc_ast::ast::ImportDeclarationSpecifier as Spec;
+    program.body.iter().find_map(|stmt| {
+        let Statement::ImportDeclaration(import) = stmt else { return None };
+        let specifiers = import.specifiers.as_ref()?;
+        let is_namespace =
+            |spec: &Spec| matches!(spec, Spec::ImportNamespaceSpecifier(spec) if spec.local.name == local);
+        let last = specifiers.last().filter(|spec| is_namespace(spec))?;
+        Some(Span::new(specifiers.first()?.span().start, last.span().end))
+    })
 }
 
 /// The node ngtsc's "The type-only import occurs here." points at for the

@@ -222,7 +222,9 @@ impl ClassError {
 fn chained(message: &str) -> String {
     const DYNAMIC: &str = " Value could not be determined statically.";
     const PRIVATE_MEMBER: &str = "\nUpdate the class field to be either: ";
-    let wrong = message.rfind(" Value is of type '").filter(|_| message.ends_with("'."));
+    let wrong = message.rfind(" Value is of type '");
+    let wrong = wrong.or_else(|| message.rfind(" Value is a reference to '"));
+    let wrong = wrong.filter(|_| message.ends_with("'."));
     let dynamic = message.ends_with(DYNAMIC).then(|| message.len() - DYNAMIC.len());
     match wrong.or(dynamic).or_else(|| message.find(PRIVATE_MEMBER)) {
         Some(at) => format!("{}\n  {}", &message[..at], &message[at + 1..]),
@@ -501,11 +503,7 @@ impl<'a> FileReader<'a> {
 
     /// The declarations that import what the `deferredImports` of a component name, but that code
     /// outside of such a field needs too.
-    fn kept_deferred_imports(
-        &self,
-        class: &'a Class<'a>,
-        consts: &StringConsts<'a>,
-    ) -> Vec<Span> {
+    fn kept_deferred_imports(&self, class: &'a Class<'a>, consts: &StringConsts<'a>) -> Vec<Span> {
         let implicit_standalone =
             self.options.angular_version.is_none_or(|it| it.supports_implicit_standalone());
         let deferred = |class: &'a Class<'a>, consts: &StringConsts<'a>| {
@@ -625,8 +623,10 @@ fn deferred_names<'a>(
     let mut names = Vec::new();
     for block in &blocks.properties {
         let ObjectPropertyKind::ObjectProperty(block) = block else { continue };
-        let has_name =
-            matches!(block.key, PropertyKey::StaticIdentifier(_) | PropertyKey::StaticStringLiteral(_));
+        let has_name = matches!(
+            block.key,
+            PropertyKey::StaticIdentifier(_) | PropertyKey::StaticStringLiteral(_)
+        );
         if let (true, Expression::ArrayExpression(classes)) = (has_name, &block.value) {
             let classes = classes.elements.iter().filter_map(ArrayExpressionElement::as_expression);
             names.extend(classes.filter_map(|class| {
@@ -652,9 +652,7 @@ fn import_declaration<'p, 'a>(
 
 /// The names that an import declaration binds to values, as `extractImportedSymbols` knows them: it
 /// leaves out a default import that has others with it. A namespace has no name of its module.
-fn imported_values(
-    import: &ImportDeclaration<'_>,
-) -> impl Iterator<Item = (SymbolId, bool)> {
+fn imported_values(import: &ImportDeclaration<'_>) -> impl Iterator<Item = (SymbolId, bool)> {
     let specifiers = import.specifiers.as_ref().map_or(&[][..], |names| names.as_slice());
     let is_type = import.import_kind.is_type();
     let has_others = specifiers.len() > 1;
