@@ -357,7 +357,10 @@ impl File<'_, '_> {
             }),
             constructor: Constructor::default(),
             injected: Box::default(),
+            injectable: None,
+            is_abstract: false,
             is_injectable: false,
+            has_invalid_constructor: false,
             is_undecorated: false,
             errors: Local::default(),
         }

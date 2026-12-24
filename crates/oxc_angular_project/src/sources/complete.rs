@@ -35,20 +35,32 @@ const MAX_DEPTH: u32 = 32;
 /// `None` if that is what its file has.
 pub fn complete_class(project: &Project, class: ClassId) -> Option<ClassRecord> {
     let incomplete = project.incomplete_class(class);
-    let mut record = incomplete.is_pending.then(|| read_again(project, class));
+    let record = incomplete.is_pending.then(|| read_again(project, class));
     let ClassRecord { name, injected, .. } = record.as_ref().unwrap_or(incomplete);
-    if let Some(error) = missing_token(project, class, name, injected) {
-        // Upstream stops at it, and forgets what it has found before.
-        record = Some(ClassRecord {
-            directive: None,
-            pipe: None,
-            ng_module: None,
-            is_injectable: false,
-            errors: Local(Box::new([error])),
-            ..record.unwrap_or_else(|| incomplete.clone())
-        });
+    let Some(error) = missing_token(project, class, name, injected) else { return record };
+    let mut record = record.unwrap_or_else(|| incomplete.clone());
+    // The handler that stops at it forgets what it has found before.
+    let stops = record.stops_at_missing_token();
+    let is_strict = project.options().strict_injection_parameters;
+    if let Some(injectable) = &mut record.injectable
+        && injectable.needs_constructor
+        && is_strict
+    {
+        injectable.is_registered = false;
+        injectable.needs_constructor = false;
+        injectable.errors = Local(Box::new([error.clone()]));
+        record.is_injectable = record.directive.is_some() && !stops;
+    } else if stops {
+        record.is_injectable = record.injectable.as_ref().is_some_and(|it| it.is_registered);
     }
-    record
+    record.has_invalid_constructor = is_strict && record.is_injectable;
+    if stops {
+        record.directive = None;
+        record.pipe = None;
+        record.ng_module = None;
+        record.errors = Local(Box::new([error]));
+    }
+    Some(record)
 }
 
 /// Reads a class with the values of the other files.

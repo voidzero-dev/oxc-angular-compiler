@@ -439,7 +439,10 @@ impl Case {
                 pipe: None,
                 ng_module: None,
                 errors: Local(Box::default()),
+                injectable: None,
+                is_abstract: false,
                 is_injectable: false,
+                has_invalid_constructor: false,
                 is_undecorated: false,
             }
         });

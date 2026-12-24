@@ -9,6 +9,8 @@ use crate::ids::FileId;
 pub struct Diagnostic {
     /// The code as `ErrorCode` has it, such as 2011. ngtsc reports it as -992011.
     pub code: u32,
+    /// Whether it is only a warning.
+    pub is_warning: bool,
     /// The file.
     pub file: FileId,
     /// The node.

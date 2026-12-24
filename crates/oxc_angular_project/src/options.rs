@@ -14,6 +14,10 @@ pub struct Options {
     pub angular_version: Option<AngularVersion>,
     /// The default of `@Component.preserveWhitespaces`.
     pub preserve_whitespaces: bool,
+    /// `strictInjectionParameters`
+    pub strict_injection_parameters: bool,
+    /// `strictStandalone`
+    pub strict_standalone: bool,
     /// `_enableSelectorless`.
     pub enable_selectorless: bool,
     /// The absolute `rootDirs` of the tsconfig. If it has them, ngtsc writes the import of a file

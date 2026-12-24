@@ -400,7 +400,10 @@ impl<'a> Reader<'_, '_, 'a> {
             ng_module: None,
             constructor: constructor_of(class, self.names.is_declaration_file),
             injected: Box::default(),
+            injectable: None,
+            is_abstract: class.r#abstract,
             is_injectable: false,
+            has_invalid_constructor: false,
             is_undecorated: false,
             errors: Local::default(),
         }

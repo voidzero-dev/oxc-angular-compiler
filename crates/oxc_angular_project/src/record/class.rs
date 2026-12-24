@@ -37,13 +37,22 @@ pub struct ClassRecord {
     pub pipe: Option<Box<PipeRecord>>,
     /// The metadata of an `@NgModule`.
     pub ng_module: Option<Box<NgModuleRecord>>,
+    /// What its `@Service` or `@Injectable` says. A class can have one of these together with
+    /// another decorator, and upstream reads each by itself.
+    pub injectable: Option<Box<InjectableRecord>>,
+    /// Whether it is abstract.
+    pub is_abstract: bool,
     /// The constructor.
     pub constructor: Constructor,
-    /// The types of other files that its constructor injects by. A class with metadata has none if
-    /// one of them has no value, see [`InjectedType`].
+    /// The types of other files that its constructor injects by, if somebody needs to know whether
+    /// they have a value, see [`InjectedType`].
     pub injected: Box<[InjectedType]>,
-    /// Whether it can be injected: `@Injectable`, or another decorator that makes it so.
+    /// Whether it can be injected (`InjectableClassRegistry.getInjectableMeta`): it has a decorator
+    /// that makes it so and no error that upstream stops at, or it was compiled.
     pub is_injectable: bool,
+    /// Whether it can be injected, but for a parameter of its constructor that says nothing to
+    /// inject (`ctorDeps` is `invalid`). Only with `strictInjectionParameters`.
+    pub has_invalid_constructor: bool,
     /// Whether it has members with Angular's decorators, but no decorator itself. That is an error,
     /// and the class has no metadata: what extends it is dynamic.
     pub is_undecorated: bool,
@@ -54,11 +63,38 @@ pub struct ClassRecord {
     pub errors: Local<Box<[ClassError]>>,
 }
 
+impl ClassRecord {
+    /// Whether the decorator that makes it a directive, component, pipe or NgModule needs a value
+    /// for each parameter of the constructor. A directive without a selector is for others to
+    /// extend, and can have any (`extractDirectiveMetadata`).
+    pub(crate) fn stops_at_missing_token(&self) -> bool {
+        let directive = self.directive.as_ref();
+        self.pipe.is_some()
+            || self.ng_module.is_some()
+            || directive.is_some_and(|directive| directive.selector.is_some())
+    }
+}
+
+/// What the handlers of `@Service` and `@Injectable` read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InjectableRecord {
+    /// Whether it is a `@Service`. Its constructor cannot have parameters.
+    pub is_service: bool,
+    /// Whether it is an `@Injectable` that can be injected.
+    pub is_registered: bool,
+    /// Whether it is then created with its constructor (`requiresValidCtor`).
+    pub needs_constructor: bool,
+    /// Their errors. They are not in [`ClassRecord::errors`].
+    pub errors: Local<Box<[ClassError]>>,
+}
+
 /// An error in a class.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClassError {
     /// The code as upstream's `ErrorCode` has it, such as 1010.
     pub code: u32,
+    /// Whether it is only a warning.
+    pub is_warning: bool,
     /// Where it is.
     pub place: Place,
     /// The message. The lines of a chain are each indented by two spaces more than the one before.
@@ -81,8 +117,8 @@ pub struct RelatedError {
 /// The type of a parameter of a constructor that has to be a class, or something else with a value:
 /// it is imported, and no decorator of the parameter says what to inject.
 ///
-/// If it is not, upstream stops at the class (`PARAM_MISSING_TOKEN`). The file of the class does not
-/// say so, and [`Project::class`](crate::project::Project::class) looks at the others.
+/// If it is not, upstream mostly stops at the class (`PARAM_MISSING_TOKEN`). The file of the class
+/// does not say so, and [`Project::class`](crate::project::Project::class) looks at the others.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InjectedType {
     /// The type.

@@ -91,23 +91,6 @@
 @@ -0,0 +1 @@
 +Error NG6002 at /test.ts:388+9: This import contains errors, which may affect components that depend on this NgModule.
 
-### standalone: strictStandalone flag should not allow a non-standalone component
-@@ -1 +0,0 @@
--Error NG2023 at /app.ts:83+5: Only standalone components/directives are allowed when 'strictStandalone' is enabled.
-
-### standalone: strictStandalone flag should retain metadata for non-standalone declarations
-@@ -1,2 +0,0 @@
--Error NG2023 at /app.ts:138+5: Only standalone components/directives are allowed when 'strictStandalone' is enabled.
--Error NG2023 at /app.ts:238+5: Only standalone pipes are allowed when 'strictStandalone' is enabled.
-
-### standalone: strictStandalone flag should not allow a non-standalone directive
-@@ -1 +0,0 @@
--Error NG2023 at /app.ts:83+5: Only standalone components/directives are allowed when 'strictStandalone' is enabled.
-
-### standalone: strictStandalone flag should not allow a non-standalone pipe
-@@ -1 +0,0 @@
--Error NG2023 at /app.ts:87+5: Only standalone pipes are allowed when 'strictStandalone' is enabled.
-
 ### host_directives: ngtsc host directives compilation validations should produce a diagnostic if a host directive is not a reference to a class
 @@ -1,3 +1,2 @@
  Error NG1010 at /test.ts:187+7: Host directive reference must be a class
@@ -150,18 +133,6 @@
 +Error NG6008 at /app/module.ts:187+11: Directive ExternalDir is standalone, and cannot be declared in an NgModule. Did you mean to import it instead?
 +Error NG6008 at /app/module.ts:200+11: Component MyComponent is standalone, and cannot be declared in an NgModule. Did you mean to import it instead?
 
-### service: @Service decorator should report if an @Service class has another Angular decorator
-@@ -1 +0,0 @@
--Error NG1006 at /test.ts:88+20: Cannot apply more than one Angular decorator on an @Service class.
-
-### service: @Service decorator should report if an @Service class uses constructor-based DI from its own constructor
-@@ -1 +0,0 @@
--Error NG2028 at /test.ts:111+11: @Service class cannot use constructor dependency injection. Use the `inject` function instead.
-
-### service: @Service decorator should report if an @Service class uses constructor-based DI from an inherited constructor
-@@ -1 +0,0 @@
--Error NG2028 at /test.ts:145+11: @Service class cannot use constructor dependency injection. Use the `inject` function instead.
-
 ### authoring_inputs: initializer-based input() API should error if a required input declares an initial value
 @@ -1,5 +1,4 @@
  Error TS2769 at /test.ts:156+12: No overload matches this call.
@@ -189,10 +160,6 @@
 @@ -0,0 +1 @@
 +Error NG2008 at /test.ts:126+18: Could not find stylesheet file './dir/style.scss'.
 
-### ngtsc: ngtsc behavioral tests should warn when an NgModule id is defined as module.id, and not emit it
-@@ -1 +0,0 @@
--Warning NG6100 at /test.ts:75+9: Using 'module.id' for NgModule.id is a common anti-pattern that is ignored by the Angular compiler. Find more at https://v22.angular.dev/errors/NG6100
-
 ### ngtsc: ngtsc behavioral tests should report diagnostic on the exact element in the `imports` array
 @@ -1,6 +1,6 @@
 -Error NG1010 at /test.ts:330+7: 'imports' must be an array of components, directives, pipes, or NgModules.
@@ -216,10 +183,6 @@
 ### ngtsc: ngtsc behavioral tests empty and missing selectors should not allow directives with no selector that are in NgModules
 @@ -1 +0,0 @@
 -Error NG2004 at /main.ts:73+90: Directive BaseDir has no selector, please add it!
-
-### ngtsc: ngtsc behavioral tests error handling should throw error if @Injectable has incorrect argument
-@@ -1 +0,0 @@
--Error NG1001 at /test.ts:100+9: @Injectable argument must be an object literal. Find more at https://v22.angular.dev/errors/NG1001
 
 ### ngtsc: ngtsc behavioral tests error handling should produce a diangostic if the transform function first parameter has no arguments
 @@ -1,3 +1,2 @@
@@ -270,73 +233,6 @@
 -  Value is a reference to 'toNumber'.
 +Error NG1010 at /test.ts:70+42: Input transform function cannot have multiple signatures Value is a reference to 'toNumber'.
    - Message TS0 at /test.ts:79+8: Reference is declared here.
-
-### ngtsc: ngtsc behavioral tests compiling invalid @Injectables with strictInjectionParameters = true should give a compile-time error if an invalid @Injectable is used with no arguments
-@@ -1,3 +0,0 @@
--Error NG2003 at /test.ts:148+13: No suitable injection token for parameter 'notInjectable' of class 'Test'. Find more at https://v22.angular.dev/errors/NG2003
--  Consider using the @Inject decorator to specify an injection token.
--  - Message TS0 at /test.ts:163+6: This type is not supported as injection token.
-
-### ngtsc: ngtsc behavioral tests compiling invalid @Injectables with strictInjectionParameters = true should give a compile-time error if an invalid @Injectable is used with an argument
-@@ -1,3 +0,0 @@
--Error NG2003 at /test.ts:168+13: No suitable injection token for parameter 'notInjectable' of class 'Test'. Find more at https://v22.angular.dev/errors/NG2003
--  Consider using the @Inject decorator to specify an injection token.
--  - Message TS0 at /test.ts:183+6: This type is not supported as injection token.
-
-### ngtsc: ngtsc behavioral tests compiling invalid @Injectables with strictInjectionParameters = true should report an error when using a symbol from a type-only import clause as injection token
-@@ -1,4 +0,0 @@
--Error NG2003 at /test.ts:206+5: No suitable injection token for parameter 'param' of class 'MyService'. Find more at https://v22.angular.dev/errors/NG2003
--  Consider changing the type-only import to a regular import, or use the @Inject decorator to specify an injection token.
--  - Message TS0 at /test.ts:213+8: This type is imported using a type-only import, which prevents it from being usable as an injection token.
--  - Message TS0 at /test.ts:78+15: The type-only import occurs here.
-
-### ngtsc: ngtsc behavioral tests compiling invalid @Injectables with strictInjectionParameters = true should report an error when using a symbol from a type-only import specifier as injection token
-@@ -1,4 +0,0 @@
--Error NG2003 at /test.ts:216+5: No suitable injection token for parameter 'param' of class 'MyService'. Find more at https://v22.angular.dev/errors/NG2003
--  Consider changing the type-only import to a regular import, or use the @Inject decorator to specify an injection token.
--  - Message TS0 at /test.ts:223+8: This type is imported using a type-only import, which prevents it from being usable as an injection token.
--  - Message TS0 at /test.ts:83+13: The type-only import occurs here.
-
-### ngtsc: ngtsc behavioral tests compiling invalid @Injectables with strictInjectionParameters = true should report an error when using a primitive type as injection token
-@@ -1,3 +0,0 @@
--Error NG2003 at /test.ts:149+5: No suitable injection token for parameter 'param' of class 'MyService'. Find more at https://v22.angular.dev/errors/NG2003
--  Consider using the @Inject decorator to specify an injection token.
--  - Message TS0 at /test.ts:156+6: This type is not supported as injection token.
-
-### ngtsc: ngtsc behavioral tests compiling invalid @Injectables with strictInjectionParameters = true should report an error when using a union type as injection token
-@@ -1,3 +0,0 @@
--Error NG2003 at /test.ts:222+5: No suitable injection token for parameter 'param' of class 'MyService'. Find more at https://v22.angular.dev/errors/NG2003
--  Consider using the @Inject decorator to specify an injection token.
--  - Message TS0 at /test.ts:229+13: This type is not supported as injection token.
-
-### ngtsc: ngtsc behavioral tests compiling invalid @Injectables with strictInjectionParameters = true should report an error when using an interface as injection token
-@@ -1,4 +0,0 @@
--Error NG2003 at /test.ts:193+5: No suitable injection token for parameter 'param' of class 'MyService'. Find more at https://v22.angular.dev/errors/NG2003
--  Consider using the @Inject decorator to specify an injection token.
--  - Message TS0 at /test.ts:200+9: This type does not have a value, so it cannot be used as injection token.
--  - Message TS0 at /test.ts:70+29: The type is declared here.
-
-### ngtsc: ngtsc behavioral tests compiling invalid @Injectables with strictInjectionParameters = true should report an error when using a missing type as injection token
-@@ -1,3 +0,0 @@
--Error NG2003 at /test.ts:230+5: No suitable injection token for parameter 'param' of class 'MyService'. Find more at https://v22.angular.dev/errors/NG2003
--  Consider using the @Inject decorator to specify an injection token.
--  - Message TS0 at /test.ts:237+9: This type does not have a value, so it cannot be used as injection token.
-
-### ngtsc: ngtsc behavioral tests compiling invalid @Injectables with strictInjectionParameters = true should report an error when no type is present
-@@ -1,2 +0,0 @@
--Error NG2003 at /test.ts:149+5: No suitable injection token for parameter 'param' of class 'MyService'. Find more at https://v22.angular.dev/errors/NG2003
--  Consider adding a type to the parameter or use the @Inject decorator to specify an injection token.
-
-### ngtsc: ngtsc behavioral tests compiling invalid @Injectables with strictInjectionParameters = true should give a compile-time error when a derived Directive inherits an invalid constructor
-@@ -1,2 +0,0 @@
--Error NG2016 at /test.ts:377+17: The directive ConcreteMiddleDir inherits its constructor from ParentDir, but the latter has a constructor parameter that is not compatible with dependency injection. Either add an explicit constructor to ConcreteMiddleDir or change ParentDir's constructor to use parameters that are valid for DI.
--Error NG2016 at /test.ts:481+22: The directive ConcreteDirWithoutCtor inherits its constructor from ParentDir, but the latter has a constructor parameter that is not compatible with dependency injection. Either add an explicit constructor to ConcreteDirWithoutCtor or change ParentDir's constructor to use parameters that are valid for DI.
-
-### ngtsc: ngtsc behavioral tests compiling invalid @Injectables with strictInjectionParameters = true should give a compile-time error when a derived Injectable inherits an invalid constructor
-@@ -1,3 +0,0 @@
--Error NG2016 at /test.ts:393+21: The injectable ConcreteMiddleService inherits its constructor from ParentService, but the latter has a constructor parameter that is not compatible with dependency injection. Either add an explicit constructor to ConcreteMiddleService or change ParentService's constructor to use parameters that are valid for DI.
--Error NG2016 at /test.ts:506+26: The injectable ConcreteServiceWithoutCtor inherits its constructor from ParentService, but the latter has a constructor parameter that is not compatible with dependency injection. Either add an explicit constructor to ConcreteServiceWithoutCtor or change ParentService's constructor to use parameters that are valid for DI.
--Error NG2016 at /test.ts:993+21: The injectable ProvidedInRootService inherits its constructor from ParentService, but the latter has a constructor parameter that is not compatible with dependency injection. Either add an explicit constructor to ProvidedInRootService or change ParentService's constructor to use parameters that are valid for DI.
 
 ### ngtsc: ngtsc behavioral tests unwrapping ModuleWithProviders functions should throw if ModuleWithProviders is missing its generic type argument
 @@ -1 +1,2 @@
@@ -439,17 +335,3 @@
 ### ngtsc: ngtsc behavioral tests reports a COMPONENT_RESOURCE_NOT_FOUND when style sheet link in a component's template does not exist
 @@ -1 +0,0 @@
 -Error NG2008 at /test.ts:172+13: Could not find stylesheet file './non-existent-file.css' linked from the template.
-
-### ngtsc: ngtsc behavioral tests should produce an error when standalone component is used in @NgModule.bootstrap
-@@ -1,2 +1,4 @@
- Error NG6009 at /test.ts:254+19: The `StandaloneComponent` class is a standalone component, which can not be used in the `@NgModule.bootstrap` array. Use the `bootstrapApplication` function for bootstrap instead.
-   - Message TS0 at /test.ts:220+98: The 'bootstrap' array is present on this NgModule.
-+Error NG6009 at /test.ts:254+19: The `StandaloneComponent` class is a standalone component, which can not be used in the `@NgModule.bootstrap` array. Use the `bootstrapApplication` function for bootstrap instead.
-+  - Message TS0 at /test.ts:220+98: The 'bootstrap' array is present on this NgModule.
-
-### ngtsc: ngtsc behavioral tests should produce an error when standalone component wrapped in `forwardRef` is used in @NgModule.bootstrap
-@@ -1,2 +1,4 @@
- Error NG6009 at /test.ts:283+19: The `StandaloneComponent` class is a standalone component, which can not be used in the `@NgModule.bootstrap` array. Use the `bootstrapApplication` function for bootstrap instead.
-   - Message TS0 at /test.ts:232+116: The 'bootstrap' array is present on this NgModule.
-+Error NG6009 at /test.ts:283+19: The `StandaloneComponent` class is a standalone component, which can not be used in the `@NgModule.bootstrap` array. Use the `bootstrapApplication` function for bootstrap instead.
-+  - Message TS0 at /test.ts:232+116: The 'bootstrap' array is present on this NgModule.

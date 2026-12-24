@@ -19,13 +19,15 @@ use crate::diagnostics::{Diagnostic, RelatedInformation};
 use crate::ids::{ClassId, FileId};
 use crate::inheritance::FlatDirective;
 use crate::project::Project;
-use crate::record::{ClassRecord, Constructor, DeferredImports, Expression, Place};
+use crate::record::{ClassError, ClassRecord, Constructor, DeferredImports, Expression, Place};
 use crate::reference::{Owner, Reference};
 use crate::sources::resources::missing_resources;
 
 // The codes of upstream's `ErrorCode`.
 const VALUE_HAS_WRONG_TYPE: u32 = 1010;
 const DIRECTIVE_INHERITS_UNDECORATED_CTOR: u32 = 2006;
+const INJECTABLE_INHERITS_INVALID_CONSTRUCTOR: u32 = 2016;
+const SERVICE_CONSTRUCTOR_DI: u32 = 2028;
 const COMPONENT_IMPORT_NOT_STANDALONE: u32 = 2011;
 pub(super) const COMPONENT_UNKNOWN_IMPORT: u32 = 2012;
 const HOST_DIRECTIVE_INVALID: u32 = 2013;
@@ -69,7 +71,14 @@ impl Origin<'_> {
     }
 
     pub fn error(&self, code: u32, range: SourceRange, message: String) -> Diagnostic {
-        Diagnostic { code, file: self.file, range, message, related: Vec::new() }
+        Diagnostic {
+            code,
+            is_warning: false,
+            file: self.file,
+            range,
+            message,
+            related: Vec::new(),
+        }
     }
 
     /// `createValueHasWrongTypeError`. Upstream also says why a value is not known, for which the
@@ -166,6 +175,32 @@ impl ClassKind {
     }
 }
 
+/// The handler that finds that a class inherits a constructor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InheritedBy {
+    Component,
+    Directive,
+    Injectable,
+}
+
+impl InheritedBy {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Component => "component",
+            Self::Directive => "directive",
+            Self::Injectable => "injectable",
+        }
+    }
+
+    /// The decorator that the base class needs.
+    fn base_decorator(self) -> &'static str {
+        match self {
+            Self::Component | Self::Directive => "Directive",
+            Self::Injectable => "Injectable",
+        }
+    }
+}
+
 impl<'p> Registry<'p> {
     fn name_place(&self, class: ClassId, message: String) -> RelatedInformation {
         RelatedInformation { file: class.file, range: self.class(class).place.0.name, message }
@@ -179,9 +214,10 @@ impl<'p> Registry<'p> {
         classes.flat_map(|class| self.class_diagnostics(class, None)).collect()
     }
 
-    /// The errors of one class in the order of ngtsc. First those that its file alone decides, such
-    /// as `imports` of a component that is not standalone, then those in what it lists: `imports`
-    /// that are not standalone, declarations in two NgModules, host directives that are none.
+    /// The errors of one class in the order of ngtsc. Each decorator is read by itself: first what
+    /// its file alone decides, such as `imports` of a component that is not standalone, then what is
+    /// wrong in what it lists: `imports` that are not standalone, declarations in two NgModules,
+    /// host directives that are none.
     ///
     /// Upstream stops at the first class that a component uses and cannot import, which is only
     /// known once its template is bound. `import_error` is this error ([`Self::import_error`]), and
@@ -197,6 +233,8 @@ impl<'p> Registry<'p> {
             Some(error) => diagnostics.push(error),
             None => self.add_resolve_diagnostics(class, &mut diagnostics),
         }
+        self.add_injectable_diagnostics(class, &mut diagnostics);
+        self.add_ng_module_diagnostics(class, &mut diagnostics);
         diagnostics
     }
 
@@ -246,6 +284,7 @@ impl<'p> Registry<'p> {
             let ClassRecord { name, place, .. } = self.class(class);
             Some(Diagnostic {
                 code: IMPORT_GENERATION_FAILURE,
+                is_warning: false,
                 file: component.file,
                 range: self.class(component).place.0.name,
                 message: format!("Unable to import {kind} {name}.\n  {reason}"),
@@ -258,12 +297,12 @@ impl<'p> Registry<'p> {
         })
     }
 
-    /// Those that `analyze` of the handlers finds.
-    fn add_analysis_diagnostics(&self, class: ClassId, diagnostics: &mut Vec<Diagnostic>) {
-        let record = self.class(class);
-        diagnostics.extend(record.errors.0.iter().map(|error| {
+    /// Those that the file of a class decides.
+    fn add_errors(&self, class: ClassId, errors: &[ClassError], diagnostics: &mut Vec<Diagnostic>) {
+        diagnostics.extend(errors.iter().map(|error| {
             Diagnostic {
                 code: error.code,
+                is_warning: error.is_warning,
                 file: class.file,
                 range: error.place.0,
                 message: error.message.to_string(),
@@ -278,6 +317,78 @@ impl<'p> Registry<'p> {
                     .collect(),
             }
         }));
+    }
+
+    /// What the handlers of `@Service` and `@Injectable` find.
+    fn add_injectable_diagnostics(&self, class: ClassId, diagnostics: &mut Vec<Diagnostic>) {
+        let Some(injectable) = self.class(class).injectable.as_deref() else { return };
+        self.add_errors(class, &injectable.errors.0, diagnostics);
+        if injectable.is_service && self.has_constructor_parameters(class) {
+            let message = "@Service class cannot use constructor dependency injection. Use the \
+                           `inject` function instead.";
+            diagnostics.push(self.at_name(class, SERVICE_CONSTRUCTOR_DI, message.to_owned()));
+        }
+        if injectable.needs_constructor {
+            diagnostics.extend(self.inherited_constructor(class, InheritedBy::Injectable));
+        }
+    }
+
+    /// Whether the constructor of a class or the one that it inherits has parameters.
+    fn has_constructor_parameters(&self, class: ClassId) -> bool {
+        let mut chain = vec![class];
+        while let Some(&class) = chain.last() {
+            match self.class(class).constructor {
+                Constructor::WithParameters => return true,
+                Constructor::Empty => return false,
+                Constructor::Inherited => {}
+            }
+            match self.base_class(class) {
+                ResolvedBase::Class(base) if !chain.contains(&base.class) => chain.push(base.class),
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// An error at the name of a class.
+    fn at_name(&self, class: ClassId, code: u32, message: String) -> Diagnostic {
+        Diagnostic {
+            code,
+            is_warning: false,
+            file: class.file,
+            range: self.class(class).place.0.name,
+            message,
+            related: Vec::new(),
+        }
+    }
+
+    /// What the handler of NgModules finds.
+    fn add_ng_module_diagnostics(&self, class: ClassId, diagnostics: &mut Vec<Diagnostic>) {
+        let record = self.class(class);
+        if record.ng_module.is_none() {
+            return;
+        }
+        self.add_errors(class, &record.errors.0, diagnostics);
+        // It stops at the first list with an error, which has all foreign declarations.
+        let lists = self.ng_module_lists(class);
+        let list = lists.all().into_iter().find(|list| list.has_errors);
+        diagnostics.extend(list.into_iter().flat_map(|list| &list.errors).cloned());
+        let Some(ng_module) = self.ng_module(class) else { return };
+        if let Some(bootstrap) = &ng_module.bootstrap {
+            self.validate_bootstrap(class, bootstrap, diagnostics);
+        }
+        if let Some(scope) = self.ng_module_scope(class) {
+            diagnostics.extend(scope.diagnostics.iter().cloned());
+        }
+    }
+
+    /// Those that `analyze` of the handlers of directives, components and pipes finds. Of a class
+    /// that is none of these it is what makes it so.
+    fn add_analysis_diagnostics(&self, class: ClassId, diagnostics: &mut Vec<Diagnostic>) {
+        let record = self.class(class);
+        if record.ng_module.is_none() {
+            self.add_errors(class, &record.errors.0, diagnostics);
+        }
         if record.directive.is_some() {
             let lists = self.directive_lists(class);
             // It stops at an unreadable host directive.
@@ -290,15 +401,10 @@ impl<'p> Registry<'p> {
             diagnostics.extend(errors.cloned());
             diagnostics.extend(missing_resources(self.project(), class));
         }
-        if record.ng_module.is_some() {
-            // It stops at the first list with an error, which has all foreign declarations.
-            let lists = self.ng_module_lists(class);
-            let list = lists.all().into_iter().find(|list| list.has_errors);
-            diagnostics.extend(list.into_iter().flat_map(|list| &list.errors).cloned());
-        }
     }
 
-    /// Those that `resolve` of the handlers finds. A class without metadata has none.
+    /// Those that `resolve` of the handlers of directives, components and pipes finds. A class
+    /// without metadata has none.
     fn add_resolve_diagnostics(&self, class: ClassId, diagnostics: &mut Vec<Diagnostic>) {
         if let Some(directive) = self.own_directive(class) {
             // Only the handler of components stops at an error of the analysis.
@@ -322,7 +428,11 @@ impl<'p> Registry<'p> {
                 }
             }
             diagnostics.extend(self.duplicate_declaration(class));
-            diagnostics.extend(self.inherited_constructor(class));
+            let kind = match directive.component {
+                Some(_) => InheritedBy::Component,
+                None => InheritedBy::Directive,
+            };
+            diagnostics.extend(self.inherited_constructor(class, kind));
             if let (Some(hosts), Some(origin)) =
                 (&lists.host_directives, &directive.host_directives)
             {
@@ -332,19 +442,11 @@ impl<'p> Registry<'p> {
         if self.pipe(class).is_some() {
             diagnostics.extend(self.duplicate_declaration(class));
         }
-        if let Some(ng_module) = self.ng_module(class) {
-            if let Some(bootstrap) = &ng_module.bootstrap {
-                self.validate_bootstrap(class, bootstrap, diagnostics);
-            }
-            if let Some(scope) = self.ng_module_scope(class) {
-                diagnostics.extend(scope.diagnostics.iter().cloned());
-            }
-        }
     }
 
-    /// The error for a directive that inherits a constructor with parameters from a class without a
-    /// decorator (`checkInheritanceOfInjectable`).
-    fn inherited_constructor(&self, class: ClassId) -> Option<Diagnostic> {
+    /// The error for a class that inherits a constructor with parameters that nobody can inject
+    /// (`checkInheritanceOfInjectable`).
+    fn inherited_constructor(&self, class: ClassId, kind: InheritedBy) -> Option<Diagnostic> {
         let record = self.class(class);
         if record.constructor != Constructor::Inherited {
             return None;
@@ -360,35 +462,49 @@ impl<'p> Registry<'p> {
             chain.push(base);
             let is_injectable = self.is_injectable(base);
             let has_base = !matches!(self.base_class(base), ResolvedBase::None);
-            match self.class(base).constructor {
+            let constructor = self.class(base).constructor;
+            match constructor {
                 Constructor::Inherited if !is_injectable || has_base => {}
-                Constructor::WithParameters if !is_injectable => break base,
+                Constructor::WithParameters => break base,
                 _ => return None,
             }
         };
-        let is_component = self.own_directive(class).is_some_and(|own| own.component.is_some());
-        let kind = if is_component { "component" } else { "directive" };
-        let (name, base) = (&record.name, &self.class(base).name);
-        Some(Diagnostic {
-            code: DIRECTIVE_INHERITS_UNDECORATED_CTOR,
-            file: class.file,
-            range: record.place.0.name,
-            message: format!(
-                "The {kind} {name} inherits its constructor from {base}, but the latter does not \
-                 have an Angular decorator of its own. Dependency injection will not be able to \
-                 resolve the parameters of {base}'s constructor. Either add a @Directive decorator \
-                 to {base}, or add an explicit constructor to {name}."
-            ),
-            related: Vec::new(),
-        })
+        let kind_name = kind.name();
+        let (name, base_name) = (&record.name, &self.class(base).name);
+        if self.is_injectable(base) {
+            let is_reported = self.class(base).has_invalid_constructor
+                && !record.is_abstract
+                && !self.is_in_declaration_file(base);
+            return is_reported.then(|| {
+                let message = format!(
+                    "The {kind_name} {name} inherits its constructor from {base_name}, but the \
+                     latter has a constructor parameter that is not compatible with dependency \
+                     injection. Either add an explicit constructor to {name} or change \
+                     {base_name}'s constructor to use parameters that are valid for DI."
+                );
+                self.at_name(class, INJECTABLE_INHERITS_INVALID_CONSTRUCTOR, message)
+            });
+        }
+        let decorator = kind.base_decorator();
+        let message = format!(
+            "The {kind_name} {name} inherits its constructor from {base_name}, but the latter does \
+             not have an Angular decorator of its own. Dependency injection will not be able to \
+             resolve the parameters of {base_name}'s constructor. Either add a @{decorator} \
+             decorator to {base_name}, or add an explicit constructor to {name}."
+        );
+        Some(self.at_name(class, DIRECTIVE_INHERITS_UNDECORATED_CTOR, message))
     }
 
-    /// Whether a class can be injected. An error in a list takes that away with the metadata.
+    /// Whether a class can be injected. An error in a list takes that away with the metadata, but
+    /// not from an `@Injectable`.
     fn is_injectable(&self, class: ClassId) -> bool {
         let record = self.class(class);
-        record.is_injectable
-            && (record.directive.is_none() || self.own_directive(class).is_some())
-            && (record.ng_module.is_none() || self.ng_module(class).is_some())
+        let is_read = || {
+            (record.directive.is_none() || self.own_directive(class).is_some())
+                && (record.ng_module.is_none() || self.ng_module(class).is_some())
+        };
+        let injectable = record.injectable.as_deref();
+        record.is_injectable && (injectable.is_some_and(|it| it.is_registered) || is_read())
     }
 
     /// `validateStandaloneImports`
@@ -498,6 +614,7 @@ impl<'p> Registry<'p> {
         });
         Some(Diagnostic {
             code: NGMODULE_DECLARATION_NOT_UNIQUE,
+            is_warning: false,
             file: class.file,
             range: self.class(class).place.0.name,
             message: format!("The {kind} '{name}' is declared by more than one NgModule."),
@@ -654,6 +771,7 @@ impl<'p> ScopeErrors<'_, 'p> {
     pub fn cycle(&mut self, kind: ListKind, reference: &Reference<'p>) {
         self.diagnostics.push(Diagnostic {
             code: kind.code(),
+            is_warning: false,
             file: reference.class.file,
             range: self.registry.class(reference.class).place.0.name,
             message: format!("NgModule \"{}\" field contains a cycle", kind.name()),

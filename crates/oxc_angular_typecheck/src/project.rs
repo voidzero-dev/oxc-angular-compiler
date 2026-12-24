@@ -45,6 +45,8 @@ impl Config {
         Options {
             angular_version,
             preserve_whitespaces: self.angular.preserve_whitespaces == Some(true),
+            strict_injection_parameters: self.angular.strict_injection_parameters == Some(true),
+            strict_standalone: self.angular.strict_standalone == Some(true),
             enable_selectorless: self.angular.enable_selectorless == Some(true),
             root_dirs: self.compiler_options().root_dirs.clone().unwrap_or_default(),
         }
@@ -204,10 +206,11 @@ fn class_diagnostic(error: ProjectDiagnostic, texts: &Texts<'_>) -> Diagnostic {
         message: related.message.as_str().into(),
     });
     let message = MessageChain::from_flattened(error.message.as_str());
+    let category = if error.is_warning { Category::Warning } else { Category::Error };
     Diagnostic {
         location: location(error.file, error.range),
         related: related.collect(),
-        ..Diagnostic::global(ng_error_code(error.code), Category::Error, message)
+        ..Diagnostic::global(ng_error_code(error.code), category, message)
     }
 }
 

@@ -14,7 +14,8 @@ use std::rc::Rc;
 use oxc_allocator::Allocator;
 use oxc_angular_binder::dom_element_schema::SchemaMetadata;
 use oxc_angular_compiler::component::metadata_reader::{
-    ClassAnalysis, FileReader, OtherFiles, library_function_parameter,
+    ClassAnalysis, ClassError as ReaderError, FileReader, OtherFiles, ReaderOptions,
+    library_function_parameter,
 };
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, Class, ClassElement, Decorator, Expression, ObjectExpression,
@@ -28,13 +29,14 @@ use super::declarations::{parameter_type, transform_parameter};
 use super::host_bindings::read_host_bindings;
 use super::injection::injected_types;
 use super::members::{Member, MemberKind, add_members, core_decorator, is_structural, unique};
-use super::names::{Names, ScopeId};
+use super::names::{ClassNode, Names, ScopeId, static_members};
 use super::template;
 use super::values::{Interpreter, OtherValues, is_open, is_pending, unwrap_expression};
 use crate::options::Options;
 use crate::record::{
     AnimationTriggerNames, BaseClass, ClassError, ClassRecord, ComponentRecord, DeferredImports,
-    DirectiveRecord, Expression as Evaluated, InputRecord, InputTransform, Local, Name,
+    DirectiveRecord, Expression as Evaluated, InjectableRecord, InputRecord, InputTransform, Local,
+    Name,
     NgContentSelectors, NgModuleRecord, OutputRecord, PipeRecord, Place, RelatedError, Root,
     StyleSource, TemplateRecord, TemplateSource, TransformParameter, TypeText, Value,
 };
@@ -90,10 +92,7 @@ where
             analysis.errors.iter().any(|error| error.code == Some(UNDECORATED_CLASS));
         record.is_pending |= analysis.is_pending;
         let decorators = &node.class.decorators;
-        let mut names = decorators
-            .iter()
-            .filter_map(|decorator| core_decorator(self.names, node.scope, &decorator.expression));
-        record.is_injectable = names.any(|name| name == "Injectable");
+        self.read_injectable(node, &analysis, record);
         if analysis.has_metadata
             && let Some((name, span)) = analysis.decorator
             && let Some(decorator) = decorators.iter().find(|decorator| decorator.span == span)
@@ -107,10 +106,6 @@ where
                 is_pending: false,
                 errors: Vec::new(),
             };
-            // A directive for others to extend can have any (`extractDirectiveMetadata`).
-            if name != "Directive" || class.field("selector").is_some() {
-                record.injected = injected_types(self.names, node);
-            }
             match name {
                 "Pipe" => record.pipe = Some(Box::new(class.pipe())),
                 "NgModule" => record.ng_module = Some(Box::new(class.ng_module())),
@@ -120,14 +115,46 @@ where
                 }
             }
             record.is_injectable = true;
+            if record.stops_at_missing_token() && record.injected.is_empty() {
+                record.injected = injected_types(self.names, node);
+            }
             record.is_pending |= class.is_pending;
             in_template = class.errors;
         }
         // Once the other files are read, there is nothing left to wait for.
         record.is_pending &= self.others.is_none();
-        let mut errors = self.errors(analysis);
+        let mut errors = self.errors(analysis.errors);
         errors.append(&mut in_template);
         record.errors = Local(errors.into_boxed_slice());
+    }
+
+    /// What the handlers of `@Service` and `@Injectable` have, and what the classes that extend one
+    /// need to know of its constructor.
+    fn read_injectable(
+        &self,
+        node: &ClassNode<'a>,
+        analysis: &ClassAnalysis,
+        record: &mut ClassRecord,
+    ) {
+        let is_registered = analysis.injectable.is_some() || analysis.has_metadata;
+        let is_compiled = || {
+            let mut members = static_members(node.class).into_iter();
+            members.any(|(name, _)| matches!(name, "ɵprov" | "ɵfac"))
+        };
+        record.is_injectable = is_registered || is_compiled();
+        record.has_invalid_constructor = is_registered && analysis.has_invalid_constructor;
+        if analysis.is_service || analysis.injectable.is_some() || !analysis.shared_errors.is_empty()
+        {
+            record.injectable = Some(Box::new(InjectableRecord {
+                is_service: analysis.is_service,
+                is_registered: analysis.injectable.is_some(),
+                needs_constructor: analysis.injectable == Some(true),
+                errors: Local(self.errors(analysis.shared_errors.clone()).into_boxed_slice()),
+            }));
+        }
+        if is_registered && self.options.strict_injection_parameters {
+            record.injected = injected_types(self.names, node);
+        }
     }
 
     /// Evaluates again what a class extends, if that is computed with values of other files.
@@ -145,11 +172,15 @@ where
     fn analyze(&self, index: u32) -> ClassAnalysis {
         let node = &self.names.classes[index as usize];
         let file = self.names.file;
-        let version = self.options.angular_version;
+        let options = ReaderOptions {
+            angular_version: self.options.angular_version,
+            strict_injection_parameters: self.options.strict_injection_parameters,
+            strict_standalone: self.options.strict_standalone,
+        };
         let files = || self.others.as_ref().map(|others| Rc::clone(&others.files));
         if node.scope == ScopeId::FILE {
             let reader = self.top.get_or_init(|| {
-                FileReader::new(self.allocator, file.program, file.text, version, files())
+                FileReader::new(self.allocator, file.program, file.text, options, files())
             });
             return reader.analyze(node.class);
         }
@@ -163,7 +194,7 @@ where
                 self.allocator,
                 file.program,
                 file.text,
-                version,
+                options,
                 files(),
                 &classes,
             );
@@ -172,9 +203,9 @@ where
         nested.get(&index).cloned().unwrap_or_default()
     }
 
-    fn errors(&self, analysis: ClassAnalysis) -> Vec<ClassError> {
+    fn errors(&self, errors: Vec<ReaderError>) -> Vec<ClassError> {
         let place = |span| self.names.file.place(span);
-        let errors = analysis.errors.into_iter().filter_map(|error| {
+        let errors = errors.into_iter().filter_map(|error| {
             let related = error.related.into_iter();
             let related_error = |place, message: String| RelatedError {
                 file: None,
@@ -190,6 +221,7 @@ where
             };
             Some(ClassError {
                 code,
+                is_warning: error.is_warning,
                 place: place(error.span),
                 message: message.into(),
                 related: related
@@ -658,6 +690,7 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
         let count = self.errors.len();
         let error = |code, place, message: String| ClassError {
             code,
+            is_warning: false,
             place,
             message: message.into(),
             related: Box::default(),

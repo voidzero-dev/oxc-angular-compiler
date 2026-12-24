@@ -28,6 +28,7 @@ pub fn missing_resources(project: &Project, class: ClassId) -> Vec<Diagnostic> {
     let Some(component) = directive.component.as_deref() else { return Vec::new() };
     let error = |kind, url: &str, range| Diagnostic {
         code: COMPONENT_RESOURCE_NOT_FOUND,
+        is_warning: false,
         file: class.file,
         range,
         message: format!("Could not find {kind} file '{url}'."),

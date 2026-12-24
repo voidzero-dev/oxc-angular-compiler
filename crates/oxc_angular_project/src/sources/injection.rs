@@ -152,6 +152,7 @@ pub(super) fn missing_token(
         let Local((parameter, place)) = &injected.parameter;
         Some(ClassError {
             code: PARAM_MISSING_TOKEN,
+            is_warning: false,
             place: *place,
             message: format!(
                 "No suitable injection token for parameter '{parameter}' of class '{name}'.\n  \
