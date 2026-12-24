@@ -16,6 +16,7 @@ use oxc_ast::ast::{
 };
 use oxc_diagnostics::{LabeledSpan, OxcDiagnostic};
 use oxc_parser::Parser;
+use oxc_sourcemap::SourceMap;
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_str::Ident;
 
@@ -3618,7 +3619,7 @@ struct JitCompilerOptions {
 /// This runs as a post-pass after JIT text-edits, converting TypeScript → JavaScript.
 /// It handles abstract members, type annotations, parameter properties, etc.
 ///
-/// With `sourcemap`, also returns the printer's map (JSON) from the output back
+/// With `sourcemap`, also returns the printer's map from the output back
 /// to `code`. Returns no map when `code` is returned as is.
 ///
 /// `namespace_param_placeholder` names the namespace exports that go through
@@ -3631,16 +3632,16 @@ struct JitCompilerOptions {
 /// `diagnostics` takes what the transformer can't compile (`export let` in a
 /// `namespace`), at its place in `code`. Its output is wrong then.
 #[allow(clippy::too_many_arguments)]
-fn strip_typescript(
-    allocator: &Allocator,
+fn strip_typescript<'a>(
+    allocator: &'a Allocator,
     path: &str,
-    code: &str,
+    code: &'a str,
     sourcemap: bool,
     namespace_param_placeholder: Option<&str>,
     imported_enum_reads: Option<&super::ambient_enum_reads::ImportedEnumReads>,
     compiler_options: &JitCompilerOptions,
     diagnostics: &mut std::vec::Vec<OxcDiagnostic>,
-) -> (String, Option<String>) {
+) -> (String, Option<SourceMap<'a>>) {
     let JitCompilerOptions { use_define, verbatim_module_syntax } = *compiler_options;
     let source_type = SourceType::from_path(path).unwrap_or_default();
     let parser_ret = Parser::new(allocator, code, source_type).parse();
@@ -3816,7 +3817,7 @@ fn strip_typescript(
         .with_source_text(code)
         .build(&program);
 
-    (codegen_ret.code, codegen_ret.map.map(|map| map.to_json_string()))
+    (codegen_ret.code, codegen_ret.map)
 }
 
 /// Rewrites reads of a `declare const enum` that TypeScript inlines but
@@ -4064,22 +4065,6 @@ fn jit_placeholder_name(source: &str) -> String {
         .map(|n| if n == 0 { "__ngNamespace".to_string() } else { format!("__ngNamespace_{n}") })
         .find(|name| !source.contains(name.as_str()))
         .expect("a free name")
-}
-
-/// Chain `outer` (final code -> `intermediate`) onto `inner`
-/// (`intermediate` -> original source). The result keeps `inner`'s
-/// sources and sourcesContent. Falls back to `inner` if a map does not parse.
-///
-/// Both maps count lines in `intermediate` the same way, as a JS engine does,
-/// so their positions line up as they are.
-fn compose_sourcemaps(outer: &str, inner: &str) -> String {
-    let (Ok(outer_map), Ok(inner_map)) = (
-        oxc_sourcemap::SourceMap::from_json_string(outer),
-        oxc_sourcemap::SourceMap::from_json_string(inner),
-    ) else {
-        return inner.to_string();
-    };
-    outer_map.compose(inner_map).to_json_string()
 }
 
 /// TypeScript's `__decorate`, without `importHelpers`.
@@ -5370,7 +5355,7 @@ fn transform_angular_file_jit(
     edits.extend(class_edits.into_iter().flatten());
 
     // Apply all edits
-    let edited = EditedSource::new(source, edits, options.sourcemap.then_some(path));
+    let mut edited = EditedSource::new(source, edits, options.sourcemap.then_some(path));
 
     // 5. Strip TypeScript syntax from JIT output. The printer moves code
     // around, so chain its map onto the edit map.
@@ -5393,10 +5378,13 @@ fn transform_angular_file_jit(
         },
         &mut transformer_diagnostics,
     );
-    result.map = match (&edited.map, &codegen_map) {
-        (Some(edit_map), Some(codegen_map)) => Some(compose_sourcemaps(codegen_map, edit_map)),
-        _ => edited.map.clone(),
+    // Both maps count lines in the edited source the same way, as a JS engine
+    // does, so their positions line up as they are.
+    let map = match (edited.map.take(), codegen_map) {
+        (Some(edit_map), Some(codegen_map)) => Some(codegen_map.compose(edit_map)),
+        (edit_map, _) => edit_map,
     };
+    result.map = map.map(|map| map.to_json_string());
     result.code = code;
     // Vite's transform of AOT output fails the build with these.
     for mut diagnostic in transformer_diagnostics {

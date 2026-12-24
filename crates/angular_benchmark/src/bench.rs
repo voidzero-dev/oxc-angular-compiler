@@ -195,6 +195,10 @@ pub fn project(label: &str, root: &std::path::Path, inputs: &Arc<[Input]>) -> Ve
         })),
     );
     add("transform+jit", transform_with(same(TransformOptions { jit: true, ..plain_options() })));
+    add(
+        "transform+jit+sourcemap",
+        transform_with(same(TransformOptions { jit: true, sourcemap: true, ..plain_options() })),
+    );
     add("vite-build", transform_with(cross_file(plugin_options(root, false), tsconfig.clone())));
     let modules = ModuleCache::default();
     add(
