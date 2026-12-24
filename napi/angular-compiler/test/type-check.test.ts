@@ -1,4 +1,6 @@
 /** The type checker of the binding. */
+import { EOL } from 'node:os'
+
 import { describe, expect, it, vi } from 'vitest'
 
 import { TypeChecker, typeCheckProject } from '../index.js'
@@ -78,14 +80,23 @@ describe('TypeChecker', () => {
     const checker = new TypeChecker({ tsconfig, angularVersion })
     const color = await checker.check({ diagnostics: false, text: 'color' })
     expect(color.diagnostics).toEqual([])
+    const lines = (...lines: string[]) => lines.map((line) => line + EOL).join('')
     expect(color.text).toBe(
-      "\x1b[96msrc/a.ts\x1b[0m:\x1b[93m1\x1b[0m:\x1b[93m14\x1b[0m - \x1b[91merror\x1b[0m\x1b[90m TS2322: \x1b[0mType 'number' is not assignable to type 'string'.\n\n" +
-        '\x1b[7m1\x1b[0m export const a: string = 1\n\x1b[7m \x1b[0m \x1b[91m             ~\x1b[0m\n',
+      lines(
+        "\x1b[96msrc/a.ts\x1b[0m:\x1b[93m1\x1b[0m:\x1b[93m14\x1b[0m - \x1b[91merror\x1b[0m\x1b[90m TS2322: \x1b[0mType 'number' is not assignable to type 'string'.",
+        '',
+        '\x1b[7m1\x1b[0m export const a: string = 1',
+        '\x1b[7m \x1b[0m \x1b[91m             ~\x1b[0m',
+      ),
     )
     const plain = await checker.check({ text: 'plain' })
     expect(plain.text).toBe(
-      "src/a.ts:1:14 - error TS2322: Type 'number' is not assignable to type 'string'.\n\n" +
-        '1 export const a: string = 1\n               ~\n',
+      lines(
+        "src/a.ts:1:14 - error TS2322: Type 'number' is not assignable to type 'string'.",
+        '',
+        '1 export const a: string = 1',
+        '               ~',
+      ),
     )
   })
 

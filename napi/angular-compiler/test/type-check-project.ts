@@ -15,9 +15,6 @@ import { onTestFinished } from 'vitest'
 
 const packageDirectory = join(import.meta.dirname, '..')
 
-/** Runs something after a test. Tests that run at the same time have to pass their own. */
-type OnTestFinished = (clean: () => void) => void
-
 /** A copy of `fixtures/type-check` for one test, without errors. */
 export interface TypeCheckProject {
   /** Its directory, as the type checker writes paths. */
@@ -31,12 +28,11 @@ export interface TypeCheckProject {
   remove: (file: string) => void
 }
 
-export function createProject(
-  files: Record<string, string> = {},
-  after: OnTestFinished = onTestFinished,
-): TypeCheckProject {
+export function createProject(files: Record<string, string> = {}): TypeCheckProject {
   const directory = realpathSync.native(mkdtempSync(join(tmpdir(), 'type-check-')))
-  after(() => rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }))
+  onTestFinished(() =>
+    rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }),
+  )
   cpSync(join(import.meta.dirname, 'fixtures/type-check'), directory, { recursive: true })
   symlinkSync(join(packageDirectory, 'node_modules'), join(directory, 'node_modules'), 'junction')
   const root = directory.replaceAll('\\', '/')

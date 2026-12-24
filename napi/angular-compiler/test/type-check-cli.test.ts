@@ -2,19 +2,23 @@
 import { spawn, type SpawnOptions } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { stripVTControlCharacters } from 'node:util'
 
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { parseNgcArguments } from '../vite-plugin/type-check/arguments.js'
-import { createProject, type TypeCheckProject } from './type-check-project.js'
+import { createProject } from './type-check-project.js'
 
 // `ngc` takes a few seconds on a busy machine.
 vi.setConfig({ testTimeout: 60_000 })
 
 const packageDirectory = join(import.meta.dirname, '..')
 const OXC_NGC = join(packageDirectory, 'vite-plugin/type-check/ngc.ts')
-const NGC = join(packageDirectory, 'node_modules/@angular/compiler-cli/bundles/src/bin/ngc.js')
+const RUN_NGC = join(import.meta.dirname, 'fixtures/run-ngc.mjs')
+const NGC = pathToFileURL(
+  join(packageDirectory, 'node_modules/@angular/compiler-cli/bundles/src/bin/ngc.js'),
+).href
 
 interface Output {
   code: number | null
@@ -38,40 +42,54 @@ const run = (script: string, args: string[], options: SpawnOptions = {}) =>
   start(script, args, options).ended
 
 describe('oxc-ngc', () => {
-  const app = "import { App } from './app'\nexport const app: App = 1\n"
-  const cases: [string, Record<string, string>, ((project: TypeCheckProject) => string[])?][] = [
-    ['a project without errors', {}],
-    ['an error in a template', { 'src/app.html': '<app-user [name]="count" />\n' }],
-    ['an error of TypeScript', { 'src/a.ts': app }],
-    ['errors of both', { 'src/a.ts': app, 'src/app.html': '<app-user [name]="count" />\n' }],
-    ['the path of a tsconfig', { 'src/a.ts': app }, ({ tsconfig }) => ['--project', tsconfig]],
-    ['--pretty false', { 'src/a.ts': app }, () => ['--pretty', 'false']],
-    ['a tsconfig that is not JSON', { 'tsconfig.json': '{ "files": [ }' }],
-    ['a directory without a tsconfig', {}, () => ['-p', 'src']],
-    ['no tsconfig', {}, () => ['-p', 'tsconfig.app.json']],
-    ['an unknown option', {}, () => ['--stricttt']],
-    [
-      'an option that wins',
-      { 'src/a.ts': 'export let a: string = null\n' },
-      () => ['--strictNullChecks', 'false'],
-    ],
-    ['no files', { 'tsconfig.json': '{ "files": [] }' }],
-    [
-      'a solution',
-      { 'tsconfig.json': '{ "files": [], "references": [{ "path": "./tsconfig.app.json" }] }' },
-    ],
-  ]
+  it('prints what ngc prints', async () => {
+    const files = { 'src/a.ts': "import { App } from './app'\nexport const app: App = 1\n" }
+    const template = { 'src/app.html': '<app-user [name]="count" />\n' }
+    const reference = '{ "path": "./tsconfig.app.json" }'
+    const cases: Record<string, { files?: Record<string, string>; args?: string[] }> = {
+      // The first one, as TypeScript keeps the directory that it starts in.
+      'a tsconfig that is not JSON': { files: { 'tsconfig.json': '{ "files": [ }' } },
+      'no errors': {},
+      'an error in a template': { files: template },
+      'an error of TypeScript': { files },
+      'errors of both': { files: { ...files, ...template } },
+      'the path of a tsconfig': { files, args: ['--project', './tsconfig.json'] },
+      'no colors': { files, args: ['--pretty', 'false'] },
+      'a directory without a tsconfig': { args: ['-p', 'src'] },
+      'no tsconfig': { args: ['-p', 'tsconfig.app.json'] },
+      'an unknown option': { args: ['--stricttt'] },
+      'an option that wins': {
+        files: { 'src/a.ts': 'export let a: string = null\n' },
+        args: ['--strictNullChecks', 'false'],
+      },
+      'no files': { files: { 'tsconfig.json': '{ "files": [] }' } },
+      'a solution': {
+        files: { 'tsconfig.json': `{ "files": [], "references": [${reference}] }` },
+      },
+    }
+    const runs = Object.values(cases).map(({ files, args = [] }) => ({
+      cwd: createProject(files).root,
+      args: [...args, '--noEmit'],
+    }))
+    const ngc = run(RUN_NGC, [NGC, JSON.stringify(runs)])
+    const ours: Output[] = []
+    for (const { cwd, args } of runs) ours.push(await run(OXC_NGC, args, { cwd }))
+    const { stdout, stderr } = await ngc
+    expect(stderr).toBe('')
+    const theirs = JSON.parse(stdout) as Output[]
 
-  it.concurrent.for(cases)('prints what ngc prints: %s', async (testCase, context) => {
-    const { expect, onTestFinished } = context
-    const [, files, args] = testCase
-    const project = createProject(files, onTestFinished)
-    const all = [...(args?.(project) ?? []), '--noEmit']
-    const options = { cwd: project.root }
-    const [ours, theirs] = await Promise.all([run(OXC_NGC, all, options), run(NGC, all, options)])
-    // Where in `ngc` the error was thrown.
-    theirs.stderr = theirs.stderr.replace(/\n    at .*/g, '')
-    expect(ours).toEqual(theirs)
+    const byName = (outputs: Output[]) =>
+      Object.fromEntries(
+        Object.keys(cases).map((name, index) => {
+          const { stderr, ...rest } = outputs[index]
+          // Without where in `ngc` an error was thrown. Node writes paths as Windows does.
+          const text = stderr.replace(/\n    at .*/g, '').replaceAll('\\', '/')
+          return [name, { ...rest, stderr: text }]
+        }),
+      )
+    expect(byName(ours)).toEqual(byName(theirs))
+    const codes = theirs.map(({ code }) => code)
+    expect(codes).toEqual([1, 0, 1, 1, 1, 1, 1, 1, 2, 1, 0, 1, 0])
   })
 
   it('has its own help and version', async () => {
@@ -107,11 +125,11 @@ describe('oxc-ngc', () => {
     onTestFinished(() => void child.kill())
     /** What is printed next, up to where the check is done, without colors. */
     const next = async (end = 'Watching for file changes.') => {
-      const isDone = () => expect(output.stderr).toContain(`${end}\n\n`)
+      const isDone = () => expect(output.stderr).toMatch(new RegExp(`${end}\\r?\\n\\n`))
       await vi.waitFor(isDone, { timeout: 20_000, interval: 20 })
       const text = stripVTControlCharacters(output.stderr)
       output.stderr = ''
-      return text.split('\n').filter((line) => /TS\d+: /.test(line))
+      return text.split(/\r?\n/).filter((line) => /TS\d+: /.test(line))
     }
     const changed = 'message TS100: File change detected. Starting incremental compilation.'
     const complete = 'message TS100: Compilation complete. Watching for file changes.'
