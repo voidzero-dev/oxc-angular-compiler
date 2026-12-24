@@ -1567,14 +1567,21 @@ impl<'a> OnTriggerParser<'_, 'a> {
     }
 
     /// Creates a parameter from the source text covered by a range of tokens.
+    ///
+    /// The text of a version without options for `viewport` has nothing between the tokens.
     fn token_range_parameter(&self, (first, last): (usize, usize)) -> ParsedParameter<'a> {
-        let first = &self.tokens[first];
-        let last = &self.tokens[last];
-        ParsedParameter {
-            expression: &self.expression
-                [self.start + first.index as usize..self.start + last.end as usize],
-            start: first.index,
-        }
+        let text = |from: &Token<'_>, to: &Token<'_>| {
+            &self.expression[self.start + from.index as usize..self.start + to.end as usize]
+        };
+        let tokens = &self.tokens[first..=last];
+        let (first, last) = (&self.tokens[first], &self.tokens[last]);
+        let expression = if tokens.len() == 1 || self.binding_parser.syntax().viewport_options {
+            text(first, last)
+        } else {
+            let joined = tokens.iter().map(|token| text(token, token)).collect::<String>();
+            self.allocator.alloc_str(&joined)
+        };
+        ParsedParameter { expression, start: first.index }
     }
 
     fn error(&mut self, token: &Token<'_>, msg: impl Into<String>) {

@@ -285,9 +285,10 @@ impl AngularVersion {
     }
 
     /// Check if a component without a template is told which fields it can have
-    /// (v21.1.0-rc.0+). Before, ngtsc says "component is missing a template".
+    /// (v21.0.7+ / v21.1.0-rc.0+). Before, ngtsc says "component is missing a template".
     pub fn names_template_fields(&self) -> bool {
-        self.cmp_release(&Self::new(21, 1, 0).with_prerelease(Prerelease::Rc(0))).is_ge()
+        let rc = Self::new(21, 1, 0).with_prerelease(Prerelease::Rc(0));
+        self.fixed_since(&[Self::new(21, 0, 7), rc])
     }
 
     /// Check if `ɵsetClassMetadata` lists signal members (`input()`,
@@ -574,6 +575,19 @@ impl AngularVersion {
     /// (or, in v22.2.0-next.4, one of two).
     pub fn requires_named_deferred_imports(&self) -> bool {
         self.is_at_least_22_2_next(5)
+    }
+
+    /// Check if the error for a pipe in a `host` property has the position of
+    /// the text where the one in the expression belongs, and `undefined` where
+    /// the position belongs (before v20.1.0-next.3).
+    pub fn misplaces_host_binding_positions(&self) -> bool {
+        self.cmp_release(&Self::new(20, 1, 0).with_prerelease(Prerelease::Next(3))).is_lt()
+    }
+
+    /// Check if two inputs or two outputs of a class must not have the same
+    /// binding name (v22.0.0-next.0+, `angular/angular@03db2aefaa`).
+    pub fn rejects_duplicate_binding_names(&self) -> bool {
+        self.fixed_since(&[Self::new(22, 0, 0).with_prerelease(Prerelease::Next(0))])
     }
 
     /// Check if `ShadowCss` looks for `::ng-deep` in each rule's selector with

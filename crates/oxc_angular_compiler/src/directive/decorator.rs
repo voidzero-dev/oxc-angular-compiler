@@ -1377,6 +1377,8 @@ pub fn decorator_io_errors<'a>(
     let Some((config, decorator_name)) = angular_decorator_config(class, consts) else {
         return std::vec::Vec::new();
     };
+    let rejects_duplicates =
+        angular_version.is_none_or(|version| version.rejects_duplicate_binding_names());
     let io = config.map(|config| parse_decorator_io(allocator, config, class, source_text, consts));
     let (meta_inputs, meta_outputs): (std::vec::Vec<&str>, std::vec::Vec<&str>) = match &io {
         Some(io) => (
@@ -1489,7 +1491,9 @@ pub fn decorator_io_errors<'a>(
                 None
             };
             if let Some(binding_name) = binding_name {
-                if let Some((first_name, first_span)) = input_bindings.get(&binding_name) {
+                if let Some((first_name, first_span)) = input_bindings.get(&binding_name)
+                    && rejects_duplicates
+                {
                     let message = format!(
                         "Input '{binding_name}' is bound to both '{first_name}' and \
                          '{member_name}'."
@@ -1664,7 +1668,9 @@ pub fn decorator_io_errors<'a>(
                 None
             };
             if let Some(binding_name) = binding_name {
-                if let Some((first_name, first_span)) = output_bindings.get(&binding_name) {
+                if let Some((first_name, first_span)) = output_bindings.get(&binding_name)
+                    && rejects_duplicates
+                {
                     let message = format!(
                         "Output '{binding_name}' is bound to both '{first_name}' and \
                          '{member_name}'."
@@ -3367,6 +3373,9 @@ enum HostExpression {
     Animation,
 }
 
+/// Starts the error for a pipe in the expression of a `host` property.
+const FORBIDDEN_IN_HOST_BINDINGS: &str = "Host binding expression cannot contain ";
+
 /// The errors Angular's `BindingParser` has for the expression of a `host`
 /// binding, without the ` in file@line:column` at the end (see [`with_parser_position`]).
 fn host_expression_errors(
@@ -3396,10 +3405,8 @@ fn host_expression_errors(
         HostExpression::Property => {
             let forbidden = SimpleExpressionChecker::check(&result.ast);
             if !forbidden.is_empty() {
-                // (Before v20.1.0-next.3 the position was in the place of the location in the
-                // expression, and `undefined` in its place.)
                 errors.push(format!(
-                    "{PARSER_ERROR}Host binding expression cannot contain {}[{expression}]",
+                    "{PARSER_ERROR}{FORBIDDEN_IN_HOST_BINDINGS}{}[{expression}]",
                     forbidden.join(" ")
                 ));
             }
@@ -3505,8 +3512,20 @@ fn host_metadata_error<'a>(
     let span = host_error_span(first, expr);
     // The parser is told that the text is at the start of the `host` value.
     let (line, column) = consts.lines().line_and_column(expr.span().start);
-    let errors: std::vec::Vec<String> =
-        errors.iter().map(|error| with_parser_position(error, consts.path, line, column)).collect();
+    let misplaces_position = angular_version.is_some_and(|v| v.misplaces_host_binding_positions());
+    let errors = errors.iter().map(|error| {
+        let forbidden = error.strip_prefix(PARSER_ERROR).filter(|_| misplaces_position);
+        match forbidden.and_then(|it| it.strip_prefix(FORBIDDEN_IN_HOST_BINDINGS)?.split_once('['))
+        {
+            Some((kinds, expression)) => format!(
+                "{PARSER_ERROR}{FORBIDDEN_IN_HOST_BINDINGS}{kinds} {}@{line}:{column} \
+                 [{expression} in undefined",
+                consts.path
+            ),
+            None => with_parser_position(error, consts.path, line, column),
+        }
+    });
+    let errors: std::vec::Vec<String> = errors.collect();
     Some(FatalError::new(ErrorCode::HostBindingParseError, errors.join("\n"), span))
 }
 

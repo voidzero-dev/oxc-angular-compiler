@@ -10,10 +10,10 @@ use std::rc::Rc;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    ArrayExpressionElement, Class, Decorator, ExportSpecifier, Expression, IdentifierReference,
-    ImportDeclaration, ImportDeclarationSpecifier, ObjectExpression, ObjectPropertyKind, Program,
-    PropertyKey, Statement, StringLiteral, TSClassImplements, TSInterfaceHeritage, TSType,
-    TSTypeAnnotation, TSTypeParameterInstantiation,
+    ArrayExpression, ArrayExpressionElement, Class, Decorator, ExportSpecifier, Expression,
+    IdentifierReference, ImportDeclaration, ImportDeclarationSpecifier, ObjectExpression,
+    ObjectPropertyKind, Program, PropertyKey, Statement, StringLiteral, TSClassImplements,
+    TSInterfaceHeritage, TSType, TSTypeAnnotation, TSTypeParameterInstantiation,
 };
 use oxc_ast_visit::Visit;
 use oxc_ast_visit::walk::walk_export_specifier;
@@ -507,7 +507,7 @@ impl<'a> FileReader<'a> {
         let implicit_standalone =
             self.options.angular_version.is_none_or(|it| it.supports_implicit_standalone());
         let deferred = |class: &'a Class<'a>, consts: &StringConsts<'a>| {
-            let names = deferred_names(class, consts);
+            let names = deferred_names(class, consts, self.options.angular_version);
             let is_deferred =
                 !names.is_empty() && is_standalone_component(class, consts, implicit_standalone);
             if is_deferred { names } else { Vec::new() }
@@ -615,12 +615,31 @@ impl DeferredName {
 fn deferred_names<'a>(
     class: &'a Class<'a>,
     consts: &StringConsts<'a>,
+    angular_version: Option<AngularVersion>,
 ) -> Vec<&'a IdentifierReference<'a>> {
     let config = find_component_decorator(&class.decorators, consts)
         .and_then(class_decorator_config)
         .and_then(|config| config_property(config, "deferredImports"));
-    let Some(Expression::ObjectExpression(blocks)) = config else { return Vec::new() };
     let mut names = Vec::new();
+    let mut add = |classes: &'a ArrayExpression<'a>| {
+        let classes = classes.elements.iter().filter_map(ArrayExpressionElement::as_expression);
+        names.extend(classes.filter_map(|class| {
+            match try_unwrap_forward_ref(class, Some(consts)).unwrap_or(class) {
+                Expression::Identifier(name) => Some(&**name),
+                _ => None,
+            }
+        }));
+    };
+    let blocks = match config {
+        Some(Expression::ObjectExpression(blocks)) => blocks,
+        Some(Expression::ArrayExpression(classes))
+            if angular_version.is_some_and(|it| !it.requires_named_deferred_imports()) =>
+        {
+            add(classes);
+            return names;
+        }
+        _ => return names,
+    };
     for block in &blocks.properties {
         let ObjectPropertyKind::ObjectProperty(block) = block else { continue };
         let has_name = matches!(
@@ -628,13 +647,7 @@ fn deferred_names<'a>(
             PropertyKey::StaticIdentifier(_) | PropertyKey::StaticStringLiteral(_)
         );
         if let (true, Expression::ArrayExpression(classes)) = (has_name, &block.value) {
-            let classes = classes.elements.iter().filter_map(ArrayExpressionElement::as_expression);
-            names.extend(classes.filter_map(|class| {
-                match try_unwrap_forward_ref(class, Some(consts)).unwrap_or(class) {
-                    Expression::Identifier(name) => Some(&**name),
-                    _ => None,
-                }
-            }));
+            add(classes);
         }
     }
     names

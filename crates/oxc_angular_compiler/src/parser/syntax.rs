@@ -38,6 +38,9 @@ pub struct TemplateSyntax {
     pub spread: bool,
     /// Arrow functions, and `instanceof` as an operator, not a name (v21.2.0-next.0+).
     pub arrow_functions_and_instanceof: bool,
+    /// The parameters of an arrow function in an interpolation are where they are in the template
+    /// (v22.2.6+ / v22.3.0-rc.0+). Before, they were where they are in the expression.
+    pub located_arrow_function_parameters: bool,
     /// `++` and `--` (v22.3.0-next.0+).
     pub increment_and_decrement: bool,
     /// A `${` of a template literal must close after its expression (v22.2.4+ /
@@ -119,6 +122,7 @@ impl TemplateSyntax {
         regular_expressions: true,
         spread: true,
         arrow_functions_and_instanceof: true,
+        located_arrow_function_parameters: true,
         increment_and_decrement: true,
         checks_template_literal_expressions: true,
         escapes_before_comments: true,
@@ -168,6 +172,10 @@ impl TemplateSyntax {
             regular_expressions: since(&[next(21, 0, 5)]),
             spread: since(&[rc(21, 1, 0)]),
             arrow_functions_and_instanceof: since(&[next(21, 2, 0)]),
+            located_arrow_function_parameters: since(&[
+                AngularVersion::new(22, 2, 6),
+                rc(22, 3, 0),
+            ]),
             increment_and_decrement: since(&[next(22, 3, 0)]),
             checks_template_literal_expressions: since(&[
                 AngularVersion::new(22, 2, 4),

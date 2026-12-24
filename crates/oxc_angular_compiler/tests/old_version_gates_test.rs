@@ -529,11 +529,13 @@ fn signal_members_in_class_metadata_since_20_3_5() {
 }
 
 /// Compared with @angular/compiler-cli@19.0.0, 20.3.0, 21.0.0 and 22.3.3; the text changed
-/// between 21.1.0-next.4 and 21.1.0-rc.0.
+/// between 21.1.0-next.4 and 21.1.0-rc.0, and in 21.0.7.
 #[test]
 fn text_for_a_missing_template() {
     for (version, message) in [
         ("19.0.0", "component is missing a template"),
+        ("21.0.6", "component is missing a template"),
+        ("21.0.7", "@Component is missing a template. Add either a `template` or `templateUrl`"),
         ("21.1.0-next.4", "component is missing a template"),
         (
             "21.1.0-rc.0",

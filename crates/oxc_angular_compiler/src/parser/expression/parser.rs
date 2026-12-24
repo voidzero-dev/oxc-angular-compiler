@@ -2289,7 +2289,9 @@ impl<'a> Parser<'a> {
     /// Creates an arrow function parameter from an identifier token.
     fn get_arrow_function_identifier_arg(&self, token: &Token<'a>) -> ArrowFunctionParameter<'a> {
         let (span, mut source_span) = self.spans(token.index, token.end);
-        source_span.start = self.absolute_offset_of_token(token);
+        if !self.syntax.located_arrow_function_parameters {
+            source_span.start = self.absolute_offset_of_token(token);
+        }
         ArrowFunctionParameter { name: token.str_value.clone(), span, source_span }
     }
 
