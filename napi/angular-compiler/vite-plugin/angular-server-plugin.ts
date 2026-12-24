@@ -82,15 +82,16 @@ export function angularPackages(root: string): string[] {
       if (!file) continue
       seen.add(name)
       const used = readJson(file)
-      if (
+      const usesAngular =
         name === '@angular/core' ||
         used?.dependencies?.['@angular/core'] !== undefined ||
         used?.peerDependencies?.['@angular/core'] !== undefined
-      ) {
-        names.add(name)
-        // The dependencies of a package of pnpm are next to where it is.
-        visit(dirname(realpathSync(file)), used)
-      }
+      if (usesAngular) names.add(name)
+      // The dependencies of a package of pnpm are next to where it is.
+      const realDir = dirname(realpathSync(file))
+      // A linked package of the workspace may name Angular in its `devDependencies`, or not at all.
+      const isLinked = !/[\\/]node_modules[\\/]/.test(realDir)
+      if (usesAngular || isLinked) visit(realDir, used, isLinked)
     }
   }
 

@@ -145,4 +145,32 @@ describe('angularPackages', () => {
       ['@angular/core', 'a', 'b', 'c', 'dev', 'root'].sort(),
     )
   })
+
+  // As its source: Vite never makes the linked package itself external.
+  it('finds what a linked package of the workspace depends on', () => {
+    const root = write({
+      'apps/web/package.json': { dependencies: { ui: '*', plain: '*' } },
+      'packages/ui/package.json': {
+        dependencies: { material: '*' },
+        devDependencies: { '@angular/core': '*' },
+      },
+      'packages/ui/node_modules/material/package.json': {
+        ...forAngular,
+        dependencies: { cdk: '*' },
+      },
+      'packages/ui/node_modules/cdk/package.json': forAngular,
+      'packages/ui/node_modules/@angular/core/package.json': {},
+      'packages/plain/package.json': { dependencies: { forms: '*', other: '*' } },
+      'packages/plain/node_modules/forms/package.json': forAngular,
+      'packages/plain/node_modules/other/package.json': { dependencies: { hidden: '*' } },
+      'packages/plain/node_modules/hidden/package.json': forAngular,
+    })
+    mkdirSync(join(root, 'apps/web/node_modules'))
+    for (const name of ['ui', 'plain']) {
+      symlinkSync(join(root, 'packages', name), join(root, 'apps/web/node_modules', name), 'dir')
+    }
+    expect(angularPackages(join(root, 'apps/web')).sort()).toEqual(
+      ['@angular/core', 'cdk', 'forms', 'material'].sort(),
+    )
+  })
 })
