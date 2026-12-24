@@ -44,6 +44,8 @@ describe('componentHmrFingerprint', () => {
     ['a styles entry', SOURCE.replace('color: red', 'color: blue')],
     ['the styles array', SOURCE.replace(/styles: \[.*\]/, "styles: ['.only {}']")],
     ['both components', SOURCE.replace('First</div>', 'One</div>').replace('Second', 'Two')],
+    ['templateUrl', SOURCE.replace("template: '<div>First</div>'", "templateUrl: './a.html'")],
+    ['a comment between the fields', SOURCE.replace("don't read", 'do not read')],
   ])('keeps the fingerprint for an edit to %s', (_what, edited) => {
     expect(fingerprint(edited)).toBe(fingerprint(SOURCE))
   })
@@ -52,8 +54,7 @@ describe('componentHmrFingerprint', () => {
     ['a class member', SOURCE.replace('value = 1', 'value = 2')],
     ['the selector', SOURCE.replace("'app-first'", "'app-one'")],
     ['the regex literal', SOURCE.replace('/[\'"`)}\\]]/', '/x/')],
-    ['a comment', SOURCE.replace("don't read", 'do not read')],
-    ['templateUrl', SOURCE.replace("template: '<div>First</div>'", "templateUrl: './a.html'")],
+    ['a comment', SOURCE.replace('value = 1', 'value = 1 // why')],
   ])('changes the fingerprint for an edit to %s', (_what, edited) => {
     expect(fingerprint(edited)).not.toBe(fingerprint(SOURCE))
   })

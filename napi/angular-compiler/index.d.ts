@@ -226,9 +226,9 @@ export interface ComponentExtractionResult {
  *
  * Only `classNames` (the components `transformAngularFile` compiled) are
  * read, through Angular's `@Component` found by its `@angular/core` import.
- * A `template` / `styles` value is left out only when it is one string,
- * template literal or (for `styles`) array literal. A source with syntax
- * errors leaves nothing out.
+ * Their `template`, `templateUrl`, `styles`, `styleUrl` and `styleUrls` are
+ * left out, whether they are there or not. A source with syntax errors leaves
+ * nothing out.
  *
  * The result equals `TransformResult.hmrFingerprint` for the same source
  * and class names, so a build tool can compare the two to decide between an

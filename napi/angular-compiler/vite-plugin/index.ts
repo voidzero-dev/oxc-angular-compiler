@@ -2224,7 +2224,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     // ------------------------------------------------------------
     // The transform pass populates componentsByFile for every component .ts.
     // A change here is either:
-    //   (a) only the inline `template:` and/or `styles:` fields changed
+    //   (a) only the `template`, `templateUrl`, `styles` and `styleUrl(s)`
+    //       fields changed, or were added or removed
     //       → HMR (no reload), matching Angular CLI's behavior.
     //   (b) anything else (class body, imports, other decorator metadata)
     //       → full reload, since Angular's runtime can't safely hot-swap

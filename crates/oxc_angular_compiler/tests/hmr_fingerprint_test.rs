@@ -1,13 +1,13 @@
-//! The HMR fingerprint: a component file's source with the inline `template` /
-//! `styles` values of its compiled components left out. Two saves with the
-//! same fingerprint differ only inside those values, so the build tool sends
-//! an HMR update instead of reloading the page.
+//! The HMR fingerprint: a component file's source with the templates and
+//! styles of its compiled components left out. Two saves with the same
+//! fingerprint differ only in those, so the build tool sends HMR updates
+//! instead of reloading the page, like the Angular CLI (`collectHmrCandidates`).
 //!
 //! Ported from the vite plugin's `decorator-fields.test.ts` (the JS lexer the
 //! fingerprint replaced). There, each case checked the range the lexer found;
-//! here, `fields` gives the excluded text with its quotes or brackets, which
-//! is the same range. Every source gets Angular's `Component` import, since
-//! only Angular's own decorator is read now.
+//! here, `fields` gives the values left out, which is the same range. Every
+//! source gets Angular's `Component` import, since only Angular's own decorator
+//! is read now.
 
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::{
@@ -30,14 +30,13 @@ fn fingerprint(body: &str, classes: &[&str]) -> ComponentHmrFingerprint {
     fingerprint_raw(&format!("{IMPORT}{body}"), classes)
 }
 
-/// Each excluded range of `IMPORT` + `body`, with the quote or bracket on each
-/// side (what the JS lexer's `textOf` gave).
+/// Each value of `IMPORT` + `body` that is left out.
 fn fields(body: &str, classes: &[&str]) -> Vec<String> {
     let source = format!("{IMPORT}{body}");
     fingerprint_raw(&source, classes)
         .excluded
         .iter()
-        .map(|span| source[span.start as usize - 1..=span.end as usize].to_string())
+        .map(|span| source[span.start as usize..span.end as usize].to_string())
         .collect()
 }
 
@@ -64,20 +63,43 @@ export class A { x = 1 }
 export class B {}
 ";
 
-/// The hash of each component is of its own values.
+/// What `collectHmrCandidates` of `@angular/build` 22.3.1 takes for a change of
+/// a component only, by the components it returns.
 #[test]
-fn each_component_has_a_fingerprint() {
+fn an_edit_of_template_or_styles_keeps_the_fingerprint() {
     let classes = &["A", "B"];
     let before = fingerprint(TWO, classes);
+    let a = "template: '<a></a>'";
+    let b = "styles: '.b{}'";
     for (edited, changed) in [
-        (TWO.to_string(), [false; 2]),
+        // Fields that are added, removed, moved or replaced by another
+        (TWO.replace(a, "templateUrl: './a.html'"), [true, false]),
+        (TWO.replace(&format!("{a}, "), ""), [true, false]),
+        (TWO.replace(&format!(", {b}"), ""), [false, true]),
+        (TWO.replace(b, "styleUrl: './b.css'"), [false, true]),
+        (TWO.replace(a, &format!("{a}, styleUrls: ['./a.css']")), [true, false]),
+        (TWO.replace(&format!("selector: 'a', {a}"), &format!("{a}, selector: 'a'")), [false; 2]),
+        (
+            TWO.replace(
+                "template: `<b></b>`, styles: '.b{}'",
+                "styles: '.b{}', template: `<b></b>`",
+            ),
+            [false; 2],
+        ),
+        // The shape of a value, and its quotes
+        (TWO.replace("['.a{}']", "''"), [true, false]),
+        (TWO.replace("'<a></a>'", "\"<a></a>\""), [true, false]),
+        // What is between the fields
+        (TWO.replace(a, &format!("\n  // a comment\n  {a}")), [false; 2]),
+        (TWO.replace(b, &format!("{b},\n")), [false; 2]),
+        // Values
         (TWO.replace("<a></a>", "<a>x</a>"), [true, false]),
-        (TWO.replace(".a{}", ".c{}"), [true, false]),
         (TWO.replace("<b></b>", "<b>x</b>"), [false, true]),
         (TWO.replace("<b></b>", "<b>x</b>").replace(".a{}", ""), [true, true]),
-        (TWO.replace("x = 1", "x = 2"), [false; 2]),
+        (TWO.to_string(), [false; 2]),
     ] {
         let after = fingerprint(&edited, classes);
+        assert_eq!(after.fingerprint, before.fingerprint, "{edited}");
         assert_eq!(after.components, classes);
         let differs =
             |index| after.component_fingerprints[index] != before.component_fingerprints[index];
@@ -85,11 +107,26 @@ fn each_component_has_a_fingerprint() {
     }
 }
 
+/// Only the class metadata in an update function names the declarations that a
+/// value reads, so the page need not know them.
+#[test]
+fn a_value_may_read_other_names() {
+    let source = "import { X } from './x';
+const TPL = '<p/>';
+@Component({ selector: 'a', template: `<b>${X}</b>`, imports: [] })
+export class A {}";
+    for value in ["'<b/>'", "TPL", "`<b>${TPL}</b>`", "'<b>' + X + '</b>'"] {
+        let edited = source.replace("`<b>${X}</b>`", value);
+        assert!(same(source, &edited, &["A"]), "{value}");
+    }
+    assert!(!same(source, &source.replace("imports: []", "imports: [X]"), &["A"]));
+}
+
 /// A component in a value of another one is left out with it.
 #[test]
 fn a_component_in_a_value_of_another_one() {
     let source = "@Component({
-  styles: [(() => { @Component({ template: 'x' }) class B {} return ''; })()],
+  template: (() => { @Component({ template: 'x' }) class B {} return ''; })(),
 })
 export class A {}";
     let classes = &["A", "B"];
@@ -120,26 +157,34 @@ fn an_edit_anywhere_else_changes_the_fingerprint() {
         TWO.replace("x = 1", "x = 2"),
         TWO.replace("selector: 'a'", "selector: 'aa'"),
         TWO.replace("export class B {}", "export class B {}\n// trailing comment"),
-        TWO.replace("template: '<a></a>'", "templateUrl: './a.html'"),
-        // The shape of a value is kept: a string and an array are not the same.
-        TWO.replace("['.a{}']", "''"),
-        // The quote style is kept too.
-        TWO.replace("'<a></a>'", "\"<a></a>\""),
+        // Not a value: a getter, a method, the name alone and a computed key
+        TWO.replace("template: '<a></a>'", "get template() { return ''; }"),
+        TWO.replace("template: '<a></a>'", "template() {}"),
+        TWO.replace("template: '<a></a>'", "template"),
+        TWO.replace("template: '<a></a>'", "['template']: ''"),
+        // The order of the other fields
+        TWO.replace("selector: 'a'", "selector: 'a', standalone: true"),
     ] {
         assert!(!same(TWO, &edited, classes), "{edited}");
     }
 }
 
-/// `templateUrl` / `styleUrl(s)` stay in the fingerprint: changing one
-/// changes which files the component owns, which only a fresh transform
-/// records, so the page reloads (as it did before the fingerprint).
+/// Changing `templateUrl` / `styleUrl(s)` changes which files the component
+/// owns, which its update records.
 #[test]
-fn resource_urls_stay_in_the_fingerprint() {
+fn resource_urls_are_left_out() {
     let source = "@Component({ templateUrl: './a.html', styleUrl: './a.css', styleUrls: ['./b.css'] })\nexport class A {}";
-    assert_eq!(fields(source, &["A"]), NONE);
-    assert!(!same(source, &source.replace("./a.html", "./b.html"), &["A"]));
-    assert!(!same(source, &source.replace("./a.css", "./c.css"), &["A"]));
-    assert!(!same(source, &source.replace("['./b.css']", "['./b.css', './c.css']"), &["A"]));
+    assert_eq!(fields(source, &["A"]), ["'./a.html'", "'./a.css'", "['./b.css']"]);
+    let before = fingerprint(source, &["A"]);
+    for edited in [
+        source.replace("./a.html", "./b.html"),
+        source.replace("./a.css", "./c.css"),
+        source.replace("['./b.css']", "['./b.css', './c.css']"),
+    ] {
+        let after = fingerprint(&edited, &["A"]);
+        assert_eq!(after.fingerprint, before.fingerprint);
+        assert_ne!(after.component_fingerprints, before.component_fingerprints);
+    }
 }
 
 /// Only the classes the transform compiled are read: an edit to another
@@ -243,6 +288,8 @@ function two() {{ @Component({{ template: '<c/>' }}) class B {{}} return B; }}
     let update =
         compile_component_hmr_update(&allocator, "test.ts", &source, &input, Some(&options), None);
     assert_eq!(update.fingerprint.as_deref(), Some(fingerprint.as_str()));
+    let component = &result.hmr_components[0].fingerprint;
+    assert_eq!(update.component_fingerprint.as_ref(), Some(component));
 
     let of = |edited: String| fingerprint_raw(&edited, &["A"]).fingerprint;
     assert_eq!(of(source.replace("<a></a>", "<a>x</a>")), fingerprint);
@@ -397,20 +444,21 @@ fn reads_template_and_styles_values() {
     assert_eq!(one("styles: '.x{}'"), ["'.x{}'"]);
     assert_eq!(one("styles: `.x{}`"), ["`.x{}`"]);
     assert_eq!(one("template: '<p/>', styles: ['.x{}']"), ["'<p/>'", "['.x{}']"]);
-    // An empty value excludes nothing; its delimiters are kept either way.
-    assert_eq!(one("template: ''"), NONE);
-    assert_eq!(one("styles: []"), NONE);
-    assert_eq!(one("selector2: 'b'"), NONE);
+    assert_eq!(one("template: ''"), ["''"]);
+    assert_eq!(one("styles: []"), ["[]"]);
+    assert_eq!(one("styleUrls: ['./a.css']"), ["['./a.css']"]);
+    assert_eq!(one("styleUrl: './a.css'"), ["'./a.css'"]);
+    assert_eq!(one("templateUrl: './foo.html'"), ["'./foo.html'"]);
+    assert_eq!(one("'styleUrls': ['./a.css']"), ["['./a.css']"]);
+    assert_eq!(one("'templateUrl': './a.html'"), ["'./a.html'"]);
+    let both = ["'./real.html'", "'<p/>'"];
+    assert_eq!(one("templateUrl: './real.html', template: '<p/>'"), both);
 }
 
 #[test]
 fn does_not_read_another_field_as_template_or_styles() {
-    assert_eq!(one("styleUrls: ['./a.css']"), NONE);
-    assert_eq!(one("styleUrl: './a.css'"), NONE);
-    assert_eq!(one("templateUrl: './foo.html'"), NONE);
-    assert_eq!(one("'styleUrls': ['./a.css']"), NONE);
-    assert_eq!(one("'templateUrl': './a.html'"), NONE);
-    assert_eq!(one("templateUrl: './real.html', template: '<p/>'"), ["'<p/>'"]);
+    assert_eq!(one("selector2: 'b'"), NONE);
+    assert_eq!(one("stylesUrl: './a.css'"), NONE);
     // A template literal is a template, so `styles:` inside it is text.
     assert_eq!(one("template2: `<pre>{ styles: ['fake'] }</pre>`"), NONE);
 }
@@ -447,8 +495,8 @@ fn reads_quoted_and_escaped_keys() {
     assert_eq!(one("templat\\u0065: '<p/>'"), ["'<p/>'"]);
     assert_eq!(one("'style\\u0073': ['.x{}']"), ["['.x{}']"]);
     assert_eq!(one("style\\u0073Extra: ['.x{}']"), NONE);
-    assert_eq!(one("style\\u0055rls: ['./a.css']"), NONE);
-    assert_eq!(one("templat\\u0065Url: './a.html'"), NONE);
+    assert_eq!(one("style\\u0055rls: ['./a.css']"), ["['./a.css']"]);
+    assert_eq!(one("templat\\u0065Url: './a.html'"), ["'./a.html'"]);
     // Cyrillic `е` in place of `e`: another name.
     assert_eq!(one("stylеs: ['.x{}']"), NONE);
     assert_eq!(one("sel\\u0065ctor2: 'a', styles: ['.x{}']"), ["['.x{}']"]);
@@ -458,17 +506,14 @@ fn reads_quoted_and_escaped_keys() {
 }
 
 #[test]
-fn skips_keys_without_a_literal_value() {
-    assert_eq!(one("styles: STYLES"), NONE);
-    assert_eq!(one("template: '<p/>' && TEMPLATE, styles"), NONE);
+fn skips_keys_without_a_value() {
+    assert_eq!(one("template: '<p/>', styles"), ["'<p/>'"]);
     assert_eq!(one("style\\u0073"), NONE);
     assert_eq!(one("styles() { return ['.x{}'] }"), NONE);
     assert_eq!(one("get template() { return '<p/>' }"), NONE);
     // A computed key is not read, even a literal one.
     assert_eq!(one("[K]: ['.x{}']"), NONE);
     assert_eq!(one("['styles']: ['.x{}']"), NONE);
-    assert_eq!(one("styles: css`.x{}`"), NONE);
-    assert_eq!(one("styles: ('.x{}')"), NONE);
 }
 
 #[test]
@@ -486,28 +531,26 @@ fn reads_the_field_past_other_properties() {
     }
 }
 
-/// A value that only STARTS with a literal does not denote it. Excluding
-/// that leading piece would keep the rest of the expression outside the
-/// excluded range, and an edit to it would read as a template/styles edit.
+/// The whole value is excluded, also when it only starts with a literal: an
+/// edit of the rest of the expression is one of the template or the styles too.
 #[test]
-fn skips_a_literal_that_starts_a_larger_expression() {
-    for field in [
-        "styles: '.a{}' + EXTRA",
-        "template: '<p/>' + '<q/>'",
-        "template: '<p/>' + SUFFIX",
-        "styles: ['.a{}'] + EXTRA",
-        "styles: '.a{}'.replace('a', 'b')",
-        "styles: ['.a{}'].concat(MORE)",
-        "template: '<p/>'.replace('a', 'b')",
-        "styles: '.a{}' as string",
-        "styles: ['.a{}'] as const",
-        "template: '<p/>' as string",
-        "styles: '.a{}'!",
-        "styles: '.a{}' satisfies string",
-        "styles: '.a{}' /* why */ + EXTRA",
-        "styles: cond ? '.a{}' : '.b{}'",
+fn reads_the_whole_value() {
+    for (name, value) in [
+        ("styles", "STYLES"),
+        ("styles", "css`.x{}`"),
+        ("styles", "('.x{}')"),
+        ("styles", "'.a{}' + EXTRA"),
+        ("template", "'<p/>' + '<q/>'"),
+        ("template", "'<p/>' && TEMPLATE"),
+        ("styles", "['.a{}'].concat(MORE)"),
+        ("template", "'<p/>'.replace('a', 'b')"),
+        ("styles", "['.a{}'] as const"),
+        ("styles", "'.a{}'!"),
+        ("styles", "'.a{}' satisfies string"),
+        ("styles", "'.a{}' /* why */ + EXTRA"),
+        ("styles", "cond ? '.a{}' : '.b{}'"),
     ] {
-        assert_eq!(one(field), NONE, "{field}");
+        assert_eq!(one(&format!("{name}: {value}")), [value]);
     }
     for (field, expected) in [
         ("styles: ['.a{}']", "['.a{}']"),
