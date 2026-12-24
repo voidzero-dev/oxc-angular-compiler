@@ -9,16 +9,24 @@ use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Class, Decorator, ObjectExpression, Program, StringLiteral, TSType};
+use oxc_ast::ast::{
+    ArrayExpressionElement, Class, Decorator, ExportSpecifier, Expression, IdentifierReference,
+    ImportDeclaration, ImportDeclarationSpecifier, ObjectExpression, ObjectPropertyKind, Program,
+    PropertyKey, Statement, StringLiteral, TSClassImplements, TSInterfaceHeritage, TSType,
+    TSTypeAnnotation, TSTypeParameterInstantiation,
+};
+use oxc_ast_visit::Visit;
+use oxc_ast_visit::walk::walk_export_specifier;
 use oxc_diagnostics::{LabeledSpan, OxcDiagnostic, Severity};
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::{BinaryOperator, UnaryOperator};
 use oxc_syntax::scope::ScopeId;
+use oxc_syntax::symbol::SymbolId;
 use rustc_hash::FxHashSet;
 
 use super::class_errors::is_standalone_component;
-use super::decorator::component_errors;
+use super::decorator::{component_errors, find_component_decorator};
 use super::decorator_errors::{
     directive_argument_error, find_service_decorator, injectable_argument_error, ng_module_errors,
     pipe_error, primary_decorator, service_argument_error, service_collision_error,
@@ -35,7 +43,7 @@ use crate::directive::{
     has_invalid_ctor, host_directives_error, injectable_param_token_error,
     injectable_requires_valid_ctor, merged_namespace_scopes, param_decorator_errors,
     param_token_error, parse_decorator_queries, primitive_to_string, selector_syntax_error,
-    unary_operation,
+    try_unwrap_forward_ref, unary_operation,
 };
 use crate::util::{ctor_params, declared_classes, find_constructor};
 
@@ -165,6 +173,10 @@ pub struct ClassAnalysis {
     /// Whether ngtsc registers it as an injectable whose constructor has a parameter without a
     /// token. Only with `strictInjectionParameters`.
     pub has_invalid_constructor: bool,
+    /// The declarations that import what the `deferredImports` of a standalone component name, if
+    /// the file needs them for something else too: one for each name in the field
+    /// (`getNonRemovableDeferredImports`).
+    pub kept_deferred_imports: Vec<Span>,
 }
 
 /// The code of a parameter of a constructor without a token.
@@ -227,6 +239,7 @@ pub struct FileReader<'a> {
     consts: StringConsts<'a>,
     import_map: OnceCell<ImportMap<'a>>,
     names: OnceCell<FileNames<'a>>,
+    deferred_names: OnceCell<Vec<DeferredName>>,
     has_unknown: Rc<Cell<bool>>,
 }
 
@@ -251,8 +264,17 @@ impl<'a> FileReader<'a> {
         let consts = collect_string_consts(allocator, program)
             .with_angular_version(options.angular_version)
             .with_resolver(Rc::new(resolver));
-        let (import_map, names) = (OnceCell::new(), OnceCell::new());
-        Self { allocator, program, source, options, consts, import_map, names, has_unknown }
+        Self {
+            allocator,
+            program,
+            source,
+            options,
+            consts,
+            import_map: OnceCell::new(),
+            names: OnceCell::new(),
+            deferred_names: OnceCell::new(),
+            has_unknown,
+        }
     }
 
     /// Reads a class at the top level of the file.
@@ -459,6 +481,7 @@ impl<'a> FileReader<'a> {
         }
         analysis.fields = self.directive_fields(class, config, consts);
         if name == "Component" {
+            analysis.kept_deferred_imports = self.kept_deferred_imports(class, consts);
             self.has_unknown.set(false);
             let found = component_errors(class, consts, self.options.angular_version);
             analysis.has_metadata = !found.is_fatal;
@@ -474,6 +497,46 @@ impl<'a> FileReader<'a> {
             }
         }
         analysis
+    }
+
+    /// The declarations that import what the `deferredImports` of a component name, but that code
+    /// outside of such a field needs too.
+    fn kept_deferred_imports(
+        &self,
+        class: &'a Class<'a>,
+        consts: &StringConsts<'a>,
+    ) -> Vec<Span> {
+        let implicit_standalone =
+            self.options.angular_version.is_none_or(|it| it.supports_implicit_standalone());
+        let deferred = |class: &'a Class<'a>, consts: &StringConsts<'a>| {
+            let names = deferred_names(class, consts);
+            let is_deferred =
+                !names.is_empty() && is_standalone_component(class, consts, implicit_standalone);
+            if is_deferred { names } else { Vec::new() }
+        };
+        let own = deferred(class, consts);
+        if own.is_empty() {
+            return Vec::new();
+        }
+        let scoping = self.scope().scoping;
+        let all = self.deferred_names.get_or_init(|| {
+            let classes = declared_classes(self.program).into_iter().map(|site| site.class);
+            let names = classes.flat_map(|class| {
+                // The names that an error is about are imported: what is around the class only
+                // decides whether it is standalone.
+                deferred(class, &self.consts)
+            });
+            names.filter_map(|name| DeferredName::new(name, self.program, scoping)).collect()
+        });
+        let mut kept = Vec::new();
+        for name in own {
+            let Some(name) = DeferredName::new(name, self.program, scoping) else { continue };
+            let Some(import) = import_declaration(self.program, name.import) else { continue };
+            if has_other_uses(import, all, self.program, scoping) {
+                kept.push(import.span);
+            }
+        }
+        kept
     }
 
     /// The first error in what a directive and a component have (`extractDirectiveMetadata`).
@@ -520,6 +583,146 @@ impl<'a> FileReader<'a> {
         fields.content_queries.extend(queries.map(|query| query.property_name.to_string()));
         fields
     }
+}
+
+/// A name in `deferredImports` that the file imports.
+struct DeferredName {
+    /// The identifier.
+    span: Span,
+    /// The symbol of the import.
+    symbol: SymbolId,
+    /// The place of the declaration in the file.
+    import: usize,
+}
+
+impl DeferredName {
+    fn new(
+        name: &IdentifierReference<'_>,
+        program: &Program<'_>,
+        scoping: &Scoping,
+    ) -> Option<Self> {
+        let symbol = scoping.get_reference(name.reference_id.get()?).symbol_id()?;
+        let at = scoping.symbol_span(symbol);
+        let import =
+            program.body.iter().position(|statement| statement.span().contains_inclusive(at))?;
+        let import_of_names = import_declaration(program, import)?;
+        // A namespace is no class.
+        let has_name = imported_values(import_of_names)
+            .any(|(known, is_namespace)| known == symbol && !is_namespace);
+        has_name.then_some(Self { span: name.span, symbol, import })
+    }
+}
+
+/// The identifiers in the arrays of `deferredImports` (`collectExplicitlyDeferredSymbols`).
+fn deferred_names<'a>(
+    class: &'a Class<'a>,
+    consts: &StringConsts<'a>,
+) -> Vec<&'a IdentifierReference<'a>> {
+    let config = find_component_decorator(&class.decorators, consts)
+        .and_then(class_decorator_config)
+        .and_then(|config| config_property(config, "deferredImports"));
+    let Some(Expression::ObjectExpression(blocks)) = config else { return Vec::new() };
+    let mut names = Vec::new();
+    for block in &blocks.properties {
+        let ObjectPropertyKind::ObjectProperty(block) = block else { continue };
+        let has_name =
+            matches!(block.key, PropertyKey::StaticIdentifier(_) | PropertyKey::StaticStringLiteral(_));
+        if let (true, Expression::ArrayExpression(classes)) = (has_name, &block.value) {
+            let classes = classes.elements.iter().filter_map(ArrayExpressionElement::as_expression);
+            names.extend(classes.filter_map(|class| {
+                match try_unwrap_forward_ref(class, Some(consts)).unwrap_or(class) {
+                    Expression::Identifier(name) => Some(&**name),
+                    _ => None,
+                }
+            }));
+        }
+    }
+    names
+}
+
+fn import_declaration<'p, 'a>(
+    program: &'p Program<'a>,
+    at: usize,
+) -> Option<&'p ImportDeclaration<'a>> {
+    match program.body.get(at)? {
+        Statement::ImportDeclaration(import) => Some(import),
+        _ => None,
+    }
+}
+
+/// The names that an import declaration binds to values, as `extractImportedSymbols` knows them: it
+/// leaves out a default import that has others with it. A namespace has no name of its module.
+fn imported_values(
+    import: &ImportDeclaration<'_>,
+) -> impl Iterator<Item = (SymbolId, bool)> {
+    let specifiers = import.specifiers.as_ref().map_or(&[][..], |names| names.as_slice());
+    let is_type = import.import_kind.is_type();
+    let has_others = specifiers.len() > 1;
+    specifiers.iter().filter_map(move |specifier| {
+        let is_default = matches!(specifier, ImportDeclarationSpecifier::ImportDefaultSpecifier(_));
+        let is_type_only = matches!(
+            specifier,
+            ImportDeclarationSpecifier::ImportSpecifier(specifier)
+                if specifier.import_kind.is_type()
+        );
+        let is_known = !(is_type || is_type_only || is_default && has_others);
+        let symbol = specifier.local().symbol_id.get().filter(|_| is_known)?;
+        let is_namespace =
+            matches!(specifier, ImportDeclarationSpecifier::ImportNamespaceSpecifier(_));
+        Some((symbol, is_namespace))
+    })
+}
+
+/// Whether something else than `deferredImports` needs a name of an import declaration
+/// (`!canDefer`). A name that no field has is always taken as needed.
+fn has_other_uses(
+    import: &ImportDeclaration<'_>,
+    deferred: &[DeferredName],
+    program: &Program<'_>,
+    scoping: &Scoping,
+) -> bool {
+    imported_values(import).any(|(symbol, _)| {
+        if !deferred.iter().any(|name| name.symbol == symbol) {
+            return true;
+        }
+        let mut uses = ValueUses { scoping, symbol, deferred, has_other: false };
+        uses.visit_program(program);
+        uses.has_other
+    })
+}
+
+/// Looks for a use of a symbol that is no type and not in `deferredImports`
+/// (`lookupIdentifiersInSourceFile`).
+struct ValueUses<'s> {
+    scoping: &'s Scoping,
+    symbol: SymbolId,
+    deferred: &'s [DeferredName],
+    has_other: bool,
+}
+
+impl<'a> Visit<'a> for ValueUses<'_> {
+    fn visit_identifier_reference(&mut self, name: &IdentifierReference<'a>) {
+        let reference = name.reference_id.get().map(|id| self.scoping.get_reference(id));
+        let is_use = reference.is_some_and(|it| it.symbol_id() == Some(self.symbol));
+        self.has_other |= is_use && !self.deferred.iter().any(|known| known.span == name.span);
+    }
+
+    fn visit_export_specifier(&mut self, export: &ExportSpecifier<'a>) {
+        // In `export {X}` the name is that of the export, for TypeScript.
+        if export.local.span() != export.exported.span() {
+            walk_export_specifier(self, export);
+        }
+    }
+
+    fn visit_ts_type(&mut self, _: &TSType<'a>) {}
+
+    fn visit_ts_type_annotation(&mut self, _: &TSTypeAnnotation<'a>) {}
+
+    fn visit_ts_type_parameter_instantiation(&mut self, _: &TSTypeParameterInstantiation<'a>) {}
+
+    fn visit_ts_class_implements(&mut self, _: &TSClassImplements<'a>) {}
+
+    fn visit_ts_interface_heritage(&mut self, _: &TSInterfaceHeritage<'a>) {}
 }
 
 const NOT_STANDALONE: &str = ErrorCode::ComponentNotStandalone.as_str();
