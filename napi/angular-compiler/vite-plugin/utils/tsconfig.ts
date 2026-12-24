@@ -521,10 +521,11 @@ function isFile(path: string): boolean {
 
 /**
  * `file` parsed as JSON with comments and trailing commas, as tsconfigs are
- * written. With the project's TypeScript installed, its config parser is used,
- * as ngtsc reads the file with it (it also accepts what `JSON.parse` rejects,
- * such as a tab inside a string, `\'` or `0x1`); otherwise `JSON.parse` on the
- * text without its comments and trailing commas.
+ * written. Nearly all are read with `JSON.parse`. ngtsc reads the file with
+ * TypeScript's config parser, which also accepts what `JSON.parse` rejects
+ * (such as a tab inside a string, `\'` or `0x1`): for such a file, the
+ * project's TypeScript is used if it is installed. It is not loaded before,
+ * since that alone takes longer than reading any tsconfig.
  */
 function readJsonc(file: string): unknown {
   let text: string
@@ -533,17 +534,14 @@ function readJsonc(file: string): unknown {
   } catch {
     return undefined
   }
-  const ts = typescriptFor(file)
-  if (ts) {
-    try {
-      const { config, error } = ts.parseConfigFileTextToJson(file, text)
-      return error ? undefined : config
-    } catch {
-      // Fall back to the plain parser below.
-    }
-  }
   try {
     return JSON.parse(stripJsonc(text))
+  } catch {
+    // TypeScript may still accept it.
+  }
+  try {
+    const { config, error } = typescriptFor(file)?.parseConfigFileTextToJson(file, text) ?? {}
+    return error ? undefined : config
   } catch {
     return undefined
   }
@@ -583,7 +581,9 @@ function loadTypescript(from: string): TsConfigParser | undefined {
 
 /**
  * `text` with its comments and trailing commas removed (outside strings),
- * and a leading byte order mark dropped.
+ * and a leading byte order mark dropped. What TypeScript reports is kept, for
+ * `JSON.parse` to reject too: a comment without an end, and a comma that
+ * follows no value.
  */
 export function stripJsonc(text: string): string {
   if (text.charCodeAt(0) === 0xfeff) text = text.slice(1)
@@ -591,32 +591,34 @@ export function stripJsonc(text: string): string {
   let i = 0
   // The index in `out` of a comma that may turn out to be trailing.
   let pendingComma = -1
+  // The last character in `out` that is no white space.
+  let last = ''
   while (i < text.length) {
     const char = text[i]
     if (char === '"') {
       pendingComma = -1
+      last = char
       const start = i++
       while (i < text.length && text[i] !== '"') i += text[i] === '\\' ? 2 : 1
       out += text.slice(start, ++i)
     } else if (char === '/' && text[i + 1] === '/') {
-      while (i < text.length && text[i] !== '\n') i++
+      while (i < text.length && !/[\n\r\u2028\u2029]/.test(text[i])) i++
     } else if (char === '/' && text[i + 1] === '*') {
       const end = text.indexOf('*/', i + 2)
-      i = end === -1 ? text.length : end + 2
+      if (end === -1) return out + text.slice(i)
+      i = end + 2
       out += ' '
-    } else if (char === ',') {
-      pendingComma = out.length
-      out += char
-      i++
-    } else if (char === '}' || char === ']') {
-      if (pendingComma !== -1) {
+    } else {
+      if (char === ',') {
+        if (last !== '' && !'{[,:'.includes(last)) pendingComma = out.length
+      } else if ((char === '}' || char === ']') && pendingComma !== -1) {
         out = out.slice(0, pendingComma) + out.slice(pendingComma + 1)
         pendingComma = -1
       }
-      out += char
-      i++
-    } else {
-      if (!/\s/.test(char)) pendingComma = -1
+      if (!/\s/.test(char)) {
+        if (char !== ',') pendingComma = -1
+        last = char
+      }
       out += char
       i++
     }

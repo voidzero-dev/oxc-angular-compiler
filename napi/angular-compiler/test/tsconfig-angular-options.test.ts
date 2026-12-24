@@ -285,6 +285,40 @@ describe('readAngularCompilerOptions', () => {
     const root = tempRoot({ 'tsconfig.json': { files: [], ...sip(false) } })
     expect(await option(root)).toBe(false)
   })
+
+  it('loads TypeScript only for a tsconfig that needs its parser', () => {
+    // Loading it takes some 200 ms, at every start.
+    const calls = '__oxcTypescriptReads'
+    const root = tempRoot({
+      'node_modules/typescript/package.json': { name: 'typescript', main: './index.js' },
+      'tsconfig.json': { extends: './base.json', files: [] },
+    })
+    writeFileSync(
+      join(root, 'node_modules/typescript/index.js'),
+      `globalThis.${calls} = []
+exports.parseConfigFileTextToJson = (file) => {
+  globalThis.${calls}.push(file)
+  return { config: { angularCompilerOptions: { strictInjectionParameters: false } } }
+}`,
+    )
+    const base = join(root, 'base.json')
+    const read = () =>
+      readAngularCompilerOptions(join(root, 'tsconfig.json'))?.strictInjectionParameters
+    const loaded = () => (globalThis as Record<string, unknown>)[calls]
+
+    writeFileSync(
+      base,
+      '\uFEFF// A comment\n{ "angularCompilerOptions": { "strictInjectionParameters": true, }, }',
+    )
+    expect(read()).toBe(true)
+    expect(loaded()).toBeUndefined()
+
+    // `JSON.parse` takes no tab in a string.
+    writeFileSync(base, '{ "display": "a\tb" }')
+    expect(read()).toBe(false)
+    expect(loaded()).toContain(base)
+    delete (globalThis as Record<string, unknown>)[calls]
+  })
 })
 
 describe('stripJsonc', () => {
@@ -292,6 +326,13 @@ describe('stripJsonc', () => {
     const text = '{"a": "x\\"//y", "b": [1, 2,], /* c */ "c": {"d": 1,},}'
     expect(JSON.parse(stripJsonc(text))).toEqual({ a: 'x"//y', b: [1, 2], c: { d: 1 } })
   })
+
+  it.each(['{,}', '{"a": [,]}', '{"a": 1,,}', '{"a": 1} /* open'])(
+    'keeps what TypeScript reports: %s',
+    (text) => {
+      expect(() => JSON.parse(stripJsonc(text)) as unknown).toThrow()
+    },
+  )
 })
 
 /** ngtsc's own errors for `options`, as `angularOptionErrors` writes them. */
