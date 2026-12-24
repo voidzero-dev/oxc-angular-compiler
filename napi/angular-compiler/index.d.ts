@@ -1681,19 +1681,14 @@ export interface TransformResult {
   dtsDeclarations: Array<DtsDeclaration>
 }
 
-/**
- * What changed since the last check. All paths are absolute.
- *
- * A file in `changed`, `added` or `removed` is as it is on the disk from now on, also if it had a
- * text in memory before. It does no harm to name one that has not changed.
- */
+/** What changed since the last check. All paths are absolute. */
 export interface TypeCheckChanges {
-  /** Files with a new content: sources, templates, styles, tsconfigs. */
+  /**
+   * Files that were changed, added or removed: sources, templates, styles, tsconfigs. They are as
+   * they are on the disk from now on, also if they had a text in memory before. It does no harm
+   * to name one that has not changed, or that has nothing to do with the project.
+   */
   changed?: Array<string>
-  /** Files that were not there. */
-  added?: Array<string>
-  /** Files that are not there any longer. */
-  removed?: Array<string>
   /** Texts to use instead of those on the disk. */
   files?: Record<string, string>
   /**

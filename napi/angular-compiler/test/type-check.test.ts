@@ -117,12 +117,12 @@ describe('TypeChecker', () => {
     // A text that is not on the disk yet, and a new file.
     checker.update({ files: { [path('src/app.html')]: '<app-user [name]="user()" />' } })
     project.write('src/new.ts', 'export const a: string = 1\n')
-    checker.update({ added: [path('src/new.ts')] })
+    checker.update({ changed: [path('src/new.ts')] })
     expect(await codes()).toEqual([`TS2322 ${path('src/new.ts')}`])
 
     // The file on the disk counts again.
     project.remove('src/new.ts')
-    checker.update({ removed: [path('src/new.ts')], changed: [path('src/app.html')] })
+    checker.update({ changed: [path('src/new.ts'), path('src/app.html')] })
     expect(await codes()).toEqual([`TS2322 ${path('src/app.html')}`])
 
     project.edit('tsconfig.json', '"strict": true', '"strict": tru')
@@ -184,7 +184,7 @@ describe('TypeChecker', () => {
   })
 
   it('checks like the version of Angular', async () => {
-    const { tsconfig } = createProject({
+    const { edit, tsconfig } = createProject({
       'src/app.html': '<app-user [name]="user() ?? \'\'" />',
     })
     const check = async (major: number, minor: number) => {
@@ -192,6 +192,10 @@ describe('TypeChecker', () => {
       const { diagnostics } = await new TypeChecker({ tsconfig, angularVersion }).check()
       return diagnostics.map(({ code, category }) => `${code} ${category}`)
     }
+    expect(await check(22, 3)).toEqual([])
+    // There the check is only made with `strictTemplates`, which is off if it is not set.
+    expect(await check(21, 0)).toEqual([])
+    edit('tsconfig.json', '{', '{ "angularCompilerOptions": { "strictTemplates": true },')
     expect(await check(22, 3)).toEqual([])
     expect(await check(21, 0)).toEqual(['NG8102 warning'])
   })

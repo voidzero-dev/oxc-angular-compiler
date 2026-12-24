@@ -1,8 +1,6 @@
 import { readdirSync, statSync, watch, type FSWatcher } from 'node:fs'
 import { join, sep } from 'node:path'
 
-export type Change = 'changed' | 'added' | 'removed'
-
 /**
  * Watches all files in a directory and those below it.
  *
@@ -10,13 +8,14 @@ export type Change = 'changed' | 'added' | 'removed'
  * is a watcher for each directory that is not ignored. Links to directories are not followed.
  *
  * @param isIgnored whether to leave out files and directories of this name
- * @param onChange is called with the absolute path of a file, maybe more than once for a change
+ * @param onChange is called with the absolute path of a file that was changed, added or removed,
+ *   maybe more than once
  * @param onLost is called when files changed and the system does not say which
  */
 export function watchFiles(
   root: string,
   isIgnored: (name: string) => boolean,
-  onChange: (path: string, change: Change) => void,
+  onChange: (path: string) => void,
   onLost: () => void,
 ): { close(): void } {
   const files = new Set<string>()
@@ -53,7 +52,7 @@ export function watchFiles(
       if (entry.isDirectory()) scan(path, isFirst)
       else if (!files.has(path)) {
         files.add(path)
-        if (!isFirst) onChange(path, 'added')
+        if (!isFirst) onChange(path)
       }
     }
   }
@@ -61,12 +60,9 @@ export function watchFiles(
   const update = (path: string) => {
     const stats = statSync(path, { throwIfNoEntry: false })
     if (stats?.isDirectory()) return scan(path)
-    if (stats) {
-      onChange(path, files.has(path) ? 'changed' : 'added')
-      files.add(path)
-      return
-    }
-    if (files.delete(path)) onChange(path, 'removed')
+    if (stats) files.add(path)
+    if (stats || files.delete(path)) onChange(path)
+    if (stats) return
     if (!directories.has(path)) return
     const isInside = (inner: string) => inner === path || inner.startsWith(path + sep)
     for (const [directory, watcher] of directories) {

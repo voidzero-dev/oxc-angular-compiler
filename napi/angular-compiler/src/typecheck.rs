@@ -44,17 +44,12 @@ pub struct TypeCheckOptions {
 }
 
 /// What changed since the last check. All paths are absolute.
-///
-/// A file in `changed`, `added` or `removed` is as it is on the disk from now on, also if it had a
-/// text in memory before. It does no harm to name one that has not changed.
 #[napi(object)]
 pub struct TypeCheckChanges {
-    /// Files with a new content: sources, templates, styles, tsconfigs.
+    /// Files that were changed, added or removed: sources, templates, styles, tsconfigs. They are as
+    /// they are on the disk from now on, also if they had a text in memory before. It does no harm
+    /// to name one that has not changed, or that has nothing to do with the project.
     pub changed: Option<Vec<String>>,
-    /// Files that were not there.
-    pub added: Option<Vec<String>>,
-    /// Files that are not there any longer.
-    pub removed: Option<Vec<String>>,
     /// Texts to use instead of those on the disk.
     pub files: Option<HashMap<String, String>>,
     /// Whether there are changes that nobody knows of, as when a watcher has lost events. The next
@@ -374,10 +369,10 @@ impl TypeChecker {
     /// Says what changed. The next check sees it; one that is running does not.
     #[napi]
     pub fn update(&self, changes: TypeCheckChanges) {
-        let TypeCheckChanges { changed, added, removed, files, is_incomplete } = changes;
+        let TypeCheckChanges { changed, files, is_incomplete } = changes;
         let mut changes = lock(&self.0.changes);
         changes.is_incomplete |= is_incomplete == Some(true);
-        for path in [changed, added, removed].into_iter().flatten().flatten() {
+        for path in changed.into_iter().flatten() {
             let path = with_slashes(path);
             // What was in memory does not count any longer.
             changes.texts.push((path.clone(), None));
