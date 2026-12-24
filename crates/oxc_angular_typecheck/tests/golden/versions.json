@@ -14,7 +14,7 @@
  ],
  "library": [
   ["lib.d.ts","interface Array<T> { length: number; [index: number]: T; [Symbol.iterator](): Iterator<T>; }\ninterface ReadonlyArray<T> { readonly length: number; readonly [index: number]: T; }\ninterface Boolean {}\ninterface CallableFunction extends Function {}\ninterface Function { name: string; }\ninterface IArguments {}\ninterface NewableFunction extends Function {}\ninterface Number { toFixed(): string; }\ninterface Object {}\ninterface RegExp { test(text: string): boolean; }\ninterface String { length: number; trim(): string; }\ninterface TemplateStringsArray extends ReadonlyArray<string> { readonly raw: readonly string[]; }\ninterface Error { message: string; }\ninterface IteratorResult<T, TReturn = any> { done?: boolean; value: T; }\ninterface Iterator<T, TReturn = any, TNext = any> { next(): IteratorResult<T, TReturn>; }\ninterface Symbol {}\ninterface SymbolConstructor { readonly iterator: unique symbol; }\ndeclare const Symbol: SymbolConstructor;\ninterface Promise<T> { then(done: (value: T) => void): void; }\ninterface Iterable<T, TReturn = any, TNext = any> { [Symbol.iterator](): Iterator<T, TReturn, TNext>; }\ntype Partial<T> = { [P in keyof T]?: T[P] };\ntype NonNullable<T> = T & {};\n\ninterface EventTarget { dispatchEvent(event: Event): boolean; }\ninterface Event { type: string; target: EventTarget | null; }\ninterface MouseEvent extends Event { clientX: number; }\ninterface AnimationEvent extends Event { animationName: string; }\ninterface HTMLElementEventMap { click: MouseEvent; load: Event; animationend: AnimationEvent; }\ninterface HTMLElement extends EventTarget {\n  title: string;\n  addEventListener<K extends keyof HTMLElementEventMap>(\n    type: K, listener: (this: HTMLElement, event: HTMLElementEventMap[K]) => any): void;\n  addEventListener(type: string, listener: (event: Event) => any): void;\n}\ninterface HTMLInputElement extends HTMLElement { value: string; checked: boolean; }\ninterface HTMLImageElement extends HTMLElement { src: string; width: number; }\ninterface HTMLElementTagNameMap {\n  button: HTMLElement; div: HTMLElement; img: HTMLImageElement; input: HTMLInputElement;\n}\ninterface Document {\n  createElement<K extends keyof HTMLElementTagNameMap>(tag: K): HTMLElementTagNameMap[K];\n  createElement(tag: string): HTMLElement;\n}\ninterface Window {\n  addEventListener(type: string, listener: (event: Event) => any): void;\n}\ndeclare const document: Document;\ndeclare const window: Window;\ndeclare namespace Intl { interface NumberFormatOptions {} }\n"],
-  ["node_modules/@angular/core/index.d.ts","export declare const ɵINPUT_SIGNAL_BRAND_WRITE_TYPE: unique symbol;\nexport declare const ɵINPUT_SIGNAL_BRAND_READ_TYPE: unique symbol;\nexport declare const ɵWRITABLE_SIGNAL: unique symbol;\nexport declare const SIGNAL: unique symbol;\n\nexport interface Component {\n  selector?: string; template?: string; templateUrl?: string; standalone?: boolean;\n  imports?: any[]; deferredImports?: any; schemas?: any[]; host?: any; hostDirectives?: any[];\n  inputs?: any[]; outputs?: any[]; exportAs?: string; styles?: any; preserveWhitespaces?: boolean;\n  providers?: any[];\n}\nexport declare const Component: (options: Component) => (type: any) => any;\nexport declare const Directive: (options?: Component) => (type: any) => any;\nexport declare const Pipe: (options: any) => (type: any) => any;\nexport declare const NgModule: (options?: any) => (type: any) => any;\nexport declare const Injectable: (options?: any) => (type: any) => any;\nexport declare const Input: (options?: any) => any;\nexport declare const Output: (alias?: string) => any;\nexport declare const HostBinding: (name?: string) => any;\nexport declare const HostListener: (name: string, args?: string[]) => any;\nexport declare const CUSTOM_ELEMENTS_SCHEMA: any;\nexport declare const NO_ERRORS_SCHEMA: any;\n\nexport type Signal<T> = (() => T) & { [SIGNAL]: unknown };\nexport interface WritableSignal<T> extends Signal<T> {\n  [ɵWRITABLE_SIGNAL]: T; set(value: T): void; asReadonly(): Signal<T>;\n}\nexport declare function signal<T>(value: T): WritableSignal<T>;\nexport type ɵUnwrapSignal<T> = T extends Signal<infer V> ? V : T;\nexport declare function ɵunwrapWritableSignal<T>(value: T | { [ɵWRITABLE_SIGNAL]: T }): T;\nexport interface InputSignalWithTransform<T, TransformT> extends Signal<T> {\n  [ɵINPUT_SIGNAL_BRAND_READ_TYPE]: T; [ɵINPUT_SIGNAL_BRAND_WRITE_TYPE]: TransformT;\n}\nexport interface InputSignal<T> extends InputSignalWithTransform<T, T> {}\nexport interface InputFunction { <T>(value: T): InputSignal<T>; required<T>(): InputSignal<T>; }\nexport declare const input: InputFunction;\nexport type ɵUnwrapInputSignalWriteType<Field> =\n  Field extends InputSignalWithTransform<any, infer WriteT> ? WriteT : never;\nexport type ɵUnwrapDirectiveSignalInputs<Dir, Fields extends keyof Dir> = {\n  [P in Fields]: ɵUnwrapInputSignalWriteType<Dir[P]>;\n};\nexport declare function ɵassertType<T>(value: unknown): asserts value is T;\n\nexport interface OutputRef<T> { subscribe(callback: (value: T) => void): void; }\nexport declare class EventEmitter<T> implements OutputRef<T> {\n  emit(value?: T): void; subscribe(callback: (value: T) => void): void;\n}\nexport declare class ElementRef<T = any> { nativeElement: T; }\nexport declare abstract class TemplateRef<C> { __context: C; }\nexport declare class ViewContainerRef { clear(): void; }\nexport interface PipeTransform { transform(value: any, ...args: any[]): any; }\nexport interface TrackByFunction<T> { <U extends T>(index: number, item: T & U): any; }\nexport interface AnimationCallbackEvent { target: HTMLElement; animationComplete: Function; }\n\nexport declare type ɵɵComponentDeclaration<\n  T, S, E, I, O, Q, C = never, L = false, H = never, N = false> = unknown;\nexport declare type ɵɵDirectiveDeclaration<\n  T, S, E, I, O, Q, C = never, L = false, H = never, N = false> = unknown;\nexport declare type ɵɵPipeDeclaration<T, N, L = false> = unknown;\nexport declare type ɵɵNgModuleDeclaration<T, D, I, E> = unknown;\nexport declare type ɵɵFactoryDeclaration<T, C> = unknown;\n"],
+  ["node_modules/@angular/core/index.d.ts","export declare const ɵINPUT_SIGNAL_BRAND_WRITE_TYPE: unique symbol;\nexport declare const ɵINPUT_SIGNAL_BRAND_READ_TYPE: unique symbol;\nexport declare const ɵWRITABLE_SIGNAL: unique symbol;\nexport declare const SIGNAL: unique symbol;\n\nexport interface Component {\n  selector?: string; template?: string; templateUrl?: string; standalone?: boolean;\n  imports?: any[]; deferredImports?: any; schemas?: any[]; host?: any; hostDirectives?: any[];\n  inputs?: any[]; outputs?: any[]; exportAs?: string; styles?: any; preserveWhitespaces?: boolean;\n  providers?: any[]; styleUrls?: string[];\n}\nexport declare const Component: (options: Component) => (type: any) => any;\nexport declare const Directive: (options?: Component) => (type: any) => any;\nexport declare const Pipe: (options: any) => (type: any) => any;\nexport declare const NgModule: (options?: any) => (type: any) => any;\nexport declare const Injectable: (options?: any) => (type: any) => any;\nexport declare const Input: (options?: any) => any;\nexport declare const Output: (alias?: string) => any;\nexport declare const HostBinding: (name?: string) => any;\nexport declare const HostListener: (name: string, args?: string[]) => any;\nexport declare const CUSTOM_ELEMENTS_SCHEMA: any;\nexport declare const NO_ERRORS_SCHEMA: any;\n\nexport type Signal<T> = (() => T) & { [SIGNAL]: unknown };\nexport interface WritableSignal<T> extends Signal<T> {\n  [ɵWRITABLE_SIGNAL]: T; set(value: T): void; asReadonly(): Signal<T>;\n}\nexport declare function signal<T>(value: T): WritableSignal<T>;\nexport type ɵUnwrapSignal<T> = T extends Signal<infer V> ? V : T;\nexport declare function ɵunwrapWritableSignal<T>(value: T | { [ɵWRITABLE_SIGNAL]: T }): T;\nexport interface InputSignalWithTransform<T, TransformT> extends Signal<T> {\n  [ɵINPUT_SIGNAL_BRAND_READ_TYPE]: T; [ɵINPUT_SIGNAL_BRAND_WRITE_TYPE]: TransformT;\n}\nexport interface InputSignal<T> extends InputSignalWithTransform<T, T> {}\nexport interface InputFunction { <T>(value: T): InputSignal<T>; required<T>(): InputSignal<T>; }\nexport declare const input: InputFunction;\nexport type ɵUnwrapInputSignalWriteType<Field> =\n  Field extends InputSignalWithTransform<any, infer WriteT> ? WriteT : never;\nexport type ɵUnwrapDirectiveSignalInputs<Dir, Fields extends keyof Dir> = {\n  [P in Fields]: ɵUnwrapInputSignalWriteType<Dir[P]>;\n};\nexport declare function ɵassertType<T>(value: unknown): asserts value is T;\n\nexport interface OutputRef<T> { subscribe(callback: (value: T) => void): void; }\nexport declare class EventEmitter<T> implements OutputRef<T> {\n  emit(value?: T): void; subscribe(callback: (value: T) => void): void;\n}\nexport declare class ElementRef<T = any> { nativeElement: T; }\nexport declare abstract class TemplateRef<C> { __context: C; }\nexport declare class ViewContainerRef { clear(): void; }\nexport interface PipeTransform { transform(value: any, ...args: any[]): any; }\nexport interface TrackByFunction<T> { <U extends T>(index: number, item: T & U): any; }\nexport interface AnimationCallbackEvent { target: HTMLElement; animationComplete: Function; }\n\nexport declare type ɵɵComponentDeclaration<\n  T, S, E, I, O, Q, C = never, L = false, H = never, N = false> = unknown;\nexport declare type ɵɵDirectiveDeclaration<\n  T, S, E, I, O, Q, C = never, L = false, H = never, N = false> = unknown;\nexport declare type ɵɵPipeDeclaration<T, N, L = false> = unknown;\nexport declare type ɵɵNgModuleDeclaration<T, D, I, E> = unknown;\nexport declare type ɵɵFactoryDeclaration<T, C> = unknown;\n"],
   ["node_modules/@angular/core/package.json","{\"name\": \"@angular/core\", \"version\": \"0.0.0-VERSION\", \"types\": \"index.d.ts\"}"],
   ["node_modules/@angular/common/index.d.ts","import * as i0 from '@angular/core';\nexport declare class NgIf<T = unknown> {\n  ngIf: T; ngIfElse: i0.TemplateRef<any> | null;\n  static ngTemplateGuard_ngIf: 'binding';\n  static ngTemplateContextGuard<T>(dir: NgIf<T>, ctx: any): ctx is { $implicit: T; ngIf: T };\n  static ɵdir: i0.ɵɵDirectiveDeclaration<NgIf<any>, \"[ngIf]\", never, { \"ngIf\": { \"alias\": \"ngIf\"; \"required\": false; }; \"ngIfElse\": { \"alias\": \"ngIfElse\"; \"required\": false; }; }, {}, never, never, true, never>;\n}\nexport declare class NgForOf<T> {\n  ngForOf: T[]; ngForTrackBy: any;\n  static ngTemplateContextGuard<T>(dir: NgForOf<T>, ctx: any): ctx is { $implicit: T; index: number };\n  static ɵdir: i0.ɵɵDirectiveDeclaration<NgForOf<any>, \"[ngFor][ngForOf]\", never, { \"ngForOf\": { \"alias\": \"ngForOf\"; \"required\": false; }; \"ngForTrackBy\": { \"alias\": \"ngForTrackBy\"; \"required\": false; }; }, {}, never, never, true, never>;\n}\n"],
   ["node_modules/@angular/forms/index.d.ts",""],
@@ -3424,6 +3424,87 @@
      "from": "21.2.28",
      "to": "22.3.4",
      "diagnostics": []
+    }
+   ]
+ },
+ {
+  "name": "modifiers in the wrong order in a declaration file",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[],\"skipLibCheck\":true},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"wrong.d.ts\"]}",
+  "files": [
+   ["main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\nimport { WrongModule } from './wrong';\n@Component({\n  selector: 'app-main',\n  imports: [WrongModule],\n  template: `<wrong-order [a]=\"s\"></wrong-order>`,\n})\nexport class Main {\n  s = 's';\n}\n"],
+   ["wrong.d.ts","import * as i0 from '@angular/core';\ndeclare export class Wrong {\n  a: number;\n  static ɵcmp: i0.ɵɵComponentDeclaration<Wrong, \"wrong-order\", never, { \"a\": { \"alias\": \"a\"; \"required\": false; }; }, {}, never, never, true, never>;\n}\ndeclare export class WrongModule {\n  static ɵmod: i0.ɵɵNgModuleDeclaration<WrongModule, never, [typeof Wrong], [typeof Wrong]>;\n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.ts","span":[362,1],"message":"Type 'string' is not assignable to type 'number'."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "files that are not there",
+  "changes": ["ComponentsWithoutTemplate"],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","import { Component } from '@angular/core';\ndeclare const missing: any;\n@Component({ selector: 'app-a', templateUrl: './a.html', styleUrls: ['./a.css'], imports: [missing] })\nexport class A {}\n@Component({ selector: 'app-b', template: '{{ missing }}', styleUrls: ['./b.css'] }) export class B {}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "19.2.25",
+     "diagnostics": [
+      {"code":"NG2008","category":"Error","file":"/main.ts","span":[116,10],"message":"Could not find template file './a.html'."},
+      {"code":"NG2008","category":"Error","file":"/main.ts","span":[263,9],"message":"Could not find stylesheet file './b.css'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[238,7],"message":"Property 'missing' does not exist on type 'B'."}
+     ]
+    },
+    {
+     "from": "20.0.7",
+     "to": "22.2.7",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[162,7],"message":"'imports' must be an array of components, directives, pipes, or NgModules.\n  Value is a reference to 'missing'.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[57,7],"message":"Reference is declared here."}]},
+      {"code":"NG2008","category":"Error","file":"/main.ts","span":[116,10],"message":"Could not find template file './a.html'."},
+      {"code":"NG2008","category":"Error","file":"/main.ts","span":[140,9],"message":"Could not find stylesheet file './a.css'."},
+      {"code":"NG2008","category":"Error","file":"/main.ts","span":[263,9],"message":"Could not find stylesheet file './b.css'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[238,7],"message":"Property 'missing' does not exist on type 'B'."}
+     ]
+    },
+    {
+     "from": "22.3.4",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG1010","category":"Error","file":"/main.ts","span":[162,7],"message":"'imports' must be an array of components, directives, pipes, or NgModules.\n  Value is a reference to 'missing'.","related":[{"code":0,"category":"Message","file":"/main.ts","span":[57,7],"message":"Reference is declared here."}]},
+      {"code":"NG2008","category":"Error","file":"/main.ts","span":[116,10],"message":"Could not find template file './a.html'."},
+      {"code":"NG2008","category":"Error","file":"/main.ts","span":[140,9],"message":"Could not find stylesheet file './a.css'."},
+      {"code":"NG2008","category":"Error","file":"/main.ts","span":[263,9],"message":"Could not find stylesheet file './b.css'."},
+      {"code":2339,"category":"Error","file":"/main.ts","span":[238,7],"message":"Property 'missing' does not exist on type 'B'. 'missing' is declared in this file, but template expressions can only read members of the class. To use it in the template, add it to the class, e.g. 'protected readonly missing = missing;'."}
+     ]
+    }
+   ]
+ },
+ {
+  "name": "aliases that are no names",
+  "changes": [],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\"]}",
+  "files": [
+   ["main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\n\n@Component({\n  selector: 'app-main',\n  imports: [],\n  template: `@if (a; as b.c) { {{ b.c }} }`,\n})\nexport class Main {\n  a = 1; b = { c: 1 };\n}\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "19.0.7",
+     "diagnostics": []
+    },
+    {
+     "from": "19.2.25",
+     "to": "22.3.4",
+     "diagnostics": [
+      {"code":"NG5002","category":"Error","file":"/main.ts","span":[307,6],"message":"\"as\" expression must be a valid JavaScript identifier"}
+     ]
     }
    ]
  },

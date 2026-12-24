@@ -9,6 +9,10 @@ use oxc_span::{SourceType, Span};
 
 use crate::record::{Local, Place};
 
+/// Modifiers as some declaration files have them, and as they should be. Both have the same length.
+const WRONG_ORDER: &str = "declare export ";
+const RIGHT_ORDER: &str = "export declare ";
+
 /// A file with its syntax tree. It lives as long as the arena is not reset.
 pub struct ParsedFile<'a> {
     /// The absolute path.
@@ -29,7 +33,13 @@ impl<'a> ParsedFile<'a> {
             return None;
         }
         let source_type = SourceType::from_path(path).unwrap_or_default();
-        let program = Parser::new(allocator, text, source_type).parse().program;
+        let mut parsed = Parser::new(allocator, text, source_type).parse();
+        if !parsed.diagnostics.is_empty() && text.contains(WRONG_ORDER) {
+            // For TypeScript the class is exported all the same. The parser drops the `export`.
+            let text = allocator.alloc_str(&text.replace(WRONG_ORDER, RIGHT_ORDER));
+            parsed = Parser::new(allocator, text, source_type).parse();
+        }
+        let program = parsed.program;
         Some(Self { path, text, program: allocator.alloc(program), units: Units::new(text) })
     }
 

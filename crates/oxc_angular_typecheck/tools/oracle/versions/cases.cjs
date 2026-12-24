@@ -868,6 +868,44 @@ export class Generic<T extends Bound = Bound> { @Input() of!: T & Bound; }
     },
   },
   {
+    name: 'modifiers in the wrong order in a declaration file',
+    changes: [],
+    options: { compilerOptions: { skipLibCheck: true } },
+    files: {
+      'main.ts': component('<wrong-order [a]="s"></wrong-order>', {
+        imports: 'WrongModule',
+        before: "import { WrongModule } from './wrong';",
+        body: "s = 's';",
+      }),
+      'wrong.d.ts': `import * as i0 from '@angular/core';
+declare export class Wrong {
+  a: number;
+  static ɵcmp: i0.ɵɵComponentDeclaration<Wrong, "wrong-order", never, { "a": { "alias": "a"; "required": false; }; }, {}, never, never, true, never>;
+}
+declare export class WrongModule {
+  static ɵmod: i0.ɵɵNgModuleDeclaration<WrongModule, never, [typeof Wrong], [typeof Wrong]>;
+}
+`,
+    },
+  },
+  {
+    name: 'files that are not there',
+    changes: ['ComponentsWithoutTemplate'],
+    files: {
+      'main.ts': `import { Component } from '@angular/core';
+declare const missing: any;
+@Component({ selector: 'app-a', templateUrl: './a.html', styleUrls: ['./a.css'], imports: [missing] })
+export class A {}
+@Component({ selector: 'app-b', template: '{{ missing }}', styleUrls: ['./b.css'] }) export class B {}
+`,
+    },
+  },
+  {
+    name: 'aliases that are no names',
+    changes: [],
+    files: main('@if (a; as b.c) { {{ b.c }} }', { body: 'a = 1; b = { c: 1 };' }),
+  },
+  {
     name: 'constants in declaration files',
     changes: ['NamedListsOfModules', 'BaseClassesInVariables'],
     files: {

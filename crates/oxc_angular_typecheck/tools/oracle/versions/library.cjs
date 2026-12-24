@@ -62,7 +62,7 @@ export interface Component {
   selector?: string; template?: string; templateUrl?: string; standalone?: boolean;
   imports?: any[]; deferredImports?: any; schemas?: any[]; host?: any; hostDirectives?: any[];
   inputs?: any[]; outputs?: any[]; exportAs?: string; styles?: any; preserveWhitespaces?: boolean;
-  providers?: any[];
+  providers?: any[]; styleUrls?: string[];
 }
 export declare const Component: (options: Component) => (type: any) => any;
 export declare const Directive: (options?: Component) => (type: any) => any;

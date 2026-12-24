@@ -7,6 +7,7 @@
 //! An error that only the text of one file decides, such as `imports` of a component that is not
 //! standalone (NG2010), is of the one who reads the decorator.
 
+use oxc_angular_binder::changes::Change;
 use oxc_angular_binder::offsets::SourceRange;
 use oxc_angular_binder::property_mapping::{ClassPropertyMapping, InputOrOutput};
 
@@ -24,7 +25,7 @@ use crate::inheritance::FlatDirective;
 use crate::project::Project;
 use crate::record::{ClassError, ClassRecord, Constructor, DeferredImports, Expression, Place};
 use crate::reference::{Owner, Reference};
-use crate::sources::resources::missing_resources;
+use crate::sources::resources::{is_template_missing, missing_resources};
 
 // The codes of upstream's `ErrorCode`.
 pub(super) const VALUE_HAS_WRONG_TYPE: u32 = 1010;
@@ -583,6 +584,12 @@ impl<'p> Registry<'p> {
             // It stops at an unreadable host directive.
             if let Some(error) = &lists.host_directive_error {
                 diagnostics.push(error.clone());
+                return;
+            }
+            let is_fatal = !self.project().options().changes.has(Change::ComponentsWithoutTemplate)
+                && is_template_missing(self.project(), class);
+            if is_fatal {
+                diagnostics.extend(missing_resources(self.project(), class).into_iter().next());
                 return;
             }
             let all = [&lists.imports, &lists.deferred_imports];
