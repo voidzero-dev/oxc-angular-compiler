@@ -2,7 +2,15 @@
  * What Vite's dev server does with the plugin when a file is edited, created or deleted: what the
  * open page and the module runner of a server are told, and what they get after that.
  */
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { createServer as createHttpServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -14,6 +22,7 @@ import {
   normalizePath,
   type HotPayload,
   type InlineConfig,
+  type Plugin,
   type RunnableDevEnvironment,
 } from 'vite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -66,6 +75,7 @@ async function start(
       ...config.server,
     },
     plugins: [
+      config.plugins,
       {
         // Nothing to resolve packages from in the temp root.
         name: 'external-packages',
@@ -284,6 +294,42 @@ export class Derived extends Base {}
     expect(await edit('a.ts', files['a.ts']!.replace('text-1', 'text-2'))).toEqual(['full-reload'])
     await code('/a.ts')
     expect(await edit('a.ts', files['a.ts']!.replace('text-1', 'text-3'))).toEqual([UPDATE])
+  })
+})
+
+describe('a component file that other modules are made of', () => {
+  // Like Tailwind, which looks for class names in it.
+  const scanner = (path: (file: string) => string): Plugin => ({
+    name: 'scanner',
+    enforce: 'pre',
+    transform(code, id) {
+      if (!id.endsWith('.css')) return
+      this.addWatchFile(path('a.ts'))
+      return code + (/text-\d/.exec(readFileSync(path('a.ts'), 'utf-8'))?.[0] ?? '')
+    },
+  })
+
+  it('updates them with an update of the component', async () => {
+    let path: (file: string) => string = String
+    const { server, code, edit, messages, update, ...started } = await start(
+      { 'a.ts': component("template: 'text-1'"), 'main.ts': "import './a'; import './a.css'" },
+      {},
+      { plugins: [scanner((file) => path(file))] },
+    )
+    path = started.path
+    writeFileSync(path('a.css'), '.a { top: 0 }')
+    for (const url of ['/main.ts', '/a.ts', '/a.css']) await code(url)
+    expect(await code('/a.css')).toContain('text-1')
+    await server.ssrLoadModule('/a.ts')
+
+    expect(await edit('a.ts', component("template: 'text-2'"))).toEqual([UPDATE, 'update'])
+    expect(messages().at(-1)).toMatchObject({
+      updates: [{ path: '/a.css', acceptedPath: expect.stringMatching(/a\.(?:css|ts)$/) }],
+    })
+    expect(await code('/a.css')).toContain('text-2')
+    expect(await update('a.ts@A')).toContain('text-2')
+    const { A } = await server.ssrLoadModule('/a.ts')
+    expect(String(A.ɵcmp.template)).toContain('text-2')
   })
 })
 

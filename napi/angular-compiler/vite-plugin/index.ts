@@ -1942,7 +1942,9 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           // Angular's runtime no-ops if a component's metadata didn't
           // actually change. Per-component diffing is an easy follow-up.
           dispatchAllComponentsInFile(ctx.server, ctx.file)
-          return []
+          // Vite updates what else is made of the file: a stylesheet that Tailwind builds from
+          // the class names in it, or a module that imports its text (`./a.ts?raw`).
+          return ctx.modules.filter((mod) => !isModuleForFile(mod, normalizedFile))
         }
       }
 
@@ -2854,10 +2856,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           ? await updatePage(ctx)
           : modulesWithoutReload(ctx.file, ctx.modules)
         // Vite does it for the modules that are left.
-        reloadServers(
-          modules.length === 0 ? [normalizePath(ctx.file), ...readers] : readers,
-          ctx.server,
-        )
+        const isComplete = modules.length > 0 && modules.length === ctx.modules.length
+        reloadServers(isComplete ? readers : [normalizePath(ctx.file), ...readers], ctx.server)
         return modules
       },
     }
