@@ -25,9 +25,9 @@ use super::{AngularVersion, ImportMap, build_import_map};
 use crate::directive::{
     Budget, FileScope, ImportValueResolver, StringConsts, Value, angular_decorator_config,
     binary_operation, class_bindings, class_decorator_config, collect_string_consts,
-    config_property, decorator_io_errors, directive_flag_error, extract_content_queries_in,
-    host_directives_error, param_decorator_errors, param_token_error, parse_decorator_queries,
-    primitive_to_string, selector_syntax_error, unary_operation,
+    config_property, decorator_io_errors, directive_flag_error, es_global_function_param,
+    extract_content_queries_in, host_directives_error, param_decorator_errors, param_token_error,
+    parse_decorator_queries, primitive_to_string, selector_syntax_error, unary_operation,
 };
 
 pub use crate::directive::{ForeignRef, StaticValue};
@@ -127,6 +127,9 @@ pub struct ClassAnalysis {
     pub is_poisoned: bool,
     /// Whether it depends on a value of another file that is not known.
     pub is_pending: bool,
+    /// The decorator that makes the class what it is: `Component`, `Directive`, `Pipe` or
+    /// `NgModule`, and where it is.
+    pub decorator: Option<(&'static str, Span)>,
     /// The fields of a directive or component with metadata.
     pub fields: DirectiveFields,
 }
@@ -226,6 +229,7 @@ impl<'a> FileReader<'a> {
                 return analysis;
             }
         };
+        analysis.decorator = Some((name, decorator.span));
         let config = class_decorator_config(decorator);
         if name != "Pipe" && config.is_some_and(|config| config_property(config, "jit").is_some()) {
             return analysis;
@@ -414,6 +418,12 @@ pub fn evaluate_binary(
     right: &Primitive,
 ) -> Option<Primitive> {
     Primitive::of(binary_operation(operator, &left.to_value(), &right.to_value()))
+}
+
+/// The type of the first parameter of a function of TypeScript's library (`parseFloat`), which can
+/// be the `transform` of an input.
+pub fn library_function_parameter(name: &str) -> Option<&'static str> {
+    es_global_function_param(name)
 }
 
 /// A string literal as TypeScript prints one that it made.

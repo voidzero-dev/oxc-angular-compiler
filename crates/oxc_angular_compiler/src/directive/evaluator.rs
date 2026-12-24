@@ -2233,7 +2233,7 @@ const ES_GLOBAL_FUNCTIONS: &[(&str, &str)] = &[
 ];
 
 /// The first parameter type of [`ES_GLOBAL_FUNCTIONS`]'s `name`.
-fn es_global_function_param(name: &str) -> Option<&'static str> {
+pub(crate) fn es_global_function_param(name: &str) -> Option<&'static str> {
     ES_GLOBAL_FUNCTIONS.iter().find(|(n, _)| *n == name).map(|(_, ty)| *ty)
 }
 

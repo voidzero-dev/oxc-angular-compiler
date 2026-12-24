@@ -68,8 +68,8 @@ pub(crate) use evaluator::ForeignRef;
 #[cfg(feature = "cross_file_elision")]
 pub(crate) use evaluator::{
     Budget, ImportValueResolver, TransformFunction, binary as binary_operation,
-    imported_transform_type, is_es_global, to_js_string as primitive_to_string,
-    unary as unary_operation,
+    es_global_function_param, imported_transform_type, is_es_global,
+    to_js_string as primitive_to_string, unary as unary_operation,
 };
 pub(crate) use evaluator::{
     Evaluator, FileScope, RefKind, Value, evaluate_boolean, evaluate_core_enum,
