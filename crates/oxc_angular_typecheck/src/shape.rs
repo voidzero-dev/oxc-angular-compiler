@@ -9,7 +9,9 @@
 //!
 //! - white space and comments, but for documentation that says `@deprecated`;
 //! - decorators: they have no effect on types, and `oxc_angular_project` compares what they say;
-//! - the initial value of a variable or property that has a type;
+//! - the initial value of a property that has a type, and of a variable that has one. If that can be
+//!   a union, the variable has a part of it from there on, so it only counts if nothing else that
+//!   can be seen uses the variable;
 //! - the body of a function with a return type, or without a `return` that has a value;
 //! - the body of a constructor and of a `static` block, unless it can decide the type of a property
 //!   without a type and value;
@@ -17,13 +19,15 @@
 //! - an import that only what is left out uses ([`Shown`]).
 //!
 //! Everything else stays, such as the body of a function whose type is inferred. If in doubt, a
-//! part stays: then too many files are checked again, and not too few.
+//! part stays: then too many files are checked again, and not too few. In particular, any change of a
+//! file is seen if something that is left out assigns to a variable that is used in what stays: that
+//! decides which type the variable has in a function (`isPastLastAssignment`).
 
 use rustc_hash::FxHashSet;
 use tsrs_ast::functionflags::{FunctionFlags, get_function_flags};
 use tsrs_ast::{
     Kind, Node, SourceFile, for_each_return_statement, is_assignment_operator, is_class_like,
-    is_external_or_common_js_module, is_json_source_file,
+    is_external_or_common_js_module, is_function_like, is_json_source_file,
 };
 use tsrs_core::{P, ScriptKind};
 use tsrs_scanner::skip_trivia;
@@ -49,7 +53,10 @@ fn parts_of(file: P<SourceFile>) -> Option<Parts> {
     }
     let mut parts = Parts { text: file.text(), ..Parts::default() };
     parts.visit_children(file.as_node())?;
-    parts.assigned.is_disjoint(&parts.functions).then_some(parts)
+    parts.visit_used_values()?;
+    let is_known =
+        parts.assigned.is_disjoint(&parts.functions) && parts.reassigned.is_disjoint(&parts.names);
+    is_known.then_some(parts)
 }
 
 /// Through which imports other files can see more than the file itself.
@@ -198,8 +205,12 @@ struct Parts {
     functions: FxHashSet<&'static str>,
     /// The names that something hidden assigns to a property of.
     assigned: FxHashSet<&'static str>,
-    /// All names that are not hidden, but for those of `imports`.
+    /// The names of variables from outside that something hidden assigns to.
+    reassigned: FxHashSet<&'static str>,
+    /// All names that are not hidden, but for those that `imports`, variables and parameters declare.
     names: FxHashSet<&'static str>,
+    /// Variables with a type that can be a union, and their values.
+    narrowed: Vec<(&'static str, P<Node>)>,
     /// See [`Shown`].
     strings: FxHashSet<&'static str>,
     imports: Vec<Import>,
@@ -217,8 +228,30 @@ impl Parts {
     }
 
     fn hide(&mut self, node: P<Node>) -> Option<()> {
-        self.find_assigned(node);
+        // The parameters of a function are declared outside of its body.
+        let function = node.parent().filter(|parent| is_function_like(Some(*parent)));
+        let parameters = function.map_or(&[][..], |function| function.parameters());
+        let mut assignments = Assignments::default();
+        assignments.find_in_scope(node, parameters);
+        self.assigned.extend(assignments.owners);
+        self.reassigned.extend(assignments.targets);
         self.add(node, true)
+    }
+
+    /// Visits the values of [`Self::narrowed`] whose variables are used, and hides the others.
+    fn visit_used_values(&mut self) -> Option<()> {
+        loop {
+            let is_used = |(name, _): &(&str, P<Node>)| self.names.contains(name);
+            let (used, unused): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut self.narrowed).into_iter().partition(is_used);
+            if used.is_empty() {
+                return unused.into_iter().try_for_each(|(_, value)| self.hide(value));
+            }
+            self.narrowed = unused;
+            for (_, value) in used {
+                self.visit(value)?;
+            }
+        }
     }
 
     fn visit_children(&mut self, node: P<Node>) -> Option<()> {
@@ -253,12 +286,15 @@ impl Parts {
             | Kind::JsxText
             | Kind::JsxTextAllWhiteSpaces => return self.add(node, false),
             Kind::Decorator => return self.hide(node),
-            Kind::VariableDeclaration | Kind::PropertyDeclaration => {
+            Kind::PropertyDeclaration => {
                 let value = node.initializer();
                 if value.is_some_and(is_function_value) {
                     self.functions.extend(node.name().and_then(identifier));
                 }
                 value.filter(|_| node.type_node().is_some())
+            }
+            Kind::VariableDeclaration | Kind::Parameter | Kind::BindingElement => {
+                return self.visit_variable(node);
             }
             Kind::FunctionDeclaration | Kind::ClassDeclaration => {
                 self.functions.extend(node.name().and_then(identifier));
@@ -277,6 +313,34 @@ impl Parts {
             _ => None,
         };
         self.visit_children_but(node, hidden)
+    }
+
+    /// Visits a declaration, but does not take its name for a use of it.
+    fn visit_variable(&mut self, node: P<Node>) -> Option<()> {
+        let name = node.name().and_then(identifier);
+        let value = node.initializer();
+        if node.kind() == Kind::VariableDeclaration && value.is_some_and(is_function_value) {
+            self.functions.extend(name);
+        }
+        let mut result = Some(());
+        node.for_each_child(&mut |child| {
+            result = if Some(child) == value && node.kind() == Kind::VariableDeclaration {
+                match (node.type_node(), name) {
+                    (Some(declared), _) if is_never_union(declared) => self.hide(child),
+                    (Some(_), Some(name)) => {
+                        self.narrowed.push((name, child));
+                        Some(())
+                    }
+                    _ => self.visit(child),
+                }
+            } else if name.is_some() && Some(child) == node.name() {
+                Some(())
+            } else {
+                self.visit(child)
+            };
+            result.is_none()
+        });
+        result
     }
 
     fn add_import(&mut self, node: P<Node>) -> Option<()> {
@@ -318,23 +382,95 @@ impl Parts {
         });
         result
     }
+}
 
-    /// Finds what `f.x = 1` in a hidden part assigns to: that can add to the type of a function.
-    fn find_assigned(&mut self, node: P<Node>) {
-        if node.kind() == Kind::BinaryExpression {
-            let assignment = node.as_binary_expression();
-            if is_assignment_operator(assignment.operator_token.kind()) {
-                let mut target = assignment.left;
-                while let Some(owner) = owner_of_access(target) {
-                    target = owner;
+/// What the assignments in a hidden part mean for the rest.
+#[derive(Default)]
+struct Assignments {
+    /// `f` of `f.x = 1`, which can add to the type of a function.
+    owners: FxHashSet<&'static str>,
+    /// `x` of `x = 1`, `x++`, `[x] = y` and `for (x of y)`, if it is not declared there.
+    targets: FxHashSet<&'static str>,
+    /// The variables and parameters of the scope.
+    declared: FxHashSet<&'static str>,
+}
+
+impl Assignments {
+    fn find_in_scope(&mut self, node: P<Node>, parameters: &[P<Node>]) {
+        let mut scope = Self::default();
+        for parameter in parameters {
+            scope.find(*parameter);
+        }
+        scope.find_in(node);
+        self.owners.extend(scope.owners);
+        self.targets.extend(scope.targets.difference(&scope.declared));
+    }
+
+    fn find(&mut self, node: P<Node>) {
+        let is_scope = is_function_like(Some(node))
+            || matches!(
+                node.kind(),
+                Kind::Block
+                    | Kind::ForStatement
+                    | Kind::ForInStatement
+                    | Kind::ForOfStatement
+                    | Kind::CaseBlock
+                    | Kind::CatchClause
+            );
+        if is_scope { self.find_in_scope(node, &[]) } else { self.find_in(node) }
+    }
+
+    fn find_in(&mut self, node: P<Node>) {
+        match node.kind() {
+            Kind::BinaryExpression => {
+                let assignment = node.as_binary_expression();
+                if is_assignment_operator(assignment.operator_token.kind()) {
+                    let mut owner = assignment.left;
+                    while let Some(next) = owner_of_access(owner) {
+                        owner = next;
+                    }
+                    self.owners.extend(identifier(owner));
+                    self.add_targets(assignment.left);
                 }
-                self.assigned.extend(identifier(target));
             }
+            Kind::PrefixUnaryExpression => {
+                let expression = node.as_prefix_unary_expression();
+                if matches!(expression.operator, Kind::PlusPlusToken | Kind::MinusMinusToken) {
+                    self.add_targets(expression.operand);
+                }
+            }
+            Kind::PostfixUnaryExpression => {
+                self.add_targets(node.as_postfix_unary_expression().operand);
+            }
+            Kind::ForInStatement | Kind::ForOfStatement => {
+                self.add_targets(node.as_for_in_or_of_statement().initializer);
+            }
+            Kind::VariableDeclaration | Kind::Parameter | Kind::BindingElement => {
+                self.declared.extend(node.name().and_then(identifier));
+            }
+            _ => {}
         }
         node.for_each_child(&mut |child| {
-            self.find_assigned(child);
+            self.find(child);
             false
         });
+    }
+
+    /// Adds all names in the target of an assignment that are not an object or a key: `x`, `(x)`,
+    /// `x!`, and what a pattern such as `[x, { y: z = 1 }]` has.
+    fn add_targets(&mut self, target: P<Node>) {
+        match target.kind() {
+            Kind::PropertyAccessExpression
+            | Kind::ElementAccessExpression
+            | Kind::VariableDeclarationList => {}
+            Kind::Identifier => self.targets.extend(identifier(target)),
+            _ => {
+                target.for_each_child(&mut |child| {
+                    self.add_targets(child);
+                    false
+                });
+            }
+        }
     }
 }
 
@@ -347,6 +483,25 @@ fn is_function_value(value: P<Node>) -> bool {
     matches!(
         tsrs_ast::skip_parentheses(value).kind(),
         Kind::FunctionExpression | Kind::ArrowFunction | Kind::ClassExpression
+    )
+}
+
+/// Whether a type is no union, whatever the names in it mean. `boolean` is one.
+fn is_never_union(node: P<Node>) -> bool {
+    matches!(
+        node.kind(),
+        Kind::StringKeyword
+            | Kind::NumberKeyword
+            | Kind::BigIntKeyword
+            | Kind::SymbolKeyword
+            | Kind::ObjectKeyword
+            | Kind::AnyKeyword
+            | Kind::UnknownKeyword
+            | Kind::ArrayType
+            | Kind::TupleType
+            | Kind::TypeLiteral
+            | Kind::FunctionType
+            | Kind::ConstructorType
     )
 }
 
@@ -477,6 +632,20 @@ mod tests {
             ("class A { a = 1; constructor() { f(); } }", "class A { a = 1; constructor() {} }"),
             ("class A { set a(b) { f(); } }", "class A { set a(b) {} }"),
             ("class A { a: number = 1; }", "class A { a: number = 2 + 2; }"),
+            ("const a: number = 1; f(a);", "const a: number = 2; f(a);"),
+            ("export const a: B = 1; const b = 2;", "export const a: B = ''; const b = 2;"),
+            (
+                "const a: B = 1; const b: C = a; export {};",
+                "const a: B = 1; const b: C = 2; export {};",
+            ),
+            (
+                "let a = 1; const f = () => a; function g(): void {}",
+                "let a = 1; const f = () => a; function g(): void { let a; { a = 2; } b.a = 3; }",
+            ),
+            (
+                "let a = 1; const f = () => a; class C { b(a: number) {} }",
+                "let a = 1; const f = () => a; class C { b(a: number) { a ??= 2; } }",
+            ),
             ("@A(1) class B { @C() d = 1; }", "@A(`2`) class B { @C({ e: 1 }) d = 1; }"),
             ("const f = (): number => { return 1; };", "const f = (): number => { return 2; };"),
             (
@@ -501,6 +670,27 @@ mod tests {
             ("const a = 1; const b = 2;", "import 'a'; const a = 1; const b = 2;"),
             ("f(function (): B { return c; });", "f(function (): B { return this.c; });"),
             ("function f(): any { }", "function f(): any { return import.meta; }"),
+            // The type of `b`, and that of what the functions return.
+            ("const a: B = 1; const b = a;", "const a: B = ''; const b = a;"),
+            ("const a: boolean = true; f(a);", "const a: boolean = false; f(a);"),
+            ("const a: B = 1; const b: C = a; f(b);", "const a: B = ''; const b: C = a; f(b);"),
+            ("const { a }: B = 1; f(a);", "const { a }: B = 2; f(a);"),
+            (
+                "let a: B = 1; const f = () => a; function g(): void {}",
+                "let a: B = 1; const f = () => a; function g(): void { a = 2; }",
+            ),
+            (
+                "function f(a?: B) { function g(): void {} return () => a; }",
+                "function f(a?: B) { function g(): void { [{ b: a }] = c; } return () => a; }",
+            ),
+            (
+                "let a: B = 1; const f = () => a; class C { d() {} }",
+                "let a: B = 1; const f = () => a; class C { d() { for (a of b) {} } }",
+            ),
+            (
+                "let a: B = 1; const f = () => a; class C { d() {} }",
+                "let a: B = 1; const f = () => a; class C { d() { { let a; } a++; } }",
+            ),
             ("export const a = '//';", "export const a = '/*';"),
             ("function f() { return 1; }", "function f() { return ''; }"),
             ("function f() { if (a) { return; } }", "function f() { if (a) { return 1; } }"),

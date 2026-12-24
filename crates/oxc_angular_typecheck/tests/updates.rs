@@ -830,7 +830,7 @@ impl Watched {
         let directory = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
-        let directory = std::fs::canonicalize(directory).unwrap().to_str().unwrap().to_string();
+        let directory = cases::real_path(&directory);
         let mut watched = Self { directory, overlay: Overlay::on_disk(), program: None };
         for (path, text) in files {
             watched.write(path, text);
@@ -892,16 +892,13 @@ fn expect_codes(found: &str, there: &[&str], gone: &[&str]) {
 /// What a watcher tells of files on the disk.
 #[test]
 fn follows_files_on_the_disk() {
-    let packages = std::fs::canonicalize(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../oxc_angular_project/tests/fixtures/packages"),
-    )
-    .unwrap();
+    let packages = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../oxc_angular_project/tests/fixtures/packages");
     let base = format!(
         r#"{{ "compilerOptions": {{ "strict": true, "skipLibCheck": true, "types": [], "lib": ["es2022", "dom"],
             "module": "es2022", "moduleResolution": "bundler", "experimentalDecorators": true,
             "paths": {{ "@angular/*": ["{}/@angular/*"] }} }} }}"#,
-        packages.to_str().unwrap()
+        cases::real_path(&packages)
     );
     let tsconfig = r#"{ "extends": "./tsconfig.base.json", "include": ["src"],
         "angularCompilerOptions": { "strictTemplates": true } }"#;
@@ -1120,4 +1117,38 @@ fn follows_links() {
     watched.write("shared/a.ts", "export const a = '';\n");
     let found = watched.follow("a file by its own path", &["shared/a.ts"]);
     assert_eq!(found.matches("TS2322").count(), 1, "{found}");
+}
+
+/// Files that import something whose type is decided by what others usually cannot see.
+#[test]
+fn follows_types_that_values_narrow() {
+    let tsconfig = r#"{ "compilerOptions": { "strict": true, "skipLibCheck": true, "types": [],
+        "lib": ["es2022"], "module": "es2022", "moduleResolution": "bundler" }, "include": ["src"] }"#;
+    let of_b = "import { a } from './a';\nexport const b: boolean = a();\n";
+    let first = "export const a = () => 1;\n";
+    let mut project = Watched::new(
+        "narrowed",
+        &[("tsconfig.json", tsconfig), ("src/a.ts", first), ("src/b.ts", of_b)],
+    );
+    for (old, new) in [
+        (
+            "const x: string | number = 1; const y = x; export const a = () => y;",
+            "const x: string | number = ''; const y = x; export const a = () => y;",
+        ),
+        (
+            "let x: string | number = 1; export const a = () => x; export function f(): void {}",
+            "let x: string | number = 1; export const a = () => x; export function f(): void { x = ''; }",
+        ),
+        (
+            "function f(x?: string) { function g(): void { } if (!x) { throw 1; } return () => x; } export const a = f();",
+            "function f(x?: string) { function g(): void { [x] = []; } if (!x) { throw 1; } return () => x; } export const a = f();",
+        ),
+    ] {
+        let mut found = Vec::new();
+        for text in [old, new] {
+            project.write("src/a.ts", text);
+            found.push(project.follow(text, &["src/a.ts"]));
+        }
+        assert_ne!(found[0], found[1], "{new}");
+    }
 }

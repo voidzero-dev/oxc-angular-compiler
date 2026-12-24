@@ -8,6 +8,7 @@ use oxc_allocator::Allocator;
 use oxc_angular_binder::changes::Changes;
 use oxc_angular_binder::offsets::{OffsetMap, SourceRange};
 use oxc_angular_compiler::AngularVersion;
+use oxc_angular_project::host::typescript_path;
 use oxc_angular_typecheck::check_file::{
     CheckFile, CheckedClass, FindingPlace, ParseError, RelatedMessage, TemplateFinding,
     TemplateMapping,
@@ -25,6 +26,12 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::support::golden;
+
+/// The absolute path of a file or directory on the disk, without links, as TypeScript has it.
+pub fn real_path(path: &Path) -> String {
+    let path = path.canonicalize().unwrap();
+    typescript_path(path.to_str().unwrap()).into_owned()
+}
 
 /// A golden file.
 #[derive(Deserialize)]
