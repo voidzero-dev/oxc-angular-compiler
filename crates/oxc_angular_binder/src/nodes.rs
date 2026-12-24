@@ -30,10 +30,10 @@ use oxc_angular_compiler::AngularExpression;
 use oxc_angular_compiler::ast::expression::{BindingPipe, PropertyRead, SafePropertyRead};
 use oxc_angular_compiler::ast::r3::{
     R3BoundAttribute, R3BoundEvent, R3BoundaryBlock, R3BoundaryErrorBlock, R3Component, R3Content,
-    R3DeferredBlock, R3DeferredBlockError, R3DeferredBlockLoading, R3DeferredBlockPlaceholder,
-    R3Directive, R3Element, R3ForLoopBlock, R3ForLoopBlockEmpty, R3HostElement,
-    R3HoverDeferredTrigger, R3IfBlockBranch, R3InteractionDeferredTrigger, R3LetDeclaration,
-    R3Reference, R3SwitchBlockCaseGroup, R3Template, R3TextAttribute, R3Variable,
+    R3ContentBlock, R3DeferredBlock, R3DeferredBlockError, R3DeferredBlockLoading,
+    R3DeferredBlockPlaceholder, R3Directive, R3Element, R3ForLoopBlock, R3ForLoopBlockEmpty,
+    R3HostElement, R3HoverDeferredTrigger, R3IfBlockBranch, R3InteractionDeferredTrigger,
+    R3LetDeclaration, R3Reference, R3SwitchBlockCaseGroup, R3Template, R3TextAttribute, R3Variable,
     R3ViewportDeferredTrigger,
 };
 
@@ -101,6 +101,7 @@ node_kinds! {
     BoundaryErrorBlock(R3BoundaryErrorBlock<'_>),
     Component(R3Component<'_>),
     Content(R3Content<'_>),
+    ContentBlock(R3ContentBlock<'_>),
     DeferredBlock(R3DeferredBlock<'_>),
     DeferredBlockError(R3DeferredBlockError<'_>),
     DeferredBlockLoading(R3DeferredBlockLoading<'_>),

@@ -13,15 +13,6 @@ const DIFFS: usize = 3;
 /// How many lines of a difference are printed.
 const LINES: usize = 40;
 
-/// Specs whose templates `oxc_angular_compiler` does not parse as upstream does, by the end of their
-/// names. Their cases are expected to differ.
-const KNOWN_GAPS: [&str; 3] = [
-    // `@content` is only for foreign components, which Angular has no public API for.
-    "should allow @content block when used as a direct child of a foreign component",
-    "should allow @content (children, let ...) with parameters",
-    "should allow the same @content block name under different foreign components",
-];
-
 thread_local! {
     static IS_QUIET: Cell<bool> = const { Cell::new(false) };
 }
@@ -55,8 +46,6 @@ pub struct Comparison {
     /// The number of cases by the panic they ended with.
     panics: Vec<(String, usize)>,
     diffs: usize,
-    /// The differences of `KNOWN_GAPS`.
-    known: usize,
 }
 
 impl Comparison {
@@ -69,12 +58,7 @@ impl Comparison {
         actual: impl FnOnce() -> String,
     ) {
         self.total += 1;
-        let actual = catch(actual);
-        if KNOWN_GAPS.iter().any(|spec| name.ends_with(spec)) && actual.as_deref() != Ok(expected) {
-            self.known += 1;
-            return;
-        }
-        let actual = match actual {
+        let actual = match catch(actual) {
             Ok(actual) if actual == expected => {
                 self.identical += 1;
                 return;
@@ -104,23 +88,18 @@ impl Comparison {
     /// Prints the result and fails if a case differs.
     ///
     /// # Panics
-    /// If a case differs that is not known to, or if none is identical. With `ORACLE_GOLDEN` there
-    /// can be no case at all: a project need not have a host binding.
+    /// If a case differs, or if there is none. With `ORACLE_GOLDEN` there can be no case at all: a
+    /// project need not have a host binding.
     #[expect(clippy::print_stdout, reason = "the result of the test")]
     pub fn finish(self, what: &str) {
-        let known = match self.known {
-            0 => String::new(),
-            known => format!(", {known} known to differ"),
-        };
-        let summary = format!("{what}: {} of {} identical{known}", self.identical, self.total);
+        let summary = format!("{what}: {} of {} identical", self.identical, self.total);
         println!("{summary}");
         let mut report = self.report;
         for (message, count) in &self.panics {
             writeln!(report, "\n{count} panicked: {message}").unwrap();
         }
         let can_be_empty = self.total == 0 && std::env::var_os("ORACLE_GOLDEN").is_some();
-        let is_good =
-            (self.identical > 0 || can_be_empty) && self.identical + self.known == self.total;
+        let is_good = (self.identical > 0 || can_be_empty) && self.identical == self.total;
         assert!(is_good, "{summary}{report}");
     }
 }

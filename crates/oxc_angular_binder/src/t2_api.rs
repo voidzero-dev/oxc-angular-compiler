@@ -7,17 +7,16 @@
 //! Here a directive is a [`DirectiveId`]: the index of its [`DirectiveMeta`] in the table that the
 //! caller gives to the binder. See [`DirectiveMeta`] for what gets an entry of its own.
 //!
-//! Not ported: `ContentBlock` as a [`ScopedNode`]. The parser of `oxc_angular_compiler` has no node
-//! for `@content` yet. The interfaces `TargetBinder` and `BoundTarget` have one implementation
-//! each, so they are the structs of [`t2_binder`](crate::t2_binder) and not traits.
+//! The interfaces `TargetBinder` and `BoundTarget` have one implementation each, so they are the
+//! structs of [`t2_binder`](crate::t2_binder) and not traits.
 
 use oxc_angular_compiler::ast::r3::{
     R3BoundAttribute, R3BoundEvent, R3BoundaryBlock, R3BoundaryErrorBlock, R3Component, R3Content,
-    R3DeferredBlock, R3DeferredBlockError, R3DeferredBlockLoading, R3DeferredBlockPlaceholder,
-    R3Directive, R3Element, R3ForLoopBlock, R3ForLoopBlockEmpty, R3HostElement,
-    R3HoverDeferredTrigger, R3IfBlockBranch, R3InteractionDeferredTrigger, R3LetDeclaration,
-    R3Node, R3Reference, R3SwitchBlockCaseGroup, R3Template, R3TextAttribute, R3Variable,
-    R3ViewportDeferredTrigger,
+    R3ContentBlock, R3DeferredBlock, R3DeferredBlockError, R3DeferredBlockLoading,
+    R3DeferredBlockPlaceholder, R3Directive, R3Element, R3ForLoopBlock, R3ForLoopBlockEmpty,
+    R3HostElement, R3HoverDeferredTrigger, R3IfBlockBranch, R3InteractionDeferredTrigger,
+    R3LetDeclaration, R3Node, R3Reference, R3SwitchBlockCaseGroup, R3Template, R3TextAttribute,
+    R3Variable, R3ViewportDeferredTrigger,
 };
 use oxc_span::Span;
 
@@ -107,6 +106,8 @@ node_union! {
         BoundaryErrorBlock(R3BoundaryErrorBlock),
         /// An `<ng-content>`.
         Content(R3Content),
+        /// A `@content`, for the content of a foreign component.
+        ContentBlock(R3ContentBlock),
         /// The host element of a directive, for its host bindings.
         HostElement(R3HostElement),
     }

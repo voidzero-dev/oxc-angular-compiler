@@ -81,6 +81,9 @@ impl Printer<'_> {
             ScopedNode::BoundaryBlock(_) => "BoundaryBlock",
             ScopedNode::BoundaryErrorBlock(_) => "BoundaryErrorBlock",
             ScopedNode::Content(_) => "Content",
+            ScopedNode::ContentBlock(node) => {
+                return format!("ContentBlock({})@{}", node.name, self.span(node.source_span));
+            }
         };
         format!("{name}@{}", self.span(node.source_span()))
     }
@@ -341,6 +344,12 @@ impl<'t, 'a> Tree<'_, 't, 'a> {
                 self.attributes(depth + 1, &node.attributes);
                 self.nodes(depth + 1, &node.children);
             }
+            R3Node::ContentBlock(node) => {
+                let line = format!("ContentBlock {} {}", text(&node.name), block!(self, node));
+                self.line(depth, line);
+                self.variables(depth + 1, &node.variables);
+                self.nodes(depth + 1, &node.children);
+            }
             R3Node::Icu(node) => {
                 self.line(depth, format!("Icu s={}", printer.span(node.source_span)));
                 for (name, value) in &node.vars {
@@ -447,7 +456,6 @@ impl<'t, 'a> Tree<'_, 't, 'a> {
             | R3Node::ForLoopBlockEmpty(_)
             | R3Node::IfBlockBranch(_)
             | R3Node::BoundaryErrorBlock(_)
-            | R3Node::ContentBlock(_)
             | R3Node::HostElement(_) => self.line(depth, format!("unexpected {node:?}")),
         }
     }
@@ -1069,6 +1077,11 @@ impl<'t, 'a> Answers<'_, 't, 'a> {
             R3Node::Content(node) => {
                 self.scope((&**node).into());
                 self.bindings(&node.attributes, &[], &[]);
+                self.nodes(&node.children);
+            }
+            R3Node::ContentBlock(node) => {
+                self.scope((&**node).into());
+                node.variables.iter().for_each(|node| self.entity(node.into()));
                 self.nodes(&node.children);
             }
             R3Node::DeferredBlock(node) => {

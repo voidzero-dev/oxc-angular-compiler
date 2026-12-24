@@ -223,6 +223,8 @@ fn variables<'t, 'a>(
         | ScopedNode::DeferredBlockPlaceholder(_)
         | ScopedNode::BoundaryBlock(_)
         | ScopedNode::Content(_)
+        // Upstream does not declare the variables of a `@content` either.
+        | ScopedNode::ContentBlock(_)
         | ScopedNode::HostElement(_) => (None, &[]),
     };
     first.into_iter().chain(rest)
@@ -243,6 +245,7 @@ fn children<'t, 'a>(node: ScopedNode<'t, 'a>) -> &'t [R3Node<'a>] {
         ScopedNode::BoundaryBlock(node) => &node.children,
         ScopedNode::BoundaryErrorBlock(node) => &node.children,
         ScopedNode::Content(node) => &node.children,
+        ScopedNode::ContentBlock(node) => &node.children,
         ScopedNode::HostElement(_) => &[],
     }
 }
@@ -330,6 +333,7 @@ impl<'t, 'a> Scopes<'t, 'a> {
             R3Node::Reference(node) => self.maybe_declare(scope, node.name, &**node),
             R3Node::LetDeclaration(node) => self.maybe_declare(scope, node.name, &**node),
             R3Node::Content(node) => self.ingest_scoped_node(scope, &**node),
+            R3Node::ContentBlock(node) => self.ingest_scoped_node(scope, &**node),
             R3Node::DeferredBlock(node) => {
                 self.ingest_scoped_node(scope, &**node);
                 if let Some(placeholder) = &node.placeholder {
@@ -375,7 +379,6 @@ impl<'t, 'a> Scopes<'t, 'a> {
             | R3Node::Text(_)
             | R3Node::BoundText(_)
             | R3Node::Icu(_)
-            | R3Node::ContentBlock(_)
             | R3Node::UnknownBlock(_)
             | R3Node::HostElement(_) => {}
         }
@@ -619,6 +622,7 @@ impl<'t, 'a> DirectiveBinder<'t, 'a> {
             }
             R3Node::IfBlockBranch(node) => self.visit_all(&node.children),
             R3Node::Content(node) => self.visit_all(&node.children),
+            R3Node::ContentBlock(node) => self.visit_all(&node.children),
             // `DirectiveBinder` does not visit expressions.
             R3Node::Comment(_)
             | R3Node::Text(_)
@@ -626,7 +630,6 @@ impl<'t, 'a> DirectiveBinder<'t, 'a> {
             | R3Node::Variable(_)
             | R3Node::Reference(_)
             | R3Node::Icu(_)
-            | R3Node::ContentBlock(_)
             | R3Node::UnknownBlock(_)
             | R3Node::LetDeclaration(_)
             | R3Node::HostElement(_) => {}
@@ -1136,6 +1139,7 @@ impl<'s, 't, 'a> TemplateBinder<'s, 't, 'a> {
                 self.visit_entity(&**node);
             }
             R3Node::Content(node) => self.ingest_scoped_node(&**node),
+            R3Node::ContentBlock(node) => self.ingest_scoped_node(&**node),
             R3Node::Icu(node) => {
                 for (_, text) in &node.vars {
                     self.visit_expression(&text.value);
@@ -1201,7 +1205,6 @@ impl<'s, 't, 'a> TemplateBinder<'s, 't, 'a> {
             }
             R3Node::Comment(_)
             | R3Node::Text(_)
-            | R3Node::ContentBlock(_)
             | R3Node::UnknownBlock(_)
             | R3Node::HostElement(_) => {}
         }
