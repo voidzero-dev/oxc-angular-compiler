@@ -1241,12 +1241,13 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
 
         await addPrerendered(join(dir, manifestChunk), result)
         const { pages } = result
-        if (!pages.length) return
+        if (!pages.length && !outputMode) return
         // Like the CLI, the client's page is index.csr.html, since a prerendered
         // `/` takes the place of index.html. An app shell has its place.
         if (!pages.some(({ file }) => file === 'index.csr.html')) {
           await writePages(clientDir, [{ file: 'index.csr.html', content: csrPage(page) }])
         }
+        if (!pages.length) return
         await writePages(clientDir, pages)
         resolvedConfig.logger.info(
           `Prerendered ${pages.length} static route${pages.length === 1 ? '' : 's'}.`,

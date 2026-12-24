@@ -136,6 +136,11 @@ describe('prerendering', () => {
     expect(await build(root, {})).toEqual([])
     expect(html(root)).toEqual(['index.html'])
     expect(ask(root, ['/a'])).toEqual({ '/a': rendered('/a') })
+
+    // As with the option of the CLI.
+    expect(await build(root, { outputMode: 'server' })).toEqual([])
+    expect(html(root)).toEqual(['index.csr.html', 'index.html'])
+    expect(read(root, 'browser/index.csr.html')).toContain('ngcm=""')
   })
 
   it('renders on request with `prerender: false`', async () => {
