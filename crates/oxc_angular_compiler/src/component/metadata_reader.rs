@@ -22,6 +22,7 @@ use super::decorator_errors::{
     undecorated_class_error,
 };
 use super::{AngularVersion, ImportMap, build_import_map};
+use crate::diagnostics::ErrorCode;
 use crate::directive::{
     Budget, FileScope, ImportValueResolver, StringConsts, Value, angular_decorator_config,
     binary_operation, class_bindings, class_decorator_config, collect_string_consts,
@@ -140,7 +141,8 @@ impl ClassAnalysis {
         if error.severity != Severity::Error {
             return;
         }
-        let code = error.code.number.as_deref().and_then(|code| code.parse().ok());
+        let code = error.code.number.as_deref().and_then(|code| code.strip_prefix("NG"));
+        let code = code.and_then(|code| code.parse().ok());
         if code.is_none() && has_unknown {
             self.is_pending = true;
             return;
@@ -351,8 +353,7 @@ impl<'a> FileReader<'a> {
     }
 }
 
-/// `COMPONENT_NOT_STANDALONE`
-const NOT_STANDALONE: &str = "2010";
+const NOT_STANDALONE: &str = ErrorCode::ComponentNotStandalone.as_str();
 
 /// Whether an error is in one of the fields of a decorator.
 fn is_in(config: Option<&ObjectExpression<'_>>, fields: &[&str], error: &OxcDiagnostic) -> bool {
@@ -434,4 +435,65 @@ pub fn string_literal(literal: &StringLiteral<'_>) -> String {
 /// A number as JavaScript prints it.
 pub fn number_to_string(value: f64) -> String {
     primitive_to_string(&Value::Number(value))
+}
+
+#[cfg(test)]
+mod tests {
+    use oxc_ast::ast::Statement;
+    use oxc_parser::Parser;
+    use oxc_span::SourceType;
+
+    use super::*;
+
+    fn analyze(source: &str) -> Vec<ClassAnalysis> {
+        let allocator = Allocator::default();
+        let program = Parser::new(&allocator, source, SourceType::ts()).parse().program;
+        let program = allocator.alloc(program);
+        let source = allocator.alloc_str(source);
+        let reader = FileReader::new(&allocator, program, source, None, None);
+        let classes = program.body.iter().filter_map(|statement| match statement {
+            Statement::ClassDeclaration(class) => Some(reader.analyze(class)),
+            _ => None,
+        });
+        classes.collect()
+    }
+
+    fn codes(analysis: &ClassAnalysis) -> Vec<Option<u32>> {
+        analysis.errors.iter().map(|error| error.code).collect()
+    }
+
+    /// The codes are those of the recording of ngtsc for the same classes.
+    #[test]
+    fn errors_have_the_number_of_their_code() {
+        let found = analyze(
+            "import { Component, Directive, Input } from '@angular/core';
+            enum Names { A = 'a' }
+            @Component({ standalone: false, imports: [], template: '' }) class Old {}
+            @Directive({ exportAs: Names.A }) class EnumExport {}
+            class Plain { @Input() value = 1; }",
+        );
+        let [old, enum_export, plain] = found.as_slice() else { panic!("{found:?}") };
+        assert_eq!(codes(old), [Some(2010)]);
+        assert!(old.has_metadata && old.is_poisoned);
+        assert_eq!(old.errors[0].related.len(), 1);
+        assert_eq!(codes(enum_export), [Some(1010)]);
+        assert!(!enum_export.has_metadata);
+        assert_eq!(codes(plain), [Some(2007)]);
+    }
+
+    #[test]
+    fn a_class_waits_for_a_value_of_another_file() {
+        let found = analyze(
+            "import { Component, Directive } from '@angular/core';
+            import { NAME, TEMPLATE } from './names';
+            @Directive({ exportAs: NAME }) class Exported {}
+            @Directive({ selector: `[${NAME}]` }) class Selected {}
+            @Component({ template: TEMPLATE }) class WithTemplate {}
+            @Directive({ inputs: [NAME] }) class WithInputs {}",
+        );
+        for analysis in &found {
+            assert!(analysis.is_pending, "{analysis:?}");
+            assert!(analysis.errors.is_empty(), "{analysis:?}");
+        }
+    }
 }
