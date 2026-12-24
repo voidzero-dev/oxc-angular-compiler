@@ -335,11 +335,13 @@ impl NgProgram {
                 effects.has_other_resources = true;
             }
             let is_package = path.ends_with("/package.json");
-            if self.session.seen().is_outdated(path, overlay)
-                || is_package && self.session.seen().has_seen_file(path)
-            {
-                effects.has_other_files = true;
-            }
+            let seen = self.session.seen();
+            effects.has_other_files |= seen.is_outdated(path, overlay)
+                || is_package && seen.has_seen_file(path)
+                || names.is_empty()
+                    && has_extension(path, &SOURCES)
+                    && overlay.text(path).is_none()
+                    && seen.has_link_to(path, overlay);
             // `include` can lead to it, or `extends`.
             effects.has_other_config |= has_extension(path, &[CONFIGURATION])
                 || names.is_empty() && has_extension(path, &SOURCES);

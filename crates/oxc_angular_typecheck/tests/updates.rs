@@ -1048,6 +1048,29 @@ fn follows_links() {
     watched.write("shared/a.ts", "export const a = 2;\n");
     let found = watched.follow("the file of the link again", &["shared/a.ts"]);
     assert_eq!(found.matches("TS2322").count(), 2, "{found}");
+    // One that cannot be read.
+    watched.remove("shared/a.ts");
+    link(&watched, "shared/a.ts", "shared/a.ts");
+    let found = watched.follow("a link to itself", &["shared/a.ts"]);
+    expect_codes(&found, &["TS2307"], &[]);
+    watched.remove("shared/a.ts");
+    // Where another package leads, which is only known by the path of a link.
+    watched.write("shared/some/package.json", r#"{ "name": "some", "types": "a.d.ts" }"#);
+    watched.write("shared/some/a.d.ts", "export declare const some: string;\n");
+    watched.write("shared/some/b.d.ts", "export declare const some: number;\n");
+    std::fs::create_dir(watched.path("node_modules")).unwrap();
+    link(&watched, "shared/some", "node_modules/some");
+    watched.write(
+        "src/main.ts",
+        format!("{text}import {{ some }} from 'some';\nexport const z: string = some;\n"),
+    );
+    let found = watched.follow("a linked package", &["src/main.ts", "node_modules/some"]);
+    assert_eq!(found.matches("TS2322").count(), 1, "{found}");
+    watched.write("shared/some/package.json", r#"{ "name": "some", "types": "b.d.ts" }"#);
+    let found = watched.follow("its package.json", &["shared/some/package.json"]);
+    assert_eq!(found.matches("TS2322").count(), 2, "{found}");
+    watched.write("src/main.ts", text);
+    watched.follow("no package", &["src/main.ts"]);
     // The other way round, without `preserveSymlinks`.
     watched.write("tsconfig.json", tsconfig.replace(": true }, \"files", ": false }, \"files"));
     watched.follow("paths of the files", &["tsconfig.json"]);
