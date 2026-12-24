@@ -16,6 +16,7 @@ use super::oob::OutOfBandDiagnosticRecorderImpl;
 use super::reference_emit_environment::{
     ContextFile, FatalError, ReferenceEmitEnvironment, Services,
 };
+use super::reference_emitter::EmitFlags;
 use super::shim::shim_for;
 use super::source_file::SourceFile;
 use super::tcb_adapter::{CheckedClass, generate_adapted_type_check_block};
@@ -41,7 +42,9 @@ pub enum InliningMode {
     /// ngtsc needs [`TypeCheckingConfig::use_inline_type_constructors`] for the first mode and also
     /// sets it for this one, although nothing writes the constructors then: a block with a directive
     /// whose bounds cannot be named uses a method that the directive does not have. Without the
-    /// option the inputs of such a directive are checked with `any` for its type parameters.
+    /// option the check file declares the constructor if the bounds only have globals and what can
+    /// be imported ([`EmitFlags::TypeOrGlobal`]). If they have a type that the file of the
+    /// directive does not export, its inputs are checked with `any` for its type parameters.
     ///
     /// [`TypeCheckingConfig::use_inline_type_constructors`]:
     /// crate::api::TypeCheckingConfig::use_inline_type_constructors
@@ -152,7 +155,7 @@ impl<'t, 'a, 'r: 't> TypeCheckContext<'t, 'a, 'r> {
                 let base = class.bound_target.base_directive(id);
                 let directive = class.scope.directives[base.index()].directive;
                 if !directive.record.type_parameters.is_empty()
-                    && requires_inline_type_ctor(emitter, directive.class, into)
+                    && requires_inline_type_ctor(emitter, directive.class, into, EmitFlags::Type)
                 {
                     // Add an inline type constructor operation for the directive.
                     let inputs = class.bound_target.directive(id).inputs.iter();

@@ -107,7 +107,8 @@ pub fn generate_adapted_type_check_block<'t, 'r: 't>(
     }
     let pipes = env.pipes();
     let pipes = class.conversions.pipes.get_or_init(|| pipes);
-    let type_parameters = env.adapt_generics(class.reference.class, generic_context_behavior);
+    let type_parameters =
+        env.adapt_generics(class.reference.class, generic_context_behavior, EmitFlags::Type);
     let component = TcbComponentMetadata {
         reference: env.extract_reference_metadata(class.reference),
         type_arguments: type_parameters.as_ref().map(|(_, arguments)| arguments.clone()),
@@ -202,7 +203,13 @@ impl<'t, 'r: 't> BlockEnvironment<'_, 't, '_, 'r> {
         } else {
             TcbGenericContextBehavior::UseEmitter
         };
-        let type_parameters = self.adapt_generics(class, generic_context_behavior);
+        // Without inline type constructors, more can be declared in the check file than upstream does.
+        let bounds = if config.use_inline_type_constructors {
+            EmitFlags::Type
+        } else {
+            EmitFlags::TypeOrGlobal
+        };
+        let type_parameters = self.adapt_generics(class, generic_context_behavior, bounds);
         let guards = own.ng_template_guards.iter().map(|guard| TemplateGuardMeta {
             input_name: &guard.input_name,
             guard_type: match guard.kind {
@@ -228,7 +235,12 @@ impl<'t, 'r: 't> BlockEnvironment<'_, 't, '_, 'r> {
             type_parameters: type_parameters.map(|(parameters, _)| parameters),
             inputs: ClassPropertyMapping::new(inputs),
             outputs: meta.outputs.clone(),
-            requires_inline_type_ctor: requires_inline_type_ctor(services.emitter, class, into),
+            requires_inline_type_ctor: requires_inline_type_ctor(
+                services.emitter,
+                class,
+                into,
+                bounds,
+            ),
             ng_template_guards: guards.collect(),
             has_ng_template_context_guard: own.has_ng_template_context_guard,
             has_ng_field_directive: own.has_ng_field_directive,
@@ -253,11 +265,12 @@ impl<'t, 'r: 't> BlockEnvironment<'_, 't, '_, 'r> {
         }
     }
 
-    /// `None` for a class without type parameters.
+    /// `None` for a class without type parameters. `bounds` is how to refer to what is in theirs.
     fn adapt_generics(
         &mut self,
         class: ClassId,
         generic_context_behavior: TcbGenericContextBehavior,
+        bounds: EmitFlags,
     ) -> Option<Generics<'t>> {
         let env = &mut self.env.base;
         let services = env.services;
@@ -266,11 +279,11 @@ impl<'t, 'r: 't> BlockEnvironment<'_, 't, '_, 'r> {
             return None;
         }
         let type_parameters = if generic_context_behavior == TcbGenericContextBehavior::UseEmitter
-            && can_emit_type_parameters(services.emitter, class, env.context_file.into)
+            && can_emit_type_parameters(services.emitter, class, env.context_file.into, bounds)
         {
             let parameters = record.type_parameters.iter().enumerate().map(|(index, parameter)| {
                 let mut representation = String::new();
-                emit_type_parameter(env, class, parameter, &mut representation);
+                emit_type_parameter(env, class, parameter, bounds, &mut representation);
                 finish_type_parameter(&services, record, index, representation)
             });
             parameters.collect()

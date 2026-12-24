@@ -19,6 +19,10 @@ pub enum EmitFlags {
     /// It is a type of the block, or in the bounds of a type parameter: `NoAliasing`,
     /// `AllowTypeImports` and `AllowRelativeDtsImports`.
     Type,
+    /// Like [`Self::Type`], but a global is its own name, unless the source file of the check file
+    /// has something else by that name. Upstream has no such flag: a type constructor with a global
+    /// in its bounds is one that it writes into the source file.
+    TypeOrGlobal,
     /// It is in the type of the transform of an input: `NoAliasing`, `AllowTypeImports` and
     /// `AllowAmbientReferences`. A global is its own name then.
     Transform,

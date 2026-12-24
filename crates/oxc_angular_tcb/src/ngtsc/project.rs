@@ -724,7 +724,7 @@ struct ProjectEmitter<'r>(&'r Registry<'r>);
 fn import_flags(flags: EmitFlags) -> ImportFlags {
     match flags {
         EmitFlags::Value => ImportFlags::VALUE,
-        EmitFlags::Type => ImportFlags::TYPE,
+        EmitFlags::Type | EmitFlags::TypeOrGlobal => ImportFlags::TYPE,
         EmitFlags::Transform => {
             ImportFlags { allow_relative_dts_imports: false, ..ImportFlags::TYPE }
         }
@@ -799,6 +799,13 @@ impl<'r> ReferenceEmitter<'r> for ProjectEmitter<'r> {
                 }
                 _ => {}
             }
+        }
+        if flags == EmitFlags::TypeOrGlobal
+            && let Some(Symbol { kind: SymbolKind::Global(name), .. }) =
+                self.0.project().resolve(file, name)
+            && !self.0.project().record(into.file()).is_some_and(|record| record.binds(name))
+        {
+            return Ok(Emitted::Local(name));
         }
         self.0.emit_type_from(file, name, owner, into, import_flags(flags))
     }

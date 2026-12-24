@@ -12,7 +12,7 @@ use oxc_angular_project::registry::EmitInto;
 use super::reference_emit_environment::{
     ContextFile, ReferenceEmitEnvironment, Services, can_reference_type,
 };
-use super::reference_emitter::ReferenceEmitter;
+use super::reference_emitter::{EmitFlags, ReferenceEmitter};
 use super::type_parameter_emitter::{bounds, can_emit_type_parameters};
 use crate::api::TcbTypeParameter;
 
@@ -53,7 +53,7 @@ pub fn requires_inline_type_check_block<'r: 'd, 'd>(
     if !can_reference_type(emitter, reference, into) {
         // Condition 1 is false, the class is not exported.
         TcbInliningRequirement::MustInline
-    } else if !can_emit_type_parameters(emitter, reference.class, into) {
+    } else if !can_emit_type_parameters(emitter, reference.class, into, EmitFlags::Type) {
         // Condition 2 is false, the class has constrained generic types. It should be checked with
         // an inline TCB if possible, but can potentially use fallbacks to avoid inlining if not.
         TcbInliningRequirement::ShouldInlineForGenericBounds

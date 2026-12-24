@@ -24,13 +24,14 @@ pub fn can_emit_type_parameters<'r>(
     emitter: &dyn ReferenceEmitter<'r>,
     class: ClassId,
     into: EmitInto,
+    flags: EmitFlags,
 ) -> bool {
     let can_emit_type = |ty: &'r TypeText| {
         !ty.is_ineligible
             && ty.holes.iter().all(|hole| match hole {
-                TypeHole::Name { symbol, .. } => emitter
-                    .emit_type(class.file, symbol, Owner::None, into, EmitFlags::Type)
-                    .is_ok(),
+                TypeHole::Name { symbol, .. } => {
+                    emitter.emit_type(class.file, symbol, Owner::None, into, flags).is_ok()
+                }
                 TypeHole::Literal { .. } => true,
             })
     };
@@ -44,12 +45,13 @@ pub fn emit_type_parameter<'t, 'r: 't>(
     env: &mut ReferenceEmitEnvironment<'_, 't, 'r>,
     class: ClassId,
     parameter: &'r TypeParameter,
+    flags: EmitFlags,
     out: &mut String,
 ) {
     out.push_str(&parameter.modifiers);
     out.push_str(&parameter.name);
     for (keyword, ty) in bounds(parameter) {
         out.push_str(keyword);
-        env.emit_type(ty, class.file, Owner::None, EmitFlags::Type, out);
+        env.emit_type(ty, class.file, Owner::None, flags, out);
     }
 }

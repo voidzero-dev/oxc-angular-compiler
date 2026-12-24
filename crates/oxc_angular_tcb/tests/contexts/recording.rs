@@ -641,7 +641,7 @@ fn answer<'r>(
     };
     let flags = match flags {
         EmitFlags::Value => 0b00010,
-        EmitFlags::Type => 0b01110,
+        EmitFlags::Type | EmitFlags::TypeOrGlobal => 0b01110,
         EmitFlags::Transform => 0b10110,
     };
     let asked = (file.0 as usize, kind, flags);

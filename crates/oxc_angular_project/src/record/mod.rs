@@ -126,6 +126,11 @@ impl FileRecord {
         index.map(|index| &self.declarations[index])
     }
 
+    /// Whether a name is one of the file, and not a global.
+    pub fn binds(&self, name: &str) -> bool {
+        self.declaration(name).is_some() || self.imports.iter().any(|import| import.local == name)
+    }
+
     /// Whether it exports something of a module, as its place in `modules`.
     pub fn exports_from(&self, module: u32) -> bool {
         let is_from = |export: &Export| match &export.target {

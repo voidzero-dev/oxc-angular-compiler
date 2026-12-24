@@ -71,7 +71,8 @@ struct Target<'p> {
 }
 
 impl EmitInto {
-    fn file(self) -> FileId {
+    /// The source file, or the one that the check file is for.
+    pub fn file(self) -> FileId {
         match self {
             Self::CheckFile(file) | Self::SourceFile(file) => file,
         }

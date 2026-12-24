@@ -4,7 +4,7 @@ use oxc_angular_project::ids::ClassId;
 use oxc_angular_project::registry::EmitInto;
 
 use super::reference_emit_environment::ReferenceEmitEnvironment;
-use super::reference_emitter::ReferenceEmitter;
+use super::reference_emitter::{EmitFlags, ReferenceEmitter};
 use super::type_parameter_emitter::can_emit_type_parameters;
 use crate::api::{TcbTypeParameter, TypeCtorMetadata};
 use crate::ops::codegen::{TcbExpr, push_quoted};
@@ -199,6 +199,7 @@ pub fn requires_inline_type_ctor(
     emitter: &dyn ReferenceEmitter<'_>,
     class: ClassId,
     into: EmitInto,
+    flags: EmitFlags,
 ) -> bool {
-    !can_emit_type_parameters(emitter, class, into)
+    !can_emit_type_parameters(emitter, class, into, flags)
 }
