@@ -323,6 +323,7 @@ macro_rules! config {
                     control_flow_preventing_content_projection:
                         config.control_flow_preventing_content_projection.into(),
                     unused_standalone_imports: config.unused_standalone_imports.into(),
+                    maps_arrow_function_parameters: false,
                 }
             }
         }

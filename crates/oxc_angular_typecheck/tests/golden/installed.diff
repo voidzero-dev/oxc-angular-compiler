@@ -1,0 +1,11 @@
+### inheritance (semantic)
+@@ -1,8 +1,7 @@
+ Error TS1238 at /crates/oxc_angular_project/tests/fixtures/inheritance/src/main.ts:736+37: Unable to resolve signature of class decorator when called as an expression.
+-  Argument of type 'typeof Mixed' is not assignable to parameter of type 'Function'.
+-    Type 'typeof Mixed' is missing the following properties from type 'Function': apply, call, bind, length, and 4 more.
++  Type 'typeof Mixed' is missing the following properties from type 'Function': apply, call, bind, length, and 4 more.
+ Error TS1270 at /crates/oxc_angular_project/tests/fixtures/inheritance/src/main.ts:736+37: Decorator function return type 'void | Function' is not assignable to type 'void | typeof Mixed'.
+   Type 'Function' is not assignable to type 'void | typeof Mixed'.
+     Property 'ngAcceptInputType_base' is missing in type 'Function' but required in type 'typeof Mixed'.
+   - Message TS2728 at /crates/oxc_angular_project/tests/fixtures/inheritance/src/base.ts:647+22: 'ngAcceptInputType_base' is declared here.
+ Error TS2314 at /crates/oxc_angular_project/tests/fixtures/inheritance/src/main.ts:801+11: Generic type 'Base<T>' requires 1 type argument(s).

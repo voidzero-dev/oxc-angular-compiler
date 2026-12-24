@@ -3,9 +3,12 @@
 
 use std::path::Path;
 
+use oxc_angular_compiler::AngularVersion;
 use oxc_angular_typecheck::Overlay;
 use oxc_angular_typecheck::compile::{Stage, gather_diagnostics};
-use oxc_angular_typecheck::driver::{NgProgram, perform_compilation, read_configuration};
+use oxc_angular_typecheck::driver::{
+    DriverOptions, NgProgram, perform_compilation, read_configuration,
+};
 use oxc_angular_typecheck::format::{
     FormatHost, exit_code, format_diagnostics_with_color_and_context,
 };
@@ -68,6 +71,35 @@ fn fixtures() {
         last = Some(program);
     }
     report.finish("fixtures");
+}
+
+/// The published version finds something else than the submodule in some of the fixtures.
+#[test]
+fn fixtures_of_the_published_version() {
+    let file = cases::read("installed.json");
+    let version = AngularVersion::parse(file.version.as_deref().unwrap());
+    let repository = repository();
+    let overlay = Overlay::on_disk();
+    let mut report = Report::default();
+    let mut last = None;
+    for case in &file.cases {
+        let config = read_configuration(&format!("{repository}/{}", case.directory), "/", &overlay);
+        assert!(config.errors.is_empty(), "{}: {:?}", case.name, config.errors);
+        let options = DriverOptions { angular_version: version, ..cases::one_checker() };
+        let program = match last.take() {
+            Some(program) => NgProgram::reconfigure(program, config),
+            None => NgProgram::open(config, &overlay, options),
+        };
+        for (name, stage) in ["options", "syntactic", "semantic", "angular"].iter().zip(Stage::ALL)
+        {
+            let found: String = program.stages().run(stage).iter().map(cases::lines).collect();
+            let actual = found.replace("bundled:///libs/", "lib/").replace(&repository, "");
+            let expected = expected(case, name);
+            report.compare_text(&format!("{} ({name})", case.name), &expected, &actual);
+        }
+        last = Some(program);
+    }
+    report.finish("installed");
 }
 
 /// The path of a project can be that of its directory, and it can be relative.

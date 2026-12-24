@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use oxc_allocator::Allocator;
 use oxc_angular_binder::offsets::{OffsetMap, SourceRange};
+use oxc_angular_compiler::AngularVersion;
 use oxc_angular_typecheck::check_file::{
     CheckFile, CheckedClass, FindingPlace, ParseError, RelatedMessage, TemplateFinding,
     TemplateMapping,
@@ -28,6 +29,8 @@ use crate::support::golden;
 #[derive(Deserialize)]
 pub struct File {
     count: usize,
+    /// The version of Angular that was recorded, if not that of the submodule.
+    pub version: Option<String>,
     #[serde(default)]
     pub directives: Vec<golden::Directive>,
     #[serde(default)]
@@ -468,9 +471,18 @@ pub fn lines(diagnostic: &Diagnostic) -> String {
     out
 }
 
+/// The version of the submodule, whose sources the oracle runs.
+pub fn submodule_version() -> Option<AngularVersion> {
+    AngularVersion::parse("22.3.0-next.4")
+}
+
 /// Small programs are checked faster by one checker.
 pub fn one_checker() -> DriverOptions {
-    DriverOptions { checkers: Some(1), ..DriverOptions::default() }
+    DriverOptions {
+        checkers: Some(1),
+        angular_version: submodule_version(),
+        ..DriverOptions::default()
+    }
 }
 
 /// Makes the programs of cases one after another. They share the libraries.

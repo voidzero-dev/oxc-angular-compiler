@@ -94,4 +94,4 @@ function writeTypings(file, typings) {
   console.log(`${file}: ${typings.size} files`)
 }
 
-module.exports = { writeCases, writeTypings }
+module.exports = { compact, writeCases, writeTypings }

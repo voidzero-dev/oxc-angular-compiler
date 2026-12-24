@@ -54,7 +54,8 @@ impl Config {
             preserve_whitespaces: self.angular.preserve_whitespaces == Some(true),
             strict_injection_parameters: self.angular.strict_injection_parameters == Some(true),
             strict_standalone: self.angular.strict_standalone == Some(true),
-            enable_selectorless: self.angular.enable_selectorless == Some(true),
+            enable_selectorless: self.angular.enable_selectorless == Some(true)
+                && angular_version.is_some_and(|version| version.supports_selectorless()),
             root_dirs: root_dirs.unwrap_or_default(),
             resource_dirs,
         }

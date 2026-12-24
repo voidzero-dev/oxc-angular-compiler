@@ -427,7 +427,12 @@ impl<'t, 'a> TcbExprTranslator<'_, 't, 'a> {
                 out.push_str(", ");
             }
             out.push_str(&parameter.name);
-            Comments { ignores_diagnostics: true, ..Comments::NONE }.push_to(out);
+            let comments = if self.config.maps_arrow_function_parameters {
+                self.span(parameter.source_span)
+            } else {
+                Comments { ignores_diagnostics: true, ..Comments::NONE }
+            };
+            comments.push_to(out);
         }
         out.push_str(if has_parentheses { ") => " } else { " => " });
 

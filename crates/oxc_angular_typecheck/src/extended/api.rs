@@ -87,6 +87,8 @@ pub struct TemplateContext<'c, 't, 'a> {
     pub found: &'c mut Vec<Candidate>,
     /// The documentation that messages link to.
     pub doc_page_base_url: &'c str,
+    /// Whether messages start with their code.
+    pub repeats_code: bool,
 }
 
 impl<'t, 'a> CheckedTemplate<'t, 'a> {
@@ -172,7 +174,8 @@ impl TemplateContext<'_, '_, '_> {
     /// `formatExtendedError`.
     fn format_extended_error(&self, message: &str) -> String {
         let Self { code, doc_page_base_url: base, .. } = self;
-        let mut text = format!("NG{code}: {message}");
+        let mut text =
+            if self.repeats_code { format!("NG{code}: {message}") } else { message.to_string() };
         let link = format!("Find more at {base}/extended-diagnostics/NG{code}");
         append_message_text(&mut text, &link);
         text

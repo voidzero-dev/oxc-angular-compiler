@@ -9,6 +9,8 @@ mod checks;
 pub use api::CheckedTemplate;
 pub(crate) use api::{TemplateContext, is_update_operation};
 
+use oxc_angular_compiler::AngularVersion;
+
 use crate::config::NgCompilerOptions;
 use crate::diagnostic::Category;
 use crate::errors::{DOC_PAGE_BASE_URL, code};
@@ -121,6 +123,10 @@ pub struct ExtendedTemplateChecker {
     template_checks: Vec<(Check, u32, Category)>,
     no_unchecked_indexed_access: bool,
     doc_page_base_url: String,
+    /// Whether messages start with their code.
+    repeats_codes: bool,
+    /// Whether the type checker is asked if an event binding names a function.
+    checks_functions_in_event_bindings: bool,
 }
 
 /// The options of TypeScript that checks depend on.
@@ -179,7 +185,30 @@ impl ExtendedTemplateChecker {
             template_checks: template_checks.collect(),
             no_unchecked_indexed_access: typescript.no_unchecked_indexed_access,
             doc_page_base_url: DOC_PAGE_BASE_URL.to_string(),
+            repeats_codes: true,
+            checks_functions_in_event_bindings: true,
         }
+    }
+
+    /// Those of the checks that a version of Angular has, with its messages; `None` is the newest.
+    /// Without a call of this they are those of the version that this ports.
+    #[must_use]
+    pub fn for_version(mut self, version: Option<AngularVersion>) -> Self {
+        if !version.is_some_and(|version| version.has_removed_template_checks()) {
+            self.template_checks.retain(|(check, ..)| {
+                !matches!(
+                    check,
+                    Check::NullishCoalescingNotNullable
+                        | Check::OptionalChainNotNullable
+                        | Check::UninvokedTrackFunction
+                        | Check::UninvokedFunctionInTextInterpolation
+                )
+            });
+        }
+        self.repeats_codes = version.is_some_and(|version| version.repeats_codes_in_messages());
+        self.checks_functions_in_event_bindings =
+            version.is_some_and(|version| version.checks_functions_in_event_bindings());
+        self
     }
 
     /// The same checks, with links to the documentation of another version of Angular.
@@ -224,6 +253,7 @@ impl ExtendedTemplateChecker {
             category,
             found: &mut found[index],
             doc_page_base_url: &self.doc_page_base_url,
+            repeats_code: self.repeats_codes,
         }
     }
 
@@ -274,7 +304,11 @@ impl ExtendedTemplateChecker {
                     checks::interpolated_signal_not_invoked::visit_node(ctx, node);
                 }
                 Check::UninvokedFunctionInEventBinding => {
-                    checks::uninvoked_function_in_event_binding::visit_node(ctx, node);
+                    checks::uninvoked_function_in_event_binding::visit_node(
+                        ctx,
+                        node,
+                        self.checks_functions_in_event_bindings,
+                    );
                 }
                 Check::UnusedLetDeclaration => unused_lets.visit_node(ctx, node),
                 Check::SkipHydrationNotStatic => {

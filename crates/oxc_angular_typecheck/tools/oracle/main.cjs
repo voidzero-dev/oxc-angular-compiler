@@ -5,12 +5,14 @@
  *     node crates/oxc_angular_typecheck/tools/oracle/main.cjs specs [<name> ...]
  *     node crates/oxc_angular_typecheck/tools/oracle/main.cjs configs
  *     node crates/oxc_angular_typecheck/tools/oracle/main.cjs fixtures
+ *     node crates/oxc_angular_typecheck/tools/oracle/main.cjs installed
  *     node crates/oxc_angular_typecheck/tools/oracle/main.cjs project <tsconfig> --out <file> [options]
  *
  * `specs` records Angular's specs as `tests/golden/<name>.json`, `configs` the tsconfigs of
  * `configs.cjs`, and `fixtures` what is reported for the projects in the tests of this crate, of
- * `oxc_angular_project` and `oxc_angular_tcb`. `project` records any project, as `ngc --noEmit` sees
- * it. Options:
+ * `oxc_angular_project` and `oxc_angular_tcb`. `installed` records those of these
+ * projects for which the installed `@angular/compiler-cli` finds something else than the sources of
+ * the submodule. `project` records any project, as `ngc --noEmit` sees it. Options:
  *
  *     --out <path>  the file, for the others the directory
  *     --lenient     read stylesheets as empty, for projects whose Sass is not compiled
@@ -35,7 +37,7 @@ const {
 } = require('../../../oxc_angular_tcb/tools/oracle/upstream.cjs')
 const { recordConfigs } = require('./configs.cjs')
 const { writeCases, writeTypings } = require('./golden.cjs')
-const { recordFixtures, recordProject } = require('./project.cjs')
+const { recordFixtures, recordInstalled, recordProject } = require('./project.cjs')
 const { CaseRecorder } = require('./record.cjs')
 
 const CACHE = path.join(os.tmpdir(), 'oxc-angular-typecheck-oracle')
@@ -215,9 +217,12 @@ else if (command === 'configs') {
     new CaseRecorder(path.join(CACHE, 'sources')),
     path.join(directory, 'fixtures.json'),
   )
+} else if (command === 'installed') {
+  const sources = path.join(directory, 'fixtures.json')
+  void recordInstalled(sources, path.join(directory, 'installed.json'))
 } else if (command === 'project' && names.length === 1 && values.out !== undefined) {
   recordProject(new CaseRecorder(path.join(CACHE, 'sources')), names[0], values)
 } else
   throw new Error(
-    'Expected `specs`, `configs`, `fixtures` or `project <tsconfig> --out <file>`; see main.cjs',
+    'Expected `specs`, `configs`, `fixtures`, `installed` or `project <tsconfig> --out <file>`; see main.cjs',
   )

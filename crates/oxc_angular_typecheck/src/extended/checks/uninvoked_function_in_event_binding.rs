@@ -9,27 +9,38 @@ use oxc_angular_compiler::ast::r3::R3BoundEvent;
 use crate::extended::api::{TemplateContext, VisitedNode};
 use crate::probe::Question;
 
-pub fn visit_node<'a>(ctx: &mut TemplateContext<'_, '_, 'a>, node: VisitedNode<'_, 'a>) {
+/// `checks_functions` is whether a property can be a function. The versions after the one that this
+/// ports only report arrow functions.
+pub fn visit_node<'a>(
+    ctx: &mut TemplateContext<'_, '_, 'a>,
+    node: VisitedNode<'_, 'a>,
+    checks_functions: bool,
+) {
     // If the node is not a bound event, skip it.
     let VisitedNode::BoundEvent(node) = node else { return };
     // If the node is not a regular or animation event, skip it.
     if !matches!(node.event_type, ParsedEventType::Regular | ParsedEventType::LegacyAnimation) {
         return;
     }
+    let mut check = |expression: &AngularExpression<'a>| {
+        if checks_functions || matches!(expression, AngularExpression::ArrowFunction(_)) {
+            assert_expression_invoked(ctx, expression, node);
+        }
+    };
     match &node.handler {
         // (click)="increment; decrement"
         AngularExpression::Chain(chain) => {
             for expression in &chain.expressions {
-                assert_expression_invoked(ctx, expression, node);
+                check(expression);
             }
         }
         // (click)="true ? increment : decrement"
         AngularExpression::Conditional(conditional) => {
-            assert_expression_invoked(ctx, &conditional.true_exp, node);
-            assert_expression_invoked(ctx, &conditional.false_exp, node);
+            check(&conditional.true_exp);
+            check(&conditional.false_exp);
         }
         // (click)="increment"
-        expression => assert_expression_invoked(ctx, expression, node),
+        expression => check(expression),
     }
 }
 

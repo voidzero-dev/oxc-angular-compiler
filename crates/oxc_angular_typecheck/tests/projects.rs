@@ -240,7 +240,11 @@ fn projects() {
             with_recorded_check_files(case, &file, config, &overlay, &mut time)
         } else {
             // The oracle does not look at styles either.
-            let options = DriverOptions { allow_missing_styles: true, ..DriverOptions::default() };
+            let options = DriverOptions {
+                allow_missing_styles: true,
+                angular_version: cases::submodule_version(),
+                ..DriverOptions::default()
+            };
             let program = NgProgram::open(config, &overlay, options);
             println!("{:?}", program.times());
             time("make the program");

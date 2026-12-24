@@ -162,7 +162,9 @@ fn transform_error(project: &Project, class: ClassId, record: &ClassRecord) -> O
             && let SymbolKind::Declaration(declaration) = found.kind
             && let DeclarationKind::Function(declared) = &declaration.kind
         {
-            let is_named = function.symbol.path.is_empty();
+            let version = project.options().angular_version;
+            let is_named = function.symbol.path.is_empty()
+                || version.is_none_or(|version| version.names_namespace_members());
             is_function = true;
             message = match &declared.transform {
                 TransformParameter::Generic => "Input transform function cannot be generic",

@@ -682,6 +682,7 @@ impl NgCompilerOptions {
             unused_standalone_imports: severity("unusedStandaloneImports"),
             allow_signals_in_two_way_bindings: supports((17, 2)),
             allow_dom_event_assertion: supports((20, 2)),
+            maps_arrow_function_parameters: false,
         }
     }
 }

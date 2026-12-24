@@ -2,8 +2,9 @@
 const fs = require('node:fs')
 const path = require('node:path')
 
-const { REPO } = require('../../../oxc_angular_tcb/tools/oracle/upstream.cjs')
-const { writeCases } = require('./golden.cjs')
+const { fromCompare, REPO } = require('../../../oxc_angular_tcb/tools/oracle/upstream.cjs')
+const { Describer } = require('./describe.cjs')
+const { compact, writeCases } = require('./golden.cjs')
 
 /** The directories of the projects of the tests, in `crates`. */
 const FIXTURES = [
@@ -87,22 +88,70 @@ function recordProject(recorder, tsconfig, options) {
  * the root of the repository. Their check files are golden files of `oxc_angular_tcb`.
  */
 function recordFixtures(recorder, file) {
-  const directories = FIXTURES.flatMap((parent) =>
+  const cases = fixtures().map((directory) => {
+    const tsconfig = path.join(REPO, directory, 'tsconfig.json')
+    const { name, stages, exitCode, all, output } = compileProject(recorder, tsconfig, {})
+    return fixture(directory, { name, stages, exitCode, all, output })
+  })
+  writeCases(file, {}, cases, new Map())
+}
+
+/** The directories of the projects of the tests, from the root of the repository. */
+function fixtures() {
+  return FIXTURES.flatMap((parent) =>
     fs
       .readdirSync(path.join(REPO, 'crates', parent))
       .sort()
       .map((name) => path.join('crates', parent, name))
       .filter((directory) => fs.existsSync(path.join(REPO, directory, 'tsconfig.json'))),
   )
-  const cases = directories.map((directory) => {
-    const tsconfig = path.join(REPO, directory, 'tsconfig.json')
-    const { name, stages, exitCode, all, output } = compileProject(recorder, tsconfig, {})
-    const found = JSON.stringify({ stages, exitCode, all, output })
-      .replaceAll(/(\/|\.\.\/)[\w.@/+-]*\/node_modules\/typescript\/lib\//g, 'lib/')
-      .replaceAll(REPO, '')
-    return { name, directory, files: [], shims: [], sources: [], ...JSON.parse(found) }
-  })
-  writeCases(file, {}, cases, new Map())
 }
 
-module.exports = { recordFixtures, recordProject }
+/** The case of a project, with names of files that are the same on each machine. */
+function fixture(directory, found) {
+  const text = JSON.stringify(found)
+    .replaceAll(/(\/|\.\.\/)[\w.@/+-]*\/node_modules\/typescript\/lib\//g, 'lib/')
+    .replaceAll(REPO, '')
+  return { directory, files: [], shims: [], sources: [], ...JSON.parse(text) }
+}
+
+/**
+ * Records what the installed `@angular/compiler-cli` finds in the projects of the tests, where that
+ * is not what the sources of the submodule do, whose record is `sources`.
+ */
+async function recordInstalled(sources, file) {
+  const manifest = fromCompare.resolve('@angular/compiler-cli/package.json')
+  const { version } = JSON.parse(fs.readFileSync(manifest, 'utf8'))
+  const ng = await import(path.join(path.dirname(manifest), 'bundles/index.js'))
+  const describer = new Describer()
+  const known = new Map()
+  for (const record of JSON.parse(fs.readFileSync(sources, 'utf8')).cases) {
+    known.set(record.directory, JSON.stringify(record.stages ?? {}))
+  }
+  const cases = fixtures().map((directory) => {
+    const tsconfig = path.join(REPO, directory, 'tsconfig.json')
+    const { options, rootNames } = ng.readConfiguration(tsconfig, { noEmit: true })
+    const { program } = ng.performCompilation({
+      rootNames,
+      options,
+      gatherDiagnostics: () => [],
+    })
+    const found = {
+      options: [...program.getTsOptionDiagnostics(), ...program.getNgOptionDiagnostics()],
+      syntactic: program.getTsSyntacticDiagnostics(),
+      semantic: program.getTsSemanticDiagnostics(),
+      angular: program.getNgSemanticDiagnostics(),
+    }
+    const stages = Object.entries(found).map(([stage, found]) => [
+      stage,
+      found.map((diagnostic) => describer.diagnostic(diagnostic)),
+    ])
+    const name = path.basename(directory)
+    return fixture(directory, { name, stages: Object.fromEntries(stages) })
+  })
+  const differs = ({ directory, stages }) =>
+    JSON.stringify(compact({ stages }).stages ?? {}) !== known.get(directory)
+  writeCases(file, { version }, cases.filter(differs), new Map())
+}
+
+module.exports = { recordFixtures, recordInstalled, recordProject }

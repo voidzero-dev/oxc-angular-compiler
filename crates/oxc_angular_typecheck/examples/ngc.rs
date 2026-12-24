@@ -7,9 +7,11 @@
 //! It prints what `ngc` prints, and exits as `ngc` does. Options:
 //!
 //! ```text
+//! --angular <version> check as this version of Angular does, not as the newest
 //! --checkers <count>  the number of type checkers
 //! --lenient           take stylesheets that are not there as empty ones
-//! --stages <file>     write what each stage finds as JSON, also after one with errors
+//! --all               go on after a stage with errors, where `ngc` stops
+//! --stages <file>     write what each stage finds as JSON, with `--all`
 //! --shims <dir>       write the type-check files into a directory
 //! --times             print how long each step took, and the memory
 //! --quiet             do not print the diagnostics
@@ -24,6 +26,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use oxc_angular_compiler::AngularVersion;
 use oxc_angular_typecheck::Overlay;
 use oxc_angular_typecheck::compile::{Stage, gather_diagnostics};
 use oxc_angular_typecheck::diagnostic::{Category, Diagnostic, Location, MessageChain, code_text};
@@ -95,11 +98,13 @@ fn main() -> ExitCode {
     let mut arguments = Arguments(std::env::args().skip(1).collect());
     let options = DriverOptions {
         checkers: arguments.value("--checkers").and_then(|count| count.parse().ok()),
+        angular_version: arguments.value("--angular").and_then(|it| AngularVersion::parse(&it)),
         allow_missing_styles: arguments.flag("--lenient"),
         ..DriverOptions::default()
     };
     let stages_file = arguments.value("--stages");
     let shims_directory = arguments.value("--shims");
+    let runs_all = arguments.flag("--all") || stages_file.is_some();
     let (has_times, is_quiet) = (arguments.flag("--times"), arguments.flag("--quiet"));
     let project = arguments.value("-p").or_else(|| arguments.0.pop()).unwrap_or_else(|| ".".into());
     let current_directory = std::env::current_dir().unwrap_or_default();
@@ -146,6 +151,9 @@ fn main() -> ExitCode {
         let lap = Instant::now();
         found.push((name, program.stages().run(stage)));
         steps.push((step, lap.elapsed()));
+        if !runs_all && found.iter().any(|(_, found)| found.iter().any(Diagnostic::is_error)) {
+            break;
+        }
     }
     if let Some(file) = stages_file {
         let describe = |diagnostics: &Vec<Diagnostic>| -> Value {
