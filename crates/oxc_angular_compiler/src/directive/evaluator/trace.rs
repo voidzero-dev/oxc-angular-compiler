@@ -23,7 +23,7 @@ use super::{
     Builtin, Evaluator, Frame, Key, PathKey, RefKind, Value, Variable, returned, value_node_span,
 };
 use crate::diagnostics::FatalError;
-use crate::ng_module::module_with_providers::{OutsideCall, has_module_type};
+use crate::ng_module::module_with_providers::{OutsideCall, evaluated, has_module_type};
 
 const NOT_EVALUATED: &str = "Unable to evaluate this expression statically.";
 const EXTERNAL_TAIL: &str = "cannot be determined statically, as it is an external declaration.";
@@ -306,8 +306,22 @@ impl<'a> Tracer<'_, '_, 'a> {
         let Some(spread) = *spread else { return self.why(expr, place, depth) };
         match self.eval(expr, 0, &place.frame) {
             value if is_dynamic(&value) => Some(self.why(expr, place, depth)?.within(spread)),
-            value if value.is_import() || value.is_dynamic() => None,
+            value if value.is_import() => match self.outside_module(expr) {
+                Some(_) => Some(Why::invalid(spread)),
+                None => Some(self.why(expr, place, depth)?.within(spread)),
+            },
+            value if value.is_dynamic() => None,
             _ => Some(Why::invalid(spread)),
+        }
+    }
+
+    /// Whether `expr` calls a function of another file for a `ModuleWithProviders`, and whether
+    /// ngtsc has only the type of that.
+    fn outside_module(&self, expr: &'a Expression<'a>) -> Option<bool> {
+        let Expression::CallExpression(call) = evaluated(expr) else { return None };
+        match OutsideCall::read(call, self.modules, self.consts)? {
+            OutsideCall::Module { is_typed } => Some(is_typed),
+            _ => None,
         }
     }
 
@@ -443,7 +457,15 @@ impl<'a> Tracer<'_, '_, 'a> {
             Value::Reference { kind: RefKind::Global | RefKind::Ambient, .. } => {
                 Some(Why::default().within(span))
             }
-            Value::Reference { kind: RefKind::Import { .. }, .. } | Value::Module { .. } => None,
+            Value::Reference { kind: RefKind::Import { .. }, .. } => {
+                match self.outside_module(object) {
+                    Some(true) => {
+                        Some(Why::new(span, "Unable to evaluate this expression further."))
+                    }
+                    _ => Some(self.why(object, place, depth)?.within(span)),
+                }
+            }
+            Value::Module { .. } => None,
             Value::Array(items)
                 if !matches!(
                     self.member(Value::Array(items.clone()), Key::Str(key), 0),
@@ -629,7 +651,7 @@ impl<'a> Tracer<'_, '_, 'a> {
             // A name of TypeScript's library, or of nothing.
             Value::Reference { kind: RefKind::Global | RefKind::Ambient, .. } => Why::default(),
             Value::Reference { kind: RefKind::Import { .. }, .. } => {
-                match OutsideCall::read(call, false, self.consts)? {
+                match OutsideCall::read(call, self.modules, self.consts)? {
                     OutsideCall::External { .. } if !self.forward_refs => {
                         return Some(Why::unknown(span));
                     }

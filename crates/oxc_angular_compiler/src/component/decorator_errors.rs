@@ -547,6 +547,10 @@ impl<'a> ReadList<'_, 'a> {
                         self.read_foreign(entry, written)?;
                         continue;
                     }
+                    if self.trail.is_dynamic_call(value, self.expr, self.evaluator) {
+                        let error = self.error(&Value::Dynamic, "a reference", self.expr.span());
+                        return Err(self.traced(error));
+                    }
                 }
                 Value::Reference { .. } => {
                     let node = value_node_span(value, self.expr.span(), self.consts.scope());
@@ -706,7 +710,7 @@ pub(super) fn ng_module_errors<'a>(
             class_span: class.id.as_ref().map_or(class.span, |id| id.span),
             foreign,
             index: 0,
-            trail: Trail::default(),
+            trail: Trail { modules: matches!(name, "imports" | "exports"), ..Trail::default() },
             list,
         };
         let no_array =
@@ -726,6 +730,10 @@ pub(super) fn ng_module_errors<'a>(
                 }
                 if let Some(entry) = read.foreign_entry(&value).filter(|entry| entry.is_list) {
                     read.read_foreign(entry, None)?;
+                } else if read.trail.is_dynamic_call(&value, expr, &evaluator) {
+                    let scope = consts.scope();
+                    let error = Value::Dynamic.wrong_type_error(&no_array(), expr.span(), scope);
+                    return Err(read.traced(error));
                 }
             }
         }

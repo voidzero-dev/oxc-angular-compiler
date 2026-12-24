@@ -90,6 +90,10 @@ impl<'a> ImportsCheck<'_, 'a> {
         self.field.is_some_and(|field| self.trail.is_certain(value, field, &self.evaluator))
     }
 
+    fn is_dynamic_call(&self, value: &Value<'a>) -> bool {
+        self.field.is_some_and(|field| self.trail.is_dynamic_call(value, field, &self.evaluator))
+    }
+
     fn fail(&mut self, error: FatalError) {
         self.errors.push(error.into());
     }
@@ -115,6 +119,8 @@ impl<'a> ImportsCheck<'_, 'a> {
                     && let Some(error) = result.not_an_array(call, self.message, expr.span())
                 {
                     self.fail(if result.is_dynamic() { self.traced(error) } else { error });
+                } else if self.is_dynamic_call(&value) {
+                    self.wrong_type(&Value::Dynamic, expr.span());
                 }
             }
         }
@@ -156,6 +162,9 @@ impl<'a> ImportsCheck<'_, 'a> {
                         value if self.is_certain(value) => {
                             self.wrong_type(value, written.span());
                         }
+                        value if self.is_dynamic_call(value) => {
+                            self.wrong_type(&Value::Dynamic, written.span());
+                        }
                         _ => {}
                     }
                 }
@@ -166,6 +175,9 @@ impl<'a> ImportsCheck<'_, 'a> {
             }
             value if self.is_certain(&value) => {
                 self.wrong_type(&value, expr.span());
+            }
+            value if self.is_dynamic_call(&value) => {
+                self.wrong_type(&Value::Dynamic, expr.span());
             }
             _ => {}
         }
@@ -229,7 +241,10 @@ impl<'a> ImportsCheck<'_, 'a> {
             };
             self.trail.indices.push(index);
             let call = source.and_then(|source| outside_call(value, source, true, self.consts));
-            let is_dynamic = matches!(&call, Some((_, result)) if result.is_dynamic());
+            let is_dynamic = match &call {
+                Some((_, result)) => result.is_dynamic(),
+                None => self.is_dynamic_call(value),
+            };
             let (value, call) =
                 if is_dynamic { (&Value::Dynamic, None) } else { (value, call.as_ref()) };
             match value {
@@ -499,6 +514,9 @@ fn block_dependencies<'a>(expr: &'a Expression<'a>, name: &str) -> Option<&'a Ex
 pub(super) struct Trail {
     pub block: Option<String>,
     pub indices: std::vec::Vec<usize>,
+    /// Whether the list can have a `ModuleWithProviders`, which ngtsc then reads from the type of
+    /// a function.
+    pub modules: bool,
 }
 
 impl Trail {
@@ -513,10 +531,22 @@ impl Trail {
     ) -> bool {
         match value {
             Value::Dynamic | Value::Function(_) | Value::Forward(_) => {
-                self.with_keys(|keys| tracer(evaluator).is_certain(list, keys))
+                self.with_keys(|keys| self.tracer(evaluator).is_certain(list, keys))
             }
             value => !value.is_dynamic() && !value.is_import(),
         }
+    }
+
+    /// Whether ngtsc has no value here in `list` for `value`, which a call of a function of another
+    /// file gives, as in `f().x` or `...f()`.
+    pub fn is_dynamic_call<'a>(
+        &self,
+        value: &Value<'a>,
+        list: &'a Expression<'a>,
+        evaluator: &Evaluator<'_, 'a>,
+    ) -> bool {
+        value.is_computed_import()
+            && self.with_keys(|keys| self.tracer(evaluator).is_certain(list, keys))
     }
 
     /// `error` with why ngtsc can't tell the value here in `list`.
@@ -527,7 +557,7 @@ impl Trail {
         list: &'a Expression<'a>,
         evaluator: &Evaluator<'_, 'a>,
     ) -> FatalError {
-        let trace = self.with_keys(|keys| tracer(evaluator).trace(list, keys, error.span));
+        let trace = self.with_keys(|keys| self.tracer(evaluator).trace(list, keys, error.span));
         error.with_related(trace)
     }
 
@@ -536,10 +566,10 @@ impl Trail {
         let keys = self.block.iter().chain(&indices).map(String::as_str);
         read(&keys.collect::<std::vec::Vec<_>>())
     }
-}
 
-fn tracer<'e, 's, 'a>(evaluator: &'e Evaluator<'s, 'a>) -> Tracer<'e, 's, 'a> {
-    Tracer { evaluator, modules: true }
+    fn tracer<'e, 's, 'a>(&self, evaluator: &'e Evaluator<'s, 'a>) -> Tracer<'e, 's, 'a> {
+        Tracer { evaluator, modules: self.modules }
+    }
 }
 
 /// ngtsc's `Reference.getOriginForDiagnostics`: the identifier in `expr` that
@@ -577,7 +607,7 @@ pub fn component_import_errors<'a>(
         classes: std::vec::Vec::new(),
         named: deferred.map(|_| std::vec::Vec::new()),
         field: None,
-        trail: Trail::default(),
+        trail: Trail { modules: true, ..Trail::default() },
     };
     if let Some(imports) = config_property(config, "imports") {
         check.check(imports);

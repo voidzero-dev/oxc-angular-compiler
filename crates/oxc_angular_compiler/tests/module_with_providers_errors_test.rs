@@ -37,6 +37,11 @@ fn errors(source: &str) -> Vec<String> {
 }
 
 fn errors_of(source: &str, version: Option<&str>) -> Vec<String> {
+    traced_errors(source, version).into_iter().map(|(error, _)| error).collect()
+}
+
+/// The errors, each with the places it is related to.
+fn traced_errors(source: &str, version: Option<&str>) -> Vec<(String, Vec<String>)> {
     let dir = TempDir::new().unwrap();
     for (name, text) in [
         ("a.ts", SOURCE),
@@ -64,11 +69,14 @@ fn errors_of(source: &str, version: Option<&str>) -> Vec<String> {
     let path = path.to_string_lossy();
     let result = transform_angular_file(&allocator, &path, &source, Some(&options), None);
     let errors = result.diagnostics.iter().map(|error| {
-        let label = error.labels.first();
-        let marked =
-            label.map_or("", |label| &source[label.offset() as usize..][..label.len() as usize]);
+        let mut labels = error.labels.iter().map(|label| {
+            let marked = &source[label.offset() as usize..][..label.len() as usize];
+            (marked, format!("{marked}: {}", label.label().unwrap_or_default()))
+        });
+        let marked = labels.next().map_or("", |(marked, _)| marked);
         let code = error.code.number.as_deref().unwrap_or_default();
-        format!("{code} {marked}: {}", error.message.lines().next().unwrap_or_default())
+        let text = error.message.lines().next().unwrap_or_default();
+        (format!("{code} {marked}: {text}"), labels.map(|(_, label)| label).collect())
     });
     errors.collect()
 }
@@ -240,4 +248,55 @@ fn calls_ngtsc_takes_have_no_error() {
                   @Component({template: '', imports: [broken(), gone(), gone.forRoot()]})\n\
                   export class Unreadable {}\n";
     assert_eq!(errors(source), [String::new(); 0]);
+}
+
+/// The line for an expression around the one that ngtsc has no value for. It has one for each
+/// statement, and none where the error itself is.
+fn around(marked: &str) -> String {
+    format!("{marked}: Unable to evaluate this expression statically.")
+}
+
+#[test]
+fn part_of_a_result_that_ngtsc_has_no_value_for_is_an_error() {
+    let external = |marked: &str| {
+        let bad = "bad: A value for 'bad' cannot be determined statically, as it is an external \
+                   declaration.";
+        vec![around(marked), bad.into()]
+    };
+    let complex = "M.complex(true): Unable to evaluate function call of complex function. A \
+                   function must have exactly one return statement.";
+    let typed = "M.multi(true).ngModule: Unable to evaluate this expression further.";
+    let spread = "...make(): Unable to evaluate an invalid expression.";
+    let of_complex = around("M.complex(true).ngModule");
+    // The first line that only the NgModule has, whose error is at the list.
+    for (entry, first, trace) in [
+        ("...bad()", None, external("bad()")),
+        ("bad()[0]", None, external("bad()")),
+        ("M.complex(true).ngModule", Some(of_complex), vec![complex.into()]),
+        ("M.multi(true).ngModule", None, vec![typed.into()]),
+        ("...make()", None, vec![spread.into()]),
+    ] {
+        let list = format!("[M, {entry}]");
+        let source = format!("@NgModule({{imports: {list}}}) export class App {{}}\n");
+        let expected = first.into_iter().chain(trace.clone()).collect();
+        assert_eq!(traced_errors(&source, None), [(no_reference(&list, 1, "imports"), expected)]);
+        let source =
+            format!("@Component({{template: '', imports: {list}}}) export class App {{}}\n");
+        assert_eq!(traced_errors(&source, None), [(unknown(entry), trace)]);
+    }
+}
+
+#[test]
+fn list_of_a_result_that_ngtsc_has_no_value_for_is_an_error() {
+    let expected = "NG1010 bad().list: Expected array when reading the NgModule.imports of App \
+                    Value could not be determined statically.";
+    assert_eq!(module("imports", "bad().list"), [expected]);
+    assert_eq!(component("bad().list"), [unknown("bad().list")]);
+}
+
+#[test]
+fn part_of_a_result_that_ngtsc_evaluates_has_no_error() {
+    let list = "[Router, M.forRoot().ngModule, make().ngModule]";
+    assert_eq!(module("imports", list), [""; 0]);
+    assert_eq!(component(list), [""; 0]);
 }
