@@ -531,6 +531,7 @@ function markModuleSelfAccepting(mod: ModuleNode): void {
 }
 
 type GraphNode = {
+  id: string | null
   isSelfAccepting?: boolean
   importers: Set<GraphNode>
   acceptedHmrDeps: Set<GraphNode>
@@ -1881,7 +1882,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           if (isModuleForFile(mod, normalizedFile)) markModuleSelfAccepting(mod)
         }
       }
-      return ctx.modules
+      return updateOrReload(ctx)
     }
 
     // ------------------------------------------------------------
@@ -1974,9 +1975,36 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     // ------------------------------------------------------------
     // Branch 4: anything else
     // ------------------------------------------------------------
-    // Non-Angular files (json, images, etc.). Let Vite's default HMR
-    // handle them.
-    return ctx.modules
+    // Non-Angular files (json, images, etc.).
+    return updateOrReload(ctx)
+  }
+
+  /**
+   * Whether Vite would end an update of `mod` at a component. Its module accepts
+   * each update and does nothing (the compiler writes `import.meta.hot.accept(() => {})`),
+   * so the page keeps the component with what it imported before.
+   */
+  function endsAtComponent(mod: GraphNode, seen = new Set<GraphNode>()): boolean {
+    if (seen.has(mod)) return false
+    seen.add(mod)
+    if (mod.isSelfAccepting) return componentsByFile.has(mod.id ?? '')
+    // Other tools call the hook with objects that have no more than an id.
+    return [...(mod.importers ?? [])].some(
+      (importer) => !importer.acceptedHmrDeps.has(mod) && endsAtComponent(importer, seen),
+    )
+  }
+
+  /**
+   * Leaves the edited file to Vite, unless a component has it by an import
+   * (`./data.json`, `./part.html?raw`, the build of a library). The page is
+   * reloaded then, as for a `.ts` file and as in the Angular CLI.
+   */
+  function updateOrReload({ file, modules, server }: HmrContext): ModuleNode[] {
+    if (!modules.some((mod) => endsAtComponent(mod))) return modules
+    debugHmr('imported by a component: triggering full reload for %s', file)
+    for (const mod of modules) server.moduleGraph.invalidateModule(mod)
+    server.ws.send({ type: 'full-reload', path: '*' })
+    return []
   }
 
   /**
@@ -2887,6 +2915,10 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             if (!updateErrors.has(id)) continue
             const at = id.lastIndexOf('@')
             dispatchComponentUpdate(server, id.slice(0, at), id.slice(at + 1))
+          }
+          // As for an edited file, see `updateOrReload`.
+          if (modules.some((mod) => endsAtComponent(mod))) {
+            server.ws.send({ type: 'full-reload', path: '*' })
           }
         }
         reloadServers(readers, server)

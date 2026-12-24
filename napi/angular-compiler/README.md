@@ -145,6 +145,7 @@ into one of these branches, mirroring Angular CLI's official behavior
 | Component `.ts`                                                      | both inline template and styles           | `angular:component-update` HMR, no reload |
 | Component `.ts`                                                      | class body / imports / decorator metadata | full reload                               |
 | Non-component `.ts` (utils, services, constants, lazy `*.routes.ts`) | any                                       | full reload                               |
+| Other file a component imports (`.json`, `.js`, `?raw`, a library)   | any                                       | full reload                               |
 | Global stylesheet (no `styleUrl` owner)                              | any                                       | Vite default style HMR                    |
 | Anything in `node_modules/` or `*.spec.ts`                           | any                                       | ignore                                    |
 
