@@ -327,6 +327,8 @@ pub struct TypeCheckingConfig {
     pub check_control_flow_bodies: bool,
     /// Whether to validate unknown element tags even when matched by attribute directives.
     pub check_unknown_elements: bool,
+    /// Whether to check if unknown properties are bound to `<ng-template>`.
+    pub check_type_of_ng_template_bindings: bool,
     /// What the version of Angular does like the newest one.
     pub changes: Changes,
 }

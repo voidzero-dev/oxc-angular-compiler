@@ -2,7 +2,7 @@
 
 use oxc_angular_binder::dom_element_schema::DomElementSchemaRegistry;
 use oxc_angular_compiler::ast::expression::BindingType;
-use oxc_angular_compiler::ast::r3::{R3Component, R3Element, R3HostElement};
+use oxc_angular_compiler::ast::r3::{R3Component, R3Element, R3HostElement, R3Template};
 
 use super::base::TcbOp;
 use super::bindings::Claimed;
@@ -18,6 +18,8 @@ pub(crate) enum SchemaElement<'t, 'a> {
     Element(&'t R3Element<'a>),
     /// A component of a selectorless template, which can have a tag name.
     Component(&'t R3Component<'a>),
+    /// An explicit `<ng-template>`.
+    NgTemplate(&'t R3Template<'a>),
     /// The host element of a directive.
     HostElement(&'t R3HostElement<'a>),
 }
@@ -49,6 +51,10 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbDomSchemaCheckerOp<'t, 'a> {
                 let tag_name = get_component_tag_name(component);
                 (Some((tag_name, component.start_source_span)), &component.inputs)
             }
+            // Its name has no namespace.
+            SchemaElement::NgTemplate(template) => {
+                (Some(("ng-template", template.start_source_span)), &template.inputs)
+            }
             SchemaElement::HostElement(element) => (None, &element.bindings),
         };
 
@@ -64,19 +70,23 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbDomSchemaCheckerOp<'t, 'a> {
             );
         }
 
+        let registry = DomElementSchemaRegistry::new(tcb.config.changes);
         for binding in bindings {
             if !matches!(binding.binding_type, BindingType::Property | BindingType::TwoWay)
                 || matches!(binding.name.as_str(), "style" | "class")
             {
                 continue;
             }
-            if self.claimed.has_input(&binding.name) {
+            let is_claimed = self.claimed.has_input(&binding.name)
+                || matches!(self.element, SchemaElement::NgTemplate(_))
+                    && self.claimed.has_selector_attribute(&binding.name);
+            if is_claimed {
                 // Skip this binding as it was claimed by a directive.
                 continue;
             }
 
             // A direct binding to a property.
-            let property_name = DomElementSchemaRegistry.get_mapped_prop_name(&binding.name);
+            let property_name = registry.get_mapped_prop_name(&binding.name);
             if let Some((tag_name, _)) = template_element {
                 tcb.dom_schema_checker.check_template_element_property(
                     tcb.id,

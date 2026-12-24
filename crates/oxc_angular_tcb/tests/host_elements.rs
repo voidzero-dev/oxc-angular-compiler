@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use oxc_allocator::Allocator;
+use oxc_angular_binder::changes::Changes;
 use oxc_angular_binder::offsets::{OffsetMap, SourceRange};
 use oxc_angular_compiler::ast::r3::{R3BoundAttribute, R3HostElement};
 use oxc_angular_tcb::host_bindings::{
@@ -140,7 +141,16 @@ impl HostFile {
         };
         let selector = host.selector.as_deref();
         let name_span = self.span(host.name_span);
-        create_host_element(allocator, kind, selector, name_span, &literals, &bindings, &listeners)
+        create_host_element(
+            allocator,
+            kind,
+            selector,
+            name_span,
+            &literals,
+            &bindings,
+            &listeners,
+            Changes::default(),
+        )
     }
 
     /// The span of a value (`value.sourceSpan` in upstream), which the AST here does not have. No

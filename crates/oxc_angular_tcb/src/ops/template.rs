@@ -1,5 +1,6 @@
 //! Ported from `@angular/compiler`, `src/typecheck/ops/template.ts`.
 
+use oxc_angular_binder::changes::Change;
 use oxc_angular_binder::t2_api::DirectiveOwner;
 use oxc_angular_compiler::ast::r3::{R3BoundAttribute, R3Template, R3TemplateAttr};
 
@@ -178,7 +179,8 @@ fn add_directive_guards<'t, 'a>(
             ctx.push_to(&mut source);
             source.push(')');
             let mut comments = Comments::of_span(tcb.offsets.span(host_node.source_span()));
-            comments.ignores_diagnostics = true;
+            comments.ignores_diagnostics =
+                tcb.config.changes.has(Change::IgnoresTemplateContextGuards);
             comments.push_to(&mut source);
             guards.push(source);
         }

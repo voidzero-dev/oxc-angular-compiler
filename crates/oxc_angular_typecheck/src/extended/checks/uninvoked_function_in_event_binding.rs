@@ -17,18 +17,18 @@ pub fn visit_node<'a>(ctx: &mut TemplateContext<'_, '_, 'a>, node: VisitedNode<'
     if !matches!(node.event_type, ParsedEventType::Regular | ParsedEventType::LegacyAnimation) {
         return;
     }
+    let handler = ctx.parsed(&node.handler);
     let mut check = |expression: &AngularExpression<'a>| {
+        let expression = ctx.parsed(expression);
         let is_checked = match expression {
-            AngularExpression::ArrowFunction(_) => {
-                ctx.changes.has(Change::ArrowFunctionInEventBinding)
-            }
+            AngularExpression::ArrowFunction(_) => true,
             _ => !ctx.changes.has(Change::NoFunctionInEventBinding),
         };
         if is_checked {
             assert_expression_invoked(ctx, expression, node);
         }
     };
-    match &node.handler {
+    match handler {
         // (click)="increment; decrement"
         AngularExpression::Chain(chain) => {
             for expression in &chain.expressions {

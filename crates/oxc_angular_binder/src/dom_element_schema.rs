@@ -13,6 +13,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use oxc_angular_compiler::parser::html::split_ns_name;
 
+use crate::changes::{Change, Changes};
 use crate::directive_matching::to_lower_case;
 
 /// A schema of `@Component.schemas` or `@NgModule.schemas`. There are only these two.
@@ -35,8 +36,11 @@ impl SchemaMetadata {
 }
 
 /// The tag name as the schema has it.
-fn normalize_tag_name(tag_name: &str) -> Cow<'_, str> {
+fn normalize_tag_name(tag_name: &str, changes: Changes) -> Cow<'_, str> {
     let tag_name_lower = to_lower_case(tag_name);
+    if !changes.has(Change::NamespacesOfTagNames) {
+        return tag_name_lower;
+    }
     let (namespace, name) = split_ns_name(&tag_name_lower);
     if namespace.is_none_or(|namespace| matches!(namespace, "svg" | "math")) {
         return tag_name_lower;
@@ -426,20 +430,71 @@ impl Schema {
 /// The elements, properties and events of the DOM.
 ///
 /// All methods take the names as the template has them and do upstream's normalization. The table
-/// is the same for every program: it is made once, on first use, and there is no instance to pass
-/// around.
+/// is the same for every program: it is made once, on first use. An instance only knows what the
+/// version of Angular does not have of it.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct DomElementSchemaRegistry;
+pub struct DomElementSchemaRegistry {
+    changes: Changes,
+}
 
 impl DomElementSchemaRegistry {
+    /// The schema of a version.
+    pub const fn new(changes: Changes) -> Self {
+        Self { changes }
+    }
+
+    /// The type of an element, if the version knows it.
+    fn type_of(self, normalized_tag: &str) -> Option<TypeId> {
+        let since = match normalized_tag {
+            "search" => Some(Change::SearchElement),
+            "selectedcontent" => Some(Change::SelectedContentElement),
+            "geolocation" => Some(Change::GeolocationElement),
+            _ => None,
+        };
+        since
+            .is_none_or(|since| self.changes.has(since))
+            .then(|| REGISTRY.type_of(normalized_tag))
+            .flatten()
+    }
+
+    /// `isNgContainer(tagName) || isNgContent(tagName) || isNgTemplate(tagName)`
+    fn is_angular_element(self, tag_name: &str) -> bool {
+        match split_ns_name(tag_name).1 {
+            "ng-container" | "ng-content" => true,
+            "ng-template" => self.changes.has(Change::NgTemplateTypes),
+            _ => false,
+        }
+    }
+
+    /// Whether the version knows a property.
+    fn knows_property(self, name: &str) -> bool {
+        let since = match name {
+            "popover" | "popoverTargetElement" | "popoverTargetAction" => Change::PopoverProperties,
+            "credentialless" => Change::CredentiallessIframes,
+            "ariaInvalid" => Change::AriaInvalidProperty,
+            "ariaActiveDescendantElement"
+            | "ariaColIndexText"
+            | "ariaControlsElements"
+            | "ariaDescribedByElements"
+            | "ariaDetailsElements"
+            | "ariaErrorMessageElements"
+            | "ariaFlowToElements"
+            | "ariaLabelledByElements"
+            | "ariaOwnsElements"
+            | "ariaRowIndexText" => Change::AriaElementProperties,
+            _ => return true,
+        };
+        self.changes.has(since)
+    }
+
     /// Whether an element of a tag name has a property.
     pub fn has_property(self, tag_name: &str, prop_name: &str, schemas: &[SchemaMetadata]) -> bool {
         if schemas.contains(&SchemaMetadata::NoErrors) {
             return true;
         }
-        let normalized_tag = normalize_tag_name(tag_name);
+        let normalized_tag = normalize_tag_name(tag_name, self.changes);
         if normalized_tag.contains('-') {
-            if is_ng_container_or_content(&normalized_tag) {
+            if self.is_angular_element(&normalized_tag) {
                 return false;
             }
             if schemas.contains(&SchemaMetadata::CustomElements) {
@@ -448,8 +503,8 @@ impl DomElementSchemaRegistry {
                 return true;
             }
         }
-        let element = REGISTRY.type_of(&normalized_tag).unwrap_or(REGISTRY.unknown);
-        REGISTRY.has_property(element, prop_name)
+        let element = self.type_of(&normalized_tag).unwrap_or(REGISTRY.unknown);
+        REGISTRY.has_property(element, prop_name) && self.knows_property(prop_name)
     }
 
     /// Whether there is an element of a tag name.
@@ -457,26 +512,45 @@ impl DomElementSchemaRegistry {
         if schemas.contains(&SchemaMetadata::NoErrors) {
             return true;
         }
-        let normalized_tag = normalize_tag_name(tag_name);
+        let normalized_tag = normalize_tag_name(tag_name, self.changes);
         if normalized_tag.contains('-')
-            && (is_ng_container_or_content(&normalized_tag)
+            && (self.is_angular_element(&normalized_tag)
                 // Allow any custom elements
                 || schemas.contains(&SchemaMetadata::CustomElements))
         {
             return true;
         }
-        REGISTRY.index.contains_key(&*normalized_tag)
+        self.type_of(&normalized_tag).is_some()
     }
 
     /// The property that an attribute name such as `class` or `for` stands for. A name without one
     /// is returned as it is.
     pub fn get_mapped_prop_name(self, prop_name: &str) -> &str {
+        let since = match prop_name {
+            "aria-activedescendant"
+            | "aria-colindextext"
+            | "aria-controls"
+            | "aria-describedby"
+            | "aria-description"
+            | "aria-details"
+            | "aria-errormessage"
+            | "aria-flowto"
+            | "aria-labelledby"
+            | "aria-owns"
+            | "aria-rowindextext" => Some(Change::AriaElementProperties),
+            _ if prop_name.starts_with("aria-") => Some(Change::AriaPropertyBindings),
+            _ => None,
+        };
+        if since.is_some_and(|since| !self.changes.has(since)) {
+            return prop_name;
+        }
         attr_to_prop(prop_name).unwrap_or(prop_name)
     }
 
     /// Why a property may not be bound: the message for `on*` properties.
     pub fn validate_property(self, name: &str) -> Option<String> {
-        let event = event_of_handler(name)?;
+        let is_known = self.changes.has(Change::EventPropertyErrors);
+        let event = is_known.then(|| event_of_handler(name))??;
         Some(format!(
             "Binding to event property '{name}' is disallowed for security reasons, \
              please use ({event})=...\n\
@@ -504,7 +578,9 @@ impl DomElementSchemaRegistry {
     /// Upstream wants to turn the properties to attributes, but the map it asks, `_PROP_TO_ATTR`,
     /// has the same direction as `_ATTR_TO_PROP`. So these are the names of the properties.
     pub fn all_known_attributes_of_element(self, tag_name: &str) -> Vec<&'static str> {
-        let element = REGISTRY.type_of(&normalize_tag_name(tag_name)).unwrap_or(REGISTRY.unknown);
+        let element = REGISTRY
+            .type_of(&normalize_tag_name(tag_name, self.changes))
+            .unwrap_or(REGISTRY.unknown);
         let mut names = REGISTRY.inherited(element, |element| &element.properties);
         for name in &mut names {
             *name = self.get_mapped_prop_name(name);
@@ -515,7 +591,7 @@ impl DomElementSchemaRegistry {
     /// The events of an element, in the order of the schema.
     pub fn all_known_events_of_element(self, tag_name: &str) -> Vec<&'static str> {
         REGISTRY
-            .type_of(&normalize_tag_name(tag_name))
+            .type_of(&normalize_tag_name(tag_name, self.changes))
             .map_or_else(Vec::new, |element| REGISTRY.inherited(element, |element| &element.events))
     }
 
@@ -525,11 +601,6 @@ impl DomElementSchemaRegistry {
         // runtime (e.g. the vendor-prefixed `webkitAnimationEnd`), so compare ignoring case.
         REGISTRY.events.contains(&*to_lower_case(event_name))
     }
-}
-
-/// `isNgContainer(tagName) || isNgContent(tagName)`
-fn is_ng_container_or_content(tag_name: &str) -> bool {
-    matches!(split_ns_name(tag_name).1, "ng-container" | "ng-content")
 }
 
 /// The event that an event handler such as `onclick` is for.

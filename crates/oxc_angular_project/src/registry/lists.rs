@@ -157,25 +157,32 @@ pub(super) fn directive_lists<'p>(registry: &Registry<'p>, class: ClassId) -> Di
         list.add(&expression.value);
         explained(list.finish(), expression, IMPORTS)
     });
+    // It was an array, and nothing else, before it was given for each block.
+    let version = project.options().angular_version;
+    let by_block = version.is_none_or(|it| it.requires_named_deferred_imports());
     match &component.deferred_imports {
         None => {}
+        Some(DeferredImports::List(expression)) if !by_block => {
+            let mut list = ComponentImports::new(origin(expression), DEFERRED_IMPORT_LIST);
+            list.add(&expression.value);
+            let list = explained(list.finish(), expression, DEFERRED_IMPORT_LIST);
+            lists.deferred_imports = Some(list);
+        }
         Some(DeferredImports::List(expression)) => {
             let mut list = ComponentImports::new(origin(expression), DEFERRED_IMPORTS);
-            // Until 22.3 it was an array, and nothing else since then.
-            let version = registry.project().options().angular_version;
-            let list = if version.is_some_and(|version| (version.major, version.minor) < (22, 3)) {
-                list.add(&expression.value);
-                explained(list.finish(), expression, DEFERRED_IMPORTS)
-            } else {
-                list.reject(&expression.value);
-                let mut list = list.finish();
-                let place = expression.place;
-                if let Some(error) = explained::wrong_type(project, class, place, DEFERRED_IMPORTS)
-                {
-                    list.errors = vec![error];
-                }
-                list
-            };
+            list.reject(&expression.value);
+            let mut list = list.finish();
+            let error = explained::wrong_type(project, class, expression.place, DEFERRED_IMPORTS);
+            if let Some(error) = error {
+                list.errors = vec![error];
+            }
+            lists.deferred_imports = Some(list);
+        }
+        Some(DeferredImports::ByBlock { place, .. }) if !by_block => {
+            let error = explained::wrong_type(project, class, *place, DEFERRED_IMPORT_LIST);
+            let mut list = ClassList::default();
+            list.has_errors = error.is_some();
+            list.errors.extend(error);
             lists.deferred_imports = Some(list);
         }
         Some(DeferredImports::ByBlock { blocks, .. }) => {
@@ -225,6 +232,8 @@ pub(crate) fn merge_files(files: &mut Vec<FileId>, more: &[FileId]) {
 }
 
 const IMPORTS: &str = "'imports' must be an array of components, directives, pipes, or NgModules.";
+const DEFERRED_IMPORT_LIST: &str =
+    "'deferredImports' must be an array of components, directives, or pipes.";
 const DEFERRED_IMPORTS: &str =
     "'deferredImports' must be an object mapping block names to dependency arrays.";
 

@@ -1,13 +1,14 @@
 //! Compares the schema with Angular's `DomElementSchemaRegistry`, for all elements and all names
 //! that any of them has. `tools/golden.cjs` wrote the golden file.
 
+use oxc_angular_binder::changes::Changes;
 use oxc_angular_binder::dom_element_schema::{DomElementSchemaRegistry, SchemaMetadata};
+use oxc_angular_compiler::AngularVersion;
 use serde::Deserialize;
 
 use crate::support::golden;
 use crate::upstream;
 
-const REGISTRY: DomElementSchemaRegistry = DomElementSchemaRegistry;
 const CUSTOM_ELEMENTS: &[SchemaMetadata] = &[SchemaMetadata::CustomElements];
 const NO_ERRORS: &[SchemaMetadata] = &[SchemaMetadata::NoErrors];
 
@@ -51,6 +52,11 @@ struct Answer {
     tags: Vec<String>,
 }
 
+/// The schema of the version that the golden file is from.
+fn registry() -> DomElementSchemaRegistry {
+    DomElementSchemaRegistry::new(Changes::of(AngularVersion::parse("22.3.0-next.4")))
+}
+
 fn read() -> Golden {
     golden::read(&upstream("dom_element_schema"))
 }
@@ -58,7 +64,7 @@ fn read() -> Golden {
 #[test]
 fn answers_like_upstream_for_every_element() {
     let golden = read();
-    assert_eq!(REGISTRY.all_known_element_names(), golden.elements);
+    assert_eq!(registry().all_known_element_names(), golden.elements);
 
     let list = |index: usize| -> Vec<&str> {
         golden.lists[index].iter().map(|&name| golden.names[name].text.as_str()).collect()
@@ -81,15 +87,15 @@ fn answers_like_upstream_for_every_element() {
             for ((schemas, has_element), properties) in
                 schemas.iter().zip(&answer.has_element).zip(&properties)
             {
-                assert_eq!(REGISTRY.has_element(tag, schemas), *has_element, "{tag} {schemas:?}");
+                assert_eq!(registry().has_element(tag, schemas), *has_element, "{tag} {schemas:?}");
                 let names = golden.names.iter().map(|name| name.text.as_str());
                 let actual: Vec<_> =
-                    names.filter(|name| REGISTRY.has_property(tag, name, schemas)).collect();
+                    names.filter(|name| registry().has_property(tag, name, schemas)).collect();
                 assert_eq!(actual, *properties, "properties of {tag} with {schemas:?}");
             }
-            let attributes = REGISTRY.all_known_attributes_of_element(tag);
+            let attributes = registry().all_known_attributes_of_element(tag);
             assert_eq!(attributes, list(answer.attributes), "attributes of {tag}");
-            assert_eq!(REGISTRY.all_known_events_of_element(tag), list(answer.events), "{tag}");
+            assert_eq!(registry().all_known_events_of_element(tag), list(answer.events), "{tag}");
         }
     }
     for element in &golden.elements {
@@ -103,10 +109,10 @@ fn answers_like_upstream_for_every_name() {
     for expected in &read().names {
         let name = expected.text.as_str();
         let mapped = expected.mapped.as_deref().unwrap_or(name);
-        assert_eq!(REGISTRY.get_mapped_prop_name(name), mapped);
-        assert_eq!(REGISTRY.is_known_event_of_any_element(name), expected.is_event, "{name}");
-        assert_eq!(REGISTRY.validate_property(name), expected.property);
-        assert_eq!(REGISTRY.validate_attribute(name), expected.attribute);
+        assert_eq!(registry().get_mapped_prop_name(name), mapped);
+        assert_eq!(registry().is_known_event_of_any_element(name), expected.is_event, "{name}");
+        assert_eq!(registry().validate_property(name), expected.property);
+        assert_eq!(registry().validate_attribute(name), expected.attribute);
     }
 }
 
@@ -117,10 +123,10 @@ fn should_detect_elements() {
     // The second line is https://github.com/angular/angular/issues/11219
     for element in ["div", "b", "ng-container", "ng-content", "data", "menuitem", "summary", "time"]
     {
-        assert!(REGISTRY.has_element(element, &[]), "{element}");
+        assert!(registry().has_element(element, &[]), "{element}");
     }
     for element in ["my-cmp", "abc"] {
-        assert!(!REGISTRY.has_element(element, &[]), "{element}");
+        assert!(!registry().has_element(element, &[]), "{element}");
     }
 }
 
@@ -152,7 +158,7 @@ fn should_detect_properties() {
         (":foo:div", &["id"]),
     ] {
         for property in properties {
-            assert!(REGISTRY.has_property(element, property, &[]), "{element} {property}");
+            assert!(registry().has_property(element, property, &[]), "{element} {property}");
         }
     }
     for (element, property) in [
@@ -165,35 +171,35 @@ fn should_detect_properties() {
         ("ng-content", "id"),
         ("ng-content", "select"),
     ] {
-        assert!(!REGISTRY.has_property(element, property, &[]), "{element} {property}");
+        assert!(!registry().has_property(element, property, &[]), "{element} {property}");
     }
 }
 
 #[test]
 fn should_return_true_for_custom_like_elements_if_the_custom_elements_schema_was_used() {
-    assert!(REGISTRY.has_property("custom-like", "unknown", CUSTOM_ELEMENTS));
-    assert!(REGISTRY.has_element("custom-like", CUSTOM_ELEMENTS));
+    assert!(registry().has_property("custom-like", "unknown", CUSTOM_ELEMENTS));
+    assert!(registry().has_element("custom-like", CUSTOM_ELEMENTS));
 }
 
 #[test]
 fn should_return_true_for_all_elements_if_the_no_errors_schema_was_used() {
-    assert!(REGISTRY.has_property("custom-like", "unknown", NO_ERRORS));
-    assert!(REGISTRY.has_property("a", "unknown", NO_ERRORS));
-    assert!(REGISTRY.has_element("custom-like", NO_ERRORS));
-    assert!(REGISTRY.has_element("unknown", NO_ERRORS));
+    assert!(registry().has_property("custom-like", "unknown", NO_ERRORS));
+    assert!(registry().has_property("a", "unknown", NO_ERRORS));
+    assert!(registry().has_element("custom-like", NO_ERRORS));
+    assert!(registry().has_element("unknown", NO_ERRORS));
 }
 
 #[test]
 fn should_re_map_property_names_that_are_specified_in_dom_facade() {
-    assert_eq!(REGISTRY.get_mapped_prop_name("readonly"), "readOnly");
-    assert_eq!(REGISTRY.get_mapped_prop_name("title"), "title");
-    assert_eq!(REGISTRY.get_mapped_prop_name("exotic-unknown"), "exotic-unknown");
+    assert_eq!(registry().get_mapped_prop_name("readonly"), "readOnly");
+    assert_eq!(registry().get_mapped_prop_name("title"), "title");
+    assert_eq!(registry().get_mapped_prop_name("exotic-unknown"), "exotic-unknown");
 }
 
 #[test]
 fn should_return_an_error_message_when_asserting_event_properties_and_attributes() {
     assert_eq!(
-        REGISTRY.validate_property("onClick").as_deref(),
+        registry().validate_property("onClick").as_deref(),
         Some(
             "Binding to event property 'onClick' is disallowed for security reasons, please use \
              (Click)=...\nIf 'onClick' is a directive input, make sure the directive is imported \
@@ -201,19 +207,19 @@ fn should_return_an_error_message_when_asserting_event_properties_and_attributes
         )
     );
     assert_eq!(
-        REGISTRY.validate_attribute("onAnything").as_deref(),
+        registry().validate_attribute("onAnything").as_deref(),
         Some(
             "Binding to event attribute 'onAnything' is disallowed for security reasons, please \
              use (Anything)=..."
         )
     );
-    assert_eq!(REGISTRY.validate_property("title"), None);
-    assert_eq!(REGISTRY.validate_property("exotic-unknown"), None);
+    assert_eq!(registry().validate_property("title"), None);
+    assert_eq!(registry().validate_property("exotic-unknown"), None);
 }
 
 #[test]
 fn should_support_aria_property_if_attribute_is_also_supported() {
-    let properties = REGISTRY.all_known_attributes_of_element("[Element]");
+    let properties = registry().all_known_attributes_of_element("[Element]");
     let mut count = 0;
     for name in read().names {
         if let Some(property) = name.mapped.filter(|property| property.starts_with("aria")) {
@@ -246,10 +252,10 @@ fn answers_like_upstream_for_odd_tag_names() {
         ("-", false, true, false, true),
         ("a-B", false, true, false, true),
     ] {
-        assert_eq!(REGISTRY.has_element(tag, &[]), element, "{tag}");
-        assert_eq!(REGISTRY.has_element(tag, CUSTOM_ELEMENTS), custom_element, "{tag}");
-        assert_eq!(REGISTRY.has_property(tag, "value", &[]), value, "{tag}");
-        assert_eq!(REGISTRY.has_property(tag, "id", &[]), id, "{tag}");
-        assert_eq!(REGISTRY.has_property(tag, "id", CUSTOM_ELEMENTS), id, "{tag}");
+        assert_eq!(registry().has_element(tag, &[]), element, "{tag}");
+        assert_eq!(registry().has_element(tag, CUSTOM_ELEMENTS), custom_element, "{tag}");
+        assert_eq!(registry().has_property(tag, "value", &[]), value, "{tag}");
+        assert_eq!(registry().has_property(tag, "id", &[]), id, "{tag}");
+        assert_eq!(registry().has_property(tag, "id", CUSTOM_ELEMENTS), id, "{tag}");
     }
 }

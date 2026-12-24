@@ -1,5 +1,6 @@
 //! Ported from `@angular/compiler`, `src/typecheck/ops/events.ts`.
 
+use oxc_angular_binder::changes::Change;
 use oxc_angular_binder::property_mapping::InputOrOutput;
 use oxc_angular_binder::t2_api::DirectiveOwner;
 use oxc_angular_compiler::ast::expression::ParsedEventType;
@@ -199,11 +200,12 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbUnclaimedOutputsOp<'t, 'a> {
                 // });
                 // ```
                 let dom_event_assertion = (element.is_some_and(|element| element.is_void)
-                    && tcb.config.allow_dom_event_assertion)
-                    .then(|| {
-                        let assert = tcb.env.reference_external_symbol(ANGULAR_CORE, "ɵassertType");
-                        format!("{}<typeof {source}>({EVENT_PARAMETER}.target)", assert.print())
-                    });
+                    && tcb.config.allow_dom_event_assertion
+                    && tcb.config.changes.has(Change::TargetsOfVoidElements))
+                .then(|| {
+                    let assert = tcb.env.reference_external_symbol(ANGULAR_CORE, "ɵassertType");
+                    format!("{}<typeof {source}>({EVENT_PARAMETER}.target)", assert.print())
+                });
 
                 source.push_str(".addEventListener");
                 push_span(&mut source, tcb.offsets.span(output.key_span));

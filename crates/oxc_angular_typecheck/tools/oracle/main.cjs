@@ -39,6 +39,7 @@ const { writeCases, writeTypings } = require('./golden.cjs')
 const { recordFixtures, recordInstalled, recordProject } = require('./project.cjs')
 const { CaseRecorder } = require('./record.cjs')
 const { ReportRecorder, version } = require('./reports.cjs')
+const { printReports, recordVersions } = require('./versions.cjs')
 
 const CACHE = path.join(
   os.tmpdir(),
@@ -247,6 +248,9 @@ else if (command === 'configs') {
 } else if (command === 'installed') {
   const sources = path.join(directory, 'fixtures.json')
   void recordInstalled(sources, path.join(directory, 'installed.json'))
+} else if (command === 'versions') {
+  if (names.length === 0) void printReports()
+  else recordVersions(names, path.join(directory, 'versions.json'))
 } else if (command === 'project' && names.length === 1 && values.out !== undefined) {
   recordProject(new CaseRecorder(path.join(CACHE, 'sources')), names[0], values)
 } else

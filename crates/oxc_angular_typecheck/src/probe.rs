@@ -45,8 +45,13 @@ pub enum SymbolQuery {
 pub enum ExpressionKind {
     /// `a.b`. The span is that of the name then, as the block has it.
     PropertyRead,
-    /// `a?.b`, with the span of the name (`nameSpan`).
-    SafePropertyRead(SourceRange),
+    /// `a?.b`.
+    SafePropertyRead {
+        /// The span of the name (`nameSpan`).
+        name_span: SourceRange,
+        /// Whether it is found by the name alone, not with the reads after it.
+        is_exact: bool,
+    },
     /// Anything else.
     Other,
 }
@@ -240,16 +245,17 @@ impl Block {
         // In that form, the full source span does not always map to a single node,
         // so fall back to resolving from the property name span.
         if node.is_none()
-            && let ExpressionKind::SafePropertyRead(name_span) = kind
+            && let ExpressionKind::SafePropertyRead { name_span, is_exact } = kind
         {
             node = self.first(name_span, |_| true).map(|name| {
                 let mut node = name;
                 while let Some(parent) = node.parent()
-                    && (matches!(
-                        parent.kind(),
-                        Kind::ParenthesizedExpression | Kind::NonNullExpression
-                    ) || parent.kind() == Kind::PropertyAccessExpression
-                        && parent.name() == Some(node))
+                    && match parent.kind() {
+                        Kind::ParenthesizedExpression | Kind::NonNullExpression => true,
+                        Kind::PropertyAccessExpression => !is_exact || parent.name() == Some(node),
+                        Kind::ElementAccessExpression => !is_exact,
+                        _ => false,
+                    }
                 {
                     node = parent;
                 }
@@ -261,7 +267,9 @@ impl Block {
         // If we have safe property read ("a?.b") in the legacy conditional form, we want to get the
         // Symbol for b, the `whenTrue` expression.
         let target = match kind {
-            ExpressionKind::SafePropertyRead(_) if node.kind() == Kind::ConditionalExpression => {
+            ExpressionKind::SafePropertyRead { .. }
+                if node.kind() == Kind::ConditionalExpression =>
+            {
                 skip_parentheses(node.as_conditional_expression().when_true)
             }
             _ => node,
@@ -435,7 +443,7 @@ impl Candidate {
             let (span, name_span) = match query {
                 SymbolQuery::Expression {
                     span,
-                    kind: ExpressionKind::SafePropertyRead(name_span),
+                    kind: ExpressionKind::SafePropertyRead { name_span, .. },
                 } => (span, Some(name_span)),
                 SymbolQuery::Expression { span, .. }
                 | SymbolQuery::Variable(span)

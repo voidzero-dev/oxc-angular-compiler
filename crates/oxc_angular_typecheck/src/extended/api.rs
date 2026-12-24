@@ -31,6 +31,8 @@ pub struct CheckedTemplate<'t, 'a> {
     pub id: &'t str,
     /// Whether the component is standalone (`TypeCheckableDirectiveMeta.isStandalone`).
     pub is_standalone: bool,
+    /// What the version of Angular does like the newest one.
+    pub changes: Changes,
     /// The nodes.
     pub nodes: &'t [R3Node<'a>],
     /// What the names in it mean.
@@ -135,7 +137,9 @@ impl<'t, 'a> CheckedTemplate<'t, 'a> {
             }
             (_, AngularExpression::SafePropertyRead(read)) => {
                 let name_span = self.offsets.absolute_span(read.name_span);
-                (read.source_span, ExpressionKind::SafePropertyRead(name_span))
+                let is_exact = self.changes.has(Change::SafeNavigationChains);
+                let kind = ExpressionKind::SafePropertyRead { name_span, is_exact };
+                (read.source_span, kind)
             }
             _ => (node.source_span(), ExpressionKind::Other),
         };
@@ -172,6 +176,16 @@ impl TemplateContext<'_, '_, '_> {
             message,
             related: Vec::<RelatedMessage>::new(),
         }
+    }
+
+    /// An expression as the parser of the version returns it: once it left out parentheses.
+    pub fn parsed<'e, 'x>(&self, mut node: &'e AngularExpression<'x>) -> &'e AngularExpression<'x> {
+        if !self.changes.has(Change::ParenthesizedExpressions) {
+            while let AngularExpression::ParenthesizedExpression(parenthesized) = node {
+                node = &parenthesized.expression;
+            }
+        }
+        node
     }
 
     /// `formatExtendedError`.

@@ -1,11 +1,14 @@
 //! Ported from `@angular/compiler-cli`, `src/ngtsc/typecheck/src/oob.ts`.
 
+use oxc_angular_binder::changes::{Change, Changes};
 use oxc_angular_binder::nodes::NodeKey;
 use oxc_angular_binder::offsets::{OffsetMap, SourceRange};
 use oxc_angular_binder::t2_api::{
     BindingKind, BindingNode, DirectiveId, DirectiveOwner, ElementOrTemplate, ElementTrigger,
 };
-use oxc_angular_compiler::ast::expression::{BindingPipe, BindingType, PropertyRead};
+use oxc_angular_compiler::ast::expression::{
+    AbsoluteSourceSpan, BindingPipe, BindingType, PropertyRead,
+};
 use oxc_angular_compiler::ast::r3::{
     R3BoundAttribute, R3BoundEvent, R3Directive, R3Element, R3ForLoopBlock, R3LetDeclaration,
     R3Reference, R3Variable,
@@ -49,6 +52,8 @@ pub struct OutOfBandDiagnosticRecorderImpl<'d, 'c, 't, 'a, 'r> {
     class: &'c CheckedClass<'t, 'a, 'r>,
     /// Where Angular's documentation is (`DOC_PAGE_BASE_URL`).
     doc_page_base_url: &'d str,
+    /// What the version of Angular changed.
+    changes: Changes,
     /// Tracks which `BindingPipe` nodes have already been recorded as invalid, so only one
     /// diagnostic is ever produced per node.
     recorded_pipes: FxHashSet<NodeKey>,
@@ -61,9 +66,10 @@ impl<'d, 'c, 't, 'a, 'r> OutOfBandDiagnosticRecorderImpl<'d, 'c, 't, 'a, 'r> {
         block: u32,
         class: &'c CheckedClass<'t, 'a, 'r>,
         doc_page_base_url: &'d str,
+        changes: Changes,
     ) -> Self {
         let recorded_pipes = FxHashSet::default();
-        Self { diagnostics, block, class, doc_page_base_url, recorded_pipes }
+        Self { diagnostics, block, class, doc_page_base_url, changes, recorded_pipes }
     }
 
     fn push(&mut self, code: ErrorCode, span: SourceRange, message: String) -> &mut Diagnostic {
@@ -109,12 +115,24 @@ impl<'d, 'c, 't, 'a, 'r> OutOfBandDiagnosticRecorderImpl<'d, 'c, 't, 'a, 'r> {
         half: &str,
         directive: &TcbDirectiveMetadata<'_>,
     ) -> Option<RelatedMessage> {
-        let kind = if directive.is_component { "component" } else { "directive" };
+        let is_directive =
+            !directive.is_component && self.changes.has(Change::DirectivesInTwoWayBindings);
+        let kind = if is_directive { "directive" } else { "component" };
         Some(RelatedMessage {
             text: format!("The {half} half of the binding is to the '{}' {kind}.", directive.name),
             span: directive.reference.node_name_span?,
             file: Some(RelatedFile::File(self.file_of(directive.id))),
         })
+    }
+
+    /// What is wrong with a `@defer` that waits for its placeholder.
+    fn misplaced_implicit_trigger(&self, placeholder: &str) -> String {
+        let missing =
+            if self.changes.has(Change::DeferTriggerOptions) { "target" } else { "parameters" };
+        format!(
+            "Trigger with no {missing} can only be placed on an @defer that has a @placeholder \
+             block{placeholder}"
+        )
     }
 
     fn file_of(&self, directive: DirectiveId) -> FileId {
@@ -168,7 +186,10 @@ impl OutOfBandDiagnosticRecorder for OutOfBandDiagnosticRecorderImpl<'_, '_, '_,
         }
         let name = ast.name.as_str();
         let mut message = format!("No pipe found with name '{name}'.");
-        if let Some((_, class)) = PIPE_SUGGESTIONS.iter().find(|(pipe, _)| *pipe == name) {
+        let suggestion = PIPE_SUGGESTIONS.iter().find(|(pipe, _)| *pipe == name);
+        if let Some((_, class)) = suggestion
+            && self.changes.has(Change::PipeSuggestions)
+        {
             let owner = if is_standalone { "component" } else { "module declaring the component" };
             let help = format!(
                 "\nTo fix this, import the \"{class}\" class from \"@angular/common\" and add it \
@@ -191,6 +212,8 @@ impl OutOfBandDiagnosticRecorder for OutOfBandDiagnosticRecorderImpl<'_, '_, '_,
             return;
         }
         let name = ast.name.as_str();
+        let imported =
+            if self.changes.has(Change::DeferredImportsByBlock) { "imported" } else { "imported " };
         let message = match blocks(current_block_name, declared_blocks) {
             Some((current, declared)) => format!(
                 "Pipe '{name}' was imported via `@Component.deferredImports` under block \
@@ -198,7 +221,7 @@ impl OutOfBandDiagnosticRecorder for OutOfBandDiagnosticRecorderImpl<'_, '_, '_,
                  To fix this, add '{name}' to 'deferredImports.{current}'."
             ),
             None => format!(
-                "Pipe '{name}' was imported via `@Component.deferredImports`, \
+                "Pipe '{name}' was {imported} via `@Component.deferredImports`, \
                  but was used outside of a `@defer` block in a template. To fix this, either \
                  use the '{name}' pipe inside of a `@defer` block or import this dependency \
                  using the `@Component.imports` field."
@@ -230,6 +253,13 @@ impl OutOfBandDiagnosticRecorder for OutOfBandDiagnosticRecorderImpl<'_, '_, '_,
              `@Component.deferredImports`"
         );
         let message = match blocks(current_block_name, declared_blocks) {
+            _ if !self.changes.has(Change::DeferredImportsByBlock) => format!(
+                "Element '{element_name}' contains a component or a directive that was imported  \
+                 via `@Component.deferredImports`, but the element itself is located outside of a \
+                 `@defer` block in a template. To fix this, either use the '{element_name}' \
+                 element inside of a `@defer` block or import referenced component/directive \
+                 dependency using the `@Component.imports` field."
+            ),
             Some((current, declared)) => format!(
                 "{start} under block '{declared}', but is used in a `@defer` block configured for \
                  '{current}'. To fix this, add '{name}' to 'deferredImports.{current}'."
@@ -304,10 +334,15 @@ impl OutOfBandDiagnosticRecorder for OutOfBandDiagnosticRecorderImpl<'_, '_, '_,
         output_consumer: TwoWayBindingConsumer<'_, '_, '_>,
     ) {
         let name = input.name.as_str();
+        let guide = if self.changes.has(Change::NextDocumentation) {
+            format!("{}/guide/templates/two-way-binding", self.doc_page_base_url)
+        } else {
+            "https://angular.dev/guide/templates/two-way-binding#how-two-way-binding-works"
+                .to_string()
+        };
         let message = format!(
             "The property and event halves of the two-way binding '{name}' are not bound to the \
-             same target.\n            Find more at {}/guide/templates/two-way-binding",
-            self.doc_page_base_url
+             same target.\n            Find more at {guide}"
         );
         let mut related = Vec::new();
         related.extend(self.half_of_binding("property", input_consumer));
@@ -342,7 +377,15 @@ impl OutOfBandDiagnosticRecorder for OutOfBandDiagnosticRecorderImpl<'_, '_, '_,
             quoted_list(input_aliases, '\''),
             if is_component { "component" } else { "directive" },
         );
-        self.push(ErrorCode::MissingRequiredInputs, self.tag_name_span(element), message);
+        let span = match element {
+            DirectiveOwner::Element(element)
+                if !self.changes.has(Change::TagNamesOfMissingInputs) =>
+            {
+                self.span(element.start_source_span)
+            }
+            element => self.tag_name_span(element),
+        };
+        self.push(ErrorCode::MissingRequiredInputs, span, message);
     }
 
     fn illegal_for_loop_track_access(
@@ -409,14 +452,25 @@ impl OutOfBandDiagnosticRecorder for OutOfBandDiagnosticRecorderImpl<'_, '_, '_,
         } else {
             ""
         };
+        let (wrap, split) = if self.changes.has(Change::ContentProjectionByAttribute) {
+            (
+                format!(
+                    "<ng-container ngProjectAs=\"{slot_selector}\"> to explicitly target the \
+                     \"{slot_selector}\" slot. Use this when all nodes in the block should be \
+                     projected into the same slot."
+                ),
+                " Use this when nodes in the block target different slots.",
+            )
+        } else {
+            (format!("<ng-container/> that matches the \"{slot_selector}\" selector."), "")
+        };
         let message = format!(
             "Node matches the \"{slot_selector}\" slot of the \"{component_name}\" component, but \
              will not be projected into the specific slot because the surrounding {name} has more \
              than one node at its root. To project the node in the right slot, you can:\n\n\
-             1. Wrap the content of the {name} block in an <ng-container/> that matches the \
-             \"{slot_selector}\" selector.\n\
+             1. Wrap the content of the {name} block in an {wrap}\n\
              2. Split the content of the {name} block across multiple {name} blocks such that each \
-             one only has a single projectable node at its root.\n\
+             one only has a single projectable node at its root.{split}\n\
              3. Remove all content from the {name} block, except for the node being projected.\
              {note}\n\n\
              This check can be disabled using the \
@@ -438,10 +492,13 @@ impl OutOfBandDiagnosticRecorder for OutOfBandDiagnosticRecorderImpl<'_, '_, '_,
         &mut self,
         _: TypeCheckId<'_>,
         node: &PropertyRead<'_>,
+        operation: AbsoluteSourceSpan,
         target: &R3LetDeclaration<'_>,
     ) {
         let message = format!("Cannot assign to @let declaration '{}'.", target.name);
-        let span = self.class.template_offsets.absolute_span(node.source_span);
+        let is_binary = self.changes.has(Change::AssignmentsAsBinary);
+        let span = if is_binary { node.source_span } else { operation };
+        let span = self.class.template_offsets.absolute_span(span);
         self.push(ErrorCode::IllegalLetWrite, span, message);
     }
 
@@ -463,7 +520,8 @@ impl OutOfBandDiagnosticRecorder for OutOfBandDiagnosticRecorderImpl<'_, '_, '_,
              same name.",
             decl.name
         );
-        self.push(ErrorCode::ConflictingLetDeclaration, self.span(decl.source_span), message);
+        let span = self.span(self.changes.let_declaration_span(decl));
+        self.push(ErrorCode::ConflictingLetDeclaration, span, message);
     }
 
     fn missing_named_template_dependency(
@@ -522,10 +580,9 @@ impl OutOfBandDiagnosticRecorder for OutOfBandDiagnosticRecorderImpl<'_, '_, '_,
         _: TypeCheckId<'_>,
         trigger: ElementTrigger<'_, '_>,
     ) {
-        let message = "Trigger with no target can only be placed on an @defer that has a \
-                       @placeholder block";
+        let message = self.misplaced_implicit_trigger("");
         let span = self.span(trigger.source_span());
-        self.push(ErrorCode::DeferImplicitTriggerMissingPlaceholder, span, message.to_string());
+        self.push(ErrorCode::DeferImplicitTriggerMissingPlaceholder, span, message);
     }
 
     fn defer_implicit_trigger_invalid_placeholder(
@@ -533,10 +590,9 @@ impl OutOfBandDiagnosticRecorder for OutOfBandDiagnosticRecorderImpl<'_, '_, '_,
         _: TypeCheckId<'_>,
         trigger: ElementTrigger<'_, '_>,
     ) {
-        let message = "Trigger with no target can only be placed on an @defer that has a \
-                       @placeholder block with exactly one root element node";
+        let message = self.misplaced_implicit_trigger(" with exactly one root element node");
         let span = self.span(trigger.source_span());
-        self.push(ErrorCode::DeferImplicitTriggerInvalidPlaceholder, span, message.to_string());
+        self.push(ErrorCode::DeferImplicitTriggerInvalidPlaceholder, span, message);
     }
 
     fn form_field_unsupported_binding(&mut self, _: TypeCheckId<'_>, node: BindingNode<'_, '_>) {
@@ -554,7 +610,8 @@ impl OutOfBandDiagnosticRecorder for OutOfBandDiagnosticRecorderImpl<'_, '_, '_,
             BindingNode::TextAttribute(node) => format!("Setting the '{}' attribute", node.name),
             BindingNode::BoundEvent(node) => format!("Setting the '{}' attribute", node.name),
         };
-        let message = format!("{what} is not allowed on nodes using the '[formField]' directive");
+        let input = if self.changes.has(Change::NoFieldDirective) { "formField" } else { "field" };
+        let message = format!("{what} is not allowed on nodes using the '[{input}]' directive");
         let span = self.span(node.source_span());
         self.push(ErrorCode::FormFieldUnsupportedBinding, span, message);
     }
@@ -593,6 +650,12 @@ impl OutOfBandDiagnosticRecorder for OutOfBandDiagnosticRecorderImpl<'_, '_, '_,
             quoted_list(aliases, '"')
         );
         let span = self.tag_name_span(node);
-        self.push(ErrorCode::ConflictingHostDirectiveBinding, span, message);
+        // The code is negative, as it has a guide.
+        let code = if self.changes.has(Change::GuideLinks) {
+            ErrorCode::ConflictingHostDirectiveBinding
+        } else {
+            ErrorCode::None
+        };
+        self.push(code, span, message);
     }
 }

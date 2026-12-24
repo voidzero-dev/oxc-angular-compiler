@@ -14,3 +14,4 @@ mod sessions;
 mod support;
 mod template_diagnostics;
 mod updates;
+mod versions;

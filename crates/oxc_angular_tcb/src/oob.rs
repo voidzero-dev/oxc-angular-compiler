@@ -4,7 +4,7 @@ use oxc_angular_binder::offsets::OffsetMap;
 use oxc_angular_binder::t2_api::{
     BindingKind, BindingNode, DirectiveOwner, ElementOrTemplate, ElementTrigger,
 };
-use oxc_angular_compiler::ast::expression::{BindingPipe, PropertyRead};
+use oxc_angular_compiler::ast::expression::{AbsoluteSourceSpan, BindingPipe, PropertyRead};
 use oxc_angular_compiler::ast::r3::{
     R3BoundAttribute, R3BoundEvent, R3BoundaryBlock, R3Component, R3Directive, R3Element,
     R3ForLoopBlock, R3ForLoopBlockEmpty, R3IfBlockBranch, R3LetDeclaration, R3Reference,
@@ -178,11 +178,13 @@ pub trait OutOfBandDiagnosticRecorder {
         preserves_whitespaces: bool,
     );
 
-    /// Reports cases where users are writing to `@let` declarations.
+    /// Reports cases where users are writing to `@let` declarations. `operation` is where the
+    /// assignment or update is.
     fn illegal_write_to_let_declaration(
         &mut self,
         id: TypeCheckId<'_>,
         node: &PropertyRead<'_>,
+        operation: AbsoluteSourceSpan,
         target: &R3LetDeclaration<'_>,
     );
 

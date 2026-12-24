@@ -1,6 +1,7 @@
 //! Ensures that parentheses are used to disambiguate precedence when nullish coalescing is mixed
 //! with logical and/or. Returns diagnostics for the cases where parentheses are needed.
 
+use oxc_angular_binder::changes::Change;
 use oxc_angular_compiler::ast::expression::{AngularExpression, BinaryOperator};
 
 use crate::extended::api::{TemplateContext, VisitedNode, as_binary};
@@ -17,13 +18,11 @@ pub fn visit_node(ctx: &mut TemplateContext<'_, '_, '_>, node: VisitedNode<'_, '
         && let Some(symbol) = ctx.template.expression_symbol(expression)
     {
         let span = ctx.template.offsets.absolute_span(binary.source_span);
-        ctx.report_if(
-            (symbol, Question::Exists),
-            (span, Some(symbol)),
-            concat!(
-                "Parentheses are required to disambiguate precedence when mixing '??' with ",
-                "'&&' and '||'"
-            ),
+        let end = if ctx.changes.has(Change::ExtendedDiagnosticLinks) { "" } else { "." };
+        let message = format!(
+            "Parentheses are required to disambiguate precedence when mixing '??' with '&&' and \
+             '||'{end}"
         );
+        ctx.report_if((symbol, Question::Exists), (span, Some(symbol)), &message);
     }
 }

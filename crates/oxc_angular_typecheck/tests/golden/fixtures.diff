@@ -35,6 +35,18 @@
  [7m20[0m export class Mixed extends mixin(Base) {
  [7m  [0m [91m                           ~~~~~~~~~~~[0m
 
+### modules (angular)
+@@ -1,7 +1,7 @@
+-Error NG8001 at /crates/oxc_angular_project/tests/fixtures/modules/src/main.ts:1689+23: 'app-item' is not a known element:
++Error NG8001 at /crates/oxc_angular_project/tests/fixtures/modules/src/main.ts:1703+23: 'app-item' is not a known element:
+ 1. If 'app-item' is an Angular component, then verify that it is included in the '@Component.imports' of this component.
+ 2. If 'app-item' is a Web Component then add 'CUSTOM_ELEMENTS_SCHEMA' to the '@Component.schemas' of this component to suppress this message. Find more at https://next.angular.dev/errors/NG8001
+-Error NG8002 at /crates/oxc_angular_project/tests/fixtures/modules/src/main.ts:1699+10: Can't bind to 'item' since it isn't a known property of 'app-item'.
++Error NG8002 at /crates/oxc_angular_project/tests/fixtures/modules/src/main.ts:1713+10: Can't bind to 'item' since it isn't a known property of 'app-item'.
+ 1. If 'app-item' is an Angular component and it has 'item' input, then verify that it is included in the '@Component.imports' of this component.
+ 2. If 'app-item' is a Web Component then add 'CUSTOM_ELEMENTS_SCHEMA' to the '@Component.schemas' of this component to suppress this message.
+ 3. To allow any property add 'NO_ERRORS_SCHEMA' to the '@Component.schemas' of this component. Find more at https://next.angular.dev/errors/NG8002
+
 ### resources (angular)
 @@ -1,32 +1,32 @@
  Error NG2027 at /crates/oxc_angular_project/tests/fixtures/resources/src/main.ts:2625+2: A component cannot have both the '@Component.animations' property (legacy animations) and use 'animate.enter' or 'animate.leave' in the template.

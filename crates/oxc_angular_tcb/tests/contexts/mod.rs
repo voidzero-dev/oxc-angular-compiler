@@ -6,6 +6,7 @@ pub mod recording;
 use std::fmt::Write;
 
 use oxc_allocator::Allocator;
+use oxc_angular_binder::changes::Changes;
 use oxc_angular_binder::offsets::OffsetMap;
 use oxc_angular_binder::property_mapping::ClassPropertyMapping;
 use oxc_angular_binder::t2_api::{HostTarget, Target};
@@ -284,8 +285,15 @@ fn run_file<'t>(
     let (mut dom, mut oob) = (Vec::new(), Vec::new());
     let mut file = TypeCheckFile::new(services, FileId(0));
     for class in classes {
-        let mut dom = RegistryDomSchemaChecker { diagnostics: &mut dom, block: 0 };
-        let mut oob = OutOfBandDiagnosticRecorderImpl::new(&mut oob, 0, class, DOC_PAGE_BASE_URL);
+        let mut dom =
+            RegistryDomSchemaChecker { diagnostics: &mut dom, block: 0, changes: Changes::NEWEST };
+        let mut oob = OutOfBandDiagnosticRecorderImpl::new(
+            &mut oob,
+            0,
+            class,
+            DOC_PAGE_BASE_URL,
+            Changes::NEWEST,
+        );
         let behavior = TcbGenericContextBehavior::UseEmitter;
         file.add_type_check_block(class, &mut dom, &mut oob, behavior).unwrap();
     }

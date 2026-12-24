@@ -1,5 +1,7 @@
 //! Ported from `@angular/compiler`, `src/typecheck/ops/for_block.ts`.
 
+use oxc_angular_binder::changes::Change;
+use oxc_angular_compiler::ast::expression::ASTWithSource;
 use oxc_angular_compiler::ast::r3::R3ForLoopBlock;
 
 use super::base::TcbOp;
@@ -7,6 +9,28 @@ use super::codegen::{TcbExpr, TcbIdentifier, push_span, push_statements_block};
 use super::context::Context;
 use super::expression::{ExpressionPlace, TcbExpressionTranslator, push_tcb_expression};
 use super::scope::Scope;
+
+/// Appends the expression that a loop goes over.
+fn push_collection<'t, 'a>(
+    expression: &'t ASTWithSource<'a>,
+    source: &mut String,
+    tcb: &mut Context<'_, 't, 'a>,
+    scope: Scope,
+) {
+    let changes = tcb.config.changes;
+    let is_wrapped = changes.has(Change::WrappedLoopExpressions);
+
+    if is_wrapped {
+        source.push('(');
+    }
+    let comments = push_tcb_expression(&expression.ast, source, tcb, scope);
+    comments.push_to(source);
+    source.push_str(if is_wrapped { ")!" } else { "!" });
+    if is_wrapped {
+        tcb.wrapped(comments);
+        push_span(source, tcb.offsets.absolute_span(expression.source_span));
+    }
+}
 
 /// A `TcbOp` which renders a `for` block as a TypeScript `for...of` loop.
 ///
@@ -30,12 +54,8 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbForOfOp<'t, 'a> {
 
         // It's common to have a for loop over a nullable value (e.g. produced by the `async` pipe).
         // Add a non-null expression to allow such values to be assigned.
-        source.push_str(" of (");
-        let comments = push_tcb_expression(&block.expression.ast, &mut source, tcb, scope);
-        comments.push_to(&mut source);
-        source.push_str(")!");
-        tcb.wrapped(comments);
-        push_span(&mut source, tcb.offsets.absolute_span(block.expression.source_span));
+        source.push_str(" of ");
+        push_collection(&block.expression, &mut source, tcb, scope);
         source.push_str(") {\n");
 
         // Upstream translates the tracking expression before the body.

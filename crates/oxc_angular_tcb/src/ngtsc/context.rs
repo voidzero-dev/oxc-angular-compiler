@@ -235,10 +235,15 @@ impl<'t, 'a, 'r: 't> TypeCheckContext<'t, 'a, 'r> {
             _ => TcbGenericContextBehavior::UseEmitter,
         };
         let pending = &mut self.files[pending];
-        let mut dom = RegistryDomSchemaChecker { diagnostics: &mut pending.dom_diagnostics, block };
+        let mut dom = RegistryDomSchemaChecker {
+            diagnostics: &mut pending.dom_diagnostics,
+            block,
+            changes: self.services.config.changes,
+        };
         let url = self.services.doc_page_base_url;
+        let changes = self.services.config.changes;
         let oob = &mut pending.oob_diagnostics;
-        let mut oob = OutOfBandDiagnosticRecorderImpl::new(oob, block, class, url);
+        let mut oob = OutOfBandDiagnosticRecorderImpl::new(oob, block, class, url, changes);
         let result = pending.file.add_type_check_block(class, &mut dom, &mut oob, behavior);
         if let Err(error) = result {
             pending.fail(block, node, error);
@@ -407,10 +412,15 @@ impl<'t, 'a, 'r: 't> TypeCheckContext<'t, 'a, 'r> {
         let mut text = String::from("\n");
 
         let pending = &mut self.files[self.file_map[&node.file]];
-        let mut dom = RegistryDomSchemaChecker { diagnostics: &mut pending.dom_diagnostics, block };
+        let mut dom = RegistryDomSchemaChecker {
+            diagnostics: &mut pending.dom_diagnostics,
+            block,
+            changes: self.services.config.changes,
+        };
         let url = self.services.doc_page_base_url;
+        let changes = self.services.config.changes;
         let oob = &mut pending.oob_diagnostics;
-        let mut oob = OutOfBandDiagnosticRecorderImpl::new(oob, block, class, url);
+        let mut oob = OutOfBandDiagnosticRecorderImpl::new(oob, block, class, url, changes);
         // Inline TCBs should copy any generic type parameter nodes directly, as the TCB code is
         // inlined into the class in a context where that will always be legal.
         let behavior = TcbGenericContextBehavior::CopyClassNodes;

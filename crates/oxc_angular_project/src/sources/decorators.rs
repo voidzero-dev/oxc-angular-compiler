@@ -227,8 +227,13 @@ where
             };
             let code = error.code?;
             let message = if code == HOST_BINDING_PARSE_ERROR {
-                // The reader does not know the file: `Parser Error: ... in [a b] in @3:4`.
-                error.message.replace("] in @", &format!("] in {}@", self.names.file.path))
+                // The reader does not know the file: `Parser Error: ... in [a b] in @3:4`, or
+                // `... cannot contain pipes @3:4 [a | b] in undefined` before 20.1.
+                let places = ["] in @", "contain pipes @", "contain chained expressions @"];
+                places.iter().fold(error.message, |message, place| {
+                    let known = format!("{}{}@", place.trim_end_matches('@'), self.names.file.path);
+                    message.replace(place, &known)
+                })
             } else {
                 error.message
             };

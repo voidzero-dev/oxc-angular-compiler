@@ -2,20 +2,21 @@
 
 use std::rc::Rc;
 
+use oxc_angular_binder::changes::Change;
 use oxc_angular_binder::directive_matching::CssSelector;
 use oxc_angular_binder::nodes::NodeKey;
 use oxc_angular_binder::t2_api::{DirectiveOwner, ElementTrigger, ScopedNode, TemplateEntity};
 use oxc_angular_compiler::ast::r3::{
     R3BoundAttribute, R3BoundEvent, R3Component, R3DeferredBlock, R3DeferredBlockTriggers,
     R3Directive, R3Element, R3HostElement, R3Icu, R3IcuPlaceholder, R3LetDeclaration, R3Node,
-    R3Reference,
+    R3Reference, R3Template,
 };
 use oxc_angular_compiler::is_js_whitespace;
 use oxc_angular_compiler::parser::html::split_ns_name;
 use rustc_hash::FxHashMap;
 
 use super::base::{AnyOp, QueuedOp};
-use super::bindings::{Claimed, inputs_of, outputs_of};
+use super::bindings::{Claimed, inputs_of, is_explicit_ng_template, outputs_of};
 use super::boundary::TcbBoundaryOp;
 use super::codegen::{TcbExpr, TcbIdentifier};
 use super::completions::TcbComponentContextCompletionOp;
@@ -368,6 +369,7 @@ impl Scope {
                 if let Some(directives) = &directives {
                     self.append_directives_and_inputs_of_element_like_node(tcb, owner, directives);
                 }
+                self.append_unclaimed_inputs_of_template(tcb, node, directives.as_ref());
                 self.append_outputs_of_element_like_node(
                     tcb,
                     owner,
@@ -501,6 +503,29 @@ impl Scope {
         }
     }
 
+    /// The operations to check the unclaimed inputs of an explicit `<ng-template>`.
+    fn append_unclaimed_inputs_of_template<'t, 'a>(
+        self,
+        tcb: &mut Context<'_, 't, 'a>,
+        node: &'t R3Template<'a>,
+        directives: Option<&TcbDirectives<'t>>,
+    ) {
+        if !tcb.config.check_type_of_ng_template_bindings || !is_explicit_ng_template(node) {
+            return;
+        }
+        let claimed = Claimed(directives.cloned());
+        let target = DirectiveOwner::Template(node);
+        self.push_op(
+            tcb,
+            TcbUnclaimedInputsOp { inputs: &node.inputs, target, claimed: claimed.clone() },
+        );
+        // `ng-template` has no DOM properties, so if no directive matched the node at all, all of
+        // its bindings are reported against the schema (e.g. a directive that is missing from the
+        // component's `imports`).
+        let element = SchemaElement::NgTemplate(node);
+        self.push_op(tcb, TcbDomSchemaCheckerOp { element, check_element: false, claimed });
+    }
+
     /// The part of `appendDirectivesAndInputsOfElementLikeNode` for the directives, of which there
     /// are some.
     fn append_directives_and_inputs_of_element_like_node<'t, 'a>(
@@ -509,10 +534,14 @@ impl Scope {
         node: DirectiveOwner<'t, 'a>,
         directives: &TcbDirectives<'t>,
     ) {
-        report_conflicting_bindings(tcb, node);
+        if tcb.config.changes.has(Change::ConflictingHostDirectiveBindings) {
+            report_conflicting_bindings(tcb, node);
+        }
         report_eagerly_used_deferred_directives(tcb, node, directives);
 
-        if let DirectiveOwner::Element(element) = node {
+        if let DirectiveOwner::Element(element) = node
+            && tcb.config.changes.has(Change::MultipleMatchingComponents)
+        {
             let mut components = directives.iter().filter(|directive| directive.is_component);
             if components.nth(1).is_some() {
                 let components = directives.iter().filter(|directive| directive.is_component);
@@ -540,7 +569,7 @@ impl Scope {
         let Some(directives) = directives else {
             // If there are no directives, then all outputs are unclaimed outputs, so queue an
             // operation to add them if needed.
-            if matches!(node, DirectiveOwner::Element(_)) {
+            if matches!(node, DirectiveOwner::Element(_) | DirectiveOwner::HostElement(_)) {
                 self.push_op(
                     tcb,
                     TcbUnclaimedOutputsOp {
@@ -666,7 +695,8 @@ impl Scope {
         all_directive_matches: &[&'t TcbDirectiveMetadata<'t>],
         directive_index: usize,
     ) {
-        let is_form_control = is_form_control(all_directive_matches);
+        let changes = tcb.config.changes;
+        let is_form_control = is_form_control(all_directive_matches, changes);
         let custom_form_control_type =
             if is_form_control { get_custom_field_directive_type(dir) } else { None };
 
@@ -675,7 +705,7 @@ impl Scope {
         let op = self.push_op(tcb, op);
         tcb.directive_ops.insert((node.key(), dir.id), op);
 
-        if let Some(node) = native_field(dir, node, all_directive_matches) {
+        if let Some(node) = native_field(dir, node, all_directive_matches, changes) {
             let is_type = |name: &str| node.name == "input" && name == "type";
             let input_type = node
                 .attributes
@@ -757,7 +787,20 @@ impl Scope {
                     }
                     self.append_deep_schema_checks(tcb, &node.children);
                 }
-                R3Node::Template(node) => self.append_deep_schema_checks(tcb, &node.children),
+                R3Node::Template(node) => {
+                    if tcb.config.check_type_of_ng_template_bindings
+                        && is_explicit_ng_template(node)
+                    {
+                        let claimed =
+                            Claimed(tcb.get_directives_of_node(DirectiveOwner::Template(node)));
+                        let element = SchemaElement::NgTemplate(node);
+                        self.push_op(
+                            tcb,
+                            TcbDomSchemaCheckerOp { element, check_element: false, claimed },
+                        );
+                    }
+                    self.append_deep_schema_checks(tcb, &node.children);
+                }
                 _ => {}
             }
         }
@@ -890,7 +933,8 @@ impl Scope {
     ) {
         let node = DirectiveOwner::HostElement(element);
         let op = self.push_op(tcb, TcbHostElementOp { element });
-        let directives = tcb.get_directives_of_node(node);
+        let has_own_outputs = tcb.config.changes.has(Change::HostListenersOfOwnOutputs);
+        let directives = tcb.get_directives_of_node(node).filter(|_| has_own_outputs);
         for directive in directives.iter().flat_map(|all| all.iter()) {
             let directive_op = directive_op(tcb, directive, node, None, None);
             let directive_op = self.push_op(tcb, directive_op);
@@ -1000,13 +1044,17 @@ fn report_eagerly_used_deferred_directives<'t, 'a>(
     node: DirectiveOwner<'t, 'a>,
     directives: &[&'t TcbDirectiveMetadata<'t>],
 ) {
+    let by_block = tcb.config.changes.has(Change::DeferredImportsByBlock);
     let element = match node {
         DirectiveOwner::Element(node) => node.into(),
-        DirectiveOwner::Template(node) => node.into(),
+        DirectiveOwner::Template(node) if by_block => node.into(),
         _ => return,
     };
     let enclosing_blocks = tcb.bound_target.get_defer_blocks_of_node(node);
-    for dir_meta in directives.iter().filter(|directive| directive.is_explicitly_deferred) {
+    // Before, it was one error for the element.
+    let limit = if by_block { directives.len() } else { 1 };
+    let deferred = directives.iter().filter(|directive| directive.is_explicitly_deferred);
+    for dir_meta in deferred.take(limit) {
         let (current_block_name, declared_blocks) = match enclosing_blocks.last() {
             None => (None, None),
             Some(innermost) => {

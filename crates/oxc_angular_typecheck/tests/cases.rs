@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use oxc_allocator::Allocator;
+use oxc_angular_binder::changes::Changes;
 use oxc_angular_binder::offsets::{OffsetMap, SourceRange};
 use oxc_angular_compiler::AngularVersion;
 use oxc_angular_typecheck::check_file::{
@@ -299,6 +300,7 @@ impl Source {
                 let template = CheckedTemplate {
                     id: &class.id,
                     is_standalone: class.is_standalone,
+                    changes: extended.changes(),
                     nodes: bound.target.template.unwrap_or_default(),
                     bound,
                     text: &text,
@@ -320,12 +322,19 @@ impl Mapping {
         let node = SourceRange { start, end };
         match self.r#type.as_str() {
             "direct" => TemplateMapping::Direct,
-            "indirect" => {
-                TemplateMapping::indirect(source, class, self.template.as_str().into(), node)
-            }
-            "external" => {
-                TemplateMapping::external(self.url.as_str(), self.template.as_str().into(), node)
-            }
+            "indirect" => TemplateMapping::indirect(
+                source,
+                class,
+                self.template.as_str().into(),
+                node,
+                Changes::NEWEST,
+            ),
+            "external" => TemplateMapping::external(
+                self.url.as_str(),
+                self.template.as_str().into(),
+                node,
+                Changes::NEWEST,
+            ),
             other => panic!("unknown mapping {other}"),
         }
     }

@@ -11,6 +11,7 @@ use oxc_angular_binder::t2_api::{
     MatchSource, Target as BinderTarget,
 };
 use oxc_angular_binder::t2_binder::{DirectiveMatcher, R3BoundTarget, R3TargetBinder};
+use oxc_angular_compiler::AngularVersion;
 use oxc_angular_compiler::ast::r3::{R3HostElement, R3Node};
 use oxc_angular_compiler::parser::html::{HtmlParser, remove_whitespaces};
 use oxc_angular_compiler::parser::{ParseTemplateOptions, TemplateSyntax};
@@ -18,6 +19,11 @@ use oxc_angular_compiler::transform::HtmlToR3Transform;
 use oxc_angular_compiler::transform::html_to_r3::{RawLiteral, TransformOptions};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+
+/// The version of the submodule, whose sources the oracle runs.
+fn submodule_version() -> Option<AngularVersion> {
+    AngularVersion::parse("22.3.0-next.4")
+}
 
 /// Where the golden files of a crate are: its own directory, or `$ORACLE_GOLDEN/<crate>` with the
 /// files of `main.cjs --out`.
@@ -313,7 +319,7 @@ impl Template {
             enable_let_syntax: self.options.r#let,
             enable_selectorless: self.options.selectorless,
             tokenize_expansion_forms: true,
-            syntax: TemplateSyntax::LATEST,
+            syntax: TemplateSyntax::of(submodule_version()),
             leading_trivia_chars: None,
             ..ParseTemplateOptions::default()
         };
@@ -332,7 +338,11 @@ impl Template {
             text: allocator.alloc_str(&self.text),
             is_template_literal: false,
         });
-        let r3 = HtmlToR3Transform::new(allocator, text, TransformOptions::default())
+        let options = TransformOptions {
+            angular_version: submodule_version(),
+            ..TransformOptions::default()
+        };
+        let r3 = HtmlToR3Transform::new(allocator, text, options)
             .with_untrimmed_nodes(untrimmed)
             .with_raw_literal(raw)
             .with_selectorless(self.options.selectorless)

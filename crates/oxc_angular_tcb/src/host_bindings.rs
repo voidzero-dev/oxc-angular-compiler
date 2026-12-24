@@ -4,6 +4,7 @@
 //! nodes made from them: `TcbTypeCheckBlockMetadata::host_offsets` maps them.
 
 use oxc_allocator::{Allocator, Box, Vec as ArenaVec};
+use oxc_angular_binder::changes::{Change, Changes};
 use oxc_angular_binder::offsets::NO_OFFSET;
 use oxc_angular_compiler::ast::expression::{
     AbsoluteSourceSpan, BindingType, Call, ImplicitReceiver, KeyedRead, LiteralPrimitive,
@@ -134,8 +135,9 @@ pub fn create_host_element<'a>(
     host_object_literal_bindings: &[HostObjectLiteralBinding<'_>],
     host_binding_decorators: &[HostBindingDecorator<'_>],
     host_listener_decorators: &[HostListenerDecorator<'_>],
+    changes: Changes,
 ) -> Option<R3HostElement<'a>> {
-    let nodes = NodeBuilder { allocator };
+    let nodes = NodeBuilder { allocator, changes };
     let mut bindings = ArenaVec::new_in(&allocator);
     let mut listeners = ArenaVec::new_in(&allocator);
 
@@ -172,6 +174,7 @@ pub fn create_host_element<'a>(
 /// Creates the nodes of the bindings.
 struct NodeBuilder<'a> {
     allocator: &'a Allocator,
+    changes: Changes,
 }
 
 /// The span of the nodes that are not made by the parser: it isn't used for type checking, and
@@ -216,7 +219,7 @@ impl<'a> NodeBuilder<'a> {
             {
                 return;
             }
-            fixup_spans(&mut result.ast, value);
+            fixup_spans(&mut result.ast, value, self.changes);
             bindings.push(R3BoundAttribute {
                 name: self.ident(name),
                 binding_type,
@@ -242,7 +245,7 @@ impl<'a> NodeBuilder<'a> {
             if !result.errors.is_empty() {
                 return;
             }
-            fixup_spans(&mut result.ast, value);
+            fixup_spans(&mut result.ast, value, self.changes);
 
             let mut key_span = key.source_span;
             let (event_type, (event_name, target_or_phase)) =
@@ -301,6 +304,8 @@ impl<'a> NodeBuilder<'a> {
             Some(argument) => *argument.as_string()?,
         };
         let (name, binding_type) = infer_bound_attribute(name_node.text);
+        let is_at_name = self.changes.has(Change::NamesOfHostBindingDecorators);
+        let read_name = if is_at_name { name_node } else { decorator.member_name };
         Some(R3BoundAttribute {
             name: self.ident(name),
             binding_type,
@@ -308,7 +313,7 @@ impl<'a> NodeBuilder<'a> {
             value: self.member_read(
                 &decorator.member_name,
                 decorator.member_span,
-                name_node.source_span,
+                read_name.source_span,
             ),
             unit: None,
             source_span: decorator.decorator_span,
@@ -399,7 +404,9 @@ impl<'a> NodeBuilder<'a> {
             (ParsedEventType::LegacyAnimation, name, None, phase)
         } else {
             let (name, target) = parse_event_listener_name(event_name.text);
-            let event_type = if name.starts_with(ANIMATION_PREFIX) {
+            let event_type = if name.starts_with(ANIMATION_PREFIX)
+                && self.changes.has(Change::AnimationsOfHostListeners)
+            {
                 ParsedEventType::Animation
             } else {
                 ParsedEventType::Regular
@@ -424,7 +431,7 @@ impl<'a> NodeBuilder<'a> {
         if let Some(string) = argument.as_string() {
             let text = self.allocator.alloc_str(string.text);
             let mut ast = self.parser(string).parse_binding(text, string.source_span).ast;
-            fixup_spans(&mut ast, string);
+            fixup_spans(&mut ast, string, self.changes);
             return ast;
         }
         // Represents `$any(0)`. It is constructed by hand in order to set the right spans.
@@ -503,11 +510,13 @@ fn js_trim(text: &str) -> &str {
 ///
 /// The expression itself keeps its span: upstream visits the `ASTWithSource` around it, and that
 /// hands the expression to a method for its kind and not to the one that replaces spans.
-fn fixup_spans(ast: &mut AngularExpression<'_>, node: &StaticSourceNode<'_>) {
+fn fixup_spans(ast: &mut AngularExpression<'_>, node: &StaticSourceNode<'_>, changes: Changes) {
     let Some(escape_index) = node.source.get(1..).and_then(|source| source.find('\\')) else {
         return;
     };
-    let span = node.source_span;
+    let Span { start, end, .. } = node.source_span;
+    let has_quotes = !changes.has(Change::EscapesInHostBindings);
+    let span = if has_quotes { Span::new(start - 1, end + 1) } else { node.source_span };
     let replacer = SpanReplacer {
         after_index: offset(escape_index + 1),
         span: ParseSpan::new(0, span.end - span.start),

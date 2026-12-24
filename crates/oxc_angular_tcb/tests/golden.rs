@@ -357,4 +357,5 @@ config! {
     allow_dom_event_assertion,
     check_control_flow_bodies,
     check_unknown_elements,
+    check_type_of_ng_template_bindings,
 }

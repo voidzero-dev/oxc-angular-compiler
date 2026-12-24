@@ -35,7 +35,7 @@ impl<'t, 'a> Analysis<'t, 'a> {
             if !self.used_let_declarations.contains(&NodeKey::of(declaration)) {
                 let name = declaration.name.as_str();
                 ctx.report(
-                    ctx.template.offsets.span(declaration.source_span),
+                    ctx.template.offsets.span(ctx.changes.let_declaration_span(declaration)),
                     &format!("@let {name} is declared but its value is never read."),
                 );
             }

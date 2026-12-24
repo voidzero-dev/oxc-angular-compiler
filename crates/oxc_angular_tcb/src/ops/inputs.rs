@@ -308,7 +308,8 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbUnclaimedInputsOp<'t, 'a> {
             {
                 let el_id = *el_id.get_or_insert_with(|| Scope::resolve_node(tcb, self.target));
                 // A direct binding to a property.
-                let property_name = DomElementSchemaRegistry.get_mapped_prop_name(&binding.name);
+                let property_name = DomElementSchemaRegistry::new(tcb.config.changes)
+                    .get_mapped_prop_name(&binding.name);
                 let mut statement = statement_buffer();
                 el_id.push_to(&mut statement);
                 statement.push('[');

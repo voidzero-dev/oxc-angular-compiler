@@ -115,6 +115,9 @@ function fixture(directory, found) {
   return { directory, files: [], shims: [], sources: [], ...JSON.parse(text) }
 }
 
+/** Where the messages of a published version lead to: it takes itself for one in development. */
+const NEXT_ERRORS = 'https://next.angular.dev/errors'
+
 /**
  * Records what the installed `@angular/compiler-cli` finds in the projects of the tests, where that
  * is not what the sources of the submodule do, whose record is `sources`.
@@ -124,6 +127,7 @@ async function recordInstalled(sources, file) {
   const { version } = JSON.parse(fs.readFileSync(manifest, 'utf8'))
   const ng = await import(path.join(path.dirname(manifest), 'bundles/index.js'))
   const describer = new Describer()
+  const compiler = require(fromCompare.resolve('@angular/compiler/package.json')).version
   const known = new Map()
   for (const record of JSON.parse(fs.readFileSync(sources, 'utf8')).cases) {
     known.set(record.directory, JSON.stringify(record.stages ?? {}))
@@ -147,11 +151,16 @@ async function recordInstalled(sources, file) {
       found.map((diagnostic) => describer.diagnostic(diagnostic)),
     ])
     const name = path.basename(directory)
-    return fixture(directory, { name, stages: Object.fromEntries(stages) })
+    const record = fixture(directory, { name, stages: Object.fromEntries(stages) })
+    if (compiler === version) return record
+    // The links are other ones than those of a complete installation of the version.
+    const [major] = compiler.split('.')
+    const text = JSON.stringify(record)
+    return JSON.parse(text.replaceAll(`https://v${major}.angular.dev/errors`, NEXT_ERRORS))
   })
   const differs = ({ directory, stages }) =>
     JSON.stringify(compact({ stages }).stages ?? {}) !== known.get(directory)
-  writeCases(file, { version }, cases.filter(differs), new Map())
+  writeCases(file, { angular: version }, cases.filter(differs), new Map())
 }
 
 module.exports = { recordFixtures, recordInstalled, recordProject }

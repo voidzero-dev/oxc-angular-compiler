@@ -12,6 +12,8 @@ use oxc_angular_project::ids::FileId;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[expect(missing_docs, reason = "the names of upstream")]
 pub enum ErrorCode {
+    /// An error whose code was lost: ngtsc reports it as `-99`.
+    None = 0,
     MissingNamedTemplateDependency = 2024,
     IncorrectNamedTemplateDependencyType = 2025,
     ImportGenerationFailure = 3004,

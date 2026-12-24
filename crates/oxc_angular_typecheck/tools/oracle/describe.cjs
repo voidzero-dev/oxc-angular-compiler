@@ -55,7 +55,7 @@ class Describer {
 
   /** A message, which can have a file name anywhere. */
   relativeText(text) {
-    return this.root === undefined ? text : text.replaceAll(`${this.root}/`, '')
+    return this.root === undefined ? text : text.replaceAll(`${this.root}/`, this.prefix ?? '')
   }
 
   /** `SourceMapping`. */

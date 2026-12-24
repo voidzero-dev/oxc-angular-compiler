@@ -1,0 +1,593 @@
+/**
+ * Small projects that show what has changed between the versions. `changes` names the variants of
+ * `Change` in `oxc_angular_binder` that a project depends on: the test turns each of them around,
+ * and expects to see it.
+ */
+
+/** A file with a component. `rest` can have `imports`, `body`, `before` and other `metadata`. */
+function component(template, { imports = '', body = '', before = '', metadata = '' } = {}) {
+  return `import {
+  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,
+  Input, Output, Pipe, TemplateRef, input, signal,
+} from '@angular/core';
+import { NgForOf, NgIf } from '@angular/common';
+${before}
+@Component({
+  selector: 'app-main',${metadata}
+  imports: [${imports}],
+  template: \`${template}\`,
+})
+export class Main {
+  ${body}
+}
+`
+}
+
+const main = (template, rest) => ({ 'main.ts': component(template, rest) })
+
+const TWO_WAY = `
+@Directive({ selector: '[value]' })
+export class Value { @Input() value = 0; }
+@Component({ selector: 'app-listener', template: '' })
+export class Listener { @Output() valueChange = new EventEmitter<number>(); }
+`
+
+const REQUIRED = `
+@Directive({ selector: '[needs]' })
+export class Needs { @Input({ required: true }) needs!: number; @Input({ required: true }) also!: number; }
+`
+
+const TITLED = `@Directive({ selector: '[titled]' })
+export class Titled {}`
+
+const DEFERRED = `import { Later, LaterPipe } from './later';
+`
+const LATER = `import { Component, Pipe } from '@angular/core';
+@Component({ selector: 'app-later', template: '' })
+export class Later {}
+@Pipe({ name: 'later' })
+export class LaterPipe { transform(value: number) { return value; } }
+`
+
+/** Turns extended diagnostics into errors, which ngc shows also if there are others. */
+const EXTENDED = { angularCompilerOptions: { extendedDiagnostics: { defaultCategory: 'warning' } } }
+
+module.exports = [
+  // Options.
+  {
+    name: 'strictTemplates is not set',
+    changes: ['StrictTemplates'],
+    options: { angularCompilerOptions: { strictTemplates: undefined } },
+    files: main('<b value="1"></b>', { imports: 'Value', before: TWO_WAY }),
+  },
+  {
+    name: 'fullTemplateTypeCheck',
+    changes: ['NoFullTemplateTypeCheck'],
+    options: { angularCompilerOptions: { strictTemplates: false, fullTemplateTypeCheck: true } },
+    files: main('@if (true) { {{ missing }} } <b *ngIf="true">{{ also }}</b>', { imports: 'NgIf' }),
+  },
+  {
+    name: 'strictTemplates without fullTemplateTypeCheck',
+    changes: ['NoFullTemplateTypeCheck', 'NextDocumentation'],
+    options: { angularCompilerOptions: { fullTemplateTypeCheck: false } },
+    files: main('{{ missing }}'),
+  },
+  {
+    name: 'neither strictTemplates nor fullTemplateTypeCheck',
+    changes: [],
+    options: { angularCompilerOptions: { strictTemplates: false, fullTemplateTypeCheck: false } },
+    files: main('@if (true) { {{ missing }} } <b *ngIf="true">{{ also }}</b>', { imports: 'NgIf' }),
+  },
+  {
+    name: 'options of TypeScript that are not set',
+    changes: ['TypeScript6'],
+    options: {
+      compilerOptions: { target: undefined, module: undefined, moduleResolution: undefined, strict: undefined },
+    },
+    files: main('<b *ngIf="true">{{ a.length }}</b>', { imports: 'NgIf', body: 'a: string | null = null; f(a) { return a; }' }),
+  },
+  {
+    name: 'emitDeclarationOnly',
+    changes: ['RejectsEmitDeclarationOnly'],
+    options: { compilerOptions: { declaration: true, emitDeclarationOnly: true } },
+    files: main(''),
+  },
+  {
+    name: 'typeCheckHostBindings is not set',
+    changes: ['HostBindingTypeCheckByDefault'],
+    files: main('', { metadata: " host: { '[title]': 'missing' }," }),
+  },
+  {
+    name: 'typeCheckHostBindings',
+    changes: ['HostBindingTypeCheck'],
+    options: { angularCompilerOptions: { typeCheckHostBindings: true } },
+    files: main('', { metadata: " host: { '[title]': 'missing', '(click)': 'also()' }," }),
+  },
+
+  // Links and texts.
+  {
+    name: 'missing pipes and directives',
+    changes: ['PipeSuggestions', 'GuideLinks'],
+    files: main('{{ 1 | uppercase }} {{ 1 | missing }} <missing-element></missing-element> <b [missing]="1"></b> <b #a="missing"></b>'),
+  },
+  {
+    name: 'missing required inputs',
+    changes: ['TagNamesOfMissingInputs'],
+    files: main('<b title="a" needs="1"></b><ng-template needs></ng-template>', { imports: 'Needs', before: REQUIRED }),
+  },
+  {
+    name: 'split two-way binding',
+    changes: ['DirectivesInTwoWayBindings', 'NextDocumentation'],
+    files: main('<app-listener [(value)]="a"></app-listener>', { imports: 'Value, Listener', before: TWO_WAY, body: 'a = 1;' }),
+  },
+  {
+    name: 'deferredImports outside of @defer',
+    changes: ['DeferredImportsByBlock'],
+    files: {
+      'later.ts': LATER,
+      ...main('<app-later /> <ng-template app-later /> {{ 1 | later }}', {
+        before: DEFERRED,
+        metadata: ' // @ts-ignore\n  deferredImports: [Later, LaterPipe],',
+      }),
+    },
+  },
+  {
+    name: 'deferredImports of a block outside of it',
+    changes: ['DeferredImportsByBlock'],
+    files: {
+      'later.ts': LATER,
+      ...main('<app-later /> <ng-template app-later /> {{ 1 | later }} @defer (name b) { <app-later /> }', {
+        before: DEFERRED,
+        metadata: ' // @ts-ignore\n  deferredImports: { a: [Later, LaterPipe], b: [LaterPipe] },',
+      }),
+    },
+  },
+  {
+    name: 'control flow and content projection',
+    changes: ['ContentProjectionByAttribute'],
+    files: main('<app-box>@if (true) { <b title="a"></b><i></i> }</app-box>', {
+      imports: 'Box',
+      before: `@Component({ selector: 'app-box', template: '<ng-content select="b"/><ng-content/>' })
+export class Box {}`,
+    }),
+  },
+
+  // Extended diagnostics.
+  {
+    name: 'extended diagnostics',
+    changes: [
+      'ExtendedDiagnosticLinks', 'NoCodesInMessages', 'SkipHydrationNotStatic',
+      'UninvokedFunctionInTextInterpolation', 'RemovesTemplateChecks', 'NoFunctionInEventBinding',
+      'NumericCssPropertyRequiresUnit',
+    ],
+    options: EXTENDED,
+    files: main(`{{ s }} {{ f }} {{ text ?? 'b' }} {{ text?.length }} {{ o!['x'] }}
+<b ([c])="n" (click)="f" (load)="g" ngSkipHydration="yes" attr.x="1" [style.width]="100"></b>
+<b [ngSkipHydration]="true"></b> @let unused = 1;`, {
+      imports: 'Banana',
+      before: "@Directive({ selector: '[c]' })\nexport class Banana { @Input() c = 0; @Output() cChange = new EventEmitter<number>(); }",
+      body: "s = signal(1); f() { return 1; } g = () => this.f(); text = 'a'; n = 1; o: { x: number } | null = { x: 1 };",
+    }),
+  },
+  {
+    name: 'arrow functions in events',
+    changes: [],
+    files: main('<b (click)="() => f()"></b>', { body: 'f() { return 1; }' }),
+  },
+  {
+    name: 'nullish coalescing without parentheses',
+    changes: ['UnparenthesizedNullishCoalescing'],
+    files: main('{{ a ?? b && c }}', { body: 'a: boolean | null = null; b = true; c = true;' }),
+  },
+  {
+    name: 'track functions',
+    changes: ['UninvokedTrackFunction', 'CallableTrackObjects', 'RemovesTemplateChecks'],
+    files: main('@for (a of all; track f) { {{ a }} } @for (a of all; track call) { {{ a }} }', {
+      body: 'all = [1]; f(index: number, item: number) { return item; } call!: { (): number };',
+    }),
+  },
+  {
+    name: 'structural directives',
+    changes: ['MissingStructuralDirective'],
+    files: main('<b *missing></b> <i *also="let a; from: 1"></i>'),
+  },
+  {
+    name: 'structural directives with other directives',
+    changes: ['MissingStructuralDirectiveByName'],
+    files: main('<b *missing="1; from: 2"></b> <i *other></i>', {
+      imports: 'From',
+      before: "@Directive({ selector: '[missingFrom]' })\nexport class From { @Input() missingFrom = 0; }",
+    }),
+  },
+  {
+    name: 'defer triggers',
+    changes: [
+      'DeferTriggerMisconfiguration', 'DeferTriggerOptions', 'PrefetchWithoutMainTrigger',
+      'IdlePrefetchTriggers', 'PrefetchTriggerOptions', 'PrefetchWhenExpressions',
+    ],
+    files: main(`@defer (on immediate; prefetch on idle) { a }
+@defer (on timer(100ms); prefetch on timer(200ms)) { a }
+@defer (on hover; prefetch on hover) { a } @placeholder { <b></b> }
+@defer (on hover) { a }
+@defer (prefetch on immediate) { a }
+@defer (when a; prefetch when a) { a }
+@defer (on idle; prefetch on idle) { a }
+<b #t></b> @defer (on viewport(t); prefetch on viewport(t)) { a }
+@defer (on immediate; on timer(1s)) { a }`, { body: 'a = true;' }),
+  },
+  {
+    name: 'options of triggers',
+    changes: ['IdlePrefetchTriggers'],
+    files: main(`@defer (on idle(100ms); prefetch on idle(200ms)) { a }
+@defer (on idle(100ms); prefetch on idle(50ms)) { a }
+@defer (on idle; prefetch on idle) { a }`),
+  },
+  {
+    name: 'viewport options',
+    changes: ['DeferTriggerOptions', 'PrefetchTriggerOptions'],
+    files: main(`@defer (on viewport({ trigger: t, rootMargin: '1px' }); prefetch on viewport({ trigger: t, rootMargin: '2px' })) { a } <b #t></b>
+@defer (on viewport({ rootMargin: '1px' })) { a } @defer (on viewport) { a }`),
+  },
+  {
+    name: 'nullish checks in structural directives',
+    changes: ['ChecksInStructuralAttributes'],
+    options: EXTENDED,
+    files: main('<b *ngIf="a ?? 1"></b> <b *ngIf="a?.toFixed()"></b>', { imports: 'NgIf', body: 'a = 1;' }),
+  },
+  {
+    name: 'nullish checks after indexed accesses',
+    changes: ['OptionalChainsOfIndexedAccess', 'NullishChecksFollowIndexedAccess'],
+    options: EXTENDED,
+    files: main("{{ a[0]?.b }} {{ a[0] ?? 1 }} {{ a[0].b?.toFixed() }} {{ a[0].b ?? 1 }}", {
+      body: 'a: { b: number }[] = [];',
+    }),
+  },
+  {
+    name: 'signals that are not called',
+    changes: ['NegatedSignals', 'SignalsInControlFlow', 'SignalsInNestedExpressions', 'SignalAliases'],
+    options: EXTENDED,
+    files: main(`<b [title]="!s"></b> @if (s) {} @else if (!s) {} @switch (s) { @case (1) {} }
+<b [title]="a ? s : 'b'"></b> <b [title]="s!"></b> <b [title]="(s)"></b>
+@let l = s; <b [title]="l"></b> {{ l }} @if (s; as v) { {{ v }} }`, { body: "s = signal('a'); a = true;" }),
+  },
+  {
+    name: 'signals and inputs of the same name',
+    changes: ['SignalsOfInputsWithSameName'],
+    options: EXTENDED,
+    files: main('<b title="a" [title]="s"></b> <i titled [title]="s"></i>', {
+      imports: 'Titled',
+      before: "@Directive({ selector: '[titled]' })\nexport class Titled { @Input() title: any; }",
+      body: "s = signal('a');",
+    }),
+  },
+
+  // Forms.
+  {
+    name: 'the first name of the directive for form fields',
+    changes: ['SignalForms', 'FormFieldDirective', 'NoFieldDirective'],
+    files: main('<input [field]="a" value="a"> <input [formField]="a">', {
+      imports: 'Field, FormField',
+      before: "import { Field, FieldTree, FormField } from '@angular/forms/signals';",
+      body: 'a!: FieldTree<boolean>;',
+    }),
+  },
+  {
+    name: 'types of form fields',
+    changes: ['NullInNumberInputs', 'NumbersInTextInputs'],
+    files: main(`<input type="number" [formField]="a"> <input type="number" [formField]="b"> <input [formField]="a"> <input [formField]="c">
+<input type="date" [formField]="c">`, {
+      imports: 'FormField',
+      before: "import { FieldTree, FormField } from '@angular/forms/signals';",
+      body: 'a!: FieldTree<number>; b!: FieldTree<number | null>; c!: FieldTree<boolean>;',
+    }),
+  },
+  {
+    name: 'bindings of form fields',
+    changes: ['TwoWayBindingsOfFormFields', 'FormFieldGuide'],
+    files: main('<input [formField]="a" [(value)]="b"> <input [formField]="a" value="a">', {
+      imports: 'FormField',
+      before: "import { FieldTree, FormField } from '@angular/forms/signals';",
+      body: "a!: FieldTree<string>; b = 'a';",
+    }),
+  },
+
+  // The schema of the DOM.
+  {
+    name: 'elements',
+    changes: ['SearchElement', 'SelectedContentElement', 'GeolocationElement'],
+    files: main('<search></search><selectedcontent></selectedcontent><geolocation></geolocation>'),
+  },
+  {
+    name: 'properties',
+    changes: [
+      'AriaPropertyBindings', 'AriaInvalidProperty', 'AriaElementProperties', 'PopoverProperties',
+      'CredentiallessIframes', 'LocalNamesOfTags',
+    ],
+    files: main(`<b [aria-label]="'a'" [ariaLabel]="'a'" [aria-invalid]="'a'" [ariaInvalid]="'a'"
+[aria-owns]="a" [ariaOwnsElements]="a" [popover]="'a'"></b>
+<button [popoverTargetElement]="a"></button><iframe [credentialless]="true"></iframe>
+<svg><circle [missing]="1"></circle></svg>`, { body: 'a: any;' }),
+  },
+
+  // Components and directives in templates.
+  {
+    name: 'two components for an element',
+    changes: ['MultipleMatchingComponents'],
+    files: main('<app-a></app-a>', {
+      imports: 'A, B',
+      before: `@Component({ selector: 'app-a', template: '' }) export class A {}
+@Component({ selector: 'app-a', template: '' }) export class B {}`,
+    }),
+  },
+  {
+    name: 'conflicting names of host directives',
+    changes: ['ConflictingHostDirectiveBindings'],
+    files: main('<b a b></b>', {
+      imports: 'A, B',
+      before: `@Directive() export class Host { @Input() c = 0; }
+@Directive({ selector: '[a]', hostDirectives: [{ directive: Host, inputs: ['c: d'] }] })
+export class A {}
+@Directive({ selector: '[b]', hostDirectives: [{ directive: Host, inputs: ['c: e'] }] })
+export class B {}`,
+    }),
+  },
+  {
+    name: 'strictUnclaimedEventNames',
+    changes: ['UnclaimedEventNames'],
+    options: { angularCompilerOptions: { strictUnclaimedEventNames: true } },
+    files: main('<b titled (missingOne)="1" (missing)="1"></b>', { imports: 'Titled', before: TITLED }),
+  },
+  {
+    name: 'strictUnknownElements',
+    changes: ['UnknownElementTypes'],
+    options: { angularCompilerOptions: { strictUnknownElements: true } },
+    files: main('<missing-element titled></missing-element>', {
+      imports: 'Titled',
+      before: TITLED,
+    }),
+  },
+  {
+    name: 'strictNgTemplateTypes',
+    changes: ['NgTemplateTypes'],
+    options: { angularCompilerOptions: { strictNgTemplateTypes: true } },
+    files: main('<ng-template [missing]="1"></ng-template><ng-template titled [other]="1" [titled]="1"></ng-template>', {
+      imports: 'Titled',
+      before: TITLED,
+    }),
+  },
+
+  // Blocks of host bindings and events.
+  {
+    name: 'listeners of own outputs',
+    changes: ['HostListenersOfOwnOutputs'],
+    options: { angularCompilerOptions: { typeCheckHostBindings: true } },
+    files: main('', {
+      metadata: " host: { '(changed)': 'on($event)' },",
+      body: '@Output() changed = new EventEmitter<string>(); on(value: number) {}',
+    }),
+  },
+  {
+    name: 'targets of void elements',
+    changes: ['TargetsOfVoidElements'],
+    files: main('<input (click)="$event.target.value" (load)="on($event.target)">', { body: 'on(value: number) {}' }),
+  },
+  {
+    name: 'animations of host listeners',
+    changes: ['AnimationsOfHostListeners'],
+    options: { angularCompilerOptions: { typeCheckHostBindings: true } },
+    files: main('', { body: "@HostListener('animate.enter', ['$event']) on(value: number) {}" }),
+  },
+  {
+    name: 'private members',
+    changes: ['PrivateMembersInTemplates'],
+    options: { angularCompilerOptions: { typeCheckHostBindings: true } },
+    files: main('{{ a }} {{ b }} <b value [value]="c"></b>', {
+      imports: 'Value',
+      before: "@Directive({ selector: '[value]' })\nexport class Value { @Input() private value = 0; }",
+      metadata: " host: { '[title]': 'a' },",
+      body: "private a = 'a'; protected b = 1; private c = 'c';",
+    }),
+  },
+
+  // Blocks of templates.
+  {
+    name: 'bindings of elements and structural directives',
+    changes: ['OnlyMicrosyntaxInputs'],
+    files: main('<b *ngIf="true" [ngIf]="1" ngIfElse="a"></b> <b *value [value]="1" a="1"></b>', {
+      imports: 'NgIf, Value',
+      before: "@Directive({ selector: '[value]' })\nexport class Value { @Input() value = ''; @Input() a = 0; }",
+    }),
+  },
+  {
+    name: 'contexts of templates',
+    changes: ['IgnoresTemplateContextGuards'],
+    files: main('<b *dir="1; let a">{{ a }}</b>', {
+      imports: 'Dir',
+      before: `@Directive({ selector: '[dir]' })
+export class Dir {
+  @Input() dir = 0;
+  static ngTemplateContextGuard(dir: string, ctx: any): ctx is {} { return true; }
+}`,
+    }),
+  },
+  {
+    name: '@let declarations',
+    changes: ['WholeLetDeclarations', 'GuideLinks'],
+    files: main('@let a = 1; @let a = 2; <b #c></b> @let c = 3; <b value [(value)]="a"></b>', {
+      imports: 'Value',
+      before: "@Directive({ selector: '[value]' })\nexport class Value { @Input() value = 0; @Output() valueChange = new EventEmitter<number>(); }",
+    }),
+  },
+  {
+    name: 'external templates',
+    changes: ['CategoriesOfExternalTemplates'],
+    options: EXTENDED,
+    files: {
+      'main.html': "<b ([value])=\"a\"></b>\n{{ missing }}\n",
+      'main.ts': `import { Component, Directive, EventEmitter, Input, Output } from '@angular/core';
+@Directive({ selector: '[value]' })
+export class Value { @Input() value = 0; @Output() valueChange = new EventEmitter<number>(); }
+@Component({ selector: 'app-main', imports: [Value], templateUrl: 'main.html' })
+export class Main { a = 1; }
+`,
+    },
+  },
+  {
+    name: 'conditions of defer triggers',
+    changes: ['ConditionsOfDeferTriggers'],
+    files: main('@defer (when f) { a }', { body: 'f() { return true; }' }),
+  },
+  {
+    name: 'loops without track',
+    changes: [],
+    files: main('@for (a of missing) { {{ also }} }'),
+  },
+  {
+    name: 'collections of loops',
+    changes: ['WrappedLoopExpressions'],
+    files: main('@for (a of b && c; track a) { {{ a }} } @for (a of d; track a) { {{ a }} }', {
+      body: 'b: { e: number } | null = null; c = { e: 1 }; d: { e: number } = { e: 1 };',
+    }),
+  },
+
+  // Expressions.
+  {
+    name: 'parentheses',
+    changes: ['ParenthesizedExpressions'],
+    files: main('{{ (s) }} <b [title]="(s)" (click)="(f)"></b>', { body: 's = signal(1); f() {}' }),
+  },
+  {
+    name: 'writes',
+    changes: ['AssignmentsAsBinary', 'WritesInWrittenValues', 'GuideLinks'],
+    files: main(`<b (click)="a.b = 'c'; a['b'] = 'c'"></b> @let l = 1; <b (click)="l = 2"></b>
+@for (x of [1]; track x) { <b (click)="x = 2; a.b = (x = 3)"></b> }`, { body: 'a = { b: 1 };' }),
+  },
+  {
+    name: 'object literals',
+    changes: ['LiteralMapKeySpans'],
+    files: main("<b [value]=\"{ a: 1, 'b': 2, c: 'd' }\"></b> {{ { a: missing } }}", {
+      imports: 'Value',
+      before: "@Directive({ selector: '[value]' })\nexport class Value { @Input() value!: { a: string }; }",
+    }),
+  },
+  {
+    name: 'safe navigation that is not needed',
+    changes: ['SafeNavigationChains'],
+    options: EXTENDED,
+    files: main('{{ a?.b?.c.length }} {{ there?.b.toFixed() }}', {
+      body: "a?: { b?: { c: string } }; there = { b: 1 };",
+    }),
+  },
+  {
+    name: 'properties of events and namespaces of elements',
+    changes: ['EventPropertyErrors', 'NamespacesOfTagNames'],
+    files: main('<b [onclick]="1"></b> <other:b [title]="1"></other:b> <svg:other/>'),
+  },
+  {
+    name: 'safe navigation',
+    changes: ['NativeSafeNavigation', 'NativeSafeCalls', 'SafeNavigationChains', 'DeepSafeNavigationChains'],
+    files: main(`<b [value]="a?.b"></b> <b [value]="f?.()"></b> <b [value]="a?.b.c"></b> <b [value]="a?.b!.c.d"></b>
+<b [value]="a?.['b']"></b> <b [value]="a?.b.f().c"></b> <b [value]="there?.b"></b> <b [value]="is?.()"></b>`, {
+      imports: 'Value',
+      before: "@Directive({ selector: '[value]' })\nexport class Value { @Input() value!: number; }",
+      body: 'a?: { b: { c: { d: number }; f(): { c: number } } }; f?: () => number; there = { b: 1 }; is!: () => number;',
+    }),
+  },
+  {
+    name: 'arrow functions',
+    changes: ['ArrowFunctionParameterSpans'],
+    files: main('{{ retry(attempt => attempt) }} {{ retry((attempt) => () => 1) }}', {
+      body: 'retry(callback: () => number) {}',
+    }),
+  },
+
+  {
+    // A component each, as the parser of a template once repeated all errors before.
+    name: 'syntax',
+    changes: [],
+    files: {
+      'main.ts': `import { Component } from '@angular/core';
+class A { a = 1; o = { a: 1 }; l = [1]; tag(a: TemplateStringsArray) { return 1; } }
+${[
+  '{{ typeof a }}', '{{ `a${a}` }}', "{{ 'a' in o }}", '{{ void a }}', '{{ a ** 2 }}', '{{ tag`a` }}',
+  '{{ { ...o }.a }}', '{{ [...l].length }}', "{{ (/a/g).test('a') }}", '{{ a instanceof A }}',
+  '{{ a = 1 }}', '<b (click)="a += 1"></b>', '<b (click)="a++"></b>', '{{ a }} // {{ a }}',
+]
+  .map((template, index) => {
+    const text = template.replaceAll(/[`$]/g, '\\$&')
+    return `@Component({ template: \`${text}\` }) export class Main${index} extends A {}\n`
+  })
+  .join('')}`,
+    },
+  },
+  {
+    name: 'syntax of blocks',
+    changes: [],
+    files: main(`@switch (a) { @case (1) @case (2) { a } @default never; }
+@if (a) {} @else if (b; as c) { {{ c.d }} } @boundary { a } @error { b }`, { body: "a: 1 | 2 | 3 = 1; b = 'a';" }),
+  },
+
+  // Classes.
+  {
+    name: 'inputs and outputs of the same name',
+    changes: [],
+    files: main('<b [a]="\'c\'"></b>', {
+      imports: 'Two',
+      before: "@Directive({ selector: '[a]' })\nexport class Two { @Input('a') b = 0; @Input('a') c = 0; }",
+    }),
+  },
+  {
+    name: 'what is no class in imports',
+    changes: ['ElementsOfWrongImports', 'ElementsOfNestedImports'],
+    files: {
+      'main.ts': `import { Component } from '@angular/core';
+declare const late: any;
+@Component({ selector: 'app-a', template: '' }) export class A {}
+@Component({ selector: 'app-one', template: '', imports: [A, 'b'] }) export class One {}
+@Component({ selector: 'app-two', template: '', imports: [[A], [A, 'b'], 'c'] }) export class Two {}
+@Component({ selector: 'app-late', template: '', imports: [A, late] }) export class Late {}
+const LIST = [A, 'b'];
+@Component({ selector: 'app-list', template: '', imports: LIST }) export class List {}
+@Component({ selector: 'app-lists', template: '', imports: [LIST] }) export class Lists {}
+`,
+    },
+  },
+  {
+    name: 'the member of a host binding is private',
+    changes: ['NamesOfHostBindingDecorators'],
+    options: { angularCompilerOptions: { typeCheckHostBindings: true } },
+    files: {
+      'main.ts': `import { Directive, HostBinding } from '@angular/core';
+@Directive({ selector: '[one]' }) export class One { @HostBinding('title') private name = 'a'; }
+@Directive({ selector: '[two]' }) export class Two { @HostBinding() private title = 'a'; }
+`,
+    },
+  },
+  {
+    name: 'escapes in host bindings',
+    changes: ['EscapesInHostBindings'],
+    files: main('', { metadata: ` host: { '[title]': '\\'a\\' + missing' },` }),
+  },
+  {
+    name: 'names of the file and the globals',
+    changes: ['SymbolsToExpose'],
+    files: {
+      ...main(
+        '{{ PREFIX }} {{ Exported }} {{ make() }} {{ String }} {{ console }} {{ Shape }} {{ Type }} {{ tools.x }} {{ Later }} {{ missing }}',
+        {
+          before:
+            "import * as tools from './tools'; import { make, Type } from './tools';\n" +
+            "import type { Later } from './tools';\n" +
+            "const PREFIX = 'a'; export const Exported = 1; interface Shape {}",
+        },
+      ),
+      'tools.ts':
+        'export function make() {}\nexport interface Type {}\nexport class Later {}\nexport const x = 1;',
+    },
+  },
+  {
+    name: 'pipes in host bindings',
+    changes: [],
+    files: main('', { metadata: " host: { '[title]': 'a | b' }," }),
+  },
+]

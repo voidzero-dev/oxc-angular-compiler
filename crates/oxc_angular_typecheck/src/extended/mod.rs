@@ -160,7 +160,7 @@ pub struct ExtendedTemplateChecker {
     no_unchecked_indexed_access: bool,
     changes: Changes,
     /// `DOC_PAGE_BASE_URL`
-    doc_page_base_url: String,
+    doc_page_base_url: &'static str,
     /// `EXTENDED_ERROR_DETAILS_PAGE_BASE_URL`
     error_details_page_base_url: String,
 }
@@ -223,9 +223,14 @@ impl ExtendedTemplateChecker {
             template_checks: template_checks.collect(),
             no_unchecked_indexed_access: typescript.no_unchecked_indexed_access,
             changes,
-            doc_page_base_url: doc_page_base_url(angular.version),
+            doc_page_base_url: doc_page_base_url(angular.changes),
             error_details_page_base_url: extended_error_details_page_base_url(angular.version),
         }
+    }
+
+    /// What the version of Angular does like the newest one.
+    pub fn changes(&self) -> Changes {
+        self.changes
     }
 
     /// `getDiagnosticsForComponent`: what the checks find in a template, some of it if the type
@@ -272,7 +277,7 @@ impl ExtendedTemplateChecker {
             category,
             found: &mut found[index],
             changes: self.changes,
-            doc_page_base_url: &self.doc_page_base_url,
+            doc_page_base_url: self.doc_page_base_url,
             error_details_page_base_url: &self.error_details_page_base_url,
         }
     }

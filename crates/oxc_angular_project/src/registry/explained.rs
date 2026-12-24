@@ -7,6 +7,8 @@
 //! [`lists`](super::lists) finds that a list has an error. Then its expression is evaluated again
 //! with [`explain`], for the exact element and for the trace.
 
+use oxc_angular_binder::changes::{Change, Changes};
+
 use super::errors::COMPONENT_UNKNOWN_IMPORT;
 use crate::diagnostics::{Diagnostic, RelatedInformation};
 use crate::ids::ClassId;
@@ -28,7 +30,8 @@ pub(super) fn component_imports(
         Err(error) => vec![error.clone()],
         Ok(value) => {
             let mut diagnostics = Vec::new();
-            flatten(value, &explanation.shape, message, &mut diagnostics);
+            let changes = project.options().changes;
+            flatten(value, &explanation.shape, message, changes, &mut diagnostics);
             diagnostics
         }
     }
@@ -58,17 +61,29 @@ pub(super) fn trace(project: &Project, class: ClassId, place: Place) -> Vec<Rela
 }
 
 /// `validateAndFlattenComponentImports`
-fn flatten(value: &Explained, shape: &Shape, message: &str, diagnostics: &mut Vec<Diagnostic>) {
+fn flatten(
+    value: &Explained,
+    shape: &Shape,
+    message: &str,
+    changes: Changes,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     let Explained::Array(values) = value else {
         diagnostics.push(value.wrong_type(shape.node, message));
         return;
     };
-    let elements = shape.elements.as_ref().filter(|elements| elements.len() == values.len());
+    let is_in_nested = changes.has(Change::ElementsOfNestedImports);
+    let is_flat = || !values.iter().any(|value| matches!(value, Explained::Array(_)));
+    let elements = shape.elements.as_ref().filter(|elements| {
+        elements.len() == values.len()
+            && (is_in_nested || changes.has(Change::ElementsOfWrongImports) && is_flat())
+    });
     for (index, entry) in values.iter().enumerate() {
         let element = elements.map(|elements| &elements[index]);
         match entry {
             Explained::Array(_) => {
-                flatten(entry, element.unwrap_or(shape), message, diagnostics);
+                let element = element.unwrap_or(shape);
+                flatten(entry, element, message, changes, diagnostics);
             }
             Explained::Reference(reference) => {
                 if !matches!(reference.target, Target::Class(_)) {
@@ -83,7 +98,10 @@ fn flatten(value: &Explained, shape: &Shape, message: &str, diagnostics: &mut Ve
                 diagnostics.push(module_with_providers(shape.node));
             }
             // `getDiagnosticOrigin`
-            Explained::Dynamic(dynamic) if shape.node.contains(dynamic.node) => {
+            Explained::Dynamic(dynamic)
+                if shape.node.contains(dynamic.node) && is_in_nested
+                    || !is_in_nested && changes.has(Change::ElementsOfWrongImports) =>
+            {
                 diagnostics.push(entry.wrong_type(dynamic.node, message));
             }
             _ => diagnostics.push(match element {

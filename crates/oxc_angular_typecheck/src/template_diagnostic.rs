@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use oxc_angular_binder::changes::Change;
 use oxc_angular_binder::offsets::SourceRange;
 
 use crate::check_file::{
@@ -41,7 +42,7 @@ pub fn make_template_diagnostic(
         // indicating it's not the TS file being displayed, but a template.
         // For external templates, the HTML filename is used.
         TemplateMapping::Indirect(template) | TemplateMapping::External(template) => {
-            (&template.text, Some(template.node))
+            (&template.text, Some((template.node, template.changes)))
         }
     };
 
@@ -57,8 +58,9 @@ pub fn make_template_diagnostic(
     });
     let mut related: Vec<RelatedInformation> = related.chain(deprecated).collect();
 
-    if let Some(node) = node {
+    if let Some((node, changes)) = node {
         let kind = match category {
+            _ if !changes.has(Change::CategoriesOfExternalTemplates) => "Error",
             Category::Warning => "Warning",
             Category::Suggestion => "Suggestion",
             Category::Message => "Message",

@@ -1,5 +1,6 @@
 //! Ported from `@angular/compiler`, `src/typecheck/ops/signal_forms.ts`.
 
+use oxc_angular_binder::changes::{Change, Changes};
 use oxc_angular_binder::t2_api::DirectiveOwner;
 use oxc_angular_compiler::AngularExpression;
 use oxc_angular_compiler::ast::expression::BindingType;
@@ -58,11 +59,24 @@ fn is_form_control_optional_field(name: &str) -> bool {
     matches!(name, "max" | "maxLength" | "min" | "minLength")
 }
 
-/// The binding `[formField]` of a node.
-fn field_binding<'t, 'a>(node: DirectiveOwner<'t, 'a>) -> Option<&'t R3BoundAttribute<'a>> {
-    inputs_of(node)
-        .iter()
-        .find(|input| input.binding_type == BindingType::Property && input.name == "formField")
+/// The binding `[formField]` of a node, which was `[field]` before.
+fn field_binding<'t, 'a>(
+    tcb: &Context<'_, 't, 'a>,
+    node: DirectiveOwner<'t, 'a>,
+) -> Option<&'t R3BoundAttribute<'a>> {
+    let changes = tcb.config.changes;
+    inputs_of(node).iter().find(|input| {
+        input.binding_type == BindingType::Property && is_field_input(&input.name, changes)
+    })
+}
+
+/// Whether the directive of signal forms has the input `name`.
+fn is_field_input(name: &str, changes: Changes) -> bool {
+    match name {
+        "formField" => changes.has(Change::FormFieldDirective),
+        "field" => changes.has(Change::SignalForms) && !changes.has(Change::NoFieldDirective),
+        _ => false,
+    }
 }
 
 /// A `TcbOp` which constructs an instance of the signal forms `FormField` directive on a native
@@ -100,7 +114,11 @@ impl TcbNativeFieldOp<'_, '_> {
 
     /// The type that the value of the field must have. `None` signals the invariant check for
     /// text-like inputs.
-    fn get_expected_type_from_dom_node(&self, has_dynamic_type: bool) -> Option<&'static str> {
+    fn get_expected_type_from_dom_node(
+        &self,
+        has_dynamic_type: bool,
+        changes: Changes,
+    ) -> Option<&'static str> {
         match self.node.name.as_str() {
             // `<textarea>` and `<select>` are always strings.
             "textarea" | "select" => return Some("string"),
@@ -110,12 +128,18 @@ impl TcbNativeFieldOp<'_, '_> {
         match self.input_type {
             Some("checkbox") => Some("boolean"),
             Some("radio") => Some("string"),
-            Some("number" | "range" | "datetime-local") => Some("string | number | null"),
+            Some("number" | "range" | "datetime-local") => {
+                Some(if changes.has(Change::NullInNumberInputs) {
+                    "string | number | null"
+                } else {
+                    "string | number"
+                })
+            }
             Some("date" | "month" | "time" | "week") => Some("string | number | Date | null"),
             // If the type is dynamic, check it as if it can be any of the types above.
             _ if has_dynamic_type => Some("string | number | boolean | Date | null"),
-            Some("text") | None => None,
-            Some(_) => Some("string"),
+            Some("text") | None if changes.has(Change::NumbersInTextInputs) => None,
+            _ => Some("string"),
         }
     }
 }
@@ -127,14 +151,15 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbNativeFieldOp<'t, 'a> {
         let node = DirectiveOwner::Element(self.node);
         // There is no binding only if there's something like `<input formField="static"/>`
         // which will be caught by the input type checking of the `FormField` directive.
-        let field_binding = field_binding(node)?;
+        let field_binding = field_binding(tcb, node)?;
 
         let has_dynamic_type = self.has_dynamic_type();
         check_unsupported_field_bindings(node, tcb, |name| {
             self.is_unsupported_binding_field(name, has_dynamic_type)
         });
 
-        let expected_type = self.get_expected_type_from_dom_node(has_dynamic_type);
+        let expected_type =
+            self.get_expected_type_from_dom_node(has_dynamic_type, tcb.config.changes);
 
         // Create a variable with the expected type and check that the field value is assignable,
         // e.g. `var t1 = null! as string | number; t1 = f().value()`.
@@ -211,7 +236,7 @@ pub(crate) fn expand_bound_attributes_for_field<'t, 'a>(
     custom_form_control_type: Option<CustomFormControlType>,
     bound_attributes: &mut Vec<TcbBoundAttribute<'t, 'a>>,
 ) {
-    let Some(field_binding) = field_binding(node) else { return };
+    let Some(field_binding) = field_binding(tcb, node) else { return };
     let primary_input = match custom_form_control_type {
         Some(CustomFormControlType::Value) => Some("value"),
         Some(CustomFormControlType::Checkbox) => Some("checked"),
@@ -297,10 +322,15 @@ impl<'t, 'a> SyntheticFieldValue<'t, 'a> {
     }
 }
 
-fn is_field_directive(meta: &TcbDirectiveMetadata<'_>) -> bool {
+fn is_field_directive(meta: &TcbDirectiveMetadata<'_>, changes: Changes) -> bool {
     // Fast path, relevant for all external users, and a slightly slower, but more accurate path.
     // Fallback for internal / local compilation where we don't have the exact module.
-    meta.name == "FormField"
+    let is_field = match meta.name {
+        "FormField" => changes.has(Change::FormFieldDirective),
+        "Field" => changes.has(Change::SignalForms) && !changes.has(Change::NoFieldDirective),
+        _ => false,
+    };
+    is_field
         && (meta.reference.module_name == Some("@angular/forms/signals")
             || meta.has_ng_field_directive)
 }
@@ -323,9 +353,10 @@ pub(crate) fn native_field<'t, 'a>(
     dir: &TcbDirectiveMetadata<'_>,
     node: DirectiveOwner<'t, 'a>,
     all_directive_matches: &[&TcbDirectiveMetadata<'_>],
+    changes: Changes,
 ) -> Option<&'t R3Element<'a>> {
     // Only applies to the `FormField` directive.
-    if !is_field_directive(dir) {
+    if !is_field_directive(dir, changes) {
         return None;
     }
 
@@ -358,7 +389,11 @@ pub(crate) fn check_unsupported_field_bindings<'t, 'a>(
 ) {
     for input in inputs_of(node) {
         let is_unsupported = match input.binding_type {
-            BindingType::Property | BindingType::TwoWay => is_unsupported(&input.name),
+            BindingType::Property => is_unsupported(&input.name),
+            BindingType::TwoWay => {
+                tcb.config.changes.has(Change::TwoWayBindingsOfFormFields)
+                    && is_unsupported(&input.name)
+            }
             BindingType::Attribute => is_unsupported(&input.name.to_lowercase()),
             _ => false,
         };
@@ -402,10 +437,14 @@ fn has_model_input(name: &str, event_name: &str, meta: &TcbDirectiveMetadata<'_>
 ///
 /// A node is a form control if it has a matching `FormField` directive, and no other directives
 /// match the `field` input.
-pub(crate) fn is_form_control(all_directive_matches: &[&TcbDirectiveMetadata<'_>]) -> bool {
+pub(crate) fn is_form_control(
+    all_directive_matches: &[&TcbDirectiveMetadata<'_>],
+    changes: Changes,
+) -> bool {
+    let input = if changes.has(Change::FormFieldDirective) { "formField" } else { "field" };
     let mut matches = all_directive_matches
         .iter()
-        .filter(|meta| meta.inputs.has_binding_property_name("formField"))
+        .filter(|meta| meta.inputs.has_binding_property_name(input))
         .peekable();
-    matches.peek().is_some() && matches.all(|meta| is_field_directive(meta))
+    matches.peek().is_some() && matches.all(|meta| is_field_directive(meta, changes))
 }

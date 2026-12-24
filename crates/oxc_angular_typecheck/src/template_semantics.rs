@@ -4,19 +4,27 @@
 
 use std::sync::Arc;
 
+use oxc_angular_binder::changes::{Change, Changes};
 use oxc_angular_binder::t2_api::TemplateEntity;
 use oxc_angular_compiler::ast::expression::{AngularExpression, ParsedEventType, PropertyRead};
 use oxc_angular_compiler::ast::r3::{R3BoundEvent, R3Directive, R3Node};
 
 use crate::check_file::{FindingPlace, RelatedMessage, TemplateFinding};
-use crate::diagnostic::{Category, ng_error_code};
+use crate::diagnostic::{Category, NO_CODE, ng_error_code};
 use crate::errors::code::WRITE_TO_READ_ONLY_VARIABLE;
 use crate::extended::{CheckedTemplate, is_update_operation};
 use crate::probe::{Candidate, Probe, Question};
 use crate::source_text::SourceText;
 
-/// ngtsc calls `ngErrorCode` twice for this one, so it prints `NG998005`.
-const CODE: u32 = ng_error_code(WRITE_TO_READ_ONLY_VARIABLE).unsigned_abs();
+/// ngtsc calls `ngErrorCode` twice for this one, so it prints `NG998005`. Before it did arithmetic
+/// there it parsed `-99-998005`, of which only `-99` is a number: it printed `TS-99`.
+fn code_of_illegal_write(changes: Changes) -> u32 {
+    if changes.has(Change::GuideLinks) {
+        ng_error_code(WRITE_TO_READ_ONLY_VARIABLE).unsigned_abs()
+    } else {
+        NO_CODE
+    }
+}
 
 /// `TemplateSemanticsChecker.getDiagnosticsForComponent`: what is wrong with a template, some of it
 /// if the type checker agrees. `source` is the file of the component.
@@ -24,7 +32,9 @@ pub fn get_diagnostics_for_component(
     template: &CheckedTemplate<'_, '_>,
     source: &Arc<SourceText>,
 ) -> Vec<Candidate> {
-    let mut visitor = TemplateSemanticsVisitor { template, source, diagnostics: Vec::new() };
+    let changes = template.changes;
+    let mut visitor =
+        TemplateSemanticsVisitor { template, source, changes, diagnostics: Vec::new() };
     visitor.visit_all(template.nodes);
     visitor.diagnostics
 }
@@ -33,6 +43,7 @@ pub fn get_diagnostics_for_component(
 struct TemplateSemanticsVisitor<'c, 't, 'a> {
     template: &'c CheckedTemplate<'t, 'a>,
     source: &'c Arc<SourceText>,
+    changes: Changes,
     diagnostics: Vec<Candidate>,
 }
 
@@ -142,6 +153,14 @@ impl<'a> TemplateSemanticsVisitor<'_, '_, 'a> {
             self.check_for_illegal_write_in_event_binding(written, context);
         }
         // Always recurse since the right-hand side may contain other writes (e.g. `prop = y++`).
+        // Between the time when writes had a class of their own and the one with update operators
+        // nobody thought of that.
+        if matches!(written, Some(AngularExpression::PropertyRead(_)))
+            && self.changes.has(Change::AssignmentsAsBinary)
+            && !self.changes.has(Change::WritesInWrittenValues)
+        {
+            return;
+        }
         ast.for_each_child(|child| self.expression(child, context));
         // Only check top-level property reads inside two-way bindings for illegal assignments.
         if context.event_type == ParsedEventType::TwoWay
@@ -207,6 +226,9 @@ impl<'a> TemplateSemanticsVisitor<'_, '_, 'a> {
             TemplateEntity::Variable(variable) => {
                 offsets.moved_span(variable.value_span.unwrap_or(variable.source_span))
             }
+            TemplateEntity::LetDeclaration(declaration) => {
+                offsets.span(self.changes.let_declaration_span(declaration))
+            }
             _ => offsets.span(target.source_span()),
         };
         TemplateFinding {
@@ -214,7 +236,7 @@ impl<'a> TemplateSemanticsVisitor<'_, '_, 'a> {
             place: FindingPlace::Template,
             span: offsets.span(expression_node.handler_span),
             category: Category::Error,
-            code: CODE,
+            code: code_of_illegal_write(self.changes),
             message,
             related: vec![RelatedMessage {
                 text: format!("'{}' is declared here.", target.name()),

@@ -1,5 +1,6 @@
 //! Ported from `@angular/compiler`, `src/typecheck/ops/expression.ts`.
 
+use oxc_angular_binder::changes::Change;
 use oxc_angular_binder::t2_api::TemplateEntity;
 use oxc_angular_compiler::AngularExpression;
 use oxc_angular_compiler::ast::expression::{AbsoluteSourceSpan, BindingPipe, PropertyRead};
@@ -84,6 +85,9 @@ impl<'t, 'a> TcbOp<'t, 'a> for TcbConditionOp<'t, 'a> {
     const OPTIONAL: bool = false;
 
     fn execute(self, tcb: &mut Context<'_, 't, 'a>, scope: Scope) -> Option<TcbIdentifier> {
+        if !tcb.config.changes.has(Change::ConditionsOfDeferTriggers) {
+            return TcbExpressionOp { expression: self.expression }.execute(tcb, scope);
+        }
         // Wrap in an if-statement to enable TS2774 for uninvoked signals/functions.
         let mut source = String::from("if (");
         push_tcb_expression(self.expression, &mut source, tcb, scope).push_to(&mut source);
@@ -183,6 +187,7 @@ impl<'r, 'c, 't, 'a> TcbExpressionTranslator<'r, 'c, 't, 'a> {
     fn resolve_write(
         &mut self,
         target: &'t AngularExpression<'a>,
+        operation: AbsoluteSourceSpan,
         out: &mut String,
         start: &str,
         push_end: impl FnOnce(&mut Self, &mut String),
@@ -197,7 +202,8 @@ impl<'r, 'c, 't, 'a> TcbExpressionTranslator<'r, 'c, 't, 'a> {
         out.push('(');
         out.push_str(start);
         self.scope.push_entity(self.tcb, entity, out);
-        let mut comments = self.span(read.source_span);
+        let is_binary = self.tcb.config.changes.has(Change::AssignmentsAsBinary);
+        let mut comments = self.span(if is_binary { read.source_span } else { operation });
         comments.push_to(out);
         push_end(self, out);
         out.push(')');
@@ -207,7 +213,12 @@ impl<'r, 'c, 't, 'a> TcbExpressionTranslator<'r, 'c, 't, 'a> {
         // auto-generated TCB variable name.
         if let TemplateEntity::LetDeclaration(declaration) = entity {
             comments.ignores_diagnostics = true;
-            self.tcb.oob_recorder.illegal_write_to_let_declaration(self.tcb.id, read, declaration);
+            self.tcb.oob_recorder.illegal_write_to_let_declaration(
+                self.tcb.id,
+                read,
+                operation,
+                declaration,
+            );
         }
         Some(comments)
     }
@@ -384,14 +395,16 @@ impl<'t, 'a> ExpressionResolver<'t, 'a> for TcbExpressionTranslator<'_, '_, 't, 
                 self.resolve_property_read(ast, read, out)
             }
             AngularExpression::Binary(binary) if binary.operation.is_assignment() => self
-                .resolve_write(&binary.left, out, "", |this, out| {
+                .resolve_write(&binary.left, binary.source_span, out, "", |this, out| {
                     out.push_str(" = ");
                     this.print(&binary.right, out);
                 }),
             AngularExpression::Unary(unary) if unary.operator.is_update() => {
                 let operator = unary.operator.as_str();
                 let (start, end) = if unary.is_prefix { (operator, "") } else { ("", operator) };
-                self.resolve_write(&unary.expr, out, start, |_, out| out.push_str(end))
+                self.resolve_write(&unary.expr, unary.source_span, out, start, |_, out| {
+                    out.push_str(end)
+                })
             }
             // AST instances representing variables and references look very similar to property
             // reads or method calls from the component context: both have the shape

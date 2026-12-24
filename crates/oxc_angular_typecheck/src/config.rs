@@ -100,6 +100,8 @@ pub struct Config {
     installed_typescript: Option<TypeScriptVersion>,
     /// Whether `import * as f` of a function can be called, as without `esModuleInterop`.
     pub(crate) calls_namespace_imports: bool,
+    /// See [`Self::toggle_change`].
+    toggled: Vec<Change>,
     /// The directory that relative paths start at.
     pub(crate) current_directory: String,
     /// Holds the parsed files and what `command_line` points to.
@@ -145,7 +147,9 @@ impl Config {
             Ok((mut command_line, angular)) => {
                 flags.extend(angular.iter().filter_map(|(name, value)| {
                     let is_flag = matches!(value, CompilerOptionsValue::Bool(_));
-                    is_flag.then(|| (name.clone(), value.clone()))
+                    let is_paths =
+                        name == "paths" && matches!(value, CompilerOptionsValue::Object(_));
+                    (is_flag || is_paths).then(|| (name.clone(), value.clone()))
                 }));
                 let angular = NgCompilerOptions::from_json(&angular);
                 let errors = std::mem::take(&mut command_line.errors);
@@ -159,6 +163,7 @@ impl Config {
             command_line.compiler_options().map_or_default(|options| (*options).clone());
         // `readConfiguration` gives TypeScript the options of `angularCompilerOptions` as if they
         // were of the command line. Those that take a word or a path are no use to it like that.
+        // `paths` start at the `baseUrl` or the current directory then.
         for (name, value) in &flags {
             tsrs_tsoptions::parse_compiler_options(name, value, &mut options);
         }
@@ -179,6 +184,7 @@ impl Config {
             parsed: (options, errors),
             installed_typescript,
             calls_namespace_imports: false,
+            toggled: Vec::new(),
             current_directory: host.current_directory,
             region,
         };
@@ -192,8 +198,18 @@ impl Config {
     pub fn set_angular_version(&mut self, installed: Option<AngularVersion>) {
         let version = self.angular.angular_core_version.as_deref();
         self.angular.version = version.and_then(AngularVersion::parse).or(installed);
-        self.angular.changes = Changes::of(self.angular.version);
+        self.angular.changes = self
+            .toggled
+            .iter()
+            .fold(Changes::of(self.angular.version), |it, &change| it.toggle(change));
         self.follow_typescript();
+    }
+
+    /// Turns a change of Angular around, for the version that is set after this: tests see with it
+    /// that something depends on the change.
+    #[doc(hidden)]
+    pub fn toggle_change(&mut self, change: Change) {
+        self.toggled.push(change);
     }
 
     /// The compiler options, after options that TypeScript 7 does not have were replaced.
@@ -420,8 +436,7 @@ fn use_defaults_of_typescript_5(options: &mut CompilerOptions) {
             ModuleKind::COMMON_JS
         };
     }
-    let is_node_or_preserve =
-        (ModuleKind::NODE16..=ModuleKind::PRESERVE).contains(&options.module);
+    let is_node_or_preserve = (ModuleKind::NODE16..=ModuleKind::PRESERVE).contains(&options.module);
     if options.module_resolution == ModuleResolutionKind::UNKNOWN && !is_node_or_preserve {
         options.module_resolution = if options.module == ModuleKind::COMMON_JS {
             ModuleResolutionKind::NODE10
@@ -641,6 +656,8 @@ pub struct NgCompilerOptions {
     pub strict_context_generics: Option<bool>,
     pub strict_literal_types: Option<bool>,
     pub strict_unknown_elements: Option<bool>,
+    /// `strictNgTemplateTypes`.
+    pub strict_ng_template_types: Option<bool>,
     pub strict_standalone: Option<bool>,
     pub strict_injection_parameters: Option<bool>,
     pub type_check_host_bindings: Option<bool>,
@@ -721,6 +738,7 @@ impl NgCompilerOptions {
             strict_context_generics: flag("strictContextGenerics"),
             strict_literal_types: flag("strictLiteralTypes"),
             strict_unknown_elements: flag("strictUnknownElements"),
+            strict_ng_template_types: flag("strictNgTemplateTypes"),
             strict_standalone: flag("strictStandalone"),
             strict_injection_parameters: flag("strictInjectionParameters"),
             type_check_host_bindings: flag("typeCheckHostBindings"),
@@ -839,8 +857,12 @@ impl NgCompilerOptions {
             check_type_of_output_events: or_strict(self.strict_output_event_types),
             check_type_of_animation_events: or_strict(self.strict_output_event_types),
             check_type_of_dom_events: or_strict(self.strict_dom_event_types),
-            check_unclaimed_event_names: self.strict_unclaimed_event_names.unwrap_or(false),
-            check_unknown_elements: self.strict_unknown_elements.unwrap_or(false),
+            check_unclaimed_event_names: self.strict_unclaimed_event_names == Some(true)
+                && self.changes.has(Change::UnclaimedEventNames),
+            check_unknown_elements: self.strict_unknown_elements == Some(true)
+                && self.changes.has(Change::UnknownElementTypes),
+            check_type_of_ng_template_bindings: self.strict_ng_template_types == Some(true)
+                && self.changes.has(Change::NgTemplateTypes),
             check_type_of_dom_references: or_strict(self.strict_dom_local_ref_types),
             // Non-DOM references have the correct type in View Engine so there is no strictness
             // flag.
@@ -929,7 +951,7 @@ One of the following actions is required:
 
 More information about the template type checking compiler options can be found in the documentation:
 {}/tools/cli/template-typecheck",
-                doc_page_base_url(options.version)
+                doc_page_base_url(options.changes)
             ),
         );
     }

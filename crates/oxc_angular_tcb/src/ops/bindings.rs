@@ -1,11 +1,13 @@
 //! Ported from `@angular/compiler`, `src/typecheck/ops/bindings.ts`.
 
+use oxc_angular_binder::changes::Change;
+use oxc_angular_binder::directive_matching::CssSelector;
 use oxc_angular_binder::offsets::SourceRange;
-use oxc_angular_binder::t2_api::{DirectiveOwner, ElementOrTemplate};
+use oxc_angular_binder::t2_api::{DirectiveOwner, ElementOrTemplate, MatchSource};
 use oxc_angular_compiler::AngularExpression;
 use oxc_angular_compiler::ast::expression::BindingType;
 use oxc_angular_compiler::ast::r3::{
-    R3BoundAttribute, R3BoundEvent, R3TemplateAttr, R3TextAttribute,
+    R3BoundAttribute, R3BoundEvent, R3Template, R3TemplateAttr, R3TextAttribute,
 };
 use oxc_angular_compiler::parser::html::split_ns_name;
 
@@ -52,6 +54,16 @@ impl Claimed<'_> {
         self.directives().any(|directive| directive.outputs.has_binding_property_name(name))
     }
 
+    /// Whether the selector of a directive has an attribute of that name.
+    pub(crate) fn has_selector_attribute(&self, name: &str) -> bool {
+        self.directives()
+            .filter(|directive| directive.match_source == MatchSource::Selector)
+            .filter_map(|directive| directive.selector)
+            .flat_map(CssSelector::parse)
+            // Names and values take turns.
+            .any(|selector| selector.attrs.iter().step_by(2).any(|attribute| attribute == name))
+    }
+
     fn directives(&self) -> impl Iterator<Item = &TcbDirectiveMetadata<'_>> {
         self.0.iter().flat_map(|directives| directives.iter().copied())
     }
@@ -93,6 +105,12 @@ pub(crate) fn outputs_of<'t, 'a>(node: DirectiveOwner<'t, 'a>) -> &'t [R3BoundEv
 /// `isNgTemplate` of `ml_parser/tags.ts`.
 pub(crate) fn is_ng_template(tag_name: &str) -> bool {
     split_ns_name(tag_name).1 == "ng-template"
+}
+
+/// Whether a template is an explicitly written `<ng-template>` element (as opposed to a structural
+/// directive's microsyntax which also gets converted into a template).
+pub(crate) fn is_explicit_ng_template(template: &R3Template<'_>) -> bool {
+    template.tag_name.as_deref().is_some_and(is_ng_template)
 }
 
 pub(crate) fn get_bound_attributes<'t, 'a>(
@@ -139,7 +157,8 @@ pub(crate) fn get_bound_attributes<'t, 'a>(
         _ => None,
     };
     // The inputs and attributes of a `*directive` are those of the element that has it.
-    if template.is_none_or(|node| node.tag_name.as_deref().is_some_and(is_ng_template)) {
+    let has_only_microsyntax = tcb.config.changes.has(Change::OnlyMicrosyntaxInputs);
+    if !has_only_microsyntax || template.is_none_or(is_explicit_ng_template) {
         bound_inputs.extend(inputs_of(node).iter().filter_map(|attr| bound(attr, false)));
         bound_inputs.extend(attributes_of(node).iter().filter_map(|attr| text(attr, false)));
     }

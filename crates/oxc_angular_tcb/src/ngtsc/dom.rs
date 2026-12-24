@@ -1,15 +1,14 @@
 //! Ported from `@angular/compiler-cli`, `src/ngtsc/typecheck/src/dom.ts`.
 
+use oxc_angular_binder::changes::{Change, Changes};
 use oxc_angular_binder::dom_element_schema::{DomElementSchemaRegistry, SchemaMetadata};
 use oxc_angular_binder::offsets::SourceRange;
 use oxc_angular_compiler::ast::r3::R3HostElement;
+use oxc_angular_compiler::parser::html::split_ns_name;
 
 use super::diagnostics::{Category, Diagnostic, ErrorCode, Source};
 use crate::api::TypeCheckId;
 use crate::schema::DomSchemaChecker;
-
-/// The registry has no state.
-const REGISTRY: DomElementSchemaRegistry = DomElementSchemaRegistry;
 
 /// Checks non-Angular elements and properties against the `DomElementSchemaRegistry`, a schema
 /// maintained by the Angular team via extraction from a browser IDL.
@@ -18,9 +17,15 @@ pub struct RegistryDomSchemaChecker<'d> {
     pub diagnostics: &'d mut Vec<Diagnostic>,
     /// The place of the class in the check file.
     pub block: u32,
+    /// What the version of Angular changed.
+    pub changes: Changes,
 }
 
 impl RegistryDomSchemaChecker<'_> {
+    fn registry(&self) -> DomElementSchemaRegistry {
+        DomElementSchemaRegistry::new(self.changes)
+    }
+
     fn push(&mut self, code: ErrorCode, source: Source, span: SourceRange, message: String) {
         self.diagnostics.push(Diagnostic {
             block: self.block,
@@ -68,7 +73,7 @@ impl DomSchemaChecker for RegistryDomSchemaChecker<'_> {
         // We need to strip it before handing it over to the registry because all HTML tag names
         // in the registry are without a namespace.
         let name = tag_name.strip_prefix(":xhtml:").unwrap_or(tag_name);
-        if REGISTRY.has_element(name, schemas) {
+        if self.registry().has_element(name, schemas) {
             return;
         }
         let schemas = format!("'{}.schemas'", decorator(host_is_standalone));
@@ -100,13 +105,18 @@ impl DomSchemaChecker for RegistryDomSchemaChecker<'_> {
         schemas: &[SchemaMetadata],
         host_is_standalone: bool,
     ) {
-        if let Some(message) = REGISTRY.validate_property(name) {
+        if let Some(message) = self.registry().validate_property(name) {
             self.push(ErrorCode::SchemaInvalidAttribute, Source::Template, span, message);
             return;
         }
-        if REGISTRY.has_property(tag_name, name, schemas) {
+        if self.registry().has_property(tag_name, name, schemas) {
             return;
         }
+        let tag_name = if self.changes.has(Change::LocalNamesOfTags) {
+            split_ns_name(tag_name).1
+        } else {
+            tag_name
+        };
         let decorator = decorator(host_is_standalone);
         let any = format!(
             "To allow any property add 'NO_ERRORS_SCHEMA' to the '{decorator}.schemas' of this \
@@ -148,7 +158,7 @@ impl DomSchemaChecker for RegistryDomSchemaChecker<'_> {
         // element, regardless of its tag. Some native events do have camelCase names (e.g. the
         // vendor-prefixed `webkitAnimationEnd`, which the schema stores in lowercase), so they have
         // to be exempted explicitly.
-        if REGISTRY.is_known_event_of_any_element(event_name) {
+        if self.registry().is_known_event_of_any_element(event_name) {
             return;
         }
         // `CUSTOM_ELEMENTS_SCHEMA` signals that custom elements are in use, whose custom events may
@@ -183,9 +193,10 @@ impl DomSchemaChecker for RegistryDomSchemaChecker<'_> {
         span: SourceRange,
         schemas: &[SchemaMetadata],
     ) {
-        let message = REGISTRY.validate_property(name).or_else(|| {
+        let message = self.registry().validate_property(name).or_else(|| {
             let mut tag_names = element.tag_names.iter();
-            let tag_name = tag_names.find(|tag| !REGISTRY.has_property(tag, name, schemas))?;
+            let tag_name =
+                tag_names.find(|tag| !self.registry().has_property(tag, name, schemas))?;
             Some(unknown_property(tag_name, name))
         });
         if let Some(message) = message {

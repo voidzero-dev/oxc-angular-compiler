@@ -76,7 +76,7 @@
 
 ### ngtsc: ngtsc behavioral tests cycle detection should detect a simple cycle and fatally error if doing partial-compilation
 @@ -1,2 +0,0 @@
--Error NG3003 at /cyclic.ts:59+193: One or more import cycles would need to be created to compile this component, which is not supported by the current compiler configuration. Find more at https://v22.angular.dev/errors/NG3003
+-Error NG3003 at /cyclic.ts:59+193: One or more import cycles would need to be created to compile this component, which is not supported by the current compiler configuration. Find more at https://next.angular.dev/errors/NG3003
 -  - Message TS0 at /test.ts:119+185: The component 'CyclicComponent' is used in the template but importing it would create a cycle: /cyclic.ts -> /test.ts -> /cyclic.ts
 
 ### ngtsc: ngtsc behavioral tests aliasing re-exports should error when two directives with the same declared name are exported from the same NgModule

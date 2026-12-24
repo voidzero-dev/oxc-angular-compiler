@@ -30,7 +30,7 @@ pub fn visit_node<'a>(ctx: &mut TemplateContext<'_, '_, 'a>, visited: VisitedNod
         // Interpolations like `{{ mySignal }}`.
         VisitedNode::Expression(AngularExpression::Interpolation(node)) => {
             for item in &node.expressions {
-                build_diagnostic_for_signal(ctx, without_not(item, changes));
+                build_diagnostic_for_signal(ctx, without_not(ctx.parsed(item), changes));
             }
         }
         // Skip the check if any directive of the template has an input with the name.
@@ -103,13 +103,13 @@ fn check_bound_attribute<'a>(
 /// `getPropertyReads`, and a check for each.
 fn check_property_reads<'a>(ctx: &mut TemplateContext<'_, '_, 'a>, node: &AngularExpression<'a>) {
     let has_nested = ctx.changes.has(Change::SignalsInNestedExpressions);
-    match node {
+    match ctx.parsed(node) {
         // Handle unary negation, such as `!mySignal`.
-        AngularExpression::PrefixNot(_) => {
+        node @ AngularExpression::PrefixNot(_) => {
             build_diagnostic_for_signal(ctx, without_not(node, ctx.changes));
         }
         // Handle direct reads, such as `mySignal`.
-        AngularExpression::PropertyRead(_) => build_diagnostic_for_signal(ctx, node),
+        node @ AngularExpression::PropertyRead(_) => build_diagnostic_for_signal(ctx, node),
         // Handle ternary expressions, such as `flag ? mySignal : otherSignal`.
         AngularExpression::Conditional(node) if has_nested => {
             check_property_reads(ctx, &node.condition);

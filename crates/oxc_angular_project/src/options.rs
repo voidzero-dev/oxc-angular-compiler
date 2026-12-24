@@ -1,5 +1,6 @@
 //! The options of a project that decide what its metadata is.
 
+use oxc_angular_binder::changes::Changes;
 use oxc_angular_compiler::AngularVersion;
 
 /// Options of the `angularCompilerOptions` and `compilerOptions` that the metadata and the way to
@@ -12,6 +13,8 @@ pub struct Options {
     /// The version of `@angular/core`; `None` for the newest. Before 19, a class without
     /// `standalone` is not standalone.
     pub angular_version: Option<AngularVersion>,
+    /// What the version changed in the errors.
+    pub changes: Changes,
     /// The default of `@Component.preserveWhitespaces`.
     pub preserve_whitespaces: bool,
     /// `strictInjectionParameters`

@@ -5,7 +5,7 @@ use oxc_angular_binder::offsets::{OffsetMap, SourceRange};
 use oxc_angular_binder::t2_api::{
     BindingKind, BindingNode, DirectiveOwner, ElementOrTemplate, ElementTrigger, TemplateEntity,
 };
-use oxc_angular_compiler::ast::expression::{BindingPipe, PropertyRead};
+use oxc_angular_compiler::ast::expression::{AbsoluteSourceSpan, BindingPipe, PropertyRead};
 use oxc_angular_compiler::ast::r3::{
     R3BoundAttribute, R3BoundEvent, R3Directive, R3Element, R3ForLoopBlock, R3HostElement,
     R3LetDeclaration, R3Reference, R3Variable,
@@ -268,6 +268,7 @@ impl OutOfBandDiagnosticRecorder for OutOfBandCalls<'_> {
         &mut self,
         _: TypeCheckId<'_>,
         node: &PropertyRead<'_>,
+        _: AbsoluteSourceSpan,
         target: &R3LetDeclaration<'_>,
     ) {
         let node = self.printer.property_read_name(node);

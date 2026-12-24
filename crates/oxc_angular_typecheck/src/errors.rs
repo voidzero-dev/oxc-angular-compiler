@@ -9,16 +9,11 @@ use oxc_angular_compiler::AngularVersion;
 use crate::diagnostic::{Diagnostic, ng_code};
 
 /// `DOC_PAGE_BASE_URL`: where the documentation of a version is.
-pub fn doc_page_base_url(version: Option<AngularVersion>) -> String {
-    let changes = Changes::of(version);
-    match version {
-        Some(_) if !changes.has(Change::VersionedDocumentation) => {
-            "https://angular.dev".to_string()
-        }
-        Some(version) if !changes.has(Change::NextDocumentation) => {
-            format!("https://v{}.angular.dev", version.major)
-        }
-        _ => "https://next.angular.dev".to_string(),
+pub fn doc_page_base_url(changes: Changes) -> &'static str {
+    if changes.has(Change::NextDocumentation) {
+        "https://next.angular.dev"
+    } else {
+        "https://angular.dev"
     }
 }
 
