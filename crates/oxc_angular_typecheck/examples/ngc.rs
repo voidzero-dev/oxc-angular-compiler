@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use oxc_angular_compiler::AngularVersion;
 use oxc_angular_typecheck::Overlay;
-use oxc_angular_typecheck::compile::{Stage, gather_diagnostics};
+use oxc_angular_typecheck::compile::Stage;
 use oxc_angular_typecheck::diagnostic::{Category, Diagnostic, Location, MessageChain, code_text};
 use oxc_angular_typecheck::driver::{DriverOptions, NgProgram, read_configuration};
 use oxc_angular_typecheck::format::{
@@ -164,7 +164,8 @@ fn main() -> ExitCode {
         fs::write(file, format!("{stages:#}\n")).expect("the file can be written");
     }
 
-    let diagnostics = gather_diagnostics(found.into_iter().map(|(_, stage)| stage));
+    // Without `--all` nothing is there after a stage with an error.
+    let diagnostics: Vec<Diagnostic> = found.into_iter().flat_map(|(_, stage)| stage).collect();
     let mut text = format_diagnostics_with_color_and_context(&diagnostics, &host);
     if is_quiet {
         text.clear();

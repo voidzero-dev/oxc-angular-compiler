@@ -41,8 +41,8 @@ pub fn resolve_resource(url: &str, from: &str, options: &Options, host: &dyn Hos
         }
     }
     let style = |path: &str| {
-        let styles = [".scss", ".sass", ".less", ".styl"].into_iter();
-        let stem = styles.filter_map(|extension| path.strip_suffix(extension)).next()?;
+        let mut styles = [".scss", ".sass", ".less", ".styl"].into_iter();
+        let stem = styles.find_map(|extension| path.strip_suffix(extension))?;
         // It may have been compiled before.
         Some(format!("{stem}.css"))
     };

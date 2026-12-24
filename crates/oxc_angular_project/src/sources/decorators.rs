@@ -42,6 +42,9 @@ use crate::record::{
     Value,
 };
 
+/// The `transform` of the inputs by name, each with its position in the list.
+type Transforms = FxHashMap<Name, (u32, Value)>;
+
 /// What other files know, if they were read already.
 pub struct Others<'a> {
     /// The values, for the interpreter.
@@ -474,9 +477,9 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
 
     /// The properties that `inputs` of the decorator lists, and the transforms of them
     /// (`parseInputsArray`).
-    fn listed_inputs(&mut self) -> (Box<[Name]>, FxHashMap<Name, (u32, Value)>) {
+    fn listed_inputs(&mut self) -> (Box<[Name]>, Transforms) {
         let mut names = Vec::new();
-        let mut transforms = FxHashMap::default();
+        let mut transforms = Transforms::default();
         let Some(inputs) = self.field("inputs") else { return (Box::default(), transforms) };
         let Value::Array(inputs) = self.value(inputs) else {
             return (Box::default(), transforms);
@@ -517,11 +520,7 @@ impl<'a> DecoratedClass<'_, '_, '_, 'a> {
     }
 
     /// The inputs with their transforms.
-    fn inputs(
-        &mut self,
-        analysis: &ClassAnalysis,
-        listed: &FxHashMap<Name, (u32, Value)>,
-    ) -> Box<[InputRecord]> {
+    fn inputs(&mut self, analysis: &ClassAnalysis, listed: &Transforms) -> Box<[InputRecord]> {
         let members = self.input_options();
         let mut inputs = Vec::with_capacity(analysis.fields.inputs.len());
         for input in &analysis.fields.inputs {

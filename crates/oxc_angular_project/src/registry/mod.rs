@@ -207,7 +207,7 @@ impl<'p> Registry<'p> {
                 None | Some(InputTransform::Unknown) => {}
                 Some(InputTransform::Type(text)) => add(input.file, text),
                 Some(InputTransform::Function(function)) => {
-                    functions.push((input.file, &function.symbol))
+                    functions.push((input.file, &function.symbol));
                 }
             }
         }

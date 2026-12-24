@@ -49,7 +49,7 @@ const MODULE_WITH_PROVIDERS_MISSING_GENERIC: u32 = 6005;
 
 /// A node of a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Node {
+pub struct Node {
     /// The file.
     pub file: FileId,
     /// Its place there.
@@ -67,7 +67,7 @@ impl Node {
 
 /// The functions that are known without their body (`ForeignFunctionResolver`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Resolver {
+pub enum Resolver {
     /// None.
     None,
     /// `forwardRef`.
@@ -78,7 +78,7 @@ pub(crate) enum Resolver {
 
 /// A value with where it comes from (`ResolvedValue`).
 #[derive(Clone, Debug)]
-pub(crate) enum Explained {
+pub enum Explained {
     /// `null`
     Null,
     /// `undefined`
@@ -114,7 +114,7 @@ pub(crate) enum Explained {
 
 /// A declaration that an expression leads to.
 #[derive(Clone, Debug)]
-pub(crate) struct Reference {
+pub struct Reference {
     /// Its name (`debugName`).
     pub name: Option<String>,
     /// The declaration.
@@ -131,7 +131,7 @@ pub(crate) struct Reference {
 
 /// What a [`Reference`] leads to.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Target {
+pub enum Target {
     /// A class with a name.
     Class(ClassId),
     /// A function in a scope of its file.
@@ -144,7 +144,7 @@ pub(crate) enum Target {
 
 /// `DynamicValue`
 #[derive(Debug)]
-pub(crate) struct Dynamic {
+pub struct Dynamic {
     /// The expression.
     pub node: Node,
     /// The statement or pattern that has it (`getContainerNode`).
@@ -171,7 +171,7 @@ enum Reason {
 
 /// The literals in an expression, as far as errors are reported at their parts.
 #[derive(Clone, Debug)]
-pub(crate) struct Shape {
+pub struct Shape {
     /// The expression.
     pub node: Node,
     /// The elements, if it is an array literal.
@@ -179,7 +179,7 @@ pub(crate) struct Shape {
 }
 
 /// An expression that was evaluated.
-pub(crate) struct Explanation {
+pub struct Explanation {
     /// Where it is, with its elements.
     pub shape: Shape,
     /// Its value, or the error that upstream throws while it looks for it.
@@ -188,7 +188,7 @@ pub(crate) struct Explanation {
 
 /// Evaluates the expression of a class that is at a place. `None` if there is none, because the
 /// file has changed.
-pub(crate) fn explain(
+pub fn explain(
     project: &Project,
     class: ClassId,
     place: Place,
@@ -203,7 +203,7 @@ pub(crate) fn explain(
 }
 
 /// Where the type of the first parameter of a function of a file names a type.
-pub(crate) fn place_in_parameter(
+pub fn place_in_parameter(
     project: &Project,
     file: FileId,
     function: &str,
@@ -222,7 +222,7 @@ pub(crate) fn place_in_parameter(
 }
 
 /// Where a file declares a type.
-pub(crate) fn place_of_type(project: &Project, file: FileId, name: &str) -> Option<Place> {
+pub fn place_of_type(project: &Project, file: FileId, name: &str) -> Option<Place> {
     Explainer::new(project, Resolver::None).in_file(file, |frame| {
         let declaration = type_declaration(frame.names.file.program, &[name])?;
         Some(frame.names.file.place(declaration))
@@ -438,7 +438,7 @@ impl Frame<'_, '_, '_, '_> {
                     let value = self.visit(expression, context);
                     match literal(value, || self.dynamic(expression.span(), Reason::String)) {
                         Ok(value) => text.push_str(&value.to_js_string()),
-                        Err(value) => return self.input(span, value),
+                        Err(value) => return self.input(span, *value),
                     }
                 }
                 Explained::String(text)
@@ -447,7 +447,7 @@ impl Frame<'_, '_, '_, '_> {
                 let mut entries = Vec::new();
                 for property in &object.properties {
                     if let Err(value) = self.add_property(&mut entries, property, span, context) {
-                        return value;
+                        return *value;
                     }
                 }
                 Explained::Object(entries)
@@ -505,7 +505,7 @@ impl Frame<'_, '_, '_, '_> {
                 match literal(value, || self.unknown(span)) {
                     Ok(value) => evaluate_unary(unary.operator, &value)
                         .map_or_else(|| self.dynamic(span, Reason::Unsupported), from_primitive),
-                    Err(value) => self.input(span, value),
+                    Err(value) => self.input(span, *value),
                 }
             }
             Expression::BinaryExpression(binary) => {
@@ -514,7 +514,7 @@ impl Frame<'_, '_, '_, '_> {
                     literal(value, || self.dynamic(operand.span(), Reason::Invalid))
                 };
                 match (operand(&binary.left), operand(&binary.right)) {
-                    (Err(value), _) | (_, Err(value)) => self.input(span, value),
+                    (Err(value), _) | (_, Err(value)) => self.input(span, *value),
                     (Ok(left), Ok(right)) => evaluate_binary(binary.operator, &left, &right)
                         .map_or_else(|| self.dynamic(span, Reason::Unsupported), from_primitive),
                 }
@@ -559,12 +559,12 @@ impl Frame<'_, '_, '_, '_> {
         property: &ObjectPropertyKind<'_>,
         object: Span,
         context: &Context<'_>,
-    ) -> Result<(), Explained> {
+    ) -> Result<(), Box<Explained>> {
         let (name, value) = match property {
             ObjectPropertyKind::ObjectProperty(property) => {
                 let Some(name) = self.key(&property.key, context) else {
                     let name = self.dynamic(property.key.span(), Reason::String);
-                    return Err(self.input(object, name));
+                    return Err(Box::new(self.input(object, name)));
                 };
                 let value = match &property.value {
                     Expression::Identifier(id) if property.shorthand => {
@@ -577,14 +577,19 @@ impl Frame<'_, '_, '_, '_> {
             ObjectPropertyKind::SpreadProperty(spread) => {
                 return match self.visit(&spread.argument, context) {
                     Explained::Object(more) => {
-                        more.into_iter().for_each(|(name, value)| set(entries, name, value));
+                        for (name, value) in more {
+                            set(entries, name, value);
+                        }
                         Ok(())
                     }
-                    value @ Explained::Dynamic(_) => Err(self.input(object, value)),
-                    _ => Err(self.input(object, self.dynamic(spread.span, Reason::Invalid))),
+                    value @ Explained::Dynamic(_) => Err(Box::new(self.input(object, value))),
+                    _ => {
+                        let value = self.dynamic(spread.span, Reason::Invalid);
+                        Err(Box::new(self.input(object, value)))
+                    }
                 };
             }
-            ObjectPropertyKind::MethodProperty(_) => return Err(self.unknown(object)),
+            ObjectPropertyKind::MethodProperty(_) => return Err(Box::new(self.unknown(object))),
         };
         set(entries, name, value);
         Ok(())
@@ -887,17 +892,17 @@ impl Frame<'_, '_, '_, '_> {
             Explained::String(text) if name == "concat" => {
                 Explained::Method(Box::new(Explained::String(text)), "concat")
             }
-            Explained::Reference(reference) => match reference.target {
-                Target::Class(class) => self.static_member(class, name, reference.owner.as_deref()),
-                _ => {
-                    let external = Dynamic {
-                        node: reference.node,
-                        container: reference.node.range,
-                        reason: Reason::External(reference.name),
-                    };
-                    self.input(span, Explained::Dynamic(Rc::new(external)))
+            Explained::Reference(reference) => {
+                if let Target::Class(class) = reference.target {
+                    return self.static_member(class, name, reference.owner.as_deref());
                 }
-            },
+                let external = Dynamic {
+                    node: reference.node,
+                    container: reference.node.range,
+                    reason: Reason::External(reference.name),
+                };
+                self.input(span, Explained::Dynamic(Rc::new(external)))
+            }
             value @ Explained::Dynamic(_) => self.input(span, value),
             Explained::ModuleWithProviders(..) => self.dynamic(span, Reason::Synthetic),
             _ => self.unknown(span),
@@ -1509,7 +1514,10 @@ fn with_target(value: Explained, target: Target) -> Explained {
 }
 
 /// The value of an operand (`literal`). One that is no primitive is what `reject` gives.
-fn literal(value: Explained, reject: impl FnOnce() -> Explained) -> Result<Primitive, Explained> {
+fn literal(
+    value: Explained,
+    reject: impl FnOnce() -> Explained,
+) -> Result<Primitive, Box<Explained>> {
     let value = match value {
         Explained::EnumMember { value, .. } => *value,
         value => value,
@@ -1520,8 +1528,8 @@ fn literal(value: Explained, reject: impl FnOnce() -> Explained) -> Result<Primi
         Explained::Boolean(value) => Primitive::Bool(value),
         Explained::Number(value) => Primitive::Number(value),
         Explained::String(value) => Primitive::String(value),
-        value @ Explained::Dynamic(_) => return Err(value),
-        _ => return Err(reject()),
+        value @ Explained::Dynamic(_) => return Err(Box::new(value)),
+        _ => return Err(Box::new(reject())),
     })
 }
 

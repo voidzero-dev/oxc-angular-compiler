@@ -145,31 +145,6 @@ fn tcb_position(node: P<Node>, file: P<SourceFile>) -> u32 {
 impl Block {
     /// Walks over a block once. `spans` are those that are asked for.
     fn new(block: P<Node>, file: P<SourceFile>, spans: &[(u32, u32)]) -> Self {
-        let mut nodes: FxHashMap<_, Vec<P<Node>>> =
-            spans.iter().map(|&span| (span, Vec::new())).collect();
-        // Most nodes are far from the comments with those spans.
-        let start = block.pos().source_offset().unwrap_or(0) as usize;
-        let end = block.end().source_offset().unwrap_or(0) as usize;
-        let text = file.text().get(start..end).unwrap_or_default();
-        let mut comments = Vec::new();
-        for (index, _) in text.match_indices("/*") {
-            let comment = &text[index + 2..];
-            // Two numbers of 32 bits and a comma.
-            let Some(end) = comment.bytes().take(22).position(|byte| byte == b'*') else {
-                continue;
-            };
-            if parse_span_comment(&comment[..end])
-                .is_some_and(|span| nodes.contains_key(&(span.start, span.end)))
-            {
-                comments.push((start + index) as u32);
-            }
-        }
-        block.for_each_child(&mut |child| {
-            visit(child, file, &comments, &mut nodes);
-            false
-        });
-        return Self { file, nodes };
-
         fn visit(
             node: P<Node>,
             file: P<SourceFile>,
@@ -192,6 +167,31 @@ impl Block {
                 false
             });
         }
+
+        let mut nodes: FxHashMap<_, Vec<P<Node>>> =
+            spans.iter().map(|&span| (span, Vec::new())).collect();
+        // Most nodes are far from the comments with those spans.
+        let start = block.pos().source_offset().unwrap_or(0) as usize;
+        let end = block.end().source_offset().unwrap_or(0) as usize;
+        let text = file.text().get(start..end).unwrap_or_default();
+        let mut comments = Vec::new();
+        for (index, _) in text.match_indices("/*") {
+            let comment = &text[index + 2..];
+            // Two numbers of 32 bits and a comma.
+            let Some(end) = comment.bytes().take(22).position(|byte| byte == b'*') else {
+                continue;
+            };
+            if parse_span_comment(&comment[..end])
+                .is_some_and(|span| nodes.contains_key(&(span.start, span.end)))
+            {
+                comments.extend(u32::try_from(start + index));
+            }
+        }
+        block.for_each_child(&mut |child| {
+            visit(child, file, &comments, &mut nodes);
+            false
+        });
+        Self { file, nodes }
     }
 
     /// `findFirstMatchingNode`.
