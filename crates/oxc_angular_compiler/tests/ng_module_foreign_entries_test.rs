@@ -60,6 +60,8 @@ fn compile(source: &str, version: Option<&str>) -> Vec<Error> {
         ("b.ts", "export {X as Renamed} from './a';\n"),
         ("dep.d.ts", COMPILED),
         ("isolated.d.ts", ISOLATED),
+        ("ambient.d.ts", "declare class X {}\n"),
+        ("explicit.d.ts", "declare class X {}\nexport {};\n"),
         ("broken.ts", "export {X} from './missing';\n"),
         ("script.js", "export class X {}\n"),
         ("node_modules/lib/package.json", r#"{"name": "lib", "types": "./index.d.ts"}"#),
@@ -268,6 +270,14 @@ fn value_that_is_no_class_is_an_error() {
     let source = "import {value} from './dep';\n\
                   @NgModule({declarations: [value]}) export class App {}\n";
     assert_eq!(errors(source), [error(0, "declarations")]);
+}
+
+#[test]
+fn declaration_file_exports_all_without_an_export_list() {
+    // TypeScript's rule for ambient modules: `export {}` turns it off.
+    let source = "import {X} from './ambient';\nimport {X as Hidden} from './explicit';\n\
+                  @NgModule({imports: [X, Hidden]}) export class App {}\n";
+    assert_eq!(errors(source), [no_module("X", "X")]);
 }
 
 #[test]

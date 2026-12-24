@@ -90,7 +90,10 @@ impl FileFacts {
             let program = &parsed.program;
             Self {
                 exports: exports_of(program),
-                bindings: collect_file_exports(program),
+                bindings: collect_file_exports(
+                    program,
+                    super::is_declaration_file(Path::new(file)),
+                ),
                 shape: (!parsed.fatal_error).then(|| enum_shape_of(program, source_type)),
             }
         })?);

@@ -28,6 +28,7 @@ use oxc_ast::ast::{
 use oxc_span::GetSpan;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::const_enums::exports_every_declaration;
 use super::modules::{FileFacts, FileId, FileSet, Loading, Searched};
 use super::{CrossFileAnalyzer, Inner, MAX_EXPORT_CHAIN};
 use crate::component::metadata::{ComponentScope, ImportedName, ScopeEntry, ScopeKind};
@@ -636,7 +637,8 @@ impl Inner {
             .map(|parsed| parsed.with(|_, p, _| p.source_text == source));
         if current != Some(true) {
             let parsed = Rc::new(self.parse_file(&key, source));
-            let bindings = Arc::new(parsed.with(|_, program, _| collect_file_exports(program)));
+            let bindings =
+                Arc::new(parsed.with(|_, program, _| collect_file_exports(program, false)));
             self.parsed.borrow_mut().insert(key.clone(), parsed);
             *self.scope.compiled.borrow_mut() = Some(Compiled {
                 file: self.modules.id(&key),
@@ -1413,7 +1415,8 @@ impl Inner {
 
 /// The exports and top-level bindings of `program`. Type-only ones are left
 /// out: no scope names an interface.
-pub(super) fn collect_file_exports(program: &Program<'_>) -> FileExports {
+pub(super) fn collect_file_exports(program: &Program<'_>, declaration_file: bool) -> FileExports {
+    let exports_all = declaration_file && exports_every_declaration(program);
     let mut exports = FileExports::default();
     let export = |exports: &mut FileExports, name: &str, how: Export| {
         if !exports.named.contains_key(name) {
@@ -1537,7 +1540,10 @@ pub(super) fn collect_file_exports(program: &Program<'_>) -> FileExports {
             },
             _ => {
                 if let Some(declaration) = stmt.as_declaration() {
-                    declare(&mut exports, declaration);
+                    let names = declare(&mut exports, declaration);
+                    for name in names.iter().filter(|_| exports_all) {
+                        export(&mut exports, name, Export::Local(name.clone()));
+                    }
                 }
             }
         }

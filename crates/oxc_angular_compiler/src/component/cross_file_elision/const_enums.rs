@@ -410,20 +410,25 @@ impl Binding {
     }
 }
 
+/// Whether the top-level declarations of the declaration file `program` are
+/// exported even without `export` (TypeScript's `ExportContext`): without
+/// `export {}`, `export ... from`, `export *`, `export =` or
+/// `export default <expr>`.
+pub(super) fn exports_every_declaration(program: &Program<'_>) -> bool {
+    !program.body.iter().any(|stmt| match stmt {
+        Statement::ExportNamedDeclaration(_)
+        | Statement::ExportFromDeclaration(_)
+        | Statement::ExportAllDeclaration(_)
+        | Statement::TSExportAssignment(_) => true,
+        Statement::ExportDefaultDeclaration(export) => export.declaration.is_expression(),
+        _ => false,
+    })
+}
+
 /// The [`EnumShape`] of `program`. `declaration_file` is whether it is a
-/// `.d.ts` file: without `export {}`, `export ... from`, `export *`,
-/// `export =` or `export default <expr>`, its top-level declarations are
-/// exported even without `export` (TypeScript's `ExportContext`).
+/// `.d.ts` file (see [`exports_every_declaration`]).
 fn collect_enum_shape(program: &Program<'_>, declaration_file: bool) -> EnumShape {
-    let export_context = declaration_file
-        && !program.body.iter().any(|stmt| match stmt {
-            Statement::ExportNamedDeclaration(_)
-            | Statement::ExportFromDeclaration(_)
-            | Statement::ExportAllDeclaration(_)
-            | Statement::TSExportAssignment(_) => true,
-            Statement::ExportDefaultDeclaration(export) => export.declaration.is_expression(),
-            _ => false,
-        });
+    let export_context = declaration_file && exports_every_declaration(program);
     let mut shape = EnumShape::default();
     let values = &EnumValues { program, scoping: OnceCell::new() };
     let mut walk = Walk { values, next_block: 0, blocks: Vec::new() };
