@@ -17,6 +17,7 @@ use oxc_angular_tcb::api::DiagnosticSeverity;
 use oxc_angular_tcb::ngtsc::check_file as tcb;
 use oxc_angular_tcb::ngtsc::diagnostics as tcb_diagnostics;
 use oxc_angular_tcb::ngtsc::project::{BoundClass, CheckFiles, CheckOptions, CheckedFile};
+use oxc_angular_tcb::ngtsc::shim::shim_for;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -338,9 +339,26 @@ fn make<'r>(
         let mut made = Made { template_errors, places, ..Made::default() };
         let check_file = check_file.map(|file| {
             if let Some((_, error)) = &file.error {
-                let location = Location::new(&text, first_token(&text), text.utf16_len());
+                let location = if error.is_in_check_file {
+                    // The file is empty at that time.
+                    let check_file = SourceText::new(shim_for(&text.name), String::new());
+                    Location::new(&Arc::new(check_file), 0, 0)
+                } else {
+                    Location::new(&text, first_token(&text), text.utf16_len())
+                };
+                let related = error.declaration.map(|class| RelatedInformation {
+                    code: 0,
+                    category: Category::Message,
+                    location: {
+                        let range = registry.class(class).place.0.class;
+                        Some(Location::new(&texts.get(class.file), range.start, range.end))
+                    },
+                    message: "The symbol is declared here.".into(),
+                });
+                made.places.extend(error.declaration.map(|class| class.file));
                 made.fatal = Some(Diagnostic {
                     location: Some(location),
+                    related: related.into_iter().collect(),
                     ..Diagnostic::global(
                         ng_error_code(error.code as u32),
                         Category::Error,
