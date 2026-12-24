@@ -485,6 +485,7 @@ type-checking against your library.
 // vite.config.ts — Angular library build
 import { angular } from '@oxc-angular/vite'
 import { dts } from 'rolldown-plugin-dts'
+import { defineConfig } from 'vite'
 
 export default defineConfig({
   plugins: [angular({ compilationMode: 'partial' }), dts()],
