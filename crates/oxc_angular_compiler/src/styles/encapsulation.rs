@@ -1585,6 +1585,12 @@ const STRIP_SCOPING_AT_RULES: &[&str] = &["@font-face", "@page"];
 /// 1.25 KiB (1255 KiB).
 pub const MAX_NESTED_RULE_DEPTH: usize = 1000;
 
+/// How deep the selectors in nested `:is()` and `:where()` are scoped. Deeper ones are kept as
+/// written, like deeper rules. Angular's call stack runs out after about 1500 to 2000 levels.
+///
+/// A release build needs about 1 KiB of stack per level.
+const MAX_NESTED_SELECTOR_DEPTH: usize = 2000;
+
 /// Scope all CSS selectors with the content attribute (`_scopeSelectors`).
 ///
 /// `scoper.css_nesting` turns on the v22.2 behaviour, see
@@ -2056,6 +2062,11 @@ struct SelectorScoper<'a> {
     /// How many rule bodies deep nested rules are scoped:
     /// [`MAX_NESTED_RULE_DEPTH`], or the lower limit of `with_depth_limits`.
     max_nested_rule_depth: usize,
+    /// How deep selectors in `:is()` and `:where()` are scoped:
+    /// [`MAX_NESTED_SELECTOR_DEPTH`], or the lower limit of `with_depth_limits`.
+    max_nested_selector_depth: usize,
+    /// How many `:is()` and `:where()` are around the current selector.
+    selector_depth: usize,
     /// Whether the next top-level selector passed to `scope_selector` starts
     /// inside a string (see `selector_quote` in [`scope_selectors`]).
     starts_in_string: bool,
@@ -2071,6 +2082,7 @@ impl<'a> SelectorScoper<'a> {
         css_nesting: bool,
         leaks_deep_detection: bool,
     ) -> Self {
+        let max_depth = depth_limits().css;
         Self {
             scope_selector,
             host_selector,
@@ -2079,7 +2091,13 @@ impl<'a> SelectorScoper<'a> {
             should_scope: false,
             safe_selector: SafeSelector::default(),
             deep_selectors_last_index: leaks_deep_detection.then_some(0),
-            max_nested_rule_depth: depth_limits().css,
+            max_nested_rule_depth: max_depth,
+            max_nested_selector_depth: if max_depth < MAX_NESTED_RULE_DEPTH {
+                max_depth
+            } else {
+                MAX_NESTED_SELECTOR_DEPTH
+            },
+            selector_depth: 0,
             starts_in_string: false,
             after_string_brace: false,
         }
@@ -2333,6 +2351,14 @@ impl<'a> SelectorScoper<'a> {
             && pseudo_parts.windows(2).all(|w| w[0].1 == w[1].0)
             && pseudo_parts.last().map_or(0, |&(_, end)| end) == part.len();
         if covers_part {
+            if self.selector_depth == self.max_nested_selector_depth {
+                // As in `scope_rule_body`
+                if self.selector_depth < MAX_NESTED_SELECTOR_DEPTH {
+                    depth_limit_reached();
+                }
+                return part.to_string();
+            }
+            self.selector_depth += 1;
             let mut scoped = String::with_capacity(part.len() * 2);
             for &(start, end) in &pseudo_parts {
                 let pseudo_part = &part[start..end];
@@ -2350,6 +2376,7 @@ impl<'a> SelectorScoper<'a> {
                 scoped.push_str(&scoped_inner);
                 scoped.push(')');
             }
+            self.selector_depth -= 1;
             scoped
         } else {
             self.should_scope = self.should_scope || part.contains(POLYFILL_HOST_NO_COMBINATOR);
@@ -4038,6 +4065,36 @@ mod tests {
         // `MAX_NESTED_RULE_DEPTH` is not a lower limit: nothing is reported.
         let css = nested(MAX_NESTED_RULE_DEPTH + 2);
         assert!(with_depth_limits(DepthLimits::MAX, || shim(&css)).is_ok());
+    }
+
+    #[test]
+    fn test_deeply_nested_selector_functions_do_not_overflow_the_stack() {
+        use crate::parser::{DepthLimits, on_large_stack, with_depth_limits};
+        let nested = |name: &str, depth: usize, selector: &str| {
+            format!("{}{selector}{} {{}}", name.repeat(depth), ")".repeat(depth))
+        };
+        let shim = |css: &str| shim_css_text(css, "contenta", "");
+        let css = nested(":is(", MAX_NESTED_SELECTOR_DEPTH, ".a");
+        let scoped = nested(":is(", MAX_NESTED_SELECTOR_DEPTH, ".a[contenta]");
+        assert_eq!(on_large_stack(|| shim(&css)).unwrap(), scoped);
+        // Without the limit, more levels abort the process.
+        let css = nested(":is(", MAX_NESTED_SELECTOR_DEPTH + 1, ".a");
+        assert_eq!(on_large_stack(|| shim(&css)).unwrap(), css);
+
+        // A lower limit is reported, so that the caller compiles again without it.
+        let limits = DepthLimits { css: 4, ..DepthLimits::MAX };
+        for name in [":is(", ":where("] {
+            let css = nested(name, 4, ".a");
+            assert_eq!(
+                with_depth_limits(limits, || shim(&css)),
+                Ok(nested(name, 4, ".a[contenta]"))
+            );
+            let css = nested(name, 5, ".a");
+            assert_eq!(with_depth_limits(limits, || shim(&css)), Err(css));
+        }
+        // Next to each other they don't nest.
+        let css = ":is(.a) ".repeat(20) + "{}";
+        assert_eq!(with_depth_limits(limits, || shim(&css)), Ok(shim(&css)));
     }
 
     // ============================================================================
