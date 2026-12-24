@@ -23,9 +23,9 @@ pub struct Declarations {
     /// For each class that is in the `declarations` of an NgModule, these in the order of
     /// [`Project::sources`]. Nearly always it is one.
     by_class: FxHashMap<ClassId, Vec<ClassId>>,
-    /// The classes of the source files with an error in a list, which are no NgModule or directive
-    /// or are poisoned, sorted.
-    with_errors: Vec<ClassId>,
+    /// The classes of the source files with an error in a list, sorted, and whether they are only
+    /// poisoned. The others are no NgModule or directive because of it.
+    with_errors: Vec<(ClassId, bool)>,
 }
 
 impl Declarations {
@@ -41,13 +41,15 @@ impl Declarations {
                         let list = &registry.ng_module_lists(class).declarations.references;
                         declared.extend(list.iter().map(|reference| (reference.class, class)));
                     } else {
-                        with_errors.push(class);
+                        with_errors.push((class, false));
                     }
                 }
-                if record.directive.is_some()
-                    && (registry.own_directive(class).is_none() || registry.is_poisoned(class))
-                {
-                    with_errors.push(class);
+                if record.directive.is_some() {
+                    if registry.own_directive(class).is_none() {
+                        with_errors.push((class, false));
+                    } else if registry.is_poisoned(class) {
+                        with_errors.push((class, true));
+                    }
                 }
             }
             (declared, with_errors)
@@ -77,8 +79,11 @@ impl Declarations {
                     ng_modules.iter().copied().for_each(&mut *add);
                 }
             }
-            let has_it = |class: &&ClassId| other.with_errors.binary_search(class).is_ok();
-            known.with_errors.iter().filter(|class| !has_it(class)).copied().for_each(&mut *add);
+            for error in &known.with_errors {
+                if other.with_errors.binary_search(error).is_err() {
+                    add(error.0);
+                }
+            }
         }
     }
 }

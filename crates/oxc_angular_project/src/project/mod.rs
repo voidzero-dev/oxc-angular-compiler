@@ -96,8 +96,8 @@ impl Project {
     /// Changes which files are the source files, after files were added or removed. Reads those
     /// that were not read yet, in parallel.
     ///
-    /// Returns the source files whose check file has to be made again, in addition to those of
-    /// [`Self::update`]: an NgModule in a file that was added can declare a class of another one.
+    /// Returns the source files whose check file has to be made, in addition to those of
+    /// [`Self::update`]: the new ones, and others with a class that an NgModule of a new one declares.
     pub fn set_sources(&mut self, sources: &[String]) -> Vec<FileId> {
         let declarations = self.declarations.take();
         self.sources = sources.iter().map(|path| self.file(path)).collect();

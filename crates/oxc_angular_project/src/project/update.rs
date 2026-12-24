@@ -29,8 +29,8 @@ pub struct Update {
     /// The files whose record is another one now.
     pub changed_records: Vec<FileId>,
     /// The source files whose check file has to be made again, in the order of
-    /// [`Project::sources`]: those that changed, and those with [`Dependencies`] that mean something
-    /// else now.
+    /// [`Project::sources`]: those that changed, those with [`Dependencies`] that mean something
+    /// else now, and those whose dependencies are not known.
     pub affected: Vec<FileId>,
 }
 
@@ -192,7 +192,7 @@ impl Project {
         let is_affected = |file: &FileId| {
             let dependencies = self.files.slot(*file).dependencies.get();
             changed.contains(file)
-                || dependencies.is_some_and(|dependencies| {
+                || dependencies.is_none_or(|dependencies| {
                     dependencies.templates.iter().any(|file| changed.contains(file))
                         || dependencies.records.iter().any(|file| altered.contains(file))
                 })
@@ -279,6 +279,9 @@ mod tests {
         };
         project.set_dependencies(a, uses(&[template], &[a, b]));
         project.set_dependencies(b, uses(&[], &[b]));
+        // Nothing is known of the last one yet.
+        assert_eq!(project.update(&[]).affected, [c]);
+        project.set_dependencies(c, uses(&[], &[c]));
 
         // The template of a component, whatever its record is.
         assert_eq!(project.update(&["/a.html"]).affected, [a]);
