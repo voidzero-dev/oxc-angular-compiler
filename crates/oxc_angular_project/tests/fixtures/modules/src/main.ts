@@ -1,7 +1,7 @@
 import { CommonModule, NgIf } from '@angular/common';
 import { Component, CUSTOM_ELEMENTS_SCHEMA, Directive, NgModule, NO_ERRORS_SCHEMA, Pipe } from '@angular/core';
 import { LibModule, WidgetsModule } from 'lib';
-import { LegacyModule } from 'lib/legacy';
+import { LegacyModule, RolledModule } from 'lib/legacy';
 
 import { provideShared, Shared, SharedModule, SharedPipe } from './shared';
 
@@ -65,3 +65,7 @@ export class ConfiguredModule {}
 export class EmptyModule {}
 @NgModule({ id: 'empty', providers: [] })
 export class IdModule {}
+
+/** The classes of the NgModule are those that namespaces of its file export. */
+@Component({ selector: 'app-rolled', imports: [RolledModule], template: '<b libRolled="a"></b><lib-panel title="b" />' })
+export class RolledUp {}

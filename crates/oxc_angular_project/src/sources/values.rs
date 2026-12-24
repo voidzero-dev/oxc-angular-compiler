@@ -495,14 +495,21 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         .filter(|blocks| !blocks.is_empty())
     }
 
-    /// What one of the blocks of a namespace declares by a name.
+    /// What one of the blocks of a namespace declares or exports by a name.
     fn declared_in(&self, name: &'a str, scopes: Vec<ScopeId>, context: Context<'_, 'a>) -> Value {
-        let found = scopes.into_iter().find_map(|scope| {
+        let found = scopes.iter().find_map(|&scope| {
             let bound = self.names.bindings(scope).get(name)?.value?;
-            Some((scope, bound))
+            Some(self.bound(name, bound, Context { scope, ..context }))
         });
-        found
-            .map_or(UNKNOWN, |(scope, bound)| self.bound(name, bound, Context { scope, ..context }))
+        // The declaration files of Angular before 19.2 have `declare namespace i1 { export { A } }`
+        // for the modules that they were made of.
+        let exported = || {
+            scopes.iter().find_map(|&scope| {
+                let local = self.names.exported_from(scope, name)?;
+                Some(self.declared(local, Context { scope, ..context }))
+            })
+        };
+        found.or_else(exported).unwrap_or(UNKNOWN)
     }
 
     /// `visitVariableDeclaration`, `visitBindingElement`

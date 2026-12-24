@@ -331,6 +331,16 @@ impl<'f, 'a> Names<'f, 'a> {
         blocks
     }
 
+    /// The name in a namespace of what `export { name }` in it exports.
+    pub fn exported_from(&self, scope: ScopeId, name: &str) -> Option<&'a str> {
+        self.statements(scope).iter().find_map(|statement| {
+            let Statement::ExportNamedDeclaration(export) = statement else { return None };
+            let mut specifiers = export.specifiers.iter();
+            let specifier = specifiers.find(|it| local_name(&it.exported) == name)?;
+            Some(local_name(&specifier.local))
+        })
+    }
+
     /// The block of a namespace; `None` for the outer one of `namespace A.B {}`.
     fn namespace_block(&self, namespace: &TSNamespaceDeclaration<'_>) -> Option<ScopeId> {
         match &namespace.body {
@@ -568,7 +578,8 @@ fn has_values(namespace: &TSNamespaceDeclaration<'_>) -> bool {
         TSNamespaceDeclarationBody::TSModuleBlock(block) => {
             block.body.iter().any(|statement| match statement {
                 Statement::ExportDeclaration(export) => is_value(&export.declaration),
-                Statement::ExportNamedDeclaration(_) => false,
+                // Whether the names are only those of types is not looked at.
+                Statement::ExportNamedDeclaration(export) => !export.specifiers.is_empty(),
                 _ => statement.as_declaration().is_none_or(is_value),
             })
         }

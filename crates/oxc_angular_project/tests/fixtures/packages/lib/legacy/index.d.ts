@@ -38,3 +38,15 @@ export declare class IncompleteHosts {
 }
 declare const _default: typeof Panel;
 export default _default;
+
+/** What a declaration file that is made of many has for each of them. */
+declare namespace i1 {
+  export { Panel, Rolled as Renamed };
+}
+export declare class Rolled {
+  rolled: string;
+  static ɵdir: i0.ɵɵDirectiveDeclaration<Rolled, "[libRolled]", never, { "rolled": "libRolled"; }, {}, never, never, false, never>;
+}
+export declare class RolledModule {
+  static ɵmod: i0.ɵɵNgModuleDeclaration<RolledModule, [typeof i1.Renamed], never, [typeof i1.Renamed, typeof i1.Panel]>;
+}
