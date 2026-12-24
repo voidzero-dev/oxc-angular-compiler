@@ -14,7 +14,7 @@ use oxc_span::{GetSpan, Span};
 
 use super::class_errors::{
     LocalImport, Trail, outside_call, reference_origin, schemas_error, source_elements,
-    written_elements,
+    spread_sources, written_elements,
 };
 use crate::diagnostics::{ErrorCode, FatalError, ng_error, ng_warning};
 use crate::directive::{
@@ -482,6 +482,7 @@ impl<'a> ReadList<'_, 'a> {
             })
             .map(|source| source_elements(source, self.evaluator, self.consts))
             .filter(|sources| sources.len() == values.len());
+        let array = source;
         let depth = self.trail.indices.len();
         for (index, value) in values.iter().enumerate() {
             let mut written = written.as_ref().and_then(|written| written[index]);
@@ -528,7 +529,10 @@ impl<'a> ReadList<'_, 'a> {
                 }
                 value if !self.trail.is_certain(value, self.expr, self.evaluator) => {
                     self.list.has_others |= !is_from_angular(value, self.consts);
-                    if let Some(entry) = self.foreign_entry(value) {
+                    let entry = self
+                        .foreign_entry(value)
+                        .or_else(|| self.foreign_list(value, array, (index, values.len())));
+                    if let Some(entry) = entry {
                         self.read_foreign(entry, written)?;
                         continue;
                     }
@@ -559,6 +563,22 @@ impl<'a> ReadList<'_, 'a> {
 
     fn foreign_entry(&self, value: &Value<'a>) -> Option<ForeignEntry> {
         if value.is_import() { self.foreign?(ListEntry::Value(value), self.name) } else { None }
+    }
+
+    /// The entries that `...LIST` adds as the value `index` of `count` of the array that `array`
+    /// gives.
+    fn foreign_list(
+        &self,
+        value: &Value<'a>,
+        array: Option<&'a Expression<'a>>,
+        (index, count): (usize, usize),
+    ) -> Option<ForeignEntry> {
+        if !value.is_computed_import() || self.foreign.is_none() {
+            return None;
+        }
+        let sources = spread_sources(array?, self.evaluator, self.consts);
+        let spread = sources.get(index).filter(|_| sources.len() == count).copied().flatten()?;
+        self.foreign_entry(&self.evaluator.evaluate(spread)).filter(|entry| entry.is_list)
     }
 
     /// Adds `entry`, which is `written` here.

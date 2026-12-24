@@ -182,6 +182,21 @@ fn errors_follow_the_order_of_the_list() {
 }
 
 #[test]
+fn spread_list_is_read_like_the_list() {
+    let source = "import {LIST, FINE, X} from './a';\nimport * as a from './a';\n\
+                  const HERE = [...LIST];\n@NgModule({imports: [...FINE, ...[X, ...a.LIST]]})\n\
+                  export class App {}\n@NgModule({imports: [[...LIST]], exports: HERE})\n\
+                  export class Other {}\n@NgModule({imports: [...X]}) export class NoList {}\n";
+    let expected = [
+        no_module("X", "X"),
+        no_module("[...FINE, ...[X, ...a.LIST]]", "X"),
+        no_module("[[...LIST]]", "X"),
+        no_export("HERE", "X"),
+    ];
+    assert_eq!(errors(source), expected);
+}
+
+#[test]
 fn advice_tells_where_the_class_comes_from() {
     let help = |import: &str, field: &str| {
         let source = format!(

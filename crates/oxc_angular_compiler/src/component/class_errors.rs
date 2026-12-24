@@ -328,6 +328,34 @@ pub(super) fn source_elements<'a>(
     elements_with(expr, evaluator, &|expr| source(expr, consts))
 }
 
+/// The expression that adds each value of the array `expr`, for a spread whose
+/// own value isn't an array: `LIST` for `...LIST` from another file.
+pub(super) fn spread_sources<'a>(
+    expr: &'a Expression<'a>,
+    evaluator: &Evaluator<'_, 'a>,
+    consts: &StringConsts<'a>,
+) -> std::vec::Vec<Option<&'a Expression<'a>>> {
+    let Expression::ArrayExpression(array) = source(expr, consts) else {
+        return std::vec::Vec::new();
+    };
+    let mut sources = std::vec::Vec::with_capacity(array.elements.len());
+    for element in &array.elements {
+        let ArrayExpressionElement::SpreadElement(spread) = element else {
+            sources.push(None);
+            continue;
+        };
+        match evaluator.evaluate(&spread.argument) {
+            Value::Array(values) => {
+                let mut inner = spread_sources(&spread.argument, evaluator, consts);
+                inner.resize(values.len(), None);
+                sources.extend(inner);
+            }
+            _ => sources.push(Some(&spread.argument)),
+        }
+    }
+    sources
+}
+
 fn elements_with<'a>(
     expr: &'a Expression<'a>,
     evaluator: &Evaluator<'_, 'a>,
