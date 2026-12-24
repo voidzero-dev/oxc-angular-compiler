@@ -15,6 +15,7 @@
 
 pub mod check_file;
 pub mod checker;
+pub mod command_line;
 pub mod compile;
 pub mod config;
 pub mod diagnostic;
