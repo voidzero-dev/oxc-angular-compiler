@@ -350,37 +350,10 @@ impl AngularVersion {
         self.cmp_release(&Self::new(22, 3, 2)).is_ge()
     }
 
-    /// Check if the extended diagnostics still have the checks for which
-    /// `strictTemplates` isn't enough: `nullishCoalescingNotNullable`,
-    /// `optionalChainNotNullable`, `uninvokedTrackFunction` and
-    /// `uninvokedFunctionInTextInterpolation` (until v22.3.0-next.4, removed in
-    /// v22.3.0-rc.0).
-    pub fn has_removed_template_checks(&self) -> bool {
-        self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Rc(0))).is_lt()
-    }
-
-    /// Check if `uninvokedFunctionInEventBinding` asks the type checker whether
-    /// `(click)="save"` names a function (removed in v22.3.2).
-    pub fn checks_functions_in_event_bindings(&self) -> bool {
-        self.cmp_release(&Self::new(22, 3, 2)).is_lt()
-    }
-
-    /// Check if the messages of the extended diagnostics start with their code,
-    /// like `NG8101: ` (removed in v22.3.0).
-    pub fn repeats_codes_in_messages(&self) -> bool {
-        self.cmp_release(&Self::new(22, 3, 0)).is_lt()
-    }
-
     /// Check if the compiler still knows selectorless components, behind the
     /// internal option `_enableSelectorless` (removed in v22.3.0-rc.0).
     pub fn supports_selectorless(&self) -> bool {
         self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Rc(0))).is_lt()
-    }
-
-    /// Check if type-check blocks map the parameters of an arrow function to the
-    /// template (v22.3.0-rc.0+).
-    pub fn maps_arrow_function_parameters(&self) -> bool {
-        self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Rc(0))).is_ge()
     }
 
     /// Check if `@Component.animations` can't be used with `animate.enter` and
