@@ -17,7 +17,7 @@
 //! depends on where it starts. A map that was made in one is therefore only used for its own file
 //! ([`ExportMap::is_in_cycle`]).
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::Project;
 use crate::ids::{ClassId, FileId};
@@ -40,6 +40,9 @@ pub struct ExportMap {
     pub names: FxHashMap<(FileId, Name), Name>,
     /// The names in the order of upstream's map: those of the file, then those of each `export *`.
     order: Vec<Name>,
+    /// The names of the exports that lead nowhere. An `export *` after them does not give them a
+    /// meaning.
+    dangling: FxHashSet<Name>,
     /// Whether the file is reached again by its `export * from`.
     is_in_cycle: bool,
 }
@@ -92,7 +95,7 @@ impl ExportMap {
 
     /// Adds an export unless the name is taken.
     fn add(&mut self, name: &Name, symbol: ExportedSymbol) {
-        if self.by_name.contains_key(name) {
+        if self.by_name.contains_key(name) || self.dangling.contains(name) {
             return;
         }
         if let ExportedSymbol::Declaration { file, name: declared } = &symbol {
@@ -105,6 +108,13 @@ impl ExportMap {
         self.order.push(name.clone());
     }
 
+    /// Adds an export that leads nowhere unless the name is taken.
+    fn add_dangling(&mut self, name: &Name) {
+        if !self.by_name.contains_key(name) {
+            self.dangling.insert(name.clone());
+        }
+    }
+
     /// Adds the exports of an `export * from`.
     fn add_all(&mut self, other: &Self) {
         for name in
@@ -112,6 +122,9 @@ impl ExportMap {
         {
             self.add(name, other.by_name[name].clone());
         }
+        other.dangling.iter().filter(|name| *name != "default").for_each(|name| {
+            self.add_dangling(name);
+        });
     }
 
     /// Whether the map is the same wherever TypeScript starts.
@@ -142,8 +155,9 @@ impl Project {
             {
                 self.prepare_exports(target, path);
             }
-            if let Some(symbol) = self.follow(file, record, &export.target, &mut Vec::new()) {
-                map.add(&export.name, symbol);
+            match self.follow(file, record, &export.target, &mut Vec::new()) {
+                Some(symbol) => map.add(&export.name, symbol),
+                None => map.add_dangling(&export.name),
             }
         }
         for &module in &record.star_exports {
@@ -206,7 +220,7 @@ impl Project {
         if let Some((module, name)) = re_exported(record, target) {
             let target = self.module(file, module)?;
             return match name {
-                Some(name) => self.find_export(target, name, trail),
+                Some(name) => self.find_export(target, name, trail)?,
                 None => Some(ExportedSymbol::Namespace(target)),
             };
         }
@@ -218,15 +232,16 @@ impl Project {
         }
     }
 
-    /// The export of a file with a name.
+    /// The export of a file with a name, if it has one. `Some(None)` is one that leads nowhere.
     fn find_export(
         &self,
         file: FileId,
         name: &Name,
         trail: &mut Vec<(FileId, Name)>,
-    ) -> Option<ExportedSymbol> {
+    ) -> Option<Option<ExportedSymbol>> {
         if let Some(known) = self.complete_exports(file) {
-            return known.get(name).cloned();
+            let found = known.get(name).cloned();
+            return (found.is_some() || known.dangling.contains(name)).then_some(found);
         }
         if trail.iter().any(|(known, of)| *known == file && of == name) {
             return None;
@@ -234,7 +249,7 @@ impl Project {
         trail.push((file, name.clone()));
         let record = self.record(file)?;
         if let Some(export) = record.exports.iter().find(|export| export.name == *name) {
-            return self.follow(file, record, &export.target, trail);
+            return Some(self.follow(file, record, &export.target, trail));
         }
         if name == "default" {
             return None;
