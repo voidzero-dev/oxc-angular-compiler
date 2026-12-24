@@ -711,6 +711,149 @@ fn compiles_a_namespace_member_without_statements_after_it() {
     assert!(squash(&code).contains("ɵɵngDeclareClassMetadata({minVersion"), "{code}");
 }
 
+/// ngtsc adds no statement in a `namespace` or `case` clause, the scope of an
+/// NgModule included: its components list what they use. Here a component
+/// looks its scope up when it runs, so that statement is needed.
+#[test]
+fn an_ng_module_in_a_namespace_or_case_clause_has_its_scope() {
+    let source = r"
+import { Component, NgModule } from '@angular/core';
+import { ModA } from './a';
+export namespace NS {
+  @Component({ selector: 'c-c', template: '<a-a />', standalone: false })
+  export class C {}
+  @NgModule({ id: 'm', declarations: [C, Late], exports: [ModA] })
+  export class M {}
+  @Component({ selector: 'l-l', template: '', standalone: false })
+  export class Late {}
+  @NgModule({ id: 'n' })
+  export class Empty {}
+}
+export function make(n: number) {
+  switch (n) {
+    default:
+      @NgModule({ exports: [ModA] })
+      class S {}
+      return S;
+  }
+}
+";
+    let code = transform(source);
+    let squashed = squash(&code);
+    assert!(
+        squashed.contains(
+            "imports:[ModA]});}(function(){i0.ɵɵsetNgModuleScope(M,{\
+             declarations:()=>[C,Late],exports:()=>[ModA]});})();exportclassLate{"
+        ),
+        "{code}"
+    );
+    assert!(
+        squashed.contains(
+            "imports:[ModA]});}(function(){i0.ɵɵsetNgModuleScope(S,{exports:[ModA]});})();returnS;"
+        ),
+        "{code}"
+    );
+    assert_eq!(code.matches("ɵɵsetNgModuleScope").count(), 2, "{code}");
+    assert!(!code.contains("ɵsetClassMetadata"), "{code}");
+    assert!(!code.contains("ɵɵregisterNgModuleType"), "{code}");
+}
+
+/// `ModA` is `NS.ModA` in the body of `NS` that doesn't declare it. ngtsc 22.3.0
+/// writes a bare `ModA` in `ɵmod`, which throws when the file runs.
+#[test]
+fn an_ng_module_lists_what_another_body_of_its_namespace_exports() {
+    let source = r"
+import { Component, NgModule, forwardRef } from '@angular/core';
+export namespace NS {
+  @NgModule({}) export class ModA {}
+  @Component({ selector: 'c-c', template: '', standalone: false }) export class C {}
+  export const LIST = [ModA];
+}
+export namespace NS {
+  @NgModule({}) export class ModB {}
+  @NgModule({
+    declarations: [C],
+    imports: [ModA, ModB],
+    exports: [LIST, ModB, forwardRef(() => ModA)],
+    bootstrap: [C],
+  })
+  export class M {}
+}
+";
+    let code = transform(source);
+    assert_contains_all(
+        &code,
+        &[
+            "ɵmod=/*@__PURE__*/i0.ɵɵdefineNgModule({type:M,bootstrap:()=>[NS.C]})",
+            "ɵɵsetNgModuleScope(M,{declarations:()=>[NS.C],imports:()=>[NS.ModA,ModB],exports:()=>[NS.LIST,ModB,NS.ModA]})",
+        ],
+    );
+    let partial =
+        TransformOptions { compilation_mode: CompilationMode::Partial, ..Default::default() };
+    assert_contains_all(
+        &transform_with(source, &partial).code,
+        &["type:M,bootstrap:()=>[NS.C],declarations:()=>[NS.C],imports:()=>[NS.ModA,ModB],\
+           exports:()=>[NS.LIST,ModB,NS.ModA]})"],
+    );
+}
+
+/// ngtsc 22.3.0, partial: `ɵmod` lists `nsA.ModA`, and the `.d.ts` has
+/// `[typeof i1.ModA]`.
+#[cfg(feature = "cross_file_elision")]
+#[test]
+fn an_ng_module_in_a_namespace_reads_the_imports_of_the_file() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("a.ts"),
+        "import { NgModule } from '@angular/core';\n@NgModule({}) export class ModA {}\n\
+         export const LIST = [ModA];",
+    )
+    .unwrap();
+    let path = dir.path().join("main.ts");
+    let source = r"
+import { NgModule } from '@angular/core';
+import * as nsA from './a';
+import { LIST, ModA } from './a';
+export const used = ModA;
+export namespace NS {
+  @NgModule({ exports: [nsA.ModA] }) export class M1 {}
+  @NgModule({ exports: [...LIST] }) export class M2 {}
+}
+export namespace Other {
+  @NgModule({}) export class ModA {}
+  @NgModule({ exports: [ModA] }) export class M3 {}
+}
+";
+    std::fs::write(&path, source).unwrap();
+    let compile = |compilation_mode| {
+        let options = TransformOptions {
+            compilation_mode,
+            resolve_imported_values: true,
+            base_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let allocator = Allocator::default();
+        let path = path.to_str().unwrap();
+        let result = transform_angular_file(&allocator, path, source, Some(&options), None);
+        assert!(!result.has_errors(), "{:?}", result.diagnostics);
+        result
+    };
+    let partial = compile(CompilationMode::Partial);
+    let code = squash(&partial.code);
+    assert!(code.contains("ngImport:i0,type:M1,exports:[i1.ModA]}"), "{}", partial.code);
+    assert!(code.contains("ngImport:i0,type:M2,exports:[i1.ModA]}"), "{}", partial.code);
+    assert!(code.contains("ngImport:i0,type:M3,exports:[ModA]}"), "{}", partial.code);
+    let members: Vec<_> = partial.dts_declarations.iter().map(|d| d.members.as_str()).collect();
+    for (name, members) in ["M1", "M2"].iter().zip(&members) {
+        let expected = format!("ɵɵNgModuleDeclaration<{name}, never, never, [typeof i1.ModA]>");
+        assert!(members.contains(&expected), "{members}");
+    }
+    let full = compile(CompilationMode::Full);
+    let code = squash(&full.code);
+    assert!(code.contains("ɵɵsetNgModuleScope(M1,{exports:[i1.ModA]})"), "{}", full.code);
+    assert!(code.contains("ɵɵsetNgModuleScope(M3,{exports:[ModA]})"), "{}", full.code);
+}
+
 #[test]
 fn compiles_a_namespace_member_without_hmr() {
     // Its HMR initializer would go after the class, where ngtsc adds nothing.

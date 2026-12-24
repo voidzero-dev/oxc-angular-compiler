@@ -78,6 +78,7 @@ use crate::injectable::{
     extract_injectable_metadata_in, find_injectable_decorator,
     generate_injectable_definition_from_decorator,
 };
+use crate::ng_module::module_with_providers::NestedNames;
 use crate::ng_module::{
     extract_ng_module_metadata_in, find_ng_module_decorator, generate_full_ng_module_definition,
 };
@@ -7379,28 +7380,25 @@ fn transform_angular_file_aot(
                     // Read the lists like ngtsc: the partial declaration
                     // and the full-mode scope list what they give, and in
                     // both modes they are wrapped when one names a class
-                    // declared later. A class in a function may see local
-                    // bindings: it stays as before.
-                    let module_lists = if site.nested {
-                        None
-                    } else {
-                        resolve_ng_module_lists(
-                            allocator,
-                            &parser_ret.program,
-                            class,
-                            &mut ng_module_metadata,
-                            string_consts,
-                            import_map,
-                            &import_elision_mut,
-                            #[cfg(feature = "cross_file_elision")]
-                            cross_file_analyzer
-                                .as_ref()
-                                .filter(|_| options.resolve_imported_values)
-                                .map(|analyzer| (analyzer, path, source)),
-                            &mut file_namespace_registry,
-                            matches!(options.compilation_mode, crate::CompilationMode::Partial),
-                        )
-                    };
+                    // declared later. An entry of a nested class that names a
+                    // binding of its function or namespace stays as written.
+                    let module_lists = resolve_ng_module_lists(
+                        allocator,
+                        &parser_ret.program,
+                        class,
+                        &mut ng_module_metadata,
+                        string_consts,
+                        site.nested.then(|| NestedNames { scoping: semantic.scoping(), source }),
+                        import_map,
+                        &import_elision_mut,
+                        #[cfg(feature = "cross_file_elision")]
+                        cross_file_analyzer
+                            .as_ref()
+                            .filter(|_| options.resolve_imported_values)
+                            .map(|analyzer| (analyzer, path, source)),
+                        &mut file_namespace_registry,
+                        matches!(options.compilation_mode, crate::CompilationMode::Partial),
+                    );
 
                     // Like ngtsc in full and partial compilation, ɵinj leaves
                     // out the directives, pipes and provider-less standalone
@@ -7548,7 +7546,18 @@ fn transform_angular_file_aot(
                             &mut file_namespace_registry,
                             &emitter,
                         );
-                        for stmt in &definition.statements {
+                        let mut statements = &definition.statements[..];
+                        if without_statements.remove(&class.span) {
+                            // In a `namespace` or `case` clause, ngtsc leaves
+                            // the scope out too: its components list their
+                            // dependencies. Here the scope is what a component
+                            // finds them by, so it is the one statement kept.
+                            external_decls = EmittedCode::default();
+                            if ng_module_metadata.id.is_some() {
+                                statements = statements.split_last().map_or(&[], |(_, rest)| rest);
+                            }
+                        }
+                        for stmt in statements {
                             external_decls.push_line(&emitter.statement(stmt));
                         }
 
@@ -8252,6 +8261,7 @@ fn resolve_ng_module_lists<'a>(
     class: &'a oxc_ast::ast::Class<'a>,
     metadata: &mut crate::ng_module::NgModuleMetadata<'a>,
     string_consts: &crate::directive::StringConsts<'a>,
+    nested: Option<NestedNames<'_>>,
     import_map: &ImportMap<'_>,
     import_elision: &ImportElisionAnalyzer<'_>,
     #[cfg(feature = "cross_file_elision")] analyzer: Option<(&CrossFileAnalyzer, &str, &str)>,
@@ -8290,6 +8300,7 @@ fn resolve_ng_module_lists<'a>(
         class,
         string_consts,
         metadata.contains_forward_decls,
+        nested,
         binding,
         resolve_imported,
     )?;

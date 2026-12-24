@@ -236,7 +236,8 @@ fn a_returned_call_is_followed_and_an_unreadable_body_reads_the_type() {
 }
 
 #[test]
-fn a_class_in_a_function_keeps_its_old_output() {
+fn a_class_in_a_function_reads_the_file_s_names() {
+    // ngtsc partial: `imports: [DepModule]`.
     let code = partial(
         r"
 import { NgModule, ModuleWithProviders } from '@angular/core';
@@ -252,7 +253,7 @@ export function make() {
 }
 ",
     );
-    assert!(code.contains("type:AppModule,imports:[Holder]}"), "{code}");
+    assert!(code.contains("type:AppModule,imports:[DepModule]}"), "{code}");
 }
 
 #[test]
@@ -644,21 +645,32 @@ export class LetModule {}
 }
 
 #[test]
-fn a_spread_in_a_class_in_a_function_keeps_its_old_output() {
+fn a_spread_in_a_class_in_a_function_is_read_unless_it_is_local() {
+    // ngtsc partial: `imports: [DepModule]` for each. A list of the function
+    // stays as written, and so does a name the function shadows.
     let code = partial(
         r"
 import { NgModule } from '@angular/core';
 @NgModule({})
 export class DepModule {}
 const MODS = [DepModule];
+const SHADOWED: any[] = [];
 export function make() {
+  const LOCAL = [DepModule];
+  const SHADOWED = [DepModule];
   @NgModule({ imports: [...MODS] })
   class AppModule {}
-  return AppModule;
+  @NgModule({ imports: [...LOCAL] })
+  class LocalModule {}
+  @NgModule({ imports: SHADOWED })
+  class ShadowModule {}
+  return [AppModule, LocalModule, ShadowModule];
 }
 ",
     );
-    assert!(code.contains("type:AppModule})"), "{code}");
+    assert!(code.contains("type:AppModule,imports:[DepModule]}"), "{code}");
+    assert!(code.contains("ngImport:i0,type:LocalModule,imports:[LOCAL]}"), "{code}");
+    assert!(code.contains("ngImport:i0,type:ShadowModule,imports:[SHADOWED]}"), "{code}");
 }
 
 #[cfg(feature = "cross_file_elision")]
