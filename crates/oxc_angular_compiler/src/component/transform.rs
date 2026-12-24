@@ -2669,7 +2669,7 @@ fn reads_enclosing(
 }
 
 /// Collects the identifiers of a file that a generated namespace alias can collide
-/// with (see [`has_alias_prefix`]).
+/// with (see [`is_like_alias`]).
 #[derive(Default)]
 struct FileIdentifiers {
     /// All of them, and the string names of properties, as TypeScript's parser
@@ -2682,23 +2682,42 @@ struct FileIdentifiers {
 impl FileIdentifiers {
     /// The name of a property, a label, an import or export of another module, ...
     fn add(&mut self, name: &str) {
-        if has_alias_prefix(name.as_bytes()) {
+        if is_like_alias(name) {
             self.all.insert(name.to_string());
         }
     }
 
     fn add_binding(&mut self, name: &str) {
-        if has_alias_prefix(name.as_bytes()) {
+        if is_like_alias(name) {
             self.all.insert(name.to_string());
             self.bindings.insert(name.to_string());
         }
     }
 }
 
-/// Whether `name` starts like the namespace aliases the compiler generates: `i0`,
+/// Whether `name` can be one of the namespace aliases the compiler generates: `i0`,
 /// `i1`, ..., and `i0_1`, `i0_2`, ... for one that is taken.
-fn has_alias_prefix(name: &[u8]) -> bool {
-    matches!(name, [b'i', b'0'..=b'9', ..])
+fn is_like_alias(name: &str) -> bool {
+    matches!(name.as_bytes(), [b'i', b'0'..=b'9', rest @ ..]
+        if rest.iter().all(|byte| byte.is_ascii_digit() || *byte == b'_'))
+}
+
+/// Whether a word of `source` [`is_like_alias`], or may be one that is written with a `\u` escape.
+/// `i18n` is none.
+fn has_word_like_alias(source: &str) -> bool {
+    let source = source.as_bytes();
+    let in_word = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$');
+    memchr::memchr2_iter(b'i', b'\\', source).any(|at| match &source[at..] {
+        [b'\\', b'u', ..] => true,
+        [b'i', b'0'..=b'9', rest @ ..] => {
+            !source[..at].last().is_some_and(in_word)
+                && rest
+                    .iter()
+                    .take_while(|byte| in_word(byte))
+                    .all(|byte| byte.is_ascii_digit() || *byte == b'_')
+        }
+        _ => false,
+    })
 }
 
 impl<'a> oxc_ast_visit::Visit<'a> for FileIdentifiers {
@@ -2762,16 +2781,14 @@ impl<'a> oxc_ast_visit::Visit<'a> for FileIdentifiers {
 /// The identifiers the file declares or references that a generated namespace
 /// alias can collide with.
 ///
-/// One walk collects both sets, and only for a file with a text that looks like
+/// One walk collects both sets, and only for a file with a word that looks like
 /// an alias.
 fn file_identifiers(
     program: &oxc_ast::ast::Program<'_>,
     angular_version: Option<AngularVersion>,
 ) -> FileNames {
     let mut found = FileIdentifiers::default();
-    // An identifier can be written with `\u` escapes.
-    let source = program.source_text.as_bytes();
-    if source.windows(2).any(|pair| has_alias_prefix(pair) || pair == br"\u") {
+    if has_word_like_alias(program.source_text) {
         oxc_ast_visit::Visit::visit_program(&mut found, program);
     }
     let FileIdentifiers { all: identifiers, bindings } = found;
@@ -14255,6 +14272,18 @@ export class AppModule {}
             Some("./other"),
             "OtherDirective should use original import path"
         );
+    }
+
+    #[test]
+    fn test_has_word_like_alias() {
+        for source in
+            ["i0", "(i12)", "x.i0_1;", "{ 'i1': 1 }", "i0\u{a0}= 1", "\u{a0}i0", r"\u0069 = 1"]
+        {
+            assert!(has_word_like_alias(source), "{source}");
+        }
+        for source in ["", "i", "i18n", "i18nService", "i0a", "i0_a", "$i0", "mini0", "i0$", "x1"] {
+            assert!(!has_word_like_alias(source), "{source}");
+        }
     }
 
     #[test]
