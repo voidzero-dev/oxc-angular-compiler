@@ -46,3 +46,19 @@ describe('string options with an unknown value', () => {
     expect(styles('ShadowDom')).not.toContain('_ngcontent')
   })
 })
+
+// A caller whose file read gave `undefined` sees that in the error.
+describe('a source that is not a string', () => {
+  it('is an error that names the value', () => {
+    const source = undefined as unknown as string
+    for (const call of [
+      () => binding.transformAngularFileSync(source, 'a.ts'),
+      () => binding.transformAngularFile(source, 'a.ts'),
+      () => binding.extractComponentUrls(source, 'a.ts'),
+      () => binding.linkAngularPackage(source, 'a.mjs'),
+      () => binding.optimizeAngularPackage(source, 'a.mjs', {}),
+    ]) {
+      expect(call).toThrow('Failed to convert JavaScript value `Undefined` into rust type `String`')
+    }
+  })
+})

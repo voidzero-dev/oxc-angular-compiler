@@ -13,14 +13,12 @@
 static ALLOC: mimalloc_safe::MiMalloc = mimalloc_safe::MiMalloc;
 
 mod one_of;
+mod utf16;
 
 use std::collections::HashMap;
 
 use indexmap::IndexMap;
-use napi::{
-    Task,
-    bindgen_prelude::{AsyncTask, Utf16String},
-};
+use napi::{Task, bindgen_prelude::AsyncTask};
 use napi_derive::napi;
 
 use oxc_allocator::Allocator;
@@ -48,6 +46,7 @@ use oxc_napi::OxcError;
 use oxc_span::Span;
 
 use one_of::OneOf;
+use utf16::Utf16String;
 
 /// The depth limits a compilation first runs with, on the calling thread. At these
 /// limits it needs at most about 1 MiB of stack more than a flat template (about
@@ -2775,7 +2774,7 @@ pub struct ExtractedComponentMetadata {
     /// written with escapes is what Angular's `EscapedCharacterCursor` reads
     /// from its raw text (`'\400'` is `"Ā"`, `\` CR LF keeps the LF). A lone
     /// surrogate (`'\uD83D'`) is kept as that one code unit.
-    pub template: Option<Utf16String>,
+    pub template: Option<napi::bindgen_prelude::Utf16String>,
     /// URL to an external template file.
     pub template_url: Option<String>,
     /// Inline styles array.
@@ -3091,7 +3090,7 @@ fn read_component_metadata(source: &str, file_path: &str) -> Vec<ExtractedCompon
                     span_end: metadata.class_span.end,
                     selector: metadata.selector.as_ref().map(std::string::ToString::to_string),
                     template: metadata.template.as_ref().map(|template| {
-                        Utf16String::from(
+                        napi::bindgen_prelude::Utf16String::from(
                             oxc_angular_compiler::encode_utf16(template).collect::<Vec<u16>>(),
                         )
                     }),
@@ -4387,7 +4386,7 @@ mod tests {
              export class A {{}}\n"
         );
         let mut task = TransformAngularFileTask {
-            source: source.into(),
+            source: Utf16String(source.into()),
             filename: "a.component.ts".to_string(),
             options: RustTransformOptions::default(),
             resolved_resources: None,
