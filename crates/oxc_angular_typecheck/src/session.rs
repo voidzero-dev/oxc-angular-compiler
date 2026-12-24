@@ -1,47 +1,93 @@
-//! A long-lived type-check session over one tsconfig: load, check, replace files, check again.
+//! A project that is type checked, and checked again after changes.
 //!
-//! The memory model follows tsrs's own watch mode (`tsrs_execute::watcher`, `watchmem`): every parsed file version, the
-//! loader's data and every checker live in regions that are dropped once a newer program has replaced them.
+//! The counterpart of ngtsc's `ProgramDriver` (`ngtsc/program_driver`): it makes a program of the
+//! tsconfig's files and the type-check files, and a new one when texts change.
+//!
+//! The memory model follows tsrs's own watch mode (`tsrs_execute::watcher`, `watchmem`): every
+//! parsed version of a file, the loader's data and every checker live in regions that are dropped
+//! once a newer program has replaced them.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::SystemTime;
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use tsrs_ast::{Diagnostic, SourceFile, SourceFileParseOptions};
+use tsrs_ast::{SourceFile, SourceFileParseOptions};
+use tsrs_checker::Checker;
 use tsrs_compiler::{
     CompilerHost, Context, Program, ProgramOptions, ProgramRegions, SharedProgramData,
 };
 use tsrs_core::arena::Region;
 use tsrs_core::tspath::{self, Path};
 use tsrs_core::{CompilerOptions, P};
-use tsrs_tsoptions::{ParseConfigHost, ParsedCommandLine};
+use tsrs_tsoptions::ParsedCommandLine;
 use tsrs_vfs::{FS, bundled, cachedvfs};
 
+use crate::config::Config;
+use crate::diagnostic::{Diagnostic, SourceTexts, from_tsrs};
+use crate::host::{CurrentProgram, ProgramHost};
 use crate::overlay::{Overlay, OverlayFs};
+use crate::source_text::SourceText;
 
-/// How the process runs its checkers. tsrs keeps these settings in process-wide state, so they are applied once.
-#[derive(Clone, Copy, Debug, Default)]
+/// How the checkers of a process run. tsrs keeps these settings in process-wide state, so there
+/// is one configuration for all sessions of a process.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
-    /// The number of checkers; `None` uses tsrs's default (four, or a machine-sized number with `fast`).
-    pub checkers: Option<i64>,
-    /// tsrs's `--fast`.
+    /// tsrs's `--fast`: checkers share results, and with `skipLibCheck` the members of declaration
+    /// files are parsed when they are needed.
     pub fast: bool,
 }
 
-/// Applies the process-wide part of [`Settings`]. Must run before the first [`Session`].
-pub fn configure(settings: Settings) {
-    if settings.fast {
-        tsrs_core::fast::set_enabled(true);
-        tsrs_compiler::Checker::enable_shared_results_by_default();
-    }
-    // Each file's tree and binder data go to the file's own region, so replacing a file can free it.
-    tsrs_compiler::bind_in_file_regions();
+/// The settings of the process, and whether declaration files are parsed lazily.
+static SETTINGS: OnceLock<Settings> = OnceLock::new();
+static LAZY_DECLARATIONS: OnceLock<()> = OnceLock::new();
+
+/// Decides on the [`Settings`] of the process. Only the first call does; it returns the settings
+/// that are in effect.
+///
+/// [`Session::open`] calls it with the defaults if nothing has. Nothing of tsrs runs before one of
+/// them: no thread, and no memory is reserved.
+pub fn configure(settings: Settings) -> Settings {
+    *SETTINGS.get_or_init(|| {
+        if settings.fast {
+            tsrs_core::fast::set_enabled(true);
+            Checker::enable_shared_results_by_default();
+        }
+        // Each file's tree and binder data go to the file's own region, so replacing a file can
+        // free it.
+        tsrs_compiler::bind_in_file_regions();
+        settings
+    })
+}
+
+/// The stack of a checker's thread in tsrs.
+const STACK_SIZE: usize = 512 << 20;
+
+/// Runs something on a thread with as much stack as tsrs gives to its checkers.
+///
+/// tsrs recurses as deep as code is nested. With one checker, or for one changed file, it does so
+/// on the thread that calls it, and a process ends when a stack does.
+fn with_large_stack<T: Send>(run: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("typecheck".to_string())
+            .stack_size(STACK_SIZE)
+            .spawn_scoped(scope, run)
+            .expect("the system can start a thread")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+/// A lock whose data stays valid when a thread panics while it holds the lock: nothing in this
+/// module leaves a map half changed.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[derive(Clone, Copy)]
 struct CachedFile {
     file: P<SourceFile>,
-    mod_time: Option<SystemTime>,
+    modified: Option<SystemTime>,
 }
 
 /// Parsed files by path, and the region of each parsed version by its address.
@@ -54,15 +100,18 @@ struct FileCache {
 impl FileCache {
     /// Takes the regions of the versions that are not in `live`.
     fn take_dead(&self, live: &FxHashSet<usize>) -> Vec<Region> {
-        self.regions
-            .lock()
-            .unwrap()
+        lock(&self.regions)
             .extract_if(|address, _| !live.contains(address))
             .map(|(_, region)| region)
             .collect()
     }
+
+    fn evict(&self, path: &Path) {
+        lock(&self.files).remove(path);
+    }
 }
 
+/// tsrs's host, with the parsed files of earlier programs.
 struct Host {
     inner: Arc<dyn CompilerHost>,
     cache: Arc<FileCache>,
@@ -83,9 +132,11 @@ impl CompilerHost for Host {
     }
     fn get_source_file(&self, options: SourceFileParseOptions) -> Option<P<SourceFile>> {
         let info = self.inner.fs().stat(&options.file_name);
-        let mod_time = info.as_ref().and_then(tsrs_vfs::FileInfo::mod_time);
-        if let Some(cached) = self.cache.files.lock().unwrap().get(&options.path)
-            && cached.mod_time == mod_time
+        let modified = info.as_ref().and_then(tsrs_vfs::FileInfo::mod_time);
+        if let Some(cached) = lock(&self.cache.files).get(&options.path)
+            && cached.modified == modified
+            // A file can change its format with the `package.json` above it.
+            && *cached.file.parse_options() == options
         {
             return Some(cached.file);
         }
@@ -100,8 +151,8 @@ impl CompilerHost for Host {
         };
         region.trim();
         let file = file?;
-        self.cache.regions.lock().unwrap().insert(file.addr(), region);
-        self.cache.files.lock().unwrap().insert(path, CachedFile { file, mod_time });
+        lock(&self.cache.regions).insert(file.addr(), region);
+        lock(&self.cache.files).insert(path, CachedFile { file, modified });
         Some(file)
     }
     fn get_content_mapped_source_files(
@@ -123,101 +174,423 @@ impl CompilerHost for Host {
     }
 }
 
-struct ConfigHost {
-    fs: Arc<dyn FS>,
-    cwd: String,
-}
-
-impl ParseConfigHost for ConfigHost {
-    fn fs(&self) -> &dyn FS {
-        &*self.fs
-    }
-    fn get_current_directory(&self) -> &str {
-        &self.cwd
-    }
-}
-
-/// The result of [`Session::update`].
+/// What changed since the last program.
 #[derive(Clone, Copy, Debug, Default)]
+pub struct Changes<'c> {
+    /// Files of the program with a new text, on the disk or in the [`Overlay`], by path.
+    pub changed: &'c [&'c str],
+    /// New type-check files, or new texts of those that there are: path and text.
+    pub check_files: &'c [(&'c str, &'c str)],
+    /// Type-check files that there are no longer.
+    pub removed_check_files: &'c [&'c str],
+    /// The files of the tsconfig, if any were added or removed.
+    pub file_names: Option<&'c [String]>,
+}
+
+/// What [`Session::update`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UpdateStats {
-    /// Files replaced in place (`Program::reuse_program`).
-    pub reused: usize,
-    /// Whether the program was built again from the cached files.
+    /// How many files were replaced in place.
+    pub replaced: usize,
+    /// Whether the program was built again from the parsed files.
     pub rebuilt: bool,
 }
 
-/// A type-checked tsconfig whose files can be replaced.
+/// After this many changed files, a new program is made at once. Each replaced file costs a copy
+/// of the program's tables.
+const MAX_REPLACED_FILES: usize = 16;
+
+/// The program of a tsconfig and its type-check files.
 pub struct Session {
-    config: P<ParsedCommandLine>,
-    cwd: String,
+    config: ProgramConfig,
+    checkers: Option<i64>,
+    /// The paths of the type-check files, which are root files too.
+    check_files: std::collections::BTreeSet<String>,
     overlay: Arc<Overlay>,
     cache: Arc<FileCache>,
     program: &'static Program,
+    /// The same, for the hosts of this session.
+    current: Arc<CurrentProgram>,
     /// What the programs since the last full build share.
     shared: SharedProgramData,
     regions: Arc<ProgramRegions>,
+    /// The command line of the last full build.
+    command_line_region: Region,
+    /// The files of the last full build, whose data later programs may still use.
     full_build_files: Vec<P<SourceFile>>,
+    texts: Mutex<FxHashMap<usize, Arc<SourceText>>>,
+}
+
+/// The part of a [`Config`] that programs are made of.
+struct ProgramConfig {
+    command_line: ParsedCommandLine,
+    options: CompilerOptions,
+    current_directory: String,
+    /// What `command_line` points to.
+    _region: Region,
+}
+
+impl ProgramConfig {
+    fn new(config: Config, checkers: Option<i64>, settings: Settings) -> Self {
+        let Config { project, command_line, mut options, region, .. } = config;
+        options.checkers = checkers;
+        if settings.fast && options.skip_lib_check.is_true() && tsrs_compiler::lazy_dts_allowed() {
+            LAZY_DECLARATIONS.get_or_init(tsrs_compiler::enable_lazy_dts);
+        }
+        if LAZY_DECLARATIONS.get().is_some() {
+            // Cannot be undone, and declaration files that are parsed lazily cannot be checked.
+            options.skip_lib_check = tsrs_core::Tristate::True;
+        }
+        let current_directory = tspath::get_directory_path(&project);
+        Self { command_line, options, current_directory, _region: region }
+    }
 }
 
 impl Session {
-    /// Loads `tsconfig` with the files of `overlay` as further root files.
+    /// Makes the program of a tsconfig. Its files are read from `overlay`, which has to be the one
+    /// that the configuration was read from.
     ///
-    /// # Errors
-    /// When the tsconfig cannot be read or parsed.
-    pub fn open(tsconfig: &str, overlay: Arc<Overlay>, settings: Settings) -> Result<Self, String> {
-        let cwd = tspath::get_directory_path(tsconfig);
-        let config_fs: Arc<dyn FS> =
-            Arc::new(bundled::wrap_fs(OverlayFs::new(Arc::clone(&overlay))));
-        let config_host = ConfigHost { fs: config_fs, cwd: cwd.clone() };
-        // As the CLI does before it loads a program that does not check declaration files.
-        let (config, errors) = tsrs_compiler::worker_pool().install(|| {
-            tsrs_tsoptions::get_parsed_command_line_of_config_file(
-                tsconfig,
-                None,
-                None,
-                &config_host,
-                None,
-            )
-        });
-        if let Some(error) = errors.first() {
-            return Err(error.localize());
-        }
-        let mut config = config.ok_or_else(|| format!("cannot read {tsconfig}"))?;
-        let options = config.compiler_options().ok_or("the tsconfig has no compiler options")?;
+    /// `checkers` is the number of checkers, which work at the same time; `None` lets tsrs decide.
+    pub fn open(config: Config, overlay: Arc<Overlay>, checkers: Option<usize>) -> Self {
+        let settings = configure(Settings::default());
         // The checker count is an ordinary compiler option in tsrs.
-        config.parsed_config.compiler_options =
-            Some(P::new(CompilerOptions { checkers: settings.checkers, ..(*options).clone() }));
-        if options.skip_lib_check.is_true() && tsrs_compiler::lazy_dts_allowed() {
-            tsrs_compiler::enable_lazy_dts();
-        }
-        let mut names = config.parsed_config.file_names.clone();
-        let known: FxHashSet<String> = names.iter().cloned().collect();
-        let mut added: Vec<String> =
-            overlay.paths().into_iter().filter(|path| !known.contains(path)).collect();
-        added.sort_unstable();
-        names.extend(added);
-        let config = P::new(config.with_file_names(names));
+        let checkers = checkers.and_then(|count| i64::try_from(count.max(1)).ok());
+        let config = ProgramConfig::new(config, checkers, settings);
         let cache = Arc::new(FileCache::default());
-        let (program, regions) = Self::build(config, &cwd, &overlay, &cache);
-        Ok(Self {
+        let check_files = std::collections::BTreeSet::new();
+        let build = with_large_stack(|| Build::new(&config, &check_files, &overlay, &cache));
+        let current = Arc::new(CurrentProgram::default());
+        current.set(Some(build.program));
+        Self {
             config,
-            cwd,
+            checkers,
+            check_files,
             overlay,
             cache,
-            program,
-            shared: tsrs_compiler::shared_program_data(program),
-            regions,
-            full_build_files: program.get_source_files().to_vec(),
+            program: build.program,
+            current,
+            shared: tsrs_compiler::shared_program_data(build.program),
+            regions: build.regions,
+            command_line_region: build.command_line_region,
+            full_build_files: build.program.get_source_files().to_vec(),
+            texts: Mutex::default(),
+        }
+    }
+
+    /// Makes the program of another tsconfig, or of the same one after a change, with every file
+    /// that is as it was. There are no type-check files in it.
+    ///
+    /// The configuration has to be read from the [`overlay`](Self::overlay) of this session.
+    pub fn reconfigure(&mut self, config: Config) {
+        lock(&self.texts).clear();
+        for path in std::mem::take(&mut self.check_files) {
+            self.overlay.remove(&path);
+        }
+        let config = ProgramConfig::new(config, self.checkers, configure(Settings::default()));
+        let old = std::mem::replace(&mut self.config, config);
+        with_large_stack(|| self.rebuild());
+        // The old program used it.
+        drop(old);
+    }
+
+    /// The program. Not to be kept: the next change frees it.
+    pub fn program(&self) -> &Program {
+        self.program
+    }
+
+    /// The file system of the program.
+    pub fn overlay(&self) -> &Arc<Overlay> {
+        &self.overlay
+    }
+
+    /// Reads the files of the program and follows its imports, for `oxc_angular_project`. It can
+    /// be kept, and sees each later program of this session.
+    pub fn host(&self) -> ProgramHost {
+        ProgramHost {
+            overlay: Arc::clone(&self.overlay),
+            program: Arc::clone(&self.current),
+            current_directory: self.config.current_directory.clone(),
+        }
+    }
+
+    /// The options of the program.
+    pub fn options(&self) -> &CompilerOptions {
+        &self.config.options
+    }
+
+    /// A file of the program, by its path.
+    pub(crate) fn file(&self, name: &str) -> Option<P<SourceFile>> {
+        self.program.files_by_path().get(&self.path(name)).copied()
+    }
+
+    fn path(&self, name: &str) -> Path {
+        tspath::to_path(name, &self.config.current_directory, self.overlay.is_case_sensitive())
+    }
+
+    /// Whether a file is a type-check file.
+    pub(crate) fn is_check_file(&self, file: P<SourceFile>) -> bool {
+        self.check_files.contains(file.file_name())
+    }
+
+    /// The files of the project in the order of the program, without declaration files and
+    /// type-check files.
+    pub fn source_files(&self) -> impl Iterator<Item = &str> {
+        self.program
+            .get_source_files()
+            .iter()
+            .filter(|&&file| !file.is_declaration_file.get() && !self.is_check_file(file))
+            .map(|file| file.get().file_name())
+    }
+
+    /// Makes the program see new texts and files.
+    ///
+    /// If only texts changed and no import did, the files are replaced one after another in the
+    /// program. Otherwise the program is made again, with every unchanged file as it was parsed.
+    pub fn update(&mut self, changes: Changes<'_>) -> UpdateStats {
+        with_large_stack(|| self.update_here(changes))
+    }
+
+    fn update_here(&mut self, changes: Changes<'_>) -> UpdateStats {
+        lock(&self.texts).clear();
+        let mut rebuild = false;
+        let mut changed: Vec<&str> = changes.changed.to_vec();
+        for &(path, text) in changes.check_files {
+            if self.overlay.set_generated(path, text) {
+                changed.push(path);
+            }
+            rebuild |= self.check_files.insert(path.to_string());
+        }
+        for &path in changes.removed_check_files {
+            rebuild |= self.check_files.remove(path);
+            self.overlay.remove(path);
+        }
+        if let Some(names) = changes.file_names
+            && names != self.config.command_line.parsed_config.file_names
+        {
+            self.config.command_line.parsed_config.file_names = names.to_vec();
+            rebuild = true;
+        }
+        let paths: Vec<Path> = changed.iter().map(|name| self.path(name)).collect();
+        for path in &paths {
+            // Two edits can have the same time.
+            self.cache.evict(path);
+        }
+
+        let mut stats = UpdateStats::default();
+        if rebuild || paths.len() > MAX_REPLACED_FILES {
+            self.rebuild();
+            stats.rebuilt = true;
+            return stats;
+        }
+        let host = Build::host(&self.config.current_directory, &self.overlay, &self.cache);
+        for path in &paths {
+            let program = self
+                .program
+                .files_by_path()
+                .contains_key(path)
+                .then(|| self.program.reuse_program(path, Arc::clone(&host), None, None).0)
+                .flatten();
+            let Some(program) = program else {
+                self.rebuild();
+                stats.rebuilt = true;
+                return stats;
+            };
+            program.bind_source_files();
+            let old = std::mem::replace(&mut self.program, program);
+            self.current.set(Some(program));
+            // SAFETY: `self.program` and `self.current` were the only references that are left. `program` lends it for
+            // the time of a borrow, and `&mut self` ends those; no checker or node of it is kept.
+            unsafe { tsrs_compiler::free_program(old) };
+            stats.replaced += 1;
+        }
+        if stats.replaced > 0 {
+            self.free_dead_files();
+        }
+        stats
+    }
+
+    fn rebuild(&mut self) {
+        let build = Build::new(&self.config, &self.check_files, &self.overlay, &self.cache);
+        let old = std::mem::replace(&mut self.program, build.program);
+        self.current.set(Some(build.program));
+        let old_shared =
+            std::mem::replace(&mut self.shared, tsrs_compiler::shared_program_data(self.program));
+        let old_regions = std::mem::replace(&mut self.regions, build.regions);
+        let old_command_line =
+            std::mem::replace(&mut self.command_line_region, build.command_line_region);
+        // SAFETY: as in `update`. The programs that shared the data before `old` were freed when
+        // they were replaced.
+        unsafe {
+            tsrs_compiler::free_program(old);
+            old_shared.free();
+        }
+        drop(old_regions);
+        drop(old_command_line);
+        self.full_build_files = self.program.get_source_files().to_vec();
+        let files = self.program.files_by_path();
+        lock(&self.cache.files).retain(|path, _| files.contains_key(path));
+        self.free_dead_files();
+    }
+
+    fn free_dead_files(&self) {
+        let mut live: FxHashSet<usize> =
+            lock(&self.cache.files).values().map(|cached| cached.file.addr()).collect();
+        live.extend(self.full_build_files.iter().map(|file| file.addr()));
+        live.extend(self.program.get_source_files().iter().map(|file| file.addr()));
+        drop(self.cache.take_dead(&live));
+    }
+
+    /// What is wrong with the options, such as a missing file (`getOptionsDiagnostics`). Those of
+    /// [`Config::removed_options`] are not among them.
+    pub fn options_diagnostics(&self) -> Vec<Diagnostic> {
+        with_large_stack(|| {
+            let diagnostics = self.program.get_options_diagnostics();
+            diagnostics.iter().map(|diagnostic| from_tsrs(diagnostic, self)).collect()
         })
     }
 
-    fn host(cwd: &str, overlay: &Arc<Overlay>, cache: &Arc<FileCache>) -> Arc<dyn CompilerHost> {
+    /// The errors in the syntax of the files (`getSyntacticDiagnostics`), in the order of the
+    /// program.
+    pub fn syntactic_diagnostics(&self) -> Vec<Diagnostic> {
+        let context = Context::default();
+        with_large_stack(|| {
+            self.program
+                .get_source_files()
+                .iter()
+                .filter(|&&file| !self.is_check_file(file))
+                .flat_map(|&file| self.program.get_syntactic_diagnostics(&context, Some(file)))
+                .map(|diagnostic| from_tsrs(&diagnostic, self))
+                .collect()
+        })
+    }
+
+    /// Asks each file's checker something, on all checkers at the same time. The results are in the
+    /// order of `files`.
+    pub(crate) fn check<T: Send + Default>(
+        &self,
+        files: &[P<SourceFile>],
+        ask: impl Fn(&Context, &mut Checker, P<SourceFile>) -> T + Sync,
+    ) -> Vec<T> {
+        let context = Context::default();
+        let results: Vec<Mutex<T>> = files.iter().map(|_| Mutex::default()).collect();
+        with_large_stack(|| {
+            self.program.bind_source_files();
+            self.program.for_each_checker_group(&context, files, |checker, index, file| {
+                let result = ask(&context, checker, file);
+                *lock(&results[index]) = result;
+            });
+        });
+        results
+            .into_iter()
+            .map(|result| result.into_inner().unwrap_or_else(PoisonError::into_inner))
+            .collect()
+    }
+
+    /// The TypeScript errors in files of the project (`getSemanticDiagnostics`), for each file.
+    pub fn semantic_diagnostics(&self) -> Vec<Vec<Diagnostic>> {
+        let files: Vec<P<SourceFile>> = self
+            .program
+            .get_source_files()
+            .iter()
+            .copied()
+            .filter(|&file| !self.is_check_file(file))
+            .collect();
+        self.check(&files, |context, checker, file| {
+            self.semantic_diagnostics_of(context, checker, file)
+                .iter()
+                .map(|diagnostic| from_tsrs(diagnostic, self))
+                .collect()
+        })
+    }
+
+    /// `ts.Program.getSemanticDiagnostics` for a file, in the order of the file.
+    pub(crate) fn semantic_diagnostics_of(
+        &self,
+        context: &Context,
+        checker: &mut Checker,
+        file: P<SourceFile>,
+    ) -> Vec<P<tsrs_ast::Diagnostic>> {
+        let diagnostics =
+            self.program.get_semantic_diagnostics_with_checker(context, checker, file);
+        tsrs_compiler::sort_and_deduplicate_diagnostics(&diagnostics)
+    }
+}
+
+impl SourceTexts for Session {
+    fn source_text(&self, file: P<SourceFile>) -> Arc<SourceText> {
+        let mut texts = lock(&self.texts);
+        let text = texts
+            .entry(file.addr())
+            .or_insert_with(|| Arc::new(SourceText::new(file.file_name(), file.text())));
+        Arc::clone(text)
+    }
+}
+
+impl Drop for Session {
+    /// Gives the memory of the program back.
+    fn drop(&mut self) {
+        let shared =
+            std::mem::replace(&mut self.shared, tsrs_compiler::shared_program_data(self.program));
+        self.current.set(None);
+        // SAFETY: `self` holds the only reference to the program, and no checker or node of it is
+        // kept. The programs that shared the data before were freed when they were replaced.
+        // `self.shared` is not used again.
+        unsafe {
+            tsrs_compiler::free_program(self.program);
+            shared.free();
+        }
+        self.regions = Arc::default();
+        lock(&self.cache.files).clear();
+        drop(self.cache.take_dead(&FxHashSet::default()));
+    }
+}
+
+/// A new program and what it owns.
+struct Build {
+    program: &'static Program,
+    regions: Arc<ProgramRegions>,
+    command_line_region: Region,
+}
+
+impl Build {
+    fn new(
+        config: &ProgramConfig,
+        check_files: &std::collections::BTreeSet<String>,
+        overlay: &Arc<Overlay>,
+        cache: &Arc<FileCache>,
+    ) -> Self {
+        let ProgramConfig { command_line, options, current_directory, .. } = config;
+        // Not a scratch region: the command line fills parts of itself when they are asked for.
+        let command_line_region = Region::new(64 << 10);
+        let config = {
+            let _scope = command_line_region.enter();
+            let mut names = command_line.parsed_config.file_names.clone();
+            let known: FxHashSet<&String> = command_line.parsed_config.file_names.iter().collect();
+            names.extend(check_files.iter().filter(|name| !known.contains(name)).cloned());
+            let mut command_line = command_line.with_file_names(names);
+            command_line.parsed_config.compiler_options = Some(P::new(options.clone()));
+            P::new(command_line)
+        };
+        let mut options =
+            ProgramOptions::new(config, Self::host(current_directory, overlay, cache));
+        options.checker_regions = true;
+        let regions = Arc::new(ProgramRegions::default());
+        options.regions = Some(Arc::clone(&regions));
+        let program = tsrs_compiler::new_program(&Context::default(), options)
+            .expect("a program without cancellation is always created");
+        Self { program, regions, command_line_region }
+    }
+
+    fn host(
+        current_directory: &str,
+        overlay: &Arc<Overlay>,
+        cache: &Arc<FileCache>,
+    ) -> Arc<dyn CompilerHost> {
         // The directory cache lives as long as one program: a later one must see new files.
-        let fs: Arc<dyn FS> = Arc::new(bundled::wrap_fs(cachedvfs::from(Arc::new(
-            OverlayFs::new(Arc::clone(overlay)),
-        ))));
+        let fs: Arc<dyn FS> =
+            Arc::new(bundled::wrap_fs(cachedvfs::from(Arc::new(OverlayFs(Arc::clone(overlay))))));
         let inner = tsrs_compiler::new_compiler_host(
-            cwd,
+            current_directory,
             fs,
             &bundled::default_lib_path(),
             None,
@@ -225,132 +598,5 @@ impl Session {
             None,
         );
         Arc::new(Host { inner, cache: Arc::clone(cache) })
-    }
-
-    fn build(
-        config: P<ParsedCommandLine>,
-        cwd: &str,
-        overlay: &Arc<Overlay>,
-        cache: &Arc<FileCache>,
-    ) -> (&'static Program, Arc<ProgramRegions>) {
-        let mut options = ProgramOptions::new(config, Self::host(cwd, overlay, cache));
-        options.checker_regions = true;
-        let regions = Arc::new(ProgramRegions::default());
-        options.regions = Some(Arc::clone(&regions));
-        let program = tsrs_compiler::new_program(&Context::default(), options)
-            .expect("a program without cancellation is always created");
-        (program, regions)
-    }
-
-    pub fn program(&self) -> &'static Program {
-        self.program
-    }
-
-    pub fn overlay(&self) -> &Overlay {
-        &self.overlay
-    }
-
-    /// The diagnostics of the options, then the syntax, then the types of `files`; as tsc, types only without syntax
-    /// errors. Files are checked in parallel, each by the checker it is assigned to.
-    pub fn diagnostics(&self, files: &[P<SourceFile>]) -> Vec<P<Diagnostic>> {
-        let ctx = Context::default();
-        let mut all = self.program.get_options_diagnostics();
-        for &file in files {
-            all.extend(self.program.get_syntactic_diagnostics(&ctx, Some(file)));
-        }
-        if !all.is_empty() {
-            return all;
-        }
-        self.program.bind_source_files();
-        let slots: Vec<Mutex<Vec<P<Diagnostic>>>> =
-            files.iter().map(|_| Mutex::default()).collect();
-        self.program.for_each_checker_group(&ctx, files, |checker, index, file| {
-            *slots[index].lock().unwrap() =
-                self.program.get_semantic_diagnostics_with_checker(&ctx, checker, file);
-        });
-        all.extend(slots.into_iter().flat_map(|slot| slot.into_inner().unwrap()));
-        all.extend(self.program.get_global_diagnostics(&ctx));
-        tsrs_compiler::sort_and_deduplicate_diagnostics(&all)
-    }
-
-    /// The files that are not declaration files.
-    pub fn source_files(&self) -> Vec<P<SourceFile>> {
-        self.program
-            .get_source_files()
-            .iter()
-            .copied()
-            .filter(|file| !file.is_declaration_file.get())
-            .collect()
-    }
-
-    /// Makes the program see the current text of `changed` (absolute paths of files on disk or in the overlay).
-    ///
-    /// Files whose imports did not change are replaced one after another in the current program; otherwise the program is
-    /// built again, which reuses every unchanged parsed file. Diagnostics and nodes of the previous program are invalid
-    /// afterwards.
-    pub fn update(&mut self, changed: &[&str]) -> UpdateStats {
-        let mut stats = UpdateStats::default();
-        let case_sensitive = self.program.use_case_sensitive_file_names();
-        let host = Self::host(&self.cwd, &self.overlay, &self.cache);
-        for name in changed {
-            let path = tspath::to_path(name, &self.cwd, case_sensitive);
-            let in_program = self.program.files_by_path().contains_key(&path);
-            let program = in_program
-                .then(|| self.program.reuse_program(&path, Arc::clone(&host), None, None).0)
-                .flatten();
-            let Some(program) = program else {
-                self.rebuild();
-                return UpdateStats { reused: stats.reused, rebuilt: true };
-            };
-            program.bind_source_files();
-            let old = std::mem::replace(&mut self.program, program);
-            // SAFETY: `self.program` was the only reference; no checker or diagnostic of it is held (`&mut self`).
-            unsafe { tsrs_compiler::free_program(old) };
-            stats.reused += 1;
-        }
-        self.free_dead_files();
-        stats
-    }
-
-    fn rebuild(&mut self) {
-        let mut names = self.config.parsed_config.file_names.clone();
-        let known: FxHashSet<String> = names.iter().cloned().collect();
-        names.extend(self.overlay.paths().into_iter().filter(|path| !known.contains(path)));
-        self.config = P::new(self.config.with_file_names(names));
-        let (program, regions) = Self::build(self.config, &self.cwd, &self.overlay, &self.cache);
-        program.bind_source_files();
-        let old = std::mem::replace(&mut self.program, program);
-        let old_shared =
-            std::mem::replace(&mut self.shared, tsrs_compiler::shared_program_data(program));
-        let old_regions = std::mem::replace(&mut self.regions, regions);
-        // SAFETY: as in `update`; every program that shared the data has been replaced and freed.
-        unsafe {
-            tsrs_compiler::free_program(old);
-            old_shared.free();
-        }
-        drop(old_regions);
-        self.full_build_files = program.get_source_files().to_vec();
-        self.free_dead_files();
-    }
-
-    /// Ends the session and gives its memory back.
-    ///
-    /// Diagnostics and nodes of its program are invalid afterwards.
-    pub fn close(self) {
-        // SAFETY: `self` held the only reference to the program, and no checker of it is held.
-        unsafe {
-            tsrs_compiler::free_program(self.program);
-            self.shared.free();
-        }
-        drop(self.regions);
-        drop(self.cache.take_dead(&FxHashSet::default()));
-    }
-
-    fn free_dead_files(&self) {
-        let mut live: FxHashSet<usize> =
-            self.cache.files.lock().unwrap().values().map(|cached| cached.file.addr()).collect();
-        live.extend(self.full_build_files.iter().map(|file| file.addr()));
-        live.extend(self.program.get_source_files().iter().map(|file| file.addr()));
-        drop(self.cache.take_dead(&live));
     }
 }

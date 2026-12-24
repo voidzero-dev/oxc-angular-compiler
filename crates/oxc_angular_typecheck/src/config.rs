@@ -1,0 +1,791 @@
+//! The tsconfig of a project, as ngc reads it, for a type checker of TypeScript 7.
+//!
+//! Ports `readConfiguration` of `compiler-cli/src/perform_compile.ts`, and of
+//! `ngtsc/core/src/compiler.ts` what makes the type-checking options and checks them.
+//!
+//! ngc gives TypeScript the JSON of the tsconfig, not its syntax tree. So errors in options have no
+//! position in the tsconfig, here as there.
+
+use std::sync::Arc;
+
+use oxc_angular_tcb::api::{DiagnosticSeverity, TypeCheckingConfig};
+use tsrs_ast::Diagnostic as TsDiagnostic;
+use tsrs_core::arena::Region;
+use tsrs_core::collections::OrderedMap;
+use tsrs_core::tspath::{self, Path};
+use tsrs_core::{CompilerOptions, ModuleKind, ModuleResolutionKind, P, ScriptTarget, Tristate};
+use tsrs_module::ResolutionHost;
+use tsrs_tsoptions::{CompilerOptionsValue, ParseConfigHost, ParsedCommandLine};
+use tsrs_vfs::{FS, bundled};
+
+use crate::diagnostic::{
+    Category, Diagnostic, MessageChain, message_of, ng_error_code, sort_and_deduplicate,
+};
+use crate::errors::code;
+use crate::extended;
+use crate::overlay::{Overlay, OverlayFs};
+
+/// Reads the tsconfig and the files that it extends.
+struct ConfigHost {
+    fs: Arc<dyn FS>,
+    current_directory: String,
+}
+
+impl ParseConfigHost for ConfigHost {
+    fn fs(&self) -> &dyn FS {
+        &*self.fs
+    }
+    fn get_current_directory(&self) -> &str {
+        &self.current_directory
+    }
+}
+
+impl ResolutionHost for ConfigHost {
+    fn fs(&self) -> &dyn FS {
+        &*self.fs
+    }
+    fn get_current_directory(&self) -> &str {
+        &self.current_directory
+    }
+}
+
+/// `ParsedConfiguration`: the options and root files of a project.
+pub struct Config {
+    /// The path of the tsconfig.
+    pub project: String,
+    /// The options of Angular.
+    pub angular: NgCompilerOptions,
+    /// What is wrong with the tsconfig itself. ngc stops here if there is anything.
+    pub errors: Vec<Diagnostic>,
+    /// What TypeScript 6 says about options that TypeScript 7 no longer has. They are errors of
+    /// the program's options.
+    pub removed_options: Vec<Diagnostic>,
+    pub(crate) command_line: ParsedCommandLine,
+    pub(crate) options: CompilerOptions,
+    /// Holds the parsed files and what `command_line` points to.
+    pub(crate) region: Region,
+}
+
+type Object = OrderedMap<String, CompilerOptionsValue>;
+
+impl Config {
+    /// Reads the tsconfig at `project`, which can also be the path of its directory.
+    ///
+    /// A relative path starts at `current_directory`. Options of `existing_options` win over those
+    /// of the file, like options of the command line.
+    pub fn read(
+        project: &str,
+        current_directory: &str,
+        existing_options: Option<&CompilerOptions>,
+        files: &Arc<Overlay>,
+    ) -> Self {
+        let fs: Arc<dyn FS> = Arc::new(bundled::wrap_fs(OverlayFs(Arc::clone(files))));
+        // `calcProjectFileAndBasePath`. tsrs panics on relative paths, so none may get past this.
+        let current_directory = tspath::get_normalized_absolute_path(
+            &tspath::normalize_slashes(current_directory),
+            "/",
+        );
+        let mut project = tspath::get_normalized_absolute_path(
+            &tspath::normalize_slashes(project),
+            &current_directory,
+        );
+        if fs.directory_exists(&project) {
+            project = tspath::combine_paths(&project, &["tsconfig.json"]);
+        }
+        let base_path = tspath::get_directory_path(&project);
+        let host = ConfigHost { fs, current_directory };
+
+        let region = Region::new(64 << 10);
+        let result = {
+            let _scope = region.enter();
+            // As the command line of tsrs does: the matching of `include` runs on the pool.
+            tsrs_compiler::worker_pool()
+                .install(|| read_config(&project, &base_path, existing_options, &host))
+        };
+        let (command_line, angular, errors) = match result {
+            Ok((mut command_line, angular)) => {
+                let errors = std::mem::take(&mut command_line.errors);
+                let errors = errors.iter().map(|error| without_place(error)).collect();
+                (command_line, angular, errors)
+            }
+            // No program is made after this, so what is left out does not matter.
+            Err(error) => (ParsedCommandLine::empty(), NgCompilerOptions::default(), vec![error]),
+        };
+        let options = command_line.compiler_options().map_or_default(|options| (*options).clone());
+        let mut config = Self {
+            project,
+            angular,
+            errors,
+            removed_options: Vec::new(),
+            command_line,
+            options,
+            region,
+        };
+        config.replace_removed_options();
+        config
+    }
+
+    /// The compiler options, after options that TypeScript 7 does not have were replaced.
+    pub fn compiler_options(&self) -> &CompilerOptions {
+        &self.options
+    }
+
+    /// The root files.
+    pub fn file_names(&self) -> &[String] {
+        self.command_line.file_names()
+    }
+
+    /// The directory of the tsconfig (`basePath`): what file names are printed relative to.
+    pub fn base_path(&self) -> String {
+        tspath::get_directory_path(&self.project)
+    }
+
+    /// Makes a program of TypeScript 7 do what TypeScript 6 does with options that 7 removed, and
+    /// reports what 6 says about them.
+    ///
+    /// TypeScript 6 calls them deprecated, unless `"ignoreDeprecations": "6.0"` silences it. In
+    /// TypeScript 7 they are errors.
+    ///
+    /// Not the same as in TypeScript 6 (nothing in 7 can do it): the checks for `esModuleInterop:
+    /// false` and `allowSyntheticDefaultImports: false`, for `alwaysStrict: false`, and for
+    /// iteration with `target: ES5`.
+    fn replace_removed_options(&mut self) {
+        let mut deprecations = Deprecations::default();
+        let options = &mut self.options;
+
+        let unknown_options = std::mem::take(&mut self.errors);
+        for error in unknown_options {
+            match removed_in_5_5(&error) {
+                Some(diagnostic) => self.removed_options.push(diagnostic),
+                None => self.errors.push(error),
+            }
+        }
+
+        // `verifyDeprecatedCompilerOptions`, in its order.
+        if options.always_strict.is_false() {
+            deprecations.add("alwaysStrict", Some("false"), false);
+            options.always_strict = Tristate::Unknown;
+        }
+        if options.target == ScriptTarget::ES5 {
+            deprecations.add("target", Some("ES5"), false);
+            options.target = ScriptTarget::ES2015;
+            if options.lib.is_none() && !options.no_lib.is_true() {
+                options.lib = Some(vec!["lib.d.ts".to_string()]);
+            }
+        } else if options.target == ScriptTarget::NONE {
+            // The default of TypeScript 6, which decides on the default `lib`.
+            options.target = ScriptTarget::ES2025;
+        }
+        let resolution = match options.module_resolution {
+            ModuleResolutionKind::NODE10 => Some(("node10", true)),
+            ModuleResolutionKind::CLASSIC => Some(("classic", false)),
+            _ => None,
+        };
+        if let Some((name, migration)) = resolution {
+            deprecations.add("moduleResolution", Some(name), migration);
+            for (name, is_set) in [
+                ("resolvePackageJsonExports", options.resolve_package_json_exports.is_true()),
+                ("resolvePackageJsonImports", options.resolve_package_json_imports.is_true()),
+                ("customConditions", options.custom_conditions.is_some()),
+            ] {
+                if is_set {
+                    deprecations.other.push(Diagnostic::global(5098, Category::Error, format!(
+                        "Option '{name}' can only be used when 'moduleResolution' is set to 'node16', 'nodenext', or 'bundler'."
+                    )));
+                }
+            }
+            options.module_resolution = ModuleResolutionKind::BUNDLER;
+            // What `bundler` does beyond `node10`.
+            options.resolve_package_json_exports = Tristate::False;
+            options.resolve_package_json_imports = Tristate::False;
+            options.custom_conditions = None;
+        }
+        if !options.base_url.is_empty() {
+            deprecations.add("baseUrl", None, true);
+            let base_url = std::mem::take(&mut options.base_url);
+            resolve_against_base_url(options, &base_url);
+        }
+        if options.es_module_interop.is_false() {
+            deprecations.add("esModuleInterop", Some("false"), false);
+            options.es_module_interop = Tristate::Unknown;
+        }
+        if options.allow_synthetic_default_imports.is_false() {
+            deprecations.add("allowSyntheticDefaultImports", Some("false"), false);
+            options.allow_synthetic_default_imports = Tristate::Unknown;
+        }
+        if !options.out_file.is_empty() {
+            deprecations.add("outFile", None, false);
+            options.out_file.clear();
+        }
+        let module = match options.module {
+            ModuleKind::AMD => Some("AMD"),
+            ModuleKind::UMD => Some("UMD"),
+            ModuleKind::SYSTEM => Some("System"),
+            _ => None,
+        };
+        if let Some(name) = module {
+            deprecations.add("module", Some(name), false);
+            options.module = ModuleKind::ES_NEXT;
+            if options.module_resolution == ModuleResolutionKind::UNKNOWN {
+                options.module_resolution = ModuleResolutionKind::BUNDLER;
+            }
+        }
+        if !options.downlevel_iteration.is_unknown() {
+            deprecations.add("downlevelIteration", None, false);
+            options.downlevel_iteration = Tristate::Unknown;
+        }
+
+        let ignored = std::mem::take(&mut options.ignore_deprecations);
+        self.removed_options.extend(deprecations.report(&ignored));
+        sort_and_deduplicate(&mut self.removed_options);
+    }
+}
+
+/// Names of removed options, for a program that TypeScript 6 would have accepted.
+#[derive(Default)]
+struct Deprecations {
+    /// The option, its value if that is what is deprecated, and whether there is a page about it.
+    options: Vec<(&'static str, Option<&'static str>, bool)>,
+    /// Errors that go with an option.
+    other: Vec<Diagnostic>,
+}
+
+impl Deprecations {
+    fn add(&mut self, name: &'static str, value: Option<&'static str>, migration: bool) {
+        self.options.push((name, value, migration));
+    }
+
+    /// `checkDeprecations("6.0", "7.0", …)` with `getIgnoreDeprecationsVersion`.
+    fn report(mut self, ignore_deprecations: &str) -> Vec<Diagnostic> {
+        if !matches!(ignore_deprecations, "" | "5.0" | "6.0") {
+            self.other.push(Diagnostic::global(
+                5103,
+                Category::Error,
+                "Invalid value for '--ignoreDeprecations'.",
+            ));
+        }
+        if ignore_deprecations == "6.0" {
+            return self.other;
+        }
+        let silence = "will stop functioning in TypeScript 7.0. Specify compilerOption '\"ignoreDeprecations\": \"6.0\"' to silence this error.";
+        self.other.extend(self.options.into_iter().map(|(name, value, migration)| {
+            let (code, text) = match value {
+                None => (5101, format!("Option '{name}' is deprecated and {silence}")),
+                Some(value) => {
+                    (5107, format!("Option '{name}={value}' is deprecated and {silence}"))
+                }
+            };
+            let next = migration
+                .then(|| "Visit https://aka.ms/ts6 for migration information.".into())
+                .into_iter()
+                .collect();
+            Diagnostic::global(code, Category::Error, MessageChain { text, next })
+        }));
+        self.other
+    }
+}
+
+/// Options that TypeScript 6 still knows, to say that they are gone; TypeScript 7 does not know
+/// them (TS5023).
+fn removed_in_5_5(error: &Diagnostic) -> Option<Diagnostic> {
+    if error.code != 5023 {
+        return None;
+    }
+    let name = error.message.text.split('\'').nth(1)?;
+    let instead = match name {
+        "charset"
+        | "keyofStringsOnly"
+        | "noImplicitUseStrict"
+        | "noStrictGenericChecks"
+        | "out"
+        | "suppressExcessPropertyErrors"
+        | "suppressImplicitAnyIndexErrors" => None,
+        "importsNotUsedAsValues" | "preserveValueImports" => {
+            Some("Use 'verbatimModuleSyntax' instead.".into())
+        }
+        _ => return None,
+    };
+    let text =
+        format!("Option '{name}' has been removed. Please remove it from your configuration.");
+    let next = instead.into_iter().collect();
+    Some(Diagnostic::global(5102, Category::Error, MessageChain { text, next }))
+}
+
+/// Writes `baseUrl` into `paths`, which is all that is left of it in TypeScript 7.
+///
+/// `paths` start at `baseUrl`, and a name that no pattern matches is looked up there before it is
+/// looked up in `node_modules`.
+fn resolve_against_base_url(options: &mut CompilerOptions, base_url: &str) {
+    let mut paths = options.paths.as_deref().cloned().unwrap_or_default();
+    for substitutions in paths.values_mut().flatten() {
+        for substitution in substitutions {
+            *substitution = tspath::get_normalized_absolute_path(substitution, base_url);
+        }
+    }
+    paths
+        .entry("*".to_string())
+        .or_insert_with(|| Some(vec![tspath::combine_paths(base_url, &["*"])]));
+    options.paths = Some(Arc::new(paths));
+    options.paths_base_path = base_url.to_string();
+}
+
+/// ngc gives TypeScript no source file for the tsconfig, so an error in it has no place. Only an
+/// error in the syntax of the JSON has one; see [`read_config_file`].
+fn without_place(error: &TsDiagnostic) -> Diagnostic {
+    Diagnostic::global(error.code(), error.category().into(), message_of(error))
+}
+
+fn read_config(
+    project: &str,
+    base_path: &str,
+    existing_options: Option<&CompilerOptions>,
+    host: &ConfigHost,
+) -> Result<(ParsedCommandLine, NgCompilerOptions), Diagnostic> {
+    let config = read_config_file(project, host)?;
+    let angular = config.as_object().map_or_default(|config| {
+        read_angular_compiler_options(project, config, host, &mut Vec::new())
+    });
+    let mut command_line = tsrs_tsoptions::parse_json_config_file_content(
+        config,
+        host,
+        base_path,
+        existing_options,
+        project,
+        &[],
+        None,
+    );
+    // ngc does not pass `references` to the program: an import of a referenced project leads to
+    // whatever file is there.
+    command_line.parsed_config.project_references = Vec::new();
+    Ok((command_line, NgCompilerOptions::from_json(&angular)))
+}
+
+/// `ts.readConfigFile`.
+fn read_config_file(path: &str, host: &ConfigHost) -> Result<CompilerOptionsValue, Diagnostic> {
+    let Some(text) = host.fs.read_file(path) else {
+        return Err(Diagnostic::global(
+            5083,
+            Category::Error,
+            format!("Cannot read file '{path}'."),
+        ));
+    };
+    let key = tspath::to_path(path, "", host.fs.use_case_sensitive_file_names());
+    let (config, errors) = tsrs_tsoptions::parse_config_file_text_to_json(path, key, &text);
+    match errors.first() {
+        Some(error) => Err(crate::diagnostic::from_tsrs(error, &OneFile { path, text: &text })),
+        None => Ok(config),
+    }
+}
+
+/// The text of the tsconfig, for an error of its syntax.
+struct OneFile<'t> {
+    path: &'t str,
+    text: &'t str,
+}
+
+impl crate::diagnostic::SourceTexts for OneFile<'_> {
+    fn source_text(&self, _: P<tsrs_ast::SourceFile>) -> Arc<crate::source_text::SourceText> {
+        Arc::new(crate::source_text::SourceText::new(self.path, self.text))
+    }
+}
+
+/// `readAngularCompilerOptions`: the options of a tsconfig and of those that it extends.
+///
+/// `parents` are the files on the way here. TypeScript reports a circle (TS18000); upstream does
+/// not get out of one.
+fn read_angular_compiler_options(
+    config_file: &str,
+    config: &Object,
+    host: &ConfigHost,
+    parents: &mut Vec<Path>,
+) -> Object {
+    let own = config
+        .get("angularCompilerOptions")
+        .or_else(|| config.get("bazelOptions")?.as_object()?.get("angularCompilerOptions"))
+        .and_then(CompilerOptionsValue::as_object);
+
+    let extends: Vec<&str> = match config.get("extends") {
+        Some(CompilerOptionsValue::String(path)) if !path.is_empty() => vec![path],
+        Some(CompilerOptionsValue::Array(paths)) => {
+            paths.iter().filter_map(CompilerOptionsValue::as_str).collect()
+        }
+        Some(CompilerOptionsValue::StringArray(paths)) => {
+            paths.iter().map(String::as_str).collect()
+        }
+        _ => Vec::new(),
+    };
+    let path = tspath::to_path(config_file, "", host.fs.use_case_sensitive_file_names());
+    if parents.contains(&path) {
+        return own.cloned().unwrap_or_default();
+    }
+    parents.push(path);
+    let mut merged = Object::default();
+    // Recursively merge extended configurations from base to leaf (left-to-right).
+    for extended in extends {
+        let Some(path) = get_extended_config_path(config_file, extended, host) else { continue };
+        let Ok(config) = read_config_file(&path, host) else { continue };
+        let Some(config) = config.as_object() else { continue };
+        merged.extend(read_angular_compiler_options(&path, config, host, parents));
+    }
+    parents.pop();
+    if let Some(own) = own {
+        merged.extend(own.iter().map(|(name, value)| (name.clone(), value.clone())));
+    }
+    merged
+}
+
+/// `getExtendedConfigPath`.
+fn get_extended_config_path(config_file: &str, extends: &str, host: &ConfigHost) -> Option<String> {
+    let extends = tspath::normalize_slashes(extends);
+    [extends.clone(), format!("{extends}.json")].into_iter().find_map(|candidate| {
+        if candidate.starts_with('.') || tspath::is_rooted_disk_path(&candidate) {
+            let directory = tspath::get_directory_path(config_file);
+            let path = tspath::get_normalized_absolute_path(&candidate, &directory);
+            host.fs.file_exists(&path).then_some(path)
+        } else {
+            // Path isn't a rooted or relative path, resolve like a module.
+            let resolved = tsrs_module::resolve_config(&candidate, config_file, host);
+            resolved.is_resolved().then(|| resolved.resolved_file_name.to_string())
+        }
+    })
+}
+
+/// `NgCompilerOptions` (`ngtsc/core/api/src/{public_options,options}.ts`): the options that decide
+/// what is reported.
+#[derive(Clone, Debug, Default)]
+#[expect(missing_docs, reason = "upstream's names")]
+pub struct NgCompilerOptions {
+    pub strict_templates: Option<bool>,
+    pub strict_input_types: Option<bool>,
+    pub strict_input_access_modifiers: Option<bool>,
+    pub strict_null_input_types: Option<bool>,
+    pub strict_attribute_types: Option<bool>,
+    pub strict_safe_navigation_types: Option<bool>,
+    pub strict_dom_local_ref_types: Option<bool>,
+    pub strict_output_event_types: Option<bool>,
+    pub strict_dom_event_types: Option<bool>,
+    pub strict_unclaimed_event_names: Option<bool>,
+    pub strict_context_generics: Option<bool>,
+    pub strict_literal_types: Option<bool>,
+    pub strict_unknown_elements: Option<bool>,
+    pub strict_standalone: Option<bool>,
+    pub strict_injection_parameters: Option<bool>,
+    pub type_check_host_bindings: Option<bool>,
+    pub preserve_whitespaces: Option<bool>,
+    pub annotate_for_closure_compiler: Option<bool>,
+    pub only_explicit_defer_dependency_imports: Option<bool>,
+    pub generate_deep_reexports: Option<bool>,
+    pub compile_non_exported_classes: Option<bool>,
+    pub forbid_orphan_components: Option<bool>,
+    pub emit_declaration_only: Option<bool>,
+    pub experimental_allow_emit_declaration_only: Option<bool>,
+    pub enable_template_type_checker: Option<bool>,
+    pub enable_selectorless: Option<bool>,
+    pub flat_module_out_file: Option<String>,
+    pub compilation_mode: Option<String>,
+    pub angular_core_version: Option<String>,
+    pub extended_diagnostics: Option<ExtendedDiagnosticsOptions>,
+}
+
+/// `NgCompilerOptions.extendedDiagnostics`. The values are as the tsconfig has them; see
+/// [`verify_compatible_type_check_options`].
+#[derive(Clone, Debug, Default)]
+pub struct ExtendedDiagnosticsOptions {
+    /// The category of the checks that `checks` does not name.
+    pub default_category: Option<String>,
+    /// The categories of checks, by name.
+    pub checks: Vec<(String, String)>,
+}
+
+/// What `${value}` prints.
+fn template_string(value: &CompilerOptionsValue) -> String {
+    match value {
+        CompilerOptionsValue::String(text) => text.clone(),
+        CompilerOptionsValue::Bool(value) => value.to_string(),
+        CompilerOptionsValue::Float(value) => value.to_string(),
+        CompilerOptionsValue::Int(value) => value.to_string(),
+        CompilerOptionsValue::Null => "null".to_string(),
+        CompilerOptionsValue::Array(values) => {
+            values.iter().map(template_string).collect::<Vec<_>>().join(",")
+        }
+        CompilerOptionsValue::StringArray(values) => values.join(","),
+        _ => "[object Object]".to_string(),
+    }
+}
+
+/// `!!value`.
+fn is_truthy(value: &CompilerOptionsValue) -> bool {
+    match value {
+        CompilerOptionsValue::Null => false,
+        CompilerOptionsValue::Bool(value) => *value,
+        CompilerOptionsValue::String(text) => !text.is_empty(),
+        CompilerOptionsValue::Float(value) => *value != 0.0 && !value.is_nan(),
+        CompilerOptionsValue::Int(value) => *value != 0,
+        _ => true,
+    }
+}
+
+impl NgCompilerOptions {
+    fn from_json(options: &Object) -> Self {
+        let flag = |name: &str| options.get(name).map(is_truthy);
+        let text = |name: &str| {
+            options.get(name).and_then(CompilerOptionsValue::as_str).map(str::to_string)
+        };
+        Self {
+            // The only one that upstream compares with `false`.
+            strict_templates: options
+                .get("strictTemplates")
+                .map(|value| !matches!(value, CompilerOptionsValue::Bool(false))),
+            strict_input_types: flag("strictInputTypes"),
+            strict_input_access_modifiers: flag("strictInputAccessModifiers"),
+            strict_null_input_types: flag("strictNullInputTypes"),
+            strict_attribute_types: flag("strictAttributeTypes"),
+            strict_safe_navigation_types: flag("strictSafeNavigationTypes"),
+            strict_dom_local_ref_types: flag("strictDomLocalRefTypes"),
+            strict_output_event_types: flag("strictOutputEventTypes"),
+            strict_dom_event_types: flag("strictDomEventTypes"),
+            strict_unclaimed_event_names: flag("strictUnclaimedEventNames"),
+            strict_context_generics: flag("strictContextGenerics"),
+            strict_literal_types: flag("strictLiteralTypes"),
+            strict_unknown_elements: flag("strictUnknownElements"),
+            strict_standalone: flag("strictStandalone"),
+            strict_injection_parameters: flag("strictInjectionParameters"),
+            type_check_host_bindings: flag("typeCheckHostBindings"),
+            preserve_whitespaces: flag("preserveWhitespaces"),
+            annotate_for_closure_compiler: flag("annotateForClosureCompiler"),
+            only_explicit_defer_dependency_imports: flag("onlyExplicitDeferDependencyImports"),
+            generate_deep_reexports: flag("generateDeepReexports"),
+            compile_non_exported_classes: flag("compileNonExportedClasses"),
+            forbid_orphan_components: flag("forbidOrphanComponents"),
+            emit_declaration_only: flag("emitDeclarationOnly"),
+            experimental_allow_emit_declaration_only: flag("_experimentalAllowEmitDeclarationOnly"),
+            enable_template_type_checker: flag("_enableTemplateTypeChecker"),
+            enable_selectorless: flag("_enableSelectorless"),
+            flat_module_out_file: text("flatModuleOutFile"),
+            compilation_mode: text("compilationMode"),
+            angular_core_version: text("_angularCoreVersion"),
+            extended_diagnostics: options.get("extendedDiagnostics").filter(|v| is_truthy(v)).map(
+                |value| {
+                    let value = value.as_object();
+                    let checks = value.and_then(|value| value.get("checks")?.as_object());
+                    ExtendedDiagnosticsOptions {
+                        default_category: value
+                            .and_then(|value| value.get("defaultCategory"))
+                            .filter(|value| is_truthy(value))
+                            .map(template_string),
+                        checks: checks
+                            .into_iter()
+                            .flatten()
+                            .map(|(name, value)| (name.clone(), template_string(value)))
+                            .collect(),
+                    }
+                },
+            ),
+        }
+    }
+
+    /// strictTemplate is `true` by default. Explicit opt-out is required to disable strictness.
+    pub fn is_strict_templates(&self) -> bool {
+        self.strict_templates != Some(false)
+    }
+
+    /// The configured category of an extended diagnostic, by the name of its check.
+    pub fn extended_diagnostic_category(&self, name: &str) -> Option<&str> {
+        let options = self.extended_diagnostics.as_ref()?;
+        options
+            .checks
+            .iter()
+            .rev()
+            .find(|(check, _)| check == name)
+            .map(|(_, category)| category.as_str())
+            .or(options.default_category.as_deref())
+    }
+
+    /// `getTypeCheckingConfig`.
+    ///
+    /// `use_inline_type_constructors` is whether blocks may be written into source files.
+    pub fn type_checking_config(&self, use_inline_type_constructors: bool) -> TypeCheckingConfig {
+        // Check whether the loaded version of `@angular/core` in the `ts.Program` supports
+        // unwrapping writable signals for type-checking. Only Angular versions greater than 17.2
+        // have the necessary symbols to type check signals in two-way bindings. We also allow
+        // version 0.0.0 in case somebody is using Angular at head.
+        let supports = |minimum| {
+            self.angular_core_version
+                .as_deref()
+                .is_none_or(|version| core_version_supports_feature(version, minimum))
+        };
+        let severity = |name| match self.extended_diagnostic_category(name) {
+            Some("error") => DiagnosticSeverity::Error,
+            Some("suppress") => DiagnosticSeverity::Suppress,
+            _ => DiagnosticSeverity::Warning,
+        };
+        let strict = self.is_strict_templates();
+        // First select a type-checking configuration, based on whether full template type-checking
+        // is requested. Then apply explicitly configured strictness flags on top of the default
+        // configuration based on "strictTemplates".
+        let or_strict = |option: Option<bool>| option.unwrap_or(strict);
+        TypeCheckingConfig {
+            apply_template_context_guards: or_strict(self.strict_input_types),
+            check_template_bodies: strict,
+            // Enable deep schema checking in "basic" template type-checking mode only if Closure
+            // compilation is requested, which is a good proxy for "only in google3".
+            always_check_schema_in_template_bodies: strict
+                || self.annotate_for_closure_compiler == Some(true),
+            check_type_of_input_bindings: or_strict(self.strict_input_types),
+            honor_access_modifiers_for_input_bindings: self
+                .strict_input_access_modifiers
+                .unwrap_or(false),
+            check_control_flow_bodies: strict,
+            strict_null_input_bindings: or_strict(self.strict_null_input_types),
+            check_type_of_attributes: or_strict(self.strict_attribute_types),
+            // Even in full template type-checking mode, DOM binding checks are not quite ready
+            // yet.
+            check_type_of_dom_bindings: false,
+            check_type_of_output_events: or_strict(self.strict_output_event_types),
+            check_type_of_animation_events: or_strict(self.strict_output_event_types),
+            check_type_of_dom_events: or_strict(self.strict_dom_event_types),
+            check_unclaimed_event_names: self.strict_unclaimed_event_names.unwrap_or(false),
+            check_unknown_elements: self.strict_unknown_elements.unwrap_or(false),
+            check_type_of_dom_references: or_strict(self.strict_dom_local_ref_types),
+            // Non-DOM references have the correct type in View Engine so there is no strictness
+            // flag.
+            check_type_of_non_dom_references: strict,
+            // Pipes are checked in View Engine so there is no strictness flag.
+            check_type_of_pipes: strict,
+            strict_safe_navigation_types: or_strict(self.strict_safe_navigation_types),
+            use_context_generic_type: or_strict(self.strict_context_generics),
+            strict_literal_types: or_strict(self.strict_literal_types),
+            enable_template_type_checker: self.enable_template_type_checker == Some(true),
+            use_inline_type_constructors,
+            control_flow_preventing_content_projection: severity(
+                "controlFlowPreventingContentProjection",
+            ),
+            unused_standalone_imports: severity("unusedStandaloneImports"),
+            allow_signals_in_two_way_bindings: supports((17, 2)),
+            allow_dom_event_assertion: supports((20, 2)),
+        }
+    }
+}
+
+/// `coreVersionSupportsFeature`: whether a version is at least that minor version.
+fn core_version_supports_feature(version: &str, minimum: (u32, u32)) -> bool {
+    // A version of `0.0.0-PLACEHOLDER` usually means that core is at head so it supports all
+    // features.
+    if version == "0.0.0-PLACEHOLDER" {
+        return true;
+    }
+    let (numbers, prerelease) = match version.split_once('-') {
+        Some((numbers, _)) => (numbers, true),
+        None => (version, false),
+    };
+    let mut parts = numbers.split(['.', '+']).map(|part| part.parse::<u32>().unwrap_or(0));
+    let mut next = || parts.next().unwrap_or(0);
+    let (major, minor, patch) = (next(), next(), next());
+    // `>= 17.2.0-0` includes the prereleases of 17.2.0, `>= 20.2.0` does not include those of
+    // 20.2.0.
+    let excludes_prereleases = minimum == (20, 2);
+    (major, minor) > minimum
+        || (major, minor) == minimum && (patch > 0 || !prerelease || !excludes_prereleases)
+}
+
+const DIAGNOSTIC_CATEGORY_LABELS: [&str; 3] = ["warning", "error", "suppress"];
+
+/// `verifyCompatibleTypeCheckOptions`, `verifyEmitDeclarationOnly` and the check of
+/// `flatModuleOutFile` in `NgCompilerHost.wrap`: `constructionDiagnostics`.
+///
+/// If there are any, ngtsc runs neither the extended diagnostics nor the checks of
+/// [`crate::template_semantics`] and [`crate::validation`].
+pub fn verify_options(config: &Config) -> Vec<Diagnostic> {
+    let options = &config.angular;
+    let mut diagnostics = Vec::new();
+    let mut error = |code, message: String| {
+        diagnostics.push(Diagnostic::global(ng_error_code(code), Category::Error, message));
+    };
+
+    if options.flat_module_out_file.as_deref().is_some_and(|file| !file.is_empty())
+        && !has_flat_index_entry_point(config.file_names())
+    {
+        error(
+            code::CONFIG_FLAT_MODULE_NO_INDEX,
+            "Angular compiler option \"flatModuleOutFile\" requires one and only one .ts file in the \"files\" field.".to_string(),
+        );
+    }
+
+    if options.extended_diagnostics.is_some() && !options.is_strict_templates() {
+        error(
+            code::CONFIG_EXTENDED_DIAGNOSTICS_IMPLIES_STRICT_TEMPLATES,
+            "Angular compiler option \"extendedDiagnostics\" is configured, however \"strictTemplates\" is disabled.
+
+Using \"extendedDiagnostics\" requires that \"strictTemplates\" is also enabled.
+
+One of the following actions is required:
+1. Remove \"strictTemplates: false\" to enable it.
+2. Remove \"extendedDiagnostics\" configuration to disable them."
+                .to_string(),
+        );
+    }
+
+    let labels = DIAGNOSTIC_CATEGORY_LABELS.join("\n");
+    if let Some(extended) = &options.extended_diagnostics {
+        if let Some(category) = &extended.default_category
+            && !DIAGNOSTIC_CATEGORY_LABELS.contains(&category.as_str())
+        {
+            error(
+                code::CONFIG_EXTENDED_DIAGNOSTICS_UNKNOWN_CATEGORY_LABEL,
+                format!(
+                    "Angular compiler option \"extendedDiagnostics.defaultCategory\" has an unknown diagnostic category: \"{category}\".
+
+Allowed diagnostic categories are:
+{labels}"
+                ),
+            );
+        }
+        for (name, category) in &extended.checks {
+            if !extended::is_supported_diagnostic_name(name) {
+                error(
+                    code::CONFIG_EXTENDED_DIAGNOSTICS_UNKNOWN_CHECK,
+                    format!(
+                        "Angular compiler option \"extendedDiagnostics.checks\" has an unknown check: \"{name}\".
+
+Allowed check names are:
+{}",
+                        extended::supported_diagnostic_names().collect::<Vec<_>>().join("\n")
+                    ),
+                );
+            }
+            if !DIAGNOSTIC_CATEGORY_LABELS.contains(&category.as_str()) {
+                error(
+                    code::CONFIG_EXTENDED_DIAGNOSTICS_UNKNOWN_CATEGORY_LABEL,
+                    format!(
+                        "Angular compiler option \"extendedDiagnostics.checks['{name}']\" has an unknown diagnostic category: \"{category}\".
+
+Allowed diagnostic categories are:
+{labels}"
+                    ),
+                );
+            }
+        }
+    }
+
+    let emit_declaration_only = options
+        .emit_declaration_only
+        .unwrap_or_else(|| config.options.emit_declaration_only.is_true());
+    if emit_declaration_only && options.experimental_allow_emit_declaration_only != Some(true) {
+        error(
+            code::CONFIG_EMIT_DECLARATION_ONLY_UNSUPPORTED,
+            "TS compiler option \"emitDeclarationOnly\" is not supported.".to_string(),
+        );
+    }
+    diagnostics
+}
+
+/// `findFlatIndexEntryPoint` (`ngtsc/entry_point/src/logic.ts`): either there is one file, or one
+/// of them is an `index.ts`.
+#[expect(clippy::case_sensitive_file_extension_comparisons, reason = "upstream does the same")]
+fn has_flat_index_entry_point(root_files: &[String]) -> bool {
+    let is_non_declaration_ts_path = |file: &&String| {
+        (file.ends_with(".ts") || file.ends_with(".tsx")) && !file.ends_with(".d.ts")
+    };
+    let files: Vec<&String> = root_files.iter().filter(is_non_declaration_ts_path).collect();
+    files.len() == 1 || files.iter().any(|file| file.ends_with("/index.ts"))
+}

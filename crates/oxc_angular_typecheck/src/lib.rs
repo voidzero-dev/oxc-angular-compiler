@@ -1,15 +1,38 @@
-//! Spike: template type checking for the Oxc Angular compiler on top of tsrs.
+//! Type checking of Angular templates with TypeScript 7.
 //!
-//! ngtsc type checks a template by generating a type-check block for its component, adding it to the `ts.Program` as a
-//! `foo.ngtypecheck.ts` shim, asking TypeScript for the diagnostics and mapping them back through the
-//! `/*start,end*/` comments in the block. This crate is the TypeScript half of that, in process and in Rust:
-//! [`Session`] is the program, [`Overlay`] holds the shims, [`translate`] maps the diagnostics back and [`query`]
-//! answers what the extended checks ask. Generating the blocks is not part of the spike.
+//! ngtsc type checks a template by generating a type-check block for its component, adding it to
+//! the `ts.Program` as a `foo.ngtypecheck.ts` file, asking TypeScript for the diagnostics and
+//! mapping them back through the `/*start,end*/` comments in the block. This crate is the
+//! TypeScript half of that, in process and in Rust, on top of tsrs: [`config`] reads the tsconfig,
+//! [`Session`] is the program, [`checker`] maps the diagnostics back, [`extended`],
+//! [`template_semantics`] and [`validation`] are ngtsc's own checks, and [`compile`] puts it all
+//! together as ngc does. The blocks come from `oxc_angular_tcb` as [`CheckFile`]s, which [`project`]
+//! makes from the files of the program.
+//!
+//! Nothing of tsrs runs before the first [`config::Config`] is read: no thread is started and no
+//! memory is reserved.
 
+pub mod check_file;
+pub mod checker;
+pub mod compile;
+pub mod config;
+pub mod diagnostic;
+pub mod errors;
+pub mod extended;
+pub mod format;
+pub mod host;
 pub mod overlay;
-pub mod query;
+pub mod probe;
+pub mod project;
 pub mod session;
-pub mod translate;
+pub mod source_text;
+pub mod tcb_util;
+pub mod template_diagnostic;
+pub mod template_semantics;
+pub mod validation;
 
+pub use check_file::CheckFile;
+pub use config::Config;
+pub use diagnostic::Diagnostic;
 pub use overlay::Overlay;
-pub use session::{Session, Settings, UpdateStats, configure};
+pub use session::{Changes, Session, Settings, UpdateStats, configure};

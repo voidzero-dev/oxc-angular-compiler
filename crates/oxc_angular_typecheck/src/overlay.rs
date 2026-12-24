@@ -1,86 +1,206 @@
-//! A file system with in-memory files on top of the disk.
+//! The file system of a session: files in memory in front of the disk, or on their own.
 //!
-//! Type-check shims (`foo.ngtypecheck.ts`) and the modified text of source files that need inline type-check code never
-//! reach the disk. ngtsc serves them from its `ProgramDriver`; tsrs reads every file through `tsrs_vfs::FS`, so a file
-//! system that answers for them first is all the embedding needs.
+//! Type-check files (`foo.ngtypecheck.ts`) and the text of source files with inline type-check code
+//! never reach the disk. ngtsc serves them from its `ProgramDriver`. tsrs reads every file through
+//! [`FS`], so a file system that answers for them first is all it needs. A dev server can put the
+//! texts that it has not written yet here as well.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
 use rustc_hash::FxHashMap;
+use tsrs_core::tspath;
 use tsrs_vfs::{Entries, FS, FileInfo, FileMode, osvfs};
 
 /// One in-memory file. `version` stands in for the modification time.
-struct OverlayFile {
+struct File {
     text: Arc<str>,
     version: u64,
 }
 
-/// In-memory files keyed by their absolute, slash-separated path.
 #[derive(Default)]
+struct Directory {
+    files: BTreeSet<String>,
+    directories: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct Files {
+    /// By [`Overlay::key`].
+    by_path: FxHashMap<String, File>,
+    /// The directories of `by_path`, by [`Overlay::key`].
+    directories: FxHashMap<String, Directory>,
+    /// The version of the file that was set last. Never the same for two texts of one path, also
+    /// if the path was removed in between.
+    version: u64,
+}
+
+/// In-memory files, keyed by their absolute path with `/` as separator.
 pub struct Overlay {
-    files: RwLock<FxHashMap<String, OverlayFile>>,
+    /// The file system behind the files.
+    base: Option<&'static dyn FS>,
+    case_sensitive: bool,
+    files: RwLock<Files>,
+}
+
+/// The directory that a path is in, and its name there; `None` for a root.
+fn split(path: &str) -> Option<(&str, &str)> {
+    let (directory, name) = path.trim_end_matches('/').rsplit_once('/')?;
+    if name.is_empty() {
+        return None;
+    }
+    // The root keeps its slash: `/`, `c:/`.
+    let directory = if directory.len() < tspath::get_root_length(path) {
+        &path[..=directory.len()]
+    } else {
+        directory
+    };
+    Some((directory, name))
 }
 
 impl Overlay {
+    /// Files in front of the disk.
+    pub fn on_disk() -> Arc<Self> {
+        let base = osvfs::fs();
+        Arc::new(Self {
+            case_sensitive: base.use_case_sensitive_file_names(),
+            base: Some(base),
+            files: RwLock::default(),
+        })
+    }
+
+    /// Files without a disk behind them. Their names are case-sensitive.
+    pub fn in_memory() -> Arc<Self> {
+        Arc::new(Self { case_sensitive: true, base: None, files: RwLock::default() })
+    }
+
+    fn key(&self, path: &str) -> String {
+        tspath::get_canonical_file_name(path, self.case_sensitive)
+    }
+
     /// Adds or replaces a file. Returns whether its text changed.
-    pub fn set(&self, path: &str, text: &str) -> bool {
-        let mut files = self.files.write().unwrap();
-        let version = match files.get(path) {
-            Some(old) if &*old.text == text => return false,
-            Some(old) => old.version + 1,
-            None => 1,
-        };
-        files.insert(path.to_string(), OverlayFile { text: text.into(), version });
+    pub fn set(&self, path: &str, text: impl Into<Arc<str>> + AsRef<str>) -> bool {
+        self.insert(path, text, true)
+    }
+
+    /// Adds or replaces a file that only a program has, such as a type-check file. A tsconfig that
+    /// includes its directory does not find it.
+    pub fn set_generated(&self, path: &str, text: impl Into<Arc<str>> + AsRef<str>) -> bool {
+        self.insert(path, text, false)
+    }
+
+    fn insert(&self, path: &str, text: impl Into<Arc<str>> + AsRef<str>, is_listed: bool) -> bool {
+        let mut files = write(&self.files);
+        let key = self.key(path);
+        let known = files.by_path.get(&key);
+        if known.is_some_and(|file| *file.text == *text.as_ref()) {
+            return false;
+        }
+        let is_new = known.is_none() && is_listed;
+        files.version += 1;
+        let version = files.version;
+        files.by_path.insert(key, File { text: text.into(), version });
+        if is_new && let Some((directory, name)) = split(path) {
+            let is_new = !files.directories.contains_key(&self.key(directory));
+            files
+                .directories
+                .entry(self.key(directory))
+                .or_default()
+                .files
+                .insert(name.to_string());
+            if is_new {
+                self.add_to_parents(&mut files, directory);
+            }
+        }
         true
     }
 
+    fn add_to_parents(&self, files: &mut Files, mut path: &str) {
+        while let Some((directory, name)) = split(path) {
+            let known = files.directories.contains_key(&self.key(directory));
+            let entry = files.directories.entry(self.key(directory)).or_default();
+            entry.directories.insert(name.to_string());
+            if known {
+                break;
+            }
+            path = directory;
+        }
+    }
+
+    /// Removes a file. What is on the disk at the path, if anything, is visible again.
     pub fn remove(&self, path: &str) -> bool {
-        self.files.write().unwrap().remove(path).is_some()
+        let mut files = write(&self.files);
+        if files.by_path.remove(&self.key(path)).is_none() {
+            return false;
+        }
+        let mut path = path;
+        let mut is_file = true;
+        while let Some((directory, name)) = split(path) {
+            let key = self.key(directory);
+            let Some(entry) = files.directories.get_mut(&key) else { break };
+            if is_file {
+                entry.files.remove(name)
+            } else {
+                entry.directories.remove(name)
+            };
+            if !entry.files.is_empty() || !entry.directories.is_empty() {
+                break;
+            }
+            files.directories.remove(&key);
+            path = directory;
+            is_file = false;
+        }
+        true
     }
 
-    pub fn paths(&self) -> Vec<String> {
-        self.files.read().unwrap().keys().cloned().collect()
+    /// The text of an in-memory file.
+    pub fn text(&self, path: &str) -> Option<Arc<str>> {
+        read(&self.files).by_path.get(&self.key(path)).map(|file| Arc::clone(&file.text))
     }
 
-    fn has_directory(&self, path: &str) -> bool {
-        let path = path.trim_end_matches('/');
-        self.files
-            .read()
-            .unwrap()
-            .keys()
-            .any(|file| file.strip_prefix(path).is_some_and(|rest| rest.starts_with('/')))
+    /// The text of a file, in memory or on the disk.
+    pub fn read(&self, path: &str) -> Option<String> {
+        match self.text(path) {
+            Some(text) => Some(text.to_string()),
+            None => self.base?.read_file(path),
+        }
     }
 
-    fn text(&self, path: &str) -> Option<Arc<str>> {
-        self.files.read().unwrap().get(path).map(|file| Arc::clone(&file.text))
+    /// Whether there is a file, in memory or on the disk.
+    pub fn exists(&self, path: &str) -> bool {
+        read(&self.files).by_path.contains_key(&self.key(path))
+            || self.base.is_some_and(|base| base.file_exists(path))
+    }
+
+    /// Whether names that only differ in their case are different files.
+    pub fn is_case_sensitive(&self) -> bool {
+        self.case_sensitive
     }
 }
 
-/// The disk with an [`Overlay`] in front of it.
-pub struct OverlayFs {
-    base: &'static dyn FS,
-    overlay: Arc<Overlay>,
+/// A panic while the lock is held leaves the maps usable: nothing in between can panic but the
+/// allocator.
+fn read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-impl OverlayFs {
-    pub fn new(overlay: Arc<Overlay>) -> Self {
-        Self { base: osvfs::fs(), overlay }
-    }
+fn write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
+
+/// An [`Overlay`] as a file system of tsrs.
+pub struct OverlayFs(pub Arc<Overlay>);
 
 impl FS for OverlayFs {
     fn use_case_sensitive_file_names(&self) -> bool {
-        self.base.use_case_sensitive_file_names()
+        self.0.case_sensitive
     }
     fn file_exists(&self, path: &str) -> bool {
-        self.overlay.text(path).is_some() || self.base.file_exists(path)
+        self.0.exists(path)
     }
     fn read_file(&self, path: &str) -> Option<String> {
-        match self.overlay.text(path) {
-            Some(text) => Some(text.to_string()),
-            None => self.base.read_file(path),
-        }
+        self.0.read(path)
     }
     fn write_file(&self, path: &str, _data: &str) -> Result<(), String> {
         Err(format!("the type checker does not write files: {path}"))
@@ -95,26 +215,93 @@ impl FS for OverlayFs {
         Err(format!("the type checker does not touch files: {path}"))
     }
     fn directory_exists(&self, path: &str) -> bool {
-        self.base.directory_exists(path) || self.overlay.has_directory(path)
+        let key = self.0.key(path);
+        let trimmed = if key.len() > tspath::get_root_length(&key) {
+            key.trim_end_matches('/')
+        } else {
+            &key
+        };
+        read(&self.0.files).directories.contains_key(trimmed)
+            || self.0.base.is_some_and(|base| base.directory_exists(path))
     }
     fn get_accessible_entries(&self, path: &str) -> Entries {
-        // Shims are added as root files by name, never found by an `include` pattern.
-        self.base.get_accessible_entries(path)
+        if let Some(base) = self.0.base {
+            // What is only in memory is a root file by its name, never found by an `include` pattern.
+            return base.get_accessible_entries(path);
+        }
+        let key = self.0.key(path);
+        let trimmed = if key.len() > tspath::get_root_length(&key) {
+            key.trim_end_matches('/')
+        } else {
+            &key
+        };
+        match read(&self.0.files).directories.get(trimmed) {
+            Some(directory) => Entries {
+                files: directory.files.iter().cloned().collect(),
+                directories: directory.directories.iter().cloned().collect(),
+                symlinks: Some(rustc_hash::FxHashSet::default()),
+            },
+            None => Entries::default(),
+        }
     }
     fn stat(&self, path: &str) -> Option<FileInfo> {
-        let files = self.overlay.files.read().unwrap();
-        let Some(file) = files.get(path) else {
-            drop(files);
-            return self.base.stat(path);
-        };
-        Some(FileInfo {
-            name: path.to_string(),
-            size: i64::try_from(file.text.len()).unwrap_or(i64::MAX),
-            mode: FileMode::None,
-            mod_time: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(file.version)),
-        })
+        {
+            let files = read(&self.0.files);
+            if let Some(file) = files.by_path.get(&self.0.key(path)) {
+                return Some(FileInfo {
+                    name: path.to_string(),
+                    size: i64::try_from(file.text.len()).unwrap_or(i64::MAX),
+                    mode: FileMode::None,
+                    mod_time: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(file.version)),
+                });
+            }
+        }
+        self.0.base?.stat(path)
     }
     fn realpath(&self, path: &str) -> String {
-        if self.overlay.text(path).is_some() { path.to_string() } else { self.base.realpath(path) }
+        match self.0.base {
+            Some(base) if self.0.text(path).is_none() => base.realpath(path),
+            _ => path.to_string(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tsrs_vfs::FS;
+
+    use super::{Overlay, OverlayFs};
+
+    #[test]
+    fn knows_its_directories() {
+        let overlay = Overlay::in_memory();
+        let fs = OverlayFs(std::sync::Arc::clone(&overlay));
+        assert!(overlay.set("/a/b/c.ts", "1"));
+        assert!(!overlay.set("/a/b/c.ts", "1"), "the same text");
+        assert!(overlay.set("/a/d.ts", "2"));
+        for path in ["/", "/a", "/a/", "/a/b"] {
+            assert!(fs.directory_exists(path), "{path}");
+        }
+        assert!(!fs.directory_exists("/a/b/c.ts"));
+        assert!(!fs.directory_exists("/a/bb"));
+        let entries = fs.get_accessible_entries("/a");
+        assert_eq!((entries.files, entries.directories), (vec!["d.ts".into()], vec!["b".into()]));
+
+        assert!(
+            overlay.set_generated("/a/d.ngtypecheck.ts", "3")
+                && overlay.exists("/a/d.ngtypecheck.ts")
+        );
+        assert_eq!(fs.get_accessible_entries("/a").files, ["d.ts"]);
+        assert!(overlay.remove("/a/d.ngtypecheck.ts"));
+
+        let version = |path| fs.stat(path).and_then(|info| info.mod_time());
+        let first = version("/a/b/c.ts");
+        assert!(overlay.remove("/a/b/c.ts"));
+        assert!(!fs.directory_exists("/a/b"));
+        assert!(fs.directory_exists("/a"));
+        assert!(overlay.set("/a/b/c.ts", "3"));
+        assert_ne!(version("/a/b/c.ts"), first);
+        assert!(overlay.remove("/a/b/c.ts") && overlay.remove("/a/d.ts"));
+        assert!(!fs.directory_exists("/"));
     }
 }
