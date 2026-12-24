@@ -450,6 +450,15 @@ pub struct TransformOptions {
     /// errors. Defaults to `false`.
     pub full_template_type_check: Option<bool>,
 
+    /// TypeScript's `declaration` compiler option: whether the `.d.ts` of the
+    /// file is written, with `dtsDeclarations`.
+    ///
+    /// In full mode, `static ngAcceptInputType_x` is `unknown` without it when
+    /// the transform function of the input comes from a package: the compiler
+    /// doesn't read the typings of the package then. Partial mode always reads
+    /// them. Needs `resolveImportedValues`. Defaults to `false`.
+    pub declaration: Option<bool>,
+
     /// The `compileNonExportedClasses` Angular compiler option
     /// (`angularCompilerOptions.compileNonExportedClasses` in `tsconfig.json`).
     ///
@@ -643,6 +652,7 @@ impl From<TransformOptions> for RustTransformOptions {
             strict_standalone: options.strict_standalone.unwrap_or(false),
             strict_templates: options.strict_templates,
             full_template_type_check: options.full_template_type_check.unwrap_or(false),
+            declaration: options.declaration.unwrap_or(false),
             compile_non_exported_classes: options.compile_non_exported_classes.unwrap_or(true),
             import_helpers: options.import_helpers,
             use_define_for_class_fields: options.use_define_for_class_fields,

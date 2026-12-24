@@ -252,6 +252,8 @@ interface TransformOptions {
   // Nothing else of a template is type-checked
   strictTemplates?: boolean // default: true since Angular 22
   fullTemplateTypeCheck?: boolean // before Angular 22
+  // In full mode, read the typings of packages for the types in dtsDeclarations
+  declaration?: boolean
   // `@defer` loads only the classes of `deferredImports` lazily, none of `imports`
   onlyExplicitDeferDependencyImports?: boolean
   // Name the files of styleUrls and stylesheet `<link>`s in ɵɵExternalStylesFeature

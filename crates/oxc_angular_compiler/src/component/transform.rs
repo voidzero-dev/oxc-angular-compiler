@@ -439,6 +439,15 @@ pub struct TransformOptions {
     /// before, without `strict_templates`, it does the same for these errors.
     pub full_template_type_check: bool,
 
+    /// TypeScript's `declaration` compiler option: whether the `.d.ts` of the
+    /// file is written, with [`TransformResult::dts_declarations`]. In full
+    /// mode, the typings of a package are only read for them with this option:
+    /// the type of an input's transform function that the package has. Partial
+    /// mode always reads them.
+    ///
+    /// Default: `false`.
+    pub declaration: bool,
+
     /// Angular's `compileNonExportedClasses` compiler option: when `false`, a
     /// class the file doesn't export keeps its decorators and isn't compiled,
     /// unless it is a standalone component, directive or pipe. Not used in JIT
@@ -545,6 +554,7 @@ impl Default for TransformOptions {
             strict_standalone: false,
             strict_templates: None,
             full_template_type_check: false,
+            declaration: false,
             compile_non_exported_classes: true,
             import_helpers: None,
             use_define_for_class_fields: None,
@@ -6287,7 +6297,7 @@ fn transform_angular_file_aot(
         // The type of the first parameter of a function of another file, for
         // the `.d.ts`. It is only read where oxc reads other files; without
         // that it is `unknown`, as in ngtsc's local compilation. Packages are
-        // only read for a library's declarations.
+        // only read for declarations that are written.
         let dts_transform_param =
             |module: &str, export: &str, type_ref: &mut dyn FnMut(&str, &str) -> String| {
                 #[cfg(feature = "cross_file_elision")]
@@ -6299,7 +6309,8 @@ fn transform_angular_file_aot(
                         module,
                         export,
                         dts_core_namespace.as_str(),
-                        options.compilation_mode == crate::CompilationMode::Partial,
+                        options.declaration
+                            || options.compilation_mode == crate::CompilationMode::Partial,
                         type_ref,
                     );
                 }

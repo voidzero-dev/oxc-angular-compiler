@@ -98,6 +98,7 @@ function toTransformOptions(
     strictStandalone: options.strictStandalone,
     strictTemplates: options.strictTemplates,
     fullTemplateTypeCheck: options.fullTemplateTypeCheck,
+    declaration: options.declaration,
   }
 }
 

@@ -1459,6 +1459,16 @@ export interface TransformOptions {
    */
   fullTemplateTypeCheck?: boolean
   /**
+   * TypeScript's `declaration` compiler option: whether the `.d.ts` of the
+   * file is written, with `dtsDeclarations`.
+   *
+   * In full mode, `static ngAcceptInputType_x` is `unknown` without it when
+   * the transform function of the input comes from a package: the compiler
+   * doesn't read the typings of the package then. Partial mode always reads
+   * them. Needs `resolveImportedValues`. Defaults to `false`.
+   */
+  declaration?: boolean
+  /**
    * The `compileNonExportedClasses` Angular compiler option
    * (`angularCompilerOptions.compileNonExportedClasses` in `tsconfig.json`).
    *
