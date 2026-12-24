@@ -55,6 +55,11 @@ import { buildOptimizerPlugin } from './angular-build-optimizer-plugin.js'
 import { fileReplacementsPlugin } from './angular-file-replacements-plugin.js'
 import { jitCompilerPlugin, jitPlugin } from './angular-jit-plugin.js'
 import { angularLinkerPlugin } from './angular-linker-plugin.js'
+import {
+  mayHaveDecorator,
+  NativeDecorators,
+  nativeDecoratorsPlugin,
+} from './angular-native-decorators-plugin.js'
 import { serverEnvironmentPlugin } from './angular-server-plugin.js'
 import { ssrManifestPlugin } from './angular-ssr-manifest-plugin.js'
 import { angularOptionErrors } from './utils/angular-options.js'
@@ -770,6 +775,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   // By their CSS plugin of Vite: each environment of an app build has its own
   // config, and with `builder.sharedPlugins`, they share the plugin.
   const styleConfigs = new WeakMap<object, ResolvedConfig>()
+  // Those that the compiler leaves to TypeScript.
+  const nativeDecorators = new NativeDecorators()
   // What compiles the styles of `rolldownBuild`.
   const rolldownStyles = new RolldownStyles()
   // The next `buildStart` is the first of a server, a build, or a build that watches.
@@ -2888,6 +2895,15 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           // Transform with Rust compiler. `extractComponentUrls` takes the same
           // options, so it evaluates the URLs exactly as the transform does.
           const transformOptions = transformOptionsFor(id, !!options?.ssr, this as any)
+          // In JIT, the compiler lowers the others itself.
+          if (
+            (pluginOptions.jit || /\bjit\b/.test(code)) &&
+            !nativeDecorators.isDisabled &&
+            mayHaveDecorator(code, true)
+          ) {
+            const { experimentalDecorators } = await nativeDecorators.optionsOf(id)
+            transformOptions.experimentalDecorators = experimentalDecorators
+          }
 
           const styleContext = styleContextFor(code, this)
 
@@ -3578,6 +3594,13 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   return [
     replacementsPlugin,
     angularPlugin(),
+    // tsdown only wants the declarations of that pass.
+    !tsdownCjsDtsPass &&
+      nativeDecoratorsPlugin(nativeDecorators, {
+        // In dev, the entry of a worker has a query.
+        include: /\.[cm]?tsx?(?:\?|$)/,
+        exclude: [NODE_MODULES_REGEX, DTS_REGEX],
+      }),
     fileEventsPlugin(),
     globPlugin(),
     dtsPlugin(),

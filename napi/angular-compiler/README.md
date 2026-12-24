@@ -407,6 +407,18 @@ Minified component styles only use syntax the browsers of `build.cssTarget` supp
 
 Files that component styles refer to with a relative `url()` are emitted or inlined like Vite's other assets. The URL is relative to the file that contains it, which can be one that the stylesheet imports. In `compilationMode: 'partial'` they are always inlined, as ng-packagr does, and so is a file with a `#` or `?` in its path, which Vite cannot import.
 
+### Decorators without `experimentalDecorators`
+
+In a project whose tsconfig does not set `experimentalDecorators`, the decorators of other packages
+are those of JavaScript, which TypeScript transforms, as no browser supports them. ngtsc leaves them
+to TypeScript, and so does the plugin: a file that still has a decorator after the compiler, or that
+the compiler has nothing to do with, goes through the TypeScript of the project (`transpileModule`,
+target ES2022). `typescript` must be installed for that. It is loaded for the first such file, and not
+at all in a project without one. A decorator of a parameter is an error, as in TypeScript.
+
+Whether a file has `experimentalDecorators` is up to whatever strips its types: Vite and Rolldown
+read the nearest tsconfig, or the one of their `tsconfig` option, and `oxc.decorator.legacy`.
+
 ### Server environments (SSR)
 
 Like the Angular CLI, the plugin defines `ngServerMode` as `true` in server
@@ -501,7 +513,9 @@ export default defineConfig({
 
 It also works with plain Rolldown and `rolldown-plugin-dts`, and with
 `vite build` (`build.lib`) and a generator that supports Vite, such as
-`vite-plugin-dts`. `rolldown-plugin-dts` does not work in Vite.
+`vite-plugin-dts`. `rolldown-plugin-dts` does not work in Vite. With
+`isolatedDeclarations`, list `rolldown-plugin-dts` before `angular()`, as tsdown
+does: it reads the code that the plugins before it have made of a file.
 
 The plugin does **not** generate the base `.d.ts` itself — a declaration
 generator must write them. Like ngtsc, the plugin then adds to each
@@ -639,6 +653,7 @@ is `never`, where ngc lists the selectors.
 The Vite plugin consists of these sub-plugins (all named `@oxc-angular/...`):
 
 - **`vite`** - Transforms Angular TypeScript files with their templates and styles, and handles HMR
+- **`vite-native-decorators`** - Lowers the decorators of a project without `experimentalDecorators`
 - **`vite-file-events`** - Handles files that are created or deleted in dev
 - **`vite-glob`** - Reloads the page in dev for a new or deleted file that the `import.meta.glob` of a component finds
 - **`vite-dts`** - Augments library `.d.ts` with Ivy type declarations (partial mode)
