@@ -13,24 +13,30 @@
 //! | [`values`]          | the evaluator's values as [`Value`](crate::record::Value)s         |
 //! | [`decorators`]      | the metadata of the decorated classes                              |
 //! | [`members`]         | guards, coerced and restricted fields, public methods              |
+//! | `complete`          | classes that are computed with values of other files               |
+//! | `template`          | the `<ng-content>`s of a template, and the names it uses           |
 //! | [`types`]           | type parameters and the types of transforms, printed               |
 //! | [`host_bindings`]   | `host`, `@HostBinding` and `@HostListener`                         |
 
 use oxc_allocator::Allocator;
 
-use crate::ids::ClassId;
 use crate::options::Options;
 use crate::parsed::ParsedFile;
-use crate::project::Project;
-use crate::record::{ClassRecord, FileRecord, TemplateRecord};
+use crate::record::{FileRecord, TemplateRecord};
 
-use declarations::read_file;
+use declarations::read_names;
+use decorators::MetadataReader;
+use names::Names;
 
+pub use complete::complete_class;
+
+mod complete;
 pub mod declarations;
 pub mod decorators;
 pub mod host_bindings;
 pub mod members;
 pub mod names;
+mod template;
 pub mod types;
 pub mod values;
 
@@ -42,26 +48,18 @@ pub fn read_source(path: &str, text: &str, options: &Options, allocator: &Alloca
     let Some(file) = ParsedFile::parse(path, text, allocator) else {
         return FileRecord::default();
     };
-    read_file(&file, false, |class, record| {
-        decorators::read_decorators(&file, options, class, record);
+    let names = Names::new(&file, false);
+    let reader = MetadataReader::new(&names, options, allocator, None);
+    read_names(&names, |class, record| {
+        if let Some(index) = names.class(class) {
+            reader.read(index, record);
+        }
     })
 }
 
 /// Reads a template that is in a file of its own.
 ///
-/// Not ported yet: it has no `<ng-content>`.
-pub fn read_template(_text: &str, _options: &Options, _allocator: &Allocator) -> TemplateRecord {
-    TemplateRecord::default()
-}
-
-/// Reads a class again whose metadata is computed with values of other files
-/// ([`ClassRecord::is_pending`]).
-///
-/// The text of the file is read again and the class evaluated with an `ImportValueResolver` that
-/// looks imported names up in the project. Look up declarations there, not
-/// [`Project::class`]: two files can depend on each other.
-///
-/// Not ported yet: it returns the class as it is.
-pub fn complete_class(project: &Project, class: ClassId) -> ClassRecord {
-    project.incomplete_class(class).clone()
+/// `preserveWhitespaces` of the component is not known here. It decides nothing of the record.
+pub fn read_template(text: &str, options: &Options, allocator: &Allocator) -> TemplateRecord {
+    template::read(text, options.preserve_whitespaces, options, allocator)
 }

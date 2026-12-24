@@ -52,6 +52,8 @@ pub struct Interpreter<'n, 'f, 'a> {
     steps: Cell<u32>,
     /// Where the variables start that are being evaluated.
     path: RefCell<Vec<u32>>,
+    /// The function expressions that were evaluated, by their place. Their value is dynamic.
+    functions: RefCell<FxHashMap<(u32, u32), (&'a Expression<'a>, ScopeId)>>,
 }
 
 /// Where an expression is evaluated (`Context`).
@@ -76,7 +78,8 @@ enum Operand {
 impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
     /// Evaluates the expressions of a file.
     pub fn new(names: &'n Names<'f, 'a>, others: Option<&'n dyn OtherValues>) -> Self {
-        Self { names, others, steps: Cell::new(0), path: RefCell::default() }
+        let (path, functions) = (RefCell::default(), RefCell::default());
+        Self { names, others, steps: Cell::new(0), path, functions }
     }
 
     /// The names of the file.
@@ -119,6 +122,18 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
         self.steps.set(0);
         let container = SourceRange { start: 0, end: 0 };
         self.declared(name, Context { scope, parameters: None, container, depth: 0 })
+    }
+
+    /// The value of a static property of a class of the file.
+    pub fn static_value(&self, class: u32, name: &str) -> Option<Value> {
+        let node = &self.names.classes.get(class as usize)?;
+        let mut members = static_members(node.class).into_iter();
+        members.find_map(|(known, member)| match member {
+            StaticNode::Value(value) if known == name => {
+                Some(self.evaluate(value, node.scope).value)
+            }
+            _ => None,
+        })
     }
 
     /// The members of an enum.
@@ -239,8 +254,19 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             Expression::ParenthesizedExpression(inner) => self.visit(&inner.expression, context),
             Expression::TSAsExpression(inner) => self.visit(&inner.expression, context),
             Expression::TSNonNullExpression(inner) => self.visit(&inner.expression, context),
+            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
+                let place = self.names.file.range(expression.span());
+                let function = (expression, context.scope);
+                self.functions.borrow_mut().insert((place.start, place.end), function);
+                UNKNOWN
+            }
             _ => UNKNOWN,
         }
+    }
+
+    /// The function expression that a dynamic value stands for, and its scope.
+    pub fn function_at(&self, place: Place) -> Option<(&'a Expression<'a>, ScopeId)> {
+        self.functions.borrow().get(&(place.0.start, place.0.end)).copied()
     }
 
     fn template(&self, template: &'a TemplateLiteral<'a>, context: Context<'_, 'a>) -> Value {
@@ -677,6 +703,13 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                 if self.is_core(&callee.symbol, "forwardRef") {
                     return self.forward_ref(call, context);
                 }
+                if self.is_export(&callee.symbol, "@angular/animations", "trigger") {
+                    // `legacyAnimationTriggerResolver`. Upstream only has it for `animations`; a
+                    // trigger has no meaning anywhere else.
+                    let name = call.arguments.first().and_then(Argument::as_expression);
+                    let name = name.map(|name| (Name::from("name"), self.visit(name, context)));
+                    return name.map_or(UNKNOWN, |name| Value::Object([name].into()));
+                }
                 if let Some(value) = self.others.and_then(|others| others.call(&callee.symbol)) {
                     return value;
                 }
@@ -781,10 +814,18 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
 
     /// Whether something is an export of `@angular/core`.
     pub fn is_core(&self, symbol: &SymbolRef, export: &str) -> bool {
-        let Root::Import(import) = symbol.root else { return false };
-        match (self.names.imported(import), &*symbol.path) {
-            ((CORE, Some(name)), []) => name == export,
-            ((CORE, None), [name]) => name == export,
+        self.is_export(symbol, CORE, export)
+    }
+
+    fn is_export(&self, symbol: &SymbolRef, module: &str, export: &str) -> bool {
+        match (&symbol.root, &*symbol.path) {
+            (Root::Import(import), []) => self.names.imported(*import) == (module, Some(export)),
+            (Root::Import(import), [name]) => {
+                name == export && self.names.imported(*import) == (module, None)
+            }
+            (Root::Foreign { name, specifier, .. }, []) => {
+                name == export && specifier.as_deref() == Some(module)
+            }
             _ => false,
         }
     }
@@ -1078,7 +1119,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
     }
 
     /// The value of something that another file decides, if that is known.
-    fn closed(&self, value: Value) -> Value {
+    pub fn closed(&self, value: Value) -> Value {
         let Some(others) = self.others else { return value };
         let known = match &value {
             Value::Reference(referenced) if is_open(&value) => others.value(&referenced.symbol),

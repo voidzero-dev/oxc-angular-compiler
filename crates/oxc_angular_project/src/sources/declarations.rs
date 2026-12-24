@@ -16,7 +16,7 @@ use super::names::{
     local_name, static_members,
 };
 use super::types::{TypeScope, print_type, type_parameters};
-use super::values::Interpreter;
+use super::values::{Interpreter, is_pending};
 use crate::parsed::ParsedFile;
 use crate::record::{
     BaseClass, ClassPlace, ClassRecord, Declaration, DeclarationKind, Export, ExportTarget,
@@ -380,27 +380,26 @@ impl<'a> Reader<'_, '_, 'a> {
             },
             name: id.map_or(SourceRange { start: 0, end: 0 }, |id| file.range(id.span)),
         };
-        let base = match &class.heritage {
-            None => BaseClass::None,
-            Some(heritage) => BaseClass::Extends(self.base(&heritage.expression, node.scope)),
-        };
+        let base = class.heritage.as_ref();
+        let base = base.map(|heritage| self.base(&heritage.expression, node.scope));
         ClassRecord {
             name: Name::from(id.map_or("", |id| id.name.as_str())),
             place: Local(place),
             is_top_level: node.scope == ScopeId::FILE,
-            is_pending: false,
+            is_pending: base.as_ref().is_some_and(is_pending),
             type_parameters: type_parameters(
                 self.names,
                 node.scope,
                 class.type_parameters.as_deref(),
             ),
-            base,
+            base: base.map_or(BaseClass::None, BaseClass::Extends),
             statics: self.statics(node),
             directive: None,
             pipe: None,
             ng_module: None,
             is_injectable: false,
             is_undecorated: false,
+            errors: Local::default(),
         }
     }
 

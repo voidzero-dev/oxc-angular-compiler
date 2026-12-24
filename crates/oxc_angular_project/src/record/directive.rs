@@ -37,6 +37,8 @@ pub struct DirectiveRecord {
     pub providers: Option<Expression>,
     /// What is bound to the host. Only its own check file has it.
     pub host: Local<Option<Box<HostBindings>>>,
+    /// The styles of a component, those of `styles` first.
+    pub styles: Local<Box<[StyleSource]>>,
     /// The `<ng-content>`s of the template. `None` for a directive of a source file, and if a
     /// declaration file does not say. If it does, it says it for a directive too.
     pub ng_content_selectors: Option<NgContentSelectors>,
@@ -179,6 +181,33 @@ pub enum TemplateSource {
     /// A file (`external`).
     External {
         /// `templateUrl`.
+        url: Name,
+        /// The expression.
+        place: Place,
+    },
+}
+
+/// Where a style of a component is. Type checking does not need it: it is there for who watches the
+/// files, or checks that they exist.
+#[derive(Clone, Debug)]
+pub enum StyleSource {
+    /// The content of a string literal or template literal, without the quotes.
+    Inline {
+        /// The bytes in the file. The text has the escapes of the literal.
+        text: Span,
+        /// Where it starts, in UTF-16 units.
+        start: u32,
+    },
+    /// The value of another expression.
+    Indirect {
+        /// The value.
+        text: Box<str>,
+        /// The expression.
+        place: Place,
+    },
+    /// A file.
+    External {
+        /// The entry of `styleUrls`, or the `styleUrl`.
         url: Name,
         /// The expression.
         place: Place,

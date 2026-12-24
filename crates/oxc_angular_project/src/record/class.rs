@@ -41,6 +41,24 @@ pub struct ClassRecord {
     /// Whether it has members with Angular's decorators, but no decorator itself. That is an error,
     /// and the class has no metadata: what extends it is dynamic.
     pub is_undecorated: bool,
+    /// The errors in its decorators and members that its file decides, in the order of upstream's
+    /// handlers. Those in lists of classes are found by the [registry](crate::registry), and those
+    /// in the template by type checking. An error that upstream stops at is the last one, and the
+    /// class has no metadata then.
+    pub errors: Local<Box<[ClassError]>>,
+}
+
+/// An error in a class.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClassError {
+    /// The code as upstream's `ErrorCode` has it, such as 1010.
+    pub code: u32,
+    /// Where it is.
+    pub place: Place,
+    /// The message. The lines of a chain are each indented by two spaces more than the one before.
+    pub message: Box<str>,
+    /// What explains it, in the same file.
+    pub related: Box<[(Place, Box<str>)]>,
 }
 
 /// Where a class is.

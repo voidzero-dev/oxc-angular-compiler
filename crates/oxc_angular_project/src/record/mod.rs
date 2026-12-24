@@ -30,12 +30,14 @@ mod value;
 use oxc_angular_binder::offsets::SourceRange;
 use oxc_str::CompactStr;
 
-pub use class::{BaseClass, ClassPlace, ClassRecord, NgModuleRecord, PipeRecord, StaticMember};
+pub use class::{
+    BaseClass, ClassError, ClassPlace, ClassRecord, NgModuleRecord, PipeRecord, StaticMember,
+};
 pub use directive::{
     AnimationTriggerNames, ComponentRecord, DeferredImports, DirectiveRecord, GuardKind,
     HostBindingMember, HostBindings, HostListenerMember, HostLiteralBinding, HostNode,
     HostNodeKind, InheritedMembers, InputRecord, InputTransform, NgContentSelectors, OutputRecord,
-    TemplateGuard, TemplateSource,
+    StyleSource, TemplateGuard, TemplateSource,
 };
 pub use types::{FunctionRecord, TransformParameter, TypeHole, TypeParameter, TypeText};
 pub use value::{Expression, Referenced, Root, SymbolRef, Value};
@@ -81,6 +83,9 @@ pub enum FileContent {
 pub struct TemplateRecord {
     /// The `select` of each `<ng-content>`, and `*` for one without.
     pub ng_content_selectors: Box<[Name]>,
+    /// The names that it uses, if it is selectorless
+    /// ([`ComponentRecord::local_referenced_symbols`]).
+    pub local_referenced_symbols: Option<Box<[Name]>>,
 }
 
 /// A source file or a declaration file.

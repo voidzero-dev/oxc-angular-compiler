@@ -352,6 +352,7 @@ impl File<'_, '_> {
             }),
             is_injectable: false,
             is_undecorated: false,
+            errors: Local::default(),
         }
     }
 
@@ -427,6 +428,7 @@ impl File<'_, '_> {
             has_ng_field_directive: flag(&directive["hasNgFieldDirective"]),
             providers: None,
             host: Local(None::<Box<HostBindings>>),
+            styles: Local::default(),
             ng_content_selectors: directive
                 .get("ngContentSelectors")
                 .map(|selectors| NgContentSelectors::Known(strings(selectors))),
