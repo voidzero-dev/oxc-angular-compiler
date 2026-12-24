@@ -94,6 +94,7 @@ fn describe(diagnostic: &Diagnostic, root: &str) -> Value {
 }
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
     tsrs_core::allocator::init_mimalloc();
     let mut arguments = Arguments(std::env::args().skip(1).collect());
     let options = DriverOptions {
