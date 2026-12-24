@@ -459,6 +459,18 @@ pub struct TransformOptions {
     /// (without it there, whether its `target` is ES2022 or newer), else
     /// `true`.
     pub use_define_for_class_fields: Option<bool>,
+
+    /// TypeScript's `experimentalDecorators` compiler option. When `false`, the
+    /// decorators of other packages are those of JavaScript, which take other
+    /// arguments than `__decorate` passes. As in ngtsc, TypeScript has to lower
+    /// them: a file of JIT mode with such a decorator is TypeScript, not
+    /// JavaScript, and it and a class with `jit: true` keep the decorators,
+    /// except those of Angular on members and constructor parameters.
+    ///
+    /// Default: `None`, the value in the tsconfig (`tsconfig_path`) where
+    /// `cross_file_elision` or `resolve_imported_values` reads other files,
+    /// else `true`.
+    pub experimental_decorators: Option<bool>,
 }
 
 /// Input for host metadata when passed via TransformOptions.
@@ -534,6 +546,7 @@ impl Default for TransformOptions {
             compile_non_exported_classes: true,
             import_helpers: None,
             use_define_for_class_fields: None,
+            experimental_decorators: None,
         }
     }
 }
@@ -1527,6 +1540,9 @@ struct JitClassInfo {
     key_temps: std::vec::Vec<String>,
     /// How the class body names the class, if not by its own name.
     self_alias: Option<JitSelfAlias>,
+    /// Whether TypeScript lowers the class: it has decorators of JavaScript
+    /// (see [`TransformOptions::experimental_decorators`]).
+    native_decorators: bool,
 }
 
 impl JitClassInfo {
@@ -1537,6 +1553,12 @@ impl JitClassInfo {
                 .non_angular_member_decorators
                 .iter()
                 .any(|m| !m.param_decorator_texts.is_empty())
+    }
+
+    /// Where the decorators are that `ctorParameters` and `propDecorators` replace.
+    fn replaced_decorators(&self) -> impl Iterator<Item = &Span> {
+        let params = self.ctor_params.iter().flatten().flat_map(|param| &param.spans);
+        params.chain(self.member_decorators.iter().flat_map(|member| &member.spans))
     }
 
     /// Whether it needs `__metadata`.
@@ -1721,6 +1743,8 @@ struct JitCtorParam {
     type_name: Option<String>,
     /// Angular decorators on the parameter, as source text spans.
     decorators: std::vec::Vec<JitParamDecorator>,
+    /// Where they are in the source.
+    spans: std::vec::Vec<Span>,
 }
 
 /// A single decorator on a constructor parameter.
@@ -1740,6 +1764,8 @@ struct JitMemberDecorator {
     quoted_key: bool,
     /// The Angular decorators on this member.
     decorators: std::vec::Vec<JitParamDecorator>,
+    /// The decorators in the source that these replace.
+    spans: std::vec::Vec<Span>,
 }
 
 /// A non-Angular member decorator that needs to be lowered via __decorate().
@@ -1943,6 +1969,7 @@ fn extract_jit_ctor_params(
         // `isAngularDecorator`: `@Component()` or a custom name imported from
         // it on a parameter counts too.
         let mut decorators = std::vec::Vec::new();
+        let mut spans = std::vec::Vec::new();
         for decorator in param.decorators {
             if !crate::directive::is_angular_core_decorator(decorator, Some(consts))
                 || scope.binds_locally(&decorator.expression)
@@ -1964,9 +1991,10 @@ fn extract_jit_ctor_params(
             };
             let name = source[callee.start as usize..callee.end as usize].to_string();
             decorators.push(JitParamDecorator { name, args });
+            spans.push(decorator.span);
         }
 
-        params.push(JitCtorParam { type_name, decorators });
+        params.push(JitCtorParam { type_name, decorators, spans });
     }
 
     (Some(params), other_decorators)
@@ -2135,6 +2163,8 @@ fn extract_all_jit_member_decorators(
         };
 
         let mut angular_decs: std::vec::Vec<JitParamDecorator> = std::vec::Vec::new();
+        let mut angular_spans: std::vec::Vec<Span> = std::vec::Vec::new();
+        let mut unread_spans: std::vec::Vec<Span> = std::vec::Vec::new();
         // The other decorators, and whether ngtsc's reflection host reads
         // each one.
         let mut non_angular_texts: std::vec::Vec<(String, bool)> = std::vec::Vec::new();
@@ -2158,6 +2188,7 @@ fn extract_all_jit_member_decorators(
             if !matches!(callee, Expression::Identifier(_) | Expression::StaticMemberExpression(_))
             {
                 non_angular_texts.push((scope.text(source, decorator.expression.span()), false));
+                unread_spans.push(decorator.span);
                 continue;
             }
 
@@ -2173,6 +2204,7 @@ fn extract_all_jit_member_decorators(
                 let name =
                     source[callee.span().start as usize..callee.span().end as usize].to_string();
                 angular_decs.push(JitParamDecorator { name, args: call_args });
+                angular_spans.push(decorator.span);
             } else if !shadowed
                 && crate::directive::is_angular_core_decorator(decorator, Some(string_consts))
             {
@@ -2183,6 +2215,7 @@ fn extract_all_jit_member_decorators(
                 let name =
                     source[callee.span().start as usize..callee.span().end as usize].to_string();
                 angular_decs.push(JitParamDecorator { name, args: call_args });
+                angular_spans.push(decorator.span);
             } else {
                 // Non-Angular decorator (another module's `@Input` or `@Inject`
                 // too) → goes into __decorate() call
@@ -2224,10 +2257,12 @@ fn extract_all_jit_member_decorators(
             // runtime `propDecorators` hides what that writes
             // (`_ownPropMetadata`), so `@Input() 'a-b'` next to `@Input() a` is
             // no input there. Oxc lists every member with a static name.
+            angular_spans.append(&mut unread_spans);
             angular_members.push(JitMemberDecorator {
                 member_name: member_name.clone(),
                 quoted_key,
                 decorators: angular_decs,
+                spans: angular_spans,
             });
         }
 
@@ -3479,7 +3514,10 @@ fn build_jit_decorator_text<'a>(
                                 Some(css) => {
                                     inline_styles.push(import_resource(jit_inline_style(css)));
                                 }
-                                None => inline_styles.push(elem.span().source_text(source).into()),
+                                None => inline_styles.push(
+                                    signal_debug_name::source_text(source, elem.span())
+                                        .into_owned(),
+                                ),
                             }
                         }
                         style_properties.push(index);
@@ -4124,9 +4162,10 @@ struct JitHelperUses {
 
 impl JitHelperUses {
     fn of(classes: &[JitClassInfo]) -> Self {
+        let mut lowered = classes.iter().filter(|class| !class.native_decorators);
         Self {
-            param: classes.iter().any(JitClassInfo::has_param_decorators),
-            metadata: classes.iter().any(JitClassInfo::has_metadata),
+            param: lowered.clone().any(JitClassInfo::has_param_decorators),
+            metadata: lowered.any(JitClassInfo::has_metadata),
         }
     }
 }
@@ -4643,6 +4682,7 @@ fn collect_jit_class_info<'a>(
         initializer_api_errors: std::vec::Vec::new(),
         key_temps: std::vec::Vec::new(),
         self_alias: None,
+        native_decorators: false,
     };
     read_jit_class_members(&mut info, source, class, string_consts, core_namespace, scope);
     info.restructure = !info.all_class_decorator_texts.is_empty()
@@ -4917,6 +4957,75 @@ fn jit_class_edits(
     }
 }
 
+/// The text edits for a class with decorators of JavaScript, which TypeScript
+/// lowers (see [`TransformOptions::experimental_decorators`]): what ngtsc's
+/// JIT transform does to the class. Its Angular decorators of members and
+/// constructor parameters become `propDecorators` and `ctorParameters`.
+///
+/// For `extra_statics` and `after_class_extra`, see [`jit_class_edits`].
+fn jit_native_class_edits(
+    source: &str,
+    class: &oxc_ast::ast::Class<'_>,
+    jit_info: &JitClassInfo,
+    extra_statics: &str,
+    after_class_extra: &str,
+    edits: &mut std::vec::Vec<Edit>,
+) {
+    // The text with the imports of the resources.
+    for (decorator, text) in class.decorators.iter().zip(&jit_info.all_class_decorator_texts) {
+        let span = decorator.expression.span();
+        if signal_debug_name::source_text(source, span) != text.as_str() {
+            edits.push(Edit::replace(span.start, span.end, text.clone()));
+        }
+    }
+
+    for span in jit_info.replaced_decorators() {
+        let end = span.end as usize;
+        let rest = &source[end..];
+        let blank = rest.len() - rest.trim_start_matches([' ', '\t', '\n', '\r']).len();
+        edits.push(Edit::delete(span.start, (end + blank) as u32));
+    }
+
+    let statics: String = [
+        Some(extra_statics.to_string()).filter(|statics| !statics.is_empty()),
+        build_ctor_parameters_text(jit_info.ctor_params.as_deref()),
+        build_prop_decorators_text(&jit_info.member_decorators),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|text| format!("\n{text};"))
+    .collect();
+    if !statics.is_empty() {
+        edits.push(Edit::insert(jit_info.class_body_end - 1, format!("{statics}\n")));
+    }
+
+    if !after_class_extra.is_empty() {
+        edits.push(Edit::insert(jit_info.class_body_end, format!("\n{after_class_extra}")));
+    }
+}
+
+/// Looks for a decorator that isn't Angular's.
+struct OtherDecorators<'s, 'a> {
+    consts: &'s crate::directive::StringConsts<'a>,
+    scope: JitDecoratorScope<'s>,
+    found: bool,
+}
+
+impl<'s, 'a> OtherDecorators<'s, 'a> {
+    fn new(consts: &'s crate::directive::StringConsts<'a>, scope: JitDecoratorScope<'s>) -> Self {
+        Self { consts, scope, found: false }
+    }
+}
+
+impl<'a> oxc_ast_visit::Visit<'a> for OtherDecorators<'_, '_> {
+    fn visit_decorator(&mut self, it: &oxc_ast::ast::Decorator<'a>) {
+        self.found = self.found
+            || !crate::directive::is_angular_core_decorator(it, Some(self.consts))
+            || self.scope.binds_locally(&it.expression);
+        oxc_ast_visit::walk::walk_decorator(self, it);
+    }
+}
+
 /// A class declaration the whole-file JIT path may lower.
 struct JitClassSite<'a> {
     class: &'a oxc_ast::ast::Class<'a>,
@@ -5144,6 +5253,29 @@ fn transform_angular_file_jit(
     let (core_namespace, core_namespace_imported) =
         jit_angular_core_namespace(&parser_ret.program, allocator);
 
+    // Whether TypeScript has to lower the file. It sees no other file then, so
+    // the reads of ambient enums are edits, as in AOT output.
+    let native_decorators = !has_experimental_decorators(options, path) && {
+        let mut decorators = OtherDecorators::new(&string_consts, scope);
+        oxc_ast_visit::Visit::visit_program(&mut decorators, &parser_ret.program);
+        decorators.found
+    };
+    let enum_reads_scope = native_decorators.then(|| {
+        let mut enum_reads = signal_debug_name::SignalDebugNames::default();
+        let (sites, unused_aliases) =
+            super::ambient_enum_reads::collect_local_reads(&parser_ret.program, semantic.scoping());
+        #[cfg(feature = "cross_file_elision")]
+        let sites = sites.iter().chain(imported_enum_reads.iter().flat_map(|reads| &reads.sites));
+        for site in sites {
+            let text = super::ambient_enum_reads::inlined_text(site, source);
+            enum_reads.add_inlined_read(site.span, text, site.value.clone());
+        }
+        for span in unused_aliases {
+            enum_reads.add_removed_statement(span);
+        }
+        signal_debug_name::FileDebugNames::enter(source, enum_reads)
+    });
+
     // 3. Walk the AST for every class declaration, nested ones included, like
     // ngtsc's `decoratorDownlevelVisitor`.
     let mut collector = JitClassCollector::default();
@@ -5248,14 +5380,18 @@ fn transform_angular_file_jit(
             synthesized_class_spans.push(class.span);
         }
 
-        key_temps.assign(&mut info, &parser_ret.program);
-        info.self_alias = JitSelfAlias::new(
-            class,
-            &parser_ret.program,
-            semantic.scoping(),
-            &string_consts,
-            &mut key_temps,
-        );
+        if native_decorators {
+            info.native_decorators = true;
+        } else {
+            key_temps.assign(&mut info, &parser_ret.program);
+            info.self_alias = JitSelfAlias::new(
+                class,
+                &parser_ret.program,
+                semantic.scoping(),
+                &string_consts,
+                &mut key_temps,
+            );
+        }
 
         result.component_count +=
             if matches!(angular, Some((AngularDecoratorKind::Component, _))) { 1 } else { 0 };
@@ -5292,7 +5428,9 @@ fn transform_angular_file_jit(
     // `__param` lowers a parameter decorator that isn't Angular's.
     let helpers = JitHelperNames::new(&parser_ret.program);
     let helper_uses = JitHelperUses::of(&jit_classes);
-    if imports_helpers(options, path) {
+    if native_decorators {
+        // TypeScript adds its own.
+    } else if imports_helpers(options, path) {
         additional_imports.push_str(&helpers.tslib_import(helper_uses));
     } else {
         edits.push(helpers.declarations_edit(helper_uses, source, &parser_ret.program));
@@ -5342,10 +5480,14 @@ fn transform_angular_file_jit(
     for (index, (class, jit_info)) in
         jit_class_nodes.iter().zip(jit_classes.iter_mut()).enumerate().rev()
     {
-        let mut moved_spans: std::vec::Vec<Span> =
-            class.decorators.iter().map(|decorator| decorator.span).collect();
-        super::decorator::collect_all_constructor_decorator_spans(class, &mut moved_spans);
-        super::decorator::collect_all_member_decorator_spans(class, &mut moved_spans);
+        let mut moved_spans: std::vec::Vec<Span> = std::vec::Vec::new();
+        if native_decorators {
+            moved_spans.extend(jit_info.replaced_decorators());
+        } else {
+            moved_spans.extend(class.decorators.iter().map(|decorator| decorator.span));
+            super::decorator::collect_all_constructor_decorator_spans(class, &mut moved_spans);
+            super::decorator::collect_all_member_decorator_spans(class, &mut moved_spans);
+        }
         let mut nested: std::vec::Vec<Edit> = std::vec::Vec::new();
         // Only a class after this one in source order can be inside it.
         for inner in &mut class_edits[index + 1..] {
@@ -5365,9 +5507,27 @@ fn transform_angular_file_jit(
                 JitDecoratorScope { nested: &nested, ..scope },
             );
         }
-        jit_class_edits(source, class, jit_info, &helpers, "", "", &mut class_edits[index]);
+        if native_decorators {
+            jit_native_class_edits(source, class, jit_info, "", "", &mut class_edits[index]);
+        } else {
+            jit_class_edits(source, class, jit_info, &helpers, "", "", &mut class_edits[index]);
+        }
     }
     edits.extend(class_edits.into_iter().flatten());
+
+    if let Some(scope) = enum_reads_scope {
+        #[cfg(feature = "cross_file_elision")]
+        if let Some(reads) = imported_enum_reads {
+            let mut exports = ImportElisionAnalyzer::default();
+            exports.elide_exports(reads.dropped_exports);
+            edits.extend(import_elision_edits(source, &parser_ret.program, &exports));
+        }
+        edits.extend(scope.finish().into_file_edits(&edits));
+        let edited = EditedSource::new(source, edits, options.sourcemap.then_some(path));
+        result.code = edited.code;
+        result.map = edited.map;
+        return result;
+    }
 
     // Apply all edits
     let edited = EditedSource::new(source, edits, options.sourcemap.then_some(path));
@@ -6288,14 +6448,25 @@ fn transform_angular_file_aot(
                     },
                 );
                 result.diagnostics.append(&mut info.initializer_api_errors);
-                jit_key_temps.assign(&mut info, &parser_ret.program);
-                info.self_alias = JitSelfAlias::new(
-                    class,
-                    &parser_ret.program,
-                    semantic.scoping(),
-                    string_consts,
-                    &mut jit_key_temps,
-                );
+                info.native_decorators = !has_experimental_decorators(options, path) && {
+                    let scope = JitDecoratorScope {
+                        scoping: Some(semantic.scoping()),
+                        ..Default::default()
+                    };
+                    let mut decorators = OtherDecorators::new(string_consts, scope);
+                    oxc_ast_visit::Visit::visit_class(&mut decorators, class);
+                    decorators.found
+                };
+                if !info.native_decorators {
+                    jit_key_temps.assign(&mut info, &parser_ret.program);
+                    info.self_alias = JitSelfAlias::new(
+                        class,
+                        &parser_ret.program,
+                        semantic.scoping(),
+                        string_consts,
+                        &mut jit_key_temps,
+                    );
+                }
 
                 // A co-located @Injectable still compiles: upstream's
                 // InjectableHandler runs independently of the jitForced
@@ -6366,15 +6537,26 @@ fn transform_angular_file_aot(
                     }
                 }
 
-                jit_class_edits(
-                    source,
-                    class,
-                    &info,
-                    jit_helpers.get_or_insert_with(|| JitHelperNames::new(&parser_ret.program)),
-                    &extra_statics,
-                    &after_class_extra,
-                    &mut jit_edits,
-                );
+                if info.native_decorators {
+                    jit_native_class_edits(
+                        source,
+                        class,
+                        &info,
+                        &extra_statics,
+                        &after_class_extra,
+                        &mut jit_edits,
+                    );
+                } else {
+                    jit_class_edits(
+                        source,
+                        class,
+                        &info,
+                        jit_helpers.get_or_insert_with(|| JitHelperNames::new(&parser_ret.program)),
+                        &extra_statics,
+                        &after_class_extra,
+                        &mut jit_edits,
+                    );
+                }
                 jit_classes.push(info);
                 continue;
             }
@@ -7921,13 +8103,16 @@ fn transform_angular_file_aot(
     // like TypeScript's `importHelpers`.
     let mut additional_imports = String::new();
     let mut jit_needs_core_ns = false;
-    if let Some(helpers) = jit_helpers.as_ref().filter(|_| !jit_classes.is_empty()) {
+    // Unless TypeScript lowers all of them.
+    if let Some(helpers) = &jit_helpers {
         let helper_uses = JitHelperUses::of(&jit_classes);
         if imports_helpers(options, path) {
             additional_imports.push_str(&helpers.tslib_import(helper_uses));
         } else {
             jit_edits.push(helpers.declarations_edit(helper_uses, source, &parser_ret.program));
         }
+    }
+    if !jit_classes.is_empty() {
         let (core_namespace, core_namespace_imported) = jit_core_namespace
             .unwrap_or_else(|| jit_angular_core_namespace(&parser_ret.program, allocator));
         jit_needs_core_ns = !core_namespace_imported
@@ -8639,6 +8824,20 @@ fn uses_define_for_class_fields(options: &TransformOptions, path: &str) -> bool 
         None
     };
     options.use_define_for_class_fields.or_else(in_tsconfig).unwrap_or(true)
+}
+
+/// Whether the decorators of other packages are those of TypeScript, not of
+/// JavaScript (see [`TransformOptions::experimental_decorators`]).
+fn has_experimental_decorators(options: &TransformOptions, path: &str) -> bool {
+    #[cfg(feature = "cross_file_elision")]
+    let in_tsconfig =
+        || read_tsconfig(options, path, super::tsconfig_lib::experimental_decorators).flatten();
+    #[cfg(not(feature = "cross_file_elision"))]
+    let in_tsconfig = || {
+        let _ = path;
+        None
+    };
+    options.experimental_decorators.or_else(in_tsconfig).unwrap_or(true)
 }
 
 /// The compiled file a project's `files` / `include` are matched against:

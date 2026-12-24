@@ -57,6 +57,7 @@ struct Values {
     isolated_modules: bool,
     import_helpers: bool,
     use_define_for_class_fields: Option<bool>,
+    experimental_decorators: Option<bool>,
 }
 
 /// Whether `Iterator` has a value under a tsconfig.
@@ -98,6 +99,12 @@ pub(crate) fn use_define_for_class_fields(path: &Path) -> Option<bool> {
     options_of(path).use_define_for_class_fields
 }
 
+/// `experimentalDecorators` under the tsconfig at `path`, `false` without it.
+/// `None` when a config that could set it can't be read.
+pub(crate) fn experimental_decorators(path: &Path) -> Option<bool> {
+    options_of(path).experimental_decorators
+}
+
 fn options_of(path: &Path) -> Values {
     if let Some(entry) = CACHE.lock().unwrap_or_else(PoisonError::into_inner).get(path)
         && entry.files.iter().all(|(file, read_at)| FileStamp::of(file) == *read_at)
@@ -122,6 +129,10 @@ fn options_of(path: &Path) -> Values {
         isolated_modules: options.isolated_modules.flatten().unwrap_or_default(),
         import_helpers: options.import_helpers.flatten().unwrap_or_default(),
         use_define_for_class_fields,
+        experimental_decorators: options
+            .experimental_decorators
+            .map(Option::unwrap_or_default)
+            .or_else(|| known.then_some(false)),
     };
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     match files {
@@ -151,7 +162,7 @@ fn is_es2022_or_newer(target: &str) -> bool {
 type Setting<T> = Option<Option<T>>;
 
 /// The `lib` and `target` of a tsconfig, lowercased, and its `isolatedModules`,
-/// `importHelpers` and `useDefineForClassFields`.
+/// `importHelpers`, `useDefineForClassFields` and `experimentalDecorators`.
 #[derive(Default)]
 struct LibOptions {
     lib: Setting<Vec<String>>,
@@ -159,6 +170,7 @@ struct LibOptions {
     isolated_modules: Setting<bool>,
     import_helpers: Setting<bool>,
     use_define_for_class_fields: Setting<bool>,
+    experimental_decorators: Setting<bool>,
 }
 
 /// The options of the tsconfig at `path`, each from the first config
@@ -180,6 +192,7 @@ fn read_options(path: &Path) -> (LibOptions, bool, Option<StampedPaths>) {
             && options.isolated_modules.is_some()
             && options.import_helpers.is_some()
             && options.use_define_for_class_fields.is_some()
+            && options.experimental_decorators.is_some()
         {
             break;
         }
@@ -207,6 +220,9 @@ fn read_options(path: &Path) -> (LibOptions, bool, Option<StampedPaths>) {
             use_define_for_class_fields: options
                 .use_define_for_class_fields
                 .or(set.use_define_for_class_fields),
+            experimental_decorators: options
+                .experimental_decorators
+                .or(set.experimental_decorators),
         };
         let dir = file.parent().unwrap_or_else(|| Path::new(""));
         // Pushed in order, so the last `extends` entry is read first.
@@ -271,6 +287,7 @@ fn parse_config(text: &str) -> Option<Config> {
         isolated_modules: boolean("isolatedModules"),
         import_helpers: boolean("importHelpers"),
         use_define_for_class_fields: boolean("useDefineForClassFields"),
+        experimental_decorators: boolean("experimentalDecorators"),
     };
     let extends = match property(root, "extends") {
         Some(Expression::ArrayExpression(array)) => array

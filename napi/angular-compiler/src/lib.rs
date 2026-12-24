@@ -464,6 +464,18 @@ pub struct TransformOptions {
     /// its `target` is ES2022 or newer), else `true`.
     pub use_define_for_class_fields: Option<bool>,
 
+    /// TypeScript's `experimentalDecorators` compiler option.
+    ///
+    /// When `false`, the decorators of other packages are those of JavaScript,
+    /// which take other arguments than `__decorate` passes. As in ngtsc,
+    /// TypeScript has to lower them: a file of JIT mode with such a decorator
+    /// is TypeScript, not JavaScript, and it and a class with `jit: true` keep
+    /// the decorators, except those of Angular on members and constructor
+    /// parameters. AOT output keeps them in any case. Defaults to the value in
+    /// the tsconfig (`tsconfigPath`, with `crossFileElision` or
+    /// `resolveImportedValues`), else `true`.
+    pub experimental_decorators: Option<bool>,
+
     // Component metadata fields for full compilation testing
     // These mirror Angular's @Component decorator options.
     /// Has no effect: the selector comes from the decorator.
@@ -626,6 +638,7 @@ impl From<TransformOptions> for RustTransformOptions {
             compile_non_exported_classes: options.compile_non_exported_classes.unwrap_or(true),
             import_helpers: options.import_helpers,
             use_define_for_class_fields: options.use_define_for_class_fields,
+            experimental_decorators: options.experimental_decorators,
             // Component metadata overrides
             selector: options.selector,
             standalone: options.standalone,

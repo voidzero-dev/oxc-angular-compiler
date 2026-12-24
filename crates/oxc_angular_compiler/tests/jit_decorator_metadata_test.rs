@@ -60,8 +60,11 @@ fn jit(source: &str, compiler_options: &str) -> String {
     transform(source, compiler_options, options)
 }
 
-const STRICT: &str = "{ \"emitDecoratorMetadata\": true, \"strict\": true }";
-const LOOSE: &str = "{ \"emitDecoratorMetadata\": true, \"strict\": false }";
+// TypeScript has no `emitDecoratorMetadata` without `experimentalDecorators` (TS5052).
+const STRICT: &str =
+    "{ \"experimentalDecorators\": true, \"emitDecoratorMetadata\": true, \"strict\": true }";
+const LOOSE: &str =
+    "{ \"experimentalDecorators\": true, \"emitDecoratorMetadata\": true, \"strict\": false }";
 
 /// The type written for a decorated field of each type.
 fn design_types(types: &[&str], compiler_options: &str) -> Vec<String> {
@@ -288,7 +291,10 @@ fn a_jit_component_in_an_aot_file_gets_metadata() {
 #[test]
 fn without_the_option_there_is_no_metadata() {
     let source = format!("{LOCAL}@Component({{ template: '' }})\nclass A {{\n{MEMBERS}");
-    for options in ["{}", "{ \"emitDecoratorMetadata\": false }"] {
+    for options in [
+        "{ \"experimentalDecorators\": true }",
+        "{ \"experimentalDecorators\": true, \"emitDecoratorMetadata\": false }",
+    ] {
         let code = jit(&source, options);
         assert!(!code.contains("__metadata"), "{code}");
         assert!(code.contains("__decorate([dec()], A.prototype, \"untyped\", void 0)"), "{code}");

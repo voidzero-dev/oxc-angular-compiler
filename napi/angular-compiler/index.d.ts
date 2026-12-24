@@ -1464,6 +1464,19 @@ export interface TransformOptions {
    * its `target` is ES2022 or newer), else `true`.
    */
   useDefineForClassFields?: boolean
+  /**
+   * TypeScript's `experimentalDecorators` compiler option.
+   *
+   * When `false`, the decorators of other packages are those of JavaScript,
+   * which take other arguments than `__decorate` passes. As in ngtsc,
+   * TypeScript has to lower them: a file of JIT mode with such a decorator
+   * is TypeScript, not JavaScript, and it and a class with `jit: true` keep
+   * the decorators, except those of Angular on members and constructor
+   * parameters. AOT output keeps them in any case. Defaults to the value in
+   * the tsconfig (`tsconfigPath`, with `crossFileElision` or
+   * `resolveImportedValues`), else `true`.
+   */
+  experimentalDecorators?: boolean
   /** Has no effect: the selector comes from the decorator. */
   selector?: string
   /**

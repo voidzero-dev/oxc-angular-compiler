@@ -260,6 +260,9 @@ interface TransformOptions {
   // field initializers after the parameter properties are assigned (default: the
   // tsconfig's value where other files are read, else true)
   useDefineForClassFields?: boolean
+  // TypeScript's `experimentalDecorators`. When `false`, JIT mode and classes with `jit: true` keep
+  // the decorators of other packages, for TypeScript to lower (default: the tsconfig's, else true)
+  experimentalDecorators?: boolean
   // Roots that ɵsetClassDebugInfo's filePath, source locations and the component
   // IDs of HMR (`path@Class`, the keys of `templateUpdates`) are relative to
   rootDirs?: string[]
