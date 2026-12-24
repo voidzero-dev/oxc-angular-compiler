@@ -524,6 +524,26 @@ describe('component styles: url()', () => {
     }
   })
 
+  it('keeps a visitor of css.lightningcss', async () => {
+    const files = {
+      'main.ts': component("styleUrl: './a.scss'"),
+      'a.scss': '@import "./theme/theme.css"; .a { width: 1px }',
+      'theme/theme.css': '.t { width: 2px; background: url(t.png) }',
+      'theme/t.png': LARGE,
+    }
+    const build = async (visitor: object) => {
+      const inline = config(createProject(files), { minifyComponentStyles: true })
+      const lightningcss = { visitor }
+      return buildOutput({ ...inline, css: { transformer: 'lightningcss', lightningcss } })
+    }
+    const Length = ({ value }: { value: number }) => ({ unit: 'px', value: value * 10 })
+    const output = await build({ Length })
+    const { code } = output.find((file) => file.type === 'chunk')!
+    expect(code).toContain('width:10px')
+    expect(code).toContain('width:20px')
+    expect(output.filter((file) => file.type === 'asset')).toHaveLength(1)
+  })
+
   // As in Vite's own CSS, and in the Angular CLI: next to the file that has the `url()`.
   it('finds the files of stylesheets that are imported', async () => {
     const files: Record<string, string> = {

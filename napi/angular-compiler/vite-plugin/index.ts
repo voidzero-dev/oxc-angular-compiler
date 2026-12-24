@@ -476,6 +476,8 @@ interface StyleContext {
   errors: ReportedError[]
   /** Files the styles refer to. Unset without a Vite config (plain Rolldown, tsdown). */
   assets?: StyleAssets
+  /** The config to compile them with. Default: the last resolved one. */
+  config?: ResolvedConfig
 }
 
 function plainResources(resources: ResolvedResources): PlainResources {
@@ -701,6 +703,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   }
 
   let resolvedConfig: ResolvedConfig
+  // All of them: each environment of an app build has its own.
+  const resolvedConfigs: ResolvedConfig[] = []
   // `vite preview` serves a finished build and compiles nothing.
   let previewOnly = false
   let viteServer: ViteDevServer | undefined
@@ -1044,15 +1048,33 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     return watchMode ? readModifiedFile(file) : readFile(file, 'utf-8')
   }
 
+  /**
+   * The config for `preprocessCSS` in `environment`: the one that its CSS plugin of Vite was made
+   * for, the first that has the plugin (with `builder.sharedPlugins`, all do). For any other, Vite
+   * starts Sass once more and never stops it, see `preprocessCSSWith`.
+   */
+  function styleConfigFor(
+    environment: Rolldown.PluginContext['environment'] | undefined,
+  ): ResolvedConfig {
+    // Tests hand the hooks a partial environment and config.
+    const config = environment?.getTopLevelConfig?.() ?? resolvedConfig
+    const cssPlugin = config.plugins?.find((plugin) => plugin.name === 'vite:css')
+    const madeFor = (other: ResolvedConfig) => other.plugins?.includes(cssPlugin!)
+    return (cssPlugin && resolvedConfigs.find(madeFor)) ?? config
+  }
+
   // Preprocess a component stylesheet (SCSS, Less, PostCSS, ...), reusing the
   // output built earlier in this HMR cycle from the same source text. Throws
   // what `preprocessCSS` throws; failures are not cached.
-  async function compileStyle(stylePath: string, source: string): Promise<CompiledStyle> {
+  async function compileStyle(
+    stylePath: string,
+    source: string,
+    config: ResolvedConfig = resolvedConfig,
+  ): Promise<CompiledStyle> {
     const key = normalizePath(stylePath)
     const cached = compiledStyles.get(key)
     if (cached && cached.source === source) return cached
     const cycle = styleCycle
-    const config = resolvedConfig as ResolvedConfig
     const { code, deps } = await preprocessCSS(source, stylePath, config)
     const compiled: CompiledStyle = {
       source,
@@ -1071,7 +1093,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
    * import the URLs of assets in dev, too.
    */
   function styleContextFor(
-    plugin?: Pick<Rolldown.PluginContext, 'resolve' | 'warn'>,
+    plugin?: Pick<Rolldown.PluginContext, 'resolve' | 'warn' | 'environment'>,
     imports = false,
   ): StyleContext {
     const errors: ReportedError[] = []
@@ -1081,6 +1103,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     const base = resolvedConfig.base ?? '/'
     return {
       errors,
+      config: styleConfigFor(plugin?.environment),
       assets: new StyleAssets({
         async resolve(url, importer) {
           const resolved = viteServer?.pluginContainer
@@ -1122,7 +1145,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       const stylePath = `${file}.${templateUrl ? 'css' : pluginOptions.inlineStylesExtension}`
       let css = ''
       try {
-        const compiled = await compileStyle(stylePath, source)
+        const compiled = await compileStyle(stylePath, source, context.config)
         for (const dep of compiled.deps ?? []) deps.add(dep)
         css = (await context.assets?.rewrite(compiled.code, stylePath)) ?? compiled.code
       } catch (e) {
@@ -1466,7 +1489,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         // Preprocess styles (SCSS, Less, etc.)
         if (resolvedConfig) {
           try {
-            const processed = await compileStyle(stylePath, content)
+            const processed = await compileStyle(stylePath, content, context.config)
             content = processed.code
             registerStyleDeps(stylePath, processed.deps)
           } catch (e) {
@@ -1523,7 +1546,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     let css = source
     if (resolvedConfig) {
       try {
-        const compiled = await compileStyle(stylePath, source)
+        const compiled = await compileStyle(stylePath, source, context.config)
         for (const dep of compiled.deps ?? []) plugin.addWatchFile(dep)
         css = compiled.code
       } catch (e) {
@@ -2032,6 +2055,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       },
       configResolved(config) {
         resolvedConfig = config
+        resolvedConfigs.push(config)
         if (config.command === 'serve' || config.build?.watch) {
           renewImports = renewStyleImports(config)
         }
