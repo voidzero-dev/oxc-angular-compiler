@@ -854,8 +854,7 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
         globals[DEV_SERVER] = server
         // A server in middleware mode does the rendering itself.
         if (server.config.server.middlewareMode) return
-        const middleware = ssrMiddleware(server)
-        if (middleware) return () => void server.middlewares.use(middleware)
+        return ssrMiddleware(server)
       },
     },
 

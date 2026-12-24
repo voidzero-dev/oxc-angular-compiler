@@ -283,6 +283,34 @@ describe('src/server.ts in the dev server', () => {
     expect((await get(`${url}/app/api/a`)).text).toBe('api /api/a')
   })
 
+  it('answers requests outside the base with the server', async () => {
+    const files = { 'index.html': PAGE.replace('href="/"', 'href="/app/"') }
+    const { url } = await start(project({ ...FILES, ...files }), { base: '/app/' })
+    const accept = 'text/html'
+    expect((await get(`${url}/api/a?b=1`)).text).toBe('api /api/a?b=1')
+    expect((await get(`${url}/api/a`, { method: 'POST' })).text).toBe('api /api/a')
+    expect((await get(`${url}/api/a`, { headers: { accept } })).text).toBe('api /api/a')
+    // Only the root goes to the app.
+    for (const path of ['/', '/index.html?a=1']) {
+      const response = await fetch(url + path, { redirect: 'manual' })
+      expect(response.status).toBe(302)
+      expect(response.headers.get('location')).toBe(path === '/' ? '/app/' : '/app/?a=1')
+    }
+    expect((await get(`${url}/unknown`)).text).not.toContain('did you mean to visit')
+
+    // Without a server, Vite says what the base is.
+    const client = await start(project(files), { base: '/app/', environments: {} })
+    const server = await start(
+      project({ ...files, 'src/main.server.ts': MAIN, 'src/server.ts': 'export {}' }),
+      { base: '/app/' },
+    )
+    for (const { url } of [client, server]) {
+      const { status, text } = await get(`${url}/api/a`)
+      expect(status).toBe(404)
+      expect(text).toContain('did you mean to visit /app/api/a')
+    }
+  })
+
   it('allows the hosts of the dev server', async () => {
     const root = project(FILES)
     const hosts = async (server: InlineConfig['server']) => {

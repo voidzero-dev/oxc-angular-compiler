@@ -473,8 +473,9 @@ In Vitest, the plugin sets neither: use `test.server.deps.inline` there.
 Like `ng serve`, `vite` renders the pages of the app with its server: the
 `reqHandler` that `src/server.ts` exports (see `createNodeRequestHandler` and
 `createRequestHandler` of `@angular/ssr`) answers each request that Vite does not
-answer itself, API routes included. The pages have Vite's client and hot
-updates, and an edit of the server, the app or `index.html` is in the next page.
+answer itself, API routes included, also outside Vite's `base`: only `/` is
+redirected to it. The pages have Vite's client and hot updates, and an edit of
+the server, the app or `index.html` is in the next page.
 Routes with `RenderMode.Prerender` are rendered on request.
 
 ```typescript
