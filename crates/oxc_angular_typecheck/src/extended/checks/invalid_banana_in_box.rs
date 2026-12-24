@@ -18,7 +18,9 @@ pub fn visit_node(ctx: &mut TemplateContext<'_, '_, '_>, node: VisitedNode<'_, '
     );
     if !ctx.changes.has(Change::ExtendedDiagnosticLinks) {
         let base = ctx.doc_page_base_url;
-        message += &format!(".\n        Find more at {base}/guide/templates/two-way-binding");
+        message.push_str(".\n        Find more at ");
+        message.push_str(base);
+        message.push_str("/guide/templates/two-way-binding");
     }
     ctx.report(span, &message);
 }

@@ -27,7 +27,7 @@ fn is_ignored_library(file_name: &str) -> bool {
 /// can't be used directly. When TypeScript reports that such a property doesn't exist, checks
 /// whether the name refers to a value in the file or a global. If so, returns a sentence suggesting
 /// to expose it as a member of the class, e.g. `protected readonly foo = foo;`.
-pub(crate) fn expose_symbol_suggestion(
+pub fn expose_symbol_suggestion(
     diagnostic: &TsDiagnostic,
     component_file: P<SourceFile>,
     checker: &mut Checker,

@@ -403,7 +403,7 @@ impl<'t, 'a> ExpressionResolver<'t, 'a> for TcbExpressionTranslator<'_, '_, 't, 
                 let operator = unary.operator.as_str();
                 let (start, end) = if unary.is_prefix { (operator, "") } else { ("", operator) };
                 self.resolve_write(&unary.expr, unary.source_span, out, start, |_, out| {
-                    out.push_str(end)
+                    out.push_str(end);
                 })
             }
             // AST instances representing variables and references look very similar to property

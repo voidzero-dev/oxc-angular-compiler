@@ -229,7 +229,7 @@ impl<'a> TemplateSemanticsVisitor<'_, '_, 'a> {
             TemplateEntity::LetDeclaration(declaration) => {
                 offsets.span(self.changes.let_declaration_span(declaration))
             }
-            _ => offsets.span(target.source_span()),
+            TemplateEntity::Reference(_) => offsets.span(target.source_span()),
         };
         TemplateFinding {
             id: self.template.id.to_string(),

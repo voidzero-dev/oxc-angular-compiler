@@ -144,7 +144,7 @@ impl<'p> Registry<'p> {
             for import in needed {
                 let Some(path) = graph.find_path(import.file, from) else { continue };
                 let Some(kind) = ClassKind::of(self, import.class) else { continue };
-                let path = [from].into_iter().chain(path);
+                let path = std::iter::once(from).chain(path);
                 let path: Vec<_> = path.map(|file| self.project().path(file)).collect();
                 let record = self.class(import.class);
                 let related_information = RelatedInformation {

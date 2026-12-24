@@ -193,10 +193,11 @@ pub(super) fn directive_lists<'p>(registry: &Registry<'p>, class: ClassId) -> Di
         }
         Some(DeferredImports::ByBlock { place, .. }) if !by_block => {
             let error = explained::wrong_type(project, class, *place, DEFERRED_IMPORT_LIST);
-            let mut list = ClassList::default();
-            list.has_errors = error.is_some();
-            list.errors.extend(error);
-            lists.deferred_imports = Some(list);
+            lists.deferred_imports = Some(ClassList {
+                has_errors: error.is_some(),
+                errors: error.into_iter().collect(),
+                ..ClassList::default()
+            });
         }
         Some(DeferredImports::ByBlock { blocks, .. }) => {
             let mut all = ClassList::default();

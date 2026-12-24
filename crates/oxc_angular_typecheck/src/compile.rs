@@ -82,7 +82,7 @@ fn missing_shim(error: &Diagnostic) -> Option<Diagnostic> {
         return None;
     }
     let path = chain.text.split('\'').nth(1)?;
-    let stem = path.strip_suffix(".ts").filter(|stem| !stem.ends_with(".d"))?;
+    let stem = path.strip_suffix(".ts").filter(|_| path.strip_suffix(".d.ts").is_none())?;
     let mut error = error.clone();
     error.message.text = chain.text.replace(path, &format!("{stem}.ngtypecheck.ts"));
     Some(error)

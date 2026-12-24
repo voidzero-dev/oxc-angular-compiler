@@ -450,7 +450,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
                 };
                 let block = self.namespace(&entity.left, context.scope, 0);
                 let member = entity.right.name.as_str();
-                block.map_or(UNKNOWN, |scope| self.declared_in(member, scope, context))
+                block.map_or(UNKNOWN, |scopes| self.declared_in(member, &scopes, context))
             }
         }
     }
@@ -496,7 +496,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
     }
 
     /// What one of the blocks of a namespace declares or exports by a name.
-    fn declared_in(&self, name: &'a str, scopes: Vec<ScopeId>, context: Context<'_, 'a>) -> Value {
+    fn declared_in(&self, name: &'a str, scopes: &[ScopeId], context: Context<'_, 'a>) -> Value {
         let found = scopes.iter().find_map(|&scope| {
             let bound = self.names.bindings(scope).get(name)?.value?;
             Some(self.bound(name, bound, Context { scope, ..context }))
@@ -1195,7 +1195,7 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
             TSTypeName::QualifiedName(entity) => {
                 let member = entity.right.name.as_str();
                 if let Some(blocks) = self.namespace(&entity.left, context.scope, 0) {
-                    return Some(self.declared_in(member, blocks, context));
+                    return Some(self.declared_in(member, &blocks, context));
                 }
                 match self.entity(&entity.left, context)? {
                     Value::Reference(object) => Some(self.member_of(*object, member, context)),
