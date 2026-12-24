@@ -14,6 +14,7 @@ use oxc_allocator::Allocator;
 use oxc_angular_compiler::component::metadata_reader::{ForeignRef, OtherFiles, StaticValue};
 
 use super::decorators::{MetadataReader, Others};
+use super::injection::missing_token;
 use super::names::{Names, ScopeId};
 use super::values::{Interpreter, OtherValues, is_dynamic, is_open, is_pending};
 use crate::ids::{ClassId, FileId};
@@ -30,7 +31,28 @@ const MAX_STEPS: u32 = 1 << 16;
 const MAX_DEPTH: u32 = 32;
 
 /// Reads a class again whose metadata is computed with values of other files.
-pub fn complete_class(project: &Project, class: ClassId) -> ClassRecord {
+///
+/// `None` if that is what its file has.
+pub fn complete_class(project: &Project, class: ClassId) -> Option<ClassRecord> {
+    let incomplete = project.incomplete_class(class);
+    let mut record = incomplete.is_pending.then(|| read_again(project, class));
+    let ClassRecord { name, injected, .. } = record.as_ref().unwrap_or(incomplete);
+    if let Some(error) = missing_token(project, class, name, injected) {
+        // Upstream stops at it, and forgets what it has found before.
+        record = Some(ClassRecord {
+            directive: None,
+            pipe: None,
+            ng_module: None,
+            is_injectable: false,
+            errors: Local(Box::new([error])),
+            ..record.unwrap_or_else(|| incomplete.clone())
+        });
+    }
+    record
+}
+
+/// Reads a class with the values of the other files.
+fn read_again(project: &Project, class: ClassId) -> ClassRecord {
     let incomplete = project.incomplete_class(class);
     let mut record = ClassRecord {
         directive: None,

@@ -180,16 +180,20 @@ impl Project {
     /// If the id is not that of a class. Ids are only valid until the next update.
     pub fn class(&self, class: ClassId) -> &ClassRecord {
         let record = self.incomplete_class(class);
-        if !record.is_pending {
+        if !record.is_pending && record.injected.is_empty() {
             return record;
         }
+        self.completed_class(class).unwrap_or(record)
+    }
+
+    /// A class that other files decide, if it is not what its file has.
+    fn completed_class(&self, class: ClassId) -> Option<&ClassRecord> {
         let classes = self.record(class.file).map_or(0, |record| record.classes.len());
         let completed = &self.files.slot(class.file).completed;
         let completed =
             completed.get_or_init(|| std::iter::repeat_with(OnceLock::new).take(classes).collect());
         let completed = &completed[class.index as usize];
-        let class: &Box<_> = publish(completed, || Box::new(complete_class(self, class)));
-        class
+        publish(completed, || complete_class(self, class).map(Box::new)).as_deref()
     }
 
     /// A class as its file alone has it. Only what completes a class needs this.

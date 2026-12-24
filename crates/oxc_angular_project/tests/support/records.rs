@@ -10,11 +10,11 @@ use oxc_angular_project::ids::FileId;
 use oxc_angular_project::options::Options;
 use oxc_angular_project::project::Project;
 use oxc_angular_project::record::{
-    AnimationTriggerNames, BaseClass, ClassPlace, ClassRecord, ComponentRecord, Declaration,
-    DeclarationKind, DeferredImports, DirectiveRecord, Export, ExportTarget, Expression,
-    FileContent, FileRecord, GuardKind, HostBindings, ImportBinding, InheritedMembers, InputRecord,
-    Local, Name, NgContentSelectors, NgModuleRecord, OutputRecord, PipeRecord, Place, Referenced,
-    Root, SymbolRef, TemplateGuard, TypeHole, TypeParameter, TypeText, Value,
+    AnimationTriggerNames, BaseClass, ClassPlace, ClassRecord, ComponentRecord, Constructor,
+    Declaration, DeclarationKind, DeferredImports, DirectiveRecord, Export, ExportTarget,
+    Expression, FileContent, FileRecord, GuardKind, HostBindings, ImportBinding, InheritedMembers,
+    InputRecord, Local, Name, NgContentSelectors, NgModuleRecord, OutputRecord, PipeRecord, Place,
+    Referenced, Root, SymbolRef, TemplateGuard, TypeHole, TypeParameter, TypeText, Value,
 };
 use oxc_span::Span;
 use rustc_hash::FxHashMap;
@@ -350,6 +350,8 @@ impl File<'_, '_> {
                     ..NgModuleRecord::default()
                 })
             }),
+            constructor: Constructor::default(),
+            injected: Box::default(),
             is_injectable: false,
             is_undecorated: false,
             errors: Local::default(),

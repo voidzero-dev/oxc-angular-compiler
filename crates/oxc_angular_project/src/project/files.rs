@@ -26,7 +26,7 @@ pub(super) struct FileSlot {
     /// All exports by their name, with what they are.
     pub exports: OnceLock<ExportMap>,
     /// The classes that are complete only with the values of other files.
-    pub completed: OnceLock<Box<[OnceLock<Box<ClassRecord>>]>>,
+    pub completed: OnceLock<Box<[OnceLock<Option<Box<ClassRecord>>>]>>,
     /// What the check file of this file was made from.
     pub dependencies: OnceLock<Dependencies>,
 }

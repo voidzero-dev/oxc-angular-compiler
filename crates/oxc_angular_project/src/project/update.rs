@@ -167,7 +167,8 @@ impl Project {
         for file in reached {
             let Some(old) = self.files.slot_mut(file).completed.take() else { continue };
             let is_same = (0..).zip(&old).all(|(index, old)| {
-                old.get().is_none_or(|old| **old == *self.class(ClassId { file, index }))
+                let new = || self.completed_class(ClassId { file, index });
+                old.get().is_none_or(|old| old.as_deref() == new())
             });
             if !is_same {
                 changes.altered.insert(file);

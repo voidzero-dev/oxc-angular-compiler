@@ -16,9 +16,10 @@ use crate::support::describe::Describer;
 use crate::support::golden::Golden;
 use crate::support::resources;
 
-const PROJECTS: [&str; 9] = [
+const PROJECTS: [&str; 10] = [
     "errors",
     "inheritance",
+    "injection",
     "modules",
     "references",
     "resources",
@@ -113,7 +114,7 @@ fn a_class_has_the_errors_of_ngtsc() {
 
 #[test]
 fn a_class_with_an_error_has_the_metadata_of_ngtsc() {
-    for name in ["resources", "selectorless_errors"] {
+    for name in ["injection", "resources", "selectorless_errors"] {
         let (golden, project) = open(name);
         let registry = Registry::new(&project);
         let describer = Describer::new(&registry, &golden.root);

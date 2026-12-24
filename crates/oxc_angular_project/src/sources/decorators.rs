@@ -25,6 +25,7 @@ use rustc_hash::FxHashMap;
 
 use super::declarations::{parameter_type, transform_parameter};
 use super::host_bindings::read_host_bindings;
+use super::injection::injected_types;
 use super::members::{Member, MemberKind, add_members, core_decorator, is_structural, unique};
 use super::names::{Names, ScopeId};
 use super::template;
@@ -33,8 +34,8 @@ use crate::options::Options;
 use crate::record::{
     AnimationTriggerNames, BaseClass, ClassError, ClassRecord, ComponentRecord, DeferredImports,
     DirectiveRecord, Expression as Evaluated, InputRecord, InputTransform, Local, Name,
-    NgContentSelectors, NgModuleRecord, OutputRecord, PipeRecord, Place, Root, StyleSource,
-    TemplateRecord, TemplateSource, TransformParameter, TypeText, Value,
+    NgContentSelectors, NgModuleRecord, OutputRecord, PipeRecord, Place, RelatedError, Root,
+    StyleSource, TemplateRecord, TemplateSource, TransformParameter, TypeText, Value,
 };
 
 /// What other files know, if they were read already.
@@ -105,6 +106,10 @@ where
                 is_pending: false,
                 errors: Vec::new(),
             };
+            // A directive for others to extend can have any (`extractDirectiveMetadata`).
+            if name != "Directive" || class.field("selector").is_some() {
+                record.injected = injected_types(self.names, node);
+            }
             match name {
                 "Pipe" => record.pipe = Some(Box::new(class.pipe())),
                 "NgModule" => record.ng_module = Some(Box::new(class.ng_module())),
@@ -170,6 +175,11 @@ where
         let place = |span| self.names.file.place(span);
         let errors = analysis.errors.into_iter().filter_map(|error| {
             let related = error.related.into_iter();
+            let related_error = |place, message: String| RelatedError {
+                file: None,
+                place,
+                message: message.into(),
+            };
             let code = error.code?;
             let message = if code == HOST_BINDING_PARSE_ERROR {
                 // The reader does not know the file: `Parser Error: ... in [a b] in @3:4`.
@@ -181,7 +191,9 @@ where
                 code,
                 place: place(error.span),
                 message: message.into(),
-                related: related.map(|(span, message)| (place(span), message.into())).collect(),
+                related: related
+                    .map(|(span, message)| related_error(place(span), message))
+                    .collect(),
             })
         });
         errors.collect()

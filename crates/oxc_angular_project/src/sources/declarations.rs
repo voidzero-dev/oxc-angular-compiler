@@ -11,6 +11,7 @@ use oxc_ast::ast::{
 use oxc_span::GetSpan;
 use rustc_hash::FxHashSet;
 
+use super::injection::constructor;
 use super::names::{
     Bound, ClassNode, Declared, Meaning, Names, ScopeId, StaticNode, add_names, export_name,
     local_name, static_members,
@@ -19,9 +20,9 @@ use super::types::{TypeScope, print_type, type_parameters};
 use super::values::{Interpreter, is_pending};
 use crate::parsed::ParsedFile;
 use crate::record::{
-    BaseClass, ClassPlace, ClassRecord, Declaration, DeclarationKind, Export, ExportTarget,
-    FileRecord, FunctionRecord, Local, Name, Root, StaticMember, SymbolRef, TransformParameter,
-    Value,
+    BaseClass, ClassPlace, ClassRecord, Constructor, Declaration, DeclarationKind, Export,
+    ExportTarget, FileRecord, FunctionRecord, Local, Name, Root, StaticMember, SymbolRef,
+    TransformParameter, Value,
 };
 
 /// Reads everything of a file but the metadata of its classes. For that, `read_metadata` gets each
@@ -399,6 +400,8 @@ impl<'a> Reader<'_, '_, 'a> {
             directive: None,
             pipe: None,
             ng_module: None,
+            constructor: constructor_of(class, self.names.is_declaration_file),
+            injected: Box::default(),
             is_injectable: false,
             is_undecorated: false,
             errors: Local::default(),
@@ -484,4 +487,13 @@ pub fn parameter_type<'a>(
 /// The name of a class of the file.
 pub fn class_symbol(class: u32) -> SymbolRef {
     SymbolRef::new(Root::Class(class))
+}
+
+/// The constructor of a class (`getConstructorParameters`).
+fn constructor_of(class: &Class<'_>, is_declaration_file: bool) -> Constructor {
+    match constructor(class, is_declaration_file) {
+        None => Constructor::Inherited,
+        Some(function) if function.params.has_parameter() => Constructor::WithParameters,
+        Some(_) => Constructor::Empty,
+    }
 }

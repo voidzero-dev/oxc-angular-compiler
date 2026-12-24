@@ -3,7 +3,8 @@
 use oxc_angular_binder::dom_element_schema::SchemaMetadata;
 use oxc_angular_binder::offsets::SourceRange;
 
-use super::{DirectiveRecord, Expression, Local, Name, Place, TypeParameter, Value};
+use super::{DirectiveRecord, Expression, Local, Name, Place, SymbolRef, TypeParameter, Value};
+use crate::ids::FileId;
 
 /// A class of a source file or declaration file.
 ///
@@ -36,6 +37,11 @@ pub struct ClassRecord {
     pub pipe: Option<Box<PipeRecord>>,
     /// The metadata of an `@NgModule`.
     pub ng_module: Option<Box<NgModuleRecord>>,
+    /// The constructor.
+    pub constructor: Constructor,
+    /// The types of other files that its constructor injects by. A class with metadata has none if
+    /// one of them has no value, see [`InjectedType`].
+    pub injected: Box<[InjectedType]>,
     /// Whether it can be injected: `@Injectable`, or another decorator that makes it so.
     pub is_injectable: bool,
     /// Whether it has members with Angular's decorators, but no decorator itself. That is an error,
@@ -57,8 +63,34 @@ pub struct ClassError {
     pub place: Place,
     /// The message. The lines of a chain are each indented by two spaces more than the one before.
     pub message: Box<str>,
-    /// What explains it, in the same file.
-    pub related: Box<[(Place, Box<str>)]>,
+    /// What explains it.
+    pub related: Box<[RelatedError]>,
+}
+
+/// Something that explains a [`ClassError`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelatedError {
+    /// The file, if it is another one than that of the class.
+    pub file: Option<FileId>,
+    /// Where it is.
+    pub place: Place,
+    /// The message.
+    pub message: Box<str>,
+}
+
+/// The type of a parameter of a constructor that has to be a class, or something else with a value:
+/// it is imported, and no decorator of the parameter says what to inject.
+///
+/// If it is not, upstream stops at the class (`PARAM_MISSING_TOKEN`). The file of the class does not
+/// say so, and [`Project::class`](crate::project::Project::class) looks at the others.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InjectedType {
+    /// The type.
+    pub symbol: SymbolRef,
+    /// Where the type is.
+    pub place: Local<Place>,
+    /// The name of the parameter, or its number if it is a pattern, and where it is.
+    pub parameter: Local<(Name, Place)>,
 }
 
 /// Where a class is.
@@ -81,6 +113,18 @@ pub enum BaseClass {
     None,
     /// What an expression is. If this is no class, the base class is dynamic.
     Extends(Value),
+}
+
+/// What a class says about its constructor. Overloads of a source file do not count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Constructor {
+    /// It has none of its own.
+    #[default]
+    Inherited,
+    /// It has one without parameters.
+    Empty,
+    /// It has one with parameters, which must be injected.
+    WithParameters,
 }
 
 /// A static member of a class.
