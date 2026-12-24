@@ -107,7 +107,11 @@ export interface PluginOptions {
    */
   tsconfig?: string
 
-  /** Workspace root directory. */
+  /**
+   * Workspace root directory. Default: the working directory, or the `cwd` of a
+   * build without Vite (plain Rolldown, tsdown), where it also stands for Vite's
+   * root.
+   */
   workspaceRoot?: string
 
   /**
@@ -214,9 +218,9 @@ export interface PluginOptions {
    *
    * Also used when linking partially compiled libraries (`ɵɵngDeclare*`).
    *
-   * Default: the version of `@angular/core` installed for Vite's `root`
-   * (found in `node_modules` from there up), like the package the app
-   * imports. When none is found, or it is a `0.0.0-...` build, the latest
+   * Default: the version of `@angular/core` installed for Vite's `root`, or for
+   * `workspaceRoot` without Vite (found in `node_modules` from there up), like
+   * the package the app imports. When none is found, or it is a `0.0.0-...` build, the latest
    * Angular version is assumed.
    *
    * @example
@@ -479,6 +483,15 @@ interface PlainResources {
   processedStyles?: ProcessedStyle[]
 }
 
+/** A build outside Vite: what its plugin hooks tell that Vite has in its config. */
+interface RolldownBuild {
+  cwd: string
+  /** Rolldown's own `tsconfig` option, when it is a path. */
+  tsconfig?: string
+  /** Whether it runs again when a file changes. */
+  watch: boolean
+}
+
 /** What the styles of one module share while they are compiled. */
 interface StyleContext {
   /** Styles that failed to compile. */
@@ -650,25 +663,26 @@ interface VitestPluginHooks {
  * Create the Angular Vite plugin.
  */
 export function angular(options: PluginOptions = {}): Plugin[] {
-  const workspaceRoot = options.workspaceRoot ?? process.cwd()
+  let workspaceRoot = options.workspaceRoot ?? process.cwd()
   // This instance only collects declarations in tsdown's cjs declaration
   // pass, for its `.d.cts` (see `dtsPlugin`).
   const tsdownCjsDtsPass = (options as { [TSDOWN_CJS_DTS]?: boolean })[TSDOWN_CJS_DTS] === true
 
-  // Process file replacements
-  let fileReplacements: Record<string, string> | undefined
-  if (options.fileReplacements) {
-    fileReplacements = {}
-    for (const replacement of options.fileReplacements) {
-      const from = resolve(workspaceRoot, replacement.replace)
-      const to = resolve(workspaceRoot, replacement.with)
-      fileReplacements[from] = to
+  // By absolute path. Read when the first module is resolved.
+  const fileReplacements: Record<string, string> = {}
+  function addFileReplacements(): void {
+    for (const file of Object.keys(fileReplacements)) delete fileReplacements[file]
+    for (const replacement of options.fileReplacements ?? []) {
+      fileReplacements[resolve(workspaceRoot, replacement.replace)] = resolve(
+        workspaceRoot,
+        replacement.with,
+      )
     }
   }
+  addFileReplacements()
 
   // Resolve options
   const pluginOptions = {
-    workspaceRoot,
     inlineStylesExtension: options.inlineStylesExtension ?? 'css',
     jit: options.jit ?? false,
     liveReload: options.liveReload ?? true,
@@ -679,7 +693,6 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     // Like Angular CLI's `normalizeSourceMaps`, vendor maps are off unless the
     // object form turns them on; `sourceMap: true` only covers scripts.
     vendorSourceMap: typeof options.sourceMap === 'object' && (options.sourceMap.vendor ?? false),
-    fileReplacements,
     // Without the option, the installed version once Vite's root is known.
     angularVersion: options.angularVersion,
     emitClassMetadata: options.emitClassMetadata ?? true,
@@ -696,7 +709,6 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     compileNonExportedClasses: options.compileNonExportedClasses ?? true,
     legacyOptionalChaining: options.legacyOptionalChaining,
     enableTemplateSourceLocations: options.enableTemplateSourceLocations ?? false,
-    rootDirs: options.rootDirs?.map((dir) => resolve(workspaceRoot, dir)),
   }
 
   // ngtsc makes output paths relative to its root dirs (`rootDir`, else the
@@ -707,7 +719,9 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   function outputRootDirs(): string[] {
     rootDirs ??= [
       ...new Set(
-        (pluginOptions.rootDirs ?? [workspaceRoot]).flatMap((dir) => [dir, realPathOrSelf(dir)]),
+        (options.rootDirs?.map((dir) => resolve(workspaceRoot, dir)) ?? [workspaceRoot]).flatMap(
+          (dir) => [dir, realPathOrSelf(dir)],
+        ),
       ),
     ]
     return rootDirs
@@ -723,8 +737,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   // `.d.cts` must describe the same files as the main pass's `.d.ts`, which
   // keeps the originals (tsdown `dts`).
   const replacementsPlugin =
-    pluginOptions.fileReplacements && !tsdownCjsDtsPass
-      ? fileReplacementsPlugin(pluginOptions.fileReplacements)
+    options.fileReplacements && !tsdownCjsDtsPass
+      ? fileReplacementsPlugin(fileReplacements)
       : undefined
 
   // The `caseSensitiveFileNames` option, else checked once on first use.
@@ -746,6 +760,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   }
 
   let resolvedConfig: ResolvedConfig
+  // A build outside Vite (plain Rolldown, tsdown), which calls no hook of Vite.
+  let rolldownBuild: RolldownBuild | undefined
   // By their CSS plugin of Vite: each environment of an app build has its own
   // config, and with `builder.sharedPlugins`, they share the plugin.
   const styleConfigs = new WeakMap<object, ResolvedConfig>()
@@ -1087,7 +1103,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     } finally {
       if (
         --compiling === 0 &&
-        (resolvedConfig?.command !== 'build' || resolvedConfig.build?.watch)
+        (resolvedConfig?.command !== 'build' || resolvedConfig.build?.watch) &&
+        rolldownBuild?.watch !== false
       ) {
         idleTimer = setTimeout(clearModuleCache, MODULE_CACHE_IDLE_MS)
         idleTimer.unref?.()
@@ -1340,7 +1357,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     files: string[],
     plugin: Pick<Rolldown.PluginContext, 'addWatchFile'>,
   ): void {
-    if (watchMode || !resolvedConfig?.build?.watch) return
+    if (watchMode || !(resolvedConfig?.build?.watch || rolldownBuild?.watch)) return
     for (const file of files) {
       if (existsSync(file)) continue
       let dir = dirname(file)
@@ -1747,10 +1764,12 @@ export function angular(options: PluginOptions = {}): Plugin[] {
    * `tsconfig.json` in Vite's root (the one Vite strips TypeScript with
    * there) when that file exists. The compiler reads module aliases from it
    * and `TSCONFIG_OPTIONS` are compared with it. Without a resolved Vite
-   * config (plain Rolldown, tsdown), the root is `workspaceRoot`.
+   * config (plain Rolldown, tsdown), Rolldown's `tsconfig` stands for Vite's,
+   * and `workspaceRoot` for the root.
    */
   function appTsconfigPath(config: ResolvedConfig | undefined): string | undefined {
-    if (options.tsconfig) return resolve(options.tsconfig)
+    if (options.tsconfig) return resolve(rolldownBuild?.cwd ?? '.', options.tsconfig)
+    if (rolldownBuild?.tsconfig) return rolldownBuild.tsconfig
     // Tests hand the hooks a partial config.
     const root = config?.root ?? workspaceRoot
     if (typeof config?.tsconfig === 'string') return resolve(root, config.tsconfig)
@@ -1772,6 +1791,65 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   }
 
   /**
+   * The `options` hook outside Vite: what the plugin otherwise reads from Vite's
+   * config. `workspaceRoot`, by default the `cwd` of Rolldown, stands for Vite's
+   * root.
+   */
+  function startRolldownBuild(
+    inputOptions: Rolldown.InputOptions,
+    watch: boolean,
+  ): Rolldown.InputOptions | undefined {
+    const cwd = resolve(inputOptions.cwd ?? '.')
+    const tsconfig =
+      typeof inputOptions.tsconfig === 'string' ? resolve(cwd, inputOptions.tsconfig) : undefined
+    rolldownBuild = { cwd, tsconfig, watch }
+    if (options.workspaceRoot === undefined && cwd !== workspaceRoot) {
+      workspaceRoot = cwd
+      rootDirs = undefined
+      addFileReplacements()
+    }
+    pluginOptions.angularVersion = angularVersionFor(workspaceRoot) ?? angularVersionFor(cwd)
+    // What strips TypeScript, as in Vite (see `config`).
+    if (options.tsconfig && !tsconfig) {
+      return { ...inputOptions, tsconfig: resolve(cwd, options.tsconfig) }
+    }
+    return undefined
+  }
+
+  /** Where `checkAngularVersion` and `checkTsconfigOptions` report to: Vite's config, or like it. */
+  type CheckedConfig = Pick<ResolvedConfig, 'command'> & {
+    logger?: { warn: (message: string) => void; error: (message: string) => void }
+  }
+
+  // The checks outside Vite. The builds of tsdown's formats share the plugin: once.
+  const rolldownWarnings = new Set<string>()
+  function checkRolldownBuild(plugin: Rolldown.PluginContext): void {
+    const warn = (message: string) => {
+      if (rolldownWarnings.has(message)) return
+      rolldownWarnings.add(message)
+      plugin.warn(message)
+    }
+    const config: CheckedConfig = { command: 'build', logger: { warn, error: warn } }
+    checkAngularVersion(config, workspaceRoot)
+    checkTsconfigOptions(config, appTsconfigPath(undefined))
+  }
+
+  /**
+   * Warn when the declarations of a library have a version of Angular that was
+   * not found: the linker of an app reads its defaults from it, such as OnPush.
+   */
+  function checkAngularVersion({ command, logger = console }: CheckedConfig, root: string): void {
+    const { compilationMode, angularVersion } = pluginOptions
+    if (compilationMode !== 'partial' || command === 'serve' || angularVersion) return
+    logger.warn(
+      `[@oxc-angular/vite] No version of @angular/core was found in ${root}, so the library says ` +
+        `that the latest version the plugin knows compiled it. Apps read defaults from that ` +
+        `version, such as the change detection strategy. Install @angular/core there, or pass ` +
+        `the version as \`angularVersion\` to angular().`,
+    )
+  }
+
+  /**
    * Report what ngtsc does for the `angularCompilerOptions` themselves: a
    * build fails, a dev server goes on, like `ng serve`. And warn when the
    * tsconfig sets an option to another value than the plugin compiles with:
@@ -1779,13 +1857,12 @@ export function angular(options: PluginOptions = {}): Plugin[] {
    * errors) would differ from `ng build`'s. Not in JIT mode, which does not
    * use the options, nor for `vite preview`, which compiles nothing.
    */
-  function checkTsconfigOptions(config: ResolvedConfig): void {
+  function checkTsconfigOptions(config: CheckedConfig, tsconfig: string | undefined): void {
     if (pluginOptions.jit || previewOnly) return
-    const tsconfig = appTsconfigPath(config)
     if (tsconfig === undefined) return
     const fromTsconfig = readAngularCompilerOptions(tsconfig)
     if (!fromTsconfig) return
-    const name = relative(process.cwd(), tsconfig) || tsconfig
+    const name = relative(rolldownBuild?.cwd ?? '.', tsconfig) || tsconfig
     // Tests hand the hook a partial config.
     const logger = config.logger ?? console
 
@@ -2271,12 +2348,17 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           renewImports = renewStyleImports(config)
         }
         pluginOptions.angularVersion = angularVersionFor(config.root ?? workspaceRoot)
-        checkTsconfigOptions(config)
+        checkAngularVersion(config, config.root ?? workspaceRoot)
+        checkTsconfigOptions(config, appTsconfigPath(config))
+      },
+      options(inputOptions) {
+        if (!resolvedConfig) return startRolldownBuild(inputOptions, this.meta.watchMode)
       },
       // Files may have changed since the last build of this plugin object. In a
       // build that `vite build --watch` repeats, `watchChange` drops the ones
       // that did, and the others need not be read and preprocessed again.
       buildStart() {
+        if (rolldownBuild && !tsdownCjsDtsPass) checkRolldownBuild(this)
         clearModuleCache()
         renewImports?.()
         if (isFirstBuild || !this.meta?.watchMode) {
@@ -3452,7 +3534,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     globPlugin(),
     dtsPlugin(),
     angularLinkerPlugin({
-      angularVersion: angularVersionFor,
+      angularVersion: (root) =>
+        rolldownBuild ? pluginOptions.angularVersion : angularVersionFor(root),
       // Like the Angular CLI: `scripts` maps workspace code (such as a linked
       // workspace library), and node_modules code also needs `vendor`.
       sourcemap: pluginOptions.sourceMap,
@@ -3467,7 +3550,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         loadStyle: loadJitStyle,
         checkTemplate: checkJitTemplate,
       }),
-    loadsJitCompiler && jitCompilerPlugin(workspaceRoot),
+    loadsJitCompiler && jitCompilerPlugin(() => workspaceRoot),
     serverEnvironmentPlugin({ partial: pluginOptions.compilationMode === 'partial' }),
     buildOptimizerPlugin({
       jit: pluginOptions.jit,

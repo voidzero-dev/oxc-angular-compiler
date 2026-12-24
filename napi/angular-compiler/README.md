@@ -300,6 +300,7 @@ interface PluginOptions {
   // this option: Vite's `tsconfig`, else tsconfig.json in Vite's root when
   // it exists (Vite's own tsconfig is then left as it is)
   tsconfig?: string
+  // Default: the working directory, or the `cwd` of a build without Vite
   workspaceRoot?: string
   // Application's Angular version, used for app code and linked libraries
   // (default: the installed @angular/core version, else latest)
@@ -482,16 +483,22 @@ plugin also augments the emitted `.d.ts` with Angular's Ivy type declarations
 type-checking against your library.
 
 ```typescript
-// vite.config.ts — Angular library build
+// tsdown.config.ts — Angular library build
 import { angular } from '@oxc-angular/vite'
-import { dts } from 'rolldown-plugin-dts'
-import { defineConfig } from 'vite'
+import { defineConfig } from 'tsdown'
 
 export default defineConfig({
-  plugins: [angular({ compilationMode: 'partial' }), dts()],
-  build: { lib: { entry: 'src/public-api.ts', formats: ['es'] } },
+  entry: 'src/public-api.ts',
+  tsconfig: 'tsconfig.lib.json',
+  platform: 'neutral',
+  dts: true,
+  plugins: [angular({ compilationMode: 'partial' })],
 })
 ```
+
+It also works with plain Rolldown and `rolldown-plugin-dts`, and with
+`vite build` (`build.lib`) and a generator that supports Vite, such as
+`vite-plugin-dts`. `rolldown-plugin-dts` does not work in Vite.
 
 The plugin does **not** generate the base `.d.ts` itself — a declaration
 generator must write them. Like ngtsc, the plugin then adds to each
@@ -537,6 +544,24 @@ Not covered:
 Files written by another generator (`vite-plugin-dts`) are patched after they
 are written, so a tool that reads them earlier in the same build sees them
 without the members.
+
+### Rolldown and tsdown, without Vite
+
+There, the plugin has no Vite config to read:
+
+- `workspaceRoot`, by default the `cwd` of the build (tsdown's `cwd`), stands
+  for Vite's root: the installed `@angular/core` is looked up from there, and
+  `tsconfig.json`, unless the plugin or Rolldown has a `tsconfig`. A relative
+  `tsconfig` of the plugin is relative to that `cwd`. The plugin gives it to
+  Rolldown, too, unless Rolldown has its own.
+- A library declares the version of `@angular/core` it is built with, as ngtsc
+  does, since the linker of an app reads defaults from it. The build warns when
+  it does not find one.
+
+What an application needs from Vite is missing: `ngDevMode`, `ngJitMode`,
+`ngI18nClosureMode` and `ngServerMode` are not defined, the build optimizer does
+not run, `async` stays native with zone.js, and there is no SSR manifest. Build
+applications with Vite.
 
 ### Declarations from a `tsc` run
 
