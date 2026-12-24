@@ -766,15 +766,15 @@ impl<'n, 'f, 'a> Interpreter<'n, 'f, 'a> {
     fn place_arguments(&self, value: &mut Value, arguments: &[Value]) {
         match value {
             Value::Reference(referenced) => {
-                let mut places = arguments.iter().filter_map(|argument| {
+                let mut given = arguments.iter().filter_map(|argument| {
                     let Value::Reference(given) = argument else { return None };
                     let known = self.closed(argument.clone());
                     let is_same =
                         matches!(&known, Value::Reference(known) if known.symbol == referenced.symbol);
-                    is_same.then_some(given.place)
+                    is_same.then_some(given)
                 });
-                if let Some(place) = places.next() {
-                    referenced.place = place;
+                if let Some(given) = given.next() {
+                    referenced.clone_from(given);
                 }
             }
             Value::Array(values) => {
