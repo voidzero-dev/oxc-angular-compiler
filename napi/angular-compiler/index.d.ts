@@ -1626,6 +1626,13 @@ export interface TransformResult {
    * values changed, so an HMR update is enough.
    */
   hmrFingerprint?: string
+  /**
+   * For HMR (`hmr: true`): whether a component of the file has no HMR code,
+   * because its place in the file has no room for it. A new template or
+   * stylesheet of the file may be for this component, which takes a reload
+   * of the page.
+   */
+  hasComponentWithoutHmr: boolean
   /** Compilation errors. */
   errors: Array<OxcError>
   /** Compilation warnings. */

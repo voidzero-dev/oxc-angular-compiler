@@ -666,6 +666,11 @@ pub struct TransformResult {
     /// enough. `None` unless `hmr` is on.
     pub hmr_fingerprint: Option<String>,
 
+    /// For HMR: whether a component of the file has no HMR code, because its
+    /// place in the file has no room for it. A new template or stylesheet of
+    /// the file may be for this component, which takes a reload of the page.
+    pub has_component_without_hmr: bool,
+
     /// Compilation diagnostics (errors and warnings).
     pub diagnostics: Vec<OxcDiagnostic>,
 
@@ -6857,6 +6862,7 @@ fn transform_angular_file_aot(
                             || nested_scopes.has_local_values(class)
                             || ambiguous_names.contains(class_name.as_str()))
                     {
+                        result.has_component_without_hmr = true;
                         no_hmr_options
                             .get_or_init(|| TransformOptions { hmr: false, ..options.clone() })
                     } else {

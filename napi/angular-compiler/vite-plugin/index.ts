@@ -767,6 +767,11 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   // emits per-component HMR updates and we mirror that here.
   const componentsByFile = new Map<string, Set<string>>()
 
+  // The ones of them with a component that has no HMR code
+  // (`TransformResult.hasComponentWithoutHmr`): only a reload shows a new
+  // template or stylesheet of it.
+  const filesWithoutHmr = new Set<string>()
+
   // Files whose last transform reported an error. The page has no module for
   // them, so nothing in it can take an HMR update: an edit of the file, or of
   // one it is compiled from, may fix the error and reloads the page.
@@ -1903,9 +1908,13 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       dispatchedOwners.add(owner)
       // Nor has the page a module that was only compiled for a server. What
       // that rendered may be in the page.
-      const isFailed = failedFiles.has(owner)
-      if (isFailed || !componentsByFile.has(owner)) {
-        debugHmr('%s %s, triggering full reload', owner, isFailed ? 'failed' : 'is not loaded')
+      const reason = failedFiles.has(owner)
+        ? 'failed'
+        : !componentsByFile.has(owner)
+          ? 'is not loaded'
+          : filesWithoutHmr.has(owner) && 'has a component without HMR code'
+      if (reason) {
+        debugHmr('%s %s, triggering full reload', owner, reason)
         if (!reloaded) server.ws.send({ type: 'full-reload', path: '*' })
         reloaded = true
         handled = true
@@ -3001,6 +3010,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             }
 
             componentsByFile.set(id, classNamesInFile)
+            if (result.hasComponentWithoutHmr) filesWithoutHmr.add(id)
+            else filesWithoutHmr.delete(id)
             for (const className of classNamesInFile) {
               debugHmr('registered: %s -> %s', id, className)
             }

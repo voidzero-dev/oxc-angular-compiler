@@ -1052,6 +1052,12 @@ pub struct TransformResult {
     /// values changed, so an HMR update is enough.
     pub hmr_fingerprint: Option<String>,
 
+    /// For HMR (`hmr: true`): whether a component of the file has no HMR code,
+    /// because its place in the file has no room for it. A new template or
+    /// stylesheet of the file may be for this component, which takes a reload
+    /// of the page.
+    pub has_component_without_hmr: bool,
+
     /// Compilation errors.
     pub errors: Vec<OxcError>,
 
@@ -2400,6 +2406,7 @@ impl Task for TransformAngularFileTask {
             style_updates: result.style_updates,
             component_decorators: result.component_decorators,
             hmr_fingerprint: result.hmr_fingerprint,
+            has_component_without_hmr: result.has_component_without_hmr,
             errors,
             warnings: vec![],
             missing_link_urls: result.missing_link_urls,
