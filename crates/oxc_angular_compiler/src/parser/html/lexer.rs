@@ -1303,6 +1303,20 @@ impl<'a> HtmlLexer<'a> {
         ch
     }
 
+    /// Advances over the printable ASCII characters before the next backslash or character that `is_special` holds for.
+    /// Each of them is one byte and one column wide, and starts no escape.
+    fn advance_over_plain(&mut self, is_special: impl Fn(u8) -> bool) {
+        let rest = &self.input.as_bytes()[self.index as usize..self.length as usize];
+        let is_plain =
+            |byte: &&u8| matches!(byte, b' '..=b'~') && **byte != b'\\' && !is_special(**byte);
+        let count = rest.iter().take_while(is_plain).count() as u32;
+        if count > 0 {
+            self.index += count;
+            self.column += count;
+            self.skip_line_continuation();
+        }
+    }
+
     /// Checks if the input starts with the given string at current position.
     fn starts_with(&self, s: &str) -> bool {
         if self.escaped_string {
@@ -1835,6 +1849,7 @@ impl<'a> HtmlLexer<'a> {
     /// read is dropped, and the lexer recovers as Angular's `tokenize` does (see `recover_at_bad_escape`).
     fn advance_while_no_bad_escape(&mut self, pred: impl Fn(char) -> bool) -> bool {
         loop {
+            self.advance_over_plain(|byte| !pred(byte.into()));
             if self.recover_at_bad_escape() {
                 return true;
             }
@@ -1850,6 +1865,7 @@ impl<'a> HtmlLexer<'a> {
     fn skip_whitespace(&mut self) {
         while chars::is_whitespace(self.peek()) {
             self.advance();
+            self.advance_over_plain(|byte| byte != b' ');
         }
     }
 
@@ -1930,6 +1946,12 @@ impl<'a> HtmlLexer<'a> {
             } else if !in_comment && in_quote.is_none() && matches!(ch, '"' | '\'' | '`') {
                 in_quote = Some(ch);
             }
+            // No name ends it, unless the end marker starts like one.
+            let end = self.interpolation_end.as_bytes().first().copied();
+            self.advance_over_plain(|byte| {
+                !(byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b'.'))
+                    || end.is_none_or(|b| b == byte)
+            });
         }
 
         // The parts are [start marker, expression, end marker], without the end marker when there is none.
@@ -2482,6 +2504,9 @@ impl<'a> HtmlLexer<'a> {
     /// cursor moves to past the `:`.
     fn split_prefix(&self, start: u32, end: u32) -> (&'a str, &'a str) {
         let (start, end) = (start as usize, end as usize);
+        if memchr::memchr2(b':', b'\\', &self.input.as_bytes()[start..end]).is_none() {
+            return ("", &self.input[start..end]);
+        }
         let mut pos = start;
         while pos < end {
             let ch = self.cursor_char_at(pos);
@@ -2741,6 +2766,9 @@ impl<'a> HtmlLexer<'a> {
                 }
 
                 self.advance();
+                self.advance_over_plain(|byte| {
+                    Self::is_name_end(byte.into()) || matches!(byte, b'[' | b']')
+                });
             }
 
             let attr_full_name = &self.input[attr_start as usize..self.index as usize];
@@ -3091,6 +3119,10 @@ impl<'a> HtmlLexer<'a> {
                 }
             } else {
                 self.advance();
+                let interpolation = self.interpolation_start.as_bytes().first().copied();
+                self.advance_over_plain(|byte| {
+                    matches!(byte, b'"' | b'\'' | b'&') || interpolation.is_none_or(|b| b == byte)
+                });
             }
         }
 
@@ -3659,6 +3691,11 @@ impl<'a> HtmlLexer<'a> {
             }
 
             self.advance();
+            let interpolation = self.interpolation_start.as_bytes().first().copied();
+            self.advance_over_plain(|byte| {
+                matches!(byte, b'{' | b'}' | b'@' | b'<' | b'&')
+                    || interpolation.is_none_or(|b| b == byte)
+            });
         }
 
         // Emit remaining text
