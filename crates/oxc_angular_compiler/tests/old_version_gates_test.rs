@@ -598,6 +598,44 @@ fn members_with_the_same_binding_name_before_22() {
     );
 }
 
+/// `i18n-on*` is an error since 20.3.27, 21.2.19, 22.0.1 and 22.1.0-next.0. 22.0.1 and
+/// 22.1.0-next.0 take `on` and `only` for event handlers, too. Compared with
+/// @angular/compiler-cli of each version here.
+#[test]
+fn i18n_of_an_event_attribute_by_version() {
+    let source = |name: &str| {
+        format!(
+            "import {{ Component }} from '@angular/core';
+@Component({{ selector: 'a', template: '<b {name}=\"x\" i18n-{name}></b>' }}) export class A {{}}"
+        )
+    };
+    let rejected = |name: &str, version: &str| {
+        let errors = errors(&source(name), version);
+        if errors.is_empty() {
+            return false;
+        }
+        let text = format!("Translating attribute '{name}' is disallowed for security reasons.");
+        assert_eq!(errors, [text], "{version}");
+        true
+    };
+    for version in ["19.2.25", "20.3.26", "21.2.18", "22.0.0"] {
+        for name in ["onclick", "one", "ONCE", "on", "only"] {
+            assert!(!rejected(name, version), "{name} {version}");
+        }
+    }
+    for version in
+        ["20.3.27", "21.2.19", "22.0.1", "22.0.2", "22.1.0-next.0", "22.1.0-next.1", "22.3.4"]
+    {
+        for name in ["onclick", "one", "ONCE"] {
+            assert!(rejected(name, version), "{name} {version}");
+        }
+        for name in ["on", "only"] {
+            let by_prefix = matches!(version, "22.0.1" | "22.1.0-next.0");
+            assert_eq!(rejected(name, version), by_prefix, "{name} {version}");
+        }
+    }
+}
+
 /// Compared with @angular/compiler-cli@19.0.0, 20.3.0 and 21.0.0. `@Component.interpolation` is
 /// read up to 21.0.0-next.5.
 #[test]

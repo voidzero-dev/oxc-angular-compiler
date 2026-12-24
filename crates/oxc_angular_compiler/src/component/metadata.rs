@@ -833,14 +833,24 @@ impl AngularVersion {
     }
 
     /// Check if `i18n-on*` is an error, as the attribute may be an event handler (v20.3.27+ /
-    /// v21.2.19+ / v22.0.2+ / v22.1.0-next.1+; not in the 19.x line).
+    /// v21.2.19+ / v22.0.1+ / v22.1.0-next.0+; not in the 19.x line).
     pub fn rejects_i18n_event_attributes(&self) -> bool {
         self.fixed_since(&[
             Self::new(20, 3, 27),
             Self::new(21, 2, 19),
-            Self::new(22, 0, 2),
-            Self::new(22, 1, 0).with_prerelease(Prerelease::Next(1)),
+            Self::new(22, 0, 1),
+            Self::new(22, 1, 0).with_prerelease(Prerelease::Next(0)),
         ])
+    }
+
+    /// Check if `on` and `only` count as event handlers for
+    /// [`Self::rejects_i18n_event_attributes`], too (v22.0.1 and v22.1.0-next.0, which test the
+    /// prefix alone).
+    pub fn rejects_i18n_on_and_only(&self) -> bool {
+        let first = |minor, patch, prerelease| Self { major: 22, minor, patch, prerelease };
+        [first(0, 1, None), first(1, 0, Some(Prerelease::Next(0)))]
+            .iter()
+            .any(|version| self.cmp_release(version).is_eq())
     }
 
     /// Check if the attributes of `<ng-content>` are a shared constant (v21.2.16+ /
