@@ -169,13 +169,20 @@ impl<'g> Loader<'g> {
                 }
                 Some((file, declared)) => ExportTarget::From {
                     module: module_of(self.golden.path(file), &mut modules),
-                    name: class_name(declared).into(),
+                    name: self.exported_name(file, target).unwrap_or(class_name(declared)).into(),
                 },
                 None => ExportTarget::Namespace {
                     module: module_of(self.golden.path(target), &mut modules),
                 },
             };
             exports.push(Export { name: exported.as_str().into(), target });
+        }
+        // Nobody imports the file by a specifier of a source file, so its exports were not recorded.
+        if entry.is_none() {
+            exports.extend(declarations.iter().map(|declaration| Export {
+                name: declaration.name.clone(),
+                target: ExportTarget::Local(declaration.name.clone()),
+            }));
         }
         // The names that a selectorless template uses are not in the lists of the recording.
         let mut imports: Vec<ImportBinding> = Vec::new();
@@ -224,6 +231,17 @@ impl<'g> Loader<'g> {
     }
 }
 
+impl<'g> Loader<'g> {
+    /// The name by which a file exports something that it declares, if that was recorded.
+    fn exported_name(&self, file: &str, target: &str) -> Option<&'g str> {
+        let exports = self.golden.part("files").get(file)?["exports"].as_object()?;
+        let mut exports = exports.iter();
+        exports
+            .find(|(_, declared)| declared.as_str() == Some(target))
+            .map(|(name, _)| name.as_str())
+    }
+}
+
 impl File<'_, '_> {
     /// What a reference of the recording leads to: `<file>#<name>`, ` via <specifier>`, ` ambient`.
     fn root(&self, reference: &str) -> Root {
@@ -250,16 +268,14 @@ impl File<'_, '_> {
         self.project.file(&self.loader.golden.path(file))
     }
 
+    /// A synthetic reference is one of a `forwardRef` or `ModuleWithProviders`. The recording does
+    /// not tell them apart, and only the first one can be in any list.
     fn reference(&self, reference: &str, is_forward: bool) -> Value {
-        let referenced = Box::new(Referenced {
+        Value::Reference(Box::new(Referenced {
             symbol: SymbolRef::new(self.root(reference)),
             place: Place::new(0, 0),
-            is_forward,
-        });
-        match reference.strip_suffix(" synthetic") {
-            Some(_) => Value::ModuleWithProviders(referenced),
-            None => Value::Reference(referenced),
-        }
+            is_forward: is_forward || reference.ends_with(" synthetic"),
+        }))
     }
 
     /// A reference in a list.
