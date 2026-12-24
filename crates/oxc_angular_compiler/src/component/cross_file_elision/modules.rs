@@ -31,7 +31,7 @@ use super::const_enums::{EnumShape, enum_shape_of};
 use super::ng_module_scope::{
     ExportNames, FileExports, ReadDeclaration, collect_file_exports, in_node_modules,
 };
-use super::{CrossFileAnalyzer, ExportInfo, dts_lookup, exports_of, real_path};
+use super::{CrossFileAnalyzer, ExportInfo, dts_lookup, exports_of, path_text, real_path};
 use crate::util::file_stamp::FileStamp;
 
 /// The facts of the files (package and project files alike) any analyzer
@@ -333,7 +333,7 @@ impl Modules {
             let path = Path::new(&*file.path);
             let dir = path.parent().unwrap_or(path);
             let resolved = self.resolve_dts(resolver, dir, spec).ok()?;
-            Some(self.id(&self.replace(resolved.path()).to_string_lossy()))
+            Some(self.id(&path_text(&self.replace(resolved.path()))))
         })
     }
 

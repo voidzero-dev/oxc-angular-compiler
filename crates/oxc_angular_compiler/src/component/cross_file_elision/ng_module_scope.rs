@@ -590,7 +590,8 @@ fn scope_kind(declared: &Declared) -> Option<ScopeKind> {
 
 /// Whether `file` is in a package rather than the workspace.
 pub(super) fn in_node_modules(file: &str) -> bool {
-    Path::new(file).components().any(|part| part.as_os_str() == "node_modules")
+    file.contains("node_modules")
+        && Path::new(file).components().any(|part| part.as_os_str() == "node_modules")
 }
 
 /// Whether `spec` names a module by path rather than by package.
@@ -1400,18 +1401,18 @@ pub(super) fn collect_file_exports(program: &Program<'_>) -> FileExports {
         match declaration {
             Declaration::ClassDeclaration(class) => {
                 if let Some(id) = &class.id {
-                    names.push(id.name.to_string());
+                    names.push(id.name.into_string());
                 }
             }
             Declaration::VariableDeclaration(vars) => {
                 for var in &vars.declarations {
                     for id in var.id.get_binding_identifiers() {
-                        names.push(id.name.to_string());
+                        names.push(id.name.into_string());
                     }
                 }
             }
             Declaration::FunctionDeclaration(function) => {
-                names.extend(function.id.as_ref().map(|id| id.name.to_string()));
+                names.extend(function.id.as_ref().map(|id| id.name.into_string()));
             }
             _ => {}
         }
@@ -1441,13 +1442,13 @@ pub(super) fn collect_file_exports(program: &Program<'_>) -> FileExports {
                 for specifier in import.specifiers.iter().flatten() {
                     let (local, imported) = match specifier {
                         ImportDeclarationSpecifier::ImportSpecifier(s) => {
-                            (s.local.name.to_string(), Some(s.imported.name().to_string()))
+                            (s.local.name.into_string(), Some(s.imported.name().into_string()))
                         }
                         ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
-                            (s.local.name.to_string(), Some("default".to_string()))
+                            (s.local.name.into_string(), Some("default".to_string()))
                         }
                         ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
-                            (s.local.name.to_string(), None)
+                            (s.local.name.into_string(), None)
                         }
                     };
                     exports
@@ -1462,7 +1463,7 @@ pub(super) fn collect_file_exports(program: &Program<'_>) -> FileExports {
             }
             Statement::ExportNamedDeclaration(decl) if !decl.export_kind.is_type() => {
                 for spec in decl.specifiers.iter().filter(|spec| !spec.export_kind.is_type()) {
-                    let local = spec.local.name().to_string();
+                    let local = spec.local.name().into_string();
                     export(&mut exports, &spec.exported.name(), Export::Local(local));
                 }
             }
@@ -1476,7 +1477,7 @@ pub(super) fn collect_file_exports(program: &Program<'_>) -> FileExports {
                 for spec in decl.specifiers.iter().filter(|spec| !spec.export_kind.is_type()) {
                     let how = Export::From {
                         spec: source.to_string(),
-                        name: spec.local.name().to_string(),
+                        name: spec.local.name().into_string(),
                     };
                     export(&mut exports, &spec.exported.name(), how);
                 }
@@ -1491,7 +1492,7 @@ pub(super) fn collect_file_exports(program: &Program<'_>) -> FileExports {
                         Some(name) => {
                             exports
                                 .namespaces
-                                .entry(name.name().to_string())
+                                .entry(name.name().into_string())
                                 .or_insert_with(|| source.to_string());
                         }
                     }
@@ -1500,12 +1501,12 @@ pub(super) fn collect_file_exports(program: &Program<'_>) -> FileExports {
             Statement::ExportDefaultDeclaration(decl) => match &decl.declaration {
                 ExportDefaultDeclarationKind::ClassDeclaration(class) => {
                     let name =
-                        class.id.as_ref().map_or("default".to_string(), |id| id.name.to_string());
+                        class.id.as_ref().map_or("default".to_string(), |id| id.name.into_string());
                     exports.locals.insert(name.clone(), Local::Declared);
                     export(&mut exports, "default", Export::Local(name));
                 }
                 ExportDefaultDeclarationKind::Identifier(id) => {
-                    export(&mut exports, "default", Export::Local(id.name.to_string()));
+                    export(&mut exports, "default", Export::Local(id.name.into_string()));
                 }
                 _ => {}
             },

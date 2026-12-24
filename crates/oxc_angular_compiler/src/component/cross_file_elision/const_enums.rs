@@ -438,7 +438,7 @@ fn collect_enum_shape(program: &Program<'_>, declaration_file: bool) -> EnumShap
                             &s.local.name,
                             Import::Named {
                                 spec: spec.to_string(),
-                                name: s.imported.name().to_string(),
+                                name: s.imported.name().into_string(),
                             },
                         ),
                         ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => (
@@ -449,11 +449,11 @@ fn collect_enum_shape(program: &Program<'_>, declaration_file: bool) -> EnumShap
                             (&s.local.name, Import::Namespace { spec: spec.to_string() })
                         }
                     };
-                    shape.locals.entry(local.to_string()).or_default().import = Some(import);
+                    shape.locals.entry(local.into_string()).or_default().import = Some(import);
                     let is_type = matches!(specifier,
                         ImportDeclarationSpecifier::ImportSpecifier(s) if s.import_kind.is_type());
                     if is_type || type_only {
-                        shape.type_only_imports.insert(local.to_string());
+                        shape.type_only_imports.insert(local.into_string());
                     }
                 }
             }
@@ -463,9 +463,9 @@ fn collect_enum_shape(program: &Program<'_>, declaration_file: bool) -> EnumShap
             Statement::ExportNamedDeclaration(export) => {
                 for spec in &export.specifiers {
                     if export.export_kind.is_type() || spec.export_kind.is_type() {
-                        shape.type_only_exports.insert(spec.exported.name().to_string());
+                        shape.type_only_exports.insert(spec.exported.name().into_string());
                     }
-                    let local = spec.local.name().to_string();
+                    let local = spec.local.name().into_string();
                     add_export(&mut shape, &spec.exported.name(), Export::Local(local));
                 }
             }
@@ -473,9 +473,9 @@ fn collect_enum_shape(program: &Program<'_>, declaration_file: bool) -> EnumShap
                 let Some(spec) = export.source.value.as_str() else { continue };
                 for specifier in &export.specifiers {
                     if export.export_kind.is_type() || specifier.export_kind.is_type() {
-                        shape.type_only_exports.insert(specifier.exported.name().to_string());
+                        shape.type_only_exports.insert(specifier.exported.name().into_string());
                     }
-                    let name = specifier.local.name().to_string();
+                    let name = specifier.local.name().into_string();
                     let how = Export::From { spec: spec.to_string(), name };
                     add_export(&mut shape, &specifier.exported.name(), how);
                 }
@@ -486,7 +486,7 @@ fn collect_enum_shape(program: &Program<'_>, declaration_file: bool) -> EnumShap
                 match &export.exported {
                     Some(name) => {
                         if type_only {
-                            shape.type_only_exports.insert(name.name().to_string());
+                            shape.type_only_exports.insert(name.name().into_string());
                         }
                         let how = Export::Namespace { spec: spec.to_string() };
                         add_export(&mut shape, &name.name(), how);
@@ -497,12 +497,13 @@ fn collect_enum_shape(program: &Program<'_>, declaration_file: bool) -> EnumShap
             Statement::ExportDefaultDeclaration(export) => {
                 let how = match &export.declaration {
                     ExportDefaultDeclarationKind::Identifier(id) => {
-                        Export::Local(id.name.to_string())
+                        Export::Local(id.name.into_string())
                     }
                     // `export default interface I {}` binds `I` too.
                     ExportDefaultDeclarationKind::TSInterfaceDeclaration(iface) => {
-                        shape.locals.entry(iface.id.name.to_string()).or_default().type_decl = true;
-                        Export::Local(iface.id.name.to_string())
+                        shape.locals.entry(iface.id.name.into_string()).or_default().type_decl =
+                            true;
+                        Export::Local(iface.id.name.into_string())
                     }
                     _ => Export::Other,
                 };
@@ -800,14 +801,15 @@ fn resolve_aliases(top: &mut Scope) {
 fn collect_alias_targets<'s>(
     scope: &'s Scope,
     chain: &mut Vec<&'s Scope>,
-    key: &mut Vec<String>,
+    key: &mut Vec<&'s str>,
     found: &mut Vec<(Vec<String>, AliasTarget)>,
 ) {
     chain.push(scope);
     for (name, binding) in scope {
-        key.push(name.clone());
+        key.push(name);
         if let Some(alias) = &binding.alias {
-            found.push((key.clone(), alias_target(chain, alias, &binding.alias_blocks)));
+            let key = key.iter().map(ToString::to_string).collect();
+            found.push((key, alias_target(chain, alias, &binding.alias_blocks)));
         }
         if let Some(members) = &binding.members {
             collect_alias_targets(members, chain, key, found);
