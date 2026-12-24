@@ -3,9 +3,11 @@
 
 use std::sync::LazyLock;
 
+use oxc_angular_binder::changes::Changes;
 use oxc_angular_binder::offsets::SourceRange;
 use oxc_angular_binder::property_mapping::ClassPropertyMapping;
 use oxc_angular_binder::t2_api::{DirectiveId, DirectiveMeta};
+use oxc_angular_compiler::AngularVersion;
 use oxc_angular_tcb::api::{
     DiagnosticSeverity, TcbDirectiveMetadata, TcbInputMapping, TcbReferenceMetadata,
     TcbTypeParameter, TemplateGuardMeta, TemplateGuardType, TypeCheckingConfig,
@@ -323,7 +325,7 @@ macro_rules! config {
                     control_flow_preventing_content_projection:
                         config.control_flow_preventing_content_projection.into(),
                     unused_standalone_imports: config.unused_standalone_imports.into(),
-                    maps_arrow_function_parameters: false,
+                    changes: Changes::of(AngularVersion::parse("22.3.0-next.4")),
                 }
             }
         }

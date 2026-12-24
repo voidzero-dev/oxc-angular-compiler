@@ -17,7 +17,6 @@ use oxc_angular_project::options::Options as ProjectOptions;
 use oxc_angular_project::project::Project;
 use oxc_angular_project::registry::Registry;
 use oxc_angular_project::scope::TypeCheckScopes;
-use oxc_angular_tcb::api::TypeCheckingConfig;
 use oxc_angular_tcb::ngtsc::context::InliningMode;
 use oxc_angular_tcb::ngtsc::project::CheckOptions;
 use tsrs_core::{CompilerOptions, Tristate};
@@ -41,8 +40,6 @@ pub struct DriverOptions {
     /// The version of Angular, if the tsconfig does not have it as `_angularCoreVersion`, which the
     /// Angular CLI sets. `None` is the newest.
     pub angular_version: Option<AngularVersion>,
-    /// The documentation that messages link to; `None` is that of the version that this ports.
-    pub doc_page_base_url: Option<String>,
     /// Takes a stylesheet that is not there as an empty one, for a project whose build makes them.
     pub allow_missing_styles: bool,
 }
@@ -108,22 +105,12 @@ struct Parts {
 }
 
 impl Parts {
-    fn new(config: &Config, options: &DriverOptions) -> Self {
-        let mut compilation = Compilation::new(config);
-        if let Some(url) = &options.doc_page_base_url {
-            compilation.doc_page_base_url.clone_from(url);
-        }
+    fn new(config: &Config) -> Self {
+        let compilation = Compilation::new(config);
         let angular = config.angular.clone();
-        let angular_version = angular.angular_core_version.as_deref();
-        let angular_version =
-            angular_version.and_then(AngularVersion::parse).or(options.angular_version);
-        let mut extended = ExtendedTemplateChecker::new(&angular, config.compiler_options().into())
-            .for_version(angular_version);
-        if let Some(url) = &options.doc_page_base_url {
-            extended = extended.with_doc_page_base_url(url.as_str());
-        }
+        let extended = ExtendedTemplateChecker::new(&angular, config.compiler_options().into());
         Self {
-            project: config.project_options(angular_version),
+            project: config.project_options(),
             extended,
             removed_options: config.removed_options.clone(),
             angular,
@@ -135,8 +122,9 @@ impl Parts {
 impl NgProgram {
     /// Makes the programs and the type-check files of a tsconfig. The files are read from
     /// `overlay`, from which the configuration has to be read too.
-    pub fn open(config: Config, overlay: &Arc<Overlay>, options: DriverOptions) -> Self {
-        let parts = Parts::new(&config, &options);
+    pub fn open(mut config: Config, overlay: &Arc<Overlay>, options: DriverOptions) -> Self {
+        config.set_angular_version(options.angular_version);
+        let parts = Parts::new(&config);
         let started = Instant::now();
         let session = Session::open(config, Arc::clone(overlay), options.checkers);
         Self::analyze(session, parts, options, started.elapsed())
@@ -145,9 +133,10 @@ impl NgProgram {
     /// The program of another tsconfig, or of the same one after a change. A file is not parsed
     /// again if it is as it was.
     #[must_use]
-    pub fn reconfigure(self, config: Config) -> Self {
+    pub fn reconfigure(self, mut config: Config) -> Self {
         let Self { mut session, options, .. } = self;
-        let parts = Parts::new(&config, &options);
+        config.set_angular_version(options.angular_version);
+        let parts = Parts::new(&config);
         let started = Instant::now();
         session.reconfigure(config);
         Self::analyze(session, parts, options, started.elapsed())
@@ -217,17 +206,12 @@ fn make_check_files(
     let registry = Registry::new(project);
     let scopes = TypeCheckScopes::new(&registry);
     let doc_page_base_url = compilation.doc_page_base_url.clone();
-    let version = project.options().angular_version;
-    let config = TypeCheckingConfig {
-        maps_arrow_function_parameters: version
-            .is_none_or(|version| version.maps_arrow_function_parameters()),
-        ..angular.type_checking_config(/* supports inline code */ false)
-    };
+    let config = angular.type_checking_config(/* supports inline code */ false);
     let options = CheckOptions {
         // A source is copied into its type-check file if it would have to have code in it.
         config: &config,
         inlining: InliningMode::CopySourceToTcb,
-        type_check_host_bindings: angular.type_check_host_bindings != Some(false),
+        type_check_host_bindings: angular.checks_host_bindings(),
         doc_page_base_url: &doc_page_base_url,
         failed: None,
     };

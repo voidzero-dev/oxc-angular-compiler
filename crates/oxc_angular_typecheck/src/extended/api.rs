@@ -3,6 +3,7 @@
 //! Ports `ngtsc/typecheck/extended/api/{api,format-extended-error}.ts`, and
 //! `CombinedRecursiveAstVisitor` (`compiler/src/combined_visitor.ts`).
 
+use oxc_angular_binder::changes::{Change, Changes};
 use oxc_angular_binder::offsets::{OffsetMap, SourceRange};
 use oxc_angular_binder::t2_api::TemplateEntity;
 use oxc_angular_binder::t2_binder::R3BoundTarget;
@@ -85,10 +86,12 @@ pub struct TemplateContext<'c, 't, 'a> {
     pub code: u32,
     pub category: Category,
     pub found: &'c mut Vec<Candidate>,
-    /// The documentation that messages link to.
+    /// What the version of Angular does like the newest one.
+    pub changes: Changes,
+    /// `DOC_PAGE_BASE_URL`
     pub doc_page_base_url: &'c str,
-    /// Whether messages start with their code.
-    pub repeats_code: bool,
+    /// `EXTENDED_ERROR_DETAILS_PAGE_BASE_URL`
+    pub error_details_page_base_url: &'c str,
 }
 
 impl<'t, 'a> CheckedTemplate<'t, 'a> {
@@ -173,11 +176,14 @@ impl TemplateContext<'_, '_, '_> {
 
     /// `formatExtendedError`.
     fn format_extended_error(&self, message: &str) -> String {
-        let Self { code, doc_page_base_url: base, .. } = self;
+        let Self { code, error_details_page_base_url: base, .. } = self;
+        if !self.changes.has(Change::ExtendedDiagnosticLinks) {
+            return message.to_string();
+        }
+        let is_without_code = self.changes.has(Change::NoCodesInMessages);
         let mut text =
-            if self.repeats_code { format!("NG{code}: {message}") } else { message.to_string() };
-        let link = format!("Find more at {base}/extended-diagnostics/NG{code}");
-        append_message_text(&mut text, &link);
+            if is_without_code { message.to_string() } else { format!("NG{code}: {message}") };
+        append_message_text(&mut text, &format!("Find more at {base}/NG{code}"));
         text
     }
 
@@ -248,9 +254,15 @@ pub fn sorted_by_source<T>(
 /// `TemplateVisitor`: calls `visit` for each node of a template, before those in it.
 pub struct TemplateVisitor<F> {
     pub visit: F,
+    /// Whether it is in the attributes of a structural directive, such as `*ngIf`.
+    pub is_in_structural_directive: bool,
 }
 
-impl<'t, 'a: 't, F: FnMut(VisitedNode<'t, 'a>)> TemplateVisitor<F> {
+impl<'t, 'a: 't, F: FnMut(VisitedNode<'t, 'a>, bool)> TemplateVisitor<F> {
+    fn found(&mut self, node: VisitedNode<'t, 'a>) {
+        (self.visit)(node, self.is_in_structural_directive);
+    }
+
     pub fn visit_all(&mut self, nodes: &'t [R3Node<'a>]) {
         for node in nodes {
             self.node(node);
@@ -261,7 +273,7 @@ impl<'t, 'a: 't, F: FnMut(VisitedNode<'t, 'a>)> TemplateVisitor<F> {
         match node {
             R3Node::BoundText(node) => self.bound_text(node),
             R3Node::Element(node) => {
-                (self.visit)(VisitedNode::Element(node));
+                self.found(VisitedNode::Element(node));
                 self.attributes(&node.attributes, &node.inputs, &node.outputs);
                 self.directives(&node.directives);
                 self.visit_all(&node.children);
@@ -283,7 +295,7 @@ impl<'t, 'a: 't, F: FnMut(VisitedNode<'t, 'a>)> TemplateVisitor<F> {
             R3Node::DeferredBlockLoading(node) => self.visit_all(&node.children),
             R3Node::DeferredBlockError(node) => self.visit_all(&node.children),
             R3Node::SwitchBlock(node) => {
-                (self.visit)(VisitedNode::SwitchBlock(node));
+                self.found(VisitedNode::SwitchBlock(node));
                 self.expression(&node.expression);
                 for group in &node.groups {
                     for case in &group.cases {
@@ -296,7 +308,7 @@ impl<'t, 'a: 't, F: FnMut(VisitedNode<'t, 'a>)> TemplateVisitor<F> {
             }
             R3Node::SwitchBlockCaseGroup(node) => self.visit_all(&node.children),
             R3Node::ForLoopBlock(node) => {
-                (self.visit)(VisitedNode::ForLoopBlock(node));
+                self.found(VisitedNode::ForLoopBlock(node));
                 self.expression(&node.expression.ast);
                 self.visit_all(&node.children);
                 if let Some(empty) = &node.empty {
@@ -305,7 +317,7 @@ impl<'t, 'a: 't, F: FnMut(VisitedNode<'t, 'a>)> TemplateVisitor<F> {
             }
             R3Node::ForLoopBlockEmpty(node) => self.visit_all(&node.children),
             R3Node::IfBlock(node) => {
-                (self.visit)(VisitedNode::IfBlock(node));
+                self.found(VisitedNode::IfBlock(node));
                 for branch in &node.branches {
                     if let Some(expression) = &branch.expression {
                         self.expression(expression);
@@ -326,7 +338,7 @@ impl<'t, 'a: 't, F: FnMut(VisitedNode<'t, 'a>)> TemplateVisitor<F> {
             R3Node::BoundaryErrorBlock(node) => self.visit_all(&node.children),
             R3Node::ContentBlock(node) => self.visit_all(&node.children),
             R3Node::LetDeclaration(node) => {
-                (self.visit)(VisitedNode::LetDeclaration(node));
+                self.found(VisitedNode::LetDeclaration(node));
                 self.expression(&node.value);
             }
             R3Node::Component(node) => {
@@ -347,7 +359,7 @@ impl<'t, 'a: 't, F: FnMut(VisitedNode<'t, 'a>)> TemplateVisitor<F> {
     }
 
     fn template(&mut self, node: &'t R3Template<'a>) {
-        (self.visit)(VisitedNode::Template(node));
+        self.found(VisitedNode::Template(node));
         let (inputs, outputs) = if node.tag_name.as_deref().is_some_and(is_ng_template) {
             (&node.inputs[..], &node.outputs[..])
         } else {
@@ -360,17 +372,17 @@ impl<'t, 'a: 't, F: FnMut(VisitedNode<'t, 'a>)> TemplateVisitor<F> {
         self.directives(&node.directives);
         // `templateAttrs` aren't transferred over to the inner element so we always have to visit
         // them.
+        self.is_in_structural_directive = !node.tag_name.as_deref().is_some_and(is_ng_template);
         for attr in &node.template_attrs {
             match attr {
-                R3TemplateAttr::Text(node) => (self.visit)(VisitedNode::TextAttribute(Attribute {
-                    node,
-                    is_template_attr: true,
-                })),
+                R3TemplateAttr::Text(node) => self
+                    .found(VisitedNode::TextAttribute(Attribute { node, is_template_attr: true })),
                 R3TemplateAttr::Bound(node) => {
                     self.bound_attribute(Attribute { node, is_template_attr: true });
                 }
             }
         }
+        self.is_in_structural_directive = false;
         self.visit_all(&node.children);
     }
 
@@ -381,13 +393,13 @@ impl<'t, 'a: 't, F: FnMut(VisitedNode<'t, 'a>)> TemplateVisitor<F> {
         outputs: &'t [R3BoundEvent<'a>],
     ) {
         for node in attributes {
-            (self.visit)(VisitedNode::TextAttribute(Attribute { node, is_template_attr: false }));
+            self.found(VisitedNode::TextAttribute(Attribute { node, is_template_attr: false }));
         }
         for node in inputs {
             self.bound_attribute(Attribute { node, is_template_attr: false });
         }
         for node in outputs {
-            (self.visit)(VisitedNode::BoundEvent(node));
+            self.found(VisitedNode::BoundEvent(node));
             self.expression(&node.handler);
         }
     }
@@ -399,7 +411,7 @@ impl<'t, 'a: 't, F: FnMut(VisitedNode<'t, 'a>)> TemplateVisitor<F> {
     }
 
     fn bound_attribute(&mut self, attribute: Attribute<'t, R3BoundAttribute<'a>>) {
-        (self.visit)(VisitedNode::BoundAttribute(attribute));
+        self.found(VisitedNode::BoundAttribute(attribute));
         self.expression(&attribute.node.value);
     }
 
@@ -408,7 +420,7 @@ impl<'t, 'a: 't, F: FnMut(VisitedNode<'t, 'a>)> TemplateVisitor<F> {
     }
 
     fn deferred_block(&mut self, node: &'t R3DeferredBlock<'a>) {
-        (self.visit)(VisitedNode::DeferredBlock(node));
+        self.found(VisitedNode::DeferredBlock(node));
         // Visit the hydrate triggers first to match their insertion order.
         for triggers in [&node.hydrate_triggers, &node.triggers, &node.prefetch_triggers] {
             let R3DeferredBlockTriggers { when, viewport, .. } = triggers;
@@ -434,7 +446,7 @@ impl<'t, 'a: 't, F: FnMut(VisitedNode<'t, 'a>)> TemplateVisitor<F> {
     }
 
     fn expression(&mut self, node: &'t AngularExpression<'a>) {
-        (self.visit)(VisitedNode::Expression(node));
+        self.found(VisitedNode::Expression(node));
         node.for_each_child(|child| self.expression(child));
     }
 }

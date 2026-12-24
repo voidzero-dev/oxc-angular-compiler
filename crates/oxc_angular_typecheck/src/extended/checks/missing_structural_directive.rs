@@ -2,6 +2,7 @@
 //! used in a template of a *standalone* component without importing the directive. Returns
 //! diagnostics for the cases when such directives are not imported.
 
+use oxc_angular_binder::changes::Change;
 use oxc_angular_binder::t2_api::DirectiveOwner;
 
 use super::missing_control_flow_directive::name_and_span;
@@ -25,9 +26,10 @@ pub fn visit_node(ctx: &mut TemplateContext<'_, '_, '_>, node: VisitedNode<'_, '
     if !ctx.template.is_standalone {
         return;
     }
+    let is_fixed = ctx.changes.has(Change::MissingStructuralDirectiveByName);
+    let known = &KNOWN_CONTROL_FLOW_DIRECTIVES[..if is_fixed { 8 } else { 6 }];
     let mut attrs = node.template_attrs.iter().map(name_and_span);
-    let Some((name, span)) = attrs.find(|(name, _)| !KNOWN_CONTROL_FLOW_DIRECTIVES.contains(name))
-    else {
+    let Some((name, span)) = attrs.find(|(name, _)| !known.contains(name)) else {
         return;
     };
     // Check if there's a directive that matches the structural directive we're checking.
@@ -35,11 +37,12 @@ pub fn visit_node(ctx: &mut TemplateContext<'_, '_, '_>, node: VisitedNode<'_, '
     // directive's selector would match the attribute [foo].
     let bound = ctx.template.bound;
     let attribute = format!("[{name}]");
-    let has_structural_directive = bound
-        .get_directives_of_node(DirectiveOwner::Template(node))
-        .into_iter()
-        .flatten()
-        .any(|&id| bound.directive(id).selector.is_some_and(|it| it.contains(&attribute)));
+    let has_structural_directive =
+        bound.get_directives_of_node(DirectiveOwner::Template(node)).into_iter().flatten().any(
+            |&id| {
+                !is_fixed || bound.directive(id).selector.is_some_and(|it| it.contains(&attribute))
+            },
+        );
     if has_structural_directive {
         return;
     }

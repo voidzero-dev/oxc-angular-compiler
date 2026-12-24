@@ -77,7 +77,7 @@ fn fixtures() {
 #[test]
 fn fixtures_of_the_published_version() {
     let file = cases::read("installed.json");
-    let version = AngularVersion::parse(file.version.as_deref().unwrap());
+    let version = AngularVersion::parse(file.angular.as_deref().unwrap());
     let repository = repository();
     let overlay = Overlay::on_disk();
     let mut report = Report::default();

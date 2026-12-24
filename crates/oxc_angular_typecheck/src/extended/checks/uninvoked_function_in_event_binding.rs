@@ -3,19 +3,14 @@
 //! `<button (click)="myFunc()"></button>`. This is likely not the intent of the developer.
 //! Instead, the intent is likely to call `myFunc`.
 
+use oxc_angular_binder::changes::Change;
 use oxc_angular_compiler::ast::expression::{AngularExpression, ParsedEventType};
 use oxc_angular_compiler::ast::r3::R3BoundEvent;
 
 use crate::extended::api::{TemplateContext, VisitedNode};
 use crate::probe::Question;
 
-/// `checks_functions` is whether a property can be a function. The versions after the one that this
-/// ports only report arrow functions.
-pub fn visit_node<'a>(
-    ctx: &mut TemplateContext<'_, '_, 'a>,
-    node: VisitedNode<'_, 'a>,
-    checks_functions: bool,
-) {
+pub fn visit_node<'a>(ctx: &mut TemplateContext<'_, '_, 'a>, node: VisitedNode<'_, 'a>) {
     // If the node is not a bound event, skip it.
     let VisitedNode::BoundEvent(node) = node else { return };
     // If the node is not a regular or animation event, skip it.
@@ -23,7 +18,13 @@ pub fn visit_node<'a>(
         return;
     }
     let mut check = |expression: &AngularExpression<'a>| {
-        if checks_functions || matches!(expression, AngularExpression::ArrowFunction(_)) {
+        let is_checked = match expression {
+            AngularExpression::ArrowFunction(_) => {
+                ctx.changes.has(Change::ArrowFunctionInEventBinding)
+            }
+            _ => !ctx.changes.has(Change::NoFunctionInEventBinding),
+        };
+        if is_checked {
             assert_expression_invoked(ctx, expression, node);
         }
     };

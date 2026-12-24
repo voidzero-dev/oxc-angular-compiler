@@ -1,5 +1,6 @@
 //! What the type checker and the checks of templates say about them.
 
+use oxc_angular_binder::changes::Changes;
 use oxc_angular_typecheck::checker::TemplateDiagnostics;
 use oxc_angular_typecheck::config::{ExtendedDiagnosticsOptions, NgCompilerOptions};
 use oxc_angular_typecheck::extended::{ExtendedTemplateChecker, TypeScriptOptions};
@@ -18,7 +19,12 @@ fn checker_of(run: &Run) -> ExtendedTemplateChecker {
                 .collect(),
         }
     });
-    let angular = NgCompilerOptions { extended_diagnostics, ..NgCompilerOptions::default() };
+    let angular = NgCompilerOptions {
+        version: cases::submodule_version(),
+        changes: Changes::of(cases::submodule_version()),
+        extended_diagnostics,
+        ..NgCompilerOptions::default()
+    };
     let typescript = TypeScriptOptions {
         strict_null_checks: run.options.get("strictNullChecks") == Some(&Value::Bool(true)),
         no_unchecked_indexed_access: false,

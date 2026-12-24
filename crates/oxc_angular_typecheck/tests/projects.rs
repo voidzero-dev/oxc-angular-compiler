@@ -228,7 +228,8 @@ fn projects() {
             lap = Instant::now();
         };
         let overlay = Overlay::on_disk();
-        let config = read_configuration(tsconfig, "/", &overlay);
+        let mut config = read_configuration(tsconfig, "/", &overlay);
+        config.set_angular_version(cases::submodule_version());
         assert!(config.errors.is_empty(), "{:?}", config.errors);
         let root = config.base_path();
         let file = read(recording, &root);

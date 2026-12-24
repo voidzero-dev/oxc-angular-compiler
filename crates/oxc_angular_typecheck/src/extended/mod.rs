@@ -9,11 +9,11 @@ mod checks;
 pub use api::CheckedTemplate;
 pub(crate) use api::{TemplateContext, is_update_operation};
 
-use oxc_angular_compiler::AngularVersion;
+use oxc_angular_binder::changes::{Change, Changes};
 
 use crate::config::NgCompilerOptions;
 use crate::diagnostic::Category;
-use crate::errors::{DOC_PAGE_BASE_URL, code};
+use crate::errors::{code, doc_page_base_url, extended_error_details_page_base_url};
 use crate::probe::Candidate;
 use api::{TemplateVisitor, VisitedNode};
 use checks::unused_let_declaration::Analysis;
@@ -102,19 +102,55 @@ const ALL_CHECKS: [(Check, &str, u32); 17] = [
     ),
 ];
 
-/// Checks that are not of a template alone, but have a name too.
-const OTHER_NAMES: [&str; 2] =
-    ["controlFlowPreventingContentProjection", "unusedStandaloneImports"];
-
-/// Whether a tsconfig can configure a check of this name.
-pub fn is_supported_diagnostic_name(name: &str) -> bool {
-    supported_diagnostic_names().any(|supported| supported == name)
-}
-
 /// The names of the checks, in the order in which ngtsc lists them
 /// (`SUPPORTED_DIAGNOSTIC_NAMES`).
-pub fn supported_diagnostic_names() -> impl Iterator<Item = &'static str> {
-    OTHER_NAMES.into_iter().chain(ALL_CHECKS.iter().map(|&(_, name, _)| name))
+pub fn supported_diagnostic_names(changes: Changes) -> impl Iterator<Item = &'static str> {
+    // Checks that are not of a template alone, but have a name too.
+    let others = ["controlFlowPreventingContentProjection", "unusedStandaloneImports"];
+    let checks = ALL_CHECKS.iter().filter(move |(check, ..)| check.is_in(changes));
+    // `DEPRECATED_DIAGNOSTICS`: no errors yet, but no checks either.
+    let deprecated = [
+        "uninvokedTrackFunction",
+        "nullishCoalescingNotNullable",
+        "optionalChainNotNullable",
+        "uninvokedFunctionInTextInterpolation",
+    ];
+    let has_deprecated = changes.has(Change::RemovesTemplateChecks);
+    let deprecated = deprecated.into_iter().filter(move |_| has_deprecated);
+    others.into_iter().chain(checks.map(|&(_, name, _)| name)).chain(deprecated)
+}
+
+impl Check {
+    /// Whether a version has the check.
+    fn is_in(self, changes: Changes) -> bool {
+        let is_removed = changes.has(Change::RemovesTemplateChecks);
+        match self {
+            Self::InvalidBananaInBox
+            | Self::MissingControlFlowDirective
+            | Self::TextAttributeNotBinding
+            | Self::MissingNgForOfLet
+            | Self::SuffixNotSupported
+            | Self::InterpolatedSignalNotInvoked
+            | Self::UninvokedFunctionInEventBinding
+            | Self::UnusedLetDeclaration => true,
+            Self::NullishCoalescingNotNullable | Self::OptionalChainNotNullable => !is_removed,
+            Self::UninvokedTrackFunction => {
+                !is_removed && changes.has(Change::UninvokedTrackFunction)
+            }
+            Self::UninvokedFunctionInTextInterpolation => {
+                !is_removed && changes.has(Change::UninvokedFunctionInTextInterpolation)
+            }
+            Self::NumericCssPropertyRequiresUnit => {
+                changes.has(Change::NumericCssPropertyRequiresUnit)
+            }
+            Self::MissingStructuralDirective => changes.has(Change::MissingStructuralDirective),
+            Self::SkipHydrationNotStatic => changes.has(Change::SkipHydrationNotStatic),
+            Self::UnparenthesizedNullishCoalescing => {
+                changes.has(Change::UnparenthesizedNullishCoalescing)
+            }
+            Self::DeferTriggerMisconfiguration => changes.has(Change::DeferTriggerMisconfiguration),
+        }
+    }
 }
 
 /// `ExtendedTemplateCheckerImpl`.
@@ -122,11 +158,11 @@ pub fn supported_diagnostic_names() -> impl Iterator<Item = &'static str> {
 pub struct ExtendedTemplateChecker {
     template_checks: Vec<(Check, u32, Category)>,
     no_unchecked_indexed_access: bool,
+    changes: Changes,
+    /// `DOC_PAGE_BASE_URL`
     doc_page_base_url: String,
-    /// Whether messages start with their code.
-    repeats_codes: bool,
-    /// Whether the type checker is asked if an event binding names a function.
-    checks_functions_in_event_bindings: bool,
+    /// `EXTENDED_ERROR_DETAILS_PAGE_BASE_URL`
+    error_details_page_base_url: String,
 }
 
 /// The options of TypeScript that checks depend on.
@@ -165,7 +201,9 @@ impl ExtendedTemplateChecker {
         typescript: TypeScriptOptions,
         filter: impl Fn(&str) -> bool,
     ) -> Self {
-        let checks = ALL_CHECKS.iter().filter(|(_, name, _)| filter(name));
+        let changes = angular.changes;
+        let checks = ALL_CHECKS.iter();
+        let checks = checks.filter(|(check, name, _)| check.is_in(changes) && filter(name));
         let template_checks = checks.filter_map(|&(check, name, code)| {
             // Read the diagnostic category from compiler options.
             let category = match angular.extended_diagnostic_category(name) {
@@ -184,37 +222,10 @@ impl ExtendedTemplateChecker {
         Self {
             template_checks: template_checks.collect(),
             no_unchecked_indexed_access: typescript.no_unchecked_indexed_access,
-            doc_page_base_url: DOC_PAGE_BASE_URL.to_string(),
-            repeats_codes: true,
-            checks_functions_in_event_bindings: true,
+            changes,
+            doc_page_base_url: doc_page_base_url(angular.version),
+            error_details_page_base_url: extended_error_details_page_base_url(angular.version),
         }
-    }
-
-    /// Those of the checks that a version of Angular has, with its messages; `None` is the newest.
-    /// Without a call of this they are those of the version that this ports.
-    #[must_use]
-    pub fn for_version(mut self, version: Option<AngularVersion>) -> Self {
-        if !version.is_some_and(|version| version.has_removed_template_checks()) {
-            self.template_checks.retain(|(check, ..)| {
-                !matches!(
-                    check,
-                    Check::NullishCoalescingNotNullable
-                        | Check::OptionalChainNotNullable
-                        | Check::UninvokedTrackFunction
-                        | Check::UninvokedFunctionInTextInterpolation
-                )
-            });
-        }
-        self.repeats_codes = version.is_some_and(|version| version.repeats_codes_in_messages());
-        self.checks_functions_in_event_bindings =
-            version.is_some_and(|version| version.checks_functions_in_event_bindings());
-        self
-    }
-
-    /// The same checks, with links to the documentation of another version of Angular.
-    #[must_use]
-    pub fn with_doc_page_base_url(self, doc_page_base_url: impl Into<String>) -> Self {
-        Self { doc_page_base_url: doc_page_base_url.into(), ..self }
     }
 
     /// `getDiagnosticsForComponent`: what the checks find in a template, some of it if the type
@@ -228,8 +239,16 @@ impl ExtendedTemplateChecker {
         let mut found: Vec<Vec<Candidate>> =
             self.template_checks.iter().map(|_| Vec::new()).collect();
         let mut unused_lets = Analysis::default();
-        let visit = |node| self.visit_node(template, node, &mut found, &mut unused_lets);
-        TemplateVisitor { visit }.visit_all(template.nodes);
+        let visit = |node, is_in_structural_directive| {
+            self.visit_node(
+                template,
+                node,
+                is_in_structural_directive,
+                &mut found,
+                &mut unused_lets,
+            );
+        };
+        TemplateVisitor { visit, is_in_structural_directive: false }.visit_all(template.nodes);
         if let Some(index) = self
             .template_checks
             .iter()
@@ -252,8 +271,9 @@ impl ExtendedTemplateChecker {
             code,
             category,
             found: &mut found[index],
+            changes: self.changes,
             doc_page_base_url: &self.doc_page_base_url,
-            repeats_code: self.repeats_codes,
+            error_details_page_base_url: &self.error_details_page_base_url,
         }
     }
 
@@ -261,11 +281,22 @@ impl ExtendedTemplateChecker {
         &self,
         template: &CheckedTemplate<'t, 'a>,
         node: VisitedNode<'t, 'a>,
+        is_in_structural_directive: bool,
         found: &mut [Vec<Candidate>],
         unused_lets: &mut Analysis<'t, 'a>,
     ) {
         for (index, (check, ..)) in self.template_checks.iter().enumerate() {
             let ctx = &mut self.context(template, index, found);
+            // `canVisitStructuralAttributes`
+            if is_in_structural_directive
+                && matches!(
+                    check,
+                    Check::NullishCoalescingNotNullable | Check::OptionalChainNotNullable
+                )
+                && !self.changes.has(Change::ChecksInStructuralAttributes)
+            {
+                continue;
+            }
             match check {
                 Check::InvalidBananaInBox => {
                     checks::invalid_banana_in_box::visit_node(ctx, node);
@@ -304,11 +335,7 @@ impl ExtendedTemplateChecker {
                     checks::interpolated_signal_not_invoked::visit_node(ctx, node);
                 }
                 Check::UninvokedFunctionInEventBinding => {
-                    checks::uninvoked_function_in_event_binding::visit_node(
-                        ctx,
-                        node,
-                        self.checks_functions_in_event_bindings,
-                    );
+                    checks::uninvoked_function_in_event_binding::visit_node(ctx, node);
                 }
                 Check::UnusedLetDeclaration => unused_lets.visit_node(ctx, node),
                 Check::SkipHydrationNotStatic => {

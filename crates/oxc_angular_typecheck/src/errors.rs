@@ -3,11 +3,36 @@
 //! Ports `ngtsc/diagnostics/src/{error_code,util,error_details_base_url}.ts`, and
 //! `addMessageTextDetails` of `ngtsc/core/src/compiler.ts`.
 
+use oxc_angular_binder::changes::{Change, Changes};
+use oxc_angular_compiler::AngularVersion;
+
 use crate::diagnostic::{Diagnostic, ng_code};
 
-/// `DOC_PAGE_BASE_URL`: the documentation of the version that this crate ports. What prints a link
-/// can be told to use the documentation of another version.
-pub const DOC_PAGE_BASE_URL: &str = "https://v22.angular.dev";
+/// `DOC_PAGE_BASE_URL`: where the documentation of a version is.
+pub fn doc_page_base_url(version: Option<AngularVersion>) -> String {
+    let changes = Changes::of(version);
+    match version {
+        Some(_) if !changes.has(Change::VersionedDocumentation) => {
+            "https://angular.dev".to_string()
+        }
+        Some(version) if !changes.has(Change::NextDocumentation) => {
+            format!("https://v{}.angular.dev", version.major)
+        }
+        _ => "https://next.angular.dev".to_string(),
+    }
+}
+
+/// `EXTENDED_ERROR_DETAILS_PAGE_BASE_URL`: where the extended diagnostics of a version are
+/// documented.
+pub fn extended_error_details_page_base_url(version: Option<AngularVersion>) -> String {
+    let major = version.map_or(NEWEST_MAJOR, |version| version.major);
+    // The version at head is `0.0.0-PLACEHOLDER`.
+    let sub_domain = if major == u32::MAX { String::new() } else { format!("v{major}.") };
+    format!("https://{sub_domain}angular.dev/extended-diagnostics")
+}
+
+/// The major of the version that this crate ports.
+const NEWEST_MAJOR: u32 = 22;
 
 /// `UNKNOWN_ERROR_CODE` (`transformers/api.ts`): what is wrong is not an error of the project.
 pub const UNKNOWN_ERROR_CODE: i32 = 500;
@@ -18,6 +43,7 @@ pub const UNKNOWN_ERROR_CODE: i32 = 500;
 pub mod code {
     pub const SYMBOL_NOT_EXPORTED: u32 = 3001;
     pub const CONFIG_FLAT_MODULE_NO_INDEX: u32 = 4001;
+    pub const CONFIG_STRICT_TEMPLATES_IMPLIES_FULL_TEMPLATE_TYPECHECK: u32 = 4002;
     pub const CONFIG_EXTENDED_DIAGNOSTICS_IMPLIES_STRICT_TEMPLATES: u32 = 4003;
     pub const CONFIG_EXTENDED_DIAGNOSTICS_UNKNOWN_CATEGORY_LABEL: u32 = 4004;
     pub const CONFIG_EXTENDED_DIAGNOSTICS_UNKNOWN_CHECK: u32 = 4005;
@@ -51,8 +77,14 @@ pub mod code {
 }
 
 /// Whether there is a guide for the error: its member of `ErrorCode` is negative.
-fn has_guide(code: u32) -> bool {
-    matches!(code, 1001 | 2003 | 2009 | 3003 | 6100 | 8001 | 8002 | 8003 | 8011 | 8023 | 8024)
+fn has_guide(code: u32, changes: Changes) -> bool {
+    match code {
+        1001 | 2003 | 2009 | 3003 | 6100 | 8001 | 8002 | 8003 | 8011 | 8023 | 8024 => {
+            changes.has(Change::GuideLinks)
+        }
+        8022 => changes.has(Change::FormFieldGuide),
+        _ => false,
+    }
 }
 
 /// `appendMessageText`.
@@ -65,8 +97,12 @@ pub(crate) fn append_message_text(message: &mut String, text: &str) {
 }
 
 /// `addMessageTextDetails`: adds the link to the guide of an error, if there is one.
-pub fn add_message_text_details(diagnostic: &mut Diagnostic, doc_page_base_url: &str) {
-    if let Some(code) = ng_code(diagnostic.code).filter(|&code| has_guide(code)) {
+pub fn add_message_text_details(
+    diagnostic: &mut Diagnostic,
+    changes: Changes,
+    doc_page_base_url: &str,
+) {
+    if let Some(code) = ng_code(diagnostic.code).filter(|&code| has_guide(code, changes)) {
         let details = format!("Find more at {doc_page_base_url}/errors/NG{code}");
         append_message_text(&mut diagnostic.message.text, &details);
     }

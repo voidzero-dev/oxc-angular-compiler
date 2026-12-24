@@ -6,7 +6,6 @@
 
 use std::sync::{Arc, OnceLock};
 
-use oxc_angular_compiler::AngularVersion;
 use oxc_angular_project::diagnostics::Diagnostic as ProjectDiagnostic;
 use oxc_angular_project::ids::{ClassId, FileId};
 use oxc_angular_project::options::Options;
@@ -39,9 +38,9 @@ use crate::template_semantics;
 use crate::validation::{self, UnusedImports};
 
 impl Config {
-    /// The options of the project of this tsconfig. `angular_version` is that of `@angular/core`;
-    /// `None` is the newest.
-    pub fn project_options(&self, angular_version: Option<AngularVersion>) -> Options {
+    /// The options of the project of this tsconfig.
+    pub fn project_options(&self) -> Options {
+        let angular_version = self.angular.version;
         let options = self.compiler_options();
         let root_dirs = options.root_dirs.clone();
         // `getRootDirs`

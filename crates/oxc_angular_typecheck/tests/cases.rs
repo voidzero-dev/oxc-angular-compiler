@@ -15,7 +15,6 @@ use oxc_angular_typecheck::diagnostic::{
     Category, Diagnostic, Location, MessageChain, RelatedInformation, code_text, ng_error_code,
 };
 use oxc_angular_typecheck::driver::{DriverOptions, NgProgram};
-use oxc_angular_typecheck::errors::DOC_PAGE_BASE_URL;
 use oxc_angular_typecheck::extended::{CheckedTemplate, ExtendedTemplateChecker};
 use oxc_angular_typecheck::source_text::SourceText;
 use oxc_angular_typecheck::{Config, Overlay, Session, template_semantics};
@@ -30,7 +29,7 @@ use crate::support::golden;
 pub struct File {
     count: usize,
     /// The version of Angular that was recorded, if not that of the submodule.
-    pub version: Option<String>,
+    pub angular: Option<String>,
     #[serde(default)]
     pub directives: Vec<golden::Directive>,
     #[serde(default)]
@@ -153,14 +152,22 @@ pub fn read(name: &str) -> File {
     file
 }
 
+/// The files of packages, by name.
+type Typings = FxHashMap<String, String>;
+
+/// Reads the typings of packages, which `tools/oracle/main.cjs` wrote.
+pub fn read_typings(path: &Path) -> Typings {
+    let files: Vec<(String, String)> = golden::read(path);
+    files.into_iter().collect()
+}
+
 /// The typings of the packages that the cases import.
-fn typings() -> &'static FxHashMap<String, String> {
-    static TYPINGS: OnceLock<FxHashMap<String, String>> = OnceLock::new();
+fn typings() -> &'static Typings {
+    static TYPINGS: OnceLock<Typings> = OnceLock::new();
     TYPINGS.get_or_init(|| {
-        let files: Vec<(String, String)> = golden::read(
+        read_typings(
             &golden::directory(env!("CARGO_MANIFEST_DIR"), "typecheck").join("typings.json"),
-        );
-        files.into_iter().collect()
+        )
     })
 }
 
@@ -175,7 +182,7 @@ impl Case {
     pub fn config(&self, file: &File, programs: &mut Programs) -> Config {
         let overlay = &programs.overlay;
         for name in std::mem::take(&mut programs.files) {
-            if let Some(typing) = typings().get(&name) {
+            if let Some(typing) = programs.typings.get(&name) {
                 overlay.set(&name, typing.as_str());
             } else if !self.files.iter().any(|(file, _)| *file == name) {
                 overlay.remove(&name);
@@ -190,7 +197,12 @@ impl Case {
             config["files"] = self.roots.clone().into();
             overlay.set("/tsconfig.json", config.to_string());
         }
-        Config::read("/tsconfig.json", "/", None, overlay)
+        let mut config = Config::read("/tsconfig.json", "/", None, overlay);
+        config.set_angular_version(match &file.angular {
+            Some(version) => AngularVersion::parse(version),
+            None => submodule_version(),
+        });
+        config
     }
 
     /// Adds what the checks of templates find to the check files.
@@ -488,6 +500,8 @@ pub fn one_checker() -> DriverOptions {
 /// Makes the programs of cases one after another. They share the libraries.
 pub struct Programs {
     overlay: Arc<Overlay>,
+    typings: &'static Typings,
+    options: DriverOptions,
     /// The files of the last case.
     files: Vec<String>,
     session: Option<Session>,
@@ -496,11 +510,16 @@ pub struct Programs {
 
 impl Programs {
     pub fn new() -> Self {
+        Self::with(typings(), one_checker())
+    }
+
+    /// Programs with other packages, checked in another way.
+    pub fn with(typings: &'static Typings, options: DriverOptions) -> Self {
         let overlay = Overlay::in_memory();
-        for (name, text) in typings() {
+        for (name, text) in typings {
             overlay.set(name, text.as_str());
         }
-        Self { overlay, files: Vec::new(), session: None, compiled: None }
+        Self { overlay, typings, options, files: Vec::new(), session: None, compiled: None }
     }
 
     /// The program of a configuration that [`Case::config`] has read.
@@ -517,7 +536,7 @@ impl Programs {
     pub fn compile(&mut self, config: Config) -> &NgProgram {
         let compiled = match self.compiled.take() {
             Some(compiled) => compiled.reconfigure(config),
-            None => NgProgram::open(config, &self.overlay, one_checker()),
+            None => NgProgram::open(config, &self.overlay, self.options.clone()),
         };
         self.compiled.insert(compiled)
     }
@@ -533,10 +552,12 @@ impl Programs {
     }
 }
 
-/// The submodule has no version, and its messages link to other addresses than those of a release.
+/// The submodule has no version, which the links of extended diagnostics have in a release.
 pub fn with_documentation(text: &str) -> String {
-    text.replace("https://next.angular.dev", DOC_PAGE_BASE_URL)
-        .replace("https://angular.dev", DOC_PAGE_BASE_URL)
+    text.replace(
+        "https://angular.dev/extended-diagnostics",
+        "https://v22.angular.dev/extended-diagnostics",
+    )
 }
 
 /// Collects the cases that do not match, to show all of them.
@@ -569,6 +590,11 @@ impl Report {
             self.failures.push(format!("### {name}\n{diff}"));
         }
         expected == actual
+    }
+
+    /// How many cases there were, and those that differ.
+    pub fn differences(&self) -> (usize, &[String]) {
+        (self.cases, &self.failures)
     }
 
     /// Fails if there are other differences than those of `tests/golden/<name>.diff`:

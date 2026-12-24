@@ -1,6 +1,7 @@
 //! A check which detects when the `.px`, `.%`, and `.em` suffixes are used with an attribute
 //! binding. These suffixes are only available for style bindings.
 
+use oxc_angular_binder::changes::Change;
 use oxc_angular_compiler::ast::expression::BindingType;
 
 use crate::extended::api::{TemplateContext, VisitedNode};
@@ -13,7 +14,11 @@ pub fn visit_node(ctx: &mut TemplateContext<'_, '_, '_>, node: VisitedNode<'_, '
     {
         ctx.report(
             ctx.template.attribute_span(attribute, node.key_span),
-            "The '.px', '.%', '.em' suffixes are only supported on style bindings",
+            if ctx.changes.has(Change::ExtendedDiagnosticLinks) {
+                "The '.px', '.%', '.em' suffixes are only supported on style bindings"
+            } else {
+                "The '.px', '.%', '.em' suffixes are only supported on style bindings."
+            },
         );
     }
 }

@@ -11,7 +11,7 @@ use crate::checker::TemplateDiagnostics;
 use crate::config::{Config, NgCompilerOptions, verify_options};
 use crate::diagnostic::{Category, Diagnostic, Source};
 use crate::entry_point::{ReferenceGraph, check_for_private_exports, find_flat_index_entry_point};
-use crate::errors::{DOC_PAGE_BASE_URL, UNKNOWN_ERROR_CODE, add_message_text_details};
+use crate::errors::{UNKNOWN_ERROR_CODE, add_message_text_details, doc_page_base_url};
 use crate::session::Session;
 
 /// What ngtsc knows about a project that is not in this crate, or cannot be asked of a program.
@@ -50,7 +50,7 @@ impl Compilation {
             check_files: Vec::new(),
             validation: FxHashMap::default(),
             fatal_error: None,
-            doc_page_base_url: DOC_PAGE_BASE_URL.to_string(),
+            doc_page_base_url: doc_page_base_url(config.angular.version),
         }
     }
 }
@@ -144,7 +144,11 @@ impl<'s> Stages<'s> {
             self.templates(&mut diagnostics);
         }
         for diagnostic in &mut diagnostics {
-            add_message_text_details(diagnostic, &compilation.doc_page_base_url);
+            add_message_text_details(
+                diagnostic,
+                self.angular.changes,
+                &compilation.doc_page_base_url,
+            );
         }
         diagnostics
     }

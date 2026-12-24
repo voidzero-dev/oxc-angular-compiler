@@ -4,11 +4,13 @@
 //! the text of a node once per level. Here all nodes append to one buffer. A node returns its own
 //! comments and does not write them, because its parent can put them in parentheses first.
 
+use oxc_angular_binder::changes::Change;
 use oxc_angular_binder::offsets::OffsetMap;
 use oxc_angular_compiler::AngularExpression;
 use oxc_angular_compiler::ast::expression::{
-    AbsoluteSourceSpan, ArrowFunction, ArrowFunctionParameter, BinaryOperator, Call, LiteralMap,
-    LiteralMapKey, LiteralValue, PropertyRead, SafeKeyedRead, SafePropertyRead, TemplateLiteral,
+    AbsoluteSourceSpan, ArrowFunction, ArrowFunctionParameter, Binary, BinaryOperator, Call,
+    LiteralMap, LiteralMapKey, LiteralValue, PropertyRead, SafeKeyedRead, SafePropertyRead,
+    TemplateLiteral,
 };
 use oxc_angular_compiler::output::emitter::format_number_like_js;
 
@@ -106,6 +108,12 @@ impl<'t, 'a> TcbExprTranslator<'_, 't, 'a> {
                 }
                 out.push(')');
                 self.span(ast.source_span)
+            }
+            AngularExpression::Binary(ast)
+                if ast.operation.is_assignment()
+                    && !self.config.changes.has(Change::AssignmentsAsBinary) =>
+            {
+                self.visit_write(ast, out)
             }
             AngularExpression::Binary(ast) => {
                 let is_wrapped = matches!(
@@ -223,12 +231,13 @@ impl<'t, 'a> TcbExprTranslator<'_, 't, 'a> {
                 self.span(ast.source_span)
             }
             AngularExpression::PropertyRead(ast) => {
-                let is_safe_chain = self.is_strict_safe_navigation_chain(&ast.receiver);
-                if !is_safe_chain {
+                let is_wrapped = !self.config.changes.has(Change::DeepSafeNavigationChains)
+                    || !self.is_strict_safe_navigation_chain(&ast.receiver);
+                if is_wrapped {
                     out.push('(');
                 }
                 self.print_property_access(ast, out);
-                if !is_safe_chain {
+                if is_wrapped {
                     out.push(')');
                 }
                 self.span(ast.source_span)
@@ -273,6 +282,35 @@ impl<'t, 'a> TcbExprTranslator<'_, 't, 'a> {
         }
     }
 
+    /// Prints an assignment as `PropertyWrite` and `KeyedWrite`, which were nodes of their own.
+    fn visit_write(&mut self, ast: &'t Binary<'a>, out: &mut String) -> Comments {
+        let comments = self.span(ast.source_span);
+        out.push('(');
+        match &ast.left {
+            AngularExpression::PropertyRead(left) => {
+                // TypeScript reports assignment errors on the entire lvalue expression. Annotate the
+                // lvalue of the assignment with the span of the write, which includes receivers.
+                out.push('(');
+                self.print_property_access(left, out);
+                out.push(')');
+                comments.push_to(out);
+            }
+            AngularExpression::KeyedRead(left) => {
+                self.print_receiver(&left.receiver, out);
+                out.push('[');
+                self.print(&left.key, out);
+                out.push(']');
+            }
+            left => self.print(left, out),
+        }
+        out.push(' ');
+        out.push_str(ast.operation.as_str());
+        out.push(' ');
+        self.print_wrapped(&ast.right, out);
+        out.push(')');
+        comments
+    }
+
     /// Prints a receiver, wrapped unless it is part of a safe navigation chain.
     fn print_receiver(&mut self, receiver: &'t AngularExpression<'a>, out: &mut String) {
         if self.is_strict_safe_navigation_chain(receiver) {
@@ -299,7 +337,9 @@ impl<'t, 'a> TcbExprTranslator<'_, 't, 'a> {
             match key {
                 LiteralMapKey::Property(key) => {
                     push_quoted(out, &key.key);
-                    push_span(out, self.offsets.absolute_span(key.source_span));
+                    if self.config.changes.has(Change::LiteralMapKeySpans) {
+                        push_span(out, self.offsets.absolute_span(key.source_span));
+                    }
                     out.push_str(": ");
                 }
                 LiteralMapKey::Spread(_) => out.push_str("..."),
@@ -321,7 +361,11 @@ impl<'t, 'a> TcbExprTranslator<'_, 't, 'a> {
         out: &mut String,
     ) -> Comments {
         let (start, access, end) = if self.config.strict_safe_navigation_types {
-            ("", "?.", "")
+            if self.config.changes.has(Change::NativeSafeNavigation) {
+                ("", "?.", "")
+            } else {
+                ("(0 as any ? ", "!.", " : undefined)")
+            }
         } else if ve_will_infer_any_for(&ast.receiver) {
             ("(", " as any).", "")
         } else {
@@ -337,25 +381,27 @@ impl<'t, 'a> TcbExprTranslator<'_, 't, 'a> {
     }
 
     fn visit_safe_keyed_read(&mut self, ast: &'t SafeKeyedRead<'a>, out: &mut String) -> Comments {
-        let is_strict = self.config.strict_safe_navigation_types;
-        let infers_any = !is_strict && ve_will_infer_any_for(&ast.receiver);
-        if !is_strict {
-            out.push('(');
-        }
-        self.print_wrapped(&ast.receiver, out);
-        out.push_str(if is_strict {
-            "?.["
-        } else if infers_any {
-            " as any)["
+        // The last one is what follows the access with its own span.
+        let (start, access, end) = if self.config.strict_safe_navigation_types {
+            if self.config.changes.has(Change::NativeSafeNavigation) {
+                ("", "?.[", None)
+            } else {
+                ("(0 as any ? ", "![", Some(" : undefined)"))
+            }
+        } else if ve_will_infer_any_for(&ast.receiver) {
+            ("(", " as any)[", None)
         } else {
-            "!["
-        });
+            ("(", "![", Some(" as any)"))
+        };
+        out.push_str(start);
+        self.print_wrapped(&ast.receiver, out);
+        out.push_str(access);
         self.print(&ast.key, out);
         out.push(']');
         let comments = self.span(ast.source_span);
-        if !is_strict && !infers_any {
+        if let Some(end) = end {
             comments.push_to(out);
-            out.push_str(" as any)");
+            out.push_str(end);
         }
         comments
     }
@@ -396,7 +442,13 @@ impl<'t, 'a> TcbExprTranslator<'_, 't, 'a> {
 
     fn safe_call_kind(&self, infers_any: impl FnOnce() -> bool) -> CallKind {
         if self.config.strict_safe_navigation_types {
-            CallKind::Safe
+            if self.config.changes.has(Change::DeepSafeNavigationChains) {
+                CallKind::Safe
+            } else if self.config.changes.has(Change::NativeSafeCalls) {
+                CallKind::WrappedSafe
+            } else {
+                CallKind::SafeOrUndefined
+            }
         } else if infers_any() {
             CallKind::SafeWithAnyReceiver
         } else {
@@ -427,7 +479,7 @@ impl<'t, 'a> TcbExprTranslator<'_, 't, 'a> {
                 out.push_str(", ");
             }
             out.push_str(&parameter.name);
-            let comments = if self.config.maps_arrow_function_parameters {
+            let comments = if self.config.changes.has(Change::ArrowFunctionParameterSpans) {
                 self.span(parameter.source_span)
             } else {
                 Comments { ignores_diagnostics: true, ..Comments::NONE }
@@ -446,19 +498,22 @@ impl<'t, 'a> TcbExprTranslator<'_, 't, 'a> {
     }
 
     fn is_strict_safe_navigation_chain(&self, ast: &AngularExpression<'_>) -> bool {
-        if !self.config.strict_safe_navigation_types {
+        if !self.config.strict_safe_navigation_types
+            || !self.config.changes.has(Change::SafeNavigationChains)
+        {
             return false;
         }
+        let is_deep = self.config.changes.has(Change::DeepSafeNavigationChains);
         let mut current = ast;
         loop {
             current = match current {
                 AngularExpression::SafePropertyRead(_)
                 | AngularExpression::SafeKeyedRead(_)
                 | AngularExpression::SafeCall(_) => return true,
-                AngularExpression::PropertyRead(ast) => &ast.receiver,
-                AngularExpression::KeyedRead(ast) => &ast.receiver,
-                AngularExpression::Call(ast) => &ast.receiver,
-                AngularExpression::NonNullAssert(ast) => &ast.expression,
+                AngularExpression::PropertyRead(ast) if is_deep => &ast.receiver,
+                AngularExpression::KeyedRead(ast) if is_deep => &ast.receiver,
+                AngularExpression::Call(ast) if is_deep => &ast.receiver,
+                AngularExpression::NonNullAssert(ast) if is_deep => &ast.expression,
                 _ => return false,
             };
         }
@@ -472,6 +527,10 @@ enum CallKind {
     Regular,
     /// `a?.()`.
     Safe,
+    /// `(a?.())`.
+    WrappedSafe,
+    /// `(0 as any ? a!() : undefined)`.
+    SafeOrUndefined,
     /// `(a as any)()`.
     SafeWithAnyReceiver,
     /// `(a!() as any)`.
@@ -483,7 +542,8 @@ impl CallKind {
     fn start(self) -> &'static str {
         match self {
             Self::Regular | Self::Safe => "",
-            Self::SafeWithAnyReceiver | Self::SafeWithAnyResult => "(",
+            Self::SafeOrUndefined => "(0 as any ? ",
+            Self::WrappedSafe | Self::SafeWithAnyReceiver | Self::SafeWithAnyResult => "(",
         }
     }
 
@@ -491,12 +551,17 @@ impl CallKind {
     fn push_end(self, args: &str, out: &mut String) {
         out.push_str(match self {
             Self::Regular => "(",
-            Self::Safe => "?.(",
+            Self::Safe | Self::WrappedSafe => "?.(",
             Self::SafeWithAnyReceiver => " as any)(",
-            Self::SafeWithAnyResult => "!(",
+            Self::SafeOrUndefined | Self::SafeWithAnyResult => "!(",
         });
         out.push_str(args);
-        out.push_str(if matches!(self, Self::SafeWithAnyResult) { ") as any)" } else { ")" });
+        out.push_str(match self {
+            Self::Regular | Self::Safe | Self::SafeWithAnyReceiver => ")",
+            Self::WrappedSafe => "))",
+            Self::SafeOrUndefined => ") : undefined)",
+            Self::SafeWithAnyResult => ") as any)",
+        });
     }
 }
 

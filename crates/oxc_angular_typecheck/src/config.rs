@@ -8,6 +8,8 @@
 
 use std::sync::Arc;
 
+use oxc_angular_binder::changes::{Change, Changes};
+use oxc_angular_compiler::AngularVersion;
 use oxc_angular_tcb::api::{DiagnosticSeverity, TypeCheckingConfig};
 use tsrs_ast::Diagnostic as TsDiagnostic;
 use tsrs_core::arena::Region;
@@ -22,7 +24,7 @@ use crate::diagnostic::{
     Category, Diagnostic, MessageChain, message_of, ng_error_code, sort_and_deduplicate,
 };
 use crate::entry_point::find_flat_index_entry_point;
-use crate::errors::code;
+use crate::errors::{code, doc_page_base_url};
 use crate::extended;
 use crate::overlay::{Overlay, OverlayFs};
 
@@ -143,6 +145,15 @@ impl Config {
         };
         config.replace_removed_options();
         config
+    }
+
+    /// Decides on the version of Angular whose behavior the options get. `installed` is that of
+    /// `@angular/core`, which the tsconfig can override (`_angularCoreVersion`). `None` is the newest,
+    /// as before a call of this.
+    pub fn set_angular_version(&mut self, installed: Option<AngularVersion>) {
+        let version = self.angular.angular_core_version.as_deref();
+        self.angular.version = version.and_then(AngularVersion::parse).or(installed);
+        self.angular.changes = Changes::of(self.angular.version);
     }
 
     /// The compiler options, after options that TypeScript 7 does not have were replaced.
@@ -475,7 +486,12 @@ fn get_extended_config_path(config_file: &str, extends: &str, host: &ConfigHost)
 #[derive(Clone, Debug, Default)]
 #[expect(missing_docs, reason = "upstream's names")]
 pub struct NgCompilerOptions {
+    /// The version of Angular, if it is known; see [`Config::set_angular_version`].
+    pub version: Option<AngularVersion>,
+    /// What that version does like the newest one.
+    pub changes: Changes,
     pub strict_templates: Option<bool>,
+    pub full_template_type_check: Option<bool>,
     pub strict_input_types: Option<bool>,
     pub strict_input_access_modifiers: Option<bool>,
     pub strict_null_input_types: Option<bool>,
@@ -552,10 +568,10 @@ impl NgCompilerOptions {
             options.get(name).and_then(CompilerOptionsValue::as_str).map(str::to_string)
         };
         Self {
-            // The only one that upstream compares with `false`.
-            strict_templates: options
-                .get("strictTemplates")
-                .map(|value| !matches!(value, CompilerOptionsValue::Bool(false))),
+            version: None,
+            changes: Changes::default(),
+            strict_templates: flag("strictTemplates"),
+            full_template_type_check: flag("fullTemplateTypeCheck"),
             strict_input_types: flag("strictInputTypes"),
             strict_input_access_modifiers: flag("strictInputAccessModifiers"),
             strict_null_input_types: flag("strictNullInputTypes"),
@@ -606,7 +622,23 @@ impl NgCompilerOptions {
 
     /// strictTemplate is `true` by default. Explicit opt-out is required to disable strictness.
     pub fn is_strict_templates(&self) -> bool {
-        self.strict_templates != Some(false)
+        self.strict_templates.unwrap_or(self.changes.has(Change::StrictTemplates))
+    }
+
+    /// `fullTemplateTypeCheck`: whether the bodies of templates are checked. As `strictTemplates` is
+    /// a superset of the option of this name, the former implies the latter.
+    fn is_full_template_type_check(&self) -> bool {
+        self.is_strict_templates()
+            || !self.changes.has(Change::NoFullTemplateTypeCheck)
+                && self.full_template_type_check == Some(true)
+    }
+
+    /// `typeCheckHostBindings`
+    pub fn checks_host_bindings(&self) -> bool {
+        self.changes.has(Change::HostBindingTypeCheck)
+            && self
+                .type_check_host_bindings
+                .unwrap_or(self.changes.has(Change::HostBindingTypeCheckByDefault))
     }
 
     /// Whether the project is a library with one file for all that it exports.
@@ -645,22 +677,23 @@ impl NgCompilerOptions {
             _ => DiagnosticSeverity::Warning,
         };
         let strict = self.is_strict_templates();
+        let full = self.is_full_template_type_check();
         // First select a type-checking configuration, based on whether full template type-checking
         // is requested. Then apply explicitly configured strictness flags on top of the default
         // configuration based on "strictTemplates".
         let or_strict = |option: Option<bool>| option.unwrap_or(strict);
         TypeCheckingConfig {
             apply_template_context_guards: or_strict(self.strict_input_types),
-            check_template_bodies: strict,
+            check_template_bodies: full,
             // Enable deep schema checking in "basic" template type-checking mode only if Closure
             // compilation is requested, which is a good proxy for "only in google3".
-            always_check_schema_in_template_bodies: strict
+            always_check_schema_in_template_bodies: full
                 || self.annotate_for_closure_compiler == Some(true),
             check_type_of_input_bindings: or_strict(self.strict_input_types),
             honor_access_modifiers_for_input_bindings: self
                 .strict_input_access_modifiers
                 .unwrap_or(false),
-            check_control_flow_bodies: strict,
+            check_control_flow_bodies: full,
             strict_null_input_bindings: or_strict(self.strict_null_input_types),
             check_type_of_attributes: or_strict(self.strict_attribute_types),
             // Even in full template type-checking mode, DOM binding checks are not quite ready
@@ -674,12 +707,12 @@ impl NgCompilerOptions {
             check_type_of_dom_references: or_strict(self.strict_dom_local_ref_types),
             // Non-DOM references have the correct type in View Engine so there is no strictness
             // flag.
-            check_type_of_non_dom_references: strict,
+            check_type_of_non_dom_references: full,
             // Pipes are checked in View Engine so there is no strictness flag.
-            check_type_of_pipes: strict,
+            check_type_of_pipes: full,
             strict_safe_navigation_types: or_strict(self.strict_safe_navigation_types),
             use_context_generic_type: or_strict(self.strict_context_generics),
-            strict_literal_types: or_strict(self.strict_literal_types),
+            strict_literal_types: self.strict_literal_types.unwrap_or(full),
             enable_template_type_checker: self.enable_template_type_checker == Some(true),
             use_inline_type_constructors,
             control_flow_preventing_content_projection: severity(
@@ -688,7 +721,7 @@ impl NgCompilerOptions {
             unused_standalone_imports: severity("unusedStandaloneImports"),
             allow_signals_in_two_way_bindings: supports((17, 2)),
             allow_dom_event_assertion: supports((20, 2)),
-            maps_arrow_function_parameters: false,
+            changes: self.changes,
         }
     }
 }
@@ -735,7 +768,36 @@ pub fn verify_options(config: &Config) -> Vec<Diagnostic> {
         );
     }
 
-    if options.extended_diagnostics.is_some() && !options.is_strict_templates() {
+    if !options.changes.has(Change::NoFullTemplateTypeCheck)
+        && options.full_template_type_check == Some(false)
+        && options.is_strict_templates()
+    {
+        // The advice changed with the default.
+        let advice = if options.changes.has(Change::StrictTemplates) {
+            "Set \"strictTemplates\" to 'false'."
+        } else {
+            "Remove \"strictTemplates\" or set it to 'false'."
+        };
+        error(
+            code::CONFIG_STRICT_TEMPLATES_IMPLIES_FULL_TEMPLATE_TYPECHECK,
+            format!(
+                "Angular compiler option \"strictTemplates\" is enabled, however \"fullTemplateTypeCheck\" is disabled.
+
+Having the \"strictTemplates\" flag enabled implies that \"fullTemplateTypeCheck\" is also enabled, so
+the latter can not be explicitly disabled.
+
+One of the following actions is required:
+1. Remove the \"fullTemplateTypeCheck\" option.
+2. {advice}
+
+More information about the template type checking compiler options can be found in the documentation:
+{}/tools/cli/template-typecheck",
+                doc_page_base_url(options.version)
+            ),
+        );
+    }
+
+    if options.extended_diagnostics.is_some() && options.strict_templates == Some(false) {
         error(
             code::CONFIG_EXTENDED_DIAGNOSTICS_IMPLIES_STRICT_TEMPLATES,
             "Angular compiler option \"extendedDiagnostics\" is configured, however \"strictTemplates\" is disabled.
@@ -765,7 +827,7 @@ Allowed diagnostic categories are:
             );
         }
         for (name, category) in &extended.checks {
-            if !extended::is_supported_diagnostic_name(name) {
+            if !extended::supported_diagnostic_names(options.changes).any(|it| it == name) {
                 error(
                     code::CONFIG_EXTENDED_DIAGNOSTICS_UNKNOWN_CHECK,
                     format!(
@@ -773,7 +835,8 @@ Allowed diagnostic categories are:
 
 Allowed check names are:
 {}",
-                        extended::supported_diagnostic_names().collect::<Vec<_>>().join("\n")
+                        extended::supported_diagnostic_names(options.changes)
+                            .collect::<Vec<_>>().join("\n")
                     ),
                 );
             }
@@ -794,7 +857,10 @@ Allowed diagnostic categories are:
     let emit_declaration_only = options
         .emit_declaration_only
         .unwrap_or_else(|| config.options.emit_declaration_only.is_true());
-    if emit_declaration_only && options.experimental_allow_emit_declaration_only != Some(true) {
+    if options.changes.has(Change::RejectsEmitDeclarationOnly)
+        && emit_declaration_only
+        && options.experimental_allow_emit_declaration_only != Some(true)
+    {
         error(
             code::CONFIG_EMIT_DECLARATION_ONLY_UNSUPPORTED,
             "TS compiler option \"emitDeclarationOnly\" is not supported.".to_string(),

@@ -18,6 +18,7 @@
 //! holds the template, in the units ngtsc counts in. They have no upstream file: a JavaScript
 //! object is its own identity, and upstream's spans have ngtsc's offsets from the start.
 
+pub mod changes;
 pub mod directive_matching;
 pub mod dom_element_schema;
 pub mod nodes;

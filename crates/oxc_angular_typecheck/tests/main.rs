@@ -6,6 +6,7 @@ mod compilations;
 mod configs;
 mod driver;
 mod projects;
+mod reports;
 mod robustness;
 mod sessions;
 #[expect(dead_code, reason = "the tests of `oxc_angular_binder` use the rest")]

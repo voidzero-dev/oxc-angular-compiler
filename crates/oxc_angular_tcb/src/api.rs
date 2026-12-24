@@ -6,6 +6,7 @@
 //! A `Set` of names is a `Vec` without duplicates in the order of the set. They are small, and a
 //! diagnostic lists some of them.
 
+use oxc_angular_binder::changes::Changes;
 use oxc_angular_binder::dom_element_schema::SchemaMetadata;
 use oxc_angular_binder::offsets::{OffsetMap, SourceRange};
 use oxc_angular_binder::property_mapping::{Binding, ClassPropertyMapping, InputOrOutput};
@@ -326,7 +327,6 @@ pub struct TypeCheckingConfig {
     pub check_control_flow_bodies: bool,
     /// Whether to validate unknown element tags even when matched by attribute directives.
     pub check_unknown_elements: bool,
-    /// Whether the parameters of an arrow function have a place in the template. They have in the
-    /// versions after the one that this ports.
-    pub maps_arrow_function_parameters: bool,
+    /// What the version of Angular does like the newest one.
+    pub changes: Changes,
 }

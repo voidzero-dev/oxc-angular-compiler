@@ -1,5 +1,6 @@
 //! Ensures Signals are invoked when used in template interpolations.
 
+use oxc_angular_binder::changes::{Change, Changes};
 use oxc_angular_binder::t2_api::{DirectiveId, DirectiveOwner};
 use oxc_angular_compiler::ast::expression::{AngularExpression, BindingType, PropertyRead};
 use oxc_angular_compiler::ast::r3::R3TemplateAttr;
@@ -10,22 +11,36 @@ use crate::extended::api::{
 use crate::probe::{Candidate, Question};
 
 /// `ast instanceof PrefixNot ? ast.expression : ast`.
-fn without_not<'t, 'a>(node: &'t AngularExpression<'a>) -> &'t AngularExpression<'a> {
+fn without_not<'t, 'a>(
+    node: &'t AngularExpression<'a>,
+    changes: Changes,
+) -> &'t AngularExpression<'a> {
     match node {
-        AngularExpression::PrefixNot(node) => &node.expression,
+        AngularExpression::PrefixNot(node) if changes.has(Change::NegatedSignals) => {
+            &node.expression
+        }
         _ => node,
     }
 }
 
 pub fn visit_node<'a>(ctx: &mut TemplateContext<'_, '_, 'a>, visited: VisitedNode<'_, 'a>) {
     let bound = ctx.template.bound;
+    let changes = ctx.changes;
     match visited {
         // Interpolations like `{{ mySignal }}`.
         VisitedNode::Expression(AngularExpression::Interpolation(node)) => {
             for item in &node.expressions {
-                build_diagnostic_for_signal(ctx, without_not(item));
+                build_diagnostic_for_signal(ctx, without_not(item, changes));
             }
         }
+        // Skip the check if any directive of the template has an input with the name.
+        VisitedNode::BoundAttribute(attribute)
+            if !changes.has(Change::SignalsOfInputsWithSameName) =>
+        {
+            check_bound_attribute(ctx, Some(bound.get_used_directives()), attribute);
+        }
+        VisitedNode::Element(_) | VisitedNode::Template(_)
+            if !changes.has(Change::SignalsOfInputsWithSameName) => {}
         // Check bound inputs like `[prop]="mySignal"` on an element or inline template.
         VisitedNode::Element(node) if !node.inputs.is_empty() => {
             // Allow signals to be passed directly to foreign components, without invocation.
@@ -50,14 +65,14 @@ pub fn visit_node<'a>(ctx: &mut TemplateContext<'_, '_, 'a>, visited: VisitedNod
             }
         }
         // If blocks like `@if(mySignal) { ... }`.
-        VisitedNode::IfBlock(node) => {
+        VisitedNode::IfBlock(node) if changes.has(Change::SignalsInControlFlow) => {
             for expression in node.branches.iter().filter_map(|branch| branch.expression.as_ref()) {
-                build_diagnostic_for_signal(ctx, without_not(expression));
+                build_diagnostic_for_signal(ctx, without_not(expression, changes));
             }
         }
         // Switch blocks like `@switch(mySignal) { ... }`.
-        VisitedNode::SwitchBlock(node) => {
-            build_diagnostic_for_signal(ctx, without_not(&node.expression));
+        VisitedNode::SwitchBlock(node) if changes.has(Change::SignalsInControlFlow) => {
+            build_diagnostic_for_signal(ctx, without_not(&node.expression, changes));
         }
         _ => {}
     }
@@ -87,23 +102,28 @@ fn check_bound_attribute<'a>(
 
 /// `getPropertyReads`, and a check for each.
 fn check_property_reads<'a>(ctx: &mut TemplateContext<'_, '_, 'a>, node: &AngularExpression<'a>) {
+    let has_nested = ctx.changes.has(Change::SignalsInNestedExpressions);
     match node {
         // Handle unary negation, such as `!mySignal`.
-        AngularExpression::PrefixNot(node) => build_diagnostic_for_signal(ctx, &node.expression),
+        AngularExpression::PrefixNot(_) => {
+            build_diagnostic_for_signal(ctx, without_not(node, ctx.changes));
+        }
         // Handle direct reads, such as `mySignal`.
         AngularExpression::PropertyRead(_) => build_diagnostic_for_signal(ctx, node),
         // Handle ternary expressions, such as `flag ? mySignal : otherSignal`.
-        AngularExpression::Conditional(node) => {
+        AngularExpression::Conditional(node) if has_nested => {
             check_property_reads(ctx, &node.condition);
             check_property_reads(ctx, &node.true_exp);
             check_property_reads(ctx, &node.false_exp);
         }
         // Handle parenthesized expressions, such as `(mySignal)`.
-        AngularExpression::ParenthesizedExpression(node) => {
+        AngularExpression::ParenthesizedExpression(node) if has_nested => {
             check_property_reads(ctx, &node.expression);
         }
         // Handle non-null assertions, such as `mySignal!`.
-        AngularExpression::NonNullAssert(node) => check_property_reads(ctx, &node.expression),
+        AngularExpression::NonNullAssert(node) if has_nested => {
+            check_property_reads(ctx, &node.expression);
+        }
         _ => {}
     }
 }
@@ -134,7 +154,8 @@ fn build_diagnostic_for_signal<'a>(
             });
 
     // The brace too much is upstream's.
-    let message = format!("{name} is a function and should be invoked: {name}()}}");
+    let end = if ctx.changes.has(Change::ExtendedDiagnosticLinks) { "}" } else { "" };
+    let message = format!("{name} is a function and should be invoked: {name}(){end}");
     let found = match candidate(ctx, node, read, &message, of_receiver.clone()) {
         Some(candidate) => Some(candidate),
         None => of_receiver,
@@ -153,6 +174,9 @@ fn candidate<'a>(
     let template = ctx.template;
     let span = template.offsets.absolute_span(read.name_span);
     let (symbol, place) = if let Some(target) = template.bound.get_expression_target(node) {
+        if !ctx.changes.has(Change::SignalAliases) {
+            return None;
+        }
         (template.local_symbol(target)?, None)
     } else {
         let symbol = template.expression_symbol(node)?;

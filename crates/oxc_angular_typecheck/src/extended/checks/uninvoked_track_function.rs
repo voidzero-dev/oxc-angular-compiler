@@ -1,5 +1,6 @@
 //! Ensures that track functions in `@for` loops are invoked.
 
+use oxc_angular_binder::changes::Change;
 use oxc_angular_compiler::ast::expression::AngularExpression;
 
 use crate::extended::api::{TemplateContext, VisitedNode};
@@ -19,7 +20,11 @@ pub fn visit_node(ctx: &mut TemplateContext<'_, '_, '_>, node: VisitedNode<'_, '
             "The track function in the @for block should be invoked: {text}(/* arguments */)"
         );
         let span = ctx.template.offsets.span(node.source_span);
-        let question = Question::IsCallableWithParametersOrMethod;
+        let question = if ctx.changes.has(Change::CallableTrackObjects) {
+            Question::IsCallableWithParametersOrMethod
+        } else {
+            Question::IsCallable
+        };
         ctx.report_if((symbol, question), (span, None), &message);
     }
 }
