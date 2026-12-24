@@ -2,7 +2,8 @@
  * The files of all projects: as much of the libraries of TypeScript and Angular as these need, so
  * that a version of ngtsc is all that differs, and little has to be checked.
  */
-exports['lib.d.ts'] = `interface Array<T> { length: number; [index: number]: T; [Symbol.iterator](): Iterator<T>; }
+exports['lib.d.ts'] =
+  `interface Array<T> { length: number; [index: number]: T; [Symbol.iterator](): Iterator<T>; }
 interface ReadonlyArray<T> { readonly length: number; readonly [index: number]: T; }
 interface Boolean {}
 interface CallableFunction extends Function {}
@@ -116,7 +117,8 @@ export declare type ɵɵNgModuleDeclaration<T, D, I, E> = unknown;
 export declare type ɵɵFactoryDeclaration<T, C> = unknown;
 `
 exports['node_modules/@angular/core/index.d.ts'] = CORE
-exports['node_modules/@angular/core/package.json'] = '{"name": "@angular/core", "version": "0.0.0-VERSION", "types": "index.d.ts"}'
+exports['node_modules/@angular/core/package.json'] =
+  '{"name": "@angular/core", "version": "0.0.0-VERSION", "types": "index.d.ts"}'
 
 exports['node_modules/@angular/common/index.d.ts'] = `import * as i0 from '@angular/core';
 export declare class NgIf<T = unknown> {
@@ -144,5 +146,7 @@ export declare class Field<T> {
   static ɵdir: i0.ɵɵDirectiveDeclaration<Field<any>, "[field]", never, { "field": { "alias": "field"; "required": true; "isSignal": true; }; }, {}, never, never, true, never>;
 }
 `
-exports['node_modules/@angular/forms/package.json'] = '{"name": "@angular/forms", "version": "0.0.0-VERSION", "exports": {"./signals": {"types": "./signals.d.ts"}}}'
-exports['node_modules/@angular/common/package.json'] = '{"name": "@angular/common", "version": "0.0.0-VERSION", "types": "index.d.ts"}'
+exports['node_modules/@angular/forms/package.json'] =
+  '{"name": "@angular/forms", "version": "0.0.0-VERSION", "exports": {"./signals": {"types": "./signals.d.ts"}}}'
+exports['node_modules/@angular/common/package.json'] =
+  '{"name": "@angular/common", "version": "0.0.0-VERSION", "types": "index.d.ts"}'

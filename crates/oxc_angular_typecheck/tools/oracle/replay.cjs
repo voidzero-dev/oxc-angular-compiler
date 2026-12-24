@@ -6,11 +6,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 
-const {
-  fromCompare,
-  loadUpstream,
-  ts,
-} = require('../../../oxc_angular_tcb/tools/oracle/upstream.cjs')
+const { fromCompare, loadUpstream } = require('../../../oxc_angular_tcb/tools/oracle/upstream.cjs')
 const { Describer } = require('./describe.cjs')
 const { stagesOf } = require('./reports.cjs')
 

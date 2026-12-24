@@ -41,11 +41,7 @@ const path = require('node:path')
 const { parseArgs } = require('node:util')
 
 const { runSpecs } = require('../../../oxc_angular_tcb/tools/oracle/jasmine.cjs')
-const {
-  fromCompare,
-  PACKAGES,
-  ts,
-} = require('../../../oxc_angular_tcb/tools/oracle/upstream.cjs')
+const { fromCompare, PACKAGES, ts } = require('../../../oxc_angular_tcb/tools/oracle/upstream.cjs')
 const { recordConfigs } = require('./configs.cjs')
 const { writeCases, writeTypings } = require('./golden.cjs')
 const { recordFixtures, recordInstalled, recordProject } = require('./project.cjs')
@@ -168,7 +164,10 @@ function prepareRunfiles() {
   const exports = Object.fromEntries(
     entries.map((entry) => {
       const name = path.posix.join('.', entry)
-      return [name === '.' ? name : `./${name}`, { types: `./${path.posix.join(entry, 'index.d.ts')}` }]
+      return [
+        name === '.' ? name : `./${name}`,
+        { types: `./${path.posix.join(entry, 'index.d.ts')}` },
+      ]
     }),
   )
   write(
@@ -200,7 +199,7 @@ async function runFiles(recorder, files) {
     passed += results.passed
     for (const { title, error } of results.failed) {
       process.exitCode = 1
-      console.error(`FAILED ${spec}: ${title}\n${error.stack}`)
+      console.error(`FAILED ${spec}: ${String(title)}\n${error.stack}`)
     }
   }
   return passed

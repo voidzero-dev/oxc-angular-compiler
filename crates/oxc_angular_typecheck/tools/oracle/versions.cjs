@@ -53,7 +53,9 @@ async function printReports() {
   const ng = await import(pathToFileURL(path.join(path.dirname(manifest), 'bundles/index.js')))
   const reports = CASES.map((test) => {
     const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'oxc-versions-')))
-    const describer = new Describer((file) => `/${path.relative(directory, file).replaceAll('\\', '/')}`)
+    const describer = new Describer(
+      (file) => `/${path.relative(directory, file).replaceAll('\\', '/')}`,
+    )
     describer.root = directory
     describer.prefix = '/'
     try {
@@ -101,7 +103,11 @@ function print(golden) {
                 from: JSON.stringify(from),
                 to: JSON.stringify(to),
                 diagnostics:
-                  diagnostics && list(diagnostics.map((it) => JSON.stringify(it)), '      '),
+                  diagnostics &&
+                  list(
+                    diagnostics.map((it) => JSON.stringify(it)),
+                    '      ',
+                  ),
               },
               '     ',
             ),
@@ -114,7 +120,10 @@ function print(golden) {
   )
   return `${table(
     {
-      versions: list(golden.versions.map((version) => JSON.stringify(version)), '  '),
+      versions: list(
+        golden.versions.map((version) => JSON.stringify(version)),
+        '  ',
+      ),
       library: texts(golden.library, '  '),
       cases: list(cases, ' '),
     },
