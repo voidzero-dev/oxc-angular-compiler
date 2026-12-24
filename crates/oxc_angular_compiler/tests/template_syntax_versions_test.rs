@@ -476,6 +476,19 @@ fn alias_of_else_if_since_20_2() {
     }
 }
 
+#[test]
+fn names_of_aliases_are_checked_since_19_2_5() {
+    let template = "@if (a; as b.c) { x }";
+    assert_code(template, "19.2.4", "ɵɵconditional(");
+    for version in ["19.2.5", "20.0.0", "22.0.0"] {
+        assert_errors(
+            template,
+            version,
+            &[r#""as" expression must be a valid JavaScript identifier"#],
+        );
+    }
+}
+
 /// Before 21.0.0-next.8 the parameter of a trigger was the name of an element, which is not
 /// found here.
 #[test]

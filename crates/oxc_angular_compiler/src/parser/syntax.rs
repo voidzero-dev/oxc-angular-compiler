@@ -94,6 +94,8 @@ pub struct TemplateSyntax {
     /// The error of a `}` that closes no block names the element left open (v21.2.0-rc.0+).
     pub names_element_in_closing_block_error: bool,
 
+    /// What follows `as` in `@if (a; as b)` must be an identifier (v19.2.5+ / v20.0.0-next.5+).
+    pub checks_alias_names: bool,
     /// `@else if (a; as b)` (v20.2.0-rc.0+).
     pub else_if_alias: bool,
     /// The options object of a `viewport` trigger (v21.0.0-next.8+). Before, a trigger's
@@ -141,6 +143,7 @@ impl TemplateSyntax {
         processing_instructions: true,
         bracketed_attribute_names: true,
         names_element_in_closing_block_error: true,
+        checks_alias_names: true,
         else_if_alias: true,
         viewport_options: true,
         triggers_without_placeholder: true,
@@ -197,6 +200,7 @@ impl TemplateSyntax {
             processing_instructions: since(&[AngularVersion::new(22, 0, 7), next(22, 1, 6)]),
             bracketed_attribute_names: since(&[next(20, 2, 2)]),
             names_element_in_closing_block_error: since(&[rc(21, 2, 0)]),
+            checks_alias_names: since(&[AngularVersion::new(19, 2, 5), next(20, 0, 5)]),
             else_if_alias: since(&[rc(20, 2, 0)]),
             viewport_options: since(&[next(21, 0, 8)]),
             triggers_without_placeholder: since(&[AngularVersion::new(20, 0, 1), next(20, 1, 0)]),

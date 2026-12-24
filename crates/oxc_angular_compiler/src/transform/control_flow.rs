@@ -247,7 +247,7 @@ pub fn parse_conditional_params<'a>(
 
             let name_str = js_trim(alias_value);
 
-            if is_valid_js_identifier(name_str) {
+            if is_valid_js_identifier(name_str) || !syntax.checks_alias_names {
                 // Create the alias variable
                 // Calculate span for just the variable name (not including "as ")
                 let as_prefix_len = param_str.find(name_str).unwrap_or(0) as u32;
