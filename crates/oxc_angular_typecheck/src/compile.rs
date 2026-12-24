@@ -50,7 +50,7 @@ impl Compilation {
             check_files: Vec::new(),
             validation: FxHashMap::default(),
             fatal_error: None,
-            doc_page_base_url: doc_page_base_url(config.angular.version),
+            doc_page_base_url: doc_page_base_url(config.angular.changes).to_string(),
         }
     }
 }

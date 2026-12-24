@@ -22,6 +22,7 @@ pub mod diagnostic;
 pub mod driver;
 pub mod entry_point;
 pub mod errors;
+mod expose_symbol;
 pub mod extended;
 pub mod foreign_component;
 pub mod format;

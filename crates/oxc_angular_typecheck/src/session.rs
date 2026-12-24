@@ -10,6 +10,7 @@
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::SystemTime;
 
+use oxc_angular_binder::changes::Changes;
 use rustc_hash::{FxHashMap, FxHashSet};
 use tsrs_ast::{SourceFile, SourceFileParseOptions};
 use tsrs_checker::Checker;
@@ -240,6 +241,8 @@ struct ProgramConfig {
     current_directory: String,
     /// Whether a function that is imported with `import * as f` can be called.
     calls_namespace_imports: bool,
+    /// What the version of Angular changed.
+    changes: Changes,
     /// What `command_line` points to.
     _region: Region,
 }
@@ -248,6 +251,7 @@ impl ProgramConfig {
     fn new(config: Config, checkers: Option<i64>, settings: Settings) -> Self {
         let Config {
             project,
+            angular,
             command_line,
             mut options,
             region,
@@ -263,7 +267,14 @@ impl ProgramConfig {
             options.skip_lib_check = tsrs_core::Tristate::True;
         }
         let current_directory = tspath::get_directory_path(&project);
-        Self { command_line, options, current_directory, calls_namespace_imports, _region: region }
+        Self {
+            command_line,
+            options,
+            current_directory,
+            calls_namespace_imports,
+            changes: angular.changes,
+            _region: region,
+        }
     }
 }
 
@@ -338,6 +349,11 @@ impl Session {
             program: Arc::clone(&self.current),
             current_directory: self.config.current_directory.clone(),
         }
+    }
+
+    /// What the version of Angular does like the newest one.
+    pub fn changes(&self) -> Changes {
+        self.config.changes
     }
 
     /// The options of the program.

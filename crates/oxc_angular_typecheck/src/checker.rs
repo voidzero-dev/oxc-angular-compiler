@@ -3,12 +3,15 @@
 //! Ports of `ngtsc/typecheck/src/checker.ts` (`TemplateTypeCheckerImpl`) what yields diagnostics,
 //! and `ngtsc/typecheck/src/diagnostics.ts`.
 
+use oxc_angular_binder::changes::{Change, Changes};
 use rustc_hash::FxHashMap;
 use tsrs_ast::{Diagnostic as TsDiagnostic, Kind, Node, SourceFile};
+use tsrs_checker::Checker;
 use tsrs_core::P;
 
 use crate::check_file::{CheckFile, ClassesById, TemplateFinding};
 use crate::diagnostic::{Diagnostic, message_of, related_of};
+use crate::expose_symbol::expose_symbol_suggestion;
 use crate::probe::decide;
 use crate::session::{ProgramChanges, Session, UpdateStats};
 use crate::tcb_util::get_source_location;
@@ -17,14 +20,14 @@ use crate::template_diagnostic::{
 };
 
 /// `isAccessOnThis`: whether what starts at a byte position is a member of `this`.
-fn is_access_on_this(text: &str, start: u32) -> bool {
+pub(crate) fn is_access_on_this(text: &str, start: u32) -> bool {
     text.get(..start as usize)
         .is_some_and(|before| before.ends_with("this.") || before.ends_with("(this)."))
 }
 
 /// `shouldReportDiagnostic`: whether an error can come from the template, and not from the way
 /// type-check code is written.
-fn should_report_diagnostic(diagnostic: &TsDiagnostic) -> bool {
+fn should_report_diagnostic(diagnostic: &TsDiagnostic, changes: Changes) -> bool {
     match diagnostic.code() {
         6133 // $var is declared but its value is never read.
         | 6199 // All variables are unused.
@@ -34,7 +37,7 @@ fn should_report_diagnostic(diagnostic: &TsDiagnostic) -> bool {
         // Property 'X' is private and only accessible within class.
         // Here we're discarding private property reads error to allow them to be used in template
         // expressions.
-        2341 => !diagnostic
+        2341 if changes.has(Change::PrivateMembersInTemplates) => !diagnostic
             .file()
             .zip(diagnostic.pos())
             .is_some_and(|(file, start)| is_access_on_this(file.text(), start)),
@@ -47,10 +50,11 @@ fn should_report_diagnostic(diagnostic: &TsDiagnostic) -> bool {
 fn convert_diagnostic(
     diagnostic: &TsDiagnostic,
     session: &Session,
+    checker: &mut Checker,
     file: &CheckFile,
     classes: &ClassesById<'_>,
 ) -> Option<Diagnostic> {
-    if !should_report_diagnostic(diagnostic) {
+    if !should_report_diagnostic(diagnostic, session.changes()) {
         return None;
     }
     let location = get_source_location(
@@ -66,6 +70,14 @@ fn convert_diagnostic(
     };
     let deprecated =
         if diagnostic.reports_deprecated() { related_of(diagnostic, session) } else { Vec::new() };
+    let mut message = message_of(diagnostic);
+    if session.changes().has(Change::SymbolsToExpose)
+        && let Some(component_file) = session.file(&file.source.name)
+        && let Some(suggestion) = expose_symbol_suggestion(diagnostic, component_file, checker)
+    {
+        message.text.push(' ');
+        message.text.push_str(&suggestion);
+    }
     Some(make_template_diagnostic(
         &file.source,
         class,
@@ -73,7 +85,7 @@ fn convert_diagnostic(
         location.span,
         diagnostic.category().into(),
         diagnostic.code(),
-        message_of(diagnostic),
+        message,
         &[],
         deprecated,
     ))
@@ -174,7 +186,7 @@ impl Session {
                 found.diagnostics.extend(
                     diagnostics
                         .iter()
-                        .filter_map(|it| convert_diagnostic(it, self, file, &classes)),
+                        .filter_map(|it| convert_diagnostic(it, self, checker, file, &classes)),
                 );
             }
             if is_check_file {

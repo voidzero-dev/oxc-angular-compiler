@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use oxc_angular_binder::changes::Changes;
 use oxc_angular_binder::offsets::SourceRange;
 
 use crate::diagnostic::Category;
@@ -79,6 +80,8 @@ pub struct TemplateText {
     pub text: Arc<SourceText>,
     /// The expression of `template` or `templateUrl` in the source file.
     pub node: SourceRange,
+    /// What the version of Angular changed.
+    pub changes: Changes,
 }
 
 impl TemplateMapping {
@@ -88,14 +91,22 @@ impl TemplateMapping {
         class: &str,
         template: Arc<str>,
         node: SourceRange,
+        changes: Changes,
     ) -> Self {
         let name = format!("{} ({class} template)", source.name);
-        Self::Indirect(TemplateText { text: Arc::new(SourceText::new(name, template)), node })
+        let text = Arc::new(SourceText::new(name, template));
+        Self::Indirect(TemplateText { text, node, changes })
     }
 
     /// A template in the file at `url` (`ExternalTemplateSourceMapping`).
-    pub fn external(url: impl Into<String>, template: Arc<str>, node: SourceRange) -> Self {
-        Self::External(TemplateText { text: Arc::new(SourceText::new(url, template)), node })
+    pub fn external(
+        url: impl Into<String>,
+        template: Arc<str>,
+        node: SourceRange,
+        changes: Changes,
+    ) -> Self {
+        let text = Arc::new(SourceText::new(url, template));
+        Self::External(TemplateText { text, node, changes })
     }
 }
 

@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use oxc_allocator::Allocator;
+use oxc_angular_binder::changes::Changes;
 use oxc_angular_binder::offsets::{OffsetMap, SourceRange};
 use oxc_angular_binder::t2_api::{HostTarget, MatchSource, Target};
 use oxc_angular_binder::t2_binder::{BindError, R3BoundTarget, R3TargetBinder};
@@ -338,7 +339,11 @@ impl<'o, 'r> CheckFiles<'o, 'r> {
             }
             let source = &*source.get_or_insert_with(|| Source::read(project, file, allocator));
             let host = self.options.type_check_host_bindings && scope.directives_on_host.is_some();
-            let host = host.then(|| source.host_element(record, own, allocator)).flatten();
+            let host = host.then(|| {
+                let changes = self.options.config.changes;
+                source.host_element(record, own, changes, allocator)
+            });
+            let host = host.flatten();
             let component = own.component.as_deref();
             if component.is_none() && host.is_none() {
                 continue;
@@ -422,6 +427,7 @@ impl<'t> Source<'t> {
         &self,
         class: &ClassRecord,
         own: &DirectiveRecord,
+        changes: Changes,
         allocator: &'t Allocator,
     ) -> Option<R3HostElement<'t>> {
         let HostBindings { literal, bindings, listeners } = own.host.0.as_deref()?;
@@ -458,7 +464,9 @@ impl<'t> Source<'t> {
         };
         let selector = own.selector.as_deref();
         let name_span = self.bytes(class.place.0.name);
-        create_host_element(allocator, kind, selector, name_span, &literals, &bindings, &listeners)
+        create_host_element(
+            allocator, kind, selector, name_span, &literals, &bindings, &listeners, changes,
+        )
     }
 
     fn node<'n>(&'n self, node: &'n HostNode) -> SourceNode<'n> {

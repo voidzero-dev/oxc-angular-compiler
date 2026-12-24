@@ -169,8 +169,14 @@ pub struct Diagnostic {
     pub type_check_id: Option<String>,
 }
 
+/// What [`ng_error_code`] makes `-99` of, which is no code of ngtsc.
+pub const NO_CODE: u32 = 0;
+
 /// `ngErrorCode`: `8001` becomes `-998001`, so that no code of TypeScript is the same.
 pub const fn ng_error_code(code: u32) -> i32 {
+    if code == NO_CODE {
+        return -99;
+    }
     let mut shift = 10;
     while shift <= code {
         shift *= 10;
@@ -306,7 +312,7 @@ pub fn sort_and_deduplicate(diagnostics: &mut Vec<Diagnostic>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{MessageChain, code_text, ng_error_code};
+    use super::{MessageChain, NO_CODE, code_text, ng_error_code};
 
     #[test]
     fn finds_the_parts_of_a_flattened_message() {
@@ -324,6 +330,7 @@ mod tests {
         assert_eq!(ng_error_code(11001), -9_911_001);
         assert_eq!(ng_error_code(998_001), -99_998_001);
         assert_eq!(code_text(-998_001), "NG8001");
+        assert_eq!(code_text(ng_error_code(NO_CODE)), "TS-99");
         assert_eq!(code_text(-9_911_001), "NG11001");
         assert_eq!(code_text(2322), "TS2322");
     }

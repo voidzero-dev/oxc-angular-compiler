@@ -6,6 +6,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use oxc_angular_binder::changes::Changes;
 use oxc_angular_project::diagnostics::Diagnostic as ProjectDiagnostic;
 use oxc_angular_project::ids::{ClassId, FileId};
 use oxc_angular_project::options::Options;
@@ -50,6 +51,7 @@ impl Config {
         });
         Options {
             angular_version,
+            changes: self.angular.changes,
             preserve_whitespaces: self.angular.preserve_whitespaces == Some(true),
             strict_injection_parameters: self.angular.strict_injection_parameters == Some(true),
             strict_standalone: self.angular.strict_standalone == Some(true),
@@ -64,13 +66,16 @@ impl Config {
 /// The texts of source files that something is reported in. Each is read when it is needed.
 struct Texts<'p> {
     project: &'p Project,
+    /// What the version of Angular changed.
+    changes: Changes,
     /// The files that are checked.
     known: FxHashMap<FileId, OnceLock<Arc<SourceText>>>,
 }
 
 impl<'p> Texts<'p> {
-    fn new(project: &'p Project, files: &[FileId]) -> Self {
-        Self { project, known: files.iter().map(|&file| (file, OnceLock::new())).collect() }
+    fn new(project: &'p Project, changes: Changes, files: &[FileId]) -> Self {
+        let known = files.iter().map(|&file| (file, OnceLock::new())).collect();
+        Self { project, changes, known }
     }
 
     fn get(&self, file: FileId) -> Arc<SourceText> {
@@ -110,7 +115,7 @@ pub fn check_sources<'r>(
 ) {
     on_workers(|| {
         let project = registry.project();
-        let texts = Texts::new(project, files);
+        let texts = Texts::new(project, options.config.changes, files);
         let unused_imports = match options.config.unused_standalone_imports {
             DiagnosticSeverity::Error => Some(Category::Error),
             DiagnosticSeverity::Warning => Some(Category::Warning),
@@ -245,6 +250,7 @@ fn check_templates(
     let template = CheckedTemplate {
         id: class.id,
         is_standalone: class.is_standalone,
+        changes: extended.changes(),
         nodes,
         bound: class.bound,
         text: class.text,
@@ -291,10 +297,15 @@ fn convert(
                 template: from.template.map(|mapping| match mapping {
                     tcb::TemplateMapping::Direct => TemplateMapping::Direct,
                     tcb::TemplateMapping::Indirect { text, node } => {
-                        TemplateMapping::indirect(&source, name, text, node)
+                        TemplateMapping::indirect(&source, name, text, node, texts.changes)
                     }
                     tcb::TemplateMapping::External { file, text, node } => {
-                        TemplateMapping::external(texts.project.path(file), text, node)
+                        TemplateMapping::external(
+                            texts.project.path(file),
+                            text,
+                            node,
+                            texts.changes,
+                        )
                     }
                 }),
                 has_host_bindings: from.has_host_bindings,
