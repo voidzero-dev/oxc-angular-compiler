@@ -16,17 +16,17 @@ use rustc_hash::FxHashMap;
 use crate::ops::codegen::TcbExpr;
 
 /// What a type constructor is generated from.
-#[derive(Clone, Debug)]
-pub struct TypeCtorMetadata<'t> {
+#[derive(Clone, Copy, Debug)]
+pub struct TypeCtorMetadata<'m, 't> {
     /// The name of the requested type constructor function.
-    pub fn_name: String,
+    pub fn_name: &'m str,
     /// Whether to generate a body for the function or not.
     pub body: bool,
     /// Input field names in the type which should be included as constructor input
     /// (`fields.inputs`).
-    pub inputs: ClassPropertyMapping<TcbInputMapping<'t>>,
+    pub inputs: &'m ClassPropertyMapping<TcbInputMapping<'t>>,
     /// Field names which have type coercion enabled.
-    pub coerced_input_fields: Vec<&'t str>,
+    pub coerced_input_fields: &'m [&'t str],
 }
 
 /// A reference to a class.

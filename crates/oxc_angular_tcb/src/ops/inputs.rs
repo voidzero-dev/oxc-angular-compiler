@@ -25,7 +25,7 @@ const INPUT_SIGNAL_BRAND_WRITE_TYPE: &str = "ɵINPUT_SIGNAL_BRAND_WRITE_TYPE";
 
 /// Whether an object key has to be written as a string (`isUnsafeObjectKey` of
 /// `render3/view/util.ts`).
-fn is_unsafe_object_key(key: &str) -> bool {
+pub(crate) fn is_unsafe_object_key(key: &str) -> bool {
     key.contains(['-', '.'])
 }
 

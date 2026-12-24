@@ -3,6 +3,7 @@
 
 mod blocks;
 mod codegen;
+mod contexts;
 mod environment;
 mod golden;
 mod host_elements;

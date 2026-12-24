@@ -17,8 +17,8 @@
 //! | [`schema`]           | `schema.ts`           |
 //! | [`type_check_block`] | `type_check_block.ts` |
 //!
-//! Later the files around it follow: the block context, the type constructors and the import
-//! manager of `compiler-cli/src/ngtsc/typecheck/src`. They implement [`api::TcbEnvironment`].
+//! [`ngtsc`] is what is around it in `@angular/compiler-cli`: the imports and type constructors
+//! that a block needs ([`api::TcbEnvironment`]), and the file that it goes into.
 //!
 //! # Offsets
 //!
@@ -29,6 +29,7 @@ pub mod api;
 pub mod comments;
 pub mod expression;
 pub mod host_bindings;
+pub mod ngtsc;
 pub mod oob;
 pub mod ops;
 pub mod schema;
