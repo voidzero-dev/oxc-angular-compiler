@@ -73,8 +73,8 @@ function componentStyles(output: Awaited<ReturnType<typeof buildOutput>>): strin
 }
 
 /** Starts `vite build --watch` in `root`. */
-async function watchBuild(root: string, options: PluginOptions = {}) {
-  const inline = config(root, { minifyComponentStyles: true, ...options })
+async function watchBuild(root: string, options: PluginOptions = {}, css?: InlineConfig['css']) {
+  const inline = { ...config(root, { minifyComponentStyles: true, ...options }), css }
   const watcher = (await build({
     ...inline,
     build: { ...inline.build, write: true, outDir: join(root, 'out'), watch: {} },
@@ -305,6 +305,22 @@ export class A {}
     60_000,
   )
 
+  it('rebuilds in watch mode when a template that is missing in JIT mode is created', async () => {
+    const root = createProject({
+      'main.ts': component('').replace("template: ''", "templateUrl: './new/a.html'"),
+    })
+    const { ended } = await watchBuild(root, { jit: true })
+    await expect(ended()).rejects.toThrow('Failed to read template')
+
+    const rebuilt = ended()
+    mkdirSync(join(root, 'tmp'))
+    writeFileSync(join(root, 'tmp/a.html'), 'text-1')
+    renameSync(join(root, 'tmp'), join(root, 'new'))
+    await rebuilt
+    const [file] = readdirSync(join(root, 'out/assets'))
+    expect(readFileSync(join(root, 'out/assets', file!), 'utf-8')).toContain('text-1')
+  }, 60_000)
+
   it('finds a partial that was missing when the stylesheet is saved', async () => {
     // Like the Angular CLI, which only watches the file with the error.
     const root = createProject({
@@ -320,6 +336,60 @@ export class A {}
     await rebuilt
     expect(styles()).toEqual(['.b[_ngcontent-%COMP%]{color:red}'])
   }, 60_000)
+
+  it('compiles only what changed in watch mode', async () => {
+    const root = createProject({
+      'main.ts': component("styleUrl: './a.css'"),
+      'a.css': '.a { color: red }',
+    })
+    const compiled: string[] = []
+    const { ended, styles } = await watchBuild(
+      root,
+      {},
+      {
+        postcss: {
+          plugins: [
+            {
+              postcssPlugin: 'compiled',
+              Once: (css) => void compiled.push(css.toString()),
+            },
+          ],
+        },
+      },
+    )
+    await ended()
+    const rebuilt = ended()
+    writeFileSync(join(root, 'main.ts'), `${component("styleUrl: './a.css'")}console.log(1)`)
+    await rebuilt
+    expect(styles()).toEqual(['.a[_ngcontent-%COMP%]{color:red}'])
+    expect(compiled).toEqual(['.a { color: red }'])
+  }, 60_000)
+
+  // As in a script that builds more than once, or a test harness.
+  it('reads the files again in a second build with the same plugin', async () => {
+    const root = createProject({
+      'main.ts': component('').replace(
+        "template: ''",
+        "templateUrl: './a.html', styleUrl: './a.scss', styles: ['@use \"./partial\"; .i { left: partial.$left }']",
+      ),
+      'a.html': 'text-1',
+      'a.scss': '@use "./partial"; .a { left: partial.$left }',
+      '_partial.scss': '$left: 1px;',
+    })
+    const inline = config(root, { inlineStylesExtension: 'scss' })
+    const expectOutput = async (text: string, left: string) => {
+      const output = await buildOutput(inline)
+      expect(output[0]!.type === 'chunk' && output[0]!.code).toContain(text)
+      const styles = componentStyles(output)
+      expect(styles).toHaveLength(2)
+      for (const style of styles) expect(style).toContain(`left:${left}`)
+    }
+    await expectOutput('text-1', '1px')
+    writeFileSync(join(root, 'a.html'), 'text-2')
+    await expectOutput('text-2', '1px')
+    writeFileSync(join(root, '_partial.scss'), '$left: 2px;')
+    await expectOutput('text-2', '2px')
+  })
 
   it('compiles styles in JIT mode', async () => {
     const root = createProject({
@@ -522,6 +592,65 @@ describe('component styles: url()', () => {
           : `image-set(url("/${a}") 1x, url("/${b}#id") 2x, url("/c.png") 3x)`,
       )
     }
+  })
+
+  // Also of the strings in it, as in Vite's own CSS. esbuild (the Angular CLI) leaves those as they are.
+  it.each(['postcss', 'lightningcss'] as const)(
+    'finds the files of an image-set() with css.transformer %s',
+    async (transformer) => {
+      const files: Record<string, string> = {
+        'main.ts': component("styleUrls: ['./a.scss']"),
+        'a.scss': `@import './theme/theme.css';
+.a { background: image-set(url(./a.png) 1x, "b.png" type("image/png") 2x) }
+.b::before { content: "a.png"; background: image-set(linear-gradient(red, blue) 1x, './c.png' 2x) }
+@media (min-width: 1px) { .c { background: url(./own.png) } }`,
+        'theme/theme.css': `@import "./deep/deep.css";
+.t { background: image-set(url(theme.png) 1x, "./both.png" 2x) } .u { background: url("./both.png") }`,
+        'theme/deep/deep.css':
+          '@media print { .d { background: url(deep.png) } } @font-face { font-family: f; src: url(f.woff) }',
+        // Not the ones to use.
+        'both.png': `wrong${LARGE}`,
+        'deep.png': `wrong${LARGE}`,
+      }
+      const used = [
+        'a.png',
+        'b.png',
+        'c.png',
+        'own.png',
+        'theme/both.png',
+        'theme/theme.png',
+        'theme/deep/deep.png',
+        'theme/deep/f.woff',
+      ]
+      for (const file of used) files[file] = `${file}${LARGE}`
+      const inline = config(createProject(files))
+      const output = await buildOutput({ ...inline, css: { transformer } })
+      const emitted = output.filter((file) => file.type === 'asset').map((file) => file.source)
+      expect(emitted.map((source) => String(source).replace(LARGE, '')).sort()).toEqual(used.sort())
+      const { code } = output.find((file) => file.type === 'chunk')!
+      expect(code).toMatch(/content: ?\\?"a\.png/)
+      expect(code).not.toMatch(/image-set\([^)]*["(](?:\.\/)?[abc]\.png/)
+    },
+  )
+
+  it('keeps a visitor of css.lightningcss', async () => {
+    const files = {
+      'main.ts': component("styleUrl: './a.scss'"),
+      'a.scss': '@import "./theme/theme.css"; .a { width: 1px }',
+      'theme/theme.css': '.t { width: 2px; background: url(t.png) }',
+      'theme/t.png': LARGE,
+    }
+    const build = async (visitor: object) => {
+      const inline = config(createProject(files), { minifyComponentStyles: true })
+      const lightningcss = { visitor }
+      return buildOutput({ ...inline, css: { transformer: 'lightningcss', lightningcss } })
+    }
+    const Length = ({ value }: { value: number }) => ({ unit: 'px', value: value * 10 })
+    const output = await build({ Length })
+    const { code } = output.find((file) => file.type === 'chunk')!
+    expect(code).toContain('width:10px')
+    expect(code).toContain('width:20px')
+    expect(output.filter((file) => file.type === 'asset')).toHaveLength(1)
   })
 
   // As in Vite's own CSS, and in the Angular CLI: next to the file that has the `url()`.

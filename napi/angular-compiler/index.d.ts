@@ -1464,24 +1464,22 @@ export interface TransformOptions {
    * its `target` is ES2022 or newer), else `true`.
    */
   useDefineForClassFields?: boolean
-  /** The CSS selector that identifies this component in a template. */
+  /** Has no effect: the selector comes from the decorator. */
   selector?: string
   /**
-   * Whether this component is standalone.
-   * When not set, defaults based on Angular version (true for v19+, false for v18-).
+   * Has no effect: whether a component is standalone comes from its decorator,
+   * else from `angularVersion` (true for v19+, false for v18-).
    */
   standalone?: boolean
   /**
    * View encapsulation mode: "Emulated" | "None" | "ShadowDom" |
-   * "ExperimentalIsolatedShadowDom".
-   * Defaults to "Emulated" if not specified.
+   * "ExperimentalIsolatedShadowDom". Defaults to "Emulated".
+   *
+   * Only for `compileForHmr`. `transformAngularFile` reads it from the
+   * decorator, and `compileTemplate` compiles no styles.
    */
   encapsulation?: 'Emulated' | 'None' | 'ShadowDom' | 'ExperimentalIsolatedShadowDom'
-  /**
-   * Change detection strategy: "OnPush" | "Eager" | "Default" (the name of
-   * "Eager" before v22). It has no effect on the output: the functions that
-   * compile a template alone do not write the strategy.
-   */
+  /** Has no effect: the strategy comes from the decorator. */
   changeDetection?: 'OnPush' | 'Eager' | 'Default'
   /**
    * Project-wide `preserveWhitespaces` (`angularCompilerOptions`): the
@@ -1492,6 +1490,8 @@ export interface TransformOptions {
   /**
    * Host bindings metadata for the component.
    * Contains property bindings, attribute bindings, and event listeners.
+   *
+   * Only for `compileTemplate`. `transformAngularFile` reads it from the class.
    */
   host?: HostMetadataInput
   /**

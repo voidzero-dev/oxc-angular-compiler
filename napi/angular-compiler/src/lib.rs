@@ -467,22 +467,22 @@ pub struct TransformOptions {
 
     // Component metadata fields for full compilation testing
     // These mirror Angular's @Component decorator options.
-    /// The CSS selector that identifies this component in a template.
+    /// Has no effect: the selector comes from the decorator.
     pub selector: Option<String>,
 
-    /// Whether this component is standalone.
-    /// When not set, defaults based on Angular version (true for v19+, false for v18-).
+    /// Has no effect: whether a component is standalone comes from its decorator,
+    /// else from `angularVersion` (true for v19+, false for v18-).
     pub standalone: Option<bool>,
 
     /// View encapsulation mode: "Emulated" | "None" | "ShadowDom" |
-    /// "ExperimentalIsolatedShadowDom".
-    /// Defaults to "Emulated" if not specified.
+    /// "ExperimentalIsolatedShadowDom". Defaults to "Emulated".
+    ///
+    /// Only for `compileForHmr`. `transformAngularFile` reads it from the
+    /// decorator, and `compileTemplate` compiles no styles.
     #[napi(ts_type = "'Emulated' | 'None' | 'ShadowDom' | 'ExperimentalIsolatedShadowDom'")]
     pub encapsulation: Option<OneOf<RustViewEncapsulation>>,
 
-    /// Change detection strategy: "OnPush" | "Eager" | "Default" (the name of
-    /// "Eager" before v22). It has no effect on the output: the functions that
-    /// compile a template alone do not write the strategy.
+    /// Has no effect: the strategy comes from the decorator.
     #[napi(ts_type = "'OnPush' | 'Eager' | 'Default'")]
     pub change_detection: Option<OneOf<RustChangeDetectionStrategy>>,
 
@@ -493,6 +493,8 @@ pub struct TransformOptions {
 
     /// Host bindings metadata for the component.
     /// Contains property bindings, attribute bindings, and event listeners.
+    ///
+    /// Only for `compileTemplate`. `transformAngularFile` reads it from the class.
     pub host: Option<HostMetadataInput>,
 
     /// Enable cross-file import elision analysis.

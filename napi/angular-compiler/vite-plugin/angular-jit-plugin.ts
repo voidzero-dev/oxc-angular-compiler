@@ -23,23 +23,32 @@ export interface JitPluginOptions {
   /** The language of inline styles, as a file extension. */
   inlineStylesExtension: string
   /**
-   * The module of the stylesheet `stylePath`, or of a style of the component file `inline.file`
+   * The module `id` of the stylesheet `stylePath`, or of a style of the component file `inline.file`
    * as if it were in the file `stylePath`.
    */
   loadStyle: (
     plugin: Rolldown.PluginContext,
+    id: string,
     stylePath: string,
     inline: InlineStyle | undefined,
   ) => Promise<string>
+  /** Called before Vite loads the template `path`, the module `id`. */
+  checkTemplate: (plugin: Rolldown.PluginContext, id: string, path: string) => void
 }
 
 /**
  * Serves the templates and styles that components import in JIT mode. Styles, inline ones too,
  * are compiled as in AOT mode (in the Angular CLI, `setupJitPluginCallbacks`).
  */
-export function jitPlugin({ inlineStylesExtension, loadStyle }: JitPluginOptions): Plugin {
+export function jitPlugin({
+  inlineStylesExtension,
+  loadStyle,
+  checkTemplate,
+}: JitPluginOptions): Plugin {
   // Not in the id, which is part of a URL in dev: too long for a large style.
   const inlineStyles = new Map<string, InlineStyle>()
+  // The path of each template by its id, which Vite loads: other code may import it, too.
+  const templates = new Map<string, string>()
 
   return {
     name: '@oxc-angular/vite-jit',
@@ -57,20 +66,26 @@ export function jitPlugin({ inlineStylesExtension, loadStyle }: JitPluginOptions
           return `\0angular:jit:style:inline;${hash};`
         }
         const path = normalizePath(join(dirname(importer), specifier))
-        return type === 'style' ? `\0angular:jit:style:file;${path};` : `${path}?raw`
+        if (type === 'style') return `\0angular:jit:style:file;${path};`
+        templates.set(`${path}?raw`, path)
+        return `${path}?raw`
       },
     },
     load: {
+      // Before Vite's.
+      order: 'pre',
       filter: {
-        id: JIT_STYLE_REGEX,
+        id: [JIT_STYLE_REGEX, /\?raw$/],
       },
       async handler(id: string) {
+        const template = templates.get(id)
+        if (template !== undefined) return checkTemplate(this, id, template)
         const [, origin, name = ''] = JIT_STYLE_REGEX.exec(id) ?? []
         const inline = inlineStyles.get(name)
         if (origin === 'inline' && !inline) return
         const stylePath = inline ? `${inline.file}.${inlineStylesExtension}` : name
         return {
-          code: await loadStyle(this, stylePath, inline),
+          code: await loadStyle(this, id, stylePath, inline),
           map: { mappings: '' },
           moduleType: 'js',
         }

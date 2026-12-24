@@ -2,7 +2,15 @@
  * What Vite's dev server does with the plugin when a file is edited, created or deleted: what the
  * open page and the module runner of a server are told, and what they get after that.
  */
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { createServer as createHttpServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -14,6 +22,7 @@ import {
   normalizePath,
   type HotPayload,
   type InlineConfig,
+  type Plugin,
   type RunnableDevEnvironment,
 } from 'vite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -66,6 +75,7 @@ async function start(
       ...config.server,
     },
     plugins: [
+      config.plugins,
       {
         // Nothing to resolve packages from in the temp root.
         name: 'external-packages',
@@ -120,10 +130,22 @@ async function start(
     code: async (url: string, environment = 'client'): Promise<string> => {
       return (await server.environments[environment]!.transformRequest(url))!.code
     },
-    /** What the page gets for an update of the component `id` (`a.ts@A`). */
-    update: async (id: string): Promise<string> => {
-      const query = `c=${encodeURIComponent(id)}&t=${Date.now()}`
+    /**
+     * What the page gets for an update of the component `id` (`a.ts@A`), or, with the current time,
+     * when it loads the component.
+     */
+    update: async (id: string, timestamp = Date.now()): Promise<string> => {
+      const query = `c=${encodeURIComponent(id)}&t=${timestamp}`
       return (await fetch(`http://127.0.0.1:${port}/@ng/component?${query}`)).text()
+    },
+    /** The module of the template or style that the component `/a.ts` imports in JIT mode. */
+    jitResource: async (): Promise<string> => {
+      const { client } = server.environments
+      const { code } = (await client.transformRequest('/a.ts'))!
+      const [, url] = /from "([^"]*(?:&raw|angular:jit)[^"]*)"/.exec(code)!
+      // As Vite's middleware does.
+      const id = url!.replace('/@id/__x00__', '\0').replace('?import&', '?')
+      return (await client.transformRequest(id))!.code
     },
     runner: (server.environments.ssr as RunnableDevEnvironment).runner,
   }
@@ -208,6 +230,90 @@ const { template, styles, hostAttrs } = (A as any).ɵcmp;
     }
   })
 
+  // A page with an error loads again at once: its request must not reach a runner that still has
+  // the modules from before the edit.
+  it('is loaded again by the module runner before the page is told', async () => {
+    const { server, code, edit } = await start(files)
+    await code('/a.ts')
+    await code('/a.ts', 'ssr')
+    const toPage = vi.spyOn(server.environments.client.hot, 'send')
+    const toRunner = vi.spyOn(server.environments.ssr.hot, 'send')
+    for (const [file, content] of [
+      ['a.html', 'text-2'],
+      ['_partial.scss', '$left: 2px;'],
+      ['a.scss', '.a { left: 3px }'],
+    ] as const) {
+      toRunner.mockClear()
+      expect(await edit(file, content), file).toContain(UPDATE)
+      expect(toRunner, file).toHaveBeenCalledWith(expect.objectContaining({ type: 'full-reload' }))
+      expect(toRunner.mock.invocationCallOrder[0], file).toBeLessThan(
+        toPage.mock.invocationCallOrder[0]!,
+      )
+    }
+  })
+
+  // `Parent` does not import `Child`, and keeps the one that it was rendered with.
+  it.each([{ hmr: undefined }, { hmr: false }])(
+    'is loaded again with the other components by `ssrLoadModule`: %j',
+    async (options) => {
+      const compiled: string[] = []
+      const { server, path } = await start(
+        {
+          'child.ts': component(
+            "selector: 'app-child', standalone: false, templateUrl: './child.html'",
+          ),
+          'child.html': 'text-1',
+          'parent.ts': component("standalone: false, template: '<app-child />'"),
+          'state.ts': 'export const state = {};',
+          'main.ts': `import { NgModule } from '@angular/core';
+import { A as Child } from './child';
+import { A as Parent } from './parent';
+@NgModule({ declarations: [Parent, Child] })
+export class Module {}
+export { Child, Parent };
+export { state } from './state';
+`,
+        },
+        {},
+        {
+          server: options,
+          plugins: [
+            { name: 'compiled', transform: (_, id) => void compiled.push(id.split('/').at(-1)!) },
+          ],
+        },
+      )
+      const before = await server.ssrLoadModule('/main.ts')
+      const childOf = ({ Parent }: Record<string, any>) =>
+        Parent.ɵcmp.directiveDefs().find((def: any) => def.selectors[0][0] === 'app-child').type
+      expect(childOf(before)).toBe(before.Child)
+
+      for (const [file, content, text] of [
+        ['child.html', 'text-2', 'text-2'],
+        [
+          'child.ts',
+          component("selector: 'app-child', standalone: false, template: 'text-3'"),
+          'text-3',
+        ],
+      ] as const) {
+        const last = await server.ssrLoadModule('/main.ts')
+        compiled.length = 0
+        writeFileSync(path(file), content)
+        server.watcher.emit('change', normalizePath(path(file)))
+        const next = await vi.waitFor(async () => {
+          const next = await server.ssrLoadModule('/main.ts')
+          expect(String(next.Child.ɵcmp.template), file).toContain(text)
+          return next
+        }, 10_000)
+        expect(next.Parent, file).not.toBe(last.Parent)
+        expect(childOf(next), file).toBe(next.Child)
+        // The code of the other component is still good, and other modules keep their state.
+        expect(compiled, file).toContain('child.ts')
+        expect(compiled, file).not.toContain('parent.ts')
+        expect(next.state, file).toBe(last.state)
+      }
+    },
+  )
+
   it('reloads a page that only has it from the server', async () => {
     const { code, edit } = await start(files)
     await code('/a.ts', 'ssr')
@@ -287,11 +393,57 @@ export class Derived extends Base {}
   })
 })
 
+describe('a component file that other modules are made of', () => {
+  // Like Tailwind, which looks for class names in it.
+  const scanner = (path: (file: string) => string): Plugin => ({
+    name: 'scanner',
+    enforce: 'pre',
+    transform(code, id) {
+      if (!id.endsWith('.css')) return
+      this.addWatchFile(path('a.ts'))
+      return code + (/text-\d/.exec(readFileSync(path('a.ts'), 'utf-8'))?.[0] ?? '')
+    },
+  })
+
+  it('updates them with an update of the component', async () => {
+    let path: (file: string) => string = String
+    const { server, code, edit, messages, update, ...started } = await start(
+      { 'a.ts': component("template: 'text-1'"), 'main.ts': "import './a'; import './a.css'" },
+      {},
+      { plugins: [scanner((file) => path(file))] },
+    )
+    path = started.path
+    writeFileSync(path('a.css'), '.a { top: 0 }')
+    for (const url of ['/main.ts', '/a.ts', '/a.css']) await code(url)
+    expect(await code('/a.css')).toContain('text-1')
+    await server.ssrLoadModule('/a.ts')
+
+    expect(await edit('a.ts', component("template: 'text-2'"))).toEqual([UPDATE, 'update'])
+    expect(messages().at(-1)).toMatchObject({
+      updates: [{ path: '/a.css', acceptedPath: expect.stringMatching(/a\.(?:css|ts)$/) }],
+    })
+    expect(await code('/a.css')).toContain('text-2')
+    expect(await update('a.ts@A')).toContain('text-2')
+    const { A } = await server.ssrLoadModule('/a.ts')
+    expect(String(A.ɵcmp.template)).toContain('text-2')
+  })
+})
+
 /**
  * The Angular CLI sends the page an `error` message when a build fails, and none of its updates. The
  * page shows the error on top of the app, until the next build succeeds.
  */
 describe('an update that fails', () => {
+  it('reloads the page once the first error of a style is fixed in JIT mode', async () => {
+    const { edit, jitResource } = await start(
+      { 'a.ts': component("template: '', styleUrl: './a.scss'"), 'a.scss': '.a { top: 0' },
+      { jit: true },
+    )
+    await expect(jitResource()).rejects.toThrow('Failed to preprocess')
+    expect(await edit('a.scss', '.a { top: 1px }')).toEqual(['full-reload'])
+    expect(await jitResource()).toContain('1px')
+  })
+
   const files = {
     'a.ts': component("templateUrl: './a.html', styleUrl: './a.scss', styles: ['.i { top: 1px }']"),
     'a.html': '<p>text-1</p>',
@@ -412,6 +564,72 @@ describe('an update that fails', () => {
   })
 })
 
+describe('an update', () => {
+  const files = {
+    'a.ts': component("templateUrl: './a.html', styleUrl: './a.scss'"),
+    'a.html': 'text-1',
+    'a.scss': '.a { left: 1px }',
+  }
+  /** Of the last update that the page was told. */
+  const timestampOf = (messages: HotPayload[]): number =>
+    messages.filter((message) => message.type === 'custom').at(-1)!.data.timestamp
+
+  it('is for every page that is open', async () => {
+    const { code, edit, messages, update } = await start(files)
+    await code('/a.ts')
+    // In the same millisecond, too.
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now())
+    cleanups.push(() => vi.restoreAllMocks())
+    for (const [file, content, text] of [
+      ['a.html', 'text-2', 'text-2'],
+      ['a.scss', '.a { left: 2px }', 'left: 2px'],
+    ] as const) {
+      await edit(file, content)
+      const timestamp = timestampOf(messages())
+      const first = await update('a.ts@A', timestamp)
+      expect(first).toContain(text)
+      expect(await update('a.ts@A', timestamp)).toBe(first)
+      // A page that is opened after it has the new code already.
+      expect(await update('a.ts@A', timestamp + 1000)).toBe('')
+    }
+  })
+
+  it('is not lost when the one before it is still compiled', async () => {
+    let started = () => {}
+    let wait: Promise<void> | undefined
+    const { code, edit, messages, update } = await start(
+      files,
+      {},
+      {
+        css: {
+          postcss: {
+            plugins: [
+              {
+                postcssPlugin: 'wait',
+                async Once() {
+                  started()
+                  await wait
+                },
+              },
+            ],
+          },
+        },
+      },
+    )
+    await code('/a.ts')
+    await edit('a.html', 'text-2')
+    let end = () => {}
+    wait = new Promise((resolve) => (end = resolve))
+    const isStarted = new Promise<void>((resolve) => (started = resolve))
+    const first = update('a.ts@A', timestampOf(messages()))
+    await isStarted
+    await edit('a.html', 'text-3')
+    end()
+    expect(await first).toContain('text-2')
+    expect(await update('a.ts@A', timestampOf(messages()))).toContain('text-3')
+  })
+})
+
 describe('a file that is created or deleted', () => {
   it('is read again by the components compiled from it', async () => {
     const { code, create, remove, update } = await start({
@@ -461,6 +679,80 @@ describe('a file that is created or deleted', () => {
     // Vite reloads for a new `.html` file as well.
     expect(new Set(await create(file, content))).toEqual(new Set(['full-reload']))
     expect(await code('/a.ts')).toContain('text-1')
+  })
+
+  // There, templates and styles are modules of their own.
+  it.each([
+    ['a template', "templateUrl: './b.html'", 'b.html', 'text-1'],
+    ['a stylesheet', "template: '', styleUrl: './b.scss'", 'b.scss', '.text-1 { top: 0 }'],
+    ['a partial', "template: '', styleUrl: './a.scss'", '_b.scss', '.text-1 { top: 0 }'],
+    [
+      'a partial of an inline style',
+      "template: '', styles: '@use \"./b\";'",
+      '_b.scss',
+      '.text-1 { top: 0 }',
+    ],
+  ])('reloads a page with an error for %s in JIT mode', async (_, metadata, file, content) => {
+    const { code, create, edit, jitResource, remove } = await start(
+      { 'a.ts': component(metadata), 'a.scss': '@use "./b";' },
+      { jit: true, inlineStylesExtension: 'scss' },
+    )
+    await expect(jitResource()).rejects.toThrow(/Failed to read|Can't find/)
+    expect(new Set(await create(file, content))).toEqual(new Set(['full-reload']))
+    expect(await jitResource()).toContain('text-1')
+
+    // The component does not use it any more.
+    expect(await remove(file)).toContain('full-reload')
+    await expect(jitResource()).rejects.toThrow(/Failed to read|Can't find/)
+    expect(await edit('a.ts', component("template: ''"))).toEqual(['full-reload'])
+    await code('/a.ts')
+    expect(await create('other.txt', '')).toEqual([])
+  })
+
+  it('reloads a page that has a script of it', async () => {
+    const files = {
+      'main.ts': "import './a'; import './late'; import './a.css';",
+      'a.ts': component("template: ''", "import { b } from './b'; console.log(b);"),
+      'b.ts': "export const b = 'text-1';",
+      'late.ts': component("template: 'text-1'"),
+      'a.css': '',
+      // Only a class name in the stylesheet of the page.
+      'scanned.ts': "export const c = 'text-1';",
+    }
+    let path: (file: string) => string = String
+    const { code, create, edit, remove, ...started } = await start(
+      files,
+      {},
+      {
+        plugins: [
+          {
+            name: 'scanner',
+            enforce: 'pre',
+            transform(_, id) {
+              if (id.endsWith('.css')) this.addWatchFile(path('scanned.ts'))
+            },
+          },
+        ],
+      },
+    )
+    path = started.path
+    for (const file of ['main.ts', 'a.ts', 'b.ts', 'late.ts', 'a.css']) await code(`/${file}`)
+
+    // Deleted and written again, as by `git checkout`: a component, and what one imports.
+    for (const file of ['late.ts', 'b.ts'] as const) {
+      expect(await remove(file), file).toContain('full-reload')
+      expect(await create(file, files[file].replace('text-1', 'text-2')), file).toContain(
+        'full-reload',
+      )
+      expect(await code(`/${file}`), file).toContain('text-2')
+    }
+
+    expect(await remove('scanned.ts')).toEqual(['update'])
+    expect(await create('scanned.ts', files['scanned.ts'])).toEqual(['update'])
+    // The page was loaded without it before it is deleted.
+    expect(await edit('main.ts', "import './a';")).toEqual(['full-reload'])
+    await code('/main.ts')
+    expect(await remove('late.ts')).not.toContain('full-reload')
   })
 
   it('does nothing for one that no component uses', async () => {
@@ -583,6 +875,18 @@ describe('a file that a component imports', () => {
 
     // The template keeps its own update.
     expect(await edit('a.html', 'template-2')).not.toContain('full-reload')
+  })
+
+  it('reloads the page for a component whose text another one shows', async () => {
+    const { code, edit } = await start({
+      'main.ts': "import './a'; import './source';",
+      'a.ts': component("template: 'text-1'"),
+      'source.ts': component("template: ''", "import text from './a.ts?raw';\nconsole.log(text);"),
+    })
+    const modules = ['/main.ts', '/a.ts', '/source.ts', '/a.ts?raw']
+    for (const module of modules) await code(module)
+    expect(await edit('a.ts', component("template: 'text-2'"))).toContain('full-reload')
+    expect(await code('/a.ts?raw')).toContain('text-2')
   })
 
   it('is left to Vite if another module takes the update', async () => {

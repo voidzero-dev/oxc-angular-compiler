@@ -15,9 +15,12 @@ export interface StyleAssetHost {
   warn?(message: string): void
 }
 
-/** A comment, a `url()` (its text in one of three groups), or a string. */
+/**
+ * A comment, a `url()` (its text in one of three groups), a string, the start of an `image-set()`
+ * (in a fourth group), or another parenthesis.
+ */
 const CSS_URL_REGEX =
-  /\/\*[\s\S]*?\*\/|(?<![\w-]|@import\s*)url\(\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|((?:\\.|[^'"()\\\s])+))\s*\)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/gi
+  /\/\*[\s\S]*?\*\/|(?<![\w-]|@import\s*)url\(\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|((?:\\.|[^'"()\\\s])+))\s*\)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?<![\w-])((?:-webkit-)?image-set)\(|[()]/gi
 
 /** A URL that is not relative to the stylesheet: `/a.png`, `#id`, `data:…`, `//host/a.png`. */
 const NOT_RELATIVE_REGEX = /^(?:[/#]|[a-z][a-z\d+.-]*:|$)/i
@@ -121,41 +124,55 @@ export class StyleAssets {
   }
 }
 
-/** The `url()`s of `css` that are relative to its stylesheet, with their `text` unescaped. */
+/**
+ * The `url()`s of `css` that are relative to its stylesheet, with their `text` unescaped, and the
+ * strings that stand for one, in an `image-set()`. Vite finds the files of those in its own CSS,
+ * and Lightning CSS writes a `url()` there as a string.
+ */
 function relativeUrls(css: string): { text: string; index: number; length: number }[] {
-  if (!/url\(/i.test(css)) return []
-  return [...css.matchAll(CSS_URL_REGEX)].flatMap((match) => {
-    const text = match[1] ?? match[2] ?? match[3]
-    if (text === undefined || NOT_RELATIVE_REGEX.test(text)) return []
-    return { text: text.replace(/\\(\W)/g, '$1'), index: match.index, length: match[0].length }
-  })
+  if (!/url\(|image-set\(/i.test(css)) return []
+  const urls: ReturnType<typeof relativeUrls> = []
+  // The functions around a match: whether each is an `image-set()`.
+  const functions: boolean[] = []
+  for (const match of css.matchAll(CSS_URL_REGEX)) {
+    const [all, doubleQuoted, singleQuoted, unquoted, name] = match
+    if (all.endsWith('(')) functions.push(name !== undefined)
+    else if (all === ')') functions.pop()
+    let text = doubleQuoted ?? singleQuoted ?? unquoted
+    if (text === undefined && functions.at(-1) && /^["']/.test(all)) text = all.slice(1, -1)
+    if (text === undefined || NOT_RELATIVE_REGEX.test(text)) continue
+    urls.push({ text: text.replace(/\\(\W)/g, '$1'), index: match.index, length: all.length })
+  }
+  return urls
 }
 
 /** Stylesheets that a CSS `@import` can add to a stylesheet that a preprocessor compiled. */
 const PLAIN_STYLE_REGEX = /\.(?:css|pcss|postcss|sss)$/
 const PREPROCESSED_STYLE_REGEX = /\.(?:scss|sass|less|styl|stylus)$/
 
-const tracingConfigs = new WeakMap<ResolvedConfig, ResolvedConfig>()
+type CssOptions = ResolvedConfig['css']
 
-/** `config` with source maps of styles. One for each, as Vite caches what it finds for a config. */
-function tracingConfig(config: ResolvedConfig): ResolvedConfig {
-  let tracing = tracingConfigs.get(config)
-  if (!tracing) {
-    tracing = {
-      ...config,
-      css: {
-        ...config.css,
-        devSourcemap: true,
-        // Lightning CSS mixes up the files in the source map of a bundle.
-        ...(config.css?.transformer === 'lightningcss' && {
-          transformer: 'postcss',
-          postcss: { plugins: [] },
-        }),
-      },
-    }
-    tracingConfigs.set(config, tracing)
+/**
+ * `preprocessCSS` with other `css` options than those of `config`, not with a copy of `config`:
+ * Vite stops the preprocessors it started for a config when the build or server ends, but not the
+ * ones for a config it does not know. A Sass compiler of `sass-embedded` is a process, which then
+ * keeps Node.js running. `preprocessCSS` takes the options of the client environment, which come
+ * before those of `config`, in the call itself.
+ */
+function preprocessCSSWith(
+  css: CssOptions,
+  source: string,
+  stylesheet: string,
+  config: ResolvedConfig,
+): ReturnType<typeof preprocessCSS> {
+  const { environments } = config
+  const { client } = environments
+  environments.client = { ...client, css } as typeof client
+  try {
+    return preprocessCSS(source, stylesheet, config)
+  } finally {
+    environments.client = client
   }
-  return tracing
 }
 
 /**
@@ -164,8 +181,8 @@ function tracingConfig(config: ResolvedConfig): ResolvedConfig {
  *
  * A `url()` is relative to the file it is in, for esbuild (the Angular CLI) and for the CSS that
  * Vite bundles itself. `preprocessCSS` does that for the files a preprocessor loads, but inlines a
- * plain CSS `@import` as it is. Where a `url()` comes from is only in the source map, so a style
- * that may have such a `url()` is compiled once more, with one.
+ * plain CSS `@import` as it is. What it returns does not tell where a `url()` comes from, so a
+ * style that may have such a `url()` is compiled once more.
  */
 export async function rebaseImportedUrls(
   css: string,
@@ -180,8 +197,16 @@ export async function rebaseImportedUrls(
   if (![...deps].some(mayBeImported)) return css
   const urls = relativeUrls(css)
   if (urls.length === 0) return css
+  if (config.css?.transformer === 'lightningcss') {
+    return rebaseLightningUrls(css, source, stylesheet, config)
+  }
 
-  const traced = await preprocessCSS(source, stylesheet, tracingConfig(config))
+  const traced = await preprocessCSSWith(
+    { ...config.css, devSourcemap: true },
+    source,
+    stylesheet,
+    config,
+  )
   const map = traced.map as SourceMapPayload | undefined
   const tracedUrls = relativeUrls(traced.code)
   if (
@@ -211,16 +236,84 @@ export async function rebaseImportedUrls(
     while (line + 1 < lineStarts.length && lineStarts[line + 1]! <= position) line++
     const origin = sourceMap.findEntry(line, position - lineStarts[line]!)
     if (!('originalSource' in origin) || !isImported(origin.originalSource)) continue
-    const dir = dirname(origin.originalSource)
-    // Without a dot, it can also name a package or an alias.
-    if (!text.startsWith('.') && !isFile(join(dir, decoded(text.replace(/[?#].*$/s, ''))))) continue
-    const prefix = encodeURI(normalizePath(relative(dirname(entry), dir)))
-    const path = posix.join(prefix.replace(/[?#]/g, encodeURIComponent), text)
-    const url = path.startsWith('.') ? path : `./${path}`
+    const url = rebased(text, origin.originalSource, entry)
+    if (url === text) continue
     result += `${css.slice(end, start)}url("${url.replace(/["\\\n]/g, '\\$&')}")`
     end = start + length
   }
   return result + css.slice(end)
+}
+
+/** `url` of the stylesheet `file`, relative to the stylesheet `entry` that imports it. */
+function rebased(url: string, file: string, entry: string): string {
+  const dir = dirname(file)
+  // Without a dot, it can also name a package or an alias.
+  if (!url.startsWith('.') && !isFile(join(dir, decoded(url.replace(/[?#].*$/s, ''))))) return url
+  const prefix = encodeURI(normalizePath(relative(dirname(entry), dir)))
+  const path = posix.join(prefix.replace(/[?#]/g, encodeURIComponent), url)
+  return path.startsWith('.') ? path : `./${path}`
+}
+
+/** What `rebaseLightningUrls` uses of the nodes that Lightning CSS gives to a visitor. */
+interface LightningUrl {
+  url: string
+}
+interface LightningRule {
+  value?: { loc?: { source_index: number } }
+}
+interface LightningImage {
+  type: string
+  value?: { options?: { image: { type: string; value: LightningUrl } }[] }
+}
+
+/**
+ * `rebaseImportedUrls` for `css.transformer: 'lightningcss'`: a visitor gets every rule with the
+ * file it is in, and the `url()`s in it. Lightning CSS reads the files that a plain CSS `@import`
+ * names, and only those.
+ */
+async function rebaseLightningUrls(
+  css: string,
+  source: string,
+  stylesheet: string,
+  config: ResolvedConfig,
+): Promise<string> {
+  const { visitor: own, ...options } = (config.css.lightningcss ?? {}) as { visitor?: object }
+  const entry = normalizePath(stylesheet)
+  let sources: string[] = []
+  let file = entry
+  const rebase = <T extends LightningUrl>(node: T): T =>
+    file === entry || NOT_RELATIVE_REGEX.test(node.url)
+      ? node
+      : { ...node, url: rebased(node.url, file, entry) }
+  const visitor = {
+    StyleSheet(sheet: { sources: string[] }) {
+      sources = sheet.sources.map(normalizePath)
+    },
+    Rule({ value }: LightningRule) {
+      if (value?.loc) file = sources[value.loc.source_index] ?? entry
+    },
+    Url: rebase,
+    // Its `url()`s are not visited by themselves.
+    Image(image: LightningImage) {
+      if (image.type !== 'image-set') return undefined
+      for (const { image: option } of image.value?.options ?? []) {
+        if (option.type === 'url') option.value = rebase(option.value)
+      }
+      return image
+    },
+  }
+  // Two visitors of one kind of node cannot be put together here.
+  if (typeof own === 'function' || Object.keys(visitor).some((kind) => own && kind in own)) {
+    return css
+  }
+  const lightningcss = { ...options, visitor: { ...own, ...visitor } }
+  const { code } = await preprocessCSSWith(
+    { ...config.css, lightningcss } as CssOptions,
+    source,
+    stylesheet,
+    config,
+  )
+  return code
 }
 
 function readText(file: string): string | undefined {

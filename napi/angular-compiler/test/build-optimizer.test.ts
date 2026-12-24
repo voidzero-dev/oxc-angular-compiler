@@ -1,4 +1,5 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { SourceMap, type SourceMapping } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -6,6 +7,8 @@ import { build, normalizePath, resolveConfig, type InlineConfig, type Rolldown }
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import { buildOptimizerPlugin } from '../vite-plugin/angular-build-optimizer-plugin.js'
+import { serverEnvironmentPlugin } from '../vite-plugin/angular-server-plugin.js'
+import { angular, type PluginOptions } from '../vite-plugin/index.js'
 
 let root: string
 
@@ -310,6 +313,48 @@ describe('build optimizer: package sideEffects', () => {
   })
 })
 
+describe('build optimizer: source maps', () => {
+  // The code of a package after a class that the optimizer wraps.
+  const files = {
+    'fesm2022/lib.mjs': `${STATIC_MEMBERS}export function after() {
+  console.log('after');
+}
+`,
+  }
+
+  async function buildMap(sourceMap: PluginOptions['sourceMap']) {
+    writePackage('@angular/with-map', false, files)
+    writeFileSync(
+      join(root, 'main.ts'),
+      "import { after, Service } from '@angular/with-map/fesm2022/lib.mjs';\nafter();\nnew Service();\n",
+    )
+    const { output } = (await build({
+      root,
+      configFile: false,
+      logLevel: 'silent',
+      mode: 'production',
+      plugins: [angular({ workspaceRoot: root, zoneless: true, sourceMap })],
+      build: {
+        write: false,
+        minify: false,
+        sourcemap: true,
+        rolldownOptions: { input: join(root, 'main.ts') },
+      },
+    })) as Rolldown.RolldownOutput
+    const { code, map } = output[0]
+    expect(code).toContain('/* @__PURE__ */')
+    const at = code.indexOf('console.log(') + 'console.'.length
+    const line = code.slice(0, at).split('\n').length - 1
+    const column = at - (code.lastIndexOf('\n', at) + 1)
+    const entry = new SourceMap(map as never).findEntry(line, column) as SourceMapping
+    return files['fesm2022/lib.mjs'].split('\n')[entry.originalLine]!.slice(entry.originalColumn)
+  }
+
+  it('leads to the code of a package with `sourceMap.vendor`', async () => {
+    expect(await buildMap({ vendor: true })).toBe("log('after');")
+  })
+})
+
 describe('build optimizer: ngServerMode', () => {
   function resolveBuildConfig(config: InlineConfig, mode = 'production') {
     return resolveConfig(
@@ -318,6 +363,7 @@ describe('build optimizer: ngServerMode', () => {
         logLevel: 'silent',
         mode,
         plugins: [
+          serverEnvironmentPlugin({ partial: false }),
           buildOptimizerPlugin({ jit: false, sourcemap: false, thirdPartySourcemaps: false }),
         ],
         ...config,
