@@ -438,6 +438,7 @@ const MEMBER_DECORATOR_REGEX =
 // `export default a` of an import.
 const EXPORT_NAME_REGEX = /\bexport\s*(?:\{|default\s+[\w$]+\s*(?:;|$))/m
 const IMPORT_REGEX = /\b(?:import|from)\b/
+const DERIVED_CLASS_REGEX = /\bclass\b[^{;]*\bextends\b/
 const TEMPLATE_REGEX = /\.html?$/
 const DTS_REGEX = /\.d\.[cm]?ts$/
 // A file the compiler can read a value from: TypeScript or JavaScript, `.d.ts` included.
@@ -2688,7 +2689,21 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           // `jit`), compiled or not: `main.ts` or `app.config.ts` may import a
           // partial library before any component.
           const importsJitCompiler = loadsJitCompiler && !id.startsWith('\0') && !isDtsFile(id)
-          if (!hasAngularDecorator && !mayNameSignals && !mayMissDecorator && !mayExportTypes) {
+          // With `useDefineForClassFields: false`, a derived class with fields
+          // needs the constructor `tsc` writes, or an Angular class that
+          // extends it here loses its dependencies.
+          const mayInheritConstructor =
+            !hasAngularDecorator &&
+            !mayExportTypes &&
+            !!pluginOptions.jit &&
+            DERIVED_CLASS_REGEX.test(code)
+          if (
+            !hasAngularDecorator &&
+            !mayNameSignals &&
+            !mayMissDecorator &&
+            !mayExportTypes &&
+            !mayInheritConstructor
+          ) {
             // Not compiled any more: it reads no other file through us.
             if (readerScriptDeps.has(id)) recordScriptDeps(id, [])
             failedFiles.delete(id)
@@ -2703,8 +2718,12 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             const result = await transformFile(
               code,
               id,
-              // The JIT transform returns a file without a decorator as it is.
-              { ...transformOptionsFor(id, !!options?.ssr, this as any), jit: false },
+              // The JIT transform only writes the constructors in a file
+              // without a decorator.
+              {
+                ...transformOptionsFor(id, !!options?.ssr, this as any),
+                jit: mayInheritConstructor,
+              },
               emptyResources().resources,
             )
             // Same as for a component below: watch the files the compiler

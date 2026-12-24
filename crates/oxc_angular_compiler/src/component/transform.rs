@@ -2605,7 +2605,8 @@ fn reads_enclosing(
             }
             // Bindings inside the metadata (`useFactory: (dep) => ...`) are not
             // the enclosing scope's. The class's own name is, but it only
-            // matters when the file has another binding of that name.
+            // matters when the file has another binding of that name, and for
+            // an NgModule that imports or exports itself.
             let span = scoping.symbol_span(symbol);
             if scoping.symbol_scope_id(symbol) == scoping.root_scope_id()
                 || (self.class_span.contains_inclusive(span)
@@ -5406,13 +5407,21 @@ fn transform_angular_file_jit(
     }
 
     if !has_angular_class {
-        // No Angular classes found, return source as-is
+        // Another transform strips the types. A class here can be the base of
+        // an Angular class of another file.
+        let edits = if source.contains("extends") && !uses_define_for_class_fields(options, path) {
+            super::inherited_constructor::inherited_constructor_edits(&parser_ret.program)
+        } else {
+            std::vec::Vec::new()
+        };
         if options.sourcemap {
-            let (code, map) = apply_edits_with_sourcemap(source, vec![], path);
+            let (code, map) = apply_edits_with_sourcemap(source, edits, path);
             result.code = code;
             result.map = map;
-        } else {
+        } else if edits.is_empty() {
             result.code = source.to_string();
+        } else {
+            result.code = apply_edits(source, edits);
         }
         return result;
     }
