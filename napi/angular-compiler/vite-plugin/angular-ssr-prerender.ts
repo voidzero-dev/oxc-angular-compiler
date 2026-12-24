@@ -59,6 +59,11 @@ export interface PrerenderOptions {
   baseHref: string
   /** Whether the bundle has source maps. */
   sourcemap: boolean
+  /**
+   * Whether a route for which @angular/ssr gives no page is an error, as since
+   * version 22.2 of the CLI. Older versions leave the page out.
+   */
+  needsAllPages: () => boolean
 }
 
 /** A route of the server routing configuration, as `routeTree.toObject()` gives it. */
@@ -85,6 +90,8 @@ export interface PrerenderResult {
   /** The routes of the app, for the manifest. */
   routes: RouteMetadata[]
   pages: Page[]
+  /** The routes without a page, when that is not an error. */
+  missing: string[]
 }
 
 /** The server bundle could not be loaded, so nothing of the app has run. */
@@ -112,7 +119,7 @@ interface ExtractedRoutes {
   routes: RouteMetadata[]
 }
 
-type RenderedPage = { url: string; content: string } | { url: string; error: string }
+type RenderedPage = { url: string; content: string | null } | { url: string; error: string }
 
 /**
  * The code of the worker thread. It runs as text, so it uses only its
@@ -264,7 +271,10 @@ async function prerenderWorker(
       try {
         const signal = AbortSignal.timeout(30_000)
         const response = await serverApp.handle(new Request(new URL(url, serverUrl), { signal }))
-        if (!response) throw new Error('The content returned was empty.')
+        if (!response) {
+          pages.push({ url, content: null })
+          continue
+        }
         const location = response.headers.get('Location')
         pages.push({ url, content: location ? redirectPage(location) : await response.text() })
       } catch (error: any) {
@@ -370,7 +380,12 @@ export async function prerender(options: PrerenderOptions): Promise<PrerenderRes
     documentBase: options.documentBase,
     sourcemap: options.sourcemap,
   }
-  const failed = (errors: string[]): PrerenderResult => ({ errors, routes: [], pages: [] })
+  const failed = (errors: string[]): PrerenderResult => ({
+    errors,
+    routes: [],
+    pages: [],
+    missing: [],
+  })
 
   const workers = [new PrerenderWorker(data)]
   try {
@@ -411,6 +426,7 @@ export async function prerender(options: PrerenderOptions): Promise<PrerenderRes
 
     const urls = prerenderRoutes.map(({ route }) => route)
     const contents = new Map<string, string>()
+    const missing: string[] = []
     const batches: string[][] = []
     const threads = workerCount(urls.length)
     const size = Math.max(1, Math.min(50, Math.ceil(urls.length / (threads * 4))))
@@ -427,8 +443,10 @@ export async function prerender(options: PrerenderOptions): Promise<PrerenderRes
               urls: batch,
             })
             for (const page of pages) {
-              if ('content' in page) contents.set(page.url, page.content)
-              else errors.push(renderError(page.url, page.error))
+              if ('error' in page) errors.push(renderError(page.url, page.error))
+              else if (page.content !== null) contents.set(page.url, page.content)
+              else if (!options.needsAllPages()) missing.push(page.url)
+              else errors.push(renderError(page.url, 'Error: The content returned was empty.'))
             }
           } catch (error) {
             // The worker thread is gone, with what it was rendering.
@@ -439,11 +457,13 @@ export async function prerender(options: PrerenderOptions): Promise<PrerenderRes
     )
     if (errors.length) return failed(errors)
 
-    const pages = urls.map((url): Page => ({
-      file: routeFile(url, options.documentBase),
-      asset: routeAsset(url, options.baseHref),
-      content: contents.get(url)!,
-    }))
+    const pages = urls
+      .filter((url) => contents.has(url))
+      .map((url): Page => ({
+        file: routeFile(url, options.documentBase),
+        asset: routeAsset(url, options.baseHref),
+        content: contents.get(url)!,
+      }))
     // `ng-app-shell`, without a slash and without the base href of the routes.
     const shell =
       appShellRoute === undefined
@@ -458,7 +478,7 @@ export async function prerender(options: PrerenderOptions): Promise<PrerenderRes
       const file = outputMode === 'static' ? 'index.html' : 'index.csr.html'
       if (!pages.some((page) => page.file === file)) pages.push({ file, asset: file, content })
     }
-    return { errors: [], routes, pages }
+    return { errors: [], routes, pages, missing }
   } finally {
     await Promise.all(workers.map((worker) => worker.stop()))
   }

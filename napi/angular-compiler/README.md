@@ -472,11 +472,12 @@ it does not look for them on its first request.
   it for its client-rendered routes, as the fallback page of the host. With
   `withAppShell()` a server gives the app shell for those routes, and it is the
   `index.html` of a static site that does not prerender `/`.
-- As with the CLI, an error in a route fails the build, `PrerenderFallback`
-  says what the server does with other parameters of a route, and other URLs
-  that only a `**` prerender route matches are a 404. The app can `fetch` its
-  API routes when `src/server.ts` exports `reqHandler`, and the files of the
-  client build.
+- As with the CLI, an error in a route fails the build (one of the router only
+  since Angular 22.2; before, the page is left out, with a warning),
+  `PrerenderFallback` says what the server does with other parameters of a
+  route, and other URLs that only a `**` prerender route matches are a 404. The
+  app can `fetch` its API routes when `src/server.ts` exports `reqHandler`, and
+  the files of the client build.
 - The client must be built first: `vite build --app` with `client` before the
   server in `environments`, or `vite build` and then `vite build --ssr` with the
   same `environments.client.build.outDir`.

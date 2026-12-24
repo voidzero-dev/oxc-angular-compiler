@@ -62,6 +62,8 @@ const SSR = `
         if (!this.allowStaticRouteRender) return null
       }
       const html = await app.render(path, request, () => page('index.server.html'))
+      // What @angular/ssr does after an error of the router.
+      if (html === null) return null
       return new Response(html, { status: route.status, headers: { 'content-type': 'text/html' } })
     }
   }

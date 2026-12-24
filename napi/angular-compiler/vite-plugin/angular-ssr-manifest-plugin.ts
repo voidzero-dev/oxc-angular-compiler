@@ -55,6 +55,7 @@ import {
   rebaseCssUrls,
 } from './critical-css.js'
 import { bodyStartTag, forEachStartTag } from './html-body-tag.js'
+import { installedAngularVersion } from './utils/angular-version.js'
 
 /**
  * Unsafe characters that need escaping in template literals.
@@ -1222,6 +1223,10 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
             documentBase: documentBase(page),
             baseHref: resolvedConfig.base || '/',
             sourcemap: !!output.sourcemap,
+            needsAllPages: () => {
+              const version = installedAngularVersion(environment.config.root)
+              return !version || version.major > 22 || (version.major === 22 && version.minor >= 2)
+            },
           })
         } catch (error) {
           if (!(error instanceof ServerLoadError)) throw error
@@ -1230,6 +1235,9 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
           )
         }
         if (result.errors.length) this.error(result.errors.join('\n\n'))
+        for (const route of result.missing) {
+          this.warn(`there is no page for the route '${route}': the content returned was empty.`)
+        }
 
         await addPrerendered(join(dir, manifestChunk), result)
         const { pages } = result

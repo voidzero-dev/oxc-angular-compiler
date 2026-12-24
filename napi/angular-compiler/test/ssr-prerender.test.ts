@@ -229,6 +229,31 @@ describe('prerendering', () => {
     }
     expect(html(pages)).toEqual(['index.html'])
 
+    // A route that the router cannot show, before and since the CLI's 22.2.
+    const files = {
+      'src/main.server.ts': app(
+        `{ route: '/', renderMode: RenderMode.Prerender },
+         { route: '/b', renderMode: RenderMode.Prerender }`,
+        `render: (path) => (path === '/b' ? null : 'page'),`,
+      ),
+    }
+    await expect(build(project(files), {})).rejects.toThrow(
+      `An error occurred while prerendering route '/b'.\n\nError: The content returned was empty.`,
+    )
+    const old = project({
+      ...files,
+      'node_modules/@angular/core/package.json': '{ "name": "@angular/core", "version": "22.1.9" }',
+    })
+    const messages = await build(old, {})
+    expect(messages).toEqual([
+      expect.stringContaining(
+        "there is no page for the route '/b': the content returned was empty",
+      ),
+      'Prerendered 1 static route.',
+    ])
+    expect(html(old)).toEqual(['index.csr.html', 'index.html'])
+    expect(ask(old, ['/', '/b'])).toEqual({ '/': 'page', '/b': null })
+
     // An error that nothing catches ends the worker.
     const crashes = project({
       'src/main.server.ts': app(
