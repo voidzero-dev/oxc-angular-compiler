@@ -673,6 +673,83 @@ import {{ deep, im, G, K, Tip, ReTip, LIST, pick, H, FWD }} from './barrel';
     }
 }
 
+/// NG3004: ngtsc's `assertEmittableInputType` for a function of another file.
+/// The error is at the type there.
+#[test]
+fn types_of_imported_transforms_are_exported() {
+    let dir = TempDir::new().unwrap();
+    let util = "import {Other} from './other';
+interface Internal { foo: boolean; }
+class Klass { foo = 1; }
+interface Listed { foo: boolean; }
+interface Aliased { foo: boolean; }
+export {Listed, Aliased as Renamed};
+export interface Wrap<T> { value: T; }
+export function plain(val: Internal) { return 1; }
+export function inner(val: {value: Internal}) { return 1; }
+export function generic(val: Wrap<Internal>) { return 1; }
+export function listed(val: Listed | Aliased) { return 1; }
+export function other(val: Other) { return 1; }
+export function klass(val: Klass) { return 1; }
+export function typeParam(val: <T>(x: T) => void) { return 1; }
+export function indexed(val: Internal['foo']) { return 1; }
+export function mapped(val: {[K in 'a' | 'b']: K}) { return 1; }
+export function query(val: typeof Klass) { return 1; }
+export function global(val: Partial<Wrap<string>>) { return 1; }
+export function self(this: Internal, val: string) { return 1; }
+export default function(val: Internal) { return 1; }
+";
+    create_test_file(dir.path(), "app/util.ts", util);
+    create_test_file(dir.path(), "app/other.ts", "export interface Other { x: 1 }");
+    for (transform_text, name) in [
+        ("plain", "Internal"),
+        ("inner", "Internal"),
+        ("generic", "Internal"),
+        ("listed", ""),
+        ("other", ""),
+        ("klass", "Klass"),
+        ("typeParam", "T"),
+        ("indexed", "Internal"),
+        ("mapped", "K"),
+        ("query", ""),
+        ("global", ""),
+        ("self", ""),
+        ("def", "Internal"),
+        ("util.plain", "Internal"),
+    ] {
+        let source = format!(
+            "import {{Directive, Input}} from '@angular/core';
+import * as util from './util';
+import def, {{plain, inner, generic, listed, other, klass, typeParam, indexed, mapped, query, global, \
+             self}} from './util';
+@Directive() export class A {{ @Input({{transform: {transform_text}}}) v!: number; }}
+"
+        );
+        let result = transform(&dir, &source, &resolve_options());
+        let errors: Vec<_> = result
+            .diagnostics
+            .iter()
+            .map(|d| {
+                let code = d.code.to_string();
+                let label = &d.labels.as_slice()[0];
+                let start = label.offset() as usize;
+                let text = &source[start..start + label.len() as usize];
+                (code, d.message.to_string(), d.help.as_ref().unwrap().to_string(), text)
+            })
+            .collect();
+        let path = dir.path().join("app").join("util.ts");
+        let path = path.to_string_lossy().replace('\\', "/");
+        let expected = (
+            "NG3004".to_string(),
+            format!("Unable to import type {name}."),
+            format!("The symbol is not exported from {path}."),
+            transform_text,
+        );
+        let expected = if name.is_empty() { vec![] } else { vec![expected] };
+        assert_eq!(errors, expected, "{transform_text}");
+    }
+}
+
 /// The checks of ngtsc's `parseDecoratorInputTransformFunction` on a function
 /// of another file. ngtsc points at the function there, Oxc at the use.
 #[test]

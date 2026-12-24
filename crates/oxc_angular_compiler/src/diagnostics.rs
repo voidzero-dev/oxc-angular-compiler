@@ -227,18 +227,20 @@ pub(crate) struct FatalError {
     pub(crate) span: Span,
     /// ngtsc's `relatedInformation`: other nodes of this file that explain it.
     related: Vec<(Span, String)>,
+    /// The message below `message` in ngtsc's `ts.DiagnosticMessageChain`.
+    help: Option<String>,
 }
 
 impl FatalError {
     #[cold]
     pub(crate) fn new(code: ErrorCode, message: impl Into<String>, span: Span) -> Self {
-        Self { code: Some(code), message: message.into(), span, related: Vec::new() }
+        Self { code: Some(code), message: message.into(), span, related: Vec::new(), help: None }
     }
 
     /// An error that ngtsc does not have.
     #[cold]
     pub(crate) fn without_code(message: impl Into<String>, span: Span) -> Self {
-        Self { code: None, message: message.into(), span, related: Vec::new() }
+        Self { code: None, message: message.into(), span, related: Vec::new(), help: None }
     }
 
     pub(crate) fn with_related(
@@ -248,6 +250,11 @@ impl FatalError {
         self.related.extend(related);
         self
     }
+
+    pub(crate) fn with_help(mut self, help: String) -> Self {
+        self.help = Some(help);
+        self
+    }
 }
 
 impl From<FatalError> for OxcDiagnostic {
@@ -255,6 +262,10 @@ impl From<FatalError> for OxcDiagnostic {
         let diagnostic = match error.code {
             Some(code) => ng_error(code, error.message),
             None => OxcDiagnostic::error(error.message),
+        };
+        let diagnostic = match error.help {
+            Some(help) => diagnostic.with_help(help),
+            None => diagnostic,
         };
         error
             .related

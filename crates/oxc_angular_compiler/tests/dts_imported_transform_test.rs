@@ -20,7 +20,6 @@ import {PkgType} from 'pkg';
 import Dflt from '../types';
 export interface Opts { a: 1 }
 export type Local = Opts | null;
-interface Hidden { b: 1 }
 export enum E { A }
 export function toNum(v: string | number | null): number { return Number(v); }
 export function toOpts(v: Opts | Array<Local>) { return v; }
@@ -31,7 +30,6 @@ export function toElement(v: ElementRef<HTMLElement> | Sig<Baz>) { return v; }
 export function toEnum(v: E) { return v; }
 export function toPkg(v: PkgType) { return v; }
 export function toNested(this: void, v: 'x' | "y", w?: Opts) { return v; }
-export function toHidden(v: Hidden) { return v; }
 "#,
     ),
     ("src/types.ts", "export * from './types2';\nexport default class DfltClass {}\n"),
@@ -60,7 +58,7 @@ fn accept_type(transform: &str, mode: CompilationMode, resolve: bool) -> (String
     }
     let source = format!(
         "import {{Directive, Input, booleanAttribute}} from '@angular/core';
-import {{toNum, toOpts as opts, toBar, toLocal, toDefault, toElement, toEnum, toPkg, toNested, toHidden}} from './lib/index';
+import {{toNum, toOpts as opts, toBar, toLocal, toDefault, toElement, toEnum, toPkg, toNested}} from './lib/index';
 import * as fns from './lib/fns';
 import {{fromPkg, fromPkgInner}} from 'pkg';
 @Directive({{selector: '[a]'}}) export class A {{ @Input({{transform: {transform}}}) a: any; }}
@@ -104,8 +102,6 @@ fn imported_transforms_are_typed() {
         ("fromPkg", "string | i1.PkgType", &["i1 pkg"]),
         ("fromPkgInner", "i1.Inner", &["i1 pkg"]),
         ("booleanAttribute", "unknown", &[]),
-        // An error in ngtsc, which can't write the type
-        ("toHidden", "unknown", &[]),
     ] {
         let expected = (ty.to_string(), imports.iter().map(ToString::to_string).collect());
         assert_eq!(accept_type(transform, CompilationMode::Partial, true), expected, "{transform}");

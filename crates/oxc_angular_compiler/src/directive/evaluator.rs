@@ -75,6 +75,17 @@ impl<'a> Deref for FileScope<'a> {
     }
 }
 
+/// Where a type that the `.d.ts` names has to be exported.
+#[derive(Clone, Copy)]
+enum ExportedBy {
+    /// At its declaration, in the file that is compiled.
+    Itself,
+    /// By another module, whose top level is exported without `export` too when
+    /// `exports_all`.
+    #[cfg(feature = "cross_file_elision")]
+    Module { exports_all: bool },
+}
+
 /// Everything declared at the top level of a file that the evaluator can
 /// resolve, and in the namespaces, functions and blocks around its classes.
 #[derive(Default)]
@@ -877,12 +888,21 @@ impl<'a> Declarations<'a> {
     /// `isStaticallyExported` doesn't hold for it (see
     /// [`Self::type_is_exported`]): in a namespace, when it isn't marked
     /// `export`. `None` too for a name the file doesn't declare as a type.
-    fn unexported_type(&self, block: Option<usize>, name: &str) -> Option<Span> {
+    ///
+    /// [`ExportedBy::Module`]: when the module doesn't export it under any
+    /// name (`findExportedNameOfNode`).
+    fn unexported_type(
+        &self,
+        block: Option<usize>,
+        name: &str,
+        exported_by: ExportedBy,
+    ) -> Option<Span> {
         let mut current = block;
         while let Some(b) = current {
             let namespace = self.blocks[b].namespace;
             if let Some((exported, declaration)) = self.blocks[b].scope.types.get(name) {
-                return (!exported).then_some(*declaration);
+                let is_exported = *exported && matches!(exported_by, ExportedBy::Itself);
+                return (!is_exported).then_some(*declaration);
             }
             // Exported from another body of the namespace.
             if self.blocks.iter().any(|o| {
@@ -894,7 +914,12 @@ impl<'a> Declarations<'a> {
             current = self.blocks[b].parent;
         }
         let (_, declaration) = self.types.get(name)?;
-        (self.type_is_exported(name) == Some(false)).then_some(*declaration)
+        let is_exported = match exported_by {
+            ExportedBy::Itself => self.type_is_exported(name) == Some(true),
+            #[cfg(feature = "cross_file_elision")]
+            ExportedBy::Module { exports_all } => exports_all || self.exported.contains(name),
+        };
+        (!is_exported).then_some(*declaration)
     }
 
     /// The declarations of the scope (a namespace block or the top level) the
@@ -3675,7 +3700,7 @@ impl<'s, 'a> Evaluator<'s, 'a> {
 // =============================================================================
 
 /// What ngtsc checks of the function an input `transform` names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransformFunction {
     /// Not a function: a class.
     #[cfg(feature = "cross_file_elision")]
@@ -3684,6 +3709,10 @@ pub enum TransformFunction {
     Overloaded,
     UntypedParameter,
     SpreadParameter,
+    /// The type of its first parameter names this type, which the file of the
+    /// function doesn't export. Only for a function of another file.
+    #[cfg(feature = "cross_file_elision")]
+    UnexportedType(String),
     Valid,
 }
 
@@ -3709,7 +3738,21 @@ impl TransformFunction {
             Value::Reference { kind: RefKind::Class(_), .. } => Some(Self::No),
             Value::Reference { name, kind: RefKind::Function(function, overloads) } => {
                 let def = FnDef::Function(consts.scope().first_declaration(name, function));
-                Some(Self::read(def, *overloads))
+                Some(match (Self::read(def, *overloads), def.first_param_type()) {
+                    (Self::Valid, Ok(Some(ty))) => {
+                        let mut check = UnexportedType::new(consts.scope(), def.span());
+                        check.exported_by = ExportedBy::Module {
+                            exports_all: consts.program().is_some_and(|program| {
+                                program.source_type.is_typescript_definition()
+                                    && crate::util::exports_every_declaration(program)
+                            }),
+                        };
+                        check.visit_ts_type(ty);
+                        let found = check.found.map(|(name, _)| name.to_string());
+                        found.map_or(Self::Valid, Self::UnexportedType)
+                    }
+                    (function, _) => function,
+                })
             }
             _ => None,
         }
@@ -3717,7 +3760,7 @@ impl TransformFunction {
 
     /// ngtsc's error, with whether it comes before the checks that look at
     /// the class of the input.
-    fn error(self) -> Option<(&'static str, bool)> {
+    fn error(&self) -> Option<(&'static str, bool)> {
         Some(match self {
             #[cfg(feature = "cross_file_elision")]
             Self::No => ("Input transform must be a function", true),
@@ -3729,6 +3772,8 @@ impl TransformFunction {
             Self::SpreadParameter => {
                 ("Input transform function first parameter cannot be a spread parameter", false)
             }
+            #[cfg(feature = "cross_file_elision")]
+            Self::UnexportedType(_) => return None,
             Self::Valid => return None,
         })
     }
@@ -3799,21 +3844,30 @@ pub(crate) fn transform_error<'a>(
         // are functions ngtsc can't name in the compiled file.
         Value::Reference { kind: RefKind::Import { local, named, target, .. }, .. } => {
             #[cfg(feature = "cross_file_elision")]
-            let error = target
-                .as_ref()
-                .zip(consts.resolver())
-                .and_then(|(target, resolver)| resolver.transform_function(target)?.error());
+            let function = target.as_ref().zip(consts.resolver()).and_then(|(target, resolver)| {
+                Some((target, resolver.transform_function(target)?))
+            });
             #[cfg(not(feature = "cross_file_elision"))]
-            let error: Option<(&str, bool)> = {
+            let function: Option<((), TransformFunction)> = {
                 let _ = target;
                 None
             };
+            let error = function.as_ref().and_then(|(_, function)| function.error());
             if let Some((message, true)) = error {
                 return wrong_type(message, node());
             }
             return clash().or_else(|| {
                 if local.is_none() && matches!(named, NamedBy::Nothing) {
                     return wrong_type("Input transform function could not be referenced", node());
+                }
+                #[cfg(feature = "cross_file_elision")]
+                if let Some((target, TransformFunction::UnexportedType(name))) = &function {
+                    // ngtsc has the error at the type, in the other file.
+                    let message = format!("Unable to import type {name}.");
+                    let file = target.file.replace('\\', "/");
+                    let reason = format!("The symbol is not exported from {file}.");
+                    let code = ErrorCode::ImportGenerationFailure;
+                    return Some(FatalError::new(code, message, node()).with_help(reason));
                 }
                 error.and_then(|(message, _)| wrong_type(message, node()))
             });
@@ -3869,14 +3923,11 @@ pub(crate) fn transform_error<'a>(
                 Value::Function(_) => scope.enclosing_type_parameters(def.span()),
                 _ => None,
             };
-            // Its types resolve where it's written, in a namespace or not.
-            let block = scope.block_at(def.span());
-            let mut check =
-                UnexportedType { scope, block, type_params: std::vec::Vec::new(), found: None };
+            let mut check = UnexportedType::new(scope, def.span());
             check.with_params(helper_params, |check| {
                 check.with_params(class_params, |check| check.visit_ts_type(ty));
             });
-            check.found.map(|declaration| {
+            check.found.map(|(_, declaration)| {
                 FatalError::new(
                     ErrorCode::SymbolNotExported,
                     "Symbol must be exported in order to be used as the type of an Input transform function",
@@ -3926,8 +3977,8 @@ pub fn value_node_span(value: &Value<'_>, expr_span: Span, scope: &FileScope<'_>
 
 /// Finds what ngtsc's `assertEmittableInputType` rejects in a transform's
 /// parameter type: a type reference whose name is a plain identifier that
-/// resolves to a declaration in this file that isn't exported, which can't be
-/// written into the `.d.ts`. A type parameter never is. `typeof X` and the
+/// resolves to a declaration in the file of the function that isn't exported,
+/// which can't be written into the `.d.ts`. A type parameter never is. `typeof X` and the
 /// left side of `X.Y` aren't type references, so they're never checked.
 struct UnexportedType<'s, 'a> {
     scope: &'s FileScope<'a>,
@@ -3935,11 +3986,25 @@ struct UnexportedType<'s, 'a> {
     block: Option<usize>,
     /// The type parameters in scope and their declarations, innermost last.
     type_params: std::vec::Vec<(&'a str, Span)>,
-    /// The declaration of the first one found.
-    found: Option<Span>,
+    exported_by: ExportedBy,
+    /// The name and the declaration of the first one found.
+    found: Option<(&'a str, Span)>,
 }
 
-impl<'a> UnexportedType<'_, 'a> {
+impl<'s, 'a> UnexportedType<'s, 'a> {
+    /// For a function at `span`: its types resolve where it's written, in a
+    /// namespace or not.
+    fn new(scope: &'s FileScope<'a>, span: Span) -> Self {
+        let block = scope.block_at(span);
+        Self {
+            scope,
+            block,
+            type_params: std::vec::Vec::new(),
+            exported_by: ExportedBy::Itself,
+            found: None,
+        }
+    }
+
     /// Visits `walk` with `params` in scope.
     fn with_params(
         &mut self,
@@ -3964,7 +4029,8 @@ impl<'a> Visit<'a> for UnexportedType<'_, 'a> {
             if self.found.is_none() {
                 self.found = type_param
                     .map(|(_, span)| *span)
-                    .or_else(|| self.scope.unexported_type(self.block, name));
+                    .or_else(|| self.scope.unexported_type(self.block, name, self.exported_by))
+                    .map(|declaration| (name, declaration));
             }
         }
         if let Some(args) = &reference.type_arguments {

@@ -28,7 +28,6 @@ use oxc_ast::ast::{
 use oxc_span::GetSpan;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::const_enums::exports_every_declaration;
 use super::modules::{FileFacts, FileId, FileSet, Loading, Searched};
 use super::{CrossFileAnalyzer, Inner, MAX_EXPORT_CHAIN};
 use crate::component::metadata::{ComponentScope, ImportedName, ScopeEntry, ScopeKind};
@@ -1416,7 +1415,7 @@ impl Inner {
 /// The exports and top-level bindings of `program`. Type-only ones are left
 /// out: no scope names an interface.
 pub(super) fn collect_file_exports(program: &Program<'_>, declaration_file: bool) -> FileExports {
-    let exports_all = declaration_file && exports_every_declaration(program);
+    let exports_all = declaration_file && crate::util::exports_every_declaration(program);
     let mut exports = FileExports::default();
     let export = |exports: &mut FileExports, name: &str, how: Export| {
         if !exports.named.contains_key(name) {
