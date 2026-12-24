@@ -1191,9 +1191,10 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   /**
    * What the styles of a module are compiled with. `plugin` is the context of
    * the hook that compiles it, if there is one. `imports` makes the module
-   * import the URLs of assets in dev, too.
+   * import the URLs of assets in dev, too. `source` is the text of the module.
    */
   function styleContextFor(
+    source: string,
     plugin?: Pick<Rolldown.PluginContext, 'resolve' | 'warn' | 'environment'>,
     imports = false,
   ): StyleContext {
@@ -1205,22 +1206,25 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     return {
       errors,
       config: styleConfigFor(plugin?.environment),
-      assets: new StyleAssets({
-        async resolve(url, importer) {
-          const resolved = viteServer?.pluginContainer
-            ? await viteServer.pluginContainer.resolveId(url, importer)
-            : await plugin?.resolve?.(url, importer, { skipSelf: true })
-          return resolved && !resolved.external ? resolved.id : undefined
+      assets: new StyleAssets(
+        {
+          async resolve(url, importer) {
+            const resolved = viteServer?.pluginContainer
+              ? await viteServer.pluginContainer.resolveId(url, importer)
+              : await plugin?.resolve?.(url, importer, { skipSelf: true })
+            return resolved && !resolved.external ? resolved.id : undefined
+          },
+          urlOf:
+            watchMode && !imports
+              ? (file) => devUrl(file, { root, base, origin: server?.origin })
+              : // The linker reads the styles of a library as string literals.
+                pluginOptions.compilationMode === 'partial'
+                ? dataUrl
+                : undefined,
+          warn: watchMode ? undefined : (message) => plugin?.warn(message),
         },
-        urlOf:
-          watchMode && !imports
-            ? (file) => devUrl(file, { root, base, origin: server?.origin })
-            : // The linker reads the styles of a library as string literals.
-              pluginOptions.compilationMode === 'partial'
-              ? dataUrl
-              : undefined,
-        warn: watchMode ? undefined : (message) => plugin?.warn(message),
-      }),
+        source,
+      ),
     }
   }
 
@@ -1682,7 +1686,6 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   ): Promise<string> {
     failedJitResources.delete(id)
     let source = inline?.source
-    const context = styleContextFor(plugin, true)
     if (source === undefined) {
       plugin.addWatchFile(stylePath)
       source = await readSource(stylePath).catch(() => {
@@ -1691,6 +1694,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         plugin.error(`Failed to read style: ${stylePath}`)
       })
     }
+    const context = styleContextFor(source, plugin, true)
     let css = source
     if (resolvedConfig) {
       try {
@@ -2450,7 +2454,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
                 styles: {},
                 processedStyles: resolvedConfig && [],
               }
-              const styleContext = styleContextFor()
+              const styleContext = styleContextFor(source)
               const { errors } = styleContext
               const attempted = new Set<string>()
               const readTemplate = async (url: string) => {
@@ -2743,7 +2747,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           // options, so it evaluates the URLs exactly as the transform does.
           const transformOptions = transformOptionsFor(id, !!options?.ssr, this as any)
 
-          const styleContext = styleContextFor(this)
+          const styleContext = styleContextFor(code, this)
 
           let { resources, dependencies } = mayHaveResourceUrls
             ? await resolveResources(code, id, transformOptions, styleContext)

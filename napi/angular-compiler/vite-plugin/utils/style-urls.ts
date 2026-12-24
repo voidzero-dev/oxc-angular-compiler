@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { SourceMap, type SourceMapPayload } from 'node:module'
@@ -25,15 +26,6 @@ const CSS_URL_REGEX =
 /** A URL that is not relative to the stylesheet: `/a.png`, `#id`, `data:…`, `//host/a.png`. */
 const NOT_RELATIVE_REGEX = /^(?:[/#]|[a-z][a-z\d+.-]*:|$)/i
 
-const TOKEN = '__OXC_STYLE_ASSET_'
-
-/**
- * A `url()` with a token in a JavaScript string. The minifier may have removed its quotes, or, in
- * an `image-set()`, the `url()` around them.
- */
-const TOKEN_URL_REGEX =
-  /url\((?:\\?["'])?__OXC_STYLE_ASSET_(\d+)__([^"'()\\]*)(?:\\?["'])?\)|\\?["']__OXC_STYLE_ASSET_(\d+)__([^"'()\\]*)\\?["']/g
-
 /**
  * The files that the component styles of one module refer to with relative `url()`s.
  *
@@ -45,9 +37,17 @@ const TOKEN_URL_REGEX =
  * then emits or inlines the file like any other.
  */
 export class StyleAssets {
-  readonly #files: string[] = []
+  /** One for each token: the module to import, and what follows its URL. */
+  readonly #assets: { id: string; postfix: string }[] = []
 
-  constructor(private readonly host: StyleAssetHost) {}
+  /** The start of what stands for a URL until `apply`. */
+  #token = ''
+
+  /** `source`: the text of the module. */
+  constructor(
+    private readonly host: StyleAssetHost,
+    private readonly source: string,
+  ) {}
 
   /** `css` of the stylesheet `importer` with its relative `url()`s replaced. */
   async rewrite(css: string, importer: string): Promise<string> {
@@ -64,31 +64,36 @@ export class StyleAssets {
 
   /** `code` of the module with the URLs it needs imported. */
   apply(code: string): string {
-    if (this.#files.length === 0) return code
+    if (this.#assets.length === 0) return code
     let prefix = '__ngStyleAsset'
     while (code.includes(prefix)) prefix = `_${prefix}`
-    const name = (index: string | number) => `${prefix}${index}`
-    const used = new Set<number>()
-    const applied = code.replaceAll(
-      TOKEN_URL_REGEX,
-      (_, inUrl?: string, urlPostfix?: string, inString?: string, stringPostfix?: string) => {
-        const index = (inUrl ?? inString)!
-        used.add(Number(index))
-        // A data URL can have single quotes.
-        const text = `\\"" + ${name(index)} + "${urlPostfix ?? stringPostfix}\\"`
-        return inUrl === undefined ? text : `url(${text})`
-      },
+    // The names of the imports that the code needs, by the module they are from.
+    const names = new Map<string, string>()
+    // Tokens are in CSS in a JavaScript string. The minifier may have removed the quotes of a
+    // `url()`, or, in an `image-set()`, the `url()` around them.
+    const token = `${this.#token}(\\d+)__`
+    const tokenUrl = new RegExp(
+      `url\\((?:\\\\?["'])?${token}(?:\\\\?["'])?\\)|\\\\?["']${token}\\\\?["']`,
+      'g',
     )
+    const applied = code.replaceAll(tokenUrl, (_, inUrl?: string, inString?: string) => {
+      const { id, postfix } = this.#assets[Number(inUrl ?? inString)]!
+      const name = names.get(id) ?? `${prefix}${names.size}`
+      names.set(id, name)
+      // The rest of a CSS string, inside a JavaScript string.
+      const rest = JSON.stringify(`${escapeCssString(postfix)}"`).slice(1, -1)
+      // In double quotes: a data URL can have single quotes.
+      const text = `\\"" + ${name} + "${rest}`
+      return inUrl === undefined ? text : `url(${text})`
+    })
     // Better no output than one that asks for a file of this name.
-    const left = applied.indexOf(TOKEN)
+    const left = applied.indexOf(this.#token)
     if (left !== -1) {
       const near = applied.slice(Math.max(left - 40, 0), left + 40)
       throw new Error(`The URL of a file in a component style was not replaced: ${near}`)
     }
     // Imports are hoisted: at the end, they leave the source map alone.
-    const imports = [...used].map(
-      (index) => `\nimport ${name(index)} from ${JSON.stringify(this.#files[index])};`,
-    )
+    const imports = [...names].map(([id, name]) => `\nimport ${name} from ${JSON.stringify(id)};`)
     return applied + imports.join('')
   }
 
@@ -109,11 +114,19 @@ export class StyleAssets {
       )
     }
     // Not inlined with a fragment (`sprite.svg#icon`), which a data URL cannot have in all browsers.
-    const id = `${normalizePath(file)}?${postfix.includes('#') ? 'no-inline&' : ''}url`
-    let index = this.#files.indexOf(id)
-    if (index === -1) index = this.#files.push(id) - 1
     // An inlined file has no use for a query either (`font.eot?v=1`).
-    return `${TOKEN}${index}__${postfix.includes('#') ? encodeURI(postfix) : ''}`
+    const hasFragment = postfix.includes('#')
+    const asset = {
+      id: `${normalizePath(file)}?${hasFragment ? 'no-inline&' : ''}url`,
+      postfix: hasFragment ? postfix : '',
+    }
+    this.#token ||= uniqueToken(this.source)
+    let index = this.#assets.findIndex(
+      ({ id, postfix }) => id === asset.id && postfix === asset.postfix,
+    )
+    if (index === -1) index = this.#assets.push(asset) - 1
+    // Without the fragment: in the CSS, preprocessors, the minifier and the compiler would see it.
+    return `${this.#token}${index}__`
   }
 
   async #findFile(path: string, importer: string): Promise<string | undefined> {
@@ -316,6 +329,22 @@ async function rebaseLightningUrls(
     config,
   )
   return code
+}
+
+/**
+ * The start of a token that a module with this `source` does not have. It has a hash of the source,
+ * so that no template or stylesheet of the module has it either.
+ */
+function uniqueToken(source: string): string {
+  const hash = createHash('sha256').update(source).digest('hex').slice(0, 8)
+  let token = `__OXC_STYLE_ASSET_${hash}_`
+  while (source.includes(token)) token = `_${token}`
+  return token
+}
+
+/** `text` for a CSS string in double quotes. */
+function escapeCssString(text: string): string {
+  return text.replace(/["\\]/g, '\\$&').replace(/\n/g, '\\a ')
 }
 
 function readText(file: string): string | undefined {
