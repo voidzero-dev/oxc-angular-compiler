@@ -64,6 +64,39 @@ export class A { x = 1 }
 export class B {}
 ";
 
+/// The hash of each component is of its own values.
+#[test]
+fn each_component_has_a_fingerprint() {
+    let classes = &["A", "B"];
+    let before = fingerprint(TWO, classes);
+    for (edited, changed) in [
+        (TWO.to_string(), [false; 2]),
+        (TWO.replace("<a></a>", "<a>x</a>"), [true, false]),
+        (TWO.replace(".a{}", ".c{}"), [true, false]),
+        (TWO.replace("<b></b>", "<b>x</b>"), [false, true]),
+        (TWO.replace("<b></b>", "<b>x</b>").replace(".a{}", ""), [true, true]),
+        (TWO.replace("x = 1", "x = 2"), [false; 2]),
+    ] {
+        let after = fingerprint(&edited, classes);
+        assert_eq!(after.components, classes);
+        let differs =
+            |index| after.component_fingerprints[index] != before.component_fingerprints[index];
+        assert_eq!([differs(0), differs(1)], changed, "{edited}");
+    }
+}
+
+/// A component in a value of another one is left out with it.
+#[test]
+fn a_component_in_a_value_of_another_one() {
+    let source = "@Component({
+  styles: [(() => { @Component({ template: 'x' }) class B {} return ''; })()],
+})
+export class A {}";
+    let classes = &["A", "B"];
+    assert!(same(source, &source.replace("'x'", "'y'"), classes));
+    assert!(!same(source, &source.replace("class A {}", "class A { a = 1 }"), classes));
+}
+
 #[test]
 fn an_edit_inside_template_or_styles_keeps_the_fingerprint() {
     let classes = &["A", "B"];
@@ -146,8 +179,14 @@ fn transform_reports_the_same_fingerprint() {
         Some(fingerprint_raw(&source, &["A", "B"]).fingerprint.as_str())
     );
 
+    let fingerprints = fingerprint_raw(&source, &["A", "B"]).component_fingerprints;
+    let components = result.hmr_components.iter();
+    let components: Vec<_> = components.map(|c| (&*c.class_name, &c.fingerprint)).collect();
+    assert_eq!(components, [("A", &fingerprints[0]), ("B", &fingerprints[1])]);
+
     let off = transform_angular_file(&allocator, "test.ts", &source, None, None);
     assert_eq!(off.hmr_fingerprint, None);
+    assert_eq!(off.hmr_components, []);
 }
 
 /// A `jit: true` component is not compiled AOT and gets no HMR update, so the

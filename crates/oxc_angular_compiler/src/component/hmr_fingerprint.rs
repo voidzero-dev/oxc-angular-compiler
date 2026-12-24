@@ -6,7 +6,8 @@
 //! equal, the edit stayed inside the `template:` / `styles:` values of its
 //! components, so an HMR update is enough. Anything else (the class body, an
 //! import, another decorator field) changes the fingerprint, and the page
-//! has to reload.
+//! has to reload. The fingerprint of each component, of what the first one
+//! leaves out of it, tells which of them to update.
 //!
 //! The fingerprint covers the whole source text with the inside of those
 //! values left out. Only the components the compiler compiled are looked at
@@ -34,6 +35,8 @@ pub struct ComponentHmrFingerprint {
     pub fingerprint: String,
     /// The class names whose `@Component` was read, in source order.
     pub components: Vec<String>,
+    /// For each of `components`, the hash of what is left out of it.
+    pub component_fingerprints: Vec<String>,
     /// The ranges left out of the fingerprint, in source order: the inside of
     /// each `template` / `styles` value, its quotes or brackets excluded.
     pub excluded: Vec<Span>,
@@ -53,12 +56,12 @@ pub fn component_hmr_fingerprint(
     class_names: &[&str],
 ) -> ComponentHmrFingerprint {
     if class_names.is_empty() || !source_fits(source) {
-        return fingerprint_with_exclusions(source, Vec::new(), Vec::new());
+        return ComponentHmrFingerprint::default().hash(source);
     }
     let source_type = SourceType::from_path(path).unwrap_or_default();
     let parser_ret = Parser::new(allocator, source, source_type).parse();
     if !parser_ret.diagnostics.is_empty() {
-        return fingerprint_with_exclusions(source, Vec::new(), Vec::new());
+        return ComponentHmrFingerprint::default().hash(source);
     }
     let consts = collect_string_consts(allocator, &parser_ret.program);
     let classes = crate::util::declared_classes(&parser_ret.program);
@@ -75,8 +78,7 @@ pub(super) fn hmr_fingerprint_of_classes(
     consts: &StringConsts<'_>,
     is_compiled: impl Fn(&str) -> bool,
 ) -> ComponentHmrFingerprint {
-    let mut components = Vec::new();
-    let mut excluded = Vec::new();
+    let mut result = ComponentHmrFingerprint::default();
     // Every class the transform compiles, nested ones too. A name two classes
     // declare compiles without HMR, so neither is read, nor is a `namespace`
     // member.
@@ -90,26 +92,27 @@ pub(super) fn hmr_fingerprint_of_classes(
         {
             continue;
         }
-        if collect_excluded_ranges(class, consts, &mut excluded) {
-            components.push(id.name.to_string());
+        if let Some(fingerprint) = read_component(class, source, consts, &mut result.excluded) {
+            result.components.push(id.name.to_string());
+            result.component_fingerprints.push(fingerprint);
         }
     }
-    excluded.sort_unstable_by_key(|span| span.start);
-    fingerprint_with_exclusions(source, components, excluded)
+    result.excluded.sort_unstable_by_key(|span| span.start);
+    result.hash(source)
 }
 
 /// Push the inside of each literal `template` / `styles` value in `class`'s
-/// `@Component({...})`. Returns whether the class has that decorator with an
-/// object literal argument.
-fn collect_excluded_ranges(
+/// `@Component({...})`, and return their hash. `None` when the class doesn't
+/// have that decorator with an object literal argument.
+fn read_component(
     class: &Class<'_>,
+    source: &str,
     consts: &StringConsts<'_>,
     excluded: &mut Vec<Span>,
-) -> bool {
-    let Some(decorator) = find_component_decorator(&class.decorators, consts) else {
-        return false;
-    };
-    let Some(config) = crate::directive::class_decorator_config(decorator) else { return false };
+) -> Option<String> {
+    let decorator = find_component_decorator(&class.decorators, consts)?;
+    let config = crate::directive::class_decorator_config(decorator)?;
+    let mut hash = Hash::default();
     for property in &config.properties {
         let ObjectPropertyKind::ObjectProperty(property) = property else { continue };
         // `get template() {}`, `styles() {}` and `{ styles }` name the field
@@ -138,38 +141,62 @@ fn collect_excluded_ranges(
         if literal.end > literal.start + 2 {
             excluded.push(Span::new(literal.start + 1, literal.end - 1));
         }
+        hash.write(&source.as_bytes()[literal.start as usize..literal.end as usize]);
+        hash.end();
     }
-    true
+    Some(hash.finish())
 }
 
-/// Hash `source` without `excluded` (sorted, non-overlapping).
-fn fingerprint_with_exclusions(
-    source: &str,
-    components: Vec<String>,
-    excluded: Vec<Span>,
-) -> ComponentHmrFingerprint {
-    // Two independently seeded 64-bit SipHashes plus the kept length. Both
-    // fingerprints of a comparison come from the same build, so the std
-    // hasher's fixed keys are enough; it is not meant to resist an attacker.
-    let mut first = DefaultHasher::new();
-    let mut second = DefaultHasher::new();
-    second.write_u64(0x9e37_79b9_7f4a_7c15);
-    let bytes = source.as_bytes();
-    let mut kept = 0usize;
-    let mut cursor = 0usize;
-    let mut write = |segment: &[u8]| {
-        first.write(segment);
-        second.write(segment);
-        kept += segment.len();
-    };
-    for span in &excluded {
-        write(&bytes[cursor..span.start as usize]);
-        cursor = span.end as usize;
+impl ComponentHmrFingerprint {
+    /// Hashes `source` without the excluded ranges, which are in order.
+    fn hash(mut self, source: &str) -> Self {
+        let bytes = source.as_bytes();
+        let mut hash = Hash::default();
+        let mut cursor = 0;
+        for span in &self.excluded {
+            // Of a component in a value of another one
+            if (span.start as usize) < cursor {
+                continue;
+            }
+            hash.write(&bytes[cursor..span.start as usize]);
+            cursor = span.end as usize;
+        }
+        hash.write(&bytes[cursor..]);
+        self.fingerprint = hash.finish();
+        self
     }
-    write(&bytes[cursor..]);
-    ComponentHmrFingerprint {
-        fingerprint: format!("{:016x}{:016x}-{kept:x}", first.finish(), second.finish()),
-        components,
-        excluded,
+}
+
+/// Two independently seeded 64-bit SipHashes plus the length. Both
+/// fingerprints of a comparison come from the same build, so the std
+/// hasher's fixed keys are enough; it is not meant to resist an attacker.
+struct Hash {
+    first: DefaultHasher,
+    second: DefaultHasher,
+    length: usize,
+}
+
+impl Default for Hash {
+    fn default() -> Self {
+        let mut second = DefaultHasher::new();
+        second.write_u64(0x9e37_79b9_7f4a_7c15);
+        Self { first: DefaultHasher::new(), second, length: 0 }
+    }
+}
+
+impl Hash {
+    fn write(&mut self, bytes: &[u8]) {
+        self.first.write(bytes);
+        self.second.write(bytes);
+        self.length += bytes.len();
+    }
+
+    /// Ends a part. The byte is in no UTF-8 text.
+    fn end(&mut self) {
+        self.write(&[0xff]);
+    }
+
+    fn finish(&self) -> String {
+        format!("{:016x}{:016x}-{:x}", self.first.finish(), self.second.finish(), self.length)
     }
 }

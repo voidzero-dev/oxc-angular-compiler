@@ -51,11 +51,27 @@ describe('componentHmrFingerprint', () => {
   it.each([
     ['a class member', SOURCE.replace('value = 1', 'value = 2')],
     ['the selector', SOURCE.replace("'app-first'", "'app-one'")],
-    ['a comment', SOURCE.replace("don't read", 'do not read')],
     ['the regex literal', SOURCE.replace('/[\'"`)}\\]]/', '/x/')],
+    ['a comment', SOURCE.replace("don't read", 'do not read')],
     ['templateUrl', SOURCE.replace("template: '<div>First</div>'", "templateUrl: './a.html'")],
   ])('changes the fingerprint for an edit to %s', (_what, edited) => {
     expect(fingerprint(edited)).not.toBe(fingerprint(SOURCE))
+  })
+
+  it('tells which of the components an edit changes', () => {
+    const { components, componentFingerprints: before } = componentHmrFingerprint(
+      SOURCE,
+      'app.component.ts',
+      CLASSES,
+    )
+    const changed = (edited: string) => {
+      const after = componentHmrFingerprint(edited, 'app.component.ts', CLASSES)
+      return components.filter((_, index) => before[index] !== after.componentFingerprints[index])
+    }
+    expect(changed(SOURCE)).toEqual([])
+    expect(changed(SOURCE.replace("don't read", 'do not read'))).toEqual([])
+    expect(changed(SOURCE.replace('color: red', 'color: blue'))).toEqual(['FirstComponent'])
+    expect(changed(SOURCE.replace("{{ 'Second' }}", '{{ 2 }}'))).toEqual(['SecondComponent'])
   })
 
   it('reads only the named classes', () => {
@@ -76,9 +92,36 @@ describe('componentHmrFingerprint', () => {
     const result = transformAngularFileSync(SOURCE, 'app.component.ts', { hmr: true })
     expect(result.errors).toEqual([])
     expect(result.hmrFingerprint).toBe(fingerprint(SOURCE))
+    const { componentFingerprints } = componentHmrFingerprint(SOURCE, 'app.component.ts', CLASSES)
+    expect(result.hmrComponents).toEqual([
+      { className: 'FirstComponent', fingerprint: componentFingerprints[0], styleUrls: [] },
+      { className: 'SecondComponent', fingerprint: componentFingerprints[1], styleUrls: [] },
+    ])
 
     const withoutHmr = transformAngularFileSync(SOURCE, 'app.component.ts', {})
     expect(withoutHmr.hmrFingerprint).toBeUndefined()
+    expect(withoutHmr.hmrComponents).toEqual([])
+  })
+
+  it('names the templates and stylesheets of each component as written', () => {
+    const source = SOURCE.replace("template: '<div>First</div>'", "templateUrl: './a.html'")
+      .replace('providers: [', "styleUrls: ['./b.css', 'c.css'], providers: [")
+      .replace('<span>', '<link rel="stylesheet" href="./d.css"><span>')
+    const templates = { './a.html': '<link rel="stylesheet" href="e.css">' }
+    const urls = ['./b.css', 'c.css', './d.css', 'e.css']
+    const styles = Object.fromEntries(urls.map((url) => [url, ['p { top: 0 }']]))
+    const { errors, hmrComponents } = transformAngularFileSync(
+      source,
+      'app.component.ts',
+      { hmr: true },
+      { templates, styles },
+    )
+    expect(errors).toEqual([])
+    expect(hmrComponents).toMatchObject([
+      { className: 'FirstComponent', templateUrl: './a.html', styleUrls: ['e.css'] },
+      { className: 'SecondComponent', styleUrls: ['./b.css', 'c.css', './d.css'] },
+    ])
+    expect(hmrComponents[1]!.templateUrl).toBeUndefined()
   })
 
   it('still reports componentDecorators (deprecated) for existing callers', () => {

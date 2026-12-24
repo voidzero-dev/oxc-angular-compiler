@@ -59,7 +59,7 @@ pub use metadata::{
 pub use namespace_registry::NamespaceRegistry;
 pub use transform::{
     CompiledComponent, ComponentHmrUpdate, ComponentHmrUpdateInput, ComponentResourceUrls,
-    HmrTemplateCompileOutput, HostMetadataInput, ImportInfo, ImportMap, InlineStyle,
+    HmrComponent, HmrTemplateCompileOutput, HostMetadataInput, ImportInfo, ImportMap, InlineStyle,
     LinkerHostBindingOutput, LinkerTemplateOutput, LinkerTemplateSyntax, ProcessedStyle,
     ResolvedResources, TemplateCompileOutput, TransformOptions, TransformResult, build_import_map,
     compile_component_hmr_update, compile_component_template, compile_for_hmr,

@@ -659,13 +659,16 @@ pub struct TransformResult {
     /// longer reads it and uses [`Self::hmr_fingerprint`] instead.
     pub component_decorators: IndexMap<String, String>,
 
-    /// For HMR: the fingerprint of the source with the inline `template` /
-    /// `styles` values of the compiled components left out (see
+    /// For HMR: the fingerprint of the source with the templates and styles of
+    /// the compiled components left out (see
     /// [`super::component_hmr_fingerprint`]). A build tool compares it with
     /// the fingerprint of the edited file, taken for the same class names:
-    /// when they are equal, only those values changed and an HMR update is
-    /// enough. `None` unless `hmr` is on.
+    /// when they are equal, only those changed and HMR updates are enough.
+    /// `None` unless `hmr` is on.
     pub hmr_fingerprint: Option<String>,
+
+    /// The compiled components, in source order. Empty unless `hmr` is on.
+    pub hmr_components: Vec<HmrComponent>,
 
     /// Compilation diagnostics (errors and warnings).
     pub diagnostics: Vec<OxcDiagnostic>,
@@ -5706,9 +5709,9 @@ fn transform_angular_file_aot(
     let lines = LineIndex::of_file(source);
     let mut inline_style_cmps: Vec<InlineStyleCmp<'_>> = Vec::new();
 
-    // The components compiled for HMR, whose inline template and styles the
-    // HMR fingerprint leaves out.
-    let mut hmr_compiled_classes: Vec<String> = Vec::new();
+    // The components compiled for HMR, whose templates and styles the HMR
+    // fingerprint leaves out.
+    let mut hmr_components: Vec<HmrComponent> = Vec::new();
 
     // One analyzer serves both cross-file features: the type-only scan for
     // import elision and, when resolve_imported_values is on, the resolver the
@@ -6133,16 +6136,20 @@ fn transform_angular_file_aot(
     if let Some(update) = &mut update {
         // Those of the file are not the update's.
         result.diagnostics.clear();
-        let fingerprint = super::hmr_fingerprint::hmr_fingerprint_of_classes(
+        let mut fingerprint = super::hmr_fingerprint::hmr_fingerprint_of_classes(
             &declared_classes,
             source,
             &string_consts,
             |name| update.compiled_class_names.contains(&name),
-        )
-        .fingerprint;
+        );
         update.same_source =
-            update.source_fingerprint.is_none_or(|expected| expected == fingerprint);
-        update.result.fingerprint = Some(fingerprint);
+            update.source_fingerprint.is_none_or(|expected| expected == fingerprint.fingerprint);
+        update.result.component_fingerprint = fingerprint
+            .components
+            .iter()
+            .position(|name| name == update.class_name)
+            .map(|index| fingerprint.component_fingerprints.swap_remove(index));
+        update.result.fingerprint = Some(fingerprint.fingerprint);
     }
     for site in &declared_classes {
         let class = site.class;
@@ -6919,7 +6926,21 @@ fn transform_angular_file_aot(
                                             .to_string(),
                                     );
                                 }
-                                hmr_compiled_classes.push(class_name);
+                                let style_urls = metadata.style_urls.iter();
+                                hmr_components.push(HmrComponent {
+                                    class_name,
+                                    fingerprint: String::new(),
+                                    template_url: metadata
+                                        .template_url
+                                        .as_ref()
+                                        .map(ToString::to_string),
+                                    style_urls: style_urls
+                                        .map(ToString::to_string)
+                                        .chain(
+                                            compilation_result.template_style_urls.iter().cloned(),
+                                        )
+                                        .collect(),
+                                });
                             }
 
                             // Track the decorator span to remove
@@ -8213,15 +8234,38 @@ fn transform_angular_file_aot(
                 &declared_classes,
                 source,
                 &string_consts,
-                |name| hmr_compiled_classes.iter().any(|compiled| compiled == name),
+                |name| hmr_components.iter().any(|compiled| compiled.class_name == name),
             )
         } else {
             super::component_hmr_fingerprint(allocator, path, source, &[])
         };
+        for component in &mut hmr_components {
+            let index =
+                fingerprint.components.iter().position(|name| *name == component.class_name);
+            component.fingerprint =
+                index.map(|at| fingerprint.component_fingerprints[at].clone()).unwrap_or_default();
+        }
+        result.hmr_components = hmr_components;
         result.hmr_fingerprint = Some(fingerprint.fingerprint);
     }
 
     result
+}
+
+/// What a compiled component has that an HMR update can change.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct HmrComponent {
+    /// The class name.
+    pub class_name: String,
+    /// The hash of its templates and styles, as written (see
+    /// [`super::ComponentHmrFingerprint::component_fingerprints`]). Only a
+    /// component with another one than before needs an update.
+    pub fingerprint: String,
+    /// Its `templateUrl`, as written.
+    pub template_url: Option<String>,
+    /// Its `styleUrl` / `styleUrls` entries, then the `href` of each stylesheet
+    /// `<link>` in its template, as written.
+    pub style_urls: Vec<String>,
 }
 
 /// Result of full component compilation including ɵcmp/ɵfac.
@@ -8830,9 +8874,9 @@ pub struct ComponentHmrUpdateInput<'s> {
     pub class_name: &'s str,
     /// The `hmr_fingerprint` of the source the running component was compiled
     /// from (see [`TransformResult::hmr_fingerprint`]). When given and this
-    /// source has another fingerprint, it differs outside the inline
-    /// `template` / `styles` values, so styles that come out empty are not
-    /// trusted to clear the live ones.
+    /// source has another fingerprint, it differs outside the templates and
+    /// styles, so styles that come out empty are not trusted to clear the live
+    /// ones.
     pub source_fingerprint: Option<&'s str>,
     /// The class names that fingerprint was taken for (the file's compiled
     /// components). Defaults to `class_name` alone.
@@ -8886,6 +8930,10 @@ pub struct ComponentHmrUpdate {
     /// [`super::component_hmr_fingerprint`] computes it. `None` when the
     /// source did not parse.
     pub fingerprint: Option<String>,
+
+    /// The [`HmrComponent::fingerprint`] of the class. `None` when the class is
+    /// not one of `compiled_class_names`, too.
+    pub component_fingerprint: Option<String>,
 
     /// Errors (and other diagnostics) of the parse and the compile.
     pub diagnostics: Vec<OxcDiagnostic>,

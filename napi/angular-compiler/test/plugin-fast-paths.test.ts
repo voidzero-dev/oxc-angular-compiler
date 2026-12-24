@@ -1209,6 +1209,7 @@ describe('@ng/component endpoint template options', () => {
     const server = await setupPlugin(plugin)
     const { code } = await transform(plugin, source, componentPath)
 
+    writeFileSync(templatePath, `${TEMPLATE}<i>c</i>`)
     await hotUpdate(plugin, templatePath, server)
     const body = await requestUpdateModule(server, `${componentPath}@WsComponent`)
     return { code, body }

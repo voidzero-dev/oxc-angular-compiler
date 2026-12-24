@@ -160,6 +160,13 @@ into one of these branches, mirroring Angular CLI's official behavior
 | Global stylesheet (no `styleUrl` owner)                              | any                                       | Vite default style HMR                    |
 | Anything in `node_modules/` or `*.spec.ts`                           | any                                       | ignore                                    |
 
+An update creates the views of its component again, so what is in them loses its
+state. Only the components that an edit changes something of are updated: none if
+a file is saved as it was, one if only its template is edited in a file with
+several components, and all that have a shared template or stylesheet. A file that
+the inline styles of a component import (a Sass partial) updates all components
+of the component's file.
+
 A template, stylesheet or script of the page that is created or deleted counts
 as an edit of it. Module runners of server environments (SSR) take no component
 updates: they load the app again for each of these changes. After one,

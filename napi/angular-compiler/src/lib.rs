@@ -1045,12 +1045,15 @@ pub struct TransformResult {
     #[napi(ts_type = "Record<string, string>")]
     pub component_decorators: IndexMap<String, String>,
 
-    /// For HMR (`hmr: true`): the fingerprint of the source with the inline
-    /// `template` / `styles` values of the compiled components left out.
+    /// For HMR (`hmr: true`): the fingerprint of the source with the templates
+    /// and styles of the compiled components left out.
     /// Compare it with `componentHmrFingerprint(newSource, filename,
     /// compiledClassNames).fingerprint` after an edit: equal means only those
-    /// values changed, so an HMR update is enough.
+    /// changed, so HMR updates are enough.
     pub hmr_fingerprint: Option<String>,
+
+    /// For HMR (`hmr: true`): the compiled components, in source order.
+    pub hmr_components: Vec<HmrComponent>,
 
     /// Compilation errors.
     pub errors: Vec<OxcError>,
@@ -1628,6 +1631,9 @@ pub struct ComponentHmrUpdateResult {
     /// parse.
     pub fingerprint: Option<String>,
 
+    /// The `HmrComponent.fingerprint` of the class in this source.
+    pub component_fingerprint: Option<String>,
+
     /// Parse and compile errors (and other diagnostics).
     pub errors: Vec<OxcError>,
 }
@@ -1696,6 +1702,7 @@ impl Task for CompileComponentHmrUpdateTask {
             missing_style_urls: update.missing_style_urls,
             unprocessed_styles: js_inline_styles(update.unprocessed_styles),
             fingerprint: update.fingerprint,
+            component_fingerprint: update.component_fingerprint,
             errors: js_errors(&self.filename, Source::File(&self.source), update.diagnostics),
         })
     }
@@ -1975,11 +1982,31 @@ pub fn extract_component_urls(
 /// The HMR fingerprint of a component file.
 #[napi(object)]
 pub struct ComponentHmrFingerprint {
-    /// Hash of the source with the inline `template` / `styles` values of the
-    /// named components left out (their quotes or brackets are kept).
+    /// Hash of the source with the templates and styles of the named components
+    /// left out.
     pub fingerprint: String,
     /// The named classes whose `@Component({...})` was read, in source order.
     pub components: Vec<String>,
+    /// For each of `components`, the hash of its templates and styles, as
+    /// written.
+    pub component_fingerprints: Vec<String>,
+}
+
+/// What a compiled component has that an HMR update can change.
+#[derive(Default)]
+#[napi(object)]
+pub struct HmrComponent {
+    /// The class name.
+    pub class_name: String,
+    /// The hash of its templates and styles, as written
+    /// (`ComponentHmrFingerprint.componentFingerprints`). After an edit, only a
+    /// component with another one needs an update.
+    pub fingerprint: String,
+    /// Its `templateUrl`, as written.
+    pub template_url: Option<String>,
+    /// Its `styleUrl` / `styleUrls` entries, then the `href` of each stylesheet
+    /// `<link>` in its template, as written.
+    pub style_urls: Vec<String>,
 }
 
 /// Take the HMR fingerprint of a component file, from one parse.
@@ -1992,7 +2019,7 @@ pub struct ComponentHmrFingerprint {
 ///
 /// The result equals `TransformResult.hmrFingerprint` for the same source
 /// and class names, so a build tool can compare the two to decide between an
-/// HMR update (equal: only those values changed) and a full reload.
+/// HMR update (equal: only those fields changed) and a full reload.
 ///
 /// # Errors
 ///
@@ -2013,7 +2040,11 @@ pub fn component_hmr_fingerprint(
             &class_names,
         )
     })?;
-    Ok(ComponentHmrFingerprint { fingerprint: result.fingerprint, components: result.components })
+    Ok(ComponentHmrFingerprint {
+        fingerprint: result.fingerprint,
+        components: result.components,
+        component_fingerprints: result.component_fingerprints,
+    })
 }
 
 /// Top-level declarations extracted from a TypeScript file for HMR.
@@ -2400,6 +2431,16 @@ impl Task for TransformAngularFileTask {
             style_updates: result.style_updates,
             component_decorators: result.component_decorators,
             hmr_fingerprint: result.hmr_fingerprint,
+            hmr_components: result
+                .hmr_components
+                .into_iter()
+                .map(|component| HmrComponent {
+                    class_name: component.class_name,
+                    fingerprint: component.fingerprint,
+                    template_url: component.template_url,
+                    style_urls: component.style_urls,
+                })
+                .collect(),
             errors,
             warnings: vec![],
             missing_link_urls: result.missing_link_urls,
