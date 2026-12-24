@@ -26,7 +26,7 @@ pub trait ExpressionResolver<'t, 'a> {
     ///
     /// This matters for a variable if its use is also what made upstream declare it, which
     /// [`Comments::declared_variable`] says. Upstream then gave the object that it keeps for the
-    /// variable, and [`wrapForTypeChecker`](TcbExpr::wrap_for_type_checker) changes that object.
+    /// variable, and `wrapForTypeChecker` of [`crate::ops::codegen::TcbExpr`] changes that object.
     /// From then on the variable is written with the parentheses and the span of this use:
     /// `(_t1 /*3,7*/)`.
     fn wrapped(&mut self, comments: Comments);
