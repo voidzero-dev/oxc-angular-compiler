@@ -2891,10 +2891,11 @@ fn initializer_apis_are_lowered(
 /// The `input()` fields of the jit-forced `@Component`/`@Directive` classes,
 /// which ngtsc's JIT `signalInputsTransform`
 /// (`initializer_api_transforms/input_function.ts`) gives an `@Input`
-/// decorator. It rebuilds the field with `member.name`, a string, before the
-/// signal `debugName` transform runs, so there `node.name.getText()` throws
-/// and the field keeps no `debugName`. `model()` and the query functions
-/// keep the name node, and a field with its own `@Input` is left alone.
+/// decorator. Before 22.3.0-next.3 it rebuilds the field with `member.name`, a
+/// string, before the signal `debugName` transform runs, so there
+/// `node.name.getText()` throws and the field keeps no `debugName`. `model()`
+/// and the query functions keep the name node (as `input()` does since then),
+/// and a field with its own `@Input` is left alone.
 fn jit_signal_input_fields(
     program: &oxc_ast::ast::Program<'_>,
     string_consts: &crate::directive::StringConsts<'_>,
@@ -5847,11 +5848,17 @@ fn transform_angular_file_aot(
     // decorator arguments printed again below (`ɵcmp`, `ɵsetClassMetadata`,
     // a JIT `__decorate`) are named too: their slices of the source take the
     // edits through this scope.
+    let unnamed_fields =
+        if options.angular_version.is_some_and(|v| v.jit_signal_inputs_have_transform()) {
+            jit_signal_input_fields(&parser_ret.program, &string_consts)
+        } else {
+            Default::default()
+        };
     let mut debug_names = signal_debug_name::collect_signal_debug_names(
         &parser_ret.program,
         source,
         semantic.scoping(),
-        &jit_signal_input_fields(&parser_ret.program, &string_consts),
+        &unnamed_fields,
         options.angular_version,
     );
     // A read of the file's own ambient `const enum` (`NS.E.K`, `G.A` of a

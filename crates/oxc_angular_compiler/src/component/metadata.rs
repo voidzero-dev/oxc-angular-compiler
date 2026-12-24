@@ -708,7 +708,8 @@ impl AngularVersion {
 
     /// Check if the JIT transform writes `transform: undefined` into the
     /// `Input` decorator of an `input()` field, not of a `model()` one (before
-    /// v22.3.0-next.3, checked against the published compilers).
+    /// v22.3.0-next.3, checked against the published compilers). The same
+    /// change keeps the name of the field, which its `debugName` is made of.
     pub fn jit_signal_inputs_have_transform(&self) -> bool {
         self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Next(3))).is_lt()
     }
