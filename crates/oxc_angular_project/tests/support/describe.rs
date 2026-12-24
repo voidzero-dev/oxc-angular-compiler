@@ -381,6 +381,52 @@ impl<'r> Describer<'r> {
         })
     }
 
+    /// A recording like that of the oracle, with the parts that this crate knows. `flattened` has all
+    /// fields.
+    pub fn all(&self) -> Value {
+        let project = self.project();
+        let is_directive = |&class: &ClassId| project.class(class).directive.is_some();
+        let sources = project.sources();
+        let directives =
+            sources.iter().flat_map(|&file| project.classes(file)).filter(is_directive);
+        let by_name = |describe: &dyn Fn(FileId) -> Value| -> Map<String, Value> {
+            sources.iter().map(|&file| (self.relative(file).to_owned(), describe(file))).collect()
+        };
+        json!({
+            "files": by_name(&|file| self.file(file)),
+            "classes": self
+                .reachable()
+                .iter()
+                .map(|&class| (self.key(class), self.entry(class)))
+                .collect::<Map<_, _>>(),
+            "scopes": directives
+                .map(|class| (self.key(class), self.component_scope(class)))
+                .collect::<Map<_, _>>(),
+            "references": by_name(&|file| self.references(file).into()),
+            "structuralDiagnostics":
+                sources.iter().flat_map(|&file| self.diagnostics(file, &|_| false)).collect::<Vec<_>>(),
+        })
+    }
+
+    /// All of a class.
+    fn entry(&self, class: ClassId) -> Value {
+        let mut entry = self.declaration(class);
+        let parts = [
+            ("directive", self.directive(class)),
+            ("flattened", self.flattened(class)),
+            ("resolvedHostDirectives", self.resolved_host_directives(class)),
+            ("pipe", self.pipe(class)),
+            ("ngModule", self.ng_module(class)),
+            ("scope", self.ng_module_scope(class)),
+        ];
+        for (name, part) in parts {
+            if let Some(part) = part {
+                entry[name] = part;
+            }
+        }
+        entry
+    }
+
     /// The metadata of a directive without that of its base classes.
     pub fn directive(&self, class: ClassId) -> Option<Value> {
         let own = self.registry.own_directive(class)?;
@@ -641,10 +687,20 @@ impl<'r> Describer<'r> {
         })
     }
 
-    /// The errors of a source file.
-    pub fn diagnostics(&self, file: FileId) -> Vec<Value> {
+    /// The errors of a source file. `cannot_import` says for which components a class of the scope
+    /// that their template uses cannot be imported.
+    pub fn diagnostics(
+        &self,
+        file: FileId,
+        cannot_import: &dyn Fn(&ClassRecord) -> bool,
+    ) -> Vec<Value> {
         let name = |file| self.relative(file);
-        let diagnostics = self.registry.diagnostics(file).into_iter().map(|diagnostic| {
+        let diagnostics = self.project().classes(file).flat_map(|class| {
+            let error = cannot_import(self.project().class(class))
+                .then(|| self.registry.import_error(class, &|_| true));
+            self.registry.class_diagnostics(class, error.flatten())
+        });
+        let diagnostics = diagnostics.map(|diagnostic| {
             let related = diagnostic.related.iter().map(|related| {
                 json!({
                     "file": name(related.file),

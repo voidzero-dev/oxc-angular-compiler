@@ -6,6 +6,7 @@
 
 use oxc_angular_project::ids::{ClassId, FileId};
 use oxc_angular_project::project::Project;
+use oxc_angular_project::record::ClassRecord;
 use serde_json::{Map, Value};
 
 use super::describe::{Describer, compact};
@@ -318,8 +319,11 @@ impl Comparer<'_> {
         /// from `NGMODULE_INVALID_DECLARATION` on. A list that is no list of classes is
         /// `VALUE_HAS_WRONG_TYPE`, which `oxc_angular_compiler` has for other values too, so it is
         /// not compared.
-        const CODES: [std::ops::RangeInclusive<i64>; 2] =
-            [-992_026..=-992_010, -996_999..=-996_001];
+        const CODES: [std::ops::RangeInclusive<i64>; 3] =
+            [-992_026..=-992_010, CANNOT_IMPORT..=CANNOT_IMPORT, -996_999..=-996_001];
+        /// `IMPORT_GENERATION_FAILURE`: the last error of a component. Only the recording says which
+        /// components have it, because it depends on what the template uses.
+        const CANNOT_IMPORT: i64 = -993_004;
         let is_compared = |diagnostic: &&Value| {
             let code = diagnostic["code"].as_i64().unwrap_or_default();
             CODES.iter().any(|codes| codes.contains(&code))
@@ -329,7 +333,14 @@ impl Comparer<'_> {
             let recorded = self.golden.list("structuralDiagnostics").iter();
             let recorded = recorded.filter(|diagnostic| diagnostic["file"] == name);
             let expected: Value = recorded.filter(is_compared).cloned().collect();
-            let actual = self.describer.diagnostics(self.file(name));
+            let cannot_import = |class: &ClassRecord| {
+                self.golden.list("structuralDiagnostics").iter().any(|diagnostic| {
+                    diagnostic["code"] == CANNOT_IMPORT
+                        && diagnostic["file"] == name
+                        && diagnostic["start"] == class.place.0.name.start
+                })
+            };
+            let actual = self.describer.diagnostics(self.file(name), &cannot_import);
             let actual: Value = actual.iter().filter(is_compared).cloned().collect();
             comparison.add(name, Some(&expected), Some(&actual));
         }

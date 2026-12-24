@@ -244,10 +244,17 @@ impl Project {
         targets.find_map(|target| self.find_export(target, name, trail))
     }
 
-    /// What a name in a file is. `None` if it leads nowhere: a module that is not found, or has no
-    /// such export.
-    pub fn resolve<'p>(&'p self, file: FileId, symbol: &'p SymbolRef) -> Option<Symbol<'p>> {
-        let (symbol, rest) = self.resolve_with(file, symbol, &mut |_| {})?;
+    /// What a name in the type of a file is. `None` if it leads nowhere: a module that is not found,
+    /// or has no such export.
+    pub fn resolve<'p>(&'p self, file: FileId, name: &'p SymbolRef) -> Option<Symbol<'p>> {
+        let (mut symbol, rest) = self.resolve_with(file, name, &mut |_| {})?;
+        // `getImportOfNamespacedIdentifier` only knows `import * as namespace`. The member of
+        // another namespace is not imported for upstream, so it is like a global.
+        let is_member = matches!(&name.root, Root::Import(import) if !name.path.is_empty()
+            && self.record(file)?.imports[*import as usize].imported.is_some());
+        if is_member && symbol.file != file {
+            symbol.owner = Owner::Ambient;
+        }
         rest.is_empty().then_some(symbol)
     }
 

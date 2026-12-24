@@ -3,6 +3,9 @@
 //! Owner of [`FileSystemHost`]: graph.
 
 use std::borrow::Cow;
+use std::path::Path;
+
+use oxc_angular_compiler::TypesResolver;
 
 /// Reads files and resolves module specifiers.
 ///
@@ -45,10 +48,19 @@ pub trait Host: Send + Sync {
 }
 
 /// The files on the disk, with the module resolution of a tsconfig.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct FileSystemHost {
-    /// The path of the tsconfig, for its `paths`, `baseUrl` and `customConditions`.
-    pub tsconfig: Option<String>,
+    resolver: TypesResolver,
+}
+
+impl FileSystemHost {
+    /// The files of the project of a tsconfig, whose `paths`, `baseUrl` and `customConditions` are
+    /// used. If the tsconfig only references others, it is the one of these that has the first of
+    /// the source files.
+    pub fn new(tsconfig: Option<&str>, sources: &[String]) -> Self {
+        let file = sources.first().map_or("", String::as_str);
+        Self { resolver: TypesResolver::new(tsconfig.map(Path::new), Path::new(file)) }
+    }
 }
 
 impl Host for FileSystemHost {
@@ -56,9 +68,12 @@ impl Host for FileSystemHost {
         std::fs::read_to_string(path).ok().map(Cow::Owned)
     }
 
-    /// Not ported yet: nothing is found.
-    fn resolve_module(&self, _specifier: &str, _from: &str) -> Option<String> {
-        None
+    fn resolve_module(&self, specifier: &str, from: &str) -> Option<String> {
+        self.resolver.resolve(specifier, from)
+    }
+
+    fn files_changed(&self) {
+        self.resolver.clear();
     }
 }
 
@@ -68,7 +83,7 @@ mod tests {
 
     #[test]
     fn resolves_the_url_of_a_template() {
-        let host = FileSystemHost::default();
+        let host = FileSystemHost::new(None, &[]);
         for (url, expected) in [
             ("a.html", "/src/app/a.html"),
             ("./a.html", "/src/app/a.html"),

@@ -142,7 +142,9 @@ fn resolves_modules() {
         ["errors", "inheritance", "modules", "references", "selectorless", "standalone", "typings"]
     {
         let golden = fixture(name);
-        let host = FileSystemHost { tsconfig: Some(golden.path(&format!("{name}/tsconfig.json"))) };
+        let sources: Vec<_> = golden.sources().map(|source| golden.path(source)).collect();
+        let tsconfig = golden.path(&format!("{name}/tsconfig.json"));
+        let host = FileSystemHost::new(Some(&tsconfig), &sources);
         for (file, entry) in golden.part("files") {
             for (specifier, target) in entry["imports"].as_object().into_iter().flatten() {
                 let expected = target.as_str().map(|target| golden.path(target));

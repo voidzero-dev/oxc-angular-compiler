@@ -11,12 +11,14 @@ use oxc_angular_binder::offsets::SourceRange;
 use oxc_angular_binder::property_mapping::{ClassPropertyMapping, InputOrOutput};
 
 use super::values::Resolved;
-use super::{ComponentScope, HostDirective, Registry};
+use super::{
+    ComponentScope, Dependency, DependencyKind, EmitInto, HostDirective, ImportFlags, Registry,
+};
 use crate::diagnostics::{Diagnostic, RelatedInformation};
 use crate::ids::{ClassId, FileId};
 use crate::inheritance::FlatDirective;
 use crate::project::Project;
-use crate::record::{DeferredImports, Expression, Place};
+use crate::record::{ClassRecord, DeferredImports, Expression, Place};
 use crate::reference::{Owner, Reference};
 
 // The codes of upstream's `ErrorCode`.
@@ -31,6 +33,7 @@ const HOST_DIRECTIVE_CONFLICTING_ALIAS: u32 = 2018;
 const HOST_DIRECTIVE_MISSING_REQUIRED_BINDING: u32 = 2019;
 const COMPONENT_UNKNOWN_DEFERRED_IMPORT: u32 = 2022;
 pub(super) const NGMODULE_INVALID_DECLARATION: u32 = 6001;
+const IMPORT_GENERATION_FAILURE: u32 = 3004;
 const NGMODULE_INVALID_IMPORT: u32 = 6002;
 const NGMODULE_INVALID_EXPORT: u32 = 6003;
 const NGMODULE_INVALID_REEXPORT: u32 = 6004;
@@ -165,20 +168,81 @@ impl<'p> Registry<'p> {
         RelatedInformation { file: class.file, range: self.class(class).place.0.name, message }
     }
 
-    /// The errors in what the classes of a source file list: `imports` that are not standalone,
-    /// declarations in two NgModules, host directives that are none.
-    ///
-    /// They are in the order of ngtsc, class by class. Those that the file alone decides, such as
-    /// `imports` of a component that is not standalone, come first.
+    /// The errors in the decorators of the classes of a source file, as far as no template is needed
+    /// to find them.
     pub fn diagnostics(&self, file: FileId) -> Vec<Diagnostic> {
+        let classes = self.project().classes(file);
+        classes.flat_map(|class| self.class_diagnostics(class, None)).collect()
+    }
+
+    /// The errors of one class in the order of ngtsc. First those that its file alone decides, such
+    /// as `imports` of a component that is not standalone, then those in what it lists: `imports`
+    /// that are not standalone, declarations in two NgModules, host directives that are none.
+    ///
+    /// Upstream stops at the first class that a component uses and cannot import, which is only
+    /// known once its template is bound. `import_error` is this error ([`Self::import_error`]), and
+    /// is there instead of the second kind.
+    pub fn class_diagnostics(
+        &self,
+        class: ClassId,
+        import_error: Option<Diagnostic>,
+    ) -> Vec<Diagnostic> {
         let mut diagnostics = Vec::new();
-        for class in self.project().classes(file) {
-            self.class_diagnostics(class, &mut diagnostics);
+        self.add_analysis_diagnostics(class, &mut diagnostics);
+        match import_error {
+            Some(error) => diagnostics.push(error),
+            None => self.add_resolve_diagnostics(class, &mut diagnostics),
         }
         diagnostics
     }
 
-    fn class_diagnostics(&self, class: ClassId, diagnostics: &mut Vec<Diagnostic>) {
+    /// The error if the compiled file of a component cannot import a directive or pipe that its
+    /// template uses (`assertSuccessfulReferenceEmission`). `is_used` says which of its scope it
+    /// uses.
+    pub fn import_error(
+        &self,
+        component: ClassId,
+        is_used: &dyn Fn(ClassId) -> bool,
+    ) -> Option<Diagnostic> {
+        let into = EmitInto::SourceFile(component.file);
+        let scope: Vec<&Dependency<'p>> = match self.component_scope(component)? {
+            ComponentScope::NgModule(ng_module) => {
+                let scope = self.ng_module_scope(*ng_module)?.compilation.as_ref()?;
+                scope.dependencies.iter().collect()
+            }
+            ComponentScope::Standalone(scope) => {
+                scope.dependencies.iter().chain(&scope.deferred_dependencies).collect()
+            }
+            ComponentScope::Selectorless(scope) => {
+                scope.dependencies.iter().map(|(_, dependency)| dependency).collect()
+            }
+        };
+        scope.into_iter().find_map(|dependency| {
+            let class = dependency.reference.class;
+            if class == component || dependency.kind == DependencyKind::NgModule || !is_used(class)
+            {
+                return None;
+            }
+            let error = self.emit_class(&dependency.reference, into, ImportFlags::default());
+            let reason = error.err()?;
+            let kind = ClassKind::of(self, class)?.name();
+            let ClassRecord { name, place, .. } = self.class(class);
+            Some(Diagnostic {
+                code: IMPORT_GENERATION_FAILURE,
+                file: component.file,
+                range: self.class(component).place.0.name,
+                message: format!("Unable to import {kind} {name}.\n  {reason}"),
+                related: vec![RelatedInformation {
+                    file: class.file,
+                    range: place.0.class,
+                    message: format!("The {kind} is declared here."),
+                }],
+            })
+        })
+    }
+
+    /// Those that `analyze` of the handlers finds.
+    fn add_analysis_diagnostics(&self, class: ClassId, diagnostics: &mut Vec<Diagnostic>) {
         let record = self.class(class);
         diagnostics.extend(record.errors.0.iter().map(|error| {
             Diagnostic {
@@ -197,9 +261,9 @@ impl<'p> Registry<'p> {
                     .collect(),
             }
         }));
-        if let Some(directive) = record.directive.as_deref() {
+        if record.directive.is_some() {
             let lists = self.directive_lists(class);
-            // The analysis stops at an unreadable host directive.
+            // It stops at an unreadable host directive.
             if let Some(error) = &lists.host_directive_error {
                 diagnostics.push(error.clone());
                 return;
@@ -207,6 +271,19 @@ impl<'p> Registry<'p> {
             let all = [&lists.imports, &lists.deferred_imports];
             let errors = all.into_iter().flatten().flat_map(|list| &list.errors);
             diagnostics.extend(errors.cloned());
+        }
+        if record.ng_module.is_some() {
+            // It stops at the first list with an error, which has all foreign declarations.
+            let lists = self.ng_module_lists(class);
+            let list = lists.all().into_iter().find(|list| list.has_errors);
+            diagnostics.extend(list.into_iter().flat_map(|list| &list.errors).cloned());
+        }
+    }
+
+    /// Those that `resolve` of the handlers finds. A class without metadata has none.
+    fn add_resolve_diagnostics(&self, class: ClassId, diagnostics: &mut Vec<Diagnostic>) {
+        if let Some(directive) = self.own_directive(class) {
+            let lists = self.directive_lists(class);
             if let Some(component) = directive.component.as_deref() {
                 if let (Some(list), Some(imports)) = (&lists.imports, &component.imports) {
                     self.validate_imports(class, imports, &list.references, false, diagnostics);
@@ -229,16 +306,10 @@ impl<'p> Registry<'p> {
                 self.validate_host_directives(class, origin, hosts, diagnostics);
             }
         }
-        if record.pipe.is_some() {
+        if self.pipe(class).is_some() {
             diagnostics.extend(self.duplicate_declaration(class));
         }
-        if let Some(ng_module) = record.ng_module.as_deref() {
-            let lists = self.ng_module_lists(class);
-            // The analysis stops at the first list with an error, which has all foreign declarations.
-            if let Some(list) = lists.all().into_iter().find(|list| list.has_errors) {
-                diagnostics.extend(list.errors.iter().cloned());
-                return;
-            }
+        if let Some(ng_module) = self.ng_module(class) {
             if let Some(bootstrap) = &ng_module.bootstrap {
                 self.validate_bootstrap(class, bootstrap, diagnostics);
             }
