@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use oxc_angular_binder::changes::Change;
-use oxc_angular_binder::directive_matching::CssSelector;
+use oxc_angular_binder::directive_matching::{CssSelector, is_explicit_ng_template};
 use oxc_angular_binder::nodes::NodeKey;
 use oxc_angular_binder::t2_api::{DirectiveOwner, ElementTrigger, ScopedNode, TemplateEntity};
 use oxc_angular_compiler::ast::r3::{
@@ -16,7 +16,7 @@ use oxc_angular_compiler::parser::html::split_ns_name;
 use rustc_hash::FxHashMap;
 
 use super::base::{AnyOp, QueuedOp};
-use super::bindings::{Claimed, inputs_of, is_explicit_ng_template, outputs_of};
+use super::bindings::{Claimed, inputs_of, outputs_of};
 use super::boundary::TcbBoundaryOp;
 use super::codegen::{TcbExpr, TcbIdentifier};
 use super::completions::TcbComponentContextCompletionOp;
@@ -510,7 +510,10 @@ impl Scope {
         node: &'t R3Template<'a>,
         directives: Option<&TcbDirectives<'t>>,
     ) {
-        if !tcb.config.check_type_of_ng_template_bindings || !is_explicit_ng_template(node) {
+        let config = tcb.config;
+        if !config.check_type_of_ng_template_bindings
+            || !is_explicit_ng_template(node.tag_name.as_deref(), config.changes)
+        {
             return;
         }
         let claimed = Claimed(directives.cloned());
@@ -788,8 +791,9 @@ impl Scope {
                     self.append_deep_schema_checks(tcb, &node.children);
                 }
                 R3Node::Template(node) => {
-                    if tcb.config.check_type_of_ng_template_bindings
-                        && is_explicit_ng_template(node)
+                    let config = tcb.config;
+                    if config.check_type_of_ng_template_bindings
+                        && is_explicit_ng_template(node.tag_name.as_deref(), config.changes)
                     {
                         let claimed =
                             Claimed(tcb.get_directives_of_node(DirectiveOwner::Template(node)));

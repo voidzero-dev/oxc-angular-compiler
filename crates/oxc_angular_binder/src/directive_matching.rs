@@ -62,7 +62,7 @@ fn is_i18n_attribute(name: &str) -> bool {
 }
 
 /// Whether a tag is `<ng-template>`, regardless of the namespace (`isNgTemplate`).
-pub(crate) fn is_ng_template(tag_name: &str) -> bool {
+pub fn is_ng_template(tag_name: &str) -> bool {
     split_ns_name(tag_name).1 == "ng-template"
 }
 

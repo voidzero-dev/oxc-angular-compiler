@@ -1,10 +1,10 @@
 //! Ported from `@angular/compiler`, `src/typecheck/ops/variables.ts`.
 
+use oxc_angular_binder::directive_matching::is_ng_template;
 use oxc_angular_binder::t2_api::DirectiveOwner;
 use oxc_angular_compiler::ast::r3::{R3Template, R3Variable};
 
 use super::base::TcbOp;
-use super::bindings::is_ng_template;
 use super::codegen::{
     Comments, TcbExpr, TcbIdentifier, declare_variable, push_span, push_var, statement_buffer,
 };

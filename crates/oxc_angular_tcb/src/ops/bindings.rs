@@ -7,9 +7,8 @@ use oxc_angular_binder::t2_api::{DirectiveOwner, ElementOrTemplate, MatchSource}
 use oxc_angular_compiler::AngularExpression;
 use oxc_angular_compiler::ast::expression::BindingType;
 use oxc_angular_compiler::ast::r3::{
-    R3BoundAttribute, R3BoundEvent, R3Template, R3TemplateAttr, R3TextAttribute,
+    R3BoundAttribute, R3BoundEvent, R3TemplateAttr, R3TextAttribute,
 };
-use oxc_angular_compiler::parser::html::split_ns_name;
 
 use super::codegen::{Comments, push_quoted};
 use super::context::{Context, TcbBindingConsumer, TcbDirectives};
@@ -101,17 +100,6 @@ pub(crate) fn outputs_of<'t, 'a>(node: DirectiveOwner<'t, 'a>) -> &'t [R3BoundEv
         DirectiveOwner::Directive(node) => &node.outputs,
         DirectiveOwner::HostElement(node) => &node.listeners,
     }
-}
-
-/// `isNgTemplate` of `ml_parser/tags.ts`.
-pub(crate) fn is_ng_template(tag_name: &str) -> bool {
-    split_ns_name(tag_name).1 == "ng-template"
-}
-
-/// Whether a template is an explicitly written `<ng-template>` element (as opposed to a structural
-/// directive's microsyntax which also gets converted into a template).
-pub(crate) fn is_explicit_ng_template(template: &R3Template<'_>) -> bool {
-    template.tag_name.as_deref().is_some_and(is_ng_template)
 }
 
 pub(crate) fn get_bound_attributes<'t, 'a>(
