@@ -3405,6 +3405,29 @@
    ]
  },
  {
+  "name": "type parameters without strictContextGenerics",
+  "changes": ["CopiesTypeParameters"],
+  "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true,\"strictContextGenerics\":false},\"files\":[\"lib.d.ts\",\"main.ts\",\"generic.ts\"]}",
+  "files": [
+   ["main.ts","import {\n  AnimationCallbackEvent, Component, CUSTOM_ELEMENTS_SCHEMA, Directive, EventEmitter, HostListener,\n  Input, Output, Pipe, TemplateRef, input, signal,\n} from '@angular/core';\nimport { NgForOf, NgIf } from '@angular/common';\nimport { Generic } from './generic';\n@Component({\n  selector: 'app-main',\n  imports: [Generic],\n  template: `<b [of]=\"1\"></b>`,\n})\nexport class Main {\n  \n}\n"],
+   ["generic.ts","import { Directive, Input } from '@angular/core';\nexport type Bound = { a: number };\n@Directive({ selector: '[of]' })\nexport class Generic<T extends Bound = Bound> { @Input() of!: T & Bound; }\n"]
+  ],
+  "reports": [
+    {
+     "from": "19.0.7",
+     "to": "21.0.9",
+     "diagnostics": [
+      {"code":2322,"category":"Error","file":"/main.ts","span":[346,2],"message":"Type 'number' is not assignable to type 'Bound'."}
+     ]
+    },
+    {
+     "from": "21.2.28",
+     "to": "22.3.4",
+     "diagnostics": []
+    }
+   ]
+ },
+ {
   "name": "constants in declaration files",
   "changes": ["NamedListsOfModules","BaseClassesInVariables"],
   "tsconfig": "{\"compilerOptions\":{\"target\":\"es2022\",\"module\":\"es2022\",\"moduleResolution\":\"bundler\",\"strict\":true,\"noLib\":true,\"experimentalDecorators\":true,\"types\":[]},\"angularCompilerOptions\":{\"strictTemplates\":true},\"files\":[\"lib.d.ts\",\"main.ts\",\"base.d.ts\",\"widgets.d.ts\"]}",

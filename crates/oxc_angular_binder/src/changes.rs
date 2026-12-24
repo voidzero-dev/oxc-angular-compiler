@@ -224,6 +224,10 @@ changes! {
     /// `declare const Base: typeof A; class B extends Base` has the metadata of `A` (a614bd23c).
     BaseClassesInVariables: next(22, 3, 0);
 
+    /// Without `strictContextGenerics`, the type parameters of directives are written as their
+    /// class has them. The names in them can mean nothing in the block (ab061a761).
+    CopiesTypeParameters: release(21, 2, 8), next(22, 0, 7);
+
     // Blocks of host bindings and events.
 
     /// `@HostListener` and `host` can listen to the outputs of the class itself (fb1fc823c).

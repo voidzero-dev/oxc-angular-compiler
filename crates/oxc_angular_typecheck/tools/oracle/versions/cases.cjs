@@ -852,6 +852,22 @@ const GROUPS = [group(Later)];
     },
   },
   {
+    name: 'type parameters without strictContextGenerics',
+    changes: ['CopiesTypeParameters'],
+    options: { angularCompilerOptions: { strictContextGenerics: false } },
+    files: {
+      'main.ts': component('<b [of]="1"></b>', {
+        imports: 'Generic',
+        before: "import { Generic } from './generic';",
+      }),
+      'generic.ts': `import { Directive, Input } from '@angular/core';
+export type Bound = { a: number };
+@Directive({ selector: '[of]' })
+export class Generic<T extends Bound = Bound> { @Input() of!: T & Bound; }
+`,
+    },
+  },
+  {
     name: 'constants in declaration files',
     changes: ['NamedListsOfModules', 'BaseClassesInVariables'],
     files: {

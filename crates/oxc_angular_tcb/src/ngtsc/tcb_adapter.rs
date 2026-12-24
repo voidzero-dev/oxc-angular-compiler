@@ -94,6 +94,11 @@ pub fn generate_adapted_type_check_block<'t, 'r: 't>(
     oob_recorder: &mut dyn OutOfBandDiagnosticRecorder,
     out: &mut String,
 ) -> Result<(), FatalError> {
+    let generic_context_behavior = if env.base.services.config.use_context_generic_type {
+        generic_context_behavior
+    } else {
+        TcbGenericContextBehavior::FallbackToAny
+    };
     let mut env = BlockEnvironment { env, class, generic_context_behavior };
     if let Some(host) = &class.bound_target.target.host {
         for &id in &host.directives {
@@ -185,9 +190,14 @@ impl<'t, 'r: 't> BlockEnvironment<'_, 't, '_, 'r> {
             .collect();
         let reference = self.extract_reference_metadata(&scoped.reference);
         let (services, into) = (self.env.base.services, self.env.base.context_file.into);
-        // The directive that we're processing is its own dependency
-        // so we should the same generic context behavior.
-        let generic_context_behavior = if class == component.class {
+        let config = services.config;
+        let generic_context_behavior = if !config.changes.has(Change::CopiesTypeParameters) {
+            TcbGenericContextBehavior::UseEmitter
+        } else if !config.use_context_generic_type {
+            TcbGenericContextBehavior::FallbackToAny
+        } else if class == component.class {
+            // The directive that we're processing is its own dependency
+            // so we should the same generic context behavior.
             self.generic_context_behavior
         } else {
             TcbGenericContextBehavior::UseEmitter
@@ -247,16 +257,13 @@ impl<'t, 'r: 't> BlockEnvironment<'_, 't, '_, 'r> {
     fn adapt_generics(
         &mut self,
         class: ClassId,
-        mut generic_context_behavior: TcbGenericContextBehavior,
+        generic_context_behavior: TcbGenericContextBehavior,
     ) -> Option<Generics<'t>> {
         let env = &mut self.env.base;
         let services = env.services;
         let record = services.emitter.class(class);
         if record.type_parameters.is_empty() {
             return None;
-        }
-        if !services.config.use_context_generic_type {
-            generic_context_behavior = TcbGenericContextBehavior::FallbackToAny;
         }
         let type_parameters = if generic_context_behavior == TcbGenericContextBehavior::UseEmitter
             && can_emit_type_parameters(services.emitter, class, env.context_file.into)
