@@ -350,10 +350,11 @@ impl AngularVersion {
         self.cmp_release(&Self::new(22, 3, 2)).is_ge()
     }
 
-    /// Check if the compiler still knows selectorless components, behind the
-    /// internal option `_enableSelectorless` (removed in v22.3.0-rc.0).
+    /// Check if the compiler knows selectorless components, behind the internal
+    /// option `_enableSelectorless` (v20.0.0-next.9+, removed in v22.3.0-rc.0).
     pub fn supports_selectorless(&self) -> bool {
-        self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Rc(0))).is_lt()
+        self.cmp_release(&Self::new(20, 0, 0).with_prerelease(Prerelease::Next(9))).is_ge()
+            && self.cmp_release(&Self::new(22, 3, 0).with_prerelease(Prerelease::Rc(0))).is_lt()
     }
 
     /// Check if `@Component.animations` can't be used with `animate.enter` and

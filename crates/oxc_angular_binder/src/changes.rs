@@ -359,6 +359,7 @@ impl Default for Changes {
 
 impl Change {
     const fn bit(self) -> u128 {
+        const { assert!(Self::ALL.len() <= u128::BITS as usize) };
         1 << self as u32
     }
 }

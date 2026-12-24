@@ -4,6 +4,7 @@
 
 mod ast;
 mod binding;
+mod changes;
 mod directive_matching;
 mod dom_element_schema;
 mod property_mapping;
