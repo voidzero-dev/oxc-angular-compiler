@@ -119,7 +119,8 @@ describe.each(Object.keys(LINKERS) as (keyof typeof LINKERS)[])('linked by %s', 
       },
       linker,
     )
-    expect(scope(m.App)).toEqual({ directives: ['D', 'App'], pipes: ['P'] })
+    // Like ngtsc, only what the template uses.
+    expect(scope(m.App)).toEqual({ directives: ['D'], pipes: ['P'] })
   })
 
   it('gives a standalone component the exports of an imported NgModule', async () => {
@@ -153,7 +154,7 @@ describe.each(Object.keys(LINKERS) as (keyof typeof LINKERS)[])('linked by %s', 
       },
       linker,
     )
-    expect(scope(m.App)).toEqual({ directives: ['D', 'App'], pipes: ['P'] })
+    expect(scope(m.App)).toEqual({ directives: ['D'], pipes: [] })
   })
 
   it('lists a class an imported NgModule also exports once', async () => {

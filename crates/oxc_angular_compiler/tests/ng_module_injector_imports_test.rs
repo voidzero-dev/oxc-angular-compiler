@@ -1207,9 +1207,9 @@ import { UCmp, Dir } from './dep';
 ",
             &[("M", Some("UCmp"))],
         );
+        let partial: String = partial.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(
-            partial
-                .contains("i0.ɵɵsetComponentScope(ACmp, () => [i1.UCmp, i1.Dir, ACmp], () => []);"),
+            partial.contains(r#"dependencies:[{kind:"component",type:i1.UCmp,selector:"u"}]"#),
             "{partial}"
         );
     }

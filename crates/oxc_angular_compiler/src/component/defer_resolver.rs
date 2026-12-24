@@ -519,13 +519,14 @@ pub(super) fn compile_defer_block_resolver<'a>(
                     &allocator,
                 ))
             }
-            Some(import) if import_map.contains_key(name) => {
+            Some(import) if import_map.contains_key(&import.name) => {
                 OutputExpression::WrappedNode(oxc_allocator::Box::new_in(
-                    WrappedNodeExpr { node_id: *name, source_span: Some(import.span) },
+                    WrappedNodeExpr { node_id: import.name, source_span: Some(import.span) },
                     &allocator,
                 ))
             }
-            _ => read_var(*name),
+            Some(import) => read_var(import.name),
+            None => read_var(*name),
         }));
     }
     let array = OutputExpression::LiteralArray(oxc_allocator::Box::new_in(

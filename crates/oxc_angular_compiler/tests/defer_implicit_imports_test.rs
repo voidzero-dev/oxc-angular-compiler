@@ -519,7 +519,7 @@ export class Parent {}
     let code = &transform_with(&dir, source, &partial_options()).code;
     assert!(
         compact(code).contains(
-            "dependencies:[{kind:\"directive\",type:LazyCmp,selector:\"*\"},{kind:\"directive\",type:more.OtherCmp,selector:\"*\"}]"
+            "dependencies:[{kind:\"component\",type:LazyCmp,selector:\"app-lazy\"},{kind:\"component\",type:more.OtherCmp,selector:\"app-other\"}]"
         ),
         "{code}"
     );
@@ -556,8 +556,9 @@ export class Parent {{}}
         );
         let code = &transform_with(&dir, &source, &partial_options()).code;
         assert!(
-            compact(code)
-                .contains("dependencies:[{kind:\"directive\",type:more.OtherCmp,selector:\"*\"}]"),
+            compact(code).contains(
+                "dependencies:[{kind:\"component\",type:more.OtherCmp,selector:\"app-other\"}]"
+            ),
             "{code}"
         );
         assert_lazy(code, "./lazy", "LazyCmp");
@@ -2219,7 +2220,7 @@ export class Parent {}
         ),
         "Output:\n{code}"
     );
-    assert!(compact.contains("dependencies:[{kind:\"directive\",type:OtherCmp"), "Output:\n{code}");
+    assert!(compact.contains("dependencies:[{kind:\"component\",type:OtherCmp"), "Output:\n{code}");
 }
 
 // --- Classes nested in a function count with the file's other components ---

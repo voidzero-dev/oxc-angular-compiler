@@ -29,7 +29,7 @@ use rustc_hash::FxHashMap;
 
 use super::const_enums::{EnumShape, enum_shape_of};
 use super::ng_module_scope::{
-    ExportNames, FileExports, ReadDeclaration, collect_file_exports, in_node_modules,
+    ExportNames, FileExports, ReadBindings, ReadDeclaration, collect_file_exports, in_node_modules,
 };
 use super::{CrossFileAnalyzer, ExportInfo, dts_lookup, exports_of, path_text, real_path};
 use crate::util::file_stamp::FileStamp;
@@ -121,6 +121,8 @@ struct File {
     export_names: OnceLock<Arc<ExportNames>>,
     /// Its classes and `const` lists that were looked at.
     declarations: Found<Arc<ReadDeclaration>>,
+    /// The inputs and outputs of its directives that were looked at.
+    bindings_of: Found<Arc<ReadBindings>>,
 }
 
 /// A map read far more often than it is written to.
@@ -372,6 +374,7 @@ impl Modules {
             loads: OnceLock::new(),
             export_names: OnceLock::new(),
             declarations: Found::default(),
+            bindings_of: Found::default(),
         });
         let mut ids = self.ids.write().unwrap_or_else(PoisonError::into_inner);
         // Another thread may have added it.
@@ -472,6 +475,20 @@ impl Modules {
         let file = self.file(file);
         let known = file.declarations.read().unwrap_or_else(PoisonError::into_inner);
         known.get(name).cloned()
+    }
+
+    /// The bindings of the directive `name` of `file`, once [`Self::add_bindings`] was given them.
+    pub(super) fn bindings_of(&self, file: FileId, name: &str) -> Option<Arc<ReadBindings>> {
+        let file = self.file(file);
+        let known = file.bindings_of.read().unwrap_or_else(PoisonError::into_inner);
+        known.get(name).cloned()
+    }
+
+    /// Keep `bindings`, of the directive `name` of `file` as it is on disk.
+    pub(super) fn add_bindings(&self, file: FileId, name: &str, bindings: &Arc<ReadBindings>) {
+        let file = self.file(file);
+        let mut known = file.bindings_of.write().unwrap_or_else(PoisonError::into_inner);
+        known.insert(name.into(), Arc::clone(bindings));
     }
 
     /// Keep `declaration`, `name` of `file` as it is on disk.

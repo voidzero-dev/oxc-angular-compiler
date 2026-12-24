@@ -26,6 +26,7 @@ pub(crate) mod lib_type_names;
 mod merged_namespaces;
 mod metadata;
 mod namespace_registry;
+mod partial_scope;
 mod scope_errors;
 pub(crate) mod signal_debug_name;
 mod source_locations;
