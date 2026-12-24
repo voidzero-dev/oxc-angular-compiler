@@ -16,8 +16,8 @@ export declare const __napiBindingTarget: 'native' | 'wasm32-wasi' | 'wasm32-was
  * compiled file imports, directly or not. Files compiled with the same
  * `ModuleCache` share that work; without one, each does it again.
  *
- * It is believed as it is: call `clear` when a file changes, appears or goes
- * away.
+ * It is believed as it is: call `evict` when the content of a file changes,
+ * and `clear` when one appears or goes away.
  */
 export declare class ModuleCache {
   constructor()
@@ -26,6 +26,13 @@ export declare class ModuleCache {
    * was known before.
    */
   clear(): void
+  /**
+   * Forget what the script at the absolute `path` held, whose content
+   * changed, and what was found out with it. Where imports lead stays
+   * known: for a `package.json`, as for a file that appeared or went away,
+   * call `clear`.
+   */
+  evict(path: string): void
 }
 
 /** Angular version for version-conditional behavior. */
@@ -102,6 +109,9 @@ export declare function compileClassMetadata(
  *
  * Resources the class needs but `resolvedResources` lacks come back in
  * `missingTemplateUrl` / `missingStyleUrls`: read them and call again.
+ *
+ * With the `moduleCache` of the transform, what that found out about the
+ * imports of the file is known already.
  */
 export declare function compileComponentHmrUpdate(
   source: string,
@@ -110,6 +120,7 @@ export declare function compileComponentHmrUpdate(
   options?: TransformOptions | undefined | null,
   resolvedResources?: ResolvedResources | undefined | null,
   hmrOptions?: ComponentHmrUpdateOptions | undefined | null,
+  moduleCache?: ModuleCache | undefined | null,
 ): Promise<ComponentHmrUpdateResult>
 
 /**
@@ -126,6 +137,7 @@ export declare function compileComponentHmrUpdateSync(
   options?: TransformOptions | undefined | null,
   resolvedResources?: ResolvedResources | undefined | null,
   hmrOptions?: ComponentHmrUpdateOptions | undefined | null,
+  moduleCache?: ModuleCache | undefined | null,
 ): ComponentHmrUpdateResult
 
 /**

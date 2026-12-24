@@ -1643,7 +1643,7 @@ pub struct CompileComponentHmrUpdateTask {
     source: String,
     filename: String,
     class_name: String,
-    options: Option<TransformOptions>,
+    options: RustTransformOptions,
     resolved_resources: Option<ResolvedResources>,
     hmr_options: Option<ComponentHmrUpdateOptions>,
 }
@@ -1656,8 +1656,7 @@ impl Task for CompileComponentHmrUpdateTask {
     fn compute(&mut self) -> napi::Result<Self::Output> {
         use oxc_angular_compiler::{ComponentHmrUpdateInput, compile_component_hmr_update};
 
-        let mut rust_options: RustTransformOptions = self.options.take().unwrap_or_default().into();
-        let rust_resources = convert_resources(self.resolved_resources.take(), &mut rust_options);
+        let rust_resources = convert_resources(self.resolved_resources.take(), &mut self.options);
         let hmr_options = self.hmr_options.take().unwrap_or_default();
         let compiled_class_names: Option<Vec<&str>> = hmr_options
             .compiled_class_names
@@ -1675,7 +1674,7 @@ impl Task for CompileComponentHmrUpdateTask {
                 &self.filename,
                 &self.source,
                 &input,
-                Some(&rust_options),
+                Some(&self.options),
                 rust_resources.as_ref(),
             )
         })
@@ -1728,6 +1727,9 @@ impl Task for CompileComponentHmrUpdateTask {
 ///
 /// Resources the class needs but `resolvedResources` lacks come back in
 /// `missingTemplateUrl` / `missingStyleUrls`: read them and call again.
+///
+/// With the `moduleCache` of the transform, what that found out about the
+/// imports of the file is known already.
 #[napi]
 pub fn compile_component_hmr_update(
     source: String,
@@ -1736,7 +1738,9 @@ pub fn compile_component_hmr_update(
     options: Option<TransformOptions>,
     resolved_resources: Option<ResolvedResources>,
     hmr_options: Option<ComponentHmrUpdateOptions>,
+    module_cache: Option<&ModuleCache>,
 ) -> AsyncTask<CompileComponentHmrUpdateTask> {
+    let options = ModuleCache::compiler_options(options, module_cache);
     AsyncTask::new(CompileComponentHmrUpdateTask {
         source,
         filename,
@@ -1760,7 +1764,9 @@ pub fn compile_component_hmr_update_sync(
     options: Option<TransformOptions>,
     resolved_resources: Option<ResolvedResources>,
     hmr_options: Option<ComponentHmrUpdateOptions>,
+    module_cache: Option<&ModuleCache>,
 ) -> napi::Result<ComponentHmrUpdateResult> {
+    let options = ModuleCache::compiler_options(options, module_cache);
     CompileComponentHmrUpdateTask {
         source,
         filename,
@@ -2335,8 +2341,8 @@ fn js_inline_styles(styles: Vec<oxc_angular_compiler::InlineStyle>) -> Vec<Inlin
 /// compiled file imports, directly or not. Files compiled with the same
 /// `ModuleCache` share that work; without one, each does it again.
 ///
-/// It is believed as it is: call `clear` when a file changes, appears or goes
-/// away.
+/// It is believed as it is: call `evict` when the content of a file changes,
+/// and `clear` when one appears or goes away.
 #[napi]
 #[derive(Default)]
 pub struct ModuleCache {
@@ -2357,6 +2363,17 @@ impl ModuleCache {
     pub fn clear(&self) {
         #[cfg(feature = "cross_file_elision")]
         self.modules.clear();
+    }
+
+    /// Forget what the script at the absolute `path` held, whose content
+    /// changed, and what was found out with it. Where imports lead stays
+    /// known: for a `package.json`, as for a file that appeared or went away,
+    /// call `clear`.
+    #[napi]
+    #[cfg_attr(not(feature = "cross_file_elision"), expect(unused_variables))]
+    pub fn evict(&self, path: String) {
+        #[cfg(feature = "cross_file_elision")]
+        self.modules.evict(std::path::Path::new(&path));
     }
 
     /// `options` for the compiler, with `cache` when there is one.

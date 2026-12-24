@@ -442,9 +442,10 @@ const TEMPLATE_REGEX = /\.html?$/
 const DTS_REGEX = /\.d\.[cm]?ts$/
 // A file the compiler can read a value from: TypeScript or JavaScript, `.d.ts` included.
 const SCRIPT_REGEX = /\.[cm]?[jt]sx?$/
+const JSON_REGEX = /\.json\w*$/
 const ANGULAR_COMPONENT_PREFIX = '@ng/component'
 const COMPONENT_MODULE_REGEX = /@ng\/component/
-// How long after the last compiled file the module cache is kept.
+// How long after a compiled file the next one is taken to be of the same page load.
 const MODULE_CACHE_IDLE_MS = 250
 
 // The `angularCompilerOptions` that are plugin options, too, and change what is compiled.
@@ -1077,18 +1078,32 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   // What the compiler finds out about the files compiled files import, shared
   // by the files of a build or a page load: without it, each file resolves its
   // imports and checks what they lead to again. It does not look at the disk
-  // for what it knows, so it is cleared on every file event and once nothing
-  // has been compiled for a moment (an event may be late or, for a file
-  // nobody watches, never come). Not in a build that Vite runs once, where
-  // the next `buildStart` does that.
+  // for what it knows. So a file event drops what it knows of that file, and
+  // all for a file that is new or gone. And all is cleared before the first
+  // file that is compiled after a moment without any (an event may be late or,
+  // for a file nobody watches, never come). Not in a build that Vite runs once,
+  // where the next `buildStart` does that.
+  //
+  // The updates of components go on with what the page was compiled with.
   const moduleCache = new ModuleCache()
-  let moduleCacheClears = 0
+  // How often it dropped something.
+  let moduleCacheChanges = 0
+  // Whether the next file that is compiled is of another page load.
+  let startsLoad = false
   let compiling = 0
   let idleTimer: ReturnType<typeof setTimeout> | undefined
 
   function clearModuleCache(): void {
-    moduleCacheClears++
+    moduleCacheChanges++
+    startsLoad = false
     moduleCache.clear()
+  }
+
+  // A `package.json` or tsconfig can change where all imports lead.
+  function evictFromModuleCache(file: string): void {
+    if (JSON_REGEX.test(file)) return clearModuleCache()
+    moduleCacheChanges++
+    moduleCache.evict(file)
   }
 
   // Keep what `moduleCache` knows while `work` runs.
@@ -1102,7 +1117,10 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         --compiling === 0 &&
         (resolvedConfig?.command !== 'build' || resolvedConfig.build?.watch)
       ) {
-        idleTimer = setTimeout(clearModuleCache, MODULE_CACHE_IDLE_MS)
+        idleTimer = setTimeout(() => {
+          if (viteServer && pluginOptions.liveReload) startsLoad = true
+          else clearModuleCache()
+        }, MODULE_CACHE_IDLE_MS)
         idleTimer.unref?.()
       }
     }
@@ -1111,11 +1129,15 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   // Run a compiler call with the shared module cache. When a file changes
   // meanwhile, run it again without: the result may hold what was known of
   // the file before.
-  function withModuleCache<T>(call: (modules?: ModuleCache) => Promise<T>): Promise<T> {
+  function withModuleCache<T>(
+    call: (modules?: ModuleCache) => Promise<T>,
+    isUpdate = false,
+  ): Promise<T> {
     return keepModuleCache(async () => {
-      const clears = moduleCacheClears
+      if (startsLoad && !isUpdate) clearModuleCache()
+      const changes = moduleCacheChanges
       const result = await call(moduleCache)
-      return clears === moduleCacheClears ? result : await call()
+      return changes === moduleCacheChanges ? result : await call()
     })
   }
 
@@ -1149,8 +1171,9 @@ export function angular(options: PluginOptions = {}): Plugin[] {
 
   // Drop what is cached from a changed file. Called by `watchChange` and
   // `handleHotUpdate`; running twice for one event is harmless.
-  function invalidateCachedFile(file: string): void {
-    clearModuleCache()
+  function invalidateCachedFile(file: string, isEdit: boolean): void {
+    if (isEdit) evictFromModuleCache(file)
+    else clearModuleCache()
 
     // Every file event starts a new HMR cycle for compiled styles, before
     // anything can preprocess one (see `compiledStyles`).
@@ -2653,16 +2676,21 @@ export function angular(options: PluginOptions = {}): Plugin[] {
 
               const compiledClassNames = [...(componentsByFile.get(fileId) ?? [])]
               const compile = () =>
-                compileComponentHmrUpdate(
-                  source,
-                  fileId,
-                  className,
-                  transformOptionsFor(fileId, false),
-                  resources as unknown as ResolvedResources,
-                  {
-                    sourceFingerprint: componentFingerprintCache.get(fileId),
-                    compiledClassNames,
-                  },
+                withModuleCache(
+                  (modules) =>
+                    compileComponentHmrUpdate(
+                      source,
+                      fileId,
+                      className,
+                      transformOptionsFor(fileId, false),
+                      resources as unknown as ResolvedResources,
+                      {
+                        sourceFingerprint: componentFingerprintCache.get(fileId),
+                        compiledClassNames,
+                      },
+                      modules,
+                    ),
+                  true,
                 )
               // The class's inline styles, new ones or with a changed import.
               const compileInlineStyles = async (inline: InlineStyle[]) => {
@@ -3220,7 +3248,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       // Vitest), so the caches must be cleared here too, or a watch re-run
       // reads the old template or stylesheet.
       watchChange(id, change) {
-        invalidateCachedFile(id)
+        invalidateCachedFile(id, change?.event === 'update')
         if (change?.event !== 'update') renewImports?.()
         // Also the files compiled from the changed one. `handleHotUpdate` only
         // does that for an edit, not for a new or a deleted file. The
@@ -3249,13 +3277,13 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         watchedFiles.clear()
         for (const event of ['change', 'add', 'unlink']) {
           watcher.on(event, (file: string) => {
-            invalidateCachedFile(file)
+            invalidateCachedFile(file, event === 'change')
             if (viteServer) invalidateModules(readersOf(file), viteServer)
           })
         }
       },
       async handleHotUpdate(ctx) {
-        invalidateCachedFile(ctx.file)
+        invalidateCachedFile(ctx.file, true)
         // Before any branch, and with `liveReload` off too: whatever reload
         // follows must compile the files that read this one again.
         const file = normalizePath(ctx.file)

@@ -1351,3 +1351,82 @@ describe('first HMR update of a component', () => {
     expect(spies.compileComponentHmrUpdate).toHaveBeenCalledTimes(1)
   })
 })
+
+describe('what an HMR update reads of other files', () => {
+  async function setup(name: string, files: Record<string, string>) {
+    const dir = join(appDir, `update-reads-${name}`)
+    mkdirSync(join(dir, 'e'), { recursive: true })
+    const write = (file: string, content: string) => writeFileSync(join(dir, file), content)
+    for (const [file, content] of Object.entries(files)) write(file, content)
+    write('read.component.html', '<p>0</p>')
+    const componentPath = join(dir, 'read.component.ts')
+    const source = `
+      import { Component } from '@angular/core';
+      import { E } from './e';
+      @Component({
+        selector: 'app-read',
+        templateUrl: './read.component.html',
+        providers: [{ provide: 'e', useValue: E.A }],
+      })
+      export class ReadComponent {}
+    `
+    writeFileSync(componentPath, source)
+
+    const plugin = getAngularPlugin()
+    const server = await setupPlugin(plugin)
+    const compile = async () => (await transform(plugin, source, componentPath)).code
+    let edits = 0
+    return {
+      write,
+      compile,
+      report: (file: string, event: 'create' | 'update' | 'delete') =>
+        callPluginHook(plugin.watchChange, normalizePath(join(dir, file)), { event }),
+      /** The update after an edit of the template. */
+      update: async () => {
+        write('read.component.html', `<p>${++edits}</p>`)
+        await hotUpdate(plugin, join(dir, 'read.component.html'), server)
+        const body = await requestUpdateModule(server, `${componentPath}@ReadComponent`)
+        expect(body).toContain(`${edits}`)
+        return body
+      },
+    }
+  }
+
+  const enumOf = (value: number) => `export const enum E { A = ${value} }\n`
+  const read = (value: number) => `useValue:${value}}`
+
+  it('is what the page was compiled with, until an event for one', async () => {
+    const { write, compile, report, update } = await setup('change', {
+      'e.ts': "export { E } from './e/value'\n",
+      'e/value.ts': enumOf(11),
+    })
+    expect(await compile()).toContain(read(11))
+
+    write('e/value.ts', enumOf(22))
+    // Longer than the files of a page load are apart
+    await new Promise((resolve) => setTimeout(resolve, 600))
+    expect(await update()).toContain(read(11))
+    await report('e/value.ts', 'update')
+    expect(await update()).toContain(read(22))
+
+    // The next page load looks at the files again.
+    write('e/value.ts', enumOf(33))
+    await vi.waitFor(async () => expect(await compile()).toContain(read(33)), {
+      timeout: 5000,
+      interval: 400,
+    })
+    expect(await update()).toContain(read(33))
+  })
+
+  it('is of the files that are there after one is created or deleted', async () => {
+    const { write, compile, report, update } = await setup('create', { 'e/index.ts': enumOf(11) })
+    expect(await compile()).toContain(read(11))
+
+    write('e.ts', enumOf(22))
+    await report('e.ts', 'create')
+    expect(await update()).toContain(read(22))
+    rmSync(join(appDir, 'update-reads-create', 'e.ts'))
+    await report('e.ts', 'delete')
+    expect(await update()).toContain(read(11))
+  })
+})

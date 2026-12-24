@@ -90,8 +90,10 @@ transformAngularFile(
 ```
 
 With `resolveImportedValues`, a `ModuleCache` keeps what the compiler finds out
-about the imports of a file for the next ones. It does not look at the disk
-again: call its `clear()` when a file changes.
+about the imports of a file for the next ones, and for `compileComponentHmrUpdate`.
+It does not look at the disk again: call its `evict(path)` when the content of a
+script changes, and its `clear()` when a file is created or deleted, or for a
+`package.json`.
 
 #### Errors
 

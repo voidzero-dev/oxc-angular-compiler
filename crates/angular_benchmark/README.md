@@ -37,6 +37,7 @@ inputs that take longest.
 | `extract-urls`              | `extract_component_resource_urls`                                 |
 | `hmr-fingerprint`           | the fingerprint of the code outside components                    |
 | `hmr-update`                | the update module of a component's template                       |
+| `hmr-update+shared-modules` | the same, with one `ModuleCache` that drops each edited file      |
 | `styles`                    | style encapsulation: as written, minified, and for older browsers |
 | `link`, `optimize`          | the linker and the build optimizer over FESM bundles              |
 | `dts-inject`                | the `.d.ts` declarations                                          |

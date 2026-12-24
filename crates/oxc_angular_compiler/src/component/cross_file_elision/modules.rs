@@ -43,8 +43,8 @@ static FILE_FACTS: LazyLock<Mutex<StampedFacts>> = LazyLock::new(Mutex::default)
 #[derive(Default)]
 struct StampedFacts {
     files: FxHashMap<String, (FileStamp, Arc<FileFacts>)>,
-    /// How often [`ModuleCache::clear`] forgot them. What was read before the
-    /// last time is not kept.
+    /// How often a [`ModuleCache`] forgot some of them. What was read before
+    /// the last time is not kept.
     cleared: u64,
 }
 
@@ -122,6 +122,47 @@ struct File {
     declarations: Found<Arc<ReadDeclaration>>,
 }
 
+impl File {
+    /// Forgets what was found out with the content of the files `changed`,
+    /// which have one of these `names`. This is the file `id`.
+    fn evict(&mut self, id: FileId, changed: &FileSet, names: &[&str]) {
+        let known = self.declarations.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if changed.contains(id) {
+            self.facts.take();
+            self.loads.take();
+            self.export_names.take();
+            known.clear();
+            return;
+        }
+        if self.export_names.get().is_some_and(|names| names.reads(changed)) {
+            self.export_names.take();
+        }
+        known.retain(|_, declaration| !declaration.reads(changed, names));
+    }
+}
+
+/// The last part of `path`.
+fn file_name(path: &str) -> &str {
+    path.rsplit(std::path::is_separator).next().unwrap_or(path)
+}
+
+/// A hash of the last part of `path`, the same in any case.
+fn name_hash(path: &str) -> u32 {
+    let name = path.as_bytes().rsplit(|byte| matches!(byte, b'/' | b'\\')).next();
+    name.unwrap_or_default().iter().fold(0, |hash: u32, byte| {
+        (hash.rotate_left(5) ^ u32::from(byte.to_ascii_lowercase())).wrapping_mul(0x9e37_79b9)
+    })
+}
+
+/// Whether the last part of `path` is `name`, in any case.
+pub(super) fn is_named(path: &str, name: &str) -> bool {
+    let path = path.as_bytes();
+    path.len().checked_sub(name.len()).is_some_and(|start| {
+        path[start..].eq_ignore_ascii_case(name.as_bytes())
+            && (start == 0 || std::path::is_separator(path[start - 1].into()))
+    })
+}
+
 /// A map read far more often than it is written to.
 type Found<T> = RwLock<FxHashMap<Box<str>, T>>;
 
@@ -177,6 +218,11 @@ pub(super) struct Modules {
     dirs: RwLock<FxHashMap<Box<OsStr>, Arc<Dir>>>,
     ids: RwLock<FxHashMap<Box<str>, FileId>>,
     files: RwLock<Vec<Arc<File>>>,
+    /// The [`name_hash`] of each of `files`.
+    names: RwLock<Vec<u32>>,
+    /// Those of `files` that something is known of that was found out with the
+    /// content of others: `export_names` or `declarations`.
+    derived: Mutex<FileSet>,
 }
 
 impl Modules {
@@ -215,6 +261,8 @@ impl Modules {
             dirs: RwLock::default(),
             ids: RwLock::default(),
             files: RwLock::default(),
+            names: RwLock::default(),
+            derived: Mutex::default(),
         }
     }
 
@@ -367,6 +415,7 @@ impl Modules {
         *ids.entry(path.into()).or_insert_with(|| {
             let mut files = self.files.write().unwrap_or_else(PoisonError::into_inner);
             files.push(file);
+            self.names.write().unwrap_or_else(PoisonError::into_inner).push(name_hash(path));
             FileId(u32::try_from(files.len() - 1).expect("fewer than 2^32 files"))
         })
     }
@@ -450,6 +499,7 @@ impl Modules {
         let read = || {
             // An analyzer of its own records the files looked at.
             let analyzer = CrossFileAnalyzer::over(Arc::clone(self));
+            self.derived.lock().unwrap_or_else(PoisonError::into_inner).insert(id);
             Arc::new(analyzer.inner.export_names_on_disk(&file.path))
         };
         Arc::clone(file.export_names.get_or_init(read))
@@ -470,6 +520,7 @@ impl Modules {
         name: &str,
         declaration: &Arc<ReadDeclaration>,
     ) {
+        self.derived.lock().unwrap_or_else(PoisonError::into_inner).insert(file);
         let file = self.file(file);
         let mut known = file.declarations.write().unwrap_or_else(PoisonError::into_inner);
         known.insert(name.into(), Arc::clone(declaration));
@@ -486,6 +537,43 @@ impl Modules {
             let real = real_path(Path::new(&*file.path));
             if *real == *file.path { id } else { self.id(&real) }
         })
+    }
+
+    /// The files that are the one with this [`real_path`]: that path, or one
+    /// through a link or in another case.
+    fn files_at(&self, real: &str) -> FileSet {
+        // A link to a file has another name only in `fileReplacements`: other
+        // paths come from the resolver, which reads those.
+        let mut ids: Vec<FileId> = {
+            let hash = name_hash(real);
+            let names = self.names.read().unwrap_or_else(PoisonError::into_inner);
+            let ids = (0..).map(FileId).zip(&*names);
+            ids.filter(|(_, name)| **name == hash).map(|(id, _)| id).collect()
+        };
+        ids.extend(self.replacements.values().map(|path| self.id(&path_text(path))));
+        let mut found = FileSet::default();
+        for id in ids {
+            let file = self.file(id);
+            if *file.path == *real || *self.file(self.real(id, &file)).path == *real {
+                found.insert(id);
+            }
+        }
+        found
+    }
+
+    /// Forgets what is known of the content of the files `changed`. Where
+    /// modules lead does not depend on it.
+    fn evict(&mut self, changed: &FileSet, names: &[&str]) {
+        let files = self.files.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let mut stale = self.derived.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        stale.extend(changed);
+        for id in stale.iter() {
+            match Arc::get_mut(&mut files[id.0 as usize]) {
+                Some(file) => file.evict(id, changed, names),
+                // Only a user of the modules has one, and there is none.
+                None => debug_assert!(false, "a file is in use"),
+            }
+        }
     }
 
     /// The paths of `files`, without those of packages, which are no files
@@ -509,9 +597,10 @@ pub(super) struct Loading {
 ///
 /// Without one, each compiled file resolves its modules and checks the files
 /// they lead to again. With one, what one file looked up is known to the
-/// next, on any thread. It is believed until [`Self::clear`], so the caller
-/// has to call that when a file changes, appears or goes away (a tsconfig is
-/// the exception: it is checked for each file).
+/// next, on any thread. It is believed, so the caller has to call
+/// [`Self::evict`] when the content of a file changes, and [`Self::clear`]
+/// when a file appears or goes away (a tsconfig is the exception: it is
+/// checked for each file).
 #[derive(Clone, Default)]
 pub struct ModuleCache(Arc<Mutex<Vec<CachedModules>>>);
 
@@ -530,6 +619,37 @@ impl ModuleCache {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).clear();
         let mut known = FILE_FACTS.lock().unwrap_or_else(PoisonError::into_inner);
         known.files.clear();
+        known.cleared += 1;
+    }
+
+    /// Forget what the file at the absolute `path`, a script whose content
+    /// changed, held, and what was found out with it: of the files that
+    /// re-export it, of the NgModules and lists that name its classes or read
+    /// its values. Where modules lead stays known.
+    ///
+    /// The same as [`Self::clear`] while a file is being compiled, for a file
+    /// of a package, whose readers are not all known, and for one at a path
+    /// with a link in it, which may be what changed.
+    pub fn evict(&self, path: &Path) {
+        let real = real_path(path);
+        if Path::new(&real) != path || in_node_modules(&real) {
+            return self.clear();
+        }
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut paths = vec![real.clone()];
+        all.retain_mut(|cached| {
+            let changed = cached.modules.files_at(&real);
+            let others = changed.iter().map(|id| cached.modules.path(id));
+            paths.extend(others.filter(|path| *path != real));
+            let names: Vec<_> = paths.iter().map(|path| file_name(path)).collect();
+            // A file being compiled keeps what it uses.
+            let modules = Arc::get_mut(&mut cached.modules);
+            modules.map(|modules| modules.evict(&changed, &names)).is_some()
+        });
+        let mut known = FILE_FACTS.lock().unwrap_or_else(PoisonError::into_inner);
+        for path in &paths {
+            known.files.remove(path);
+        }
         known.cleared += 1;
     }
 
@@ -570,7 +690,7 @@ impl std::fmt::Debug for ModuleCache {
 }
 
 /// A set of files, one bit for each.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct FileSet(Vec<u64>);
 
 impl FileSet {
@@ -587,6 +707,10 @@ impl FileSet {
 
     pub(super) fn contains(&self, file: FileId) -> bool {
         self.0.get((file.0 / 64) as usize).is_some_and(|word| word & (1 << (file.0 % 64)) != 0)
+    }
+
+    pub(super) fn intersects(&self, other: &Self) -> bool {
+        self.0.iter().zip(&other.0).any(|(word, other)| word & other != 0)
     }
 
     pub(super) fn extend(&mut self, other: &Self) {
@@ -641,5 +765,63 @@ mod tests {
         ModuleCache::default().clear();
         let after = FileFacts::read(path).unwrap();
         assert!(!Arc::ptr_eq(&before, &after), "read again");
+    }
+
+    fn modules_of(cache: &ModuleCache) -> Arc<Modules> {
+        cache.modules(None, None, || Modules::new(None, FxHashMap::default()))
+    }
+
+    fn facts_of<const N: usize>(cache: &ModuleCache, paths: [&Path; N]) -> [Arc<FileFacts>; N] {
+        let modules = modules_of(cache);
+        paths.map(|path| modules.facts(modules.id(path.to_str().unwrap())).unwrap())
+    }
+
+    /// The files `names` in a new directory, by the paths an event has.
+    fn write<const N: usize>(names: [&str; N]) -> (tempfile::TempDir, [PathBuf; N]) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = PathBuf::from(real_path(dir.path()));
+        let paths = names.map(|name| {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "export const a = 1;").unwrap();
+            path
+        });
+        (dir, paths)
+    }
+
+    #[test]
+    fn an_edit_forgets_the_facts_of_the_file_only() {
+        let (_dir, [a, b]) = write(["a.ts", "b.ts"]);
+        let cache = ModuleCache::default();
+        let before = facts_of(&cache, [&a, &b]);
+        cache.evict(&a);
+        let after = facts_of(&cache, [&a, &b]);
+        assert!(!Arc::ptr_eq(&before[0], &after[0]), "read again");
+        assert!(Arc::ptr_eq(&before[1], &after[1]), "still known");
+
+        // A file being compiled goes on with what it has, and the next one starts anew.
+        let in_use = modules_of(&cache);
+        cache.evict(&a);
+        assert!(!Arc::ptr_eq(&in_use, &modules_of(&cache)));
+        assert!(!Arc::ptr_eq(&after[0], &facts_of(&cache, [&a])[0]));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_edit_of_a_file_that_is_read_through_a_link() {
+        let (_dir, [a, _]) = write(["real/a.ts", "real/b.ts"]);
+        let link = a.parent().unwrap().with_file_name("link");
+        std::os::unix::fs::symlink(a.parent().unwrap(), &link).unwrap();
+        let [linked_a, linked_b] = [link.join("a.ts"), link.join("b.ts")];
+        let cache = ModuleCache::default();
+        let before = facts_of(&cache, [&linked_a, &linked_b]);
+        cache.evict(&a);
+        let after = facts_of(&cache, [&linked_a, &linked_b]);
+        assert!(!Arc::ptr_eq(&before[0], &after[0]), "read again");
+        assert!(Arc::ptr_eq(&before[1], &after[1]), "still known");
+
+        // The link itself may have changed.
+        cache.evict(&linked_a);
+        assert!(!Arc::ptr_eq(&after[1], &facts_of(&cache, [&linked_b])[0]));
     }
 }

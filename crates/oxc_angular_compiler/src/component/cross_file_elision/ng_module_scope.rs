@@ -124,6 +124,19 @@ pub(super) struct ReadDeclaration {
     read: FileSet,
 }
 
+impl ReadDeclaration {
+    /// Whether it was read with one of the files `changed`, which have one of
+    /// these `names`. (Of the files read for values only the paths are known.)
+    pub(super) fn reads(&self, changed: &FileSet, names: &[&str]) -> bool {
+        self.read.intersects(changed)
+            || self.values.iter().any(|file| {
+                // Without the `?query` of the specifier
+                let file = file.split_once('?').map_or(&**file, |(path, _)| path);
+                names.iter().any(|name| super::modules::is_named(file, name))
+            })
+    }
+}
+
 /// What a component brings into an NgModule's injector through its
 /// imports (ngtsc's `mayExportProviders`).
 #[derive(Debug)]
@@ -221,6 +234,13 @@ pub(super) struct ExportNames {
     names: FxHashMap<Decl, String>,
     /// The files looked at.
     read: FileSet,
+}
+
+impl ExportNames {
+    /// Whether one of the files `changed` was looked at.
+    pub(super) fn reads(&self, changed: &FileSet) -> bool {
+        self.read.intersects(changed)
+    }
 }
 
 /// Memoized reads of [`Inner`]'s scope queries.

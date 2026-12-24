@@ -233,31 +233,52 @@ pub fn project(label: &str, root: &std::path::Path, inputs: &Arc<[Input]>) -> Ve
             Output::Text(format!("{} {:?}", result.fingerprint, result.components))
         }),
     );
-    let options = cross_file(plugin_options(root, true), tsconfig);
+    add("hmr-update", hmr_updates(cross_file(plugin_options(root, true), tsconfig.clone()), None));
+    let modules = ModuleCache::default();
     add(
-        "hmr-update",
-        Box::new(move |input| {
-            if !input.text.contains("@Component") {
-                return Output::Text(String::new());
-            }
-            let options = options(input);
-            let mut text = String::new();
-            // The dev server asks for one component at a time.
-            for class_name in class_names(&input.text) {
-                let update = compile_component_hmr_update(
-                    &Allocator::default(),
-                    &input.path,
-                    &input.text,
-                    &ComponentHmrUpdateInput { class_name, ..ComponentHmrUpdateInput::default() },
-                    Some(&options),
-                    Some(&input.resources),
-                );
-                writeln!(text, "{update:?}").expect("a String takes it");
-            }
-            Output::Text(text)
-        }),
+        "hmr-update+shared-modules",
+        hmr_updates(
+            cross_file(
+                TransformOptions {
+                    module_cache: Some(modules.clone()),
+                    ..plugin_options(root, true)
+                },
+                tsconfig,
+            ),
+            Some(modules),
+        ),
     );
     benches
+}
+
+/// The updates after an edit of each file, whose event drops the file from
+/// `modules`. The dev server asks for one component at a time.
+fn hmr_updates(
+    options: impl Fn(&Input) -> TransformOptions + Send + Sync + 'static,
+    modules: Option<ModuleCache>,
+) -> Run {
+    Box::new(move |input| {
+        if !input.text.contains("@Component") {
+            return Output::Text(String::new());
+        }
+        let options = options(input);
+        if let Some(modules) = &modules {
+            modules.evict(input.path.as_ref());
+        }
+        let mut text = String::new();
+        for class_name in class_names(&input.text) {
+            let update = compile_component_hmr_update(
+                &Allocator::default(),
+                &input.path,
+                &input.text,
+                &ComponentHmrUpdateInput { class_name, ..ComponentHmrUpdateInput::default() },
+                Some(&options),
+                Some(&input.resources),
+            );
+            writeln!(text, "{update:?}").expect("a String takes it");
+        }
+        Output::Text(text)
+    })
 }
 
 /// The names after `class ` in `source`: enough to ask for HMR updates.
