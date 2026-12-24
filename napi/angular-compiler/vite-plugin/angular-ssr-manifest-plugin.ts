@@ -67,6 +67,11 @@ function guardedJson(value: unknown): string {
   return JSON.stringify(value).replaceAll(PAGE_PREFIX, '\\u005f' + PAGE_PREFIX.slice(1))
 }
 
+/** A value as a string literal in single quotes. */
+function quoted(value: string): string {
+  return `'${JSON.stringify(value).slice(1, -1).replaceAll("'", "\\'")}'`
+}
+
 /**
  * A Map of the object's entries that also has them as its own properties.
  *
@@ -282,9 +287,9 @@ const __oxc_indexCsrHtml = {
 };
 
 __oxc_setAppManifest({
-  bootstrap: () => import('${ssrEntryImport}').then(m => m.default),
+  bootstrap: () => import(${quoted(ssrEntryImport)}).then(m => m.default),
   ...${criticalCssFields},
-  baseHref: '${baseHref}',
+  baseHref: ${quoted(baseHref)},
   locale: undefined,
   routes: undefined,
   entryPointToBrowserMapping: undefined,
@@ -319,7 +324,7 @@ import {
 } from '@angular/ssr';
 
 __oxc_setEngineManifest({
-  basePath: '${basePath}',
+  basePath: ${quoted(basePath)},
   allowedHosts: [],
   supportedLocales: { '': '' },
   entryPoints: ${mapAndObject(`{

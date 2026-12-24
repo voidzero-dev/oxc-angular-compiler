@@ -122,9 +122,10 @@ const REAL_BEASTIES = (() => {
 })()
 
 /** Runs manifest code with a stub `@angular/ssr` and returns its app manifest. */
-function readApp(code: string): any {
+function readApp(code: string, globals: Record<string, unknown> = {}): any {
   let app: any
   runInNewContext(code.replace(/import[^;]*? from '@angular\/ssr';/g, ''), {
+    ...globals,
     __oxc_setAppManifest: (manifest: unknown) => (app = manifest),
     __oxc_setEngineManifest: () => {},
   })
@@ -345,6 +346,25 @@ describe('SSR Manifest Generation (Issue #60)', () => {
 
       expect(code).toContain("baseHref: '/my-app/'")
     })
+
+    it('escapes quotes and backslashes in the bootstrap path and the base href', async () => {
+      const ssrEntryImport = "./it's/main\\'x.server"
+      const imported: string[] = []
+      const code = generateAppManifestCode({
+        ssrEntryImport,
+        baseHref: "/o'app/",
+        indexHtmlContent: '',
+      }).replace('import(', 'load(')
+      const app = readApp(code, {
+        load: async (path: string) => {
+          imported.push(path)
+          return { default: 'bootstrap' }
+        },
+      })
+      expect(app.baseHref).toBe("/o'app/")
+      expect(await app.bootstrap()).toBe('bootstrap')
+      expect(imported).toEqual([ssrEntryImport])
+    })
   })
 
   describe('generateAppEngineManifestCode', () => {
@@ -366,6 +386,16 @@ describe('SSR Manifest Generation (Issue #60)', () => {
       })
 
       expect(code).toContain("basePath: '/my-app'")
+    })
+
+    it('escapes quotes and backslashes in the basePath', () => {
+      let engine: any
+      const code = generateAppEngineManifestCode({ basePath: "/o'a\\pp/" })
+      runInNewContext(code.replace(/import[^;]*? from '@angular\/ssr';/g, ''), {
+        __oxc_setEngineManifest: (manifest: unknown) => (engine = manifest),
+        __oxc_getOrCreateAngularServerApp: undefined,
+      })
+      expect(engine.basePath).toBe("/o'a\\pp")
     })
 
     it('should keep root basePath as-is', () => {
