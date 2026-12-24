@@ -94,11 +94,20 @@ pub struct Config {
     pub removed_options: Vec<Diagnostic>,
     pub(crate) command_line: ParsedCommandLine,
     pub(crate) options: CompilerOptions,
+    /// The options as TypeScript 7 reads them, and what it says about the tsconfig.
+    parsed: (CompilerOptions, Vec<Diagnostic>),
+    /// The version of the TypeScript that a compilation next to the tsconfig would use.
+    installed_typescript: Option<TypeScriptVersion>,
+    /// Whether `import * as f` of a function can be called, as without `esModuleInterop`.
+    pub(crate) calls_namespace_imports: bool,
     /// The directory that relative paths start at.
     pub(crate) current_directory: String,
     /// Holds the parsed files and what `command_line` points to.
     pub(crate) region: Region,
 }
+
+/// The major and minor version of a TypeScript.
+type TypeScriptVersion = (u32, u32);
 
 type Object = OrderedMap<String, CompilerOptionsValue>;
 
@@ -156,17 +165,24 @@ impl Config {
         if let Some(existing_options) = existing_options {
             assign_options(&mut options, existing_options);
         }
+        let installed_typescript = {
+            let _scope = region.enter();
+            installed_typescript(&base_path, &*host.fs)
+        };
         let mut config = Self {
             project,
             angular,
-            errors,
+            errors: Vec::new(),
             removed_options: Vec::new(),
             command_line,
-            options,
+            options: CompilerOptions::default(),
+            parsed: (options, errors),
+            installed_typescript,
+            calls_namespace_imports: false,
             current_directory: host.current_directory,
             region,
         };
-        config.replace_removed_options();
+        config.follow_typescript();
         config
     }
 
@@ -177,6 +193,7 @@ impl Config {
         let version = self.angular.angular_core_version.as_deref();
         self.angular.version = version.and_then(AngularVersion::parse).or(installed);
         self.angular.changes = Changes::of(self.angular.version);
+        self.follow_typescript();
     }
 
     /// The compiler options, after options that TypeScript 7 does not have were replaced.
@@ -194,26 +211,45 @@ impl Config {
         tspath::get_directory_path(&self.project)
     }
 
-    /// Makes a program of TypeScript 7 do what TypeScript 6 does with options that 7 removed, and
-    /// reports what 6 says about them.
+    /// Whether the compilation would use TypeScript 6 and not 5. If there is none next to the
+    /// tsconfig, the version of Angular tells.
+    fn is_typescript_6(&self) -> bool {
+        match self.installed_typescript {
+            Some((major, _)) => major >= 6,
+            None => self.angular.changes.has(Change::TypeScript6),
+        }
+    }
+
+    /// Makes a program of TypeScript 7 do what TypeScript 5 or 6 does with the options of the
+    /// tsconfig: with those that 7 removed, about which 6 reports something, and with those that
+    /// have other defaults.
     ///
-    /// TypeScript 6 calls them deprecated, unless `"ignoreDeprecations": "6.0"` silences it. In
-    /// TypeScript 7 they are errors.
+    /// TypeScript 6 calls removed options deprecated, unless `"ignoreDeprecations": "6.0"` silences
+    /// it. In TypeScript 7 they are errors, and TypeScript 5 says nothing.
     ///
-    /// Not the same as in TypeScript 6 (nothing in 7 can do it): the checks for `esModuleInterop:
-    /// false` and `allowSyntheticDefaultImports: false`, for `alwaysStrict: false`, and for
-    /// iteration with `target: ES5`.
-    fn replace_removed_options(&mut self) {
+    /// Not the same as there (nothing in 7 can do it): the checks for `esModuleInterop: false` and
+    /// `allowSyntheticDefaultImports: false` that a default import can fail, those for
+    /// `alwaysStrict: false`, and for iteration with `target: ES5`; and the module resolution
+    /// `classic`, which does not find packages.
+    fn follow_typescript(&mut self) {
+        let is_6 = self.is_typescript_6();
         let mut deprecations = Deprecations::default();
+        let (parsed_options, parsed_errors) = &self.parsed;
+        self.options.clone_from(parsed_options);
         let options = &mut self.options;
 
-        let unknown_options = std::mem::take(&mut self.errors);
-        for error in unknown_options {
-            match removed_in_5_5(&error) {
+        self.errors.clear();
+        self.removed_options.clear();
+        for error in parsed_errors {
+            match removed_in_5_5(error) {
                 Some(diagnostic) => self.removed_options.push(diagnostic),
-                None => self.errors.push(error),
+                None => self.errors.push(error.clone()),
             }
         }
+        if !is_6 {
+            use_defaults_of_typescript_5(options);
+        }
+        self.calls_namespace_imports = options.es_module_interop.is_false();
 
         // `verifyDeprecatedCompilerOptions`, in its order.
         if options.always_strict.is_false() {
@@ -253,6 +289,11 @@ impl Config {
             options.resolve_package_json_exports = Tristate::False;
             options.resolve_package_json_imports = Tristate::False;
             options.custom_conditions = None;
+            if options.resolve_json_module.is_unknown()
+                && !matches!(options.module, ModuleKind::NODE20 | ModuleKind::NODE_NEXT)
+            {
+                options.resolve_json_module = Tristate::False;
+            }
         }
         if !options.base_url.is_empty() {
             deprecations.add("baseUrl", None, true);
@@ -290,7 +331,7 @@ impl Config {
         }
 
         let ignored = std::mem::take(&mut options.ignore_deprecations);
-        self.removed_options.extend(deprecations.report(&ignored));
+        self.removed_options.extend(deprecations.report(&ignored, is_6));
         sort_and_deduplicate(&mut self.removed_options);
     }
 }
@@ -310,15 +351,15 @@ impl Deprecations {
     }
 
     /// `checkDeprecations("6.0", "7.0", …)` with `getIgnoreDeprecationsVersion`.
-    fn report(mut self, ignore_deprecations: &str) -> Vec<Diagnostic> {
-        if !matches!(ignore_deprecations, "" | "5.0" | "6.0") {
+    fn report(mut self, ignore_deprecations: &str, is_6: bool) -> Vec<Diagnostic> {
+        if !(matches!(ignore_deprecations, "" | "5.0") || is_6 && ignore_deprecations == "6.0") {
             self.other.push(Diagnostic::global(
                 5103,
                 Category::Error,
                 "Invalid value for '--ignoreDeprecations'.",
             ));
         }
-        if ignore_deprecations == "6.0" {
+        if !is_6 || ignore_deprecations == "6.0" {
             return self.other;
         }
         let silence = "will stop functioning in TypeScript 7.0. Specify compilerOption '\"ignoreDeprecations\": \"6.0\"' to silence this error.";
@@ -337,6 +378,62 @@ impl Deprecations {
         }));
         self.other
     }
+}
+
+/// The version of the TypeScript that a package in `directory` would import.
+fn installed_typescript(directory: &str, fs: &dyn FS) -> Option<TypeScriptVersion> {
+    let (path, text) = tspath::for_each_ancestor_directory(directory, |directory| {
+        let path =
+            tspath::combine_paths(directory, &["node_modules", "typescript", "package.json"]);
+        fs.read_file(&path).map(|text| (path, text))
+    })?;
+    let key = tspath::to_path(&path, "", fs.use_case_sensitive_file_names());
+    let (manifest, _) = tsrs_tsoptions::parse_config_file_text_to_json(&path, key, &text);
+    let Some(CompilerOptionsValue::String(version)) = manifest.as_object()?.get("version") else {
+        return None;
+    };
+    let mut numbers = version.split('.').map(str::parse);
+    Some((numbers.next()?.ok()?, numbers.next()?.ok()?))
+}
+
+/// Sets the options that are not set to what they are by default in TypeScript 5, if that is
+/// something else than in TypeScript 7.
+fn use_defaults_of_typescript_5(options: &mut CompilerOptions) {
+    let set_default = |option: &mut Tristate, value: bool| {
+        if option.is_unknown() {
+            *option = if value { Tristate::True } else { Tristate::False };
+        }
+    };
+    // `_computedOptions`
+    if options.target == ScriptTarget::NONE {
+        options.target = match options.module {
+            ModuleKind::NODE16 | ModuleKind::NODE18 => ScriptTarget::ES2022,
+            ModuleKind::NODE20 => ScriptTarget::ES2023,
+            ModuleKind::NODE_NEXT => ScriptTarget::ES_NEXT,
+            _ => ScriptTarget::ES5,
+        };
+    }
+    if options.module == ModuleKind::NONE {
+        options.module = if options.target >= ScriptTarget::ES2015 {
+            ModuleKind::ES2015
+        } else {
+            ModuleKind::COMMON_JS
+        };
+    }
+    let is_node_or_preserve =
+        (ModuleKind::NODE16..=ModuleKind::PRESERVE).contains(&options.module);
+    if options.module_resolution == ModuleResolutionKind::UNKNOWN && !is_node_or_preserve {
+        options.module_resolution = if options.module == ModuleKind::COMMON_JS {
+            ModuleResolutionKind::NODE10
+        } else {
+            ModuleResolutionKind::CLASSIC
+        };
+    }
+    set_default(&mut options.es_module_interop, is_node_or_preserve);
+    set_default(&mut options.strict, false);
+    set_default(&mut options.no_unchecked_side_effect_imports, false);
+    set_default(&mut options.lib_replacement, true);
+    options.types.get_or_insert_with(|| vec!["*".to_string()]);
 }
 
 /// Options that TypeScript 6 still knows, to say that they are gone; TypeScript 7 does not know

@@ -44,6 +44,8 @@ macro_rules! changes {
 changes! {
     // Options.
 
+    /// Only TypeScript 6 can compile the version (8fe025f51).
+    TypeScript6: next(22, 0, 7);
     /// `strictTemplates` is on by default (f3c471e0d).
     StrictTemplates: next(22, 0, 5);
     /// There is no `fullTemplateTypeCheck`, which checks more than nothing without
