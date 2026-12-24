@@ -33,7 +33,7 @@ use crate::support::golden;
 use recording::{Call, Case, ContextFile, Mode, RecordedEmitter};
 
 /// The golden files, with their number of cases.
-const FILES: [(&str, usize); 25] = [
+const FILES: [(&str, usize); 26] = [
     ("diagnostics", 35),
     ("diagnostics--copy", 13),
     ("host_bindings", 39),
@@ -41,6 +41,7 @@ const FILES: [(&str, usize); 25] = [
     ("project_inheritance", 1),
     ("project_injection", 1),
     ("project_modules", 1),
+    ("project_places", 1),
     ("project_references", 1),
     ("project_references--copy", 1),
     ("project_resources", 1),
@@ -96,7 +97,8 @@ fn check_files_are_those_of_ngtsc() {
     genesis.finish("diagnostics of check files");
 }
 
-/// The errors of the templates' parser, which upstream takes from another parse than the nodes.
+/// The errors of the templates' parser, which upstream takes from another parse than the nodes. The
+/// place at the end of a message needs the file, and is compared in `projects`.
 #[test]
 fn templates_have_the_errors_of_ngtsc() {
     let mut comparison = Comparison::default();
@@ -114,7 +116,11 @@ fn templates_have_the_errors_of_ngtsc() {
                 let line =
                     |message: &str, start: u32, end: u32| format!("{start}..{end} {message}\n");
                 let expected = call.parse_errors.iter();
-                let expected = expected.map(|(message, start, end)| line(message, *start, *end));
+                let expected = expected.map(|(message, start, end)| {
+                    let place =
+                        message.starts_with("Parser Error: ").then(|| message.rfind(" in "));
+                    line(&message[..place.flatten().unwrap_or(message.len())], *start, *end)
+                });
                 comparison.case(&file, &case.name, &expected.collect::<String>(), || {
                     let raw = &*template.text;
                     let text = if template.literal {
@@ -122,7 +128,12 @@ fn templates_have_the_errors_of_ngtsc() {
                     } else {
                         TemplateText::Whole(raw)
                     };
-                    let parsed = parse_template(text, &options(template), &allocator);
+                    let parsed = parse_template(
+                        text,
+                        call.preserve_whitespaces,
+                        &options(template),
+                        &allocator,
+                    );
                     let errors = parsed.errors.iter();
                     errors.map(|it| line(&it.message, it.span.start, it.span.end)).collect()
                 });

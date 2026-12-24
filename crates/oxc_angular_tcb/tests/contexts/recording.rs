@@ -236,6 +236,8 @@ pub struct Call {
     #[serde(default)]
     foreign: Vec<String>,
     pub template: Option<Template>,
+    /// Where the template is. Only for the component of a project.
+    pub mapping: Option<Mapping>,
     /// The messages of the template's parser, with their places.
     #[serde(default)]
     pub parse_errors: Vec<(String, u32, u32)>,
@@ -250,6 +252,16 @@ pub struct Call {
     pub is_standalone: bool,
     #[serde(default)]
     pub preserve_whitespaces: bool,
+}
+
+/// A `TemplateSourceMapping`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Mapping {
+    pub r#type: String,
+    /// The expression of `template` or `templateUrl`, if the template is not in it.
+    pub node: Option<(u32, u32)>,
+    pub file: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -389,6 +401,11 @@ fn deferral(is_explicitly_deferred: bool, blocks: Option<&Vec<String>>) -> Defer
 }
 
 impl Case {
+    /// The name of the class of a reference.
+    pub fn class_name(&self, reference: usize) -> &str {
+        &self.classes[self.references[reference].class].name
+    }
+
     /// The class of a reference. Each file has all classes of the case, so that the place of a class
     /// is that in the table.
     pub fn class_of(&self, reference: usize) -> ClassId {

@@ -14,7 +14,7 @@ use oxc_angular_binder::offsets::{OffsetMap, SourceRange};
 use oxc_angular_binder::t2_api::{HostTarget, MatchSource, Target};
 use oxc_angular_binder::t2_binder::{BindError, R3BoundTarget, R3TargetBinder};
 use oxc_angular_compiler::ast::r3::{R3HostElement, R3Node};
-use oxc_angular_compiler::parser::html::HtmlParser;
+use oxc_angular_compiler::parser::html::{HtmlParser, remove_whitespaces};
 use oxc_angular_compiler::parser::{ParseTemplateOptions, TemplateSyntax};
 use oxc_angular_compiler::transform::HtmlToR3Transform;
 use oxc_angular_compiler::transform::html_to_r3::{RawLiteral, TransformOptions};
@@ -24,8 +24,8 @@ use oxc_angular_project::inheritance::FlatInput;
 use oxc_angular_project::options::Options;
 use oxc_angular_project::project::{Dependencies, Project, Symbol, SymbolKind};
 use oxc_angular_project::record::{
-    ClassRecord, DeclarationKind, DirectiveRecord, HostBindings, HostNode, HostNodeKind,
-    InputTransform, Root, SymbolRef, TemplateSource, TransformParameter,
+    ClassRecord, ComponentRecord, DeclarationKind, DirectiveRecord, HostBindings, HostNode,
+    HostNodeKind, InputTransform, Root, SymbolRef, TemplateSource, TransformParameter,
 };
 use oxc_angular_project::reference::{Owner, Reference};
 use oxc_angular_project::registry::{EmitInto, Emitted, ImportFlags, Registry};
@@ -346,9 +346,8 @@ impl<'o, 'r> CheckFiles<'o, 'r> {
             if component.is_none() && host.is_none() {
                 continue;
             }
-            let template = component.map(|component| {
-                source.template(project, class, component.template.0.as_ref(), allocator)
-            });
+            let template =
+                component.map(|component| source.template(project, class, component, allocator));
             let (template, mapping) = template.unzip();
             pending.push(Pending {
                 reference: Reference::to(class),
@@ -512,12 +511,27 @@ impl<'t> Source<'t> {
         &self,
         project: &Project,
         class: ClassId,
-        template: Option<&TemplateSource>,
+        component: &ComponentRecord,
         allocator: &'t Allocator,
     ) -> (ParsedTemplate<'t>, TemplateMapping) {
+        let preserve_whitespaces = component.preserve_whitespaces;
         let options = project.options();
-        let parse = |text, mapping| (parse_template(text, options, allocator), mapping);
-        match template {
+        let parse = |text, mapping| {
+            let mut template = parse_template(text, preserve_whitespaces, options, allocator);
+            let errors = &mut template.errors;
+            match &mapping {
+                TemplateMapping::Direct => {
+                    end_messages(errors, project.path(class.file), self.text)
+                }
+                // It can be of parts of many files, and is mapped to none.
+                TemplateMapping::Indirect { text, .. } => end_messages(errors, "", text),
+                TemplateMapping::External { file, text, .. } => {
+                    end_messages(errors, project.path(*file), text);
+                }
+            }
+            (template, mapping)
+        };
+        match component.template.0.as_ref() {
             Some(&TemplateSource::Inline { text, start }) => parse(
                 TemplateText::Literal { raw: self.slice(text), start },
                 TemplateMapping::Direct,
@@ -562,13 +576,42 @@ pub struct ParsedTemplate<'t> {
     pub text: &'t str,
     /// Where they are in the file or the value.
     pub offsets: OffsetMap,
-    /// The errors.
+    /// The errors. The message of one in an expression lacks its end, which only [`CheckFiles`] has
+    /// the file for: ` in <file>@<line>:<column>`.
     pub errors: Vec<TemplateParseError>,
 }
 
-/// Parses a template for type checking (`diagNodes` of `annotations/component/src/resources.ts`).
+/// Ends the messages of errors in expressions with the place, as `getParseError` of the parser of
+/// expressions does. `text` is what the spans count in, and `url` where it is from.
+fn end_messages(errors: &mut [TemplateParseError], url: &str, text: &str) {
+    let mut errors = errors.iter_mut().filter(|error| error.message.starts_with("Parser Error: "));
+    let Some(first) = errors.next() else { return };
+    // The lexer does not count a carriage return as a column.
+    let (mut lines, mut returns) = (vec![0], Vec::new());
+    let mut at = 0;
+    for c in text.chars() {
+        at += if c.len_utf16() == 1 { 1 } else { 2 };
+        match c {
+            '\n' => lines.push(at),
+            '\r' => returns.push(at),
+            _ => {}
+        }
+    }
+    for error in std::iter::once(first).chain(errors) {
+        let start = error.span.start;
+        let line = lines.partition_point(|line| *line <= start) - 1;
+        let before = |at: u32| returns.partition_point(|end| *end <= at);
+        let column = (start - lines[line]) as usize - (before(start) - before(lines[line]));
+        let end = format!(" in {url}@{line}:{column}");
+        error.message.push_str(&end);
+    }
+}
+
+/// Parses a template for type checking (`parseExtractedTemplate` of
+/// `annotations/component/src/resources.ts`). `preserve_whitespaces` is that of the component.
 pub fn parse_template<'t>(
     text: TemplateText<'t>,
+    preserve_whitespaces: bool,
     options: &Options,
     allocator: &'t Allocator,
 ) -> ParsedTemplate<'t> {
@@ -586,10 +629,35 @@ pub fn parse_template<'t>(
         (TemplateText::Literal { raw, start }, None) => (raw, (raw, OffsetMap::new(raw, start))),
         (TemplateText::Whole(text), _) => (text, (text, OffsetMap::new(text, 0))),
     };
+    let parse = |parse_options: &ParseTemplateOptions| {
+        let html = HtmlParser::with_options(allocator, text, "", parse_options).parse();
+        let untrimmed = &*allocator.alloc(html.nodes);
+        if !html.errors.is_empty() {
+            return (untrimmed, &[] as &[R3Node<'_>], html.errors);
+        }
+        let nodes = if parse_options.preserve_whitespaces {
+            untrimmed
+        } else {
+            allocator.alloc(remove_whitespaces(allocator, untrimmed, true))
+        };
+        let literal = RawLiteral { text: raw, is_template_literal: false };
+        let transform_options = TransformOptions {
+            angular_version: options.angular_version,
+            ..TransformOptions::default()
+        };
+        let r3 = HtmlToR3Transform::new(allocator, text, transform_options)
+            .with_untrimmed_nodes(untrimmed)
+            .with_raw_literal((is_literal && raw.contains('\\')).then_some(literal))
+            .with_selectorless(options.enable_selectorless)
+            .transform(nodes);
+        (untrimmed, &*allocator.alloc(r3.nodes), r3.errors)
+    };
     let supports = |major, minor| {
         let version = options.angular_version;
         version.is_none_or(|version| (version.major, version.minor) >= (major, minor))
     };
+    // In order to guarantee the correctness of diagnostics, templates are parsed a second time with
+    // these set to preserve source mappings.
     let parse_options = ParseTemplateOptions {
         preserve_whitespaces: true,
         preserve_line_endings: true,
@@ -603,27 +671,18 @@ pub fn parse_template<'t>(
         leading_trivia_chars: None,
         ..ParseTemplateOptions::default()
     };
-    let html = HtmlParser::with_options(allocator, text, "", &parse_options).parse();
-    offsets.add_expressions(&html.nodes);
-    let mut errors = html.errors;
-    let mut nodes: &[R3Node<'_>] = &[];
-    if errors.is_empty() {
-        let html = &*allocator.alloc(html.nodes);
-        let literal = RawLiteral { text: raw, is_template_literal: false };
-        let transform_options = TransformOptions {
-            angular_version: options.angular_version,
-            ..TransformOptions::default()
+    let (html, nodes, mut errors) = parse(&parse_options);
+    offsets.add_expressions(html);
+    if !errors.is_empty() {
+        // The errors are those of the first parse. It differs in the white space of texts, which their
+        // messages quote, but which decides no error.
+        let first = ParseTemplateOptions {
+            preserve_whitespaces,
+            preserve_line_endings: false,
+            ..parse_options
         };
-        let r3 = HtmlToR3Transform::new(allocator, text, transform_options)
-            .with_untrimmed_nodes(html)
-            .with_raw_literal((is_literal && raw.contains('\\')).then_some(literal))
-            .with_selectorless(options.enable_selectorless)
-            .transform(html);
-        nodes = allocator.alloc(r3.nodes);
-        errors = r3.errors;
+        (_, _, errors) = parse(&first);
     }
-    // Upstream takes them from the parse of the compilation, whose spans leave out white space at
-    // their start. The transform does so for the errors that have such a span.
     let errors = errors.into_iter().map(|error| TemplateParseError {
         span: offsets.span(Span::new(error.span.start.offset, error.span.end.offset)),
         message: error.msg,

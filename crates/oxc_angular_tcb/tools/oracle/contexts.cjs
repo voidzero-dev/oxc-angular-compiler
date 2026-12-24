@@ -189,6 +189,13 @@ class Case {
     }))
   }
 
+  /** A `TemplateSourceMapping`: where the template of a component of a project is. */
+  mapping({ type, node, templateUrl }) {
+    if (type === 'direct') return { type }
+    const file = type === 'external' ? this.recorder.relative(templateUrl) : undefined
+    return { type, node: [node.getStart(), node.getEnd()], file }
+  }
+
   /** Records a call of `addDirective` or `addTypeCheckBlock`. */
   addDirective(ref, binder, target, meta) {
     const { directiveMatcher: matcher, foreignComponentMatcher: foreign } = binder
@@ -211,8 +218,9 @@ class Case {
           : ['names', groups([...matcher.registry])]),
       foreign: [...(foreign?.registry.keys() ?? [])],
       template,
+      mapping: target.mapping && this.mapping(target.mapping),
       parseErrors: (target.parseErrors ?? []).map(({ msg, span }) => [
-        msg,
+        this.recorder.relativeText?.(msg) ?? msg,
         span.start.offset,
         span.end.offset,
       ]),
@@ -362,7 +370,13 @@ function recordContexts(recorder, { copy }) {
     recorded.addDirective(
       ref,
       binder,
-      { nodes: template?.nodes, parseErrors: template?.parseErrors, host },
+      {
+        nodes: template?.nodes,
+        parseErrors: template?.parseErrors,
+        // A spec can have one without a node.
+        mapping: recorder.relativeText && template?.sourceMapping,
+        host,
+      },
       {
         schemas,
         pipes: template?.pipes,
