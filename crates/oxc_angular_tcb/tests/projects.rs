@@ -24,7 +24,7 @@ use crate::support::compare::Comparison;
 use crate::support::golden;
 
 /// The directories in `tests/golden/projects`.
-const PROJECTS: [&str; 2] = ["places", "transforms"];
+const PROJECTS: [&str; 3] = ["deferred", "places", "transforms"];
 
 /// Those of `oxc_angular_project`.
 const FIXTURES: [&str; 11] = [

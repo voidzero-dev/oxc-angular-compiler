@@ -28,7 +28,7 @@ use oxc_angular_project::record::{
     HostNodeKind, InputTransform, Root, SymbolRef, TemplateSource, TransformParameter,
 };
 use oxc_angular_project::reference::{Owner, Reference};
-use oxc_angular_project::registry::{EmitInto, Emitted, ImportFlags, Registry};
+use oxc_angular_project::registry::{ComponentScope, EmitInto, Emitted, ImportFlags, Registry};
 use oxc_angular_project::scope::{TypeCheckScope, TypeCheckScopes};
 use oxc_span::Span;
 use rayon::prelude::*;
@@ -59,9 +59,9 @@ pub struct CheckOptions<'o> {
     /// Classes that get no block, because they have an error that is not in the lists of classes
     /// that the [`Registry`] checks.
     ///
-    /// ngtsc does not check a class if `resolve` of its handler finds an error, such as 8014 for an
-    /// import that cannot be deferred or 2005 for a provider without a factory, or if its template
-    /// conflicts with its decorator, such as 8019 for two kinds of animations.
+    /// ngtsc does not check a class if `resolve` of its handler finds an error. Only the compiler
+    /// finds these: 8014 for an import that `deferredImports` needs and that the file also uses in
+    /// another way, 2005 for a provider without a factory, and 3003 for a cycle of imports.
     pub failed: Option<&'o FxHashSet<ClassId>>,
 }
 
@@ -217,6 +217,9 @@ impl<'o, 'r> CheckFiles<'o, 'r> {
                 made.import_errors.push((class.reference.class, error));
                 continue;
             }
+            if self.has_defer_errors(class, &target) {
+                continue;
+            }
             // Only a class with a block has an identifier.
             let id: &str = allocator.alloc_str(&format!("tcb{}", made.sources.len() + 1));
             let template = class.template.as_ref();
@@ -289,6 +292,33 @@ impl<'o, 'r> CheckFiles<'o, 'r> {
         });
         let used: FxHashSet<_> = directives.chain(pipes).collect();
         self.registry.import_error(class.reference.class, &|class| used.contains(&class))
+    }
+
+    /// Whether `resolve` of the handler of components finds an error in the names of the `@defer`
+    /// blocks, or a class that is in `imports` and in `deferredImports`. The compiler reports it.
+    fn has_defer_errors(&self, class: &Pending<'_, 'r>, bound: &R3BoundTarget<'_, '_>) -> bool {
+        if class.template.is_none() {
+            return false;
+        }
+        let class = class.reference.class;
+        let by_block = self.registry.directive_lists(class).deferred_imports_by_block.as_ref();
+        let has_name_error =
+            bound.get_defer_blocks().iter().any(|block| match (by_block, &block.defined_name) {
+                (Some(blocks), Some(name)) => !blocks.iter().any(|(block, _)| *block == &**name),
+                (Some(_), None) | (None, Some(_)) => true,
+                (None, None) => false,
+            });
+        let Some(ComponentScope::Standalone(scope)) = self.registry.component_scope(class) else {
+            return has_name_error;
+        };
+        // `validateNoImportOverlap`
+        let deferred: FxHashSet<_> = scope
+            .deferred_dependencies
+            .iter()
+            .map(|dependency| dependency.reference.class)
+            .collect();
+        let mut eager = scope.dependencies.iter().map(|dependency| dependency.reference.class);
+        has_name_error || eager.any(|class| deferred.contains(&class))
     }
 
     /// The classes of a file that are checked (`typeCheck`). Tells the project what decides it.
