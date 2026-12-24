@@ -598,9 +598,13 @@ export interface ExtractedComponentMetadata {
    * View encapsulation mode: "Emulated" | "None" | "ShadowDom" |
    * "ExperimentalIsolatedShadowDom".
    */
-  encapsulation: string
-  /** Change detection strategy: "Default" | "OnPush". */
-  changeDetection: string
+  encapsulation: 'Emulated' | 'None' | 'ShadowDom' | 'ExperimentalIsolatedShadowDom'
+  /**
+   * Change detection strategy the decorator sets: "OnPush" | "Eager" |
+   * "Default" (the name of "Eager" before v22). Without one Angular uses
+   * "OnPush" since v22, and "Default" before.
+   */
+  changeDetection?: 'OnPush' | 'Eager' | 'Default'
   /** Host bindings and listeners. */
   host?: ComponentHostMetadata
   /** Component imports (for standalone components). */

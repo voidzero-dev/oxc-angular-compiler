@@ -2795,9 +2795,13 @@ pub struct ExtractedComponentMetadata {
     pub standalone: bool,
     /// View encapsulation mode: "Emulated" | "None" | "ShadowDom" |
     /// "ExperimentalIsolatedShadowDom".
+    #[napi(ts_type = "'Emulated' | 'None' | 'ShadowDom' | 'ExperimentalIsolatedShadowDom'")]
     pub encapsulation: String,
-    /// Change detection strategy: "Default" | "OnPush".
-    pub change_detection: String,
+    /// Change detection strategy the decorator sets: "OnPush" | "Eager" |
+    /// "Default" (the name of "Eager" before v22). Without one Angular uses
+    /// "OnPush" since v22, and "Default" before.
+    #[napi(ts_type = "'OnPush' | 'Eager' | 'Default'")]
+    pub change_detection: Option<String>,
     /// Host bindings and listeners.
     pub host: Option<ComponentHostMetadata>,
     /// Component imports (for standalone components).
@@ -2916,16 +2920,14 @@ fn read_component_metadata(source: &str, file_path: &str) -> Vec<ExtractedCompon
                 }
                 .to_string();
 
-                // Convert change detection to string. `None` (unspecified) maps
-                // to "" so it round-trips back to `None` via
-                // `parse_change_detection_strategy` on the HMR re-compile.
-                let change_detection = match metadata.change_detection {
-                    Some(RustChangeDetection::OnPush) => "OnPush",
-                    Some(RustChangeDetection::Eager) => "Eager",
-                    Some(RustChangeDetection::Default) => "Default",
-                    None => "",
-                }
-                .to_string();
+                let change_detection = metadata.change_detection.map(|strategy| {
+                    match strategy {
+                        RustChangeDetection::OnPush => "OnPush",
+                        RustChangeDetection::Eager => "Eager",
+                        RustChangeDetection::Default => "Default",
+                    }
+                    .to_string()
+                });
 
                 // Convert host metadata
                 let host = metadata.host.as_ref().map(|h| ComponentHostMetadata {

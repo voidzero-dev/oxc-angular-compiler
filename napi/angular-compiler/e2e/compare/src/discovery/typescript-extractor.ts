@@ -5,6 +5,7 @@
  * to validate Oxc's extraction against the reference implementation.
  */
 
+import type { ExtractedComponentMetadata } from '@oxc-angular/vite/api'
 import { parseSync } from 'oxc-parser'
 import * as ts from 'typescript'
 
@@ -194,8 +195,8 @@ export interface TsExtractedComponentMetadata {
   styles: string[]
   styleUrls: string[]
   standalone?: boolean
-  encapsulation?: string
-  changeDetection?: string
+  encapsulation?: ExtractedComponentMetadata['encapsulation']
+  changeDetection?: ExtractedComponentMetadata['changeDetection']
   host?: TsExtractedHostMetadata
   imports: string[]
   exportAs?: string
@@ -1073,7 +1074,7 @@ function extractBoolean(node: ts.Expression): boolean | undefined {
 function extractViewEncapsulation(
   node: ts.Expression,
   _sourceFile: ts.SourceFile,
-): string | undefined {
+): ExtractedComponentMetadata['encapsulation'] | undefined {
   if (ts.isPropertyAccessExpression(node)) {
     const propName = node.name.text
     if (propName === 'None' || propName === 'Emulated' || propName === 'ShadowDom') {
@@ -1089,7 +1090,7 @@ function extractViewEncapsulation(
 function extractChangeDetection(
   node: ts.Expression,
   _sourceFile: ts.SourceFile,
-): string | undefined {
+): ExtractedComponentMetadata['changeDetection'] {
   if (ts.isPropertyAccessExpression(node)) {
     const propName = node.name.text
     if (propName === 'Default' || propName === 'OnPush') {
