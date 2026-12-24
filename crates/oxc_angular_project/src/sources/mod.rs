@@ -9,6 +9,7 @@
 //! | module              | what                                                               |
 //! | ------------------- | ------------------------------------------------------------------ |
 //! | [`declarations`]    | imports, exports, constants, functions and classes of a file       |
+//! | [`names`]           | what the names in a file are bound to                              |
 //! | [`values`]          | the evaluator's values as [`Value`](crate::record::Value)s         |
 //! | [`decorators`]      | the metadata of the decorated classes                              |
 //! | [`members`]         | guards, coerced and restricted fields, public methods              |
@@ -29,6 +30,7 @@ pub mod declarations;
 pub mod decorators;
 pub mod host_bindings;
 pub mod members;
+pub mod names;
 pub mod types;
 pub mod values;
 

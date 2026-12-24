@@ -1201,6 +1201,7 @@ dependencies = [
  "oxc_angular_binder",
  "oxc_angular_compiler",
  "oxc_ast",
+ "oxc_ast_visit",
  "oxc_parser",
  "oxc_span",
  "oxc_str",

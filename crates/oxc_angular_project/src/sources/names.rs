@@ -1,0 +1,742 @@
+//! What the names in a file are bound to.
+//!
+//! Owner: sources. Ported from `@angular/compiler-cli`, `src/ngtsc/reflection/src/typescript.ts`
+//! (`getDeclarationOfIdentifier`, `getImportOfIdentifier`, `getMembersOfClass`), where TypeScript's
+//! checker answers this.
+//!
+//! A name is looked up in the scopes around it, from the inside to the file, and then among the
+//! imports. Most classes are at the top level, so the scopes of functions and blocks are only kept
+//! around a class.
+
+use std::cell::OnceCell;
+
+use oxc_ast::AstKind;
+use oxc_ast::ast::{
+    BindingPattern, Class, ClassElement, Declaration as DeclarationNode,
+    ExportDefaultDeclarationKind, Expression, FormalParameters, Function,
+    ImportDeclarationSpecifier, MethodDefinitionKind, ModuleExportName, PropertyKey, Statement,
+    TSEnumDeclaration, TSImportEqualsDeclaration, TSModuleReference, TSNamespaceDeclaration,
+    TSNamespaceDeclarationBody, TSType, TSTypeAnnotation, TSTypeName, TSTypeParameterDeclaration,
+    TSTypeParameterInstantiation, VariableDeclarator,
+};
+use oxc_ast_visit::Visit;
+use oxc_span::{GetSpan, Span};
+use rustc_hash::FxHashMap;
+
+use crate::parsed::ParsedFile;
+use crate::record::{ImportBinding, Name, Root};
+
+/// The module of Angular's decorators.
+pub(super) const CORE: &str = "@angular/core";
+
+/// A scope, as its place in the scopes of [`Names`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScopeId(u32);
+
+impl ScopeId {
+    /// The top level of the file.
+    pub const FILE: Self = Self(0);
+}
+
+/// The statements of a file, a namespace, a function or a block, with what they declare.
+struct Scope<'a> {
+    parent: Option<ScopeId>,
+    statements: &'a [Statement<'a>],
+    parameters: Option<&'a FormalParameters<'a>>,
+    bindings: OnceCell<FxHashMap<&'a str, Declared<'a>>>,
+}
+
+/// What a scope declares by a name.
+#[derive(Clone, Copy)]
+pub struct Declared<'a> {
+    /// The value. Of more than one it is the one that TypeScript takes (`valueDeclaration`): the
+    /// first, but anything before a namespace.
+    pub value: Option<Bound<'a>>,
+    /// Whether it is a type, or the name of a namespace.
+    pub is_type: bool,
+}
+
+/// The declaration of a value.
+#[derive(Clone, Copy)]
+pub enum Bound<'a> {
+    /// A variable.
+    Variable {
+        /// The declaration, which can declare more names.
+        declarator: &'a VariableDeclarator<'a>,
+        /// Whether it is after a `declare`.
+        is_declared: bool,
+    },
+    /// A class with a name, as its place in the classes of the file.
+    Class(u32),
+    /// A function.
+    Function {
+        /// The first declaration, which is the one that upstream looks at.
+        first: &'a Function<'a>,
+        /// The number of declarations without a body.
+        overloads: u32,
+    },
+    /// An enum. Of an enum in parts, the first.
+    Enum(&'a TSEnumDeclaration<'a>),
+    /// A namespace. Of a namespace in parts, the first.
+    Namespace(&'a TSNamespaceDeclaration<'a>),
+    /// `import A = B.C`.
+    Alias(&'a TSImportEqualsDeclaration<'a>),
+}
+
+/// What a name means where it is used.
+#[derive(Clone, Copy)]
+pub enum Meaning<'a> {
+    /// A declaration of the file, and its scope.
+    Bound(ScopeId, Bound<'a>),
+    /// What an import binds, as its place in the imports of the file.
+    Import(u32),
+    /// A parameter of a function around it.
+    Parameter,
+    /// Nothing that the file has.
+    Unknown,
+}
+
+/// A class with a name.
+#[derive(Clone, Copy)]
+pub struct ClassNode<'a> {
+    /// The class.
+    pub class: &'a Class<'a>,
+    /// Where the token before it ends, in bytes (`node.pos`).
+    pub full_start: u32,
+    /// Where its first decorator or modifier starts, in bytes (`node.getStart()`).
+    pub start: u32,
+    /// The scope that it is declared in.
+    pub scope: ScopeId,
+}
+
+/// The names of a file.
+pub struct Names<'f, 'a> {
+    /// The file.
+    pub file: &'f ParsedFile<'a>,
+    /// Whether it is a declaration file.
+    pub is_declaration_file: bool,
+    /// The specifiers of its imports and exports, each once.
+    pub modules: Vec<Name>,
+    /// What its import declarations bind.
+    pub imports: Vec<ImportBinding>,
+    /// Its classes with a name, in the order of the text.
+    pub classes: Vec<ClassNode<'a>>,
+    module_places: FxHashMap<&'a str, u32>,
+    import_places: FxHashMap<&'a str, u32>,
+    class_places: FxHashMap<u32, u32>,
+    /// The first one is that of the file.
+    scopes: Vec<Scope<'a>>,
+    /// The scopes of the namespaces, by the byte where their block starts.
+    namespaces: FxHashMap<u32, ScopeId>,
+}
+
+impl<'f, 'a> Names<'f, 'a> {
+    /// Looks for the classes and imports of a file.
+    pub fn new(file: &'f ParsedFile<'a>, is_declaration_file: bool) -> Self {
+        let mut collector = Collector::default();
+        collector.visit_program(file.program);
+        let Collector { classes, scopes, namespaces, .. } = collector;
+        let place = |index: usize| u32::try_from(index).expect("a file is shorter than 4 GB");
+        let class_places = classes.iter().enumerate();
+        let class_places = class_places.map(|(i, node)| (node.class.span.start, place(i)));
+        let mut names = Self {
+            file,
+            is_declaration_file,
+            modules: Vec::new(),
+            imports: Vec::new(),
+            class_places: class_places.collect(),
+            classes,
+            module_places: FxHashMap::default(),
+            import_places: FxHashMap::default(),
+            scopes,
+            namespaces,
+        };
+        for statement in &file.program.body {
+            names.read_import(statement);
+        }
+        names
+    }
+
+    fn read_import(&mut self, statement: &'a Statement<'a>) {
+        match statement {
+            Statement::ImportDeclaration(import) => {
+                let module = self.add_module(import.source.value.as_str());
+                for specifier in import.specifiers.iter().flatten() {
+                    let (local, imported, is_type_only) = match specifier {
+                        ImportDeclarationSpecifier::ImportSpecifier(import) => {
+                            (&import.local, Some(export_name(&import.imported)), {
+                                import.import_kind.is_type()
+                            })
+                        }
+                        ImportDeclarationSpecifier::ImportDefaultSpecifier(import) => {
+                            (&import.local, Some(Name::from("default")), false)
+                        }
+                        ImportDeclarationSpecifier::ImportNamespaceSpecifier(import) => {
+                            (&import.local, None, false)
+                        }
+                    };
+                    let is_type_only = is_type_only || import.import_kind.is_type();
+                    self.add_import(local.name.as_str(), module, imported, is_type_only);
+                }
+            }
+            Statement::ExportFromDeclaration(export) => {
+                self.add_module(export.source.value.as_str());
+            }
+            Statement::ExportAllDeclaration(export) => {
+                self.add_module(export.source.value.as_str());
+            }
+            Statement::TSImportEqualsDeclaration(import) => self.read_require(import),
+            Statement::ExportDeclaration(export) => {
+                if let DeclarationNode::TSImportEqualsDeclaration(import) = &export.declaration {
+                    self.read_require(import);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `import name = require('module')`.
+    fn read_require(&mut self, import: &'a TSImportEqualsDeclaration<'a>) {
+        if let TSModuleReference::ExternalModuleReference(reference) = &import.module_reference {
+            let module = self.add_module(reference.expression.value.as_str());
+            self.add_import(import.id.name.as_str(), module, None, import.import_kind.is_type());
+        }
+    }
+
+    fn add_module(&mut self, specifier: Option<&'a str>) -> Option<u32> {
+        let specifier = specifier?;
+        let next = u32::try_from(self.modules.len()).ok()?;
+        Some(*self.module_places.entry(specifier).or_insert_with(|| {
+            self.modules.push(Name::from(specifier));
+            next
+        }))
+    }
+
+    fn add_import(
+        &mut self,
+        local: &'a str,
+        module: Option<u32>,
+        imported: Option<Name>,
+        is_type_only: bool,
+    ) {
+        let (Some(module), Ok(place)) = (module, u32::try_from(self.imports.len())) else {
+            return;
+        };
+        self.import_places.entry(local).or_insert(place);
+        self.imports.push(ImportBinding {
+            local: Name::from(local),
+            module,
+            imported,
+            is_type_only,
+        });
+    }
+
+    /// The place of a specifier in the modules of the file.
+    pub fn module(&self, specifier: &str) -> Option<u32> {
+        self.module_places.get(specifier).copied()
+    }
+
+    /// What an import binds, as its place in the imports of the file.
+    pub fn import(&self, local: &str) -> Option<u32> {
+        self.import_places.get(local).copied()
+    }
+
+    /// The module and the export of an import. The export is `None` for a namespace.
+    pub fn imported(&self, import: u32) -> (&str, Option<&str>) {
+        let import = &self.imports[import as usize];
+        (&self.modules[import.module as usize], import.imported.as_deref())
+    }
+
+    /// The place of a class with a name in the classes of the file.
+    pub fn class(&self, class: &Class<'_>) -> Option<u32> {
+        self.class_places.get(&class.span.start).copied()
+    }
+
+    /// The innermost class around a place.
+    pub fn class_around(&self, span: Span) -> Option<u32> {
+        let before = self.classes.partition_point(|node| node.class.span.start <= span.start);
+        let around = self.classes[..before]
+            .iter()
+            .rposition(|node| node.class.span.contains_inclusive(span))?;
+        u32::try_from(around).ok()
+    }
+
+    /// What a scope declares.
+    pub fn bindings(&self, scope: ScopeId) -> &FxHashMap<&'a str, Declared<'a>> {
+        let scope = &self.scopes[scope.0 as usize];
+        scope.bindings.get_or_init(|| {
+            let mut bindings = Bindings { names: self, bindings: FxHashMap::default() };
+            for statement in scope.statements {
+                bindings.add_statement(statement);
+            }
+            bindings.bindings
+        })
+    }
+
+    /// The statements of a scope.
+    pub fn statements(&self, scope: ScopeId) -> &'a [Statement<'a>] {
+        self.scopes[scope.0 as usize].statements
+    }
+
+    /// The blocks of a namespace, which can have more than one.
+    pub fn namespace_blocks(&self, scope: ScopeId, name: &str) -> Vec<ScopeId> {
+        let mut blocks = Vec::new();
+        for statement in self.statements(scope) {
+            let declaration = match statement {
+                Statement::TSNamespaceDeclaration(namespace) => Some(&**namespace),
+                Statement::ExportDeclaration(export) => match &export.declaration {
+                    DeclarationNode::TSNamespaceDeclaration(namespace) => Some(&**namespace),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(namespace) = declaration.filter(|n| n.id.name == name)
+                && let Some(block) = self.namespace_block(namespace)
+            {
+                blocks.push(block);
+            }
+        }
+        blocks
+    }
+
+    /// The block of a namespace; `None` for the outer one of `namespace A.B {}`.
+    fn namespace_block(&self, namespace: &TSNamespaceDeclaration<'_>) -> Option<ScopeId> {
+        match &namespace.body {
+            TSNamespaceDeclarationBody::TSModuleBlock(block) => {
+                self.namespaces.get(&block.span.start).copied()
+            }
+            TSNamespaceDeclarationBody::TSNamespaceDeclaration(_) => None,
+        }
+    }
+
+    /// What a name means as a value.
+    pub fn value(&self, scope: ScopeId, name: &str) -> Meaning<'a> {
+        let mut next = Some(scope);
+        while let Some(id) = next {
+            if let Some(bound) = self.bindings(id).get(name).and_then(|declared| declared.value) {
+                return Meaning::Bound(id, bound);
+            }
+            let scope = &self.scopes[id.0 as usize];
+            if scope.parameters.is_some_and(|parameters| declares_parameter(parameters, name)) {
+                return Meaning::Parameter;
+            }
+            next = scope.parent;
+        }
+        self.import(name).map_or(Meaning::Unknown, Meaning::Import)
+    }
+
+    /// What the first name of a type is. Something that is declared in a function has no name for
+    /// another file, like a global.
+    pub fn type_root(&self, scope: ScopeId, name: &str) -> Root {
+        let mut next = Some(scope);
+        while let Some(id) = next {
+            if let Some(declared) = self.bindings(id).get(name) {
+                return match declared.value {
+                    Some(Bound::Class(class)) => Root::Class(class),
+                    _ if id == ScopeId::FILE => Root::Declaration(Name::from(name)),
+                    _ => Root::Global(Name::from(name)),
+                };
+            }
+            next = self.scopes[id.0 as usize].parent;
+        }
+        self.import(name).map_or_else(|| Root::Global(Name::from(name)), Root::Import)
+    }
+
+    /// Whether a name is an export of `@angular/core`: imported by it, or a member of the imported
+    /// namespace (`getImportOfIdentifier`).
+    pub fn is_core_type(&self, scope: ScopeId, name: &TSTypeName<'_>, export: &str) -> bool {
+        match name {
+            TSTypeName::IdentifierReference(id) => match self.type_root(scope, &id.name) {
+                Root::Import(import) => self.imported(import) == (CORE, Some(export)),
+                _ => false,
+            },
+            TSTypeName::QualifiedName(name) => match &name.left {
+                TSTypeName::IdentifierReference(id) if name.right.name == export => {
+                    match self.type_root(scope, &id.name) {
+                        Root::Import(import) => self.imported(import) == (CORE, None),
+                        _ => false,
+                    }
+                }
+                _ => false,
+            },
+            TSTypeName::ThisExpression(_) => false,
+        }
+    }
+}
+
+/// The name of an export or import.
+pub(super) fn export_name(name: &ModuleExportName<'_>) -> Name {
+    Name::from(local_name(name))
+}
+
+/// The name of something of the file that is exported.
+pub(super) fn local_name<'a>(name: &'a ModuleExportName<'a>) -> &'a str {
+    match name {
+        ModuleExportName::IdentifierName(name) => name.name.as_str(),
+        ModuleExportName::IdentifierReference(name) => name.name.as_str(),
+        ModuleExportName::StringLiteral(name) => name.value.as_str().unwrap_or_default(),
+    }
+}
+
+/// Whether a function has a parameter of a name.
+pub(super) fn declares_parameter(parameters: &FormalParameters<'_>, name: &str) -> bool {
+    let rest = parameters.rest.iter().map(|rest| &rest.rest.argument);
+    let patterns = parameters.items.iter().map(|parameter| &parameter.pattern).chain(rest);
+    patterns.into_iter().any(|pattern| {
+        pattern.any_binding_identifiers(&mut |identifier: &_| identifier.name == name)
+    })
+}
+
+/// Collects what the statements of a scope declare.
+struct Bindings<'n, 'f, 'a> {
+    names: &'n Names<'f, 'a>,
+    bindings: FxHashMap<&'a str, Declared<'a>>,
+}
+
+impl<'a> Bindings<'_, '_, 'a> {
+    fn add_statement(&mut self, statement: &'a Statement<'a>) {
+        match statement {
+            Statement::ExportDeclaration(export) => self.add_declaration(&export.declaration),
+            Statement::ExportDefaultDeclaration(export) => match &export.declaration {
+                ExportDefaultDeclarationKind::ClassDeclaration(class) => self.add_class(class),
+                ExportDefaultDeclarationKind::FunctionDeclaration(function) => {
+                    self.add_function(function);
+                }
+                ExportDefaultDeclarationKind::TSInterfaceDeclaration(interface) => {
+                    self.add_type(interface.id.name.as_str());
+                }
+                _ => {}
+            },
+            _ => {
+                if let Some(declaration) = statement.as_declaration() {
+                    self.add_declaration(declaration);
+                }
+            }
+        }
+    }
+
+    fn add_declaration(&mut self, declaration: &'a DeclarationNode<'a>) {
+        match declaration {
+            DeclarationNode::VariableDeclaration(variable) => {
+                for declarator in &variable.declarations {
+                    let bound = Bound::Variable { declarator, is_declared: variable.declare };
+                    add_names(&declarator.id, &mut |name| self.add_value(name, bound));
+                }
+            }
+            DeclarationNode::FunctionDeclaration(function) => self.add_function(function),
+            DeclarationNode::ClassDeclaration(class) => self.add_class(class),
+            DeclarationNode::TSTypeAliasDeclaration(alias) => {
+                self.add_type(alias.id.name.as_str());
+            }
+            DeclarationNode::TSInterfaceDeclaration(interface) => {
+                self.add_type(interface.id.name.as_str());
+            }
+            DeclarationNode::TSEnumDeclaration(declaration) => {
+                let name = declaration.id.name.as_str();
+                self.add_value(name, Bound::Enum(declaration));
+                self.add_type(name);
+            }
+            DeclarationNode::TSNamespaceDeclaration(namespace) => {
+                let name = namespace.id.name.as_str();
+                self.add_type(name);
+                if has_values(namespace) {
+                    self.add_value(name, Bound::Namespace(namespace));
+                }
+            }
+            DeclarationNode::TSImportEqualsDeclaration(import) => {
+                let is_alias = !matches!(
+                    import.module_reference,
+                    TSModuleReference::ExternalModuleReference(_)
+                );
+                if is_alias {
+                    let name = import.id.name.as_str();
+                    self.add_value(name, Bound::Alias(import));
+                    self.add_type(name);
+                }
+            }
+            DeclarationNode::TSExternalModuleDeclaration(_)
+            | DeclarationNode::TSGlobalDeclaration(_) => {}
+        }
+    }
+
+    fn add_class(&mut self, class: &'a Class<'a>) {
+        if let (Some(id), Some(place)) = (&class.id, self.names.class(class)) {
+            self.add_value(id.name.as_str(), Bound::Class(place));
+            self.add_type(id.name.as_str());
+        }
+    }
+
+    fn add_function(&mut self, function: &'a Function<'a>) {
+        let Some(id) = &function.id else { return };
+        let declared = self.entry(id.name.as_str());
+        let is_overload = u32::from(function.body.is_none());
+        if let Some(Bound::Function { overloads, .. }) = &mut declared.value {
+            *overloads += is_overload;
+        } else {
+            let bound = Bound::Function { first: function, overloads: is_overload };
+            self.add_value(id.name.as_str(), bound);
+        }
+    }
+
+    fn entry(&mut self, name: &'a str) -> &mut Declared<'a> {
+        self.bindings.entry(name).or_insert(Declared { value: None, is_type: false })
+    }
+
+    fn add_value(&mut self, name: &'a str, bound: Bound<'a>) {
+        let declared = self.entry(name);
+        if matches!(declared.value, None | Some(Bound::Namespace(_))) {
+            let is_namespace = matches!(bound, Bound::Namespace(_));
+            if declared.value.is_none() || !is_namespace {
+                declared.value = Some(bound);
+            }
+        }
+    }
+
+    fn add_type(&mut self, name: &'a str) {
+        self.entry(name).is_type = true;
+    }
+}
+
+/// Calls a function with each name that a pattern binds.
+pub(super) fn add_names<'a>(pattern: &'a BindingPattern<'a>, add: &mut impl FnMut(&'a str)) {
+    match pattern {
+        BindingPattern::BindingIdentifier(id) => add(id.name.as_str()),
+        BindingPattern::ObjectPattern(object) => {
+            for property in &object.properties {
+                add_names(&property.value, add);
+            }
+            if let Some(rest) = &object.rest {
+                add_names(&rest.argument, add);
+            }
+        }
+        BindingPattern::ArrayPattern(array) => {
+            for element in array.elements.iter().filter_map(|element| element.as_binding_pattern())
+            {
+                add_names(element, add);
+            }
+            if let Some(rest) = &array.rest {
+                add_names(&rest.argument, add);
+            }
+        }
+        BindingPattern::AssignmentPattern(assignment) => add_names(&assignment.left, add),
+    }
+}
+
+/// Whether a namespace has a value (`getModuleInstanceState`). One that only has types is none.
+fn has_values(namespace: &TSNamespaceDeclaration<'_>) -> bool {
+    let is_value = |declaration: &DeclarationNode<'_>| match declaration {
+        DeclarationNode::TSInterfaceDeclaration(_) | DeclarationNode::TSTypeAliasDeclaration(_) => {
+            false
+        }
+        DeclarationNode::TSNamespaceDeclaration(namespace) => has_values(namespace),
+        _ => true,
+    };
+    match &namespace.body {
+        TSNamespaceDeclarationBody::TSNamespaceDeclaration(namespace) => has_values(namespace),
+        TSNamespaceDeclarationBody::TSModuleBlock(block) => {
+            block.body.iter().any(|statement| match statement {
+                Statement::ExportDeclaration(export) => is_value(&export.declaration),
+                Statement::ExportNamedDeclaration(_) => false,
+                _ => statement.as_declaration().is_none_or(is_value),
+            })
+        }
+    }
+}
+
+/// A list of statements that is being visited.
+struct Open<'a> {
+    statements: &'a [Statement<'a>],
+    /// Where the first statement can start: after a `{`.
+    start: u32,
+    parameters: Option<&'a FormalParameters<'a>>,
+    scope: Option<ScopeId>,
+}
+
+/// Finds the classes with a name.
+#[derive(Default)]
+struct Collector<'a> {
+    classes: Vec<ClassNode<'a>>,
+    scopes: Vec<Scope<'a>>,
+    namespaces: FxHashMap<u32, ScopeId>,
+    open: Vec<Open<'a>>,
+}
+
+impl<'a> Collector<'a> {
+    fn open(&mut self, statements: &'a [Statement<'a>], start: u32) {
+        self.open.push(Open { statements, start, parameters: None, scope: None });
+    }
+
+    /// The scope of the innermost list, which is kept from now on.
+    fn scope(&mut self) -> ScopeId {
+        let mut parent = None;
+        for open in &mut self.open {
+            let scope = *open.scope.get_or_insert_with(|| {
+                let id = u32::try_from(self.scopes.len()).expect("a file is shorter than 4 GB");
+                self.scopes.push(Scope {
+                    parent,
+                    statements: open.statements,
+                    parameters: open.parameters,
+                    bindings: OnceCell::new(),
+                });
+                ScopeId(id)
+            });
+            parent = Some(scope);
+        }
+        parent.unwrap_or(ScopeId::FILE)
+    }
+
+    fn add_class(&mut self, class: &'a Class<'a>) {
+        if class.id.is_none() || !class.is_declaration() {
+            return;
+        }
+        let scope = self.scope();
+        let Some(open) = self.open.last() else { return };
+        let at = open.statements.partition_point(|s| s.span().end < class.span.end);
+        let before = at.checked_sub(1).map(|before| open.statements[before].span().end);
+        let statement = open.statements.get(at).map(GetSpan::span);
+        let decorator = class.decorators.first().map(|decorator| decorator.span);
+        let starts = [Some(class.span), statement, decorator].into_iter().flatten();
+        self.classes.push(ClassNode {
+            class,
+            full_start: before.unwrap_or(open.start),
+            start: starts.map(|span| span.start).min().unwrap_or(class.span.start),
+            scope,
+        });
+    }
+}
+
+impl<'a> Visit<'a> for Collector<'a> {
+    fn enter_node(&mut self, kind: AstKind<'a>) {
+        let after = |start: u32, directives: &[oxc_ast::ast::Directive<'a>]| {
+            directives.last().map_or(start, |directive| directive.span.end)
+        };
+        match kind {
+            AstKind::Program(program) => {
+                self.open(&program.body, after(0, &program.directives));
+                self.scope();
+            }
+            AstKind::Function(function) => {
+                self.open(&[], 0);
+                self.parameters(&function.params);
+            }
+            AstKind::ArrowFunctionExpression(function) => {
+                self.open(&[], 0);
+                self.parameters(&function.params);
+            }
+            AstKind::FunctionBody(body) => {
+                self.open(&body.statements, after(body.span.start + 1, &body.directives));
+            }
+            AstKind::BlockStatement(block) => self.open(&block.body, block.span.start + 1),
+            AstKind::SwitchCase(case) => {
+                // The statements start after the `:`, which has no place of its own.
+                let start = case.consequent.first().map_or(case.span.end, |s| s.span().start);
+                self.open(&case.consequent, start);
+            }
+            AstKind::TSModuleBlock(block) => {
+                self.open(&block.body, after(block.span.start + 1, &block.directives));
+                let scope = self.scope();
+                self.namespaces.insert(block.span.start, scope);
+            }
+            AstKind::Class(class) => self.add_class(class),
+            _ => {}
+        }
+    }
+
+    fn leave_node(&mut self, kind: AstKind<'a>) {
+        if matches!(
+            kind,
+            AstKind::Program(_)
+                | AstKind::Function(_)
+                | AstKind::ArrowFunctionExpression(_)
+                | AstKind::FunctionBody(_)
+                | AstKind::BlockStatement(_)
+                | AstKind::SwitchCase(_)
+                | AstKind::TSModuleBlock(_)
+        ) {
+            self.open.pop();
+        }
+    }
+
+    // No type has a class.
+    fn visit_ts_type(&mut self, _: &TSType<'a>) {}
+    fn visit_ts_type_annotation(&mut self, _: &TSTypeAnnotation<'a>) {}
+    fn visit_ts_type_parameter_declaration(&mut self, _: &TSTypeParameterDeclaration<'a>) {}
+    fn visit_ts_type_parameter_instantiation(&mut self, _: &TSTypeParameterInstantiation<'a>) {}
+}
+
+impl<'a> Collector<'a> {
+    fn parameters(&mut self, parameters: &'a FormalParameters<'a>) {
+        if let Some(open) = self.open.last_mut() {
+            open.parameters = Some(parameters);
+        }
+    }
+}
+
+/// A static member of a class.
+#[derive(Clone, Copy)]
+pub enum StaticNode<'a> {
+    /// A property with a value.
+    Value(&'a Expression<'a>),
+    /// A property without a value, with its type.
+    Declared(Option<&'a TSType<'a>>),
+    /// A method, and the number of its declarations without a body.
+    Method(&'a Function<'a>, u32),
+    /// A getter or setter.
+    Accessor,
+}
+
+/// The static members of a class with their names, each name once: of the declarations of a method
+/// the first.
+pub fn static_members<'a>(class: &'a Class<'a>) -> Vec<(&'a str, StaticNode<'a>)> {
+    let mut members: Vec<(&'a str, StaticNode<'a>)> = Vec::new();
+    for element in &class.body.body {
+        let (key, node) = match element {
+            ClassElement::PropertyDefinition(member) if member.r#static => {
+                (&member.key, property(member.value.as_ref(), member.type_annotation.as_deref()))
+            }
+            ClassElement::AccessorProperty(member) if member.r#static => {
+                (&member.key, property(member.value.as_ref(), member.type_annotation.as_deref()))
+            }
+            ClassElement::MethodDefinition(member) if member.r#static => {
+                let node = if member.kind == MethodDefinitionKind::Method {
+                    StaticNode::Method(&member.value, u32::from(member.value.body.is_none()))
+                } else {
+                    StaticNode::Accessor
+                };
+                (&member.key, node)
+            }
+            _ => continue,
+        };
+        let Some(name) = static_key(key) else { continue };
+        match members.iter_mut().find(|(known, _)| *known == name) {
+            Some((_, StaticNode::Method(_, overloads))) => {
+                if let StaticNode::Method(_, more) = node {
+                    *overloads += more;
+                }
+            }
+            Some(_) => {}
+            None => members.push((name, node)),
+        }
+    }
+    members
+}
+
+fn property<'a>(
+    value: Option<&'a Expression<'a>>,
+    annotation: Option<&'a TSTypeAnnotation<'a>>,
+) -> StaticNode<'a> {
+    value.map_or_else(
+        || StaticNode::Declared(annotation.map(|annotation| &annotation.type_annotation)),
+        StaticNode::Value,
+    )
+}
+
+/// The name of a member that is written as an identifier or a string. Upstream knows no member by
+/// another one (`reflectClassMember`).
+fn static_key<'a>(key: &'a PropertyKey<'a>) -> Option<&'a str> {
+    match key {
+        PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
+        PropertyKey::StaticStringLiteral(literal) => literal.value.as_str(),
+        _ => None,
+    }
+}
