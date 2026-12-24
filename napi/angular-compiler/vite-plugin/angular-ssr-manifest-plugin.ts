@@ -905,73 +905,82 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
       },
     },
 
-    async renderChunk(code) {
-      const environment = this.environment
-      // Only the builds whose load emitted the placeholders.
-      if (!environment || !isAppWatchServer(environment, this.meta) || !code.includes(PAGE_TOKEN)) {
-        return null
-      }
-      const server = serverState(environment.name)
-
-      // Wait for the client round in progress, or for the first one when the
-      // client watcher has started but its first round has not begun yet.
-      let round: ClientRound | undefined
-      server.waiting++
-      try {
-        if (clientRound) {
-          round = clientRound
-          await round.promise
-        } else if (
-          !firstRoundDone &&
-          (clientBuildStarted || appBuilder?.environments.client?.isBuilt)
+    renderChunk: {
+      // Without this, the code of every chunk of every build is handed to the
+      // main thread.
+      filter: { code: PAGE_TOKEN },
+      async handler(code) {
+        const environment = this.environment
+        // Only the builds whose load emitted the placeholders.
+        if (
+          !environment ||
+          !isAppWatchServer(environment, this.meta) ||
+          !code.includes(PAGE_TOKEN)
         ) {
-          await firstRound.promise
+          return null
         }
-      } finally {
-        server.waiting--
-      }
+        const server = serverState(environment.name)
 
-      server.building = false
-      let page = clientPage
-      let css = clientPageCss
-      let warning: string | undefined
-      if (page === undefined) {
-        ;({ page, warning, css } = await fallbackPage(
-          environment.config,
-          true,
-          '',
-          inlineCriticalCss ? { base: resolvedConfig.base } : undefined,
-        ))
-      } else if (round?.failed) {
-        warning =
-          'the client build failed, so the embedded index.html (served as index.server.html and ' +
-          'index.csr.html) comes from the previous client build and may be stale.'
-      }
-      server.page = clientKey(page, css)
-      if (warning && !server.warned) {
-        server.warned = true
-        this.warn(warning)
-      }
+        // Wait for the client round in progress, or for the first one when the
+        // client watcher has started but its first round has not begun yet.
+        let round: ClientRound | undefined
+        server.waiting++
+        try {
+          if (clientRound) {
+            round = clientRound
+            await round.promise
+          } else if (
+            !firstRoundDone &&
+            (clientBuildStarted || appBuilder?.environments.client?.isBuilt)
+          ) {
+            await firstRound.promise
+          }
+        } finally {
+          server.waiting--
+        }
 
-      const warn = (message: string) => this.warn(message)
-      const entry = watchEntries.get(environment.name)
-      const support = entry === undefined ? undefined : await detectSupport(entry, warn)
-      // One line each (see CriticalCssCode), and the CSS file count may change between rounds.
-      const criticalCss = criticalCssCode(support, page, css, resolvedConfig.base, warn)
+        server.building = false
+        let page = clientPage
+        let css = clientPageCss
+        let warning: string | undefined
+        if (page === undefined) {
+          ;({ page, warning, css } = await fallbackPage(
+            environment.config,
+            true,
+            '',
+            inlineCriticalCss ? { base: resolvedConfig.base } : undefined,
+          ))
+        } else if (round?.failed) {
+          warning =
+            'the client build failed, so the embedded index.html (served as index.server.html and ' +
+            'index.csr.html) comes from the previous client build and may be stale.'
+        }
+        server.page = clientKey(page, css)
+        if (warning && !server.warned) {
+          server.warned = true
+          this.warn(warning)
+        }
 
-      // One line, so the code after it keeps its line in the source map. A
-      // template literal reads CRLF and CR as LF, so the text is the same as
-      // the multi-line literal outside watch mode.
-      const literal = '`' + pageLiteralBody(page).replace(/\r\n?|\n/g, '\\n') + '`'
-      return {
-        code: code
-          .replaceAll(PAGE_SIZE_TOKEN, String(pageSize(page)))
-          .replaceAll(PAGE_NGCM_TOKEN, String(ngcmOffset(page)))
-          .replaceAll(CSS_FIELDS_TOKEN, () => criticalCss.fields)
-          .replaceAll(CSS_ASSETS_TOKEN, () => criticalCss.assets)
-          .replaceAll(PAGE_TOKEN, () => literal),
-        map: null,
-      }
+        const warn = (message: string) => this.warn(message)
+        const entry = watchEntries.get(environment.name)
+        const support = entry === undefined ? undefined : await detectSupport(entry, warn)
+        // One line each (see CriticalCssCode), and the CSS file count may change between rounds.
+        const criticalCss = criticalCssCode(support, page, css, resolvedConfig.base, warn)
+
+        // One line, so the code after it keeps its line in the source map. A
+        // template literal reads CRLF and CR as LF, so the text is the same as
+        // the multi-line literal outside watch mode.
+        const literal = '`' + pageLiteralBody(page).replace(/\r\n?|\n/g, '\\n') + '`'
+        return {
+          code: code
+            .replaceAll(PAGE_SIZE_TOKEN, String(pageSize(page)))
+            .replaceAll(PAGE_NGCM_TOKEN, String(ngcmOffset(page)))
+            .replaceAll(CSS_FIELDS_TOKEN, () => criticalCss.fields)
+            .replaceAll(CSS_ASSETS_TOKEN, () => criticalCss.assets)
+            .replaceAll(PAGE_TOKEN, () => literal),
+          map: null,
+        }
+      },
     },
   }
 }

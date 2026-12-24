@@ -810,7 +810,7 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         },
         /** The server's renderChunk of a chunk with `code`. */
         async render(code: string): Promise<string | undefined> {
-          return (await plugin.renderChunk.call(context('ssr'), code))?.code
+          return (await plugin.renderChunk.handler.call(context('ssr'), code))?.code
         },
       }
     }
