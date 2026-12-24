@@ -138,6 +138,15 @@ async function start(
       const query = `c=${encodeURIComponent(id)}&t=${timestamp}`
       return (await fetch(`http://127.0.0.1:${port}/@ng/component?${query}`)).text()
     },
+    /** The module of the template or style that the component `/a.ts` imports in JIT mode. */
+    jitResource: async (): Promise<string> => {
+      const { client } = server.environments
+      const { code } = (await client.transformRequest('/a.ts'))!
+      const [, url] = /from "([^"]*(?:&raw|angular:jit)[^"]*)"/.exec(code)!
+      // As Vite's middleware does.
+      const id = url!.replace('/@id/__x00__', '\0').replace('?import&', '?')
+      return (await client.transformRequest(id))!.code
+    },
     runner: (server.environments.ssr as RunnableDevEnvironment).runner,
   }
 }
@@ -425,6 +434,16 @@ describe('a component file that other modules are made of', () => {
  * page shows the error on top of the app, until the next build succeeds.
  */
 describe('an update that fails', () => {
+  it('reloads the page once the first error of a style is fixed in JIT mode', async () => {
+    const { edit, jitResource } = await start(
+      { 'a.ts': component("template: '', styleUrl: './a.scss'"), 'a.scss': '.a { top: 0' },
+      { jit: true },
+    )
+    await expect(jitResource()).rejects.toThrow('Failed to preprocess')
+    expect(await edit('a.scss', '.a { top: 1px }')).toEqual(['full-reload'])
+    expect(await jitResource()).toContain('1px')
+  })
+
   const files = {
     'a.ts': component("templateUrl: './a.html', styleUrl: './a.scss', styles: ['.i { top: 1px }']"),
     'a.html': '<p>text-1</p>',
@@ -660,6 +679,34 @@ describe('a file that is created or deleted', () => {
     // Vite reloads for a new `.html` file as well.
     expect(new Set(await create(file, content))).toEqual(new Set(['full-reload']))
     expect(await code('/a.ts')).toContain('text-1')
+  })
+
+  // There, templates and styles are modules of their own.
+  it.each([
+    ['a template', "templateUrl: './b.html'", 'b.html', 'text-1'],
+    ['a stylesheet', "template: '', styleUrl: './b.scss'", 'b.scss', '.text-1 { top: 0 }'],
+    ['a partial', "template: '', styleUrl: './a.scss'", '_b.scss', '.text-1 { top: 0 }'],
+    [
+      'a partial of an inline style',
+      "template: '', styles: '@use \"./b\";'",
+      '_b.scss',
+      '.text-1 { top: 0 }',
+    ],
+  ])('reloads a page with an error for %s in JIT mode', async (_, metadata, file, content) => {
+    const { code, create, edit, jitResource, remove } = await start(
+      { 'a.ts': component(metadata), 'a.scss': '@use "./b";' },
+      { jit: true, inlineStylesExtension: 'scss' },
+    )
+    await expect(jitResource()).rejects.toThrow(/Failed to read|Can't find/)
+    expect(new Set(await create(file, content))).toEqual(new Set(['full-reload']))
+    expect(await jitResource()).toContain('text-1')
+
+    // The component does not use it any more.
+    expect(await remove(file)).toContain('full-reload')
+    await expect(jitResource()).rejects.toThrow(/Failed to read|Can't find/)
+    expect(await edit('a.ts', component("template: ''"))).toEqual(['full-reload'])
+    await code('/a.ts')
+    expect(await create('other.txt', '')).toEqual([])
   })
 
   it('reloads a page that has a script of it', async () => {

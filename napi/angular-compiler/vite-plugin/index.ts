@@ -1588,20 +1588,55 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   /** What `combineErrors` needs for an error of the module `id`. */
   const errorModule = (id: string) => (watchMode ? undefined : id)
 
+  // In JIT mode, templates and styles are modules of their own. The ones that
+  // could not be loaded, with the files that have the error or are missing: Vite
+  // knows no module for these, and an edit would leave the page with the error.
+  const failedJitResources = new Map<string, string[]>()
+
+  function failJitResource(id: string, files: string[]): void {
+    if (!watchMode) return
+    failedJitResources.set(id, files.map(normalizePath))
+    for (const file of files) watchFile(file)
+  }
+
+  /** Whether an edit of `file`, or its creation, may fix an error of a JIT resource in the page. */
+  function mayFixJitResource(file: string, isNew: boolean, server: ViteDevServer): boolean {
+    if (failedJitResources.size === 0) return false
+    const { moduleGraph } = server.environments.client
+    return [...failedJitResources].some(
+      ([id, files]) =>
+        // A new file may be the partial that a stylesheet could not find.
+        (isNew || files.includes(normalizePath(file))) &&
+        // The component may not use it any more.
+        moduleGraph.getModuleById(id)?.importers.size,
+    )
+  }
+
+  function checkJitTemplate(plugin: Rolldown.PluginContext, id: string, path: string): void {
+    failedJitResources.delete(id)
+    if (existsSync(path)) return
+    failJitResource(id, [path])
+    watchForMissing([path], plugin)
+    plugin.error(`Failed to read template: ${path}`)
+  }
+
   /**
-   * The module of a component stylesheet in JIT mode: `stylePath`, or an
+   * The module `id` of a component stylesheet in JIT mode: `stylePath`, or an
    * inline style that is compiled as if it were in that file.
    */
   async function loadJitStyle(
     plugin: Rolldown.PluginContext,
+    id: string,
     stylePath: string,
     inline: { source: string; file: string } | undefined,
   ): Promise<string> {
+    failedJitResources.delete(id)
     let source = inline?.source
     const context = styleContextFor(plugin, true)
     if (source === undefined) {
       plugin.addWatchFile(stylePath)
       source = await readSource(stylePath).catch(() => {
+        failJitResource(id, [stylePath])
         watchForMissing([stylePath], plugin)
         plugin.error(`Failed to read style: ${stylePath}`)
       })
@@ -1615,6 +1650,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       } catch (e) {
         const error = styleError(e, stylePath, inline?.file)
         if (error.loc) plugin.addWatchFile(error.loc.file)
+        failJitResource(id, [inline?.file ?? stylePath, ...(error.loc ? [error.loc.file] : [])])
         plugin.error(combineErrors([error], errorModule(''))!)
       }
     }
@@ -1928,6 +1964,12 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     // (`tailwind.config.js`). A `.ts` one is left to the branches below:
     // it may be a component that Tailwind scans for class names.
     const isTsFile = ANGULAR_TS_REGEX.test(ctx.file)
+    // For a `.ts` one, the page is reloaded below.
+    if (!isTsFile && mayFixJitResource(ctx.file, false, ctx.server)) {
+      debugHmr('file with an error: triggering full reload for %s', ctx.file)
+      ctx.server.ws.send({ type: 'full-reload', path: '*' })
+      return ctx.modules
+    }
     if (
       /\.(html?|css|scss|sass|less|styl|stylus|pcss|postcss|sss)$/.test(ctx.file) ||
       directTemplateUrls.has(normalizedFile) ||
@@ -2995,7 +3037,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         // Any file may be the one that an error is about, as for Vite when an
         // import could not be resolved.
         const failedUpdates = type === 'create' ? [...updateErrors.keys()] : []
-        const mayFixPage = type === 'create' && failedFiles.size > 0
+        const mayFixPage =
+          type === 'create' && (failedFiles.size > 0 || mayFixJitResource(file, true, server))
         const readers = [...readersOf(file)]
         for (const ssr of serversWith(readers, server)) reloadServer(ssr, readers)
         if (!pluginOptions.liveReload) {
@@ -3270,6 +3313,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       jitPlugin({
         inlineStylesExtension: pluginOptions.inlineStylesExtension,
         loadStyle: loadJitStyle,
+        checkTemplate: checkJitTemplate,
       }),
     loadsJitCompiler && jitCompilerPlugin(workspaceRoot),
     serverEnvironmentPlugin({ partial: pluginOptions.compilationMode === 'partial' }),
