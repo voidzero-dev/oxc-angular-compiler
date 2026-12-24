@@ -672,6 +672,37 @@ export class A {
     expect(code.split(text)).toHaveLength(6)
   })
 
+  // `?` and `#` end the path of a module, so the file has no module.
+  it.runIf(process.platform !== 'win32').each(['c#', 'c?'])(
+    'inlines a file in a folder named %j',
+    async (folder) => {
+      const { code, assets } = await buildUrls({
+        'main.ts': component(`styleUrl: './${folder}/a.css'`),
+        [`${folder}/a.css`]: '.a { background: url(./a.png) } .b { mask: url(./a.svg#b) }',
+        [`${folder}/a.png`]: LARGE,
+        [`${folder}/a.svg`]: SVG,
+      })
+      expect(assets).toEqual([])
+      const base64 = (content: string) => Buffer.from(content).toString('base64')
+      expect(code).toContain(`data:image/png;base64,${base64(LARGE)}`)
+      expect(code).toContain(`data:image/svg+xml;base64,${base64(SVG)}#b`)
+    },
+  )
+
+  // As esbuild does.
+  it('finds a file by the text of the URL first', async () => {
+    const { code, assets } = await buildUrls({
+      'main.ts': component("styleUrl: './a.css'"),
+      'a.css': `.a { background: url("./a#b.png"), url(./c\\20 d.png), url("./c\\000020d.png") }`,
+      'a#b.png': 'one',
+      'c d.png': LARGE,
+    })
+    expect(assets).toEqual([expect.stringMatching(/^assets\/c d-.*\.png$/)])
+    expect(evaluatedStyles(code)[0]).toContain(
+      `url(data:image/png;base64,b25l),url("<asset>"),url("<asset>")`,
+    )
+  })
+
   // The minifier makes the `url()`s of an `image-set()` strings.
   it('replaces the URLs of an image-set()', async () => {
     const files = {

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { SourceMap, type SourceMapPayload } from 'node:module'
-import { dirname, extname, isAbsolute, join, posix, relative } from 'node:path'
+import { dirname, extname, isAbsolute, join, posix, relative, resolve } from 'node:path'
 
 import { normalizePath, preprocessCSS, type ResolvedConfig } from 'vite'
 
@@ -21,7 +21,7 @@ export interface StyleAssetHost {
  * (in a fourth group), or another parenthesis.
  */
 const CSS_URL_REGEX =
-  /\/\*[\s\S]*?\*\/|(?<![\w-]|@import\s*)url\(\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|((?:\\.|[^'"()\\\s])+))\s*\)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?<![\w-])((?:-webkit-)?image-set)\(|[()]/gi
+  /\/\*[\s\S]*?\*\/|(?<![\w-]|@import\s*)url\(\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|((?:\\[\da-f]+(?![\da-f])\s?|\\[^\da-f]|[^'"()\\\s])+))\s*\)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?<![\w-])((?:-webkit-)?image-set)\(|[()]/gi
 
 /** A URL that is not relative to the stylesheet: `/a.png`, `#id`, `data:…`, `//host/a.png`. */
 const NOT_RELATIVE_REGEX = /^(?:[/#]|[a-z][a-z\d+.-]*:|$)/i
@@ -98,7 +98,10 @@ export class StyleAssets {
   }
 
   async #urlFor(url: string, importer: string): Promise<string | undefined> {
-    const [, path = url, postfix = ''] = /^([^?#]*)(.*)$/s.exec(url) ?? []
+    // Like esbuild, first a file whose name has the `?` or `#`.
+    const [, path = url, postfix = ''] = isFile(resolve(dirname(importer), url))
+      ? [url, url]
+      : (/^([^?#]*)(.*)$/s.exec(url) ?? [])
     const file = await this.#findFile(path, importer)
     if (file === undefined) {
       this.host.warn?.(
@@ -106,8 +109,10 @@ export class StyleAssets {
       )
       return undefined
     }
-    if (this.host.urlOf) {
-      const text = await this.host.urlOf(file)
+    // Vite has no module for a file with a `?` or `#` in its path, and does not serve it, either.
+    const urlOf = /[?#]/.test(file) ? dataUrl : this.host.urlOf
+    if (urlOf) {
+      const text = await urlOf(file)
       return (text.startsWith('data:') && !postfix.includes('#') ? text : text + postfix).replace(
         /["\\\n]/g,
         encodeURIComponent,
@@ -131,10 +136,10 @@ export class StyleAssets {
 
   async #findFile(path: string, importer: string): Promise<string | undefined> {
     const name = decoded(path)
-    const nextToIt = join(dirname(importer), name)
+    const nextToIt = resolve(dirname(importer), name)
     if (isFile(nextToIt)) return nextToIt
     const resolved = await this.host.resolve(name, importer)
-    const file = resolved?.replace(/[?#].*$/, '')
+    const file = resolved && !isFile(resolved) ? resolved.replace(/[?#].*$/, '') : resolved
     return file !== undefined && isAbsolute(file) && isFile(file) ? file : undefined
   }
 }
@@ -156,9 +161,16 @@ function relativeUrls(css: string): { text: string; index: number; length: numbe
     let text = doubleQuoted ?? singleQuoted ?? unquoted
     if (text === undefined && functions.at(-1) && /^["']/.test(all)) text = all.slice(1, -1)
     if (text === undefined || NOT_RELATIVE_REGEX.test(text)) continue
-    urls.push({ text: text.replace(/\\(\W)/g, '$1'), index: match.index, length: all.length })
+    urls.push({ text: unescapeCss(text), index: match.index, length: all.length })
   }
   return urls
+}
+
+/** The text that a CSS string or `url()` with the contents `text` has: `a\20 b` is `a b`. */
+function unescapeCss(text: string): string {
+  return text.replace(/\\(?:([\da-f]{1,6})\s?|\n|(.))/gis, (_, hex?: string, character = '') =>
+    hex ? String.fromCodePoint(Math.min(parseInt(hex, 16), 0x10ffff)) : character,
+  )
 }
 
 /** Stylesheets that a CSS `@import` can add to a stylesheet that a preprocessor compiled. */
