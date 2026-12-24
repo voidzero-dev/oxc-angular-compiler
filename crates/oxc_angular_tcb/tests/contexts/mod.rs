@@ -33,12 +33,13 @@ use crate::support::golden;
 use recording::{Call, Case, ContextFile, Mode, RecordedEmitter};
 
 /// The golden files, with their number of cases.
-const FILES: [(&str, usize); 22] = [
+const FILES: [(&str, usize); 23] = [
     ("diagnostics", 35),
     ("diagnostics--copy", 13),
     ("host_bindings", 39),
     ("project_errors", 1),
     ("project_inheritance", 1),
+    ("project_injection", 1),
     ("project_modules", 1),
     ("project_references", 1),
     ("project_references--copy", 1),

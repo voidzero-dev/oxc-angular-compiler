@@ -16,8 +16,8 @@ use oxc_angular_binder::t2_api::{
 use oxc_angular_project::ids::{ClassId, FileId};
 use oxc_angular_project::inheritance::{FlatDirective, FlatInput};
 use oxc_angular_project::record::{
-    BaseClass, ClassPlace, ClassRecord, DirectiveRecord, GuardKind, InputRecord, InputTransform,
-    Local, Root, SymbolRef, TemplateGuard, TypeHole, TypeParameter, TypeText,
+    BaseClass, ClassPlace, ClassRecord, Constructor, DirectiveRecord, GuardKind, InputRecord,
+    InputTransform, Local, Root, SymbolRef, TemplateGuard, TypeHole, TypeParameter, TypeText,
 };
 use oxc_angular_project::reference::{Owner, Reference};
 use oxc_angular_project::registry::{Deferral, EmitInto, Emitted};
@@ -415,6 +415,8 @@ impl Case {
                 is_pending: false,
                 type_parameters: parameters.collect(),
                 base: BaseClass::None,
+                constructor: Constructor::Inherited,
+                injected: Box::default(),
                 statics: Box::default(),
                 directive: None,
                 pipe: None,

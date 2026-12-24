@@ -1,0 +1,8 @@
+{
+"source": ["project_injection"],
+"sources": ["injection/src/types.ts","injection/src/index.ts","injection/src/main.ts"],
+"count": 1,
+"cases": [
+{"name":"injection/src/main.ts: Fine","mode":"inline","config":{"applyTemplateContextGuards":true,"checkTemplateBodies":true,"alwaysCheckSchemaInTemplateBodies":true,"checkTypeOfInputBindings":true,"checkControlFlowBodies":true,"strictNullInputBindings":true,"checkTypeOfAttributes":true,"checkTypeOfOutputEvents":true,"checkTypeOfAnimationEvents":true,"checkTypeOfDomEvents":true,"checkTypeOfDomReferences":true,"checkTypeOfNonDomReferences":true,"checkTypeOfPipes":true,"strictSafeNavigationTypes":true,"useContextGenericType":true,"strictLiteralTypes":true,"useInlineTypeConstructors":true,"controlFlowPreventingContentProjection":"warning","unusedStandaloneImports":"warning","allowSignalsInTwoWayBindings":true,"allowDomEventAssertion":true},"files":[{"path":"injection/src/main.ts"}],"classes":[{"file":0,"name":"Fine","pos":508,"span":[556,977],"nameSpan":[620,624]}],"references":[{"class":0,"answers":[[[0,"check",14],{"module":"./main","name":"Fine"}],[[0,"check",2],{"module":"./main","name":"Fine"}]]},{"class":0}],"directives":[{"ref":1,"selector":"app-fine","isComponent":true,"isStandalone":true}],"calls":[{"ref":0,"matcher":["selectors",[["app-fine",[0]]]],"template":{"text":"","start":602,"literal":true,"options":{"preserveWhitespaces":true,"preserveLineEndings":true,"blocks":true,"let":true}},"isStandalone":true}],"updates":[["injection/src/main.ngtypecheck.ts","import * as i0 from './main';\nimport * as i1 from '@angular/core';\n\n/*tcb1*/\nfunction _tcb1(this: i0.Fine) {\nif (true) {\n\n}\n}\n\nexport const IS_A_MODULE = true;\n"]],"genesis":[["injection/src/main.ngtypecheck.ts",[]]]}
+]
+}

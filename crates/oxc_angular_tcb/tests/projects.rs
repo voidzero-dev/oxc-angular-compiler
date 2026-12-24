@@ -21,9 +21,10 @@ use crate::contexts::{DOC_PAGE_BASE_URL, describe_genesis, expected_genesis};
 use crate::support::compare::Comparison;
 use crate::support::golden;
 
-const FIXTURES: [&str; 9] = [
+const FIXTURES: [&str; 10] = [
     "errors",
     "inheritance",
+    "injection",
     "modules",
     "references",
     "resources",
