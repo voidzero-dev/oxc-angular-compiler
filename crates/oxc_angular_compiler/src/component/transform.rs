@@ -8841,6 +8841,10 @@ pub struct ComponentResourceUrls {
     pub template_urls: Vec<String>,
     /// Each component's `styleUrl` / `styleUrls` entries, as written.
     pub style_urls: Vec<String>,
+    /// Each component's `styles` (only from [`extract_component_resources`]):
+    /// the ones the transform lists in [`TransformResult::unprocessed_styles`],
+    /// without those of a template's `<style>` elements.
+    pub inline_styles: Vec<String>,
     /// The files read to resolve an imported URL binding (only with
     /// `resolve_imported_values`), like [`TransformResult::dependencies`].
     pub value_dependencies: Vec<String>,
@@ -8868,6 +8872,22 @@ pub fn extract_component_resource_urls(
     source: &str,
     options: Option<&TransformOptions>,
 ) -> ComponentResourceUrls {
+    extract_component_resources(allocator, path, source, options, false)
+}
+
+/// [`extract_component_resource_urls`], and with `with_styles` also the inline
+/// styles.
+///
+/// That is for a build tool that expects to change them: it can process them
+/// before the first compile and pass them as
+/// [`TransformOptions::processed_styles`].
+pub fn extract_component_resources(
+    allocator: &Allocator,
+    path: &str,
+    source: &str,
+    options: Option<&TransformOptions>,
+    with_styles: bool,
+) -> ComponentResourceUrls {
     let default_options = TransformOptions::default();
     let options = options.unwrap_or(&default_options);
     if !source_fits(source) {
@@ -8892,6 +8912,7 @@ pub fn extract_component_resource_urls(
             allocator,
             declared.class,
             &string_consts,
+            with_styles.then_some(&mut urls.inline_styles),
         ) else {
             continue;
         };

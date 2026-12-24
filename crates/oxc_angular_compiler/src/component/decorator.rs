@@ -420,18 +420,22 @@ fn component_config<'a>(
 /// as [`extract_component_metadata`] reads them, and `None` exactly when it
 /// gives `None`. Only those properties are evaluated, so the import value
 /// resolver in `consts` (if any) reads another file only when one of them
-/// names an imported binding — never for `host`, `styles`, inputs or deps.
+/// names an imported binding — never for `host`, inputs or deps, and for
+/// `styles` only when `inline_styles` is there to take them.
 pub fn extract_component_resource_urls_of<'a>(
     allocator: &'a Allocator,
     class: &'a Class<'a>,
     consts: &StringConsts<'a>,
+    inline_styles: Option<&mut std::vec::Vec<String>>,
 ) -> Option<(Option<Ident<'a>>, Vec<'a, Ident<'a>>)> {
     class.id.as_ref()?;
     let config_obj = component_config(class, consts)?;
     let mut template_url = None;
     let mut style_urls = Vec::new_in(&allocator);
+    let mut styles = None;
     for (name, prop) in config_options(config_obj) {
         match name {
+            "styles" => styles = Some(&prop.value),
             "templateUrl" => {
                 template_url =
                     crate::directive::evaluate_string_value(allocator, &prop.value, consts);
@@ -446,6 +450,11 @@ pub fn extract_component_resource_urls_of<'a>(
             }
             _ => {}
         }
+    }
+    if let (Some(inline_styles), Some(styles)) = (inline_styles, styles)
+        && let Ok(styles) = crate::directive::evaluate_styles(styles, consts)
+    {
+        inline_styles.extend(styles.into_iter().filter(|style| !style.trim().is_empty()));
     }
     Some((template_url, style_urls))
 }

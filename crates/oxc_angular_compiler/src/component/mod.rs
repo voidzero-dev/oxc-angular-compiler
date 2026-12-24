@@ -65,6 +65,6 @@ pub use transform::{
     compile_component_hmr_update, compile_component_template, compile_for_hmr,
     compile_host_bindings_for_linker, compile_template_for_hmr, compile_template_for_linker,
     compile_template_to_js, compile_template_to_js_with_options, extract_component_resource_urls,
-    transform_angular_file,
+    extract_component_resources, transform_angular_file,
 };
 pub(crate) use transform::{names_lib_type_token, type_name_binds_nested};

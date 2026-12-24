@@ -368,6 +368,8 @@ export interface ComponentUrls {
   templateUrls: Array<string>
   /** Style URLs from styleUrl and styleUrls properties. */
   styleUrls: Array<string>
+  /** The styles from styles properties, when asked for. */
+  inlineStyles: Array<string>
 }
 
 /**
@@ -574,12 +576,18 @@ export declare function extractComponentMetadataSync(
  *
  * Runs on a worker thread. Pass the `TransformOptions` the file will be
  * transformed with, so the URLs are read the same way, and the `ModuleCache`.
+ *
+ * `withStyles` also gives the `styles` of the components (`inlineStyles`). A
+ * build tool that changes them can pass them processed to the first transform,
+ * as `ResolvedResources.processedStyles`, instead of transforming the file
+ * again for its `unprocessedStyles`.
  */
 export declare function extractComponentUrls(
   source: string,
   filename: string,
   options?: TransformOptions | undefined | null,
   moduleCache?: ModuleCache | undefined | null,
+  withStyles?: boolean | undefined | null,
 ): Promise<ComponentUrls>
 
 /** Extracted component metadata from a `@Component` decorator. */

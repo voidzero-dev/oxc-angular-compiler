@@ -110,12 +110,14 @@ like syntax errors.
 ```typescript
 // Extract templateUrl and styleUrls. Pass the options the file is transformed
 // with (`resolveImportedValues`, `baseDir`, `tsconfigPath`) so the URLs are
-// evaluated the same way, imported constants included.
+// evaluated the same way, imported constants included. `withStyles` also gives
+// the inline styles, to process before the first transform of the file.
 extractComponentUrls(
   source: string,
   filename: string,
   options?: TransformOptions,
-  moduleCache?: ModuleCache
+  moduleCache?: ModuleCache,
+  withStyles?: boolean
 ): Promise<ComponentUrls>
 ```
 

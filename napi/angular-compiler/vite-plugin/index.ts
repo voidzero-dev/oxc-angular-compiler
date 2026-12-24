@@ -1311,6 +1311,15 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     return { processed, changed, deps }
   }
 
+  // The files with inline styles so far, and the ones where preprocessing
+  // changed them: such a file is compiled a second time, unless the styles were
+  // read and preprocessed before the first. To read them is a sixth of a
+  // compile, too much for files whose styles stay the same.
+  let inlineStyleFiles = 0
+  let changedInlineStyleFiles = 0
+  const expectsChangedInlineStyles = () =>
+    pluginOptions.inlineStylesExtension !== 'css' || changedInlineStyleFiles * 5 > inlineStyleFiles
+
   /**
    * The name the preprocessor dependencies of the inline styles of a component
    * file are registered under, in place of a stylesheet's path.
@@ -1663,15 +1672,22 @@ export function angular(options: PluginOptions = {}): Plugin[] {
    * `transformOptions` are the ones the file is transformed with, so the URLs
    * are read as the transform will look them up (a `templateUrl` held in a
    * `const` imported from another file, say).
+   *
+   * `inlineStyles` are the ones written in the file, `withStyles` only.
    */
   async function resolveResources(
     code: string,
     id: string,
     transformOptions: TransformOptions,
     context: StyleContext,
-  ): Promise<{ resources: ResolvedResources; dependencies: string[] }> {
-    const { templateUrls, styleUrls } = await withModuleCache((modules) =>
-      extractComponentUrls(code, id, transformOptions, modules),
+    withStyles: boolean,
+  ): Promise<{
+    resources: ResolvedResources
+    dependencies: string[]
+    inlineStyles: string[]
+  }> {
+    const { templateUrls, styleUrls, inlineStyles } = await withModuleCache((modules) =>
+      extractComponentUrls(code, id, transformOptions, modules, withStyles),
     )
     const dir = dirname(id)
     const { resources, dependencies } = emptyResources()
@@ -1708,7 +1724,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       await resolveStyle(dir, styleUrl, styles, dependencies, context)
     }
 
-    return { resources, dependencies }
+    return { resources, dependencies, inlineStyles }
   }
 
   /**
@@ -1855,14 +1871,18 @@ export function angular(options: PluginOptions = {}): Plugin[] {
    * What `resolveResources` returns for a file with no external template or
    * stylesheet.
    */
-  function emptyResources(): { resources: ResolvedResources; dependencies: string[] } {
+  function emptyResources(): {
+    resources: ResolvedResources
+    dependencies: string[]
+    inlineStyles: string[]
+  } {
     const plain: PlainResources = {
       templates: {},
       styles: {},
       // Asks for the inline styles, to compile them.
       processedStyles: resolvedConfig && !pluginOptions.jit ? [] : undefined,
     }
-    return { resources: plain as unknown as ResolvedResources, dependencies: [] }
+    return { resources: plain as unknown as ResolvedResources, dependencies: [], inlineStyles: [] }
   }
 
   /**
@@ -2937,9 +2957,34 @@ export function angular(options: PluginOptions = {}): Plugin[] {
 
           const styleContext = styleContextFor(this)
 
-          let { resources, dependencies } = mayHaveResourceUrls
-            ? await resolveResources(code, id, transformOptions, styleContext)
-            : emptyResources()
+          const readsStyles =
+            !!resolvedConfig &&
+            !pluginOptions.jit &&
+            code.includes('styles') &&
+            expectsChangedInlineStyles()
+
+          let { resources, dependencies, inlineStyles } =
+            mayHaveResourceUrls || readsStyles
+              ? await resolveResources(code, id, transformOptions, styleContext, readsStyles)
+              : emptyResources()
+
+          const inlineStyleDeps = new Set<string>()
+          if (inlineStyles.length > 0) {
+            const errors: ReportedError[] = []
+            const inline = await processInlineStyles(
+              id,
+              inlineStyles.map((source) => ({ source })),
+              { ...styleContext, errors },
+            )
+            // An error is reported if the compiler lists the style below: not
+            // for a class that it doesn't compile.
+            if (errors.length === 0) {
+              for (const dep of inline.deps) inlineStyleDeps.add(dep)
+              plainResources(resources).processedStyles = inline.processed
+              inlineStyleFiles++
+              if (inline.changed) changedInlineStyleFiles++
+            }
+          }
 
           let result = await transformFile(code, id, transformOptions, resources)
 
@@ -2965,6 +3010,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               id,
               transformOptions,
               styleContext,
+              false,
             ))
             result = await transformFile(code, id, transformOptions, resources)
           }
@@ -2987,12 +3033,13 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               stylesChanged = true
             }
           }
-          let inlineStyleDeps: Set<string> | undefined
           if (result.unprocessedStyles.length > 0) {
             const inline = await processInlineStyles(id, result.unprocessedStyles, styleContext)
-            inlineStyleDeps = inline.deps
-            plainResources(resources).processedStyles = inline.processed
+            for (const dep of inline.deps) inlineStyleDeps.add(dep)
+            plainResources(resources).processedStyles!.push(...inline.processed)
             stylesChanged ||= inline.changed
+            inlineStyleFiles++
+            if (inline.changed) changedInlineStyleFiles++
           }
           if (stylesChanged) {
             result = await transformFile(code, id, transformOptions, resources)
@@ -3053,7 +3100,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
               removeOwner(templateComponentOwners, resource, id)
             }
 
-            if (inlineStyleDeps?.size) {
+            if (inlineStyleDeps.size) {
               ownInlineStyles(id, inlineStyleDeps)
               if (resolvedConfig?.server?.hmr === false) {
                 for (const dep of inlineStyleDeps) this.addWatchFile(dep)
@@ -3125,7 +3172,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
             for (const dep of dependencies) {
               addWatchFiles(this, styleDepsCache.get(normalizePath(dep)) ?? [])
             }
-            addWatchFiles(this, inlineStyleDeps ?? [])
+            addWatchFiles(this, inlineStyleDeps)
           }
 
           // Report errors and warnings

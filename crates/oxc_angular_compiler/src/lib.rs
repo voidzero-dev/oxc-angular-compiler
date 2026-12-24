@@ -81,7 +81,7 @@ pub use component::{
     compile_component_hmr_update, compile_component_template, compile_for_hmr,
     compile_template_for_hmr, compile_template_to_js, compile_template_to_js_with_options,
     component_hmr_fingerprint, extract_component_metadata, extract_component_resource_urls,
-    transform_angular_file,
+    extract_component_resources, transform_angular_file,
 };
 
 // Re-export cross-file elision types when feature is enabled

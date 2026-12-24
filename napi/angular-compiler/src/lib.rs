@@ -1914,6 +1914,8 @@ pub struct ComponentUrls {
     pub template_urls: Vec<String>,
     /// Style URLs from styleUrl and styleUrls properties.
     pub style_urls: Vec<String>,
+    /// The styles from styles properties, when asked for.
+    pub inline_styles: Vec<String>,
 }
 
 /// Extract templateUrl and styleUrls from all @Component decorators in a file.
@@ -1929,6 +1931,7 @@ pub struct ComponentUrls {
 ///   decorator-evaluation ones matter (`resolveImportedValues`, `baseDir`,
 ///   `tsconfigPath`, `resolvedImports`): with them, a URL held in a `const`
 ///   imported from another file is found as the transform will look it up.
+/// * `with_styles` - Whether to read the `styles` of the components too
 ///
 /// # Returns
 ///
@@ -1937,15 +1940,21 @@ pub fn extract_component_urls_sync(
     source: &str,
     filename: &str,
     options: &RustTransformOptions,
+    with_styles: bool,
 ) -> ComponentUrls {
     let allocator = Allocator::default();
-    let urls = oxc_angular_compiler::extract_component_resource_urls(
+    let urls = oxc_angular_compiler::extract_component_resources(
         &allocator,
         filename,
         source,
         Some(options),
+        with_styles,
     );
-    ComponentUrls { template_urls: urls.template_urls, style_urls: urls.style_urls }
+    ComponentUrls {
+        template_urls: urls.template_urls,
+        style_urls: urls.style_urls,
+        inline_styles: urls.inline_styles,
+    }
 }
 
 /// Async task for extracting component URLs.
@@ -1953,6 +1962,7 @@ pub struct ExtractComponentUrlsTask {
     source: Utf16String,
     filename: String,
     options: RustTransformOptions,
+    with_styles: bool,
 }
 
 #[napi]
@@ -1962,7 +1972,9 @@ impl Task for ExtractComponentUrlsTask {
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
         let source = utf8_text(&self.source);
-        Ok(compile_guarded(|| extract_component_urls_sync(&source, &self.filename, &self.options))?)
+        Ok(compile_guarded(|| {
+            extract_component_urls_sync(&source, &self.filename, &self.options, self.with_styles)
+        })?)
     }
 
     fn resolve(&mut self, _: napi::Env, result: Self::Output) -> napi::Result<Self::JsValue> {
@@ -1974,15 +1986,22 @@ impl Task for ExtractComponentUrlsTask {
 ///
 /// Runs on a worker thread. Pass the `TransformOptions` the file will be
 /// transformed with, so the URLs are read the same way, and the `ModuleCache`.
+///
+/// `withStyles` also gives the `styles` of the components (`inlineStyles`). A
+/// build tool that changes them can pass them processed to the first transform,
+/// as `ResolvedResources.processedStyles`, instead of transforming the file
+/// again for its `unprocessedStyles`.
 #[napi]
 pub fn extract_component_urls(
     source: Utf16String,
     filename: String,
     options: Option<TransformOptions>,
     module_cache: Option<&ModuleCache>,
+    with_styles: Option<bool>,
 ) -> AsyncTask<ExtractComponentUrlsTask> {
     let options = ModuleCache::compiler_options(options, module_cache);
-    AsyncTask::new(ExtractComponentUrlsTask { source, filename, options })
+    let with_styles = with_styles.unwrap_or(false);
+    AsyncTask::new(ExtractComponentUrlsTask { source, filename, options, with_styles })
 }
 
 /// The HMR fingerprint of a component file.
