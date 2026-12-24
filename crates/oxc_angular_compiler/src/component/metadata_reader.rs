@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Class, ObjectExpression, Program, StringLiteral};
-use oxc_diagnostics::{OxcDiagnostic, Severity};
+use oxc_diagnostics::{LabeledSpan, OxcDiagnostic, Severity};
 use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::{BinaryOperator, UnaryOperator};
@@ -379,7 +379,7 @@ const NOT_STANDALONE: &str = ErrorCode::ComponentNotStandalone.as_str();
 
 /// Whether an error is in one of the fields of a decorator.
 fn is_in(config: Option<&ObjectExpression<'_>>, fields: &[&str], error: &OxcDiagnostic) -> bool {
-    let Some(at) = error.labels.first().map(|label| label.offset()) else { return false };
+    let Some(at) = error.labels.first().map(LabeledSpan::offset) else { return false };
     config.is_some_and(|config| {
         let mut values = fields.iter().filter_map(|field| config_property(config, field));
         values.any(|value| (value.span().start..value.span().end).contains(&at))
