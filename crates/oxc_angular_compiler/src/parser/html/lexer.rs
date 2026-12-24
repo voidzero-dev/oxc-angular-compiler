@@ -768,8 +768,8 @@ impl<'a> HtmlLexer<'a> {
                         | HtmlTokenType::AttrValueText
                         | HtmlTokenType::EscapableRawText
                         | HtmlTokenType::Interpolation
-                        | HtmlTokenType::AttrValueInterpolation => true,
-                        HtmlTokenType::RawText => {
+                        | HtmlTokenType::AttrValueInterpolation => !self.preserve_line_endings,
+                        HtmlTokenType::RawText if !self.preserve_line_endings => {
                             let icu_switch = before(1) == Some(HtmlTokenType::ExpansionFormStart);
                             let icu_type = before(1) == Some(HtmlTokenType::RawText)
                                 && before(2) == Some(HtmlTokenType::ExpansionFormStart);
