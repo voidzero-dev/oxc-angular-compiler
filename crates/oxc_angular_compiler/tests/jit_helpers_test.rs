@@ -108,7 +108,10 @@ fn follows_the_tsconfig() {
         std::fs::write(&path, text).unwrap();
         path
     };
-    write("base.json", r#"{ "compilerOptions": { "importHelpers": true } }"#);
+    write(
+        "base.json",
+        r#"{ "compilerOptions": { "importHelpers": true, "experimentalDecorators": true } }"#,
+    );
     let tsconfig = |name: &str, own: &str| {
         write(name, &format!(r#"{{ "extends": "./base.json", "compilerOptions": {{ {own} }} }}"#))
     };

@@ -2,6 +2,8 @@ import { existsSync, readFileSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 
+import type Typescript from 'typescript'
+
 /** A tsconfig's `angularCompilerOptions`, as written (no validation). */
 export type AngularCompilerOptions = Record<string, unknown>
 
@@ -566,6 +568,11 @@ function typescriptFor(file: string): TsConfigParser | undefined {
     typescriptCache.set(dir, ts)
   }
   return ts ?? undefined
+}
+
+/** The whole of `typescriptFor`. */
+export function projectTypescript(file: string): typeof Typescript | undefined {
+  return typescriptFor(file) as typeof Typescript | undefined
 }
 
 function loadTypescript(from: string): TsConfigParser | undefined {

@@ -547,6 +547,13 @@ export function angularLinkerPlugin({
       }
     },
 
+    // Outside Vite, which has called `config` before.
+    options({ cwd }) {
+      if (optimizerName === undefined && typeof angularVersionOption === 'function') {
+        angularVersion = angularVersionOption(resolve(cwd ?? '.'))
+      }
+    },
+
     configureServer(server) {
       devServer = server
       lookups.clear()

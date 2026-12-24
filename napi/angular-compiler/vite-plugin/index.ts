@@ -55,6 +55,11 @@ import { buildOptimizerPlugin } from './angular-build-optimizer-plugin.js'
 import { fileReplacementsPlugin } from './angular-file-replacements-plugin.js'
 import { jitCompilerPlugin, jitPlugin } from './angular-jit-plugin.js'
 import { angularLinkerPlugin } from './angular-linker-plugin.js'
+import {
+  mayHaveDecorator,
+  NativeDecorators,
+  nativeDecoratorsPlugin,
+} from './angular-native-decorators-plugin.js'
 import { serverEnvironmentPlugin } from './angular-server-plugin.js'
 import { ssrManifestPlugin } from './angular-ssr-manifest-plugin.js'
 import { angularOptionErrors } from './utils/angular-options.js'
@@ -76,10 +81,12 @@ import {
   isDtsFile,
   isProjectTsSource,
   matchDtsSources,
+  realPathOrSelf,
   type DtsClassDeclaration,
 } from './utils/dts.js'
 import { identitySourceMap, prependJitCompilerImport } from './utils/jit-compiler-import.js'
 import { readModifiedFile } from './utils/read-file.js'
+import { RolldownStyles } from './utils/rolldown-styles.js'
 import { readsSourcemap } from './utils/sourcemap.js'
 import { styleError } from './utils/style-error.js'
 import { renewStyleImports } from './utils/style-imports.js'
@@ -106,7 +113,11 @@ export interface PluginOptions {
    */
   tsconfig?: string
 
-  /** Workspace root directory. */
+  /**
+   * Workspace root directory. Default: the working directory, or the `cwd` of a
+   * build without Vite (plain Rolldown, tsdown), where it also stands for Vite's
+   * root.
+   */
   workspaceRoot?: string
 
   /**
@@ -161,7 +172,9 @@ export interface PluginOptions {
    * - `"auto"`/`undefined`: use `build.cssMinify` when set, otherwise fall back
    *   to `build.minify`
    *
-   * In dev, `"auto"` defaults to `false`.
+   * In dev, `"auto"` defaults to `false`. Without Vite (plain Rolldown, tsdown),
+   * it minifies the styles of a library, as ng-packagr does, and else follows
+   * `output.minify`.
    */
   minifyComponentStyles?: boolean | 'auto'
 
@@ -213,9 +226,9 @@ export interface PluginOptions {
    *
    * Also used when linking partially compiled libraries (`ɵɵngDeclare*`).
    *
-   * Default: the version of `@angular/core` installed for Vite's `root`
-   * (found in `node_modules` from there up), like the package the app
-   * imports. When none is found, or it is a `0.0.0-...` build, the latest
+   * Default: the version of `@angular/core` installed for Vite's `root`, or for
+   * `workspaceRoot` without Vite (found in `node_modules` from there up), like
+   * the package the app imports. When none is found, or it is a `0.0.0-...` build, the latest
    * Angular version is assumed.
    *
    * @example
@@ -253,6 +266,9 @@ export interface PluginOptions {
    *   apps then run this package's linker (already integrated for
    *   library JavaScript, including workspace libraries) to expand the
    *   declarations back into full Ivy form at their build time.
+   *
+   * A `'partial'` build also leaves `ngDevMode` and the like, the build
+   * optimizer and the downleveling of `async` to the app.
    *
    * Setting `'partial'` on an app build is almost certainly wrong: the
    * runtime needs full definitions and the linker only links JavaScript
@@ -495,11 +511,22 @@ interface LiveComponent {
   resources: Map<string, string | undefined>
 }
 
+/** A build outside Vite: what its plugin hooks tell that Vite has in its config. */
+interface RolldownBuild {
+  cwd: string
+  /** Rolldown's own `tsconfig` option, when it is a path. */
+  tsconfig?: string
+  /** Whether it runs again when a file changes. */
+  watch: boolean
+}
+
 /** What the styles of one module share while they are compiled. */
 interface StyleContext {
   /** Styles that failed to compile. */
   errors: ReportedError[]
-  /** Files the styles refer to. Unset without a Vite config (plain Rolldown, tsdown). */
+  /** Minifies the CSS of a library: the compiler does not. Unset if it stays as it is. */
+  minify?: (css: string) => string
+  /** Files the styles refer to. Unset without a config. */
   assets?: StyleAssets
   /** The config to compile them with. Default: the last resolved one. */
   config?: ResolvedConfig
@@ -679,25 +706,26 @@ interface VitestPluginHooks {
  * Create the Angular Vite plugin.
  */
 export function angular(options: PluginOptions = {}): Plugin[] {
-  const workspaceRoot = options.workspaceRoot ?? process.cwd()
+  let workspaceRoot = options.workspaceRoot ?? process.cwd()
   // This instance only collects declarations in tsdown's cjs declaration
   // pass, for its `.d.cts` (see `dtsPlugin`).
   const tsdownCjsDtsPass = (options as { [TSDOWN_CJS_DTS]?: boolean })[TSDOWN_CJS_DTS] === true
 
-  // Process file replacements
-  let fileReplacements: Record<string, string> | undefined
-  if (options.fileReplacements) {
-    fileReplacements = {}
-    for (const replacement of options.fileReplacements) {
-      const from = resolve(workspaceRoot, replacement.replace)
-      const to = resolve(workspaceRoot, replacement.with)
-      fileReplacements[from] = to
+  // By absolute path. Read when the first module is resolved.
+  const fileReplacements: Record<string, string> = {}
+  function addFileReplacements(): void {
+    for (const file of Object.keys(fileReplacements)) delete fileReplacements[file]
+    for (const replacement of options.fileReplacements ?? []) {
+      fileReplacements[resolve(workspaceRoot, replacement.replace)] = resolve(
+        workspaceRoot,
+        replacement.with,
+      )
     }
   }
+  addFileReplacements()
 
   // Resolve options
   const pluginOptions = {
-    workspaceRoot,
     inlineStylesExtension: options.inlineStylesExtension ?? 'css',
     jit: options.jit ?? false,
     liveReload: options.liveReload ?? true,
@@ -708,7 +736,6 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     // Like Angular CLI's `normalizeSourceMaps`, vendor maps are off unless the
     // object form turns them on; `sourceMap: true` only covers scripts.
     vendorSourceMap: typeof options.sourceMap === 'object' && (options.sourceMap.vendor ?? false),
-    fileReplacements,
     // Without the option, the installed version once Vite's root is known.
     angularVersion: options.angularVersion,
     emitClassMetadata: options.emitClassMetadata ?? true,
@@ -725,7 +752,22 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     compileNonExportedClasses: options.compileNonExportedClasses ?? true,
     legacyOptionalChaining: options.legacyOptionalChaining,
     enableTemplateSourceLocations: options.enableTemplateSourceLocations ?? false,
-    rootDirs: options.rootDirs?.map((dir) => resolve(workspaceRoot, dir)),
+  }
+
+  // ngtsc makes output paths relative to its root dirs (`rootDir`, else the
+  // working directory); `workspaceRoot` (the working directory by default)
+  // stands in for them. Vite and Rolldown name a file by its real path, so a
+  // root that is a link, or below one, is also in the list as what it is.
+  let rootDirs: string[] | undefined
+  function outputRootDirs(): string[] {
+    rootDirs ??= [
+      ...new Set(
+        (options.rootDirs?.map((dir) => resolve(workspaceRoot, dir)) ?? [workspaceRoot]).flatMap(
+          (dir) => [dir, realPathOrSelf(dir)],
+        ),
+      ),
+    ]
+    return rootDirs
   }
 
   // JIT apps load the runtime compiler first (see `jit`). Library builds
@@ -738,8 +780,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   // `.d.cts` must describe the same files as the main pass's `.d.ts`, which
   // keeps the originals (tsdown `dts`).
   const replacementsPlugin =
-    pluginOptions.fileReplacements && !tsdownCjsDtsPass
-      ? fileReplacementsPlugin(pluginOptions.fileReplacements)
+    options.fileReplacements && !tsdownCjsDtsPass
+      ? fileReplacementsPlugin(fileReplacements)
       : undefined
 
   // The `caseSensitiveFileNames` option, else checked once on first use.
@@ -761,9 +803,15 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   }
 
   let resolvedConfig: ResolvedConfig
+  // A build outside Vite (plain Rolldown, tsdown), which calls no hook of Vite.
+  let rolldownBuild: RolldownBuild | undefined
   // By their CSS plugin of Vite: each environment of an app build has its own
   // config, and with `builder.sharedPlugins`, they share the plugin.
   const styleConfigs = new WeakMap<object, ResolvedConfig>()
+  // Those that the compiler leaves to TypeScript.
+  const nativeDecorators = new NativeDecorators()
+  // What compiles the styles of `rolldownBuild`.
+  const rolldownStyles = new RolldownStyles()
   // The next `buildStart` is the first of a server, a build, or a build that watches.
   let isFirstBuild = true
   // `vite preview` serves a finished build and compiles nothing.
@@ -1121,7 +1169,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     } finally {
       if (
         --compiling === 0 &&
-        (resolvedConfig?.command !== 'build' || resolvedConfig.build?.watch)
+        (resolvedConfig?.command !== 'build' || resolvedConfig.build?.watch) &&
+        rolldownBuild?.watch !== false
       ) {
         idleTimer = setTimeout(() => {
           if (viteServer && pluginOptions.liveReload) startsLoad = true
@@ -1233,12 +1282,17 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     const cycle = styleCycle
     // The component is compiled next. Sass can take a second for one file, and
     // may be all that is left to do.
-    const { code, deps } = await keepModuleCache(() => preprocessCSS(source, stylePath, config))
-    const compiled: CompiledStyle = {
-      source,
-      code: deps ? await rebaseImportedUrls(code, source, stylePath, deps, config) : code,
-      deps: deps ? Array.from(deps) : undefined,
+    const compile = async (): Promise<CompiledStyle> => {
+      const { code, deps } = await keepModuleCache(() => preprocessCSS(source, stylePath, config))
+      return {
+        source,
+        code: deps ? await rebaseImportedUrls(code, source, stylePath, deps, config) : code,
+        deps: deps ? Array.from(deps) : undefined,
+      }
     }
+    const compiled = await (config === rolldownStyles.config
+      ? rolldownStyles.compile(compile)
+      : compile())
     // Builds never start a cycle and `resourceCache` already serves their
     // repeat reads, so only the dev server keeps entries.
     if (watchMode && cycle === styleCycle) compiledStyles.set(key, compiled)
@@ -1248,37 +1302,60 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   /**
    * What the styles of a module are compiled with. `plugin` is the context of
    * the hook that compiles it, if there is one. `imports` makes the module
-   * import the URLs of assets in dev, too.
+   * import the URLs of assets in dev, too. `source` is the text of the module.
    */
   function styleContextFor(
+    source: string,
     plugin?: Pick<Rolldown.PluginContext, 'resolve' | 'warn' | 'environment'>,
     imports = false,
   ): StyleContext {
     const errors: ReportedError[] = []
-    if (!resolvedConfig) return { errors }
-    const { server } = resolvedConfig
-    const root = resolvedConfig.root ?? workspaceRoot
-    const base = resolvedConfig.base ?? '/'
+    const config = resolvedConfig ? styleConfigFor(plugin?.environment) : rolldownStyles.config
+    if (!config) return { errors }
+    const { server } = resolvedConfig ?? config
+    const root = (resolvedConfig ?? config).root ?? workspaceRoot
+    const base = (resolvedConfig ?? config).base ?? '/'
+    const isLibrary = pluginOptions.compilationMode === 'partial'
+    const { minifyComponentStyles, componentStyleTargets } = minifyOptionsFor(plugin)
     return {
       errors,
-      config: styleConfigFor(plugin?.environment),
-      assets: new StyleAssets({
-        async resolve(url, importer) {
-          const resolved = viteServer?.pluginContainer
-            ? await viteServer.pluginContainer.resolveId(url, importer)
-            : await plugin?.resolve?.(url, importer, { skipSelf: true })
-          return resolved && !resolved.external ? resolved.id : undefined
+      config,
+      minify:
+        isLibrary && minifyComponentStyles && !pluginOptions.jit
+          ? (css) => minifyComponentStyle(css, componentStyleTargets)
+          : undefined,
+      assets: new StyleAssets(
+        {
+          async resolve(url, importer) {
+            const resolved = viteServer?.pluginContainer
+              ? await viteServer.pluginContainer.resolveId(url, importer)
+              : await plugin?.resolve?.(url, importer, { skipSelf: true })
+            return resolved && !resolved.external ? resolved.id : undefined
+          },
+          urlOf:
+            watchMode && !imports
+              ? (file) => devUrl(file, { root, base, origin: server?.origin })
+              : // The linker reads the styles of a library as string literals. And
+                // outside Vite, there is no module for the URL of a file.
+                isLibrary || !resolvedConfig
+                ? dataUrl
+                : undefined,
+          warn: watchMode ? undefined : (message) => plugin?.warn(message),
         },
-        urlOf:
-          watchMode && !imports
-            ? (file) => devUrl(file, { root, base, origin: server?.origin })
-            : // The linker reads the styles of a library as string literals.
-              pluginOptions.compilationMode === 'partial'
-              ? dataUrl
-              : undefined,
-        warn: watchMode ? undefined : (message) => plugin?.warn(message),
-      }),
+        source,
+      ),
     }
+  }
+
+  /** The CSS of `stylePath` for the compiler. */
+  async function finishStyle(
+    css: string,
+    stylePath: string,
+    { minify, assets }: StyleContext,
+  ): Promise<string> {
+    // Before its URLs become data URLs, which the minifier would have to read.
+    const minified = minify?.(css) ?? css
+    return assets ? assets.rewrite(minified, stylePath) : minified
   }
 
   /**
@@ -1305,7 +1382,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       try {
         const compiled = await compileStyle(stylePath, source, context.config)
         for (const dep of compiled.deps ?? []) deps.add(dep)
-        css = (await context.assets?.rewrite(compiled.code, stylePath)) ?? compiled.code
+        css = await finishStyle(compiled.code, stylePath, context)
       } catch (e) {
         const error = styleError(e, stylePath, file)
         if (error.loc) deps.add(error.loc.file)
@@ -1369,8 +1446,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       if (watchMode && viteServer && processed.deps) {
         for (const dep of processed.deps) watchFile(dep)
       }
-      const { assets } = styleContextFor()
-      return (await assets?.rewrite(processed.code, stylePath)) ?? processed.code
+      return await finishStyle(processed.code, stylePath, styleContextFor(''))
     } catch (e) {
       // Whatever compiles the component next reports the error.
       registerFailedStyle(stylePath, styleError(e, stylePath))
@@ -1392,7 +1468,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     files: string[],
     plugin: Pick<Rolldown.PluginContext, 'addWatchFile'>,
   ): void {
-    if (watchMode || !resolvedConfig?.build?.watch) return
+    if (watchMode || !(resolvedConfig?.build?.watch || rolldownBuild?.watch)) return
     for (const file of files) {
       if (existsSync(file)) continue
       let dir = dirname(file)
@@ -1599,9 +1675,14 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   function minifyOptionsFor(context?: {
     environment?: { config?: { build?: ResolvedConfig['build'] } }
   }): Pick<TransformOptions, 'minifyComponentStyles' | 'componentStyleTargets'> {
-    const build = context?.environment?.config?.build ?? resolvedConfig?.build
+    const build =
+      context?.environment?.config?.build ?? (resolvedConfig ?? rolldownStyles.config)?.build
+    // ng-packagr minifies the styles of a library, but not its code, which is what the option of
+    // Rolldown is about.
+    const isLibrary = rolldownBuild && pluginOptions.compilationMode === 'partial'
+    const { minifyComponentStyles: option = 'auto' } = options
     const minifyComponentStyles = resolveMinifyComponentStyles(
-      options.minifyComponentStyles,
+      option === 'auto' && isLibrary ? true : option,
       !watchMode,
       inlineBuild,
       outputMinify,
@@ -1653,10 +1734,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       compileNonExportedClasses: pluginOptions.compileNonExportedClasses,
       legacyOptionalChaining: pluginOptions.legacyOptionalChaining,
       enableTemplateSourceLocations: pluginOptions.enableTemplateSourceLocations,
-      // ngtsc makes output paths relative to its root dirs (`rootDir`, else the
-      // working directory); `workspaceRoot` (the working directory by default)
-      // stands in for them.
-      rootDirs: pluginOptions.rootDirs ?? [pluginOptions.workspaceRoot],
+      rootDirs: outputRootDirs(),
       useCaseSensitiveFileNames: useCaseSensitiveFileNames(),
       // Evaluate decorator metadata imported from other files the way
       // ngtsc's program-wide checker does (`inputs: INPUTS`, `@Input(OPTS)`,
@@ -1763,7 +1841,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       try {
         content = await readSource(stylePath)
         // Preprocess styles (SCSS, Less, etc.)
-        if (resolvedConfig) {
+        if (context.config) {
           try {
             const processed = await compileStyle(stylePath, content, context.config)
             content = processed.code
@@ -1794,7 +1872,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       if (watchMode && viteServer) watchFile(dep)
     }
 
-    styles[styleUrl] = [(await context.assets?.rewrite(content, stylePath)) ?? content]
+    styles[styleUrl] = [await finishStyle(content, stylePath, context)]
     return true
   }
 
@@ -1845,7 +1923,6 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   ): Promise<string> {
     failedJitResources.delete(id)
     let source = inline?.source
-    const context = styleContextFor(plugin, true)
     if (source === undefined) {
       plugin.addWatchFile(stylePath)
       source = await readSource(stylePath).catch(() => {
@@ -1854,8 +1931,10 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         plugin.error(`Failed to read style: ${stylePath}`)
       })
     }
+    if (rolldownBuild) await rolldownStyles.load(workspaceRoot)
+    const context = styleContextFor(source, plugin, true)
     let css = source
-    if (resolvedConfig) {
+    if (context.config) {
       try {
         const compiled = await compileStyle(stylePath, source, context.config)
         for (const dep of compiled.deps ?? []) plugin.addWatchFile(dep)
@@ -1887,7 +1966,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       templates: {},
       styles: {},
       // Asks for the inline styles, to compile them.
-      processedStyles: resolvedConfig && !pluginOptions.jit ? [] : undefined,
+      processedStyles:
+        (resolvedConfig ?? rolldownStyles.config) && !pluginOptions.jit ? [] : undefined,
     }
     return { resources: plain as unknown as ResolvedResources, dependencies: [], inlineStyles: [] }
   }
@@ -1898,10 +1978,12 @@ export function angular(options: PluginOptions = {}): Plugin[] {
    * `tsconfig.json` in Vite's root (the one Vite strips TypeScript with
    * there) when that file exists. The compiler reads module aliases from it
    * and `TSCONFIG_OPTIONS` are compared with it. Without a resolved Vite
-   * config (plain Rolldown, tsdown), the root is `workspaceRoot`.
+   * config (plain Rolldown, tsdown), Rolldown's `tsconfig` stands for Vite's,
+   * and `workspaceRoot` for the root.
    */
   function appTsconfigPath(config: ResolvedConfig | undefined): string | undefined {
-    if (options.tsconfig) return resolve(options.tsconfig)
+    if (options.tsconfig) return resolve(rolldownBuild?.cwd ?? '.', options.tsconfig)
+    if (rolldownBuild?.tsconfig) return rolldownBuild.tsconfig
     // Tests hand the hooks a partial config.
     const root = config?.root ?? workspaceRoot
     if (typeof config?.tsconfig === 'string') return resolve(root, config.tsconfig)
@@ -1923,6 +2005,65 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   }
 
   /**
+   * The `options` hook outside Vite: what the plugin otherwise reads from Vite's
+   * config. `workspaceRoot`, by default the `cwd` of Rolldown, stands for Vite's
+   * root.
+   */
+  function startRolldownBuild(
+    inputOptions: Rolldown.InputOptions,
+    watch: boolean,
+  ): Rolldown.InputOptions | undefined {
+    const cwd = resolve(inputOptions.cwd ?? '.')
+    const tsconfig =
+      typeof inputOptions.tsconfig === 'string' ? resolve(cwd, inputOptions.tsconfig) : undefined
+    rolldownBuild = { cwd, tsconfig, watch }
+    if (options.workspaceRoot === undefined && cwd !== workspaceRoot) {
+      workspaceRoot = cwd
+      rootDirs = undefined
+      addFileReplacements()
+    }
+    pluginOptions.angularVersion = angularVersionFor(workspaceRoot) ?? angularVersionFor(cwd)
+    // What strips TypeScript, as in Vite (see `config`).
+    if (options.tsconfig && !tsconfig) {
+      return { ...inputOptions, tsconfig: resolve(cwd, options.tsconfig) }
+    }
+    return undefined
+  }
+
+  /** Where `checkAngularVersion` and `checkTsconfigOptions` report to: Vite's config, or like it. */
+  type CheckedConfig = Pick<ResolvedConfig, 'command'> & {
+    logger?: { warn: (message: string) => void; error: (message: string) => void }
+  }
+
+  // The checks outside Vite. The builds of tsdown's formats share the plugin: once.
+  const rolldownWarnings = new Set<string>()
+  function checkRolldownBuild(plugin: Rolldown.PluginContext): void {
+    const warn = (message: string) => {
+      if (rolldownWarnings.has(message)) return
+      rolldownWarnings.add(message)
+      plugin.warn(message)
+    }
+    const config: CheckedConfig = { command: 'build', logger: { warn, error: warn } }
+    checkAngularVersion(config, workspaceRoot)
+    checkTsconfigOptions(config, appTsconfigPath(undefined))
+  }
+
+  /**
+   * Warn when the declarations of a library have a version of Angular that was
+   * not found: the linker of an app reads its defaults from it, such as OnPush.
+   */
+  function checkAngularVersion({ command, logger = console }: CheckedConfig, root: string): void {
+    const { compilationMode, angularVersion } = pluginOptions
+    if (compilationMode !== 'partial' || command === 'serve' || angularVersion) return
+    logger.warn(
+      `[@oxc-angular/vite] No version of @angular/core was found in ${root}, so the library says ` +
+        `that the latest version the plugin knows compiled it. Apps read defaults from that ` +
+        `version, such as the change detection strategy. Install @angular/core there, or pass ` +
+        `the version as \`angularVersion\` to angular().`,
+    )
+  }
+
+  /**
    * Report what ngtsc does for the `angularCompilerOptions` themselves: a
    * build fails, a dev server goes on, like `ng serve`. And warn when the
    * tsconfig sets an option to another value than the plugin compiles with:
@@ -1930,9 +2071,8 @@ export function angular(options: PluginOptions = {}): Plugin[] {
    * errors) would differ from `ng build`'s. Not in JIT mode, which does not
    * use the options, nor for `vite preview`, which compiles nothing.
    */
-  function checkTsconfigOptions(config: ResolvedConfig): void {
+  function checkTsconfigOptions(config: CheckedConfig, tsconfig: string | undefined): void {
     if (pluginOptions.jit || previewOnly) return
-    const tsconfig = appTsconfigPath(config)
     if (tsconfig === undefined) return
     const fromTsconfig = readAngularCompilerOptions(tsconfig)
     if (!fromTsconfig) return
@@ -1941,7 +2081,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       strictTemplates: boolean(fromTsconfig.strictTemplates),
       fullTemplateTypeCheck: boolean(fromTsconfig.fullTemplateTypeCheck),
     }
-    const name = relative(process.cwd(), tsconfig) || tsconfig
+    const name = relative(rolldownBuild?.cwd ?? '.', tsconfig) || tsconfig
     // Tests hand the hook a partial config.
     const logger = config.logger ?? console
 
@@ -2480,12 +2620,20 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           renewImports = renewStyleImports(config)
         }
         pluginOptions.angularVersion = angularVersionFor(config.root ?? workspaceRoot)
-        checkTsconfigOptions(config)
+        checkAngularVersion(config, config.root ?? workspaceRoot)
+        checkTsconfigOptions(config, appTsconfigPath(config))
+      },
+      options(inputOptions) {
+        if (!resolvedConfig) return startRolldownBuild(inputOptions, this.meta.watchMode)
       },
       // Files may have changed since the last build of this plugin object. In a
       // build that `vite build --watch` repeats, `watchChange` drops the ones
       // that did, and the others need not be read and preprocessed again.
       buildStart() {
+        if (rolldownBuild) {
+          rolldownStyles.startBuild()
+          if (!tsdownCjsDtsPass) checkRolldownBuild(this)
+        }
         clearModuleCache()
         renewImports?.()
         if (isFirstBuild || !this.meta?.watchMode) {
@@ -2493,6 +2641,9 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           resourceCache.clear()
         }
         isFirstBuild = false
+      },
+      buildEnd() {
+        return rolldownStyles.endBuild()
       },
       outputOptions(options) {
         outputMinify = options.minify
@@ -2676,7 +2827,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
                 styles: {},
                 processedStyles: resolvedConfig && [],
               }
-              const styleContext = styleContextFor()
+              const styleContext = styleContextFor(source)
               const { errors } = styleContext
               const attempted = new Set<string>()
               const readTemplate = async (url: string) => {
@@ -2699,7 +2850,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
                   if (resolvedConfig) {
                     content = (await compileStyle(stylePath, content)).code
                   }
-                  content = (await styleContext.assets?.rewrite(content, stylePath)) ?? content
+                  content = await finishStyle(content, stylePath, styleContext)
                 } catch (e) {
                   errors.push(styleError(e, stylePath))
                   content = ''
@@ -2835,11 +2986,13 @@ export function angular(options: PluginOptions = {}): Plugin[] {
       transform: {
         order: 'pre',
         filter: {
-          id: ANGULAR_TS_REGEX,
+          id: { include: ANGULAR_TS_REGEX, exclude: [NODE_MODULES_REGEX, DTS_REGEX] },
         },
         async handler(code, id, options) {
-          // Skip node_modules
-          if (NODE_MODULES_REGEX.test(id)) {
+          // Skip node_modules, and declarations: ngtsc compiles none either. A plugin that
+          // bundles the declarations of a library (rolldown-plugin-dts, tsdown `dts`) makes
+          // modules of them.
+          if (NODE_MODULES_REGEX.test(id) || isDtsFile(id)) {
             return
           }
 
@@ -2902,7 +3055,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           // JIT: every app module imports the runtime compiler first (see
           // `jit`), compiled or not: `main.ts` or `app.config.ts` may import a
           // partial library before any component.
-          const importsJitCompiler = loadsJitCompiler && !id.startsWith('\0') && !isDtsFile(id)
+          const importsJitCompiler = loadsJitCompiler && !id.startsWith('\0')
           // With `useDefineForClassFields: false`, a derived class with fields
           // needs the constructor `tsc` writes, or an Angular class that
           // extends it here loses its dependencies.
@@ -2989,14 +3142,27 @@ export function angular(options: PluginOptions = {}): Plugin[] {
           const mayHaveResourceUrls =
             !pluginOptions.jit && (code.includes('templateUrl') || code.includes('styleUrl'))
 
+          if (rolldownBuild && !tsdownCjsDtsPass && code.includes('Component')) {
+            await rolldownStyles.load(workspaceRoot)
+          }
+
           // Transform with Rust compiler. `extractComponentUrls` takes the same
           // options, so it evaluates the URLs exactly as the transform does.
           const transformOptions = transformOptionsFor(id, !!options?.ssr, this as any)
+          // In JIT, the compiler lowers the others itself.
+          if (
+            (pluginOptions.jit || /\bjit\b/.test(code)) &&
+            !nativeDecorators.isDisabled &&
+            mayHaveDecorator(code, true)
+          ) {
+            const { experimentalDecorators } = await nativeDecorators.optionsOf(id)
+            transformOptions.experimentalDecorators = experimentalDecorators
+          }
 
-          const styleContext = styleContextFor(this)
+          const styleContext = styleContextFor(code, this)
 
           const readsStyles =
-            !!resolvedConfig &&
+            !!styleContext.config &&
             !pluginOptions.jit &&
             code.includes('styles') &&
             expectsChangedInlineStyles()
@@ -3719,11 +3885,19 @@ export function angular(options: PluginOptions = {}): Plugin[] {
   return [
     replacementsPlugin,
     angularPlugin(),
+    // tsdown only wants the declarations of that pass.
+    !tsdownCjsDtsPass &&
+      nativeDecoratorsPlugin(nativeDecorators, {
+        // In dev, the entry of a worker has a query.
+        include: /\.[cm]?tsx?(?:\?|$)/,
+        exclude: [NODE_MODULES_REGEX, DTS_REGEX],
+      }),
     fileEventsPlugin(),
     globPlugin(),
     dtsPlugin(),
     angularLinkerPlugin({
-      angularVersion: angularVersionFor,
+      angularVersion: (root) =>
+        rolldownBuild ? pluginOptions.angularVersion : angularVersionFor(root),
       // Like the Angular CLI: `scripts` maps workspace code (such as a linked
       // workspace library), and node_modules code also needs `vendor`.
       sourcemap: pluginOptions.sourceMap,
@@ -3738,13 +3912,16 @@ export function angular(options: PluginOptions = {}): Plugin[] {
         loadStyle: loadJitStyle,
         checkTemplate: checkJitTemplate,
       }),
-    loadsJitCompiler && jitCompilerPlugin(workspaceRoot),
+    loadsJitCompiler && jitCompilerPlugin(() => workspaceRoot),
     serverEnvironmentPlugin({ partial: pluginOptions.compilationMode === 'partial' }),
-    buildOptimizerPlugin({
-      jit: pluginOptions.jit,
-      sourcemap: pluginOptions.sourceMap,
-      thirdPartySourcemaps: pluginOptions.vendorSourceMap,
-    }),
+    // The app that uses a library optimizes it, and sets `ngDevMode` and the like, as with
+    // ng-packagr.
+    pluginOptions.compilationMode !== 'partial' &&
+      buildOptimizerPlugin({
+        jit: pluginOptions.jit,
+        sourcemap: pluginOptions.sourceMap,
+        thirdPartySourcemaps: pluginOptions.vendorSourceMap,
+      }),
     ssrManifestPlugin({
       ssrEntry: options.ssrEntry,
       inlineCriticalCss: options.inlineCriticalCss,
@@ -3752,6 +3929,7 @@ export function angular(options: PluginOptions = {}): Plugin[] {
     asyncDownlevelPlugin({
       zoneless: options.zoneless,
       sourcemap: pluginOptions.sourceMap,
+      partial: pluginOptions.compilationMode === 'partial',
     }),
   ].filter(Boolean) as Plugin[]
 }

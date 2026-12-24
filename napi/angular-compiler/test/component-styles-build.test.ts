@@ -73,6 +73,17 @@ function componentStyles(output: Awaited<ReturnType<typeof buildOutput>>): strin
   return runInThisContext(styles.exec(chunk.code)?.[1] ?? 'undefined') as string[]
 }
 
+/** The `styles` of the only component of `code`, with `<asset>` for each URL that it imports. */
+function evaluatedStyles(code: string): string[] {
+  const literal = '"(?:[^"\\\\]|\\\\.)*"|\'(?:[^\'\\\\]|\\\\.)*\'|`(?:[^`\\\\]|\\\\.)*`'
+  const [, styles] = new RegExp(`\\bstyles: ?(\\[(?:${literal}|[\\s,+\\w$])*\\])`).exec(code)!
+  const imports = new Proxy(
+    {},
+    { has: () => true, get: (_, name) => (typeof name === 'string' ? '<asset>' : undefined) },
+  )
+  return new Function('imports', `with (imports) { return ${styles} }`)(imports) as string[]
+}
+
 /** Starts `vite build --watch` in `root`. */
 async function watchBuild(
   root: string,
@@ -609,6 +620,87 @@ export const _ngStyleAsset = __ngStyleAsset0;
     expect(assets).toHaveLength(2)
     expect(code).toMatch(/url\(\\"" \+ \w+ \+ "#icon\\"\)/)
     expect(code).toMatch(/url\(\\"" \+ \w+ \+ "\?#iefix\\"\)/)
+  })
+
+  it.each([true, false])('writes a fragment as it is (minify: %j)', async (minify) => {
+    const { code, assets } = await buildUrls(
+      {
+        'main.ts': component("styleUrl: './a.css'"),
+        'a.css': `.a { background: url("./a.svg#svgView(viewBox(0,0,10,10))") }
+.b { background: url("./a.svg#it's") }
+.c { background: url('./a.svg#"q"') }
+.d { background: url(./a.svg#a\\\\b\\)c) }
+.e { background: url("./a.svg#50%") }`,
+        'a.svg': '<svg xmlns="http://www.w3.org/2000/svg"/>',
+      },
+      { minifyComponentStyles: minify },
+      { build: { minify } },
+    )
+    // One file, imported once.
+    expect(assets).toHaveLength(1)
+    const [css] = evaluatedStyles(code)
+    const urls = [...css!.matchAll(/url\("((?:[^"\\]|\\.)*)"\)/g)].map(([, url]) => url)
+    expect(urls).toEqual([
+      '<asset>#svgView(viewBox(0,0,10,10))',
+      "<asset>#it's",
+      '<asset>#\\"q\\"',
+      '<asset>#a\\\\b)c',
+      '<asset>#50%',
+    ])
+    expect(css!.match(/<asset>/g)).toHaveLength(5)
+  })
+
+  // The text of a token of the plugin: in the module, its template and its styles.
+  it('leaves text of the project alone that looks like its own', async () => {
+    const text = '__OXC_STYLE_ASSET_0__'
+    const { code, assets } = await buildUrls({
+      'main.ts': `import { Component } from '@angular/core';
+@Component({ selector: 'a', templateUrl: './a.html', styleUrl: './a.css' })
+export class A {
+  text = "url('${text}') '${text}'";
+}
+(globalThis as any).a = A;
+`,
+      'a.html': `<p title="url('${text}')">"${text}"</p>`,
+      'a.css': `.a { background: url(./a.png); content: "${text}" }`,
+      'a.png': LARGE,
+    })
+    expect(assets).toHaveLength(1)
+    expect(evaluatedStyles(code)).toEqual([
+      `.a[_ngcontent-%COMP%]{content:"${text}";background:url("<asset>")}`,
+    ])
+    expect(code.split(text)).toHaveLength(6)
+  })
+
+  // `?` and `#` end the path of a module, so the file has no module.
+  it.runIf(process.platform !== 'win32').each(['c#', 'c?'])(
+    'inlines a file in a folder named %j',
+    async (folder) => {
+      const { code, assets } = await buildUrls({
+        'main.ts': component(`styleUrl: './${folder}/a.css'`),
+        [`${folder}/a.css`]: '.a { background: url(./a.png) } .b { mask: url(./a.svg#b) }',
+        [`${folder}/a.png`]: LARGE,
+        [`${folder}/a.svg`]: SVG,
+      })
+      expect(assets).toEqual([])
+      const base64 = (content: string) => Buffer.from(content).toString('base64')
+      expect(code).toContain(`data:image/png;base64,${base64(LARGE)}`)
+      expect(code).toContain(`data:image/svg+xml;base64,${base64(SVG)}#b`)
+    },
+  )
+
+  // As esbuild does.
+  it('finds a file by the text of the URL first', async () => {
+    const { code, assets } = await buildUrls({
+      'main.ts': component("styleUrl: './a.css'"),
+      'a.css': `.a { background: url("./a#b.png"), url(./c\\20 d.png), url("./c\\000020d.png") }`,
+      'a#b.png': 'one',
+      'c d.png': LARGE,
+    })
+    expect(assets).toEqual([expect.stringMatching(/^assets\/c d-.*\.png$/)])
+    expect(evaluatedStyles(code)[0]).toContain(
+      `url(data:image/png;base64,b25l),url("<asset>"),url("<asset>")`,
+    )
   })
 
   // The minifier makes the `url()`s of an `image-set()` strings.

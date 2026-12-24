@@ -286,6 +286,9 @@ interface TransformOptions {
   // field initializers after the parameter properties are assigned (default: the
   // tsconfig's value where other files are read, else true)
   useDefineForClassFields?: boolean
+  // TypeScript's `experimentalDecorators`. When `false`, JIT mode and classes with `jit: true` keep
+  // the decorators of other packages, for TypeScript to lower (default: the tsconfig's, else true)
+  experimentalDecorators?: boolean
   // Roots that ɵsetClassDebugInfo's filePath, source locations and the component
   // IDs of HMR (`path@Class`, the keys of `templateUpdates`) are relative to
   rootDirs?: string[]
@@ -328,6 +331,7 @@ interface PluginOptions {
   // this option: Vite's `tsconfig`, else tsconfig.json in Vite's root when
   // it exists (Vite's own tsconfig is then left as it is)
   tsconfig?: string
+  // Default: the working directory, or the `cwd` of a build without Vite
   workspaceRoot?: string
   // Application's Angular version, used for app code and linked libraries
   // (default: the installed @angular/core version, else latest)
@@ -423,13 +427,25 @@ interface PluginOptions {
 
 - `true`: always minify component styles
 - `false`: never minify component styles
-- `"auto"` or `undefined`: follow the resolved Vite minification settings
+- `"auto"` or `undefined`: follow the resolved Vite minification settings (without Vite, see [Rolldown and tsdown](#rolldown-and-tsdown-without-vite))
 
 For `"auto"`, the plugin uses `build.cssMinify` when it is set, otherwise it falls back to `build.minify`. In dev, `"auto"` defaults to `false`.
 
 Minified component styles only use syntax the browsers of `build.cssTarget` support, like the CSS that Vite minifies.
 
-Files that component styles refer to with a relative `url()` are emitted or inlined like Vite's other assets. The URL is relative to the file that contains it, which can be one that the stylesheet imports. In `compilationMode: 'partial'` they are always inlined, as ng-packagr does.
+Files that component styles refer to with a relative `url()` are emitted or inlined like Vite's other assets. The URL is relative to the file that contains it, which can be one that the stylesheet imports. In `compilationMode: 'partial'` they are always inlined, as ng-packagr does, and so is a file with a `#` or `?` in its path, which Vite cannot import.
+
+### Decorators without `experimentalDecorators`
+
+In a project whose tsconfig does not set `experimentalDecorators`, the decorators of other packages
+are those of JavaScript, which TypeScript transforms, as no browser supports them. ngtsc leaves them
+to TypeScript, and so does the plugin: a file that still has a decorator after the compiler, or that
+the compiler has nothing to do with, goes through the TypeScript of the project (`transpileModule`,
+target ES2022). `typescript` must be installed for that. It is loaded for the first such file, and not
+at all in a project without one. A decorator of a parameter is an error, as in TypeScript.
+
+Whether a file has `experimentalDecorators` is up to whatever strips its types: Vite and Rolldown
+read the nearest tsconfig, or the one of their `tsconfig` option, and `oxc.decorator.legacy`.
 
 ### Server environments (SSR)
 
@@ -509,17 +525,30 @@ plugin also augments the emitted `.d.ts` with Angular's Ivy type declarations
 (`static ɵfac`, `static ɵcmp`, …) so downstream consumers get full template
 type-checking against your library.
 
+Such a build leaves to the app what only the app
+knows, as ng-packagr does: `ngDevMode`, `ngJitMode`, `ngServerMode` and
+`ngI18nClosureMode` stay in the code, the build optimizer does not run, and
+`async` is not downleveled.
+
 ```typescript
-// vite.config.ts — Angular library build
+// tsdown.config.ts — Angular library build
 import { angular } from '@oxc-angular/vite'
-import { dts } from 'rolldown-plugin-dts'
-import { defineConfig } from 'vite'
+import { defineConfig } from 'tsdown'
 
 export default defineConfig({
-  plugins: [angular({ compilationMode: 'partial' }), dts()],
-  build: { lib: { entry: 'src/public-api.ts', formats: ['es'] } },
+  entry: 'src/public-api.ts',
+  tsconfig: 'tsconfig.lib.json',
+  platform: 'neutral',
+  dts: true,
+  plugins: [angular({ compilationMode: 'partial' })],
 })
 ```
+
+It also works with plain Rolldown and `rolldown-plugin-dts`, and with
+`vite build` (`build.lib`) and a generator that supports Vite, such as
+`vite-plugin-dts`. `rolldown-plugin-dts` does not work in Vite. With
+`isolatedDeclarations`, list `rolldown-plugin-dts` before `angular()`, as tsdown
+does: it reads the code that the plugins before it have made of a file.
 
 The partial declaration of a component lists the directives and pipes that its
 template uses, as ngtsc writes them, when the component is standalone or its
@@ -578,6 +607,30 @@ Not covered:
 Files written by another generator (`vite-plugin-dts`) are patched after they
 are written, so a tool that reads them earlier in the same build sees them
 without the members.
+
+### Rolldown and tsdown, without Vite
+
+There, the plugin has no Vite config to read:
+
+- `workspaceRoot`, by default the `cwd` of the build (tsdown's `cwd`), stands
+  for Vite's root: the installed `@angular/core` is looked up from there, and
+  `tsconfig.json`, unless the plugin or Rolldown has a `tsconfig`. A relative
+  `tsconfig` of the plugin is relative to that `cwd`. The plugin gives it to
+  Rolldown, too, unless Rolldown has its own.
+- A library declares the version of `@angular/core` it is built with, as ngtsc
+  does, since the linker of an app reads defaults from it. The build warns when
+  it does not find one.
+- Component styles are compiled as in Vite, with Vite's defaults: Sass, Less and
+  Stylus when they are installed, the PostCSS config found from `workspaceRoot`,
+  and no `css` options. Files of relative `url()`s are inlined.
+- `minifyComponentStyles: 'auto'` minifies the styles of a library, as
+  ng-packagr does. In `'full'` mode it follows Rolldown's `output.minify`. The
+  browsers are those of Vite's default `build.cssTarget`.
+
+What an application needs from Vite is missing: `ngDevMode`, `ngJitMode`,
+`ngI18nClosureMode` and `ngServerMode` are not defined, the build optimizer does
+not run, `async` stays native with zone.js, and there is no SSR manifest. Build
+applications with Vite.
 
 ### Declarations from a `tsc` run
 
@@ -646,6 +699,7 @@ is `never`, where ngc lists the selectors.
 The Vite plugin consists of these sub-plugins (all named `@oxc-angular/...`):
 
 - **`vite`** - Transforms Angular TypeScript files with their templates and styles, and handles HMR
+- **`vite-native-decorators`** - Lowers the decorators of a project without `experimentalDecorators`
 - **`vite-file-events`** - Handles files that are created or deleted in dev
 - **`vite-glob`** - Reloads the page in dev for a new or deleted file that the `import.meta.glob` of a component finds
 - **`vite-dts`** - Augments library `.d.ts` with Ivy type declarations (partial mode)

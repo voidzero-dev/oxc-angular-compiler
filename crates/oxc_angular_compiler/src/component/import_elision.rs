@@ -54,6 +54,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::optimizer::Edit;
 
 /// Analyzer for determining which imports are type-only and can be elided.
+#[derive(Default)]
 pub struct ImportElisionAnalyzer<'a> {
     /// Set of import specifier local names that should be removed (type-only).
     type_only_specifiers: FxHashSet<Ident<'a>>,

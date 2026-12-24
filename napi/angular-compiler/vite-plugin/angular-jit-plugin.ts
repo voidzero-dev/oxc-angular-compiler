@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
 import { normalizePath, type Plugin, type Rolldown } from 'vite'
@@ -32,7 +33,7 @@ export interface JitPluginOptions {
     stylePath: string,
     inline: InlineStyle | undefined,
   ) => Promise<string>
-  /** Called before Vite loads the template `path`, the module `id`. */
+  /** Called before the template `path`, the module `id`, is loaded. */
   checkTemplate: (plugin: Rolldown.PluginContext, id: string, path: string) => void
 }
 
@@ -79,7 +80,17 @@ export function jitPlugin({
       },
       async handler(id: string) {
         const template = templates.get(id)
-        if (template !== undefined) return checkTemplate(this, id, template)
+        if (template !== undefined) {
+          checkTemplate(this, id, template)
+          if (this.environment) return
+          // Plain Rolldown and tsdown have no loader for `?raw`.
+          this.addWatchFile(template)
+          return {
+            code: `export default ${JSON.stringify(await readFile(template, 'utf-8'))};`,
+            map: { mappings: '' },
+            moduleType: 'js',
+          }
+        }
         const style = JIT_STYLE_REGEX.exec(id)
         // A file that the app itself imports with `?raw`.
         if (!style) return
@@ -135,13 +146,13 @@ function excludeOwnIds(external: Rolldown.ExternalOption): Rolldown.ExternalOpti
  * compiler, as when the app imported it itself. Outside Vite (plain
  * Rolldown, tsdown), which has no `root`, from `workspaceRoot`.
  */
-export function jitCompilerPlugin(workspaceRoot: string): Plugin {
-  let root = workspaceRoot
+export function jitCompilerPlugin(workspaceRoot: () => string): Plugin {
+  let viteRoot: string | undefined
 
   return {
     name: '@oxc-angular/vite-jit-compiler',
     configResolved(config) {
-      root = config.root
+      viteRoot = config.root
     },
     options(options) {
       if (options.external) return { ...options, external: excludeOwnIds(options.external) }
@@ -158,6 +169,7 @@ export function jitCompilerPlugin(workspaceRoot: string): Plugin {
         if (id === JIT_COMPILER_MODULE) {
           return { id: RESOLVED_JIT_COMPILER_MODULE, moduleSideEffects: true }
         }
+        const root = viteRoot ?? workspaceRoot()
         // An importer in the root: resolvers look from its directory.
         const resolved = await this.resolve('@angular/compiler', join(root, 'index.html'), {
           skipSelf: true,
