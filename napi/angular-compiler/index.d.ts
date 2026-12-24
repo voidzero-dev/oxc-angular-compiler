@@ -1476,12 +1476,13 @@ export interface TransformOptions {
    * "ExperimentalIsolatedShadowDom".
    * Defaults to "Emulated" if not specified.
    */
-  encapsulation?: string
+  encapsulation?: 'Emulated' | 'None' | 'ShadowDom' | 'ExperimentalIsolatedShadowDom'
   /**
-   * Change detection strategy: "Default" | "OnPush".
-   * Defaults to "Default" if not specified.
+   * Change detection strategy: "OnPush" | "Eager" | "Default" (the name of
+   * "Eager" before v22). It has no effect on the output: the functions that
+   * compile a template alone do not write the strategy.
    */
-  changeDetection?: string
+  changeDetection?: 'OnPush' | 'Eager' | 'Default'
   /**
    * Project-wide `preserveWhitespaces` (`angularCompilerOptions`): the
    * default for components whose decorator does not set it.
@@ -1582,7 +1583,7 @@ export interface TransformOptions {
    *   linker (also exposed by this package) to expand the declarations
    *   into full Ivy form at their build time.
    */
-  compilationMode?: string
+  compilationMode?: 'full' | 'partial'
   /**
    * Resolved import paths for host directives and other imports.
    *
