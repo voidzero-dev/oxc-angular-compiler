@@ -55,7 +55,10 @@ pub use decorator::{
     param_decorator_errors, param_token_error, type_declaration,
 };
 #[cfg(feature = "cross_file_elision")]
-pub(crate) use decorator::{class_bindings, first_ctor, first_ctor_of_alias};
+pub(crate) use decorator::{
+    class_bindings, first_ctor, first_ctor_of_alias, has_invalid_ctor,
+    injectable_requires_valid_ctor,
+};
 pub(crate) use decorator::{
     class_decorator_config, config_options, config_property, extract_control_create,
     merge_by_class_property, merged_namespace_scopes, parse_decorator_io, reflected_method,

@@ -2066,7 +2066,7 @@ pub fn injectable_param_token_error<'a>(
 /// rejects it before reading the constructor, else whether the metadata
 /// needs a valid constructor (`requiresValidCtor`: no `useValue`,
 /// `useExisting`, `useClass` or `useFactory` key).
-fn injectable_requires_valid_ctor(decorator: &Decorator<'_>) -> Option<bool> {
+pub fn injectable_requires_valid_ctor(decorator: &Decorator<'_>) -> Option<bool> {
     // `@Injectable` without a call is its own error.
     let Expression::CallExpression(call) = &decorator.expression else { return None };
     match call.arguments.as_slice() {
@@ -2267,10 +2267,7 @@ pub fn first_ctor<'a>(
     } else if !registers_injectable(current, consts) {
         CtorKind::Undecorated
     } else if let Some((import_map, scope)) = scope.full
-        && registers_invalid_ctor(current, consts)
-        // Parameter decorator errors fail the class's analysis.
-        && param_decorator_errors(current, consts).is_empty()
-        && first_missing_token(current, import_map, consts, Some(scope)).is_some()
+        && has_invalid_ctor(current, import_map, consts, scope)
     {
         CtorKind::Invalid
     } else {
@@ -2482,6 +2479,20 @@ fn imported_member_path<'a>(written: BaseRef<'a>, file: &FileScope<'a>) -> Optio
         }
     }
     None
+}
+
+/// Whether ngtsc has `class` as an injectable whose constructor cannot be
+/// injected: `injectableMeta.ctorDeps` is `'invalid'`.
+pub fn has_invalid_ctor<'a>(
+    class: &'a Class<'a>,
+    import_map: &crate::component::ImportMap<'a>,
+    consts: &StringConsts<'a>,
+    scope: StrictScope<'_, 'a>,
+) -> bool {
+    registers_invalid_ctor(class, consts)
+        // Parameter decorator errors fail the class's analysis.
+        && param_decorator_errors(class, consts).is_empty()
+        && first_missing_token(class, import_map, consts, Some(scope)).is_some()
 }
 
 /// Whether ngtsc registers `class`, whose constructor has a parameter with

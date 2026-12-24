@@ -213,13 +213,18 @@ pub(super) fn pipe_error<'a>(
         })
 }
 
-/// The first error of an `@Injectable` and its fields
-/// (`extractInjectableMetadata`), or else of a static `ɵprov`, which ngtsc
-/// throws for when it compiles the class.
+/// The first error of an `@Injectable` and its fields, or else of a static
+/// `ɵprov`, which ngtsc throws for when it compiles the class.
 pub(super) fn injectable_error<'a>(
     class: &'a Class<'a>,
     decorator: &'a Decorator<'a>,
 ) -> Option<FatalError> {
+    injectable_argument_error(decorator).or_else(|| duplicate_prov(class, "Injectables"))
+}
+
+/// The first error of an `@Injectable` and its fields
+/// (`extractInjectableMetadata`).
+pub(super) fn injectable_argument_error<'a>(decorator: &'a Decorator<'a>) -> Option<FatalError> {
     let Some(arguments) = arguments(decorator) else {
         return Some(not_called("Injectable", decorator));
     };
@@ -247,7 +252,7 @@ pub(super) fn injectable_error<'a>(
         }
         _ => return Some(too_many_arguments("Injectable", arguments)),
     }
-    duplicate_prov(class, "Injectables")
+    None
 }
 
 /// The first error of a `@Service` class (`ServiceDecoratorHandler`).
@@ -261,15 +266,8 @@ pub(super) fn service_error<'a>(
     if let Some(error) = service_argument_error(decorator) {
         return Some(error.into());
     }
-    let other = class.decorators.iter().find(|d| angular_class_decorator(d, consts).is_some());
-    if let Some(other) = other {
-        return Some(
-            ng_error(
-                ErrorCode::DecoratorCollision,
-                "Cannot apply more than one Angular decorator on an @Service class.",
-            )
-            .with_label(other.span),
-        );
+    if let Some(error) = service_collision_error(class, consts) {
+        return Some(error);
     }
     // The `ɵfac` of a service has no deps: a parameter would be `undefined`.
     let has_ctor_params = match crate::util::find_constructor(class) {
@@ -289,8 +287,19 @@ pub(super) fn service_error<'a>(
     duplicate_prov(class, "Services").map(OxcDiagnostic::from)
 }
 
+/// NG1006 for another decorator of Angular on a `@Service` class. ngtsc goes on
+/// with the class.
+pub(super) fn service_collision_error<'a>(
+    class: &'a Class<'a>,
+    consts: &StringConsts<'a>,
+) -> Option<OxcDiagnostic> {
+    let other = class.decorators.iter().find(|d| angular_class_decorator(d, consts).is_some())?;
+    let message = "Cannot apply more than one Angular decorator on an @Service class.";
+    Some(ng_error(ErrorCode::DecoratorCollision, message).with_label(other.span))
+}
+
 /// The first error of the argument of a `@Service` (`extractServiceMetadata`).
-fn service_argument_error<'a>(decorator: &'a Decorator<'a>) -> Option<FatalError> {
+pub(super) fn service_argument_error<'a>(decorator: &'a Decorator<'a>) -> Option<FatalError> {
     let Some(arguments) = arguments(decorator) else {
         return Some(not_called("Service", decorator));
     };

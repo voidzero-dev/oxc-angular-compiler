@@ -9,27 +9,35 @@ use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Class, ObjectExpression, Program, StringLiteral};
+use oxc_ast::ast::{Class, Decorator, ObjectExpression, Program, StringLiteral, TSType};
 use oxc_diagnostics::{LabeledSpan, OxcDiagnostic, Severity};
-use oxc_semantic::SemanticBuilder;
+use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::{BinaryOperator, UnaryOperator};
+use oxc_syntax::scope::ScopeId;
+use rustc_hash::FxHashSet;
 
 use super::class_errors::is_standalone_component;
 use super::decorator::component_errors;
 use super::decorator_errors::{
-    directive_argument_error, ng_module_errors, pipe_error, primary_decorator,
-    undecorated_class_error,
+    directive_argument_error, find_service_decorator, injectable_argument_error, ng_module_errors,
+    pipe_error, primary_decorator, service_argument_error, service_collision_error,
+    strict_standalone_error, undecorated_class_error,
 };
-use super::{AngularVersion, ImportMap, build_import_map};
+use super::{AngularVersion, ImportInfo, ImportMap, build_import_map};
+use crate::class_metadata::entity_path;
 use crate::diagnostics::ErrorCode;
 use crate::directive::{
-    Budget, FileScope, ImportValueResolver, StringConsts, Value, angular_decorator_config,
-    binary_operation, class_bindings, class_decorator_config, collect_string_consts,
-    config_property, decorator_io_errors, directive_flag_error, es_global_function_param,
-    extract_content_queries_in, host_directives_error, param_decorator_errors, param_token_error,
-    parse_decorator_queries, primitive_to_string, selector_syntax_error, unary_operation,
+    Budget, FileScope, ImportValueResolver, StrictScope, StringConsts, Value,
+    angular_decorator_config, binary_operation, class_bindings, class_decorator_config,
+    collect_string_consts, config_property, decorator_io_errors, directive_flag_error,
+    es_global_function_param, extract_content_queries_in, find_angular_class_decorator,
+    has_invalid_ctor, host_directives_error, injectable_param_token_error,
+    injectable_requires_valid_ctor, merged_namespace_scopes, param_decorator_errors,
+    param_token_error, parse_decorator_queries, primitive_to_string, selector_syntax_error,
+    unary_operation,
 };
+use crate::util::{ctor_params, declared_classes, find_constructor};
 
 pub use crate::directive::{ForeignRef, StaticValue, type_declaration};
 
@@ -79,11 +87,24 @@ impl ImportValueResolver for Resolver<'_> {
     }
 }
 
+/// The options that decide which errors there are.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReaderOptions {
+    /// The version of `@angular/core`; `None` for the newest.
+    pub angular_version: Option<AngularVersion>,
+    /// `strictInjectionParameters`
+    pub strict_injection_parameters: bool,
+    /// `strictStandalone`
+    pub strict_standalone: bool,
+}
+
 /// An error in a class.
 #[derive(Debug, Clone)]
 pub struct ClassError {
     /// The code as `ErrorCode` has it, such as 1010. `None` for one that ngtsc has no code for.
     pub code: Option<u32>,
+    /// Whether it is only a warning.
+    pub is_warning: bool,
     /// The node.
     pub span: Span,
     /// The message. Those of a chain are on lines of their own.
@@ -133,6 +154,17 @@ pub struct ClassAnalysis {
     pub decorator: Option<(&'static str, Span)>,
     /// The fields of a directive or component with metadata.
     pub fields: DirectiveFields,
+    /// The errors of `@Service` and `@Injectable`. Each has a handler of its own, which reads the
+    /// class whatever its other decorator says.
+    pub shared_errors: Vec<ClassError>,
+    /// Whether it is a `@Service` whose constructor ngtsc looks at next.
+    pub is_service: bool,
+    /// Whether ngtsc registers it for its `@Injectable`, and then whether this needs a constructor
+    /// that can be injected (`requiresValidCtor`).
+    pub injectable: Option<bool>,
+    /// Whether ngtsc registers it as an injectable whose constructor has a parameter without a
+    /// token. Only with `strictInjectionParameters`.
+    pub has_invalid_constructor: bool,
 }
 
 /// The code of a parameter of a constructor without a token.
@@ -141,15 +173,19 @@ const PARAM_MISSING_TOKEN: u32 = 2003;
 impl ClassAnalysis {
     /// Adds an error. One without a code can stand for a value of another file.
     fn add(&mut self, error: &OxcDiagnostic, has_unknown: bool) {
-        if error.severity != Severity::Error {
-            return;
+        let error = ClassError::new(error);
+        if error.code.is_none() && has_unknown {
+            self.is_pending = true;
+        } else {
+            self.errors.push(error);
         }
+    }
+}
+
+impl ClassError {
+    fn new(error: &OxcDiagnostic) -> Self {
         let code = error.code.number.as_deref().and_then(|code| code.strip_prefix("NG"));
         let code = code.and_then(|code| code.parse().ok());
-        if code.is_none() && has_unknown {
-            self.is_pending = true;
-            return;
-        }
         let labels = error.labels.iter().map(|label| {
             let start = label.offset();
             let text = label.label().unwrap_or_default().to_owned();
@@ -164,7 +200,8 @@ impl ClassAnalysis {
         {
             message = format!("{message}\n  {help}");
         }
-        self.errors.push(ClassError { code, span, message, related: labels.collect() });
+        let is_warning = error.severity != Severity::Error;
+        Self { code, is_warning, span, message, related: labels.collect() }
     }
 }
 
@@ -186,10 +223,18 @@ pub struct FileReader<'a> {
     allocator: &'a Allocator,
     program: &'a Program<'a>,
     source: &'a str,
-    angular_version: Option<AngularVersion>,
+    options: ReaderOptions,
     consts: StringConsts<'a>,
     import_map: OnceCell<ImportMap<'a>>,
+    names: OnceCell<FileNames<'a>>,
     has_unknown: Rc<Cell<bool>>,
+}
+
+/// The names of a whole file, which few files need.
+struct FileNames<'a> {
+    scoping: Scoping,
+    classes: Vec<&'a Class<'a>>,
+    merged_namespaces: FxHashSet<ScopeId>,
 }
 
 impl<'a> FileReader<'a> {
@@ -198,16 +243,16 @@ impl<'a> FileReader<'a> {
         allocator: &'a Allocator,
         program: &'a Program<'a>,
         source: &'a str,
-        angular_version: Option<AngularVersion>,
+        options: ReaderOptions,
         files: Option<Rc<dyn OtherFiles + 'a>>,
     ) -> Self {
         let has_unknown = Rc::new(Cell::new(false));
         let resolver = Resolver { files, has_unknown: Rc::clone(&has_unknown) };
         let consts = collect_string_consts(allocator, program)
-            .with_angular_version(angular_version)
+            .with_angular_version(options.angular_version)
             .with_resolver(Rc::new(resolver));
-        let import_map = OnceCell::new();
-        Self { allocator, program, source, angular_version, consts, import_map, has_unknown }
+        let (import_map, names) = (OnceCell::new(), OnceCell::new());
+        Self { allocator, program, source, options, consts, import_map, names, has_unknown }
     }
 
     /// Reads a class at the top level of the file.
@@ -221,7 +266,7 @@ impl<'a> FileReader<'a> {
         allocator: &'a Allocator,
         program: &'a Program<'a>,
         source: &'a str,
-        angular_version: Option<AngularVersion>,
+        options: ReaderOptions,
         files: Option<Rc<dyn OtherFiles + 'a>>,
         classes: &[&'a Class<'a>],
     ) -> Vec<ClassAnalysis> {
@@ -231,7 +276,7 @@ impl<'a> FileReader<'a> {
             (class.span, scope.unwrap_or_else(|| scoping.root_scope_id()))
         });
         let scopes = FileScope::nested(program, &scopes.collect::<Vec<_>>(), &scoping);
-        let reader = FileReader::new(allocator, program, source, angular_version, files);
+        let reader = FileReader::new(allocator, program, source, options, files);
         let classes = classes.iter().zip(scopes);
         classes
             .map(|(class, scope)| reader.analyze_in(class, &reader.consts.nested(scope)))
@@ -239,27 +284,125 @@ impl<'a> FileReader<'a> {
     }
 
     fn analyze_in(&self, class: &'a Class<'a>, consts: &StringConsts<'a>) -> ClassAnalysis {
-        let mut analysis = ClassAnalysis::default();
         self.has_unknown.set(false);
+        let mut analysis = ClassAnalysis::default();
         if let Some(error) = undecorated_class_error(class, consts) {
             analysis.add(&error, false);
             return analysis;
         }
-        let (name, decorator) = match primary_decorator(class, consts) {
-            Ok(Some(primary)) => primary,
-            Ok(None) => return analysis,
+        match primary_decorator(class, consts) {
+            Ok(Some((name, decorator))) => {
+                analysis = self.analyze_primary(class, name, decorator, consts);
+            }
+            Ok(None) => {}
             Err(error) => {
                 analysis.add(&error, false);
                 return analysis;
             }
-        };
+        }
+        if !class.decorators.is_empty() {
+            self.analyze_shared(class, consts, &mut analysis);
+        }
+        analysis
+    }
+
+    /// What the handlers of `@Service` and `@Injectable` find.
+    fn analyze_shared(
+        &self,
+        class: &'a Class<'a>,
+        consts: &StringConsts<'a>,
+        analysis: &mut ClassAnalysis,
+    ) {
+        let version = self.options.angular_version;
+        if version.is_none_or(|version| version.supports_service_decorator())
+            && let Some(decorator) = find_service_decorator(class, consts)
+        {
+            let error = service_argument_error(decorator).map(OxcDiagnostic::from);
+            analysis.is_service = error.is_none();
+            let error = error.or_else(|| service_collision_error(class, consts));
+            analysis.shared_errors.extend(error.as_ref().map(ClassError::new));
+        }
+        let decorator = find_angular_class_decorator(&class.decorators, "Injectable", consts);
+        if let Some(decorator) = decorator {
+            let error = injectable_argument_error(decorator).map(OxcDiagnostic::from);
+            let error = error
+                .or_else(|| param_decorator_errors(class, consts).into_iter().next())
+                .or_else(|| {
+                    if !self.checks_injection(class, consts) {
+                        return None;
+                    }
+                    let imports = self.import_map();
+                    injectable_param_token_error(class, imports, consts, self.scope())
+                });
+            match error {
+                Some(error) => analysis.shared_errors.push(ClassError::new(&error)),
+                None => analysis.injectable = injectable_requires_valid_ctor(decorator),
+            }
+        }
+        analysis.has_invalid_constructor = self.checks_injection(class, consts)
+            && has_invalid_ctor(class, self.import_map(), consts, self.scope());
+    }
+
+    /// Whether `strictInjectionParameters` has something to check in a class. The names of a file
+    /// are only needed for that, and most constructors have parameters with an imported type.
+    fn checks_injection(&self, class: &'a Class<'a>, consts: &StringConsts<'a>) -> bool {
+        if !self.options.strict_injection_parameters {
+            return false;
+        }
+        let Some(constructor) = find_constructor(class) else { return false };
+        let is_nested = consts.scope().is_nested();
+        ctor_params(&constructor.value.params).any(|parameter| {
+            let Some(annotation) = parameter.type_annotation else { return true };
+            let TSType::TSTypeReference(reference) = &annotation.type_annotation else {
+                return true;
+            };
+            let Some(path) = entity_path(&reference.type_name) else { return true };
+            let import = path.first().and_then(|name| self.import_map().get(name));
+            let has_value = |import: &ImportInfo<'_>| {
+                !import.is_type_only && (import.is_named_import || path.len() > 1)
+            };
+            is_nested || !import.is_some_and(has_value)
+        })
+    }
+
+    fn import_map(&self) -> &ImportMap<'a> {
+        self.import_map.get_or_init(|| build_import_map(self.allocator, &self.program.body, None))
+    }
+
+    /// The names of the file.
+    fn scope(&self) -> StrictScope<'_, 'a> {
+        let names = self.names.get_or_init(|| {
+            let scoping = SemanticBuilder::new().build(self.program).semantic.into_scoping();
+            let classes = declared_classes(self.program).into_iter().map(|site| site.class);
+            FileNames {
+                classes: classes.collect(),
+                merged_namespaces: merged_namespace_scopes(self.program, &scoping),
+                scoping,
+            }
+        });
+        StrictScope {
+            scoping: &names.scoping,
+            classes: &names.classes,
+            merged_namespaces: &names.merged_namespaces,
+        }
+    }
+
+    /// What the handler of `@Component`, `@Directive`, `@Pipe` or `@NgModule` finds.
+    fn analyze_primary(
+        &self,
+        class: &'a Class<'a>,
+        name: &'static str,
+        decorator: &'a Decorator<'a>,
+        consts: &StringConsts<'a>,
+    ) -> ClassAnalysis {
+        let mut analysis = ClassAnalysis::default();
         analysis.decorator = Some((name, decorator.span));
         let config = class_decorator_config(decorator);
         if name != "Pipe" && config.is_some_and(|config| config_property(config, "jit").is_some()) {
             return analysis;
         }
         let implicit_standalone =
-            self.angular_version.is_none_or(|version| version.supports_implicit_standalone());
+            self.options.angular_version.is_none_or(|it| it.supports_implicit_standalone());
         let mut module_errors = Vec::new();
         let fatal = match name {
             "Component" | "Directive" => directive_argument_error(decorator),
@@ -299,9 +442,17 @@ impl<'a> FileReader<'a> {
         analysis.has_metadata = true;
         if name == "NgModule" {
             for error in &module_errors {
-                analysis.add(error, self.has_unknown.get());
+                // The index has those of the bootstrapped components.
+                if !is_in(config, &["bootstrap"], error) {
+                    analysis.add(error, self.has_unknown.get());
+                }
             }
             return analysis;
+        }
+        if self.options.strict_standalone
+            && let Some(error) = strict_standalone_error(name, decorator, consts)
+        {
+            analysis.add(&error, false);
         }
         if name == "Pipe" {
             return analysis;
@@ -309,9 +460,10 @@ impl<'a> FileReader<'a> {
         analysis.fields = self.directive_fields(class, config, consts);
         if name == "Component" {
             self.has_unknown.set(false);
-            let found = component_errors(class, consts, self.angular_version);
+            let found = component_errors(class, consts, self.options.angular_version);
             analysis.has_metadata = !found.is_fatal;
-            for error in &found.errors {
+            let errors = found.errors.iter().filter(|error| error.severity == Severity::Error);
+            for error in errors {
                 let is_listed = is_in(config, &["imports", "deferredImports"], error);
                 if !is_listed || error.code.number.as_deref() == Some(NOT_STANDALONE) {
                     let before = analysis.errors.len();
@@ -330,17 +482,12 @@ impl<'a> FileReader<'a> {
         class: &'a Class<'a>,
         consts: &StringConsts<'a>,
     ) -> Option<OxcDiagnostic> {
-        let version = self.angular_version;
+        let version = self.options.angular_version;
         decorator_io_errors(self.allocator, class, Some(self.source), consts, version)
             .into_iter()
             .chain(param_decorator_errors(class, consts))
             .next()
-            .or_else(|| {
-                let import_map = self
-                    .import_map
-                    .get_or_init(|| build_import_map(self.allocator, &self.program.body, None));
-                param_token_error(class, import_map, consts)
-            })
+            .or_else(|| param_token_error(class, self.import_map(), consts))
             .or_else(|| directive_flag_error(class, consts, version))
             .or_else(|| host_directives_error(self.allocator, class, consts))
             .or_else(|| selector_syntax_error(class, consts))
@@ -472,7 +619,7 @@ mod tests {
         let program = Parser::new(&allocator, source, SourceType::ts()).parse().program;
         let program = allocator.alloc(program);
         let source = allocator.alloc_str(source);
-        let reader = FileReader::new(&allocator, program, source, None, None);
+        let reader = FileReader::new(&allocator, program, source, ReaderOptions::default(), None);
         let classes = program.body.iter().filter_map(|statement| match statement {
             Statement::ClassDeclaration(class) => Some(reader.analyze(class)),
             _ => None,
