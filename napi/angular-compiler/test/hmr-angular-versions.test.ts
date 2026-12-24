@@ -203,7 +203,7 @@ describe('the HMR code by Angular version', () => {
     const updated = async (file: string, text: string) => {
       writeFileSync(files[file], text)
       const sent: string[] = []
-      for (const { type, event, data } of [...(await edit(files[file]))]) {
+      for (const { type, event, data } of await edit(files[file])) {
         sent.push(event === undefined ? type : decodeURIComponent(data.id).split('@')[1])
         if (data) expect(await get(`/@ng/component?c=${data.id}&t=${data.timestamp}`)).not.toBe('')
       }

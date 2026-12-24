@@ -1140,15 +1140,13 @@
         "ngtsc extended template checks should produce invalid banana in box warning",
         "ngtsc extended template checks should produce invalid banana in box warning with external html file"
       ],
-      "ngtsc/ngtsc": [
-        "ngtsc behavioral tests passes the build when only warnings are emitted"
-      ]
+      "ngtsc/ngtsc": ["ngtsc behavioral tests passes the build when only warnings are emitted"]
     }
   },
   {
     "id": "imports-diagnostics",
     "category": "DIVERGENCE",
-    "reason": "No error for an entry of `imports` that a declaration file gives only by the type of a constant (`declare const external: [typeof A, …]`): Oxc doesn't evaluate such a type, and leaves the entry to run time (NG1010).",
+    "reason": "No error for an entry of `imports` that can't be read in a declaration file (`declare const external: readonly [unresolved]`): Oxc leaves the entry to run time (NG1010).",
     "specs": {
       "ngtsc/ngtsc": [
         "ngtsc behavioral tests should report imports diagnostic for declaration file in original expression"
