@@ -25,7 +25,6 @@
 #![warn(missing_docs)]
 
 mod util;
-mod validation;
 
 pub mod ast;
 pub mod browser;
@@ -56,6 +55,7 @@ pub mod schema;
 pub mod service;
 pub mod styles;
 pub mod transform;
+pub mod validation;
 
 // Re-export key types
 pub use ast::expression::AngularExpression;
