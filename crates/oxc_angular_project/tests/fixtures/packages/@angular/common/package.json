@@ -1,0 +1,5 @@
+{
+  "name": "@angular/common",
+  "version": "22.3.0",
+  "types": "./types/common.d.ts"
+}

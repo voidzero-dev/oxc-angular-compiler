@@ -2,6 +2,7 @@
   "$schema": "./node_modules/oxlint/configuration_schema.json",
   "ignorePatterns": [
     "/crates/oxc_angular_compiler/angular",
+    "/crates/oxc_angular_project/tests/fixtures",
     "/crates/oxc_angular_tcb/tests/golden",
     "/napi/angular-compiler/benchmarks",
     "/napi/angular-compiler/e2e/compare/src/compilers/angular.ts"

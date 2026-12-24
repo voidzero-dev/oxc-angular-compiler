@@ -4,6 +4,8 @@
     "/crates/oxc_angular_compiler/angular",
     "/crates/angular_conformance/snapshots/angular.snap.md",
     "/crates/oxc_angular_binder/tests/golden",
+    "/crates/oxc_angular_project/tests/fixtures",
+    "/crates/oxc_angular_project/tests/golden",
     "/crates/oxc_angular_tcb/tests/golden"
   ],
   "singleQuote": true,
