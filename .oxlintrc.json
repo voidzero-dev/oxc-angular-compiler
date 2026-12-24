@@ -4,6 +4,7 @@
     "/crates/oxc_angular_compiler/angular",
     "/crates/oxc_angular_project/tests/fixtures",
     "/crates/oxc_angular_tcb/tests/golden",
+    "/crates/oxc_angular_typecheck/tests/fixtures",
     "/napi/angular-compiler/benchmarks",
     "/napi/angular-compiler/e2e/compare/src/compilers/angular.ts"
   ]

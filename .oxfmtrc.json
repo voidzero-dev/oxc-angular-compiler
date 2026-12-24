@@ -7,6 +7,7 @@
     "/crates/oxc_angular_project/tests/fixtures",
     "/crates/oxc_angular_project/tests/golden",
     "/crates/oxc_angular_tcb/tests/golden",
+    "/crates/oxc_angular_typecheck/tests/fixtures",
     "/crates/oxc_angular_typecheck/tests/golden"
   ],
   "singleQuote": true,
