@@ -32,7 +32,7 @@ pub struct FlatDirective<'p> {
     pub outputs: ClassPropertyMapping<Binding<'p>>,
     /// Whether it or a base class injects a `TemplateRef`.
     pub is_structural: bool,
-    /// See [`InheritedMembers`](crate::record::InheritedMembers) for this and what follows.
+    /// See [`InheritedMembers`] for this and what follows.
     pub coerced_input_fields: Vec<&'p str>,
     /// The inputs that are private, protected or readonly.
     pub restricted_input_fields: Vec<&'p str>,
