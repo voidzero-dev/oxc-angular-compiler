@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use oxc_angular_compiler::AngularVersion;
+use oxc_angular_project::host::typescript_path;
 use oxc_angular_typecheck::Overlay;
 use oxc_angular_typecheck::compile::{Stage, gather_diagnostics};
 use oxc_angular_typecheck::driver::{
@@ -18,7 +19,7 @@ use crate::cases::{self, Case, Expected, Report};
 /// The root of the repository, which the recording has no name for.
 fn repository() -> String {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
-    root.to_str().unwrap().trim_start_matches(r"\\?\").replace('\\', "/")
+    typescript_path(root.to_str().unwrap()).into_owned()
 }
 
 /// What is expected of a stage.

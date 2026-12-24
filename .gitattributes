@@ -2,3 +2,11 @@ crates/oxc_formatter/tests/fixtures/** text=auto eol=lf
 crates/oxc_formatter/tests/fixtures/js/crlf text=auto eol=crlf
 apps/oxfmt/test/**/fixtures/** text=auto eol=lf
 apps/oxlint/test/fixtures/** text=auto eol=lf
+
+# Recordings of ngtsc and the files that they were made from: positions count each byte.
+crates/oxc_angular_binder/tests/golden/** -text
+crates/oxc_angular_project/tests/fixtures/** -text
+crates/oxc_angular_project/tests/golden/** -text
+crates/oxc_angular_tcb/tests/golden/** -text
+crates/oxc_angular_typecheck/tests/fixtures/** -text
+crates/oxc_angular_typecheck/tests/golden/** -text

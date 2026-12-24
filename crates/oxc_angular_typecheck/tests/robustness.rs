@@ -4,6 +4,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
+use oxc_angular_project::host::typescript_path;
 use oxc_angular_typecheck::compile::{Compilation, Stages};
 use oxc_angular_typecheck::extended::ExtendedTemplateChecker;
 use oxc_angular_typecheck::format::{
@@ -308,7 +309,7 @@ fn odd_files() {
         std::fs::write(directory.join(name), bytes).unwrap();
         names.push(name);
     }
-    let directory = directory.to_str().unwrap();
+    let directory = &*typescript_path(directory.to_str().unwrap());
     let mut projects = Projects { overlay: Overlay::on_disk(), session: None, panics: Vec::new() };
     let config = json!({ "files": names, "compilerOptions": { "skipLibCheck": true } });
     std::fs::write(format!("{directory}/tsconfig.json"), config.to_string()).unwrap();
