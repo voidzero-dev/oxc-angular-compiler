@@ -310,7 +310,7 @@ impl Project {
             at = match at.kind {
                 SymbolKind::Module => self.exported(at, name, visit)?,
                 SymbolKind::Class(class) => {
-                    let statics = &self.class(class).statics;
+                    let statics = &self.incomplete_class(class).statics;
                     let Some((_, member)) = statics.iter().find(|(known, _)| known == name) else {
                         break;
                     };
