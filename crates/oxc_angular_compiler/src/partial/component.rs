@@ -42,8 +42,7 @@ use crate::ast::r3::{
 use crate::component::R3DependencyMetadata as ComponentDep;
 use crate::component::{
     ChangeDetectionStrategy, ComponentMetadata, DeclarationListEmitMode, HostDirectiveMetadata,
-    HostMetadata, ImportRef, NamespaceRegistry, TemplateDependency, TemplateDependencyKind,
-    ViewEncapsulation,
+    ImportRef, NamespaceRegistry, TemplateDependency, TemplateDependencyKind, ViewEncapsulation,
 };
 use crate::directive::{R3InputMetadata, R3QueryMetadata, create_host_directive_mappings_array};
 use crate::factory::{
@@ -174,10 +173,15 @@ pub fn compile_declare_component_from_metadata<'a>(
         ));
     }
 
-    // Host — Component carries Option<HostMetadata>. Upstream emits when
-    // any host sub-field is populated; same here.
     if let Some(host) = &meta.host
-        && let Some(host_expr) = compile_host_metadata(allocator, host)
+        && let Some(host_expr) = super::directive::compile_host_metadata(
+            allocator,
+            &host.attributes,
+            &host.listeners,
+            &host.properties,
+            host.style_attr.as_ref(),
+            host.class_attr.as_ref(),
+        )
     {
         entries.push(LiteralMapEntry::new(Ident::from("host"), host_expr, false));
     }
@@ -636,78 +640,6 @@ fn create_outputs_map<'a>(
         LiteralMapExpr { entries, source_span: None },
         &allocator,
     ))
-}
-
-// ---- host ----------------------------------------------------------------
-
-/// Component carries host bindings as raw `(key, value)` string pairs
-/// where the key still includes any binding syntax (`[class.x]`,
-/// `(click)`, …). The declaration keys `listeners` / `properties` by the
-/// bare name (see `super::directive::host_binding_map`), which the linker
-/// parses into Ivy host instructions.
-fn compile_host_metadata<'a>(
-    allocator: &'a Allocator,
-    host: &HostMetadata<'a>,
-) -> Option<OutputExpression<'a>> {
-    if host.properties.is_empty()
-        && host.attributes.is_empty()
-        && host.listeners.is_empty()
-        && host.class_attr.is_none()
-        && host.style_attr.is_none()
-    {
-        return None;
-    }
-
-    let mut entries: Vec<'a, LiteralMapEntry<'a>> = Vec::new_in(&allocator);
-
-    if !host.attributes.is_empty() {
-        let mut attr_entries: Vec<'a, LiteralMapEntry<'a>> = Vec::new_in(&allocator);
-        for (key, value) in &host.attributes {
-            // Every key is quoted, like ngtsc's `toOptionalLiteralMap` (partial/util.ts).
-            attr_entries.push(LiteralMapEntry::new(key.clone(), value.clone_in(allocator), true));
-        }
-        entries.push(LiteralMapEntry::new(
-            Ident::from("attributes"),
-            OutputExpression::LiteralMap(Box::new_in(
-                LiteralMapExpr { entries: attr_entries, source_span: None },
-                &allocator,
-            )),
-            false,
-        ));
-    }
-    if !host.listeners.is_empty() {
-        entries.push(LiteralMapEntry::new(
-            Ident::from("listeners"),
-            super::directive::host_binding_map(allocator, &host.listeners, '(', ')'),
-            false,
-        ));
-    }
-    if !host.properties.is_empty() {
-        entries.push(LiteralMapEntry::new(
-            Ident::from("properties"),
-            super::directive::host_binding_map(allocator, &host.properties, '[', ']'),
-            false,
-        ));
-    }
-    if let Some(style_attr) = &host.style_attr {
-        entries.push(LiteralMapEntry::new(
-            Ident::from("styleAttribute"),
-            string_literal_owned(allocator, style_attr.clone()),
-            false,
-        ));
-    }
-    if let Some(class_attr) = &host.class_attr {
-        entries.push(LiteralMapEntry::new(
-            Ident::from("classAttribute"),
-            string_literal_owned(allocator, class_attr.clone()),
-            false,
-        ));
-    }
-
-    Some(OutputExpression::LiteralMap(Box::new_in(
-        LiteralMapExpr { entries, source_span: None },
-        &allocator,
-    )))
 }
 
 // ---- host directives ------------------------------------------------------

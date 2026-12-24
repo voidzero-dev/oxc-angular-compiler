@@ -72,12 +72,86 @@ fn moves_initializers_into_the_constructor() {
          this.#_j_accessor_storage=this.b;this.k=this.j;console.log(this.k);}\
          static{this.ctorParameters=()=>[{type:Svc},{type:Svc}];}\
          static{this.propDecorators={e:[{type:Input}],f:[{type:Input}]};}};",
-        "exportclassBextendsA{constructor(..._args){super(..._args);this.c=2;}}",
+        "exportclassBextendsA{constructor(){super(...arguments);this.c=2;}}",
         "exportclassCextendsA{constructor(z){constbefore=1;super(z,z);this.z=z;\
          this.y=this.z.v;console.log(this.y,before);}}",
     ] {
         assert!(code.contains(expected), "missing `{expected}`:\n{code}");
     }
+}
+
+/// The classes TypeScript 6.0.3 writes a constructor for, which Angular reads as
+/// an inherited one by this very text (`isDelegateCtor`).
+#[test]
+fn writes_the_constructor_of_a_derived_class_as_typescript_does() {
+    let source = "import { Directive, Input } from '@angular/core';
+class B { constructor(a?: any) {} }
+@Directive({ providers: [{ provide: 'x', useValue: class In extends B { x = 1 } }] })
+export class A1 extends B { @Input() x = 1; #y = 2; }
+class A2 extends B { #x = 1; }
+class A3 extends B { x; }
+class A4 extends B { static x = 1; }
+class A5 extends B { accessor x = 1; }
+abstract class A6 extends B { abstract z: any; declare w: any; m() {} }
+class A7 extends B { constructor(a: any) { super(a); } x = 1; }
+class A8 { x = 1; }
+const mixin = (Base: any) => class extends Base { x = 1; };
+";
+    let options =
+        TransformOptions { use_define_for_class_fields: Some(false), ..Default::default() };
+    let code = jit(source, options);
+    let delegating = "constructor(){super(...arguments);this.x=1;}";
+    for expected in [
+        "useValue:classInextendsB{constructor(){super(...arguments);this.x=1;}}",
+        "letA1=classA1extendsB{constructor(){super(...arguments);this.x=1;this.#y=2;}#y;",
+        "classA2extendsB{#x=1;}",
+        "classA3extendsB{}",
+        "classA4extendsB{static{this.x=1;}}",
+        "classA5extendsB{#_x_accessor_storage=1;",
+        "classA6extendsB{m(){}}",
+        "classA7extendsB{constructor(a){super(a);this.x=1;}}",
+        "classA8{constructor(){this.x=1;}}",
+        "=>classextendsBase{constructor(){super(...arguments);this.x=1;}}",
+    ] {
+        assert!(code.contains(expected), "missing `{expected}`:\n{code}");
+    }
+    assert_eq!(code.matches(delegating).count(), 2, "{code}");
+    assert!(!code.contains("_args"), "{code}");
+}
+
+/// The transform that strips the types of AOT output keeps a constructor that
+/// is there. ngtsc's own output has it too.
+#[test]
+fn aot_output_has_the_constructor_of_a_derived_class() {
+    let source = "import { Component, Directive } from '@angular/core';
+@Directive({}) class B { constructor(a?: any) {} }
+class Plain extends B { x = 1; }
+@Component({ selector: 'a-a', template: '' }) export class A extends Plain { x = 2; }
+@Directive({ jit: true }) export class J extends B { x = 3; }
+@Directive({}) export class N extends B { #x = 3; static s = 1; y?: number; }
+@Directive({}) export class O extends B { constructor() { super(1); } x = 3; }
+";
+    let compile = |use_define: bool| {
+        let options = TransformOptions {
+            use_define_for_class_fields: Some(use_define),
+            ..Default::default()
+        };
+        let allocator = Allocator::default();
+        let result = transform_angular_file(&allocator, "a.ts", source, Some(&options), None);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        result.code
+    };
+    let code = compile(false);
+    for expected in [
+        "class Plain extends B { constructor() { super(...arguments); } x = 1; }",
+        "class A extends Plain { constructor() { super(...arguments); } x = 2;",
+        "class J extends B { constructor() { super(...arguments); } x = 3;",
+        "class N extends B { #x = 3;",
+        "class O extends B { constructor() { super(1); } x = 3;",
+    ] {
+        assert!(code.contains(expected), "missing `{expected}`:\n{code}");
+    }
+    assert!(!compile(true).contains("super(...arguments)"));
 }
 
 /// TypeScript declares the parameter properties too (`svc;`).

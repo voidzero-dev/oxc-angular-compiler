@@ -105,20 +105,22 @@ fn options_of(path: &Path) -> Values {
         return entry.values;
     }
     let (options, known, files) = read_options(path);
-    let has_value = match (&options.lib, &options.target) {
+    let lib = options.lib.flatten();
+    let target = options.target.flatten();
+    let has_value = match (&lib, &target) {
         (Some(libs), _) => libs.iter().any(|lib| ITERATOR_VALUE_LIBS.contains(&lib.as_str())),
         (None, Some(target)) => matches!(target.as_str(), "es2025" | "esnext"),
         (None, None) => false,
     };
     let use_define_for_class_fields =
-        options.use_define_for_class_fields.or_else(|| match &options.target {
+        options.use_define_for_class_fields.flatten().or_else(|| match &target {
             Some(target) => Some(is_es2022_or_newer(target)),
             None => known.then_some(false),
         });
     let values = Values {
         iterator: IteratorValue { has_value, known },
-        isolated_modules: options.isolated_modules.unwrap_or_default(),
-        import_helpers: options.import_helpers.unwrap_or_default(),
+        isolated_modules: options.isolated_modules.flatten().unwrap_or_default(),
+        import_helpers: options.import_helpers.flatten().unwrap_or_default(),
         use_define_for_class_fields,
     };
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -143,15 +145,20 @@ fn is_es2022_or_newer(target: &str) -> bool {
     }
 }
 
-/// The `lib` and `target` a tsconfig ends up with, lowercased, and its
-/// `isolatedModules`, `importHelpers` and `useDefineForClassFields`.
+/// A compiler option in a config: `None` where the config doesn't have it,
+/// `Some(None)` for a `null`, or a value of another type. TypeScript takes the
+/// option as unset then, whatever a base config says.
+type Setting<T> = Option<Option<T>>;
+
+/// The `lib` and `target` of a tsconfig, lowercased, and its `isolatedModules`,
+/// `importHelpers` and `useDefineForClassFields`.
 #[derive(Default)]
 struct LibOptions {
-    lib: Option<Vec<String>>,
-    target: Option<String>,
-    isolated_modules: Option<bool>,
-    import_helpers: Option<bool>,
-    use_define_for_class_fields: Option<bool>,
+    lib: Setting<Vec<String>>,
+    target: Setting<String>,
+    isolated_modules: Setting<bool>,
+    import_helpers: Setting<bool>,
+    use_define_for_class_fields: Setting<bool>,
 }
 
 /// The options of the tsconfig at `path`, each from the first config
@@ -191,24 +198,19 @@ fn read_options(path: &Path) -> (LibOptions, bool, Option<StampedPaths>) {
             complete &= lib_is_known;
             continue;
         };
-        if options.lib.is_none() {
-            options.lib = config.lib;
-        }
-        if options.target.is_none() {
-            options.target = config.target;
-        }
-        if options.isolated_modules.is_none() {
-            options.isolated_modules = config.isolated_modules;
-        }
-        if options.import_helpers.is_none() {
-            options.import_helpers = config.import_helpers;
-        }
-        if options.use_define_for_class_fields.is_none() {
-            options.use_define_for_class_fields = config.use_define_for_class_fields;
-        }
+        let Config { options: set, extends } = config;
+        options = LibOptions {
+            lib: options.lib.or(set.lib),
+            target: options.target.or(set.target),
+            isolated_modules: options.isolated_modules.or(set.isolated_modules),
+            import_helpers: options.import_helpers.or(set.import_helpers),
+            use_define_for_class_fields: options
+                .use_define_for_class_fields
+                .or(set.use_define_for_class_fields),
+        };
         let dir = file.parent().unwrap_or_else(|| Path::new(""));
         // Pushed in order, so the last `extends` entry is read first.
-        for spec in &config.extends {
+        for spec in &extends {
             match resolve_extends(dir, spec) {
                 Some(base) => pending.push(base),
                 None => {
@@ -223,11 +225,7 @@ fn read_options(path: &Path) -> (LibOptions, bool, Option<StampedPaths>) {
 
 /// What one tsconfig file sets.
 struct Config {
-    lib: Option<Vec<String>>,
-    target: Option<String>,
-    isolated_modules: Option<bool>,
-    import_helpers: Option<bool>,
-    use_define_for_class_fields: Option<bool>,
+    options: LibOptions,
     extends: Vec<String>,
 }
 
@@ -247,7 +245,8 @@ fn parse_config(text: &str) -> Option<Config> {
         Expression::StringLiteral(s) => s.value.as_str().map(str::to_string),
         _ => None,
     };
-    let lib = options.and_then(|options| match property(options, "lib")? {
+    let option = |name| options.and_then(|options| property(options, name));
+    let lib = option("lib").map(|lib| match lib {
         Expression::ArrayExpression(array) => Some(
             array
                 .elements
@@ -258,17 +257,21 @@ fn parse_config(text: &str) -> Option<Config> {
         ),
         _ => None,
     });
-    let target = options
-        .and_then(|options| property(options, "target"))
-        .and_then(string)
-        .map(|target| target.to_ascii_lowercase());
-    let boolean = |name| match options.and_then(|options| property(options, name)) {
-        Some(Expression::BooleanLiteral(value)) => Some(value.value),
-        _ => None,
+    let target =
+        option("target").map(|target| string(target).map(|target| target.to_ascii_lowercase()));
+    let boolean = |name| {
+        option(name).map(|value| match value {
+            Expression::BooleanLiteral(value) => Some(value.value),
+            _ => None,
+        })
     };
-    let isolated_modules = boolean("isolatedModules");
-    let import_helpers = boolean("importHelpers");
-    let use_define_for_class_fields = boolean("useDefineForClassFields");
+    let options = LibOptions {
+        lib,
+        target,
+        isolated_modules: boolean("isolatedModules"),
+        import_helpers: boolean("importHelpers"),
+        use_define_for_class_fields: boolean("useDefineForClassFields"),
+    };
     let extends = match property(root, "extends") {
         Some(Expression::ArrayExpression(array)) => array
             .elements
@@ -278,14 +281,7 @@ fn parse_config(text: &str) -> Option<Config> {
         Some(expr) => string(expr).into_iter().collect(),
         None => Vec::new(),
     };
-    Some(Config {
-        lib,
-        target,
-        isolated_modules,
-        import_helpers,
-        use_define_for_class_fields,
-        extends,
-    })
+    Some(Config { options, extends })
 }
 
 /// `es2022`, also when written `ES2022` or `lib.es2022.d.ts`.
@@ -313,7 +309,8 @@ fn property<'b, 'a>(object: &'b ObjectExpression<'a>, name: &str) -> Option<&'b 
 
 /// The file an `extends` entry names, from the directory `dir` of the
 /// config that has it: a path (`.json` added when missing), or a package's
-/// config (its `tsconfig.json` when only the package is named).
+/// config (when only the package is named, the file its package.json names as
+/// `tsconfig`, else its `tsconfig.json`).
 fn resolve_extends(dir: &Path, spec: &str) -> Option<PathBuf> {
     let is_path =
         spec.starts_with("./") || spec.starts_with("../") || Path::new(spec).is_absolute();
@@ -327,6 +324,7 @@ fn resolve_extends(dir: &Path, spec: &str) -> Option<PathBuf> {
     }
     let resolver = oxc_resolver::Resolver::new(oxc_resolver::ResolveOptions {
         extensions: vec![".json".into()],
+        main_fields: vec!["tsconfig".into()],
         main_files: vec!["tsconfig".into()],
         ..Default::default()
     });
@@ -429,6 +427,60 @@ mod tests {
         );
         assert_eq!(use_define_for_class_fields(&child), Some(false));
         assert_eq!(use_define_for_class_fields(&dir.path().join("missing.json")), None);
+    }
+
+    /// TypeScript 6.0.3 gives the default for each, not the value of the base.
+    #[test]
+    fn null_unsets_an_option_of_the_base() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        write(
+            "base.json",
+            r#"{ "compilerOptions": { "target": "ES2022", "lib": ["esnext"], "isolatedModules": true,
+                 "importHelpers": true, "useDefineForClassFields": false } }"#,
+        );
+        let child = |name: &str, options: &str| {
+            let text = format!(r#"{{ "extends": "./base", "compilerOptions": {{ {options} }} }}"#);
+            write(name, &text)
+        };
+        let none = child("none.json", "");
+        assert!(isolated_modules(&none) && import_helpers(&none));
+        assert!(iterator_has_value(&none).has_value);
+        assert_eq!(use_define_for_class_fields(&none), Some(false));
+        let null = child(
+            "null.json",
+            r#""lib": null, "isolatedModules": null, "importHelpers": null, "useDefineForClassFields": null"#,
+        );
+        assert!(!isolated_modules(&null) && !import_helpers(&null));
+        // By the `target` of the base.
+        assert!(!iterator_has_value(&null).has_value);
+        assert_eq!(use_define_for_class_fields(&null), Some(true));
+    }
+
+    /// `main` names the package's code, not a config.
+    #[test]
+    fn a_package_names_its_config_in_its_package_json() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let on = r#"{ "compilerOptions": { "importHelpers": true } }"#;
+        write("node_modules/@acme/a/package.json", r#"{ "tsconfig": "./cfg/s.json" }"#);
+        write("node_modules/@acme/a/cfg/s.json", on);
+        write("node_modules/@acme/b/package.json", r#"{ "main": "./index.js" }"#);
+        write("node_modules/@acme/b/index.js", "");
+        write("node_modules/@acme/b/tsconfig.json", on);
+        for package in ["a", "b"] {
+            let text = format!(r#"{{ "extends": "@acme/{package}" }}"#);
+            assert!(import_helpers(&write(&format!("{package}.json"), &text)), "{package}");
+        }
     }
 
     /// An edit to a base config is seen, also when the tsconfig itself is

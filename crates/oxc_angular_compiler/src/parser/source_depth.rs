@@ -10,14 +10,20 @@ use memchr::memmem;
 /// part of `a.b.c` or `a + b + c` that one operator adds takes much less stack.
 const LEVEL: u32 = 16;
 const ASSIGNMENT: u32 = 4;
+/// The body of an `if (a)`, if it is no block
+const STATEMENT: u32 = 4;
 const OPERATOR: u32 = 1;
 
 /// Whether `source` nests at most `limit` levels deep.
 ///
-/// This is an estimate: type arguments and comparisons look alike, and chains of keywords
-/// (`typeof typeof a`) don't count. It errs on the deep side, by about 2 times for functions
-/// inside calls (`f(() => f(() => ...))`), but not for text: strings, comments and regular
-/// expressions don't count.
+/// This is an estimate. It errs on the deep side, by about 2 times for functions inside calls
+/// (`f(() => f(() => ...))`), but not for text: strings, comments and regular expressions don't
+/// count. Neither do chains of keywords (`typeof typeof a`, `class extends class extends a`) and
+/// type arguments that never end, which are a syntax error.
+///
+/// Type arguments and comparisons look alike. As in the parser, a `<` starts type arguments if
+/// a `>` can end them: `[a < 0, a < 1, a > 0, a > 1]` nests 2 levels deep there, too, and
+/// `[a < 0, a < 1]` is flat.
 pub(super) fn nests_at_most(source: &str, limit: usize) -> bool {
     quick_depth(source.as_bytes()) <= limit || depth(source.as_bytes()) <= limit
 }
@@ -26,19 +32,22 @@ pub(super) fn nests_at_most(source: &str, limit: usize) -> bool {
 /// long): it only counts some bytes of each block.
 ///
 /// It takes brackets in text for brackets, and a `;` for the end of the chains around it. So
-/// it is less than `depth` for a chain whose parts have statements inside
-/// (`a ? () => { b; } : c ? ...`), and for a source that nests around hundreds of `)` in text.
+/// it is less than `depth` for a chain whose parts have a `;` inside (`a ? () => { b; } : c ? ...`,
+/// `for (;;) for (;;)`), and for a source that nests around hundreds of `)` in text.
 fn quick_depth(source: &[u8]) -> usize {
     // In units, like `max`
     let (mut brackets, mut chains, mut max) = (0, 0, 0);
     // A block is short enough for its counts to fit in a byte: that compiles to vector code.
     let mut read = |block: &[u8]| {
-        let (mut open, mut close, mut levels, mut operators, mut ends) = (0u8, 0u8, 0u8, 0u8, 0u8);
+        // `parens` are those that close
+        let (mut open, mut close, mut parens) = (0u8, 0u8, 0u8);
+        let (mut levels, mut operators, mut ends) = (0u8, 0u8, 0u8);
         for &byte in block {
             // `[` and `{` differ in this bit only, and so do `]` and `}`, and `^` and `~`
             let folded = byte | 0x20;
             open += u8::from(byte == b'(') + u8::from(folded == b'{');
-            close += u8::from(byte == b')') + u8::from(folded == b'}');
+            close += u8::from(folded == b'}');
+            parens += u8::from(byte == b')');
             // `<`, `=`, `>` and `?`
             levels += u8::from(byte & !3 == b'<');
             // `!` to `/` and the ones after the letters
@@ -47,10 +56,13 @@ fn quick_depth(source: &[u8]) -> usize {
                 + u8::from(byte == b'|');
             ends |= u8::from(byte == b';');
         }
-        let units = u32::from(levels) * LEVEL + u32::from(operators) * OPERATOR;
+        // A `)` may end the head of an `if`.
+        let units = u32::from(levels) * LEVEL
+            + u32::from(operators) * OPERATOR
+            + u32::from(parens) * STATEMENT;
         let opened = brackets + u32::from(open) * LEVEL;
         max = max.max(opened + chains + units);
-        brackets = opened.saturating_sub(u32::from(close) * LEVEL);
+        brackets = opened.saturating_sub((u32::from(close) + u32::from(parens)) * LEVEL);
         chains = if ends > 0 { units } else { chains + units };
     };
     let (blocks, rest) = source.as_chunks::<64>();
@@ -67,25 +79,113 @@ const fn is_operator(byte: u8) -> bool {
     matches!(byte, b'.' | b'+' | b'-' | b'!' | b'*' | b'&' | b'|' | b'~' | b'%' | b'^')
 }
 
+/// What starts a [`Scope`].
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Start {
+    #[default]
+    Bracket,
+    /// The `(` of an `if`, `for`, `while` or `with`: a statement follows its `)`.
+    Head,
+    /// The `${` of a template literal, whose text goes on after the `}`.
+    Template,
+    /// A `<`, of type arguments or a comparison.
+    Angle,
+}
+
+/// What ends a `<`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AngleEnd {
+    /// Its `>`: it started type arguments.
+    Close,
+    /// An operator that type arguments don't have: it was a comparison.
+    Operator,
+    /// The end of the statement or of the brackets around it. Without a `,` in it, it may be a
+    /// type that never ends, which the parser reads as deep as any other.
+    Statement,
+}
+
 /// What is open at a place in the source.
 #[derive(Clone, Copy, Default)]
 struct Scope {
-    /// The type arguments (or comparisons) of the current statement.
-    angles: u32,
+    start: Start,
     /// The conditionals, `else`s, arrows and operators of the current expression or statement.
     chain: u32,
     /// The `chain` of the last statement that ended, which an `else` goes on with.
     before: u32,
-    /// Whether it is a `${}` of a template literal, whose text goes on after it.
-    in_template: bool,
+    /// The part of `chain` that is the body of the last `if`.
+    body: u32,
+    /// How deep it nests, in units, up to its first `,` and after it.
+    depth: [u32; 2],
+    /// Whether there was a `,`
+    comma: bool,
+}
+
+impl Scope {
+    /// Notes `units` more at the current place.
+    fn nest(&mut self, units: u32) {
+        let depth = &mut self.depth[usize::from(self.comma)];
+        *depth = (*depth).max(self.chain + units);
+    }
+
+    fn deepest(&self) -> u32 {
+        self.depth[0].max(self.depth[1])
+    }
+
+    fn end_statement(&mut self) {
+        self.before = self.chain;
+        self.chain = 0;
+    }
+}
+
+/// The scopes around a place in the source.
+#[derive(Default)]
+struct Scopes {
+    outer: Vec<Scope>,
+    scope: Scope,
+}
+
+impl Scopes {
+    fn open(&mut self, start: Start) {
+        self.outer.push(std::mem::replace(&mut self.scope, Scope { start, ..Scope::default() }));
+    }
+
+    /// Ends the brackets around a place, if there are any, and says what started them.
+    fn close(&mut self) -> Option<Start> {
+        self.end_angles(AngleEnd::Statement);
+        let ended = std::mem::replace(&mut self.scope, self.outer.pop()?);
+        self.scope.nest(LEVEL + ended.deepest());
+        Some(ended.start)
+    }
+
+    /// Ends every `<` of the current brackets.
+    fn end_angles(&mut self, by: AngleEnd) {
+        while self.scope.start == Start::Angle {
+            self.end_angle(by);
+        }
+    }
+
+    fn end_angle(&mut self, by: AngleEnd) {
+        let Some(around) = self.outer.pop() else { return };
+        let ended = std::mem::replace(&mut self.scope, around);
+        if by == AngleEnd::Close {
+            self.scope.nest(LEVEL + ended.deepest());
+            return;
+        }
+        let level = if by == AngleEnd::Statement && !ended.comma { LEVEL } else { OPERATOR };
+        self.scope.nest(level + ended.depth[0]);
+        if ended.comma {
+            // What comes after the `,` is next to the comparison.
+            (self.scope.comma, self.scope.chain) = (true, 0);
+            self.scope.nest(ended.depth[1]);
+            self.scope.chain = ended.chain;
+        } else {
+            self.scope.chain += OPERATOR + ended.chain;
+        }
+    }
 }
 
 fn depth(source: &[u8]) -> usize {
-    let mut scopes: Vec<Scope> = Vec::new();
-    let mut scope = Scope::default();
-    // The units of `scopes`
-    let mut outer = 0;
-    let mut max = 0;
+    let mut scopes = Scopes::default();
     // The last byte that is no space and not in a comment
     let mut last = b';';
     // Whether a line end after it ended the statement
@@ -95,19 +195,27 @@ fn depth(source: &[u8]) -> usize {
         let start = at;
         at += 1;
         let next = source.get(at).copied().unwrap_or_default();
+        if is_comparing_operator(byte, next) {
+            scopes.end_angles(AngleEnd::Operator);
+        }
+        let scope = &mut scopes.scope;
         match byte {
-            b'(' | b'[' | b'{' => open(&mut scopes, &mut scope, &mut outer, false),
-            b')' | b']' | b'}' => {
-                if let Some(around) = scopes.pop() {
-                    let in_template = scope.in_template;
-                    scope = around;
-                    outer -= LEVEL + scope.angles + scope.chain;
-                    if in_template {
-                        at = template_text(source, at, &mut scopes, &mut scope, &mut outer);
-                    }
+            b'(' if is_word(last) && starts_head(&source[..start]) => scopes.open(Start::Head),
+            b'(' | b'[' | b'{' => scopes.open(Start::Bracket),
+            b')' | b']' | b'}' => match scopes.close() {
+                Some(Start::Template) => at = template_text(source, at, &mut scopes),
+                Some(Start::Head) => {
+                    let block = source[at..].trim_ascii_start().first() == Some(&b'{');
+                    scopes.scope.body = if block { 0 } else { STATEMENT };
+                    scopes.scope.chain += scopes.scope.body;
+                    // A statement follows, on the next line too
+                    last = b'(';
+                    line_ended = false;
+                    continue;
                 }
-            }
-            b'`' => at = template_text(source, at, &mut scopes, &mut scope, &mut outer),
+                _ => {}
+            },
+            b'`' => at = template_text(source, at, &mut scopes),
             b'\'' | b'"' => at = end_of_string(source, at, byte),
             b'/' if next == b'/' => {
                 at = memchr::memchr2(b'\n', b'\r', &source[at..]).map_or(source.len(), |i| at + i);
@@ -119,18 +227,35 @@ fn depth(source: &[u8]) -> usize {
                 continue;
             }
             b'/' if starts_regex(&source[..start], last) => at = end_of_regex(source, at),
-            b'<' => scope.angles += LEVEL,
+            b'<' if next == b'<' || next == b'=' => {
+                scope.chain += OPERATOR;
+                at += 1;
+            }
+            b'<' => scopes.open(Start::Angle),
             b'>' if last == b'=' && source[start - 1] == b'=' => scope.chain += LEVEL,
-            b'>' => scope.angles = scope.angles.saturating_sub(LEVEL),
+            b'>' if scope.start == Start::Angle => scopes.end_angle(AngleEnd::Close),
+            b'>' => scope.chain += OPERATOR,
             b'?' if next == b'.' || next == b'?' || last == b'?' => scope.chain += OPERATOR,
             b'?' => scope.chain += LEVEL,
             b'=' if next == b'>' => {}
+            // `==`, `===`, `!=` and `>=`
+            b'=' if next == b'=' || matches!(last, b'!' | b'>') => {
+                scope.chain += OPERATOR;
+                at += source[at..].iter().take_while(|&&byte| byte == b'=').count();
+            }
             b'=' => scope.chain += ASSIGNMENT,
-            b',' => scope.chain = 0,
-            b';' => scope.end_statement(),
+            b',' => {
+                scope.chain = 0;
+                scope.comma = true;
+            }
+            b';' => {
+                scopes.end_angles(AngleEnd::Statement);
+                scopes.scope.end_statement();
+            }
             b'\n' | b'\r' => {
                 if !line_ended && ends_statement(last, source, at) {
-                    scope.end_statement();
+                    scopes.end_angles(AngleEnd::Statement);
+                    scopes.scope.end_statement();
                     line_ended = true;
                 }
                 continue;
@@ -140,10 +265,11 @@ fn depth(source: &[u8]) -> usize {
                 && !source.get(at + 3).copied().is_some_and(is_word) =>
             {
                 if line_ended || last == b';' {
-                    scope.chain = scope.before;
+                    // It is next to the body of its `if`, and not in it.
+                    scope.chain = scope.before.saturating_sub(scope.body);
                 }
                 scope.chain += LEVEL;
-                max = max.max(outer + scope.chain);
+                scope.nest(0);
                 at += 3;
                 // A statement follows, on the next line too
                 last = b'(';
@@ -156,38 +282,48 @@ fn depth(source: &[u8]) -> usize {
         }
         last = source.get(at - 1).copied().unwrap_or(byte);
         line_ended = false;
-        max = max.max(outer + scope.angles + scope.chain);
+        scopes.scope.nest(0);
     }
-    (max / LEVEL) as usize
+    while scopes.close().is_some() {}
+    (scopes.scope.deepest() / LEVEL) as usize
 }
 
-impl Scope {
-    fn end_statement(&mut self) {
-        self.before = self.chain;
-        (self.angles, self.chain) = (0, 0);
+/// Whether `byte` starts an operator between two values, which type arguments don't have.
+fn is_comparing_operator(byte: u8, next: u8) -> bool {
+    match byte {
+        b'+' | b'*' | b'%' | b'^' => true,
+        b'&' | b'|' | b'=' => next == byte,
+        _ => false,
     }
 }
 
-fn open(scopes: &mut Vec<Scope>, scope: &mut Scope, outer: &mut u32, in_template: bool) {
-    *outer += LEVEL + scope.angles + scope.chain;
-    scopes.push(std::mem::replace(scope, Scope { in_template, ..Scope::default() }));
+/// Whether a `(` after `before` starts the head of an `if`, `for`, `while` or `with`.
+fn starts_head(before: &[u8]) -> bool {
+    let (before, word) = last_word(before);
+    match word {
+        b"if" | b"for" | b"while" | b"with" => before.last() != Some(&b'.'),
+        b"await" => last_word(before).1 == b"for",
+        _ => false,
+    }
+}
+
+/// The word that `source` ends with, and what comes before it. There may be spaces after both.
+fn last_word(source: &[u8]) -> (&[u8], &[u8]) {
+    let source = source.trim_ascii_end();
+    let start = source.iter().rposition(|&byte| !is_word(byte)).map_or(0, |i| i + 1);
+    let (before, word) = source.split_at(start);
+    (before.trim_ascii_end(), word)
 }
 
 /// Goes over the text of a template literal, from `at` to its end or into its next `${}`.
-fn template_text(
-    source: &[u8],
-    mut at: usize,
-    scopes: &mut Vec<Scope>,
-    scope: &mut Scope,
-    outer: &mut u32,
-) -> usize {
+fn template_text(source: &[u8], mut at: usize, scopes: &mut Scopes) -> usize {
     while let Some(i) = memchr::memchr3(b'`', b'\\', b'$', source.get(at..).unwrap_or_default()) {
         at += i + 1;
         match source[at - 1] {
             b'`' => return at,
             b'\\' => at += 1,
             _ if source.get(at) == Some(&b'{') => {
-                open(scopes, scope, outer, true);
+                scopes.open(Start::Template);
                 return at + 1;
             }
             _ => {}
@@ -214,12 +350,16 @@ fn end_of_string(source: &[u8], mut at: usize, quote: u8) -> usize {
 /// byte before it that is no space.
 fn starts_regex(before: &[u8], last: u8) -> bool {
     match last {
-        b')' | b']' | b'}' | b'\'' | b'"' | b'`' => false,
-        _ if is_word(last) => {
-            let before = before.trim_ascii_end();
-            let word = before.iter().rposition(|&byte| !is_word(byte)).map_or(0, |i| i + 1);
-            matches!(&before[word..], b"return" | b"typeof" | b"case" | b"in" | b"of" | b"void")
+        b')' | b']' | b'\'' | b'"' | b'`' => false,
+        // It divides an object, or starts a statement after a block.
+        b'}' => {
+            let line = memchr::memrchr2(b'\n', b'\r', before).unwrap_or(0);
+            before[line..].iter().all(u8::is_ascii_whitespace)
         }
+        _ if is_word(last) => matches!(
+            last_word(before).1,
+            b"return" | b"typeof" | b"case" | b"in" | b"of" | b"void" | b"throw" | b"delete"
+        ),
         _ => true,
     }
 }
@@ -275,6 +415,9 @@ mod tests {
             ("namespace N {\n", "\n}", 1),
             ("function f() {", "}", 1),
             ("A<", ">", 1),
+            ("A < ", " >", 1),
+            ("A<b, ", ">", 1),
+            ("A<", "", 1),
             ("Array<\n  ", "\n>", 1),
             ("`a ${", "} b`", 1),
             ("() => ", "", 1),
@@ -285,20 +428,62 @@ mod tests {
             ("if (a) {} else ", "", 1),
             ("if (a) {\n  b()\n}\nelse ", "", 1),
             ("if (a) b(); else ", "", 1),
+            ("if (a)\n  b()\nelse ", "", 1),
             ("if (/[/)]/.test(a)) b(\")\", ')'); /* } */ else // }\n", "", 1),
         ] {
             let source = format!("x = {}a{}\ny = 1\n", open.repeat(100), close.repeat(100));
             let depth = depth(&source);
             assert!((100 * levels..=100 * levels + 2).contains(&depth), "{depth}: {open}");
         }
-        // 16 operators or 4 assignments are a level
+        // 16 operators, or 4 assignments or statements without a block, are a level
         for (chain, count) in
-            [("a + ", 1600), ("a.", 1600), ("a?.", 800), ("!", 1600), ("a = ", 400)]
+            [("a + ", 1600), ("a.", 1600), ("a?.", 800), ("!", 1600), ("a = ", 400), ("a > ", 1600)]
         {
             let depth = depth(&chain.repeat(count));
             assert!((100..=101).contains(&depth), "{depth}: {chain}");
         }
         assert_eq!(depth(&"a() && ".repeat(100)), 13);
+    }
+
+    #[test]
+    fn counts_statements_that_are_no_blocks() {
+        for (heads, count) in [
+            ("if (a) ", 1),
+            ("if (a)\n  ", 1),
+            ("while (a) for (a of b) if (a) with (a)\n", 4),
+            ("for await (a of b) ", 1),
+        ] {
+            let depth = depth(&format!("{}a();", heads.repeat(400)));
+            assert!((100 * count..=101 * count).contains(&depth), "{depth}: {heads}");
+        }
+    }
+
+    /// The parser reads `a < 0, a < 1, ..., a > 0` as type arguments first, as TypeScript does.
+    #[test]
+    fn comparisons_count_if_they_may_be_type_arguments() {
+        let list = |n: usize, item: &str| format!("{item}, ").repeat(n);
+        for (source, levels) in [
+            (format!("[{}]", list(500, "a < 0")), 2),
+            (format!("[{}]", list(500, "a<b.c")), 2),
+            (format!("[{}]", list(500, "a ? b < c : d")), 3),
+            (format!("[{}]", list(500, "(n) => n < 0")), 2),
+            (format!("{{{}}}", list(500, "a: b < 0")), 2),
+            (format!("[{} a > 0]", list(500, "a < 0")), 3),
+            (format!("[{}{}]", list(500, "a < 0"), list(500, "a > 0")), 501),
+            (list(500, "f(a < 0, b < 0)"), 2),
+            ("a < b && ".repeat(500), 100),
+            ("a<b||".repeat(500), 100),
+            ("a < b === c < d && ".repeat(100), 60),
+            // A `>` of its own ends nothing.
+            ("a < b && c > d || ".repeat(100), 60),
+            ("a === b || a != b || ".repeat(100), 60),
+            (list(500, "1 << 1"), 1),
+            (list(500, "a <= 1"), 1),
+        ] {
+            let depth = depth(&source);
+            assert!(depth <= levels, "{depth}: {}", &source[..20]);
+            assert!(levels != 501 || depth == 501, "{depth}");
+        }
     }
 
     #[test]
@@ -320,6 +505,11 @@ mod tests {
             "/* (((((((((((((((((((((((((((((( */",
             "a = b.replace(/[(((/'\"`]((((\\/(((/g, '');\n",
             "a = b / c / (d) / e;\n",
+            "if (a) /\\(\\(\\((/.test(b)\n",
+            "if (a) {}\n/\\(\\(\\((/.test(b)\n",
+            "while (a.if(b) / c) a = b;\n",
+            "function f() {} class A {} if (a) {} ",
+            "a.for(b)\nif (a)\n  b()\nif (a) {}\n",
             "it's (((((((((((((((((((((((((((\n))))))))))))))))))))))))))))",
         ] {
             let depth = depth(&statement.repeat(500));

@@ -42,8 +42,8 @@ use oxc_str::Ident;
 use super::factory::compile_declare_factory_function;
 use super::wrap_forward_ref;
 use crate::directive::{
-    QueryPredicate, R3DirectiveMetadata, R3HostDirectiveMetadata, R3HostMetadata, R3InputMetadata,
-    R3QueryMetadata, create_host_directive_mappings_array, strip_host_key,
+    QueryPredicate, R3DirectiveMetadata, R3HostDirectiveMetadata, R3InputMetadata, R3QueryMetadata,
+    create_host_directive_mappings_array, strip_host_key,
 };
 use crate::factory::{
     FactoryTarget, R3ConstructorFactoryMetadata, R3DependencyMetadata, R3FactoryDeps,
@@ -125,7 +125,14 @@ pub(crate) fn create_directive_definition_map<'a>(
         ));
     }
 
-    if let Some(host_expr) = compile_host_metadata(allocator, &meta.host) {
+    if let Some(host_expr) = compile_host_metadata(
+        allocator,
+        &meta.host.attributes,
+        &meta.host.listeners,
+        &meta.host.properties,
+        meta.host.style_attr.as_ref(),
+        meta.host.class_attr.as_ref(),
+    ) {
         entries.push(LiteralMapEntry::new(Ident::from("host"), host_expr, false));
     }
 
@@ -365,20 +372,23 @@ fn create_outputs_map<'a>(
 
 // ---- host -----------------------------------------------------------------
 
-fn compile_host_metadata<'a>(
+/// The `host` of a declaration, without what is empty, a `class` and a `style`
+/// too; `None` when nothing is left. The component emitter uses it as well.
+pub(crate) fn compile_host_metadata<'a>(
     allocator: &'a Allocator,
-    host: &R3HostMetadata<'a>,
+    attributes: &Vec<'a, (Ident<'a>, OutputExpression<'a>)>,
+    listeners: &Vec<'a, (Ident<'a>, Ident<'a>)>,
+    properties: &Vec<'a, (Ident<'a>, Ident<'a>)>,
+    style_attr: Option<&Ident<'a>>,
+    class_attr: Option<&Ident<'a>>,
 ) -> Option<OutputExpression<'a>> {
-    if !host.has_bindings() {
-        return None;
-    }
     let mut entries: Vec<'a, LiteralMapEntry<'a>> = Vec::new_in(&allocator);
 
     // Order matches upstream directive.ts:212-224: attributes, listeners,
     // properties, styleAttribute, classAttribute.
-    if !host.attributes.is_empty() {
+    if !attributes.is_empty() {
         let mut attr_entries: Vec<'a, LiteralMapEntry<'a>> = Vec::new_in(&allocator);
-        for (key, value) in &host.attributes {
+        for (key, value) in attributes {
             // Every key is quoted, like ngtsc's `toOptionalLiteralMap` (partial/util.ts).
             attr_entries.push(LiteralMapEntry::new(key.clone(), value.clone_in(allocator), true));
         }
@@ -391,28 +401,28 @@ fn compile_host_metadata<'a>(
             false,
         ));
     }
-    if !host.listeners.is_empty() {
+    if !listeners.is_empty() {
         entries.push(LiteralMapEntry::new(
             Ident::from("listeners"),
-            host_binding_map(allocator, &host.listeners, '(', ')'),
+            host_binding_map(allocator, listeners, '(', ')'),
             false,
         ));
     }
-    if !host.properties.is_empty() {
+    if !properties.is_empty() {
         entries.push(LiteralMapEntry::new(
             Ident::from("properties"),
-            host_binding_map(allocator, &host.properties, '[', ']'),
+            host_binding_map(allocator, properties, '[', ']'),
             false,
         ));
     }
-    if let Some(style_attr) = &host.style_attr {
+    if let Some(style_attr) = style_attr.filter(|attr| !attr.is_empty()) {
         entries.push(LiteralMapEntry::new(
             Ident::from("styleAttribute"),
             string_literal_owned(allocator, style_attr.clone()),
             false,
         ));
     }
-    if let Some(class_attr) = &host.class_attr {
+    if let Some(class_attr) = class_attr.filter(|attr| !attr.is_empty()) {
         entries.push(LiteralMapEntry::new(
             Ident::from("classAttribute"),
             string_literal_owned(allocator, class_attr.clone()),
@@ -420,10 +430,12 @@ fn compile_host_metadata<'a>(
         ));
     }
 
-    Some(OutputExpression::LiteralMap(Box::new_in(
-        LiteralMapExpr { entries, source_span: None },
-        &allocator,
-    )))
+    (!entries.is_empty()).then(|| {
+        OutputExpression::LiteralMap(Box::new_in(
+            LiteralMapExpr { entries, source_span: None },
+            &allocator,
+        ))
+    })
 }
 
 /// The `listeners` / `properties` map of the partial `host`, keyed by the bare

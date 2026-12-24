@@ -19,6 +19,7 @@ use crate::component::AngularVersion;
 use crate::ir::enums::BindingKind;
 use crate::ir::ops::{BindingOp, UpdateOp};
 use crate::pipeline::compilation::{ComponentCompilationJob, HostBindingCompilationJob};
+use crate::pipeline::phases::parse_extracted_styles::hyphenate;
 use crate::styles::namespace_style_binding_name;
 
 const STYLE_DOT: &str = "style.";
@@ -103,20 +104,6 @@ fn parse_host_style_binding<'a>(
 /// Checks whether property name is a custom CSS property (starts with --).
 fn is_css_custom_property(name: &str) -> bool {
     name.starts_with("--")
-}
-
-/// Converts camelCase to kebab-case.
-fn hyphenate(value: &str) -> String {
-    let mut result = String::with_capacity(value.len() + 5);
-    for (i, c) in value.chars().enumerate() {
-        if c.is_ascii_uppercase() && i > 0 {
-            result.push('-');
-            result.push(c.to_ascii_lowercase());
-        } else {
-            result.push(c);
-        }
-    }
-    result
 }
 
 /// Cuts a name at its first `!important` (`stripImportant`).

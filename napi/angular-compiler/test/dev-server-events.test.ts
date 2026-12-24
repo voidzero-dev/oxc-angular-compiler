@@ -545,6 +545,64 @@ describe('a file that is saved while a component is compiled', () => {
   })
 })
 
+// The module of a component accepts each update, and Vite ends there.
+describe('a file that a component imports', () => {
+  it.each([
+    ['data.json', './data.json', '{ "a": "text-1" }'],
+    ['util.js', './util.js', "export const a = 'text-1';"],
+    ['util.mjs', './util.mjs', "export const a = 'text-1';"],
+    ['note.txt', './note.txt?raw', 'text-1'],
+    ['part.html', './part.html?raw', '<p>text-1</p>'],
+    ['theme.css', './theme.css?inline', '.text-1 { top: 0 }'],
+    ['picture.svg', './picture.svg?raw', '<svg id="text-1"/>'],
+  ])('reloads the page when it changes: %s', async (file, url, content) => {
+    const { code, edit, remove, create } = await start({
+      'main.ts': "import './a';",
+      'a.ts': component("templateUrl: './a.html'", "import { value } from './value';\nvalue();"),
+      'a.html': 'template-1',
+      // Not only an import of the component's own file.
+      'value.ts': `import * as all from '${url}';\nexport const value = () => all;`,
+      [file]: content,
+    })
+    const path = url.slice(1)
+    const load = async () => {
+      for (const module of ['/main.ts', '/a.ts', '/value.ts']) await code(module)
+      return code(path)
+    }
+    expect(await load()).toContain('text-1')
+    // Vite reloads for an `.html` file as well.
+    const reloaded = (messages: string[]) =>
+      expect(new Set(messages), file).toEqual(new Set(['full-reload']))
+
+    reloaded(await edit(file, content.replace('text-1', 'text-2')))
+    expect(await load()).toContain('text-2')
+    // As a library build does that empties its directory first.
+    expect(await remove(file)).toContain('full-reload')
+    expect(await create(file, content.replace('text-1', 'text-3'))).toContain('full-reload')
+    expect(await load()).toContain('text-3')
+
+    // The template keeps its own update.
+    expect(await edit('a.html', 'template-2')).not.toContain('full-reload')
+  })
+
+  it('is left to Vite if another module takes the update', async () => {
+    const { code, edit } = await start({
+      'main.ts': "import './a'; import './chart';",
+      'a.ts': component("template: ''", "import './chart';\nimport './global.css';"),
+      'chart.ts': `import data from './data.json';
+export let chart = data;
+import.meta.hot?.accept('./data.json', (update) => (chart = update!.default));`,
+      'data.json': '{ "a": "text-1" }',
+      'global.css': '.g { top: 0 }',
+    })
+    for (const module of ['/main.ts', '/a.ts', '/chart.ts', '/data.json', '/global.css']) {
+      await code(module)
+    }
+    expect(await edit('data.json', '{ "a": "text-2" }')).toEqual(['update'])
+    expect(await edit('global.css', '.g { top: 1px }')).toEqual(['update'])
+  })
+})
+
 describe('with `liveReload: false`', () => {
   const files = {
     'a.ts': component(

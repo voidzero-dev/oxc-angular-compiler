@@ -203,6 +203,7 @@ import { dec, Iface } from './types';
 const MEMBERS: &str = "  @dec() untyped = 1;
   @dec() method(a: string, b, ...rest: Svc[]): number { return 1; }
   @dec() async wait() {}
+  @dec() async *each() {}
   parameter(@dec() a: Date) {}
   @dec() static fixed() {}
   @dec() get pair() { return ''; }
@@ -251,6 +252,7 @@ class Plain {{ @dec() a: Svc; constructor(b: Svc) {{}} }}
                 "__decorate([dec(), {}], A.prototype, \"wait\", null);",
                 method("", "Promise")
             ),
+            &format!("__decorate([dec(), {}], A.prototype, \"each\", null);", method("", "void 0")),
             &format!(
                 "__decorate([__param(0, dec()), {}], A.prototype, \"parameter\", null);",
                 method("Date", "void 0")

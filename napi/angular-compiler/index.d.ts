@@ -76,8 +76,7 @@ export interface ClassMetadataNapiCompileResult {
 /**
  * Compile class metadata for an Angular decorated class (async).
  *
- * This is the async version of `compileClassMetadataSync`. Use this when
- * compiling class metadata in a non-blocking context.
+ * Runs on a worker thread.
  */
 export declare function compileClassMetadata(
   source: string,
@@ -201,8 +200,7 @@ export declare function compileForHmrSync(
 /**
  * Compile an Angular template to JavaScript (async).
  *
- * This is the async version of `compileTemplateSync`. Use this when
- * compiling templates in a non-blocking context.
+ * Runs on a worker thread.
  */
 export declare function compileTemplate(
   template: string,
@@ -555,10 +553,8 @@ export declare function extractComponentMetadataSync(
 /**
  * Extract templateUrl and styleUrls from all @Component decorators in a file (async).
  *
- * This is the async version of `extractComponentUrlsSync`. Use this when
- * extracting URLs in a non-blocking context. Pass the `TransformOptions` the
- * file will be transformed with, so the URLs are read the same way, and the
- * `ModuleCache`.
+ * Runs on a worker thread. Pass the `TransformOptions` the file will be
+ * transformed with, so the URLs are read the same way, and the `ModuleCache`.
  */
 export declare function extractComponentUrls(
   source: string,
@@ -602,9 +598,13 @@ export interface ExtractedComponentMetadata {
    * View encapsulation mode: "Emulated" | "None" | "ShadowDom" |
    * "ExperimentalIsolatedShadowDom".
    */
-  encapsulation: string
-  /** Change detection strategy: "Default" | "OnPush". */
-  changeDetection: string
+  encapsulation: 'Emulated' | 'None' | 'ShadowDom' | 'ExperimentalIsolatedShadowDom'
+  /**
+   * Change detection strategy the decorator sets: "OnPush" | "Eager" |
+   * "Default" (the name of "Eager" before v22). Without one Angular uses
+   * "OnPush" since v22, and "Default" before.
+   */
+  changeDetection?: 'OnPush' | 'Eager' | 'Default'
   /** Host bindings and listeners. */
   host?: ComponentHostMetadata
   /** Component imports (for standalone components). */
@@ -1058,8 +1058,7 @@ export declare function minifyComponentStyle(
 /**
  * Optimize an Angular package file for better tree-shaking (async).
  *
- * This is the async version of `optimizeAngularPackageSync`. Use this when
- * optimizing packages in a non-blocking context.
+ * Runs on a worker thread.
  */
 export declare function optimizeAngularPackage(
   code: string,
@@ -1458,7 +1457,9 @@ export interface TransformOptions {
    * assigned, and a field without one is dropped, as `tsc` does. Else fields
    * stay class fields, whose initializers can't read a parameter property.
    * AOT output is TypeScript: the transform that strips the types lowers its
-   * fields. Defaults to the value in the tsconfig (`tsconfigPath`, with
+   * fields. For it, a derived class with fields gets the constructor `tsc`
+   * writes, by which Angular knows that the dependencies are those of the
+   * base class. Defaults to the value in the tsconfig (`tsconfigPath`, with
    * `crossFileElision` or `resolveImportedValues`; without it there, whether
    * its `target` is ES2022 or newer), else `true`.
    */
@@ -1475,12 +1476,13 @@ export interface TransformOptions {
    * "ExperimentalIsolatedShadowDom".
    * Defaults to "Emulated" if not specified.
    */
-  encapsulation?: string
+  encapsulation?: 'Emulated' | 'None' | 'ShadowDom' | 'ExperimentalIsolatedShadowDom'
   /**
-   * Change detection strategy: "Default" | "OnPush".
-   * Defaults to "Default" if not specified.
+   * Change detection strategy: "OnPush" | "Eager" | "Default" (the name of
+   * "Eager" before v22). It has no effect on the output: the functions that
+   * compile a template alone do not write the strategy.
    */
-  changeDetection?: string
+  changeDetection?: 'OnPush' | 'Eager' | 'Default'
   /**
    * Project-wide `preserveWhitespaces` (`angularCompilerOptions`): the
    * default for components whose decorator does not set it.
@@ -1581,7 +1583,7 @@ export interface TransformOptions {
    *   linker (also exposed by this package) to expand the declarations
    *   into full Ivy form at their build time.
    */
-  compilationMode?: string
+  compilationMode?: 'full' | 'partial'
   /**
    * Resolved import paths for host directives and other imports.
    *
@@ -1635,8 +1637,8 @@ export interface TransformResult {
    * ngtsc loads these like `styleUrls`, relative to the component file, but
    * they are only known once the template is parsed. A build tool can read
    * them, add them to `resolvedResources.styles` and transform again. Each
-   * one also has a COMPONENT_RESOURCE_NOT_FOUND entry in `errors` (one per
-   * component that links it).
+   * one also has an error NG2008 ("Could not find stylesheet file") in
+   * `errors` (one per component that links it).
    */
   missingLinkUrls: Array<string>
   /**

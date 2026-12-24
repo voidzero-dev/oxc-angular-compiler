@@ -6,6 +6,7 @@ import {
   compileClassMetadata,
   compileTemplate,
   componentHmrFingerprint,
+  encapsulateStyle,
   extractAngularComponentByAst,
   extractComponentMetadataSync,
   extractComponentUrls,
@@ -158,6 +159,7 @@ A.ɵprov = i0.ɵɵngDeclareInjectable({ minVersion: '12.0.0', version: '22.3.0',
     functions: (n) => `${repeat('function f() {', n)}${repeat('}', n)}`,
     templates: (n) => `x = ${repeat('`${', n)}a${repeat('}`', n)};`,
     chain: (n) => `x = ${repeat('a.b + ', 8 * n)}a;`,
+    statements: (n) => `${repeat('if (a) ', 4 * n)}a();`,
   }
   const messages = (r: { errors: { message: string }[] }) => r.errors.map((e) => e.message)
   const html = resources('<p></p>')
@@ -216,4 +218,32 @@ A.ɵprov = i0.ɵɵngDeclareInjectable({ minVersion: '12.0.0', version: '22.3.0',
       )
     }, 60_000)
   }
+
+  // Tables with thousands of `<`, or of regular expressions with brackets, are not deep.
+  it('compiles large tables', () => {
+    for (const table of [
+      `const x = [${repeat('1 << 1, ', 6_000)}];`,
+      `const x = [${repeat('a < 0, ', 6_000)}];`,
+      `const x = [${repeat('(n) => n < 0, ', 6_000)}];`,
+      repeat('if (a) /\\(\\(/.test(b);\n', 6_000),
+    ]) {
+      const compiled = transformAngularFileSync(component + table, '/x/cut.ts', {}, html)
+      expect(messages(compiled)).toEqual([])
+      expect(compiled.code).toContain('ɵɵdefineComponent')
+      const linked = linkAngularPackageSync(partial + table, '/x/a.mjs', {})
+      expect(messages(linked)).toEqual([])
+      expect(linked.code).toContain('ɵɵdefineInjectable')
+    }
+  }, 60_000)
+})
+
+describe('deeply nested styles', () => {
+  // Angular 22.3.0 scopes 1500 levels of `:is()` and overflows below 2000.
+  it('scopes selectors in functions', () => {
+    const nested = (n: number, selector: string) =>
+      `${repeat(':is(', n)}${selector}${repeat(')', n)} {}`
+    expect(encapsulateStyle(nested(1_500, '.a'), 'x') === nested(1_500, '.a[ng-cx]')).toBe(true)
+    // Without a limit this kills the process.
+    expect(encapsulateStyle(nested(9_000, '.a'), 'x') === nested(9_000, '.a')).toBe(true)
+  }, 60_000)
 })

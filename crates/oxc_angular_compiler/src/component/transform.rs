@@ -14,7 +14,7 @@ use oxc_ast::ast::{
     Declaration, ExportDefaultDeclarationKind, Expression, ImportDeclarationSpecifier,
     ImportOrExportKind, ModuleExportName, ObjectPropertyKind, Program, PropertyKey, Statement,
 };
-use oxc_diagnostics::OxcDiagnostic;
+use oxc_diagnostics::{LabeledSpan, OxcDiagnostic};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_str::Ident;
@@ -25,7 +25,9 @@ use crate::util::lone_surrogate::{Piece, js_str_to_str, pieces};
 use indexmap::IndexMap;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::optimizer::{Edit, apply_edits, apply_edits_with_map_files, apply_edits_with_sourcemap};
+use crate::optimizer::{
+    Edit, EditedSource, apply_edits, apply_edits_with_map_files, apply_edits_with_sourcemap,
+};
 
 use super::class_errors::{
     LocalImports, is_standalone_component, is_standalone_declarable, standalone_import_errors,
@@ -78,6 +80,7 @@ use crate::injectable::{
     extract_injectable_metadata_in, find_injectable_decorator,
     generate_injectable_definition_from_decorator,
 };
+use crate::ng_module::module_with_providers::NestedNames;
 use crate::ng_module::{
     extract_ng_module_metadata_in, find_ng_module_decorator, generate_full_ng_module_definition,
 };
@@ -447,7 +450,9 @@ pub struct TransformOptions {
     /// the constructor, after the parameter properties are assigned, and a
     /// field without one is dropped, as `tsc` does. Else fields stay class
     /// fields, whose initializers can't read a parameter property. AOT output
-    /// is TypeScript: the transform that strips the types lowers its fields.
+    /// is TypeScript: the transform that strips the types lowers its fields. For
+    /// it, a derived class with fields gets the constructor `tsc` writes, by
+    /// which Angular knows that the dependencies are those of the base class.
     ///
     /// Default: `None`, the value in the tsconfig (`tsconfig_path`) where
     /// `cross_file_elision` or `resolve_imported_values` reads other files
@@ -2441,16 +2446,24 @@ struct NestedScopes<'a> {
     scopes: FxHashMap<oxc_syntax::scope::ScopeId, NestedScope<'a>>,
     /// The scope of each class that has one, by the class's span.
     classes: FxHashMap<Span, oxc_syntax::scope::ScopeId>,
+    /// Those of these classes that read no more than classes around them, which
+    /// the output names as they are.
+    only_classes: FxHashSet<Span>,
 }
 
 impl<'a> NestedScopes<'a> {
-    fn of(&self, site: &crate::util::DeclaredClass<'_, 'a>) -> Option<&NestedScope<'a>> {
-        self.scopes.get(self.classes.get(&site.class.span)?)
+    fn of(&self, class: &oxc_ast::ast::Class<'_>) -> Option<&NestedScope<'a>> {
+        self.scopes.get(self.classes.get(&class.span)?)
+    }
+
+    /// Whether the output of `class` depends on the scope it's in.
+    fn has_local_values(&self, class: &oxc_ast::ast::Class<'_>) -> bool {
+        self.classes.contains_key(&class.span) && !self.only_classes.contains(&class.span)
     }
 }
 
 /// The scopes of the classes of `declared` whose metadata doesn't read just
-/// the file's top-level bindings (see [`names_enclosing_binding`]).
+/// the file's top-level bindings (see [`EnclosingReads`]).
 fn nested_scopes<'a>(
     allocator: &'a Allocator,
     program: &'a oxc_ast::ast::Program<'a>,
@@ -2465,13 +2478,17 @@ fn nested_scopes<'a>(
     let mut bindings = None;
     for site in declared.iter().filter(|site| site.nested) {
         let class = site.class;
-        if !names_enclosing_binding(class, semantic, string_consts, is_partial) {
+        let reads = enclosing_reads(class, semantic, string_consts, is_partial);
+        if reads == EnclosingReads::None {
             continue;
         }
         let Some(scope) = class.scope_id.get().and_then(|id| scoping.scope_parent_id(id)) else {
             continue;
         };
         nested.classes.insert(class.span, scope);
+        if reads == EnclosingReads::Classes {
+            nested.only_classes.insert(class.span);
+        }
         nested.scopes.entry(scope).or_insert_with(|| {
             let bindings = bindings
                 .get_or_insert_with(|| crate::directive::EnclosingBindings::collect(program));
@@ -2484,17 +2501,26 @@ fn nested_scopes<'a>(
     nested
 }
 
-/// Whether the Angular metadata of a class nested in a function or block (its
-/// decorators, an initializer API's arguments, or the constructor's parameter
-/// types) reads a binding that function, block or namespace declares, other
-/// than a class the output names as is: a partial declaration (`is_partial`)
-/// describes the classes of `imports`. Only such a class needs its own [`NestedScope`].
-fn names_enclosing_binding(
+/// Which bindings that a function, block or namespace around a class declares
+/// the class reads in its Angular metadata.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum EnclosingReads {
+    None,
+    /// Only classes the output names as they are.
+    Classes,
+    /// Others too. A partial declaration describes the classes of `imports`.
+    Values,
+}
+
+/// The [`EnclosingReads`] of a class nested in a function or block: of its
+/// decorators, an initializer API's arguments, and the constructor's parameter
+/// types. Only a class that has some needs its own [`NestedScope`].
+fn enclosing_reads(
     class: &oxc_ast::ast::Class<'_>,
     semantic: &oxc_semantic::Semantic<'_>,
     string_consts: &crate::directive::StringConsts<'_>,
     is_partial: bool,
-) -> bool {
+) -> EnclosingReads {
     use oxc_ast_visit::Visit;
     struct LocalReads<'s> {
         scoping: &'s oxc_semantic::Scoping,
@@ -2505,7 +2531,7 @@ fn names_enclosing_binding(
         // no binding for.
         in_namespace: bool,
         is_partial: bool,
-        found: bool,
+        found: EnclosingReads,
     }
     impl<'a> Visit<'a> for LocalReads<'_> {
         fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
@@ -2514,7 +2540,9 @@ fn names_enclosing_binding(
                 return;
             };
             let Some(symbol) = reference.symbol_id() else {
-                self.found |= self.in_namespace;
+                if self.in_namespace {
+                    self.found = EnclosingReads::Values;
+                }
                 return;
             };
             if !self.types && reference.is_type() {
@@ -2528,12 +2556,11 @@ fn names_enclosing_binding(
             {
                 return;
             }
-            if self.is_partial
+            let is_value = self.is_partial
                 || !scoping.symbol_flags(symbol).is_class()
-                || scoping.get_root_binding(it.name).is_some()
-            {
-                self.found = true;
-            }
+                || scoping.get_root_binding(it.name).is_some();
+            let read = if is_value { EnclosingReads::Values } else { EnclosingReads::Classes };
+            self.found = self.found.max(read);
         }
         // A static member of a class (`template: Host.tpl`) has to be read.
         fn visit_member_expression(&mut self, it: &oxc_ast::ast::MemberExpression<'a>) {
@@ -2543,7 +2570,7 @@ fn names_enclosing_binding(
                 && self.scoping.symbol_scope_id(symbol) != self.scoping.root_scope_id()
                 && !self.class_span.contains_inclusive(self.scoping.symbol_span(symbol))
             {
-                self.found = true;
+                self.found = EnclosingReads::Values;
             }
             oxc_ast_visit::walk::walk_member_expression(self, it);
         }
@@ -2562,7 +2589,7 @@ fn names_enclosing_binding(
             scoping.scope_ancestors(id).any(|id| scoping.scope_flags(id).is_ts_module_block())
         }),
         is_partial,
-        found: false,
+        found: EnclosingReads::None,
     };
     for decorator in &class.decorators {
         reads.visit_decorator(decorator);
@@ -3592,6 +3619,9 @@ struct JitCompilerOptions {
 ///
 /// Without `use_define`, class fields become assignments (see
 /// [`TransformOptions::use_define_for_class_fields`]).
+///
+/// `diagnostics` takes what the transformer can't compile (`export let` in a
+/// `namespace`), at its place in `code`. Its output is wrong then.
 #[allow(clippy::too_many_arguments)]
 fn strip_typescript(
     allocator: &Allocator,
@@ -3601,6 +3631,7 @@ fn strip_typescript(
     namespace_param_placeholder: Option<&str>,
     imported_enum_reads: Option<&super::ambient_enum_reads::ImportedEnumReads>,
     compiler_options: &JitCompilerOptions,
+    diagnostics: &mut std::vec::Vec<OxcDiagnostic>,
 ) -> (String, Option<String>) {
     let JitCompilerOptions { use_define, verbatim_module_syntax } = *compiler_options;
     let source_type = SourceType::from_path(path).unwrap_or_default();
@@ -3679,6 +3710,13 @@ fn strip_typescript(
     }
     oxc_ast_visit::VisitMut::visit_program(&mut KeepConstEnumObjects { ambient: 0 }, &mut program);
 
+    if !use_define {
+        super::inherited_constructor::add_inherited_constructors(
+            &mut program,
+            oxc_ast::builder::AstBuilder::new(allocator),
+        );
+    }
+
     // The transformer's enum lowering reads the member values that
     // `with_enum_eval` computes; without them it panics on any `enum`.
     let build_scoping = |program: &Program<'_>| {
@@ -3754,7 +3792,7 @@ fn strip_typescript(
 
     let transformer =
         oxc_transformer::Transformer::new(allocator, Path::new(path), &transform_options);
-    transformer.build_with_scoping(scoping, &mut program);
+    diagnostics.extend(transformer.build_with_scoping(scoping, &mut program).diagnostics);
 
     if let Some(placeholder) = namespace_param_placeholder {
         let mut renamer = NamespaceParamRenamer { placeholder, params: std::vec::Vec::new() };
@@ -5324,20 +5362,15 @@ fn transform_angular_file_jit(
     edits.extend(class_edits.into_iter().flatten());
 
     // Apply all edits
-    if options.sourcemap {
-        let (code, map) = apply_edits_with_sourcemap(source, edits, path);
-        result.code = code;
-        result.map = map;
-    } else {
-        result.code = apply_edits(source, edits);
-    }
+    let edited = EditedSource::new(source, edits, options.sourcemap.then_some(path));
 
     // 5. Strip TypeScript syntax from JIT output. The printer moves code
     // around, so chain its map onto the edit map.
+    let mut transformer_diagnostics = std::vec::Vec::new();
     let (code, codegen_map) = strip_typescript(
         allocator,
         path,
-        &result.code,
+        &edited.code,
         options.sourcemap,
         namespace_param_placeholder.as_deref(),
         imported_enum_reads.as_ref(),
@@ -5350,11 +5383,24 @@ fn transform_angular_file_jit(
             #[cfg(not(feature = "cross_file_elision"))]
             verbatim_module_syntax: false,
         },
+        &mut transformer_diagnostics,
     );
-    if let (Some(edit_map), Some(codegen_map)) = (&result.map, &codegen_map) {
-        result.map = Some(compose_sourcemaps(codegen_map, edit_map));
-    }
+    result.map = match (&edited.map, &codegen_map) {
+        (Some(edit_map), Some(codegen_map)) => Some(compose_sourcemaps(codegen_map, edit_map)),
+        _ => edited.map.clone(),
+    };
     result.code = code;
+    // Vite's transform of AOT output fails the build with these.
+    for mut diagnostic in transformer_diagnostics {
+        for label in &mut diagnostic.labels {
+            let span = label.span();
+            let start = edited.source_offset(span.start);
+            let end = edited.source_offset(span.end).max(start);
+            let text = label.label().map(str::to_string);
+            *label = LabeledSpan::new_with_span(text, Span::new(start, end));
+        }
+        result.diagnostics.push(diagnostic.with_severity(oxc_diagnostics::Severity::Error));
+    }
 
     // The printer above writes the resource specifiers as raw text; the Angular
     // CLI's TypeScript printer escapes text outside ASCII in them.
@@ -5997,6 +6043,9 @@ fn transform_angular_file_aot(
         options.compilation_mode.is_partial(),
     );
     let file_scope = (&string_consts, &import_map);
+    let consts_of = |class: &oxc_ast::ast::Class<'_>| {
+        nested_scopes.of(class).map_or(file_scope.0, |scope| &scope.consts)
+    };
     // The classes `compileNonExportedClasses: false` is about.
     let non_exported = if options.compile_non_exported_classes {
         FxHashSet::default()
@@ -6006,7 +6055,7 @@ fn transform_angular_file_aot(
     if !non_exported.is_empty() {
         for site in &declared_classes {
             let class = site.class;
-            let consts = nested_scopes.of(site).map_or(file_scope.0, |scope| &scope.consts);
+            let consts = consts_of(class);
             if is_left_as_written(&non_exported, class, consts, options) {
                 for name in collect_decorator_identifiers(class) {
                     import_elision_mut.preserve(name);
@@ -6045,14 +6094,14 @@ fn transform_angular_file_aot(
         if let Some(update) = &update
             && (class.id.as_ref().is_none_or(|id| id.name != update.class_name)
                 || site.namespace.is_some()
-                || nested_scopes.of(site).is_some()
+                || nested_scopes.has_local_values(class)
                 || ambiguous_names.contains(update.class_name))
         {
             continue;
         }
         let stmt = site.top_level;
         let stmt_start = if site.nested { class.span.start } else { stmt.span().start };
-        let nested_scope = nested_scopes.of(site);
+        let nested_scope = nested_scopes.of(class);
         let (string_consts, import_map) =
             nested_scope.map_or(file_scope, |scope| (&scope.consts, &scope.import_map));
         // A nested `jit: true` class keeps its decorators.
@@ -6472,17 +6521,17 @@ fn transform_angular_file_aot(
                 let mut errors = standalone_import_errors(
                     &local_imports,
                     &declared_classes,
-                    string_consts,
+                    &consts_of,
                     implicit_standalone,
                 );
                 let scopes = module_scopes
-                    .get_or_insert_with(|| ModuleScopes::new(&declared_classes, file_scope.0));
+                    .get_or_insert_with(|| ModuleScopes::new(&declared_classes, &consts_of));
                 let mut only_error = None;
                 match primary {
                     Some(("NgModule", _)) => match scopes.module_errors(
                         class,
                         &declared_classes,
-                        file_scope.0,
+                        &consts_of,
                         implicit_standalone,
                     ) {
                         Ok(found) => errors.extend(found),
@@ -6659,11 +6708,11 @@ fn transform_angular_file_aot(
                                 // Every class the transform compiles, nested
                                 // ones too.
                                 for other in &declared_classes {
+                                    let other = other.class;
                                     let (string_consts, import_map) =
                                         nested_scopes.of(other).map_or(file_scope, |scope| {
                                             (&scope.consts, &scope.import_map)
                                         });
-                                    let other = other.class;
                                     if other.span == class.span {
                                         continue;
                                     }
@@ -6710,7 +6759,7 @@ fn transform_angular_file_aot(
                     // HMR code.
                     let options = if options.hmr
                         && (!site.takes_statements()
-                            || nested_scope.is_some()
+                            || nested_scopes.has_local_values(class)
                             || ambiguous_names.contains(class_name.as_str()))
                     {
                         no_hmr_options
@@ -7388,28 +7437,25 @@ fn transform_angular_file_aot(
                     // Read the lists like ngtsc: the partial declaration
                     // and the full-mode scope list what they give, and in
                     // both modes they are wrapped when one names a class
-                    // declared later. A class in a function may see local
-                    // bindings: it stays as before.
-                    let module_lists = if site.nested {
-                        None
-                    } else {
-                        resolve_ng_module_lists(
-                            allocator,
-                            &parser_ret.program,
-                            class,
-                            &mut ng_module_metadata,
-                            string_consts,
-                            import_map,
-                            &import_elision_mut,
-                            #[cfg(feature = "cross_file_elision")]
-                            cross_file_analyzer
-                                .as_ref()
-                                .filter(|_| options.resolve_imported_values)
-                                .map(|analyzer| (analyzer, path, source)),
-                            &mut file_namespace_registry,
-                            matches!(options.compilation_mode, crate::CompilationMode::Partial),
-                        )
-                    };
+                    // declared later. An entry of a nested class that names a
+                    // binding of its function or namespace stays as written.
+                    let module_lists = resolve_ng_module_lists(
+                        allocator,
+                        &parser_ret.program,
+                        class,
+                        &mut ng_module_metadata,
+                        string_consts,
+                        site.nested.then(|| NestedNames { scoping: semantic.scoping(), source }),
+                        import_map,
+                        &import_elision_mut,
+                        #[cfg(feature = "cross_file_elision")]
+                        cross_file_analyzer
+                            .as_ref()
+                            .filter(|_| options.resolve_imported_values)
+                            .map(|analyzer| (analyzer, path, source)),
+                        &mut file_namespace_registry,
+                        matches!(options.compilation_mode, crate::CompilationMode::Partial),
+                    );
 
                     // Like ngtsc in full and partial compilation, ɵinj leaves
                     // out the directives, pipes and provider-less standalone
@@ -7557,7 +7603,18 @@ fn transform_angular_file_aot(
                             &mut file_namespace_registry,
                             &emitter,
                         );
-                        for stmt in &definition.statements {
+                        let mut statements = &definition.statements[..];
+                        if without_statements.remove(&class.span) {
+                            // In a `namespace` or `case` clause, ngtsc leaves
+                            // the scope out too: its components list their
+                            // dependencies. Here the scope is what a component
+                            // finds them by, so it is the one statement kept.
+                            external_decls = EmittedCode::default();
+                            if ng_module_metadata.id.is_some() {
+                                statements = statements.split_last().map_or(&[], |(_, rest)| rest);
+                            }
+                        }
+                        for stmt in statements {
                             external_decls.push_line(&emitter.statement(stmt));
                         }
 
@@ -8035,7 +8092,14 @@ fn transform_angular_file_aot(
         ));
     }
 
-    // 5f. The signal `debugName` edits of the text the file keeps.
+    // 5f. The constructors that Angular's runtime compiler reads as inherited
+    // ones, where the transform that strips the types lowers class fields.
+    if source.contains("extends") && !uses_define_for_class_fields(options, path) {
+        edits
+            .extend(super::inherited_constructor::inherited_constructor_edits(&parser_ret.program));
+    }
+
+    // 5g. The signal `debugName` edits of the text the file keeps.
     let debug_name_edits = debug_names_scope.finish().into_file_edits(&edits);
     edits.extend(debug_name_edits);
 
@@ -8260,6 +8324,7 @@ fn resolve_ng_module_lists<'a>(
     class: &'a oxc_ast::ast::Class<'a>,
     metadata: &mut crate::ng_module::NgModuleMetadata<'a>,
     string_consts: &crate::directive::StringConsts<'a>,
+    nested: Option<NestedNames<'_>>,
     import_map: &ImportMap<'_>,
     import_elision: &ImportElisionAnalyzer<'_>,
     #[cfg(feature = "cross_file_elision")] analyzer: Option<(&CrossFileAnalyzer, &str, &str)>,
@@ -8298,6 +8363,7 @@ fn resolve_ng_module_lists<'a>(
         class,
         string_consts,
         metadata.contains_forward_decls,
+        nested,
         binding,
         resolve_imported,
     )?;

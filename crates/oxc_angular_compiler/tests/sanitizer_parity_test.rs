@@ -199,3 +199,25 @@ fn iframe_credentialless_is_validated() {
         &["22.0.1", "22.1.0-next.0"],
     );
 }
+
+/// The keys of a structural directive are properties of an `ng-template`, for which some names
+/// have a context as on any element. Same sanitizers from 19.0.0 to 22.3.4.
+#[test]
+fn structural_directives_are_sanitized_like_an_ng_template() {
+    for (template, expected) in [
+        (
+            r#"<a *innerHTML="u; innerHTML: u"></a>"#,
+            r#"("innerHTML",ctx.u,i0.ɵɵsanitizeHtml)("innerHTMLInnerHTML",ctx.u);"#,
+        ),
+        (r#"<a *outerHTML="u"></a>"#, r#"("outerHTML",ctx.u,i0.ɵɵsanitizeHtml);"#),
+        (r#"<a *formAction="u"></a>"#, r#"("formAction",ctx.u,i0.ɵɵsanitizeUrl);"#),
+        // A name that only matters on some elements: the element is not the owner.
+        (r#"<a *href="u"></a>"#, r#"("href",ctx.u);"#),
+        (r#"<iframe *src="u"></iframe>"#, r#"("src",ctx.u);"#),
+    ] {
+        for version in [Some("19.0.0"), Some("22.0.0"), None] {
+            let code = compile(&component(template), version);
+            assert!(code.contains(expected), "{version:?}: missing `{expected}` in\n{code}");
+        }
+    }
+}

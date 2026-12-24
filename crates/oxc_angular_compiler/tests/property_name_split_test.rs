@@ -365,3 +365,21 @@ fn host_name_is_split_once() {
         assert_has(&host("class.class.a.b", v), r#"i0.ɵɵclassProp("class.a", ctx.v)"#);
     }
 }
+
+/// `hyphenate` puts a dash only between a small and a capital letter, and then makes the whole
+/// name small. Same output from 19.0.0 to 22.3.4.
+#[test]
+fn host_style_name_is_hyphenated_like_a_template_one() {
+    for (name, expected) in [
+        ("style.Color", r#"ɵɵstyleProp("color",ctx.v)"#),
+        ("style.WebkitTransition", r#"ɵɵstyleProp("webkit-transition",ctx.v)"#),
+        ("style.innerHTML", r#"ɵɵstyleProp("inner-html",ctx.v)"#),
+        ("style.MozX.PX", r#"ɵɵstyleProp("moz-x",ctx.v,"px")"#),
+        ("style.backgroundColor", r#"ɵɵstyleProp("background-color",ctx.v)"#),
+    ] {
+        for version in [Some("19.0.0"), None] {
+            assert_has(&host(name, version), expected);
+            assert_has(&host_binding(name, version), &expected.replace("ctx.v", "ctx.p"));
+        }
+    }
+}

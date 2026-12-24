@@ -13,7 +13,8 @@ use oxc_span::{GetSpan, Span};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::class_errors::{
-    LocalImport, LocalKind, local_kind, not_standalone_error, reference_origin, written_elements,
+    ConstsOf, LocalImport, LocalKind, local_kind, not_standalone_error, reference_origin,
+    written_elements,
 };
 use super::decorator_errors::{ModuleLists, class_node_span, ng_module_errors, primary_decorator};
 use crate::diagnostics::{ErrorCode, ng_error};
@@ -23,7 +24,7 @@ use crate::directive::{
 };
 use crate::util::{DeclaredClass, find_constructor};
 
-/// The scopes of the NgModules a file declares at its top level.
+/// The scopes of the NgModules a file declares.
 pub(super) struct ModuleScopes<'a> {
     modules: std::vec::Vec<Module<'a>>,
     /// The index in `modules` of each NgModule class, by its span.
@@ -65,14 +66,15 @@ enum Entry {
 }
 
 impl<'a> ModuleScopes<'a> {
-    pub(super) fn new(classes: &[DeclaredClass<'a, 'a>], consts: &StringConsts<'a>) -> Self {
+    pub(super) fn new(classes: &[DeclaredClass<'a, 'a>], consts_of: ConstsOf<'_, 'a>) -> Self {
         let mut scopes = Self {
             modules: std::vec::Vec::new(),
             indices: FxHashMap::default(),
             declared_in: FxHashMap::default(),
         };
-        for site in classes.iter().filter(|site| !site.nested) {
+        for site in classes {
             let class = site.class;
+            let consts = consts_of(class);
             let Ok(Some(("NgModule", decorator))) = primary_decorator(class, consts) else {
                 continue;
             };
@@ -135,7 +137,7 @@ impl<'a> ModuleScopes<'a> {
         &mut self,
         class: &'a Class<'a>,
         classes: &[DeclaredClass<'a, 'a>],
-        consts: &StringConsts<'a>,
+        consts_of: ConstsOf<'_, 'a>,
         implicit_standalone: bool,
     ) -> Result<std::vec::Vec<OxcDiagnostic>, OxcDiagnostic> {
         let Some(&index) = self.indices.get(&class.span) else {
@@ -150,13 +152,14 @@ impl<'a> ModuleScopes<'a> {
                 Some(modules) if modules.len() == 1 => modules[0].0,
                 _ => continue,
             };
-            self.compute(module, classes, consts, implicit_standalone);
+            self.compute(module, classes, consts_of, implicit_standalone);
         }
         let module = &self.modules[index];
         let Some(scope) = &module.scope else { return Ok(std::vec::Vec::new()) };
         if !scope.is_poisoned {
             for declared in &module.lists.declarations.classes {
                 let class = declared.class;
+                let consts = consts_of(class);
                 let decorator =
                     find_angular_class_decorator(&class.decorators, "Directive", consts);
                 let has_selector = decorator.is_none_or(|decorator| {
@@ -179,13 +182,13 @@ impl<'a> ModuleScopes<'a> {
     fn entry(
         &self,
         class: &'a Class<'a>,
-        consts: &StringConsts<'a>,
+        consts_of: ConstsOf<'_, 'a>,
         implicit_standalone: bool,
     ) -> Entry {
         if let Some(index) = self.indices.get(&class.span) {
             return Entry::Module(*index);
         }
-        match local_kind(class, consts, implicit_standalone) {
+        match local_kind(class, consts_of(class), implicit_standalone) {
             Some(LocalKind::Declarable { kind, standalone }) => {
                 Entry::Declarable { kind, standalone }
             }
@@ -200,7 +203,7 @@ impl<'a> ModuleScopes<'a> {
         &mut self,
         index: usize,
         classes: &[DeclaredClass<'a, 'a>],
-        consts: &StringConsts<'a>,
+        consts_of: ConstsOf<'_, 'a>,
         implicit_standalone: bool,
     ) -> bool {
         let module = &mut self.modules[index];
@@ -221,10 +224,10 @@ impl<'a> ModuleScopes<'a> {
             .any(|declared| self.declared_in[&declared.class.span].len() > 1);
 
         for import in &lists.imports.classes {
-            match self.entry(import.class, consts, implicit_standalone) {
+            match self.entry(import.class, consts_of, implicit_standalone) {
                 Entry::Module(imported) => {
                     let module = (imported, import);
-                    if self.compute(imported, classes, consts, implicit_standalone) {
+                    if self.compute(imported, classes, consts_of, implicit_standalone) {
                         self.add_module(&mut scope, module, "import", &mut compilation);
                     } else {
                         scope.add_error(cycle_error(import.class, "import"));
@@ -234,7 +237,7 @@ impl<'a> ModuleScopes<'a> {
                     compilation.insert(import.class.span);
                 }
                 Entry::Declarable { kind, .. } => {
-                    let error = not_standalone_error(import, kind, classes, consts);
+                    let error = not_standalone_error(import, kind, classes, consts_of);
                     scope.errors.extend(error);
                     scope.is_poisoned = true;
                 }
@@ -245,7 +248,7 @@ impl<'a> ModuleScopes<'a> {
 
         for declared in &lists.declarations.classes {
             let name = declared.class.id.as_ref().map_or("", |id| id.name.as_str());
-            match self.entry(declared.class, consts, implicit_standalone) {
+            match self.entry(declared.class, consts_of, implicit_standalone) {
                 Entry::Declarable { kind, standalone: true } => {
                     let message = format!(
                         "{} {name} is standalone, and cannot be declared in an NgModule. Did you \
@@ -280,9 +283,9 @@ impl<'a> ModuleScopes<'a> {
         }
 
         for export in &lists.exports.classes {
-            match self.entry(export.class, consts, implicit_standalone) {
+            match self.entry(export.class, consts_of, implicit_standalone) {
                 Entry::Module(exported) => {
-                    if self.compute(exported, classes, consts, implicit_standalone) {
+                    if self.compute(exported, classes, consts_of, implicit_standalone) {
                         let mut dependencies = std::mem::take(&mut scope.exported);
                         let module = (exported, export);
                         self.add_module(&mut scope, module, "export", &mut dependencies);

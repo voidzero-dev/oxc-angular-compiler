@@ -755,7 +755,10 @@ impl JsEmitter {
                 ctx.print("(");
                 // The TypeScript printer has no parentheses around an arrow function here,
                 // so `((x) => x) ? a : b` becomes an arrow function that returns a ternary.
-                self.visit_expression(&e.condition, ctx);
+                // The linker prints with Babel, which has them.
+                let arrow_needs_parens = self.non_ascii == NonAscii::Linker
+                    && matches!(e.condition.as_ref(), OutputExpression::ArrowFunction(_));
+                self.visit_parenthesized_if(arrow_needs_parens, &e.condition, ctx);
                 ctx.print("? ");
                 self.visit_expression(&e.true_case, ctx);
                 ctx.print(": ");

@@ -982,18 +982,18 @@ fn hydrated_defer_blocks_have_a_flag_since_19_0_2() {
 }
 
 #[test]
-fn void_in_a_literal_is_supported_since_22_3() {
+fn void_in_a_literal_is_supported_since_22_2_6() {
     for expression in ["[a, void 1]", "{a: a, b: void 1}", "[void 1]", "[a, [void 1]]"] {
         let template = format!("{{{{ {expression} }}}}");
         let error = "PureFunctionConstant does not handle expressions of type VoidExpr";
-        for version in ["20.3.7", "21.2.10", "22.2.4", "22.3.0-next.4"] {
+        for version in ["20.3.7", "21.2.10", "22.1.8", "22.2.5", "22.3.0-next.4"] {
             assert_eq!(
                 compile(version, &template, ""),
                 Err(vec![error.to_string()]),
                 "{version} {template}"
             );
         }
-        for version in ["22.3.0-rc.0", LATEST] {
+        for version in ["22.2.6", "22.2.7", "22.3.0-rc.0", LATEST] {
             check(version, &template, &["void1"]);
         }
         // A listener keeps the literal as it is.

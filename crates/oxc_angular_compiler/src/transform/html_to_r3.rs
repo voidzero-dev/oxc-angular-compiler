@@ -1035,6 +1035,8 @@ impl<'a> HtmlToR3Transform<'a> {
         let (binding_type, name, unit) = self.split_property_name(key);
         let security_context = match binding_type {
             BindingType::Style => SecurityContext::Style,
+            BindingType::Property => self.security_context("ng-template", name),
+            // A class has none, and the others are dropped.
             _ => SecurityContext::None,
         };
         (

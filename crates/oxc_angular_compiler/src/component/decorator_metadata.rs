@@ -344,7 +344,7 @@ impl TypeMetadata for DecoratorMetadata<'_, '_> {
             {
                 let returned = match method.value.return_type.as_deref() {
                     Some(returned) => self.annotation(Some(returned), at),
-                    None if method.value.r#async => "Promise".into(),
+                    None if method.value.r#async && !method.value.generator => "Promise".into(),
                     None => UNDEFINED.into(),
                 };
                 vec![

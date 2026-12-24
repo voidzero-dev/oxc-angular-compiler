@@ -12,6 +12,8 @@
 #[global_allocator]
 static ALLOC: mimalloc_safe::MiMalloc = mimalloc_safe::MiMalloc;
 
+mod one_of;
+
 use std::collections::HashMap;
 
 use indexmap::IndexMap;
@@ -22,14 +24,15 @@ use napi::{
 use napi_derive::napi;
 
 use oxc_allocator::Allocator;
+use oxc_angular_compiler::linker::UnknownDeclarationVersionHandling;
 use oxc_angular_compiler::parser::{
     DepthLimits, MAX_CALL_STACK_ERROR, on_large_stack, source_fits, with_depth_limits,
 };
 use oxc_angular_compiler::{
     AngularVersion as RustAngularVersion, ChangeDetectionStrategy as RustChangeDetectionStrategy,
-    HmrTemplateFields, HmrUpdateModuleOptions, HostMetadataInput as RustHostMetadataInput,
-    LineIndex, Prerelease as RustPrerelease, TransformOptions as RustTransformOptions,
-    ViewEncapsulation as RustViewEncapsulation,
+    CompilationMode, HmrTemplateFields, HmrUpdateModuleOptions,
+    HostMetadataInput as RustHostMetadataInput, LineIndex, Prerelease as RustPrerelease,
+    TransformOptions as RustTransformOptions, ViewEncapsulation as RustViewEncapsulation,
     build_ctor_params_metadata_in as core_build_ctor_params_metadata,
     build_decorator_metadata_array as core_build_decorator_metadata_array,
     build_prop_decorators_metadata_in as core_build_prop_decorators_metadata,
@@ -43,6 +46,8 @@ use oxc_diagnostics::{
 };
 use oxc_napi::OxcError;
 use oxc_span::Span;
+
+use one_of::OneOf;
 
 /// The depth limits a compilation first runs with, on the calling thread. At these
 /// limits it needs at most about 1 MiB of stack more than a flat template (about
@@ -288,7 +293,7 @@ impl From<HostMetadataInput> for RustHostMetadataInput {
 
 /// Options for transforming an Angular component.
 #[derive(Default)]
-#[napi(object)]
+#[napi(object, object_to_js = false)]
 pub struct TransformOptions {
     /// Generate source maps.
     pub sourcemap: Option<bool>,
@@ -453,7 +458,9 @@ pub struct TransformOptions {
     /// assigned, and a field without one is dropped, as `tsc` does. Else fields
     /// stay class fields, whose initializers can't read a parameter property.
     /// AOT output is TypeScript: the transform that strips the types lowers its
-    /// fields. Defaults to the value in the tsconfig (`tsconfigPath`, with
+    /// fields. For it, a derived class with fields gets the constructor `tsc`
+    /// writes, by which Angular knows that the dependencies are those of the
+    /// base class. Defaults to the value in the tsconfig (`tsconfigPath`, with
     /// `crossFileElision` or `resolveImportedValues`; without it there, whether
     /// its `target` is ES2022 or newer), else `true`.
     pub use_define_for_class_fields: Option<bool>,
@@ -470,11 +477,14 @@ pub struct TransformOptions {
     /// View encapsulation mode: "Emulated" | "None" | "ShadowDom" |
     /// "ExperimentalIsolatedShadowDom".
     /// Defaults to "Emulated" if not specified.
-    pub encapsulation: Option<String>,
+    #[napi(ts_type = "'Emulated' | 'None' | 'ShadowDom' | 'ExperimentalIsolatedShadowDom'")]
+    pub encapsulation: Option<OneOf<RustViewEncapsulation>>,
 
-    /// Change detection strategy: "Default" | "OnPush".
-    /// Defaults to "Default" if not specified.
-    pub change_detection: Option<String>,
+    /// Change detection strategy: "OnPush" | "Eager" | "Default" (the name of
+    /// "Eager" before v22). It has no effect on the output: the functions that
+    /// compile a template alone do not write the strategy.
+    #[napi(ts_type = "'OnPush' | 'Eager' | 'Default'")]
+    pub change_detection: Option<OneOf<RustChangeDetectionStrategy>>,
 
     /// Project-wide `preserveWhitespaces` (`angularCompilerOptions`): the
     /// default for components whose decorator does not set it.
@@ -565,7 +575,8 @@ pub struct TransformOptions {
     ///   `ɵɵngDeclareDirective`, …) — library builds. Consumers run the
     ///   linker (also exposed by this package) to expand the declarations
     ///   into full Ivy form at their build time.
-    pub compilation_mode: Option<String>,
+    #[napi(ts_type = "'full' | 'partial'")]
+    pub compilation_mode: Option<OneOf<CompilationMode>>,
 
     /// Resolved import paths for host directives and other imports.
     ///
@@ -617,10 +628,8 @@ impl From<TransformOptions> for RustTransformOptions {
             // Component metadata overrides
             selector: options.selector,
             standalone: options.standalone,
-            encapsulation: options.encapsulation.and_then(|s| parse_view_encapsulation(&s)),
-            change_detection: options
-                .change_detection
-                .and_then(|s| parse_change_detection_strategy(&s)),
+            encapsulation: options.encapsulation.map(|OneOf(encapsulation)| encapsulation),
+            change_detection: options.change_detection.map(|OneOf(strategy)| strategy),
             preserve_whitespaces: options.preserve_whitespaces,
             host: options.host.map(Into::into),
             // Cross-file elision options (feature-gated in Rust, always available via NAPI)
@@ -651,11 +660,7 @@ impl From<TransformOptions> for RustTransformOptions {
             component_style_targets: options.component_style_targets.map(Into::into),
             // In `resolvedResources` (see `convert_resources`)
             processed_styles: None,
-            compilation_mode: options
-                .compilation_mode
-                .as_deref()
-                .and_then(parse_compilation_mode)
-                .unwrap_or_default(),
+            compilation_mode: options.compilation_mode.map_or_else(Default::default, |mode| mode.0),
             // Another crate of the workspace may turn the compiler's feature on without ours.
             ..Self::default()
         }
@@ -975,45 +980,6 @@ fn renderer_offset(
     u32::try_from(offset).ok()
 }
 
-/// Parse a CompilationMode string. Recognized values: `"full"`, `"partial"`
-/// (case-insensitive). Returns `None` on unrecognized input — callers fall
-/// back to the `Default` (Full).
-fn parse_compilation_mode(s: &str) -> Option<oxc_angular_compiler::CompilationMode> {
-    match s.to_ascii_lowercase().as_str() {
-        "full" => Some(oxc_angular_compiler::CompilationMode::Full),
-        "partial" => Some(oxc_angular_compiler::CompilationMode::Partial),
-        _ => None,
-    }
-}
-
-/// Parse a ViewEncapsulation string to the Rust enum.
-///
-/// Valid values: "Emulated", "None", "ShadowDom", "ExperimentalIsolatedShadowDom"
-fn parse_view_encapsulation(s: &str) -> Option<RustViewEncapsulation> {
-    match s {
-        "Emulated" => Some(RustViewEncapsulation::Emulated),
-        "None" => Some(RustViewEncapsulation::None),
-        "ShadowDom" => Some(RustViewEncapsulation::ShadowDom),
-        "ExperimentalIsolatedShadowDom" => {
-            Some(RustViewEncapsulation::ExperimentalIsolatedShadowDom)
-        }
-        _ => None,
-    }
-}
-
-/// Parse a ChangeDetectionStrategy string to the Rust enum.
-///
-/// Valid values: "OnPush", "Eager", and "Default" (the pre-v22 spelling of
-/// "Eager", kept distinct so partial emit preserves the author's member).
-fn parse_change_detection_strategy(s: &str) -> Option<RustChangeDetectionStrategy> {
-    match s {
-        "OnPush" => Some(RustChangeDetectionStrategy::OnPush),
-        "Eager" => Some(RustChangeDetectionStrategy::Eager),
-        "Default" => Some(RustChangeDetectionStrategy::Default),
-        _ => None,
-    }
-}
-
 /// Result of compiling an Angular template.
 #[derive(Default)]
 #[napi(object)]
@@ -1097,8 +1063,8 @@ pub struct TransformResult {
     /// ngtsc loads these like `styleUrls`, relative to the component file, but
     /// they are only known once the template is parsed. A build tool can read
     /// them, add them to `resolvedResources.styles` and transform again. Each
-    /// one also has a COMPONENT_RESOURCE_NOT_FOUND entry in `errors` (one per
-    /// component that links it).
+    /// one also has an error NG2008 ("Could not find stylesheet file") in
+    /// `errors` (one per component that links it).
     pub missing_link_urls: Vec<String>,
 
     /// The inline styles that `resolvedResources.processedStyles` does not
@@ -1304,8 +1270,7 @@ impl Task for CompileTemplateTask {
 
 /// Compile an Angular template to JavaScript (async).
 ///
-/// This is the async version of `compileTemplateSync`. Use this when
-/// compiling templates in a non-blocking context.
+/// Runs on a worker thread.
 #[napi]
 pub fn compile_template(
     template: String,
@@ -1993,10 +1958,8 @@ impl Task for ExtractComponentUrlsTask {
 
 /// Extract templateUrl and styleUrls from all @Component decorators in a file (async).
 ///
-/// This is the async version of `extractComponentUrlsSync`. Use this when
-/// extracting URLs in a non-blocking context. Pass the `TransformOptions` the
-/// file will be transformed with, so the URLs are read the same way, and the
-/// `ModuleCache`.
+/// Runs on a worker thread. Pass the `TransformOptions` the file will be
+/// transformed with, so the URLs are read the same way, and the `ModuleCache`.
 #[napi]
 pub fn extract_component_urls(
     source: Utf16String,
@@ -2825,9 +2788,13 @@ pub struct ExtractedComponentMetadata {
     pub standalone: bool,
     /// View encapsulation mode: "Emulated" | "None" | "ShadowDom" |
     /// "ExperimentalIsolatedShadowDom".
+    #[napi(ts_type = "'Emulated' | 'None' | 'ShadowDom' | 'ExperimentalIsolatedShadowDom'")]
     pub encapsulation: String,
-    /// Change detection strategy: "Default" | "OnPush".
-    pub change_detection: String,
+    /// Change detection strategy the decorator sets: "OnPush" | "Eager" |
+    /// "Default" (the name of "Eager" before v22). Without one Angular uses
+    /// "OnPush" since v22, and "Default" before.
+    #[napi(ts_type = "'OnPush' | 'Eager' | 'Default'")]
+    pub change_detection: Option<String>,
     /// Host bindings and listeners.
     pub host: Option<ComponentHostMetadata>,
     /// Component imports (for standalone components).
@@ -2946,16 +2913,14 @@ fn read_component_metadata(source: &str, file_path: &str) -> Vec<ExtractedCompon
                 }
                 .to_string();
 
-                // Convert change detection to string. `None` (unspecified) maps
-                // to "" so it round-trips back to `None` via
-                // `parse_change_detection_strategy` on the HMR re-compile.
-                let change_detection = match metadata.change_detection {
-                    Some(RustChangeDetection::OnPush) => "OnPush",
-                    Some(RustChangeDetection::Eager) => "Eager",
-                    Some(RustChangeDetection::Default) => "Default",
-                    None => "",
-                }
-                .to_string();
+                let change_detection = metadata.change_detection.map(|strategy| {
+                    match strategy {
+                        RustChangeDetection::OnPush => "OnPush",
+                        RustChangeDetection::Eager => "Eager",
+                        RustChangeDetection::Default => "Default",
+                    }
+                    .to_string()
+                });
 
                 // Convert host metadata
                 let host = metadata.host.as_ref().map(|h| ComponentHostMetadata {
@@ -3498,8 +3463,7 @@ impl Task for CompileClassMetadataTask {
 
 /// Compile class metadata for an Angular decorated class (async).
 ///
-/// This is the async version of `compileClassMetadataSync`. Use this when
-/// compiling class metadata in a non-blocking context.
+/// Runs on a worker thread.
 #[napi]
 pub fn compile_class_metadata(
     source: String,
@@ -4082,9 +4046,9 @@ pub struct OptimizeResult {
 /// # Example
 ///
 /// ```typescript
-/// import { optimizeAngularPackageSync } from '@oxc-angular/vite';
+/// import { optimizeAngularPackage } from '@oxc-angular/vite/api';
 ///
-/// const result = optimizeAngularPackageSync(
+/// const result = await optimizeAngularPackage(
 ///   `let MyComponent = class MyComponent {};
 ///    MyComponent.ɵcmp = ɵɵdefineComponent({...});`,
 ///   'component.js',
@@ -4140,8 +4104,7 @@ impl Task for OptimizeAngularPackageTask {
 
 /// Optimize an Angular package file for better tree-shaking (async).
 ///
-/// This is the async version of `optimizeAngularPackageSync`. Use this when
-/// optimizing packages in a non-blocking context.
+/// Runs on a worker thread.
 #[napi]
 pub fn optimize_angular_package(
     code: Utf16String,
@@ -4201,23 +4164,16 @@ pub fn link_angular_package_sync(
     filename: String,
     options: Option<LinkOptions>,
 ) -> LinkResult {
-    use oxc_angular_compiler::linker::{
-        LinkOptions as RustLinkOptions, UnknownDeclarationVersionHandling, link_with_options,
-    };
+    use oxc_angular_compiler::linker::{LinkOptions as RustLinkOptions, link_with_options};
 
     let options = options.unwrap_or_default();
     let rust_options = RustLinkOptions {
         angular_version: options.angular_version.map(Into::into),
         sourcemap: options.sourcemap.unwrap_or(false),
         linker_jit_mode: options.linker_jit_mode.unwrap_or(false),
-        unknown_declaration_version_handling: match options
+        unknown_declaration_version_handling: options
             .unknown_declaration_version_handling
-            .as_deref()
-        {
-            Some("ignore") => UnknownDeclarationVersionHandling::Ignore,
-            Some("warn") => UnknownDeclarationVersionHandling::Warn,
-            _ => UnknownDeclarationVersionHandling::Error,
-        },
+            .map_or(UnknownDeclarationVersionHandling::Error, |OneOf(handling)| handling),
     };
     let result = compile_guarded(|| {
         link_with_options(&Allocator::default(), &code, &filename, &rust_options)
@@ -4241,7 +4197,7 @@ pub fn link_angular_package_sync(
 
 /// Options for linking Angular partial declarations.
 #[derive(Default)]
-#[napi(object)]
+#[napi(object, object_to_js = false)]
 pub struct LinkOptions {
     /// Angular version of the consuming application.
     ///
@@ -4265,7 +4221,7 @@ pub struct LinkOptions {
     /// unlinked, or link it, with a warning or without.
     /// Default: `'error'`, as in Angular's linker
     #[napi(ts_type = "'ignore' | 'warn' | 'error'")]
-    pub unknown_declaration_version_handling: Option<String>,
+    pub unknown_declaration_version_handling: Option<OneOf<UnknownDeclarationVersionHandling>>,
 }
 
 /// Async task for Angular linking.

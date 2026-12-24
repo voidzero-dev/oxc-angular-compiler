@@ -35,6 +35,7 @@ use oxc_ast::ast::{
     MethodDefinitionKind, ObjectPropertyKind, Program, Statement, TSType, TSTypeName,
     TSTypeParameterDeclaration,
 };
+use oxc_ast_visit::Visit;
 use oxc_syntax::operator::LogicalOperator;
 
 use crate::directive::{
@@ -503,6 +504,16 @@ enum Ref {
     Local(String),
     /// The export `name` of `specifier`, through a namespace import.
     Module { specifier: String, name: String },
+    /// `namespace.name`: another body of the `namespace` around the NgModule
+    /// exports it (see `component::merged_namespaces`).
+    Namespaced { namespace: String, name: String },
+}
+
+/// Where the names in the lists of a nested class are looked up.
+#[derive(Clone, Copy)]
+pub struct NestedNames<'s> {
+    pub scoping: &'s oxc_semantic::Scoping,
+    pub source: &'s str,
 }
 
 /// A top-level entry of a list.
@@ -540,11 +551,15 @@ const MAX_DEPTH: u8 = 8;
 /// Read the lists of the `@NgModule` `class`. `forward_refs` is whether the
 /// parser saw a `forwardRef`: it wrapped every list then, so the wrap stays
 /// unless every entry is known to be defined.
+///
+/// `nested` is given for a class that a function, a block or a namespace
+/// declares. An entry that names a binding of it is listed as written then.
 pub fn read_module_lists<'a>(
     program: &'a Program<'a>,
     class: &'a Class<'a>,
     consts: &StringConsts<'a>,
     forward_refs: bool,
+    nested: Option<NestedNames<'_>>,
     binding: impl Fn(&str) -> Binding,
     resolve_imported: Option<ResolveImported<'_>>,
 ) -> Option<ModuleLists> {
@@ -553,6 +568,7 @@ pub fn read_module_lists<'a>(
         program,
         module: class,
         consts,
+        nested,
         binding,
         resolve_imported,
         wrap: false,
@@ -620,6 +636,11 @@ impl ModuleLists {
             for class in refs {
                 list.push(match class {
                     Ref::Local(local) => read_var(name(local)),
+                    Ref::Namespaced { namespace, name: export } => OutputAstBuilder::export_read(
+                        allocator,
+                        read_var(name(namespace)),
+                        name(export),
+                    ),
                     // `i1.X`, or `i1["h-dir"]` for an export named by a string.
                     Ref::Module { specifier, name: export } => OutputAstBuilder::export_read(
                         allocator,
@@ -654,7 +675,7 @@ impl ModuleLists {
                 continue;
             };
             list.extend(refs.iter().map(|class| match class {
-                Ref::Local(name) => type_ref(None, name),
+                Ref::Local(name) | Ref::Namespaced { name, .. } => type_ref(None, name),
                 Ref::Module { specifier, name } => type_ref(Some(specifier), name),
             }));
         }
@@ -696,6 +717,8 @@ struct Walker<'a, 'c, 'r, B> {
     program: &'a Program<'a>,
     module: &'a Class<'a>,
     consts: &'c StringConsts<'a>,
+    /// See [`read_module_lists`].
+    nested: Option<NestedNames<'c>>,
     binding: B,
     resolve_imported: Option<ResolveImported<'r>>,
     wrap: bool,
@@ -716,7 +739,11 @@ impl<'a, B: Fn(&str) -> Binding> Walker<'a, '_, '_, B> {
     /// literal (`imports: MODS`) is one entry.
     fn entries(&mut self, value: &'a Expression<'a>) -> std::vec::Vec<Entry> {
         let Expression::ArrayExpression(array) = value else {
-            let refs = self.spread(value, 0).or_else(|| self.evaluate(value, true));
+            let refs = if self.names_enclosing(value) {
+                None
+            } else {
+                self.spread(value, 0).or_else(|| self.evaluate(value, true))
+            };
             self.unsure |= refs.is_none();
             return vec![Entry { fallback: None, refs }];
         };
@@ -724,17 +751,80 @@ impl<'a, B: Fn(&str) -> Binding> Walker<'a, '_, '_, B> {
             .elements
             .iter()
             .map(|element| {
-                let refs = self.element(element, 0).or_else(|| match element {
-                    ArrayExpressionElement::SpreadElement(spread) => {
-                        self.evaluate(&spread.argument, true)
-                    }
-                    _ => self.evaluate(element.as_expression()?, false),
-                });
+                let expr = match element {
+                    ArrayExpressionElement::SpreadElement(spread) => Some(&spread.argument),
+                    _ => element.as_expression(),
+                };
+                let refs = if expr.is_some_and(|expr| self.names_enclosing(expr)) {
+                    self.unsure = true;
+                    self.enclosing_name(element).map(|class| vec![class])
+                } else {
+                    self.element(element, 0).or_else(|| {
+                        let spread = matches!(element, ArrayExpressionElement::SpreadElement(_));
+                        self.evaluate(expr?, spread)
+                    })
+                };
                 self.unsure |= refs.is_none();
                 let fallback = list_entry(element, Some(self.consts)).name.map(Into::into);
                 Entry { fallback, refs }
             })
             .collect()
+    }
+
+    /// Whether `expr`, in a list of a nested class, names a binding that is not
+    /// the file's: one of the function, block or namespace around the class, or
+    /// one oxc finds no declaration for, which another body of the namespace can
+    /// export. A name declared after the NgModule wraps the lists (see
+    /// [`Self::local_class`]).
+    fn names_enclosing(&mut self, expr: &Expression<'a>) -> bool {
+        struct Names<'s> {
+            scoping: &'s oxc_semantic::Scoping,
+            module: u32,
+            found: bool,
+            late: bool,
+        }
+        impl<'a> Visit<'a> for Names<'_> {
+            fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
+                let scoping = self.scoping;
+                let symbol = it
+                    .reference_id
+                    .get()
+                    .and_then(|reference| scoping.get_reference(reference).symbol_id());
+                let Some(symbol) = symbol else {
+                    self.found = true;
+                    return;
+                };
+                if scoping.symbol_scope_id(symbol) != scoping.root_scope_id() {
+                    self.found = true;
+                    self.late |= scoping.symbol_span(symbol).start > self.module;
+                }
+            }
+        }
+        let Some(NestedNames { scoping, .. }) = self.nested else { return false };
+        let mut names =
+            Names { scoping, module: self.module.span.start, found: false, late: false };
+        names.visit_expression(expr);
+        self.wrap |= names.late;
+        names.found
+    }
+
+    /// `X` for the entry `X` or `forwardRef(() => X)` of a nested class.
+    fn enclosing_name(&self, element: &'a ArrayExpressionElement<'a>) -> Option<Ref> {
+        let id = match element {
+            ArrayExpressionElement::Identifier(id) => id,
+            _ => match try_unwrap_forward_ref(element.as_expression()?, Some(self.consts))? {
+                Expression::Identifier(id) => id,
+                _ => return None,
+            },
+        };
+        let name = id.name.to_string();
+        let namespace = self.nested.and_then(|NestedNames { source, .. }| {
+            crate::component::signal_debug_name::namespace_of_read(source, id.span)
+        });
+        Some(match namespace {
+            Some(namespace) => Ref::Namespaced { namespace, name },
+            None => Ref::Local(name),
+        })
     }
 
     /// The classes of the value ngtsc's evaluator gives for `expr`, for what

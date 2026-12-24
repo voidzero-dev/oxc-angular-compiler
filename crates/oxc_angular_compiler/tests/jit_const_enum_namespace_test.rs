@@ -435,3 +435,31 @@ export const r = N;
 ";
     assert_eq!(transform(body, true), transform(body, false));
 }
+
+/// TypeScript reads and writes such a variable as `Counter.count`. oxc's
+/// transformer doesn't, so `Counter.count` would stay 0. In AOT mode the build
+/// fails with the same error, from Vite's transform.
+#[test]
+fn a_variable_a_namespace_exports_is_an_error() {
+    let source = r"import { Injectable } from '@angular/core';
+@Injectable() export class A { a = [Counter.next(), Counter.count]; }
+export namespace Counter {
+  export let count = 0;
+  export const step = 1;
+  export function next() { return (count += step); }
+}
+@Injectable() export class B {}
+declare namespace Ambient { export let count: number; }
+";
+    for sourcemap in [false, true] {
+        let allocator = Allocator::default();
+        let options = TransformOptions { jit: true, sourcemap, ..Default::default() };
+        let result = transform_angular_file(&allocator, "test.ts", source, Some(&options), None);
+        assert!(result.has_errors());
+        let [error] = result.diagnostics.as_slice() else { panic!("{:?}", result.diagnostics) };
+        assert!(error.message.starts_with("Namespaces exporting non-const"), "{error:?}");
+        let [label] = error.labels.as_slice() else { panic!("{error:?}") };
+        let span = label.span();
+        assert_eq!(&source[span.start as usize..span.end as usize], "count = 0");
+    }
+}
