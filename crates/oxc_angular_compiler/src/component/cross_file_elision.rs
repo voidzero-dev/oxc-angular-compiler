@@ -37,6 +37,7 @@ use crate::directive::{
 };
 pub use modules::ModuleCache;
 use modules::{FileFacts, FileSet, Modules};
+pub use types_resolver::TypesResolver;
 
 mod const_enums;
 mod inherited_ctor;
@@ -44,6 +45,7 @@ mod input_transform;
 mod modules;
 mod ng_module_scope;
 mod project_tsconfig;
+mod types_resolver;
 
 pub(crate) use const_enums::PathEnd;
 

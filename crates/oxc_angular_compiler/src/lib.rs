@@ -89,7 +89,7 @@ pub use component::{
 
 // Re-export cross-file elision types when feature is enabled
 #[cfg(feature = "cross_file_elision")]
-pub use component::{CrossFileAnalyzer, ModuleCache};
+pub use component::{CrossFileAnalyzer, ModuleCache, TypesResolver};
 
 // Re-export HMR types
 pub use hmr::{

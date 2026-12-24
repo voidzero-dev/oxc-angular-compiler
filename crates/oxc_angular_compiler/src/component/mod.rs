@@ -37,7 +37,7 @@ mod transform;
 pub(crate) mod tsconfig_lib;
 
 #[cfg(feature = "cross_file_elision")]
-pub use cross_file_elision::{CrossFileAnalyzer, ModuleCache};
+pub use cross_file_elision::{CrossFileAnalyzer, ModuleCache, TypesResolver};
 pub use decorator::extract_component_metadata;
 pub(crate) use decorator::find_component_decorator;
 pub(crate) use definition::create_directive_reference;
